@@ -142,11 +142,16 @@ jobs:
           # llvm-objdump, not otool: the loader is PE/COFF, and otool reads Mach-O only (it printed
           # nothing and failed the step). The base is a compile-time immediate, not a string.
           echo "loader sha256: $(shasum -a 256 arch/arm64/boot/loader.efi | cut -d' ' -f1)"
-          if ! llvm-objdump -d arch/arm64/boot/loader.efi | grep -q 'movk.*0xb900'; then
+          # Disassemble to a file first. `llvm-objdump ... | grep -q` reads as a failure under
+          # `set -o pipefail`: grep -q exits at the match, llvm-objdump takes SIGPIPE, and the
+          # pipeline reports 141 even though the pattern was found.
+          llvm-objdump -d arch/arm64/boot/loader.efi > "${RUNNER_TEMP}/loader.dis" 2>/dev/null || true
+          if ! grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"; then
             echo 'the loader was not built with PAYLOAD_BASE=0xB9000000; its movk lines are:'
-            llvm-objdump -d arch/arm64/boot/loader.efi | grep -i 'movk' | head -20
+            grep -i 'movk' "${RUNNER_TEMP}/loader.dis" | head -20
             exit 1
           fi
+          echo 'payload base 0xB9000000 is in the loader'
           shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
 
       - name: What this build knows
