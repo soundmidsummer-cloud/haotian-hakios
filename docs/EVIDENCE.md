@@ -874,6 +874,38 @@ ID 只用于选择版本相关的 quirk，本 port 只服务这一颗芯片。
 端点配置、控制传输状态机、批量端点），参考实现是 U-Boot 的 `drivers/usb/dwc3/` 加上
 `hakios-uefi` 那份 709 行的协议胶水层。
 
+## H-52 方案 B 的真正前置：OpenDuet 根本不能发布协议
+
+在写 DWC3 驱动之前查了 loader 的调用路径，发现两个更底层的问题：
+
+```c
+static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, void **iface)
+{
+	if (guid_is(guid, &gop_guid) && gop.mode != NULL) { *iface = &gop; return EFI_SUCCESS; }
+	*iface = NULL;
+	return EFI_NOT_FOUND;                 /* 除 GOP 之外，任何 GUID 都是 NOT_FOUND */
+}
+NOT_HERE(bs_install_protocol_interface, ...)   /* 直接返回 EFI_UNSUPPORTED */
+```
+
+即：**不管驱动写得多好，loader 的 `locate_protocol(&usb_guid, ...)` 都拿不到东西**——
+OpenDuet 既装不上协议，也查不到协议。这是整个方案的地基，不是 USB 的一部分。
+
+**已补上**（最小实现，约 40 行）：一张 `protocols[8]` 表 + `publish_protocol()`；
+`bs_locate_protocol()` 在 GOP 之后遍历该表；`bs_install_protocol_interface()` 不再是空桩，
+改为写入该表。loader 调用时传的 `registration` 是 NULL，只问"谁有这个 GUID"，所以这张表够用。
+
+QEMU 回归通过——因为我们还没发布任何协议，loader 仍然得到 NOT_FOUND，行为与改动前一致：
+
+```
+OpenDuet: usb: dwc3 base 0x0000000000000000
++--------------------------------------------------+
+|  HakiOS                                          |
+```
+
+**对方案的修正**：B 不只是一份 USB 驱动，是「USB 驱动 + 协议注册表」两件事。后者已完成，
+前者（DWC3 软复位、事件缓冲、端点、控制传输状态机、批量端点）仍是主要工作量。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
