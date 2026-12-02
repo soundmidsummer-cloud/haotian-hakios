@@ -534,6 +534,43 @@ fastboot continue            # Resuming boot  OKAY
 之后 Android 正常起，`uptime` 归零。**`boot_a` 分区并未被改写**——Android 正是从它启动的。
 所以 `fastboot boot` 是纯 RAM 操作，只是会留下槽位标记。
 
+## H-37 AVB 回滚不是原因（做过去掉 footer 的对照）
+
+`boot_a` 里的原厂镜像是 **Android 15**（`com.android.build.boot.os_version = 15`，补丁 2026-10-01），
+而设备实际运行 **Android 17**（补丁 2026-10-05）。opencore 默认把原厂那份 footer 连同镜像一起打进去，
+**版本更旧**——回滚保护是合理怀疑。
+
+把 `Booter > Fastboot > Avb > Footer` 设为 `false`（镜像 96 MiB → 6.9 MiB）后重测：
+
+```
+Sending 'boot.img' (7048 KB)  OKAY [  0.150s]
+Booting                       OKAY [  0.157s]
+-> 21 秒后回到 Android（与带 footer 的 23 秒无实质差别）
+```
+
+**排除**。已把 `Footer` 改回 `true`（默认），不保留一个没有证据支持的偏离。
+
+## H-38 没有可用的观测通道：串口、USB、QEMU 三条都断
+
+| 通道 | 实测 |
+|---|---|
+| 串口 | bootloader 模式下枚举 Ports 类设备：**无任何串口**，也没有 Qualcomm HS-USB/CDC 设备 |
+| loader 的 USB fastboot | `opencore run` 等不到；另写脚本每 300 ms 枚举 USB 设备，启动全程**零 ARRIVE/LEAVE** |
+| QEMU（`opencore qemu --duet`） | 需要 `qemu-system-aarch64`；本机未装，官方只有 NSIS 安装包，下载速度降到约 2 KB/s（157 MiB / 20 分钟），不可用，已放弃并清理 |
+| `pstore` | 空 |
+| XBL 日志分区 | `xbl_sc_logs` 只有 SBL1 阶段的镜像加载记录（APPSBL = ABL 自身被载入），**没有 ABL 执行 `fastboot boot` 的记录** |
+
+结论：OpenDuet 的失败点在这台机器上**只能靠屏幕观察**，没有第二条路。
+loader 内部的日志（`logdump`/`logfs`，H-34）帮不上——loader 根本没起来。
+
+## H-39 每次失败的固定痕迹（可据此省时间）
+
+`fastboot boot` 之后设备从 fastboot 消失、约 20-23 秒后 Android 回来、
+`ro.boot.bootreason = bootloader`、`pstore` 为空。
+
+**这个组合 = ABL 复位后正常引导 Android**，不是内核崩溃。以后看到这组现象，
+不必再怀疑"内核跑挂了"，问题在 OpenDuet 进入之前或刚进入时。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

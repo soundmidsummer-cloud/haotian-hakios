@@ -94,7 +94,7 @@
 | ~~B1~~ | ~~WSL 缺 `clang`/`lld`~~ **已解除** | 用 LLVM-for-Windows 的 `clang` + `lld-link`，加一个只改写链接器参数的包装器（MSYS 会把 `/nodefaultlib` 当成路径）。`scripts/build-loader.sh` 已封装（H-21） |
 | ~~B2~~ | ~~缺 iPhoneOS SDK 与 Darwin 工具链~~ **已解除** | 走 GitHub Actions 的 `macos-15`：Xcode 16.4 自带 iPhoneOS18.5.sdk，内核已产出（H-30） |
 | ~~B6~~ | ~~无 GitHub 凭据~~ **已解除** | 仓库已建并推送：`soundmidsummer-cloud/haotian-hakios` |
-| **B7** | **OpenDuet 启动失败（镜像已被接受之后）** | 判据：`--secs 180` 时 40 秒即返回，内核没接管（H-33）。先看屏幕条纹颜色定位（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）；若仍不明，再把 loader 日志改到本机的 `logfs`（需同时改内核与 opencore 两侧，且会覆盖厂商日志，属取舍） |
+| **B7** | **OpenDuet 启动失败（镜像已被接受之后）** | 除屏幕外**所有观测通道已试尽**（H-38）：无串口、loader 的 USB 起不来、USB 枚举零变化、pstore 空、XBL 日志无 ABL 记录、QEMU 未能取得。唯一出口是人工观察屏幕条纹（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）。已排除：header 版本（H-35 已修）、AVB 回滚（H-37） |
 | **B8** | 本机无 `logdump` 分区，日志只留 RAM | `ls /dev/block/by-name` 只有 `logfs`/`rawdump`（H-34）。见 B7 的两种解法 |
 | B3 | 缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c` | 取小米开源的 SM8750 内核源码，读出三个时钟偏移并在真机读回验证（H-18） |
 | B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |
