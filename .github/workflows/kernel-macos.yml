@@ -31,14 +31,17 @@ env:
   # the same pin as upstream.lock and check.yml; a name that does not resolve is a bug (EVIDENCE.md V-02)
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
   KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
-  # macos-14 is Apple silicon: an arm64 kernel built natively, not cross-compiled
+  # macos-15, not macos-14: this repository's macos-14 resolves to a configuration it may not use
+  # ("The configuration 'macos-14-arm64-us-default' is not supported"). Measured on 2026-12-02 with
+  # workflow probe-macos: macos-15 -> arm64 (Apple silicon), macOS 15.8.2, Xcode 16.4,
+  # iPhoneOS18.5.sdk. The build takes the SDK from xcrun, not from a pinned version.
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
   kernel:
     name: kernel + loader (macOS, Xcode)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
