@@ -1248,6 +1248,44 @@ ABL 跳转时把 PMIC 里那个中继器关了，DWC3 一侧再怎么配置也�
 
 下一步：按上表在 `soc.dtsi` 补 `gpu`/`gmu` 两段，时钟与电源域用本设备已验证的 `gpucc`/`gcc` 基址。
 
+## H-67 / H-68 adreno 段：键名取自内核模板，地址取本机设备树；并修正一处 GMU 误判
+
+`adreno { }` 段的键名不是自拟的，来自 `arch/arm64/boot/dts/_template/soc.dtsi`：
+
+```
+gpu  gmu  gpucc  cx-misc  rscc  smmu  pdc  qfprom  tsens
+```
+
+**第一版把 `gmu` 写成了 `kgsl-3d0` 的 `reg[2] = 0x3d50000`，这是错的。**
+该节点的 `reg-names` 按顺序是：
+
+```
+kgsl_3d0_reg_memory  rscc  cx_dbgc  cx_misc  qdss_gfx  qdss_etr  qdss_tmc
+```
+
+**里面没有 GMU**——`0x3d50000` 是 `rscc`。GMU 是独立节点
+`/soc/qcom,gmu@3d37000`（`qcom,gen8-gmu`），首个 reg 名为 `gmu`，长度 `0x68000`。
+
+最终写入的四址与来源：
+
+| 键 | 值 | 来源 |
+|---|---|---|
+| `gpu` | `0x03d00000` | `kgsl_3d0_reg_memory`（0x40000） |
+| `gmu` | `0x03d37000` | `qcom,gmu@3d37000` 的 `gmu`（0x68000） |
+| `gpucc` | `0x03d90000` | `clock-controller@3d90000`（`qcom,sun-gpucc`） |
+| `smmu` | `0x03da0000` | `kgsl-smmu@3da0000`（0x40000） |
+| `cx-misc` | `0x03d9e000` | `kgsl_3d0` 的 `cx_misc`（0x2000） |
+| `rscc` | `0x03d50000` | `kgsl_3d0` 的 `rscc`（0x10000） |
+| `qfprom` | `0x221c8000` | `qfprom@221c8000`（`qcom,sun-qfprom`） |
+
+**`pdc` 继续留空，且有理由**：这台机器的 GMU 节点 `reg-names` 只有 `gmu` 与
+`gmu_ao_blk_dec0`，**不存在 `kgsl_gmu_pdc_cfg`**。模板里的 `pdc` 键对别的 SoC 有意义，
+对本机没有对应寄存器。这与 H-18 的教训一致：模板给的是键名，值必须来自本机。
+
+另一处容易踩的坑（H-67 时已记录）：Linux 主线把 GMU 做成独立节点 `gmu@3d6c000`，
+厂商树是 `qcom,gmu@3d37000`——**两个编号体系都自洽，但不能混用**。本 port 面向厂商固件，
+一律取厂商值。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
