@@ -1,0 +1,23 @@
+diff --git a/Library/OcBoardLib.py b/Library/OcBoardLib.py
+index 035129a..86e593d 100644
+--- a/Library/OcBoardLib.py
++++ b/Library/OcBoardLib.py
+@@ -109,6 +109,18 @@ def from_hakios(p: dict, hakios: Path, dts: Path, out: Path) -> bool:
+     shutil.rmtree(work, ignore_errors=True)
+     description = f'{p["maker"]} {p["marketname"] or p["model"]}'.strip()
+     made = hakios / 'arch/arm64/boot/dts' / p['codename']
++
++    # A board directory that is already in the checkout is the port's own work: it carries the values derived
++    # from this phone and checked against Linux's drivers (the clock offsets, the GPU's blocks, the I/O window),
++    # which a generator reading the phone's tree cannot know. Regenerating silently replaced them with the
++    # Snapdragon ports' defaults -- the image then carried io-base 0x00400000, which H-19 shows is wrong for
++    # SM8750 (EVIDENCE.md H-69). Use what is there; generate only when it is not.
++    if (made / 'board.dts').is_file() and (made / 'soc.dtsi').is_file():
++        out.mkdir(parents=True, exist_ok=True)
++        for name in ('board.dts', 'soc.dtsi', 'README.md'):
++            if (made / name).is_file():
++                shutil.copy(str(made / name), str(out / name))
++        return True
+     done = None
+     if p['display'].get('panel') and not made.exists():
+         # boards.py new reads the panel's brightness from its node; init cannot be told which panel. It writes into the
