@@ -50,14 +50,19 @@
 	// second reg of kgsl-3d0 at 0x3d50000). A port that drives the vendor's hardware takes the vendor's
 	// numbering. docs/EVIDENCE.md, H-67.
 	adreno {
-		gpu = <0x03d00000>;             // qcom,kgsl-3d0, reg[0] "kgsl_3d0_reg_memory": the 3D core (0x40000 long)
-		gmu = <0x03d50000>;             // the same node's reg[2] (0x10000 long): the management unit
+		// kgsl-3d0's regs are matched to names by order (its reg-names list is
+		// "kgsl_3d0_reg_memory rscc cx_dbgc cx_misc qdss_gfx qdss_etr qdss_tmc"), and the management unit is
+		// NOT one of them -- it is its own node, qcom,gmu@3d37000 (qcom,gen8-gmu), whose first reg is "gmu".
+		// Reading reg[2] of kgsl-3d0 as the GMU would have pointed the driver at rscc. docs/EVIDENCE.md, H-68.
+		gpu = <0x03d00000>;             // kgsl_3d0_reg_memory: the 3D core (0x40000 long)
+		gmu = <0x03d37000>;             // qcom,gmu@3d37000 (qcom,gen8-gmu), reg "gmu" (0x68000 long)
 		gpucc = <0x03d90000>;           // clock-controller@3d90000 (qcom,sun-gpucc)
 		smmu = <0x03da0000>;            // kgsl-smmu@3da0000 / qcom,kgsl-iommu@3da0000 (0x40000 long)
-		// cx-misc = <0x...>;           // TO FILL IN: kgsl-3d0's reg "cx_mem"/"cx-misc" on this phone
-		// rscc = <0x...>;              // TO FILL IN: kgsl-3d0's reg "rscc"
-		// pdc = <0x...>;               // TO FILL IN: qcom,gmu's reg "kgsl_gmu_pdc_cfg"
-		// qfprom = <0x...>;            // TO FILL IN: the fuses the board's gpu { } speed-fuse reads
+		cx-misc = <0x03d9e000>;         // kgsl_3d0 reg "cx_misc" (0x2000 long)
+		rscc = <0x03d50000>;            // kgsl_3d0 reg "rscc" (0x10000 long)
+		qfprom = <0x221c8000>;          // qfprom@221c8000 (qcom,sun-qfprom): the board's gpu { } fuses
+		// pdc = <0x...>;               // TO FILL IN: this GMU's reg-names are only "gmu" and
+		                                // "gmu_ao_blk_dec0" -- there is no "kgsl_gmu_pdc_cfg" on this phone
 	};
 
 	// The SMMU between the SoC's devices and memory.
