@@ -1368,6 +1368,26 @@ BOARD IO?BASE?100000 IO?SIZE?7FF00000
 算列数；列号必须是 `static`（loader 逐字符调用 `output_string`，局部变量每次归零会把每个
 字符画到行首）。
 
+## H-80 核映射与真机设备树一致：6 核在 Aff0，2 核在 Aff2=1
+
+本机设备树的 `cpu@` 节点（MPIDR 由节点名给出）：
+
+```
+cpu@0  cpu@100  cpu@200  cpu@300  cpu@400  cpu@500   cap 1792   <- Aff0
+cpu@10000  cpu@10100                                cap 1894   <- Aff2=1
+```
+
+`small-cores = 0x3f` 六个置位，正好是 `cap=1792` 那六个。因此
+`run.c` 里 `core_mpidr()` 用 popcount(small_cores)=6 做拆分是**与设备树逐项吻合**的：
+
+| core | 计算 | MPIDR | 设备树节点 |
+|---|---|---|---|
+| 6 | `0x10000 \| (0<<8)` | `0x10000` | `cpu@10000` |
+| 7 | `0x10000 \| (1<<8)` | `0x10100` | `cpu@10100` |
+
+原来的 `core << core_shift` 对 core 6/7 得到 `0x600/0x700`，是不存在的核，
+两个大核因此永远起不来（H-20 所述）。映射已改，待真机上确认 8 个核都能拉起。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
