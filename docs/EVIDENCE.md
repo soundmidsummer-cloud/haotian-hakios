@@ -1232,6 +1232,22 @@ ABL 跳转时把 PMIC 里那个中继器关了，DWC3 一侧再怎么配置也�
 
 这已经不是"写一个 USB 驱动"，而是把厂商的整套 USB 上电链路重做一遍。
 
+## H-66 B4 的依据：主线有完整的 GPU/GMU 节点，本方 soc.dtsi 还没有
+
+本方 `soc.dtsi` 里**没有 `adreno` 节点**（grep 无结果），所以 B4 不是"补两个子节点"，
+而是整段要按主线写。主线 `sm8750.dtsi` 给出的事实：
+
+| 节点 | 关键内容 |
+|---|---|
+| `gpu@3d00000` | `compatible = "qcom,adreno-44050001", "qcom,adreno"`；`reg` 两段：`0x3d00000+0x6d000`（`kgsl_3d0_reg_memory`）、`0x3d9e000+0x2000`（`cx_mem`）；`interrupts` = SPI 300；两个 IOMMU 流；`qcom,gmu = <&gmu>` |
+| `gmu@3d6c000` | `compatible = "qcom,adreno-gmu-830.1", "qcom,adreno-gmu"`；`reg` `0x3d6c000+0x32000`；中断 `hfi`=304、`gmu`=305；时钟 `gpucc` 的 AHB/CX_GMU/CXO/HUB_CX_INT 与 `gcc` 的 `DDRSS_GPU_AXI`/`GPU_GEMNOC_GFX`；电源域 `GPU_CC_CX_GDSC` 与 `GX_CLKCTL_GX_GDSC`；`qcom,qmp = <&aoss_qmp>`；带 `gmu_opp_table` |
+
+**一处需要纠正的命名**：主线的 `pdc` 不是 GPU 的子节点，而是**中断控制器**，在别处被引用为
+`&pdc 6`、`&pdc 14/15`。所以 B4 要补的是 `gmu`（以及 GPU 依赖的 OPP 表），`pdc` 属于 SoC 级别的
+中断控制器节点，不应塞进 `adreno { }`。
+
+下一步：按上表在 `soc.dtsi` 补 `gpu`/`gmu` 两段，时钟与电源域用本设备已验证的 `gpucc`/`gcc` 基址。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
