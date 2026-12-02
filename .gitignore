@@ -1,0 +1,30 @@
+# What this repository never holds (samples/device-repo/BUILDING.md: "What is not here")
+
+# Upstream checkouts: fetched by scripts/sync-upstream.sh at the SHAs in upstream.lock
+/upstream/
+
+# Raw captures from the phone: the vendor's device tree, partitions, firmware.
+# Regenerate with scripts/capture-device.sh -- see docs/EVIDENCE.md for what each file proves.
+/work/
+
+# Logs of runs
+/logs/
+
+# Build output
+/build/
+*.efi
+*.img
+*.payload
+
+# A device tree as Android has it is the vendor's (BUILDING.md, "What is not here").
+# board.dts / soc.dtsi at the top ARE committed -- they are our description, not the vendor's file.
+*.dtb
+*.dtbo
+/work/
+
+# Apple's files: never
+*.ipsw
+*.im4p
+*.dmg
+*.apfs
+identity.bin

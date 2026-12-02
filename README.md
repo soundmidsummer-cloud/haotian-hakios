@@ -1,0 +1,83 @@
+# haotian-hakios — HakiOS 移植：Xiaomi 15 Pro
+
+小米 15 Pro（`haotian` / `2410DPN6CC`）的 HakiOS 设备移植仓。本仓是**设备包 + 证据 + 工具**，
+内核、loader 与驱动不在这里——它们在 [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)，
+按 `upstream.lock` 锁定到具体提交。
+
+SoC：Qualcomm SM8750（Snapdragon 8 Elite）｜GPU：Adreno 830｜16 GB / 512 GB｜Bootloader 已解锁｜KSU root
+
+---
+
+## 现在到哪一步了
+
+**还不能启动。** 已完成的是一件更基础的事：把「这台具体手机的硬件事实」变成可复查、可校验、不靠记忆的数据。
+
+| 已做到 | 怎么证明 |
+|---|---|
+| 真机硬件档案（28 项，含 GPU / 面板 / 存储 / 中断） | [`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)，证据 H-01..H-17 |
+| 设备树从真机取得并双校验（949,118 B，magic + 总长） | H-05，`scripts/capture-device.sh` 可重跑 |
+| 设备包 `board.dts` + `soc.dtsi`，通过内核自身校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
+| 设备包与真机设备树**逐值对照** | **29 项一致，0 项错误**，1 项有意差异（见下） |
+| 上游 4 个仓库版本锁定并在线校验 | [`upstream.lock`](upstream.lock)，`scripts/sync-upstream.sh --check` |
+| 发现并绕开两个上游陷阱 | 见下方「两个实证发现」 |
+
+完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
+
+## 两个实证发现
+
+**1. 样例 CI 的仓库名是死的。** 内核仓 `samples/device-repo/.github/workflows/check.yml` 里写
+`oosexgang/xnu-kernel-qcom`，`git ls-remote` 返回空——该仓库不存在。照抄会让 CI 在 checkout 就失败。
+本仓 CI 用 `hakios-xnu-kernel`（V-02）。
+
+**2. 7 系列的 I/O 窗口不能照抄。** 上游文档给 7 系列 `io-base=0x00400000`，但 SM8750 的
+GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子节点地址写成 `地址 - io-base`
+（`arch/arm64/boot/src/run.c:382,666`）。本仓按同一条规则重新派生为 `0x00100000 + 0x7FF00000`
+（最低外设 → DRAM 基址），覆盖全部 331 个外设节点（H-19）。
+
+还有一处**没有**解决的冲突：`dispcc-mdss-gdscr`，设备树说 `0x9000`，同 SoC 第三方移植说 `0x1004`。
+两者不能同时成立，所以三项时钟偏移**不写入构建产物**，背光用上游文档的安全默认 `type="soft"`（H-18）。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `board.dts` | 这台手机有什么、在哪（面板、按键、RTC、loader 的 fb-base） |
+| `soc.dtsi` | SM8750 的块地址（GIC、定时器、UFS、SPMI、TLMM、I/O 窗口…） |
+| `docs/HARDWARE_PROFILE.md` | 真机硬件档案 |
+| `docs/EVIDENCE.md` | 证据台账：每条数值的出处与复现命令 |
+| `docs/PORT_PLAN.md` | 分期计划与每期的验收判据 |
+| `PORT_STATUS.md` | 六态进度表 + 阻塞清单 |
+| `scripts/capture-device.sh` | 从手机重采全部证据（只读） |
+| `scripts/sync-upstream.sh` | 按 `upstream.lock` 取上游 / 检查是否移动 |
+
+## 先复现，再谈移植
+
+```sh
+scripts/capture-device.sh                    # 只读采集，写 work/device/
+scripts/sync-upstream.sh                     # 取上游到 upstream/，锁定提交
+scripts/sync-upstream.sh --check             # 上游有没有动
+```
+
+把设备包交给内核的工具校验（需要内核检出）：
+
+```sh
+bash scripts/sync-upstream.sh
+cd upstream/kernel
+python3 tools/device.py add --from ../../device/haotian   # 或用本仓根目录
+python3 tools/boards.py check
+python3 tools/boards.py compare haotian --dts ../../work/device/haotian.dts \
+        --panel qcom,mdss_dsi_o2_42_02_0a_dsc_cmd
+```
+
+构建：[`BUILDING.md`](BUILDING.md)。
+
+## 边界
+
+- 不提交厂商的固件与设备树（`work/`、`*.dtb` 已忽略）。
+- 不提交 Apple 的任何文件（IPSW、系统镜像、由其生成的身份）。
+- 只做只读采集；启动一律用 `fastboot boot` 从 RAM 运行，不写手机存储。
+
+## 许可
+
+设备包与工具按 MIT。`board.dts` / `soc.dtsi` 的格式与工具来自 HakiOS（APSL 2.0），来源见 `NOTICE.md`。
+HakiOS 是独立研究项目，与 Apple、Qualcomm、Xiaomi 均无关联。

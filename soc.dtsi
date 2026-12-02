@@ -1,0 +1,78 @@
+/dts-v1/;
+
+// sm8750 -- Qualcomm Snapdragon 8 Elite (SM8750), as the Xiaomi 15 Pro's own device tree describes it.
+//
+// Started by tools/boards.py new from the phone's live tree; every address below was read from that tree
+// and is re-checked by tools/boards.py compare haotian --dts (docs/EVIDENCE.md, H-05..H-17).
+/ {
+	name = "sm8750";
+	description = "sm8750";
+
+	// The clocks the display block's registers need before they can be read: for a "dcs" backlight and
+	// the feature "display-scan". The addresses are in the tree; the offsets are not -- they are in Linux's
+	// clock drivers for the SoC (gcc-sm8750.c, dispcc-sm8750.c).
+	clocks {
+		gcc = <0x00100000>;             // clock-controller@100000 (qcom,sm8750-gcc)
+		// The three below are left unset on purpose: the only candidates found so far contradict each other
+		// (/soc/qcom,gdsc@af09000 says the MDSS GDSC is at dispcc+0x9000; a third-party SM8750 port uses
+		// 0x1004). Nothing is written to a clock register on this phone until they are checked.
+		// gcc-disp-ahb-cbcr = <0x...>; // TO FILL IN: gcc_disp_ahb_clk: its .halt_reg
+		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,sm8750-dispcc)
+		// dispcc-mdss-gdscr = <0x...>; // TO FILL IN: the display block's power switch (disp_cc_mdss_core_gdsc)
+		// dispcc-mdss-ahb-cbcr = <0x...>; // TO FILL IN: disp_cc_mdss_ahb_clk
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
+		intf1 = <0x0ae36000>;           // optional, for "display-scan": the same node's reg "mdp_intf_base"
+	};
+
+	// The SoC's own pins (TLMM), for the part drivers that drive them.
+	pins {
+		tlmm = <0x07760000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further
+	};
+
+	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names.
+	spmi {
+		core = <0x0c400000>;            // "core"
+		cnfg = <0x0c42d000>;            // "cnfg"
+		observer = <0x0c440000>;        // "obsrvr": reads
+		ee = <0>;                       // qcom,ee; optional, 0 if left out
+		channels = <0x0c500000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
+	};
+
+	// The SMMU between the SoC's devices and memory.
+	smmu {
+		apps = <0x15000000>;            // apps-smmu@15000000
+	};
+
+	// Temperature, for a board's thermal { }.
+	thermal {
+		tsens = <0x0c228000 0x0c229000 0x0c22a000 0x0c22b000>; // the TSENS controllers, reg "tsens_tm_physical"
+	};
+
+	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
+	platform {
+		// io-base/io-size are NOT the 7-series' 0x00400000/0x3FC00000: SM8750's clock controller sits at
+		// 0x100000, below 0x400000, and the loader writes a node's reg as (address - io-base)
+		// (arch/arm64/boot/src/run.c). So the window runs from the lowest SoC peripheral in this phone's
+		// tree (0x100000, clock-controller@100000) to the base of DRAM (0x80000000) -- the same rule the
+		// 7-series values follow. Derived in docs/EVIDENCE.md, H-19; it covers all 331 reg-bearing
+		// peripheral nodes below DRAM, and starts non-zero as the loader requires.
+		io-base = <0x00100000>;
+		io-size = <0x7FF00000>;         // 0x00100000 .. 0x80000000
+		psci = "smc";                   // /soc/psci: compatible arm,psci-1.0, method = "smc"
+		gic-dist = <0x16000000>;        // arm,gic-v3: reg[0]
+		gic-redist = <0x16080000>;      // ... reg[2]
+		gic-redist-size = <0x200000>;   // ... reg[3]: the redistributors' region
+		gic-redist-stride = <0x40000>;  // ... redistributor-stride: 256 KB apart, eight cores
+		ufs = <0x01d84000>;             // ufshc@1d84000, reg "ufs_mem"
+		cores = <8>;                    // the cpu@ nodes
+		// The phone numbers its cores in MPIDR's second affinity field: 0x000..0x500 then 0x10000, 0x10100.
+		// core-shift=8 addresses the first cluster (0..5); the two prime cores at Aff2=1 need the loader's
+		// single-shift core model extended, exactly as the Xiaomi 15's port records (docs/EVIDENCE.md, H-20).
+		core-shift = <8>;
+		// 0x3f: cores 0..5 have capacity-dmips-mhz 1792, the two prime cores 1894 -- the lowest-capacity ones.
+		small-cores = <0x3f>;
+	};
+};

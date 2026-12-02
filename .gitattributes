@@ -1,0 +1,15 @@
+# Everything here is consumed on Linux or by a device tree compiler: keep LF in the repository
+# and in the working tree. A CRLF shell script fails in WSL with a bare "$'\r': command not found".
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.dts   text eol=lf
+*.dtsi  text eol=lf
+*.lock  text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+
+# Binary, if any ever appears here
+*.efi   binary
+*.img   binary
+*.dtb   binary

@@ -1,0 +1,36 @@
+# Upstream pins -- read by scripts/sync-upstream.sh and .github/workflows/check.yml
+#
+# Verified 2026-12-02 with `git ls-remote --symref`. A name here that does not resolve is a bug:
+# the sample device workflow in hakios ships `oosexgang/xnu-kernel-qcom`, which does NOT exist --
+# the kernel repository is `haotian`'s upstream `hakios-xnu-kernel`, branch `common`.
+
+[kernel]
+# Main line: the XNU kernel, the loader, the drivers, the board tooling.
+repo = https://github.com/oosexgang/hakios-xnu-kernel.git
+ref  = common
+sha  = d07af09f92ab284d73f00969803dbda04d59b796
+role = main
+
+[bootloader]
+# Main line: OpenDuet UEFI + EFI folder built from the phone over ADB, booted from RAM.
+# This is why no per-phone Mu-Silicium port is needed for the boot chain.
+repo = https://github.com/oosexgang/xnu-opencore.git
+ref  = main
+sha  = 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+role = main
+
+[reference.sm8750-sibling]
+# Reference only: Xiaomi 15 (dada) -- same SM8750, different board. Source of SM8750 register
+# constants that the device tree does not carry (clock offsets, GPU bring-up order).
+repo = https://github.com/superboyyy/hakios-arm64e-dada.git
+ref  = main
+sha  = f1ae906fcc43ba8f763663257724ba938fb820ab
+role = reference
+
+[reference.sm8750-k90]
+# Reference only: REDMI K90 (annibale) -- same SM8750, a *later* port with per-subsystem commit
+# messages recording what was verified on hardware. The model for how a port is driven.
+repo = https://github.com/iola1999/hackios-xnu-kernel.git
+ref  = k90-port
+sha  = aca2995634d41e904a43d13a478317468e32c2a4
+role = reference

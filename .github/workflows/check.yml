@@ -1,0 +1,59 @@
+# Every push: the phone's package held to the kernel's own checks, and the upstream pins verified.
+#
+# Nothing is built here. The kernel needs the Darwin toolchain and the loader needs clang+lld;
+# Documentation/building.md in the kernel repository says why, and PORT_STATUS.md B1/B2 say what
+# this machine is missing.
+name: check
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # the upstream pins move without us: say so once a day rather than at the next surprise rebase
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+env:
+  # Verified with `git ls-remote --symref` on 2026-12-02. NOT the `oosexgang/xnu-kernel-qcom` that
+  # samples/device-repo/.github/workflows/check.yml in the kernel ships -- that repository is 404
+  # (docs/EVIDENCE.md, V-02).
+  KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
+  KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+
+jobs:
+  package:
+    name: the package, as a build would read it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: kernel
+      - name: Bring the package in
+        run: kernel/tools/device.py add --from "$GITHUB_WORKSPACE/phone"
+      - name: Every board and SoC file the kernel would be built with
+        run: kernel/tools/boards.py check
+      - name: What the phone can turn on next
+        run: |
+          for package in $(kernel/tools/device.py list | awk '/\[from / { print $1 }'); do
+            kernel/tools/boards.py status "$package" || true
+          done
+      - name: The loader's board table builds from this package
+        run: kernel/tools/boards.py gen --out build/boards && ls -l build/boards
+
+  pins:
+    name: the upstream commits are the ones we pinned
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare upstream.lock against the remotes
+        run: scripts/sync-upstream.sh --check

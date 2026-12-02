@@ -1,0 +1,65 @@
+/dts-v1/;
+
+// haotian -- Xiaomi 15 Pro (2410DPN6CC), Qualcomm SM8750 (Snapdragon 8 Elite), Adreno 830.
+//
+// Started by tools/boards.py new from the phone's own live device tree (see docs/EVIDENCE.md, H-01..H-17);
+// every value below is read out of that tree or out of a running Android on the phone, never transcribed by hand.
+// Values that are *not* yet verified on the hardware say so in the comment above them.
+//
+// Nothing here has been booted: features = <> stays empty until a driver is seen to work on this board
+// (Documentation/porting.md goes through them in the order to try).
+/ {
+	name = "haotian";                       // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi 15 Pro";
+	soc = "sm8750";
+
+	// Empty on purpose. A feature is listed once its driver has been seen to work on this board, and
+	// nothing has run on this phone yet. tools/boards.py status haotian lists what could be tried next.
+	features = <>;
+
+	// The panel: qcom,mdss_dsi_o2_42_02_0a_dsc_cmd -- the one Android binds
+	// (/proc/cmdline: msm_drm.dsi_display0=qcom,mdss_dsi_o2_42_02_0a_dsc_cmd; cell id AV154BK03TBJ9).
+	// 1440x3200, 30 bpp, DCS brightness 15..0x3fff, restore 614.
+	//
+	// type is "soft", not "dcs": a DCS backlight needs gcc-disp-ahb-cbcr, dispcc-mdss-gdscr and
+	// dispcc-mdss-ahb-cbcr, and those three offsets are in Linux's clock drivers for the SoC, not in the
+	// device tree. Candidates were found but do not agree with each other (docs/EVIDENCE.md, H-18), so the
+	// documented safe default is kept and the picture is darkened in software until they are checked
+	// against gcc-sm8750.c / dispcc-sm8750.c on the hardware.
+	backlight {
+		type = "soft";
+		min = <15>;
+		max = <0x3fff>;
+		restore = <614>;
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers. Read from the tree's pmk8550 pwrkey and pm8550 gpios nodes.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8550's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM8550";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8550's RTC";
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <101>;
+	};
+
+	// What the loader needs to recognise this phone. fb-base is the address it prints at start
+	// ("display W x H at ADDRESS"); the firmware's GOP framebuffer is taken from
+	// /reserved-memory/splash_region (0xFC800000, 0x2B00000 -- 1440x3200 at 4 bytes is 18.4 MB of it).
+	// NOT yet confirmed by a loader run: the first `./bench log` on this phone must print that same address,
+	// and the value is corrected here if it does not.
+	loader {
+		fb-base = <0xFC800000>;
+	};
+};
