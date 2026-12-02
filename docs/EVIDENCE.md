@@ -799,6 +799,50 @@ loader 没走到 flush 点，或写分区这一步本身卡住了。
 
 **已回退**为上游默认的 `logdump`——不保留一个既没产生日志、又可能引入挂起的偏离。
 
+## H-50 USB 驱动先做可行性探测：控制器跳转后是否还活着
+
+方案 B（在 OpenDuet 里实现 USB 设备驱动，从而 `fastboot get_staged log.txt` 直接取日志）的第一步，
+不是写驱动，而是先确认值不值得写：ABL 跳转之后，DWC3 控制器是否还在供电与时钟下工作。
+
+**参考实现找到了**：`oosexgang/hakios-uefi` 的 `u-boot/files/lib/efi_loader/efi_hakios_usb.c`（709 行），
+它就是把这个协议架在 U-Boot gadget 栈上的胶水层。语义已确认：
+
+| 协议函数 | 需要做什么 |
+|---|---|
+| `start_ex(set)` | 用给定描述符启动 gadget；**枚举的控制传输由驱动内部完成**，loader 不处理 SETUP |
+| `handle_event(msg,...)` | 轮询控制器，弹出事件：NoEvent / 设备状态变化 / 传输完成 |
+| `send(ep, size, buf)` | 在某端点上排队一次传输 |
+| `allocate/free_transfer_buffer` | 提供 DMA 可用的缓冲 |
+
+真正的 DWC3 驱动在 U-Boot 的 `drivers/usb/dwc3/`，移植到 OpenDuet 要连带 U-Boot 的抽象层一起搬，
+规模是上千行——所以先做这一步探测。
+
+硬件事实（设备树）：`/soc/ssusb@a600000/dwc3@a600000`，`snps,dwc3`，reg `0xA600000` + `0xD93C`，
+`dr_mode = otg`，`maximum-speed = super-speed-plus`。OpenDuet 的页表把低 4 GiB 非 RAM 区域按
+Device-nGnRE 1:1 映射，所以寄存器可直接读写，且协议本身是轮询式的，不需要中断。
+
+**已实现**（阶段 1，`usb_probe()`）：在设备树里按 `compatible` 找 `snps,dwc3` 节点、在节点结束时取
+`reg`（与 PL011 同样的做法，不依赖 compatible 与 reg 的先后），然后读 `GSNPSID/GCTL/DCFG/DCTL/DSTS`
+并用大字打在屏幕上。
+
+**踩到一个很隐蔽的坑**：最初把 `compatible` 判定写成独立分支放在链首、比较 10 字节；而上游原有的
+PL011 判定用的是 `bytes_same(prop, "compatible", 11)`（含结尾 NUL），排在后面。新分支把属性截走，
+PL011 再也认不出来，`uart_base` 一直是 0，于是**所有 `say()` 输出都无处可去**。现象是零输出、
+一直挂着，看起来像死循环，实际是哑了。已改为并进原有分支，QEMU 随即恢复。
+
+QEMU 回归（QEMU 的 virt 设备树没有 dwc3）：
+
+```
+OpenDuet: usb: dwc3 base 0x0000000000000000
++--------------------------------------------------+
+|  HakiOS                                          |
+```
+
+即：无该节点时 probe 安全退出，启动照常走到 loader。
+
+真机待验：屏幕上应出现 `USB: DWC3 PROBE` 与 BASE/SIZE/GSNPSID/GCTL/DCFG/DCTL/DSTS 七行。
+**若 GSNPSID 非 0，说明控制器可用，方案 B 成立**；若为 0，则要先解决时钟与 PHY 上电，性质不同。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
