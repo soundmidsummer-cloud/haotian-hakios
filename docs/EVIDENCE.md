@@ -906,6 +906,42 @@ OpenDuet: usb: dwc3 base 0x0000000000000000
 **对方案的修正**：B 不只是一份 USB 驱动，是「USB 驱动 + 协议注册表」两件事。后者已完成，
 前者（DWC3 软复位、事件缓冲、端点、控制传输状态机、批量端点）仍是主要工作量。
 
+## H-53 USB 驱动阶段二：控制器初始化与端点配置已写，位域取自 U-Boot
+
+寄存器布局没有凭记忆写，而是从 U-Boot 的 `drivers/usb/dwc3/core.h`（1160 行，375 个 `DWC3_` 定义）
+与 `gadget.h` 取，避免"位域错一位、白烧一次上机"。已核对的关键几条：
+
+| 定义 | 值 |
+|---|---|
+| `DWC3_DCFG_DEVADDR(a)` | `a << 3`；`DEVSPEED` 在 `[2:0]`，4 = SuperSpeed |
+| `DWC3_DCTL_RUN_STOP` / `CSFTRST` | `1<<31` / `1<<30` |
+| `DWC3_GCTL_PRTCAPDIR(n)` | `n << 12`（1=host, 2=device, 3=otg） |
+| `DWC3_DEPCFG_EP_TYPE(n)` | `n << 1` |
+| `DWC3_DEPCFG_MAX_PACKET_SIZE(n)` | `n << 3` |
+| `DWC3_DEPCFG_EP_NUMBER(n)` | `n << 25` |
+| `DWC3_DEPCMD_*` | SETEPCONFIG 0x01、SETTRANSFRESOURCE 0x02、STARTTRANSFER 0x06、ENDTRANSFER 0x08、DEPSTARTCFG 0x09；`CMDACT` 为 `1<<10` |
+
+**已实现**（`Platform/OpenDuet/DuetUsb.c`，由 `OpenDuet.c` include）：
+
+1. `DCTL.CSFRST` 软复位，等它自清，超时即失败
+2. `GCTL` 置 `PRTCAPDIR = device`，并 `DSBLCLKGTNG` 防止空闲时钟被门控
+3. `DCFG` 保留启动器给的速度、把 `DEVADDR` 清零（让主机重新枚举）
+4. 4 KiB 事件环：`GEVNTSIZ=0` → 写 `GEVNTADRLO/HI` → `GEVNTSIZ` → `GEVNTCOUNT=0`
+5. `DEVTEN` 使能 USB reset / connect done / disconnect，然后 `DCTL.RUN_STOP`
+6. 端点 0 按 control、64 字节包配置（`DEPCFG` 经 `DEPCMD` 发，等 `CMDACT` 自清）
+
+**这一版不发布协议**——所以在真机上即使初始化失败，行为也与改动前完全一致（loader 仍走
+"no USB" 分支）。屏幕会给出 `USB: DWC3 INIT OK` 或 `... FAILED` 加 `STAGE`（1..7 表示卡在哪一步）
+与 `DSTS/DCTL/GCTL/DEVTEN` 四个寄存器值。
+
+QEMU 回归通过（QEMU 的 virt 设备树没有 dwc3，`usb_controller_init` 不会被调用）：
+
+```
+OpenDuet: usb: dwc3 base 0x0000000000000000
++--------------------------------------------------+
+|  HakiOS                                          |
+```
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
