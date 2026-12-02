@@ -1109,6 +1109,29 @@ usb_wr(DWC3_GUSB3PIPECTL0, usb_rd(DWC3_GUSB3PIPECTL0) & ~(1u << 17)); /* SUSPEND
 并在屏幕上加印 `PHY2CFG`、`PIPECTL`、`GSTS` 三个值——即使事件仍为零，这三个值也能区分
 "PHY 没解除挂起"与"PHY 已解除但链路另有问题"。
 
+## H-61 PHY 挂起被排除：链路状态本来就是好的，却依然没有事件
+
+清掉 `SUSPHY` / `SUSPENDEN` 之后上机，屏幕给出：
+
+```
+PHY2CFG 0x00102400     bit6 (SUSPHY)     = 0   —— 本来就是清的
+PIPECTL 0x0B081402     bit17 (SUSPENDEN) = 0   —— 本来也是清的
+GSTS    0x7E800000
+DEV/DEP EVENTS 仍然全为 0
+```
+
+**PHY 挂起这个假设被否掉了。** 两个挂起位本来就没有置起来，写入也确认生效，可事件照旧一条不来。
+
+这一步的意义在于收窄：控制器寄存器可读可写、软复位能退出、端点命令被接收、PHY 未挂起、
+`DSTS` 显示 SS 且核心空闲——**所有"我们这边"的环节都成立，唯独链路侧不产生事件**。
+
+剩下最可能的是 Qualcomm 的 USB 包装层（QSCRATCH，即设备树里 `ssusb@a600000` 父节点那一段）：
+它负责把 PHY 的管脚接到 DWC3 内核、并决定 device/host 角色。ABL 跑完 fastboot 跳转时很可能
+把这一层恢复成默认值，于是内核看起来一切正常、实际没有链路。
+
+下一步要读 `ssusb@a600000` 父节点的 `reg`（QSCRATCH 基址）与 QCOM 的 glue 驱动里那几个
+"device mode / pipe select" 寄存器，而不是继续在 DWC3 内部找原因。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
