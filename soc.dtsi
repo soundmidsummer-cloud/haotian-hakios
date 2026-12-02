@@ -43,6 +43,23 @@
 		channels = <0x0c500000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
 	};
 
+	// The Adreno's blocks, for the feature "gpu-a660". Key names are the ones the kernel reads from this
+	// section (arch/arm64/boot/dts/_template/soc.dtsi); the addresses are this phone's own, from
+	// /soc/qcom,kgsl-3d0@3d00000 and its siblings -- NOT Linux's sm8750.dtsi, which numbers the GPU
+	// differently (Linux puts the management unit on its own node at 0x3d6c000, the vendor keeps it as the
+	// second reg of kgsl-3d0 at 0x3d50000). A port that drives the vendor's hardware takes the vendor's
+	// numbering. docs/EVIDENCE.md, H-67.
+	adreno {
+		gpu = <0x03d00000>;             // qcom,kgsl-3d0, reg[0] "kgsl_3d0_reg_memory": the 3D core (0x40000 long)
+		gmu = <0x03d50000>;             // the same node's reg[2] (0x10000 long): the management unit
+		gpucc = <0x03d90000>;           // clock-controller@3d90000 (qcom,sun-gpucc)
+		smmu = <0x03da0000>;            // kgsl-smmu@3da0000 / qcom,kgsl-iommu@3da0000 (0x40000 long)
+		// cx-misc = <0x...>;           // TO FILL IN: kgsl-3d0's reg "cx_mem"/"cx-misc" on this phone
+		// rscc = <0x...>;              // TO FILL IN: kgsl-3d0's reg "rscc"
+		// pdc = <0x...>;               // TO FILL IN: qcom,gmu's reg "kgsl_gmu_pdc_cfg"
+		// qfprom = <0x...>;            // TO FILL IN: the fuses the board's gpu { } speed-fuse reads
+	};
+
 	// The SMMU between the SoC's devices and memory.
 	smmu {
 		apps = <0x15000000>;            // apps-smmu@15000000
