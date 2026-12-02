@@ -1,9 +1,9 @@
 diff --git a/Platform/OpenDuet/DuetUsb.c b/Platform/OpenDuet/DuetUsb.c
 new file mode 100644
-index 0000000..f7f615f
+index 0000000..36c0956
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsb.c
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,246 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 device-mode controller, brought up and
 + * reported, one step at a time.
 + *
@@ -215,6 +215,13 @@ index 0000000..f7f615f
 +	}
 +	usb_wr(DWC3_DCFG, (dcfg & ~0x7f8u) | DCFG_DEVADDR(0));
 +
++	/* 3b. the PHYs: a bootloader that jumped to us has usually suspended them, and a suspended PHY keeps the
++	 * registers answering while the link is dead -- which is exactly what no connect and no reset events look
++	 * like (EVIDENCE.md H-60). Clearing SUSPHY is what Linux does before it expects a connect. */
++	usb_wr(DWC3_GUSB2PHYCFG0, usb_rd(DWC3_GUSB2PHYCFG0) & ~(1u << 6));
++	usb_wr(DWC3_GUSB3PIPECTL0, usb_rd(DWC3_GUSB3PIPECTL0) & ~(1u << 17));   /* SUSPENDEN */
++	usb_udelay(20000);
++
 +	/* 4. the event ring */
 +	*stage = 4;
 +	for (unsigned i = 0; i < USB_EVENT_RING_SIZE; i++) {
@@ -329,7 +336,7 @@ index 0000000..a49ed33
 +	usb_udelay(200000);
 +}
 diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
-index 0c1802f..34592c1 100644
+index 0c1802f..9122c12 100644
 --- a/Platform/OpenDuet/OpenDuet.c
 +++ b/Platform/OpenDuet/OpenDuet.c
 @@ -165,17 +165,44 @@ static void say(const char *what, uint64_t value)
@@ -408,7 +415,7 @@ index 0c1802f..34592c1 100644
  	unsigned columns = c->fb_width / (6 * scale) - 2, column = 0;
  	for (; *text; text++) {
  		if (column == columns) {
-@@ -339,6 +369,60 @@ static void fail(const char *why, uint64_t value)
+@@ -339,6 +369,63 @@ static void fail(const char *why, uint64_t value)
  	}
  }
  
@@ -451,6 +458,9 @@ index 0c1802f..34592c1 100644
 +	show_value("LAST DEV", usb_ev_last_dev);
 +	show_value("LAST DEP", usb_ev_last_dep);
 +	show_value("LAST RAW", usb_ev_last_raw);
++	show_value("PHY2CFG", usb_rd(DWC3_GUSB2PHYCFG0));
++	show_value("PIPECTL", usb_rd(DWC3_GUSB3PIPECTL0));
++	show_value("GSTS", usb_rd(DWC3_GSTS));
 +
 +	/* Hold the panel so it can be photographed. Nothing after this point runs until the hold is over, which
 +	 * also means the loader and the kernel cannot repaint over it: the reset that used to end the picture in a
@@ -469,7 +479,7 @@ index 0c1802f..34592c1 100644
  void duet_fault(uint64_t vector, uint64_t esr, uint64_t elr, uint64_t far)
  {
  	say("fault, vector", vector);
-@@ -398,8 +482,9 @@ static void read_tree(const uint8_t *dtb)
+@@ -398,8 +485,9 @@ static void read_tree(const uint8_t *dtb)
  	const uint8_t *p = dtb + off_struct, *strings = dtb + off_strings;
  	const char *names[16];
  	uint32_t addr_cells[16], size_cells[16];
@@ -480,7 +490,7 @@ index 0c1802f..34592c1 100644
  	int depth = -1;
  
  	const uint8_t *end = dtb + be32(dtb + 4);       /* (totalsize: nothing is read past it) */
-@@ -431,7 +516,9 @@ static void read_tree(const uint8_t *dtb)
+@@ -431,7 +519,9 @@ static void read_tree(const uint8_t *dtb)
  			}
  			names[depth] = name;
  			node_reg[depth] = 0;
@@ -490,7 +500,7 @@ index 0c1802f..34592c1 100644
  			/* a node's children are read with its own #cells; until it says, the defaults */
  			addr_cells[depth + 1] = 2;
  			size_cells[depth + 1] = 1;
-@@ -439,6 +526,10 @@ static void read_tree(const uint8_t *dtb)
+@@ -439,6 +529,10 @@ static void read_tree(const uint8_t *dtb)
  			if (depth >= 0 && node_pl011[depth] && duet_config.uart_base == 0) {
  				duet_config.uart_base = node_reg[depth];
  			}
@@ -501,7 +511,7 @@ index 0c1802f..34592c1 100644
  			depth--;
  		} else if (token == FDT_PROP) {
  			uint32_t len = be32(p), nameoff = be32(p + 4);
-@@ -460,6 +551,9 @@ static void read_tree(const uint8_t *dtb)
+@@ -460,6 +554,9 @@ static void read_tree(const uint8_t *dtb)
  				if (len >= 4 * ac) {
  					node_reg[depth] = cells(value, ac);
  				}
@@ -511,7 +521,7 @@ index 0c1802f..34592c1 100644
  				int is_memory = depth == 1 && starts(names[1], "memory");
  				int is_reserved = depth == 2 && starts(names[1], "reserved-memory");
  				for (uint32_t at = 0; step && at + step <= len; at += step) {
-@@ -475,6 +569,9 @@ static void read_tree(const uint8_t *dtb)
+@@ -475,6 +572,9 @@ static void read_tree(const uint8_t *dtb)
  					if (bytes_same(value + at, "arm,pl011", 10)) {
  						node_pl011[depth] = 1;  /* (its reg is taken when the node ends) */
  					}
@@ -521,7 +531,7 @@ index 0c1802f..34592c1 100644
  				}
  			} else if (bytes_same(prop, "method", 7) && depth == 1 && starts(names[1], "psci")) {
  				psci_hvc = bytes_same(value, "hvc", 4);
-@@ -1082,8 +1179,47 @@ static void bs_restore_tpl(uint64_t tpl)
+@@ -1082,8 +1182,47 @@ static void bs_restore_tpl(uint64_t tpl)
  }
  
  /* every service not given above answers that it is not there */
@@ -570,7 +580,7 @@ index 0c1802f..34592c1 100644
  NOT_HERE(bs_reinstall_protocol_interface, efi_handle h, const efi_guid *g, void *o, void *n)
  NOT_HERE(bs_uninstall_protocol_interface, efi_handle h, const efi_guid *g, void *i)
  NOT_HERE(bs_register_protocol_notify, const efi_guid *g, efi_event e, void **r)
-@@ -1163,6 +1299,12 @@ static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, v
+@@ -1163,6 +1302,12 @@ static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, v
  		*iface = &gop;
  		return EFI_SUCCESS;
  	}
@@ -583,7 +593,7 @@ index 0c1802f..34592c1 100644
  	*iface = NULL;
  	return EFI_NOT_FOUND;
  }
-@@ -1937,6 +2079,7 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
+@@ -1937,6 +2082,7 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
  		}
  	}
  	say("loader.efi at", (uint64_t)(uintptr_t)loaded_image.image_base);

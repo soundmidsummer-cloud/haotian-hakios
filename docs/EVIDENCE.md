@@ -1088,6 +1088,27 @@ OpenDuet 的 `page_attrs()` 把可用 RAM 映射为 `ATTR_WB`（写回缓存）�
 真机侧另有一条观察：30 秒停留**走完了**（屏幕停住直到拍完），随后继续、屏幕闪过后重启。
 说明停留期间没有看门狗干预，之前"画完很快复位"是 loader/内核路径造成的，与控制器初始化无关。
 
+## H-60 事件仍是 0：不是缓存，怀疑 PHY 被挂起
+
+加了 `dc cvac`/`dc ivac` 之后拍到的画面**完全没变**，五个事件值仍全为 0，`DSTS` 也仍是 `0x0093D51C`。
+所以 H-59 的缓存判断即使成立也不是主因——控制器是真的没产生事件。
+
+`DSTS` 解码：`COREIDLE=1`（空闲）、`DEVCTRLHLT=0`（未被中止）、`speed=4`（SS）、`USBLNKST=2`。
+核心在跑、寄存器都在应答，但没有任何事件。
+
+最可能的原因：**ABL 在跳转前把 USB PHY 挂起了**。挂起时寄存器照常应答（所以初始化看起来成功），
+但链路是死的，插拔与复位都不会进事件环。这正是"寄存器全对、事件全零"的组合。
+
+已加入（15:27:34 上机）：
+
+```c
+usb_wr(DWC3_GUSB2PHYCFG0, usb_rd(DWC3_GUSB2PHYCFG0) & ~(1u << 6));    /* SUSPHY = 0 */
+usb_wr(DWC3_GUSB3PIPECTL0, usb_rd(DWC3_GUSB3PIPECTL0) & ~(1u << 17)); /* SUSPENDEN = 0 */
+```
+
+并在屏幕上加印 `PHY2CFG`、`PIPECTL`、`GSTS` 三个值——即使事件仍为零，这三个值也能区分
+"PHY 没解除挂起"与"PHY 已解除但链路另有问题"。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
