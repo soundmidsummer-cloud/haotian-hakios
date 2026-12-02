@@ -17,8 +17,11 @@
 
 ## 0. 一句话结论
 
-**这台手机目前还启动不了 HackiOS。** 已完成的是「可维护移植架构 + 经真机设备树验证的设备包 + 上游版本锁定」；
-内核与 loader 尚未编译出产物，启动链未打通，所有 `features` 为空。任何「已移植/已适配」的说法目前都不成立。
+**这台手机还没有启动过一次 HackiOS。** 现在有了：经真机设备树验证的设备包、可复现的 loader、
+**一个真实的内核二进制**（CI 上由 Apple 工具链链出，H-30）、以及除内核外齐备的 EFI 目录。
+
+但**没有一次真机启动**，`features` 仍为空，Darwin 用户态仍受阻（B5）。
+「编出来了」与「跑起来了」是两件事，本文件只认后者。
 
 ---
 
@@ -44,8 +47,8 @@
 | loader 编译 | **已编译** | `87,040 B`，PE32+ / aarch64 / subsystem 10；按新 payload 基址重编，sha256 `5f9224e7e38e1791dfe51b48b70d1cb6a5284141bdd9fe5331d61e62d21e034b`（H-24） |
 | loader 真机运行 | 未实现 | **被内核阻塞**：opencore 的 `boot` 在 validate 有 error 时直接拒绝 |
 | `fb-base` 实测确认 | 已实现（待运行复核） | 候选 `0xFC800000` 现获第二方独立佐证：opencore 自己报 `framebuffer 0xfc800000`（H-13 更新）。仍缺 loader 的 `display W x H at` 打印 |
-| 内核编译 | 存在阻塞 | 已推进到 `stage1: done`、板级已进内核（`2 boards (haotian, qemu-virt)`）；卡在 `iPhoneOS16.5.sdk` 与 WSL 无 `clang`/`ld64.lld`（H-25） |
-| 内核启动 | 未实现 | 依赖上一行 |
+| 内核编译 | **已编译** | GitHub Actions `macos-15`：`Mach-O 64-bit executable arm64`，20,798,432 B，sha256 `f8b449a3…`，`linked with apple's tools`；头已独立解析复核（H-30） |
+| 内核启动 | 未实现 | 有内核了，但还没有一次 `fastboot boot` |
 
 > **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
 > `build.sh` 明确警告 "the loader is built with a placeholder identity, and Darwin will not start"。

@@ -379,6 +379,39 @@ haotian: Xiaomi 15 Pro (sm8750)
 
 实证。设备包不依赖本机环境，在干净的 Linux runner 上同样成立。
 
+## H-30 内核在 GitHub Actions 上编译成功
+
+`kernel` 工作流（`.github/workflows/kernel-macos.yml`，`macos-15`），2026-12-02，整 job 约 4 分钟：
+
+```
+stage1: done: ... (macOS, iPhoneOS SDK: /Applications/Xcode_16.4.app/.../iPhoneOS18.5.sdk)
+build.sh: building libfirehose_kernel.a
+build.sh: building libpthread_kext.a
+built kernel at .../BUILD/obj/DEVELOPMENT_ARM64_BCM2837//mach.development.bcm2837
+build.sh: kernel: ... (20798432 bytes), linked with apple's tools
+```
+
+产物下载后**独立解析头**（不依赖日志里的 `file` 结论）：
+
+| 项 | 值 |
+|---|---|
+| size | 20,798,432 B（19.8 MiB） |
+| magic | `0xFEEDFACF` = `MH_MAGIC_64` |
+| cputype | `0x0100000C` = arm64 |
+| filetype | `2` = `EXECUTE` |
+| ncmds | 25 |
+| sha256 | `f8b449a3467e9e015b6ce4254a4e80e57c738a72df605c737b49f70eb7e204c5` |
+
+与 CI 日志中的哈希逐字节一致。**这是本项目第一个真实存在、可上机的内核二进制。**
+
+同一次运行的 loader：`87,040 B`，sha256 `59ca992d140cfeecfd171a3bf272f2c60b4705dd42e17c88087b904ce603079d`
+——与 H-21 里 Windows 上编出的**默认基址版本哈希完全相同**。同一份源码 + 同一份设备包，
+Windows 与 macOS 编出逐字节一致的 loader。
+
+**这次产物的 loader 不能直接用**：它用的是默认 `PAYLOAD_BASE=0xF0000000`，而本机 EFI 需要
+`0xB9000000`（H-24）。工作流已改为在 job env 里声明 `LOADER_CFLAGS` 并用 `otool` 断言，
+**该修正尚未在 runner 上复验**。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
