@@ -626,6 +626,82 @@ panic(cpu 0): Process 1 exec of /sbin/launchd failed, errno 13 @kern_exec.c:8681
 真机与 QEMU 的差别在交接：QEMU 用 `-kernel` 把 DT 放在 x0 交给 OpenDuet（日志里
 `device tree at 0x48000000`）；真机上这一步由 ABL 完成，而 ABL 是否给出可用的 DT，目前看不到。
 
+## H-42 真机视频证明：OpenDuet 起来了，而且在画屏
+
+用户拍摄的启动视频（720x1280 / 30 fps / 12.6 s）逐帧分析：
+
+| 时间 | 画面 |
+|---|---|
+| 0.00-6.9 s | 橙色 **FASTBOOT** 字样（bootloader 界面） |
+| 约 7.0 s | 画面剧变（帧间差 28-42），进入全屏绘制 |
+| 7.0-8.0 s | framebuffer 被填满，内容呈横向密排的块状结构，**不可读**，整体偏紫 |
+| 约 8.0 s 后 | 回落，随后 Android 启动 |
+
+**这否掉了此前"OpenDuet 没有任何输出、可能没启动"的判断。** OpenDuet 不仅启动，还执行到了往
+framebuffer 写字这一步——只是像素被显示成了错的东西。
+
+行间水平位移的量化：对相邻行做互相关，中位数 **0 px**（标准差 4.4）。即没有斜切，
+**行宽（stride）是对的**；问题在位深/宽度这类几何参数，不是步进错位。
+
+## H-43 framebuffer 几何取自 Android 的逻辑分辨率，而非面板原生
+
+opencore 的 `dump` 记录的是 `wm size` 的结果：
+
+```
+display.json: {"width": 1080, "height": 2400, "density": 450}
+```
+
+而设备的真实情况（`dumpsys display`）：
+
+```
+physicalDisplayWidth=1440 physicalDisplayHeight=3200
+physicalPixelDisplaySizeRatio={0.75}
+mode 7 (current): width=1080 height=2400
+DSI 模式表: 1440x3200x120cmd, 1440x3200x90cmd, ...
+```
+
+即**面板原生 1440x3200**，Android 当前跑的是 1080x2400 的缩放模式。ABL 在启动时把面板点亮的
+是哪个模式，决定了 UEFI 拿到的 framebuffer 几何。
+
+`OpenDuet.c` 的绘制代码是 `fb_base + y*fb_stride*4`，且 `fb_bpp != 32` 直接不画（bpp 由
+`OcDuetLib.configure()` 写死 32）。所以只要 `Output` 的宽/高/stride 不对，写进去的东西就会显示成
+H-42 那样的花屏。
+
+**修正**：`UEFI > Output` 从 1080x2400/1080 改为 **1440x3200/1440**（面板原生），已重新打包：
+`OpenDuet config v1: ... screen 1440x3200 stride 1440 at 0xfc800000`。待下一次拍摄验证。
+
+## H-44 framebuffer 是 24bpp（RGB888），不是 32bpp —— 从两段视频的算术推出来
+
+第一次把 `Output` 设为 1080x2400/1080 时，OpenDuet 每行写 `1080 x 4 = 4320` 字节。对那段视频测
+**相邻行的水平位移：中位数 0 px**，即写进去的行与屏幕的行**正好对齐**。
+
+如果屏幕真是 1080 宽 32bpp，画面本该正常。它没有：文字被横向拉宽约 4/3。
+
+4320 字节 ÷ 1440 像素 = **每像素 3 字节**。
+
+```
+1080 px × 4 B/px  ==  1440 px × 3 B/px  ==  4320 B   （行距完全吻合，所以没有斜切）
+```
+
+即：面板是 **1440x3200、24bpp**，而 OpenDuet 一直按 32bpp 写。第二次把宽高改成 1440x3200 但仍是
+32bpp，行距变成 `1440 x 4 = 5760` 字节，超出真实的 4320，于是每行回卷——画面变成稀疏的横条，
+与视频 2 观察到的形状一致。两次实验互为佐证。
+
+**修正**（`patches/opencore-0003-24bpp-framebuffer.patch`，4 个文件）：
+
+| 文件 | 改动 |
+|---|---|
+| `Platform/OpenDuet/OpenDuet.c` | 新增 `fb_ok()` / `fb_row()` / `fb_put()`：行地址用 `stride * bpp/8`，像素按位深写 3 或 4 字节；三处 `fb_bpp != 32` 的守卫改为允许 24 |
+| `Library/OcConfigurationLib.py` | `UEFI > Output` 增加 `Bpp` 键，默认 32 |
+| `Library/OcDuetLib.py` | `configure()` / `boot_image()` 增加 `bpp` 参数 |
+| `Platform/OpenCore/OpenCoreBoot.py` | pack 时把 `Output > Bpp` 传下去 |
+
+本机把 `Output > Bpp` 设为 24。重新打包后直接解析镜像里的 `ODCF` 配置块核实：
+
+```
+fb_base 0xfc800000   fb_width 1440   fb_height 3200   fb_stride 1440   fb_bpp 24
+```
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

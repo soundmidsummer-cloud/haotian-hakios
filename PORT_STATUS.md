@@ -57,7 +57,9 @@ panic，`errno 13`。这证明产物自洽，也证明"零输出立刻复位"不
 | 内核编译 | **已编译** | GitHub Actions `macos-15`：`Mach-O 64-bit executable arm64`，20,798,432 B，sha256 `f8b449a3…`，`linked with apple's tools`；头已独立解析复核（H-30） |
 | 镜像被 ABL 接受 | **已解决** | 原打包为 header v1，被拒（`Failed to load/authenticate boot image`）；改 v4 后 `Booting OKAY`（H-35，补丁 0002） |
 | **内核运行（QEMU）** | **已验证** | 整条链在 QEMU 里跑通：`payload at 0xb9000000` → `XNULOADER v3` → `jumping to c154e4a8` → `Darwin Kernel Version` → `vm_page_bootstrap` → panic 于 `exec /sbin/launchd failed, errno 13`（B5 的预期终点）。H-41 |
-| 内核启动（真机） | **存在阻塞** | v4 让镜像被接受，但手机仍在 23 秒内回到 Android，loader 也没出现在 USB 上（H-33/H-34）。失败在 OpenDuet，需屏幕条纹定位 |
+| **OpenDuet 在真机上启动** | **已证实** | 用户拍摄的启动视频逐帧分析：OpenDuet 启动并往 framebuffer 绘制（全屏块状结构），不再是零输出。行间位移中位 0 px，说明 stride 正确（H-42） |
+| 屏幕内容可读 | **存在阻塞** | 绘制内容不可读、整体偏紫：Output 用了 Android 的逻辑分辨率 1080x2400，而面板原生 1440x3200（H-43）。已改为 1440x3200/1440 待复验 |
+| 内核启动（真机） | 未实现 | 屏幕仍花屏，尚未读到 OpenDuet 打印的失败点 |
 
 > **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
 > `build.sh` 明确警告 "the loader is built with a placeholder identity, and Darwin will not start"。

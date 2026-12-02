@@ -1,0 +1,142 @@
+diff --git a/Library/OcConfigurationLib.py b/Library/OcConfigurationLib.py
+index 72fd8e4..2fc19df 100644
+--- a/Library/OcConfigurationLib.py
++++ b/Library/OcConfigurationLib.py
+@@ -83,7 +83,7 @@ SCHEMA = {
+     },
+     'UEFI': {'Driver': (str, DUET), 'DeviceTree': (str, BOOT_DTB), 'DeviceTreeFrom': (str, ''),
+              'PayloadBase': (int, PAYLOAD_BASE),
+-             'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0)}},
++             'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0), 'Bpp': (int, 32)}},
+ }
+ 
+ 
+diff --git a/Library/OcDuetLib.py b/Library/OcDuetLib.py
+index 5bb887a..55be25f 100644
+--- a/Library/OcDuetLib.py
++++ b/Library/OcDuetLib.py
+@@ -86,7 +86,8 @@ def build(out: Path) -> Path:
+ 
+ 
+ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size: int = 0, uart: int = 0,
+-              payload_base: int = PAYLOAD_BASE, payload_max: int = PAYLOAD_MAX, epoch: int | None = None) -> bytes:
++              payload_base: int = PAYLOAD_BASE, payload_max: int = PAYLOAD_MAX, epoch: int | None = None,
++              bpp: int = 32) -> bytes:
+     """IMAGE with its config block filled in: FB (base, width, height, stride in pixels) or None, the payload that
+     follows it, a UART. image_size in the arm64 header is made to cover the payload, so that ABL puts nothing there."""
+     if image[CONFIG_AT:CONFIG_AT + 4] != b'ODCF':
+@@ -94,7 +95,7 @@ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size:
+     base, width, height, stride = fb or (0, 0, 0, 0)
+     # (EPOCH: the time now, unless given; OpenDuet's GetTime counts on from it)
+     block = CONFIG.pack(b'ODCF', 1, len(image) if payload_size else 0, payload_base, payload_max, base, width, height,
+-                        stride, 32, uart, 0, int(time.time()) if epoch is None else epoch)
++                        stride, bpp, uart, 0, int(time.time()) if epoch is None else epoch)
+     out = bytearray(image)
+     out[CONFIG_AT:CONFIG_AT + CONFIG.size] = block
+     struct.pack_into('<Q', out, 16, len(image) + payload_size + (-payload_size % 4096))
+@@ -103,7 +104,8 @@ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size:
+ 
+ def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int, int] | None,
+                header_version: int = 1, payload_base: int = PAYLOAD_BASE, os_version: int = 0,
+-               cmdline: str = OcBootImageLib.CMDLINE, page: int = OcBootImageLib.PAGE) -> bytes:
++               cmdline: str = OcBootImageLib.CMDLINE, page: int = OcBootImageLib.PAGE,
++               bpp: int = 32) -> bytes:
+     """The Android boot image, its kernel gzip(OpenDuet, configured, + the payload). The phone's device trees go
+     where its own boot image keeps them: appended to the kernel (v0, v1), the dtb section (v2), or nowhere (v3, v4:
+     ABL takes them from the vendor_boot partition)."""
+@@ -113,7 +115,7 @@ def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int,
+         raise DuetError(f'the payload is {len(payload)} bytes; {PAYLOAD_MAX:#x} is kept for it')
+     if header_version < 3 and dtb[:4] != b'\xd0\x0d\xfe\xed':
+         raise DuetError('the device tree is not a DTB')
+-    blob = configure(duet, fb, len(payload), payload_base=payload_base) + payload
++    blob = configure(duet, fb, len(payload), payload_base=payload_base, bpp=bpp) + payload
+     blob += b'\0' * (-len(blob) % 16)
+     kernel = gzip.compress(blob, 6, mtime=0)
+     if header_version < 2:
+diff --git a/Platform/OpenCore/OpenCoreBoot.py b/Platform/OpenCore/OpenCoreBoot.py
+index f6c6833..f5b24c7 100644
+--- a/Platform/OpenCore/OpenCoreBoot.py
++++ b/Platform/OpenCore/OpenCoreBoot.py
+@@ -133,7 +133,8 @@ def image_of(efi: Path, payload_blob: bytes, out: Path) -> Path:
+                                      dtb.read_bytes() if dtb.is_file() else b'', fb,
+                                      config['Booter']['Fastboot']['HeaderVersion'], uefi['PayloadBase'],
+                                      config['Booter']['Fastboot']['OsVersion'], config['Booter']['Fastboot']['Cmdline'],
+-                                     config['Booter']['Fastboot']['PageSize'])
++                                     config['Booter']['Fastboot']['PageSize'],
++                                     bpp=output.get('Bpp') or 32)
+         avb = config['Booter']['Fastboot']['Avb']
+         if avb['Footer']:
+             image = OcAvbLib.hash_footer(image, avb['PartitionSize'], avb['Properties'], avb['KernelCmdline'])
+diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
+index 0c1802f..d3e9db7 100644
+--- a/Platform/OpenDuet/OpenDuet.c
++++ b/Platform/OpenDuet/OpenDuet.c
+@@ -165,17 +165,44 @@ static void say(const char *what, uint64_t value)
+ /* --- the screen: stripes for where it stands --------------------------------------------------------------- */
+ static int screen_ready;
+ 
++/* The pixels are written by bit depth, not assumed to be 32: this port's phone leaves a 24-bit (RGB888)
++ * framebuffer (1440x3200: its row pitch of 4320 bytes is 1080x4, which is why 32-bit writes landed on
++ * whole rows and only stretched the picture by 4/3 -- EVIDENCE.md H-44). */
++static inline int fb_ok(const struct duet_config *c)
++{
++	return screen_ready && c->fb_base != 0 && (c->fb_bpp == 32 || c->fb_bpp == 24);
++}
++
++static inline volatile uint8_t *fb_row(const struct duet_config *c, uint32_t y)
++{
++	return (volatile uint8_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * (c->fb_bpp / 8));
++}
++
++static inline void fb_put(volatile uint8_t *row, uint32_t x, uint32_t rgb)
++{
++	struct duet_config *c = &duet_config;
++
++	if (c->fb_bpp == 32) {
++		((volatile uint32_t *)row)[x] = rgb;
++	} else {
++		volatile uint8_t *p = row + (uint64_t)x * 3;
++		p[0] = (uint8_t)(rgb >> 16);      /* R */
++		p[1] = (uint8_t)(rgb >> 8);       /* G */
++		p[2] = (uint8_t)rgb;              /* B */
++	}
++}
++
+ static void stripe(unsigned n, uint32_t rgb)
+ {
+ 	struct duet_config *c = &duet_config;
+ 
+-	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32) {
++	if (!fb_ok(c)) {
+ 		return;
+ 	}
+ 	for (uint32_t y = n * 12; y < n * 12 + 10 && y < c->fb_height; y++) {
+-		volatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * 4);
++		volatile uint8_t *row = fb_row(c, y);
+ 		for (uint32_t x = 0; x < c->fb_width; x++) {
+-			row[x] = rgb;
++			fb_put(row, x, rgb);
+ 		}
+ 	}
+ }
+@@ -271,9 +298,9 @@ static void draw_char(uint64_t x0, uint64_t y0, unsigned scale, char ch, uint32_
+ 			}
+ 			for (unsigned dy = 0; dy < scale; dy++) {
+ 				uint64_t y = y0 + row * scale + dy;
+-				volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
++				volatile uint8_t *line = fb_row(c, (uint32_t)y);
+ 				for (unsigned dx = 0; dx < scale && x0 + col * scale + dx < c->fb_width && y < c->fb_height; dx++) {
+-					line[x0 + col * scale + dx] = rgb;
++					fb_put(line, (uint32_t)(x0 + col * scale + dx), rgb);
+ 				}
+ 			}
+ 		}
+@@ -285,7 +312,7 @@ static void show_text(const char *text)
+ {
+ 	struct duet_config *c = &duet_config;
+ 
+-	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32) {
++	if (!fb_ok(c)) {
+ 		return;
+ 	}
+ 	unsigned scale = c->fb_width / 240 > 2 ? c->fb_width / 240 : 2;
