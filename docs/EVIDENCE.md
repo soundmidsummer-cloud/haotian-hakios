@@ -333,6 +333,52 @@ MISSING  an unlocked bootloader
 它自己也写了以 fastboot 为准。本机 `/proc/bootconfig` 为 `orange`（H-03）。因此这一项**不构成阻塞**，
 但决定性证据 `fastboot getvar unlocked` 需要进入 bootloader 才能取，本轮未做（没有可启动的镜像，不值得重启）。
 
+## H-27 macOS runner 标签：`macos-14` 不可用，`macos-15` 可用
+
+内核流水线第一次运行在**零步骤**下被 cancelled，注解写明：
+
+```
+The configuration 'macos-14-arm64-us-default' is not supported
+```
+
+先用一次性探针工作流（`probe-macos`，用完即删）实测五个标签，不靠文档猜：
+
+| 标签 | 结果 | 实测 |
+|---|---|---|
+| `macos-15` | **success** | arm64（Apple silicon）、macOS 15.8.2 24H232、Xcode 16.4 |
+| `macos-14` | cancelled | 配置不支持 |
+| `macos-13` / `macos-14-arm64` / `macos-15-arm64` | 探测时仍在排队 | 未采用 |
+
+`macos-15` 上 `xcrun --sdk iphoneos --show-sdk-path` =
+`/Applications/Xcode_16.4.app/.../iPhoneOS18.5.sdk`。
+
+**注意 SDK 是 18.5，不是 Linux 路径要求的 16.5**——Darwin 上 `build.sh` 用 `xcrun` 取 SDK、不锁版本
+（`kernel/build.sh:44` 与 `:87` 是两条分支），所以这不是缺陷。
+
+## H-28 `ld64.lld` 不在 Homebrew `llvm` 的 bin 里
+
+`setup-macos.sh --check` 在 runner 上失败：
+
+```
+setup-macos.sh: missing command: ld64.lld
+```
+
+`brew install llvm` 成功、目录是 `/opt/homebrew/opt/llvm`，但链接器不在这里。
+改为同时 `brew install lld`，并把两个目录都写进 `GITHUB_PATH`；缺任何一个就打印目录实际内容并失败。
+**这一条尚未在 runner 上复验**，状态记为「已实现」。
+
+## H-29 设备包在 GitHub runner 上通过上游校验
+
+同一轮运行的 "The package, as the build will read it" 步骤成功，输出：
+
+```
+arch/arm64/boot/dts/haotian: from /Users/runner/work/haotian-hakios/haotian-hakios/phone
+2 boards, 2 SoCs: ok
+haotian: Xiaomi 15 Pro (sm8750)
+```
+
+实证。设备包不依赖本机环境，在干净的 Linux runner 上同样成立。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
