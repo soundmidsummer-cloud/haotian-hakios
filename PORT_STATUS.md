@@ -22,10 +22,13 @@
 已经有的：经真机设备树逐值验证的设备包、可复现的 loader、**一个真实的内核二进制**
 （CI 上由 Apple 工具链链出，H-30）、以及 `validate` 无 error 的 EFI 目录（H-32）。
 
-还没做到的：**启动验证失败**。3 次 `fastboot boot` 都在约 40 秒内回到 Android，而设定是让内核跑 180 秒
-——失败发生在 OpenDuet/loader 阶段，内核尚未接管（H-33）。手机每次自行恢复，未留不良状态。
+**内核已经真的运行过了——在 QEMU 里**（H-41）：整条链跑到 `exec /sbin/launchd` 才因缺 Apple 用户态而
+panic，`errno 13`。这证明产物自洽，也证明"零输出立刻复位"不是构建问题。
 
-`features` 仍为空，Darwin 用户态仍受阻（B5）。「编出来了」与「跑起来了」是两件事，本文件只认后者。
+还没做到的：**真机启动**。`fastboot boot` 后手机约 20-23 秒回到 Android，OpenDuet 没有任何可观测输出
+（无串口、无 USB 枚举、pstore 空、XBL 日志无 ABL 记录，H-38）。手机每次自行恢复，未留不良状态。
+
+`features` 仍为空，Darwin 用户态仍受阻（B5）。「在 QEMU 里跑起来」与「在这台手机上跑起来」是两件事，本文件分开记。
 
 ---
 
@@ -53,7 +56,8 @@
 | `fb-base` 实测确认 | 已实现（待运行复核） | 候选 `0xFC800000` 现获第二方独立佐证：opencore 自己报 `framebuffer 0xfc800000`（H-13 更新）。仍缺 loader 的 `display W x H at` 打印 |
 | 内核编译 | **已编译** | GitHub Actions `macos-15`：`Mach-O 64-bit executable arm64`，20,798,432 B，sha256 `f8b449a3…`，`linked with apple's tools`；头已独立解析复核（H-30） |
 | 镜像被 ABL 接受 | **已解决** | 原打包为 header v1，被拒（`Failed to load/authenticate boot image`）；改 v4 后 `Booting OKAY`（H-35，补丁 0002） |
-| 内核启动 | **存在阻塞** | v4 让镜像被接受，但手机仍在 23 秒内回到 Android，loader 也没出现在 USB 上（H-33/H-34）。失败在 OpenDuet，需屏幕条纹定位 |
+| **内核运行（QEMU）** | **已验证** | 整条链在 QEMU 里跑通：`payload at 0xb9000000` → `XNULOADER v3` → `jumping to c154e4a8` → `Darwin Kernel Version` → `vm_page_bootstrap` → panic 于 `exec /sbin/launchd failed, errno 13`（B5 的预期终点）。H-41 |
+| 内核启动（真机） | **存在阻塞** | v4 让镜像被接受，但手机仍在 23 秒内回到 Android，loader 也没出现在 USB 上（H-33/H-34）。失败在 OpenDuet，需屏幕条纹定位 |
 
 > **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
 > `build.sh` 明确警告 "the loader is built with a placeholder identity, and Darwin will not start"。

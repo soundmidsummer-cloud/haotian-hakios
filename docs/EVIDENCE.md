@@ -571,6 +571,61 @@ loader 内部的日志（`logdump`/`logfs`，H-34）帮不上——loader 根本
 **这个组合 = ABL 复位后正常引导 Android**，不是内核崩溃。以后看到这组现象，
 不必再怀疑"内核跑挂了"，问题在 OpenDuet 进入之前或刚进入时。
 
+## H-40 OpenDuet 与装载地址无关（从链接脚本排除）
+
+怀疑：v4 头里没有 `kernel_addr`，ABL 用固定地址装载，若 OpenDuet 按别的地址链就会瞬间崩。
+
+`Platform/OpenDuet/OpenDuet.ld` 第一行就否掉了这个假设：
+
+```
+/* OpenDuet: one image from address 0, position independent (OpenDuet.S applies its relocations). */
+ENTRY(_head)
+. = 0;
+```
+
+链接到地址 0、位置无关，`OpenDuet.S` 自己应用重定位。**装载地址不是失败原因。**
+
+## H-41 在 QEMU 里端到端跑通：内核真的运行了
+
+WSL 里有 `qemu-system-aarch64`（之前 `opencore doctor` 在 Windows 侧查不到，漏了这条）。
+`opencore qemu --duet` 直接跑会缺 `efi-virtio.rom`（QEMU 默认网卡的 option ROM），
+绕法：自己按 `qemu_duet()` 的方式组装镜像，加 `-nic none` 起 QEMU。脚本 `work/qemu-duet.py`，
+完整日志 `logs/qemu-duet.log`。
+
+```sh
+qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a76 -m 6G -accel tcg,tb-size=384   -kernel duet-qemu.img -display none -no-reboot -monitor none -serial mon:stdio -nic none
+```
+
+输出（关键行）：
+
+```
+OpenDuet: started at 0x0000000040200000
+OpenDuet: MMU on, page tables 0x0000000000000007
+OpenDuet: payload at 0x00000000b9000000
+OpenDuet: loader.efi at 0x00000001bf060000
+XNULOADER v3  |  UEFI recovery
+platform qemu-virt
+kernel loaded at pa c1004000..c287c000
+jumping to c154e4a8
+Darwin Kernel Version 12377.121.6: ...
+vm_page_bootstrap: 256144 free pages, 5936 wired pages
+GenericARMPE: platform "device-tree"
+panic(cpu 0): Process 1 exec of /sbin/launchd failed, errno 13 @kern_exec.c:8681
+** Stackshot Succeeded **
+```
+
+**结论有三层：**
+
+1. **产物自洽**——OpenDuet、loader、内核、`PAYLOAD_BASE=0xB9000000` 这一套在这里是通的。
+   真机上"零输出立刻复位"因此**不是构建问题**。
+2. **内核完整启动过**：走到 `exec /sbin/launchd` 才 panic，errno 13（EACCES）。
+   这正是 B5 的预期终点——没有 Apple 的用户态与设备树，launchd 起不来。
+3. **`platform qemu-virt`**：QEMU 的 framebuffer/GIC 与 haotian 不同，loader 选的是 qemu-virt 包，
+   所以这次**没有验证 haotian 的板级数据**，只验证了链路。
+
+真机与 QEMU 的差别在交接：QEMU 用 `-kernel` 把 DT 放在 x0 交给 OpenDuet（日志里
+`device tree at 0x48000000`）；真机上这一步由 ABL 完成，而 ABL 是否给出可用的 DT，目前看不到。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

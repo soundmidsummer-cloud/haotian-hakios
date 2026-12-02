@@ -28,7 +28,9 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | **内核二进制**（本项目第一个可上机产物） | `Mach-O 64-bit executable arm64`，20,798,432 B，`linked with apple's tools`（H-30） |
 | 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，`validate` **无 error**（H-32） |
 | macOS CI 产出内核与 loader | `.github/workflows/kernel-macos.yml`（`macos-15`，Xcode 16.4 + iPhoneOS18.5.sdk） |
-| **真机启动尝试** | **失败**：`--secs 180` 时 40 秒即返回，说明内核未接管，卡在 OpenDuet/loader（H-33） |
+| **内核在 QEMU 里运行** | 整条链跑通到 `exec /sbin/launchd` 才 panic（errno 13，缺 Apple 用户态）：`payload at 0xb9000000` → `XNULOADER v3` → `Darwin Kernel Version` → `vm_page_bootstrap`（H-41） |
+| **真机启动尝试** | **失败**：`fastboot boot` 后 20-23 秒回到 Android，OpenDuet 无可观测输出（H-33/H-38） |
+| 镜像被 ABL 接受 | 需 boot header **v4**，v1 会被拒（H-35，补丁 0002） |
 | 发现并绕开七个上游/环境陷阱 | 见下方「实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
