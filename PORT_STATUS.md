@@ -39,11 +39,15 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | OpenDuet / opencore 生成 EFI | 未实现 | 上游 `xnu-opencore` 已分析，未在本机运行 |
-| loader 编译 | 存在阻塞 | 需 `clang` + `lld`；本机 WSL 无此二者，`sudo` 需密码，无法 `apt install` |
-| loader 真机运行 | 未实现 | 依赖上一行 |
+| loader 编译 | **已编译** | `87,040 B`，PE32+ / aarch64 / subsystem 10（EFI 应用），两次构建 SHA256 一致：`59ca992d140cfeecfd171a3bf272f2c60b4705dd42e17c88087b904ce603079d`。命令：`scripts/build-loader.sh`。二进制内含 `platform_haotian` |
+| loader 真机运行 | 未实现 | 依赖 opencore 生成 EFI；未做过任何 `fastboot boot` |
 | `fb-base` 实测确认 | 存在阻塞 | 候选 `0xFC800000`（H-13），须由 loader 打印 `display W x H at` 确认 |
-| 内核编译 | 存在阻塞 | 需 iPhoneOS SDK + Darwin Mach-O 工具链；本机 Windows/WSL 均无，见 `docs/PORT_PLAN.md` §4 |
+| 内核编译 | 存在阻塞 | 需 iPhoneOS SDK + Darwin Mach-O 工具链；本机 Windows/WSL 均无，见 `docs/PORT_PLAN.md` §2 |
 | 内核启动 | 未实现 | 依赖上一行 |
+
+> **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
+> `build.sh` 明确警告 "the loader is built with a placeholder identity, and Darwin will not start"。
+> 这个 loader 能证明板级数据与工具链是通的，不能证明它能带起 Darwin。
 
 ## 3. 内核子系统
 
@@ -77,16 +81,16 @@
 
 | # | 阻塞 | 解除方式 |
 |---|---|---|
-| B1 | WSL 缺 `clang`/`lld`，`sudo` 需密码 | 用户执行 `sudo apt install clang lld shellcheck`，或用 `wsl -u root` |
+| ~~B1~~ | ~~WSL 缺 `clang`/`lld`~~ **已绕过** | 不必装：用 LLVM-for-Windows 的 `clang` + `lld-link`，加一个只改写链接器参数的包装器（MSYS 会把 `/nodefaultlib` 当成路径）。`scripts/build-loader.sh` 已封装，见 H-21 |
 | B2 | 缺 iPhoneOS SDK 与 Darwin 工具链 | 在 macOS 上构建，或接入自带 SDK 的构建机；GitHub Actions 的 macOS runner 可用 |
 | B3 | 缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c` | 取小米开源的 SM8750 内核源码，读出三个时钟偏移并在真机读回验证（H-18） |
 | B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |
-| B5 | Darwin 用户态依赖未公开工作树 | 只能由上游团队公开；本项目不绕过 |
+| B5 | Darwin 用户态依赖**未公开**工作树与 iPhone 设备树 | 只能由上游团队公开；本项目不绕过。这也是 loader 只能用占位 identity 的原因 |
 | B6 | 无 GitHub 凭据 | 用户在 `git remote` 配置后推送；本机 `gh` 未安装、`git config` 为空 |
 
 ## 6. 下一步（按依赖顺序）
 
-1. 解除 B1 → 编译 `loader.efi`（`arch/arm64/boot/build.sh`）
+1. ~~解除 B1 → 编译 `loader.efi`~~ ✅ 已完成（`scripts/build-loader.sh`，H-21）
 2. `opencore` 生成 EFI → `fastboot boot` → 读 `display W x H at`，确认或修正 `fb-base`（H-13）
 3. 解除 B3 → 填 `clocks` 三项 → `backlight type="dcs"` → 重新 `check`/`compare`
 4. 解除 B2 → 编译内核 → 首次 `cpus=1` 启动 → 日志中应出现 `board: haotian (Xiaomi 15 Pro, sm8750): no features listed`

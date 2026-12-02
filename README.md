@@ -19,11 +19,12 @@ SoC：Qualcomm SM8750（Snapdragon 8 Elite）｜GPU：Adreno 830｜16 GB / 512 G
 | 设备包 `board.dts` + `soc.dtsi`，通过内核自身校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
 | 设备包与真机设备树**逐值对照** | **29 项一致，0 项错误**，1 项有意差异（见下） |
 | 上游 4 个仓库版本锁定并在线校验 | [`upstream.lock`](upstream.lock)，`scripts/sync-upstream.sh --check` |
-| 发现并绕开两个上游陷阱 | 见下方「两个实证发现」 |
+| loader 编译出真实产物 | `loader.efi` 87,040 B，PE32+/aarch64/subsystem 10，两次构建 SHA256 一致（H-21） |
+| 发现并绕开三个上游/环境陷阱 | 见下方「三个实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
 
-## 两个实证发现
+## 三个实证发现
 
 **1. 样例 CI 的仓库名是死的。** 内核仓 `samples/device-repo/.github/workflows/check.yml` 里写
 `oosexgang/xnu-kernel-qcom`，`git ls-remote` 返回空——该仓库不存在。照抄会让 CI 在 checkout 就失败。
@@ -37,6 +38,11 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 还有一处**没有**解决的冲突：`dispcc-mdss-gdscr`，设备树说 `0x9000`，同 SoC 第三方移植说 `0x1004`。
 两者不能同时成立，所以三项时钟偏移**不写入构建产物**，背光用上游文档的安全默认 `type="soft"`（H-18）。
 
+**3. Windows 上直接编译 loader 会被 MSYS 打断。** lld-link 的 `/nodefaultlib`、`/Brepro`
+会被 Git Bash 当成路径改写，链接报 "could not open"；全局关掉路径转换又会破坏脚本自身的
+`gen_headers.py` 路径。解药是只改写链接器参数（lld-link 两种写法都接受），已封装进
+`scripts/build-loader.sh`（H-21）。
+
 ## 目录
 
 | 路径 | 内容 |
@@ -49,6 +55,7 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 | `PORT_STATUS.md` | 六态进度表 + 阻塞清单 |
 | `scripts/capture-device.sh` | 从手机重采全部证据（只读） |
 | `scripts/sync-upstream.sh` | 按 `upstream.lock` 取上游 / 检查是否移动 |
+| `scripts/build-loader.sh` | 编译 `loader.efi`（Windows + LLVM，含 MSYS 参数修正） |
 
 ## 先复现，再谈移植
 

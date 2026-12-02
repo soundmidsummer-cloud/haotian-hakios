@@ -194,6 +194,43 @@ MPIDR `0x10000`/`0x10100` 无法用 `core-shift = 8` 表达（该移位只取 Af
 
 ---
 
+## H-21 loader 在 Windows 上的编译（本机实证）
+
+上游假定 Unix。在 Windows + Git Bash 上 `arch/arm64/boot/build.sh` 会在链接阶段失败：
+
+```
+lld-link: error: could not open 'C:/Program Files/.../nodefaultlib': no such file or directory
+lld-link: error: could not open 'C:/Program Files/.../Brepro': no such file or directory
+```
+
+原因：MSYS 把以 `/` 开头的参数当路径改写。全局关闭转换（`MSYS_NO_PATHCONV=1`）会连带破坏脚本自身的
+`$TOP/tools/gen_headers.py` 路径，报 `F:\f\haotian-ios\...`。可行解：只改写**链接器**的参数，
+因为 lld-link 同时接受 `/option` 与 `-option`。
+
+```sh
+bash scripts/build-loader.sh          # 内含该包装器
+```
+
+结果：
+
+```
+loader.efi  87040 bytes  machine=0xAA64  PE32+=True  subsystem=10  OK
+board present in the build: 2          # platforms.h 里的 platform_haotian
+sha256  59ca992d140cfeecfd171a3bf272f2c60b4705dd42e17c88087b904ce603079d
+```
+
+两次连续构建 SHA256 完全相同（`/Brepro` 生效）。
+
+**限制**：没有 `$IOS/DeviceTree.bin` 时 `build.sh` 用占位 identity，并明确输出
+"the loader is built with a placeholder identity, and Darwin will not start"。
+所以这条证据只证明**工具链与板级数据是通的**，不证明能带起 Darwin。
+
+## H-22 `device.py add --from` 不要指向含上游检出的目录
+
+在本仓根执行 `tools/device.py add --from .` 会遍历 `upstream/`（4 个仓库、200 MB+，9p 挂载），
+五分钟未完成。CI 里 `--from` 指向干净的 checkout，不受影响。本机验证请用只含
+`board.dts` + `soc.dtsi` 的暂存目录（`scripts/build-loader.sh` 的用法与此一致）。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 
 ```sh
