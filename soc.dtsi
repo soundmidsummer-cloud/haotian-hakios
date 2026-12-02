@@ -61,8 +61,9 @@
 		cx-misc = <0x03d9e000>;         // kgsl_3d0 reg "cx_misc" (0x2000 long)
 		rscc = <0x03d50000>;            // kgsl_3d0 reg "rscc" (0x10000 long)
 		qfprom = <0x221c8000>;          // qfprom@221c8000 (qcom,sun-qfprom): the board's gpu { } fuses
-		// pdc = <0x...>;               // TO FILL IN: this GMU's reg-names are only "gmu" and
-		                                // "gmu_ao_blk_dec0" -- there is no "kgsl_gmu_pdc_cfg" on this phone
+		pdc = <0x0b220000>;             // /soc/interrupt-controller@b220000 (qcom,sun-pdc / qcom,pdc);
+		                                // the adreno schema requires this key even though this GMU's reg-names
+		                                // have no kgsl_gmu_pdc_cfg -- the build rejects a missing pdc
 	};
 
 	// The SMMU between the SoC's devices and memory.
