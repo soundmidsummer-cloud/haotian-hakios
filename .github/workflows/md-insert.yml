@@ -1,0 +1,35 @@
+# One-shot: put docs/.port-status-note.md into PORT_STATUS.md and move its "最后更新" date on.
+# Deleted (with the script and the block) in the commit after it runs.
+name: md-insert
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/md-insert.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  insert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: insert
+        env:
+          LEDGER: PORT_STATUS.md
+          BLOCK: docs/.port-status-note.md
+          ANCHOR: '\n## 1. 基础设施'
+          MARKER: 与本仓主线并行的旧血缘
+          REPLACE_FROM: '最后更新：2026-12-02 10:45 GMT+8'
+          REPLACE_TO: '最后更新：2026-12-02 20:55 GMT+8'
+        run: python3 .github/md-insert.py
+      - name: commit
+        run: |
+          git config user.name "md-insert"
+          git config user.email "md-insert@users.noreply.github.com"
+          git add PORT_STATUS.md
+          git diff --cached --quiet && exit 0
+          git commit -m "docs(PORT_STATUS): 记下并行的旧血缘已到桌面，给出 H-83..H-85 指针"
+          git push
