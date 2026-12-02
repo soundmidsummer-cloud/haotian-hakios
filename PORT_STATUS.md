@@ -57,7 +57,8 @@ panic，`errno 13`。这证明产物自洽，也证明"零输出立刻复位"不
 | 内核编译 | **已编译** | GitHub Actions `macos-15`：`Mach-O 64-bit executable arm64`，20,798,432 B，sha256 `f8b449a3…`，`linked with apple's tools`；头已独立解析复核（H-30） |
 | 镜像被 ABL 接受 | **已解决** | 原打包为 header v1，被拒（`Failed to load/authenticate boot image`）；改 v4 后 `Booting OKAY`（H-35，补丁 0002） |
 | **内核运行（QEMU）** | **已验证** | 整条链在 QEMU 里跑通：`payload at 0xb9000000` → `XNULOADER v3` → `jumping to c154e4a8` → `Darwin Kernel Version` → `vm_page_bootstrap` → panic 于 `exec /sbin/launchd failed, errno 13`（B5 的预期终点）。H-41 |
-| **OpenDuet 在真机上启动** | **已证实** | 用户拍摄的启动视频逐帧分析：OpenDuet 启动并往 framebuffer 绘制（全屏块状结构），不再是零输出。行间位移中位 0 px，说明 stride 正确（H-42） |
+| **OpenDuet 在真机上启动** | **已证实** | 静止照片显示四条阶段条纹（白/蓝/绿/黄）全部出现，即 OpenDuet 从建立屏幕到准备调用 loader 的每一步都成功（H-47） |
+| 屏幕内容可读 | 待解决 | 条纹下方无文字；视频里的满屏文字在 720p 下不可读（H-46） |
 | 屏幕内容可读 | **存在阻塞** | 绘制内容不可读、整体偏紫：Output 用了 Android 的逻辑分辨率 1080x2400，而面板原生 1440x3200（H-43）。已改为 1440x3200/1440 待复验 |
 | 内核启动（真机） | 未实现 | 屏幕仍花屏，尚未读到 OpenDuet 打印的失败点 |
 
@@ -101,7 +102,7 @@ panic，`errno 13`。这证明产物自洽，也证明"零输出立刻复位"不
 | ~~B2~~ | ~~缺 iPhoneOS SDK 与 Darwin 工具链~~ **已解除** | 走 GitHub Actions 的 `macos-15`：Xcode 16.4 自带 iPhoneOS18.5.sdk，内核已产出（H-30） |
 | ~~B6~~ | ~~无 GitHub 凭据~~ **已解除** | 仓库已建并推送：`soundmidsummer-cloud/haotian-hakios` |
 | **B7** | **OpenDuet 启动失败（镜像已被接受之后）** | 除屏幕外**所有观测通道已试尽**（H-38）：无串口、loader 的 USB 起不来、USB 枚举零变化、pstore 空、XBL 日志无 ABL 记录、QEMU 未能取得。唯一出口是人工观察屏幕条纹（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）。已排除：header 版本（H-35 已修）、AVB 回滚（H-37） |
-| **B8** | 本机无 `logdump` 分区，日志只留 RAM | `ls /dev/block/by-name` 只有 `logfs`/`rawdump`（H-34）。见 B7 的两种解法 |
+| **B8** | 日志拿不出来（USB 架构上不可用；分区路线失败） | USB：`usb.c` 要 UEFI 提供设备协议，OpenDuet 一行 USB 代码都没有，`install_protocol_interface` 是空桩（H-48）——需实现 DWC3 设备驱动。分区：改写 `rawdump` 已核实进了镜像，但日志未落盘且手机挂住（H-49），已回退 |
 | B3 | 缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c` | 取小米开源的 SM8750 内核源码，读出三个时钟偏移并在真机读回验证（H-18） |
 | B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |
 | B5 | Darwin 用户态依赖**未公开**工作树与 iPhone 设备树 | 只能由上游团队公开；本项目不绕过。这也是 loader 只能用占位 identity 的原因 |

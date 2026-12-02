@@ -745,6 +745,60 @@ buffer 与 `splash_region` 起点不重合）。目前 `Output` 已回到唯一�
 **改动**：`show_text()` 的字号从 `fb_width/240` 改为 `fb_width/120`（1440 宽时 6 → 12），
 字高翻倍，列数从约 40 降到约 18。这不能"修复"故障，只是让故障现场可读。
 
+## H-47 真机照片：四条条纹全在，OpenDuet 走完了全部初始化
+
+用户拍摄的静止照片（正对、清晰）显示屏幕顶部有**四条细条纹，颜色依次为白、蓝、绿、黄**，
+下方全黑。对应 `OpenDuet.c` 里的四处：
+
+| 行 | 调用 | 含义 |
+|---|---|---|
+| 1884 | `stripe(0, 0xffffff)` | 屏幕已建立 |
+| 1914 | `stripe(1, 0x2060ff)` | MMU 已开 |
+| 1936 | `stripe(2, 0x20c040)` | 载荷已就位 |
+| 1970 | `stripe(3, 0xf0d020)` | 交给 loader 之前 |
+
+四条全出现 = OpenDuet 从启动到"准备调用 loader"的**每一步都成功了**。此前的所有
+"可能没启动 / 卡在早期"的猜测到此全部排除。条纹下方无任何文字，说明 loader 尚未打印，
+或打印前就停了。
+
+同一次运行手机会**挂住**（数分钟不进系统、USB 无枚举），需长按电源 15 秒恢复。
+此前各次都是约 20 秒自动回 Android——这是行为上的一次变化。
+
+## H-48 USB 日志在架构上不可用（除非给 OpenDuet 写驱动）
+
+loader 的 `src/usb.c` 并不自己驱动控制器，它找 UEFI 提供的设备协议：
+
+```c
+if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {      /* HAKIOS_USB_DEVICE_GUID */
+    ... 退回 Qualcomm 私有协议 QCOM_USB_DEVICE_GUID ...
+    print("usb: HakiOS and vendor device protocols not found
+");
+    return 0;
+}
+```
+
+真机的 Qualcomm UEFI 会提供后者，但本项目用的是 **OpenDuet**：
+
+- `grep -ci usb Platform/OpenDuet/OpenDuet.c` = **0**（一行 USB 代码都没有）
+- `bs_install_protocol_interface` 是 `NOT_HERE(...)` 空桩，协议表根本发不出去
+
+所以"修好 USB"不是改配置，而是在 OpenDuet 里实现一个 USB 设备控制器驱动
+（DWC3 设备模式 + 枚举 + 描述符 + UEFI 协议）。这是一项真正的功能开发，不是一次调试。
+
+## H-49 改写到 `rawdump` 分区：改动进了镜像，但日志没落盘
+
+思路：`src/exception.c` 在异常时会先 `flush_log()` 再冷复位，`src/run.c:702` 在跳转内核前也 flush。
+把 `LOG_PARTITION` 从 `logdump` 改成 `rawdump`（该分区 300 MB、未挂载、内容是旧厂商转储，
+已确认其中无 HakiOS 痕迹），就能绕开 USB 直接落盘。
+
+实施并核实改动确实进了镜像（UTF-16 的 `rawdump` 在解压后的 payload 中出现 1 次；
+注意 `logdump` 的 3 次 ASCII 命中是打印语句里的字面量，不是分区名）：
+
+结果：**`rawdump` 头 64 字节仍是 `Raw_Dmp!`，未被写入**。该次运行手机挂住，说明
+loader 没走到 flush 点，或写分区这一步本身卡住了。
+
+**已回退**为上游默认的 `logdump`——不保留一个既没产生日志、又可能引入挂起的偏离。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
