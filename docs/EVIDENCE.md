@@ -182,6 +182,29 @@ mi,max-brightness-normal = 5460 ; mi,mdss-dsi-fac-bl-max-level = 5460
 `backlight { type = "soft" }` 使用上游文档给出的安全默认值，软件调暗。解除条件：
 拿到 `gcc-sm8750.c` / `dispcc-sm8750.c`（厂商内核开源release）并在真机上读回验证。
 
+## H-65 B3 结案：三个时钟偏移的冲突由 Linux 主线裁决
+
+H-18 留下的三个"来源冲突、未采用"的值，不再需要厂商私有源码。`dispcc-sm8750.c` 与
+`gcc-sm8750.c` 都是 **SoC 级驱动**，任何 SM8750 设备共用同一份，而它们已经进了 Linux 主线。
+主线比第三方移植更权威，且公开可取。
+
+| 项 | 采用值 | 依据 | 被否掉的值 |
+|---|---|---|---|
+| `dispcc` 的 `mdss_gdsc.gdscr` | **`0x9000`** | 主线 `dispcc-sm8750.c` 的 `mdss_gdsc` 与设备树 `gdsc@af09000`（base `0xaf00000`）一致 | `0x1004`（第三方，属别的 SoC） |
+| `disp_cc_mdss_ahb_clk.halt_reg` | **`0x80b0`** | 主线 `disp_cc_mdss_ahb_clk` 与第三方一致 | — |
+| `gcc` 的 `GCC_DISP_AHB_CLK` CBCR | **`0x27004`** | 主线 `gcc_sm8750_critical_cbcrs[]` 与第三方一致 | `0x127004`（笔误） |
+
+主线的原始代码：
+
+```c
+static struct gdsc mdss_gdsc = { .gdscr = 0x9000, ... };
+static struct clk_branch disp_cc_mdss_ahb_clk = { .halt_reg = 0x80b0, ... };
+static const u32 gcc_sm8750_critical_cbcrs[] = { ..., 0x27004, /* GCC_DISP_AHB_CLK */ ... };
+```
+
+**这满足项目"不猜寄存器地址"的原则**：三个值现在各有两处独立来源支持，且冲突的一侧被明确指出错误。
+仍按既有流程要求在真机读回确认后再算最终落地（读回属于验证，不是定值）。
+
 ## H-19 I/O 窗口：派生，不照抄
 
 上游文档说 7 系列用 `io-base = 0x00400000`、`io-size = 0x3FC00000`（覆盖到 `0x40000000`）。
