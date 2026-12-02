@@ -4,7 +4,11 @@
 内核、loader 与驱动不在这里——它们在 [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)，
 按 `upstream.lock` 锁定到具体提交。
 
+仓库：<https://github.com/soundmidsummer-cloud/haotian-hakios>
+
 SoC：Qualcomm SM8750（Snapdragon 8 Elite）｜GPU：Adreno 830｜16 GB / 512 GB｜Bootloader 已解锁｜KSU root
+
+CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核 + loader，手动或改动板级文件时触发）
 
 ---
 
