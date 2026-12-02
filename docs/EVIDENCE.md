@@ -1132,6 +1132,29 @@ DEV/DEP EVENTS 仍然全为 0
 下一步要读 `ssusb@a600000` 父节点的 `reg`（QSCRATCH 基址）与 QCOM 的 glue 驱动里那几个
 "device mode / pipe select" 寄存器，而不是继续在 DWC3 内部找原因。
 
+## H-62 上游核对：OpenDuet 没有现成 USB 实现，HakiOS 的 USB 来自 U-Boot
+
+按参考仓库逐个核对，三条结论：
+
+1. **`oosexgang/xnu-opencore` 的 `Platform/OpenDuet/` 只有 5 个文件**
+   （`Efi.h`/`OpenDuet.S`/`OpenDuet.c`/`OpenDuet.ld`/`README.md`），**没有任何 USB 代码**。
+   所以这一段不是重复造轮子，上游确实没有可取的实现。
+2. **HakiOS 的 USB 能力来自 U-Boot**：`oosexgang/hakios-uefi` 只是在 U-Boot 之上打
+   `u-boot/patches/hakios.patch` 并加 `cmd/hakios.c` 与 `lib/efi_loader/efi_hakios_usb.c`。
+   dwc3 gadget、QMP/Combo PHY、时钟，全是 U-Boot 自带的驱动。
+   **这也解释了为什么 loader 会 `locate_protocol` 找 UEFI 提供的 USB 设备协议**——
+   它本来就是在 U-Boot 提供的协议上跑。
+3. **我们的内核钉 `d07af09f92` 就是 `common` 分支的最新提交**，不存在落后。
+
+**对路线的含义**：`hakios-uefi` 的 `docs/porting-a-board.md` 明确要求每块板子提供
+U-Boot defconfig、DTS、存储与 **USB 设备控制器**，并且写着"从串口控制台开始"。
+对 haotian 而言：不存在可用的 U-Boot 板级移植，且本机没有串口——所以**换到 U-Boot 不是更短的路，
+而是更长且同样卡在没有串口上**。继续在 OpenDuet 里做，仍是这台设备唯一可行的方向。
+
+**但有一个可以直接借鉴的地方**：我们在 H-61 卡住的"链路不产生事件"，正是 U-Boot 的
+`drivers/phy/qcom/`（QMP/Combo PHY 上电序列）在负责的事。与其继续猜寄存器，
+不如把这套 PHY 初始化序列按板子参数移植过来。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
