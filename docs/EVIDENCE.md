@@ -942,6 +942,37 @@ OpenDuet: usb: dwc3 base 0x0000000000000000
 |  HakiOS                                          |
 ```
 
+## H-54 两个真正的故障：复位超时太短，以及 loader 用的载荷基址不对
+
+真机屏幕给出 `USB: DWC3 INIT FAILED` / `STAGE 1`，`DCTL = 0x50F00000`——**bit30 `CSFTRST` 仍置位**，
+`DSTS` 的 `DEVCTRLHLT` 也是 1。即核心停在复位里没出来。
+
+原因是我的等待太短：原实现是"100 次 × 1000 个空循环"的忙等，在 2 GHz 上只有几十微秒，
+而 DWC3 的软复位按数据手册是**毫秒级**。已改为用系统计数器做真实延时
+（`CNTVCT_EL0` + `CNTFRQ_EL0`），复位等 20 ms，端点命令等 100 ms。
+
+**更要紧的是第二个**：QEMU 回归时输出多出两行——
+
+```
+no payload at f0000000 (magic 0)
+usb: HakiOS and vendor device protocols not found
+```
+
+`PAYLOAD_BASE` 在 `src/conventions.h` 里默认是 `0xF0000000`，只能用 `LOADER_CFLAGS` 覆盖。
+CI 一直传了 `-DPAYLOAD_BASE=0xB9000000ULL`，而 **`scripts/build-loader.sh` 从来没传**。
+于是本机这几次重编出来的 loader 都在 `0xF0000000` 找载荷，找不到就打印这句话、退回 USB 恢复通道；
+USB 又不可用，就进入 `for (;;) { wdt_pet(); stall }` 的**永久保持**。
+
+**这才是那几次"手机挂住、数分钟不进系统"的原因**——与 USB 驱动、与分区日志都无关。
+之前把它归因于 `rawdump` 写入，是错的（那次改动已回退，结论也一并修正）。
+
+修法：把 CI 那两个宏写进 `scripts/build-loader.sh` 的默认值（可用环境变量覆盖），
+并保持与工作流同步。验证两道：
+
+1. 反汇编 `loader.efi`，`movk ... 0xb900` 出现 1 次
+2. QEMU 重跑，`no payload at f0000000` 消失，载荷被找到并 `jumping to c154e4a8`，
+   内核日志出现
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

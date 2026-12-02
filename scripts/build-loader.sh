@@ -47,6 +47,11 @@ fi
 
 export PATH="$LLVM_BIN:$ROOT/work/bin:$PATH"
 export LOADER_CC=clang
+# This port's payload area. The loader's own default is 0xF0000000, and a loader built with that default
+# looks for its payload somewhere the image does not put it: it prints "no payload at f0000000", falls back
+# to the USB recovery channel, and -- with no USB -- holds forever. That was the hang (EVIDENCE.md H-54).
+# The same two flags the CI sets; keep them in step with .github/workflows/kernel-macos.yml.
+export LOADER_CFLAGS="${LOADER_CFLAGS:--DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL}"
 export LOADER_LINK=lld-link-msys
 unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL 2>/dev/null || true
 
