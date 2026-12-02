@@ -117,12 +117,22 @@ adb $D shell "dmesg | grep dsi_display_set_mode"
 ```
 实证 ×2（设备树 + dmesg 一致）。
 
-## H-13 Framebuffer 候选
+## H-13 Framebuffer
 
 ```
 /reserved-memory/splash_region  reg = <0x0 0xfc800000 0x0 0x2b00000>
 ```
-实证（保留区存在），但「UEFI 从这里出 GOP」是**待验证**——需 loader 首次运行打印 `display W x H at ADDRESS` 才能确认。
+
+实证（保留区存在）。**第二方独立佐证**：opencore 自己从手机读出并判定
+
+```
+ok       the framebuffer's address (the loader knows the phone by it)
+Screen   1080x2400 panel qcom,mdss_dsi_o2_42_02_0a_dsc_cmd framebuffer 0xfc800000
+```
+
+仍缺 loader 首次运行打印的 `display W x H at ADDRESS`。注意两处尺寸不同且不矛盾：
+opencore 报的 `1080x2400` 是 Android 当前的逻辑分辨率（`wm size`），面板原生是 `1440x3200`（H-12，
+dmesg 实证）。UEFI 实际给出的 GOP 模式以此后 loader 的打印为准。
 
 ## H-14 UART
 
@@ -231,8 +241,98 @@ sha256  59ca992d140cfeecfd171a3bf272f2c60b4705dd42e17c88087b904ce603079d
 五分钟未完成。CI 里 `--from` 指向干净的 checkout，不受影响。本机验证请用只含
 `board.dts` + `soc.dtsi` 的暂存目录（`scripts/build-loader.sh` 的用法与此一致）。
 
-## V-01 设备包与真机设备树逐值对照（本项目核心验证）
+## H-23 opencore 把小米的 `mivendor` 当成了机型代号
 
+`Library/OcProfileLib.py:128` 优先取 `ro.product.vendor.device`，回退 `ro.product.device`。
+小米把前者写成通配占位值：
+
+```sh
+adb $D shell "getprop ro.product.vendor.device; getprop ro.product.device"
+# mivendor
+# haotian
+```
+
+后果：dump 目录成了 `out/mivendor`，而按 `haotian` 编译的 loader 不认识这个名字，构建时告警
+`BOOTAA64.EFI does not name the board "mivendor"`。这不是本项目可以迁就的事——`haotian` 才是代号。
+
+修正（记录在 `patches/opencore-0001-codename-not-vendor-device.patch`）：
+新增 `OcProfileLib.codename()`，把 `mivendor`/`vendor`/`qti`/`generic`/`default`/`oem` 视为占位值，
+回退到 `ro.product.device`；`OpenCore.py` 两处重复逻辑改为调用它。打补丁后该告警消失。
+
+## H-24 payload 基址：`0xF0000000` 被占用，改用 `0xB9000000`
+
+opencore 的校验直接指出冲突：
+
+```
+ERROR UEFI > PayloadBase: 0xf0000000 is in the phone's reserved region
+      trust_ui_vm_region (0xf3800000, 0x5000000 bytes)
+```
+
+本机 `/proc/iomem` 按 "System RAM 减去 reserved" 算出的可用连续区间：
+
+| 区间 | 大小 |
+|---|---|
+| `0x8C0000000`–`0xBEC007FFF` | 12,992 MiB |
+| `0x885A00000`–`0x8AF6FCFFF` | 669 MiB |
+| `0xB8200000`–`0xC07FFFFF` | **134 MiB** |
+| `0xA3900000`–`0xA9D0FFFF` | 100 MiB |
+
+选 `0xB9000000`（在 134 MiB 块内，留出前后余量，且不占 4 GB 以上的大块 DRAM）：
+`0xB9000000 + 0x04000000 = 0xBD000000 < 0xC0800000`。
+
+必须两处一致，缺一不可：
+- loader 编译期：`LOADER_CFLAGS="-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL"`
+- `EFI/OC/config.plist` 的 `UEFI > PayloadBase` = `3103784960`
+
+```sh
+# 反向确认地址确实编进了二进制
+llvm-objdump -d loader.efi | grep "movk.*0xb900"
+# a1002ba8: 72b7201b  movk w27, #0xb900, lsl #16
+```
+实证。改后 loader sha256 = `5f9224e7e38e1791dfe51b48b70d1cb6a5284141bdd9fe5331d61e62d21e034b`
+（与旧值 `59ca992d…` 不同，说明重编生效）。config.plist 里 `#Generated > UEFI > PayloadBase`
+必须保持旧值 `0xf0000000`，那是"构建基线"，改了会让下次构建无法识别手改。
+
+## H-25 内核构建：走到 SDK 为止
+
+在 WSL 里跑 `kernel/build.sh` 的实际进展（日志 `logs/kernel-build4.log`）：
+
+```
+assemble.sh: xnu-12377-hakios is up to date            # 304 files added or changed
+build.sh: ...-deps/boards: 2 boards (haotian, qemu-virt)
+build.sh: gen_headers: 59 of 59 symbols on
+stage1: done
+build.sh: no iPhoneOS16.5.sdk at .../darwin-renoir/build-tools/theos/sdks/iPhoneOS16.5.sdk
+```
+
+**板级已进入内核构建**（`2 boards (haotian, qemu-virt)`），说明设备包被内核侧接受。
+
+过程中绕过的三个环境缺口（都不需要 root）：
+
+| 缺口 | 处理 |
+|---|---|
+| `autoconf` / `automake` | 源码装到 `~/local`（deb 解包会因路径写死 `/usr` 而失效） |
+| `tcsh` 编不出来（缺 `tgetent`） | `apt-get download tcsh` + `dpkg -x`，放到 `-deps/stage1/host/bin/tcsh` 即被跳过 |
+| 半成品树污染 | 前次失败留下脏树，`assemble.sh` 拒绝继续；删掉 `xnu-12377-hakios` 重建 |
+
+**真正的拦路石**：`iPhoneOS16.5.sdk`。上游找的是团队未公开工作树里的
+`darwin-renoir/build-tools/theos/sdks/`。可用 `DARWIN_SDK=DIR` 指向别处，但本机既无该 SDK，
+WSL 里也没有 `clang` 与 `ld64.lld`（`/usr/lib/llvm-*/bin` 不存在）。这两项都需要 root 或大体积下载，
+不是"猜一个地址"能绕过的。
+
+## H-26 opencore 的 "bootloader LOCKED" 是误报
+
+opencore 的 checklist 依据 Android 属性判定，与 H-03 同一个陷阱：
+
+```
+MISSING  an unlocked bootloader
+         -> Android reports it locked. Check in fastboot ("fastboot getvar unlocked")
+```
+
+它自己也写了以 fastboot 为准。本机 `/proc/bootconfig` 为 `orange`（H-03）。因此这一项**不构成阻塞**，
+但决定性证据 `fastboot getvar unlocked` 需要进入 bootloader 才能取，本轮未做（没有可启动的镜像，不值得重启）。
+
+## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
   python3 tools/boards.py compare haotian \

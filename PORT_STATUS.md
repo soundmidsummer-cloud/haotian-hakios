@@ -38,11 +38,12 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| OpenDuet / opencore 生成 EFI | 未实现 | 上游 `xnu-opencore` 已分析，未在本机运行 |
-| loader 编译 | **已编译** | `87,040 B`，PE32+ / aarch64 / subsystem 10（EFI 应用），两次构建 SHA256 一致：`59ca992d140cfeecfd171a3bf272f2c60b4705dd42e17c88087b904ce603079d`。命令：`scripts/build-loader.sh`。二进制内含 `platform_haotian` |
-| loader 真机运行 | 未实现 | 依赖 opencore 生成 EFI；未做过任何 `fastboot boot` |
-| `fb-base` 实测确认 | 存在阻塞 | 候选 `0xFC800000`（H-13），须由 loader 打印 `display W x H at` 确认 |
-| 内核编译 | 存在阻塞 | 需 iPhoneOS SDK + Darwin Mach-O 工具链；本机 Windows/WSL 均无，见 `docs/PORT_PLAN.md` §2 |
+| 手机侧 dump | 已完成验收 | `out/haotian/dump`：固件 1138 个文件 / 275 MiB、stock 设备树 4016 KiB、AVB footer、分区表、iomem（只读，H-23 起） |
+| OpenDuet / opencore 生成 EFI | **已实现** | `out/haotian/EFI`（58 MB）已生成；`validate` 只剩 1 个 error（缺内核）。`PayloadBase` 已按 H-24 改为 `0xB9000000` |
+| loader 编译 | **已编译** | `87,040 B`，PE32+ / aarch64 / subsystem 10；按新 payload 基址重编，sha256 `5f9224e7e38e1791dfe51b48b70d1cb6a5284141bdd9fe5331d61e62d21e034b`（H-24） |
+| loader 真机运行 | 未实现 | **被内核阻塞**：opencore 的 `boot` 在 validate 有 error 时直接拒绝 |
+| `fb-base` 实测确认 | 已实现（待运行复核） | 候选 `0xFC800000` 现获第二方独立佐证：opencore 自己报 `framebuffer 0xfc800000`（H-13 更新）。仍缺 loader 的 `display W x H at` 打印 |
+| 内核编译 | 存在阻塞 | 已推进到 `stage1: done`、板级已进内核（`2 boards (haotian, qemu-virt)`）；卡在 `iPhoneOS16.5.sdk` 与 WSL 无 `clang`/`ld64.lld`（H-25） |
 | 内核启动 | 未实现 | 依赖上一行 |
 
 > **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
@@ -82,7 +83,7 @@
 | # | 阻塞 | 解除方式 |
 |---|---|---|
 | ~~B1~~ | ~~WSL 缺 `clang`/`lld`~~ **已绕过** | 不必装：用 LLVM-for-Windows 的 `clang` + `lld-link`，加一个只改写链接器参数的包装器（MSYS 会把 `/nodefaultlib` 当成路径）。`scripts/build-loader.sh` 已封装，见 H-21 |
-| B2 | 缺 iPhoneOS SDK 与 Darwin 工具链 | 在 macOS 上构建，或接入自带 SDK 的构建机；GitHub Actions 的 macOS runner 可用 |
+| B2 | 缺 `iPhoneOS16.5.sdk` 与 WSL 的 `clang`/`ld64.lld` | 三选一：<br>① 在 macOS 上构建（`scripts/setup-macos.sh`）；<br>② WSL 里 `sudo apt install clang lld` + 取一份 `iPhoneOS16.5.sdk` 放 `DARWIN_SDK=`；<br>③ GitHub Actions 的 macOS runner。上游文档写明：Linux 上需 theos 的 SDK，本机两者皆无（H-25） |
 | B3 | 缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c` | 取小米开源的 SM8750 内核源码，读出三个时钟偏移并在真机读回验证（H-18） |
 | B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |
 | B5 | Darwin 用户态依赖**未公开**工作树与 iPhone 设备树 | 只能由上游团队公开；本项目不绕过。这也是 loader 只能用占位 identity 的原因 |
@@ -91,7 +92,9 @@
 ## 6. 下一步（按依赖顺序）
 
 1. ~~解除 B1 → 编译 `loader.efi`~~ ✅ 已完成（`scripts/build-loader.sh`，H-21）
-2. `opencore` 生成 EFI → `fastboot boot` → 读 `display W x H at`，确认或修正 `fb-base`（H-13）
-3. 解除 B3 → 填 `clocks` 三项 → `backlight type="dcs"` → 重新 `check`/`compare`
-4. 解除 B2 → 编译内核 → 首次 `cpus=1` 启动 → 日志中应出现 `board: haotian (Xiaomi 15 Pro, sm8750): no features listed`
-5. 逐项开 `features`，每项都要有真机日志才改状态
+2. ~~opencore 生成 EFI 目录~~ ✅ 已完成，`validate` 只剩「缺内核」（H-23/H-24）
+3. **解除 B2 → 编译内核** → `--kernel` 指给 opencore → `validate` 应零 error
+4. `fastboot getvar unlocked` 取一次决定性证据（H-26）→ `opencore boot` → 读 `display W x H at`
+5. 解除 B3 → 填 `clocks` 三项 → `backlight type="dcs"` → 重新 `check`/`compare`
+6. 首次内核启动 → 日志中应出现 `board: haotian (Xiaomi 15 Pro, sm8750): no features listed`
+7. 逐项开 `features`，每项都要有真机日志才改状态

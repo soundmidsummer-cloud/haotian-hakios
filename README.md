@@ -19,12 +19,14 @@ SoC：Qualcomm SM8750（Snapdragon 8 Elite）｜GPU：Adreno 830｜16 GB / 512 G
 | 设备包 `board.dts` + `soc.dtsi`，通过内核自身校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
 | 设备包与真机设备树**逐值对照** | **29 项一致，0 项错误**，1 项有意差异（见下） |
 | 上游 4 个仓库版本锁定并在线校验 | [`upstream.lock`](upstream.lock)，`scripts/sync-upstream.sh --check` |
-| loader 编译出真实产物 | `loader.efi` 87,040 B，PE32+/aarch64/subsystem 10，两次构建 SHA256 一致（H-21） |
-| 发现并绕开三个上游/环境陷阱 | 见下方「三个实证发现」 |
+| loader 编译出真实产物 | `loader.efi` 87,040 B，PE32+/aarch64/subsystem 10，可复现（H-21/H-24） |
+| 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，校验只剩「缺内核」 |
+| 内核构建推进到 `stage1: done`，板级已进内核 | `2 boards (haotian, qemu-virt)`，停在 `iPhoneOS16.5.sdk`（H-25） |
+| 发现并绕开五个上游/环境陷阱 | 见下方「实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
 
-## 三个实证发现
+## 实证发现
 
 **1. 样例 CI 的仓库名是死的。** 内核仓 `samples/device-repo/.github/workflows/check.yml` 里写
 `oosexgang/xnu-kernel-qcom`，`git ls-remote` 返回空——该仓库不存在。照抄会让 CI 在 checkout 就失败。
@@ -42,6 +44,14 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 会被 Git Bash 当成路径改写，链接报 "could not open"；全局关掉路径转换又会破坏脚本自身的
 `gen_headers.py` 路径。解药是只改写链接器参数（lld-link 两种写法都接受），已封装进
 `scripts/build-loader.sh`（H-21）。
+
+**4. opencore 把小米的占位值当成了机型代号。** 它优先读 `ro.product.vendor.device`，而小米在那里写的是
+`mivendor`，真实代号在 `ro.product.device`（`haotian`）。结果 dump 目录叫 `mivendor`，按 `haotian`
+编译的 loader 认不出它。已改为把占位值回退掉，补丁留档在 `patches/`（H-23）。
+
+**5. `0xF0000000` 这个默认 payload 地址在本机被占用。** 它落在 `trust_ui_vm_region`
+（`0xF3800000` + `0x50_00000`）里。按 `/proc/iomem` 的"System RAM 减去 reserved"重算，选了
+`0xB9000000`（134 MiB 空闲块内），并且必须在 loader 编译期与 config.plist 两处同时改（H-24）。
 
 ## 目录
 

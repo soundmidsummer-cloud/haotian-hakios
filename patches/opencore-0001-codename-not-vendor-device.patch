@@ -1,0 +1,55 @@
+diff --git a/Library/OcProfileLib.py b/Library/OcProfileLib.py
+index c098a65..b5318de 100644
+--- a/Library/OcProfileLib.py
++++ b/Library/OcProfileLib.py
+@@ -19,6 +19,19 @@ def slug(text: str) -> str:
+     return re.sub(r'[^a-z0-9-]+', '-', (text or '').lower()).strip('-')
+ 
+ 
++# Names that a phone's vendor partition reports in `ro.product.vendor.device` but that are not codenames:
++# on Xiaomi phones it is "mivendor", so a port drafted from it is named after the partition. HakiOS's device
++# packages are named from `ro.product.device` (`haotian`), and the loader only knows the phone by that name.
++PLACEHOLDER_CODENAMES = {'mivendor', 'vendor', 'qti', 'generic', 'default', 'oem'}
++
++
++def codename(props: dict) -> str:
++    vendor_device = slug(props.get('ro.product.vendor.device') or '')
++    if vendor_device and vendor_device not in PLACEHOLDER_CODENAMES:
++        return vendor_device
++    return slug(props.get('ro.product.device', ''))
++
++
+ def known(name: str) -> dict:
+     entry = DEVICES.get(name, {})
+     return entry if isinstance(entry, dict) else {}
+@@ -125,7 +138,7 @@ def profile(dump: Path) -> dict:
+     regs = regs_by_path(root) if root else {}
+     compatible = root.compatible() if root else []
+     msm = root.cell('qcom,msm-id') if root else None
+-    name = slug(props.get('ro.product.vendor.device') or props.get('ro.product.device', ''))
++    name = codename(props)
+     soc, soc_from = socs.identify(props, compatible, msm)
+     p = {
+         'codename': name,
+diff --git a/Platform/OpenCore/OpenCore.py b/Platform/OpenCore/OpenCore.py
+index cb908c3..b981ed6 100644
+--- a/Platform/OpenCore/OpenCore.py
++++ b/Platform/OpenCore/OpenCore.py
+@@ -218,7 +218,7 @@ def wizard(a, device: Device, ask) -> int:
+         raise Stop(HELP.get(state, f'the phone is {state}') +
+                    ('' if state == 'absent' else '\nA dump is made with the phone in Android.'))
+     props = device.props()
+-    name = OcProfileLib.slug(props.get('ro.product.vendor.device') or props.get('ro.product.device', ''))
++    name = OcProfileLib.codename(props)
+     say(f'  {props.get("ro.product.manufacturer", "")} {props.get("ro.product.model", "")} ({name}), '
+         f'Android {props.get("ro.build.version.release", "?")}')
+     out = out_root / name
+@@ -325,7 +325,7 @@ def main(argv=None, device: Device | None = None, ask=input) -> int:
+             return devices()
+         if a.command == 'dump':
+             props = device.props() if device.state() == 'android' else {}
+-            name = OcProfileLib.slug(props.get('ro.product.vendor.device') or props.get('ro.product.device', '')) or 'phone'
++            name = OcProfileLib.codename(props) or 'phone'
+             out = a.out or HERE / 'out' / name / 'dump'
+             step(f'Dump into {out}')
+             Dump(device, out, say).run(root=a.root, firmware=not a.no_firmware)

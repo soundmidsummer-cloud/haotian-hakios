@@ -56,9 +56,10 @@
 
 	// What the loader needs to recognise this phone. fb-base is the address it prints at start
 	// ("display W x H at ADDRESS"); the firmware's GOP framebuffer is taken from
-	// /reserved-memory/splash_region (0xFC800000, 0x2B00000 -- 1440x3200 at 4 bytes is 18.4 MB of it).
-	// NOT yet confirmed by a loader run: the first `./bench log` on this phone must print that same address,
-	// and the value is corrected here if it does not.
+	// /reserved-memory/splash_region (0xFC800000, 0x2B00000 -- 1440x3200 at 4 bytes is 18.4 MB of it),
+	// and opencore's own reading of the phone reports the same address (docs/EVIDENCE.md, H-13).
+	// NOT yet confirmed by a loader run: the first `./bench log` or `opencore boot` must print that same
+	// address, and the value is corrected here if it does not.
 	loader {
 		fb-base = <0xFC800000>;
 	};
