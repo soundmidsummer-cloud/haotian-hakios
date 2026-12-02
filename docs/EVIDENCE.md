@@ -1388,6 +1388,47 @@ cpu@10000  cpu@10100                                cap 1894   <- Aff2=1
 原来的 `core << core_shift` 对 core 6/7 得到 `0x600/0x700`，是不存在的核，
 两个大核因此永远起不来（H-20 所述）。映射已改，待真机上确认 8 个核都能拉起。
 
+## H-81 真机完整启动日志（首次可读），8 核全部枚举
+
+2026-12-02 17:34 屏幕实拍，loader 全流程输出：
+
+```
+PLATFORM HAOTIAN
+SCREEN 1440 X 3200 AT FC800000
+DISPLAY 1440 X 3200 AT FC800000
+PAYLOAD ENTRY 'LOADER.EFI' SIZE 158000
+PAYLOAD ENTRY 'KERNEL' SIZE 13D5BE00
+PAYLOAD ENTRY 'RAMDISK' SIZE 400000
+PAYLOAD ENTRY 'CMDLINE' SIZE 55
+KERNEL VA FFFFFFFF007004000..FFFFFFFF0087C000
+KERNEL ENTRY FFFFFFFF00754E4A8
+LARGEST FREE BLOCK 8C0000000 SIZE 33E000000
+PHYS WINDOW 8C0000000 SIZE 1F000000, CLAIM STATUS 0
+LOW DMA MEMORY EB800000
+KERNEL LOADED AT PA 8C3004000..8C487C000
+RAMDISK AT PA 8C487C000 SIZE 400000
+RETURN SLOT PATCHED AT 8C354F7F0, CHECKPOINT 0
+CORES FOR THE KERNEL, IN THE ORDER IT TAKES THEM:
+  0 100 200 300 400 500 10000 10100
+```
+
+**核映射验证通过**：`0x10000` 与 `0x10100` 都在列表里，说明 `core_mpidr()` 按
+popcount(small_cores) 拆分 Aff0/Aff2 的做法与真机一致；原 `core << core_shift` 只会得到
+`0x600/0x700`，两个大核永远缺失。
+
+**其它首次可见的运行时事实：**
+
+- `SCREEN` 与 `DISPLAY` 都是 1440x3200 at 0xFC800000，与 GOP 一致
+- 载荷四个条目尺寸与 `opencore info` 吻合（loader 0x158000=88KB，kernel 0x13D5BE00，
+  ramdisk 0x400000，cmdline 0x55）
+- `KERNEL ENTRY 0xFFFFFFFF00754E4A8`，`RETURN SLOT PATCHED ... CHECKPOINT 0`
+- `PAC: THE KERNEL HAS NO __DATA__PAC__KEYS SECTIONS; NO KEYS, NOTHING TO SIGN`
+- 身份：`SERIAL NUMBER BR71SZDMKK, ECID 353009C628C40`，但日志自己提示这是每次启动随机的
+  （`IDENTITY.PY`），即尚未接真实设备身份
+
+**调试手段备注**：`LOG HELD 30s` 是临时加的停留，否则整屏输出不到一秒就被覆盖、
+只能靠录像事后挑帧。验证完应移除。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
