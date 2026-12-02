@@ -31,6 +31,12 @@ env:
   # the same pin as upstream.lock and check.yml; a name that does not resolve is a bug (EVIDENCE.md V-02)
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
   KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  # The loader looks for its payload at PAYLOAD_BASE, and UEFI > PayloadBase in the EFI folder's
+  # config.plist must say the same. 0xF0000000 is reserved on this phone (trust_ui_vm_region,
+  # 0xF3800000 + 0x5000000), so both were moved to 0xB9000000 -- EVIDENCE.md H-24. Without this the
+  # artifact's loader does not match the config that opencore generates.
+  LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
+
   # macos-15, not macos-14: this repository's macos-14 resolves to a configuration it may not use
   # ("The configuration 'macos-14-arm64-us-default' is not supported"). Measured on 2026-12-02 with
   # workflow probe-macos: macos-15 -> arm64 (Apple silicon), macOS 15.8.2, Xcode 16.4,
@@ -133,6 +139,12 @@ jobs:
           # the loader is built for every board the checkout knows, haotian among them
           bash arch/arm64/boot/build.sh
           test -f arch/arm64/boot/loader.efi
+          # the base is a compile-time immediate, not a string: check it is the one this phone needs
+          if ! otool -tv arch/arm64/boot/loader.efi | grep -q 'movk.*0xb900'; then
+            echo 'the loader was not built with PAYLOAD_BASE=0xB9000000; its moves are:'
+            otool -tv arch/arm64/boot/loader.efi | grep -i movk | head -20
+            exit 1
+          fi
           shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
 
       - name: What this build knows
