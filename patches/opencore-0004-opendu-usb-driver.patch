@@ -1,9 +1,9 @@
 diff --git a/Platform/OpenDuet/DuetUsb.c b/Platform/OpenDuet/DuetUsb.c
 new file mode 100644
-index 0000000..b6ed6a0
+index 0000000..f7f615f
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsb.c
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,239 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 device-mode controller, brought up and
 + * reported, one step at a time.
 + *
@@ -70,6 +70,32 @@ index 0000000..b6ed6a0
 +
 +#define USB_EVENT_RING_SIZE 4096u
 +#define USB_MAX_EPS         8
++
++/* --- cache maintenance for anything the controller writes or reads by DMA -------------------------------
++ * OpenDuet maps usable RAM as write-back cacheable, so a buffer in .bss is NOT coherent with the controller:
++ * the zeroing loop leaves dirty cache lines that the device's writes to RAM never reach, and the CPU then reads
++ * its own stale copy. That is what made the event ring read as empty while the controller was running
++ * (EVIDENCE.md H-59). Clean after writing, invalidate before reading the device's data.
++ */
++static void usb_dcache_clean(const void *p, size_t n)
++{
++	uintptr_t a = (uintptr_t)p & ~63ULL, end = ((uintptr_t)p + n + 63) & ~63ULL;
++
++	for (; a < end; a += 64) {
++		__asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" : : : "memory");
++}
++
++static void usb_dcache_invalidate(void *p, size_t n)
++{
++	uintptr_t a = (uintptr_t)p & ~63ULL, end = ((uintptr_t)p + n + 63) & ~63ULL;
++
++	for (; a < end; a += 64) {
++		__asm__ volatile("dc ivac, %0" : : "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" : : : "memory");
++}
 +
 +static volatile uint32_t *usb_reg;      /* the controller, or NULL */
 +static uint8_t usb_events[USB_EVENT_RING_SIZE] __attribute__((aligned(4096)));
@@ -197,6 +223,7 @@ index 0000000..b6ed6a0
 +	usb_wr(DWC3_GEVNTSIZ, 0);
 +	usb_wr(DWC3_GEVNTADRLO, (uint32_t)(uintptr_t)usb_events);
 +	usb_wr(DWC3_GEVNTADRHI, (uint32_t)((uint64_t)(uintptr_t)usb_events >> 32));
++	usb_dcache_clean(usb_events, USB_EVENT_RING_SIZE);
 +	usb_wr(DWC3_GEVNTSIZ, USB_EVENT_RING_SIZE & 0xffff);
 +	usb_wr(DWC3_GEVNTCOUNT, 0);
 +
@@ -218,10 +245,10 @@ index 0000000..b6ed6a0
 +#include "DuetUsbEvents.c"        /* stage three: the event ring */
 diff --git a/Platform/OpenDuet/DuetUsbEvents.c b/Platform/OpenDuet/DuetUsbEvents.c
 new file mode 100644
-index 0000000..2b5991a
+index 0000000..a49ed33
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbEvents.c
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,79 @@
 +/* Part of OpenDuet (included by OpenDuet.c): stage three -- read the event ring.
 + *
 + * The event buffer holds fixed 4-byte entries. The low bit says which kind:
@@ -258,6 +285,10 @@ index 0000000..2b5991a
 +{
 +	uint32_t count = usb_rd(DWC3_GEVNTCOUNT) & 0xfffcu;
 +	uint32_t consumed = count;
++
++	if (count) {
++		usb_dcache_invalidate(usb_events, USB_EVENT_RING_SIZE);   /* (the device wrote RAM, not our cache) */
++	}
 +
 +	while (count >= 4) {
 +		uint32_t raw = *(volatile uint32_t *)(uintptr_t)(usb_events + usb_ev_offset);
