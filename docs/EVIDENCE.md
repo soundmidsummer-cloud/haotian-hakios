@@ -1286,6 +1286,23 @@ kgsl_3d0_reg_memory  rscc  cx_dbgc  cx_misc  qdss_gfx  qdss_etr  qdss_tmc
 厂商树是 `qcom,gmu@3d37000`——**两个编号体系都自洽，但不能混用**。本 port 面向厂商固件，
 一律取厂商值。
 
+## H-70 v2 header 在真机上被接受，H-33 的旧结论作废
+
+把 `Booter > Fastboot > HeaderVersion` 从 4 改为 2 后打包：
+
+```
+header v2, page 2048, kernel 6.9 MiB
+device trees: 8 (3.9 MiB)
+```
+
+16:13:32 上机，`fastboot boot` 正常，手机 **20 秒内回到 Android**，没有出现 H-33 记载的拒绝启动。
+这说明当初 v2 被拒很可能是其它因素（当时载荷基址也错）造成的连带现象，而非 header 本身不被接受。
+**H-33 的"必须用 v4"结论作废**，后续可用 v2，镜像因此能携带 DTB 段。
+
+但要注意：`device-tree.dtb` 里的 8 份 DTB 是手机自己的厂商树（`sm8750` 出现 8 次），
+我们的 `board.dts`/`soc.dtsi` 并不在其中。v2 只提供了"能携带 DTB"的能力，
+不等于板级数据已经交付——这一点仍需真机读回验证（H-69 的检测方法有误，见下一条）。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
