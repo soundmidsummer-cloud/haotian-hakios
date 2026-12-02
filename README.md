@@ -67,6 +67,8 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 | `scripts/capture-device.sh` | 从手机重采全部证据（只读） |
 | `scripts/sync-upstream.sh` | 按 `upstream.lock` 取上游 / 检查是否移动 |
 | `scripts/build-loader.sh` | 编译 `loader.efi`（Windows + LLVM，含 MSYS 参数修正） |
+| `scripts/apply-patches.sh` | 把 `patches/` 应用到锁定版本的上游检出（`--check` / `--revert`） |
+| `patches/` | 对上游的最小改动，附理由；每个补丁名对应一个检出 |
 
 ## 先复现，再谈移植
 

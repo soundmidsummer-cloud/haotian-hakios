@@ -54,11 +54,18 @@ jobs:
       - name: Xcode and the iPhoneOS SDK
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          # the runner's selected Xcode, whatever it is named: a hard-coded /Applications/Xcode.app
+          # is not there on every image, and selecting a missing one fails the whole job
+          echo "selected: $(xcode-select -p)"
           xcodebuild -version
-          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          if ! sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null) || [ ! -d "$sdk" ]; then
+            echo "the selected Xcode has no iPhoneOS SDK; the Xcodes on this image:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
           echo "iPhoneOS SDK: $sdk"
-          test -d "$sdk" || { echo "no iPhoneOS SDK: this runner cannot build the kernel"; exit 1; }
+          echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
+          echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
       - name: Host tools (gawk llvm python@3.12 xz, as scripts/setup-macos.sh wants)
         run: |
@@ -122,6 +129,8 @@ jobs:
             echo "loader   $(cat loader.sha256)"
             echo "boards   $(grep -c 'static const struct platform platform_' build/boards/platforms.h) platform table(s)"
             grep -o 'platform_haotian' build/boards/platforms.h | head -1
+            echo "xcode    ${XCODE_VERSION}"
+            echo "sdk      iPhoneOS ${SDK_VERSION}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

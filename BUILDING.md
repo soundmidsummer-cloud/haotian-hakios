@@ -8,7 +8,9 @@
 |---|---|---|---|
 | `adb` 37.0.1 | ✅ `C:\dev\android-sdk\platform-tools` | — | 采集、`fastboot boot` |
 | `fastboot` | ✅ 同上 | — | 启动 |
-| `clang` / `lld` | ✅ `C:\Program Files\LLVM`（Windows 版） | ❌ **缺** | 编译 loader |
+| `clang` / `lld` | ✅ `C:\Program Files\LLVM`（Windows 版，loader 用它编成） | ❌ **缺** | 编译 loader |
+| `autoconf` / `automake` | — | ✅ `~/local/bin`（源码装，无 root） | 内核 `stage1` |
+| `tcsh` | — | ✅ 解包 deb 放进 `-deps/stage1/host/bin` | 内核 `stage1`（XNU 的 doconf 是 csh） |
 | `dtc` | ❌ | ✅ `/usr/bin/dtc` | 设备树 dtb↔dts |
 | `python3` | ✅ 3.13.12 | ✅ 3.12.3 | 上游工具链（要求 ≥3.12） |
 | `git` / `make` / `gcc` | ✅ | ✅ | 校验、`make check` |
@@ -16,7 +18,8 @@
 | Docker | ❌ | ❌ | 上游的 UEFI 构建镜像 |
 | iPhoneOS SDK / Darwin 工具链 | ❌ | ❌ | **编译内核** |
 
-`sudo` 在 WSL 需要密码，因此 `apt install` 无法由脚本自动完成——这是 `PORT_STATUS.md` 的 B1。
+`sudo` 在 WSL 需要密码，因此 `apt install` 无法由脚本自动完成——这是 B2 里「在 WSL 装 clang/lld」这一步需要你来做的原因。
+loader 已经不需要它了（Windows 的 LLVM 够用，`scripts/build-loader.sh`）；内核仍然需要，因为还差 iPhoneOS SDK。
 
 ## 1. 校验设备包（不需要编译任何东西）
 
@@ -28,7 +31,17 @@ python3 tools/boards.py check                          # 期望: 2 boards, 2 SoC
 python3 tools/boards.py status haotian
 ```
 
-## 2. Loader（解除 B1 后）
+## 2. 应用补丁
+
+```sh
+bash scripts/sync-upstream.sh        # 先按 upstream.lock 取到锁定版本
+bash scripts/apply-patches.sh        # patches/*.patch；--check 只验证，--revert 撤回
+```
+
+补丁名 `<检出>-NNNN-<slug>.patch` 决定它打到哪个目录（`opencore-*` → `upstream/bootloader`）。
+上游是锁定到提交的，补丁打不上说明上游语义变了，应重新读代码而不是强行打。
+
+## 3. Loader（解除 B1 后）
 
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'sudo apt install -y clang lld shellcheck'
@@ -39,7 +52,7 @@ arch/arm64/boot/build.sh          # -> arch/arm64/boot/loader.efi
 产物是 PE 格式的 EFI 应用；构建脚本会自己从现有设备包生成 `build/boards/platforms.h`，
 所以 `haotian` 必须在 `arch/arm64/boot/dts/` 里（第 1 步已经放进去了）。
 
-## 3. 内核（解除 B2 后）
+## 4. 内核（解除 B2 后）
 
 需要 **macOS + Xcode + iPhoneOS SDK**，或一台自带该 SDK 的构建机。
 Linux 上可以跑 `BUILD_CONFIG=build.config.arm64.llvm make kernel-check`（只做编译与链接检查，
@@ -59,7 +72,7 @@ bash arch/arm64/boot/build.sh          # 同一个 job 里顺手把 loader 也�
 CI 里这两个产物都会上传，并打印 SHA256 到 job summary。**别把产物当"能启动"的证据**：
 loader 仍是占位 identity（B5），内核能起来也不等于 Darwin 能起来。
 
-## 4. 启动镜像
+## 5. 启动镜像
 
 ```sh
 # 需要 loader.efi + 内核 + 设备树；opencore 负责把 EFI 目录做出来
@@ -68,7 +81,7 @@ cd upstream/opencore
 ./opencore --hakios ../kernel
 ```
 
-## 5. 上机（不写存储）
+## 6. 上机（不写存储）
 
 ```sh
 fastboot boot <image>
@@ -85,7 +98,7 @@ fastboot boot <image>
 
 **第 1 步没出现之前，`fb-base` 一律视为未验证。**
 
-## 6. 关于 `work/` 与固件
+## 7. 关于 `work/` 与固件
 
 `scripts/capture-device.sh` 写 `work/device/`，其中含厂商设备树，**不进版本库**（`.gitignore` 已排除）。
 厂商固件同理：需要时从手机 `/vendor/firmware*` 拉取，只在本机使用，不提交、不发布。
