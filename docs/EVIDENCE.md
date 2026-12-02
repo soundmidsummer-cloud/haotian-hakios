@@ -412,6 +412,82 @@ Windows 与 macOS 编出逐字节一致的 loader。
 `0xB9000000`（H-24）。工作流已改为在 job env 里声明 `LOADER_CFLAGS` 并用 `otool` 断言，
 **该修正尚未在 runner 上复验**。
 
+## H-31 内核可复现性：只差版本串里的构建时间
+
+两次 CI 构建的内核同为 20,798,432 B，sha256 不同（`f8b449a3…` / `021b81bd…`）。
+逐字节比对：**仅 26 字节不同**，全部落在版本串：
+
+```
+Darwin Kernel Version 12377.121.6: Wed Dec  2 03:41:39 UTC 2026; runner:xnu-12377-hakios/...
+Darwin Kernel Version 12377.121.6: Wed Dec  2 04:02:18 UTC 2026; runner:xnu-12377-hakios/...
+```
+
+即「除构建时间戳外可复现」。校验一个内核产物时，不该拿整体哈希比，而应比版本串之前/之后的内容。
+loader 不同：同一份源码与设备包，Windows 与 macOS 编出**逐字节相同**的 loader（`5f9224e7…`），
+默认基址与 `0xB9000000` 两种配置各验证一次。
+
+## H-32 EFI 目录齐备，`validate` 无 error
+
+装入 H-30 的内核后：
+
+```
+ok       the loader
+ok       the kernel
+ok       OpenDuet, the UEFI OpenCore boots it with
+== Validate
+  warning UEFI > PayloadBase: 0xb9000000; HakiOS's loader looks for its payload at 0xf0000000 unless it was built otherwise
+  ok      ready to boot (with the warnings above)
+```
+
+那条 warning 是预期内的：校验器拿编译期默认值比对，而本项目的 loader 确实是按 `0xB9000000` 编的（H-24）。
+
+## H-33 第一次真机启动尝试：失败在更早的阶段
+
+```sh
+opencore boot out/haotian/EFI --secs 180
+```
+
+| 项 | 值 |
+|---|---|
+| 发出时刻 | 12:12:27 |
+| 手机回到 Android | 12:13:07 |
+| **间隔** | **40 秒** |
+
+`--secs 180` 的含义是内核运行 180 秒后自行返回并重启。40 秒就回来，说明**内核没有进入那段计时**，
+失败发生在 OpenDuet 或 loader 阶段。这是一条明确的阴性证据，不是"看起来像成功了"。
+
+此前还试过驻留 loader 路径（`opencore run`），它在 USB 上等不到 loader：
+
+```
+The loader did not come up on USB: this UEFI may not give it a USB device (--via logdump, root in Android).
+```
+
+手机每次都自行回到 Android，未留下不良状态。
+
+**尚未确定**的是失败的确切位置：OpenDuet 未启动？内存图/载荷落位被拒？loader 起来后崩溃？
+这需要屏幕——OpenDuet 用条纹颜色标示进度（白=已启动、蓝=MMU 开、绿=载荷就位），
+这正是为没有串口的手机设计的诊断手段（`xnu-opencore` Documentation）。
+
+## H-34 本机没有 `logdump` 分区，日志通道不可用
+
+```sh
+adb shell "ls /dev/block/by-name/ | grep -iE 'log|dump'"
+# logfs  rawdump  xbl_ramdump_a  xbl_ramdump_b  xbl_sc_logs
+```
+
+`opencore log`：
+
+```
+cat: /dev/block/by-name/logdump: No such file or directory
+```
+
+loader 的 `LOG_PARTITION` 硬编码为 `u"logdump"`（`arch/arm64/boot/src/conventions.h:28`，无 `#ifndef` 保护），
+opencore 的 `fetch_logdump` 同样写死该名字（`Platform/OpenCore/OpenCoreBoot.py:304`）。
+上游 README 写明：没有该分区的手机**日志只留在 RAM**，重启即失。
+
+若要改用本机的 `logfs`，需同时改内核侧与 opencore 侧，且 loader 是从分区**第一块原样写**、
+会覆盖厂商日志——这是取舍，不是纯技术问题，故未擅自更改。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

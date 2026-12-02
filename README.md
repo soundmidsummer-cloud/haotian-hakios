@@ -14,7 +14,8 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 
 ## 现在到哪一步了
 
-**还不能启动。** 已完成的是一件更基础的事：把「这台具体手机的硬件事实」变成可复查、可校验、不靠记忆的数据。
+**还不能启动。** 内核和 loader 都已经编出来、EFI 目录校验无 error，但 3 次真机 `fastboot boot` 都没进到内核。
+已完成的是一件更基础的事：把「这台具体手机的硬件事实」变成可复查、可校验、不靠记忆的数据。
 
 | 已做到 | 怎么证明 |
 |---|---|
@@ -23,11 +24,12 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 设备包 `board.dts` + `soc.dtsi`，通过内核自身校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
 | 设备包与真机设备树**逐值对照** | **29 项一致，0 项错误**，1 项有意差异（见下） |
 | 上游 4 个仓库版本锁定并在线校验 | [`upstream.lock`](upstream.lock)，`scripts/sync-upstream.sh --check` |
-| loader 编译出真实产物 | `loader.efi` 87,040 B，PE32+/aarch64/subsystem 10，可复现（H-21/H-24） |
-| 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，校验只剩「缺内核」 |
-| 内核构建推进到 `stage1: done`，板级已进内核 | `2 boards (haotian, qemu-virt)`，停在 `iPhoneOS16.5.sdk`（H-25） |
-| macOS CI 用于产出内核 | `.github/workflows/kernel-macos.yml`（`macos-14`，Xcode 自带 iPhoneOS SDK） |
-| 发现并绕开五个上游/环境陷阱 | 见下方「实证发现」 |
+| loader 编译出真实产物，且跨平台逐字节一致 | `loader.efi` 87,040 B，Windows 与 macOS 编出同一 SHA256（H-21/H-24/H-30） |
+| **内核二进制**（本项目第一个可上机产物） | `Mach-O 64-bit executable arm64`，20,798,432 B，`linked with apple's tools`（H-30） |
+| 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，`validate` **无 error**（H-32） |
+| macOS CI 产出内核与 loader | `.github/workflows/kernel-macos.yml`（`macos-15`，Xcode 16.4 + iPhoneOS18.5.sdk） |
+| **真机启动尝试** | **失败**：`--secs 180` 时 40 秒即返回，说明内核未接管，卡在 OpenDuet/loader（H-33） |
+| 发现并绕开七个上游/环境陷阱 | 见下方「实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -57,6 +59,14 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 **5. `0xF0000000` 这个默认 payload 地址在本机被占用。** 它落在 `trust_ui_vm_region`
 （`0xF3800000` + `0x50_00000`）里。按 `/proc/iomem` 的"System RAM 减去 reserved"重算，选了
 `0xB9000000`（134 MiB 空闲块内），并且必须在 loader 编译期与 config.plist 两处同时改（H-24）。
+
+**6. `macos-14` 在本仓库直接不可用。** 第一次跑内核流水线，任务在**零步骤**下被 cancelled，注解写着
+`The configuration 'macos-14-arm64-us-default' is not supported`。用一次性探针实测五个标签后改用
+`macos-15`（arm64 / Xcode 16.4 / iPhoneOS18.5.sdk），见 H-27。
+
+**7. `setup-macos.sh` 的检查清单不完整。** 它查 `gawk llvm python@3.12 xz`，但 `stage1.sh` 还要
+`autoreconf` 和 `automake`；而 `ld64.lld` 也不在 `llvm` 的 bin 里、要另装 `lld`。
+两个缺口都是靠跑一次 CI 才暴露的，见 H-28。
 
 ## 目录
 
