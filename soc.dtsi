@@ -13,13 +13,15 @@
 	// clock drivers for the SoC (gcc-sm8750.c, dispcc-sm8750.c).
 	clocks {
 		gcc = <0x00100000>;             // clock-controller@100000 (qcom,sm8750-gcc)
-		// The three below are left unset on purpose: the only candidates found so far contradict each other
-		// (/soc/qcom,gdsc@af09000 says the MDSS GDSC is at dispcc+0x9000; a third-party SM8750 port uses
-		// 0x1004). Nothing is written to a clock register on this phone until they are checked.
-		// gcc-disp-ahb-cbcr = <0x...>; // TO FILL IN: gcc_disp_ahb_clk: its .halt_reg
-		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,sm8750-dispcc)
-		// dispcc-mdss-gdscr = <0x...>; // TO FILL IN: the display block's power switch (disp_cc_mdss_core_gdsc)
-		// dispcc-mdss-ahb-cbcr = <0x...>; // TO FILL IN: disp_cc_mdss_ahb_clk
+		// These three were held back because the only candidates contradicted each other. Linux's own clock
+		// drivers for the SoC settle it: dispcc-sm8750.c has mdss_gdsc.gdscr = 0x9000 and
+		// disp_cc_mdss_ahb_clk.halt_reg = 0x80b0; gcc-sm8750.c lists 0x27004 as GCC_DISP_AHB_CLK's CBCR.
+		// The first also matches this phone's tree (gdsc@af09000 with dispcc at 0xaf00000), which is why the
+		// third-party port's 0x1004 is taken as wrong -- it belongs to another SoC. docs/EVIDENCE.md, H-65.
+		gcc-disp-ahb-cbcr = <0x00027004>;   // gcc_disp_ahb_clk: its .halt_reg
+		dispcc = <0x0af00000>;              // clock-controller@af00000 (qcom,sm8750-dispcc)
+		dispcc-mdss-gdscr = <0x00009000>;   // the display block's power switch (disp_cc_mdss_core_gdsc)
+		dispcc-mdss-ahb-cbcr = <0x000080b0>; // disp_cc_mdss_ahb_clk
 	};
 
 	display {
