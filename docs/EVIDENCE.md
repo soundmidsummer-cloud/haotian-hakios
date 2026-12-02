@@ -1005,6 +1005,31 @@ H-49 曾把手机挂住归因于"改写 `rawdump` 分区可能导致写阻塞"�
 那次 `rawdump` 改动虽然已回退，但当时的因果判断是错的，在此更正。教训是：
 **"改了 A，随后出现 B"不等于 A 导致 B**，当时代码里还同时有载荷基址错误这个更强的解释。
 
+## H-57 事件泵：事件环的条目布局与"软重连"
+
+要读事件环，必须先确定每个条目多长、字段在哪。这一点没有凭印象写，取自 U-Boot 的
+`drivers/usb/dwc3/core.h`：`struct dwc3_event_depevt` 与 `struct dwc3_event_devt` **都是 32 位且
+`__packed`**——也就是说**每个事件条目都是 4 字节**，用最低位区分种类：
+
+| bit0 | 种类 | 字段 |
+|---|---|---|
+| 1 | 端点事件 | `endpoint_number[5:1]`、`endpoint_event[9:6]`、`status[15:12]`、`parameters[31:16]` |
+| 0 | 设备事件 | `device_event[7:1]`、`type[11:8]`、`event_info[24:16]` |
+
+（`GEVNTCOUNT` 的低两位无效，读写按 `& 0xfffc`；写入 N 表示从硬件计数里减去 N。）
+
+**做法**（`Platform/OpenDuet/DuetUsbEvents.c`）：
+
+1. `usb_events_drain()` 按 4 字节遍历，记录设备事件与端点事件各自的个数、以及各自最后一个的解析值
+2. `usb_reconnect()`：把 `DCTL.RUN_STOP` 拉低 200 ms 再拉起，做一次电气意义上的拔插——
+   控制器被接管时已经连着，主机不会再发 RESET，只有重连才会
+3. `usb_events_poll(1500)` 轮询 1.5 秒
+
+**仍然不发布协议**，所以行为与之前一致。屏幕新增五行：`DEV EVENTS`、`DEP EVENTS`、`LAST DEV`、
+`LAST DEP`、`LAST RAW`。它们能回答两个问题：事件环到底动没动，以及主机在枚举时发了什么。
+
+QEMU 回归通过（QEMU 无 dwc3 节点，这条路不会被走到；内核仍能到达）。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
