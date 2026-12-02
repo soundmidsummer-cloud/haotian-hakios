@@ -1,0 +1,27 @@
+# One-shot: put docs/.evidence-h83-h85.md into docs/EVIDENCE.md, then this file and the script
+# are deleted in the next commit.  Kept out of the PR's history by being deleted before the merge.
+name: evidence-insert
+
+on:
+  push:
+    branches: [haotian/evidence-h83-h85]
+
+permissions:
+  contents: write
+
+jobs:
+  insert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: insert
+        run: python3 .github/evidence-insert.py
+      - name: commit
+        run: |
+          git config user.name "evidence-insert"
+          git config user.email "evidence-insert@users.noreply.github.com"
+          git add docs/EVIDENCE.md
+          git diff --cached --quiet && exit 0
+          git commit -m "docs(EVIDENCE): H-83..H-85（数据卷写满、zap 固件、AIR 库）"
+          git push
