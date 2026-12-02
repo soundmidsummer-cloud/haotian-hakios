@@ -1429,6 +1429,34 @@ popcount(small_cores) 拆分 Aff0/Aff2 的做法与真机一致；原 `core << c
 **调试手段备注**：`LOG HELD 30s` 是临时加的停留，否则整屏输出不到一秒就被覆盖、
 只能靠录像事后挑帧。验证完应移除。
 
+## H-82 内核首次跑到 panic：Darwin 已进入 I/O Kit 初始化
+
+2026-12-02 17:38 前后屏幕实拍（两张）。可读出的骨架：
+
+```
+Darwin Kernel Version 12377.121.11 ...
+zone_init / PMM ...
+MAC framework successfully initialized
+AppleACPICPU ...
+IOPlatformExpert ...
+...
+panic(cpu 0 caller 0xfffffff0077b0d1c)
+Kernel Extensions in backtrace
+  lr: 0xfffffff007...  fp: 0xfffffff007...   (数十组)
+  x0..x28 / fp / lr / sp / pc / cpsr 全量转储
+System Thread crash 39/4111
+```
+
+**意义**：内核不只是被装载，而是完成了内存管理、MAC 框架、ACPICPU、IOPlatformExpert
+等初始化，随后在某个子系统里主动 panic。这是本项目第一次拿到内核侧的确定性观测点。
+
+**当时读不全的原因**：字形表只到 `Z`，`=` `[` `]` `_` 全退化成 `?`，键值对与标识符断裂。
+已在 `draw_char` 中补上这些字形并把索引上限扩到 `'_'`（17:39 的构型）。
+
+**日志落盘不可行**：loader 没有文件系统能力（`SimpleFileSystem` 无引用），`klog` 只是内存
+缓冲区（`CTX_LOG_PA` / `CTX_LOG_LEN`），Android 重启后即丢失。因此内核日志的读取仍依赖屏幕，
+或改为把 `klog` 以十六进制打印（字形表对 0-9A-F 完整，必然可读），再离线还原。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
