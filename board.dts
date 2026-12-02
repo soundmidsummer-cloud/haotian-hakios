@@ -58,9 +58,12 @@
 	// ("display W x H at ADDRESS"); the firmware's GOP framebuffer is taken from
 	// /reserved-memory/splash_region (0xFC800000, 0x2B00000 -- 1440x3200 at 4 bytes is 18.4 MB of it),
 	// and opencore's own reading of the phone reports the same address (docs/EVIDENCE.md, H-13).
-	// NOT yet confirmed by a loader run: the first `./bench log` or `opencore boot` must print that same
-	// address, and the value is corrected here if it does not.
+	// The loader matches a board profile by this address (loader.c: platforms[i]->fb_base == SCREEN.base).
+	// A mismatch is silent and total: PLAT stays platform_qemu_virt, so every value below -- io_base, the
+	// GIC offsets, the clock offsets -- is the QEMU one, not this phone's. Read off the phone's own screen
+	// as FB BASE 0xFC300000 (EVIDENCE.md H-74); the splash_region figure 0xFC800000 was a derivation and
+	// was wrong by 5 MiB.
 	loader {
-		fb-base = <0xFC800000>;
+		fb-base = <0xFC300000>;
 	};
 };

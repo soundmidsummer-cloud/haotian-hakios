@@ -1303,6 +1303,39 @@ device trees: 8 (3.9 MiB)
 我们的 `board.dts`/`soc.dtsi` 并不在其中。v2 只提供了"能携带 DTB"的能力，
 不等于板级数据已经交付——这一点仍需真机读回验证（H-69 的检测方法有误，见下一条）。
 
+## H-77 loader 不显示：确定的事实与排除项（2026-12-02 一轮实测）
+
+**已实测确定：**
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| 屏幕尺寸 | 1440 x 3200 | 真机 `FB W H` |
+| `stride` | 1440（像素；OpenDuet 内部乘 bpp/8） | 真机 `FB STRIDE` |
+| `bpp` | 32 | 真机 `FB BPP` |
+| 配置 framebuffer | `0xFC800000`，能显示 | 黑屏/有画面对照 |
+| `gop.mode->fb_base` | **`0xFC800000`，与配置一致** | 真机 `GOP FBBASE` |
+
+**排除项（每条都实测否掉，别再重复）：**
+
+- 「生成器覆盖手写值」：是本轮真问题（`board.dts` 每次重建被重新生成），但**不是**不显示的原因
+- 「stride 错」：`0x1680`=5760 与 `0x5A0`=1440 都见过，屏幕表现不变
+- 「v2 header 导致」：`opencore build` 每次重置 `HeaderVersion`，当前一直 v4
+- 「`PLAT` 提前读取崩溃」：那是 `print` 位置错，改了位置仍无输出
+- 「GOP 报错地址」：`GOP FBBASE` 实测为 `0xFC800000`，与配置一致，此说作废
+
+**唯一站得住的对照：**
+
+- loader 入口第一句 `print("L")` → 屏幕**无 `L`**
+- 同一时期，loader 代码触发的异常被 `OPENDUET STOPPED: A FAULT` **打到了屏幕上**
+
+即：异常处理器能画，`print()` 走 `ST->con_out->output_string` → `con_output_string` → `putc_` 却画不出。
+两条路径中间有状态差异，这是下一步的入口。
+
+**数据源修正（已生效）：**
+- `display.json` 原为 1080x2400，改为 **1440x3200**
+- `PAYLOAD_BASE` 常量 0xF0000000 → **0xB9000000**（原值落在 `trust_ui_vm_region`）
+- 注意：`opencore build` 会重新生成 `EFI/OC/DeviceTree/board.dts` 与 `config.plist`，手工改产物会被覆盖
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
