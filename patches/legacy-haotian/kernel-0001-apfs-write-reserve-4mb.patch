@@ -1,0 +1,155 @@
+From 7be58d3208ae70c2a6ed6c671786a4b01789cf87 Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Wed, 2 Dec 2026 20:06:37 +0800
+Subject: [PATCH] =?UTF-8?q?apfs:=20=E5=86=99=E9=97=A8=E6=A7=9B=E4=BB=8E=20?=
+ =?UTF-8?q?64=20MB=20=E9=99=8D=E5=88=B0=204=20MB=EF=BC=8Cstatfs=20?=
+ =?UTF-8?q?=E4=B8=8A=E6=8A=A5=E5=90=8C=E4=B8=80=E5=8F=AF=E5=86=99=E4=BD=99?=
+ =?UTF-8?q?=E9=87=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+数据卷剩 61 MB 时，连 5 字节的 write(2) 都返回 ENOSPC：门槛是
+`free < resid/bs + APFS_WSPARE_BLOCKS`，而 APFS_WSPARE_BLOCKS 是 16384 块
+（64 MB）。同一道门也解释了 pb26 迁移报 "database or disk is full" 与
+resolv.conf 写失败——statfs 报 61 MB、写却全拒。
+
+预留只需覆盖"已接受但尚未 pageout 的页"与随后几次提交的元数据：降到 1024 块
+（4 MB），调用自身字节数改向上取整；apfs_container_space 从上报值里扣掉同一
+预留，避免调用方按 statfs 规划、写到预留区才被拒；apfs_wtx_free_blocks 加
+NULL 守卫（数据卷未接管时会传空）。
+
+另在 wsp_load 末尾加一行挂载诊断：容器块数、spaceman 空闲总数、各 chunk-info
+分块空闲之和。真机上三者一致（866872/866872），可据此区分"容器真满"与
+"总数漂移"。
+
+验证：主机 apfs-tool 上写 100 块→删→空闲精确回复；真机清理数据卷后
+`df` 报 3.37 GB 可用、tzinit 不再 panic。
+---
+ xnu/files/bsd/miscfs/apfs/apfs.h               | 12 ++++++++++++
+ xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc |  9 ++++++++-
+ xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc | 14 ++++++++------
+ xnu/files/bsd/miscfs/apfs/apfs_wops.inc        |  2 +-
+ xnu/files/bsd/miscfs/apfs/apfs_wspace.inc      | 16 ++++++++++++++++
+ 5 files changed, 45 insertions(+), 8 deletions(-)
+
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs.h b/xnu/files/bsd/miscfs/apfs/apfs.h
+index 51ff56f..532cb96 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs.h
+@@ -48,6 +48,18 @@ struct apfs_wmount;
+ 
+ #define APFS_SYNTH_MAX     64
+ #define APFS_SYNTH_NAMELEN 96
++/*
++ * Blocks a write must leave free besides its own bytes (apfs_vnop_write, and subtracted from
++ * what statfs reports so that a caller is not told of space a write would be refused): the
++ * pages a write accepts get their blocks only when they go out (vnop_blockmap), and a pageout
++ * that finds none loses them.  The bytes of the call itself are counted there; this covers
++ * what earlier calls left dirty, plus the metadata of the commits still to come -- the engine
++ * keeps a reserve of its own (WOP_RESERVE) for one operation.  4 MB is some dozens of 64 KB
++ * clusters, and small enough that a volume with room left can be written to near its end,
++ * which is where an iPhone's data volume spends its life.
++ */
++#define APFS_WSPARE_BLOCKS 1024
++
+ /*
+  * Object ids from here up are synthetic: the last few of the 60 bits an id has.  (Not
+  * 0x0FFFFFFF00000000: the iOS root volume numbers its own objects from there.)
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
+index 4135059..77d532f 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops_sync.inc
+@@ -34,9 +34,16 @@ apfs_container_space(struct apfs_mount *am, uint64_t *total_bytes, uint64_t *ava
+ 	data = apfs_data_mount;
+ 	if (data != NULL) {
+ 		uint64_t bs = data->am_nx.block_size;
++		uint64_t blocks = apfs_wtx_free_blocks(apfs_wtx_of(data));
+ 
++		/*
++		 * What a write can still use, not what the container has: the write path keeps
++		 * APFS_WSPARE_BLOCKS back for pages already accepted, and a caller told of that
++		 * space only to be refused for it (SQLite reads this to decide it has room, then
++		 * reports a full disk when the write fails) is worse off than one told the truth.
++		 */
+ 		*total_bytes = ufs_darwin_bytes + data->am_nx.block_count * bs;
+-		*avail_bytes = apfs_wtx_free_blocks(apfs_wtx_of(data)) * bs;
++		*avail_bytes = (blocks > APFS_WSPARE_BLOCKS ? blocks - APFS_WSPARE_BLOCKS : 0) * bs;
+ 	}
+ 	lck_mtx_unlock(&apfs_pool_lock);
+ 	if (data == NULL) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+index 579d425..223088b 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+@@ -17,11 +17,6 @@
+ #include "apfs_write.h"
+ 
+ #define APFS_XATTR_MAX              (1024 * 1024)      /* the longest attribute set through here */
+-/*
+- * Blocks a write leaves free for pages already accepted: those get their blocks only when
+- * they go out (vnop_blockmap), and a pageout that finds no space loses them.
+- */
+-#define APFS_WSPARE_BLOCKS          16384
+ /* APFS's own fsctls that iOS 26 sends to a local apfs volume (ramfs_fsctl.inc has the callers) */
+ #define APFS_IOC_MAINTAIN_DIR_STATS _IOW('J', 2, uint64_t)
+ #define APFS_IOC_MARK_PURGEABLE     _IOWR('J', 68, uint64_t)
+@@ -157,7 +152,14 @@ apfs_vnop_write(struct vnop_write_args *ap)
+ 		goto out;
+ 	}
+ 	size = MAX(old, end);
+-	if (apfs_wtx_free_blocks(w) < (uint64_t)resid / am->am_nx.block_size + APFS_WSPARE_BLOCKS) {
++	/*
++	 * What this call needs free: the blocks for its own bytes, and the spare for what earlier
++	 * calls left dirty (APFS_WSPARE_BLOCKS); the engine's own reserve is already off the count
++	 * apfs_wtx_free_blocks returns.  Both are needed before a byte is accepted into the page
++	 * cache, since the blocks come only at pageout, where a refusal loses the data.
++	 */
++	if (apfs_wtx_free_blocks(w) < ((uint64_t)resid + am->am_nx.block_size - 1) / am->am_nx.block_size +
++	    APFS_WSPARE_BLOCKS) {
+ 		error = ENOSPC;
+ 		goto out;
+ 	}
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wops.inc b/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
+index 3056e1f..d566334 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wops.inc
+@@ -55,7 +55,7 @@ apfs_wtx_dirty_blocks(const struct apfs_wtx *w)
+ uint64_t
+ apfs_wtx_free_blocks(const struct apfs_wtx *w)
+ {
+-	return w->sp.free_count > WOP_RESERVE ? w->sp.free_count - WOP_RESERVE : 0;
++	return w != NULL && w->sp.free_count > WOP_RESERVE ? w->sp.free_count - WOP_RESERVE : 0;
+ }
+ 
+ void
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
+index a55ded2..996d66a 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
+@@ -245,6 +245,22 @@ wsp_load(struct apfs_wtx *w)
+ 		}
+ 		error = wsp_read(w, sp->ip_bm_base + slot, sp->ip_bm, false);
+ 	}
++	/*
++	 * What the spaceman's own total says against what its chunk-info blocks say.  The two are
++	 * written together at every commit, so they should agree; the total is what the writable
++	 * volume's checks go by, and the chunk-info blocks are what an allocation follows.  One
++	 * line at mount tells a full container from a total that has drifted.
++	 */
++	{
++		uint64_t sum = 0;
++
++		for (uint64_t i = 0; i < sp->chunk_count; i++) {
++			sum += sp->chunks[i].free;
++		}
++		apfs_log("write: %llu blocks in the container, %llu free in the spaceman, %llu across its %llu chunk-info entries\n",
++		    (unsigned long long)sp->block_count, (unsigned long long)sp->free_count,
++		    (unsigned long long)sum, (unsigned long long)sp->chunk_count);
++	}
+ out:
+ 	if (cpm != NULL) {
+ 		apfs_free(cpm, w->bs);
+-- 
+2.55.0.windows.3
+
