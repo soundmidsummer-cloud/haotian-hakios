@@ -22,6 +22,7 @@ SoC：Qualcomm SM8750（Snapdragon 8 Elite）｜GPU：Adreno 830｜16 GB / 512 G
 | loader 编译出真实产物 | `loader.efi` 87,040 B，PE32+/aarch64/subsystem 10，可复现（H-21/H-24） |
 | 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，校验只剩「缺内核」 |
 | 内核构建推进到 `stage1: done`，板级已进内核 | `2 boards (haotian, qemu-virt)`，停在 `iPhoneOS16.5.sdk`（H-25） |
+| macOS CI 用于产出内核 | `.github/workflows/kernel-macos.yml`（`macos-14`，Xcode 自带 iPhoneOS SDK） |
 | 发现并绕开五个上游/环境陷阱 | 见下方「实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)

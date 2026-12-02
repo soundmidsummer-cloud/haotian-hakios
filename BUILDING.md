@@ -45,12 +45,19 @@ arch/arm64/boot/build.sh          # -> arch/arm64/boot/loader.efi
 Linux 上可以跑 `BUILD_CONFIG=build.config.arm64.llvm make kernel-check`（只做编译与链接检查，
 产物不是能上机的镜像）。
 
+**推荐走 CI**：`.github/workflows/kernel-macos.yml` 在 `macos-14`（Apple silicon）上跑，Xcode 自带
+iPhoneOS SDK，产物直接上传为 artifact。
+
 ```sh
-# macOS
-scripts/setup-macos.sh --check
-kernel/build.sh
-# 产物: BUILD/obj/mach.development.bcm2837
+# 本地 macOS
+bash scripts/setup-macos.sh --check     # 查 Xcode 的 iPhoneOS SDK、gawk llvm python@3.12 xz
+bash kernel/build.sh -j$(sysctl -n hw.logicalcpu)
+# 产物: ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
+bash arch/arm64/boot/build.sh          # 同一个 job 里顺手把 loader 也建出来
 ```
+
+CI 里这两个产物都会上传，并打印 SHA256 到 job summary。**别把产物当"能启动"的证据**：
+loader 仍是占位 identity（B5），内核能起来也不等于 Darwin 能起来。
 
 ## 4. 启动镜像
 

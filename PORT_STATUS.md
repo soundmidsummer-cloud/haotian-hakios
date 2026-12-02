@@ -31,8 +31,9 @@
 | 上游版本锁定 | 已完成验收 | `upstream.lock`，V-02 |
 | 设备包 `board.dts` + `soc.dtsi` | 已完成验收 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
 | 设备包 vs 真机树逐值对照 | 已完成验收 | V-01：29 项一致、1 项有意差异、0 项错误 |
-| 上游同步机制 | 已实现 | `scripts/sync-upstream.sh`，未在 CI 实跑 |
-| CI（设备包校验） | 已实现 | `.github/workflows/check.yml`，未推送、未实跑 |
+| 上游同步机制 | 已实现 | `scripts/sync-upstream.sh`，`--check` 实跑退出 0 |
+| CI（设备包校验） | 已实现 | `.github/workflows/check.yml`，三条命令已在本机按 CI 的调用方式实测通过；未推送、未在 Actions 实跑 |
+| CI（macOS 内核构建） | 已实现 | `.github/workflows/kernel-macos.yml`，YAML 已解析校验；未推送、**未在 runner 实跑** |
 
 ## 2. 启动链
 

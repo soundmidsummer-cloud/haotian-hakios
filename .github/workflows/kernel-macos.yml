@@ -1,0 +1,137 @@
+# The kernel, built where it can be: a macOS runner, whose Xcode carries the iPhoneOS SDK that
+# Linux and Windows do not have (Documentation/building.md; PORT_STATUS.md B2).
+#
+# This is the only job that produces something that can boot. The package checks in check.yml need no
+# toolchain and run on every push; this one is heavier, so it runs when the package or the pin changes,
+# and on demand.
+name: kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, haotian-dev]
+    paths:
+      - 'board.dts'
+      - 'soc.dtsi'
+      - 'upstream.lock'
+      - '.github/workflows/kernel-macos.yml'
+  pull_request:
+    paths:
+      - 'board.dts'
+      - 'soc.dtsi'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the same pin as upstream.lock and check.yml; a name that does not resolve is a bug (EVIDENCE.md V-02)
+  KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
+  KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  # macos-14 is Apple silicon: an arm64 kernel built natively, not cross-compiled
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  kernel:
+    name: kernel + loader (macOS, Xcode)
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: kernel
+
+      - name: Xcode and the iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "iPhoneOS SDK: $sdk"
+          test -d "$sdk" || { echo "no iPhoneOS SDK: this runner cannot build the kernel"; exit 1; }
+
+      - name: Host tools (gawk llvm python@3.12 xz, as scripts/setup-macos.sh wants)
+        run: |
+          set -euo pipefail
+          brew install gawk llvm python@3.12 xz
+          # ld64.lld and lld-link are not on PATH until Homebrew's llvm bin is
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+
+      - name: The package, as the build will read it
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 tools/device.py add --from "$GITHUB_WORKSPACE/phone"
+          python3 tools/boards.py check
+          python3 tools/boards.py status haotian || true
+
+      - name: setup-macos.sh --check
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # a fresh shell has the PATH written to GITHUB_PATH above
+          bash scripts/setup-macos.sh --check
+
+      - name: Kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash kernel/build.sh -j"$(sysctl -n hw.logicalcpu)"
+
+      - name: The kernel is what the loader will be handed
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          K="$PWD/../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
+          test -f "$K" || { echo "no kernel at $K"; exit 1; }
+          # a Mach-O 64-bit arm64 executable, not a bundle or a stub
+          file "$K"
+          file "$K" | grep -q 'Mach-O 64-bit' || { echo "not a Mach-O: $K"; exit 1; }
+          ls -l "$K"
+          shasum -a 256 "$K" | tee kernel.sha256
+
+      - name: Loader
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # the loader is built for every board the checkout knows, haotian among them
+          bash arch/arm64/boot/build.sh
+          test -f arch/arm64/boot/loader.efi
+          shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
+
+      - name: What this build knows
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          {
+            echo "### haotian kernel build"
+            echo
+            echo '```'
+            echo "kernel   $(cat kernel.sha256)"
+            echo "loader   $(cat loader.sha256)"
+            echo "boards   $(grep -c 'static const struct platform platform_' build/boards/platforms.h) platform table(s)"
+            grep -o 'platform_haotian' build/boards/platforms.h | head -1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-kernel-${{ github.sha }}
+          path: |
+            xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
+            kernel/arch/arm64/boot/loader.efi
+            kernel/kernel.sha256
+            kernel/loader.sha256
+          if-no-files-found: error
+          retention-days: 14
