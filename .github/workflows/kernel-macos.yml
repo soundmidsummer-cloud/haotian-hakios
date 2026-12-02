@@ -139,10 +139,12 @@ jobs:
           # the loader is built for every board the checkout knows, haotian among them
           bash arch/arm64/boot/build.sh
           test -f arch/arm64/boot/loader.efi
-          # the base is a compile-time immediate, not a string: check it is the one this phone needs
-          if ! otool -tv arch/arm64/boot/loader.efi | grep -q 'movk.*0xb900'; then
-            echo 'the loader was not built with PAYLOAD_BASE=0xB9000000; its moves are:'
-            otool -tv arch/arm64/boot/loader.efi | grep -i movk | head -20
+          # llvm-objdump, not otool: the loader is PE/COFF, and otool reads Mach-O only (it printed
+          # nothing and failed the step). The base is a compile-time immediate, not a string.
+          echo "loader sha256: $(shasum -a 256 arch/arm64/boot/loader.efi | cut -d' ' -f1)"
+          if ! llvm-objdump -d arch/arm64/boot/loader.efi | grep -q 'movk.*0xb900'; then
+            echo 'the loader was not built with PAYLOAD_BASE=0xB9000000; its movk lines are:'
+            llvm-objdump -d arch/arm64/boot/loader.efi | grep -i 'movk' | head -20
             exit 1
           fi
           shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
