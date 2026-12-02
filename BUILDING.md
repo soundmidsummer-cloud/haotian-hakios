@@ -102,3 +102,27 @@ fastboot boot <image>
 
 `scripts/capture-device.sh` 写 `work/device/`，其中含厂商设备树，**不进版本库**（`.gitignore` 已排除）。
 厂商固件同理：需要时从手机 `/vendor/firmware*` 拉取，只在本机使用，不提交、不发布。
+
+## 8. 两个必须自备的构建输入
+
+GPU 服务与 Metal 各自要一个文件才能工作。两个都不在仓库里，也都不属于设备树：少了它们，内核照常启动、
+桌面永远不出现，构建日志一句提示都没有（H-84/H-85）。
+
+| 文件 | 从哪来 | 放哪 | 缺了会怎样 |
+|---|---|---|---|
+| `gen80000_zap.mbn` | 手机 `/odm/firmware/`，12,088 字节，sha256 `e8890669…` | 启动卷 `fw/`（主线 `fw-gpu/`） | `adreno8: 18: FAILED`，不注册 `AnnibaleGPU`，只报 `no AnnibaleGPU service` |
+| `libannibaleair.dylib` | `tools/mk-mesa.sh` 的 arm64e 产物，安装名 `/annibale/lib/libannibaleair.dylib` | 启动卷 `lib/`（主线 `/annibale/lib/`） | Metal 无编译器，只报 `no compiler library` |
+
+自检：
+
+```sh
+# zap：ELF32、字节数与哈希
+file gen80000_zap.mbn && sha256sum gen80000_zap.mbn
+
+# AIR：arm64e 与安装名
+lipo -archs libannibaleair.dylib          # 期望: arm64e
+otool -D  libannibaleair.dylib            # 期望: /annibale/lib/libannibaleair.dylib
+```
+
+旧血缘的 `userland/build.sh` 已把这两条检查写成硬失败（`patches/legacy-haotian/kernel-0002`）；
+新主线请把同样的检查放在打包之前，不要依赖“有就拷、没有就跳过”。
