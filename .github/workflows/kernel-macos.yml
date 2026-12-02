@@ -70,12 +70,26 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (gawk llvm python@3.12 xz, as scripts/setup-macos.sh wants)
+      - name: Host tools (gawk llvm lld python@3.12 xz, as scripts/setup-macos.sh wants)
         run: |
           set -euo pipefail
-          brew install gawk llvm python@3.12 xz
-          # ld64.lld and lld-link are not on PATH until Homebrew's llvm bin is
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          # lld as well as llvm: ld64.lld and lld-link are what setup-macos.sh checks for, and they are
+          # not always in the llvm formula's bin
+          brew install gawk llvm lld python@3.12 xz
+          llvm_bin="$(brew --prefix llvm)/bin"
+          lld_bin="$(brew --prefix lld)/bin"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+          echo "$lld_bin" >> "$GITHUB_PATH"
+          export PATH="$llvm_bin:$lld_bin:$PATH"
+          # a precondition, not a guess: say what is there when one is missing
+          for tool in ld64.lld lld-link; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool; lld binaries present:" >&2
+              ls -1 "$llvm_bin" "$lld_bin" 2>/dev/null | grep -i lld || echo "  (none)" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v "$tool")"
+          done
           echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
 
       - name: The package, as the build will read it
