@@ -28,3 +28,6 @@
 *.dmg
 *.apfs
 identity.bin
+
+# project memory / agent state (not part of the port)
+/.workbuddy/
