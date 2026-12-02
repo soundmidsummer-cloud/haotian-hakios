@@ -973,6 +973,38 @@ USB 又不可用，就进入 `for (;;) { wdt_pet(); stall }` 的**永久保持**
 2. QEMU 重跑，`no payload at f0000000` 消失，载荷被找到并 `jumping to c154e4a8`，
    内核日志出现
 
+## H-55 真机：DWC3 设备模式在 OpenDuet 下初始化成功
+
+修掉复位超时（H-54）后，真机屏幕输出：
+
+```
+USB: DWC3 INIT OK
+STAGE 0x0000000000000007
+DSTS  0x000000000092002C
+DCTL  0x0000000090F00000
+GCTL  0x00000000000102005
+DEVTEN 0x000000000000000E
+```
+
+| 项 | 解读 |
+|---|---|
+| `DCTL 0x90F00000` | bit31 `RUN_STOP=1` 已运行；**bit30 `CSFTRST=0`** —— 20 ms 的等待让它退出了复位 |
+| `DSTS 0x0092002C` | `speed=4`（SuperSpeed）、`DEVCTRLHLT=0` 未被中止、`COREIDLE=1` 在等事件 |
+| `DEVTEN 0x0E` | 恰好是代码写入的 disconnect / connect-done / usb-reset 三位；ABL 留下的是 `0x1277`，说明写入生效 |
+| `STAGE 7` | 端点 0 的 `DEPCFG` 命令被接收（否则会停在 6） |
+
+**含义**：软复位、事件环、设备事件、`RUN_STOP`、端点 0 配置，这五步在这颗 SM8750 上都成立。
+USB 设备驱动的底座已经通了，剩下的是枚举与控制传输。
+
+## H-56 更正：之前几次"挂住"的归因是错的
+
+H-49 曾把手机挂住归因于"改写 `rawdump` 分区可能导致写阻塞"。H-54 找到了真正原因——
+`scripts/build-loader.sh` 没传 `LOADER_CFLAGS`，loader 用默认的 `0xF0000000` 找载荷，
+找不到就退回 USB 恢复通道，而 USB 不可用，于是 `for (;;) { wdt_pet(); stall }` 永久保持。
+
+那次 `rawdump` 改动虽然已回退，但当时的因果判断是错的，在此更正。教训是：
+**"改了 A，随后出现 B"不等于 A 导致 B**，当时代码里还同时有载荷基址错误这个更强的解释。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
