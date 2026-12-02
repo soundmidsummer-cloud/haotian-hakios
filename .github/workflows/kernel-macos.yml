@@ -70,19 +70,20 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (gawk llvm lld python@3.12 xz, as scripts/setup-macos.sh wants)
+      - name: Host tools (as scripts/setup-macos.sh wants, plus what stage1.sh needs)
         run: |
           set -euo pipefail
-          # lld as well as llvm: ld64.lld and lld-link are what setup-macos.sh checks for, and they are
-          # not always in the llvm formula's bin
-          brew install gawk llvm lld python@3.12 xz
+          # setup-macos.sh checks gawk llvm python@3.12 xz. Two things it does not ask for, both found
+          # by running it here and both needed: `lld` (ld64.lld and lld-link are not in the llvm
+          # formula's bin) and autoconf/automake (stage1.sh's own check wants autoreconf).
+          brew install gawk llvm lld autoconf automake python@3.12 xz
           llvm_bin="$(brew --prefix llvm)/bin"
           lld_bin="$(brew --prefix lld)/bin"
           echo "$llvm_bin" >> "$GITHUB_PATH"
           echo "$lld_bin" >> "$GITHUB_PATH"
           export PATH="$llvm_bin:$lld_bin:$PATH"
           # a precondition, not a guess: say what is there when one is missing
-          for tool in ld64.lld lld-link; do
+          for tool in ld64.lld lld-link autoreconf automake; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool; lld binaries present:" >&2
               ls -1 "$llvm_bin" "$lld_bin" 2>/dev/null | grep -i lld || echo "  (none)" >&2
