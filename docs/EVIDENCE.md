@@ -1155,6 +1155,35 @@ U-Boot defconfig、DTS、存储与 **USB 设备控制器**，并且写着"从串
 `drivers/phy/qcom/`（QMP/Combo PHY 上电序列）在负责的事。与其继续猜寄存器，
 不如把这套 PHY 初始化序列按板子参数移植过来。
 
+## H-63 分区日志也走不通：OpenDuet 根本没有分区枚举
+
+把 `LOG_PARTITION` 再次指到 `rawdump`（这次载荷基址已修，H-54），上机后 `rawdump` 头仍是
+`Raw_Dmp!`，一个字节都没写。
+
+原因不在分区名，在 `find_log_partition()` 的第一行：
+
+```c
+if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) return NULL;
+```
+
+而 OpenDuet 的这个函数是：
+
+```c
+static efi_status bs_locate_handle_buffer(...)
+{
+	*count = 0; *buffer = NULL;
+	return EFI_NOT_FOUND;          /* 没有句柄数据库，也就没有分区 */
+}
+```
+
+**OpenDuet 里没有任何块设备与分区句柄**，loader 连"找分区"这一步都走不到，自然也不会写。
+要走这条路，需要在 OpenDuet 里实现 UFS 驱动 + GPT 解析 + Block I/O + 句柄数据库——
+比 USB 那一摊更大。
+
+至此两条"免拍照"的日志通道都确认被同一件事挡住：**OpenDuet 是一个刻意极简的 UEFI，
+既没有 USB 设备栈，也没有存储栈。** 屏幕仍是唯一可用的观测面，而它现在能稳定停留 30 秒，
+读数没有问题。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
