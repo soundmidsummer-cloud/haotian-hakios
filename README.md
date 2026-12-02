@@ -31,7 +31,7 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | **内核在 QEMU 里运行** | 整条链跑通到 `exec /sbin/launchd` 才 panic（errno 13，缺 Apple 用户态）：`payload at 0xb9000000` → `XNULOADER v3` → `Darwin Kernel Version` → `vm_page_bootstrap`（H-41） |
 | **真机启动尝试** | **失败**：`fastboot boot` 后 20-23 秒回到 Android，OpenDuet 无可观测输出（H-33/H-38） |
 | 镜像被 ABL 接受 | 需 boot header **v4**，v1 会被拒（H-35，补丁 0002） |
-| 发现并绕开七个上游/环境陷阱 | 见下方「实证发现」 |
+| 发现并绕开八个上游/环境陷阱 | 见下方「实证发现」 |
 
 完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -69,6 +69,12 @@ GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子
 **7. `setup-macos.sh` 的检查清单不完整。** 它查 `gawk llvm python@3.12 xz`，但 `stage1.sh` 还要
 `autoreconf` 和 `automake`；而 `ld64.lld` 也不在 `llvm` 的 bin 里、要另装 `lld`。
 两个缺口都是靠跑一次 CI 才暴露的，见 H-28。
+
+**8. 数据卷写满、GPU 固件、AIR 库：三件都在构建与启动的边界上。** 数据卷只剩 MB 级时 `tzinit` 以
+SIGTRAP 退出、内核按「关键进程异常退出」直接 panic——症状是启动停在早期，不是「桌面画不出来」（H-83）。
+GPU 服务要先有 `gen80000_zap.mbn`（H-84），Metal 要先有 `libannibaleair.dylib`（H-85）；两者都是
+构建输入，缺了内核照常启动、桌面永远不出现，日志只有一句 `no AnnibaleGPU service` / `no compiler library`。
+三者的命令与实测见 [`docs/FINDINGS-2026-11-28.md`](docs/FINDINGS-2026-11-28.md)。
 
 ## 目录
 
