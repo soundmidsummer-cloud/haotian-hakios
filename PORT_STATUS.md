@@ -52,7 +52,8 @@
 | loader 真机运行 | 未实现 | **被内核阻塞**：opencore 的 `boot` 在 validate 有 error 时直接拒绝 |
 | `fb-base` 实测确认 | 已实现（待运行复核） | 候选 `0xFC800000` 现获第二方独立佐证：opencore 自己报 `framebuffer 0xfc800000`（H-13 更新）。仍缺 loader 的 `display W x H at` 打印 |
 | 内核编译 | **已编译** | GitHub Actions `macos-15`：`Mach-O 64-bit executable arm64`，20,798,432 B，sha256 `f8b449a3…`，`linked with apple's tools`；头已独立解析复核（H-30） |
-| 内核启动 | **存在阻塞** | 已真实尝试 3 次 `fastboot boot`，均失败。判据：`--secs 180` 时手机 40 秒即返回（H-33），说明内核没进入计时段，失败在 OpenDuet/loader。确切位置需看屏幕条纹颜色；日志通道也不可用（H-34） |
+| 镜像被 ABL 接受 | **已解决** | 原打包为 header v1，被拒（`Failed to load/authenticate boot image`）；改 v4 后 `Booting OKAY`（H-35，补丁 0002） |
+| 内核启动 | **存在阻塞** | v4 让镜像被接受，但手机仍在 23 秒内回到 Android，loader 也没出现在 USB 上（H-33/H-34）。失败在 OpenDuet，需屏幕条纹定位 |
 
 > **loader 的已编译不等于可启动。** 本次构建没有 iPhone 设备树（`$IOS/DeviceTree.bin`），
 > `build.sh` 明确警告 "the loader is built with a placeholder identity, and Darwin will not start"。
@@ -93,7 +94,7 @@
 | ~~B1~~ | ~~WSL 缺 `clang`/`lld`~~ **已解除** | 用 LLVM-for-Windows 的 `clang` + `lld-link`，加一个只改写链接器参数的包装器（MSYS 会把 `/nodefaultlib` 当成路径）。`scripts/build-loader.sh` 已封装（H-21） |
 | ~~B2~~ | ~~缺 iPhoneOS SDK 与 Darwin 工具链~~ **已解除** | 走 GitHub Actions 的 `macos-15`：Xcode 16.4 自带 iPhoneOS18.5.sdk，内核已产出（H-30） |
 | ~~B6~~ | ~~无 GitHub 凭据~~ **已解除** | 仓库已建并推送：`soundmidsummer-cloud/haotian-hakios` |
-| **B7** | **启动卡在 OpenDuet/loader 阶段** | 判据：`--secs 180` 时 40 秒即返回，内核没接管（H-33）。先看屏幕条纹颜色定位（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）；若仍不明，再把 loader 日志改到本机的 `logfs`（需同时改内核与 opencore 两侧，且会覆盖厂商日志，属取舍） |
+| **B7** | **OpenDuet 启动失败（镜像已被接受之后）** | 判据：`--secs 180` 时 40 秒即返回，内核没接管（H-33）。先看屏幕条纹颜色定位（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）；若仍不明，再把 loader 日志改到本机的 `logfs`（需同时改内核与 opencore 两侧，且会覆盖厂商日志，属取舍） |
 | **B8** | 本机无 `logdump` 分区，日志只留 RAM | `ls /dev/block/by-name` 只有 `logfs`/`rawdump`（H-34）。见 B7 的两种解法 |
 | B3 | 缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c` | 取小米开源的 SM8750 内核源码，读出三个时钟偏移并在真机读回验证（H-18） |
 | B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |

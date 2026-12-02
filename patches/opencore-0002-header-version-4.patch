@@ -1,0 +1,17 @@
+diff --git a/Platform/OpenCore/OpenCoreBuild.py b/Platform/OpenCore/OpenCoreBuild.py
+index 62026e1..0fc718c 100644
+--- a/Platform/OpenCore/OpenCoreBuild.py
++++ b/Platform/OpenCore/OpenCoreBuild.py
+@@ -80,6 +80,12 @@ def header_version(p: dict) -> int:
+     kernel -- what ABLs of every generation take from fastboot boot (a POCO X5 Pro's, whose own boot image is newer,
+     boots it). 3 and 4 are made too, for an ABL that will take nothing older (Booter > Fastboot > HeaderVersion)."""
+     found = p['boot'].get('header_version')
++    # This port: haotian's ABL takes nothing but its own header version. Its boot image is v4 and
++    # `fastboot boot` of a v1 image is refused -- "Failed to load/authenticate boot image: Load Error",
++    # three times out of three, while the same payload packed as v4 is taken ("Booting OKAY").
++    # The upstream default (v1 for every phone whose own image is newer) does not hold here: EVIDENCE.md H-35.
++    if found == 4:
++        return 4
+     return found if found in (0, 1, 2) else 1
+ 
+ 

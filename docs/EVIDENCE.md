@@ -488,6 +488,52 @@ opencore 的 `fetch_logdump` 同样写死该名字（`Platform/OpenCore/OpenCore
 若要改用本机的 `logfs`，需同时改内核侧与 opencore 侧，且 loader 是从分区**第一块原样写**、
 会覆盖厂商日志——这是取舍，不是纯技术问题，故未擅自更改。
 
+## H-35 镜像被 ABL 拒绝：boot header 必须是 v4
+
+opencore 按上游默认打出了 **header v1** 的镜像（`Booter > Fastboot > HeaderVersion: 1`）。连续三次：
+
+```
+Sending 'boot.img' (98304 KB)   OKAY [  2.070s]
+Booting                         FAILED (remote: 'Failed to load/authenticate boot image: Load Error')
+```
+
+同一份载荷改按 **v4** 打包后：
+
+```
+Sending 'boot.img' (98304 KB)   OKAY [  2.069s]
+Booting                         OKAY [  0.157s]
+```
+
+对照原厂镜像头（`out/haotian/dump/boot/header.bin`）：`header_version` 字段在偏移 40，原厂为 `4`，
+我们原先打的为 `1`，`header_size` 也不同（1584 对 0）。
+
+上游这么写是有意的——`header_version()` 的注释说「手机自身是 0..2 就用它，否则用 1，因为各代 ABL 都
+接受 v1 的 `fastboot boot`」。**在有 `secure: yes` 的小米机上这个假设不成立**。
+
+补丁 `patches/opencore-0002-header-version-4.patch` 让该函数在手机自身为 4 时保留 4。已确认在纯净的
+`xnu-opencore@4a434f8` 上可与 0001 依次干净应用。
+
+> v4 只解决"镜像被接受"，不解决启动。改后手机仍在 23 秒内回到 Android。
+
+## H-36 `fastboot boot` 失败会把槽位标脏，恢复方法是 `--set-active`
+
+一次失败的 `fastboot boot` 之后：
+
+```
+slot-unbootable:a: yes      slot-retry-count:a: 6
+```
+
+此时 `fastboot continue` 也失败：`FAILED (remote: 'Failed to load image from partition: Load Error')`，
+手机卡在 fastboot 不进系统。恢复三步（实测有效）：
+
+```sh
+fastboot --set-active=a      # 清掉 unbootable，重试计数 6 -> 7
+fastboot continue            # Resuming boot  OKAY
+```
+
+之后 Android 正常起，`uptime` 归零。**`boot_a` 分区并未被改写**——Android 正是从它启动的。
+所以 `fastboot boot` 是纯 RAM 操作，只是会留下槽位标记。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
