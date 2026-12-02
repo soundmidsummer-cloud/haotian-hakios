@@ -124,7 +124,7 @@ index 3056e1f..d566334 100644
  
  void
 diff --git a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
-index a55ded2..996d66b 100644
+index a55ded2..996d66a 100644
 --- a/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
 +++ b/xnu/files/bsd/miscfs/apfs/apfs_wspace.inc
 @@ -245,6 +245,22 @@ wsp_load(struct apfs_wtx *w)
