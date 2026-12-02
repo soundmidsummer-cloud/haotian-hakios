@@ -1336,6 +1336,38 @@ device trees: 8 (3.9 MiB)
 - `PAYLOAD_BASE` 常量 0xF0000000 → **0xB9000000**（原值落在 `trust_ui_vm_region`）
 - 注意：`opencore build` 会重新生成 `EFI/OC/DeviceTree/board.dts` 与 `config.plist`，手工改产物会被覆盖
 
+## H-79 板级档案首次被运行时采用：H-19 的 io 窗口在真机生效
+
+真机屏幕（2026-12-02 17:27）：
+
+```
+PLATFORM HAOTIAN?
+BOARD IO?BASE?100000 IO?SIZE?7FF00000
+```
+
+两条同时成立：
+
+- `PLATFORM HAOTIAN` —— `loader.c` 的 `platforms[i]->fb_base == SCREEN.base` 匹配成功
+- `io_base = 0x100000`、`io_size = 0x7FF00000` —— 正是 H-19 推导值，不再是 QEMU 的 `0x80000000`
+
+**在此之前从未生效过**：屏幕一直显示 `PLATFORM QEMU-VIRT?` 与 `IO_BASE 80000000`，
+即 DTB 里 `ranges = { 0, io_base, io_size }` 写的一直是 QEMU 的窗口。
+
+失败原因是 `dts/haotian/board.dts` 的 `fb-base` 被改成了 `0xFC300000`（一个不存在的地址，
+来自对 `GOP FBBASE` 的误判），而真实值由 `GOP FBBASE` 实测为 `0xFC800000`。
+改回 `0xFC800000` 后匹配成立。该值在 **loader 编译时**经 `tools/gen_headers.py` 编入平台表，
+所以必须重建 loader；改 `config.plist` 或 `EFI/OC/DeviceTree/board.dts` 均无效。
+
+## H-78 loader 的输出为何看不见：putc_ 写的是串口
+
+`Platform/OpenDuet/OpenDuet.c` 的 `putc_()` 直接写 PL011 数据寄存器，手机上没有串口在听；
+而 `show_text()` 走 `draw_char()` 直接写 framebuffer，所以 OpenDuet 的几行可见、loader 的
+`print()`（经 `ST->con_out->output_string` → `putc_`）全部丢失。
+
+修复：`con_output_string()` 改走 `draw_char()`，并解决两处状态问题——折行不能用无符号减法
+算列数；列号必须是 `static`（loader 逐字符调用 `output_string`，局部变量每次归零会把每个
+字符画到行首）。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \

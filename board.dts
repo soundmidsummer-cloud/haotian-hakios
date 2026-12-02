@@ -64,6 +64,6 @@
 	// as FB BASE 0xFC300000 (EVIDENCE.md H-74); the splash_region figure 0xFC800000 was a derivation and
 	// was wrong by 5 MiB.
 	loader {
-		fb-base = <0xFC300000>;
+		fb-base = <0xFC800000>;
 	};
 };
