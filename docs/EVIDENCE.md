@@ -1184,6 +1184,31 @@ static efi_status bs_locate_handle_buffer(...)
 既没有 USB 设备栈，也没有存储栈。** 屏幕仍是唯一可用的观测面，而它现在能稳定停留 30 秒，
 读数没有问题。
 
+## H-64 链路不通的原因找到了：USB2 走 PMIC 里的 eUSB2 中继器
+
+设备树里这块板的 USB PHY 不是"一个 QMP PHY"，而是三条独立的链路：
+
+| 节点 | compatible | 地址 |
+|---|---|---|
+| `hsphy@88e3000` | `qcom,usb-m31-eusb2-phy` | 0x88E3000（+0x29C） |
+| `ssphy@88e8000` | `qcom,usb-ssphy-qmp-dp-combo` | 0x88E8000（0x3000） |
+| PMIC 内 | `qcom,pmic-eusb2-repeater` | SPMI：`pmih010x@7/eusb2-repeater@fd00` |
+
+**关键在第三行**：SM8750 的 USB2 数据线不直接进 SoC，而是先经过 **PMIC（PMIH010x）内部的
+eUSB2 中继器**，通过 SPMI 总线配置。
+
+这就解释了 H-61 里那个说不通的组合：DWC3 寄存器全对、软复位能退出、端点命令被接收、PHY 的
+`SUSPHY`/`SUSPENDEN` 都是 0——**却一条事件都没有**。因为链路根本不在 DWC3 的管辖范围内：
+ABL 跳转时把 PMIC 里那个中继器关了，DWC3 一侧再怎么配置也看不到任何线路状态变化。
+
+要打通它，需要在裸机 UEFI 里依次完成：
+1. **SPMI 主控驱动**（0xC42D000）——只为了能读写 PMIC 寄存器
+2. PMIC 的 eUSB2 中继器上电序列
+3. `ssphy` QMP combo PHY 的初始化（SS 链路）
+4. `hsphy` M31 eUSB2 PHY 的初始化
+
+这已经不是"写一个 USB 驱动"，而是把厂商的整套 USB 上电链路重做一遍。
+
 ## V-01 设备包与真机设备树逐值对照（本项目核心验证）
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'cd upstream/hakios && \
