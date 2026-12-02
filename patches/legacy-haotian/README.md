@@ -7,7 +7,12 @@
 | `kernel-0001-apfs-write-reserve-4mb.patch` | `hackios-xnu-kernel@haotian-port`（`7be58d3`） | 写门槛 16384 块（64 MB）→ 1024 块（4 MB）、`resid` 向上取整、statfs 扣同一预留、`apfs_wtx_free_blocks` 空守卫、挂载时 spaceman/CIB 交叉校验 |
 | `kernel-0002-build-inputs-zap-air.patch` | `hackios-xnu-userland`（`4d4656a`） | `build.sh` 缺 GPU zap 固件或 AIR 库时硬报错；`apfs-tool` 加 `free` 与 `load` |
 
-两个文件与归档时的 `git format-patch` 输出逐字节一致（blob `df9e9068…`、`bba3…` 可用 `git hash-object` 复核）。
+两个补丁与归档时的 `git format-patch` 输出逐字节一致，可用 `git hash-object` 复核：
+
+| 文件 | blob | 字节 |
+|---|---|---|
+| `kernel-0001-apfs-write-reserve-4mb.patch` | `df9e90686ccc9b7cdb4a5d937232f687825501ee` | 7,521 |
+| `kernel-0002-build-inputs-zap-air.patch` | `58d051b3d192aa80a73102ade87c3c8b91de602d` | 5,336 |
 
 背景与实测见 [`../../docs/FINDINGS-2026-11-28.md`](../../docs/FINDINGS-2026-11-28.md)。简单说：
 
