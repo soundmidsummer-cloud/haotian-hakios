@@ -1,0 +1,129 @@
+From 4d4656acce0622b981dd54bbd2b7a823890d96c4 Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Wed, 2 Dec 2026 20:06:47 +0800
+Subject: [PATCH] =?UTF-8?q?build.sh:=20=E7=BC=BA=20GPU=20zap=20=E5=9B=BA?=
+ =?UTF-8?q?=E4=BB=B6=E6=88=96=20AIR=20=E5=BA=93=E6=97=B6=E7=9B=B4=E6=8E=A5?=
+ =?UTF-8?q?=E6=8A=A5=E9=94=99=EF=BC=9Bapfs-tool=20=E5=8A=A0=20free=20?=
+ =?UTF-8?q?=E4=B8=8E=20load?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+根盘缺 /fw/gen80000_zap.mbn 时，adreno8 停在第 18 步、不注册 AnnibaleGPU，
+Metal 只报 "no AnnibaleGPU service"；缺 /lib/libannibaleair.dylib 时只报
+"no compiler library"。两者都不影响内核启动，桌面却永远不出现，而构建日志
+一句提示都没有——因为 build.sh 的两处拷贝都是"有就拷、没有就跳过"
+（`if [ -d ../fw-gpu ]`、`if [ -f "$air_lib" ]`）。
+
+改成打包前硬检查并写明来源：zap 取手机的 /odm/firmware/gen80000_zap.mbn 放进
+../fw-gpu/，AIR 库用 AIR_DYLIB 指到 tools/mk-mesa.sh 的 arm64e 产物。
+
+apfs-tool 的 do 脚本补两条：`free` 打印 spaceman 空闲块数（满卷诊断用），
+`load PATH OFFSET FILE` 把本机文件的真实字节写进镜像——`write` 只会用生成的
+伪随机字节、`apfs-tool write` 又只能改已分配的块，往根盘里塞固件/库需要前者。
+
+验证：补两个文件后根盘 4 MB→6.63 MB，真机主屏完整显示、SpringBoard 崩溃 0 条。
+---
+ tools/apfs/cmd_wfs.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ userland/build.sh    | 14 ++++++++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/tools/apfs/cmd_wfs.c b/tools/apfs/cmd_wfs.c
+index 29f3afb..2db45c6 100644
+--- a/tools/apfs/cmd_wfs.c
++++ b/tools/apfs/cmd_wfs.c
+@@ -9,10 +9,12 @@
+  *   orphan PATH                (unlink while still open)                reap ID
+  *   rename FROM TO [swap|excl] truncate PATH SIZE     clone FROM TO
+  *   write PATH OFFSET SEED LEN (LEN bytes of the generator below, seeded SEED)
++ *   load PATH OFFSET FILE      (the bytes of FILE, or of standard input with -)
+  *   chmod PATH MODE            chown PATH UID GID      chflags PATH FLAGS
+  *   utimes PATH ATIME MTIME    (nanoseconds)
+  *   setxattr PATH NAME SEED LEN                        rmxattr PATH NAME
+  *   docid PATH                 commit                  reap-orphans
++ *   free                       (blocks the container has free, less the engine's reserve)
+  *
+  * Numbers are C literals (0755, 0x10).  The generator is xorshift64* over the seed, eight
+  * bytes a step, little-endian; test_wfs_random.py has the same one.
+@@ -102,6 +104,10 @@ one(struct apfs_wtx *w, struct apfs_vol *vol, char **argv, int argc, char *out,
+ 	if (strcmp(op, "reap") == 0 && argc > 1) {
+ 		return apfs_w_reap(w, num(argv[1]));
+ 	}
++	if (strcmp(op, "free") == 0) {
++		snprintf(out, outlen, " %" PRIu64, apfs_wtx_free_blocks(w));
++		return 0;
++	}
+ 	if (argc < 2) {
+ 		return EINVAL;
+ 	}
+@@ -197,6 +203,42 @@ one(struct apfs_wtx *w, struct apfs_vol *vol, char **argv, int argc, char *out,
+ 		free(data);
+ 		return error;
+ 	}
++	/* the bytes of a file on this machine, for the times the generator is not what is wanted */
++	if (strcmp(op, "load") == 0 && argc > 3) {
++		FILE *in = strcmp(argv[3], "-") == 0 ? stdin : fopen(argv[3], "rb");
++		uint8_t *data = NULL;
++		size_t n = 0, cap = 0;
++
++		if (in == NULL) {
++			return errno;
++		}
++		for (;;) {
++			if (n == cap) {
++				uint8_t *more = realloc(data, cap = cap ? cap * 2 : 65536);
++
++				if (more == NULL) {
++					free(data);
++					if (in != stdin) {
++						fclose(in);
++					}
++					return ENOMEM;
++				}
++				data = more;
++			}
++			size_t got = fread(data + n, 1, cap - n, in);
++
++			n += got;
++			if (got == 0) {
++				break;
++			}
++		}
++		if (in != stdin) {
++			fclose(in);
++		}
++		error = apfs_w_write(w, id, num(argv[2]), data, n);
++		free(data);
++		return error;
++	}
+ 	if (strcmp(op, "setxattr") == 0 && argc > 4) {
+ 		size_t n = (size_t)num(argv[4]);
+ 		uint8_t *data = malloc(n ? n : 1);
+diff --git a/userland/build.sh b/userland/build.sh
+index 62379c3..68d0641 100755
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -442,6 +442,20 @@ if [ -n "$COMPILE_ONLY" ]; then
+ 	exit 0
+ fi
+ 
++# The two files a boot needs that a checkout does not carry.  Without them the kernel still boots
++# and the log says nothing about why the desktop never appears: adreno8 stops at step 18
++# ("zap: invalid or missing combined gen80000 MBN"), AnnibaleGPU is never registered, and Metal
++# reports "no AnnibaleGPU service" and "no compiler library".  Both are silent skips above --
++# ../fw-gpu/ absent, AIR_DYLIB not set -- so they are a hard check here.
++[ -f root/fw/gen80000_zap.mbn ] || {
++	echo "build.sh: root/fw/gen80000_zap.mbn is missing: copy the phone's /odm/firmware/gen80000_zap.mbn into ../fw-gpu/ (adreno8 stops at step 18 without it)" >&2
++	exit 1
++}
++[ -f root/lib/libannibaleair.dylib ] || {
++	echo "build.sh: root/lib/libannibaleair.dylib is missing: set AIR_DYLIB to an arm64e libannibaleair.dylib from tools/mk-mesa.sh (Metal has no compiler without it)" >&2
++	exit 1
++}
++
+ python3 ../tools/apfs/mkapfs.py -z --plain fw -o root$V.apfs annibale=root | tail -1
+ [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root$V.apfs annibale=root
+ 
+-- 
+2.55.0.windows.3
+
