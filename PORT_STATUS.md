@@ -104,7 +104,7 @@ panic，`errno 13`。这证明产物自洽，也证明"零输出立刻复位"不
 | **B7** | **OpenDuet 启动失败（镜像已被接受之后）** | 除屏幕外**所有观测通道已试尽**（H-38）：无串口、loader 的 USB 起不来、USB 枚举零变化、pstore 空、XBL 日志无 ABL 记录、QEMU 未能取得。唯一出口是人工观察屏幕条纹（白=OpenDuet 启动、蓝=MMU 开、绿=载荷就位）。已排除：header 版本（H-35 已修）、AVB 回滚（H-37） |
 | **B8** | 日志拿不出来（USB 架构上不可用；分区路线失败） | USB：`usb.c` 要 UEFI 提供设备协议，OpenDuet 一行 USB 代码都没有，`install_protocol_interface` 是空桩（H-48）——需实现 DWC3 设备驱动。分区：改写 `rawdump` 已核实进了镜像，但日志未落盘且手机挂住（H-49），已回退 |
 | ~~B3~~ | ~~缺厂商 `gcc-sm8750.c` / `dispcc-sm8750.c`~~ **已解除** | 不需要厂商私有源码：两个驱动都是 SoC 级、已在 Linux 主线。三值定为 `0x9000` / `0x80b0` / `0x27004`，各有两处独立来源（H-65），第三方的 `0x1004` 与 `0x127004` 为错值。真机读回作为验证 |
-| B4 | `adreno { }` 的 `gmu`/`pdc` 不在设备树 | 自 `gpucc`/`gmu` 相关节点与厂商源码补齐 |
+| ~~B4~~ | ~~`adreno { }` 的 `gmu`/`pdc` 不在设备树~~ **已补主干** | 键名取自内核模板 `dts/_template/soc.dtsi`；`gpu`/`gmu`/`gpucc`/`smmu` 四址取自本机设备树（H-67）。`cx-misc`/`rscc`/`pdc`/`qfprom` 仍空，已标 TO FILL IN 与来源 |
 | B5 | Darwin 用户态依赖**未公开**工作树与 iPhone 设备树 | 只能由上游团队公开；本项目不绕过。这也是 loader 只能用占位 identity 的原因 |
 
 ## 6. 下一步（按依赖顺序）
