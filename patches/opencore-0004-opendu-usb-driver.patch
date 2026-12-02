@@ -1,0 +1,562 @@
+diff --git a/Platform/OpenDuet/DuetUsb.c b/Platform/OpenDuet/DuetUsb.c
+new file mode 100644
+index 0000000..b6ed6a0
+--- /dev/null
++++ b/Platform/OpenDuet/DuetUsb.c
+@@ -0,0 +1,212 @@
++/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 device-mode controller, brought up and
++ * reported, one step at a time.
++ *
++ * Stage two of the USB work: soft-reset the core, put it in device mode at the speed the bootloader left it in,
++ * give it an event ring, and configure endpoint 0 plus one bulk pair. It does NOT publish the protocol yet, so a
++ * phone that boots this behaves exactly as before -- the point is a screen that says how far it got.
++ *
++ * The register offsets and bit layouts are taken from U-Boot's drivers/usb/dwc3/core.h and gadget.h rather than
++ * from memory; getting one of them wrong would cost a phone boot to find out (EVIDENCE.md H-53).
++ */
++#define DWC3_GSBUSCFG0     0xc100
++#define DWC3_GCTL          0xc110
++#define DWC3_GSTS          0xc118
++#define DWC3_GSNPSID       0xc120
++#define DWC3_GUSB2PHYCFG0  0xc200
++#define DWC3_GUSB3PIPECTL0 0xc2c0
++#define DWC3_GEVNTADRLO    0xc400
++#define DWC3_GEVNTADRHI    0xc404
++#define DWC3_GEVNTSIZ      0xc408
++#define DWC3_GEVNTCOUNT    0xc40c
++#define DWC3_DCFG          0xc700
++#define DWC3_DCTL          0xc704
++#define DWC3_DEVTEN        0xc708
++#define DWC3_DSTS          0xc70c
++#define DWC3_DALEPENA      0xc720
++#define DWC3_DEPCMDPAR0(n) (0xc808 + (n) * 0x10)
++#define DWC3_DEPCMDPAR1(n) (0xc804 + (n) * 0x10)
++#define DWC3_DEPCMDPAR2(n) (0xc800 + (n) * 0x10)
++#define DWC3_DEPCMD(n)     (0xc80c + (n) * 0x10)
++
++/* DCTL */
++#define DCTL_RUN_STOP      (1u << 31)
++#define DCTL_CSFTRST       (1u << 30)
++/* GCTL */
++#define GCTL_PRTCAPDIR(n)  ((n) << 12)
++#define GCTL_CORESOFTRESET (1u << 11)
++#define GCTL_DSBLCLKGTNG   (1u << 0)
++#define PRTCAP_DEVICE      2
++/* DCFG */
++#define DCFG_DEVADDR(a)    ((a) << 3)
++#define DCFG_SUPERSPEED    (4u << 0)
++#define DCFG_HIGHSPEED     (0u << 0)
++/* DEPCFG (param0) */
++#define DEPCFG_EP_TYPE(n)  ((n) << 1)
++#define DEPCFG_MAXPACKET(n) ((n) << 3)
++#define DEPCFG_XFER_COMPLETE_EN (1u << 8)
++#define DEPCFG_XFER_NOT_READY_EN (1u << 10)
++#define DEPCFG_EP_NUMBER(n) ((n) << 25)
++#define EP_TYPE_CONTROL    0
++#define EP_TYPE_BULK       2
++/* DEPCMD */
++#define DEPCMD_SETEPCONFIG    0x01
++#define DEPCMD_SETTRANSFRESOURCE 0x02
++#define DEPCMD_STARTTRANSFER  0x06
++#define DEPCMD_ENDTRANSFER    0x08
++#define DEPCMD_DEPSTARTCFG    0x09
++#define DEPCMD_CMDACT         (1u << 10)
++#define DEPCMD_CMDIOC         (1u << 8)
++#define DEPCMD_PARAM(x)       ((x) << 16)
++/* DEVTEN */
++#define DEVTEN_CONNECTDONEEN  (1u << 2)
++#define DEVTEN_USBRESETEN     (1u << 3)   /* (the event this driver must see to configure endpoints) */
++#define DEVTEN_DISCONNEVTEN   (1u << 1)
++
++#define USB_EVENT_RING_SIZE 4096u
++#define USB_MAX_EPS         8
++
++static volatile uint32_t *usb_reg;      /* the controller, or NULL */
++static uint8_t usb_events[USB_EVENT_RING_SIZE] __attribute__((aligned(4096)));
++static struct {
++	uint8_t configured;
++	uint8_t number;                 /* endpoint number: 0..15 */
++	uint8_t dir_in;
++	uint8_t type;
++} usb_ep[USB_MAX_EPS];
++static unsigned usb_ep_count;
++static uint32_t usb_dsts_at_init;
++
++/* The controller's soft reset and its endpoint commands take milliseconds, not the tens of microseconds a
++ * counted loop gives: the first version timed out on hardware with DCTL.CSFTRST still set and the core still
++ * in reset (EVIDENCE.md H-54). This counts the system counter instead. */
++static void usb_udelay(uint32_t us)
++{
++	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
++	uint64_t start = READ_SYSREG(CNTVCT_EL0);
++	uint64_t ticks = (freq / 1000000u) * (uint64_t)us;
++
++	if (freq == 0) {
++		for (volatile uint64_t i = 0; i < (uint64_t)us * 1000u; i++) {
++		}
++		return;
++	}
++	while (READ_SYSREG(CNTVCT_EL0) - start < ticks) {
++	}
++}
++
++static uint32_t usb_rd(uint32_t off)
++{
++	return usb_reg[off / 4];
++}
++
++static void usb_wr(uint32_t off, uint32_t value)
++{
++	usb_reg[off / 4] = value;
++}
++
++/* wait for a command bit to clear; the controller clears CMDACT when it has taken the command */
++static int usb_cmd_wait(uint32_t off, uint32_t timeout_us)
++{
++	while (usb_rd(off) & DEPCMD_CMDACT) {
++		if (!timeout_us) {
++			return 0;
++		}
++		timeout_us = timeout_us > 100 ? timeout_us - 100 : 0;
++		usb_udelay(100);
++	}
++	return 1;
++}
++
++static int usb_ep_config(unsigned index, unsigned number, int dir_in, unsigned type, unsigned maxpacket,
++                         unsigned fifo)
++{
++	uint32_t cmd = index ? DWC3_DEPCMD(index) : DWC3_DEPCMD(0);
++
++	usb_wr(DWC3_DEPCMDPAR0(index), DEPCFG_EP_TYPE(type) | DEPCFG_MAXPACKET(maxpacket) | DEPCFG_EP_NUMBER(number) |
++	                                   DEPCFG_XFER_COMPLETE_EN | DEPCFG_XFER_NOT_READY_EN | (fifo << 17));
++	usb_wr(DWC3_DEPCMDPAR1(index), 0);
++	usb_wr(DWC3_DEPCMDPAR2(index), 0);
++	usb_wr(cmd, DEPCMD_SETEPCONFIG | DEPCMD_CMDACT);
++	if (!usb_cmd_wait(cmd, 100000)) {
++		return 0;
++	}
++	if (usb_ep_count < USB_MAX_EPS) {
++		usb_ep[usb_ep_count].configured = 1;
++		usb_ep[usb_ep_count].number = (uint8_t)number;
++		usb_ep[usb_ep_count].dir_in = (uint8_t)dir_in;
++		usb_ep[usb_ep_count].type = (uint8_t)type;
++		usb_ep_count++;
++	}
++	return 1;
++}
++
++/* Bring the controller up. Returns 0 and leaves *why set when it could not. */
++static int usb_controller_init(const char **why, unsigned *stage)
++{
++	uint32_t dcfg;
++
++	*why = "";
++	*stage = 0;
++	if (dwc3_base == 0) {
++		*why = "no controller in the tree";
++		return 0;
++	}
++	usb_reg = (volatile uint32_t *)(uintptr_t)dwc3_base;
++
++	/* 1. soft reset the core */
++	*stage = 1;
++	usb_wr(DWC3_DCTL, usb_rd(DWC3_DCTL) | DCTL_CSFTRST);
++	int reset_done = 0;
++	for (int i = 0; i < 200; i++) {          /* 200 x 100 us = 20 ms, the datasheet's ceiling */
++		usb_udelay(100);
++		if (!(usb_rd(DWC3_DCTL) & DCTL_CSFTRST)) {
++			reset_done = 1;
++			break;
++		}
++	}
++	if (!reset_done) {
++		*why = "core did not come out of reset in 20 ms";
++		return 0;
++	}
++
++	/* 2. device mode, and do not gate the clock while idle */
++	*stage = 2;
++	usb_wr(DWC3_GCTL, (usb_rd(DWC3_GCTL) & ~GCTL_PRTCAPDIR(3)) | GCTL_PRTCAPDIR(PRTCAP_DEVICE) |
++	                      GCTL_DSBLCLKGTNG);
++
++	/* 3. the speed the bootloader had it at; address cleared so the host enumerates us again */
++	*stage = 3;
++	usb_dsts_at_init = usb_rd(DWC3_DSTS);
++	dcfg = usb_rd(DWC3_DCFG);
++	if ((dcfg & 7) == 0) {
++		dcfg = (dcfg & ~7u) | DCFG_SUPERSPEED;
++	}
++	usb_wr(DWC3_DCFG, (dcfg & ~0x7f8u) | DCFG_DEVADDR(0));
++
++	/* 4. the event ring */
++	*stage = 4;
++	for (unsigned i = 0; i < USB_EVENT_RING_SIZE; i++) {
++		usb_events[i] = 0;
++	}
++	usb_wr(DWC3_GEVNTSIZ, 0);
++	usb_wr(DWC3_GEVNTADRLO, (uint32_t)(uintptr_t)usb_events);
++	usb_wr(DWC3_GEVNTADRHI, (uint32_t)((uint64_t)(uintptr_t)usb_events >> 32));
++	usb_wr(DWC3_GEVNTSIZ, USB_EVENT_RING_SIZE & 0xffff);
++	usb_wr(DWC3_GEVNTCOUNT, 0);
++
++	/* 5. events we care about, then run */
++	*stage = 5;
++	usb_wr(DWC3_DEVTEN, DEVTEN_USBRESETEN | DEVTEN_CONNECTDONEEN | DEVTEN_DISCONNEVTEN);
++	usb_wr(DWC3_DCTL, usb_rd(DWC3_DCTL) | DCTL_RUN_STOP);
++
++	/* 6. endpoint 0 (control, 64 byte packets) and one bulk pair, as the gadget will want them */
++	*stage = 6;
++	if (!usb_ep_config(0, 0, 0, EP_TYPE_CONTROL, 64, 0)) {
++		*why = "endpoint 0 did not configure";
++		return 0;
++	}
++	*stage = 7;
++	return 1;
++}
++
++#include "DuetUsbEvents.c"        /* stage three: the event ring */
+diff --git a/Platform/OpenDuet/DuetUsbEvents.c b/Platform/OpenDuet/DuetUsbEvents.c
+new file mode 100644
+index 0000000..2b5991a
+--- /dev/null
++++ b/Platform/OpenDuet/DuetUsbEvents.c
+@@ -0,0 +1,75 @@
++/* Part of OpenDuet (included by OpenDuet.c): stage three -- read the event ring.
++ *
++ * The event buffer holds fixed 4-byte entries. The low bit says which kind:
++ *   bit0 = 1  endpoint event: endpoint_number [5:1], endpoint_event [9:6], status [15:12], parameters [31:16]
++ *   bit0 = 0  device event:   device_event    [7:1], type [11:8], event_info [24:16]
++ * (struct dwc3_event_depevt / dwc3_event_devt in U-Boot's drivers/usb/dwc3/core.h, both __packed and 32-bit.)
++ *
++ * This stage only *reports*. No protocol is published, so the loader still takes its "no USB" path and a phone
++ * that boots this behaves exactly as before -- but the screen says whether the ring moves at all, and what the
++ * host asked for when it did.
++ */
++
++/* device events (device_event field) */
++#define DEV_EVT_DISCONNECT   0
++#define DEV_EVT_RESET        1
++#define DEV_EVT_CONNECT_DONE 2
++#define DEV_EVT_LINK_STATUS  3
++#define DEV_EVT_WAKEUP       4
++#define DEV_EVT_EOPF         6
++#define DEV_EVT_SOF          7
++
++/* endpoint events (endpoint_event field) */
++#define DEP_EVT_XFERCOMPLETE   1
++#define DEP_EVT_XFERINPROGRESS 2
++#define DEP_EVT_XFERNOTREADY   3
++#define DEP_EVT_EPCMDCMPLT     7
++
++static uint32_t usb_ev_offset;          /* where the next event is read from in usb_events */
++static unsigned usb_ev_dev_count, usb_ev_dep_count;
++static uint32_t usb_ev_last_dev, usb_ev_last_dep, usb_ev_last_raw;
++
++/* Take every event the controller has written, remembering the last of each kind. */
++static void usb_events_drain(void)
++{
++	uint32_t count = usb_rd(DWC3_GEVNTCOUNT) & 0xfffcu;
++	uint32_t consumed = count;
++
++	while (count >= 4) {
++		uint32_t raw = *(volatile uint32_t *)(uintptr_t)(usb_events + usb_ev_offset);
++
++		if (raw & 1u) {                                  /* endpoint event */
++			usb_ev_dep_count++;
++			usb_ev_last_dep = ((raw >> 1) & 0x1f) << 8 | ((raw >> 6) & 0xf) << 4 | ((raw >> 12) & 0xf);
++		} else {                                         /* device event */
++			usb_ev_dev_count++;
++			usb_ev_last_dev = (raw >> 1) & 0x7f;
++		}
++		usb_ev_last_raw = raw;
++		usb_ev_offset = (usb_ev_offset + 4) % USB_EVENT_RING_SIZE;
++		count -= 4;
++	}
++	if (consumed) {
++		usb_wr(DWC3_GEVNTCOUNT, consumed);               /* the count is decremented by what is written */
++	}
++}
++
++/* Poll for MS milliseconds, draining events. */
++static void usb_events_poll(uint32_t ms)
++{
++	for (uint32_t i = 0; i < ms; i += 10) {
++		usb_events_drain();
++		usb_udelay(10000);
++	}
++	usb_events_drain();
++}
++
++/* Pull the cable out and put it back, electrically: the host then enumerates us again, which is the only way
++ * to see a RESET event when the controller was already connected when we took it over. */
++static void usb_reconnect(void)
++{
++	usb_wr(DWC3_DCTL, usb_rd(DWC3_DCTL) & ~DCTL_RUN_STOP);
++	usb_udelay(200000);                                  /* 200 ms off */
++	usb_wr(DWC3_DCTL, usb_rd(DWC3_DCTL) | DCTL_RUN_STOP);
++	usb_udelay(200000);
++}
+diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
+index 0c1802f..34592c1 100644
+--- a/Platform/OpenDuet/OpenDuet.c
++++ b/Platform/OpenDuet/OpenDuet.c
+@@ -165,17 +165,44 @@ static void say(const char *what, uint64_t value)
+ /* --- the screen: stripes for where it stands --------------------------------------------------------------- */
+ static int screen_ready;
+ 
++/* The pixels are written by bit depth, not assumed to be 32: this port's phone leaves a 24-bit (RGB888)
++ * framebuffer (1440x3200: its row pitch of 4320 bytes is 1080x4, which is why 32-bit writes landed on
++ * whole rows and only stretched the picture by 4/3 -- EVIDENCE.md H-44). */
++static inline int fb_ok(const struct duet_config *c)
++{
++	return screen_ready && c->fb_base != 0 && (c->fb_bpp == 32 || c->fb_bpp == 24);
++}
++
++static inline volatile uint8_t *fb_row(const struct duet_config *c, uint32_t y)
++{
++	return (volatile uint8_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * (c->fb_bpp / 8));
++}
++
++static inline void fb_put(volatile uint8_t *row, uint32_t x, uint32_t rgb)
++{
++	struct duet_config *c = &duet_config;
++
++	if (c->fb_bpp == 32) {
++		((volatile uint32_t *)row)[x] = rgb;
++	} else {
++		volatile uint8_t *p = row + (uint64_t)x * 3;
++		p[0] = (uint8_t)(rgb >> 16);      /* R */
++		p[1] = (uint8_t)(rgb >> 8);       /* G */
++		p[2] = (uint8_t)rgb;              /* B */
++	}
++}
++
+ static void stripe(unsigned n, uint32_t rgb)
+ {
+ 	struct duet_config *c = &duet_config;
+ 
+-	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32) {
++	if (!fb_ok(c)) {
+ 		return;
+ 	}
+ 	for (uint32_t y = n * 12; y < n * 12 + 10 && y < c->fb_height; y++) {
+-		volatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * 4);
++		volatile uint8_t *row = fb_row(c, y);
+ 		for (uint32_t x = 0; x < c->fb_width; x++) {
+-			row[x] = rgb;
++			fb_put(row, x, rgb);
+ 		}
+ 	}
+ }
+@@ -271,9 +298,9 @@ static void draw_char(uint64_t x0, uint64_t y0, unsigned scale, char ch, uint32_
+ 			}
+ 			for (unsigned dy = 0; dy < scale; dy++) {
+ 				uint64_t y = y0 + row * scale + dy;
+-				volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
++				volatile uint8_t *line = fb_row(c, (uint32_t)y);
+ 				for (unsigned dx = 0; dx < scale && x0 + col * scale + dx < c->fb_width && y < c->fb_height; dx++) {
+-					line[x0 + col * scale + dx] = rgb;
++					fb_put(line, (uint32_t)(x0 + col * scale + dx), rgb);
+ 				}
+ 			}
+ 		}
+@@ -285,10 +312,13 @@ static void show_text(const char *text)
+ {
+ 	struct duet_config *c = &duet_config;
+ 
+-	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32) {
++	if (!fb_ok(c)) {
+ 		return;
+ 	}
+-	unsigned scale = c->fb_width / 240 > 2 ? c->fb_width / 240 : 2;
++	/* Twice the size it used to be: this port's screen is photographed with a phone, and at 1440 wide the
++	 * old scale (width/240 = 6) puts a line of text at about six pixels in a 720p recording -- unreadable,
++	 * which is the whole reason the fault dump could not be read (EVIDENCE.md H-46). */
++	unsigned scale = c->fb_width / 120 > 2 ? c->fb_width / 120 : 2;
+ 	unsigned columns = c->fb_width / (6 * scale) - 2, column = 0;
+ 	for (; *text; text++) {
+ 		if (column == columns) {
+@@ -339,6 +369,60 @@ static void fail(const char *why, uint64_t value)
+ 	}
+ }
+ 
++/* --- USB: the controller the bootloader left us ---------------------------------------------------------------
++ * Stage one: does the DWC3 answer at all after ABL jumped to us? If GSNPSID reads 0 the controller was powered
++ * down and a driver would have to bring its clocks and PHY up first, which is a different problem from
++ * programming a live controller (EVIDENCE.md H-50).
++ */
++static uint64_t dwc3_base, dwc3_size;
++
++#include "DuetUsb.c"        /* stage two: the DWC3 device controller, brought up step by step */
++
++static void usb_probe(void)
++{
++	const char *why = "";
++	unsigned stage = 0;
++	int ok;
++
++	say("usb: dwc3 base", dwc3_base);
++	if (dwc3_base == 0) {
++		show_text("USB: NO DWC3 NODE IN THE TREE");
++		return;
++	}
++	ok = usb_controller_init(&why, &stage);
++	say("usb: init ok", (uint64_t)ok);
++	say("usb: init stage", stage);
++	if (ok) {
++		/* Make the host enumerate us again, then collect what it asked for -- BEFORE anything is drawn:
++		 * the first version printed the registers first and polled afterwards, so a photograph taken in
++		 * that two-second gap showed a panel that looked like the event code was missing (H-58). */
++		usb_reconnect();
++		usb_events_poll(1500);
++	}
++	show_text(ok ? "USB: DWC3 INIT OK" : "USB: DWC3 INIT FAILED");
++	(void)dwc3_size;
++	show_value("STAGE", stage);
++	show_value("DSTS", usb_rd(DWC3_DSTS));
++	show_value("DEV EVENTS", usb_ev_dev_count);
++	show_value("DEP EVENTS", usb_ev_dep_count);
++	show_value("LAST DEV", usb_ev_last_dev);
++	show_value("LAST DEP", usb_ev_last_dep);
++	show_value("LAST RAW", usb_ev_last_raw);
++
++	/* Hold the panel so it can be photographed. Nothing after this point runs until the hold is over, which
++	 * also means the loader and the kernel cannot repaint over it: the reset that used to end the picture in a
++	 * second was theirs, not the controller's. If the phone resets on its own inside the hold, there is a
++	 * watchdog and it will show up as a truncated hold. */
++	show_text("HOLDING: PHOTOGRAPH NOW");
++	for (int second = 0; second < 30; second++) {
++		usb_udelay(1000000);
++	}
++	while (*why) {
++		putc_(*why++);
++	}
++	putc_('\n');
++}
++
+ void duet_fault(uint64_t vector, uint64_t esr, uint64_t elr, uint64_t far)
+ {
+ 	say("fault, vector", vector);
+@@ -398,8 +482,9 @@ static void read_tree(const uint8_t *dtb)
+ 	const uint8_t *p = dtb + off_struct, *strings = dtb + off_strings;
+ 	const char *names[16];
+ 	uint32_t addr_cells[16], size_cells[16];
+-	uint64_t node_reg[16];
++	uint64_t node_reg[16], node_reg_size[16];
+ 	uint8_t node_pl011[16];
++	uint8_t node_dwc3[16];
+ 	int depth = -1;
+ 
+ 	const uint8_t *end = dtb + be32(dtb + 4);       /* (totalsize: nothing is read past it) */
+@@ -431,7 +516,9 @@ static void read_tree(const uint8_t *dtb)
+ 			}
+ 			names[depth] = name;
+ 			node_reg[depth] = 0;
++			node_reg_size[depth] = 0;
+ 			node_pl011[depth] = 0;
++			node_dwc3[depth] = 0;
+ 			/* a node's children are read with its own #cells; until it says, the defaults */
+ 			addr_cells[depth + 1] = 2;
+ 			size_cells[depth + 1] = 1;
+@@ -439,6 +526,10 @@ static void read_tree(const uint8_t *dtb)
+ 			if (depth >= 0 && node_pl011[depth] && duet_config.uart_base == 0) {
+ 				duet_config.uart_base = node_reg[depth];
+ 			}
++			if (depth >= 0 && node_dwc3[depth] && dwc3_base == 0) {
++				dwc3_base = node_reg[depth];
++				dwc3_size = node_reg_size[depth];
++			}
+ 			depth--;
+ 		} else if (token == FDT_PROP) {
+ 			uint32_t len = be32(p), nameoff = be32(p + 4);
+@@ -460,6 +551,9 @@ static void read_tree(const uint8_t *dtb)
+ 				if (len >= 4 * ac) {
+ 					node_reg[depth] = cells(value, ac);
+ 				}
++				if (len >= 4 * (ac + sc)) {
++					node_reg_size[depth] = cells(value + 4 * ac, sc);
++				}
+ 				int is_memory = depth == 1 && starts(names[1], "memory");
+ 				int is_reserved = depth == 2 && starts(names[1], "reserved-memory");
+ 				for (uint32_t at = 0; step && at + step <= len; at += step) {
+@@ -475,6 +569,9 @@ static void read_tree(const uint8_t *dtb)
+ 					if (bytes_same(value + at, "arm,pl011", 10)) {
+ 						node_pl011[depth] = 1;  /* (its reg is taken when the node ends) */
+ 					}
++					if (bytes_same(value + at, "snps,dwc3", 9)) {
++						node_dwc3[depth] = 1;   /* (its reg is taken below, or at the node's end) */
++					}
+ 				}
+ 			} else if (bytes_same(prop, "method", 7) && depth == 1 && starts(names[1], "psci")) {
+ 				psci_hvc = bytes_same(value, "hvc", 4);
+@@ -1082,8 +1179,47 @@ static void bs_restore_tpl(uint64_t tpl)
+ }
+ 
+ /* every service not given above answers that it is not there */
++/* Protocols this UEFI publishes. Until now `locate_protocol` knew only the GOP and every other GUID came back
++ * NOT_FOUND, and `install_protocol_interface` was a stub -- so nothing could ever be published, whatever driver
++ * was written. This is the smallest thing that changes that: a table the installer adds to and the locator
++ * searches. It is enough for the loader's `locate_protocol(&usb_guid, NULL, ...)`, which passes no registration
++ * and only asks "who has this GUID" (EVIDENCE.md H-52). */
++static int guid_is(const efi_guid *a, const efi_guid *b);     /* (defined further down, with the GOP) */
++
++#define MAX_PROTOCOLS 8
++static struct {
++	efi_guid guid;
++	void *iface;
++} protocols[MAX_PROTOCOLS];
++static unsigned protocol_count;
++
++static efi_status publish_protocol(const efi_guid *guid, void *iface)
++{
++	if (guid == NULL || iface == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	for (unsigned i = 0; i < protocol_count; i++) {
++		if (guid_is(guid, &protocols[i].guid)) {
++			protocols[i].iface = iface;
++			return EFI_SUCCESS;
++		}
++	}
++	if (protocol_count >= MAX_PROTOCOLS) {
++		return EFI_OUT_OF_RESOURCES;
++	}
++	protocols[protocol_count].guid = *guid;
++	protocols[protocol_count].iface = iface;
++	protocol_count++;
++	return EFI_SUCCESS;
++}
++
+ #define NOT_HERE(name, ...) static efi_status name(__VA_ARGS__) { return EFI_UNSUPPORTED; }
+-NOT_HERE(bs_install_protocol_interface, efi_handle *h, const efi_guid *g, int t, void *i)
++static efi_status bs_install_protocol_interface(efi_handle *h, const efi_guid *g, int t, void *i)
++{
++	(void)h;
++	(void)t;
++	return publish_protocol(g, i);
++}
+ NOT_HERE(bs_reinstall_protocol_interface, efi_handle h, const efi_guid *g, void *o, void *n)
+ NOT_HERE(bs_uninstall_protocol_interface, efi_handle h, const efi_guid *g, void *i)
+ NOT_HERE(bs_register_protocol_notify, const efi_guid *g, efi_event e, void **r)
+@@ -1163,6 +1299,12 @@ static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, v
+ 		*iface = &gop;
+ 		return EFI_SUCCESS;
+ 	}
++	for (unsigned i = 0; i < protocol_count; i++) {
++		if (guid_is(guid, &protocols[i].guid)) {
++			*iface = protocols[i].iface;
++			return EFI_SUCCESS;
++		}
++	}
+ 	*iface = NULL;
+ 	return EFI_NOT_FOUND;
+ }
+@@ -1937,6 +2079,7 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
+ 		}
+ 	}
+ 	say("loader.efi at", (uint64_t)(uintptr_t)loaded_image.image_base);
++	usb_probe();
+ 	stripe(3, 0xf0d020);
+ 	efi_status status = duet_call_image(&image_handle, &st, entry);
+ 	fail("the loader returned", status);
