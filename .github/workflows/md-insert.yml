@@ -18,12 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: insert
         env:
-          LEDGER: PORT_STATUS.md
-          BLOCK: docs/.port-status-note.md
-          ANCHOR: '\n## 1. 基础设施'
-          MARKER: 与本仓主线并行的旧血缘
-          REPLACE_FROM: '最后更新：2026-12-02 10:45 GMT+8'
-          REPLACE_TO: '最后更新：2026-12-02 20:55 GMT+8'
+          LEDGER: "PORT_STATUS.md"
+          BLOCK: "docs/.port-status-note.md"
+          ANCHOR: "\n## 1. 基础设施"
+          MARKER: "与本仓主线并行的旧血缘"
+          REPLACE_FROM: "最后更新：2026-12-02 10:45 GMT+8"
+          REPLACE_TO: "最后更新：2026-12-02 20:55 GMT+8"
         run: python3 .github/md-insert.py
       - name: commit
         run: |
