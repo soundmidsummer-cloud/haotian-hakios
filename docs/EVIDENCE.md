@@ -1,6 +1,7 @@
 # 证据台账
 
-每条证据都可在当前设备/仓库上重现。命令中的 `D="-s c6968f99"`。
+每条证据都可在当前设备/仓库上重现。命令中的 `D="-s $SERIAL"`。
+设备序列号在公开文档中隐去：`scripts/capture-device.sh` 用 `adb devices` 自动取，或 `-s SERIAL` 指定。
 `docs/*.md`、`board.dts`、`soc.dtsi` 中的每个数值都指向这里的某一条；没有指向的，标为「待验证」。
 
 约定：
@@ -13,7 +14,7 @@
 ## H-01 设备身份
 
 ```sh
-adb -s c6968f99 shell "getprop ro.product.device; getprop ro.product.model; getprop ro.build.fingerprint"
+adb -s $SERIAL shell "getprop ro.product.device; getprop ro.product.model; getprop ro.build.fingerprint"
 # haotian / 2410DPN6CC / Xiaomi/haotian/haotian:17/CP2A.260605.016/OS4.0.4.0.XOBCNXM:user/release-keys
 ```
 实证。`2410DPN6CC` 是小米 15 Pro 的型号。

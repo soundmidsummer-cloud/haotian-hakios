@@ -1,7 +1,7 @@
 # 硬件档案 — Xiaomi 15 Pro (haotian)
 
 采集时间：2026-12-02 10:31–10:41 GMT+8
-采集方式：ADB（序列号 `c6968f99`，KSU root）、`/proc/bootconfig`、`/sys/firmware/fdt`、`dmesg`、`getevent`
+采集方式：ADB（序列号 `$SERIAL`，KSU root）、`/proc/bootconfig`、`/sys/firmware/fdt`、`dmesg`、`getevent`
 证据编号与原始命令见 [EVIDENCE.md](EVIDENCE.md)。**本文件中没有一个数值是推测的**；无法实证的项目标为「待验证」。
 
 ## 1. 设备身份

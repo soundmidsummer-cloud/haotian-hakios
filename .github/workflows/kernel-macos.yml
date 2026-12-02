@@ -23,9 +23,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: kernel-${{ github.ref }}
-  cancel-in-progress: true
+# No concurrency group: with cancel-in-progress, two runs in one group were both cancelled within a
+# second and with no step executed. A macOS job is expensive to throw away; a duplicate finishing is
+# cheaper than a lost build.
 
 env:
   # the same pin as upstream.lock and check.yml; a name that does not resolve is a bug (EVIDENCE.md V-02)
