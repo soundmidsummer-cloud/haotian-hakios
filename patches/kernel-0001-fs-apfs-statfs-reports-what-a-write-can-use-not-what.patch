@@ -19,12 +19,12 @@ phone at 61 MB free; see haotian-hakios for the measurements.
  1 file changed, 16 insertions(+), 2 deletions(-)
 
 diff --git a/fs/apfs/apfs_rw.c b/fs/apfs/apfs_rw.c
-index 5991db8..6655592 100644
+index 5991db8..807b0a4 100644
 --- a/fs/apfs/apfs_rw.c
 +++ b/fs/apfs/apfs_rw.c
-@@ -84,6 +84,20 @@
- #define APFS_RW_MAX_XATTR       (16u << 20)
- #define APFS_RW_IO_MAX          (1u << 20)      /* one device request */
+@@ -177,6 +177,20 @@ rw_us(uint64_t t0)
+ 	return ns / 1000;
+ }
  
 +/*
 + * What a write can still use, not what the container has: apfs_rw_write keeps APFS_RW_RESERVE back for
@@ -40,9 +40,9 @@ index 5991db8..6655592 100644
 +	return free > APFS_RW_RESERVE ? free - APFS_RW_RESERVE : 0;
 +}
 +
- static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
+ /* ---- the device ---- */
  
- struct apfs_rwnode;
+ static int
 @@ -2479,7 +2493,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
  	sp->f_bsize = 4096;
  	sp->f_iosize = 131072;
@@ -61,6 +61,3 @@ index 5991db8..6655592 100644
  	files = vsb->apfs_num_files + vsb->apfs_num_symlinks + vsb->apfs_num_other_fsobjects;
  	dirs = vsb->apfs_num_directories;
  	memcpy(uuid, vsb->apfs_vol_uuid, sizeof(uuid));
--- 
-2.56.1
-
