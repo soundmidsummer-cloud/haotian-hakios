@@ -30,8 +30,21 @@
 	};
 
 	// The SoC's own pins (TLMM), for the part drivers that drive them.
+	// Android's /soc/pinctrl@f000000 (qcom,sun-tlmm) covers 0x0f000000..0x10000000 with GPIO 0 starting
+	// 1 MiB in at 0x0f100000 (matching Linux sm8750.dtsi pinctrl@f100000). Earlier tools/devicetree.py
+	// overwrote this with 0x07760000 (lpi_pinctrl@07760000 in the LPASS audio island); fixed in
+	// patches/kernel-0002 and EVIDENCE.md H-86.
 	pins {
-		tlmm = <0x07760000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further
+		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further
+	};
+
+	// RPMh: verified from /reserved-memory/aop_cmd_db_region@81c60000 (qcom,cmd-db) and
+	// /soc/rsc@16500000 (apps_rsc, reg "drv-2", qcom,tcs-offset = 0xd00; active TCS first). H-88.
+	rpmh {
+		cmd-db = <0x81c60000>;
+		cmd-db-size = <0x00020000>;
+		rsc = <0x16520000>;
+		tcs-offset = <0xd00>;
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names.

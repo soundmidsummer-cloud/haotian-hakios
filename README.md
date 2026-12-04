@@ -14,26 +14,20 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 
 ## 现在到哪一步了
 
-**还不能启动。** 内核和 loader 都已经编出来、EFI 目录校验无 error，但 3 次真机 `fastboot boot` 都没进到内核。
-已完成的是一件更基础的事：把「这台具体手机的硬件事实」变成可复查、可校验、不靠记忆的数据。
+**真机启动链已进入 XNU 内核内部（H-79..H-82），QEMU 已端到端跑通 `OpenLaunchd` 交互式 `#` Shell（H-90）。**
+真机 `fastboot boot` 已实拍完成：`OpenDuet`（四色条纹全过）→ `loader.efi`（识别 `PLATFORM HAOTIAN`、`DISPLAY 1440 X 3200 AT FC800000`、枚举 8 核 `0..500, 10000, 10100`）→ XNU 内核完成 VM / MAC / `IOPlatformExpert` 初始化；此前卡住 PID 1 的 `errno 13 (EACCES)` 根因已定位并修复，当前正待笔记本拉取新镜像上机闭环 Phase 1 Shell 验收。
 
 | 已做到 | 怎么证明 |
 |---|---|
-| 真机硬件档案（28 项，含 GPU / 面板 / 存储 / 中断） | [`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)，证据 H-01..H-17 |
-| 设备树从真机取得并双校验（949,118 B，magic + 总长） | H-05，`scripts/capture-device.sh` 可重跑 |
-| 设备包 `board.dts` + `soc.dtsi`，通过内核自身校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok` |
-| 设备包与真机设备树**逐值对照** | **29 项一致，0 项错误**，1 项有意差异（见下） |
-| 上游 4 个仓库版本锁定并在线校验 | [`upstream.lock`](upstream.lock)，`scripts/sync-upstream.sh --check` |
-| loader 编译出真实产物，且跨平台逐字节一致 | `loader.efi` 87,040 B，Windows 与 macOS 编出同一 SHA256（H-21/H-24/H-30） |
-| **内核二进制**（本项目第一个可上机产物） | `Mach-O 64-bit executable arm64`，20,798,432 B，`linked with apple's tools`（H-30） |
-| 手机侧 dump + EFI 目录 | `out/haotian/dump`（固件 1138 文件 / 275 MiB）→ `EFI` 58 MB，`validate` **无 error**（H-32） |
-| macOS CI 产出内核与 loader | `.github/workflows/kernel-macos.yml`（`macos-15`，Xcode 16.4 + iPhoneOS18.5.sdk） |
-| **内核在 QEMU 里运行** | 整条链跑通到 `exec /sbin/launchd` 才 panic（errno 13，缺 Apple 用户态）：`payload at 0xb9000000` → `XNULOADER v3` → `Darwin Kernel Version` → `vm_page_bootstrap`（H-41） |
-| **真机启动尝试** | **失败**：`fastboot boot` 后 20-23 秒回到 Android，OpenDuet 无可观测输出（H-33/H-38） |
-| 镜像被 ABL 接受 | 需 boot header **v4**，v1 会被拒（H-35，补丁 0002） |
-| 发现并绕开八个上游/环境陷阱 | 见下方「实证发现」 |
+| 真机硬件矩阵与 FDT 取证（含触控 / SCMI / SPMI / RPMh / 音频 / GPU zap） | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88） |
+| 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 同芯片板级差异与 TZ 禁区 GPIO） |
+| 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 修正），通过内核校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机合并设备树逐值对照 **29 项一致，0 错误**（H-86） |
+| 顺序补丁栈（4 内核 + 5 引导）自动校验与回退 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` / `--revert` 全绿 |
+| `macos-15` CI 一键产出全套启动组件 + QEMU PID 1 自动门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `0755 root.img`） |
+| **真机启动进入 XNU 内核** | 真机屏幕实拍 `PLATFORM HAOTIAN`、`1440 X 3200 AT FC800000`、8 核 MPIDR 及 XNU 内核日志（H-79..H-82） |
+| **QEMU 跑通无 IPSW 的 `OpenLaunchd` `#` Shell** | 修复 Windows NTFS 丢失 `/sbin/launchd` `0755` 权限位（H-90）后，端到端进 `OC: OpenCore HakiOS 0.7.5` → `startup.sh` → `#` |
 
-完整状态（含 8 个阻塞项与解除方式）：[`PORT_STATUS.md`](PORT_STATUS.md)
+完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
 ## 实证发现
 
@@ -41,77 +35,66 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 `oosexgang/xnu-kernel-qcom`，`git ls-remote` 返回空——该仓库不存在。照抄会让 CI 在 checkout 就失败。
 本仓 CI 用 `hakios-xnu-kernel`（V-02）。
 
-**2. 7 系列的 I/O 窗口不能照抄。** 上游文档给 7 系列 `io-base=0x00400000`，但 SM8750 的
-GCC 时钟控制器在 `0x100000`，会被排除在窗口外；而 loader 把子节点地址写成 `地址 - io-base`
-（`arch/arm64/boot/src/run.c:382,666`）。本仓按同一条规则重新派生为 `0x00100000 + 0x7FF00000`
-（最低外设 → DRAM 基址），覆盖全部 331 个外设节点（H-19）。
+**2. 7 系列的 I/O 窗口不能照抄，且 `devicetree.py` 会把音频岛 `lpi_pinctrl` 误当主 TLMM。**
+SM8750 的 GCC 在 `0x100000`，I/O 窗口必须重算为 `0x00100000 + 0x7FF00000`（H-19）。同时上游生成器匹配了
+`qcom,lpi-pinctrl@07760000` 并因主 `tlmm@0f100000` 尺寸 `0x202000 < 0x1000000` 将其漏掉；本仓已在 `soc.dtsi`
+与 `patches/kernel-0002` 修正为 `0x0f100000`（H-86）。显示时钟偏移亦已由本机 DTB 符号表锁定（`0x27004` / `0x9000` / `0x80b0`，H-65）。
 
-还有一处**没有**解决的冲突：`dispcc-mdss-gdscr`，设备树说 `0x9000`，同 SoC 第三方移植说 `0x1004`。
-两者不能同时成立，所以三项时钟偏移**不写入构建产物**，背光用上游文档的安全默认 `type="soft"`（H-18）。
-
-**3. Windows 上直接编译 loader 会被 MSYS 打断。** lld-link 的 `/nodefaultlib`、`/Brepro`
-会被 Git Bash 当成路径改写，链接报 "could not open"；全局关掉路径转换又会破坏脚本自身的
-`gen_headers.py` 路径。解药是只改写链接器参数（lld-link 两种写法都接受），已封装进
-`scripts/build-loader.sh`（H-21）。
+**3. Windows 上编译与打包有两处静默陷阱（MSYS 参数改写 + NTFS 丢失 `0755` 导致 PID 1 `errno 13`）。**
+Git Bash 会把 `lld-link` 的 `/Brepro` 当路径改写（已由 `scripts/build-loader.sh` 解决，H-21）；更隐蔽的是 Windows NTFS 上
+`Path.chmod(0o755)` 无效，导致 `mkapfs.py` 把 `/sbin/launchd` 打成 `0100666`，XNU 执行 PID 1 报 `errno 13` Panic（此前误归因于缺 IPSW）。
+本仓通过 LF `manifest` 显式写入 `0100755` 彻底根除（`patches/opencore-0005`，H-90）。
 
 **4. opencore 把小米的占位值当成了机型代号。** 它优先读 `ro.product.vendor.device`，而小米在那里写的是
-`mivendor`，真实代号在 `ro.product.device`（`haotian`）。结果 dump 目录叫 `mivendor`，按 `haotian`
-编译的 loader 认不出它。已改为把占位值回退掉，补丁留档在 `patches/`（H-23）。
+`mivendor`，真实代号在 `ro.product.device`（`haotian`）。已通过 `patches/opencore-0001` 回退占位值（H-23）。
 
-**5. `0xF0000000` 这个默认 payload 地址在本机被占用。** 它落在 `trust_ui_vm_region`
-（`0xF3800000` + `0x50_00000`）里。按 `/proc/iomem` 的"System RAM 减去 reserved"重算，选了
-`0xB9000000`（134 MiB 空闲块内），并且必须在 loader 编译期与 config.plist 两处同时改（H-24）。
+**5. `0xF0000000` 默认 payload 地址落在本机 `trust_ui_vm_region` 保留区内。** 按 `/proc/iomem` 实测空闲窗口迁至
+`0xB9000000`（134 MiB 连续空闲 RAM），并在 loader 编译期与 `Devices.json` / `config.plist` 同步固定（H-24）。
 
-**6. `macos-14` 在本仓库直接不可用。** 第一次跑内核流水线，任务在**零步骤**下被 cancelled，注解写着
-`The configuration 'macos-14-arm64-us-default' is not supported`。用一次性探针实测五个标签后改用
-`macos-15`（arm64 / Xcode 16.4 / iPhoneOS18.5.sdk），见 H-27。
+**6. Oryon 6+2 双集群 `Aff2=1` 超大核枚举与核心类型分类。** SM8750 的两颗 Prime 核位于 `0x10000` / `0x10100`
+（`Aff2=1`），且 `small-core = <0>`；`patches/kernel-0003` 补齐 `Aff2=1` 探测并修正 `'E'/'P'` 分类避免反标（H-80）。
 
-**7. `setup-macos.sh` 的检查清单不完整。** 它查 `gawk llvm python@3.12 xz`，但 `stage1.sh` 还要
-`autoreconf` 和 `automake`；而 `ld64.lld` 也不在 `llvm` 的 bin 里、要另装 `lld`。
-两个缺口都是靠跑一次 CI 才暴露的，见 H-28。
+**7. `macos-15` CI 构建环境与工具链缺口。** `macos-14` runner 在本仓不可用（H-27），`setup-macos.sh` 漏检 `autoconf`/`automake`
+与独立 `lld` 包中的 `ld64.lld`（H-28），均已在 `.github/workflows/kernel-macos.yml` 固化。
 
-**8. 数据卷写满、GPU 固件、AIR 库：三件都在构建与启动的边界上。** 数据卷只剩 MB 级时 `tzinit` 以
-SIGTRAP 退出、内核按「关键进程异常退出」直接 panic——症状是启动停在早期，不是「桌面画不出来」（H-83）。
-GPU 服务要先有 `gen80000_zap.mbn`（H-84），Metal 要先有 `libannibaleair.dylib`（H-85）；两者都是
-构建输入，缺了内核照常启动、桌面永远不出现，日志只有一句 `no AnnibaleGPU service` / `no compiler library`。
-三者的命令与实测见 [`docs/FINDINGS-2026-11-28.md`](docs/FINDINGS-2026-11-28.md)。
+**8. 数据卷写满、GPU 固件、AIR 库：三件都在桌面阶段的边界上。** 数据卷只剩 MB 级时 `tzinit` 以
+SIGTRAP 退出触发关键进程 panic（H-83）；GPU 服务要先有 `gen80000_zap.mbn`（H-84），Metal 要先有 `libannibaleair.dylib`（H-85）。
+详见 [`docs/FINDINGS-2026-11-28.md`](docs/FINDINGS-2026-11-28.md)。
 
-## 目录
+## 知识体系与目录
 
 | 路径 | 内容 |
 |---|---|
-| `board.dts` | 这台手机有什么、在哪（面板、按键、RTC、loader 的 fb-base） |
-| `soc.dtsi` | SM8750 的块地址（GIC、定时器、UFS、SPMI、TLMM、I/O 窗口…） |
-| `docs/HARDWARE_PROFILE.md` | 真机硬件档案 |
-| `docs/EVIDENCE.md` | 证据台账：每条数值的出处与复现命令 |
-| `docs/PORT_PLAN.md` | 分期计划与每期的验收判据 |
-| `PORT_STATUS.md` | 六态进度表 + 阻塞清单 |
-| `scripts/capture-device.sh` | 从手机重采全部证据（只读） |
-| `scripts/sync-upstream.sh` | 按 `upstream.lock` 取上游 / 检查是否移动 |
-| `scripts/build-loader.sh` | 编译 `loader.efi`（Windows + LLVM，含 MSYS 参数修正） |
-| `scripts/apply-patches.sh` | 把 `patches/` 应用到锁定版本的上游检出（`--check` / `--revert`） |
-| `patches/` | 对上游的最小改动，附理由；每个补丁名对应一个检出 |
+| [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
+| [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
+| [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-90 原始实证台账 |
+| [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
+| [`DECISIONS.md`](DECISIONS.md) | 架构决策与已证伪/中止方案记录（避免重复踩坑） |
+| [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check`） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004`、`opencore-0001..0005`） |
+| [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `boot.img` |
+| [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
+| [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |
 
-## 先复现，再谈移植
+## 快速上机（CI 构建 + 笔记本 `fastboot boot`）
 
 ```sh
-scripts/capture-device.sh                    # 只读采集，写 work/device/
-scripts/sync-upstream.sh                     # 取上游到 upstream/，锁定提交
-scripts/sync-upstream.sh --check             # 上游有没有动
+# 1. 拉取 macOS CI 最新编译并通过 QEMU 门禁的内核/loader/OpenDuet/root.img，自动校验并生成 boot.img
+bash scripts/fetch-ci-and-pack.sh
+
+# 2. 倒计时从 RAM 启动（零闪存写入；若重启后卡 fastboot 执行 fastboot --set-active=a && fastboot continue）
+bash scripts/boot-now.sh
 ```
 
-把设备包交给内核的工具校验（需要内核检出）：
+离线校验设备包与补丁栈：
 
 ```sh
 bash scripts/sync-upstream.sh
-cd upstream/kernel
-python3 tools/device.py add --from ../../device/haotian   # 或用本仓根目录
-python3 tools/boards.py check
-python3 tools/boards.py compare haotian --dts ../../work/device/haotian.dts \
-        --panel qcom,mdss_dsi_o2_42_02_0a_dsc_cmd
+bash scripts/apply-patches.sh --check
 ```
 
-构建：[`BUILDING.md`](BUILDING.md)。
+详细构建说明：[`BUILDING.md`](BUILDING.md)。
 
 ## 边界
 

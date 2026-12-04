@@ -60,9 +60,9 @@
 	// and opencore's own reading of the phone reports the same address (docs/EVIDENCE.md, H-13).
 	// The loader matches a board profile by this address (loader.c: platforms[i]->fb_base == SCREEN.base).
 	// A mismatch is silent and total: PLAT stays platform_qemu_virt, so every value below -- io_base, the
-	// GIC offsets, the clock offsets -- is the QEMU one, not this phone's. Read off the phone's own screen
-	// as FB BASE 0xFC300000 (EVIDENCE.md H-74); the splash_region figure 0xFC800000 was a derivation and
-	// was wrong by 5 MiB.
+	// GIC offsets, the clock offsets -- is the QEMU one, not this phone's. Confirmed on hardware by GOP
+	// readout and loader console output ("DISPLAY 1440 X 3200 AT FC800000", "PLATFORM HAOTIAN";
+	// docs/EVIDENCE.md H-77, H-79, H-81).
 	loader {
 		fb-base = <0xFC800000>;
 	};

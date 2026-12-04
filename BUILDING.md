@@ -52,51 +52,48 @@ arch/arm64/boot/build.sh          # -> arch/arm64/boot/loader.efi
 产物是 PE 格式的 EFI 应用；构建脚本会自己从现有设备包生成 `build/boards/platforms.h`，
 所以 `haotian` 必须在 `arch/arm64/boot/dts/` 里（第 1 步已经放进去了）。
 
-## 4. 内核（解除 B2 后）
+## 4. 内核、Loader、OpenDuet 与 OpenLaunchd（走 `macos-15` CI）
 
-需要 **macOS + Xcode + iPhoneOS SDK**，或一台自带该 SDK 的构建机。
-Linux 上可以跑 `BUILD_CONFIG=build.config.arm64.llvm make kernel-check`（只做编译与链接检查，
-产物不是能上机的镜像）。
+需要 **macOS + Xcode + iPhoneOS SDK**。Linux 上可以跑 `BUILD_CONFIG=build.config.arm64.llvm make kernel-check`
+（只做编译与链接检查，产物不是能上机的镜像）。
 
-**推荐走 CI**：`.github/workflows/kernel-macos.yml` 在 `macos-14`（Apple silicon）上跑，Xcode 自带
-iPhoneOS SDK，产物直接上传为 artifact。
+**主推工作流**：`.github/workflows/kernel-macos.yml` 在 `macos-15`（Apple silicon，Xcode 16.4 + iPhoneOS 18.5 SDK）上：
+1. 自动检出锁定版本的 `hakios-xnu-kernel` 与 `xnu-opencore` 并顺序打齐 `patches/*.patch`；
+2. 注入本仓 `haotian` 设备包，编译 `mach.development.bcm2837`、`loader.efi`（`PAYLOAD_BASE=0xB9000000`）、`OpenDuet.bin`、`launchd`（`OpenLaunchd`）与带 `0755` LF manifest 的 `root.img`；
+3. 在 CI 内直接运行 `qemu-system-aarch64` 端到端启动门禁，验证进入 `OpenLaunchd` Shell 且无 `errno 13` / Panic 后再上传 artifact。
 
 ```sh
-# 本地 macOS
-bash scripts/setup-macos.sh --check     # 查 Xcode 的 iPhoneOS SDK、gawk llvm python@3.12 xz
+# 本地 macOS 手动构建（参考）
+bash scripts/setup-macos.sh --check
 bash kernel/build.sh -j$(sysctl -n hw.logicalcpu)
-# 产物: ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
-bash arch/arm64/boot/build.sh          # 同一个 job 里顺手把 loader 也建出来
+LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL' bash arch/arm64/boot/build.sh
 ```
 
-CI 里这两个产物都会上传，并打印 SHA256 到 job summary。**别把产物当"能启动"的证据**：
-loader 仍是占位 identity（B5），内核能起来也不等于 Darwin 能起来。
+## 5. 笔记本一键拉取 CI 产物并打包 `boot.img`
 
-## 5. 启动镜像
+确保手机曾在 Android（USB 调试 + KSU Root）下采集过一次 `upstream/bootloader/out/haotian/dump`（若尚未采集，按脚本提示执行一次 `./opencore dump --root`），随后直接运行：
 
 ```sh
-# 需要 loader.efi + 内核 + 设备树；opencore 负责把 EFI 目录做出来
-cd upstream/opencore
-./opencore doctor
-./opencore --hakios ../kernel
+bash scripts/fetch-ci-and-pack.sh
 ```
 
-## 6. 上机（不写存储）
+脚本会自动同步上游、应用全部补丁、拉取当前分支最近一次成功的 `kernel-macos.yml` 产物、校验 SHA-256、强制写入最新 `board.dts` / `soc.dtsi`（含 `tlmm = 0x0f100000`）与 `0755` `root.img`、执行 `opencore validate` 并打出 Header v4 + AVB 的 `upstream/bootloader/out/haotian/boot.img`。
+
+## 6. 上机（纯 RAM 运行，不写手机闪存）
 
 ```sh
-fastboot boot <image>
-# 手机重启进 fastboot，boot 进 OpenDuet → loader.efi → 内核
-# 恢复: fastboot reboot 或长按电源键
+bash scripts/boot-now.sh
+# 若启动失败触发 ABL slot dirty 停在 fastboot，执行以下一行立即恢复 Android：
+# fastboot --set-active=a && fastboot continue
 ```
 
-首次运行的判据，按顺序：
+Phase 1 真机验收判据，按顺序：
 
-1. loader 打印 `display W x H at ADDRESS` → 把 `ADDRESS` 与 `board.dts` 的 `fb-base` 对照（H-13）
-2. loader 打印 `platform haotian` → 说明按 `fb-base` 认出了这台机器
-3. 内核打印 `board: haotian (Xiaomi 15 Pro, sm8750): no features listed`
-4. 之后才轮到逐项开 `features`
-
-**第 1 步没出现之前，`fb-base` 一律视为未验证。**
+1. `OpenDuet` 四色条纹后，`loader.efi` 在屏幕打印 `DISPLAY 1440 X 3200 AT FC800000`、`PLATFORM HAOTIAN` 及 8 核 MPIDR（H-79/H-81 已通过）
+2. XNU 内核以 `console_scale=2`（16×32 大字体）滚动启动日志，打印 `board: haotian (Xiaomi 15 Pro, sm8750)`
+3. PID 1 `OpenLaunchd` 正常拉起（无 `errno 13`），显示 `OpenCore Boot Menu` 5 秒倒计时后进入 `OC: OpenCore HakiOS 0.7.5`
+4. 自动执行 `OC/Tools/startup.sh`（输出 `hw.board.*`、`uptime`、`ls /`、`df`、`ps`）并停留在 `#` 提示符
+5. **Phase 1 闭环后，才按 `PORT_STATUS.md` 进入 Phase 2 逐项测试 `cpus=8`、`buttons=1`、`thermal=1`、`backlight=1`。**
 
 ## 7. 关于 `work/` 与固件
 

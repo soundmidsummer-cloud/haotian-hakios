@@ -1,3 +1,14 @@
+From 6bc0976911fd05c4693c4ad33d790c61ef7d3b42 Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 11:01:43 +0000
+Subject: [PATCH 1/5] OcProfileLib, OpenCore: ignore placeholder vendor device
+ names (mivendor)
+
+---
+ Library/OcProfileLib.py       | 15 ++++++++++++++-
+ Platform/OpenCore/OpenCore.py |  4 ++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
 diff --git a/Library/OcProfileLib.py b/Library/OcProfileLib.py
 index c098a65..b5318de 100644
 --- a/Library/OcProfileLib.py
@@ -53,3 +64,6 @@ index cb908c3..b981ed6 100644
              out = a.out or HERE / 'out' / name / 'dump'
              step(f'Dump into {out}')
              Dump(device, out, say).run(root=a.root, firmware=not a.no_firmware)
+-- 
+2.56.1
+

@@ -1,0 +1,33 @@
+# DECISIONS — 架构决策、路线取舍与已排除方案记录
+
+> 记录每一次关键架构判断的证据与原因，防止后续研发重复踩入已证伪或低性价比的死胡同。
+
+## D-01 · 坚守 `hakios-xnu-kernel@common` + `xnu-opencore` 核心主线，不回退旧血缘
+
+- **背景**：旧血缘（基于 K90 分支的 `haotian-port`）虽已在本机跑通桌面（H-83..H-85），但其代码结构与上游当前主线 `common` 无共同祖先，机型常量硬编码在源码内，无法随上游演进。
+- **决策**：严格以 `oosexgang/hakios-xnu-kernel@common`（纯数据驱动 `board.dts` + `soc.dtsi` + 主机 `workbench` 硬件模型测试）和 `oosexgang/xnu-opencore` 为唯一开发主线；参考仓（`dada`、`k90`、`dodge`）仅作为协议与寄存器序列来源，所有迁入驱动必须按 `writing-a-driver.md` 数据化并补齐主机测试。
+
+## D-02 · 叫停 `OpenDuet` 裸机 DWC3 USB 设备栈研发（归档 H-50..H-64）
+
+- **背景**：H-50..H-64 曾尝试在 `OpenDuet` 中手写 DWC3 设备驱动以支持 `fastboot get_staged` 取日志；真机实证 DWC3 控制器存活（H-55），但 USB2 信号经 PMIC `pmih010x@7/eusb2-repeater@fd00`（SPMI 总线）中继，ABL 跳转前已关闭中继器（H-64）。
+- **决策**：立即停止在 `OpenDuet` 内重写 SPMI + PMIC eUSB2 repeater + M31 PHY + QMP Combo PHY + DWC3 全栈，原实验补丁归档至 `patches/archived-experiments/opencore-0004-opendu-usb-driver.patch`。
+- **替代路径**：短期采用 `OpenDuet` 全 ASCII 屏幕输出 + XNU `console_scale=2`（16×32 大字体）+ `OpenLaunchd` `startup.sh` 自动诊断脚本；中后期若需高频驻留 USB 通道，评估在本地（不入公开库）使用 `iola1999/hackios-mu-silicium` (`PakalaPkg`) 加载手机自身 `uefi.img` 的原厂 USB DXE。
+
+## D-03 · 已证伪方案归档：面板并非 24bpp RGB888
+
+- **背景**：H-44 曾根据缩放分辨率推算面板为 24bpp，H-45/H-77 真机实测 24bpp 全黑、而 `1440×3200 / stride 1440 / 32bpp` @ `0xFC800000` 显示规整文字。
+- **决策**：`opencore-0003-24bpp-framebuffer.patch` 归档至 `patches/archived-experiments/`，并在 `Include/Devices.json` 中固化 `haotian` 原生 `1440×3200` 32bpp，彻底防止 `opencore build` 读取 Android `wm size` (`1080×2400`) 覆盖配置（H-43/H-77）。
+
+## D-04 · 解耦 `B5`：先以开源 `OpenLaunchd` PID 1 Shell 完成全部内核与驱动真机验收
+
+- **背景**：此前误将 H-41 QEMU 的 `exec /sbin/launchd failed, errno 13 (EACCES)` 当作“缺少未公开 `darwin-renoir` 与 Apple IPSW（B5）”的必然结果。
+- **根因与决策**：2026-12-03 审计查明 `errno 13` 实为 Windows NTFS 上 `Path.chmod(0o755)` 无效、导致 `mkapfs.py` 将 `/sbin/launchd` 以 `0100666` 写入 `root.img`（H-90）。通过 `patches/opencore-0004` 传入显式 `0100755` manifest 后，同一颗内核在无任何 Apple 文件条件下已于 QEMU 顺利进入 `OpenLaunchd` `#` Shell。因此前中期全部内核子系统与外设驱动均在开源 `OpenLaunchd` 下完成真机闭环验证，与商业用户态（B5）彻底解耦。
+
+## D-05 · 首启强制 `rtc=0` 隔离未验证的 SPMI v7 仲裁器
+
+- **依据**：`drivers/board/rtc.c` 是唯一在 `features = <>` 为空时仍默认开机执行 SPMI 读取的驱动，而 `drivers/board/spmi.h` 明确声明 v7/v8 偏移尚未在任何真机验证（H-87）。
+- **决策**：Phase 1 默认 `boot-args` 加入 `rtc=0`，确保首次真机进入 `OpenLaunchd` Shell 零外设总线访问；进入 Phase 2 后再用 `buttons=1` 只读探测单独验证 SPMI v7。
+
+## D-06 · 禁止盲抄同 SoC 机型触控与 GPIO 配置
+
+- **依据**：`haotian` 搭载 **Synaptics S3910P** (`synaptics,tcm-spi`)，挂在 `qup1_se0` (`0xa80000`, `gpio32..35`) + `gpio114` AVDD（H-88）：既不能用 Goodix 驱动（社区 `1527183723/xnu-touch-build` 已连败 8 次），也不能照抄小米 15 `dada` 的 `gpio40..43` + `ldob16`。同时修正 `soc.dtsi` 的 `tlmm` 从误判的 `0x07760000` (`lpi_pinctrl`) 回到 `0x0f100000`（H-86）。

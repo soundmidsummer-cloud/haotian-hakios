@@ -1,0 +1,178 @@
+From 15198c6be3f1df69663aec6c54a4e92f1c06c79e Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 11:01:43 +0000
+Subject: [PATCH 4/5] OpenDuet: mirror UEFI ConOut to GOP framebuffer with full
+ ASCII glyphs
+
+---
+ Platform/OpenDuet/OpenDuet.c | 97 +++++++++++++++++++++++++++++-------
+ 1 file changed, 80 insertions(+), 17 deletions(-)
+
+diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
+index 0c1802f..f4506c8 100644
+--- a/Platform/OpenDuet/OpenDuet.c
++++ b/Platform/OpenDuet/OpenDuet.c
+@@ -181,20 +181,20 @@ static void stripe(unsigned n, uint32_t rgb)
+ }
+ 
+ /* --- the screen: text, for what stopped OpenDuet on a phone with no serial port -------------------------------- */
+-/* 5 x 7 capitals, figures and a few marks, ' ' to 'Z' (a row's bit 4 is its left pixel); small letters are drawn as
++/* 5 x 7 capitals, figures and ASCII marks, ' ' to '~' (a row's bit 4 is its left pixel); small letters are drawn as
+  * capitals, and what has no glyph as ? */
+-static const uint8_t font[59][7] = {
++static const uint8_t font[95][7] = {
+ 	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },   /*   */
+-	{ 0 },                                         /* !: drawn as ? */
+-	{ 0 },                                         /* ": drawn as ? */
+-	{ 0 },                                         /* #: drawn as ? */
+-	{ 0 },                                         /* $: drawn as ? */
+-	{ 0 },                                         /* %: drawn as ? */
+-	{ 0 },                                         /* &: drawn as ? */
++	{ 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 },   /* ! */
++	{ 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00 },   /* " */
++	{ 0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00 },   /* # */
++	{ 0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04 },   /* $ */
++	{ 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 },   /* % */
++	{ 0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d },   /* & */
+ 	{ 0x0c, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 },   /* ' */
+ 	{ 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 },   /* ( */
+ 	{ 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 },   /* ) */
+-	{ 0 },                                         /* star: drawn as ? */
++	{ 0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00 },   /* * */
+ 	{ 0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00 },   /* + */
+ 	{ 0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08 },   /* , */
+ 	{ 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00 },   /* - */
+@@ -211,12 +211,12 @@ static const uint8_t font[59][7] = {
+ 	{ 0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e },   /* 8 */
+ 	{ 0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c },   /* 9 */
+ 	{ 0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00 },   /* : */
+-	{ 0 },                                         /* ;: drawn as ? */
+-	{ 0 },                                         /* <: drawn as ? */
+-	{ 0 },                                         /* =: drawn as ? */
+-	{ 0 },                                         /* >: drawn as ? */
++	{ 0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08 },   /* ; */
++	{ 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 },   /* < */
++	{ 0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00 },   /* = */
++	{ 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08 },   /* > */
+ 	{ 0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 },   /* ? */
+-	{ 0 },                                         /* @: drawn as ? */
++	{ 0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e },   /* @ */
+ 	{ 0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 },   /* A */
+ 	{ 0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e },   /* B */
+ 	{ 0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e },   /* C */
+@@ -243,6 +243,19 @@ static const uint8_t font[59][7] = {
+ 	{ 0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11 },   /* X */
+ 	{ 0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04 },   /* Y */
+ 	{ 0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f },   /* Z */
++	{ 0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e },   /* [ */
++	{ 0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00 },   /* backslash */
++	{ 0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e },   /* ] */
++	{ 0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00 },   /* ^ */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f },   /* _ */
++	{ 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 },   /* ` */
++	{ 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
++	{ 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
++	{ 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },       /* a..z mapped to A..Z below */
++	{ 0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02 },   /* { */
++	{ 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 },   /* | */
++	{ 0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08 },   /* } */
++	{ 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00 },   /* ~ */
+ };
+ static unsigned text_line;
+ 
+@@ -254,7 +267,7 @@ static void draw_char(uint64_t x0, uint64_t y0, unsigned scale, char ch, uint32_
+ 	if (code >= 'a' && code <= 'z') {
+ 		code -= 'a' - 'A';
+ 	}
+-	if (code < ' ' || code > 'Z') {
++	if (code < ' ' || code > '~') {
+ 		code = '?';
+ 	}
+ 	uint8_t lit = 0;
+@@ -1270,17 +1283,63 @@ static efi_status gop_blt(efi_gop *self, void *buffer, uint32_t op, uint64_t sx,
+ 	return EFI_SUCCESS;
+ }
+ 
+-/* --- text: out to the UART, in from nowhere ------------------------------------------------------------------ */
++/* --- text: out to the UART and the GOP screen, in from nowhere ---------------------------------------------- */
+ static struct {
+ 	int32_t max_mode, mode, attribute, cursor_column, cursor_row;
+ 	uint8_t cursor_visible;
+ } text_mode = { 1, 0, 7, 0, 0, 0 };
+ 
++static void con_fb_putc(char ch)
++{
++	struct duet_config *c = &duet_config;
++
++	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32 || c->fb_width < 120) {
++		return;
++	}
++	unsigned scale = c->fb_width / 240 > 2 ? c->fb_width / 240 : 2;
++	unsigned cell_w = 6 * scale, cell_h = 9 * scale;
++	unsigned top_y = 8 * 12 + 4 * scale;
++	unsigned cols = c->fb_width > 2 * cell_w ? (c->fb_width / cell_w) - 2 : 1;
++	unsigned rows = c->fb_height > top_y + cell_h ? (c->fb_height - top_y) / cell_h : 1;
++
++	if (ch == '\r') {
++		text_mode.cursor_column = 0;
++		return;
++	}
++	if (ch == '\n') {
++		text_mode.cursor_column = 0;
++		text_mode.cursor_row++;
++		if ((unsigned)text_mode.cursor_row >= rows) {
++			text_mode.cursor_row = 0;
++		}
++		return;
++	}
++	if ((unsigned)text_mode.cursor_column >= cols) {
++		text_mode.cursor_column = 0;
++		text_mode.cursor_row++;
++	}
++	if ((unsigned)text_mode.cursor_row >= rows) {
++		text_mode.cursor_row = 0;
++	}
++	uint64_t x0 = (uint64_t)((unsigned)text_mode.cursor_column + 1) * cell_w;
++	uint64_t y0 = top_y + (uint64_t)(unsigned)text_mode.cursor_row * cell_h;
++	for (unsigned dy = 0; dy < cell_h && y0 + dy < c->fb_height; dy++) {
++		volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + (y0 + dy) * c->fb_stride * 4);
++		for (unsigned dx = 0; dx < cell_w && x0 + dx < c->fb_width; dx++) {
++			line[x0 + dx] = 0x000000;
++		}
++	}
++	draw_char(x0, y0, scale, ch, 0xffffff);
++	text_mode.cursor_column++;
++}
++
+ static efi_status con_output_string(efi_simple_text_output *self, const char16 *s)
+ {
+ 	(void)self;
+ 	while (s && *s) {
+-		putc_(*s < 128 ? (char)*s : '?');
++		char ch = *s < 128 ? (char)*s : '?';
++		putc_(ch);
++		con_fb_putc(ch);
+ 		s++;
+ 	}
+ 	return EFI_SUCCESS;
+@@ -1290,6 +1349,8 @@ static efi_status con_reset(efi_simple_text_output *self, int extended)
+ {
+ 	(void)self;
+ 	(void)extended;
++	text_mode.cursor_column = 0;
++	text_mode.cursor_row = 0;
+ 	return EFI_SUCCESS;
+ }
+ 
+@@ -1331,6 +1392,8 @@ static efi_status con_set_attribute(efi_simple_text_output *self, uint64_t attri
+ static efi_status con_clear_screen(efi_simple_text_output *self)
+ {
+ 	(void)self;
++	text_mode.cursor_column = 0;
++	text_mode.cursor_row = 0;
+ 	return EFI_SUCCESS;
+ }
+ 
+-- 
+2.56.1
+

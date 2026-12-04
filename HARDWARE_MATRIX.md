@@ -1,0 +1,54 @@
+# HARDWARE_MATRIX — Xiaomi 15 Pro (`haotian` / `2410DPN6CC`) 硬件适配矩阵
+
+> **数据来源分级**：
+> - **[真机实证]**：直接从 `$SERIAL` 真机 ADB / `/sys/firmware/fdt` / `/proc/iomem` / 屏幕实拍读取（见 [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) H-01..H-85）。
+> - **[同版 DTBO 实证]**：从 `haotian` 原厂预编译包 `Sun_v2_SoC.dtb` + `dtbo.img`（`model = "Qualcomm Technologies, Inc. Haotian based on SM8750"`, `board-id = 0x40008`）反编译提取（H-88），待你回传本机 `haotian.fdt` 时做自动 1:1 复核。
+
+## 1. 芯片与核心拓扑
+
+| 硬件单元 | 物理地址 / 标识 | 关键参数 / 中断 / 约束 | 证据等级 |
+|---|---|---|---|
+| **SoC / 平台** | `SM8750` (`sun`), `msm-id = 0x100026a, 0x20000`, `board-id = 0x40008` | Snapdragon 8 Elite (Pakala/Sun v2) | [真机实证] H-01, H-02 |
+| **CPU 集群 0 (Oryon-M)** | MPIDR `0x000, 0x100, 0x200, 0x300, 0x400, 0x500` | 6 核，`capacity-dmips-mhz = 1792`，`small-cores = 0x3f` (`'E'`) | [真机实证] H-09, H-81 |
+| **CPU 集群 1 (Oryon-L)** | MPIDR `0x10000, 0x10100` (`Aff2 = 1`) | 2 核超大核，`capacity-dmips-mhz = 1894` (`'P'`) | [真机实证] H-09, H-81 |
+| **PSCI** | `arm,psci-1.0`, `method = "smc"` | `AFFINITY_INFO` 在 `0x600/0x700` 返回负数，`0x10000/0x10100` 有效 | [真机实证] H-08, H-81 |
+| **GICv3** | `dist = 0x16000000` (`0x10000`), `redist = 0x16080000` (`0x200000`) | `redistributor-stride = 0x40000` (256 KiB × 8) | [真机实证] H-06 |
+| **PDC 中断控制器** | `0x0b220000` (`0x10000`), `0x164400f0` (`0x64`) | `qcom,sun-pdc` | [真机实证] H-68 |
+| **Arch Timer** | `0x16800000` (`0x1000`) | `19,200,000 Hz` (`0x124F800`) | [真机实证] H-07 |
+| **SoC I/O 窗口** | `io-base = 0x00100000`, `io-size = 0x7FF00000` | 覆盖 `0x00100000..0x80000000` 全部 331 个外设节点 | [真机实证+派生] H-19, H-79 |
+
+## 2. 内存映射与关键保留区 (`DRAM Base = 0x80000000`, 16 GiB)
+
+| 区域名称 | 物理起始地址 | 大小 | 用途与安全边界 | 证据等级 |
+|---|---|---|---|---|
+| `xbl_dtlog_region` | `0x81A00000` | `0x00040000` | XBL 设备树日志 (`no-map`) | [同版 DTBO 实证] H-88 |
+| `aop_image_region` | `0x81C00000` | `0x00060000` | AOP 固件区 (`no-map`) | [同版 DTBO 实证] H-88 |
+| `aop_cmd_db_region` | `0x81C60000` | `0x00020000` | RPMh Command DB (`qcom,cmd-db`, 只读查询) | [同版 DTBO 实证] H-88 |
+| `smem_region` | `0x81D00000` | `0x00200000` | Qualcomm SMEM (`hwlocks = <&tcsr_mutex 3>`) | [同版 DTBO 实证] H-88 |
+| `gpu_microcode_region` | `0x9B09A000` | `0x00002000` | Adreno 830 `zap-shader` 安全装载区（PAS 13） | [真机实证] H-16, H-88 |
+| **OpenCore `PayloadBase`** | **`0xB9000000`** | **`0x04000000` (64 MiB)** | 位于 `/proc/iomem` `0xB8200000..0xC07FFFFF` (134 MiB 空闲 RAM) | [真机实证] H-24, H-81 |
+| `trust_ui_vm_region` | `0xF3800000` | `0x05000000` | **禁止使用默认 `0xF0000000` (64 MiB 窗口会越界踩入此保留区)** | [真机实证] H-24 |
+| **`splash_region` (GOP FB)** | **`0xFC800000`** | **`0x02B00000` (43 MiB)** | **真机 GOP 帧缓冲**：`1440×3200×4` = 18.43 MiB | [真机实证] H-13, H-77, H-81 |
+| 高地址空闲大块 RAM | `0x8C0000000` | `0x33E000000` (~13 GiB) | loader 实测分配 XNU 物理窗口 `0x8C0000000..0x8DF000000` | [真机实证] H-81 |
+
+## 3. 时钟、电源、引脚与外设寄存器矩阵
+
+| 子系统 | 控制器 / 芯片 | 寄存器基址 / 偏移 / 连接参数 | 关联固件 (`SHA-256` / 路径) | 证据等级 |
+|---|---|---|---|---|
+| **GCC** | `qcom,sm8750-gcc` | `0x00100000`；`GCC_DISP_AHB_CLK` CBCR = `+0x27004` | — | [真机+Linux 主线] H-19, H-65 |
+| **DISPCC** | `qcom,sm8750-dispcc` | `0x0AF00000`；`mdss_gdsc` = `+0x9000` (`0xAF09000`)；`mdss_ahb_cbcr` = `+0x80b0` | — | [真机+Linux 主线] H-18, H-65 |
+| **MDSS / DSI0** | DPU + DSI CMD 面板 | `mdp = 0x0AE00000`, `intf1 = 0x0AE36000`, `dsi0 = 0x0AE94000`；面板 `qcom,mdss_dsi_o2_42_02_0a_dsc_cmd` (`1440×3200@120Hz`, DCS 亮度 `15..0x3fff`, init `614`) | — | [真机实证] H-11, H-12, H-17 |
+| **主芯片 TLMM** | `qcom,sun-tlmm` | 节点 `0x0F000000` (`0x202000`)，**GPIO 0 = `0x0F100000`**（每引脚 `0x1000`）；保留禁碰 GPIO：`36..39, 48..51, 74` | — | [同版 DTBO + Linux 主线] H-86 |
+| **LPASS LPI TLMM** | `qcom,lpi-pinctrl` | `0x07760000`（需 `lpass_core_hw_vote`，仅音频子系统使用） | — | [同版 DTBO 实证] H-86 |
+| **SPMI PMIC Arbiter** | v7 双总线（仅 Bus 0 启用） | `core = 0x0C400000`, `cnfg(bus0) = 0x0C42D000`, `obsrvr = 0x0C440000`, `chnls = 0x0C500000`, `intr = 0x0C4C0000` | — | [真机+DTBO 实证] H-15, H-88 |
+| **PMIC 按键 & RTC** | `PMK8550@0`, `PM8550` | `pon = 0x013` (`pmk8550@0:1300`), `vol_up = 0x18d` (`pm8550 GPIO6`), `rtc = 0x061` (`pmk8550@0:6100`) | — | [真机实证] H-15 |
+| **CPUCP SCMI** | `qcom,cpucp-v2` + `arm,scmi` | `shmem(tx) = 0x17B4E000` (`0x200`), `shmem(rx) = 0x17B4E200`, `mbox_tx = 0x17830000` (`+0x100` ch0), `mbox_rx = 0x16430000` | `cpucp.img` (XBL 加载) | [同版 DTBO 实证] H-88, H-89 |
+| **RPMh** | `apps_rsc` (`drv-2`) | `rsc = 0x16520000`, `tcs-offset = 0xD00`, `tcs-distance = 0x2A0`；DDR/LLCC BCM: `MC4` / `SH5` | — | [同版 DTBO 实证] H-88 |
+| **TSENS 温控** | `qcom,tsens-v2` ×4 | `0x0C228000`, `0x0C229000`, `0x0C22A000`, `0x0C22B000` | — | [真机实证] H-15 |
+| **触控 (`Synaptics S3910P`)** | `synaptics,tcm-spi` | Wrapper `0x00AC0000`, **SPI SE0 `0x00A80000`** (`15 MHz`, mode 0), MISO/MOSI/CLK/CS = `gpio32..35`, `reset = gpio161`, `irq = gpio162` (low), `iovdd = ldob12` (1.8V), `avdd = gpio114` (active-high) | `synaptics_spi_haotian.img` | [同版 DTBO 实证] H-88 |
+| **UFS 4.0** | `ufshc@1d84000` | `ufs_mem = 0x01D84000`, `phy = 0x01D80000` (`phy-qcom-ufs-qmp-v4-sun`) | — | [真机实证] H-15 |
+| **USB 3.x** | `dwc3@a600000` | `dwc3 = 0x0A600000` (`0xD93C`), `hsphy = 0x088E3000`, `ssphy = 0x088E8000`, PMIH010x `eusb2-repeater@fd00` | — | [真机实证] H-51, H-64 |
+| **Apps SMMU** | `apps-smmu@15000000` | `0x15000000`；`audio-stream = <0x1001 0x80>`, `camera-stream = <0x1c00 0x0>` | — | [真机+DTBO 实证] H-15, H-88 |
+| **GPU (`Adreno 830`)** | `gen80000` (`0x44050001`) | `gpu = 0x03D00000` (`0x40000`), `gmu = 0x03D37000` (`0x68000`), `rscc = 0x03D50000`, `gpucc = 0x03D90000`, `cx-misc = 0x03D9E000`, `smmu = 0x03DA0000`, `qfprom = 0x221C8000` | `/odm/firmware/gen80000_zap.mbn` (`12,088 B`, sha256 `e8890669…`, H-84), `gen80000_gmu.bin`, `gen80000_sqe.fw` | [真机实证] H-16, H-68, H-84 |
+| **音频功放 & 编解码器** | 双 `Cirrus CS35L43` + `WCD938x/939x` | `i2c@980000` (`gpio64/65`): Bottom `@0x40` (`rst=gpio107`, `irq=gpio84`), Top `@0x42` (`rst=gpio108`, `irq=gpio66`)；`codec-reset = gpio101` | `/odm/firmware/{B,T}-cs35l43-*.bin`, `cs35l43-dsp1-spk-prot.wmfw` | [同版 DTBO + 固件表] H-88 |
+| **高压线性马达** | `PMIH010x HV-Haptics` | SPMI Bus 0 Slave 7 `0xF000/0xF100/0xF200` (`lra-period = 6667 us`, `vmax = 2050 mV`) | — | [同版 DTBO 实证] H-88 |

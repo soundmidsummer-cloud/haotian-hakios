@@ -1,8 +1,8 @@
-From 1e6fcb86a68670368bdf92e7ff3ba809722809ce Mon Sep 17 00:00:00 2001
+From 8049ad0fb7483509d44587a714a7d21914edbabf Mon Sep 17 00:00:00 2001
 From: haotian port <haotian@localhost>
 Date: Wed, 2 Dec 2026 20:07:59 +0800
-Subject: [PATCH] fs/apfs: statfs reports what a write can use, not what the
- container has
+Subject: [PATCH 1/4] fs/apfs: statfs reports what a write can use, not what
+ the container has
 
 apfs_rw_write refuses a write when the free count is below APFS_RW_RESERVE
 plus the blocks the write needs, but statfs and getattr report the raw free
@@ -62,5 +62,5 @@ index 5991db8..6655592 100644
  	dirs = vsb->apfs_num_directories;
  	memcpy(uuid, vsb->apfs_vol_uuid, sizeof(uuid));
 -- 
-2.55.0.windows.3
+2.56.1
 

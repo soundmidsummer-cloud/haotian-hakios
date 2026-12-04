@@ -1,3 +1,13 @@
+From c43deabf3543d2a577527f76ad2bea899bbbf60b Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 11:01:43 +0000
+Subject: [PATCH 2/5] OpenCoreBuild: keep boot image header version 4 when
+ stock boot uses v4
+
+---
+ Platform/OpenCore/OpenCoreBuild.py | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
 diff --git a/Platform/OpenCore/OpenCoreBuild.py b/Platform/OpenCore/OpenCoreBuild.py
 index 62026e1..0fc718c 100644
 --- a/Platform/OpenCore/OpenCoreBuild.py
@@ -15,3 +25,6 @@ index 62026e1..0fc718c 100644
      return found if found in (0, 1, 2) else 1
  
  
+-- 
+2.56.1
+

@@ -1,52 +1,38 @@
-# The kernel, built where it can be: a macOS runner, whose Xcode carries the iPhoneOS SDK that
-# Linux and Windows do not have (Documentation/building.md; PORT_STATUS.md B2).
-#
-# This is the only job that produces something that can boot. The package checks in check.yml need no
-# toolchain and run on every push; this one is heavier, so it runs when the package or the pin changes,
-# and on demand.
+# Build XNU kernel, loader.efi, OpenDuet.bin, and OpenLaunchd (launchd + root.img) on macOS 15,
+# then smoke-test the full OpenDuet -> loader.efi -> XNU -> OpenLaunchd boot chain in QEMU!
 name: kernel
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, haotian-dev]
+    branches: [main, haotian-dev, 'haotian/**']
     paths:
       - 'board.dts'
       - 'soc.dtsi'
       - 'upstream.lock'
+      - 'patches/*.patch'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
       - 'board.dts'
       - 'soc.dtsi'
+      - 'patches/*.patch'
 
 permissions:
   contents: read
 
-# No concurrency group: with cancel-in-progress, two runs in one group were both cancelled within a
-# second and with no step executed. A macOS job is expensive to throw away; a duplicate finishing is
-# cheaper than a lost build.
-
 env:
-  # the same pin as upstream.lock and check.yml; a name that does not resolve is a bug (EVIDENCE.md V-02)
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
   KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
-  # The loader looks for its payload at PAYLOAD_BASE, and UEFI > PayloadBase in the EFI folder's
-  # config.plist must say the same. 0xF0000000 is reserved on this phone (trust_ui_vm_region,
-  # 0xF3800000 + 0x5000000), so both were moved to 0xB9000000 -- EVIDENCE.md H-24. Without this the
-  # artifact's loader does not match the config that opencore generates.
+  BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
+  BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
   LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
-
-  # macos-15, not macos-14: this repository's macos-14 resolves to a configuration it may not use
-  # ("The configuration 'macos-14-arm64-us-default' is not supported"). Measured on 2026-12-02 with
-  # workflow probe-macos: macos-15 -> arm64 (Apple silicon), macOS 15.8.2, Xcode 16.4,
-  # iPhoneOS18.5.sdk. The build takes the SDK from xcrun, not from a pinned version.
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
   kernel:
-    name: kernel + loader (macOS, Xcode)
+    name: kernel + loader + OpenDuet + OpenLaunchd (macOS 15)
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -58,17 +44,21 @@ jobs:
         with:
           repository: ${{ env.KERNEL_REPOSITORY }}
           ref: ${{ env.KERNEL_SHA }}
-          path: kernel
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
 
       - name: Xcode and the iPhoneOS SDK
         run: |
           set -euo pipefail
-          # the runner's selected Xcode, whatever it is named: a hard-coded /Applications/Xcode.app
-          # is not there on every image, and selecting a missing one fails the whole job
           echo "selected: $(xcode-select -p)"
           xcodebuild -version
           if ! sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null) || [ ! -d "$sdk" ]; then
-            echo "the selected Xcode has no iPhoneOS SDK; the Xcodes on this image:"
+            echo "the selected Xcode has no iPhoneOS SDK; Xcodes present:"
             ls -d /Applications/Xcode*.app 2>/dev/null || true
             exit 1
           fi
@@ -76,96 +66,138 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (as scripts/setup-macos.sh wants, plus what stage1.sh needs)
+      - name: Host tools (LLVM, LLD, autotools, Python 3.12, QEMU)
         run: |
           set -euo pipefail
-          # setup-macos.sh checks gawk llvm python@3.12 xz. Two things it does not ask for, both found
-          # by running it here and both needed: `lld` (ld64.lld and lld-link are not in the llvm
-          # formula's bin) and autoconf/automake (stage1.sh's own check wants autoreconf).
-          brew install gawk llvm lld autoconf automake python@3.12 xz
+          brew install gawk llvm lld autoconf automake python@3.12 xz qemu
           llvm_bin="$(brew --prefix llvm)/bin"
           lld_bin="$(brew --prefix lld)/bin"
+          py_bin="$(brew --prefix python@3.12)/libexec/bin"
           echo "$llvm_bin" >> "$GITHUB_PATH"
           echo "$lld_bin" >> "$GITHUB_PATH"
-          export PATH="$llvm_bin:$lld_bin:$PATH"
-          # a precondition, not a guess: say what is there when one is missing
-          for tool in ld64.lld lld-link autoreconf automake; do
+          echo "$py_bin" >> "$GITHUB_PATH"
+          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
+          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake qemu-system-aarch64; do
             if ! command -v "$tool" >/dev/null 2>&1; then
-              echo "missing $tool; lld binaries present:" >&2
-              ls -1 "$llvm_bin" "$lld_bin" 2>/dev/null | grep -i lld || echo "  (none)" >&2
+              echo "missing $tool" >&2
               exit 1
             fi
             echo "$tool -> $(command -v "$tool")"
           done
-          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
 
-      - name: The package, as the build will read it
-        working-directory: kernel
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
         run: |
           set -euo pipefail
-          python3 tools/device.py add --from "$GITHUB_WORKSPACE/phone"
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Stage haotian device package and check board tables
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          mkdir -p work/pkg/haotian
+          cp board.dts soc.dtsi README.md work/pkg/haotian/
+          cd upstream/kernel
+          python3 tools/device.py add --from "$GITHUB_WORKSPACE/phone/work/pkg"
           python3 tools/boards.py check
           python3 tools/boards.py status haotian || true
 
       - name: setup-macos.sh --check
-        working-directory: kernel
-        run: |
-          set -euo pipefail
-          # a fresh shell has the PATH written to GITHUB_PATH above
-          bash scripts/setup-macos.sh --check
+        working-directory: phone/upstream/kernel
+        run: bash scripts/setup-macos.sh --check
 
-      - name: Kernel
-        working-directory: kernel
+      - name: Build XNU kernel
+        working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
           bash kernel/build.sh -j"$(sysctl -n hw.logicalcpu)"
-
-      - name: The kernel is what the loader will be handed
-        working-directory: kernel
-        run: |
-          set -euo pipefail
           K="$PWD/../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
-          test -f "$K" || { echo "no kernel at $K"; exit 1; }
-          # a Mach-O 64-bit arm64 executable, not a bundle or a stub
-          file "$K"
-          file "$K" | grep -q 'Mach-O 64-bit' || { echo "not a Mach-O: $K"; exit 1; }
-          ls -l "$K"
+          test -f "$K"
+          file "$K" | grep -q 'Mach-O 64-bit'
           shasum -a 256 "$K" | tee kernel.sha256
 
-      - name: Loader
-        working-directory: kernel
+      - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR)
+        working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
-          # the loader is built for every board the checkout knows, haotian among them
           bash arch/arm64/boot/build.sh
           test -f arch/arm64/boot/loader.efi
-          # llvm-objdump, not otool: the loader is PE/COFF, and otool reads Mach-O only (it printed
-          # nothing and failed the step). The base is a compile-time immediate, not a string.
-          echo "loader sha256: $(shasum -a 256 arch/arm64/boot/loader.efi | cut -d' ' -f1)"
-          # Disassemble to a file first. `llvm-objdump ... | grep -q` reads as a failure under
-          # `set -o pipefail`: grep -q exits at the match, llvm-objdump takes SIGPIPE, and the
-          # pipeline reports 141 even though the pattern was found.
           llvm-objdump -d arch/arm64/boot/loader.efi > "${RUNNER_TEMP}/loader.dis" 2>/dev/null || true
-          if ! grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"; then
-            echo 'the loader was not built with PAYLOAD_BASE=0xB9000000; its movk lines are:'
-            grep -i 'movk' "${RUNNER_TEMP}/loader.dis" | head -20
-            exit 1
-          fi
-          echo 'payload base 0xB9000000 is in the loader'
+          grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"
           shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
 
-      - name: What this build knows
-        working-directory: kernel
+      - name: Build OpenDuet.bin and OpenLaunchd (launchd + 0755 root.img) & smoke-test in QEMU
+        working-directory: phone
         run: |
           set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          K="$PWD/upstream/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
+          L="$PWD/upstream/kernel/arch/arm64/boot/loader.efi"
+          cp "$K" "$OUT/mach.development.bcm2837"
+          cp "$L" "$OUT/loader.efi"
+          cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
+          cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
+
+          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" <<'PY'
+          import pathlib, sys
+          hakios, oc, out = map(pathlib.Path, sys.argv[1:4])
+          sys.path.insert(0, str(oc))
+          from Library import OcBootImageLib, OcDuetLib, OcRamDiskLib
+
+          duet = OcDuetLib.build(out / "OpenDuet.bin")
+          assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
+          launchd = OcRamDiskLib.build_launchd(hakios, out / "launchd")
+          # 1440x3200 at console_scale=2 (16x32 font) -> 90 columns x 100 rows
+          root_img = OcRamDiskLib.build_image(
+              hakios, launchd, out / "root.img", (90, 100),
+              OcRamDiskLib.STARTUP, (True, 5, False)
+          )
+          # Also build a non-interactive QEMU test image (picker off) to verify PID 1 shell boot!
+          qemu_root = OcRamDiskLib.build_image(
+              hakios, launchd, pathlib.Path("/tmp/qemu_root.img"), (80, 25),
+              "sysctl hw.board\nuptime\nps\n", (False, 0, False)
+          )
+          pay = OcBootImageLib.payload(
+              [("loader.efi", (out / "loader.efi").read_bytes()),
+               ("kernel", (out / "mach.development.bcm2837").read_bytes()),
+               ("ramdisk", qemu_root.read_bytes())],
+              "cpus=1 serial=3 rtc=0 rd=md0"
+          )
+          cfg = OcDuetLib.configure(duet.read_bytes(), None, len(pay), payload_base=0xB9000000)
+          pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
+          PY
+
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd root.img | tee SHA256SUMS)
+
+          # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd in QEMU and assert PID 1 shell runs cleanly!
+          python3 - <<'PY'
+          import subprocess, sys
+          proc = subprocess.Popen(
+              ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "cortex-a76", "-m", "6G",
+               "-accel", "tcg,tb-size=384", "-kernel", "/tmp/qemu_duet.img", "-display", "none",
+               "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nic", "none"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+          )
+          try:
+              out, _ = proc.communicate(input="\n", timeout=90)
+          except subprocess.TimeoutExpired:
+              proc.kill()
+              out, _ = proc.communicate()
+          print("\n".join(out.splitlines()[-45:]))
+          assert "OC: Handing over to the shell" in out, "QEMU smoke test did not reach OpenLaunchd shell!"
+          assert "errno 13" not in out and "PANIC:" not in out, "QEMU smoke test panicked!"
+          print("QEMU end-to-end smoke test PASSED: OpenDuet -> loader.efi -> XNU -> OpenLaunchd shell!")
+          PY
+
+      - name: Summary
+        run: |
           {
-            echo "### haotian kernel build"
+            echo "### haotian build + QEMU PID-1 smoke test PASSED"
             echo
             echo '```'
-            echo "kernel   $(cat kernel.sha256)"
-            echo "loader   $(cat loader.sha256)"
-            echo "boards   $(grep -c 'static const struct platform platform_' build/boards/platforms.h) platform table(s)"
-            grep -o 'platform_haotian' build/boards/platforms.h | head -1
+            cat "$GITHUB_WORKSPACE/out-artifacts/SHA256SUMS"
             echo "xcode    ${XCODE_VERSION}"
             echo "sdk      iPhoneOS ${SDK_VERSION}"
             echo '```'
@@ -175,9 +207,13 @@ jobs:
         with:
           name: haotian-kernel-${{ github.sha }}
           path: |
-            xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
-            kernel/arch/arm64/boot/loader.efi
-            kernel/kernel.sha256
-            kernel/loader.sha256
+            out-artifacts/mach.development.bcm2837
+            out-artifacts/loader.efi
+            out-artifacts/OpenDuet.bin
+            out-artifacts/launchd
+            out-artifacts/root.img
+            out-artifacts/kernel.sha256
+            out-artifacts/loader.sha256
+            out-artifacts/SHA256SUMS
           if-no-files-found: error
           retention-days: 14

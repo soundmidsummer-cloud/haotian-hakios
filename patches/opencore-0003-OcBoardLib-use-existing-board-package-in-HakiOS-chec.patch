@@ -1,3 +1,13 @@
+From e64866b761bc823d6fccb8b976ffde4fddd0038b Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 11:01:43 +0000
+Subject: [PATCH 3/5] OcBoardLib: use existing board package in HakiOS checkout
+ without overwriting
+
+---
+ Library/OcBoardLib.py | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
 diff --git a/Library/OcBoardLib.py b/Library/OcBoardLib.py
 index 035129a..86e593d 100644
 --- a/Library/OcBoardLib.py
@@ -21,3 +31,6 @@ index 035129a..86e593d 100644
      done = None
      if p['display'].get('panel') and not made.exists():
          # boards.py new reads the panel's brightness from its node; init cannot be told which panel. It writes into the
+-- 
+2.56.1
+

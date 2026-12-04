@@ -1536,9 +1536,47 @@ git ls-remote https://github.com/oosexgang/xnu-kernel-qcom.git HEAD
 实证。样例 `samples/device-repo/.github/workflows/check.yml` 引用的 `oosexgang/xnu-kernel-qcom` **不存在**；
 本项目 CI 改用 `hakios-xnu-kernel`。若照抄样例，CI 会在 checkout 步骤直接失败。
 
+## H-86 `soc.dtsi` 的 `tlmm` 误填 LPASS `0x07760000`（生成器与校验器同源缺陷）
+
+离线审计交叉比对 Linux 主线 `sm8750.dtsi:3908`（`tlmm: pinctrl@f100000`）、小米 15 `dada` 源码（`TLMM_PHYS = 0x0f100000`）与 `haotian` 原厂 `Sun_v2_SoC.dtb` 发现：
+
+- 原 `soc.dtsi` 的 `pins { tlmm = <0x07760000>; }` 实际指向 `/soc/lpi_pinctrl@07760000`（`qcom,lpi-pinctrl`，位于音频子系统 LPASS 岛内，依赖 `lpass_core_hw_vote`）。
+- 主芯片 GPIO 控制器为 `/soc/pinctrl@f000000`（`qcom,sun-tlmm`，`reg = <0xf000000 0x202000>`），GPIO 0 起始于 `+0x100000` 即 **`0x0f100000`**。
+- 根因：上游 `tools/devicetree.py:352` 正则 `qcom,.*-pinctrl` 未排除 `lpi`/`spmi`，且行 358 假设带 1 MiB 头部的厂商节点 `size >= 0x1000000`（SM8750 为 `0x202000`）；`boards.py compare` 调用同一提取器，造成同源假阳性。
+- 修复：`soc.dtsi` 改为 `0x0f100000`，`patches/kernel-0002` 修复 `devicetree.py`，重跑 `compare` 输出 `pins { } tlmm <0x0f100000> as in the tree`（29 项一致，0 错误）。
+
+## H-87 `rtc` 驱动默认自启访问未验证 SPMI v7 的风险隔离
+
+`tools/boards.py status haotian` 与 `drivers/board/rtc.c:19` 证实：只要 `board.dts` 存在 `rtc { }` 段，`hakios_rtc_init` 就会在 `bsd_init()` 无条件执行 SPMI 读取（无需列入 `features`），仅 `rtc=0` 可关闭；而 `drivers/board/spmi.h:25` 明写 v7/v8 从未在真机验证。已在 `Include/Devices.json` 的 `first_bootargs` 默认加入 `rtc=0`，待进入 Shell 后单独验证 SPMI。
+
+## H-88 `haotian` 原厂 DTBO (`board-id = 0x40008`) 板级关键外设实证
+
+用 `fdtoverlay` 合并 `03_dtbdump_..._Sun_v2_SoC.dtb` 与 `dtbo.img`（`model = "Qualcomm Technologies, Inc. Haotian based on SM8750"`, `qcom,board-id = <0x40008 0x0>`）实证：
+
+- **触控**：`/soc/qcom,qupv3_1_geni_se@ac0000/spi@a80000/synaptics_tcm@0`（**Synaptics S3910P**, `synaptics,tcm-spi`, `synaptics_spi_haotian.img`），SPI `qup1_se0` `gpio32..35`，`reset = gpio161`，`irq = gpio162`，`iovdd = ldob12` (1.8V)，`avdd = gpio114` (`touch_avdd_vreg`)，分辨率 `0x5a0 x 0xc80` (`1440x3200`)。
+- **SPMI**：Bus 0 `qcom,spmi@c42d000` 启用（承载 `pmk8550@0`、`pm8550`、`pmih010x@7`），Bus 1 `0xc432000` `disabled`。
+- **RPMh**：`aop_cmd_db_region@81c60000` (`0x20000`)，`rsc@16500000` `drv-2` = `0x16520000` (`tcs-offset = 0xd00`，首组 TCS 为 active type `0x2` ×3；DDR/LLCC BCM 为 `MC4`/`SH5`）。
+- **SCMI**：`mmio-sram@17b4e000` (`scmi-shmem@0`), `qcom,cpucp@17830000` (`compatible = "qcom,cpucp-v2"`, `rx = 0x16430000`, `tx = 0x17830000`)。
+- **功放与马达**：`i2c@980000` (`gpio64/65`) 下双 `cirrus,cs35l43`（`@40` `B` `rst=gpio107`, `@42` `T` `rst=gpio108`）；`pmih010x@7/qcom,hv-haptics@f000`（`lra-period = 6667 us`, `vmax = 2050 mV`）。
+- **GPU Zap**：`kgsl-3d0@3d00000/zap-shader` 指向 `gpu_microcode_region@9b09a000` (`0x2000`)。
+
+## H-89 SM8750 `cpucp-v2` SCMI 门铃与上游 `scmi_perf.c` 的寄存器差异
+
+对比 `haotian` 设备树（`qcom,cpucp-v2`）、`dada` `hakios_dada_cpu.c` 与上游 `drivers/board/scmi_perf.c`（面向 SM8845）：`cpucp-v2` 发送门铃需写 `tx + 0x104` 与 `tx + 0x100` 两字（`t | 1`），而 `scmi_perf.c` 仅写单字 `*(uint32_t *)(mailbox + doorbell) = 1`。在启用 `cpufreq-scmi` 前须先适配双字门铃。
+
+## H-90 破解 H-41（及疑似 H-82）`exec /sbin/launchd failed, errno 13`：Windows NTFS 权限丢失与 QEMU PID 1 Shell 通关
+
+审计 `xnu-opencore/Library/OcRamDiskLib.py:88-99` 与 `tools/apfs/mkapfs.py:124-135` 发现：
+
+- `OcRamDiskLib.py` 调用 `(root / 'sbin/launchd').chmod(0o755)` 后未传 `manifest` 直接调用 `mkapfs.py`。在 Windows NTFS 上对无 `.exe` 后缀文件执行 `chmod(0o755)` 不会置位 POSIX `+x`，`os.lstat()` 返回 `0100666`，导致 `root.img` 中 `/sbin/launchd` 无执行权限。
+- **QEMU A/B 实测复现与验证**（同一颗 CI 内核 `mach.development.bcm2837`，零 Apple IPSW 文件）：
+  1. `0100666` 镜像：精确复现 `load_init_program: failed loading /sbin/launchd: errno 13` → `panic(cpu 0 caller 0xfffffff007949e80): Process 1 exec of /sbin/launchd failed, errno 13 @kern_exec.c:8681`（与 H-41 逐字一致）。
+  2. `patches/opencore-0005` 加入显式 `manifest`（目录 `040755`，`sbin/launchd` `0100755`）后：内核挂载 `md0` APFS，成功启动 PID 1 `OC: OpenCore HakiOS 0.7.5`，自动执行 `OC/Tools/startup.sh`（`sysctl`、`uptime`、`ls /`、`df`、`ps`）并进入交互式 `#` Shell。
+- 结论：H-41 并非 B5（缺 Apple 用户态）所致；开源 `OpenLaunchd` 足以独立承载全部内核与驱动的真机验证。
+
 ## V-03 尚不存在的证据（不得声称）
 
-- 任何一次 `loader.efi` 在真机上的运行日志
-- 任何一次 XNU 内核在本机上的启动日志
-- 任何一项 `features` 的硬件验证
-- GPU / 触摸 / 音频 / Wi-Fi / 基带 的任何真机结果
+- 本仓主线内核在真机进入 PID 1 `OpenLaunchd` Shell 的实拍日志（H-81/H-82 已证 loader 与早期内核启动，PID 1 修复待上机复验）
+- `cpus=8` 双集群 SMP 在本仓主线内核上的上线日志（H-81 已证 loader 枚举 8 核）
+- 任何一项板级 `features`（按键、温控、DCS 背光、SCMI 调频、Synaptics 触摸、UFS 原生读、Adreno 830 等）在本仓主线上的真机硬件验证结果
+

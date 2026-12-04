@@ -1,0 +1,106 @@
+From 3f9efcc04df217e17902953d9d497214b6861602 Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 03:26:32 +0000
+Subject: [PATCH 3/4] arch/arm64/boot: probe Aff2=1 prime cores and classify
+ them as P-cores
+
+SM8750 (Oryon 6+2) numbers its six efficiency/mid cores at MPIDR 0x000..0x500
+(small_cores = 0x3f) and its two prime cores at 0x10000 and 0x10100 (Aff2 = 1).
+When PSCI_AFFINITY_INFO rejects (core << core_shift) for cores past a contiguous
+low-cluster small_cores mask, probe 0x10000 | ((core - low_cluster) << core_shift),
+and keep Aff2 != 0 cores out of the small_cores bitmask so XNU tags them 'P'
+instead of 'E'.
+---
+ arch/arm64/boot/src/run.c | 51 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index 35dae2d..422f34e 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -164,7 +164,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	hc_requested = 0;
+ 	for (const char *c = pi.cmdline; *c; c++) {
+ 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
+-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
++			int wanted = c[8] - '0', low_cluster = 0;
++			for (uint32_t m = PLAT->small_cores; m & 1u; m >>= 1) {
++				low_cluster++;
++				if ((m >> 1) && !((m >> 1) & 1u)) {
++					low_cluster = 0;
++					break;
++				}
++			}
++			kernel_mpidr = (uint64_t)wanted << PLAT->core_shift;
++			if (low_cluster > 0 && wanted >= low_cluster) {
++				int64_t st = psci_call(PSCI_AFFINITY_INFO, kernel_mpidr, 0, 0);
++				if (st < 0 && st != PSCI_NOT_SUPPORTED) {
++					uint64_t aff2 = 0x10000ULL | ((uint64_t)(wanted - low_cluster) << PLAT->core_shift);
++					if (psci_call(PSCI_AFFINITY_INFO, aff2, 0, 0) >= 0) {
++						kernel_mpidr = aff2;
++					}
++				}
++			}
+ 		}
+ 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
+ 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
+@@ -590,20 +607,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 * 6, 5, 4, then the small ones 3, 2, 1). Only cores that are off are listed: the one
+ 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
+ 	 */
++	int low_cluster = 0;
++	for (uint32_t m = plat->small_cores; m & 1u; m >>= 1) {
++		low_cluster++;
++		if ((m >> 1) && !((m >> 1) & 1u)) {
++			low_cluster = 0;
++			break;
++		}
++	}
+ 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
+-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
++	int cpu_count = 1;
++	int boot_core = (kernel_mpidr >> 16) && low_cluster > 0 ?
++	    low_cluster + (int)((kernel_mpidr & 0xFFFF) >> plat->core_shift) :
++	    (int)(kernel_mpidr >> plat->core_shift);
+ 
+ 	if (more_cores) {
+ 		for (int distance = 1; distance < plat->cores; distance++) {
+ 			for (int side = 0; side < 2; side++) {
+ 				int core = side == 0 ? boot_core + distance : boot_core - distance;
+-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
++				uint64_t mpidr;
+ 				int64_t state;
+ 
+-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
++				if (core < 0 || core >= plat->cores) {
+ 					continue;
+ 				}
++				mpidr = (uint64_t)core << plat->core_shift;
+ 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
++				if (state < 0 && state != PSCI_NOT_SUPPORTED && low_cluster > 0 && core >= low_cluster) {
++					uint64_t aff2 = 0x10000ULL | ((uint64_t)(core - low_cluster) << plat->core_shift);
++					int64_t aff2_state = psci_call(PSCI_AFFINITY_INFO, aff2, 0, 0);
++					if (aff2_state >= 0) {
++						mpidr = aff2;
++						state = aff2_state;
++					}
++				}
++				if (mpidr == this_mpidr) {
++					continue;
++				}
+ 				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+ 					cpu_mpidr[cpu_count++] = mpidr;
+ 				} else if (state >= 0) {
+@@ -635,7 +675,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+ 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
+ 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
+-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
++		if ((cpu_mpidr[i] >> 16) == 0 && ((cpu_mpidr[i] >> plat->core_shift) < 32) &&
++		    (plat->small_cores & (1u << (cpu_mpidr[i] >> plat->core_shift)))) {
+ 			dt_prop_u32(&w, "small-core", 1);
+ 			dt_prop_u32(&w, "cluster-type", 'E');
+ 		} else {
+-- 
+2.56.1
+

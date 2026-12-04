@@ -1,59 +1,89 @@
-# Every push: the phone's package held to the kernel's own checks, and the upstream pins verified.
-#
-# Nothing is built here. The kernel needs the Darwin toolchain and the loader needs clang+lld;
-# Documentation/building.md in the kernel repository says why, and PORT_STATUS.md B1/B2 say what
-# this machine is missing.
+# Every push: apply kernel and bootloader patches cleanly, validate the phone's device package
+# against the kernel's board/SoC schema, verify xnu-opencore + OpenDuet, and lint scripts.
 name: check
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
   schedule:
-    # the upstream pins move without us: say so once a day rather than at the next surprise rebase
     - cron: '17 3 * * *'
 
 permissions:
   contents: read
 
 env:
-  # Verified with `git ls-remote --symref` on 2026-12-02. NOT the `oosexgang/xnu-kernel-qcom` that
-  # samples/device-repo/.github/workflows/check.yml in the kernel ships -- that repository is 404
-  # (docs/EVIDENCE.md, V-02).
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
   KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
+  BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
 
 jobs:
-  package:
-    name: the package, as a build would read it
+  package-and-patches:
+    name: patches, device package, OpenDuet & scripts
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
           path: phone
+
       - uses: actions/checkout@v5
         with:
           repository: ${{ env.KERNEL_REPOSITORY }}
           ref: ${{ env.KERNEL_SHA }}
-          path: kernel
-      - name: Bring the package in
-        run: kernel/tools/device.py add --from "$GITHUB_WORKSPACE/phone"
-      - name: Every board and SoC file the kernel would be built with
-        run: kernel/tools/boards.py check
-      - name: What the phone can turn on next
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - name: Install host check tools (clang, lld, shellcheck)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm shellcheck
+
+      - name: Sequential patch series check & apply
+        working-directory: phone
         run: |
-          for package in $(kernel/tools/device.py list | awk '/\[from / { print $1 }'); do
-            kernel/tools/boards.py status "$package" || true
-          done
-      - name: The loader's board table builds from this package
-        run: kernel/tools/boards.py gen --out build/boards && ls -l build/boards
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Lint port scripts
+        working-directory: phone
+        run: shellcheck -S warning scripts/*.sh
+
+      - name: Bring the haotian package in and run kernel board checks
+        working-directory: phone
+        run: |
+          mkdir -p work/pkg/haotian
+          cp board.dts soc.dtsi README.md work/pkg/haotian/
+          python3 upstream/kernel/tools/device.py add --from "$PWD/work/pkg"
+          python3 upstream/kernel/tools/boards.py check
+          python3 upstream/kernel/tools/boards.py status haotian
+          python3 upstream/kernel/tools/boards.py gen --out build/boards && ls -l build/boards
+
+      - name: Build loader.efi and verify PAYLOAD_BASE=0xB9000000
+        working-directory: phone/upstream/kernel
+        run: |
+          LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL' bash arch/arm64/boot/build.sh
+          llvm-objdump -d arch/arm64/boot/loader.efi > /tmp/loader.dis
+          grep -q 'movk.*0xb900' /tmp/loader.dis
+
+      - name: Verify patched xnu-opencore and OpenDuet (-Werror)
+        working-directory: phone/upstream/bootloader
+        run: |
+          python3 -m compileall -q Library Platform Utilities
+          python3 -m Platform.OpenCore devices | grep -q 'haotian'
+          python3 Utilities/ocvalidate/ocvalidate.py Docs/Sample.plist
+          python3 -c "from pathlib import Path; from Library import OcDuetLib; p = OcDuetLib.build(Path('/tmp/OpenDuet.bin')); assert p.stat().st_size > 0 and not OcDuetLib.warnings, OcDuetLib.warnings"
 
   pins:
-    name: the upstream commits are the ones we pinned
+    name: upstream commits vs upstream.lock
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v5
-      - name: Compare upstream.lock against the remotes
-        run: scripts/sync-upstream.sh --check
+      - name: Compare upstream.lock against remotes
+        run: bash scripts/sync-upstream.sh --check

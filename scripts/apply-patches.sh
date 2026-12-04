@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Apply patches/*.patch to the upstream checkouts that scripts/sync-upstream.sh fetched.
+# Apply patches/*.patch sequentially to the upstream checkouts fetched by scripts/sync-upstream.sh.
 #
-#   scripts/apply-patches.sh            # apply every patch, skipping the ones already applied
-#   scripts/apply-patches.sh --check    # apply nothing; exit 1 if one does not apply cleanly
-#   scripts/apply-patches.sh --revert   # take them off again
+#   scripts/apply-patches.sh            # apply every patch in order, skipping if the full series is already applied
+#   scripts/apply-patches.sh --check    # apply nothing; verify the full series applies sequentially in order
+#   scripts/apply-patches.sh --revert   # revert applied patches in reverse order (NNNN -> 0001)
 #
 # Each patch is named <checkout>-NNNN-<slug>.patch, so `opencore-0001-...` goes to upstream/bootloader
-# (the [bootloader] entry of upstream.lock). Upstream is pinned to a commit; a patch that no longer
-# applies is a signal to re-read it, not to force it.
+# and `kernel-0001-...` goes to upstream/kernel.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,7 +19,6 @@ case "${1:-}" in
 	*) echo "usage: $0 [--check|--revert]" >&2; exit 2 ;;
 esac
 
-# patch file prefix -> checkout directory (from upstream.lock's section names)
 dir_of() {
 	case "$1" in
 		opencore|bootloader) echo "$UP/bootloader" ;;
@@ -30,41 +28,83 @@ dir_of() {
 }
 
 shopt -s nullglob
-patches=("$ROOT"/patches/*.patch)
-[ ${#patches[@]} -gt 0 ] || { echo "no patches in $ROOT/patches"; exit 0; }
+all_patches=("$ROOT"/patches/*.patch)
+[ ${#all_patches[@]} -gt 0 ] || { echo "no patches in $ROOT/patches"; exit 0; }
 
 rc=0
-for p in "${patches[@]}"; do
-	name=$(basename "$p")
-	prefix=${name%%-*}
-	dir=$(dir_of "$prefix")
+for group in kernel opencore; do
+	dir=$(dir_of "$group")
+	group_patches=("$ROOT"/patches/"$group"-*.patch)
+	[ ${#group_patches[@]} -gt 0 ] || continue
+
 	if [ -z "$dir" ] || [ ! -d "$dir/.git" ]; then
-		echo "$name: no checkout for '${prefix}' (scripts/sync-upstream.sh first)" >&2
-		rc=1
-		continue
-	fi
-
-	# already applied? (reverse applies cleanly, forward does not)
-	if git -C "$dir" apply --reverse --check "$p" >/dev/null 2>&1; then
-		if [ "$MODE" = revert ]; then
-			git -C "$dir" apply --reverse "$p"
-			echo "$name: reverted"
-		else
-			echo "$name: already applied"
-		fi
-		continue
-	fi
-
-	if ! git -C "$dir" apply --check "$p" >/dev/null 2>&1; then
-		echo "$name: does NOT apply to $(git -C "$dir" rev-parse --short HEAD) -- re-read it against upstream" >&2
+		echo "$group: no checkout at $dir (run scripts/sync-upstream.sh first)" >&2
 		rc=1
 		continue
 	fi
 
 	case "$MODE" in
-		check) echo "$name: applies cleanly" ;;
-		apply) git -C "$dir" apply "$p"; echo "$name: applied" ;;
-		revert) echo "$name: not applied, nothing to revert" ;;
+		check)
+			# If working tree is clean at pinned HEAD, test the whole sequential series at once.
+			if [ -z "$(git -C "$dir" status --porcelain)" ]; then
+				if git -C "$dir" apply --check "${group_patches[@]}"; then
+					for p in "${group_patches[@]}"; do
+						echo "$(basename "$p"): applies cleanly (sequential)"
+					done
+				else
+					echo "$group: sequential patch series FAILED against $(git -C "$dir" rev-parse --short HEAD)" >&2
+					rc=1
+				fi
+			else
+				# Already applied in working tree? Check reverse in reverse order.
+				rev_patches=()
+				for (( idx=${#group_patches[@]}-1; idx>=0; idx-- )); do
+					rev_patches+=("${group_patches[$idx]}")
+				done
+				if git -C "$dir" apply --reverse --check "${rev_patches[@]}" >/dev/null 2>&1; then
+					for p in "${group_patches[@]}"; do
+						echo "$(basename "$p"): already applied (verified)"
+					done
+				else
+					echo "$group: checkout $dir has dirty/partial state; run --revert or sync-upstream.sh first" >&2
+					rc=1
+				fi
+			fi
+			;;
+		apply)
+			rev_patches=()
+			for (( idx=${#group_patches[@]}-1; idx>=0; idx-- )); do
+				rev_patches+=("${group_patches[$idx]}")
+			done
+			if [ -n "$(git -C "$dir" status --porcelain)" ] && git -C "$dir" apply --reverse --check "${rev_patches[@]}" >/dev/null 2>&1; then
+				for p in "${group_patches[@]}"; do
+					echo "$(basename "$p"): already applied"
+				done
+				continue
+			fi
+			for p in "${group_patches[@]}"; do
+				name=$(basename "$p")
+				if git -C "$dir" apply --whitespace=nowarn "$p"; then
+					echo "$name: applied"
+				else
+					echo "$name: FAILED to apply to $(git -C "$dir" rev-parse --short HEAD)" >&2
+					rc=1
+					break
+				fi
+			done
+			;;
+		revert)
+			for (( idx=${#group_patches[@]}-1; idx>=0; idx-- )); do
+				p="${group_patches[$idx]}"
+				name=$(basename "$p")
+				if git -C "$dir" apply --reverse --check "$p" >/dev/null 2>&1; then
+					git -C "$dir" apply --reverse "$p"
+					echo "$name: reverted"
+				else
+					echo "$name: not applied, nothing to revert"
+				fi
+			done
+			;;
 	esac
 done
 exit "$rc"

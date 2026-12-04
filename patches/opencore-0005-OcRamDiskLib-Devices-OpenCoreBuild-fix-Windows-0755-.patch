@@ -1,0 +1,164 @@
+From 7f3cd768a49c96231da97a61c0eb0e7043d3e42b Mon Sep 17 00:00:00 2001
+From: HackiOS 15 Pro Port <noreply@localhost>
+Date: Fri, 4 Dec 2026 11:01:43 +0000
+Subject: [PATCH 5/5] OcRamDiskLib, Devices, OpenCoreBuild: fix Windows 0755
+ launchd manifest and add haotian defaults
+
+- OcRamDiskLib: pass explicit Unix mode manifest (040755 dirs, 0100755 launchd)
+  to mkapfs so Windows NTFS builds never pack /sbin/launchd as 0100666 (fixing
+  XNU PID 1 exec EACCES / errno 13), and print hw.board.* sysctls at startup.
+- Include/Devices.json + OcProfileLib + OpenCoreBuild: add haotian native
+  1440x3200 GOP output, PayloadBase 0xB9000000, first_bootargs 'rtc=0', and
+  SM8750 gen80000 / cs35l43 / synaptics firmware staging.
+---
+ Include/Devices.json               | 15 +++++++++++++++
+ Library/OcProfileLib.py            |  8 +++++++-
+ Library/OcRamDiskLib.py            | 16 +++++++++++++---
+ Platform/OpenCore/OpenCoreBuild.py | 11 ++++++-----
+ 4 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/Include/Devices.json b/Include/Devices.json
+index b41cb92..646a626 100644
+--- a/Include/Devices.json
++++ b/Include/Devices.json
+@@ -53,5 +53,20 @@
+    ],
+    "note": "Home screen; system image installed once as an Android DSU."
+   }
++ },
++ "haotian": {
++  "title": "Xiaomi 15 Pro",
++  "soc": "sm8750",
++  "framebuffer": "0xFC800000",
++  "width": 1440,
++  "height": 3200,
++  "payload_base": "0xB9000000",
++  "first_bootargs": [
++   "rtc=0"
++  ],
++  "darwin": {
++   "seen": [],
++   "note": "OpenDuet, loader and XNU booted on hardware (H-81/H-82); bringing up OpenLaunchd shell."
++  }
+  }
+ }
+diff --git a/Library/OcProfileLib.py b/Library/OcProfileLib.py
+index b5318de..90d592c 100644
+--- a/Library/OcProfileLib.py
++++ b/Library/OcProfileLib.py
+@@ -227,6 +227,11 @@ def profile(dump: Path) -> dict:
+     if entry.get('framebuffer') and 'framebuffer' not in p['display']:
+         p['display']['framebuffer'] = number(entry['framebuffer'])
+         p['display']['framebuffer_from'] = 'Include/Devices.json'
++    if entry.get('width') and entry.get('height'):
++        p['display']['width'] = int(entry['width'])
++        p['display']['height'] = int(entry['height'])
++    if entry.get('payload_base'):
++        p['payload_base'] = number(entry['payload_base'])
+     p['known'] = entry
+     p['apple'] = entry.get('apple', APPLE)
+     firmware = dump / 'firmware'
+@@ -236,7 +241,8 @@ def profile(dump: Path) -> dict:
+     p['payload_free'] = None
+     if root:
+         rsv = reserved(root, regs)
+-        p['payload_free'] = not any(b < 0xF4000000 and b + s > 0xF0000000 for _, b, s in rsv)
++        pbase = p.get('payload_base') or 0xF0000000
++        p['payload_free'] = not any(b < pbase + 0x04000000 and b + s > pbase for _, b, s in rsv)
+     p['files']['stock_lk'] = sorted(f.name for f in (dump / 'bootloader').glob('*.img')) if (dump / 'bootloader').is_dir() else []
+     return p
+ 
+diff --git a/Library/OcRamDiskLib.py b/Library/OcRamDiskLib.py
+index f66516c..149d12d 100644
+--- a/Library/OcRamDiskLib.py
++++ b/Library/OcRamDiskLib.py
+@@ -82,21 +82,29 @@ def build_image(hakios: Path, launchd: Path, out: Path, screen: tuple[int, int]
+         raise RootError('making the RAM disk needs Python 3.12 and a HakiOS checkout (tools/apfs/mkapfs.py)')
+     with tempfile.TemporaryDirectory() as work:
+         root = Path(work) / 'root'
+-        for directory in ('sbin', 'dev', 'etc/opencore', 'mnt', 'tmp'):
+-            (root / directory).mkdir(parents=True)
++        manifest = Path(work) / 'manifest'
++        dirs = ('sbin', 'dev', 'etc', 'etc/opencore', 'mnt', 'tmp')
++        for directory in dirs:
++            (root / directory).mkdir(parents=True, exist_ok=True)
+         shutil.copy2(launchd, root / 'sbin/launchd')
+         (root / 'sbin/launchd').chmod(0o755)
+-        (root / 'etc/motd').write_text('HakiOS OpenCore: the small root. help lists the commands.\n')
++        (root / 'etc/motd').write_text('HakiOS OpenCore: the small root. help lists the commands.\n', newline='\n')
+         show, timeout, hide = picker
+-        (root / 'etc/opencore/picker').write_text(f'{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n')
+-        (root / 'etc/opencore/version').write_text(__version__ + '\n')
++        (root / 'etc/opencore/picker').write_text(f'{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n', newline='\n')
++        (root / 'etc/opencore/version').write_text(__version__ + '\n', newline='\n')
+         if screen:
+-            (root / 'etc/opencore/screen').write_text(f'{screen[0]} {screen[1]}\n')
+-        (root / 'etc/opencore/startup').write_text(startup)
++            (root / 'etc/opencore/screen').write_text(f'{screen[0]} {screen[1]}\n', newline='\n')
++        (root / 'etc/opencore/startup').write_text(startup.replace('\r\n', '\n'), newline='\n')
++        # On Windows NTFS, Path.chmod(0o755) does not set POSIX execute bits, so os.lstat() reports
++        # 0100666 and XNU's load_init_program fails with EACCES (errno 13). An explicit LF manifest
++        # (mkapfs.py strips '\n', not '\r\n') gives deterministic permissions on every host OS.
++        manifest_lines = [f'040755\t0\t0\t{d}' for d in dirs] + ['0100755\t0\t0\tsbin/launchd']
++        manifest.write_text('\n'.join(manifest_lines) + '\n', newline='\n')
+         out.parent.mkdir(parents=True, exist_ok=True)
+         if out.exists():
+             out.unlink()
+-        done = subprocess.run([python, str(mkapfs), '-o', str(out), f'Root={root}'], capture_output=True, text=True)
++        done = subprocess.run([python, str(mkapfs), '-o', str(out), f'Root={root},manifest={manifest}'],
++                              capture_output=True, text=True)
+         if done.returncode or not out.is_file():
+             raise RootError(f'the RAM disk was not made:\n{(done.stderr or done.stdout)[-1500:]}')
+     return out
+@@ -112,6 +120,8 @@ def screen_of(width: int | None, height: int | None, scale: int = 1) -> tuple[in
+ STARTUP = """# HakiOS OpenCore: commands the phone runs at every start, one a line, before its shell (Misc > Tools).
+ # The shell's commands: help lists them (ls, cd, cat, ps, df, mount, dmesg, sysctl, ioreg, ...).
+ # After a change: opencore root EFI (the RAM disk made again), then opencore boot EFI.
++sysctl hw.board.name hw.board.soc hw.board.description hw.board.features hw.ncpu
++uptime
+ ls /
+ df
+ ps
+diff --git a/Platform/OpenCore/OpenCoreBuild.py b/Platform/OpenCore/OpenCoreBuild.py
+index 0fc718c..72d107a 100644
+--- a/Platform/OpenCore/OpenCoreBuild.py
++++ b/Platform/OpenCore/OpenCoreBuild.py
+@@ -30,16 +30,16 @@ from Library.OcHakiosLib import find, first, parts, python312
+ 
+ # OC/Firmware's folders, by what the files are called (HakiOS's own names for them)
+ FIRMWARE_GROUPS = (
+-    ('fw-gpu', 'GPU', r'^(a[5-8]\d\d|gen7|gmu)_.*|.*zap\.(mdt|b\d\d)$'),
++    ('fw-gpu', 'GPU', r'^(a[5-8]\d\d|gen[78]\d*|gmu)_.*|.*zap\.(mdt|mbn|b\d\d)$'),
+     ('fw-wifi', 'Wi-Fi', r'^(wpss|wlan|qca6390|wcn|amss|m3)[._].*|^bdwlan.*|^regdb\.bin$|^board.*\.bin$'
+                          r'|^WIFI_RAM_CODE.*|^WIFI_.*\.bin$|^soc\d+_\d+_(patch|ram).*'),   # (the last three: MediaTek's)
+-    ('fw-audio', 'Audio DSP', r'^adsp[._].*'),
++    ('fw-audio', 'Audio DSP', r'^adsp[._].*|^([bt]-)?cs35l\d+.*\.(bin|wmfw)$'),
+     ('fw-cdsp', 'Compute DSP', r'^cdsp[._].*'),
+     ('fw-modem', 'Modem', r'^(modem|mba)[._].*'),
+     ('fw-haptic', 'Vibration motor', r'.*haptic.*|^aw8\d{3}.*\.bin$'),
+     ('fw-bt', 'Bluetooth', r'^(crbtfw|crnv|htbtfw|htnv|msbtfw|msnv|apbtfw|apnv|hpbtfw|hpnv)\w*|^BT_RAM_CODE.*'),
+     ('fw-camera', 'Camera', r'^com\.qti\.(sensormodule|tuned)\..*\.bin$'),
+-    ('fw-touch', 'Touch screen', r'.*(goodix|focaltech|novatek|nt36|fts|gt9)\w*\.(bin|img)$'),
++    ('fw-touch', 'Touch screen', r'.*(goodix|focaltech|novatek|nt36|fts|gt9|synaptics|syna)\w*\.(bin|img)$'),
+ )
+ 
+ 
+@@ -126,7 +126,8 @@ def make_config(p: dict, args: list[str], dtb_from: str, firmware: list[dict]) -
+                       'Vendor': p.get('vendor') or '', 'SoC': p['soc'] or '', 'SoCName': p['soc_name'],
+                       'Android': p['android'], 'Fingerprint': p['fingerprint']},
+         },
+-        'UEFI': {'Driver': C.DUET, 'DeviceTree': C.BOOT_DTB, 'DeviceTreeFrom': dtb_from, 'PayloadBase': C.PAYLOAD_BASE,
++        'UEFI': {'Driver': C.DUET, 'DeviceTree': C.BOOT_DTB, 'DeviceTreeFrom': dtb_from,
++                 'PayloadBase': p.get('payload_base') or C.PAYLOAD_BASE,
+                  'Output': {'Width': p['display'].get('width', 0), 'Height': p['display'].get('height', 0),
+                             'Stride': p['display'].get('width', 0)}},
+         '#Generated': {'Version': __version__, 'Made': datetime.datetime.now().isoformat(timespec='seconds'),
+@@ -192,7 +193,7 @@ def build(dump: Path, out: Path, hakios: Path | None = None, kernel: Path | None
+     # the config boots with the least that shows the phone works (what a first run of HakiOS takes); the board file
+     # keeps the board's own arguments, for HakiOS's runs that turn the parts on
+     board_args = C.arguments(args or C.DEFAULT_ARGS + p['known'].get('bootargs', []))
+-    args = C.arguments(args or C.DEFAULT_ARGS)
++    args = C.arguments(args or C.DEFAULT_ARGS + p['known'].get('first_bootargs', []))
+     # the package as you changed it is kept; the one made now goes beside it (board.dts.made) to compare
+     package = [f'{C.DEVICE_TREE}/{name}' for name in ('board.dts', 'soc.dtsi')]
+     hand = {path: (efi / path).read_bytes() for path in C.changed_by_hand(efi, package)}
