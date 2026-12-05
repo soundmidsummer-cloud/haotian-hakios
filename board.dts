@@ -15,9 +15,8 @@
 	description = "Xiaomi 15 Pro";
 	soc = "sm8750";
 
-	// Hardware-verified features on this phone (H-97, H-100..H-101). tools/boards.py status haotian lists
-	// what could be tried next; "touch-synaptics" joins once board/synaptics.c answers on hardware.
-	features = "buttons-pmic", "cpufreq-scmi";
+	// Hardware-verified features on this phone (H-97, H-100..H-101, H-115..H-117).
+	features = "buttons-pmic", "cpufreq-scmi", "touch-synaptics";
 
 	// The panel: qcom,mdss_dsi_o2_42_02_0a_dsc_cmd -- the one Android binds
 	// (/proc/cmdline: msm_drm.dsi_display0=qcom,mdss_dsi_o2_42_02_0a_dsc_cmd; cell id AV154BK03TBJ9).

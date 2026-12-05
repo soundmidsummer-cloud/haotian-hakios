@@ -2219,8 +2219,103 @@ io-supply = "ldob12";  analog-enable = <114>;  coordinates = <1440 3200>;
    - 新增 `drivers/board/synaptics.c`（特性 `touch-synaptics` / `CONFIG_TOUCH_SYNAPTICS`）：支持 `touchscreen=-1` 纯只读探测（零寄存器写入）、`synaptics_steps=1..4` 分步门控、GENI FIFO SPI 与 Mode-0 GPIO SPI（读操作 MOSI 发 `0xff` 空闲字节）自动回退、读取并保留芯片自带 `GET_TOUCH_REPORT_CONFIG` 字节码描述（零闪存/NVM 写入）以及异常/退出时的 `hakios_synaptics_quiesce()` 完整回退。
    - 新增 `workbench/touch_synaptics_test.c`（6 个场景覆盖默认静默、只读探测、Step 3 `S3910P` 识别与断电回退、Bootloader 模式拒止、完整按下/抬起坐标归一化与 `quiesce`），并通过 `lint`、`boards.py check`、`kconfig.py check`、`bootargs.py --check` 与 XNU 12377 内核实编校验。
 
+## H-114 2026-12-05 真机实证 `kernel-0007` `dispcc 0x10000` + `CFG_GDSCR (+4)` 安全门禁一次通过、屏幕正常变亮
+
+素材：真机实拍照片（`boot-p3-touch-look.img`，SHA256 `f956f010…`，`fastboot boot` 内存临时引导，未刷写任何分区）。用户实测确认**屏幕正常变亮**。
+
+dmesg 逐字（节选）：
+
+```
+[   25.040989]: board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi
+[   25.072857]: touch: touchscreen=-1, but this board's board.dts lists no touch controller ("touch-...")
+[   25.072881]: backlight: board haotian, backend dcs, level 600
+[   25.072908]: backlight: dcs: DSI controller at 0xae94000: version 2.9 (0x20090000), ctrl 0x1f5 (on, command), status 0x5, dma ctrl 0x14000000, int 0x500
+[   25.072917]: backlight: dcs: the panel's brightness is ours: 15 to 16383, 2 bytes MSB first, command mode
+[   25.072932]: buttons: PMIC arbiter 0x70020000, 896 channels
+...
+[   25.074221]: buttons: channel 501 is the PMK8550's power-on block (0x1001300); written by system 0, which also gets its interrupts
+[   25.075977]: buttons: channel 618 is GPIO6 of the PM8550 (0x1018d00); written by system 0, which also gets its interrupts
+...
+05:410 00:370 OC: Handing over to the shell
+# thermal: hottest sensor 41.5 C
+buttons: so far 0 presses of power, 0 of volume up, 0 of volume down; now none held; 1256 reads of the bus, 10 us each (the longest 15), 0 failed
+```
+
+判读：
+
+1. **`kernel-0007` 对 `backlight.c` 的根因修复在真机完全成立**：去掉此前不安全的 `DSI_CTRL` 绕过、仅扩大 `dispcc` 映射至 `0x10000` 并校验 `CFG_GDSCR (+4)` `BIT(16)` 后，真机**零警告一次通过显示电源域安全门禁**，DSI 2.9 正常接管并点亮背光（彻底终结 H-107 遗留问题）。
+2. **Phase 2 全栈（SMP 8 核 + SPMI v7 896 通道三键 + SCMI `cpucp-v2` + TSENS 温控 + DCS 背光）在同一颗清理后的标准补丁内核上全部稳定通过**（`05:410` 进入 `#` Shell，`1256 reads, 0 failed`）。
+3. **本轮未触发 `synaptics.c` 的原因**：`board_table.h` 是在内核编译阶段由 `tools/gen_headers.py` 从 `arch/arm64/boot/dts/haotian/board.dts` 编译进内核的，仅改打包后的 `EFI/OC/DeviceTree/board.dts` 不会改变内核内嵌的 `features` 位图。下一步使用临时启用 `"touch-synaptics"` 编译出的测试镜像 `boot-p3-touch-look2.img` 重跑纯只读 `touchscreen=-1`。
+
+## H-115 2026-12-05 真机实证 Phase 3 触控纯只读探测（`touchscreen=-1`）：`ldob12`、GCC QUPv3 时钟与 7 根 TLMM 引脚全通
+
+素材：真机实拍照片（`boot-p3-touch-look2.img`，SHA256 `4133c31c…`，`fastboot boot` 内存临时引导，`touchscreen=-1` 全程零写入）。
+
+dmesg 逐字（节选）：
+
+```
+[   38.358333]: board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi touch-synaptics
+...
+[   38.590403]: synaptics: as found (touchscreen=-1: looking only): cmd-db ldob12=0x40b00; votes 0x4a3c0200, clocks 0x80000000 0x80000000 0x80004000, rate cfg 0x402020 dfs 0; pins miso/mosi/clk/cs cfg 0x801 0x801 0x801 0x801, reset 0x1/0, int 0x1/1, avdd 0x1/0
+[   38.590409]: synaptics: touchscreen=-1: nothing powered, configured or sent
+```
+
+判读：
+
+1. **RPMh `cmd-db` 命中 `ldob12 = 0x40b00`**：1.8 V I/O 电源的 VRM 地址真实存在且非零。
+2. **SM8750 `qup1_se0` 时钟偏移全部成立**：`GCC_APCS_CLOCK_BRANCH_ENA_VOTE`（`0x52008`）读回 `0x4a3c0200`（bits 18..21 已置位，bit 22 `wrap1_s0` 尚为 0）；三个 CBCR（`0x23140/0x23144/0x18004`）分别读回标准 `CLK_OFF` 态 `0x80000000 / 0x80000000 / 0x80004000`，`rate cfg = 0x402020, dfs = 0`。
+3. **7 根 SoC TLMM 引脚全部可读、未被 TZ 隔离**：`gpio32..35`（MISO/MOSI/CLK/CS）均为 `0x801` 安全复位态，`reset`（GPIO 161）`0x1/0`、`int`（GPIO 162）`0x1/1`（高电平空闲）、`avdd`（GPIO 114）`0x1/0`（未上电低电平）。
+4. **下一步**：进入 `touchscreen=1 synaptics_steps=3`（上电 → 配时钟/SPI 探测 → 发送 TouchComm `IDENTIFY (0x02)` 读取芯片型号与固件模式 → 立即断电回退）。
+
+## H-116 2026-12-05 真机实证 Phase 3 Step 3：修复 SM8750 TLMM `EGPIO_APPS` (`BIT 12`) 后 `Synaptics S3910VA0A0-15.20` 一次应答 `IDENTIFY`
+
+1. **首轮 Step 3 根因定位**：
+   - `boot-p3-touch-step3.img`（`13782619…`）实证 RPMh `ldob12` (`0x40b00`) 1800 mV 投票成功、SM8750 `qup1_se0` 时钟投票（`0x400000`）解锁 `GENI firmware 0x102, interface 0x1, parameters 0x201029e4`（证实 FIFO 接口禁用，自动切入 Mode-0 GPIO SPI），但 `IDENTIFY` 无应答。
+   - 核查 H-115 的 `gpio32..35 cfg = 0x801` 与 Linux 主线 `pinctrl-sm8750.c` / `pinctrl-msm.c` 及真机 FDT `qcom,apps`：SM8750 的 `gpio32..35` 带有 `EGPIO_PRESENT`（`BIT 11 = 0x800`），当 `EGPIO_ENABLE`（`BIT 12 = 0x1000`）为 `0` 时引脚归 LPASS/SSC eGPIO 控制，APSS TLMM 写操作不会送达物理焊盘。
+   - 修复 `drivers/board/tlmm.h`：`gpio_configure()` 检测到 `BIT(11)` 时自动置位 `BIT(12)`（`CFG_EGPIO_APPS`），并在 `quiesce()` 时完整恢复原始 `cfg`（含 `BIT 12=0`）；全套 `workbench/run.sh` 主机单测 0 失败、XNU 0 警告编译通过。
+2. **修复后真机实拍通过（`boot-p3-touch-step3-egpio.img`，SHA256 `456f885f…`，`touchscreen=1 synaptics_steps=3`）**：
+
+```
+[   16.019459]: synaptics: step 3: SPI bus setup, reset release and TouchComm IDENTIFY
+[   16.019494]: synaptics: GENI firmware 0x102, interface 0x1, parameters 0x201029e4
+[   16.019501]: synaptics: GENI FIFO unavailable (the serial engine's FIFO interface is disabled): using Mode-0 GPIO SPI
+[   16.233683]: synaptics: TouchComm v1, mode 0x1 (application), part "S3910VA0A0-15.20", build 4432581
+[   16.233685]: synaptics: GPIO SPI active on MISO gpio32, MOSI gpio33, CLK gpio34, CS gpio35
+[   16.233687]: synaptics: stopping here (synaptics_steps=3)
+[   16.233693]: synaptics: regulator ldob12: vote withdrawn
+[   16.233834]: synaptics: powered off: in reset, clock votes 0x400000 dropped, pins as found
+```
+
+判读：**小米 15 Pro 真机触控芯片首次在原生 XNU 内核下完成上电、总线接管、SPI 通信、应用固件识别（`S3910VA0A0-15.20`, `build 4432581`, `mode 0x1 application`）与干净断电回退**。下一步执行 `touchscreen=1 synaptics_trace=1` 真机实测手指触摸坐标流。
+
+## H-117 2026-12-05 真机验收 Phase 3 触控全链路（`S3910VA0A0-15.20` 多指实时坐标，0 帧错误）+ 顺带闭环 Phase 2 `thermal=2` 6 级降档
+
+1. **三项关键硬件协议发现与修复（合并入 `patches/kernel-0008`）**：
+   - `boot-p3-touch-live2.img`（`56d7ad65…`）诊断行 `GET_APP_INFO failed (rc -3, hdr a5 c0 ac 06)` 揭示 `S3910VA0A0-15.20` 上电后发出 1708 字节（`0x06ac`）主动报告 `0xc0`；将 `SYNA_MAX_PAYLOAD` 从 `1024` 扩至 `4096` 后，`boot-p3-touch-live3.img`（`3e70d228…`）跑通至 `touchscreen ready`，并暴露芯片默认处于 **HBP 模式**（`app status 0x10, max 4x65535`）且同时在真机实测触发 **`thermal=2` 连续 6 级降档（`held back 1..6 of 15, rows 0 14 → 0 9`，温度由 `89.9 °C` 降至 `65.7 °C`）**，补齐 H-105 遗留项。
+   - 在 `syna_start_stream()` 中先下发 **HBP → LBP 切换**（`DC 0x11 = 2`, `DC 0x09 = 0`）再停用 `0xc0`/`0x23` 报告后，`S3910VA0A0-15.20` 自身返回 `app status 0, max 1439x3199, max objects 10, cfg_size 128`。
+   - 保持零配置写入（移除 `CMD 0x26`），直接用固件原生 `GET_REPORT_CFG`（128 字节）字节码解码（实测 `0x11` 报告为 8 字节头 + 每指 9 字节：`17 B` 1 指、`26 B` 2 指、`35 B` 3 指）。
+2. **真机多指实测验收通过（`boot-p3-touch-live7.img`，SHA256 `2ed339b9…`，`touchscreen=1 synaptics_trace=1`）**：
+
+```
+[   16.563911]: synaptics: TouchComm v1, mode 0x1 (application), part "S3910VA0A0-15.20", build 4432581
+[   16.563914]: synaptics: GPIO SPI active on MISO gpio32, MOSI gpio33, CLK gpio34, CS gpio35
+[   16.803083]: synaptics: app status 0, max 1439x3199, max objects 10, cfg_size 128
+[   16.969403]: synaptics: preserved firmware touch report config (128 bytes)
+[   16.984481]: synaptics: touchscreen ready, 1439x3199; polling at 125 Hz
+[   22.616116]: synaptics: first 0x11 (17B): 00 00 00 00 00 00 00 01 | 10 d1 03 ba 03 10 00 05 06
+[   22.616643]: synaptics: finger 0 DOWN at 44494,19543 (norm)
+[   22.652669]: synaptics: finger 1 DOWN at 7878,38063 (norm)
+[   22.666912]: synaptics: finger 2 DOWN at 27780,22309 (norm)
+[   26.308686]: thermal: hottest sensor 54.9 C
+[   26.862998]: synaptics: trace tick=1250 polls=308 reports=559 bad=0 pos=1456 int=1
+```
+
+判读：
+- **Phase 3 触控正式通过真机验收**：3 指并发坐标归一化准确上报（`559` 帧 `0x11` 报告、`1456` 次位置更新、`bad=0` 零帧错、松手后 `int=1` 回到空闲、稳态温度 `54.9 °C`、全程零闪存/配置写入）。
+- `"touch-synaptics"` 现正式写入 [board.dts](file:///F:/ios-haotian/board.dts) `features`。
+
 ## V-03 尚不存在的证据（不得声称）
 
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）
 - ~~`cpus=8` 双集群 SMP 上线~~（H-94 已证实：`hw.ncpu: 8`、`8 processors running`）
-- ~~任何一项板级 `features` 的真机验证~~：`buttons-pmic`（H-97）、`cpufreq-scmi`（H-100/H-101）、`thermal` 接管（H-104，凉机降档 step 动作待复验）、DCS 背光（H-110）已验；**Synaptics S3910P 触控（`synaptics.c` 已编译并通过主机单测，真机尚未上机验证）**、`ddr=1`、`rtc`、UFS 4.0、Adreno 830 GPU 仍待真机验证
+- ~~Phase 2 五项 + Phase 3 触控~~：`buttons-pmic`（H-97）、`cpufreq-scmi`（H-100/H-101）、`thermal` 6 级降档（H-104/H-117）、DCS 背光（H-110/H-114）、**Synaptics S3910P 多指触控（H-115..H-117）** 均已在真机验收通过；`ddr=1`、`rtc`、**UFS 4.0（Phase 4）**、**Adreno 830 GPU（Phase 5）**、音频/无线（Phase 6）仍待真机验证

@@ -1,4 +1,4 @@
-From 64f0c41ad07f8030ecff97aca3d2d8aabc01bb9a Mon Sep 17 00:00:00 2001
+From baf52ca8cb45ba6ab5996758c2113353d4831153 Mon Sep 17 00:00:00 2001
 From: Vae <vae@localhost>
 Date: Sat, 5 Dec 2026 20:10:32 +0800
 Subject: [PATCH] touch: Synaptics TouchComm (S3910/S3910P) SPI driver
@@ -17,27 +17,28 @@ Add drivers/board/synaptics.c for Synaptics TouchComm v1 SPI controllers
   quiesces cleanly on loader return or panic;
 - add host model tests in workbench/touch_synaptics_test.c.
 ---
- Documentation/boot-args.md                |  13 +-
- Documentation/drivers.md                  |   1 +
- Documentation/features.md                 |   1 +
- MAINTAINERS                               |   5 +-
- arch/arm64/boot/dts/_template/board.dts   |   2 +-
- arch/arm64/configs/kconfig/bringup.config |   1 +
- arch/arm64/configs/kconfig/qemu.config    |   1 +
- arch/arm64/kernel/loader_return.c         |   1 +
- drivers/board/Kconfig                     |  10 +
- drivers/board/board.h                     |   1 +
- drivers/board/drivers.c                   |   6 +
- drivers/board/synaptics.c                 | 999 ++++++++++++++++++++++
- include/board/input.h                     |   2 +
- kernel/patches/0001-build.patch           |   3 +-
- tools/boards.py                           |  10 +-
- workbench/README.md                       |   1 +
- workbench/drivers_kconfig_test.c          |   1 +
- workbench/drivers_list_test.c             |   2 +
- workbench/run.sh                          |   2 +-
- workbench/touch_synaptics_test.c          | 456 ++++++++++
- 20 files changed, 1509 insertions(+), 9 deletions(-)
+ Documentation/boot-args.md                |   13 +-
+ Documentation/drivers.md                  |    1 +
+ Documentation/features.md                 |    1 +
+ MAINTAINERS                               |    5 +-
+ arch/arm64/boot/dts/_template/board.dts   |    2 +-
+ arch/arm64/configs/kconfig/bringup.config |    1 +
+ arch/arm64/configs/kconfig/qemu.config    |    1 +
+ arch/arm64/kernel/loader_return.c         |    1 +
+ drivers/board/Kconfig                     |   10 +
+ drivers/board/board.h                     |    1 +
+ drivers/board/drivers.c                   |    6 +
+ drivers/board/synaptics.c                 | 1029 +++++++++++++++++++++
+ drivers/board/tlmm.h                      |    9 +-
+ include/board/input.h                     |    2 +
+ kernel/patches/0001-build.patch           |    3 +-
+ tools/boards.py                           |   10 +-
+ workbench/README.md                       |    1 +
+ workbench/drivers_kconfig_test.c          |    1 +
+ workbench/drivers_list_test.c             |    2 +
+ workbench/run.sh                          |    2 +-
+ workbench/touch_synaptics_test.c          |  456 +++++++++
+ 21 files changed, 1547 insertions(+), 10 deletions(-)
  create mode 100644 drivers/board/synaptics.c
  create mode 100644 workbench/touch_synaptics_test.c
 
@@ -221,10 +222,10 @@ index 742dbe4..77e4fee 100644
  		hakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\"touch-...\")\n", asked);
 diff --git a/drivers/board/synaptics.c b/drivers/board/synaptics.c
 new file mode 100644
-index 0000000..ace0d2e
+index 0000000..e4b93da
 --- /dev/null
 +++ b/drivers/board/synaptics.c
-@@ -0,0 +1,999 @@
+@@ -0,0 +1,1029 @@
 +/*
 + * A Synaptics TouchComm (TCM v1) touch screen on SPI (S3910 / S3910P, Android's synaptics,tcm-spi).
 + *
@@ -537,18 +538,20 @@ index 0000000..ace0d2e
 +
 +#define TCM_CMD_IDENTIFY        0x02
 +#define TCM_CMD_ENABLE_REPORT   0x05
++#define TCM_CMD_DISABLE_REPORT  0x06
 +#define TCM_CMD_GET_APP_INFO    0x20
 +#define TCM_CMD_SET_DYNAMIC_CFG 0x24
 +#define TCM_CMD_GET_REPORT_CFG  0x25
 +#define TCM_CMD_REZERO          0x27
 +#define TCM_CMD_EXIT_DEEP_SLEEP 0x2d
 +
-+#define SYNA_MAX_PAYLOAD        1024
++#define SYNA_MAX_PAYLOAD        4096
 +#define SYNA_MAX_CFG            256
 +
 +static uint8_t tx_ff[SYNA_MAX_PAYLOAD + 4];
 +static uint8_t rx_buf[SYNA_MAX_PAYLOAD + 4];
 +static uint8_t payload_buf[SYNA_MAX_PAYLOAD];
++static uint8_t last_hdr[4];
 +static uint32_t payload_len;
 +static uint8_t rep_cfg[SYNA_MAX_CFG];
 +static uint32_t rep_cfg_len;
@@ -590,6 +593,7 @@ index 0000000..ace0d2e
 +	if (!syna_xfer(NULL, hdr, 4)) {
 +		return -1;
 +	}
++	memcpy(last_hdr, hdr, 4);
 +	if (hdr[0] != TCM_V1_MARKER) {
 +		return -2;
 +	}
@@ -668,6 +672,9 @@ index 0000000..ace0d2e
 +			continue;
 +		}
 +		int r = tcm_read_message();
++		if (r == -2) {
++			continue; /* controller still shifting idle bytes before 0xa5 marker */
++		}
 +		if (r < 0) {
 +			return r;
 +		}
@@ -906,33 +913,58 @@ index 0000000..ace0d2e
 +		}
 +		syna_sleep_ms(20);
 +	}
++	{
++		uint8_t raw[4] = { 0 };
++		(void)syna_xfer(NULL, raw, 4);
++		printf("synaptics: IDENTIFY diag: int=%u reset=%u avdd=%u bus_cfg=%#x/%#x/%#x/%#x raw=%02x %02x %02x %02x\n",
++		    gpio_get(PIN_INT), gpio_get(PIN_RESET), gpio_get(PIN_AVDD),
++		    rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_CS)),
++		    raw[0], raw[1], raw[2], raw[3]);
++	}
 +	return false;
 +}
 +
 +static bool
 +syna_start_stream(void)
 +{
++	uint8_t rep_hbp_c0[1] = { 0xc0 };
++	uint8_t rep_hbp_23[1] = { 0x23 };
++	uint8_t dc_lbp[3] = { 0x11, 2, 0 };    /* switch from Host-Based (HBP) to Local-Based Processing (LBP) */
++	uint8_t dc_sense[3] = { 0x09, 0, 0 };  /* normal sensing */
 +	uint8_t dc_doze[3] = { 0x01, 1, 0 };
 +	uint8_t dc_hold[3] = { 0xd4, 0, 0 };
 +	uint8_t dc_gest[3] = { 0xfe, 0, 0 };
 +	uint8_t rep_touch[1] = { TCM_REPORT_TOUCH };
++	uint32_t app_status, max_objs;
++	int rc;
 +
++	/* Switch to LBP first, then disable HBP/vendor raw frame reports (0xc0, 0x23) */
++	(void)tcm_command(TCM_CMD_SET_DYNAMIC_CFG, dc_lbp, sizeof(dc_lbp));
++	(void)tcm_command(TCM_CMD_SET_DYNAMIC_CFG, dc_sense, sizeof(dc_sense));
 +	(void)tcm_command(TCM_CMD_EXIT_DEEP_SLEEP, NULL, 0);
 +	(void)tcm_command(TCM_CMD_REZERO, NULL, 0);
-+	if (tcm_command(TCM_CMD_GET_APP_INFO, NULL, 0) != TCM_STATUS_OK || payload_len < 38) {
-+		printf("synaptics: GET_APP_INFO failed (payload %u bytes)\n", payload_len);
++	(void)tcm_command(TCM_CMD_DISABLE_REPORT, rep_hbp_c0, sizeof(rep_hbp_c0));
++	(void)tcm_command(TCM_CMD_DISABLE_REPORT, rep_hbp_23, sizeof(rep_hbp_23));
++
++	rc = tcm_command(TCM_CMD_GET_APP_INFO, NULL, 0);
++	if (rc != TCM_STATUS_OK || payload_len < 38) {
++		printf("synaptics: GET_APP_INFO failed (rc %d, payload %u bytes, hdr %02x %02x %02x %02x)\n",
++		    rc, payload_len, last_hdr[0], last_hdr[1], last_hdr[2], last_hdr[3]);
 +		return false;
 +	}
++	app_status = synaptics_le16(payload_buf + 2);
 +	fw_max_x = synaptics_le16(payload_buf + 32);
 +	fw_max_y = synaptics_le16(payload_buf + 34);
-+	if (fw_max_x == 0) {
++	max_objs = synaptics_le16(payload_buf + 36);
++	uint32_t cfg_size = synaptics_le16(payload_buf + 12);
++	if (fw_max_x < 100 || fw_max_x >= 0xff00) {
 +		fw_max_x = panel_x;
 +	}
-+	if (fw_max_y == 0) {
++	if (fw_max_y < 100 || fw_max_y >= 0xff00) {
 +		fw_max_y = panel_y;
 +	}
-+	printf("synaptics: app status %#x, max %ux%u, max objects %u\n",
-+	    synaptics_le16(payload_buf + 2), fw_max_x, fw_max_y, synaptics_le16(payload_buf + 36));
++	printf("synaptics: app status %#x, max %ux%u, max objects %u, cfg_size %u\n",
++	    app_status, fw_max_x, fw_max_y, max_objs, cfg_size);
 +
 +	rep_cfg_len = 0;
 +	if (tcm_command(TCM_CMD_GET_REPORT_CFG, NULL, 0) == TCM_STATUS_OK &&
@@ -944,6 +976,7 @@ index 0000000..ace0d2e
 +	(void)tcm_command(TCM_CMD_SET_DYNAMIC_CFG, dc_doze, sizeof(dc_doze));
 +	(void)tcm_command(TCM_CMD_SET_DYNAMIC_CFG, dc_hold, sizeof(dc_hold));
 +	(void)tcm_command(TCM_CMD_SET_DYNAMIC_CFG, dc_gest, sizeof(dc_gest));
++	(void)tcm_command(TCM_CMD_DISABLE_REPORT, rep_hbp_c0, sizeof(rep_hbp_c0));
 +	if (tcm_command(TCM_CMD_ENABLE_REPORT, rep_touch, sizeof(rep_touch)) != TCM_STATUS_OK) {
 +		printf("synaptics: ENABLE_REPORT(0x11) refused\n");
 +		return false;
@@ -1070,9 +1103,7 @@ index 0000000..ace0d2e
 +static bool
 +syna_poll_once(uint32_t tick, unsigned *consecutive_errors)
 +{
-+	if (gpio_get(PIN_INT) && (tick % 25 != 0)) {
-+		return true;
-+	}
++	(void)tick;
 +	if (gpio_get(PIN_INT)) {
 +		return true;
 +	}
@@ -1224,6 +1255,31 @@ index 0000000..ace0d2e
 +	}
 +	syna_power_off();
 +}
+diff --git a/drivers/board/tlmm.h b/drivers/board/tlmm.h
+index c66798b..1b2b65d 100644
+--- a/drivers/board/tlmm.h
++++ b/drivers/board/tlmm.h
+@@ -31,12 +31,19 @@
+ #define CFG_FUNCTION(f)         ((uint32_t)(f) << 2)
+ #define CFG_DRIVE_MA(ma)        ((uint32_t)((ma) / 2 - 1) << 6)
+ #define CFG_OUTPUT              (1u << 9)
++#define CFG_EGPIO_PRESENT       (1u << 11)      /* pin has an LPASS/SSC eGPIO mux (SM8450+); BIT(12)=1 routes it to APSS */
++#define CFG_EGPIO_APPS          (1u << 12)
+ 
+ /* `function' 0 is a plain GPIO, the others are the SoC's own uses of the pin; `ma' the drive strength, 2 to 16 in twos */
+ static inline void __attribute__((unused))
+ gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
+ {
+-	wr(GPIO_CFG(pin), pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0));
++	uint32_t v = pull | CFG_FUNCTION(function) | CFG_DRIVE_MA(ma) | (output ? CFG_OUTPUT : 0);
++
++	if (rd(GPIO_CFG(pin)) & CFG_EGPIO_PRESENT) {
++		v |= CFG_EGPIO_APPS;
++	}
++	wr(GPIO_CFG(pin), v);
+ }
+ 
+ static inline void __attribute__((unused))
 diff --git a/include/board/input.h b/include/board/input.h
 index 3243bcb..ea97f63 100644
 --- a/include/board/input.h

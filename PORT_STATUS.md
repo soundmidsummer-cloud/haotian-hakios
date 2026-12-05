@@ -23,11 +23,11 @@
    - **8 核 SMP（`cpus=8`，H-94）**：6×Oryon-M + 2×Oryon-L (`Aff2=1`) 全部拉起，真机实证 `hw.ncpu: 8`、`8 processors running`。
    - **SPMI v7 与 PMIC 按键（`buttons-pmic`，H-95..H-97）**：SM8750 v7 仲裁器（`0x70020000`, 896 通道；`ARB_MAX_CHANNELS_V7=1024`, `ARB_V7_CORE_SIZE=0x3000`）定位 ch501 (PMK8550 PON) / ch618 (PM8550 GPIO6)，三键按下/松开均有记录，1256 次读 0 失败。
    - **CPU 调频（`cpufreq-scmi`，H-100..H-101）**：`cpucp-v2` 双字门铃（`scmi_perf_doorbell=2`）实测 SCMI 4.0、2 调频域（sustained `3.53 GHz @ L17` / `4.09 GHz @ L15`），抬档后启动时间由 ~35 s 缩短至 **7.334 s**（4.7× 提速）。
-   - **温控（`thermal`，H-102..H-105）**：四路 TSENS 35–40 °C 稳态读数成立，`sustained` 做顶回退使 `thermal=2` 正常接管（降档 step 动作待凉机复验）。
-   - **MIPI DCS 硬件背光（`backlight`，H-106..H-110, H-113）**：DSI 控制器 2.9 (`0x20090000`, `ctrl 0x1f5`) 写 `0x51`（2 字节 MSB-first, 15..16383）后屏幕实际变亮；离线审计并根治了原 `ml_io_map(dispcc, 0x4000)` 越界映射（扩至 `0x10000`）与 `POLL_CFG_GDSCR` (`+4` bit 16) 安全门禁（`patches/kernel-0007`），全部 `workbench` 单测恢复 100% 通过。
-3. **本机实时 FDT 1:1 复核零差异 & Phase 3 触控驱动已编译并过主机单测（H-112, H-113）**：
-   - 从在线真机提取 `949,122 B` `/sys/firmware/fdt`，`boards.py compare` **33 项一致、0 差异**；证实 `touch_avdd_vreg` (`gpio114`) 属主芯片 TLMM (`phandle 0x27`)，并用 `tools/qupclocks.py` 对 Linux 主线 `gcc-sm8750.c` 将 `board.dts` `touch { }` 的 QUPv3 时钟修正为 SM8750 权威值 `<0x23140 0x23144 0x18004>` 与 `votes = <18..22>`。
-   - 新增 `drivers/board/synaptics.c`（`patches/kernel-0008`：支持 `touchscreen=-1` 只读探测、`synaptics_steps=1..4`、GENI FIFO + `0xff` Mode-0 GPIO SPI 双模、零闪存写入 `GET_TOUCH_REPORT_CONFIG` 保留）及 6 场景 `workbench/touch_synaptics_test.c`，已通过 ASan/UBSan 主机单测与 XNU 12377 内核实编；**真机尚未实测，`board.dts` `features` 暂不列入 `touch-synaptics`**。
+   - **温控（`thermal`，H-102..H-105, H-117）**：四路 TSENS 35–40 °C 稳态读数成立，`sustained` 做顶回退使 `thermal=2` 正常接管，且已在 **H-117** 真机实证连续 6 级降档（`held back 1..6 of 15, rows 0 14 → 0 9`，温度由 `89.9 °C` 降至 `65.7 °C`）。
+   - **MIPI DCS 硬件背光（`backlight`，H-106..H-110, H-113, H-114）**：DSI 控制器 2.9 (`0x20090000`, `ctrl 0x1f5`) 写 `0x51`（2 字节 MSB-first, 15..16383）后屏幕实际变亮；离线审计根治了原 `ml_io_map(dispcc, 0x4000)` 越界映射（扩至 `0x10000`）与 `POLL_CFG_GDSCR` (`+4` bit 16) 安全门禁（`patches/kernel-0007`），全部 `workbench` 单测恢复 100% 通过，且已在真机 **H-114** 零警告一次通过验证、屏幕正常变亮。
+3. **Phase 3 触控（`Synaptics S3910VA0A0-15.20`）已在真机完成验收（H-112, H-115..H-117）**：
+   - 从在线真机提取 `949,122 B` `/sys/firmware/fdt`，`boards.py compare` **33 项一致、0 差异**；修正 `board.dts` SM8750 `qup1_se0` 时钟 `<0x23140 0x23144 0x18004>` 与 `votes = <18..22>`。
+   - 攻克 SM8750 三项平台差异：`tlmm.h` `EGPIO_PRESENT (BIT 11) -> EGPIO_APPS (BIT 12)` 接管 `gpio32..35`、`SYNA_MAX_PAYLOAD = 4096` 吸收 1708 B 主动 `0xc0` 帧、HBP (`0x10`) → LBP (`DC 0x11=2`) 切换并保留固件原生 128 B `GET_REPORT_CFG`（零闪存/配置写入）。真机实测 `part "S3910VA0A0-15.20", build 4432581, max 1439x3199, 10 objects`，3 指并发坐标上报（559 帧 `0x11`、1456 位置、0 帧错、`54.9 °C`），`"touch-synaptics"` 已正式写入 `board.dts` `features`。
 
 ---
 
@@ -67,9 +67,9 @@
 | 显示（GOP 帧缓冲 + `console_scale=2`） | **已通过设备测试** | 1440×3200@32bpp；XNU 16×32 大字体已在真机屏幕验证清晰可读（H-91） |
 | DCS 硬件背光 (`backlight`) | **已通过设备测试（H-110）** | `backlight=2` 写 `0x51` 后屏幕实际变亮：DSI 控制器 2.9 / `ctrl 0x1f5` / `status 0`；面板 15..16383、2 字节 MSB first |
 | 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键已通过设备测试（H-95..H-97）**；RTC 仍 `rtc=0` | v7 仲裁器 896 通道（`ARB_MAX_CHANNELS_V7`）；PON ch501 / GPIO6 ch618，三键 pressed+released 均有记录，1256 次读 0 失败 |
-| 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | **thermal 已通过设备测试（H-102/H-104）**；`ddr-rpmh` 未验 | `thermal=1` 四路 TSENS 39–40 °C 稳态；`thermal=2` 已接管 SCMI 域（降档 step 待凉机复验）；`ddr=1` 未跑 |
+| 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | **thermal 已完成验收（H-102/H-104/H-117）**；`ddr-rpmh` 未验 | `thermal=1` 四路 TSENS 稳态；`thermal=2` 实证连续 6 级降档（`89.9→65.7 °C`）；`ddr=1` 未跑 |
 | CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 7.3 s |
-| 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已编译（待真机测试，H-112/H-113）** | `qup1_se0` (`0xa80000`, `clocks=0x23140/0x23144/0x18004`, `votes=<18..22>`, `gpio32..35`) + `rst=161` + `irq=162` + `ldob12` + `avdd=TLMM gpio114`；`drivers/board/synaptics.c` 已通过 6 场景主机单测与 XNU 编译，下一步先跑只读 `touchscreen=-1` 与 `synaptics_steps=1..3` |
+| 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
 | UFS 4.0 存储 | 已实现（基址） | `0x1d84000`；Phase 4 只读校验，严禁写闪存 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
 | GPU (**Adreno 830**, Gen8) | 未实现（旧血缘已证可行） | `soc.dtsi` 8 个寄存器块与 `zap=0x9b09a000` 已齐；Phase 5 参考 Linux 7.4 `a8xx` + `k90`/`dada` 分阶段移植 |
@@ -81,12 +81,10 @@
 ## 4. 下一步操作清单（立即可执行）
 
 1. **同步推送至 GitHub 分支并触发 `check.yml` + `kernel-macos.yml` 流水线**：
-   - 将 `patches/kernel-0007..0008`、`patches/opencore-0006`、修正后的 `board.dts` 与六大知识库文档推送到 `haotian/phase1-shell-bringup`，验证 macOS CI 产出与 QEMU PID 1 门禁全绿。
-2. **Phase 2 遗留安全复验（只读/低风险）**：
-   - 复验 `kernel-0007` 修复 `dispcc` `0x10000` 映射 + `CFG_GDSCR (+4)` 后 `backlight=1` / `backlight=2` 真机表现；
-   - 去掉 `rtc=0` 验证 PMK8550 RTC (`sysctl hw.rtc_seconds`)，并跑纯只读 `ddr=1` 核实 `cmd-db` 中 `MC4`/`SH5` BCM 资源名；
-   - 凉机后复验 `thermal=2 th_trip=300 th_clear=280` 降档 step 动作（H-105）。
-3. **Phase 3 真机触控分步 Bring-up（`Synaptics S3910P`）**：
-   - 在临时测试构建中将 `"touch-synaptics"` 加入 `features`，先跑只读 **`touchscreen=-1`** 检查 `cmd-db ldob12`、GCC QUPv3 时钟与 `gpio32..35/114/161/162` 初始态；
-   - 再按 `touchscreen=1 synaptics_steps=1` → `2` → `3`（读 `IDENTIFY` 确认 `"S3910P"` 应用固件与 GENI vs GPIO bit-bang 通道）→ `4`（`GET_TOUCH_REPORT_CONFIG`）→ `5`（`synaptics_trace=1` 真机手指坐标实测）逐步验收。
-4. **Phase 4 → Phase 5 路线**：UFS 4.0 只读校验（严禁 `ufs_write`）→ Adreno 830 Gen8 分阶段移植（参考 `k90-port` `adreno8/` + Linux 7.4 `a8xx`，强制 `zap=0x9b09a000`）。
+   - 将已全部通过真机验收的 Phase 2 + Phase 3 补丁栈（`patches/kernel-0007..0008`、`patches/opencore-0006`、`board.dts` `features = "buttons-pmic", "cpufreq-scmi", "touch-synaptics"`）与知识库文档推送到 `haotian/phase1-shell-bringup`。
+2. **可选低风险扫尾（只读）**：
+   - 去掉 `rtc=0` 验证 PMK8550 RTC (`sysctl hw.rtc_seconds`)，并跑纯只读 `ddr=1` 核实 `cmd-db` 中 `MC4`/`SH5` BCM 资源名。
+3. **Phase 4 — UFS 4.0 存储只读探查**：
+   - 先只读核实 `ufshc@1d84000`（`UFSHC_CAP`/`UFSHC_VER` 与 MCQ vs UTRL 兼容性），**严禁开启 `ufs_write`**。
+4. **Phase 5 — Adreno 830 Gen8 分阶段移植**：
+   - 参考 `k90-port` `adreno8/` + Linux 7.4 `a8xx`，强制 `zap=0x9b09a000` 并修复 `adreno.c` 中 `dispcc` `0x4000/0x5000` 硬编码映射。
