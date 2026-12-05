@@ -2333,6 +2333,32 @@ buttons: so far 0 presses of power, 0 of volume up, 0 of volume down; now none h
 
 判读：**PMK8550 硬件 RTC（`slave 0, 0x6100, ch51, type 0x7`）一次读通**；Phase 1–3 全部 8 项硬件子系统（SMP 8 核 + SPMI v7 + PMIC 三键 + PMK8550 RTC + SCMI `cpucp-v2` + TSENS 温控 + MIPI DCS 背光 + Synaptics S3910P 多指触控）在同一颗 0 警告正式内核上于 `5.44 s` 稳态进入 `#` Shell（温度 `46.5 °C`，0 错误）。`Devices.json` 默认 `first_bootargs` 已移除 `rtc=0` 并纳入 `touchscreen=1`。
 
+## H-119 2026-12-05 真机实证 Phase 5 Stage 1（Adreno 830 纯只读探测 `adreno8=2`，零寄存器写入）
+
+素材：真机实拍照片（`boot-p5-gpu-look.img`，SHA256 `6f52ca7e…`，`patches/kernel-0009` `drivers/board/adreno_gen8.c`，cmdline 追加 `adreno8=2`）。全程零寄存器写入，无挂起、无异常，`05:434` 进 `#`，稳态温度 `42.3 °C`。
+
+dmesg 逐字：
+
+```
+[  172.658572]: adreno8: step 1 (read-only): qfprom=0x221c8000 gcc=0x100000 cmd_db=0x81c60000 gpu=0x3d00000 gmu=0x3d37000 gpucc=0x3d90000 smmu=0x3da0000
+[  172.658684]: adreno8: qfprom+0x138=0x488400e8 (speed_bin=232)
+[  172.658700]: adreno8: gcc pll0_gate=0x60257f gemnoc_gfx=0x0a000003 ddrss_gpu_axi=0x80200003
+[  172.658768]: adreno8: cmd-db ARC gfx.lvl=0x30050 cx.lvl=0x30000 mx.lvl=0x30010 gmxc.lvl=0x300d0
+[  172.659221]: adreno8: cmd-db BCM MC0=0x50000 SH0=0x50004 MC4=0x5005c SH5=0x50060 ACV=0x50068 CN0=0x50030
+[  172.659238]: adreno8: step 2 (read-only) gpucc cx_gdscr=0x222f001 cx_hw=0x2a00010a smmu_vote=0x80000000
+[  172.659262]: adreno8: gpucc pll0 mode=0x100 opmode=0 L=0x440000 alpha=0 user=0x1
+[  172.659298]: adreno8: gpucc cbcr ahb=0x80000000 cx=0x80000001 cx_gmu=0x80002001 gx_gmu=0x80000000 hub_aon=0x80000000 hub_cx=0x80000001 memnoc=0x80000000
+[  172.659314]: adreno8: gpucc gmu_bcr=0 gmu_rcg=0x80000000/0x100000 hub_rcg=0x0/0x100000
+[  172.659318]: adreno8: read-only inspection complete (adreno8=2, zero registers written)
+```
+
+判读：
+
+1. **锁定本机硅片 Bin**：`qfprom+0x138 = 0x488400e8` → **`speed_bin = 232` (`0xe8`)**。
+2. **RPMh `cmd-db` GPU ARC 与 DDR/CNOC BCM 全部命中**：`gfx.lvl=0x30050`、`cx.lvl=0x30000`、`mx.lvl=0x30010`、`gmxc.lvl=0x300d0`；`MC0=0x50000`、`SH0=0x50004`、`MC4=0x5005c`、`SH5=0x50060`、`ACV=0x50068`、`CN0=0x50030`（同步补齐此前待查的 DDR BCM 地址真相）。
+3. **`gpucc@0x3d90000` 冷态可读、偏移 100% 成立**：`cx_gdscr=0x222f001`（`SW_COLLAPSE=1`, `POWER_ON=0`，CX 电源域冷态关闭）；`pll0` 未初始化（`L[15:0]=0`）；`gmu_rcg` 与 `hub_rcg` 均在 XO 晶振源（`0x100000`）。
+4. **下一步（Phase 5 Stage 2）**：在具备干净断电回退的前提下，按 `adreno8=3..5` 逐步推进 CX GDSC 上电 + `gpucc` 分支时钟使能 + `kgsl-smmu@3da0000` / `gmu@3d37000` 只读探测与 PAS 13 `gen80000_zap.mbn`（`0x9b09a000`）鉴权验证。
+
 ## V-03 尚不存在的证据（不得声称）
 
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）

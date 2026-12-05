@@ -72,7 +72,7 @@
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
 | UFS 4.0 存储 | 已实现（基址） | `0x1d84000`；Phase 4 只读校验，严禁写闪存 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
-| GPU (**Adreno 830**, Gen8) | 未实现（旧血缘已证可行） | `soc.dtsi` 8 个寄存器块与 `zap=0x9b09a000` 已齐；Phase 5 参考 Linux 7.4 `a8xx` + `k90`/`dada` 分阶段移植 |
+| GPU (**Adreno 830**, Gen8) | **Stage 1 只读探测已通过设备测试（H-119）** | `patches/kernel-0009` (`adreno_gen8.c`, `adreno8=2` 零写入) 实测 `speed_bin=232`、ARC (`gfx/cx/mx/gmxc.lvl`) + BCM (`MC0/SH0/MC4/SH5/ACV/CN0`) 全命中、`gpucc@0x3d90000` 冷态可读；下一步 Stage 2 CX GDSC 上电 + GMU/SMMU + `zap=0x9b09a000` |
 | 扬声器 (`CS35L43`×2) / 马达 (`PMIH010x`) / 无线 (`WCN7850`) | 未实现（连线已摸清） | 硬件矩阵与参考源已齐备（Phase 6） |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 
