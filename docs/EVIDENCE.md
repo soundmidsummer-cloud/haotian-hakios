@@ -1574,9 +1574,26 @@ git ls-remote https://github.com/oosexgang/xnu-kernel-qcom.git HEAD
   2. `patches/opencore-0005` 加入显式 `manifest`（目录 `040755`，`sbin/launchd` `0100755`）后：内核挂载 `md0` APFS，成功启动 PID 1 `OC: OpenCore HakiOS 0.7.5`，自动执行 `OC/Tools/startup.sh`（`sysctl`、`uptime`、`ls /`、`df`、`ps`）并进入交互式 `#` Shell。
 - 结论：H-41 并非 B5（缺 Apple 用户态）所致；开源 `OpenLaunchd` 足以独立承载全部内核与驱动的真机验证。
 
+## H-91 2026-12-04 真机视频精准定位 H-82/首航 Panic 根因：`cpus=1` + 小核引导触发 `recount_track_cpu_kind` 越界写，及无串口 `PE_kputc` 双字输出
+
+对真机上机验证视频（`haotian-phase1-boot.img`，对应提交 `5a07057`，`sha256: 9b4f77ab…`，`19.27s` 30fps）逐帧裁切与符号化分析：
+
+1. **真机已验证项**：
+   - `console_scale=2`（16×32 大字体）在 `1440×3200@32bpp` 面板上真机生效，屏幕可读性大幅提升；
+   - XNU `12377.121.6`（`Kernel text base: 0xfffffff007004000`，`slide = 0`）顺利通过 `zalloc`/`VM bootstrap`、Edge 调度器、`IODTNVRAM`、`corecrypto`、`AMFI`/`Sandbox`/`vnguard` 安全策略，进入 `GenericARMPE::start` → `IODTPlatformExpert::createNubs` → `IOService::doServiceMatch`；
+   - Panic 后经 `loader_return()` 干净重启直接回到 Android（未把 `slot_a` 标脏）。
+2. **Panic 精确栈回溯与指令级根因**（尚未走到 PID 1，故 H-90 的 `0755` 修复在真机仍待本轮复验）：
+   - 屏幕实拍（去重后）：
+     `panic(cpu 0 caller 0xfffffff007c44cb8): [recount_track_cpu_kind]: element modified after free (..., sz:24, ptr:0xffffff34fe456dd8)`
+   - 调用栈符号化（`llvm-nm -n mach.development.bcm2837`）：
+     `GenericARMPE::start+0x2e0` (`0xfffffff007b68340`) → `IODTPlatformExpert::createNubs+0x180` (`0xfffffff007b663a0`) → `IOService::doServiceMatch+0x12c` (`0xfffffff007b198ac`) → `_thread_create_internal+0x45c` (`0xfffffff0073ab33c`) → `_recount_thread_init+0x20` (`0xfffffff007375770`) → `_zalloc_item+0x67c` (`0xfffffff0073c9f6c`) → `_zalloc_uaf_panic+0x84` (`0xfffffff007c44cb8`)。
+   - **根因**：SM8750 (`haotian`) 的引导核 CPU 0 为 Oryon-L 能效核（`cluster-type = 'E'`，`RCT_CPU_EFFICIENCY = 1`）。当传入 `cpus=1` 时，`osfmk/kern/recount.c:recount_startup()` 原代码用 `__builtin_popcount(cpu_kind_bits)`（`cpu_kind_bits = 1 << 1 = 0x2`）算得 `_recount_cpu_kind_count = 1`，使 `recount_track_cpu_kind` zone 元素大小仅为 `1 × 24 = 24` 字节（仅含下标 `[0]`）；而每次 `recount_switch_thread()` 按 `_topo_cpu_kinds[0] = 1` 写入 `rth_lifetime[1]`（`+24` 字节），直接踩脏相邻空闲元素 `0xffffff34fe456dd8` 的偏移 `0` 与 `8`，在 IOKit 创建首个匹配线程时触发 `_zalloc_uaf_panic`。（QEMU `virt` 核 0 为 `'P'` 即下标 `0`，故未在 QEMU 暴露。）
+   - **修复（`patches/kernel-0005`）**：检索上游全分支发现 `oosexgang/hakios-xnu-kernel` 的 `origin/gpu-redwood` 分支提交 `e10c46ac6734bf9176727fb7439adb689fbd8a9e` 已修复同一问题（改为 `cpu_kind_bits ? 32 - __builtin_clz(cpu_kind_bits) : 1`，`cpus=1` 小核引导时分配 2 个槽位 `48` 字节），已原样回移。
+3. **Panic 字符成对重影（`ppaanniicc`）根因与修复（`patches/kernel-0006`）**：
+   - 真机无串口（`serial_init() == 0`），`PE_init_kprintf()` 将 `PE_kputc` 设为 `console_write_unbuffered`，而 `loader.efi` 注入的 `debug=0x8` (`DB_KPRT`) 清零了 `disable_serial_output`；导致 `osfmk/kern/printf.c` 的 `consdebug_putc[_unbuffered]()` 先调一次视频控制台输出、又调一次 `PE_kputc(c)`，每个字符画两遍。已在 `patches/kernel-0006` 增加 `PE_kputc != console_write_unbuffered` 判据消除重影。
+
 ## V-03 尚不存在的证据（不得声称）
 
-- 本仓主线内核在真机进入 PID 1 `OpenLaunchd` Shell 的实拍日志（H-81/H-82 已证 loader 与早期内核启动，PID 1 修复待上机复验）
+- 本仓主线内核在真机越过 `recount_track_cpu_kind` 进入 PID 1 `OpenLaunchd` Shell 的实拍日志（H-91 已修复 `GenericARMPE` 阶段的 `recount` UAF，待 `v2` 镜像上机复验 PID 1）
 - `cpus=8` 双集群 SMP 在本仓主线内核上的上线日志（H-81 已证 loader 枚举 8 核）
 - 任何一项板级 `features`（按键、温控、DCS 背光、SCMI 调频、Synaptics 触摸、UFS 原生读、Adreno 830 等）在本仓主线上的真机硬件验证结果
-

@@ -1,0 +1,44 @@
+From e10c46ac6734bf9176727fb7439adb689fbd8a9e Mon Sep 17 00:00:00 2001
+From: shimoku74 <334676497+shimoku74@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:50:58 +0200
+Subject: [PATCH 5/6] recount: as many CPU-kind tracks as the highest kind's
+ number and one
+
+The tracks are indexed by the kind's number, and an efficiency core's is 1.
+With only efficiency cores running (cpus=1 on haotian/SM8750, whose boot core
+0 is an Oryon-L efficiency core) the kinds were counted as 1 (24-byte zone
+elements), and thread recount updates indexed slot 1 (+24 bytes), corrupting
+the adjacent free element in recount_track_cpu_kind and triggering
+_zalloc_uaf_panic at the first thread IOKit created.
+
+Backported from oosexgang/hakios-xnu-kernel commit
+e10c46ac6734bf9176727fb7439adb689fbd8a9e (origin/gpu-redwood).
+---
+diff --git a/kernel/patches/0004-mach.patch b/kernel/patches/0004-mach.patch
+--- a/kernel/patches/0004-mach.patch
++++ b/kernel/patches/0004-mach.patch
+@@ -331,6 +331,24 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+  
+  	exception_info_t info = {
+  		/*
++diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
++--- a/osfmk/kern/recount.c
+++++ b/osfmk/kern/recount.c
++@@ -160,7 +160,13 @@ recount_startup(void)
++ 	for (unsigned int i = 0; i < cpu_count; i++) {
++ 		cpu_kind_bits |= 1 << _topo_cpu_kinds[i];
++ 	}
++-	_recount_cpu_kind_count = __builtin_popcount(cpu_kind_bits);
+++	/*
+++	 * HakiOS: the tracks are indexed by the kind's number (RCT_CPU_EFFICIENCY is 1 whatever is running), so as
+++	 * many as the highest kind's number and one. Counting the kinds present gave 1 when only efficiency cores
+++	 * run (cpus=1 on a phone whose first core is a small one), and the first thread's time was written past
+++	 * its one-track element, into the next: "element modified after free" in the tracks' zone.
+++	 */
+++	_recount_cpu_kind_count = cpu_kind_bits ? 32 - __builtin_clz(cpu_kind_bits) : 1;
++ 	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
++ 	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
++ 	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
+ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
+ --- a/osfmk/kern/sched.h
+ +++ b/osfmk/kern/sched.h

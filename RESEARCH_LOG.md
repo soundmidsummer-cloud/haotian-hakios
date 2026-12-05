@@ -6,11 +6,12 @@
 
 - **`oosexgang/hakios-xnu-kernel` (`common`)**：
   - 本仓当前锁定 `d07af09f92`（2026-12-02）；上游 `common` 至 `e72c3edd61`（2026-12-03）新增 13 个提交：系统睡眠 (`syssleep=1`)、`MiniIOReport` (`IOReportHub`)、Metal 完成等待队列交互优先级、GNSS XTRA 星历与 SM4350 设备包，**均不破坏当前板级 schema，可在 Phase 1 真机 Shell 验证通过后择机同步升级**。
-  - 上游 `origin/opencore` 分支包含提交 `d09910e2`（`console: console_scale=2, the video console's font at 16 x 32`），专门解决高分屏下 XNU 8×16 字体过小不可读问题，已干净回移为 `patches/kernel-0004`。
+  - 上游 `origin/opencore` 分支包含提交 `d09910e2`（`console: console_scale=2, the video console's font at 16 x 32`），专门解决高分屏下 XNU 8×16 字体过小不可读问题，已干净回移为 `patches/kernel-0004`（并在 2026-12-04 真机视频实证生效，见 H-91）。
+  - **2026-12-04 上游跨分支追踪命中真机 Panic 同款修复**：全分支检索发现上游 `origin/gpu-redwood` 分支提交 `e10c46ac6734`（`recount: as many CPU-kind tracks as the highest kind's number and one`，尚未合入 `common`）恰好修复了小核为 CPU 0 的高通机型在 `cpus=1` 下触发的 `[recount_track_cpu_kind]: element modified after free` Panic，与我们在 `haotian` 首航视频反汇编定位出的指令级根因 100% 吻合，已原样回移为 `patches/kernel-0005`（H-91）。同分支还包含 `30de763e`（`loader: a payload entry "resident"`，支持无 USB 的 `OpenDuet` 同时携带 `md0` 系统根盘与 `md1` 载荷盘），后续 RAM 直启完整用户态时可直接复用。
+  - **发现 Apple XNU 无串口机型 Panic 双字重影缺陷**：当 `serial_init() == 0` 且 `debug=0x8` (`DB_KPRT`) 时，`PE_init_kprintf()` 将 `PE_kputc` 指向 `console_write_unbuffered`，导致 `osfmk/kern/printf.c` 的 `consdebug_putc[_unbuffered]()` 将每个 Panic 字符在屏幕连画两遍（`ppaanniicc`），已在 `patches/kernel-0006` 修复（具备向上游提 PR 的价值）。
   - **发现上游工具缺陷**：`tools/devicetree.py:352` 提取 `pins { tlmm }` 时未排除 `qcom,lpi-pinctrl` 且假设厂商 `tlmm` 块 `>= 16 MiB`（SM8750 `qcom,sun-tlmm` 为 `0x202000`），导致把 LPASS 音频岛内的 `0x07760000` 误写进 `soc.dtsi`。已在 `patches/kernel-0002` 修复（具备向上游提 PR 的价值）。
 - **`oosexgang/xnu-opencore` (`main@4a434f86b9`)**：
-  - **发现跨平台构建缺陷**：`Library/OcRamDiskLib.py:99` 调用 `mkapfs.py` 时未传权限 `manifest`，导致在 Windows NTFS 上打包出的 `root.img` 内 `/sbin/launchd` 模式为 `0100666`（无 `+x`），直接导致 XNU PID 1 报 `errno 13 (EACCES)` panic（H-41/H-90）。已在 `patches/opencore-0004` 通过显式 `manifest` 彻底修复并在 QEMU 实测通过。
-  - **发现 SM8750 固件正则遗漏**：`OpenCoreBuild.py:33` 仅匹配 `gen7_.*` 与 `.mdt/.bNN`，漏掉 SM8750 的 `gen80000_*` 与 `gen80000_zap.mbn`、`cs35l43`、`synaptics` 固件，已在 `patches/opencore-0006` 补齐。
+  - **发现跨平台构建缺陷与 SM8750 固件正则遗漏**：`Library/OcRamDiskLib.py:99` 调用 `mkapfs.py` 时未传权限 `manifest`，导致在 Windows NTFS 上打包出的 `root.img` 内 `/sbin/launchd` 模式为 `0100666`（无 `+x`），直接导致 XNU PID 1 报 `errno 13 (EACCES)` panic（H-41/H-90）；同时 `OpenCoreBuild.py:33` 漏掉 SM8750 的 `gen80000_*`、`cs35l43`、`synaptics` 固件。两者已在 `patches/opencore-0005` 一并修复（强制 LF 换行）并在 QEMU 实测通过。
 
 ### 2. 三个 SM8750 参考项目横向对比结论
 

@@ -11,21 +11,22 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-03 ｜ 基线：`hakios-xnu-kernel@d07af09` + 4 补丁、`xnu-opencore@4a434f8` + 5 补丁
+最后更新：2026-12-04 ｜ 基线：`hakios-xnu-kernel@d07af09` + 6 补丁、`xnu-opencore@4a434f8` + 5 补丁
 
 ---
 
 ## 0. 当前全局结论
 
-1. **真机启动链已进入 XNU 内核内部（H-79..H-82）**：`fastboot boot` → `OpenDuet`（四色条纹全过）→ `loader.efi`（实拍识别 `PLATFORM HAOTIAN`、`DISPLAY 1440 X 3200 AT FC800000`、枚举全部 8 核 `0..500, 10000, 10100`）→ **XNU 内核启动完成内存/MAC/`IOPlatformExpert` 初始化**，随后在进入 PID 1 阶段 panic。
-2. **2026-12-03 审计破解了 PID 1 Panic 根因并在 QEMU 跑通交互式 Shell（H-90）**：
-   - 此前 QEMU（H-41）及极大概率真机（H-82）卡在 `exec /sbin/launchd failed, errno 13 (EACCES)`，并非因为缺 Apple 用户态（B5），而是 Windows NTFS 打包 `root.img` 时丢失了 `/sbin/launchd` 的 `0755` 执行权限位（写成 `0100666`）。
-   - 已在 `patches/opencore-0005` 通过显式 `manifest` 修复，并在本地 QEMU（含 `1440×3200` 帧缓冲仿真）端到端验证跑进 **`OC: OpenCore HakiOS 0.7.5` → 自动运行 `startup.sh` → `#` Shell**。
-3. **排除了两处重大隐患并补齐可复现补丁栈（H-86..H-89）**：
-   - 修复 [`soc.dtsi`](soc.dtsi) 中被生成器误指到音频岛 `lpi_pinctrl` (`0x07760000`) 的高危错误，恢复为 SM8750 主芯片 TLMM `0x0f100000`（`patches/kernel-0002`），避免后续 GPIO 访问挂死总线；
-   - 重建并归档此前遗漏在仓外的屏幕控制台全 ASCII 字形（`opencore-0004`）、`Aff2=1` 双集群 MPIDR 与 `E/P` 核心分类（`kernel-0003`）、以及 `console_scale=2` 16×32 大字体（`kernel-0004`）；
+1. **真机已跑通 `OpenDuet` → `loader.efi` → XNU `console_scale=2` 早期与 IOKit 初始化，并精准定位修复 `GenericARMPE` 阶段 Panic（H-79..H-82, H-91）**：
+   - 2026-12-04 首版镜像（`5a07057`）真机实拍确认 `console_scale=2` 16×32 大字体清晰可读，XNU 跑至 `GenericARMPE::start` 创建首个匹配线程时触发 `[recount_track_cpu_kind]: element modified after free`（尚未到达 PID 1）。
+   - 逐指令反汇编确认根因：`haotian` 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`cpus=1` 时 `recount_startup()` 用 `popcount` 只分配 1 个 track（24B），而线程切换写下标 `[1]`（`+24B`）踩坏相邻空闲块。已从上游 `origin/gpu-redwood` 回移 `e10c46ac`（`patches/kernel-0005`），并同时修复无串口机型 `PE_kputc` 造成的 Panic 字符双倍重影（`patches/kernel-0006`）。
+2. **QEMU 端到端已跑通 PID 1 `OpenLaunchd` 交互式 Shell（H-90）**：
+   - 修复 `OcRamDiskLib.py` 缺失 LF `0755` manifest 导致的 `exec /sbin/launchd failed, errno 13`（`patches/opencore-0005`），QEMU 完整跑进 `OC: OpenCore HakiOS 0.7.5` → `startup.sh` → `#` Shell；待 `v2` 镜像越过 `recount` 后在真机闭环验证 PID 1。
+3. **排除了两处重大硬件隐患并补齐可复现补丁栈（H-86..H-89）**：
+   - 修复 [`soc.dtsi`](soc.dtsi) 中被生成器误指到音频岛 `lpi_pinctrl` (`0x07760000`) 的高危错误，恢复为 SM8750 主芯片 TLMM `0x0f100000`（`patches/kernel-0002`）；
+   - 归档并固化全 ASCII 屏幕控制台（`opencore-0004`）、`Aff2=1` 双集群 MPIDR 与 `E/P` 核心分类（`kernel-0003`）、`console_scale=2`（`kernel-0004`）；
    - 首启默认加 `rtc=0` 隔离未验证的 SPMI v7 仲裁器（H-87）。
-4. **外设状态**：`board.dts` 的 `features = <>` 保持为空，待本轮新镜像在真机确认进入 `OpenLaunchd` `#` Shell 后，按 Phase 2→6 逐项开启并真机验证。
+4. **外设状态**：`board.dts` 的 `features = <>` 保持为空，待 `v2` 镜像在真机确认进入 `OpenLaunchd` `#` Shell 后，按 Phase 2→6 逐项开启并真机验证。
 
 ---
 
@@ -37,9 +38,9 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 修正） | 已完成验收 | `boards.py check` 通过；`compare` 29 项一致、0 错误（H-86） |
-| 顺序补丁栈（4 内核 + 5 引导） | 已编译 | `scripts/apply-patches.sh --check` 顺序连打与逆序回退全绿 |
+| 顺序补丁栈（6 内核 + 5 引导） | 已实现（待 CI 编译 `v2`） | `scripts/apply-patches.sh --check` 真顺序临时索引校验与逆序回退全绿 |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
-| 笔记本一键拉包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + [`scripts/boot-now.sh`](scripts/boot-now.sh) |
+| 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
 ---
 
@@ -50,9 +51,9 @@
 | 手机侧只读 dump | 已完成验收 | 固件 1138 文件、stock DTB、AVB footer、分区表（H-23） |
 | ABL 引导 `OpenDuet` | **已通过设备测试** | Header v2/v4 均被接受；真机四色条纹全亮（H-35, H-47, H-70） |
 | `loader.efi` 真机识别板级与 8 核枚举 | **已通过设备测试** | 真机屏幕实拍 `PLATFORM HAOTIAN`、`DISPLAY 1440 X 3200 AT FC800000`、`0..500 10000 10100`（H-79, H-81） |
-| XNU 内核真机早期初始化 | **已通过设备测试** | 真机跑过 VM、MAC、`IOPlatformExpert`（H-82） |
+| XNU 内核真机早期初始化 + `console_scale=2` | **已通过设备测试** | 真机 16×32 字体跑过 VM、Edge 调度器、安全策略至 `GenericARMPE::start`（H-82, H-91） |
 | XNU → PID 1 `OpenLaunchd` Shell（QEMU） | **已完成验收** | 修复 `0755` manifest 后，QEMU 完整跑通 `startup.sh` 至 `#` 提示符（H-90） |
-| **XNU → PID 1 `OpenLaunchd` Shell（真机）** | **待上机复验（当前第一任务）** | 新镜像含 `0755` `root.img` + `console_scale=2` + `rtc=0`，待笔记本拉取实测拍屏 |
+| **XNU → PID 1 `OpenLaunchd` Shell（真机）** | **待 `v2` 镜像上机复验（当前第一任务）** | `v2` 含 `kernel-0005`（`recount_track_cpu_kind` 修复）+ `kernel-0006` + `0755` `root.img` |
 
 ---
 
@@ -60,9 +61,9 @@
 
 | 子系统 | 状态 | 当前情况与下一步准入条件 |
 |---|---|---|
-| CPU 单核 (`cpus=1`) + 内存 + GICv3 + Timer | 已通过设备测试（早期） | 待本轮真机进入 `OpenLaunchd` Shell 闭环验收 |
+| CPU 单核 (`cpus=1`) + 内存 + GICv3 + Timer | 已通过设备测试（早期） | H-91 修复小核 `cpus=1` `recount` 越界，待 `v2` 进 `OpenLaunchd` Shell 闭环验收 |
 | SMP 8 核 (`cpus=8`, Oryon 6+2) | 已实现（loader 枚举已测） | `patches/kernel-0003` 已修 `Aff2=1` 与 `E/P` 标记；Phase 1 单核进 Shell 后立即测 `cpus=8` |
-| 显示（GOP 帧缓冲 + `console_scale=2`） | 已通过设备测试（loader 侧） | 1440×3200@32bpp；XNU 16×32 大字体已编入内核 |
+| 显示（GOP 帧缓冲 + `console_scale=2`） | **已通过设备测试** | 1440×3200@32bpp；XNU 16×32 大字体已在真机屏幕验证清晰可读（H-91） |
 | DCS 硬件背光 (`backlight`) | 已实现（数据） | 时钟偏移 `0x27004` / `0x9000` / `0x80b0` 已定（H-65）；Phase 2 先跑只读 `backlight=1` |
 | 按键 (`buttons-pmic`) & RTC (`spmi`) | 已实现（数据） | Bus 0 地址已定；Phase 2 先用只读 `buttons=1` 验证 SPMI v7 |
 | 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | 已实现（数据） | `tsens` 与 `rpmh` 已入 `soc.dtsi`；Phase 2 跑只读 `thermal=1`、`ddr=1`（注意 BCM 为 `MC4`/`SH5`） |

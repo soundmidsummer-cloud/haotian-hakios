@@ -31,6 +31,30 @@ shopt -s nullglob
 all_patches=("$ROOT"/patches/*.patch)
 [ ${#all_patches[@]} -gt 0 ] || { echo "no patches in $ROOT/patches"; exit 0; }
 
+# Return 0 when $1's working tree matches HEAD + sequential application of $2...
+series_matches_worktree() {
+	local repo=$1
+	shift
+	local idx_exp idx_cur tree_exp tree_cur p ok=0
+	idx_exp=$(mktemp)
+	idx_cur=$(mktemp)
+	rm -f "$idx_exp" "$idx_cur"
+	GIT_INDEX_FILE="$idx_exp" git -C "$repo" read-tree HEAD
+	for p in "$@"; do
+		if ! GIT_INDEX_FILE="$idx_exp" git -C "$repo" apply --cached --whitespace=nowarn "$p" >/dev/null 2>&1; then
+			rm -f "$idx_exp" "$idx_cur"
+			return 1
+		fi
+	done
+	tree_exp=$(GIT_INDEX_FILE="$idx_exp" git -C "$repo" write-tree)
+	GIT_INDEX_FILE="$idx_cur" git -C "$repo" read-tree HEAD
+	GIT_INDEX_FILE="$idx_cur" git -C "$repo" add -A .
+	tree_cur=$(GIT_INDEX_FILE="$idx_cur" git -C "$repo" write-tree)
+	rm -f "$idx_exp" "$idx_cur"
+	[ "$tree_exp" = "$tree_cur" ] && ok=1
+	[ "$ok" = 1 ]
+}
+
 rc=0
 for group in kernel opencore; do
 	dir=$(dir_of "$group")
@@ -45,23 +69,27 @@ for group in kernel opencore; do
 
 	case "$MODE" in
 		check)
-			# If working tree is clean at pinned HEAD, test the whole sequential series at once.
+			# If working tree is clean at pinned HEAD, test the whole sequential series in a temp git index
+			# (a single `git apply --check a.patch b.patch` rejects two patches that touch adjacent lines of one file).
 			if [ -z "$(git -C "$dir" status --porcelain)" ]; then
-				if git -C "$dir" apply --check "${group_patches[@]}"; then
-					for p in "${group_patches[@]}"; do
+				tmp_idx=$(mktemp)
+				rm -f "$tmp_idx"
+				GIT_INDEX_FILE="$tmp_idx" git -C "$dir" read-tree HEAD
+				seq_ok=1
+				for p in "${group_patches[@]}"; do
+					if GIT_INDEX_FILE="$tmp_idx" git -C "$dir" apply --cached --whitespace=nowarn "$p"; then
 						echo "$(basename "$p"): applies cleanly (sequential)"
-					done
-				else
-					echo "$group: sequential patch series FAILED against $(git -C "$dir" rev-parse --short HEAD)" >&2
-					rc=1
-				fi
-			else
-				# Already applied in working tree? Check reverse in reverse order.
-				rev_patches=()
-				for (( idx=${#group_patches[@]}-1; idx>=0; idx-- )); do
-					rev_patches+=("${group_patches[$idx]}")
+					else
+						echo "$(basename "$p"): FAILED sequential check against $(git -C "$dir" rev-parse --short HEAD)" >&2
+						seq_ok=0
+						rc=1
+						break
+					fi
 				done
-				if git -C "$dir" apply --reverse --check "${rev_patches[@]}" >/dev/null 2>&1; then
+				rm -f "$tmp_idx"
+				[ "$seq_ok" = 1 ] || true
+			else
+				if series_matches_worktree "$dir" "${group_patches[@]}"; then
 					for p in "${group_patches[@]}"; do
 						echo "$(basename "$p"): already applied (verified)"
 					done
@@ -72,11 +100,7 @@ for group in kernel opencore; do
 			fi
 			;;
 		apply)
-			rev_patches=()
-			for (( idx=${#group_patches[@]}-1; idx>=0; idx-- )); do
-				rev_patches+=("${group_patches[$idx]}")
-			done
-			if [ -n "$(git -C "$dir" status --porcelain)" ] && git -C "$dir" apply --reverse --check "${rev_patches[@]}" >/dev/null 2>&1; then
+			if [ -n "$(git -C "$dir" status --porcelain)" ] && series_matches_worktree "$dir" "${group_patches[@]}"; then
 				for p in "${group_patches[@]}"; do
 					echo "$(basename "$p"): already applied"
 				done

@@ -22,9 +22,9 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 真机硬件矩阵与 FDT 取证（含触控 / SCMI / SPMI / RPMh / 音频 / GPU zap） | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88） |
 | 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 同芯片板级差异与 TZ 禁区 GPIO） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 修正），通过内核校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机合并设备树逐值对照 **29 项一致，0 错误**（H-86） |
-| 顺序补丁栈（4 内核 + 5 引导）自动校验与回退 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` / `--revert` 全绿 |
+| 顺序补丁栈（6 内核 + 5 引导）自动校验与回退 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` / `--revert` 全绿 |
 | `macos-15` CI 一键产出全套启动组件 + QEMU PID 1 自动门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `0755 root.img`） |
-| **真机启动进入 XNU 内核** | 真机屏幕实拍 `PLATFORM HAOTIAN`、`1440 X 3200 AT FC800000`、8 核 MPIDR 及 XNU 内核日志（H-79..H-82） |
+| **真机启动进入 XNU 内核 + `console_scale=2` 16×32 大字体可读** | 真机屏幕实拍 `PLATFORM HAOTIAN`、`1440 X 3200 AT FC800000`、8 核 MPIDR 及 XNU IOKit 日志，并定位修复小核 `cpus=1` `recount` 越界 Panic（H-79..H-82, H-91） |
 | **QEMU 跑通无 IPSW 的 `OpenLaunchd` `#` Shell** | 修复 Windows NTFS 丢失 `/sbin/launchd` `0755` 权限位（H-90）后，端到端进 `OC: OpenCore HakiOS 0.7.5` → `startup.sh` → `#` |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
@@ -61,6 +61,9 @@ Git Bash 会把 `lld-link` 的 `/Brepro` 当路径改写（已由 `scripts/build
 SIGTRAP 退出触发关键进程 panic（H-83）；GPU 服务要先有 `gen80000_zap.mbn`（H-84），Metal 要先有 `libannibaleair.dylib`（H-85）。
 详见 [`docs/FINDINGS-2026-11-28.md`](docs/FINDINGS-2026-11-28.md)。
 
+**9. 小核做引导核时 `cpus=1` 会触发 `recount_track_cpu_kind` 越界写，且无串口机型 Panic 字符成对重影。**
+SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup()` 原用 `popcount` 只分配 1 个槽位（24B）却按下标 `1` 写入，踩坏相邻空闲块导致 IOKit 首线程触发 `_zalloc_uaf_panic`；同时 `PE_kputc` 回退到视频控制台导致 Panic 每个字符画两遍。已分别由 `patches/kernel-0005`（回移上游 `e10c46ac`）与 `patches/kernel-0006` 根治（H-91）。
+
 ## 知识体系与目录
 
 | 路径 | 内容 |
@@ -68,11 +71,11 @@ SIGTRAP 退出触发关键进程 panic（H-83）；GPU 服务要先有 `gen80000
 | [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
-| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-90 原始实证台账 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-91 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策与已证伪/中止方案记录（避免重复踩坑） |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004`、`opencore-0001..0005`） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0006`、`opencore-0001..0005`） |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `boot.img` |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |
