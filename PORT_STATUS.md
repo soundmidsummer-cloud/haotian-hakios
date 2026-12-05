@@ -66,7 +66,7 @@
 | SMP 8 核 (`cpus=8`, Oryon 6+2) | **已通过设备测试（H-94）** | 真机 `processors 8`、`hw.ncpu: 8`、`8 processors running`；`kernel-0003` 的 `Aff2=1` 探测成立 |
 | 显示（GOP 帧缓冲 + `console_scale=2`） | **已通过设备测试** | 1440×3200@32bpp；XNU 16×32 大字体已在真机屏幕验证清晰可读（H-91） |
 | DCS 硬件背光 (`backlight`) | **已通过设备测试（H-110）** | `backlight=2` 写 `0x51` 后屏幕实际变亮：DSI 控制器 2.9 / `ctrl 0x1f5` / `status 0`；面板 15..16383、2 字节 MSB first |
-| 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键已通过设备测试（H-95..H-97）**；RTC 仍 `rtc=0` | v7 仲裁器 896 通道（`ARB_MAX_CHANNELS_V7`）；PON ch501 / GPIO6 ch618，三键 pressed+released 均有记录，1256 次读 0 失败 |
+| 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键与 RTC 均已完成验收（H-95..H-97, H-118）** | v7 仲裁器 896 通道；PON ch501 / GPIO6 ch618（1256 读 0 失败）；PMK8550 RTC (`0x6100`, ch51, type `0x7`) 已去掉 `rtc=0` 真机实证读通 |
 | 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | **thermal 已完成验收（H-102/H-104/H-117）**；`ddr-rpmh` 未验 | `thermal=1` 四路 TSENS 稳态；`thermal=2` 实证连续 6 级降档（`89.9→65.7 °C`）；`ddr=1` 未跑 |
 | CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 7.3 s |
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |

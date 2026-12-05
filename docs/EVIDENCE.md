@@ -2314,6 +2314,25 @@ dmesg 逐字（节选）：
 - **Phase 3 触控正式通过真机验收**：3 指并发坐标归一化准确上报（`559` 帧 `0x11` 报告、`1456` 次位置更新、`bad=0` 零帧错、松手后 `int=1` 回到空闲、稳态温度 `54.9 °C`、全程零闪存/配置写入）。
 - `"touch-synaptics"` 现正式写入 [board.dts](file:///F:/ios-haotian/board.dts) `features`。
 
+## H-118 2026-12-05 真机验收 PMK8550 硬件 RTC（去掉 `rtc=0`）与清理后正式版 Phase 1–3 全栈同机启动
+
+素材：真机实拍照片（`boot-p3-prod-rtc.img`，SHA256 `0b10f1c5…`，清理后 0 警告正式内核 `kernel-0001..0008`，cmdline 去掉 `rtc=0` 并启用 `cpus=8 thermal=2 buttons=1 scmi_perf=2 scmi_perf_doorbell=2 backlight=2 touchscreen=1`）。
+
+dmesg 逐字（节选）：
+
+```
+[   16.119429]: rtc: the PMK8550's RTC (slave 0, registers 0x6100, channel 51, type 0x7) reads 1558067 s; the calendar reads 1796476004, 1794917937 s more: hw.rtc_seconds
+[   16.119497]: backlight: dcs: the panel's brightness is ours: 15 to 16383, 2 bytes MSB first, command mode
+[   16.386550]: synaptics: TouchComm v1, mode 0x1 (application), part "S3910VA0A0-15.20", build 4432581
+[   16.624468]: synaptics: app status 0, max 1439x3199, max objects 10, cfg_size 128
+[   16.649481]: synaptics: touchscreen ready, 1439x3199; polling at 125 Hz
+05:440 00:402 OC: Handing over to the shell
+# thermal: hottest sensor 46.5 C
+buttons: so far 0 presses of power, 0 of volume up, 0 of volume down; now none held; 1256 reads of the bus, 10 us each (the longest 15), 0 failed
+```
+
+判读：**PMK8550 硬件 RTC（`slave 0, 0x6100, ch51, type 0x7`）一次读通**；Phase 1–3 全部 8 项硬件子系统（SMP 8 核 + SPMI v7 + PMIC 三键 + PMK8550 RTC + SCMI `cpucp-v2` + TSENS 温控 + MIPI DCS 背光 + Synaptics S3910P 多指触控）在同一颗 0 警告正式内核上于 `5.44 s` 稳态进入 `#` Shell（温度 `46.5 °C`，0 错误）。`Devices.json` 默认 `first_bootargs` 已移除 `rtc=0` 并纳入 `touchscreen=1`。
+
 ## V-03 尚不存在的证据（不得声称）
 
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）

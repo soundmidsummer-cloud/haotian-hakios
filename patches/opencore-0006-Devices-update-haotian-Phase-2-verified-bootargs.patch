@@ -1,19 +1,20 @@
-From 0000000000000000000000000000000000000006 Mon Sep 17 00:00:00 2001
+From d314abc4537b2bcb65b03a98e5b279e2f8668d81 Mon Sep 17 00:00:00 2001
 From: haotian-hakios <soundmidsummer@gmail.com>
-Date: Sat, 5 Dec 2026 16:45:00 +0800
-Subject: [PATCH 6/6] Devices: update haotian Phase 2 hardware-verified bootargs
+Date: Sat, 5 Dec 2026 21:08:57 +0800
+Subject: [PATCH] Devices: enable Phase 2/3 hardware-verified bootargs (incl.
+ RTC & touch)
 
-Phase 1 (PID 1 OpenLaunchd shell, H-93) and Phase 2 (8-core Oryon SMP H-94,
-SPMI v7 PMIC buttons H-95..H-97, cpucp-v2 SCMI cpufreq H-100..H-101, TSENS
-thermal H-102..H-104, and MIPI DCS backlight H-110) have all been verified
-on real Xiaomi 15 Pro (haotian) hardware. Record the verified Phase 2
-arguments in Devices.json (keeping rtc=0 until SPMI RTC is verified).
+Phase 1 (OpenLaunchd shell, H-93), Phase 2 (8-core Oryon SMP H-94,
+SPMI v7 PMIC buttons H-95..H-97, PMK8550 RTC H-118, cpucp-v2 SCMI
+cpufreq H-100..H-101, TSENS thermal 6-step H-102..H-104/H-117, MIPI
+DCS backlight H-110/H-114) and Phase 3 (Synaptics S3910P multitouch
+H-115..H-117) are all verified on real Xiaomi 15 Pro hardware.
 ---
  Include/Devices.json | 13 +++++++++++--
  1 file changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/Include/Devices.json b/Include/Devices.json
-index 646a626..a8e5f1c 100644
+index 646a626..71835cb 100644
 --- a/Include/Devices.json
 +++ b/Include/Devices.json
 @@ -62,11 +62,20 @@
@@ -22,12 +23,12 @@ index 646a626..a8e5f1c 100644
    "first_bootargs": [
 -   "rtc=0"
 +   "cpus=8",
-+   "rtc=0",
 +   "buttons=1",
 +   "scmi_perf=2",
 +   "scmi_perf_doorbell=2",
 +   "thermal=2",
-+   "backlight=2"
++   "backlight=2",
++   "touchscreen=1"
 +  ],
 +  "bootargs": [
 +   "scmi_perf_doorbell=2"
@@ -35,9 +36,10 @@ index 646a626..a8e5f1c 100644
    "darwin": {
     "seen": [],
 -   "note": "OpenDuet, loader and XNU booted on hardware (H-81/H-82); bringing up OpenLaunchd shell."
-+   "note": "Phase 1 OpenLaunchd shell (H-93) and Phase 2 (SMP 8c, buttons, cpucp-v2 SCMI, thermal, DCS backlight, H-94..H-110) verified on hardware."
++   "note": "Phase 1 OpenLaunchd shell (H-93), Phase 2 (SMP 8c, buttons, PMK8550 RTC, cpucp-v2 SCMI, thermal 6-step, DCS backlight, H-94..H-114/H-118) and Phase 3 (Synaptics S3910P multitouch, H-115..H-117) verified on hardware."
    }
   }
  }
 -- 
-2.56.1
+2.43.0
+
