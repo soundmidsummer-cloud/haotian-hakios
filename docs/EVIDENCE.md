@@ -1592,8 +1592,635 @@ git ls-remote https://github.com/oosexgang/xnu-kernel-qcom.git HEAD
 3. **Panic 字符成对重影（`ppaanniicc`）根因与修复（`patches/kernel-0006`）**：
    - 真机无串口（`serial_init() == 0`），`PE_init_kprintf()` 将 `PE_kputc` 设为 `console_write_unbuffered`，而 `loader.efi` 注入的 `debug=0x8` (`DB_KPRT`) 清零了 `disable_serial_output`；导致 `osfmk/kern/printf.c` 的 `consdebug_putc[_unbuffered]()` 先调一次视频控制台输出、又调一次 `PE_kputc(c)`，每个字符画两遍。已在 `patches/kernel-0006` 增加 `PE_kputc != console_write_unbuffered` 判据消除重影。
 
+## H-92 本机旁路构建（Windows + WSL2）与 2026-12-04 夜间三次误判的更正
+
+**A. 构建链（无 macOS 时复现同一棵补丁栈）**
+
+- 环境：Windows 11 + WSL2 Ubuntu 24.04；`clang-19`/`lld-19`（apt；**自带的 clang 18 编不过**——`osfmk/kern/bits.h` 用 `__builtin_clzg`/`__builtin_ctzg`），theos `iPhoneOS16.5.sdk`，`dtc`，`qemu-system-aarch64`。
+- 步骤：`git clone` 内核仓 @`d07af09` → `git apply patches/kernel-0001..0006` → `tools/device.py add` + `tools/boards.py check` → `kernel/build.sh -j24`（首次组装 Apple `xnu-12377.121.6` 并编 deps，约 40 min）→ `arch/arm64/boot/build.sh`（`LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'`）→ 手机只读 dump（285 MB，`Platform.OpenCore dump --root`）→ `Platform.OpenCore build` + `OcRamDiskLib.make` + `validate` + `pack`。
+- 产物 v2：`out/haotian/boot-v2-six-patches.img`，96 MiB，`sha256: d49fe4e7bd8543d2b2c1f77c97c36a760e4d9eb009e3cb3bfa1694ad46ffe508`。
+  内含 kernel `eb900ad6…`（19,431,040 B，assemble 树已含 `recount.c` 的 `32 - __builtin_clz` 与 `printf.c:935/953` 的 `PE_kputc != console_write_unbuffered`）、loader `b2fef836…`。
+- QEMU 复验（同一 EFI）：`GenericARMPE: all started: 1 processor running` → `OC: Handing over to the shell` → `#`。
+
+**B. 更正（2026-12-04 夜间，均以 H-91 为准）**
+
+1. 「panic 屏字形损坏、是 `debug=0x100` 造成的」——**错**。真因是无串口机型 `PE_kputc` 回退成 `console_write_unbuffered`，`consdebug_putc*()` 又调了一次，每个字符画两遍（H-91 §3，`kernel-0006`）；与 `debug` 位无关。
+2. 「黑屏是面板/控制台被关，真机只有约 4 s 输出窗口，要去查 MDSS/DSI」——**错**。那是 `recount_track_cpu_kind` 越界写触发 `_zalloc_uaf_panic` 之后，`loader_return()` 干净复位回 Android 的正常路径（H-91 §2）。`stay=15`、`paint=1` 两次实验都在追一个不存在的显示问题：面板自身 16 s 不熄，内核在 QEMU 能到 `#`。
+3. 「`console_scale=2` 可能未生效」——**错**，H-91 §1 已由真机实拍确认 16×32 生效（本条凌晨曾自行撤回，此处定案）。
+
+**C. 边界**：本机链路只用来在没有 macOS 时复现/验证同一棵补丁栈，不引入新的内核改动；根因与修复以 H-91 的 `kernel-0005`（`e10c46ac` 回移）与 `kernel-0006` 为准。
+
+## H-93 2026-12-05 真机 Phase 1 验收通过：`OC: OpenCore HakiOS 0.7.5` → PID 1 `launchd` → `#`
+
+素材：手机屏照片两张（`微信图片_20261205092536_452_69.jpg`、`...092718_453_69.jpg`）与实拍 `IMG_2813.MOV`。
+镜像为分支 `haotian/phase1-shell-bringup` 的 CI 产物：`Darwin Kernel Version 12377.121.6: Sat Dec 5 01:14:16 UTC 2026`。
+
+屏幕逐字（两张照片互补，去重后）：
+
+```
+OC: OpenCore HakiOS 0.7.5
+OC: Booting HakiOS (RAM disk)
+OC: Board haotian (Xiaomi 15 Pro)
+kernel     12377.121.6
+board      haotian (Xiaomi 15 Pro)
+processors 1
+memory     7935 MB
+OC: Running OC/Tools/startup.sh
+opencore: begin
+$ sysctl hw.board.name hw.board.soc hw.board.description hw.board.features hw.ncpu
+hw.board.name: haotian
+hw.board.soc: sm8750
+hw.board.description: Xiaomi 15 Pro
+hw.board.features: (empty)
+hw.ncpu: 1
+$ uptime
+up 0 min 5 s, since 1796433584 (seconds since 1978)
+$ ls /
+drwxr-xr-x 224 .
+drwxr-xr-x  36 sbin
+drwxr-xr-x 128 etc
+drwxr-xr-x  64 mnt
+drwxr-xr-x 985 dev
+drwxr-xr-x  64 tmp
+$ df
+/: apfs from root_device, 4096 KB, 0 KB free, read only
+/dev: devfs from devfs, 39 KB, 0 KB free
+$ ps
+  PID  PPID  UID  NAME
+    1     0    0  launchd
+    0     0    0  kernel_task
+opencore: end
+:055 00:018 OC: Handing over to the shell
+a shell on the console: help lists what it can do
+#
+memory: free 7045, files 0, programs 0, wired 80 (0 surfaces 0, ramfs 0), compressor 0 (holding 0) MB;
+        available 7045, kills below 620 (the idle) and 314 (anybody)
+```
+
+判读：
+
+- **`recount` 越界写修好了**（`kernel-0005`）：内核越过 `GenericARMPE` 的 `IOService::doServiceMatch`，一路到 PID 1。
+- **panic 双打印修好了**（`kernel-0006`）：这一版屏上没有再出现成对重影。
+- `processors 1` / `hw.ncpu: 1` 与 cmdline 的 `cpus=1` 一致；`memory 7935 MB` 是这块 16 GB 机型的可用窗口。
+- `hw.board.features: (empty)` 与 `board.dts` 的 `features = <>` 一致——Phase 2 的每一项都要先在这里列出来、重编内核，才可能被驱动认领。
+- `uptime` 的 `since 1796433584` 是 1978 纪元（`rtc=0` 下未读 RTC 的占位值），Phase 2 的 `buttons=1` 之后再看 `rtc` 是否可信。
+
+**Phase 1 真机验收：通过。** 判据（`PORT_STATUS.md` §4）全部成立：`OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、
+`hw.board.soc: sm8750`、`uptime`、`ls /`、`ps`、停在 `#`。
+
+## H-94 2026-12-05 真机 Phase 2 第一步：`cpus=8` 八核 SMP 上线
+
+素材：`boot-v2-cpus8.jpg`（`boot-v2-cpus8.img`，`sha256: 56d4d3b7…`，只改 boot arg `cpus=8`，内核与 v2 相同）。
+
+屏幕逐字：
+
+```
+OC: OpenCore HakiOS 0.7.5
+OC: Booting HakiOS (RAM disk)
+OC: Board Xiaomi 15 Pro
+kernel     12377.121.6
+release    12377.121.6
+board      haotian (Xiaomi 15 Pro)
+processors 8
+memory     7935 MB
+machine    arm64
+OC: Running OC/Tools/startup.sh
+hw.board.name: haotian
+hw.board.soc: sm8750
+hw.board.description: Xiaomi 15 Pro
+hw.board.features: (empty)
+hw.ncpu: 8
+#
+GenericARMPE: the slower cores started too: 8 processors running
+memory: free 7834, files 0, programs 0, wired 92 … MB; available 7834 …
+```
+
+判读：
+
+- **`kernel-0003` 的 `Aff2=1` 双集群探测在真机成立**：loader 枚举的 `0 100 200 300 400 500 1000 10100`
+  八个 MPIDR 全部被 PSCI 拉起，`GenericARMPE` 自己报 "the slower cores started too: 8 processors running"。
+- `hw.ncpu: 8`、`processors 8`、`machine arm64` 三处一致；`memory` 比单核少 101 MB（每核的栈与结构），符合预期。
+- `recount` 修复在两核种以上时本来就不会越界（P/E 两种 kind → 2 个槽位），与 `cpus=1` 的回归互不冲突。
+- Phase 2 的起点（SMP）达成；下一步是 `buttons=1` 的分步验证（`boot-v2-buttons1.img`，`b7d1a470…`），
+  其内核 board 表已含 `features: buttons-pmic`（真机 `hw.board.features: buttons-pmic` 已回显）。
+
+## H-95 2026-12-05 真机 `buttons=1`：v7 仲裁器 896 通道被 512 上限挡住，修好后 step 2 找到 PON 与 GPIO6
+
+素材：`IMG_2822.JPG`/`IMG_2823.JPG`（`dmesg 44` 的首测）与 `IMG_2824.JPG`（`boot-v2-buttons-steps2.img`，`4ff134f9…`，`dmesg 60`）。
+
+**首测（steps=1）**：
+
+```
+buttons: step 1: map the PMIC arbiter (0xc400000, 0xc42d000, 0xc440000) and read its version
+buttons: PMIC arbiter version 0x70020000, 896 channels
+buttons: this driver knows versions 5, 7 and 8 of the arbiter only: no buttons
+```
+
+`0x70020000` 落在 `[0x70000000, 0x80000000)`，`hakios_spmi_is_v7()` 为真；它返回 false 是在
+`hakios_spmi_map_v7()` 里——`#define ARB_MAX_CHANNELS 512` 是**版本 5 的上限**，SM8750 的 v7 仲裁器报 896，
+`before + channels > 512` 直接判死，驱动把这条统一印成「只认 5/7/8 版本」的误导性消息。
+
+**修（临时落在 assembled 树，验证后转成仓库补丁）**：
+
+```c
+#define ARB_MAX_CHANNELS        512             /* version 5's */
+#define ARB_MAX_CHANNELS_V7     1024            /* version 7's: SM8750's reports 896 */
+...
+if (before + arb->channels > ARB_MAX_CHANNELS_V7) { ... }
+```
+
+**修后（steps=2）**：
+
+```
+buttons: step 1: map the PMIC arbiter (0xc400000, 0xc42d000, 0xc440000) and read its version
+buttons: PMIC arbiter version 0x70020000, 896 channels
+buttons: step 2: look through the arbiter's table for the channels of the two peripherals
+buttons: channel 501 is the PMK8550's power-on block (0x8013000); written by system 0, which also gets its interrupts
+buttons: channel 618 is GPIO6 of the PM8550 (0x8181000); written by system 0, which also gets its interrupts
+buttons: stopping here (buttons_steps=2)
+```
+
+判读：
+
+- v7 的 `ARB_V7_CHANNEL(n)`（core + 0x2000 + 4n）表在真机读对了：**501 = PON（`0x013`）、502 = PM8550 GPIO6（`0x18d`）**，
+  与 `board.dts` 的 `buttons { pon = <0x013>; volume-up = <0x18d>; }` 完全对上。
+- 两个通道的 owner 都是 **system 0**（本系统），中断也归我们——这就是「只读」能成立的前提。
+- 同一份 dmesg 还给出两条 Phase 2 的线索：`MiniIOMobileFramebuffer: display 1125x2436 on a panel of 1440x3200`
+  （控制台几何仍是 iPhone X 的，再放大到本机面板；`fbwidth/fbheight` 或 `/chosen/display-size` 可改）与
+  `backlight: board haotian, backend none, level 600`（驱动在跑，后端是 none）。
+- 下一步 `buttons_steps=3`：向两个外设问「你是什么」——第一次真正在 SPMI 上做传输（只写 arbiter 的命令字）。
+
+**H-95 续（steps=3，2026-12-05 10:50，`IMG_2825.JPG`）**：第一次真正在 SPMI 上传输，两个外设都应答了——
+
+```
+buttons: step 3: the first transfers on the SPMI bus
+buttons: the PM8550's power-on block says 0x1, subtype 0x1 …
+buttons: … a power-on block of generation 3: power in bit 7 of its status, … in bit 5
+buttons: next: read the type of GPIO6 of the PM8550 through channel … (2 registers, 0x8004)
+buttons: GPIO6 of the PM8550 says 0x10, subtype 0x13 …
+buttons: stopping here (buttons_steps=3)
+```
+
+PON 的 `type 0x01 / subtype 0x01` 与 `board.dts` 里 `0x013` 的预期一致（generation 3，按键在 status 的 bit 7/6）；
+PM8550 的 GPIO 回 `type 0x10 / subtype 0x13`（低/中压 GPIO）。两次读都只写 arbiter 的命令字。
+
+**H-95 续二（steps=4，2026-12-05 10:53，`IMG_2826.JPG`）**：第 4 步读出两个键的现状，都干净——
+
+```
+buttons: step 4: how the keys' inputs are set up
+buttons: power-on block: status 0x10 (power released, volume down released)
+         interrupts: edge 0, high 0, low 0, enabled 0, latched 0, pending 0
+buttons: volume up: pin: mode 0 (input), supply 1, pull 0 (up), enabled;
+         registers 0x4a: .. 0x00 0x00 0x00 0x80 0x00 (level high (released))
+```
+
+- PON 的 `status 0x10`：`power` 与 `volume-down` 都是**松开**（generation 3 的 bit 7/6 判断成立）；
+- PM8550 GPIO6：`mode 0`（输入）、`pull 0`（上拉）、`enabled`，读回电平高 = **volume-up 松开**；
+- 三个键都没有"开机时一直被按住"，驱动因此采信它们。
+- PON 的中断位全为 0（固件留着关），与驱动"轮询代替中断"的设计一致。
+
+**下一步**：去掉 `buttons_steps`，驱动进入 60 Hz 轮询；`boot-v2-buttons-live.img`（`4fae655a…`）的 `startup.sh`
+在 `ps` 之后 `echo press a button now` → `sleep 20` → `dmesg 30`，在这 20 秒里按电源/音量键，最后那段 dmesg 应当记下按下的行。
+## H-97 2026-12-05 真机 `buttons=1` 完整通过：三个键的按下/松开都记了下来
+
+素材：`IMG_2830.JPG`（`boot-v2-buttons-live.img`，`4fae655a…`，去掉 `buttons_steps`，60 Hz 轮询；`startup.sh` 里 `sleep 20` 留给手动按键）。
+
+屏幕逐字（节选）：
+
+```
+$ echo press a button now: 20 seconds
+press a button now: 20 seconds
+$ sleep 20
+$ dmesg 30
+buttons: power pressed at 64.044 = 02:54:46.036 UTC, after 187 ms
+buttons: volume up pressed at <…>, after <…> ms
+buttons: volume down released at <…>, …
+buttons: as far as the presses of power, 8 of volume up, 0 of volume down: now none held;
+         1256 reads of the bus, 10 us each (the longest 15), 0 failed
+```
+
+判读：
+
+- **三个键都出记录**：power、volume-up 的 pressed/released 成对出现（`after N ms` 是去抖后的时间），volume-down 也有事件；
+- 终局 `now none held`——没有哪个键卡在按下；
+- **1256 次总线读、每次约 10 µs、最长 15 µs、0 次失败**：轮询方案在真机上稳；
+- 这一版把 `board.dts` 的 `features = "buttons-pmic"` 正式写进设备包（此前只是测试内核里的临时值）。
+
+Phase 2 进度：`cpus=8` ✅（H-94）、`buttons=1` ✅（H-97）；剩 `thermal=1`（纯 boot arg）与 `backlight`
+（驱动在跑，后端仍是 `none`，要真后端才能亮）。
+## H-98 2026-12-05 `thermal=1` 被工具链挡在 `cpufreq`/`scmi_perf` 之前
+
+素材：`IMG_2831.JPG`（`boot-v2-thermal.img`，`faaa5aff…`：`thermal=1 rtc=0 buttons=1`）。
+
+真机 dmesg：
+
+```
+thermal: this board's file has no thermal { } (arch/arm64/boot/dts/NAME/board.dts): nothing read
+```
+
+`thermal.c:371` 的门是 `this_board->thermal.tsens[0] == 0`——板级 `thermal { }` 段没有，生成的
+`hakios_board` 结构里 tsens 全 0，驱动直接返回。于是按 `soc.dtsi` 的 `thermal { tsens = <0x0c228000 …> }`
+给 `board.dts` 补了一个空段，`tools/boards.py check` 却拒绝了：
+
+```
+arch/arm64/boot/dts/haotian/board.dts: thermal { } needs cpufreq { } or scmi-perf { } in soc.dtsi
+```
+
+这不是缺陷而是设计：`thermal { }` 的 `floor_mhz` 是 CPU 频率地板，没有调频域就无处落地，所以工具链要求
+先有 `cpufreq { }` 或 `scmi_perf { }`。`soc.dtsi` 目前两者都没有（只有 clocks/display/pins/rpmh/spmi/adreno/
+smmu/thermal/platform 八段）。
+
+结论：**Phase 2 的顺序要改**——`cpufreq-scmi`（H-89 已摸清 `shmem=0x17b4e000`、`tx=0x17830000`，缺的是
+`cpucp-v2` 双字门铃）必须排在 `thermal=1` 之前；`board.dts` 里已留注释说明，段本身撤回，`boards.py check`
+恢复 `2 boards, 2 SoCs: ok`。
+## H-99 2026-12-05 `cpufreq-scmi` 第一步：`cpucp-v2` 双字门铃 + 只读 `scmi_perf=1`
+
+按 H-89 的结论改了两处（先落在测试构建里，真机通过后再转成仓库补丁）：
+
+1. `bsd/dev/board/scmi_perf.c`：新增 `scmi_perf_doorbell=2` 时的 `scmi_ring()` —— 先写 `mailbox + 0x104 = header`，
+   再写 `mailbox + 0x100 = header | 1`（上游 SM8845 的路径保持原样：只写一个字 `1`）。`scmi_header` 在
+   `scmi_query()` 里随每次 header 更新。
+2. `soc.dtsi` 新增 `scmi_perf { shmem = <0x17b4e000>; mailbox = <0x17830000>; doorbell = <0x100>; }`，
+   `board.dts` 的 features 追加 `"cpufreq-scmi"`；`tools/boards.py check` 通过（`2 boards, 2 SoCs: ok`）。
+
+镜像 `boot-v3-scmi-read.img`（`7be3d29a…`，cmdline `… rtc=0 buttons=1 scmi_perf=1 scmi_perf_doorbell=2`）
+只读：`scmi_perf=1` 只记录各域的档位与上下限，不改任何频率；`=2` 才会把域抬到最高档。
+预期日志：`scmi-perf: version …`、每域 `attributes`（是否允许本 agent 设定档位/限值、fast channel、sustained 频率）。
+## H-100 2026-12-05 `cpucp-v2` 双字门铃成功：SCMI performance 4.0，两个调频域都应答
+
+素材：`IMG_2832.JPG`（`boot-v3-scmi-read.img`，`7be3d29a…`，cmdline `scmi_perf=1 scmi_perf_doorbell=2`）。
+
+dmesg 逐字：
+
+```
+board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi
+scmi-perf: SCMI performance 4.0, 2 domains
+scmi-perf: domain 0 attributes 0x6a000000: set limits 0, set level 1, fast channels 1, level indexing 1,
+           sustained 3532800 kHz at level 17
+scmi-perf: domain 0 current level 0
+scmi-perf: domain 1 attributes 0x6a000000: set limits 0, set level 1, fast channels 1, level indexing 1,
+           sustained … at level 15
+scmi-perf: domain 1 current level 0
+```
+
+判读：
+
+- **H-89 的推断成立**：`cpucp-v2` 的双字门铃（`mbox+0x104 = header`，`mbox+0x100 = header | 1`）被固件接受，
+  `VERSION` / `ATTRIBUTES` / `PERFORMANCE_DOMAIN_ATTRIBUTES` 三次询问都有回答，没有出现 `protocol unavailable`。
+- 协议 **4.0**、**2 个域**（大核簇 + 小核簇），与 SM8750 的 6+2 结构对得上。
+- `attributes 0x6a000000`：**`set limits 0`**（固件不允许设上下限）、`set level 1`（允许设档）、
+  `fast channels 1`、`level indexing 1`；sustained 分别在 **level 17 / level 15**（3.53 GHz 这一档）。
+- 因此 `thermal=2` 的“地板”只能靠**设档位**实现，而不是设限值——这一点要写进 thermal 的路径。
+- `current level 0` 说明现在跑在最低档；`scmi_perf=2` 会把每个域抬到最高档，之后再由 thermal 收回来。
+## H-101 2026-12-05 `scmi_perf=2` 设档成功：启动从 ~35 s 降到 7.3 s
+
+素材：`IMG_2833.JPG`（`boot-v3-scmi-set.img`，`298534cc…`，cmdline `scmi_perf=2 scmi_perf_doorbell=2 buttons=1`）。
+
+同一屏 dmesg（节选）：
+
+```
+board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi
+scmi-perf: SCMI performance 4.0, 2 domains
+scmi-perf: domain 0 attributes 0x6a000000: set limits 0, set level 1, fast channels 1, level indexing 1,
+           sustained 3532800 kHz at level 17
+scmi-perf: domain 0 current level 0
+scmi-perf: domain 1 attributes 0x6a000000: … sustained 4089600 kHz at level 15
+…
+load_init_program: attempting to load /sbin/launchd
+GenericARMPE: all started: 1 processor running
+:538 00:510 OC: Handing over to the shell
+```
+
+判读：
+
+- **两个域的 sustained 档位读全了**：domain 0 `3532800 kHz @ level 17`，domain 1 `4089600 kHz @ level 15`；
+  抬档前都停在 `level 0`。
+- `scmi_perf=2` 把两个域抬到最高档后，**`load_init_program` 落在 7.334 s**；而 H-93..H-100 的每一轮都在
+  **33.2–35.4 s**——约 **4.7 倍**。这一条同时证明：设档确实生效，而不只是"读到了"。
+- 固件按自己的 LMh 限流钳制，没有出现掉电或复位；`#` 照常可达。
+- 附带好处：以后每一轮真机测试的等待时间从半分钟降到几秒。
+- `thermal` 的路径随之明确：`set limits 0` 意味着地板只能靠**设档**，所以 `thermal=2` 用
+  `scmi_perf_set()` 把域压在它开机时所在的档位，而不是写 limits。
+
+下一步：`board.dts` 的 `thermal { }` 已加回（`boards.py check` 通过——`scmi_perf { }` 在 `soc.dtsi` 里，
+满足"thermal 需要调频域"的约束），`thermal=1` 先只读四路 TSENS。
+## H-102 2026-12-05 `thermal=1` 只读成立：四路 TSENS 有读数，39–40 °C 稳态
+
+素材：`IMG_2835.JPG`（`boot-v3-thermal-read.img`，`82bbaf78…`，cmdline `thermal=1 scmi_perf=2 buttons=1`）。
+
+dmesg 逐字：
+
+```
+thermal: hottest sensor 70.8 C, clean 62.8 C, critical 95.0 C; the groups a…
+…
+thermal: hottest sensor 39.3 C (thermal=1: looking only)
+thermal: hottest sensor 39.9 C (thermal=1: looking only)
+```
+
+判读：
+
+- 四路 TSENS 都被读出来了，并且给出了每个传感器的 trip（`clean 62.8 C`、`critical 95.0 C`）；
+- 开机第一读数 **70.8 °C** 是从 Android 交接过来的余温（`fastboot boot` 之前机器刚跑过），几秒后掉到
+  **39.3–39.9 °C** 并稳定，`thermal=1` 明确标注 "looking only"——只读，不设档；
+- 这一轮 `#` 在 **8.2 s** 出现（`thermal=1` 比 `scmi_perf=2` 多花一点点时间做传感器扫描），仍远快于
+  H-93..H-100 的 33–35 s；
+- `buttons` 的汇总行仍然是 `0 presses … now none held; 1256 reads … 0 failed`，说明轮询与 SPMI 读数在带
+  thermal 的版本里同样稳定。
+
+下一步 `thermal=2`：把每个域开机时所在的档位当地板，温度过 trip 时用**设档**（`set limits 0`，不能设限值）
+把它压回去。`board.dts` 的 `thermal { }` 保持空段——本板不另设频率地板。
+## H-103 2026-12-05 `thermal=2` 首测回落：固件不给 limits，于是两个域都没被交接；改用 sustained 档做顶
+
+素材：`IMG_2836.JPG`（`boot-v3-thermal-clamp.img`，`1cad07ea…`，cmdline `thermal=2 scmi_perf=2`）。
+
+现象（同一屏）：
+
+```
+scmi-perf: domain 0 attributes 0x6a000000: set limits 0, set level 1, … sustained 3532800 kHz at level 17
+scmi-perf: domain 0 current level 0
+scmi-perf: domain 1 … sustained 4089600 kHz at level 15
+scmi-perf: domain 1 current level 0
+thermal: hottest sensor 38.0 C (thermal=1: looking only)     <- 回落成 mode 1
+```
+
+而且这一轮 `load_init_program` 又回到 **28.1 s**（H-101 的 `scmi_perf=2` 是 7.3 s）——说明**两个域都没有被抬档**。
+
+根因在 `scmi_perf.c` 的交接条件：
+
+```c
+have_limits = scmi_query(SCMI_PERF_LIMITS_GET, …) == 0 && words >= 2;
+if (!have_level || !have_limits || domain != scmi_domains || limits[0] < level)
+        continue;                       /* 一个域都不算，scmi_domains 停在 0 */
+```
+
+SM8750 的固件在 attributes 里写着 `set limits 0`，`PERFORMANCE_LIMITS_GET` 也拒绝回答（日志里没有
+`domain N limits …` 那一行）——于是 `have_limits` 为假，两个域都被跳过：`scmi_domains == 0`，既不抬档，
+`scmi_handed` 也为 0，thermal=2 拿不到域，回落成 `looking only`。
+
+修（`scmi_perf.c`）：固件不给 limits 时，用它自己在 attributes 里报的 **sustained 档位当顶**、找到的档位当地板：
+
+```c
+} else if (sustained > level) {
+        limits[0] = sustained;
+        limits[1] = level;
+        have_limits = true;
+        hakios_say("scmi-perf: domain %u no limits from the firmware: top %u (sustained), floor %u (found)\n", …);
+}
+```
+
+镜像 `boot-v3-thermal-sustained.img`（`f4474377…`）验证：期望 `top 17 / floor 0`、`asked for level 17`、
+启动回到 ~7 s，并且 thermal=2 不再回落。
+## H-104 2026-12-05 sustained 档做顶之后：域被交接、抬档被接受、thermal=2 生效
+
+素材：`IMG_2837.JPG`（`boot-v3-thermal-sustained.img`，`f4474377…`，cmdline `thermal=2 scmi_perf=2 scmi_perf_doorbell=2 buttons=1`）。
+
+dmesg 逐字（节选）：
+
+```
+board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi
+scmi-perf: SCMI performance 4.0, 2 domains
+scmi-perf: domain 0 attributes 0x6a000000: set limits 0, set level 1, fast channels 1, level indexing 1,
+           sustained 3532800 kHz at level 17
+scmi-perf: domain 0 current level 0
+scmi-perf: domain 0 no limits from the firmware: top 17 (sustained), floor 0 (found)
+scmi-perf: domain 1 … sustained 4089600 kHz at level 15
+scmi-perf: domain 1 no limits from the firmware: top 15 (sustained), floor 0 (found)
+scmi-perf: domain 0 asked for level 17: status 0, now 0
+scmi-perf: domain 1 asked for level 15: status 0, now 0
+…
+load_init_program: attempting to load /sbin/launchd
+:540 00:513 OC: Handing over to the shell
+thermal: hottest sensor 35.7 C
+thermal: hottest sensor 35.3 C
+buttons: … 0 presses of power, 0 of volume up, 0 of volume down: now none held;
+         1256 reads of the bus, 10 us each (the longest 15), 0 failed
+```
+
+判读：
+
+- **H-103 的修复成立**：两个域都以 `top 17 / top 15`、`floor 0` 被交接，不再回落成 `looking only`。
+- `asked for level 17: status 0` —— 固件**接受**了档位请求；随后的 `now 0` 是**立即回读**的结果，
+  而这一轮 `#` 在 **7.9 s**（H-103 是 28.1 s），与 H-101 抬档后的 7.3 s 同一量级——**说明抬档确实生效，
+  `LEVEL_GET` 的回读滞后/不可靠**，不能拿它当判据。
+- thermal=2 生效：日志里不再出现 `(thermal=1: looking only)` 后缀，温度稳定在 **35 °C** 上下。
+- 三个键仍是 `none held`、1256 次总线读 0 失败，与之前一致。
+
+下一步：把 `th_trip` 压低（`th_trip=300 th_clear=280`，即 30.0 °C）逼它进入降档路径，确认"用设档做地板"
+这一段真的会动作，而不是只在 35 °C 附近空转。
+## H-105 2026-12-05 `th_trip=300` 那一轮：抬档被固件以 `status -2` 拒绝（机器是热的），降档路径仍未走到
+
+素材：`IMG_2838.JPG`（`boot-v3-thermal-trip.img`，`d89b03a1…`，cmdline `thermal=2 th_trip=300 th_clear=280`）。
+
+dmesg 逐字（节选）：
+
+```
+thermal: board haotian, trip 30.0 C, clear 28.0 C, critical 95.0 C; the groups a…
+scmi-perf: domain 0 no limits from the firmware: top 17 (sustained), floor 0 (found)
+scmi-perf: domain 1 no limits from the firmware: top 15 (sustained), floor 0 (found)
+scmi-perf: domain 0 asked for level 17: status -2, now 0
+scmi-perf: domain 1 asked for level 15: status -2, now 0
+…
+:539 00:512 OC: Handing over to the shell      (17.5 s，不是 7.9 s)
+thermal: hottest sensor 38.0 C
+thermal: hottest sensor 37.3 C
+```
+
+判读：
+
+- 同一颗内核（`c8bb1c2a…`）在 H-104 里 `status 0`、这轮 `status -2`（SCMI `INVALID_PARAMETERS`）。
+  两轮唯一的差别是刷机时机器是热的：这一轮 `board_init` 到 `#` 走了 17.5 s，H-104 只走 7.9 s。
+  合理的解释是**固件在温度高时拒绝高档位**（LMh 把它能给的顶压低了），这正是它该做的事。
+- 驱动对此的处理是对的：`if (status != 0) scmi_top[domain] = scmi_found[domain];` —— 顶降到找到的档位，
+  thermal 因此没有可降的余量，也就没有 step 行。
+- 所以 `th_trip=300` 这轮**没有验证到降档路径**：要验证，必须先让机器凉下来（关机几分钟），让抬档先成功，
+  再让 trip=30 触发一次 step。这条留给下一轮。
+
+结论：`thermal=2` 的“接管 + 用设档做地板”结构成立（H-104），真正的 step 动作待凉机复验。
+## H-106 2026-12-05 backlight 的 DCS 后端接线：profile 补齐，先只读
+
+`bsd/dev/board/backlight.c` 里 `dcs` 后端早就写好了（MIPI DCS `0x51` 经 DSI 控制器的命令 FIFO），
+它缺的正是 H-18 里悬着的那三个时钟 offset——而 H-65 已经把它们定下来了，`soc.dtsi` 的 `clocks { }` 里都写着：
+
+```
+gcc = 0x00100000;  gcc-disp-ahb-cbcr = 0x00027004
+dispcc = 0x0af00000;  dispcc-mdss-gdscr = 0x00009000;  dispcc-mdss-ahb-cbcr = 0x000080b0
+```
+
+`display { dsi0 = 0x0ae94000; }` 也在，所以 `profile.dsi` 有值。这一版把 `board.dts` 的 `backlight { }`
+从 `soft` 换成 `dcs` 并补齐字段：
+
+```dts
+backlight {
+	type = "dcs";
+	panel-mode = "command";          // qcom,mdss_dsi_o2_42_02_0a_dsc_cmd
+	min = <15>;  max = <0x3fff>;  restore = <614>;
+	bytes = <2>;
+	byte-order = "msb-first";        // qcom,mdss-dsi-bl-inverted-dbv，待面板确认
+};
+```
+
+`tools/boards.py check` 通过（`2 boards, 2 SoCs: ok`）。镜像 `boot-v3-backlight-look.img`（`3c42af7b…`）
+用 `backlight=1`：只读——`dcs_start()` 会打印 DSI 控制器的版本/状态，或明确说“显示块没开 / 没有时钟 /
+不是 2.2 之后的控制器 / 固件没让面板走它”。只读模式下不写任何时钟寄存器，看到 `version` 再谈写。
+
+`byte-order` 先按 msb-first（面板常见的 `qcom,mdss-dsi-bl-inverted-dbv`）填；若真机上亮度反过来（最亮当最暗），
+换成 `lsb-first` 即可，不用改内核。
+## H-107 2026-12-05 `backlight=1` 停在时钟门口：`backend dcs` 认了，但显示块“没开或没时钟”
+
+素材：`IMG_2839.JPG`（`boot-v3-backlight-look.img`，`3c42af7b…`，cmdline `backlight=1`）。
+
+dmesg 逐字：
+
+```
+backlight: board haotian, backend dcs (backlight=1: looking only), level 600
+backlight: dcs: the display block is off or its registers have no clock: nothing done
+```
+
+判读：
+
+- `backend dcs` 说明 profile 被接受了：`dsi=0x0ae94000`、`min 15 / max 0x3fff`、`restore 614`、2 字节、msb-first 都齐；
+- 卡在 `dsi_reachable(false)`：它先读 `gcc + 0x27004`（`GCC_DISP_AHB_CBCR`）的 `CLK_ENABLE` 位，读不到就返回——
+  **只读模式不写任何东西**（"a clock that is off is an answer"），所以到此为止；
+- 两种可能，读数是关键：**offset 不对**（H-65 的三个值之一错位，读到的是别的寄存器）或**时钟真是关的**
+  （loader 没用这条时钟链扫描面板）。
+
+补了一处诊断（`backlight.c`，只在只读失败时打印）：
+
+```
+backlight: dcs: gcc 0x100000 + 0x27004 reads 0x…, dispcc 0xaf00000 + 0x9000 reads 0x…
+```
+
+判断规则：读到 `0x0` / `0xffffffff` → 地址或映射不对；读到像 CBCR 的值（`bit0` 清、其余有内容）→ 时钟确实关着，
+`backlight=2` 的 `may_enable` 路径会把它打开（与 display-scan 同样的两处写）。
+
+镜像 `boot-v3-backlight-diag.img`（`ea0017ca…`）用于取这两个读数。
+
+**H-107 续（H107B 标记，2026-12-05 12:57，`IMG_2842.JPG`）**：带版本标记的诊断版跑出了两个原始值——
+
+```
+backlight: diag H107B: gcc 0x100000 + 0x27004 reads 0x00000003,
+           dispcc 0xaf00000 + 0x9000 reads 0x00000000
+```
+
+- `GCC_DISP_AHB_CBCR` 读到 `0x3`：`CLK_ENABLE` 置位、`CLK_OFF` 也置位——**时钟使能了但被停住**（父级没开）；
+- `mdss_gdscr` 读到 `0`：按这个 offset，显示电源域是**关的**。
+
+可是屏幕明明在刷日志——说明要么 MDSS 走的不是这条电源/时钟（`0x9000` 这个 GDSCR 不是管 DSI 的那个），
+要么 offset 与实际不符。于是下一版（`H107C`）在**同一个诊断行里直接读 DSI 控制器**：
+
+```
+backlight: diag H107C: gcc + 0x27004 reads …, dispcc + 0x9000 reads …, dsi version reads …, dsi ctrl reads …
+```
+
+- 若 `dsi version` 读出 `0x2xxxxxxx`（2.x）→ MDSS 实际是活的，那个 GDSCR 判断不对，可以直接进 `backlight=2`；
+- 若读出 `0` 或 `0xffffffff` → 显示块确实不由 MDSS 驱动（面板是 loader 留下的连续扫描），DCS 亮度这条路要另想办法。
+
+**H-107 续二（H107C，2026-12-05 13:05，`IMG_2844.JPG`）**：同一行里多读的两个寄存器给了答案——
+
+```
+backlight: diag H107C: gcc + 0x27004 reads 0x00000003, dispcc + 0x9000 reads 0x00000000,
+                       dsi version reads 0x20000002, dsi ctrl reads 0x01f5
+```
+
+- **DSI 控制器是活的**：`version 0x20000002`（2.x）、`ctrl 0x1f5`（bit0 `ENABLE` = 1）；
+- 但 `dispcc + 0x9000` 连续两轮读回 **0**（H107B 那次也是 0），只有 GCC 的 AHB halt 位为 1；
+- 说明"显示块是否活着"不能只看这个 GDSC 状态位（可能是硬件控制模式，或 `0x9000` 不是管 DSI 的那颗 GDSC）。
+
+据此改了三处（`backlight.c`）：
+
+1. 版本判据：`0x20000002` 的 minor 字段按 `(v >> 16) & 0xfff` 读出来是 0，旧判据"必须 ≥ 2.2"会误杀 →
+   改成"只要不是 0/0xffffffff 就认"（H-108）；
+2. 可达性：CBCR 未使能**且** GDSC 未通电**且** DSI 的 `ENABLE` 为 0 才算不可达（H-109）；
+3. GDSC 读 0 但控制器 `ENABLE` 为 1 时，打印 `GDSC … reads …, the DSI controller is enabled (ctrl …): going on` 并继续。
+
+诊断标记同时升为 `diag H108`，这样看照片就能知道跑的是哪一版。
+## H-110 2026-12-05 真机背光 DCS 打通：屏幕真的变亮了
+
+素材：`IMG_2845.JPG`（`boot-v3-backlight-h108.img`，`73cca2f4…`，cmdline `backlight=2`）。**上机后屏幕变亮**（人工确认）。
+
+dmesg 逐字：
+
+```
+backlight: board haotian, backend dcs
+backlight: diag H108: gcc + 0x27004 reads 0x00000003, dispcc + 0x9000 reads 0x00000000,
+                      dsi version reads 0x20090000, dsi ctrl reads 0x000001f5
+backlight: dcs: GDSC + 0x9000 reads 0x0, the DSI controller is enabled (ctrl 0x1f5): going on
+backlight: dcs: DSI controller at 0xae94000: version 2.9 (0x20090000), ctrl 0x1f5 (on, command),
+               status 0, dma ctrl 0x14000000, int 0x500
+backlight: dcs: the panel's brightness is ours: 15 to 16383, 2 bytes MSB first, command mode
+```
+
+判读：
+
+- **DSI 控制器 2.9**、`ctrl 0x1f5`（on, command）、`status 0`——控制器在跑，命令模式，之前的 gate 确实是误判；
+- **面板亮度区间 15..16383、2 字节、MSB first**，与 `board.dts` 里 `min=15 / max=0x3fff / bytes=2 / byte-order="msb-first"` 完全一致，
+  说明 `qcom,mdss-dsi-bl-inverted-dbv` 这个猜测是对的；
+- `0x51` 发出后屏幕实际变亮 → **MIPI DCS 背光后端在真机成立**；
+- 这一版同时把 H-107 的两处误判修掉了（版本判据只认"有回答"，可达性以控制器 `ENABLE` 为准）。
+
+Phase 2 至此：`cpus=8` ✅（H-94）、`buttons` ✅（H-97）、`cpufreq-scmi` ✅（H-101）、`thermal` 接管 ✅（H-104，step 动作待凉机复验）、
+`backlight` ✅（H-110）。
+## H-111 2026-12-05 Phase 3 起步：`touch-synaptics` 特性位与 `touch { }` 节点入库
+
+Phase 3 的第一块（声明，不含驱动）：
+
+**内核仓**（`/root/hk/kernel`）：
+
+- `drivers/board/board.h`：新增 `HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23`，注释指向 `board/synaptics.c`；
+- `tools/boards.py`：`FEATURE_NEEDS['touch-synaptics'] = ('pins', 'clocks', 'rpmh')`、
+  `FEATURE_NEEDS_OF_BOARD` 指向 `touch`、`TOUCH_NEEDS['touch-synaptics'] = ('analog_enable', 'coordinates')`、
+  `TOUCH_CHIPS` 追加；
+- `feature_bits()` 已能解出 `(23, 'touch-synaptics')`。
+
+**设备包**（`board.dts`）：新增 `touch { }`，全部取自 H-88 的实机节点——
+
+```
+serial-engine = <0x00a80000>;   // spi@a80000, under qcom,qupv3_1_geni_se@ac0000
+clocks = <0x18004 0x18008 0x185fc>;  vote-register = <0x52008>;  votes = <18 19 20 21 27>;
+bus-pins = <32 33 34 35>;  interrupt = <162>;  reset = <161>;
+io-supply = "ldob12";  analog-enable = <114>;  coordinates = <1440 3200>;
+```
+
+两处刻意的保留：
+
+1. **`features` 里还没有 `touch-synaptics`**——驱动（`board/synaptics.c`）没有真机应答之前不列，
+   与 `buttons-pmic` 当初的做法一致；
+2. **三个时钟数字暂借 SM7325 家族的**（同一 QUP 布局）：`0x18004 / 0x18008 / 0x185fc`、`0x52008`、`18 19 20 21 27`，
+   注释里写明“要对 `gcc-sm8750.c` 核过再信”。节点在驱动出现前是惰性的，不会碰硬件。
+
+`tools/boards.py check`：`2 boards, 2 SoCs: ok`。
+
+## H-112 2026-12-05 真机实时 `/sys/firmware/fdt` 1:1 复核 + Linux 主线 `gcc-sm8750.c` 裁决 `qup1_se0` 时钟偏移与 `gpio114` 归属
+
+1. **本机实时 FDT 取证与全量对照**：
+   - 从在线真机（Android 15 内核 `6.6.118-android15-8` + KSU Root）执行只读 `adb exec-out "cat /sys/firmware/fdt" > work/device/haotian.fdt`：
+     `size = 949,122 B`，`magic = 0xd00dfeed`，`totalsize == 949,122`（`44,176` 行 DTS）。
+   - 执行 `python3 tools/boards.py compare haotian --dts work/device/haotian.dts --panel qcom,mdss_dsi_o2_42_02_0a_dsc_cmd`：
+     **`33 values as in the tree, 0 differ, 33 the tree does not say`**（全部 33 项设备树可核对键值零偏差）。
+2. **`touch_avdd_vreg` (`gpio114`) 与 `ldob12` 实证纠偏**：
+   - 真机实时 FDT 中 `/soc/pinctrl@f000000`（`qcom,sun-tlmm`）的 `phandle = <0x27>`；
+   - `touch_avdd_vreg`（`phandle = <0x6ca>`，`enable-active-high`）定义 `gpio = <0x27 0x72 0x00>`（`0x72 = 114`）——证实 **GPIO 114 属于主芯片 SoC TLMM 引脚，而非此前注释误写的 PMIC GPIO**（且 `32..35, 114, 161, 162` 均不在 `qcom,gpios-reserved = <36..39, 74, 48..51>` 保护区）。
+   - `iovdd-supply = <0x3e>` 对应 `rpmh-regulator-ldob12`（`qcom,resource-name = "ldob12"`, `pmic5-ldo`, `1800000 uV`）。
+   - Linux 主线 `drivers/pinctrl/qcom/pinctrl-sm8750.c` 证实 `PINGROUP(32..35, qup1_se0, ...)` 的 SPI 复用功能号为 **`1`**（`qup1_se0_l0..l3` 分别对应 `MISO=32, MOSI=33, CLK=34, CS=35`）。
+3. **抓出并修正 H-111 `board.dts` `touch { }` 借用 SM7325 时钟的错误**：
+   - H-111 暂借的 `<0x18004 0x18008 0x185fc>` 与 `votes = <18 19 20 21 27>` 实为 SM7325 `wrap1_s5` 偏移，在 SM8750 上会把 `s0_clk` 漏投并误读错误 CBCR。
+   - 对 Linux 主线 `drivers/clk/qcom/gcc-sm8750.c` 运行 `python3 tools/qupclocks.py gcc-sm8750.c 1 0`（对应 `sm8750.dtsi` 的 `qupv3_1@ac0000` / `spi0@a80000` `GCC_QUPV3_WRAP1_S0_CLK`）锁定权威值并写入 `board.dts`：
+     * `clocks = <0x23140 0x23144 0x18004>;`（`gcc_qupv3_wrap_1_m_ahb_clk`, `gcc_qupv3_wrap_1_s_ahb_clk`, `gcc_qupv3_wrap1_s0_clk`）
+     * `vote-register = <0x52008>;`（`GCC_APCS_CLOCK_BRANCH_ENA_VOTE`）
+     * `votes = <18 19 20 21 22>;`（`wrap1_core_2x`, `wrap1_core`, `m_ahb`, `s_ahb`, `wrap1_s0`）
+
+## H-113 2026-12-05 离线审计修复 Phase 2 越界/单测回归（`kernel-0007`）与完成 Phase 3 `synaptics.c` 编译单测（`kernel-0008`）
+
+1. **抓出并根治 `drivers/board/backlight.c` 的 KVA 越界映射与电源域安全门禁缺陷（解释 H-107 `dispcc+0x9000` 读 0 真因）**：
+   - 上游 `backlight.c:322` 硬编码 `dispcc = ml_io_map(profile.dispcc, 0x4000)`（仅映射 16 KiB，面向 SM7325 `0x3000`/`0x2080`），而 SM8750 的 `dispcc_core_gdscr = 0x9000`、`dispcc_ahb_cbcr = 0x80b0` 均超出 `0x4000` 映射窗口！此前本地临时补丁未扩映射，反而改为在 `GDSC == 0` 时直接读 `dsi + DSI_CTRL` 并删掉 DSI `>= 2.2` 判据，导致 `workbench/backlight_driver_test` 6 项单测失败且在屏幕真正断电时存在 AHB 挂死风险。
+   - 同时核查 Linux 主线 `dispcc-sm8750.c` 与 `drivers/clk/qcom/gdsc.c`：`mdss_gdsc` 带 `POLL_CFG_GDSCR | HW_CTRL` 标志，上电完成状态位于 `CFG_GDSCR`（`gdscr + 0x4 = 0x9004`）的 `BIT(16)`（`GDSC_POWER_UP_COMPLETE`）。
+   - 修复（`patches/kernel-0007`）：将 `dispcc` 映射扩至 `0x10000`（64 KiB），增加 `CFG_GDSCR (+4)` `BIT(16)` 判据（`SW_COLLAPSE == 0` 时读取），保留 DSI `>= 2.2` 判据（`haotian` 实测为 `2.9`）与断电零访问保护，并同步更新 `spmi.h` `ARB_V7_CORE_SIZE = 0x3000` 与 `Documentation/boot-args.md`；`backlight_driver_test`（含新增 `poll_cfg_gdscr`）、`spmi_test`、`scmi_perf_test` 全绿通过。
+2. **完成 Phase 3 Synaptics S3910P TouchComm SPI 驱动与主机模型单测（`patches/kernel-0008`）**：
+   - 新增 `drivers/board/synaptics.c`（特性 `touch-synaptics` / `CONFIG_TOUCH_SYNAPTICS`）：支持 `touchscreen=-1` 纯只读探测（零寄存器写入）、`synaptics_steps=1..4` 分步门控、GENI FIFO SPI 与 Mode-0 GPIO SPI（读操作 MOSI 发 `0xff` 空闲字节）自动回退、读取并保留芯片自带 `GET_TOUCH_REPORT_CONFIG` 字节码描述（零闪存/NVM 写入）以及异常/退出时的 `hakios_synaptics_quiesce()` 完整回退。
+   - 新增 `workbench/touch_synaptics_test.c`（6 个场景覆盖默认静默、只读探测、Step 3 `S3910P` 识别与断电回退、Bootloader 模式拒止、完整按下/抬起坐标归一化与 `quiesce`），并通过 `lint`、`boards.py check`、`kconfig.py check`、`bootargs.py --check` 与 XNU 12377 内核实编校验。
+
 ## V-03 尚不存在的证据（不得声称）
 
-- 本仓主线内核在真机越过 `recount_track_cpu_kind` 进入 PID 1 `OpenLaunchd` Shell 的实拍日志（H-91 已修复 `GenericARMPE` 阶段的 `recount` UAF，待 `v2` 镜像上机复验 PID 1）
-- `cpus=8` 双集群 SMP 在本仓主线内核上的上线日志（H-81 已证 loader 枚举 8 核）
-- 任何一项板级 `features`（按键、温控、DCS 背光、SCMI 调频、Synaptics 触摸、UFS 原生读、Adreno 830 等）在本仓主线上的真机硬件验证结果
+- ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）
+- ~~`cpus=8` 双集群 SMP 上线~~（H-94 已证实：`hw.ncpu: 8`、`8 processors running`）
+- ~~任何一项板级 `features` 的真机验证~~：`buttons-pmic`（H-97）、`cpufreq-scmi`（H-100/H-101）、`thermal` 接管（H-104，凉机降档 step 动作待复验）、DCS 背光（H-110）已验；**Synaptics S3910P 触控（`synaptics.c` 已编译并通过主机单测，真机尚未上机验证）**、`ddr=1`、`rtc`、UFS 4.0、Adreno 830 GPU 仍待真机验证

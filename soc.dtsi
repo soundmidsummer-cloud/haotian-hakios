@@ -84,6 +84,15 @@
 		apps = <0x15000000>;            // apps-smmu@15000000
 	};
 
+	// The CPU performance protocol's channel, for the feature "cpufreq-scmi": the shared memory the
+	// message goes in (tx 0x17b4e000, rx 0x17b4e200) and the cpucp-v2 mailbox whose channel 0 doorbell
+	// is at +0x100 (H-88, H-89: tx + 0x104 takes the header, tx + 0x100 that | 1).
+	scmi_perf {
+		shmem = <0x17b4e000>;
+		mailbox = <0x17830000>;
+		doorbell = <0x100>;
+	};
+
 	// Temperature, for a board's thermal { }.
 	thermal {
 		tsens = <0x0c228000 0x0c229000 0x0c22a000 0x0c22b000>; // the TSENS controllers, reg "tsens_tm_physical"

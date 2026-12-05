@@ -32,3 +32,18 @@
    - 2026 年 8–9 月已正式合入 `drivers/gpu/drm/msm/adreno/a8xx_gpu.c` 与 `a8xx_catalog.c`（原生支持 Adreno 830）以及 `arch/arm64/boot/dts/qcom/sm8750.dtsi`；Mesa 26.0+ Freedreno/Turnip 原生支持 Gen8 Adreno 830。注意 Linux 主线 `sm8750.dtsi` 将 GMU 拆在 `0x3d6c000`，而高通厂商固件/DT 在 `0x3d37000`（本移植对接厂商固件，严格采用厂商树地址 `0x3d37000`，见 H-67/H-68）。
 4. **`code002-2/Linux-6.6.y-StrelitziaApus-Xiaomi-SM8750`**：
    - 基于 ACK 6.6.144 的小米 SM8750 内核开源仓（弥补 `MiCode/Xiaomi_Kernel_OpenSource` Issue #39171 尚未单独开放 `haotian` 分支的缺口），可用于核查 `synaptics_tcm2`、`qts` trusted-touch 与 `qcom-cpucp-mbox` 细节。
+
+---
+
+## 2026-12-05 · 上游与参考仓增量追踪、Linux 主线 SM8750 寄存器核验
+
+1. **上游核心主线动态**：
+   - `oosexgang/hakios-xnu-kernel@opencore` 推进至 `2f499c1102`（新增 `tools/opencore.sh` 与 `touch-ft5x06` 范式，含 `ft5x06_steps` 分步门控与 `workbench` 模型测试）；`common` 停在 `e72c3edd61`（较 `upstream.lock` 的 `d07af09f92` 超前 13 提交，均不破坏设备包 schema，待 Phase 3 触控真机验收后再统一评估升级）。
+   - `oosexgang/xnu-opencore@main` 仍为 `4a434f86b9`（与 `upstream.lock` 一致）。
+2. **参考仓库增量追踪**：
+   - `iola1999/hackios-xnu-kernel@k90-port` 由 `aca2995634` 推进 28 提交至 **`d6ad68b5cc`**：新增小米 MCA USB-A SDP 充电限流修复（`d86250f90b`：500 mA → 2500/3000 mA，后续电源管理可直接参考）、Adreno 830 40 MiB 碎片化 BO 分配测试（`247f0d9bee`）、`rtc: keep platform time when PMIC reads fail`（`2269e5235d`）以及 `ath12k` Wi-Fi 扫描取消序列化（`b9573eaede`）。
+   - `wuxianlin/hakios_devices_dodge` (`a13be6fe2f`)：完整审计其 `drivers/input/hakios.synaptics.c`（真机已验 SM8750 Synaptics S3910 TouchComm v1 SPI 驱动），确认两项关键协议事实：① SPI 读操作 MOSI 必须发送 `0xff` 空闲字节（而非 `0x00`）；② 通过 `GET_TOUCH_REPORT_CONFIG (0x25)` 读取并保留芯片自带报告格式字节码，无需向芯片写入配置或固件即可稳定解码多指坐标；同时记录其 `/data` 固定文件持久化 `/private/var`（`982ef4da10`）与 WCN7850 双 Revision 自动识别（`76e7826394`）供后期复用。
+3. **Linux 主线 SM8750 驱动直接裁决两处寄存器真相（H-112, H-113）**：
+   - `drivers/clk/qcom/gcc-sm8750.c` + `arch/arm64/boot/dts/qcom/sm8750.dtsi` + `tools/qupclocks.py` 锁定 `qupv3_1` engine 0 (`spi@a80000`) 的真实偏移为 `clocks = <0x23140 0x23144 0x18004>`、`vote-register = <0x52008>`、`votes = <18 19 20 21 22>`（否定了 H-111 暂借的 SM7325 偏移）。
+   - `drivers/pinctrl/qcom/pinctrl-sm8750.c` 锁定 `gpio32..35` 的 `qup1_se0` 复用功能号为 `1`。
+   - `drivers/clk/qcom/dispcc-sm8750.c` + `drivers/clk/qcom/gdsc.c` 证实 `mdss_gdsc` (`0x9000`) 带 `POLL_CFG_GDSCR | HW_CTRL` 标志，上电状态位于 `CFG_GDSCR (+0x4 = 0x9004)` 的 `BIT(16)`；结合上游 `backlight.c:322` `ml_io_map(dispcc, 0x4000)` 越界映射，彻底解释了 H-107 `dispcc+0x9000` 读 0 的根因。

@@ -36,16 +36,16 @@
 | 子系统 | 控制器 / 芯片 | 寄存器基址 / 偏移 / 连接参数 | 关联固件 (`SHA-256` / 路径) | 证据等级 |
 |---|---|---|---|---|
 | **GCC** | `qcom,sm8750-gcc` | `0x00100000`；`GCC_DISP_AHB_CLK` CBCR = `+0x27004` | — | [真机+Linux 主线] H-19, H-65 |
-| **DISPCC** | `qcom,sm8750-dispcc` | `0x0AF00000`；`mdss_gdsc` = `+0x9000` (`0xAF09000`)；`mdss_ahb_cbcr` = `+0x80b0` | — | [真机+Linux 主线] H-18, H-65 |
-| **MDSS / DSI0** | DPU + DSI CMD 面板 | `mdp = 0x0AE00000`, `intf1 = 0x0AE36000`, `dsi0 = 0x0AE94000`；面板 `qcom,mdss_dsi_o2_42_02_0a_dsc_cmd` (`1440×3200@120Hz`, DCS 亮度 `15..0x3fff`, init `614`) | — | [真机实证] H-11, H-12, H-17 |
-| **主芯片 TLMM** | `qcom,sun-tlmm` | 节点 `0x0F000000` (`0x202000`)，**GPIO 0 = `0x0F100000`**（每引脚 `0x1000`）；保留禁碰 GPIO：`36..39, 48..51, 74` | — | [同版 DTBO + Linux 主线] H-86 |
-| **LPASS LPI TLMM** | `qcom,lpi-pinctrl` | `0x07760000`（需 `lpass_core_hw_vote`，仅音频子系统使用） | — | [同版 DTBO 实证] H-86 |
-| **SPMI PMIC Arbiter** | v7 双总线（仅 Bus 0 启用） | `core = 0x0C400000`, `cnfg(bus0) = 0x0C42D000`, `obsrvr = 0x0C440000`, `chnls = 0x0C500000`, `intr = 0x0C4C0000` | — | [真机+DTBO 实证] H-15, H-88 |
-| **PMIC 按键 & RTC** | `PMK8550@0`, `PM8550` | `pon = 0x013` (`pmk8550@0:1300`), `vol_up = 0x18d` (`pm8550 GPIO6`), `rtc = 0x061` (`pmk8550@0:6100`) | — | [真机实证] H-15 |
-| **CPUCP SCMI** | `qcom,cpucp-v2` + `arm,scmi` | `shmem(tx) = 0x17B4E000` (`0x200`), `shmem(rx) = 0x17B4E200`, `mbox_tx = 0x17830000` (`+0x100` ch0), `mbox_rx = 0x16430000` | `cpucp.img` (XBL 加载) | [同版 DTBO 实证] H-88, H-89 |
-| **RPMh** | `apps_rsc` (`drv-2`) | `rsc = 0x16520000`, `tcs-offset = 0xD00`, `tcs-distance = 0x2A0`；DDR/LLCC BCM: `MC4` / `SH5` | — | [同版 DTBO 实证] H-88 |
-| **TSENS 温控** | `qcom,tsens-v2` ×4 | `0x0C228000`, `0x0C229000`, `0x0C22A000`, `0x0C22B000` | — | [真机实证] H-15 |
-| **触控 (`Synaptics S3910P`)** | `synaptics,tcm-spi` | Wrapper `0x00AC0000`, **SPI SE0 `0x00A80000`** (`15 MHz`, mode 0), MISO/MOSI/CLK/CS = `gpio32..35`, `reset = gpio161`, `irq = gpio162` (low), `iovdd = ldob12` (1.8V), `avdd = gpio114` (active-high) | `synaptics_spi_haotian.img` | [同版 DTBO 实证] H-88 |
+| **DISPCC** | `qcom,sm8750-dispcc` | `0x0AF00000`；`mdss_gdsc` = `+0x9000` (`POLL_CFG_GDSCR \| HW_CTRL`，`CFG_GDSCR = +0x9004` bit 16)；`mdss_ahb_cbcr` = `+0x80b0` | — | [真机+Linux 主线] H-18, H-65, H-113 |
+| **MDSS / DSI0** | DPU + DSI CMD 面板 | `mdp = 0x0AE00000`, `intf1 = 0x0AE36000`, `dsi0 = 0x0AE94000`（真机实测 **DSI v2.9 `0x20090000`, `ctrl 0x1f5`**）；面板 `qcom,mdss_dsi_o2_42_02_0a_dsc_cmd` (`1440×3200@120Hz`, DCS `0x51` 2 字节 MSB-first `15..0x3fff`, init `614`) | — | [真机实证] H-11, H-12, H-17, H-110 |
+| **主芯片 TLMM** | `qcom,sun-tlmm` | 节点 `0x0F000000` (`0x202000`, `phandle = 0x27`)，**GPIO 0 = `0x0F100000`**（每引脚 `0x1000`）；保留禁碰 GPIO：`36..39, 48..51, 74` | — | [真机实证+Linux 主线] H-86, H-112 |
+| **LPASS LPI TLMM** | `qcom,lpi-pinctrl` | `0x07760000`（需 `lpass_core_hw_vote`，仅音频子系统使用） | — | [真机实证] H-86, H-112 |
+| **SPMI PMIC Arbiter** | v7 双总线（仅 Bus 0 启用） | 真机实测 **`0x70020000`, 896 通道**；`core = 0x0C400000`, `cnfg(bus0) = 0x0C42D000`, `obsrvr = 0x0C440000`, `chnls = 0x0C500000`, `intr = 0x0C4C0000` | — | [真机实证] H-15, H-95..H-97 |
+| **PMIC 按键 & RTC** | `PMK8550@0`, `PM8550` | `pon = 0x013` (ch501, `0x01/0x01`), `vol_up = 0x18d` (ch618, `0x10/0x13`), `rtc = 0x061` (`pmk8550@0:6100`) | — | [真机实证] H-15, H-95..H-97 |
+| **CPUCP SCMI** | `qcom,cpucp-v2` + `arm,scmi` | `shmem(tx) = 0x17B4E000` (`0x200`), `mbox_tx = 0x17830000` (`+0x100` 双字门铃)；真机实测 **SCMI 4.0, 2 域**（`3532800 kHz @ L17` / `4089600 kHz @ L15`, `set limits 0`） | `cpucp.img` (XBL 加载) | [真机实证] H-88, H-100..H-104 |
+| **RPMh** | `apps_rsc` (`drv-2`) | `rsc = 0x16520000`, `tcs-offset = 0xD00`, `tcs-distance = 0x2A0`；DDR/LLCC BCM: `MC4` / `SH5` | — | [真机实证] H-88, H-112 |
+| **TSENS 温控** | `qcom,tsens-v2` ×4 | `0x0C228000`, `0x0C229000`, `0x0C22A000`, `0x0C22B000`（真机实测 35–40 °C 稳态） | — | [真机实证] H-15, H-102 |
+| **触控 (`Synaptics S3910P`)** | `synaptics,tcm-spi` | Wrapper 1 `0x00AC0000`, **SPI SE0 `0x00A80000`** (`15 MHz`, mode 0)；GCC 时钟 `m_ahb=0x23140`, `s_ahb=0x23144`, `s0=0x18004`, `vote=0x52008 <18..22>`；MISO/MOSI/CLK/CS = `gpio32..35` (mux 1), `reset = gpio161`, `irq = gpio162` (low), `iovdd = ldob12` (1.8V RPMh), **`avdd = SoC TLMM gpio114`** (`phandle 0x27`, active-high) | `synaptics_spi_haotian.img` | [真机实证+Linux 主线] H-88, H-112 |
 | **UFS 4.0** | `ufshc@1d84000` | `ufs_mem = 0x01D84000`, `phy = 0x01D80000` (`phy-qcom-ufs-qmp-v4-sun`) | — | [真机实证] H-15 |
 | **USB 3.x** | `dwc3@a600000` | `dwc3 = 0x0A600000` (`0xD93C`), `hsphy = 0x088E3000`, `ssphy = 0x088E8000`, PMIH010x `eusb2-repeater@fd00` | — | [真机实证] H-51, H-64 |
 | **Apps SMMU** | `apps-smmu@15000000` | `0x15000000`；`audio-stream = <0x1001 0x80>`, `camera-stream = <0x1c00 0x0>` | — | [真机+DTBO 实证] H-15, H-88 |

@@ -6,31 +6,33 @@
 // every value below is read out of that tree or out of a running Android on the phone, never transcribed by hand.
 // Values that are *not* yet verified on the hardware say so in the comment above them.
 //
-// Nothing here has been booted: features = <> stays empty until a driver is seen to work on this board
-// (Documentation/porting.md goes through them in the order to try).
+// Booted on hardware: Phase 1 (OpenDuet -> loader.efi -> XNU -> PID 1 OpenLaunchd shell, H-93) and
+// Phase 2 (8-core Oryon SMP H-94, PMIC keys H-95..H-97, cpucp-v2 SCMI cpufreq H-100..H-101, TSENS thermal
+// H-102..H-104, and MIPI DCS hardware backlight H-110). A feature is listed once its driver has been seen
+// to work on this phone.
 / {
 	name = "haotian";                       // what the loader puts in /chosen/darwin-board
 	description = "Xiaomi 15 Pro";
 	soc = "sm8750";
 
-	// Empty on purpose. A feature is listed once its driver has been seen to work on this board, and
-	// nothing has run on this phone yet. tools/boards.py status haotian lists what could be tried next.
-	features = <>;
+	// Hardware-verified features on this phone (H-97, H-100..H-101). tools/boards.py status haotian lists
+	// what could be tried next; "touch-synaptics" joins once board/synaptics.c answers on hardware.
+	features = "buttons-pmic", "cpufreq-scmi";
 
 	// The panel: qcom,mdss_dsi_o2_42_02_0a_dsc_cmd -- the one Android binds
 	// (/proc/cmdline: msm_drm.dsi_display0=qcom,mdss_dsi_o2_42_02_0a_dsc_cmd; cell id AV154BK03TBJ9).
 	// 1440x3200, 30 bpp, DCS brightness 15..0x3fff, restore 614.
 	//
-	// type is "soft", not "dcs": a DCS backlight needs gcc-disp-ahb-cbcr, dispcc-mdss-gdscr and
-	// dispcc-mdss-ahb-cbcr, and those three offsets are in Linux's clock drivers for the SoC, not in the
-	// device tree. Candidates were found but do not agree with each other (docs/EVIDENCE.md, H-18), so the
-	// documented safe default is kept and the picture is darkened in software until they are checked
-	// against gcc-sm8750.c / dispcc-sm8750.c on the hardware.
+	// Verified on hardware (H-65, H-110): DSI controller 2.9 at 0xae94000 accepts MIPI DCS 0x51 (2-byte
+	// MSB-first DBV) in command mode and visibly adjusts panel brightness.
 	backlight {
-		type = "soft";
-		min = <15>;
-		max = <0x3fff>;
-		restore = <614>;
+		type = "dcs";                    // MIPI DCS set_display_brightness (0x51) through the DSI controller
+		panel-mode = "command";          // qcom,mdss_dsi_o2_42_02_0a_dsc_cmd: commands go between frames
+		min = <15>;                      // qcom,mdss-dsi-bl-min-level
+		max = <0x3fff>;                  // qcom,mdss-dsi-bl-max-level (14-bit DBV, two bytes)
+		restore = <614>;                 // qcom,mdss-brightness-init-level: what the loader is left with
+		bytes = <2>;
+		byte-order = "msb-first";        // qcom,mdss-dsi-bl-inverted-dbv (confirmed on hardware, H-110)
 	};
 
 	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
@@ -40,6 +42,34 @@
 		pon-name = "the PMK8550's power-on block";
 		volume-up = <0x18d>;
 		volume-up-name = "GPIO6 of the PM8550";
+	};
+
+	// The touch controller, for the feature "touch-synaptics": Synaptics S3910P (synaptics,tcm-spi) on
+	// qup1_se0, verified from the phone's live /sys/firmware/fdt (H-88, H-112): spi@a80000 under
+	// qcom,qupv3_1_geni_se@ac0000, MISO/MOSI/CLK/CS on SoC TLMM GPIO 32..35 (function 1, qup1_se0_l0..l3),
+	// reset on GPIO 161, active-low interrupt on GPIO 162, 1.8 V iovdd on RPMh "ldob12", and avdd switched
+	// by SoC TLMM GPIO 114 (touch_avdd_vreg, phandle 0x27), 1440 x 3200. Not listed in `features` yet until
+	// board/synaptics.c is verified on the device (start with touchscreen=-1).
+	//
+	// Clock offsets and vote bits extracted by `tools/qupclocks.py gcc-sm8750.c 1 0` from Linux mainline
+	// drivers/clk/qcom/gcc-sm8750.c (H-112; replacing the unverified SM7325 engine-5 placeholders).
+	touch {
+		serial-engine = <0x00a80000>;        // spi@a80000, under qcom,qupv3_1_geni_se@ac0000 (wrapper 1, engine 0)
+		clocks = <0x23140 0x23144 0x18004>;  // gcc_qupv3_wrap_1_m_ahb_clk, gcc_qupv3_wrap_1_s_ahb_clk, gcc_qupv3_wrap1_s0_clk
+		vote-register = <0x52008>;           // their shared enable_reg (GCC_APCS_CLOCK_BRANCH_ENA_VOTE)
+		votes = <18 19 20 21 22>;            // enable_mask bits of wrap1_core_2x, wrap1_core, m_ahb, s_ahb, wrap1_s0
+		bus-pins = <32 33 34 35>;            // MISO (qup1_se0_l0), MOSI (l1), CLK (l2), CS (l3)
+		interrupt = <162>;                   // synaptics,irq-gpio (SoC TLMM GPIO 162, active-low)
+		reset = <161>;                       // synaptics,reset-gpio (SoC TLMM GPIO 161, active-low)
+		io-supply = "ldob12";                // iovdd-supply: rpmh-regulator-ldob12 (1.8 V)
+		analog-enable = <114>;               // avdd-supply: touch_avdd_vreg on SoC TLMM GPIO 114 (active-high)
+		coordinates = <1440 3200>;           // synaptics,max-x = 0x5a0, synaptics,max-y = 0xc80
+	};
+
+	// Temperature: the four TSENS controllers are the SoC file's (soc.dtsi, thermal { }); with the SCMI
+	// performance channel now in place (H-100), thermal=1 reads them and thermal=2 holds the level it
+	// finds as a floor. No frequency floors of this board's own are listed yet.
+	thermal {
 	};
 
 	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte

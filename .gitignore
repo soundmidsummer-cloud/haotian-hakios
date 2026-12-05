@@ -12,6 +12,8 @@
 
 # Build output
 /build/
+/out-*/
+*.zip
 *.efi
 *.img
 *.payload

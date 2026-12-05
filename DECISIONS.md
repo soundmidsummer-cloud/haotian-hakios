@@ -30,4 +30,14 @@
 
 ## D-06 · 禁止盲抄同 SoC 机型触控与 GPIO 配置
 
-- **依据**：`haotian` 搭载 **Synaptics S3910P** (`synaptics,tcm-spi`)，挂在 `qup1_se0` (`0xa80000`, `gpio32..35`) + `gpio114` AVDD（H-88）：既不能用 Goodix 驱动（社区 `1527183723/xnu-touch-build` 已连败 8 次），也不能照抄小米 15 `dada` 的 `gpio40..43` + `ldob16`。同时修正 `soc.dtsi` 的 `tlmm` 从误判的 `0x07760000` (`lpi_pinctrl`) 回到 `0x0f100000`（H-86）。
+- **依据**：`haotian` 搭载 **Synaptics S3910P** (`synaptics,tcm-spi`)，挂在 `qup1_se0` (`0xa80000`, `gpio32..35`) + SoC TLMM `gpio114` AVDD（H-88, H-112）：既不能用 Goodix 驱动（社区 `1527183723/xnu-touch-build` 已连败 8 次），也不能照抄小米 15 `dada` 的 `gpio40..43` + `ldob16` 或 SM7325 的 QUP 时钟偏移。同时修正 `soc.dtsi` 的 `tlmm` 从误判的 `0x07760000` (`lpi_pinctrl`) 回到 `0x0f100000`（H-86）。
+
+## D-07 · 严禁在 `dispcc` 越界或电源域关闭时盲读 DSI 寄存器（`backlight.c` 安全门禁）
+
+- **背景**：H-107 在真机上观测到 `dispcc + 0x9000` 读回 `0`，前序临时改动选择在 `GDSC == 0` 时直接读 `dsi + DSI_CTRL` 并放宽 DSI 版本判据；但离线审计查明真实根因是上游 `ml_io_map(profile.dispcc, 0x4000)` 映射过小（SM8750 的 `0x9000`/`0x80b0` 全部越界）以及 SM8750 `mdss_gdsc` 使用 `POLL_CFG_GDSCR` (`+4` bit 16)，且盲读未上电 DSI 破坏了 6 项主机安全单测并在息屏态存在 AHB 挂死风险（H-113）。
+- **决策**：扩 `dispcc` 映射至 `0x10000` 并按 Linux `gdsc.c` 支持 `CFG_GDSCR (+4)` `BIT(16)` 判据，恢复 `GDSC` 断电零访问红线与 DSI `>= 2.2` 判据（`patches/kernel-0007`）。
+
+## D-08 · Synaptics S3910P 驱动采用「GENI FIFO + `0xff` GPIO SPI 双模」与「零闪存 `GET_TOUCH_REPORT_CONFIG` 保留」路线
+
+- **依据**：SM8750 在 Gunyah/ABL 交接后 `qup1_se0` 可能处于 GPI DMA 受限态而无 FIFO SPI 固件（`dodge` 真机实证）；且 S3910P 出厂应用固件自带触摸报告配置，无需向芯片刷写固件或非易失配置。
+- **决策**：`drivers/board/synaptics.c`（`patches/kernel-0008`）优先尝试 GENI FIFO SPI，检测到无 SPI 固件或 GPI DMA 受限时自动回退至 Mode-0 GPIO SPI（读操作 MOSI 发 `0xff` 空闲字节），全部通过 `GET_TOUCH_REPORT_CONFIG` 通用字节码解析帧，严禁任何刷写/NVM 命令，并保留 `touchscreen=-1` 只读探测与 `synaptics_steps=1..4` 分步验证门控。

@@ -14,18 +14,18 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 
 ## 现在到哪一步了
 
-**真机启动链已进入 XNU 内核内部（H-79..H-82），QEMU 已端到端跑通 `OpenLaunchd` 交互式 `#` Shell（H-90）。**
-真机 `fastboot boot` 已实拍完成：`OpenDuet`（四色条纹全过）→ `loader.efi`（识别 `PLATFORM HAOTIAN`、`DISPLAY 1440 X 3200 AT FC800000`、枚举 8 核 `0..500, 10000, 10100`）→ XNU 内核完成 VM / MAC / `IOPlatformExpert` 初始化；此前卡住 PID 1 的 `errno 13 (EACCES)` 根因已定位并修复，当前正待笔记本拉取新镜像上机闭环 Phase 1 Shell 验收。
+**Phase 1（真机 PID 1 `OpenLaunchd` `#` Shell，H-93）与 Phase 2（8 核 SMP、SPMI v7 按键、`cpucp-v2` SCMI CPU 调频、TSENS 温控、MIPI DCS 硬件背光，H-94..H-110）已在 Xiaomi 15 Pro 真机全部跑通；现已进入 Phase 3（Synaptics S3910P 触控驱动已实现、通过 6 场景主机单测与 XNU 内核实编，待真机分步验收，H-112..H-113）。**
 
 | 已做到 | 怎么证明 |
 |---|---|
-| 真机硬件矩阵与 FDT 取证（含触控 / SCMI / SPMI / RPMh / 音频 / GPU zap） | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88） |
-| 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 同芯片板级差异与 TZ 禁区 GPIO） |
-| 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 修正），通过内核校验 | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机合并设备树逐值对照 **29 项一致，0 错误**（H-86） |
-| 顺序补丁栈（6 内核 + 5 引导）自动校验与回退 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` / `--revert` 全绿 |
+| 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
+| 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 板级差异、TZ 禁区 GPIO 与 `dispcc` 映射边界） |
+| 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机实时 `/sys/firmware/fdt` 逐值对照 **33 项一致，0 差异**（H-86, H-112） |
+| 顺序补丁栈（8 内核 + 6 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113） |
 | `macos-15` CI 一键产出全套启动组件 + QEMU PID 1 自动门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `0755 root.img`） |
-| **真机启动进入 XNU 内核 + `console_scale=2` 16×32 大字体可读** | 真机屏幕实拍 `PLATFORM HAOTIAN`、`1440 X 3200 AT FC800000`、8 核 MPIDR 及 XNU IOKit 日志，并定位修复小核 `cpus=1` `recount` 越界 Panic（H-79..H-82, H-91） |
-| **QEMU 跑通无 IPSW 的 `OpenLaunchd` `#` Shell** | 修复 Windows NTFS 丢失 `/sbin/launchd` `0755` 权限位（H-90）后，端到端进 `OC: OpenCore HakiOS 0.7.5` → `startup.sh` → `#` |
+| **Phase 1 真机闭环**：`OpenDuet` → `loader.efi` → XNU (`console_scale=2`) → PID 1 `OpenLaunchd` `#` Shell | 真机实拍 `OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、`hw.ncpu: 1`、PID 1 `launchd`（H-93） |
+| **Phase 2 真机闭环**：8 核 SMP + 按键 + SCMI 调频（启动 35 s → 7.3 s）+ TSENS 温控 + DCS 硬件背光 | 真机实拍 `hw.ncpu: 8`（H-94）、SPMI v7 896ch 三键 1256 读 0 错（H-97）、SCMI 4.0 L17/L15（H-101）、TSENS 35–40 °C（H-104）、DSI v2.9 背光变亮（H-110） |
+| **Phase 3 触控驱动就绪（待真机测试）**：`drivers/board/synaptics.c` + `touch_synaptics_test.c` | `patches/kernel-0008` 通过 6 场景 ASan/UBSan 主机单测与 XNU 12377 内核编译（H-113） |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -71,11 +71,11 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
-| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-91 原始实证台账 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-113 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策与已证伪/中止方案记录（避免重复踩坑） |
-| [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0006`、`opencore-0001..0005`） |
+| [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0008`、`opencore-0001..0006`） |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `boot.img` |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |
