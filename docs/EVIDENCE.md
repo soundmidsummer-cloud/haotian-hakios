@@ -2494,4 +2494,24 @@ dmesg 逐字：
   1. **Xiaomi 15 Pro（Adreno 830 Gen8）首次在原生 Apple XNU 12377 内核上跑通完整 GPU 3D 核心命令执行链路**：KGSL-SMMU CB0（GPU SID 0 + LPAC SID 1）+ TrustZone `0x42000c1b` SMMU 窗口（`scm_ap=0`）+ `gen80000_sqe.fw`/`gen80000_aqe.fw` 微码加载 + `CP_INIT` 消费回写 RPTR shadow（133 µs）+ `CP_MEM_WRITE` PM4 指令向 DRAM scratch 写入 `0x600dc0de`（8 µs），全程零 SMMU/RBBM/CP 故障（`cb0_fsr=0x400, sgfsr=0`）。
   2. **下一步（Step 12）**：在 GX + CP 已真机就绪的前提下（严格遵守 D-09），使用本机签名 `gen80000_zap.mbn`（`sha256: e8890669…`）加载至本机 `0x9b09a000` 并调用 TrustZone PAS 13 认证 + `CP_SET_PROTECTED_MODE(0)` 退出安全态。
 
+## H-128 真机验收 Phase 5 Step 12 TrustZone PAS 13 `gen80000_zap.mbn` 认证 + 退出安全态 + 二次 PM4 写入全通（2026-12-06）
+
+- **镜像**：`haotian-phase5-step12-zap-v2.img`（`7,368,704 B`，`sha256: 872e593d64578b76202a249dcd06fe2ec9936c99c61fb9ee8ce0560801428e15`，`patches/kernel-0016`，commit `3c281bb`，内置小米 15 Pro 本机签名 `gen80000_zap.mbn` `e88906693d8f8663…` 与 `adreno8=12`）
+- **实拍素材**：用户真机实拍照片 `IMG_2897.JPG`..`IMG_2901.JPG`
+- **关键纠偏（首版 `v1` 复位根因）**：`gen80000_zap.mbn` ELF 头长 `0x94`（非 8/16 B 对齐），对 `ml_io_map_wcomb` 映射的设备内存调用内核 `memcpy`/`memset` 在 ARM64 XNU 上会触发 Unaligned Kernel Data Abort 导致立即复位；`v2` 改为 metadata 写普通内核页 + `FlushPoC_DcacheRegion`，`0x9b09a000` 保留区使用严格对齐的 `volatile` 循环（`adreno8_zap_write` / `adreno8_zap_zero`）后一次通过。
+- **实拍日志逐字（`IMG_2900.JPG` / `IMG_2901.JPG`）**：
+  - `[  81.169274]: adreno8: step 5: ramdisk fw-gpu (md0): gmu=88896B sqe=111892B zap=12088B`
+  - `[  81.195009]: adreno8: step 7: GMU CM3 STARTED! fw_init=0x100 ao_dt=466903 log_w=5 ver=0x50010019/0xffffffff/0x50000112 fsr=0x400`
+  - `[  81.199845]: adreno8: step 10: OOB_GPU GX 3D CORE AWAKE in 359 us! pwr_clk=0 rpmh_pwr=0 cx_busy=0x30000000 info=0x80000000 fsr=0x400`
+  - `[  81.200791]: adreno8: step 11: CB0 active (3 pt, sctlr=0x27 actlr=0x303 s2cr0=0x300 s2cr3=0x300 fsr=0x400) scm_ap=0`
+  - `[  81.201201]: adreno8: step 11: CP_INIT CONSUMED & IDLE in 133 us! BR=10/10 BV=10/0 rbbm=0x1 cb0_fsr=0x400 sgfsr=0`
+  - `[  81.201301]: adreno8: step 11: CP_MEM_WRITE in 8 us: scratch=0x600dc0de (want 0x600dc0de) -> PASSED! BR=16/16 cb0_fsr=0x400`
+  - **`[  81.218627]: adreno8: step 12: PAS 13 gen80000_zap.mbn AUTHENTICATED at 0x9b09a000 (+0x1000, meta=0xfcc) in 17133 us!`**
+  - **`[  81.218649]: adreno8: step 12: CP_SET_PROTECTED_MODE(0) UNSECURE in 8 us! BR=18/18 rbbm=0x1 cb0_fsr=0x400`**
+  - **`[  81.218669]: adreno8: step 12: post-ZAP CP_MEM_WRITE in 8 us: scratch=0xcafebabe (want 0xcafebabe) -> PASSED! BR=24/24 cb0_fsr=0x400`**
+  - `[  81.218676]: adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfa22f000)`
+- **同轮全栈并发状态**：8 核 SMP (`8 processors running`)、按键 (`1256 reads, 0 failed`)、PMK8550 RTC、SCMI 4.0、DCS 背光、Synaptics S3910P (`1439x3199, 125 Hz`)、温控稳态 **`38.0 °C`**，零故障进入 `OpenLaunchd` `#` Shell。
+- **Phase 5 内核闭环结论**：Adreno 830 Gen8 在原生 Apple XNU 12377 内核上已完成从冷启动 → CX GDSC → KGSL-SMMU CB2/CB0 → GMU CM3 → HFI v2.7.1 → `OOB_GPU` 唤醒 GX 3D 核 → SQE/AQE `CP_INIT` → TrustZone PAS 13 本机 `gen80000_zap.mbn` 认证（`0x9b09a000`）→ `CP_SET_PROTECTED_MODE(0)` 退出安全态 → 非安全态 3D 核 PM4 内存写入的**全部 12 步内核硬件闭环验收**。
+
+
 

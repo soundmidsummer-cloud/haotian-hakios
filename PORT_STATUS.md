@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 15 补丁、`xnu-opencore@4a434f8` + 6 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 16 补丁、`xnu-opencore@4a434f8` + 6 补丁
 
 ---
 
@@ -39,7 +39,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（15 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-127）** | `scripts/apply-patches.sh --check` 顺序校验全绿；`kernel-0007` 补齐 Phase 2，`kernel-0008` 补齐 Phase 3 `synaptics.c`，`kernel-0009..0015` 补齐 Phase 5 Adreno 830 Steps 1–11（GMU + HFI + `OOB_GPU` + CB0 + `CP_INIT` + `CP_MEM_WRITE`） |
+| 顺序补丁栈（16 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128）** | `scripts/apply-patches.sh --check` 顺序校验全绿；`kernel-0007` 补齐 Phase 2，`kernel-0008` 补齐 Phase 3 `synaptics.c`，`kernel-0009..0016` 补齐 Phase 5 Adreno 830 全 12 步内核闭环（GMU + HFI + GX + CB0 + CP + PAS 13 `zap` + 非安全态 PM4 写入） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
@@ -72,7 +72,7 @@
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
 | UFS 4.0 存储 | 已实现（基址） | `0x1d84000`；Phase 4 只读校验，严禁写闪存 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
-| GPU (**Adreno 830**, Gen8) | **Steps 1–11（GMU + HFI + `OOB_GPU` GX 唤醒 + CB0 + `CP_INIT` + `CP_MEM_WRITE 0x600dc0de`）已通过设备测试（H-119..H-127）** | `patches/kernel-0009..0015` 实测 `CB0 active (sctlr=0x27, actlr=0x303, scm_ap=0)`、**`CP_INIT` 133 µs 消费空闲（`BR=10/10, rbbm=0x1`）**、**`CP_MEM_WRITE` 8 µs 写入 `0x600dc0de` PASSED（`BR=16/16, cb0_fsr=0x400, sgfsr=0`）**、`38.4 °C` 并发全栈进 `#`；下一步 Step 12 本机签名 `gen80000_zap.mbn` (`e8890669…`) + PAS 13 认证 (`0x9b09a000`) |
+| GPU (**Adreno 830**, Gen8) | **Steps 1–12 内核闭环已完成验收（H-119..H-128）** | `patches/kernel-0009..0016` 真机实测：CX GDSC `132 µs` → CB2 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` `359 µs` GX 唤醒 → CB0 (`scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`) → **PAS 13 本机 `gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400`, `38.0 °C`)** 并发全栈进 `#` |
 | 扬声器 (`CS35L43`×2) / 马达 (`PMIH010x`) / 无线 (`WCN7850`) | 未实现（连线已摸清） | 硬件矩阵与参考源已齐备（Phase 6） |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 
@@ -80,9 +80,9 @@
 
 ## 4. 下一步操作清单（立即可执行）
 
-1. **Phase 5 Step 12 — TrustZone PAS 13 `gen80000_zap.mbn` 认证 + 退出安全态（`adreno8=12`）**：
-   - 在已通过的 `adreno8=11`（GX + CB0 + `CP_INIT` + `CP_MEM_WRITE 0x600dc0de`，H-127）基础上，严格按 D-09 依赖顺序，使用小米 15 Pro 本机签名 `gen80000_zap.mbn`（`sha256: e8890669…`）强制加载至本机 `0x9b09a000`，调用 TrustZone PAS 13 (`INIT_IMAGE` + `MEM_SETUP` + `AUTH_AND_RESET`) 并下发 `CP_SET_PROTECTED_MODE(0)` 退出安全态，完成 Phase 5 GPU 内核闭环。
-2. **Phase 6 — 扬声器（双 `CS35L43`）、线性马达（`PMIH010x`）与无线（`WCN7850`）**：
-   - 参考 `dada` `hakios_dada_amp.c` 与 `dodge` `hv-haptics` / `WCN7850` 分步只读探测与移植。
-3. **Phase 7 — ARM64e 原生 PAC 与用户态桌面**：
-   - 移植 `dada` `HAS_STD_PAC` 并接入用户态组件。
+1. **Phase 6 — 扬声器（双 `CS35L43`）、线性马达（`PMIH010x HV-Haptics`）与无线（`WCN7850`）**：
+   - 参考 `dada` `hakios_dada_amp.c` 先做双 `CS35L43` (`i2c@980000`, `@40/@42`) 只读 DEVID 探测；随后推进 `PMIH010x` SPMI 马达与 `WCN7850` Wi-Fi/BT。
+2. **Phase 4（可选只读）— UFS 4.0 只读存储探测（`ufs=1`，严禁写闪存）**：
+   - 核验 `ufshc@1d84000` 只读枚举与分区识别。
+3. **Phase 7 — GPU 用户态服务（HWSCHED / BO / Metal）、ARM64e 原生 PAC 与 iOS 桌面**：
+   - 移植 `dada` `HAS_STD_PAC` 与 `k90` HWSCHED/BO/IOKit GPU 服务，接入用户态桌面组件。
