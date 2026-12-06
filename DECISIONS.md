@@ -60,3 +60,11 @@
 
 - **依据**：XNU 12377 的 `ml_io_unmap` 对 `ml_io_map_wcomb` 返回的 `io_map` 别名调用 `pmap_remove + kmem_free` 会触发崩溃（`k90-port/adreno8.c:338` 亦明示 `ml_io_map_wcomb` 不做 unmap）；此外，`HFI START (10)` + `DCVS (30)` 下发后 GMU 已接管 RPMh 票务，直接强塌 CX GDSC 会破坏电源域依赖。
 - **决策**：HFI 视图与 `cmd-db` 保持常驻映射；`adreno8=8` 仅验 HFI 队列 + Perf/BW 表并干净回退，`adreno8=9+` 发出 `HFI START`/`DCVS` 后自动置 `retain=true` 保持 CX/SMMU/GMU 常驻，下一步经 `OOB_GPU` 唤醒 GX 3D 核心。
+
+
+## D-12 · SM8750 UFS 4.0 退出 ABL `UFS-PowerDown` 硬件唤醒序列与 `< 4 GiB` 纯只读 DMA 约束（H-129..H-132）
+
+- **背景**：在 `OpenDuet` 纯裸机引导下（无驻留 `UFSDxe`），真机转储 ABL 遗留的末条 Command UPIU（`abl_upiu=62d00001 ... 0000001b 00000030`，H-131）证实高通 `UFSDxe`（`UEFIExitUfsSSURequired=1`）在 `ExitBootServices` 前对 `WLUN 0xD0` 下发了 `START STOP UNIT (PC=3 = UFS-PowerDown)`。依据 JEDEC JESD220F，器件处于 `UFS-PowerDown` 时无法响应任何软件 UPIU（`NOP OUT`、`SSU_ACTIVE`、`TUR` 全部超时）；同时 `apps-smmu@0x15000000` CB0 处于 `M=0, tcr=0` 低位直通态，ABL 自身 DMA 始终位于 `< 4 GiB`。
+- **决策**：
+  1. 唤醒序列严格遵循主线 `ufs-qcom` / `pinctrl-sm8750` / JEDEC 规范：先经 RPMh 投票开启 UFS 与 QMP PHY 全部 8 路电源轨（`ldob17` 2504mV VCC、`ldod1` 1200mV VCCQ、`smpi7` 1256mV、`ldoi2` 1200mV、`ldoj1/ldof1/ldog3/ldoi3`），再对 SM8750 专用 `UFS_RESET`（Pin 215：`ctl=0x0f1e2004, io=0x0f1e3000`）施加 50 µs 低脉冲 + 3 ms 释放延时，随后切换 `HCE 0→1`（保留 QMP PHY 校准与 `SYS1CLK_1US=0x193` / `REG_UFS_DEBUG_SPARE_CFG=0x41`）、关闭 TX LCC 并执行 `DME_LINKSTARTUP (0x16)` + `NOP_OUT` + `fDeviceInit` 易失握手。
+  2. DMA 缓冲固定使用 OpenDuet 64 MiB 窗口尾部的 `< 4 GiB` 物理地址 `0xBC000000`（经 `ml_io_map_wcomb` 映射，全程 32-bit 对齐 `volatile` 访问），并继续执行硬白名单纯只读策略（仅允许 LUN 0 `TUR / REQUEST SENSE / INQUIRY / READ CAPACITY(10) / READ(10)`，严禁开启 `ufs_write` 或任何闪存介质写命令）。

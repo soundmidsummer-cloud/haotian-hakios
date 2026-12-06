@@ -61,3 +61,16 @@
 3. **GMU → HFI → GX 3D 核 → CB0/CP → TrustZone PAS 13 Zap 全 12 步内核闭环全通（H-122..H-128）**：
    - 在 `oosexgang/hakios-xnu-kernel@common` 主线架构下，以 `patches/kernel-0009..0016` 零告警实现 `drivers/board/adreno_gen8.c`，真机依次实证 `speed_bin=232`、CX GDSC `132 µs` 上电、KGSL-SMMU CB2 39-bit 3 级页表（0 fault）、GMU CM3 启动（`fw_init=0x100`, `24.5 ms`）、HFI v2.7.1（`0x20070001`）Perf/BW + START/DCVS ACK、`OOB_GPU` `359 µs` 唤醒 GX 3D 核、CB0 (`sctlr=0x27, actlr=0x303, scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`)。
    - **H-128 闭环验收**：修复 ARM64 XNU 对 `ml_io_map_wcomb` 执行非对齐 `memcpy`/`memset` 导致的 Unaligned Kernel Data Abort 后，小米 15 Pro 本机签名 `gen80000_zap.mbn`（`e8890669…`）在 `0x9b09a000` 以 **17.1 ms** 通过 TrustZone PAS 13 认证，随后 **8 µs** 完成 `CP_SET_PROTECTED_MODE(0)` 退出安全态，再以 **8 µs** 完成非安全态 `CP_MEM_WRITE 0xcafebabe` 写入校验（`BR=24/24, cb0_fsr=0x400`），稳态 `38.0 °C` 并发 Phase 1–3 全栈进 `#`。
+
+
+---
+
+## 2026-12-06 · Phase 4 SM8750 UFS 4.0（`SAMSUNG KLUFG4NHHB-F0G1`）ABL `UFS-PowerDown` 根因破案与只读全链路验收（H-129..H-132）
+
+1. **寄存器与 SMMU 实证（H-129, H-130）**：
+   - 对照 Linux 主线 `gcc-sm8750.c`、`tcsrcc-sm8750.c`、`pinctrl-sm8750.c`、`ufs-qcom.c` 与本机 `haotian_merged.dts`，真机实测 `ufshc@0x1d84000` 为 UFSHCI 4.0（`VER=0x400`, `REG_UFS_HW_VERSION=0x60010000`, `CAP=0xd5c7031f` 含 Legacy SDB `LSDBS=0`、32 槽、`64as=1`、`mcqs=1`），`apps-smmu@0x15000000` 将 UFS SID `0x60` 命中于 `smr[0] -> CB0`（`sctlr=0xa9f00e0, M=0` 物理直通）。
+2. **抓获高通 `UFSDxe` 退出态陷阱（H-131）**：
+   - 同代 SM8750 UEFI 配置表启用 `{"UEFIExitUfsSSURequired", 1}`；真机只读转储 ABL 遗留 `abl_upiu = 62d00001 00000000 00000000 00000000 0000001b 00000030` 证实 ABL 在 `ExitBootServices` 时向 `WLUN 0xD0` 发送了 `START STOP UNIT (PC=3 = UFS-PowerDown)`，导致器件内部断电、无法通过 `DME_HIBERNATE_EXIT` 或 `SSU_ACTIVE` 软件唤醒。
+   - 同时核实 SM8750 的 `UFS_RESET`（Pin 215）采用专用寄存器宏 `UFS_RESET(ufs_reset, 0xe2004, 0xe3000)`（位于 `0x0f1e2004 / 0x0f1e3000`），而非普通 `PINGROUP` 的 `0x1000 * id`。
+3. **一次真机打通唤醒 + `DME_LINKSTARTUP` + LUN 0 SCSI/GPT 只读枚举（H-132）**：
+   - `patches/kernel-0027`（`ufs_probe=3`）执行 RPMh 8 路电源轨投票 + `UFS_RESET` 50 µs 脉冲 + `HCE 0→1`（恢复 `SYS1CLK_1US=0x193` 与 `REG_UFS_DEBUG_SPARE_CFG=0x41`）+ `DME_LINKSTARTUP`（**7.89 ms** 建链，`DP=1, UTRLRDY=1`）+ `NOP_OUT`（**360 µs**）+ `fDeviceInit`（2 次轮询清零），随后在 `< 4 GiB` DMA（`0xBC000000`）上一次读出三星 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`**、容量 **`128,635,904` 块 × `4096 B`（490 GiB）** 以及 LUN 0 LBA 1 `"EFI PART"` GPT 头（64 分区）与真实分区表采样（`switch`、`ssd`、`dbg`、`bk01`、`secinfo`、`bk03`、`bk04`、`keystore`），全程零闪存介质写入，稳态 `39.2 °C` 并发全栈进入 `#` Shell。

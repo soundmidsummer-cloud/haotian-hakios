@@ -2515,3 +2515,53 @@ dmesg 逐字：
 
 
 
+## H-129 真机实证 Phase 4 Stage 1 SM8750 UFS 4.0 GCC 电源域/时钟与 `apps-smmu` SID `0x60` 只读探测（2026-12-06）
+
+- **镜像**：`haotian-phase4-ufs-probe.img`（`7,372,800 B`，`sha256: aab639eeb15f5789effbe74de84a9a5d4951c92971650ecde532b8527b826110`，`patches/kernel-0017`，commit `30e324a`，CI run `47605762912`，`ufs_probe=1`）
+- **实拍素材**：用户真机实拍照片 `IMG_2903.JPG`..`IMG_2908.JPG`
+- **实拍日志逐字（`IMG_2903.JPG`）**：
+  - **`ufs_probe: gcc gdsc=0xfa22f800 (pwr_on=1) ahb=0x80000003 axi=0x00000001 aggre=0x00000001 unipro=0x00000001 ice=0x0004001`**
+  - **`ufs_probe: gcc phy aux=0x00000001 tx0=0x00000001 rx0=0x00000001 rx1=0x00000001 rcg axi=0/0x100503 ice=0/0x100503 uni=0/0x100503`**
+  - **`ufs_probe: apps-smmu@0x15000000 scr0=0x240406 idr0=0x4c017e7f idr1=0x60000853 (smrg=127 cb=83)`**
+  - **`ufs_probe: apps-smmu SID 0x60 HIT smr[0]=0x80000060 s2cr=0`**
+- **结论**：ABL 退出 UEFI 后，`gcc_ufs_phy_gdsc`（`0x77004`）仍上电（`pwr_on=1`），全部 UFS/PHY 分支时钟与 403 MHz GPLL4 RCG 均保持使能；`gcc_ufs_phy_ahb_clk`（`0x77028 = 0x80000003`）因硬件自动门控（`HWCG=1`）空闲置 `CLK_OFF=1`；`apps-smmu@0x15000000` 将 UFS SID `0x60` 命中在 `smr[0] -> CB0`。
+
+## H-130 真机实证 Phase 4 Stage 1b `UFSHC@0x1d84000` 4.0 控制器寄存器与 `apps-smmu` CB0 直通态确认（2026-12-06）
+
+- **镜像**：`haotian-phase4-ufs-probe-v2.img`（`7,372,800 B`，`sha256: 254b5e1264b09ce9dcee5da0f5f7d72f751daa7acd3bc8f250fa44e8109fc0f6`，`patches/kernel-0018`，commit `5f8c4f3`，CI run `47607378875`，`ufs_probe=1`）
+- **实拍素材**：用户真机实拍照片 `IMG_2909.JPG`..`IMG_2914.JPG`
+- **实拍日志逐字（`IMG_2909.JPG`）**：
+  - **`ufs_probe: UFSHC@0x1d84000 VER=0x400 CAP=0xd5c7031f (nutrs=32 64as=1 mcqs=1) DID=0x1000000 MID=0x10217`**
+  - **`ufs_probe: UFSHC HCE=0x1 HCS=0x10f (DP=1 UTRLRDY=1 UTMRLRDY=1 UCRDY=1) IS=0x400 IE=0`**
+  - **`ufs_probe: UFSHC UTRLBA=0:d7538000 RSR=0x1 DBR=0 CNR=0`**
+  - **`ufs_probe: apps-smmu CB0 cbar=0x1f000 cba2r=0x1 sctlr=0xa9f00e0 (M=0) ttbr0=0:00000000 tcr=0 fsr=0x400`**
+- **结论**：SM8750 `ufshc@0x1d84000` 实测为 UFSHCI 4.0（`VER=0x400`），支持 32 槽 Legacy SDB（`CAP bit 29=0`）、64-bit DMA 与 MCQ；`apps-smmu` CB0 处于 `M=0` 物理直通态（零 SMMU 页表重配需求），ABL 原生 DMA 缓冲位于 `< 4 GiB` 低位物理内存（`0x0:d753xxxx`）。
+
+## H-131 真机抓获 ABL `ExitBootServices` 末条 UPIU（`WLUN 0xD0 START STOP UNIT PC=3 UFS-PowerDown`）（2026-12-06）
+
+- **镜像**：`haotian-phase4-ufs-stage2g.img`（`7,376,896 B`，`sha256: c1b25989a2653a5593a77cb71fc76583bc2f7a68c075cedc21dbc40e9d0c4a6d`，`patches/kernel-0019..0025`，commit `11fbb0b`，CI run `47614910789`）及 `haotian-phase4-ufs-stage2h.img`（`sha256: 8e400422…`，`patches/kernel-0026`，commit `9515960`）
+- **实拍素材**：用户真机实拍照片 `IMG_2929.JPG`、`IMG_2930.JPG`、`IMG_2932.JPG`、`3bf9c16b889d4ca305e1fbc4a1280867.jpg`、`IMG_2934.JPG`
+- **实拍日志逐字**：
+  - `IMG_2929.JPG`：`ufs_probe: stage2: pa utrl=0x8c4142000 ucd=0x8c4143000 mcq=0x1f00 cfg1=0x1c00052c sys1us=0x193` / `dme pm=0x11(0) tx=0x2(0) ver=0x2(0)`
+  - `3bf9c16b889d4ca305e1fbc4a1280867.jpg`：**`ufs_probe: stage2: abl_upiu=62d00001 00000000 00000000 00000000 0000001b 00000030`**
+  - `IMG_2934.JPG`：`SSU_ACTIVE rc=-5` / `NOP_OUT rc=-4` / `LUN0 TUR rc=-4`
+- **根因裁决**：
+  1. 转储 ABL 留在 `orig_ba` 的末条 Command UPIU 证实：高通 `UFSDxe`（`UEFIExitUfsSSURequired=1`）在退出 UEFI 前向 `UFS_DEVICE_WLUN (0xD0)` 发送了 **`START STOP UNIT (0x1B), POWER CONDITION = 3 (0x30 = UFS-PowerDown)`**。
+  2. 依据 JEDEC JESD220F（UFS 4.0 规范），器件一旦进入 `UFS-PowerDown (PC=3)`，内部控制器与 M-PHY 接收机完全断电，无法响应任何链路 UPIU（`NOP OUT`、`SSU_ACTIVE`、`TUR` 全部超时），唯一合法唤醒路径为供电轨确认 + `UFS_RESET (RST_n)` 硬件复位脉冲 + `DME_LINKSTARTUP` + `fDeviceInit`。
+
+## H-132 真机验收 Phase 4 SM8750 UFS 4.0 唤醒（`SAMSUNG KLUFG4NHHB-F0G1` 512GB）与 LUN 0 只读 SCSI + GPT 分区表全通（2026-12-06）
+
+- **镜像**：`haotian-phase4-ufs-stage3.img`（`7,380,992 B`，`sha256: a8ce21dbdd70c9e9769aef1cba34aab879eaf5e3de0946e4fb967ce737d3ed86`，`patches/kernel-0027`，commit `45fcad2`，CI run `47629245094`，`ufs_probe=3`）
+- **实拍素材**：用户真机实拍照片 `IMG_2935.JPG`、`IMG_2936.JPG`
+- **实拍日志逐字（`IMG_2935.JPG` / `IMG_2936.JPG`）**：
+  - **`ufs_probe: stage3: pre mem_gdsc=0xfa222000 clkref=0x1 pcs=0xd rst=0xb/0x1 ver=0x60010000 spare=0x41 rails=8`**
+  - **`ufs_probe: stage3: HCE=0x1 LINKSTARTUP res=0/0x1 (7890/0us) HCS=0xf (DP=1 UTRLRDY=1)`**
+  - **`ufs_probe: stage3: NOP_OUT rc=0 ocs=0 resp=0x20 (360us) | fDeviceInit rc=0 ocs=0 qres=0 val=0 polls=2`**
+  - **`ufs_probe: stage3: LUN0 TUR rc=0 ocs=0 st=0 in 310 us`**
+  - **`ufs_probe: stage2: LUN0 INQUIRY (760 us): "SAMSUNG " "KLUFG4NHHB-F0G1 " rev "1700"`**
+  - **`ufs_probe: stage2: LUN0 CAPACITY (370 us): blocks=128635904 blk_sz=4096 (490 GiB)`**
+  - **`ufs_probe: stage2: LUN0 GPT LBA1 (4590 us): sig=0x5452415020494645 (EFI PART) parts=64 x 128B at LBA 2 usable=6..128635896`**
+  - **`ufs_probe: stage2: LUN0 GPT sample: switch(6..7) ssd(8..15) dbg(16..23) bk01(24..31) secinfo(32..63) bk03(64..127) bk04(128..255) keystore(256..383)`**
+  - `ufs_probe: stage2: restored UTRLBA=0:d753c000 RSR=0x1`
+- **同轮全栈并发状态**：8 核 SMP (`8 processors running`)、SPMI v7 按键 (`1256 reads, 0 failed`)、PMK8550 RTC、SCMI 4.0、DCS 背光、Synaptics S3910P (`S3910VA0A0-15.20, 1439x3199, 125 Hz`)、Adreno 830 Step 12（PAS 13 `gen80000_zap.mbn` `17101 us` + `CP_SET_PROTECTED_MODE(0)` `8 us` + `post-ZAP CP_MEM_WRITE 0xcafebabe` `8 us PASSED`）、温控稳态 **`39.2 °C`**，零故障进入 `OpenLaunchd` `#` Shell。
+- **Phase 4 闭环验收结论**：Xiaomi 15 Pro（SM8750 UFS 4.0，`REG_UFS_HW_VERSION=0x60010000`，三星 `KLUFG4NHHB-F0G1` 512GB / 490 GiB 可用 LUN 0）在原生 Apple XNU 12377 内核上完整打通从 ABL `UFS-PowerDown` 硬件唤醒（RPMh 8 路电源轨 + TLMM Pin 215 `UFS_RESET` 脉冲 + `HCE` + `DME_LINKSTARTUP` + `NOP_OUT` + `fDeviceInit`）到 `< 4 GiB` DMA（`0xBC000000`）纯只读 SCSI 枚举与 LUN 0 64 项真实 GPT 分区表识别的全链路，**零闪存介质写入**，Phase 4 正式完成验收。

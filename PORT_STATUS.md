@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 16 补丁、`xnu-opencore@4a434f8` + 6 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 27 补丁、`xnu-opencore@4a434f8` + 6 补丁
 
 ---
 
@@ -19,15 +19,18 @@
 
 1. **Phase 1 真机闭环已通过（H-93）**：
    - 真机完整跑通 `OpenDuet` → `loader.efi`（`PLATFORM HAOTIAN`、`1440×3200@0xFC800000`、8 核枚举）→ XNU 12377 (`console_scale=2` 16×32 大字可读) → PID 1 `OpenLaunchd` (`OC: OpenCore HakiOS 0.7.5`) → `startup.sh` → `#` 交互式 Shell；`kernel-0005`（`recount` 小核越界修复）与 `kernel-0006`（无串口 Panic 双重影修复）均获真机实证。
-2. **Phase 2 五大核心子系统已在真机全部验证通过（H-94..H-110），并已完成代码安全加固与主机单测全绿修复（H-113）**：
+2. **Phase 2 五大核心子系统与硬件 RTC 已在真机全部验证通过（H-94..H-110, H-117, H-118），并已完成代码安全加固与主机单测全绿修复（H-113, H-114）**：
    - **8 核 SMP（`cpus=8`，H-94）**：6×Oryon-M + 2×Oryon-L (`Aff2=1`) 全部拉起，真机实证 `hw.ncpu: 8`、`8 processors running`。
-   - **SPMI v7 与 PMIC 按键（`buttons-pmic`，H-95..H-97）**：SM8750 v7 仲裁器（`0x70020000`, 896 通道；`ARB_MAX_CHANNELS_V7=1024`, `ARB_V7_CORE_SIZE=0x3000`）定位 ch501 (PMK8550 PON) / ch618 (PM8550 GPIO6)，三键按下/松开均有记录，1256 次读 0 失败。
-   - **CPU 调频（`cpufreq-scmi`，H-100..H-101）**：`cpucp-v2` 双字门铃（`scmi_perf_doorbell=2`）实测 SCMI 4.0、2 调频域（sustained `3.53 GHz @ L17` / `4.09 GHz @ L15`），抬档后启动时间由 ~35 s 缩短至 **7.334 s**（4.7× 提速）。
-   - **温控（`thermal`，H-102..H-105, H-117）**：四路 TSENS 35–40 °C 稳态读数成立，`sustained` 做顶回退使 `thermal=2` 正常接管，且已在 **H-117** 真机实证连续 6 级降档（`held back 1..6 of 15, rows 0 14 → 0 9`，温度由 `89.9 °C` 降至 `65.7 °C`）。
-   - **MIPI DCS 硬件背光（`backlight`，H-106..H-110, H-113, H-114）**：DSI 控制器 2.9 (`0x20090000`, `ctrl 0x1f5`) 写 `0x51`（2 字节 MSB-first, 15..16383）后屏幕实际变亮；离线审计根治了原 `ml_io_map(dispcc, 0x4000)` 越界映射（扩至 `0x10000`）与 `POLL_CFG_GDSCR` (`+4` bit 16) 安全门禁（`patches/kernel-0007`），全部 `workbench` 单测恢复 100% 通过，且已在真机 **H-114** 零警告一次通过验证、屏幕正常变亮。
+   - **SPMI v7、PMIC 按键与 RTC（`buttons-pmic` / `rtc`，H-95..H-97, H-118）**：SM8750 v7 仲裁器（`0x70020000`, 896 通道）定位 ch501 (PMK8550 PON) / ch618 (PM8550 GPIO6)，三键按下/松开均有记录，1256 次读 0 失败；PMK8550 RTC (`0x6100`, ch51) 正常读通。
+   - **CPU 调频（`cpufreq-scmi`，H-100..H-101）**：`cpucp-v2` 双字门铃（`scmi_perf_doorbell=2`）实测 SCMI 4.0、2 调频域（sustained `3.53 GHz @ L17` / `4.09 GHz @ L15`），抬档后启动时间由 ~35 s 缩短至 **5.44–7.33 s**。
+   - **温控（`thermal`，H-102..H-105, H-117）**：四路 TSENS 35–40 °C 稳态读数成立，且已在 **H-117** 真机实证连续 6 级降档（`89.9 °C → 65.7 °C`）。
+   - **MIPI DCS 硬件背光（`backlight`，H-106..H-110, H-113, H-114）**：DSI 控制器 2.9 (`0x20090000`, `ctrl 0x1f5`) 写 `0x51`（2 字节 MSB-first, 15..16383）后屏幕实际变亮，`dispcc` 扩至 `0x10000` 并恢复 `CFG_GDSCR (+4)` 保护后真机零警告通过。
 3. **Phase 3 触控（`Synaptics S3910VA0A0-15.20`）已在真机完成验收（H-112, H-115..H-117）**：
-   - 从在线真机提取 `949,122 B` `/sys/firmware/fdt`，`boards.py compare` **33 项一致、0 差异**；修正 `board.dts` SM8750 `qup1_se0` 时钟 `<0x23140 0x23144 0x18004>` 与 `votes = <18..22>`。
-   - 攻克 SM8750 三项平台差异：`tlmm.h` `EGPIO_PRESENT (BIT 11) -> EGPIO_APPS (BIT 12)` 接管 `gpio32..35`、`SYNA_MAX_PAYLOAD = 4096` 吸收 1708 B 主动 `0xc0` 帧、HBP (`0x10`) → LBP (`DC 0x11=2`) 切换并保留固件原生 128 B `GET_REPORT_CFG`（零闪存/配置写入）。真机实测 `part "S3910VA0A0-15.20", build 4432581, max 1439x3199, 10 objects`，3 指并发坐标上报（559 帧 `0x11`、1456 位置、0 帧错、`54.9 °C`），`"touch-synaptics"` 已正式写入 `board.dts` `features`。
+   - 实时 `/sys/firmware/fdt` `boards.py compare` **33 项一致、0 差异**；攻克 `tlmm.h` `EGPIO_APPS (BIT 12)`、`SYNA_MAX_PAYLOAD = 4096` 与 HBP→LBP 切换，真机实测 3 指并发 559 帧 `0x11` 报告 0 帧错、`"touch-synaptics"` 已写入 `board.dts`。
+4. **Phase 4 UFS 4.0 存储只读唤醒与 GPT 分区识别已在真机完成验收（H-129..H-132，零闪存写入）**：
+   - 查明 ABL `UFSDxe` 退出前对 `WLUN 0xD0` 下发 `START STOP UNIT (PC=3 = UFS-PowerDown)`（`abl_upiu=62d00001 ... 1b 30`）；经 RPMh 8 路电源轨 + SM8750 Pin 215 `UFS_RESET` (`0x0f1e2004/0x0f1e3000`) 脉冲 + `HCE` + `DME_LINKSTARTUP` (`7.89 ms`) + `NOP_OUT` (`360 µs`) + `fDeviceInit` (`polls=2`)，在 `< 4 GiB` DMA (`0xBC000000`, `apps-smmu CB0 M=0`) 上一次读通三星 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`**、容量 **`128,635,904 × 4096 B`（490 GiB）** 及 LUN 0 `"EFI PART"` 64 项真实 GPT 分区表（`switch/ssd/dbg/bk01/secinfo/bk03/bk04/keystore...`）。
+5. **Phase 5 Adreno 830 (Gen8) GPU 全 12 步内核闭环已在真机完成验收（H-119..H-128）**：
+   - 真机跑通 CX GDSC → KGSL-SMMU CB2/CB0 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` GX 3D 核唤醒 → SQE/AQE `CP_INIT` → TrustZone PAS 13 本机 `gen80000_zap.mbn` 认证 (`0x9b09a000`, `17.1 ms`) → `CP_SET_PROTECTED_MODE(0)` (`8 µs`) → 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs PASSED`)，与 Phase 1–4 同启稳态 **`39.2 °C`** 进 `#` Shell。
 
 ---
 
@@ -39,7 +42,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（16 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128）** | `scripts/apply-patches.sh --check` 顺序校验全绿；`kernel-0007` 补齐 Phase 2，`kernel-0008` 补齐 Phase 3 `synaptics.c`，`kernel-0009..0016` 补齐 Phase 5 Adreno 830 全 12 步内核闭环（GMU + HFI + GX + CB0 + CP + PAS 13 `zap` + 非安全态 PM4 写入） |
+| 顺序补丁栈（27 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–5 全部真机闭环补丁（`kernel-0001..0027`、`opencore-0001..0006`） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
@@ -65,14 +68,14 @@
 | CPU 单核 (`cpus=1`) + 内存 + GICv3 + Timer | **已通过设备测试（H-93）** | 真机 `#` Shell 下 `hw.ncpu: 1`、`memory 7935 MB`；单核闭环完成 |
 | SMP 8 核 (`cpus=8`, Oryon 6+2) | **已通过设备测试（H-94）** | 真机 `processors 8`、`hw.ncpu: 8`、`8 processors running`；`kernel-0003` 的 `Aff2=1` 探测成立 |
 | 显示（GOP 帧缓冲 + `console_scale=2`） | **已通过设备测试** | 1440×3200@32bpp；XNU 16×32 大字体已在真机屏幕验证清晰可读（H-91） |
-| DCS 硬件背光 (`backlight`) | **已通过设备测试（H-110）** | `backlight=2` 写 `0x51` 后屏幕实际变亮：DSI 控制器 2.9 / `ctrl 0x1f5` / `status 0`；面板 15..16383、2 字节 MSB first |
-| 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键与 RTC 均已完成验收（H-95..H-97, H-118）** | v7 仲裁器 896 通道；PON ch501 / GPIO6 ch618（1256 读 0 失败）；PMK8550 RTC (`0x6100`, ch51, type `0x7`) 已去掉 `rtc=0` 真机实证读通 |
+| DCS 硬件背光 (`backlight`) | **已通过设备测试（H-110, H-114）** | `backlight=2` 写 `0x51` 后屏幕实际变亮：DSI 控制器 2.9 / `ctrl 0x1f5` / `status 0`；面板 15..16383、2 字节 MSB first |
+| 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键与 RTC 均已完成验收（H-95..H-97, H-118）** | v7 仲裁器 896 通道；PON ch501 / GPIO6 ch618（1256 读 0 失败）；PMK8550 RTC (`0x6100`, ch51, type `0x7`) 真机实证读通 |
 | 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | **thermal 已完成验收（H-102/H-104/H-117）**；`ddr-rpmh` 未验 | `thermal=1` 四路 TSENS 稳态；`thermal=2` 实证连续 6 级降档（`89.9→65.7 °C`）；`ddr=1` 未跑 |
-| CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 7.3 s |
+| CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 5.44–7.3 s |
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
-| UFS 4.0 存储 | 已实现（基址） | `0x1d84000`；Phase 4 只读校验，严禁写闪存 |
+| **UFS 4.0 存储（只读唤醒与 GPT 分区识别）** | **已完成验收（H-129..H-132）** | `ufshc@0x1d84000` (`VER=0x400, HW=0x60010000`, `apps-smmu` SID `0x60` CB0 `M=0`)：经 RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` (`7.89 ms`) + `fDeviceInit` 从 ABL `UFS-PowerDown` 唤醒，`< 4 GiB` DMA (`0xBC000000`) 只读实测 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`（`128,635,904 × 4096 B` = 490 GiB）** 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
-| GPU (**Adreno 830**, Gen8) | **Steps 1–12 内核闭环已完成验收（H-119..H-128）** | `patches/kernel-0009..0016` 真机实测：CX GDSC `132 µs` → CB2 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` `359 µs` GX 唤醒 → CB0 (`scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`) → **PAS 13 本机 `gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400`, `38.0 °C`)** 并发全栈进 `#` |
+| GPU (**Adreno 830**, Gen8) | **Steps 1–12 内核闭环已完成验收（H-119..H-128）** | `patches/kernel-0009..0016` 真机实测：CX GDSC `132 µs` → CB2 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` `359 µs` GX 唤醒 → CB0 (`scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`) → **PAS 13 本机 `gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400`, `38.0–39.2 °C`)** 并发全栈进 `#` |
 | 扬声器 (`CS35L43`×2) / 马达 (`PMIH010x`) / 无线 (`WCN7850`) | 未实现（连线已摸清） | 硬件矩阵与参考源已齐备（Phase 6） |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 
@@ -81,8 +84,8 @@
 ## 4. 下一步操作清单（立即可执行）
 
 1. **Phase 6 — 扬声器（双 `CS35L43`）、线性马达（`PMIH010x HV-Haptics`）与无线（`WCN7850`）**：
-   - 参考 `dada` `hakios_dada_amp.c` 先做双 `CS35L43` (`i2c@980000`, `@40/@42`) 只读 DEVID 探测；随后推进 `PMIH010x` SPMI 马达与 `WCN7850` Wi-Fi/BT。
-2. **Phase 4（可选只读）— UFS 4.0 只读存储探测（`ufs=1`，严禁写闪存）**：
-   - 核验 `ufshc@1d84000` 只读枚举与分区识别。
+   - 参考 `dada` `hakios_dada_amp.c` 先做双 `CS35L43` (`i2c@980000`, `@40/@42`, `rst=gpio107/108`) 只读 DEVID (`0x00035a43`) 探测；随后推进 `PMIH010x` SPMI 马达（`slave 7, 0xf000`）与 `WCN7850` PCIe MHI Wi-Fi / H4 UART 蓝牙。
+2. **Phase 4 扩展（可选，纯只读）— 原生块设备只读挂载发布（`/dev/rufs_*` 只读视图，严禁写闪存）**：
+   - 如后续需从手机只读分区加载固件/资源，可在现有 `ufs_probe=3` 唤醒 + `< 4 GiB` DMA 基础上发布纯只读块设备节点。
 3. **Phase 7 — GPU 用户态服务（HWSCHED / BO / Metal）、ARM64e 原生 PAC 与 iOS 桌面**：
    - 移植 `dada` `HAS_STD_PAC` 与 `k90` HWSCHED/BO/IOKit GPU 服务，接入用户态桌面组件。
