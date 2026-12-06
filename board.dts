@@ -16,7 +16,7 @@
 	soc = "sm8750";
 
 	// Hardware-verified features on this phone (H-97, H-100..H-101, H-115..H-117).
-	features = "buttons-pmic", "cpufreq-scmi", "touch-synaptics";
+	features = "buttons-pmic", "cpufreq-scmi", "touch-synaptics", "bluetooth-wcn-uart";
 
 	// The panel: qcom,mdss_dsi_o2_42_02_0a_dsc_cmd -- the one Android binds
 	// (/proc/cmdline: msm_drm.dsi_display0=qcom,mdss_dsi_o2_42_02_0a_dsc_cmd; cell id AV154BK03TBJ9).
@@ -76,6 +76,26 @@
 	rtc {
 		peripheral = <0x061>;
 		name = "the PMK8550's RTC";
+	};
+
+
+	// WCN7850 (peach) Bluetooth H4 UART on QUP2 SE6 (hsuart0 = qupv3_se14_4uart, uart@898000 under
+	// qcom,qupv3_2_geni_se@8c0000), extracted from haotian live FDT (bt_peach) + Linux mainline
+	// gcc-sm8750.c / pinctrl-sm8750.c / clk-rpmh.c. Tested read-only first with bt=-1.
+	bluetooth {
+		serial-engine = <0x00898000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x23298 0x2329c 0x1e76c>; // wrap_2_m_ahb, wrap_2_s_ahb, wrap2_s6
+		clock-source = <0x1e77c>;           // gcc_qupv3_wrap2_s6_clk_src.cmd_rcgr
+		vote-register = <0x52010>;          // GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2
+		votes = <3 0 2 1 10>;               // core_2x, core, m_ahb, s_ahb, wrap2_s6
+		uart-pins = <24 25 26 27>;          // CTS, RTS, TX, RX (qup2_se6_l0..l3)
+		uart-function = <1>;                // PINGROUP(24..27, qup2_se6, ...)
+		enable-ppid = <0x58a>;              // PM8550VE_F (slave 5) pinctrl@8800 GPIO 3 (bt-reset-gpio)
+		sw-ctrl = <18>;                     // SoC TLMM GPIO 18 (qcom,bt-sw-ctrl-gpio)
+		supplies = "smpd4", "smpd1", "smpf5", "ldof2", "ldof3", "smpg3", "smpi7", "ldok6";
+		supply-mv = <950 976 950 1200 1800 1900 1320 1800>;
+		rf-clock = "rfclka1";               // qcom,sun-rpmh-clk RPMH_RF_CLK1 (bt_rf_clk1)
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.

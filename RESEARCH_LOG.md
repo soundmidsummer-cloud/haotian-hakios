@@ -87,3 +87,13 @@
      * H-135 首次验证 ROM Tap #1/#6 物理振动，并定位尾声“啪”源于未先发 `ALLOW_HIBERNATION (0x02000004)` 即硬拉低 `RESET_N`；
      * H-136 改用 130 Hz / 200 ms ROM Buzz + `PAUSE/ALLOW_HIBERNATION` 软关断，消除尾声啪声与 `AMP_ERR`，但 `eint1=0xc0820000` 的 Bit 23 (`BST_IPK_FLAG`) 指出 `BUZZ_LEVEL=0xa0` 触发升压峰值电流限流致轻微破音；
      * H-137 将 `BUZZ_LEVEL` 降至 `0x48`（~28%），实测 **`eint1=0xc0020000`**（`BST_IPK=0`、`AMP_ERR=0`），实现纯净、无破音、无啪声的 130 Hz / 200 ms 线性马达共振振动，归档为 `patches/kernel-0030-haptics-cs40l26a-rom-buzz.patch`。
+
+---
+
+## 2026-12-06 · Phase 6 `FastConnect 7900 / Peach v2 (ganges)` 蓝牙 H4 UART 只读探测 + 上游 GENI 打包 Bug 修复（H-138..H-139）
+
+1. **硬件接线与芯片真实身份（H-138, H-139）**：
+   - 对照本机 `haotian.dts`（`bt_peach`、`qcom,cnss-peach`）、Linux 主线 `sm8750-mtp.dts` / `gcc-sm8750.c` / `pinctrl-sm8750.c` / `clk-rpmh.c` 及 Android 实时取证（`persist.vendor.qcom.bluetooth.soc = ganges`、`/proc/1944/fd -> /dev/ttyHS0`、PCIe ID `0x110e`、固件 `brhbtfw20.{tlv,mbn}`），证实小米 15 Pro 搭载的是 **Qualcomm FastConnect 7900 (`Peach v2 / ganges`)**，蓝牙 H4 UART 走 **`QUP2 SE6` (`0x00898000`, `gpio24..27` mux 1)**，`BT_EN = PM8550VE_F GPIO3 (SPMI 0x58a owner=0)`，`SW_CTRL = gpio18`，`WLAN_EN = gpio16`。
+2. **捕获并修复上游 `bt_uart.c` GENI UART 8×4 打包 Bug（`patches/kernel-0031`）**：
+   - 首测 `bt=1` 发现 `loopback: 5 of 5 bytes back` 缺失 `, the same`；逐位核对 Linux `qcom-geni-se.c` `geni_se_config_packing(8, 4, false)`，证实上游 `bt_uart.c` 将 `SE_GENI_{TX,RX}_PACKING_CFG0/1` 误写为 `0x0007b8ee / 0x000fbeee`（`start=7,15,23,31` 配 `dir=0` 导致每字节偏移 7 bit）。改为正确值 **`0x0004380e / 0x000c3e0e`** 后，4 组自环全部通过 `5 of 5 bytes back, the same`。
+   - 8 路 RPMh 供电（含 `sm8750-mtp.dts` 的 `smpd1` 976 mV）+ `rfclka1` + `BT_EN` 拉高后，`Peach v2` 在 2.2 ms 内拉高 `sw-ctrl`；Android `dmesg` 表明 `Peach v2` 仍需 `WLAN_EN gpio16` + 55 ms `BT_EN` 时序与 AOP `wlan_pdc` (`s5f`) 初始化，下一步继续攻克 H4 回包。

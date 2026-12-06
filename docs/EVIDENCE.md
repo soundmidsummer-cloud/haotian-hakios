@@ -2620,3 +2620,23 @@ dmesg 逐字：
   - `[ 13.723172]: cs35l43: step 3 restored PM8550 GPIO1 cleanly`
   - 同轮全栈并发：Synaptics S3910P (`touchscreen ready, 1439x3199; polling at 125 Hz`)、DCS 背光、按键/RTC、8 核 SMP、温控 `47.6 °C` 稳进 `OpenLaunchd` `#` Shell。
 - **验收结论**：`eint1` Bit 23 (`BST_IPK_FLAG`) 由 `1` 归零（`0xc0820000 → 0xc0020000`），`AMP_ERR` 为 `0`，用户实机手感确认“现在震动正常了”（无破音、无收尾啪声）。Xiaomi 15 Pro `CS40L26A-A1` 线性马达 XNU 原生驱动闭环正式完成验收。
+
+
+## H-138 真机实证 Phase 6 蓝牙 H4 UART (`QUP2 SE6`) 纯只读探测（`bt=-1`）（2026-12-06）
+
+- **镜像**：`boot-p6-bt-inspect.img`（`bt=-1`，`sha256: d9de4b27a4cf41b9...`，零硬件写操作）
+- **实拍日志**：
+  - `bt-uart: GCC votes 0xf10000, halt 0x80000000 0x80000000 0x80004000; RCG cmd 0x80000000 cfg 0x100300`
+  - `bt-uart: gpio24..27 & gpio18 cfg 0x1 level 0`（无 `EGPIO_PRESENT`）
+  - `bt-uart: enable GPIO reg 0x5=0x13, 0x40=0x1, 0x41=0x2, 0x42=0x4, 0x44=0, 0x45=0x1, 0x46=0x80`（证实 `PM8550VE_F GPIO3` `0x58a` 归属 APSS `owner=0`）
+  - `bt-uart: resource smpd4(0x40400) smpf5(0x43900) ldof2(0x42600) ldof3(0x40d00) smpg3(0x40500) smpi7(0x40600) ldok6(0x40e00) rfclka1(0x45900)`（及 H-139 补入的 `smpd1` @ `0x40200`，9/9 命中本机 `cmd-db`）
+
+
+## H-139 真机实证上游 `bt_uart.c` GENI 打包修复（自环 5/5 一致）+ `FastConnect 7900 / Peach v2 (ganges)` 上电 `sw-ctrl` 拉高（`bt=1`）（2026-12-06）
+
+- **镜像**：`boot-p6-bt-ident2.img`（`47ecb1fb...`）、`boot-p6-bt-ident3.img`（`33f982c4...`，录屏 `IMG_2972.MOV`）、`boot-p6-bt-ident4.img`（`c4570098...`，`patches/kernel-0031`）
+- **实拍日志**：
+  - 8 路 RPMh 供电（`smpd4/smpd1/smpf5/ldof2/ldof3/smpg3/smpi7/ldok6`）+ `rfclka1` 上电成功，`BT_EN` 拉高后 **2.2 ms** 实测 **`bt-uart: sw-ctrl high after wait`**；
+  - 修复 `SE_GENI_{TX,RX}_PACKING_CFG0/1`（`0x0007b8ee/0x000fbeee → 0x0004380e/0x000c3e0e`）后，`QUP2 SE6`（`GENI_FW_REVISION_RO 0x206`, `QUP HW 0x40000000`, `io_macro=0x31c`）全部 4 组配置均通过 **`bt-uart: loopback: 5 of 5 bytes back, the same`**，`lines CTS 0 RFR 0 TX 1 RX 1`；
+  - `EDL_PATCH_GETVER` 与 `HCI_Reset` 尚无回包，`quiesce` 干净下电并恢复全部投票与引脚，`46.1 °C` 进 `#`。
+- **Android 实时取证**：`persist.vendor.qcom.bluetooth.soc = ganges`、`/proc/1944/fd -> /dev/ttyHS0 (898000.qcom,qup_uart)`、PCIe ID `0x110e` (`peach_v2`)、固件 `brhbtfw20.{tlv,mbn}`；`dmesg` 显示 `PDC Init table configured` 与 `BTON: WLAN ON Asserting BT_EN to high`（55 ms 低 / 58 ms 高），为下一步攻克 `Peach v2` H4 回包锁定方向。
