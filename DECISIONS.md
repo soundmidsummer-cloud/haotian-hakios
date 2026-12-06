@@ -54,3 +54,9 @@
   1. SM8750 GMU **ITCM 仅 16 KiB（`0x0..0x3fff`）**、**DTCM 仅 16 KiB（`0x10004000..0x10007fff`）**；`gen80000_gmu.bin` 中 `0x4000` (`0x15824 B`) 与 `0x100000`/`0x200000`/`0x300000` 的 `type=1` 预留段均属 **SMMU 映射 DRAM**，绝不可当作 ITCM 写入 `GMU_ITCM + 0x4000`（会直接覆盖 `GMU_DTCM` 与 GMU 控制寄存器）。
   2. ARM SMMUv2 `SMMU_S2CRn` 的 `SHCFG` 字段在 **`bits [9:8]`（`3u << 8`）**；误置 `3u << 22` 会被 SM8750 QHEE/Gunyah EL2 Hypervisor 拦截拒绝并触发整机复位。
 - **决策**：在 `drivers/board/adreno_gen8.c` 中固化 `adreno8_fw_region()` 边界检查与 4 KiB 粒度 3 级 SMMU 页表动态映射器，并严格使用 `SMMU_S2CR_SHCFG_NSH = (3u << 8)`；修正后 H-122 (`adreno8=6`) 与 H-123 (`adreno8=7`) 均一次真机通过（`GMU_FW_STARTED 0x100`, `24.5 ms`, 0 fault）。
+
+
+## D-11 · 禁止对 `ml_io_map_wcomb` 调用 `ml_io_unmap`；`HFI START` 后保持 CX/GMU 常驻（H-124/H-125）
+
+- **依据**：XNU 12377 的 `ml_io_unmap` 对 `ml_io_map_wcomb` 返回的 `io_map` 别名调用 `pmap_remove + kmem_free` 会触发崩溃（`k90-port/adreno8.c:338` 亦明示 `ml_io_map_wcomb` 不做 unmap）；此外，`HFI START (10)` + `DCVS (30)` 下发后 GMU 已接管 RPMh 票务，直接强塌 CX GDSC 会破坏电源域依赖。
+- **决策**：HFI 视图与 `cmd-db` 保持常驻映射；`adreno8=8` 仅验 HFI 队列 + Perf/BW 表并干净回退，`adreno8=9+` 发出 `HFI START`/`DCVS` 后自动置 `retain=true` 保持 CX/SMMU/GMU 常驻，下一步经 `OOB_GPU` 唤醒 GX 3D 核心。

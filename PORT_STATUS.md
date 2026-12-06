@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 12 补丁、`xnu-opencore@4a434f8` + 6 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 13 补丁、`xnu-opencore@4a434f8` + 6 补丁
 
 ---
 
@@ -39,7 +39,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（12 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-123）** | `scripts/apply-patches.sh --check` 顺序校验全绿；`kernel-0007` 补齐 Phase 2，`kernel-0008` 补齐 Phase 3 `synaptics.c`，`kernel-0009..0012` 补齐 Phase 5 Adreno 830 Steps 1–7（GMU CM3 启动） |
+| 顺序补丁栈（13 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-125）** | `scripts/apply-patches.sh --check` 顺序校验全绿；`kernel-0007` 补齐 Phase 2，`kernel-0008` 补齐 Phase 3 `synaptics.c`，`kernel-0009..0013` 补齐 Phase 5 Adreno 830 Steps 1–9（GMU CM3 + HFI v2.7.1 + Perf/BW + START/DCVS） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
@@ -72,7 +72,7 @@
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
 | UFS 4.0 存储 | 已实现（基址） | `0x1d84000`；Phase 4 只读校验，严禁写闪存 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
-| GPU (**Adreno 830**, Gen8) | **Steps 1–7（CX GDSC + 时钟 + KGSL-SMMU CB2 + `gen80000_gmu.bin` 加载校验 + SCM + GMU CM3 启动 `0x100`）已通过设备测试（H-119..H-123）** | `patches/kernel-0009..0012` 实测 `speed_bin=232`、`CX GDSC UP in 132 us`、`kgsl-smmu` CB2 (`8 blks, 6 pt, sctlr=0x27, s2cr1=0x302`, 0 fault)、`gen80000_gmu.bin` 4 段 `0x15a50 B` 校验通过、SCM `0x42002801` `st=0`、**GMU CM3 启动 `fw_init=0x100` (`24.5 ms`, `log_w=5`, `ver=0x50010019/0x50000112`)** 并干净回退至 `cx_gdscr=0x222f001`；下一步 Step 8 HFI 队列 + RPMh ARC/BW 表 + `HFI CORE_START` 拉起 GX 3D 核 → CP SQE/AQE → PAS 13 `zap=0x9b09a000` |
+| GPU (**Adreno 830**, Gen8) | **Steps 1–9（CX GDSC + KGSL-SMMU CB2 + GMU CM3 启动 + HFI v2.7.1 + Perf/BW 表 + HFI START/DCVS）已通过设备测试（H-119..H-125）** | `patches/kernel-0009..0013` 实测 `speed_bin=232`、`CX GDSC UP in 132 us`、`kgsl-smmu` CB2 (`8 blks, 6 pt`, 0 fault)、GMU CM3 `fw_init=0x100` (`24.5 ms`)、**HFI v2.7.1 (`0x20070001`) 队列 + Perf(45w)/BW(159w) 表 + `HFI 11/14/10/30` 全部 2.9 ms ACK**（GX 处于 slumber `0x3/0xf` 待唤醒），常驻进 `#` (`51.1 °C`)；下一步 `OOB_GPU` 唤醒 GX 3D 核心 (`pwr_clk=0x0`) → 读 `RBBM_CHIP_ID` → CP SQE/AQE → PAS 13 `zap=0x9b09a000` |
 | 扬声器 (`CS35L43`×2) / 马达 (`PMIH010x`) / 无线 (`WCN7850`) | 未实现（连线已摸清） | 硬件矩阵与参考源已齐备（Phase 6） |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 

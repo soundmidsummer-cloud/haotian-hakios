@@ -1,0 +1,558 @@
+From 88719bbf1139474d55f1a4127a88ecb053968d36 Mon Sep 17 00:00:00 2001
+From: Vae <vae@localhost>
+Date: Sun, 6 Dec 2026 09:48:02 +0800
+Subject: [PATCH] adreno_gen8: add step 8 HFI queues/tables and step 9 HFI
+ START/DCVS
+
+---
+ drivers/board/adreno_gen8.c | 440 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 435 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index e292174..6710e4e 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -9,9 +9,11 @@
+  *   adreno8=5  step 4 + GMU DTCM/ITCM write/read/restore & ramdisk fw-gpu check, then clean power-off.
+  *   adreno8=6  step 5 + KGSL-SMMU CB2 (SID 5, 39-bit 3-level) + all fw DRAM/HFI/log + gen80000_gmu.bin load/verify, then rollback.
+  *   adreno8=7  step 6 + SCM GPU init + GMU config + release CM3 reset -> wait GMU_FW_STARTED (0x100), then rollback.
++ *   adreno8=8  step 7 + HFI queue init + RPMh ARC/BW tables (HFI 15 + HFI 3), then clean rollback.
++ *   adreno8=9  step 8 + HFI START + DCVS 160MHz -> GX 3D core power-on (retains CX/GMU/GX active; no collapse).
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+- * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c / adreno8_smmu.c / adreno8_gmu.c.
++ * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c / adreno8_smmu.c / adreno8_gmu.c / adreno8_hfi.c.
+  */
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+@@ -122,9 +124,11 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_HFI_CTRL_STATUS     GMU_REG(0x1f980)
+ #define GMU_HFI_QTBL_INFO       GMU_REG(0x1f984)
+ #define GMU_HFI_QTBL_ADDR       GMU_REG(0x1f985)
++#define GMU_HFI_CTRL_INIT       GMU_REG(0x1f986)
+ #define GMU_GMU2HOST_CLR        GMU_REG(0x1f991)
+ #define GMU_GMU2HOST_INFO       GMU_REG(0x1f992)
+ #define GMU_GMU2HOST_MASK       GMU_REG(0x1f993)
++#define GMU_HOST2GMU_SET        GMU_REG(0x1f994)
+ #define GMU_GENERAL_8           GMU_REG(0x1f9c8)
+ #define GMU_GENERAL_9           GMU_REG(0x1f9c9)
+ #define GMU_GENERAL_10          GMU_REG(0x1f9ca)
+@@ -139,6 +143,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ 
+ #define GMU_FW_STARTED          0x100u
+ #define GMU_FW_STARTED_MASK     0x1ffu
++#define GMU_FW_FAILED           0xe00u
+ #define GMU_FW_ALREADY          0xbabefaceU
+ 
+ #define GMU_VA_LOG              0x60002000u
+@@ -148,6 +153,15 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_MAX_BLOCKS          12u
+ #define GMU_MAX_PT_PAGES        16u
+ 
++#define HFI_QUEUE_DWORDS        1024u
++#define HFI_MAX_DWORDS          255u
++#define HFI_HEADER_OFF(q)       ((6u + 12u * (q)) * 4u)
++#define RPMH_MAX_LEVELS         64u
++#define ADRENO8_BW_COUNT        12u
++#define ADRENO8_BCM_COUNT       3u
++#define BCM_TCS_CMD(commit, valid, vx, vy) \
++	(((commit) ? (1u << 30) : 0u) | ((valid) ? (1u << 29) : 0u) | (((vx) & 0x3fffu) << 14) | ((vy) & 0x3fffu))
++
+ enum adreno8_fw_region {
+ 	ADRENO8_FW_INVALID = 0,
+ 	ADRENO8_FW_ITCM,
+@@ -168,6 +182,19 @@ struct adreno8_pt_pool {
+ 	unsigned count;
+ };
+ 
++struct adreno8_hfi_ctx {
++	vm_offset_t gmu;
++	vm_offset_t view;       /* uncached alias of 16 KiB HFI buffer */
++	uint32_t seq;
++};
++
++struct adreno8_bcm_db {
++	uint32_t unit;
++	uint16_t width;
++	uint8_t vcd;
++	uint8_t reserved;
++};
++
+ static bool
+ adreno8_range_contains(uint32_t base, uint32_t bytes, uint32_t addr, uint32_t size)
+ {
+@@ -532,7 +559,7 @@ adreno8_hfi_init_ordinary(uint32_t *tbl, uint32_t iova_base)
+ 		h[0] = 1u;
+ 		h[1] = iova_base + (q + 1u) * 0x1000u;
+ 		h[2] = 0xa00u | q;
+-		h[3] = 1024u;
++		h[3] = HFI_QUEUE_DWORDS;
+ 		h[6] = 1u;
+ 		h[7] = 1u;
+ 		h[8] = 1u;
+@@ -676,8 +703,399 @@ adreno8_load_gmu_fw(vm_offset_t gmu, const uint8_t *fw, uint64_t fw_size,
+ 	return segs > 0;
+ }
+ 
++/* ---- Step 8: HFI bidirectional queues + RPMh tables + GX 3D core power-on ---- */
++
++static bool
++adreno8_hfi_q_indices(vm_offset_t hdr, uint32_t *rptr, uint32_t *wptr)
++{
++	*rptr = rd(hdr + 40u);
++	*wptr = rd(hdr + 44u);
++	return rd(hdr) == 1u && rd(hdr + 12u) == HFI_QUEUE_DWORDS &&
++	    *rptr < HFI_QUEUE_DWORDS && *wptr < HFI_QUEUE_DWORDS &&
++	    ((*rptr | *wptr) & 3u) == 0;
++}
++
++static bool
++adreno8_hfi_q_write(struct adreno8_hfi_ctx *ctx, const uint32_t *msg, uint32_t dwords)
++{
++	vm_offset_t hdr = ctx->view + HFI_HEADER_OFF(0u);
++	vm_offset_t qdata = ctx->view + 0x1000u;
++	uint32_t rptr, wptr, space, aligned = (dwords + 3u) & ~3u;
++
++	if (dwords == 0 || dwords > HFI_MAX_DWORDS || !adreno8_hfi_q_indices(hdr, &rptr, &wptr)) {
++		return false;
++	}
++	space = (rptr + HFI_QUEUE_DWORDS - wptr - 1u) % HFI_QUEUE_DWORDS;
++	if (space < aligned) {
++		return false;
++	}
++	for (uint32_t i = 0; i < aligned; i++) {
++		wr(qdata + 4u * wptr, i < dwords ? msg[i] : 0xfafafafau);
++		wptr = (wptr + 1u) % HFI_QUEUE_DWORDS;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(hdr + 44u, wptr);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(ctx->gmu + GMU_HOST2GMU_SET, 1u);
++	return true;
++}
++
++static int
++adreno8_hfi_q_read(struct adreno8_hfi_ctx *ctx, unsigned q, uint32_t *msg)
++{
++	vm_offset_t hdr = ctx->view + HFI_HEADER_OFF(q);
++	vm_offset_t qdata = ctx->view + (q + 1u) * 0x1000u;
++	uint32_t rptr, wptr, dwords, aligned, used;
++
++	if (!adreno8_hfi_q_indices(hdr, &rptr, &wptr)) {
++		return -1;
++	}
++	if (rptr == wptr) {
++		return 0;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	msg[0] = rd(qdata + 4u * rptr);
++	dwords = (msg[0] >> 8) & 0xffu;
++	aligned = (dwords + 3u) & ~3u;
++	used = (wptr + HFI_QUEUE_DWORDS - rptr) % HFI_QUEUE_DWORDS;
++	if (dwords == 0 || aligned > used) {
++		return -1;
++	}
++	for (uint32_t i = 1; i < dwords; i++) {
++		msg[i] = rd(qdata + 4u * ((rptr + i) % HFI_QUEUE_DWORDS));
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(hdr + 40u, (rptr + aligned) % HFI_QUEUE_DWORDS);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return (int)dwords;
++}
++
++static bool
++adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *payload, uint32_t count, const char *what)
++{
++	uint32_t msg[HFI_MAX_DWORDS];
++	uint32_t resp[HFI_MAX_DWORDS];
++	uint64_t t0, ns = 0;
++	uint64_t budget_ns = (id == 10u) ? 5000000000ULL : 1000000000ULL;
++
++	if (id > 0xffu || count >= HFI_MAX_DWORDS || (count != 0 && payload == NULL)) {
++		return false;
++	}
++	ctx->seq = (ctx->seq + 1u) & 0xfffu;
++	msg[0] = (ctx->seq << 20) | ((count + 1u) << 8) | id;
++	for (uint32_t i = 0; i < count; i++) {
++		msg[i + 1u] = payload[i];
++	}
++	if (!adreno8_hfi_q_write(ctx, msg, count + 1u)) {
++		printf("adreno8: step 8: HFI %u (%s) queue write failed\n", id, what);
++		return false;
++	}
++	t0 = mach_absolute_time();
++	for (;;) {
++		uint32_t irq = rd(ctx->gmu + GMU_GMU2HOST_INFO);
++		uint32_t init = rd(ctx->gmu + GMU_FW_INIT_RESULT);
++		wr(ctx->gmu + GMU_GMU2HOST_CLR, irq & 5u);
++		if ((irq & (1u << 15)) || (init & GMU_FW_FAILED)) {
++			printf("adreno8: step 8: GMU fault on HFI %u (%s): irq=%#x init=%#x\n", id, what, irq, init);
++			return false;
++		}
++		for (unsigned q = 2u; q >= 1u; q--) {
++			int w = adreno8_hfi_q_read(ctx, q, resp);
++			if (w < 0) {
++				printf("adreno8: step 8: HFI q%u corrupt on %u (%s)\n", q, id, what);
++				return false;
++			}
++			if (w == 0) {
++				continue;
++			}
++			uint32_t type = (resp[0] >> 16) & 0xfu;
++			uint32_t rid = resp[0] & 0xffu;
++			if (type == 1u && q == 1u && w >= 3 && (resp[1] & ~(1u << 19)) == msg[0]) {
++				if (id == 11u) {
++					if (w < 4 || resp[3] != 0) {
++						printf("adreno8: step 8: HFI 11 (%s) err=%#x\n", what, w >= 4 ? resp[3] : 0xffffffffu);
++						return false;
++					}
++					return true;
++				}
++				if (resp[2] != 0) {
++					printf("adreno8: step 8: HFI %u (%s) failed: err=%#x\n", id, what, resp[2]);
++					return false;
++				}
++				return true;
++			}
++			if (type == 0u && (rid == 100u || rid == 150u)) {
++				printf("adreno8: step 8: HFI fatal %u data=%#x during %s\n", rid, w >= 2 ? resp[1] : 0u, what);
++				return false;
++			}
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (ns >= budget_ns) {
++			printf("adreno8: step 8: HFI %u (%s) timed out\n", id, what);
++			return false;
++		}
++		delay(100);
++	}
++}
++
++static bool
++adreno8_arc_vote(const struct cmd_db_header *db, uint32_t db_sz,
++    const char *pri_n, const char *sec_n, uint32_t level, uint32_t *vote)
++{
++	uint16_t pri[RPMH_MAX_LEVELS], sec[RPMH_MAX_LEVELS];
++	unsigned pc = 0, sc = 0, pindex, sindex = 0;
++
++	if (hakios_cmd_db_levels(db, db_sz, pri_n, pri, RPMH_MAX_LEVELS, &pc) == 0 || pc == 0) {
++		return false;
++	}
++	if (hakios_cmd_db_levels(db, db_sz, sec_n, sec, RPMH_MAX_LEVELS, &sc) == 0 || sc == 0) {
++		if (strcmp(sec_n, "gmxc.lvl") != 0 ||
++		    hakios_cmd_db_levels(db, db_sz, "mx.lvl", sec, RPMH_MAX_LEVELS, &sc) == 0 || sc == 0) {
++			return false;
++		}
++	}
++	for (pindex = 0; pindex < pc; pindex++) {
++		if (pri[pindex] >= level) {
++			break;
++		}
++	}
++	if (pindex == pc) {
++		return false;
++	}
++	for (unsigned j = 0; j < sc; j++) {
++		if (sec[j] >= level) {
++			sindex = j;
++			break;
++		}
++		if (sec[j] != 0) {
++			sindex = j;
++		}
++	}
++	*vote = ((uint32_t)pri[pindex] << 16) | (sindex << 8) | pindex;
++	return true;
++}
++
++static bool
++adreno8_dep_vote(const struct cmd_db_header *db, uint32_t db_sz, uint32_t level, uint32_t *vote)
++{
++	uint16_t mx[RPMH_MAX_LEVELS];
++	unsigned count = 0, j;
++
++	if (level == 0) {
++		*vote = 0xffffffffu;
++		return true;
++	}
++	if (hakios_cmd_db_levels(db, db_sz, "mx.lvl", mx, RPMH_MAX_LEVELS, &count) == 0 || count == 0) {
++		return false;
++	}
++	for (j = 0; j < count; j++) {
++		if (mx[j] >= level) {
++			break;
++		}
++	}
++	if (j == count) {
++		return false;
++	}
++	*vote = 0xffffc000u | (j << 8) | 0xffu;
++	return true;
++}
++
+ static void
+-adreno8_step6_and_7(uint32_t steps)
++adreno8_step8_hfi_and_gx(vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uint64_t hfi_pa, uint32_t steps, bool *retain)
++{
++	const struct hakios_board *b = hakios_board();
++	/* Shared SM8750 OPP table (0 + 10 speeds: 160..832 MHz, identical across all speed bins). */
++	static const uint32_t gx_hz[11] = {
++		0, 160000000, 222000000, 342000000, 389000000, 443000000,
++		525000000, 607000000, 660000000, 734000000, 832000000,
++	};
++	static const uint32_t gx_lvl[11] = {
++		0, 0x32, 0x34, 0x38, 0x3c, 0x40, 0x50, 0x80, 0x90, 0xc0, 0xe0,
++	};
++	static const uint32_t gmu_hz[3] = { 0, 500000000, 650000000 };
++	static const uint32_t gmu_lvl[3] = { 0, 0x40, 0x80 };
++	static const uint32_t bw_kb[ADRENO8_BW_COUNT] = {
++		0, 781250, 2136718, 5285156, 6074218, 6671875,
++		8171875, 10687500, 12449218, 14398437, 16500000, 18597656,
++	};
++	static const struct {
++		const char *name;
++		uint32_t buswidth;
++		bool fixed;
++		uint32_t perfmode;
++		uint32_t perfmode_bw;
++	} bcms[ADRENO8_BCM_COUNT] = {
++		{ "SH0", 16, false, 0, 0 },
++		{ "MC0",  4, false, 0, 0 },
++		{ "ACV",  0, true,  1u << 2, 10687500 },
++	};
++	struct adreno8_hfi_ctx ctx = { .gmu = gmu, .view = 0, .seq = 0 };
++	vm_offset_t cmd_db_va = 0;
++	const struct cmd_db_header *db;
++	uint32_t db_sz = b->rpmh.cmd_db_size;
++	uint32_t tbl[64], bw[159];
++	uint32_t bw_votes[ADRENO8_BW_COUNT][ADRENO8_BCM_COUNT];
++	uint32_t ddr_addr[ADRENO8_BCM_COUNT];
++	struct adreno8_bcm_db aux[ADRENO8_BCM_COUNT];
++	bool gx_up = false;
++
++	if (b->rpmh.cmd_db == 0 || db_sz == 0) {
++		printf("adreno8: step 8: missing cmd-db\n");
++		return;
++	}
++	ctx.view = ml_io_map_wcomb(hfi_pa, GMU_HFI_SIZE);
++	cmd_db_va = ml_io_map_wcomb(b->rpmh.cmd_db, db_sz);
++	if (ctx.view == 0 || cmd_db_va == 0) {
++		printf("adreno8: step 8: cannot map HFI view or cmd-db\n");
++		goto out;
++	}
++	db = (const struct cmd_db_header *)cmd_db_va;
++	if (!hakios_cmd_db_valid(db)) {
++		printf("adreno8: step 8: invalid cmd-db\n");
++		goto out;
++	}
++
++	/* 8a: Bring up HFI queues. */
++	wr(gmu + GMU_GMU2HOST_CLR, ~0u);
++	wr(gmu + GMU_GMU2HOST_MASK, ~0u);
++	wr(gmu + GMU_HFI_CTRL_INIT, 1u);
++	if (!adreno8_wait_reg(gmu, GMU_HFI_CTRL_STATUS, 1u, 1u, 500u)) {
++		printf("adreno8: step 8: HFI queues timed out (status=%#x)\n", rd(gmu + GMU_HFI_CTRL_STATUS));
++		goto out;
++	}
++	uint32_t hfi_ver = rd(gmu + GMU_DTCM_VERSIONS + 16u);
++	printf("adreno8: step 8: HFI queues UP (hfi_ver=%#x)\n", hfi_ver);
++	if ((hfi_ver >> 28) != 2u || hfi_ver < 0x20060001u) {
++		printf("adreno8: step 8: unsupported HFI version %#x\n", hfi_ver);
++		goto out;
++	}
++	if (steps == 80u) {
++		goto out;
++	}
++
++	/* 8b: Build & send HFI Perf Table (msg 15). */
++	uint32_t at = 0;
++	tbl[at++] = 0u;         /* v0 */
++	tbl[at++] = 1u;         /* HFI_TABLE_GPU_PERF */
++	tbl[at++] = 11u;
++	tbl[at++] = 3u;
++	for (unsigned i = 0; i < 11u; i++) {
++		uint32_t v = 0, dep = 0;
++		if (!adreno8_arc_vote(db, db_sz, "gfx.lvl", "gmxc.lvl", gx_lvl[i], &v) ||
++		    !adreno8_dep_vote(db, db_sz, gx_lvl[i], &dep)) {
++			printf("adreno8: step 8: GX ARC vote failed at idx %u\n", i);
++			goto out;
++		}
++		tbl[at++] = v;
++		tbl[at++] = dep;
++		tbl[at++] = gx_hz[i] / 1000u;
++	}
++	tbl[at++] = 3u;
++	tbl[at++] = 2u;
++	for (unsigned i = 0; i < 3u; i++) {
++		uint32_t v = 0;
++		if (!adreno8_arc_vote(db, db_sz, "cx.lvl", "mx.lvl", gmu_lvl[i], &v)) {
++			printf("adreno8: step 8: CX ARC vote failed at idx %u\n", i);
++			goto out;
++		}
++		tbl[at++] = v;
++		tbl[at++] = gmu_hz[i] / 1000u;
++	}
++	if (!adreno8_hfi_send(&ctx, 15u, tbl, at, "perf table")) {
++		goto out;
++	}
++	printf("adreno8: step 8: HFI perf table (%uw) ACKed\n", at);
++	if (steps == 81u) {
++		goto out;
++	}
++
++	/* 8c: Build & send HFI Bandwidth Table (msg 3). */
++	for (unsigned i = 0; i < ADRENO8_BCM_COUNT; i++) {
++		unsigned slave = 0, len = 0;
++		const struct cmd_db_entry *e = hakios_cmd_db_find(db, db_sz, bcms[i].name, CMD_DB_ANY, &slave);
++		const uint8_t *raw = (e != NULL) ? hakios_cmd_db_data(db, db_sz, slave, e, &len) : NULL;
++		if (e == NULL || raw == NULL || len < sizeof(struct adreno8_bcm_db)) {
++			printf("adreno8: step 8: missing BCM %s in cmd-db\n", bcms[i].name);
++			goto out;
++		}
++		ddr_addr[i] = e->address;
++		memcpy(&aux[i], raw, sizeof(aux[i]));
++	}
++	for (unsigned bi = 0; bi < ADRENO8_BW_COUNT; bi++) {
++		uint32_t kb = bw_kb[bi];
++		for (unsigned i = 0; i < ADRENO8_BCM_COUNT; i++) {
++			bool commit = (i == ADRENO8_BCM_COUNT - 1u) || (aux[i].vcd != aux[i + 1u].vcd);
++			if (kb == 0) {
++				bw_votes[bi][i] = BCM_TCS_CMD(commit, false, 0u, 0u);
++			} else if (bcms[i].fixed) {
++				uint32_t v = (kb >= bcms[i].perfmode_bw) ? bcms[i].perfmode : 0u;
++				bw_votes[bi][i] = BCM_TCS_CMD(commit, true, 0u, v);
++			} else {
++				uint64_t peak = ((uint64_t)kb * aux[i].width / bcms[i].buswidth) * 1000ULL / aux[i].unit;
++				uint32_t v = (peak < 1ULL) ? 1u : (peak > 0x3fffULL ? 0x3fffu : (uint32_t)peak);
++				bw_votes[bi][i] = BCM_TCS_CMD(commit, true, 0u, v);
++			}
++		}
++	}
++	uint32_t cn0 = hakios_cmd_db_address(db, db_sz, "CN0");
++	if (cn0 == 0) {
++		printf("adreno8: step 8: missing CN0 in cmd-db\n");
++		goto out;
++	}
++	memset(bw, 0, sizeof(bw));
++	bw[0] = ADRENO8_BW_COUNT;
++	bw[1] = 1u;
++	bw[2] = ADRENO8_BCM_COUNT;
++	bw[3] = 1u;
++	for (unsigned j = 0; j < ADRENO8_BCM_COUNT; j++) {
++		if (bw_votes[0][j] & (1u << 30)) {
++			bw[4] |= (1u << j);
++		}
++	}
++	bw[5] = cn0;
++	bw[11] = BCM_TCS_CMD(true, false, 0u, 0u);
++	bw[17] = BCM_TCS_CMD(true, true, 0u, 1u);
++	for (unsigned j = 0; j < ADRENO8_BCM_COUNT; j++) {
++		bw[23u + j] = ddr_addr[j];
++	}
++	for (unsigned bi = 0; bi < ADRENO8_BW_COUNT; bi++) {
++		for (unsigned j = 0; j < ADRENO8_BCM_COUNT; j++) {
++			bw[31u + bi * 8u + j] = bw_votes[bi][j];
++		}
++	}
++	if (!adreno8_hfi_send(&ctx, 3u, bw, 159u, "bw table")) {
++		goto out;
++	}
++	printf("adreno8: step 8: HFI bw table (159w) ACKed\n");
++	if (steps != 9u && steps < 83u) {
++		goto out;
++	}
++
++	/* Step 9: Ordinary HFI START + minimum DCVS vote (160 MHz, DDR idx 2) -> power on GX 3D core!
++	 * Once START/DCVS votes RPMh, CX/GMU/SMMU must be retained (no CX GDSC collapse; host cold reset). */
++	*retain = true;
++	const uint32_t ifpc[3] = { 9u, 0u, 0u };
++	const uint32_t handle = 0u;
++	const uint32_t dcvs_on[3] = { 1u, 1u, 2u };
++	if (!adreno8_hfi_send(&ctx, 11u, ifpc, 3u, "disable IFPC") ||
++	    !adreno8_hfi_send(&ctx, 14u, &handle, 1u, "core fw start") ||
++	    !adreno8_hfi_send(&ctx, 10u, NULL, 0u, "HFI START") ||
++	    !adreno8_hfi_send(&ctx, 30u, dcvs_on, 3u, "DCVS 160MHz")) {
++		goto out;
++	}
++	uint32_t pwr = rd(gmu + GMU_PWR_CLK_STATUS);
++	uint32_t rpmh = rd(gmu + GMU_RPMH_POWER_STATE);
++	gx_up = ((pwr & 3u) == 0);
++	printf("adreno8: step 9: GX 3D CORE %s! pwr_clk=%#x rpmh_pwr=%#x fsr=%#x (retaining active)\n",
++	    gx_up ? "POWERED ON" : "NOT UP", pwr, rpmh, rd(smmu + cb_off + SMMU_CB_FSR));
++
++out:
++	/* Do not ml_io_unmap ml_io_map_wcomb aliases (matches k90-port/adreno8.c:338). */
++	return;
++}
++
++static void
++adreno8_step6_and_7(uint32_t steps, bool *retain)
+ {
+ 	const struct hakios_board *b = hakios_board();
+ 	struct adreno8_pt_pool pt;
+@@ -761,6 +1179,7 @@ adreno8_step6_and_7(uint32_t steps)
+ 		printf("adreno8: step 6: alloc/map failed for GMU log/HFI\n");
+ 		goto cleanup;
+ 	}
++	uint64_t hfi_pa = kvtophys(blks[blk_count - 1u].va);
+ 	adreno8_hfi_init_ordinary((uint32_t *)blks[blk_count - 1u].va, GMU_VA_HFI);
+ 	for (unsigned i = 0; i < pt.count; i++) {
+ 		adreno8_flush_mem(pt.va[i], PAGE_SIZE);
+@@ -863,6 +1282,9 @@ adreno8_step6_and_7(uint32_t steps)
+ 	if (started) {
+ 		printf("adreno8: step 7: GMU CM3 STARTED! fw_init=%#x ao_dt=%u log_w=%u ver=%#x/%#x/%#x fsr=%#x\n",
+ 		    init_res, ao_delta, rd(gmu + GMU_GENERAL_9) & 0xffffu, ver_core, ver_pwr, ver_hfi, cb_fsr);
++		if (steps >= 8) {
++			adreno8_step8_hfi_and_gx(gmu, smmu, cb_off, hfi_pa, steps, retain);
++		}
+ 	} else {
+ 		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
+ 		    init_res, ao_delta, rd(gmu + GMU_HFI_CTRL_STATUS),
+@@ -870,6 +1292,9 @@ adreno8_step6_and_7(uint32_t steps)
+ 	}
+ 
+ cleanup:
++	if (*retain) {
++		return;
++	}
+ 	if (gmu_started) {
+ 		wr(gmu + GMU_AO_INTERRUPT_MASK, ~0u);
+ 		wr(gmu + GMU_GMU2HOST_MASK, ~0u);
+@@ -915,6 +1340,7 @@ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ 	uint32_t saved_gdscr = rd(gpucc + GPUCC_CX_GDSCR);
+ 	bool cx_changed = false;
+ 	bool clocks_ok = true;
++	bool retain = false;
+ 
+ 	if (!adreno8_cx_is_on(gpucc)) {
+ 		if (saved_gdscr & GDSC_HW_CONTROL) {
+@@ -959,11 +1385,15 @@ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ 			adreno8_step5_gmu_memory();
+ 		}
+ 		if (steps >= 6) {
+-			adreno8_step6_and_7(steps);
++			adreno8_step6_and_7(steps, &retain);
+ 		}
+ 	}
+ 
+ rollback:
++	if (retain) {
++		printf("adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=%#x)\n", rd(gpucc + GPUCC_CX_GDSCR));
++		return;
++	}
+ 	for (unsigned i = enabled_count; i > 0; i--) {
+ 		wr(gpucc + clks[i - 1].off, saved_cbcr[i - 1]);
+ 	}
+@@ -982,7 +1412,7 @@ hakios_adreno8_init(void)
+ 	uint32_t steps = 0;
+ 	vm_offset_t gpucc;
+ 
+-	/* boot-arg adreno8=N: 1-2 read-only; 3 CX+clocks; 4 +SMMU/GMU; 5 +TCM/fw; 6 +CB2/load; 7 +CM3 boot (with rollback). */
++	/* boot-arg adreno8=N: 1-2 ro; 3 CX+clk; 4 +SMMU/GMU; 5 +TCM/fw; 6 +CB2/load; 7 +CM3; 8 +HFI/GX (with rollback). */
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
+-- 
+2.43.0
+

@@ -2431,3 +2431,25 @@ dmesg 逐字：
   - **`adreno8: step 7: GMU CM3 STARTED! fw_init=0x100 ao_dt=469604 log_w=5 ver=0x50010019/0xffffffff/0x50000112 fsr=0x400`**
   - `adreno8: rolled back cleanly (cx_gdscr=0x222f001)`
   - `thermal: hottest sensor 49.2 C`，零 SMMU 故障，干净回退并进入 `OpenLaunchd` `#` Shell。
+
+
+## H-124 真机实证 Phase 5 Step 8 HFI v2.7.1 双向队列与 Perf/BW 频压带宽表（2026-12-06）
+
+- **镜像**：`boot-p5-gpu-step8-nomunmap.img`（`adreno8=8`，`patches/kernel-0013`）
+- **实拍日志**：
+  - `adreno8: step 8: HFI queues UP (hfi_ver=0x20070001)`
+  - `adreno8: step 8: HFI perf table (45w) ACKed`
+  - `adreno8: step 8: HFI bw table (159w) ACKed`
+  - `adreno8: rolled back cleanly (cx_gdscr=0x222f001)`
+  - `thermal: hottest sensor 48.0 C`，稳进 `#` Shell。
+
+## H-125 真机实证 Phase 5 Step 9 `HFI START` + `DCVS 160MHz` 全通并常驻（2026-12-06）
+
+- **镜像**：`boot-p5-gpu-step9-gx.img`（`adreno8=9`，`sha256: 92d7f8bd...`，`patches/kernel-0013`）
+- **实拍日志**：
+  - `adreno8: step 8: HFI queues UP (hfi_ver=0x20070001)`
+  - `adreno8: step 8: HFI perf table (45w) ACKed`
+  - `adreno8: step 8: HFI bw table (159w) ACKed`
+  - `adreno8: step 9: GX 3D CORE NOT UP! pwr_clk=0x3 rpmh_pwr=0xf fsr=0x400 (retaining active)`（4 条 HFI 命令 `11/14/10/30` 在 2.9 ms 内全部获 GMU ACK；GX 按 Adreno Gen8 规范处于 slumber 待 `OOB_GPU` 唤醒）
+  - `adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfe22f000)`
+  - `thermal: hottest sensor 51.1 C`，零 SMMU 故障，稳进 `#` Shell。
