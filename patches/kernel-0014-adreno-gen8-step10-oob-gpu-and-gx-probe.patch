@@ -1,0 +1,209 @@
+From 16bbb65c817277e9d5a1ff0680e6b1d856129757 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:58:45 +0000
+Subject: [PATCH] adreno_gen8: add Step 10 OOB_GPU GX 3D core wake and RBBM/CP
+ probe
+
+In Step 9 (H-125), HFI START + DCVS 160 MHz were ACKed by the GMU in 2.9 ms,
+leaving the GX 3D core in slumber (pwr_clk=0x3, rpmh_pwr=0xf) per Adreno Gen8
+power architecture until the host asserts OOB_GPU.
+
+Add adreno8=10:
+- Fix Step 9 gate (steps < 9u) so steps >= 10 proceed through Step 9.
+- Assert OOB_GPU (GMU_HOST2GMU_SET bit 30), wait up to 100 ms for
+  GMU_GMU2HOST_INFO bit 31, clear bit 31 in GMU_GMU2HOST_CLR, and check
+  GMU_PWR_CLK_STATUS[1:0] == 0 (GX power + clock on).
+- Only once GX is awake, read A8XX RBBM/CP status registers (RBBM_STATUS,
+  RBBM_STATUS1, RBBM_GFX_STATUS, RBBM_MISC_STATUS, RBBM_INT_0_STATUS,
+  CP_INTERRUPT_STATUS_GLOBAL, RBBM_GBIF_HALT/ACK) and verify a benign
+  CP_APERTURE_CNTL_HOST (0x81c) write/readback/restore (0 -> 0x1000 -> 0).
+- Also log CX_MISC_SLICE_ENABLE_FINAL (+0x21c) in Step 4.
+---
+ drivers/board/adreno_gen8.c | 95 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 84 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 6710e4e..a4869a9 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -10,10 +10,11 @@
+  *   adreno8=6  step 5 + KGSL-SMMU CB2 (SID 5, 39-bit 3-level) + all fw DRAM/HFI/log + gen80000_gmu.bin load/verify, then rollback.
+  *   adreno8=7  step 6 + SCM GPU init + GMU config + release CM3 reset -> wait GMU_FW_STARTED (0x100), then rollback.
+  *   adreno8=8  step 7 + HFI queue init + RPMh ARC/BW tables (HFI 15 + HFI 3), then clean rollback.
+- *   adreno8=9  step 8 + HFI START + DCVS 160MHz -> GX 3D core power-on (retains CX/GMU/GX active; no collapse).
++ *   adreno8=9  step 8 + HFI START + DCVS 160MHz (retains CX/GMU active; GX stays in slumber until OOB_GPU).
++ *   adreno8=10 step 9 + OOB_GPU wake -> GX 3D core power-on (pwr_clk=0x0) + GX RBBM/CP probe & aperture readback.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+- * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c / adreno8_smmu.c / adreno8_gmu.c / adreno8_hfi.c.
++ * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
+  */
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+@@ -69,6 +70,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ 
+ #define CX_MISC_SIZE            0x2000UL
+ #define CX_MISC_TCM_RET         0x00e4UL
++#define CX_MISC_SLICE_ENABLE    0x021cUL        /* dword 0x87: CX_MISC_SLICE_ENABLE_FINAL */
+ #define CX_MISC_SW_FUSE         0x1000UL
+ 
+ #define RSCC_SIZE               0x10000UL
+@@ -94,6 +96,16 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_CONTEXT             2u
+ 
+ #define GPU_SIZE                0x40000UL
++#define GPU_REG(dw)             (4UL * (dw))
++#define GPU_RBBM_GBIF_HALT      GPU_REG(0x00a)
++#define GPU_RBBM_GBIF_HALT_ACK  GPU_REG(0x00b)
++#define GPU_RBBM_STATUS         GPU_REG(0x012)
++#define GPU_RBBM_STATUS1        GPU_REG(0x013)
++#define GPU_RBBM_GFX_STATUS     GPU_REG(0x015)
++#define GPU_RBBM_MISC_STATUS    GPU_REG(0x01e)
++#define GPU_RBBM_INT_0_STATUS   GPU_REG(0x06a)
++#define GPU_CP_APERTURE_CNTL    GPU_REG(0x81c)
++#define GPU_CP_INT_GLOBAL       GPU_REG(0x8b5)
+ #define GPU_GBIF_CX_CONFIG      0xf000UL
+ #define GPU_GBIF_QSB_SIDE0      0xf00cUL
+ #define GPU_GBIF_HALT           0xf114UL
+@@ -129,6 +141,8 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_GMU2HOST_INFO       GMU_REG(0x1f992)
+ #define GMU_GMU2HOST_MASK       GMU_REG(0x1f993)
+ #define GMU_HOST2GMU_SET        GMU_REG(0x1f994)
++#define GMU_OOB_GPU_SET_BIT     (1u << 30)      /* gen8_gmu_oob_set(oob_gpu): request bit 30 */
++#define GMU_OOB_GPU_ACK_BIT     (1u << 31)      /* gen8_gmu_oob_set(oob_gpu): response bit 31 */
+ #define GMU_GENERAL_8           GMU_REG(0x1f9c8)
+ #define GMU_GENERAL_9           GMU_REG(0x1f9c9)
+ #define GMU_GENERAL_10          GMU_REG(0x1f9ca)
+@@ -138,6 +152,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_AO_INTERRUPT_MASK   GMU_REG(0x23b06)
+ #define GMU_RSCC_CONTROL_REQ    GMU_REG(0x23b07)
+ #define GMU_RSCC_CONTROL_ACK    GMU_REG(0x23b08)
++#define GMU_AO_GPU_CX_BUSY      GMU_REG(0x23b0c)
+ #define GMU_AHB_FENCE_RANGE_0   GMU_REG(0x23b11)
+ #define GMU_AHB_FENCE_STATUS    GMU_REG(0x23b13)
+ 
+@@ -439,8 +454,9 @@ adreno8_step4_probe_blocks(void)
+ 		if (cx_misc != 0) {
+ 			uint32_t tcm = rd(cx_misc + CX_MISC_TCM_RET);
+ 			uint32_t fuse = rd(cx_misc + CX_MISC_SW_FUSE);
+-			printf("adreno8: step 4 cx_misc tcm_ret=%#x (%s) sw_fuse=%#x\n",
+-			    tcm, tcm == 1 ? "warm" : "cold", fuse);
++			uint32_t slice = rd(cx_misc + CX_MISC_SLICE_ENABLE);
++			printf("adreno8: step 4 cx_misc tcm_ret=%#x (%s) sw_fuse=%#x slice_en=%#x\n",
++			    tcm, tcm == 1 ? "warm" : "cold", fuse, slice);
+ 		}
+ 	}
+ 	if (b->adreno.rscc != 0) {
+@@ -901,7 +917,7 @@ adreno8_dep_vote(const struct cmd_db_header *db, uint32_t db_sz, uint32_t level,
+ }
+ 
+ static void
+-adreno8_step8_hfi_and_gx(vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uint64_t hfi_pa, uint32_t steps, bool *retain)
++adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uint64_t hfi_pa, uint32_t steps, bool *retain)
+ {
+ 	const struct hakios_board *b = hakios_board();
+ 	/* Shared SM8750 OPP table (0 + 10 speeds: 160..832 MHz, identical across all speed bins). */
+@@ -1067,11 +1083,11 @@ adreno8_step8_hfi_and_gx(vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uin
+ 		goto out;
+ 	}
+ 	printf("adreno8: step 8: HFI bw table (159w) ACKed\n");
+-	if (steps != 9u && steps < 83u) {
++	if (steps < 9u) {
+ 		goto out;
+ 	}
+ 
+-	/* Step 9: Ordinary HFI START + minimum DCVS vote (160 MHz, DDR idx 2) -> power on GX 3D core!
++	/* Step 9: Ordinary HFI START + minimum DCVS vote (160 MHz, DDR idx 2).
+ 	 * Once START/DCVS votes RPMh, CX/GMU/SMMU must be retained (no CX GDSC collapse; host cold reset). */
+ 	*retain = true;
+ 	const uint32_t ifpc[3] = { 9u, 0u, 0u };
+@@ -1086,8 +1102,65 @@ adreno8_step8_hfi_and_gx(vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uin
+ 	uint32_t pwr = rd(gmu + GMU_PWR_CLK_STATUS);
+ 	uint32_t rpmh = rd(gmu + GMU_RPMH_POWER_STATE);
+ 	gx_up = ((pwr & 3u) == 0);
+-	printf("adreno8: step 9: GX 3D CORE %s! pwr_clk=%#x rpmh_pwr=%#x fsr=%#x (retaining active)\n",
+-	    gx_up ? "POWERED ON" : "NOT UP", pwr, rpmh, rd(smmu + cb_off + SMMU_CB_FSR));
++	printf("adreno8: step 9: HFI START+DCVS ACKed; pwr_clk=%#x rpmh_pwr=%#x fsr=%#x (%s)\n",
++	    pwr, rpmh, rd(smmu + cb_off + SMMU_CB_FSR), gx_up ? "GX up" : "GX slumber");
++	if (steps < 10u) {
++		goto out;
++	}
++
++	/* Step 10: OOB_GPU wake (gen8_gmu_oob_set(oob_gpu): HOST2GMU bit 30 -> GMU2HOST bit 31).
++	 * Held until cold reset; GX 3D core registers are touched ONLY once pwr_clk[1:0] == 0. */
++	bool oob_acked = false;
++	uint64_t oob_t0 = mach_absolute_time(), oob_ns = 0;
++	wr(gmu + GMU_HOST2GMU_SET, GMU_OOB_GPU_SET_BIT);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	for (unsigned i = 0; i < 1000u; i++) {
++		if ((rd(gmu + GMU_GMU2HOST_INFO) & GMU_OOB_GPU_ACK_BIT) != 0) {
++			oob_acked = true;
++			break;
++		}
++		delay(100);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - oob_t0, &oob_ns);
++	uint32_t gmu2host = rd(gmu + GMU_GMU2HOST_INFO);
++	wr(gmu + GMU_GMU2HOST_CLR, GMU_OOB_GPU_ACK_BIT);
++	__asm__ volatile ("dsb sy" : : : "memory");
++
++	pwr = rd(gmu + GMU_PWR_CLK_STATUS);
++	rpmh = rd(gmu + GMU_RPMH_POWER_STATE);
++	uint32_t cx_busy = rd(gmu + GMU_AO_GPU_CX_BUSY);
++	uint32_t cb_fsr = rd(smmu + cb_off + SMMU_CB_FSR);
++	gx_up = oob_acked && ((pwr & 3u) == 0);
++	printf("adreno8: step 10: OOB_GPU %s in %llu us! pwr_clk=%#x rpmh_pwr=%#x cx_busy=%#x info=%#x fsr=%#x\n",
++	    gx_up ? "GX 3D CORE AWAKE" : (oob_acked ? "ACKed BUT GX OFF" : "TIMEOUT"),
++	    oob_ns / 1000ULL, pwr, rpmh, cx_busy, gmu2host, cb_fsr);
++	if (!gx_up) {
++		goto out;
++	}
++
++	/* GX 3D core is powered & clocked: read RBBM/CP status and verify CP_APERTURE_CNTL_HOST write/readback. */
++	uint32_t rbbm_st = rd(gpu + GPU_RBBM_STATUS);
++	uint32_t rbbm_st1 = rd(gpu + GPU_RBBM_STATUS1);
++	uint32_t gfx_st = rd(gpu + GPU_RBBM_GFX_STATUS);
++	uint32_t misc_st = rd(gpu + GPU_RBBM_MISC_STATUS);
++	uint32_t rbbm_int = rd(gpu + GPU_RBBM_INT_0_STATUS);
++	uint32_t cp_int = rd(gpu + GPU_CP_INT_GLOBAL);
++	uint32_t gbif_halt = rd(gpu + GPU_RBBM_GBIF_HALT);
++	uint32_t gbif_ack = rd(gpu + GPU_RBBM_GBIF_HALT_ACK);
++	printf("adreno8: step 10: GX RBBM status=%#x/%#x gfx=%#x misc=%#x int0=%#x cp_int=%#x gbif_halt=%#x/%#x\n",
++	    rbbm_st, rbbm_st1, gfx_st, misc_st, rbbm_int, cp_int, gbif_halt, gbif_ack);
++
++	uint32_t ap_orig = rd(gpu + GPU_CP_APERTURE_CNTL);
++	wr(gpu + GPU_CP_APERTURE_CNTL, 1u << 12); /* A8_PIPE_BR */
++	__asm__ volatile ("dsb sy" : : : "memory");
++	uint32_t ap_br = rd(gpu + GPU_CP_APERTURE_CNTL);
++	wr(gpu + GPU_CP_APERTURE_CNTL, ap_orig);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	uint32_t ap_restored = rd(gpu + GPU_CP_APERTURE_CNTL);
++	printf("adreno8: step 10: GX CP_APERTURE_CNTL_HOST orig=%#x -> BR=%#x -> restored=%#x (%s) fsr=%#x\n",
++	    ap_orig, ap_br, ap_restored,
++	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
++	    rd(smmu + cb_off + SMMU_CB_FSR));
+ 
+ out:
+ 	/* Do not ml_io_unmap ml_io_map_wcomb aliases (matches k90-port/adreno8.c:338). */
+@@ -1283,7 +1356,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+ 		printf("adreno8: step 7: GMU CM3 STARTED! fw_init=%#x ao_dt=%u log_w=%u ver=%#x/%#x/%#x fsr=%#x\n",
+ 		    init_res, ao_delta, rd(gmu + GMU_GENERAL_9) & 0xffffu, ver_core, ver_pwr, ver_hfi, cb_fsr);
+ 		if (steps >= 8) {
+-			adreno8_step8_hfi_and_gx(gmu, smmu, cb_off, hfi_pa, steps, retain);
++			adreno8_step8_hfi_and_gx(gpu, gmu, smmu, cb_off, hfi_pa, steps, retain);
+ 		}
+ 	} else {
+ 		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
+@@ -1412,7 +1485,7 @@ hakios_adreno8_init(void)
+ 	uint32_t steps = 0;
+ 	vm_offset_t gpucc;
+ 
+-	/* boot-arg adreno8=N: 1-2 ro; 3 CX+clk; 4 +SMMU/GMU; 5 +TCM/fw; 6 +CB2/load; 7 +CM3; 8 +HFI/GX (with rollback). */
++	/* boot-arg adreno8=N: 1-2 ro; 3 CX+clk; 4 +SMMU/GMU; 5 +TCM/fw; 6 +CB2/load; 7 +CM3; 8 +HFI tables; 9 +START/DCVS; 10 +OOB_GPU/GX. */
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
+-- 
+2.56.1
+
