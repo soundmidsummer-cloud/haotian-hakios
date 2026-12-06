@@ -1,16 +1,16 @@
-From 76927aa2b8537699c086bd1b0c50ff0c809cc836 Mon Sep 17 00:00:00 2001
+From 5673a9191fc7c50f8aa8510425bd4e8fd19de75e Mon Sep 17 00:00:00 2001
 From: soundmidsummer-cloud
  <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 03:19:36 +0000
+Date: Sun, 6 Dec 2026 03:34:21 +0000
 Subject: [PATCH] adreno8: step 12 TrustZone PAS 13 zap (0x9b09a000) +
  CP_SET_PROTECTED_MODE(0) + post-ZAP write
 
 ---
- drivers/board/adreno_gen8.c | 224 +++++++++++++++++++++++++++++++++++-
- 1 file changed, 222 insertions(+), 2 deletions(-)
+ drivers/board/adreno_gen8.c | 263 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 261 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 586b986..fb044df 100644
+index 586b986..84a64d6 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -13,6 +13,7 @@
@@ -21,7 +21,7 @@ index 586b986..fb044df 100644
   *
   * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
   * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
-@@ -1357,8 +1358,182 @@ adreno8_step11_wait_ring(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uin
+@@ -1357,8 +1358,221 @@ adreno8_step11_wait_ring(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uin
  	return false;
  }
  
@@ -142,6 +142,46 @@ index 586b986..fb044df 100644
 +	return true;
 +}
 +
+ static void
+-adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages)
++adreno8_zap_write(vm_offset_t to, const uint8_t *from, size_t size)
++{
++	while (size > 0 && (to & 3UL) != 0) {
++		*(volatile uint8_t *)to++ = *from++;
++		size--;
++	}
++	while (size >= 4u) {
++		uint32_t w;
++		memcpy(&w, from, sizeof(w));
++		*(volatile uint32_t *)to = w;
++		to += 4UL;
++		from += 4u;
++		size -= 4u;
++	}
++	while (size > 0) {
++		*(volatile uint8_t *)to++ = *from++;
++		size--;
++	}
++}
++
++static void
++adreno8_zap_zero(vm_offset_t to, size_t size)
++{
++	while (size > 0 && (to & 3UL) != 0) {
++		*(volatile uint8_t *)to++ = 0u;
++		size--;
++	}
++	while (size >= 4u) {
++		*(volatile uint32_t *)to = 0u;
++		to += 4UL;
++		size -= 4u;
++	}
++	while (size > 0) {
++		*(volatile uint8_t *)to++ = 0u;
++		size--;
++	}
++}
++
 +static bool
 +adreno8_step12_zap_authenticate(void)
 +{
@@ -165,16 +205,16 @@ index 586b986..fb044df 100644
 +		printf("adreno8: step 12: zap metadata PA %#llx not contiguous 4K\n", meta_pa);
 +		return false;
 +	}
++	/* Write metadata to normal cacheable DRAM and clean to PoC (avoids unaligned memcpy on wcomb/device). */
++	memcpy((void *)zap_meta_page, data, img.header_size);
++	memcpy((void *)(zap_meta_page + img.header_size), data + img.hash_offset, img.hash_size);
 +	adreno8_flush_mem(zap_meta_page, PAGE_SIZE);
-+	vm_offset_t meta_view = ml_io_map_wcomb(meta_pa, ADRENO8_ZAP_METADATA_MAX);
++
 +	vm_offset_t target = ml_io_map_wcomb(ADRENO8_ZAP_BASE, img.memory_size);
-+	if (meta_view == 0 || target == 0) {
-+		printf("adreno8: step 12: cannot map zap metadata or target %#llx\n", ADRENO8_ZAP_BASE);
++	if (target == 0) {
++		printf("adreno8: step 12: cannot map zap target %#llx\n", ADRENO8_ZAP_BASE);
 +		return false;
 +	}
-+	memcpy((void *)meta_view, data, img.header_size);
-+	memcpy((void *)(meta_view + img.header_size), data + img.hash_offset, img.hash_size);
-+	__asm__ volatile ("dsb sy" : : : "memory");
 +
 +	uint64_t t0 = mach_absolute_time(), ns = 0;
 +	if (!adreno8_zap_pas(SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, meta_pa, 0ULL, "INIT_IMAGE") ||
@@ -184,9 +224,9 @@ index 586b986..fb044df 100644
 +	for (unsigned i = 0; i < img.count; i++) {
 +		const struct adreno8_zap_seg *seg = &img.segments[i];
 +		vm_offset_t dst = target + (seg->address - img.minimum);
-+		memcpy((void *)dst, data + seg->file_offset, seg->file_size);
++		adreno8_zap_write(dst, data + seg->file_offset, seg->file_size);
 +		if (seg->memory_size > seg->file_size) {
-+			memset((void *)(dst + seg->file_size), 0, seg->memory_size - seg->file_size);
++			adreno8_zap_zero(dst + seg->file_size, seg->memory_size - seg->file_size);
 +		}
 +	}
 +	__asm__ volatile ("dsb sy" : : : "memory");
@@ -199,13 +239,12 @@ index 586b986..fb044df 100644
 +	return true;
 +}
 +
- static void
--adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages)
++static void
 +adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages, uint32_t steps)
  {
  	static struct adreno8_pt_pool gpu_pt;
  	uint64_t sqe_sz = 0, aqe_sz = 0, l0_pa = 0;
-@@ -1632,6 +1807,51 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+@@ -1632,6 +1846,51 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
  	    wr_us, got, magic, (got == magic) ? "PASSED" : "MISMATCH",
  	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
  	    rd(smmu + cb0_off + SMMU_CB_FSR));
@@ -257,7 +296,7 @@ index 586b986..fb044df 100644
  }
  
  static void
-@@ -1881,7 +2101,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+@@ -1881,7 +2140,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
  	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
  	    rd(smmu + cb_off + SMMU_CB_FSR));
  	if (steps >= 11u && ap_br == (1u << 12) && ap_restored == ap_orig) {
