@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 27 补丁、`xnu-opencore@4a434f8` + 6 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 27 补丁、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -42,7 +42,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（27 内核 + 6 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–5 全部真机闭环补丁（`kernel-0001..0027`、`opencore-0001..0006`） |
+| 顺序补丁栈（27 内核 + 7 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–5 全部真机闭环补丁（`kernel-0001..0027`、`opencore-0001..0007`） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
