@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:36:28 +0000
+Subject: [PATCH] ufs: add Stage 3 JEDEC UFS-PowerDown wake (RPMh rails +
+ UFS_RESET + DME_LINKSTARTUP + fDeviceInit)
+
+---
+ drivers/board/ufs.c | 379 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 340 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 7c88d86..c259bcb 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -60,6 +60,11 @@
+ #include "cache.h"
+ #include "mmio.h"
+ #include "smmu.h"
++#include "cmd_db.h"
++static inline void ufs_rpmh_sleep_us(uint32_t us) { delay(us); }
++#define sleep_us ufs_rpmh_sleep_us
++#include "rpmh.h"
++#undef sleep_us
+ #include "ufshc.h"
+ 
+ #include "board.h"             /* storage { }: the one partition a write may reach */
+@@ -1968,7 +1973,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+     uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
+ {
+ 	uint8_t op = cdb[0];
+-	if (op != 0x00u && op != 0x12u && op != 0x25u && op != 0x28u) {
++	if (op != 0x00u && op != 0x03u && op != 0x12u && op != 0x25u && op != 0x28u) {
+ 		return -1;
+ 	}
+ 	if (data_len > 4096u || (data_len & 3u) != 0) {
+@@ -2260,8 +2265,288 @@ ufs_probe_ssu_active(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, ui
+ 	return (ocs == 0u && st == 0u) ? 0 : -6;
+ }
+ 
++
++static uint32_t
++ufs_probe_uic_cmd(vm_offset_t hc, uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t *out_us)
++{
++	for (unsigned w = 0; w < 10000u; w += 10u) {
++		if ((rd(hc + 0x30u) & (1u << 3)) != 0) {
++			break;
++		}
++		delay(10);
++	}
++	wr(hc + 0x20u, 1u << 10); /* clear UCCS */
++	wr(hc + 0x94u, arg1);
++	wr(hc + 0x98u, arg2);
++	wr(hc + 0x9cu, arg3);
++	hakios_barrier();
++	wr(hc + 0x90u, cmd);
++	hakios_barrier();
++
++	uint32_t us = 0;
++	while (us < 250000u) {
++		if ((rd(hc + 0x20u) & (1u << 10)) != 0) {
++			break;
++		}
++		delay(10);
++		us += 10;
++	}
++	uint32_t res = (us < 250000u) ? (rd(hc + 0x98u) & 0xffu) : 0xfeu;
++	wr(hc + 0x20u, 1u << 10);
++	if (out_us != NULL) {
++		*out_us = us;
++	}
++	return res;
++}
++
++/* JEDEC volatile fDeviceInit (idn=0x01) query flag helper (SET_FLAG=0x06 / READ_FLAG=0x05) */
++static int
++ufs_probe_query_fdeviceinit(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t ucd_pa,
++    bool set_flag, bool *out_val, uint32_t *out_ocs, uint8_t *out_qres)
++{
++	uint8_t upiu[32];
++	bzero(upiu, sizeof(upiu));
++	upiu[0] = 0x16u; /* UPIU_TRANSACTION_QUERY_REQ */
++	upiu[5] = set_flag ? 0x81u : 0x01u; /* STANDARD_WRITE / STANDARD_READ */
++	upiu[12] = set_flag ? 0x06u : 0x05u; /* SET_FLAG / READ_FLAG */
++	upiu[13] = 0x01u; /* QUERY_FLAG_IDN_FDEVICEINIT */
++
++	ufs_dma_zero32(utrl_va, 64u);
++	ufs_dma_zero32(ucd_va, 512u);
++	ufs_dma_write32(ucd_va, upiu, 32u);
++
++	uint32_t utrd[8] = {
++		(1u << 28), 0u, 0x0fu, 0u,
++		(uint32_t)ucd_pa, (uint32_t)(ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | 0u,
++	};
++	ufs_dma_write32(utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(hc + 0x58u) & 1u) != 0) {
++		return -4;
++	}
++	wr(hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint32_t elapsed = 0;
++	while ((rd(hc + 0x58u) & 1u) != 0) {
++		if (elapsed >= 250000u) {
++			wr(hc + 0x5cu, 0u);
++			hakios_barrier();
++			return -5;
++		}
++		delay(10);
++		elapsed += 10;
++	}
++	hakios_barrier();
++	if ((rd(hc + 0x64u) & 1u) != 0) {
++		wr(hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++
++	uint32_t utrd_out[8];
++	uint8_t resp[32];
++	ufs_dma_read32(utrd_out, utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp, ucd_va + 0x80u, sizeof(resp));
++	uint32_t ocs = utrd_out[2] & 0xffu;
++	uint8_t qres = resp[6];
++	if (out_ocs) *out_ocs = ocs;
++	if (out_qres) *out_qres = qres;
++	if (out_val) *out_val = (resp[23] & 1u) != 0;
++	return (ocs == 0u && (resp[0] & 0x3fu) == 0x36u && qres == 0u) ? 0 : -6;
++}
++
++static unsigned
++ufs_probe_rpmh_power_on(const struct hakios_board *b)
++{
++	if (b->rpmh.cmd_db == 0 || b->rpmh.cmd_db_size < sizeof(struct cmd_db_header) || b->rpmh.rsc == 0) {
++		return 0;
++	}
++	uint32_t db_sz = b->rpmh.cmd_db_size > 0x20000u ? 0x20000u : b->rpmh.cmd_db_size;
++	vm_offset_t db_io = ml_io_map_wcomb(b->rpmh.cmd_db, db_sz);
++	vm_offset_t rsc = ml_io_map(b->rpmh.rsc, 0x10000u);
++	vm_offset_t db_ram = 0;
++	if (db_io == 0 || rsc == 0 ||
++	    kmem_alloc(kernel_map, &db_ram, round_page(db_sz), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	ufs_dma_read32((void *)db_ram, db_io, db_sz & ~3u);
++	const struct cmd_db_header *db = (const struct cmd_db_header *)db_ram;
++	if (!hakios_cmd_db_valid(db)) {
++		kmem_free(kernel_map, db_ram, round_page(db_sz));
++		return 0;
++	}
++
++	static const struct {
++		const char *name;
++		uint32_t mv;
++		bool set_hpm;
++	} rails[] = {
++		{ "smpi7",  1256, false }, /* vccq-parent */
++		{ "ldoi2",  1200, true  }, /* vddp-ref-clk */
++		{ "ldod1",  1200, true  }, /* vccq */
++		{ "ldob17", 2504, true  }, /* vcc 2.5V */
++		{ "ldoj1",   912, true  }, /* phy vdda-phy */
++		{ "ldof1",   880, true  }, /* phy vdda-refgen */
++		{ "ldog3",  1200, true  }, /* phy vdda-pll */
++		{ "ldoi3",   880, true  }, /* phy vdda-qref */
++	};
++	unsigned ok_cnt = 0;
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
++		uint32_t base = hakios_cmd_db_address(db, db_sz, rails[i].name);
++		if (base == 0 || ((base >> 16) & 0xfu) != 4u) {
++			continue;
++		}
++		uint32_t addr[3] = { base + 0u, base + 4u, base + 8u };
++		uint32_t data[3] = { rails[i].mv, 1u, 7u };
++		hakios_rpmh_lock();
++		const char *err = hakios_rpmh_send_rsc(rsc, b->rpmh.tcs_offset, addr, data, rails[i].set_hpm ? 3u : 2u);
++		hakios_rpmh_unlock();
++		if (err == NULL) {
++			ok_cnt++;
++		}
++	}
++	/* Also ensure UFS refclk VRM ("clka8" or "C8A_E0") is enabled if present */
++	const char *clks[2] = { "clka8", "C8A_E0" };
++	for (unsigned i = 0; i < 2u; i++) {
++		uint32_t base = hakios_cmd_db_address(db, db_sz, clks[i]);
++		if (base != 0 && ((base >> 16) & 0xfu) == 4u) {
++			uint32_t addr = base + 4u, en = 1u;
++			hakios_rpmh_lock();
++			(void)hakios_rpmh_send_rsc(rsc, b->rpmh.tcs_offset, &addr, &en, 1u);
++			hakios_rpmh_unlock();
++		}
++	}
++	kmem_free(kernel_map, db_ram, round_page(db_sz));
++	return ok_cnt;
++}
++
++static bool
++ufs_probe_stage3_wake_powerdown(const struct hakios_board *b, vm_offset_t hc,
++    vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t utrl_pa, uint64_t ucd_pa)
++{
++	vm_offset_t gcc_mem_phy = ml_io_map((vm_offset_t)(b->clocks.gcc + 0x9e000u), 0x1000u);
++	vm_offset_t tcsr_ref    = ml_io_map(0x0f205000u, 0x1000u);
++	vm_offset_t phy_pcs     = ml_io_map(0x01d80000u, 0x2000u);
++	vm_offset_t tlmm_rst    = b->pins.tlmm ? ml_io_map(b->pins.tlmm + 0xe2000u, 0x2000u) : 0;
++
++	uint32_t mem_gdsc = gcc_mem_phy ? rd(gcc_mem_phy + 0x000u) : 0;
++	uint32_t clkref   = tcsr_ref ? rd(tcsr_ref + 0x008u) : 0;
++	uint32_t pcs_rdy  = phy_pcs ? rd(phy_pcs + 0x5a8u) : 0;
++	uint32_t rst_ctl  = tlmm_rst ? rd(tlmm_rst + 0x004u) : 0;
++	uint32_t rst_io   = tlmm_rst ? rd(tlmm_rst + 0x1000u) : 0;
++	uint32_t hw_ver   = rd(hc + 0xe4u);
++	uint32_t spare    = rd(hc + 0x284cu);
++	uint32_t sys1us   = rd(hc + 0xc0u);
++	uint32_t orig_cfg1 = rd(hc + 0xdcu);
++
++	unsigned rails_ok = ufs_probe_rpmh_power_on(b);
++	if (gcc_mem_phy != 0 && (mem_gdsc & 1u) != 0) {
++		wr(gcc_mem_phy + 0x000u, mem_gdsc & ~1u);
++	}
++	if (tcsr_ref != 0 && (clkref & 1u) == 0) {
++		wr(tcsr_ref + 0x008u, clkref | 1u);
++	}
++	delay(3000);
++
++	/* Pulse UFS_RESET (TLMM pin 215: ctl @ +0xe2004, io @ +0xe3000) to exit UFS-PowerDown */
++	if (tlmm_rst != 0) {
++		if ((rst_ctl & 7u) == 0) {
++			wr(tlmm_rst + 0x004u, 3u); /* 8mA drive, no pull */
++		}
++		wr(tlmm_rst + 0x1000u, 0u); /* RST_n asserted LOW */
++		hakios_barrier();
++		delay(50);
++		wr(tlmm_rst + 0x1000u, 1u); /* RST_n released HIGH */
++		hakios_barrier();
++		delay(3000);
++	}
++
++	/* Reset UFSHCI UniPro state via HCE 0 -> 1 while preserving QMP PHY calibration */
++	(void)ufs_probe_set_rsr(hc, 0u);
++	wr(hc + 0x34u, 0u);
++	hakios_barrier();
++	for (unsigned i = 0; i < 10000u && (rd(hc + 0x34u) & 1u) != 0; i += 10u) {
++		delay(10);
++	}
++	wr(hc + 0xdcu, orig_cfg1 | 1u | (1u << 26)); /* QUNIPRO_SEL | DEV_REF_CLK_EN */
++	hakios_barrier();
++	wr(hc + 0x34u, 1u);
++	hakios_barrier();
++	for (unsigned i = 0; i < 50000u && (rd(hc + 0x34u) & 1u) == 0; i += 10u) {
++		delay(10);
++	}
++	wr(hc + 0x20u, rd(hc + 0x20u));
++	wr(hc + 0x24u, 0u);
++	wr(hc + 0xc0u, sys1us != 0 ? sys1us : 403u);
++	if (spare != 0) {
++		wr(hc + 0x284cu, spare);
++	}
++	hakios_barrier();
++
++	/* Disable host TX LCC (PA_LOCAL_TX_LCC_ENABLE = 0x155e -> 0) and run DME_LINKSTARTUP (0x16) x2 */
++	(void)ufs_probe_uic_cmd(hc, 0x02u, 0x155eu << 16, 0u, 0u, NULL);
++	uint32_t lsu_res1 = 0xffu, lsu_res2 = 0xffu, lsu_us1 = 0, lsu_us2 = 0;
++	lsu_res1 = ufs_probe_uic_cmd(hc, 0x16u, 0u, 0u, 0u, &lsu_us1);
++	lsu_res2 = ufs_probe_uic_cmd(hc, 0x16u, 0u, 0u, 0u, &lsu_us2);
++	uint32_t hcs_after = rd(hc + 0x30u);
++
++	printf("ufs_probe: stage3: pre mem_gdsc=%#x clkref=%#x pcs=%#x rst=%#x/%#x ver=%#x spare=%#x rails=%u\n",
++	    mem_gdsc, clkref, pcs_rdy, rst_ctl, rst_io, hw_ver, spare, rails_ok);
++	printf("ufs_probe: stage3: HCE=%#x LINKSTARTUP res=%#x/%#x (%u/%uus) HCS=%#x (DP=%u UTRLRDY=%u)\n",
++	    rd(hc + 0x34u), lsu_res1, lsu_res2, lsu_us1, lsu_us2, hcs_after,
++	    hcs_after & 1u, (hcs_after >> 1) & 1u);
++
++	if ((hcs_after & 3u) != 3u) {
++		return false;
++	}
++
++	wr(hc + 0x50u, (uint32_t)utrl_pa);
++	wr(hc + 0x54u, (uint32_t)(utrl_pa >> 32));
++	hakios_barrier();
++	if (!ufs_probe_set_rsr(hc, 1u)) {
++		printf("ufs_probe: stage3: UTRLRSR=1 failed\n");
++		return false;
++	}
++
++	/* Verify link with NOP OUT (up to 5 tries) */
++	int nop_rc = -1;
++	uint32_t nop_ocs = 0, nop_us = 0;
++	uint8_t nop_rt = 0;
++	for (unsigned attempt = 0; attempt < 5u; attempt++) {
++		nop_rc = ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &nop_ocs, &nop_rt, &nop_us);
++		if (nop_rc == 0) {
++			break;
++		}
++		delay(2000);
++	}
++
++	/* Complete JEDEC volatile fDeviceInit handshake (SET_FLAG -> poll READ_FLAG == 0) */
++	uint32_t fdi_ocs = 0, fdi_polls = 0;
++	uint8_t fdi_qres = 0;
++	bool fdi_val = true;
++	int fdi_rc = -1;
++	if (nop_rc == 0) {
++		fdi_rc = ufs_probe_query_fdeviceinit(hc, utrl_va, ucd_va, ucd_pa, true, NULL, &fdi_ocs, &fdi_qres);
++		if (fdi_rc == 0) {
++			for (fdi_polls = 1; fdi_polls <= 500u; fdi_polls++) {
++				fdi_rc = ufs_probe_query_fdeviceinit(hc, utrl_va, ucd_va, ucd_pa, false, &fdi_val, &fdi_ocs, &fdi_qres);
++				if (fdi_rc == 0 && !fdi_val) {
++					break;
++				}
++				delay(1000);
++			}
++		}
++	}
++	printf("ufs_probe: stage3: NOP_OUT rc=%d ocs=%#x resp=%#x (%uus) | fDeviceInit rc=%d ocs=%#x qres=%#x val=%u polls=%u\n",
++	    nop_rc, nop_ocs, nop_rt, nop_us, fdi_rc, fdi_ocs, fdi_qres, fdi_val ? 1u : 0u, fdi_polls);
++	return (nop_rc == 0 && fdi_rc == 0 && !fdi_val);
++}
++
+ static void
+-ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t is,
++ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t is,
+     uint32_t orig_ba, uint32_t orig_bau, uint32_t orig_dbr)
+ {
+ 	const uint32_t is_fatal = (1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17);
+@@ -2306,45 +2591,61 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	uint64_t data_pa = scratch_pa + 0x2000ULL;
+ 	static uint8_t data_buf[4096];
+ 
+-	if (!ufs_probe_set_rsr(hc, 0u)) {
+-		printf("ufs_probe: stage2: failed to stop UTRL (RSR=%#x)\n", rd(hc + 0x60u));
+-		return;
+-	}
+-	wr(hc + 0x50u, (uint32_t)utrl_pa);
+-	wr(hc + 0x54u, (uint32_t)(utrl_pa >> 32));
+-	hakios_barrier();
+-	if (!ufs_probe_set_rsr(hc, 1u)) {
+-		printf("ufs_probe: stage2: failed to start our UTRL; restoring\n");
+-		goto restore;
+-	}
+-	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
+-	    utrl_pa, orig_bau, orig_ba);
+-
+-	/* 0a. Wake UFS device from ABL's UFS-PowerDown (WLUN 0xD0, SSU PC=1 Active) */
+-	uint32_t ssu_ocs = 0, ssu_us = 0;
+-	uint8_t ssu_st = 0;
+-	int ssu_rc = ufs_probe_ssu_active(hc, utrl_va, ucd_va, ucd_pa, &ssu_ocs, &ssu_st, &ssu_us);
+-
+-	/* 0b. Pure transport NOP OUT ping (no media access) */
+-	uint32_t nop_ocs = 0, nop_us = 0;
+-	uint8_t nop_rt = 0;
+-	int nop_rc = ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &nop_ocs, &nop_rt, &nop_us);
+-
+-	/* 1. TEST UNIT READY (LUN 0) -- link already awake in PA_PWRMODE=0x11 (2-lane FAST_MODE) */
+ 	uint8_t cdb[16];
+ 	uint32_t ocs = 0, us = 0;
+ 	uint8_t st = 0;
+-	bzero(cdb, sizeof(cdb));
+-	cdb[0] = 0x00u;
+-	int rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 0u, NULL, &ocs, &st, &us);
+-
+-	printf("ufs_probe: stage2: dma low4g=%u utrl=%#llx ucd=%#llx data=%#llx\n",
+-	    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
+-	printf("ufs_probe: stage2: abl_upiu=%08x %08x %08x %08x %08x %08x\n",
+-	    abl_upiu[0], abl_upiu[1], abl_upiu[2], abl_upiu[3], abl_upiu[4], abl_upiu[5]);
+-	printf("ufs_probe: stage2: SSU_ACTIVE rc=%d ocs=%#x st=%#x in %u us | NOP_OUT rc=%d ocs=%#x resp=%#x (%u us)\n",
+-	    ssu_rc, ssu_ocs, ssu_st, ssu_us, nop_rc, nop_ocs, nop_rt, nop_us);
+-	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
++	int rc = -1;
++
++	if (level >= 3u) {
++		printf("ufs_probe: stage3: abl_upiu=%08x %08x %08x %08x %08x %08x\n",
++		    abl_upiu[0], abl_upiu[1], abl_upiu[2], abl_upiu[3], abl_upiu[4], abl_upiu[5]);
++		if (!ufs_probe_stage3_wake_powerdown(b, hc, utrl_va, ucd_va, utrl_pa, ucd_pa)) {
++			goto restore;
++		}
++		/* Retry TUR up to 4 times to clear post-reset UNIT ATTENTION (st=0x02) */
++		for (unsigned t = 0; t < 4u; t++) {
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x00u;
++			rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 0u, NULL, &ocs, &st, &us);
++			if (rc == 0) {
++				break;
++			}
++			if (ocs == 0u && st == 0x02u) {
++				bzero(cdb, sizeof(cdb));
++				cdb[0] = 0x03u; /* REQUEST SENSE (20B) */
++				cdb[4] = 20u;
++				(void)ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 20u, data_buf, NULL, NULL, NULL);
++			}
++			delay(1000);
++		}
++		printf("ufs_probe: stage3: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
++	} else {
++		if (!ufs_probe_set_rsr(hc, 0u)) {
++			printf("ufs_probe: stage2: failed to stop UTRL (RSR=%#x)\n", rd(hc + 0x60u));
++			return;
++		}
++		wr(hc + 0x50u, (uint32_t)utrl_pa);
++		wr(hc + 0x54u, (uint32_t)(utrl_pa >> 32));
++		hakios_barrier();
++		if (!ufs_probe_set_rsr(hc, 1u)) {
++			printf("ufs_probe: stage2: failed to start our UTRL; restoring\n");
++			goto restore;
++		}
++		uint32_t ssu_ocs = 0, ssu_us = 0, nop_ocs = 0, nop_us = 0;
++		uint8_t ssu_st = 0, nop_rt = 0;
++		int ssu_rc = ufs_probe_ssu_active(hc, utrl_va, ucd_va, ucd_pa, &ssu_ocs, &ssu_st, &ssu_us);
++		int nop_rc = ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &nop_ocs, &nop_rt, &nop_us);
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x00u;
++		rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 0u, NULL, &ocs, &st, &us);
++		printf("ufs_probe: stage2: dma low4g=%u utrl=%#llx ucd=%#llx data=%#llx\n",
++		    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
++		printf("ufs_probe: stage2: abl_upiu=%08x %08x %08x %08x %08x %08x\n",
++		    abl_upiu[0], abl_upiu[1], abl_upiu[2], abl_upiu[3], abl_upiu[4], abl_upiu[5]);
++		printf("ufs_probe: stage2: SSU_ACTIVE rc=%d ocs=%#x st=%#x in %u us | NOP_OUT rc=%d ocs=%#x resp=%#x (%u us)\n",
++		    ssu_rc, ssu_ocs, ssu_st, ssu_us, nop_rc, nop_ocs, nop_rt, nop_us);
++		printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
++	}
+ 	if (rc != 0) {
+ 		uint32_t utrd_d[8];
+ 		hakios_barrier();
+@@ -2521,7 +2822,7 @@ ufs_probe_sm8750_readonly(uint32_t level)
+ 			printf("ufs_probe: UFSHC UTRLBA=%#x:%08x RSR=%#x DBR=%#x CNR=%#x\n",
+ 			    utrlbau, utrlba, utrlrsr, utrldbr, utrlcnr);
+ 			if (level >= 2u) {
+-				ufs_probe_stage2_scsi_gpt(hc, hce, hcs, is, utrlba, utrlbau, utrldbr);
++				ufs_probe_stage2_scsi_gpt(b, level, hc, hce, hcs, is, utrlba, utrlbau, utrldbr);
+ 			}
+ 		}
+ 	}
+-- 
+2.56.1
+
