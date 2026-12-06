@@ -2359,6 +2359,33 @@ dmesg 逐字：
 3. **`gpucc@0x3d90000` 冷态可读、偏移 100% 成立**：`cx_gdscr=0x222f001`（`SW_COLLAPSE=1`, `POWER_ON=0`，CX 电源域冷态关闭）；`pll0` 未初始化（`L[15:0]=0`）；`gmu_rcg` 与 `hub_rcg` 均在 XO 晶振源（`0x100000`）。
 4. **下一步（Phase 5 Stage 2）**：在具备干净断电回退的前提下，按 `adreno8=3..5` 逐步推进 CX GDSC 上电 + `gpucc` 分支时钟使能 + `kgsl-smmu@3da0000` / `gmu@3d37000` 只读探测与 PAS 13 `gen80000_zap.mbn`（`0x9b09a000`）鉴权验证。
 
+## H-120 2026-12-06 真机实证 Phase 5 Stage 2（`adreno8=4`：CX GDSC 132 µs 上电 + 时钟 + `cx_misc`/`rscc`/`kgsl-smmu`/`gmu` 探测与干净断电回退）
+
+素材：真机实拍照片（`boot-p5-gpu-step4.img`，SHA256 `01c65140…`，`patches/kernel-0010`，cmdline `adreno8=4`）。零挂起、零异常，`05:700` 进 `#`，稳态 `43.4 °C`。
+
+dmesg 逐字：
+
+```
+[   16.153084]: adreno8: step 3: CX GDSC UP in 132 us (gdscr=0xfe22f000 hw=0x82a000202)
+[   16.153166]: adreno8: step 3: clocks on: cxo=0x00000001 cx_gmu=0x00002001 ahb=0x00000000 smmu=0x1 hub_aon=0x00000000 hub_cx=0x00000001
+[   16.153177]: adreno8: step 4 cx_misc tcm_ret=0 (cold) sw_fuse=0
+[   16.153193]: adreno8: step 4 rscc drv_ctrl=0 status=0 (awake) seq_busy=0
+[   16.153379]: adreno8: step 4 kgsl-smmu idr0=0x4c017e18 idr1=0x40000015 idr2=0x5511 idr7=0x24 (cb=21 smrg=24)
+[   16.153401]: adreno8: step 4 gmu pwr_clk=0x3 rpmh_pwr=0xf sysreset=0x1 fw_init=0
+[   16.153546]: adreno8: rolled back cleanly (cx_gdscr=0x222f001)
+```
+
+判读：
+
+1. **CX 电源域与 GPUCC 时钟控制链路在小米 15 Pro 真机完全打通**：清 `SW_COLLAPSE` 后 `132 µs` 拉起 `CX GDSC`（`0xfe22f000`），`cxo / cx_gmu / smmu / hub_cx` 全部退出 `CBCR_OFF` 稳定运行。
+2. **四大 GPU 核心外设块在 CX 上电后全部可读且状态自洽**：
+   - `cx_misc@0x3d9e000`：`tcm_ret=0`（冷启动）、`sw_fuse=0`；
+   - `rscc@0x3d50000`：`status=0`（awake）、`seq_busy=0`；
+   - `kgsl-smmu@0x3da0000`：**ARM SMMUv2.4（`idr7=0x24`）、21 个上下文库（`cb=21`）、24 组流匹配器（`smrg=24`）**；
+   - `gmu@0x3d37000`：`pwr_clk=0x3`（GX 3D 核断电/停钟，符合冷态）、`sysreset=0x1`（CM3 处于复位态）、`fw_init=0`。
+3. **逆序断电回退完全干净**：`cx_gdscr` 恢复至原始 `0x222f001`，未遗留电源泄漏或总线异常。
+4. **下一步（Phase 5 Stage 3）**：① SCM GPU 寄存器初始化与 SMMU aperture 配置；② 加载 `gen80000_gmu.bin` 至 GMU ITCM/DTCM 并拉起 GMU CM3 / HFI 通信；③ 加载并经 TrustZone PAS 13 鉴权 `gen80000_zap.mbn`（强制 `0x9b09a000`）。
+
 ## V-03 尚不存在的证据（不得声称）
 
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）

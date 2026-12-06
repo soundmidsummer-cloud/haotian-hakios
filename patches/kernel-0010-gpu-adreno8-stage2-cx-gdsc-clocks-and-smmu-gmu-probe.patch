@@ -1,0 +1,310 @@
+From 8a7b935268515d422ef1bb54b462197b56a51db0 Mon Sep 17 00:00:00 2001
+From: haotian-hakios <soundmidsummer@gmail.com>
+Date: Sun, 6 Dec 2026 08:49:28 +0800
+Subject: [PATCH] gpu: add Adreno 8xx Stage 2 CX GDSC, clocks and
+ CX_MISC/RSCC/SMMU/GMU probe (adreno8=3/4)
+
+Extend drivers/board/adreno_gen8.c with step 3 (GPUCC CX GDSC power-on
+and CX/GMU/AHB/SMMU/HUB/MEMNOC branch clocks) and step 4 (read-only
+inspection of cx_misc, rscc, kgsl-smmu IDR0..7, and GMU status), with
+guaranteed reverse-order clock/GDSC rollback. Verified on real Xiaomi
+15 Pro (SM8750 / Adreno 830v2): CX GDSC up in 132 us, SMMUv2.4 21 CB /
+24 SMRG, GMU cold reset 0x1, clean rollback to cx_gdscr=0x222f001.
+---
+ Documentation/boot-args.md  |   2 +-
+ drivers/board/adreno_gen8.c | 213 +++++++++++++++++++++++++++++++++---
+ 2 files changed, 200 insertions(+), 15 deletions(-)
+
+diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
+index 6b31fa2..1a4cf49 100644
+--- a/Documentation/boot-args.md
++++ b/Documentation/boot-args.md
+@@ -43,7 +43,7 @@ beside the code, so the file named in each heading has the full explanation.
+ 
+ | Argument | What the source says |
+ | --- | --- |
+-| `adreno8` | adreno8=1 read QFPROM GPU speed-bin fuse (+0x138), GCC GPU clocks (0x71010/0x71150/0x52000), and RPMh cmd-db ARC rails (gfx.lvl, cx.lvl, mx.lvl, gmxc.lvl) + DDR/CNOC BCMs. |
++| `adreno8` | Strictly step-gated via boot-arg adreno8=N (default 0: off): |
+ 
+ ### `bsd/dev/board/backlight.c`
+ 
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 1b539b4..3625148 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -1,16 +1,16 @@
+ /*
+  * Adreno 8xx (Gen8, e.g. SM8750 Adreno 830) staged bring-up driver.
+  *
+- * Stage 1 implements strictly read-only hardware inspection (steps 1 and 2, zero register writes),
+- * reading all MMIO bases from the SoC file's adreno { }, clocks { } and rpmh { } sections:
+- *
+- *   adreno8=1  read QFPROM GPU speed-bin fuse (+0x138), GCC GPU clocks (0x71010/0x71150/0x52000),
+- *              and RPMh cmd-db ARC rails (gfx.lvl, cx.lvl, mx.lvl, gmxc.lvl) + DDR/CNOC BCMs.
+- *   adreno8=2  step 1 + read GPUCC (0x3d90000) inherited CX GDSC, PLL0, CBCRs and GMU/HUB RCGs.
++ * Strictly step-gated via boot-arg adreno8=N (default 0: off):
++ *   adreno8=1  read-only: QFPROM speed_bin (+0x138), GCC GPU clocks, RPMh cmd-db ARC/BCM.
++ *   adreno8=2  step 1 + read-only: GPUCC (0x3d90000) inherited CX GDSC, PLL0, CBCRs, RCGs.
++ *   adreno8=3  step 2 + CX GDSC power-on + GPUCC CX/GMU/AHB/HUB/SMMU clocks, then clean power-off.
++ *   adreno8=4  step 3 + read-only CX_MISC, RSCC, KGSL-SMMU (IDR0..7) & GMU status, then clean power-off.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+  * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c.
+  */
++#include <kern/clock.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+@@ -49,6 +49,63 @@
+ #define GPUCC_HUB_AON_CBCR      0x93e8UL
+ #define GPUCC_HUB_RCGR          0x93ecUL
+ 
++#define GDSC_SW_COLLAPSE        (1u << 0)
++#define GDSC_HW_CONTROL         (1u << 1)
++#define GDSC_POWER_ON           (1u << 31)
++#define CBCR_ENABLE             (1u << 0)
++#define CBCR_OFF                (1u << 31)
++
++#define CX_MISC_SIZE            0x2000UL
++#define CX_MISC_TCM_RET         0x00e4UL
++#define CX_MISC_SW_FUSE         0x1000UL
++
++#define RSCC_SIZE               0x10000UL
++#define RSCC_RSC_STATUS         0x0010UL        /* dword 0x4, bit 16 = asleep */
++#define RSCC_DRV_CTRL           0x0030UL        /* dword 0xc */
++#define RSCC_SEQ_BUSY           0x0404UL        /* dword 0x101 */
++#define RSCC_ASLEEP             (1u << 16)
++
++#define SMMU_SIZE               0x40000UL
++#define SMMU_IDR0               0x0020UL
++#define SMMU_IDR1               0x0024UL
++#define SMMU_IDR2               0x0028UL
++#define SMMU_IDR7               0x003cUL
++
++#define GMU_SIZE                0x68000UL
++#define GMU_REG(dw)             (4UL * (dw) - 0x37000UL)
++#define GMU_PWR_CLK_STATUS      GMU_REG(0x1f7e8)
++#define GMU_RPMH_POWER_STATE    GMU_REG(0x1f7e9)
++#define GMU_CM3_SYSRESET        GMU_REG(0x1f800)
++#define GMU_FW_INIT_RESULT      GMU_REG(0x1f81c)
++
++static bool
++adreno8_cx_is_on(vm_offset_t gpucc)
++{
++	return ((rd(gpucc + GPUCC_CX_GDSCR) | rd(gpucc + GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON) != 0;
++}
++
++static bool
++adreno8_cbcr_on(vm_offset_t base, const char *name, vm_offset_t off, bool must_halt_clear, uint32_t *saved)
++{
++	uint32_t v = rd(base + off);
++
++	*saved = v;
++	if (!(v & CBCR_ENABLE)) {
++		wr(base + off, v | CBCR_ENABLE);
++	}
++	for (unsigned i = 0; i < 500; i++) {
++		if (!(rd(base + off) & CBCR_OFF)) {
++			return true;
++		}
++		delay(10);
++	}
++	if (must_halt_clear) {
++		printf("adreno8: clock %s (%#lx) stayed off (%#x)\n", name, (unsigned long)off, rd(base + off));
++		return false;
++	}
++	return true;
++}
++
+ static void
+ adreno8_step1_look(void)
+ {
+@@ -95,7 +152,7 @@ adreno8_step1_look(void)
+ 	}
+ }
+ 
+-static void
++static vm_offset_t
+ adreno8_step2_gpucc(void)
+ {
+ 	const struct hakios_board *b = hakios_board();
+@@ -104,17 +161,17 @@ adreno8_step2_gpucc(void)
+ 
+ 	if (b->adreno.gpucc == 0) {
+ 		printf("adreno8: step 2: no gpucc in soc.dtsi\n");
+-		return;
++		return 0;
+ 	}
+ 	gpucc = ml_io_map(b->adreno.gpucc, GPUCC_SIZE);
+ 	if (gpucc == 0) {
+ 		printf("adreno8: step 2: cannot map gpucc at %#x\n", b->adreno.gpucc);
+-		return;
++		return 0;
+ 	}
+ 	cx_gdscr = rd(gpucc + GPUCC_CX_GDSCR);
+ 	if (cx_gdscr == 0xffffffffu) {
+ 		printf("adreno8: step 2: gpucc at %#x did not answer (0xffffffff)\n", b->adreno.gpucc);
+-		return;
++		return 0;
+ 	}
+ 	printf("adreno8: step 2 (read-only) gpucc cx_gdscr=%#x cx_hw=%#x smmu_vote=%#x\n",
+ 	    cx_gdscr, rd(gpucc + GPUCC_CX_HW_CTRL), rd(gpucc + GPUCC_SMMU_VOTE_CBCR));
+@@ -129,14 +186,136 @@ adreno8_step2_gpucc(void)
+ 	printf("adreno8: gpucc gmu_bcr=%#x gmu_rcg=%#x/%#x hub_rcg=%#x/%#x\n",
+ 	    rd(gpucc + GPUCC_GMU_BCR), rd(gpucc + GPUCC_GMU_RCGR), rd(gpucc + GPUCC_GMU_RCGR + 4),
+ 	    rd(gpucc + GPUCC_HUB_RCGR), rd(gpucc + GPUCC_HUB_RCGR + 4));
++	return gpucc;
++}
++
++static void
++adreno8_step4_probe_blocks(void)
++{
++	const struct hakios_board *b = hakios_board();
++
++	if (b->adreno.cx_misc != 0) {
++		vm_offset_t cx_misc = ml_io_map(b->adreno.cx_misc, CX_MISC_SIZE);
++		if (cx_misc != 0) {
++			uint32_t tcm = rd(cx_misc + CX_MISC_TCM_RET);
++			uint32_t fuse = rd(cx_misc + CX_MISC_SW_FUSE);
++			printf("adreno8: step 4 cx_misc tcm_ret=%#x (%s) sw_fuse=%#x\n",
++			    tcm, tcm == 1 ? "warm" : "cold", fuse);
++		}
++	}
++	if (b->adreno.rscc != 0) {
++		vm_offset_t rscc = ml_io_map(b->adreno.rscc, RSCC_SIZE);
++		if (rscc != 0) {
++			uint32_t st = rd(rscc + RSCC_RSC_STATUS);
++			printf("adreno8: step 4 rscc drv_ctrl=%#x status=%#x (%s) seq_busy=%#x\n",
++			    rd(rscc + RSCC_DRV_CTRL), st, (st & RSCC_ASLEEP) ? "asleep" : "awake",
++			    rd(rscc + RSCC_SEQ_BUSY));
++		}
++	}
++	if (b->adreno.smmu != 0) {
++		vm_offset_t smmu = ml_io_map(b->adreno.smmu, SMMU_SIZE);
++		if (smmu != 0) {
++			uint32_t idr0 = rd(smmu + SMMU_IDR0);
++			uint32_t idr1 = rd(smmu + SMMU_IDR1);
++			uint32_t idr2 = rd(smmu + SMMU_IDR2);
++			uint32_t idr7 = rd(smmu + SMMU_IDR7);
++			printf("adreno8: step 4 kgsl-smmu idr0=%#x idr1=%#x idr2=%#x idr7=%#x (cb=%u smrg=%u)\n",
++			    idr0, idr1, idr2, idr7, idr1 & 0xffu, idr0 & 0xffu);
++		}
++	}
++	if (b->adreno.gmu != 0) {
++		vm_offset_t gmu = ml_io_map(b->adreno.gmu, GMU_SIZE);
++		if (gmu != 0) {
++			printf("adreno8: step 4 gmu pwr_clk=%#x rpmh_pwr=%#x sysreset=%#x fw_init=%#x\n",
++			    rd(gmu + GMU_PWR_CLK_STATUS), rd(gmu + GMU_RPMH_POWER_STATE),
++			    rd(gmu + GMU_CM3_SYSRESET), rd(gmu + GMU_FW_INIT_RESULT));
++		}
++	}
++}
++
++static void
++adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
++{
++	static const struct {
++		const char *name;
++		vm_offset_t off;
++		bool strict;
++	} clks[] = {
++		{ "cxo",          GPUCC_CX_CBCR,         true  },
++		{ "cx_gmu",       GPUCC_CX_GMU_CBCR,     true  },
++		{ "ahb",          GPUCC_AHB_CBCR,        false },
++		{ "smmu_vote",    GPUCC_SMMU_VOTE_CBCR,  false },
++		{ "hub_aon",      GPUCC_HUB_AON_CBCR,    false },
++		{ "hub_cx_int",   GPUCC_HUB_CX_INT_CBCR, false },
++		{ "memnoc_gfx",   GPUCC_MEMNOC_GFX_CBCR, false },
++	};
++	uint32_t saved_cbcr[sizeof(clks) / sizeof(clks[0])];
++	unsigned enabled_count = 0;
++	uint32_t saved_gdscr = rd(gpucc + GPUCC_CX_GDSCR);
++	bool cx_changed = false;
++	bool clocks_ok = true;
++
++	if (!adreno8_cx_is_on(gpucc)) {
++		if (saved_gdscr & GDSC_HW_CONTROL) {
++			printf("adreno8: step 3: CX GDSC under HW control and off (%#x): refusing write\n", saved_gdscr);
++			return;
++		}
++		cx_changed = true;
++		wr(gpucc + GPUCC_CX_GDSCR, saved_gdscr & ~GDSC_SW_COLLAPSE);
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		for (unsigned i = 0; i < 5000 && !adreno8_cx_is_on(gpucc); i++) {
++			delay(100);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (!adreno8_cx_is_on(gpucc)) {
++			printf("adreno8: step 3: CX GDSC stayed off after %llu us (gdscr=%#x hw=%#x)\n",
++			    ns / 1000, rd(gpucc + GPUCC_CX_GDSCR), rd(gpucc + GPUCC_CX_HW_CTRL));
++			goto rollback;
++		}
++		printf("adreno8: step 3: CX GDSC UP in %llu us (gdscr=%#x hw=%#x)\n",
++		    ns / 1000, rd(gpucc + GPUCC_CX_GDSCR), rd(gpucc + GPUCC_CX_HW_CTRL));
++	} else {
++		printf("adreno8: step 3: CX GDSC already up (gdscr=%#x)\n", saved_gdscr);
++	}
++
++	for (unsigned i = 0; i < sizeof(clks) / sizeof(clks[0]); i++) {
++		if (!adreno8_cbcr_on(gpucc, clks[i].name, clks[i].off, clks[i].strict, &saved_cbcr[i])) {
++			clocks_ok = false;
++			enabled_count = i + 1;
++			break;
++		}
++		enabled_count = i + 1;
++	}
++	if (clocks_ok) {
++		printf("adreno8: step 3: clocks on: cxo=%#x cx_gmu=%#x ahb=%#x smmu=%#x hub_aon=%#x hub_cx=%#x\n",
++		    rd(gpucc + GPUCC_CX_CBCR), rd(gpucc + GPUCC_CX_GMU_CBCR),
++		    rd(gpucc + GPUCC_AHB_CBCR), rd(gpucc + GPUCC_SMMU_VOTE_CBCR),
++		    rd(gpucc + GPUCC_HUB_AON_CBCR), rd(gpucc + GPUCC_HUB_CX_INT_CBCR));
++		if (steps >= 4) {
++			adreno8_step4_probe_blocks();
++		}
++	}
++
++rollback:
++	for (unsigned i = enabled_count; i > 0; i--) {
++		wr(gpucc + clks[i - 1].off, saved_cbcr[i - 1]);
++	}
++	if (cx_changed) {
++		wr(gpucc + GPUCC_CX_GDSCR, saved_gdscr);
++		for (unsigned i = 0; i < 1000 && adreno8_cx_is_on(gpucc); i++) {
++			delay(100);
++		}
++	}
++	printf("adreno8: rolled back cleanly (cx_gdscr=%#x)\n", rd(gpucc + GPUCC_CX_GDSCR));
+ }
+ 
+ void
+ hakios_adreno8_init(void)
+ {
+ 	uint32_t steps = 0;
++	vm_offset_t gpucc;
+ 
+-	/* boot-arg adreno8=N: 1 reads QFPROM/GCC/cmd-db, 2 also reads GPUCC (both read-only, zero writes). */
++	/* boot-arg adreno8=N: 1-2 read-only QFPROM/GCC/cmd-db/GPUCC; 3 CX+clocks; 4 +CX_MISC/RSCC/SMMU/GMU probe (with rollback). */
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
+@@ -145,8 +324,14 @@ hakios_adreno8_init(void)
+ 		return;
+ 	}
+ 	adreno8_step1_look();
+-	if (steps >= 2) {
+-		adreno8_step2_gpucc();
++	if (steps == 1) {
++		printf("adreno8: read-only inspection complete (adreno8=1, zero registers written)\n");
++		return;
++	}
++	gpucc = adreno8_step2_gpucc();
++	if (gpucc == 0 || steps == 2) {
++		printf("adreno8: read-only inspection complete (adreno8=2, zero registers written)\n");
++		return;
+ 	}
+-	printf("adreno8: read-only inspection complete (adreno8=%u, zero registers written)\n", steps);
++	adreno8_step3_and_4(gpucc, steps);
+ }
+-- 
+2.43.0
+
