@@ -21,13 +21,14 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
 | 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 板级差异、TZ 禁区 GPIO 与 `dispcc` 映射边界） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机实时 `/sys/firmware/fdt` 逐值对照 **33 项一致，0 差异**（H-86, H-112） |
-| 顺序补丁栈（27 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132） |
+| 顺序补丁栈（28 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132, H-133） |
 | `macos-15` CI 一键产出全套启动组件 + QEMU PID 1 自动门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `0755 root.img`） |
 | **Phase 1 真机闭环**：`OpenDuet` → `loader.efi` → XNU (`console_scale=2`) → PID 1 `OpenLaunchd` `#` Shell | 真机实拍 `OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、`hw.ncpu: 1`、PID 1 `launchd`（H-93） |
 | **Phase 2 真机验收**：8 核 SMP + 按键 + PMK8550 RTC + SCMI 调频（启动 35 s → 5.44 s）+ TSENS 6 级降档 + DCS 背光 | 真机实拍 `hw.ncpu: 8`（H-94）、SPMI v7 896ch 三键 1256 读 0 错（H-97）、PMK8550 RTC（H-118）、SCMI 4.0 L17/L15（H-101）、TSENS 6 级降档 `89.9→65.7 °C`（H-117）、DSI v2.9 背光变亮（H-110, H-114） |
 | **Phase 3 触控真机验收**：`Synaptics S3910VA0A0-15.20` (`synaptics,tcm-spi`) | `patches/kernel-0008` 真机实拍 `build 4432581`、`1439×3199`、3 指并发 559 帧 `0x11` 报告 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` `features`（H-115..H-117） |
 | **Phase 4 存储真机验收**：SM8750 UFS 4.0 三星 `KLUFG4NHHB-F0G1` (`512GB / 490 GiB`) 只读枚举与 GPT 分区识别 | `patches/kernel-0017..0027` 真机实拍从 ABL `UFS-PowerDown` 唤醒（RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` `7.89 ms` + `fDeviceInit`）后读通 `INQUIRY`、`CAPACITY 128635904×4096B` 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入（H-129..H-132） |
 | **Phase 5 Adreno 830 GPU 全 12 步内核真机验收**：GMU + HFI + GX + CB0 + CP + **PAS 13 `zap` + 非安全态 PM4 写入** | `patches/kernel-0009..0016` 真机实拍 `PAS 13 gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + `post-ZAP CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400, 38.0–39.2 °C`) 并发全栈进 `#`（H-119..H-128） |
+| **Phase 6 Stage 1 音频功放真机实证**：双 `Cirrus CS35L43-A1` (`@0x40/@0x42`) GPIO-I2C 识别 | `patches/kernel-0028` (`cs35l43=2`) 经 `EGPIO_APPS` 拉高 `gpio107/108` 后在 `gpio64/65` 读通双功放 `DEVID=0x35a42 REVID=0xa1 FABID=0x69` 并干净恢复引脚（H-133） |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 

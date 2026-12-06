@@ -2565,3 +2565,16 @@ dmesg 逐字：
   - `ufs_probe: stage2: restored UTRLBA=0:d753c000 RSR=0x1`
 - **同轮全栈并发状态**：8 核 SMP (`8 processors running`)、SPMI v7 按键 (`1256 reads, 0 failed`)、PMK8550 RTC、SCMI 4.0、DCS 背光、Synaptics S3910P (`S3910VA0A0-15.20, 1439x3199, 125 Hz`)、Adreno 830 Step 12（PAS 13 `gen80000_zap.mbn` `17101 us` + `CP_SET_PROTECTED_MODE(0)` `8 us` + `post-ZAP CP_MEM_WRITE 0xcafebabe` `8 us PASSED`）、温控稳态 **`39.2 °C`**，零故障进入 `OpenLaunchd` `#` Shell。
 - **Phase 4 闭环验收结论**：Xiaomi 15 Pro（SM8750 UFS 4.0，`REG_UFS_HW_VERSION=0x60010000`，三星 `KLUFG4NHHB-F0G1` 512GB / 490 GiB 可用 LUN 0）在原生 Apple XNU 12377 内核上完整打通从 ABL `UFS-PowerDown` 硬件唤醒（RPMh 8 路电源轨 + TLMM Pin 215 `UFS_RESET` 脉冲 + `HCE` + `DME_LINKSTARTUP` + `NOP_OUT` + `fDeviceInit`）到 `< 4 GiB` DMA（`0xBC000000`）纯只读 SCSI 枚举与 LUN 0 64 项真实 GPT 分区表识别的全链路，**零闪存介质写入**，Phase 4 正式完成验收。
+
+
+## H-133 真机实证 Phase 6 Stage 1 双 `CS35L43-A1` 智能功放 GPIO-I2C 只读 DEVID 识别（2026-12-06）
+
+- **镜像**：`boot-p6-cs35l43-probe.img`（`cs35l43=2`，`sha256: b9004107...`，`patches/kernel-0028`）
+- **实拍日志**：
+  - `cs35l43: step 1 pins: sda64=0/1 scl65=0/1 rst107=0x801/0 rst108=0x801/0 irq84=0 irq66=0 irq197=1`（证实 `gpio107/108` 带 SM8750 `EGPIO_PRESENT (0x800)` 且冷态下拉复位，`cold-B/T/H` 均 NACK）
+  - `cs35l43: step 2 after rst107/108 high (io=1/1):`
+  - **`cs35l43: wake-B @0x40: DEVID=0x35a42 REVID=0xa1 FABID=0x69 RELID=0`**
+  - **`cs35l43: wake-T @0x42: DEVID=0x35a42 REVID=0xa1 FABID=0x69 RELID=0`**
+  - `cs35l43: wake-H @0x43: NACK / bus busy`（`cs40l26a@0x43` 复位挂 PMIC GPIO `<0x68d 1 1>`，待 SPMI 释放）
+  - `cs35l43: step 2 restored rst107/108 cleanly`
+  - `thermal: hottest sensor 45.3 C`，并发 Phase 1–3 触控/背光/温控/按键/RTC 全栈稳进 `OpenLaunchd` `#` Shell。

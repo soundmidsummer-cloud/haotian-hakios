@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 27 补丁、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 28 补丁、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -42,7 +42,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（27 内核 + 7 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–5 全部真机闭环补丁（`kernel-0001..0027`、`opencore-0001..0007`） |
+| 顺序补丁栈（28 内核 + 7 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132/H-133）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–6 已验证补丁（`kernel-0001..0028`、`opencore-0001..0007`） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
@@ -76,7 +76,7 @@
 | **UFS 4.0 存储（只读唤醒与 GPT 分区识别）** | **已完成验收（H-129..H-132）** | `ufshc@0x1d84000` (`VER=0x400, HW=0x60010000`, `apps-smmu` SID `0x60` CB0 `M=0`)：经 RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` (`7.89 ms`) + `fDeviceInit` 从 ABL `UFS-PowerDown` 唤醒，`< 4 GiB` DMA (`0xBC000000`) 只读实测 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`（`128,635,904 × 4096 B` = 490 GiB）** 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
 | GPU (**Adreno 830**, Gen8) | **Steps 1–12 内核闭环已完成验收（H-119..H-128）** | `patches/kernel-0009..0016` 真机实测：CX GDSC `132 µs` → CB2 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` `359 µs` GX 唤醒 → CB0 (`scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`) → **PAS 13 本机 `gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400`, `38.0–39.2 °C`)** 并发全栈进 `#` |
-| 扬声器 (`CS35L43`×2) / 马达 (`PMIH010x`) / 无线 (`WCN7850`) | 未实现（连线已摸清） | 硬件矩阵与参考源已齐备（Phase 6） |
+| 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A` / `PMIH010x`) / 无线 (`WCN7850`) | **双 `CS35L43` 功放 I2C 识别已通过设备测试（H-133）**；马达/无线待实现 | `patches/kernel-0028` (`cs35l43=2`) 在 `i2c@980000` (`gpio64/65`) 经 `rst107/108` (`EGPIO_APPS`) 释放后双功放 `@0x40/@0x42` 均读通 **`DEVID=0x35a42 REVID=0xa1 FABID=0x69`** 并干净恢复引脚；`cs40l26a@0x43` 复位挂 PMIC GPIO 待 SPMI 释放 |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 
 ---
