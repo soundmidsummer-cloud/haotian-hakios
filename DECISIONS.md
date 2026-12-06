@@ -41,3 +41,8 @@
 
 - **依据**：SM8750 在 Gunyah/ABL 交接后 `qup1_se0` 可能处于 GPI DMA 受限态而无 FIFO SPI 固件（`dodge` 真机实证）；且 S3910P 出厂应用固件自带触摸报告配置，无需向芯片刷写固件或非易失配置。
 - **决策**：`drivers/board/synaptics.c`（`patches/kernel-0008`）优先尝试 GENI FIFO SPI，检测到无 SPI 固件或 GPI DMA 受限时自动回退至 Mode-0 GPIO SPI（读操作 MOSI 发 `0xff` 空闲字节），全部通过 `GET_TOUCH_REPORT_CONFIG` 通用字节码解析帧，严禁任何刷写/NVM 命令，并保留 `touchscreen=-1` 只读探测与 `synaptics_steps=1..4` 分步验证门控。
+
+## D-09 · Adreno 830 PAS 13 `gen80000_zap.mbn` 严禁在 GX 3D 核上电前调用
+
+- **事件与根因**：在 Phase 5 Stage 3 实验（`boot-p5-gpu-step5.img`）中，仅在 CX 域上电（GX 仍处于 `pwr_clk=0x3` 断电态）时提前调用了 TrustZone `PAS_AUTH_AND_RESET (0x42000205, PAS 13)`，触发硬件立即复位回 Android。对照 `iola1999/hackios-xnu-kernel@k90-port` `adreno8.c:358`（`adreno8_step_zap` 前置 `adreno8_gpu_cp_ready()`，排在第 18 步）证实：PAS 13 鉴权复位会访问 GX 域内的安全寄存器，GX 未由 GMU 上电时会直接触发 TZ/NoC 总线超时复位。
+- **决策**：立即停止并回退未提交的提前 PAS 13 代码，严格遵循 SM8750 硬件依赖顺序推进 Phase 5：`CX GDSC + 时钟`（已验，H-120）→ `GMU ITCM/DTCM` → `KGSL-SMMU GMU 空间` → `gen80000_gmu.bin` 启动 CM3 → `HFI 队列 + ARC/BW 表` → `GMU 拉起 GX 3D 核` → `CP SQE/AQE` → **最后执行 PAS 13 `gen80000_zap.mbn`（`0x9b09a000`）**。
