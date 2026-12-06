@@ -2451,5 +2451,30 @@ dmesg 逐字：
   - `adreno8: step 8: HFI perf table (45w) ACKed`
   - `adreno8: step 8: HFI bw table (159w) ACKed`
   - `adreno8: step 9: GX 3D CORE NOT UP! pwr_clk=0x3 rpmh_pwr=0xf fsr=0x400 (retaining active)`（4 条 HFI 命令 `11/14/10/30` 在 2.9 ms 内全部获 GMU ACK；GX 按 Adreno Gen8 规范处于 slumber 待 `OOB_GPU` 唤醒）
+- `adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfe22f000)`
+- `thermal: hottest sensor 51.1 C`，零 SMMU 故障，稳进 `#` Shell。
+
+## H-126 真机实证 Phase 5 Step 10 `OOB_GPU` 359 µs 唤醒 Adreno 830 GX 3D 核心 + RBBM/CP 寄存器首读通过（2026-12-06）
+
+- **镜像**：`haotian-phase5-step10-oob-v2.img`（`7,364,608 B`，`sha256: 9b5e24d589ffc2c6356531c889cf384635cbc5d5b794ee2540b5f9be33b0c17d`，`patches/kernel-0014`，commit `9477d1b`，cmdline 含 `adreno8=10` 及完整 Phase 1–3 参数）
+- **实拍素材**：用户真机实拍照片 `IMG_2885.JPG`、`IMG_2886.JPG`、`IMG_2887.JPG`
+- **实拍日志逐字**：
+  - `adreno8: step 4 cx_misc tcm_ret=0 (cold) sw_fuse=0 slice_en=0`
+  - `adreno8: step 6: CB2 active (8 blks, 6 pt, sctlr=0x27 s2cr1=0x302 fsr=0x400)`
+  - `adreno8: step 6: gen80000_gmu.bin loaded & verified (4 segs, 0x15a50 B)`
+  - `adreno8: step 7: SCM GPU init (0x42002801, 0x9) -> st=0 ans=0`
+  - `adreno8: step 7: GMU CM3 STARTED! fw_init=0x100 ao_dt=467611 log_w=5 ver=0x50010019/0xffffffff/0x50000112 fsr=0x400`
+  - `adreno8: step 8: HFI queues UP (hfi_ver=0x20070001)`
+  - `adreno8: step 8: HFI perf table (45w) ACKed`
+  - `adreno8: step 8: HFI bw table (159w) ACKed`
+  - `adreno8: step 9: HFI START+DCVS ACKed; pwr_clk=0x3 rpmh_pwr=0xf fsr=0x400 (GX slumber)`
+  - **`adreno8: step 10: OOB_GPU GX 3D CORE AWAKE in 359 us! pwr_clk=0x0 rpmh_pwr=0 cx_busy=0x30000000 info=0x80000000 fsr=0x400`**
+  - **`adreno8: step 10: GX RBBM status=0x1/0x10 gfx=0 misc=0xdeadbead int0=0 cp_int=0 gbif_halt=0/0`**
+  - **`adreno8: step 10: GX CP_APERTURE_CNTL_HOST orig=0 -> BR=0x1000 -> restored=0 (PASSED) fsr=0x400`**
   - `adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfe22f000)`
-  - `thermal: hottest sensor 51.1 C`，零 SMMU 故障，稳进 `#` Shell。
+- **同轮全栈并发状态**：8 核 SMP (`8 processors running`)、`buttons` (`1256 reads, 0 failed`)、`PMK8550 RTC`、`scmi-perf` (`4.0`)、`backlight` DCS (`2.9, ctrl 0x1f5`)、`thermal` (`46.1 C` → 稳态 `39.9 C`)、`synaptics` (`S3910VA0A0-15.20, 1439x3199, 10 objects, 125 Hz`) 全部同启正常，零故障进入 `OpenLaunchd` `#` Shell。
+- **架构结论**：
+  1. `OOB_GPU`（`GMU_HOST2GMU_SET` bit 30 → `GMU_GMU2HOST_INFO` bit 31）在 **359 µs** 内将 Adreno 830 GX 3D 核心从 slumber（`pwr_clk=0x3, rpmh_pwr=0xf`）拉起至完全清醒态（`pwr_clk=0x0, rpmh_pwr=0`），全程零 SMMU 故障（`fsr=0x400`）。
+  2. Linux 主线 `a6xx.xml` + `a8xx_gpu.c` 证实 Gen8 无 `RBBM_CHIP_ID` MMIO 寄存器（`0x44050001` 来自 DT `qcom,chipid`）；本轮通过直接读 `RBBM_STATUS=0x1`（idle）、`RBBM_STATUS1=0x10`、`RBBM_INT_0_STATUS=0`、`CP_INTERRUPT_STATUS_GLOBAL=0`、`RBBM_GBIF_HALT=0/0` 及写回读校验 `CP_APERTURE_CNTL_HOST (0x81c)` (`0 -> 0x1000 -> 0 PASSED`) 首次实证 APSS 到 GX 3D 核心 MMIO 通路完全打通。
+  3. 下一步（Step 11）：配置 KGSL-SMMU CB0（GPU SID 0）+ 加载 `gen80000_sqe.fw` / `gen80000_aqe.fw` + 初始化非上下文/保护寄存器与 CP 直通环，完成首个 3D 核 ringbuffer scratch 写入；随后 Step 12 使用本机签名 `gen80000_zap.mbn`（`e8890669…`）在 GX/CP 就绪后触发 PAS 13 认证（`0x9b09a000`）。
+
