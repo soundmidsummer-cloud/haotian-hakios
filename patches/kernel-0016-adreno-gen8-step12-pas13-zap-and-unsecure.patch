@@ -1,0 +1,271 @@
+From 76927aa2b8537699c086bd1b0c50ff0c809cc836 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:19:36 +0000
+Subject: [PATCH] adreno8: step 12 TrustZone PAS 13 zap (0x9b09a000) +
+ CP_SET_PROTECTED_MODE(0) + post-ZAP write
+
+---
+ drivers/board/adreno_gen8.c | 224 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 222 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 586b986..fb044df 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -13,6 +13,7 @@
+  *   adreno8=9  step 8 + HFI START + DCVS 160MHz (retains CX/GMU active; GX stays in slumber until OOB_GPU).
+  *   adreno8=10 step 9 + OOB_GPU wake -> GX 3D core power-on (pwr_clk=0x0) + GX RBBM/CP probe & aperture readback.
+  *   adreno8=11 step 10 + KGSL-SMMU CB0 (GPU SID 0 + LPAC SID 1) + SCM aperture + SQE/AQE + CP_INIT + CP_MEM_WRITE scratch.
++ *   adreno8=12 step 11 + TrustZone PAS 13 gen80000_zap.mbn (0x9b09a000) + CP_SET_PROTECTED_MODE(0) + post-ZAP CP_MEM_WRITE.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+  * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
+@@ -1357,8 +1358,182 @@ adreno8_step11_wait_ring(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uin
+ 	return false;
+ }
+ 
++/* ---- Step 12: TrustZone PAS 13 gen80000_zap.mbn authentication (0x9b09a000) ---- */
++
++#define ADRENO8_ZAP_BASE            0x9b09a000ULL   /* haotian FDT: gpu_microcode_region@9B09A000 (H-16) */
++#define ADRENO8_ZAP_SIZE            0x2000u
++#define ADRENO8_ZAP_METADATA_MAX    4096u
++#define ADRENO8_ZAP_SEGMENTS        8u
++#define ADRENO8_ZAP_PAS_ID          13ULL
++
++struct adreno8_zap_seg {
++	uint32_t file_offset, file_size, address, memory_size;
++};
++
++struct adreno8_zap_img {
++	uint32_t header_size, hash_offset, hash_size;
++	uint32_t minimum, memory_size, count;
++	struct adreno8_zap_seg segments[ADRENO8_ZAP_SEGMENTS];
++};
++
++static uint32_t
++adreno8_u32le(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint16_t
++adreno8_u16le(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static bool
++adreno8_zap_contains(size_t total, uint32_t off, uint32_t len)
++{
++	return off <= total && len <= total - off;
++}
++
++static bool
++adreno8_zap_parse(const uint8_t *data, size_t size, struct adreno8_zap_img *img)
++{
++	uint32_t phoff, phnum, maximum = 0;
++	bool hash_found = false;
++
++	if (data == NULL || img == NULL || size < 52u ||
++	    memcmp(data, "\177ELF\1\1\1", 7u) != 0 || adreno8_u16le(data + 40u) != 52u ||
++	    adreno8_u16le(data + 42u) != 32u || adreno8_u32le(data + 20u) != 1u) {
++		return false;
++	}
++	memset(img, 0, sizeof(*img));
++	phoff = adreno8_u32le(data + 28u);
++	phnum = adreno8_u16le(data + 44u);
++	if (phoff < 52u || phnum < 2u || phnum > 32u || !adreno8_zap_contains(size, phoff, phnum * 32u)) {
++		return false;
++	}
++	const uint8_t *hdr = data + phoff;
++	img->header_size = adreno8_u32le(hdr + 16u);
++	img->minimum = ~0u;
++	if (adreno8_u32le(hdr) == 1u || adreno8_u32le(hdr + 4u) != 0u ||
++	    img->header_size < phoff + phnum * 32u || img->header_size > size) {
++		return false;
++	}
++	for (uint32_t i = 1u; i < phnum; i++) {
++		const uint8_t *ph = data + phoff + i * 32u;
++		uint32_t type = adreno8_u32le(ph), flags = adreno8_u32le(ph + 24u);
++		uint32_t off = adreno8_u32le(ph + 4u), addr = adreno8_u32le(ph + 12u);
++		uint32_t filesz = adreno8_u32le(ph + 16u), memsz = adreno8_u32le(ph + 20u);
++
++		if ((flags & 0x07000000u) == 0x02000000u) {
++			if (hash_found || filesz == 0 || !adreno8_zap_contains(size, off, filesz)) {
++				return false;
++			}
++			img->hash_offset = off;
++			img->hash_size = filesz;
++			hash_found = true;
++			continue;
++		}
++		if (type != 1u || memsz == 0) {
++			continue;
++		}
++		if (!(flags & 0x08000000u) || img->count == ADRENO8_ZAP_SEGMENTS ||
++		    filesz > memsz || !adreno8_zap_contains(size, off, filesz) ||
++		    memsz > ~0u - addr || addr + memsz > ~0u - 4095u) {
++			return false;
++		}
++		struct adreno8_zap_seg *seg = &img->segments[img->count++];
++		seg->file_offset = off;
++		seg->file_size = filesz;
++		seg->address = addr;
++		seg->memory_size = memsz;
++		if (addr < img->minimum) {
++			img->minimum = addr;
++		}
++		if (addr + memsz > maximum) {
++			maximum = addr + memsz;
++		}
++	}
++	if (!hash_found || img->count == 0 || (img->minimum & 4095u) != 0 ||
++	    img->header_size > ADRENO8_ZAP_METADATA_MAX ||
++	    img->hash_size > ADRENO8_ZAP_METADATA_MAX - img->header_size) {
++		return false;
++	}
++	img->memory_size = ((maximum + 4095u) & ~4095u) - img->minimum;
++	return img->memory_size > 0 && img->memory_size <= ADRENO8_ZAP_SIZE;
++}
++
++static bool
++adreno8_zap_pas(uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2, const char *what)
++{
++	uint64_t ans = ~0ULL;
++	int st = hakios_scm_call(cmd, arginfo, ADRENO8_ZAP_PAS_ID, a1, a2, &ans);
++
++	if (st != 0 || ans != 0) {
++		printf("adreno8: step 12: PAS 13 %s (%#llx) failed: st=%d ans=%#llx\n", what, cmd, st, ans);
++		return false;
++	}
++	return true;
++}
++
++static bool
++adreno8_step12_zap_authenticate(void)
++{
++	static vm_offset_t zap_meta_page = 0;
++	struct adreno8_zap_img img;
++	uint64_t sz = 0, meta_pa = 0;
++	int disk = -1;
++	const uint8_t *data = hakios_image_file("fw-gpu", "gen80000_zap.mbn", &sz, &disk);
++
++	if (data == NULL || sz > 0x100000u || !adreno8_zap_parse(data, (size_t)sz, &img)) {
++		printf("adreno8: step 12: missing or invalid fw-gpu/gen80000_zap.mbn (%llu B)\n", sz);
++		return false;
++	}
++	if (PAGE_SIZE < ADRENO8_ZAP_METADATA_MAX ||
++	    kmem_alloc(kernel_map, &zap_meta_page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("adreno8: step 12: zap metadata alloc failed\n");
++		return false;
++	}
++	meta_pa = kvtophys(zap_meta_page);
++	if (meta_pa == 0 || (meta_pa & 4095ULL) != 0 || kvtophys(zap_meta_page + 4095u) != meta_pa + 4095ULL) {
++		printf("adreno8: step 12: zap metadata PA %#llx not contiguous 4K\n", meta_pa);
++		return false;
++	}
++	adreno8_flush_mem(zap_meta_page, PAGE_SIZE);
++	vm_offset_t meta_view = ml_io_map_wcomb(meta_pa, ADRENO8_ZAP_METADATA_MAX);
++	vm_offset_t target = ml_io_map_wcomb(ADRENO8_ZAP_BASE, img.memory_size);
++	if (meta_view == 0 || target == 0) {
++		printf("adreno8: step 12: cannot map zap metadata or target %#llx\n", ADRENO8_ZAP_BASE);
++		return false;
++	}
++	memcpy((void *)meta_view, data, img.header_size);
++	memcpy((void *)(meta_view + img.header_size), data + img.hash_offset, img.hash_size);
++	__asm__ volatile ("dsb sy" : : : "memory");
++
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	if (!adreno8_zap_pas(SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, meta_pa, 0ULL, "INIT_IMAGE") ||
++	    !adreno8_zap_pas(SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, ADRENO8_ZAP_BASE, img.memory_size, "MEM_SETUP")) {
++		return false;
++	}
++	for (unsigned i = 0; i < img.count; i++) {
++		const struct adreno8_zap_seg *seg = &img.segments[i];
++		vm_offset_t dst = target + (seg->address - img.minimum);
++		memcpy((void *)dst, data + seg->file_offset, seg->file_size);
++		if (seg->memory_size > seg->file_size) {
++			memset((void *)(dst + seg->file_size), 0, seg->memory_size - seg->file_size);
++		}
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	if (!adreno8_zap_pas(SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, 0ULL, 0ULL, "AUTH_AND_RESET")) {
++		return false;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("adreno8: step 12: PAS 13 gen80000_zap.mbn AUTHENTICATED at %#llx (+%#x, meta=%#x) in %llu us!\n",
++	    ADRENO8_ZAP_BASE, img.memory_size, img.header_size + img.hash_size, ns / 1000ULL);
++	return true;
++}
++
+ static void
+-adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages)
++adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages, uint32_t steps)
+ {
+ 	static struct adreno8_pt_pool gpu_pt;
+ 	uint64_t sqe_sz = 0, aqe_sz = 0, l0_pa = 0;
+@@ -1632,6 +1807,51 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+ 	    wr_us, got, magic, (got == magic) ? "PASSED" : "MISMATCH",
+ 	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
+ 	    rd(smmu + cb0_off + SMMU_CB_FSR));
++	if (steps < 12u || got != magic) {
++		return;
++	}
++
++	/* Step 12: TrustZone PAS 13 gen80000_zap.mbn authentication + CP_SET_PROTECTED_MODE(0) + post-ZAP write. */
++	if (!adreno8_step12_zap_authenticate()) {
++		return;
++	}
++	rb[16] = adreno8_pm4_type7(0x66u, 1u); /* CP_SET_PROTECTED_MODE */
++	rb[17] = 0u;                           /* exit secure mode */
++	adreno8_flush_mem(ring_va + 64u, 64u);
++	if (!adreno8_gpu_fenced_wptr(gpu, gmu, 18u)) {
++		printf("adreno8: step 12: fenced WPTR=18 timed out\n");
++		return;
++	}
++	uint64_t unsec_us = 0;
++	if (!adreno8_step11_wait_ring(gpu, gmu, smmu, cb0_off, scratch_va, 18u, &unsec_us)) {
++		return;
++	}
++	printf("adreno8: step 12: CP_SET_PROTECTED_MODE(0) UNSECURE in %llu us! BR=%u/%u rbbm=%#x cb0_fsr=%#x\n",
++	    unsec_us, adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
++	    adreno8_gpu_rd(gpu, GEN8_RBBM_STATUS), rd(smmu + cb0_off + SMMU_CB_FSR));
++
++	const uint32_t magic2 = 0xcafebabeu;
++	rb[18] = adreno8_pm4_type7(0x3du, 3u);
++	rb[19] = scratch_iova + 0x104u;
++	rb[20] = 0u;
++	rb[21] = magic2;
++	rb[22] = adreno8_pm4_type7(0x12u, 0u); /* CP_WAIT_MEM_WRITES */
++	rb[23] = adreno8_pm4_type7(0x26u, 0u); /* CP_WAIT_FOR_IDLE */
++	adreno8_flush_mem(ring_va + 64u, 128u);
++	if (!adreno8_gpu_fenced_wptr(gpu, gmu, 24u)) {
++		printf("adreno8: step 12: fenced WPTR=24 timed out\n");
++		return;
++	}
++	uint64_t wr2_us = 0;
++	if (!adreno8_step11_wait_ring(gpu, gmu, smmu, cb0_off, scratch_va, 24u, &wr2_us)) {
++		return;
++	}
++	adreno8_inv_mem(scratch_va + 0x100u, 64u);
++	uint32_t got2 = *(volatile uint32_t *)(scratch_va + 0x104u);
++	printf("adreno8: step 12: post-ZAP CP_MEM_WRITE in %llu us: scratch=%#x (want %#x) -> %s! BR=%u/%u cb0_fsr=%#x\n",
++	    wr2_us, got2, magic2, (got2 == magic2) ? "PASSED" : "MISMATCH",
++	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
++	    rd(smmu + cb0_off + SMMU_CB_FSR));
+ }
+ 
+ static void
+@@ -1881,7 +2101,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
+ 	    rd(smmu + cb_off + SMMU_CB_FSR));
+ 	if (steps >= 11u && ap_br == (1u << 12) && ap_restored == ap_orig) {
+-		adreno8_step11_gpu_cp(gpu, gmu, smmu, page_sz, pages);
++		adreno8_step11_gpu_cp(gpu, gmu, smmu, page_sz, pages, steps);
+ 	}
+ 
+ out:
+-- 
+2.56.1
+
