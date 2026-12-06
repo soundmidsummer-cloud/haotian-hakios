@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 06:00:16 +0000
+Subject: [PATCH] ufs: send WLUN 0xD0 START STOP UNIT (PC=1 Active) to wake
+ from ABL UFS-PowerDown
+
+---
+ drivers/board/ufs.c | 76 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index fcf3a97..7c88d86 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2195,6 +2195,71 @@ ufs_probe_nop_out(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, uint6
+ 	return ((utrd_out[2] & 0xffu) == 0u && (resp_upiu[0] & 0x3fu) == 0x20u) ? 0 : -6;
+ }
+ 
++
++/*
++ * Wake UFS device from ABL's ExitBootServices UFS-PowerDown (abl_upiu: WLUN 0xD0, SSU 0x1b, PC=3 0x30)
++ * by sending its exact JESD220F inverse: START STOP UNIT (0x1b) to WLUN 0xD0 with PC=1 (0x10 = UFS-Active),
++ * DD=NONE (zero media writes).
++ */
++static int
++ufs_probe_ssu_active(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t ucd_pa,
++    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
++{
++	uint8_t cmd_upiu[32];
++	bzero(cmd_upiu, sizeof(cmd_upiu));
++	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
++	cmd_upiu[1] = 0x00u; /* flags = 0 (no R/W) */
++	cmd_upiu[2] = 0xd0u; /* UFS_UPIU_UFS_DEVICE_WLUN */
++	cmd_upiu[3] = 0x00u; /* tag 0 */
++	cmd_upiu[16] = 0x1bu; /* START STOP UNIT */
++	cmd_upiu[20] = 0x10u; /* POWER CONDITION = 1 (UFS-Active) */
++
++	ufs_dma_zero32(utrl_va, 64u);
++	ufs_dma_zero32(ucd_va, 512u);
++	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
++
++	uint32_t utrd[8] = {
++		(1u << 28), 0u, 0x0fu, 0u, /* CT=UFS, DD=NONE */
++		(uint32_t)ucd_pa, (uint32_t)(ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | 0u,
++	};
++	ufs_dma_write32(utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(hc + 0x58u) & 1u) != 0) {
++		return -4;
++	}
++	wr(hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint32_t elapsed = 0;
++	while ((rd(hc + 0x58u) & 1u) != 0) {
++		if (elapsed >= 500000u) {
++			wr(hc + 0x5cu, ~1u);
++			hakios_barrier();
++			return -5;
++		}
++		delay(10);
++		elapsed += 10;
++	}
++	hakios_barrier();
++	if ((rd(hc + 0x64u) & 1u) != 0) {
++		wr(hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++	uint32_t utrd_out[8];
++	uint8_t resp_upiu[32];
++	ufs_dma_read32(utrd_out, utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp_upiu, ucd_va + 0x80u, sizeof(resp_upiu));
++	uint32_t ocs = utrd_out[2] & 0xffu;
++	uint8_t st = resp_upiu[7];
++	if (out_ocs) *out_ocs = ocs;
++	if (out_status) *out_status = st;
++	if (out_us) *out_us = elapsed;
++	return (ocs == 0u && st == 0u) ? 0 : -6;
++}
++
+ static void
+ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t is,
+     uint32_t orig_ba, uint32_t orig_bau, uint32_t orig_dbr)
+@@ -2255,7 +2320,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
+ 	    utrl_pa, orig_bau, orig_ba);
+ 
+-	/* 0. Pure transport NOP OUT ping (no media access) */
++	/* 0a. Wake UFS device from ABL's UFS-PowerDown (WLUN 0xD0, SSU PC=1 Active) */
++	uint32_t ssu_ocs = 0, ssu_us = 0;
++	uint8_t ssu_st = 0;
++	int ssu_rc = ufs_probe_ssu_active(hc, utrl_va, ucd_va, ucd_pa, &ssu_ocs, &ssu_st, &ssu_us);
++
++	/* 0b. Pure transport NOP OUT ping (no media access) */
+ 	uint32_t nop_ocs = 0, nop_us = 0;
+ 	uint8_t nop_rt = 0;
+ 	int nop_rc = ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &nop_ocs, &nop_rt, &nop_us);
+@@ -2272,8 +2342,8 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
+ 	printf("ufs_probe: stage2: abl_upiu=%08x %08x %08x %08x %08x %08x\n",
+ 	    abl_upiu[0], abl_upiu[1], abl_upiu[2], abl_upiu[3], abl_upiu[4], abl_upiu[5]);
+-	printf("ufs_probe: stage2: NOP_OUT rc=%d ocs=%#x resp=%#x in %u us\n",
+-	    nop_rc, nop_ocs, nop_rt, nop_us);
++	printf("ufs_probe: stage2: SSU_ACTIVE rc=%d ocs=%#x st=%#x in %u us | NOP_OUT rc=%d ocs=%#x resp=%#x (%u us)\n",
++	    ssu_rc, ssu_ocs, ssu_st, ssu_us, nop_rc, nop_ocs, nop_rt, nop_us);
+ 	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
+ 	if (rc != 0) {
+ 		uint32_t utrd_d[8];
+-- 
+2.56.1
+
