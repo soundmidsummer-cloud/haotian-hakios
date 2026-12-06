@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:09:35 +0000
+Subject: [PATCH] ufs: print compact Stage 2 PA/MCQ/HIBERN8/DME_GET summary
+ after TUR
+
+---
+ drivers/board/ufs.c | 68 +++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index d17f178..db68bf4 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2031,17 +2031,45 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+ }
+ 
+ 
+-static void
+-ufs_probe_try_hibern8_exit(vm_offset_t hc)
++
++static uint32_t
++ufs_probe_dme_get(vm_offset_t hc, uint32_t attr, uint32_t *out_res)
+ {
+-	uint32_t ahit = rd(hc + 0x18u);
+-	uint32_t ucmd = rd(hc + 0x90u);
+-	uint32_t a1 = rd(hc + 0x94u), a2 = rd(hc + 0x98u), a3 = rd(hc + 0x9cu);
+-	printf("ufs_probe: stage2: pre-UIC AHIT=%#x last_ucmd=%#x args=%#x/%#x/%#x\n",
+-	    ahit, ucmd, a1, a2, a3);
++	if ((rd(hc + 0x30u) & (1u << 3)) == 0) {
++		if (out_res) *out_res = 0xffu;
++		return 0;
++	}
++	wr(hc + 0x20u, 1u << 10); /* clear UCCS */
++	wr(hc + 0x94u, attr << 16);
++	wr(hc + 0x98u, 0u);
++	wr(hc + 0x9cu, 0u);
++	hakios_barrier();
++	wr(hc + 0x90u, 0x01u); /* DME_GET */
++	hakios_barrier();
++	for (unsigned us = 0; us < 50000u; us += 10) {
++		if ((rd(hc + 0x20u) & (1u << 10)) != 0) {
++			break;
++		}
++		delay(10);
++	}
++	uint32_t res = rd(hc + 0x98u) & 0xffu;
++	uint32_t val = rd(hc + 0x9cu);
++	if (out_res) *out_res = res;
++	return val;
++}
+ 
++struct ufs_hiber_diag {
++	uint32_t ahit, last_ucmd, res, is_now, hcs_now, uccs_us, uhxs_us;
++};
++
++static void
++ufs_probe_try_hibern8_exit(vm_offset_t hc, struct ufs_hiber_diag *d)
++{
++	bzero(d, sizeof(*d));
++	d->ahit = rd(hc + 0x18u);
++	d->last_ucmd = rd(hc + 0x90u);
+ 	if ((rd(hc + 0x30u) & (1u << 3)) == 0) {
+-		printf("ufs_probe: stage2: UCRDY=0, skipping DME_HIBERNATE_EXIT\n");
++		d->res = 0xffu;
+ 		return;
+ 	}
+ 	wr(hc + 0x20u, (1u << 10) | (1u << 5)); /* clear UCCS | UHXS */
+@@ -2073,9 +2101,11 @@ ufs_probe_try_hibern8_exit(vm_offset_t hc)
+ 			us2 += 10;
+ 		}
+ 	}
+-	uint32_t hcs_now = rd(hc + 0x30u);
+-	printf("ufs_probe: stage2: DME_HIBERNATE_EXIT res=%#x IS=%#x HCS=%#x (uccs=%uus uhxs=%uus)\n",
+-	    res, is_now, hcs_now, us, us2);
++	d->res = res;
++	d->is_now = is_now;
++	d->hcs_now = rd(hc + 0x30u);
++	d->uccs_us = us;
++	d->uhxs_us = us2;
+ }
+ 
+ static void
+@@ -2113,7 +2143,13 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
+ 	    utrl_pa, orig_bau, orig_ba);
+ 
+-	ufs_probe_try_hibern8_exit(hc);
++	struct ufs_hiber_diag hd;
++	ufs_probe_try_hibern8_exit(hc, &hd);
++	uint32_t r_pm = 0, r_tx = 0, r_ver = 0;
++	uint32_t v_pm = ufs_probe_dme_get(hc, 0x1571u, &r_pm);   /* PA_PWRMODE */
++	uint32_t v_tx = ufs_probe_dme_get(hc, 0x1560u, &r_tx);   /* PA_ACTIVETXDATALANES */
++	uint32_t v_ver = ufs_probe_dme_get(hc, 0x1520u, &r_ver); /* PA_LOCALVERINFO */
++	uint32_t mcqcfg = rd(hc + 0x380u), cfg1 = rd(hc + 0xdcu), sys1us = rd(hc + 0xc0u);
+ 
+ 	/* 1. TEST UNIT READY (LUN 0) */
+ 	uint8_t cdb[16];
+@@ -2122,6 +2158,14 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x00u;
+ 	int rc = ufs_probe_exec_ro(hc, ucd_pa, data_pa, cdb, 0u, &ocs, &st, &us);
++
++	/* Print compact summary together after TUR so parallel threads cannot split it */
++	printf("ufs_probe: stage2: pa utrl=%#llx ucd=%#llx mcq=%#x cfg1=%#x sys1us=%#x\n",
++	    utrl_pa, ucd_pa, mcqcfg, cfg1, sys1us);
++	printf("ufs_probe: stage2: hiber ahit=%#x last=%#x res=%#x is=%#x hcs=%#x (%u/%uus)\n",
++	    hd.ahit, hd.last_ucmd, hd.res, hd.is_now, hd.hcs_now, hd.uccs_us, hd.uhxs_us);
++	printf("ufs_probe: stage2: dme pm=%#x(%#x) tx=%#x(%#x) ver=%#x(%#x)\n",
++	    v_pm, r_pm, v_tx, r_tx, v_ver, r_ver);
+ 	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
+ 	if (rc != 0) {
+ 		uint32_t *utrd = (uint32_t *)ufs_probe_utrl;
+-- 
+2.56.1
+
