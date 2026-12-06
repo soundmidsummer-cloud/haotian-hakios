@@ -1,0 +1,713 @@
+From fb2aed8ef5b8e3e6b6ecb933eedf34741cdc6248 Mon Sep 17 00:00:00 2001
+From: Vae <vae@localhost>
+Date: Sun, 6 Dec 2026 09:31:15 +0800
+Subject: [PATCH] adreno_gen8: add step 6 SMMU CB2/fw load and step 7 GMU CM3
+ boot
+
+---
+ drivers/board/adreno_gen8.c | 616 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 608 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 53a8fc6..e292174 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -6,20 +6,28 @@
+  *   adreno8=2  step 1 + read-only: GPUCC (0x3d90000) inherited CX GDSC, PLL0, CBCRs, RCGs.
+  *   adreno8=3  step 2 + CX GDSC power-on + GPUCC CX/GMU/AHB/HUB/SMMU clocks, then clean power-off.
+  *   adreno8=4  step 3 + read-only CX_MISC, RSCC, KGSL-SMMU (IDR0..7) & GMU status, then clean power-off.
++ *   adreno8=5  step 4 + GMU DTCM/ITCM write/read/restore & ramdisk fw-gpu check, then clean power-off.
++ *   adreno8=6  step 5 + KGSL-SMMU CB2 (SID 5, 39-bit 3-level) + all fw DRAM/HFI/log + gen80000_gmu.bin load/verify, then rollback.
++ *   adreno8=7  step 6 + SCM GPU init + GMU config + release CM3 reset -> wait GMU_FW_STARTED (0x100), then rollback.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+- * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c.
++ * gpucc-sm8750.c, and reference SM8750 adreno8_clock.c / adreno8_cx.c / adreno8_smmu.c / adreno8_gmu.c.
+  */
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
++#include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
+ 
+ #include "board.h"
+ #include "cmd_db.h"
+ #include "kernel.h"
+ #include "mmio.h"
++#include "scm.h"
++#include "smmu.h"
+ 
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+ 
+@@ -68,21 +76,121 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define RSCC_ASLEEP             (1u << 16)
+ 
+ #define SMMU_SIZE               0x40000UL
+-#define SMMU_IDR0               0x0020UL
+-#define SMMU_IDR1               0x0024UL
+ #define SMMU_IDR2               0x0028UL
+ #define SMMU_IDR7               0x003cUL
++#define SMMU_GRANULE            0x1000u
++#define SMMU_PHYS_LIMIT         (1ULL << 36)
++#define SMMU_SMR_VALID          (1u << 31)
++#define SMMU_S2CR_FAULT         (2u << 16)
++#define SMMU_S2CR_SHCFG_NSH     (3u << 8)
++#define SMMU_CB_SCTLR_ON        (1u | 2u | 4u | 32u) /* M, TRE, AFE, CFRE */
++#define SMMU_PTE_TABLE          3ULL
++#define SMMU_PTE_PAGE           (3ULL | (3ULL << 8) | (1ULL << 10) | (1ULL << 11)) /* priv RW, ISH, AF, nG, MAIR[0] */
++
++#define GMU_STREAM              5u              /* haotian.dts: iommus = <&kgsl_smmu 0x05 0x00> */
++#define GMU_MATCH               1u
++#define GMU_CONTEXT             2u
++
++#define GPU_SIZE                0x40000UL
++#define GPU_GBIF_CX_CONFIG      0xf000UL
++#define GPU_GBIF_QSB_SIDE0      0xf00cUL
++#define GPU_GBIF_HALT           0xf114UL
++#define GPU_GBIF_CX_VALUE       0x20023000u
++#define GPU_GBIF_QSB_VALUE      0x00071e20u
+ 
+ #define GMU_SIZE                0x68000UL
+ #define GMU_REG(dw)             (4UL * (dw) - 0x37000UL)
++#define GMU_ITCM                GMU_REG(0x1b400)
++#define GMU_DTCM                GMU_REG(0x1c400)
++#define GMU_DTCM_VERSIONS       GMU_REG(0x1c400 + 0xff8)
++#define GMU_ITCM_SIZE           0x4000u         /* 16 KiB: [0x0, 0x4000) */
++#define GMU_DTCM_ADDRESS        0x10004000u
++#define GMU_DTCM_SIZE           0x4000u         /* 16 KiB: [0x10004000, 0x10008000) */
++#define GMU_ICACHE_CONFIG       GMU_REG(0x1f400)
++#define GMU_DCACHE_CONFIG       GMU_REG(0x1f401)
++#define GMU_SYS_BUS_CONFIG      GMU_REG(0x1f40f)
++#define GMU_MRC_GBIF_QOS        GMU_REG(0x1f50b)
+ #define GMU_PWR_CLK_STATUS      GMU_REG(0x1f7e8)
+ #define GMU_RPMH_POWER_STATE    GMU_REG(0x1f7e9)
++#define GMU_CX_FAL_INTF         GMU_REG(0x1f7ec)
++#define GMU_CX_FALNEXT_INTF     GMU_REG(0x1f7ed)
+ #define GMU_CM3_SYSRESET        GMU_REG(0x1f800)
++#define GMU_CM3_BOOT_CONFIG     GMU_REG(0x1f801)
+ #define GMU_FW_INIT_RESULT      GMU_REG(0x1f81c)
+-#define GMU_ITCM                GMU_REG(0x1b400)
+-#define GMU_DTCM                GMU_REG(0x1c400)
++#define GMU_CM3_CFG             GMU_REG(0x1f82d)
++#define GMU_ALWAYS_ON_LO        GMU_REG(0x1f840)
++#define GMU_HFI_CTRL_STATUS     GMU_REG(0x1f980)
++#define GMU_HFI_QTBL_INFO       GMU_REG(0x1f984)
++#define GMU_HFI_QTBL_ADDR       GMU_REG(0x1f985)
++#define GMU_GMU2HOST_CLR        GMU_REG(0x1f991)
++#define GMU_GMU2HOST_INFO       GMU_REG(0x1f992)
++#define GMU_GMU2HOST_MASK       GMU_REG(0x1f993)
++#define GMU_GENERAL_8           GMU_REG(0x1f9c8)
++#define GMU_GENERAL_9           GMU_REG(0x1f9c9)
++#define GMU_GENERAL_10          GMU_REG(0x1f9ca)
++#define GMU_GENERAL_11          GMU_REG(0x1f9cb)
++#define GMU_AO_INTERRUPT_CLR    GMU_REG(0x23b04)
++#define GMU_AO_INTERRUPT_STATUS GMU_REG(0x23b05)
++#define GMU_AO_INTERRUPT_MASK   GMU_REG(0x23b06)
++#define GMU_RSCC_CONTROL_REQ    GMU_REG(0x23b07)
++#define GMU_RSCC_CONTROL_ACK    GMU_REG(0x23b08)
++#define GMU_AHB_FENCE_RANGE_0   GMU_REG(0x23b11)
++#define GMU_AHB_FENCE_STATUS    GMU_REG(0x23b13)
++
++#define GMU_FW_STARTED          0x100u
++#define GMU_FW_STARTED_MASK     0x1ffu
+ #define GMU_FW_ALREADY          0xbabefaceU
+ 
++#define GMU_VA_LOG              0x60002000u
++#define GMU_VA_HFI              0x60006000u
++#define GMU_LOG_SIZE            0x4000u
++#define GMU_HFI_SIZE            0x4000u
++#define GMU_MAX_BLOCKS          12u
++#define GMU_MAX_PT_PAGES        16u
++
++enum adreno8_fw_region {
++	ADRENO8_FW_INVALID = 0,
++	ADRENO8_FW_ITCM,
++	ADRENO8_FW_DTCM,
++	ADRENO8_FW_MEMORY,
++};
++
++struct adreno8_gmu_block {
++	uint32_t iova;
++	uint32_t mapped_size;
++	vm_offset_t va;
++	vm_size_t alloc_size;
++};
++
++struct adreno8_pt_pool {
++	vm_offset_t va[GMU_MAX_PT_PAGES];
++	uint64_t pa[GMU_MAX_PT_PAGES];
++	unsigned count;
++};
++
++static bool
++adreno8_range_contains(uint32_t base, uint32_t bytes, uint32_t addr, uint32_t size)
++{
++	return size != 0 && addr >= base && (uint64_t)addr + size <= (uint64_t)base + bytes;
++}
++
++static enum adreno8_fw_region
++adreno8_fw_region(uint32_t addr, uint32_t size)
++{
++	if (adreno8_range_contains(0u, GMU_ITCM_SIZE, addr, size)) {
++		return ADRENO8_FW_ITCM;
++	}
++	if (adreno8_range_contains(GMU_DTCM_ADDRESS, GMU_DTCM_SIZE, addr, size)) {
++		return ADRENO8_FW_DTCM;
++	}
++	if (adreno8_range_contains(0x4000u, 0xffc000u, addr, size) ||
++	    adreno8_range_contains(0x60000000u, 0x20000000u, addr, size) ||
++	    adreno8_range_contains(0xc0000000u, 0x20000000u, addr, size)) {
++		return ADRENO8_FW_MEMORY;
++	}
++	return ADRENO8_FW_INVALID;
++}
++
+ static bool
+ adreno8_cx_is_on(vm_offset_t gpucc)
+ {
+@@ -111,6 +219,106 @@ adreno8_cbcr_on(vm_offset_t base, const char *name, vm_offset_t off, bool must_h
+ 	return true;
+ }
+ 
++static bool
++adreno8_wait_reg(vm_offset_t base, vm_offset_t off, uint32_t mask, uint32_t want, unsigned ms)
++{
++	for (unsigned i = 0; i < ms * 10u; i++) {
++		if ((rd(base + off) & mask) == want) {
++			return true;
++		}
++		delay(100);
++	}
++	return (rd(base + off) & mask) == want;
++}
++
++static void
++adreno8_flush_mem(vm_offset_t va, vm_size_t len)
++{
++	FlushPoC_DcacheRegion(va, len);
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static uint64_t *
++adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
++{
++	vm_offset_t va = 0;
++	uint64_t pa;
++
++	if (pool->count >= GMU_MAX_PT_PAGES) {
++		return NULL;
++	}
++	if (kmem_alloc(kernel_map, &va, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return NULL;
++	}
++	pa = kvtophys(va);
++	if (pa == 0 || pa >= SMMU_PHYS_LIMIT || (pa & (SMMU_GRANULE - 1u)) != 0) {
++		kmem_free(kernel_map, va, PAGE_SIZE);
++		return NULL;
++	}
++	pool->va[pool->count] = va;
++	pool->pa[pool->count] = pa;
++	pool->count++;
++	*pa_out = pa;
++	return (uint64_t *)va;
++}
++
++static uint64_t *
++adreno8_pt_find_by_pa(const struct adreno8_pt_pool *pool, uint64_t pa)
++{
++	for (unsigned i = 0; i < pool->count; i++) {
++		if (pool->pa[i] == pa) {
++			return (uint64_t *)pool->va[i];
++		}
++	}
++	return NULL;
++}
++
++static bool
++adreno8_pt_map_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova, vm_offset_t va, uint32_t size)
++{
++	for (uint32_t off = 0; off < size; off += SMMU_GRANULE) {
++		uint32_t cur = iova + off;
++		uint32_t idx0 = (cur >> 30) & 0x1ffu;
++		uint32_t idx1 = (cur >> 21) & 0x1ffu;
++		uint32_t idx2 = (cur >> 12) & 0x1ffu;
++		uint64_t *l1, *l2;
++		uint64_t pa;
++
++		if ((l0[idx0] & 3ULL) == 0) {
++			uint64_t l1_pa = 0;
++			l1 = adreno8_pt_alloc(pool, &l1_pa);
++			if (l1 == NULL) {
++				return false;
++			}
++			l0[idx0] = l1_pa | SMMU_PTE_TABLE;
++		} else {
++			l1 = adreno8_pt_find_by_pa(pool, l0[idx0] & ~0xfffULL);
++			if (l1 == NULL) {
++				return false;
++			}
++		}
++		if ((l1[idx1] & 3ULL) == 0) {
++			uint64_t l2_pa = 0;
++			l2 = adreno8_pt_alloc(pool, &l2_pa);
++			if (l2 == NULL) {
++				return false;
++			}
++			l1[idx1] = l2_pa | SMMU_PTE_TABLE;
++		} else {
++			l2 = adreno8_pt_find_by_pa(pool, l1[idx1] & ~0xfffULL);
++			if (l2 == NULL) {
++				return false;
++			}
++		}
++		pa = kvtophys(va + off);
++		if (pa == 0 || pa >= SMMU_PHYS_LIMIT || (pa & (SMMU_GRANULE - 1u)) != 0) {
++			return false;
++		}
++		l2[idx2] = pa | SMMU_PTE_PAGE;
++	}
++	return true;
++}
++
+ static void
+ adreno8_step1_look(void)
+ {
+@@ -277,7 +485,6 @@ adreno8_step5_gmu_memory(void)
+ 	printf("adreno8: step 5: GMU DTCM (0x3d71000) write/read PASSED (%#x %#x -> restored %#x %#x)\n",
+ 	    rb[0], rb[1], save[0], save[1]);
+ 
+-	/* Also verify ITCM write/read/restore */
+ 	save[0] = rd(gmu + GMU_ITCM);
+ 	save[1] = rd(gmu + GMU_ITCM + 4);
+ 	wr(gmu + GMU_ITCM, pat0);
+@@ -289,7 +496,6 @@ adreno8_step5_gmu_memory(void)
+ 	printf("adreno8: step 5: GMU ITCM (0x3d6d000) write/read %s (%#x %#x)\n",
+ 	    (rb[0] == pat0 && rb[1] == pat1) ? "PASSED" : "MISMATCH", rb[0], rb[1]);
+ 
+-	/* Verify GPU firmware images are readable from RAM disk (md0) */
+ 	(void)hakios_image_file("fw-gpu", "gen80000_gmu.bin", &sz_gmu, &disk);
+ 	(void)hakios_image_file("fw-gpu", "gen80000_sqe.fw", &sz_sqe, &disk);
+ 	(void)hakios_image_file("fw-gpu", "gen80000_zap.mbn", &sz_zap, &disk);
+@@ -297,6 +503,397 @@ adreno8_step5_gmu_memory(void)
+ 	    disk, sz_gmu, sz_sqe, sz_zap);
+ }
+ 
++static bool
++adreno8_smmu_cb_sync(vm_offset_t smmu, vm_offset_t cb, uint32_t asid)
++{
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(smmu + cb + SMMU_CB_TLBIASID, asid);
++	wr(smmu + cb + SMMU_CB_TLBSYNC, 1u);
++	if (!adreno8_wait_reg(smmu, cb + SMMU_CB_TLBSTATUS, 1u, 0u, 100u)) {
++		printf("adreno8: step 6: SMMU CB%u TLB sync timed out\n", asid);
++		return false;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return true;
++}
++
++static void
++adreno8_hfi_init_ordinary(uint32_t *tbl, uint32_t iova_base)
++{
++	/* Ordinary HFI: 3 queues at +0x1000, +0x2000, +0x3000; 1024 dwords (4 KiB) each. */
++	memset(tbl, 0, GMU_HFI_SIZE);
++	tbl[1] = (6u + 12u * 3u) * 4u;
++	tbl[2] = 6u;
++	tbl[3] = 12u;
++	tbl[4] = 3u;
++	tbl[5] = 3u;
++	for (uint32_t q = 0; q < 3u; q++) {
++		uint32_t *h = tbl + 6u + 12u * q;
++		h[0] = 1u;
++		h[1] = iova_base + (q + 1u) * 0x1000u;
++		h[2] = 0xa00u | q;
++		h[3] = 1024u;
++		h[6] = 1u;
++		h[7] = 1u;
++		h[8] = 1u;
++	}
++}
++
++static bool
++adreno8_scm_gpu_init(void)
++{
++	uint64_t answer = 0;
++	int st = hakios_scm_call(SCM_64 | SCM_SIP | SCM_IS_CALL_AVAILABLE, SCM_ONE_VALUE, 0x02002801ULL, 0, 0, &answer);
++
++	if (st == -4 || (st == 0 && answer == 0)) {
++		printf("adreno8: step 7: SCM GPU init unavailable (st=%d ans=%llu); continuing\n", st, answer);
++		return true;
++	}
++	if (st != 0 || answer != 1) {
++		printf("adreno8: step 7: SCM GPU init query failed (st=%d ans=%llu)\n", st, answer);
++		return false;
++	}
++	answer = 0;
++	st = hakios_scm_call(SCM_64 | SCM_SIP | SCM_CALL(0x28, 0x01), SCM_ONE_VALUE, 0x9ULL, 0, 0, &answer);
++	printf("adreno8: step 7: SCM GPU init (0x42002801, 0x9) -> st=%d ans=%#llx\n", st, answer);
++	return st == 0 || st == -4;
++}
++
++static vm_offset_t
++adreno8_find_block_va(const struct adreno8_gmu_block *blks, unsigned count, uint32_t addr, uint32_t size)
++{
++	for (unsigned i = 0; i < count; i++) {
++		if (adreno8_range_contains(blks[i].iova, blks[i].mapped_size, addr, size)) {
++			return blks[i].va + (addr - blks[i].iova);
++		}
++	}
++	return 0;
++}
++
++static bool
++adreno8_alloc_gmu_block(struct adreno8_gmu_block *blks, unsigned *count,
++    struct adreno8_pt_pool *pt, uint64_t *l0, uint32_t iova, uint32_t raw_size)
++{
++	uint32_t mapped_sz = (raw_size + SMMU_GRANULE - 1u) & ~(SMMU_GRANULE - 1u);
++	vm_size_t alloc_sz = round_page(mapped_sz);
++	vm_offset_t va = 0;
++
++	if (*count >= GMU_MAX_BLOCKS || (iova & (SMMU_GRANULE - 1u)) != 0 || mapped_sz == 0) {
++		return false;
++	}
++	if (kmem_alloc(kernel_map, &va, alloc_sz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	if (!adreno8_pt_map_range(pt, l0, iova, va, mapped_sz)) {
++		kmem_free(kernel_map, va, alloc_sz);
++		return false;
++	}
++	blks[*count].iova = iova;
++	blks[*count].mapped_size = mapped_sz;
++	blks[*count].va = va;
++	blks[*count].alloc_size = alloc_sz;
++	(*count)++;
++	return true;
++}
++
++static bool
++adreno8_load_gmu_fw(vm_offset_t gmu, const uint8_t *fw, uint64_t fw_size,
++    const struct adreno8_gmu_block *blks, unsigned blk_count)
++{
++	uint64_t at = 0;
++	uint32_t total_written = 0;
++	unsigned segs = 0;
++
++	wr(gmu + GMU_CM3_SYSRESET, 1u);
++	if ((rd(gmu + GMU_CM3_SYSRESET) & 1u) == 0) {
++		printf("adreno8: step 6: CM3 reset did not assert\n");
++		return false;
++	}
++	while (at + 16u <= fw_size) {
++		uint32_t hdr[4];
++		uint32_t addr, size;
++		enum adreno8_fw_region region;
++
++		memcpy(hdr, fw + at, sizeof(hdr));
++		at += 16u;
++		addr = hdr[0];
++		size = hdr[1];
++		if (at + size > fw_size) {
++			printf("adreno8: step 6: truncated fw record at %llu\n", at - 16u);
++			return false;
++		}
++		if (size == 0) {
++			continue;
++		}
++		if ((size & 3u) != 0 || (addr & 3u) != 0) {
++			printf("adreno8: step 6: unaligned fw segment addr=%#x size=%#x\n", addr, size);
++			return false;
++		}
++		region = adreno8_fw_region(addr, size);
++		if (region == ADRENO8_FW_ITCM || region == ADRENO8_FW_DTCM) {
++			vm_offset_t dst_off = (region == ADRENO8_FW_ITCM) ?
++			    (GMU_ITCM + addr) : (GMU_DTCM + (addr - GMU_DTCM_ADDRESS));
++			uint32_t wrong = 0;
++
++			for (uint32_t i = 0; i < size; i += 4u) {
++				uint32_t w;
++				memcpy(&w, fw + at + i, 4u);
++				wr(gmu + dst_off + i, w);
++			}
++			__asm__ volatile ("dsb sy" : : : "memory");
++			for (uint32_t i = 0; i < size; i += 4u) {
++				uint32_t w;
++				memcpy(&w, fw + at + i, 4u);
++				if (rd(gmu + dst_off + i) != w) {
++					wrong++;
++				}
++			}
++			if (wrong != 0) {
++				printf("adreno8: step 6: TCM readback failed addr=%#x size=%#x wrong=%u\n", addr, size, wrong);
++				return false;
++			}
++		} else if (region == ADRENO8_FW_MEMORY) {
++			vm_offset_t dst = adreno8_find_block_va(blks, blk_count, addr, size);
++			if (dst == 0) {
++				printf("adreno8: step 6: no DRAM backing for fw addr=%#x size=%#x\n", addr, size);
++				return false;
++			}
++			memcpy((void *)dst, fw + at, size);
++			adreno8_flush_mem(dst, size);
++			if (memcmp((const void *)dst, fw + at, size) != 0) {
++				printf("adreno8: step 6: DRAM verify failed addr=%#x size=%#x\n", addr, size);
++				return false;
++			}
++		} else {
++			printf("adreno8: step 6: invalid fw region addr=%#x size=%#x\n", addr, size);
++			return false;
++		}
++		at += size;
++		total_written += size;
++		segs++;
++	}
++	printf("adreno8: step 6: gen80000_gmu.bin loaded & verified (%u segs, %#x B)\n", segs, total_written);
++	return segs > 0;
++}
++
++static void
++adreno8_step6_and_7(uint32_t steps)
++{
++	const struct hakios_board *b = hakios_board();
++	struct adreno8_pt_pool pt;
++	struct adreno8_gmu_block blks[GMU_MAX_BLOCKS];
++	unsigned blk_count = 0;
++	uint64_t *l0 = NULL;
++	uint64_t l0_pa = 0;
++	vm_offset_t smmu = 0, gmu = 0, gpu = 0;
++	uint64_t fw_size = 0;
++	const uint8_t *fw = NULL;
++	int disk = -1;
++	uint32_t idr0, idr1, scr0, page_sz, pages, cb_off;
++	uint32_t saved_smr = 0, saved_s2cr = 0;
++	bool smmu_touched = false, gmu_started = false;
++
++	memset(&pt, 0, sizeof(pt));
++	memset(blks, 0, sizeof(blks));
++
++	if (b->adreno.smmu == 0 || b->adreno.gmu == 0 || b->adreno.gpu == 0) {
++		printf("adreno8: step 6: missing smmu/gmu/gpu address\n");
++		return;
++	}
++	fw = hakios_image_file("fw-gpu", "gen80000_gmu.bin", &fw_size, &disk);
++	if (fw == NULL || fw_size < 16u) {
++		printf("adreno8: step 6: gen80000_gmu.bin missing in ramdisk\n");
++		return;
++	}
++	smmu = ml_io_map(b->adreno.smmu, SMMU_SIZE);
++	gmu = ml_io_map(b->adreno.gmu, GMU_SIZE);
++	gpu = ml_io_map(b->adreno.gpu, GPU_SIZE);
++	if (smmu == 0 || gmu == 0 || gpu == 0) {
++		printf("adreno8: step 6: cannot map smmu/gmu/gpu\n");
++		return;
++	}
++
++	idr0 = rd(smmu + SMMU_IDR0);
++	idr1 = rd(smmu + SMMU_IDR1);
++	scr0 = rd(smmu + SMMU_SCR0);
++	page_sz = (idr1 >> 31) ? 0x10000u : 0x1000u;
++	pages = 2u << ((idr1 >> 28) & 7u);
++	cb_off = (pages + GMU_CONTEXT) * page_sz;
++	saved_smr = rd(smmu + SMMU_SMR(GMU_MATCH));
++	saved_s2cr = rd(smmu + SMMU_S2CR(GMU_MATCH));
++	printf("adreno8: step 6: smmu scr0=%#x sgfsr=%#x smr1=%#x s2cr1=%#x cb2_off=%#x\n",
++	    scr0, rd(smmu + SMMU_SGFSR), saved_smr, saved_s2cr, cb_off);
++	if ((scr0 & 1u) != 0 || !(idr0 & (1u << 30)) || !(idr0 & (1u << 27)) ||
++	    (idr1 & 0xffu) <= GMU_CONTEXT || cb_off + page_sz > SMMU_SIZE) {
++		printf("adreno8: step 6: SMMU disabled or CB2 out of bounds\n");
++		return;
++	}
++	if ((saved_smr & SMMU_SMR_VALID) != 0 && (saved_smr & 0x7fffu) != GMU_STREAM) {
++		printf("adreno8: step 6: SMR1 already occupied (%#x): refusing overwrite\n", saved_smr);
++		return;
++	}
++
++	/* Allocate L0 page table and all firmware-requested DRAM blocks + log + HFI. */
++	l0 = adreno8_pt_alloc(&pt, &l0_pa);
++	if (l0 == NULL) {
++		printf("adreno8: step 6: L0 page table alloc failed\n");
++		goto cleanup;
++	}
++	for (uint64_t at = 0; at + 16u <= fw_size; ) {
++		uint32_t hdr[4];
++		memcpy(hdr, fw + at, sizeof(hdr));
++		at += 16u;
++		if (at + hdr[1] > fw_size) {
++			printf("adreno8: step 6: malformed fw header\n");
++			goto cleanup;
++		}
++		if (hdr[1] == 0 && (hdr[2] == 1u || hdr[2] == 7u) &&
++		    adreno8_fw_region(hdr[0], hdr[3]) == ADRENO8_FW_MEMORY) {
++			if (!adreno8_alloc_gmu_block(blks, &blk_count, &pt, l0, hdr[0], hdr[3])) {
++				printf("adreno8: step 6: alloc/map failed for fw DRAM %#x+%#x\n", hdr[0], hdr[3]);
++				goto cleanup;
++			}
++		}
++		at += hdr[1];
++	}
++	if (!adreno8_alloc_gmu_block(blks, &blk_count, &pt, l0, GMU_VA_LOG, GMU_LOG_SIZE) ||
++	    !adreno8_alloc_gmu_block(blks, &blk_count, &pt, l0, GMU_VA_HFI, GMU_HFI_SIZE)) {
++		printf("adreno8: step 6: alloc/map failed for GMU log/HFI\n");
++		goto cleanup;
++	}
++	adreno8_hfi_init_ordinary((uint32_t *)blks[blk_count - 1u].va, GMU_VA_HFI);
++	for (unsigned i = 0; i < pt.count; i++) {
++		adreno8_flush_mem(pt.va[i], PAGE_SIZE);
++	}
++	for (unsigned i = 0; i < blk_count; i++) {
++		adreno8_flush_mem(blks[i].va, blks[i].alloc_size);
++	}
++
++	/* Program KGSL-SMMU CB2 for GMU SID 5. */
++	smmu_touched = true;
++	uint32_t smr_val = SMMU_SMR_VALID | GMU_STREAM;
++	uint32_t s2cr_val = SMMU_S2CR_SHCFG_NSH | GMU_CONTEXT;
++	uint64_t ttbr0 = l0_pa | ((uint64_t)GMU_CONTEXT << 48);
++
++	wr(smmu + SMMU_S2CR(GMU_MATCH), SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
++	wr(smmu + SMMU_SMR(GMU_MATCH), smr_val);
++	if (rd(smmu + SMMU_SMR(GMU_MATCH)) != smr_val) {
++		printf("adreno8: step 6: SMR1 write did not stick (%#x)\n", rd(smmu + SMMU_SMR(GMU_MATCH)));
++		goto cleanup;
++	}
++	wr(smmu + cb_off + SMMU_CB_SCTLR, 0u);
++	wr(smmu + page_sz + SMMU_CBA2R(GMU_CONTEXT), SMMU_CBA2R_64_BIT);
++	wr(smmu + page_sz + SMMU_CBAR(GMU_CONTEXT), SMMU_CBAR_STAGE_1);
++	wr(smmu + cb_off + SMMU_CB_TCR2, SMMU_TCR2);
++	wr(smmu + cb_off + SMMU_CB_TCR, SMMU_TCR_39_BITS);
++	wr(smmu + cb_off + SMMU_CB_TTBR0, (uint32_t)ttbr0);
++	wr(smmu + cb_off + SMMU_CB_TTBR0 + 4u, (uint32_t)(ttbr0 >> 32));
++	wr(smmu + cb_off + SMMU_CB_TTBR1, 0u);
++	wr(smmu + cb_off + SMMU_CB_TTBR1 + 4u, 0u);
++	wr(smmu + cb_off + SMMU_CB_MAIR0, SMMU_MAIR0);
++	wr(smmu + cb_off + SMMU_CB_MAIR1, 0u);
++	wr(smmu + cb_off + SMMU_CB_FSR, SMMU_FSR_ALL);
++	if (!adreno8_smmu_cb_sync(smmu, cb_off, GMU_CONTEXT)) {
++		goto cleanup;
++	}
++	wr(smmu + cb_off + SMMU_CB_SCTLR, SMMU_CB_SCTLR_ON);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(smmu + SMMU_S2CR(GMU_MATCH), s2cr_val);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	printf("adreno8: step 6: CB2 active (%u blks, %u pt, sctlr=%#x s2cr1=%#x fsr=%#x)\n",
++	    blk_count, pt.count, rd(smmu + cb_off + SMMU_CB_SCTLR),
++	    rd(smmu + SMMU_S2CR(GMU_MATCH)), rd(smmu + cb_off + SMMU_CB_FSR));
++
++	if (!adreno8_load_gmu_fw(gmu, fw, fw_size, blks, blk_count)) {
++		goto cleanup;
++	}
++	if (steps < 7) {
++		goto cleanup;
++	}
++
++	/* Step 7: SCM GPU init + GMU register configuration + release CM3 reset. */
++	if (rd(gmu + GMU_GENERAL_11) != 0) {
++		printf("adreno8: step 7: GENERAL_11 non-zero (%#x): refusing CM3 start\n", rd(gmu + GMU_GENERAL_11));
++		goto cleanup;
++	}
++	if (!adreno8_scm_gpu_init()) {
++		goto cleanup;
++	}
++	wr(gmu + GMU_AO_INTERRUPT_MASK, ~0u);
++	wr(gmu + GMU_GMU2HOST_MASK, ~0u);
++	wr(gmu + GMU_AO_INTERRUPT_CLR, ~0u);
++	wr(gmu + GMU_GMU2HOST_CLR, ~0u);
++
++	wr(gmu + GMU_RPMH_POWER_STATE, 0xfu);
++	wr(gmu + GMU_CX_FALNEXT_INTF, 1u);
++	wr(gmu + GMU_CX_FAL_INTF, 1u);
++	wr(gmu + GMU_FW_INIT_RESULT, 0u);
++	wr(gmu + GMU_CM3_BOOT_CONFIG, 0x02u);
++	wr(gmu + GMU_HFI_QTBL_ADDR, GMU_VA_HFI);
++	wr(gmu + GMU_HFI_QTBL_INFO, 1u);
++	wr(gmu + GMU_AHB_FENCE_RANGE_0, (1u << 31) | (0x32u << 18) | 0x8c0u);
++	wr(gmu + GMU_CM3_CFG, 0x4052u);
++	wr(gpu + GPU_GBIF_QSB_SIDE0 + 0u, GPU_GBIF_QSB_VALUE);
++	wr(gpu + GPU_GBIF_QSB_SIDE0 + 4u, GPU_GBIF_QSB_VALUE);
++	wr(gpu + GPU_GBIF_QSB_SIDE0 + 8u, GPU_GBIF_QSB_VALUE);
++	wr(gpu + GPU_GBIF_QSB_SIDE0 + 12u, GPU_GBIF_QSB_VALUE);
++	wr(gpu + GPU_GBIF_CX_CONFIG, GPU_GBIF_CX_VALUE);
++	wr(gmu + GMU_MRC_GBIF_QOS, 0x33u);
++	wr(gpu + GPU_GBIF_HALT, 1u << 3);
++	wr(gmu + GMU_GENERAL_9, 0u);
++	wr(gmu + GMU_GENERAL_10, 0x08000100u);    /* gen8.0.1 / Adreno 830v2 0x44050001 */
++	wr(gmu + GMU_GENERAL_8, (GMU_VA_LOG & ~0xfffu) | (((GMU_LOG_SIZE / 4096u) - 1u) & 0xffu));
++	wr(gmu + GMU_SYS_BUS_CONFIG, 1u);
++	wr(gmu + GMU_ICACHE_CONFIG, 1u);
++	wr(gmu + GMU_DCACHE_CONFIG, 1u);
++	__asm__ volatile ("dsb sy" : : : "memory");
++
++	gmu_started = true;
++	uint32_t ao0 = rd(gmu + GMU_ALWAYS_ON_LO);
++	wr(gmu + GMU_CM3_SYSRESET, 0u);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	bool started = adreno8_wait_reg(gmu, GMU_FW_INIT_RESULT, GMU_FW_STARTED_MASK, GMU_FW_STARTED, 100u);
++	uint32_t ao_delta = rd(gmu + GMU_ALWAYS_ON_LO) - ao0;
++	uint32_t init_res = rd(gmu + GMU_FW_INIT_RESULT);
++	uint32_t ver_core = rd(gmu + GMU_DTCM_VERSIONS);
++	uint32_t ver_pwr = rd(gmu + GMU_DTCM_VERSIONS + 4u);
++	uint32_t ver_hfi = rd(gmu + GMU_DTCM_VERSIONS + 8u);
++	uint32_t cb_fsr = rd(smmu + cb_off + SMMU_CB_FSR);
++	uint32_t sgfsr = rd(smmu + SMMU_SGFSR);
++	if (started) {
++		printf("adreno8: step 7: GMU CM3 STARTED! fw_init=%#x ao_dt=%u log_w=%u ver=%#x/%#x/%#x fsr=%#x\n",
++		    init_res, ao_delta, rd(gmu + GMU_GENERAL_9) & 0xffffu, ver_core, ver_pwr, ver_hfi, cb_fsr);
++	} else {
++		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
++		    init_res, ao_delta, rd(gmu + GMU_HFI_CTRL_STATUS),
++		    rd(gmu + GMU_AO_INTERRUPT_STATUS), rd(gmu + GMU_AHB_FENCE_STATUS), sgfsr, cb_fsr);
++	}
++
++cleanup:
++	if (gmu_started) {
++		wr(gmu + GMU_AO_INTERRUPT_MASK, ~0u);
++		wr(gmu + GMU_GMU2HOST_MASK, ~0u);
++		wr(gmu + GMU_AO_INTERRUPT_CLR, ~0u);
++		wr(gmu + GMU_GMU2HOST_CLR, ~0u);
++		wr(gmu + GMU_CM3_SYSRESET, 1u);
++		wr(gmu + GMU_FW_INIT_RESULT, 0u);
++		__asm__ volatile ("dsb sy" : : : "memory");
++	}
++	if (smmu_touched) {
++		wr(smmu + SMMU_S2CR(GMU_MATCH), SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
++		wr(smmu + cb_off + SMMU_CB_SCTLR, 0u);
++		(void)adreno8_smmu_cb_sync(smmu, cb_off, GMU_CONTEXT);
++		wr(smmu + SMMU_SMR(GMU_MATCH), 0u);
++		__asm__ volatile ("dsb sy" : : : "memory");
++	}
++	for (unsigned i = blk_count; i > 0; i--) {
++		kmem_free(kernel_map, blks[i - 1u].va, blks[i - 1u].alloc_size);
++	}
++	for (unsigned i = pt.count; i > 0; i--) {
++		kmem_free(kernel_map, pt.va[i - 1u], PAGE_SIZE);
++	}
++}
++
+ static void
+ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ {
+@@ -361,6 +958,9 @@ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ 		if (steps >= 5) {
+ 			adreno8_step5_gmu_memory();
+ 		}
++		if (steps >= 6) {
++			adreno8_step6_and_7(steps);
++		}
+ 	}
+ 
+ rollback:
+@@ -382,7 +982,7 @@ hakios_adreno8_init(void)
+ 	uint32_t steps = 0;
+ 	vm_offset_t gpucc;
+ 
+-	/* boot-arg adreno8=N: 1-2 read-only; 3 CX+clocks; 4 +SMMU/GMU probe; 5 +GMU DTCM/ITCM test & fw check (with rollback). */
++	/* boot-arg adreno8=N: 1-2 read-only; 3 CX+clocks; 4 +SMMU/GMU; 5 +TCM/fw; 6 +CB2/load; 7 +CM3 boot (with rollback). */
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
+-- 
+2.43.0
+

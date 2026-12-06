@@ -46,3 +46,11 @@
 
 - **事件与根因**：在 Phase 5 Stage 3 实验（`boot-p5-gpu-step5.img`）中，仅在 CX 域上电（GX 仍处于 `pwr_clk=0x3` 断电态）时提前调用了 TrustZone `PAS_AUTH_AND_RESET (0x42000205, PAS 13)`，触发硬件立即复位回 Android。对照 `iola1999/hackios-xnu-kernel@k90-port` `adreno8.c:358`（`adreno8_step_zap` 前置 `adreno8_gpu_cp_ready()`，排在第 18 步）证实：PAS 13 鉴权复位会访问 GX 域内的安全寄存器，GX 未由 GMU 上电时会直接触发 TZ/NoC 总线超时复位。
 - **决策**：立即停止并回退未提交的提前 PAS 13 代码，严格遵循 SM8750 硬件依赖顺序推进 Phase 5：`CX GDSC + 时钟`（已验，H-120）→ `GMU ITCM/DTCM` → `KGSL-SMMU GMU 空间` → `gen80000_gmu.bin` 启动 CM3 → `HFI 队列 + ARC/BW 表` → `GMU 拉起 GX 3D 核` → `CP SQE/AQE` → **最后执行 PAS 13 `gen80000_zap.mbn`（`0x9b09a000`）**。
+
+
+## D-10 · Adreno 830 GMU TCM 16 KiB 硬边界与 SMMUv2 `S2CR.SHCFG` (`[9:8]`) 规范（H-122/H-123）
+
+- **背景**：Phase 5 Step 6 首测连续两次触发硬件复位，经静态审计与 `adreno8=6` 二分排查锁定两项底层约束：
+  1. SM8750 GMU **ITCM 仅 16 KiB（`0x0..0x3fff`）**、**DTCM 仅 16 KiB（`0x10004000..0x10007fff`）**；`gen80000_gmu.bin` 中 `0x4000` (`0x15824 B`) 与 `0x100000`/`0x200000`/`0x300000` 的 `type=1` 预留段均属 **SMMU 映射 DRAM**，绝不可当作 ITCM 写入 `GMU_ITCM + 0x4000`（会直接覆盖 `GMU_DTCM` 与 GMU 控制寄存器）。
+  2. ARM SMMUv2 `SMMU_S2CRn` 的 `SHCFG` 字段在 **`bits [9:8]`（`3u << 8`）**；误置 `3u << 22` 会被 SM8750 QHEE/Gunyah EL2 Hypervisor 拦截拒绝并触发整机复位。
+- **决策**：在 `drivers/board/adreno_gen8.c` 中固化 `adreno8_fw_region()` 边界检查与 4 KiB 粒度 3 级 SMMU 页表动态映射器，并严格使用 `SMMU_S2CR_SHCFG_NSH = (3u << 8)`；修正后 H-122 (`adreno8=6`) 与 H-123 (`adreno8=7`) 均一次真机通过（`GMU_FW_STARTED 0x100`, `24.5 ms`, 0 fault）。

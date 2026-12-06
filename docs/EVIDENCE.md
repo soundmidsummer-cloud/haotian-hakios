@@ -2409,3 +2409,25 @@ dmesg 逐字：
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）
 - ~~`cpus=8` 双集群 SMP 上线~~（H-94 已证实：`hw.ncpu: 8`、`8 processors running`）
 - ~~Phase 2 五项 + Phase 3 触控~~：`buttons-pmic`（H-97）、`cpufreq-scmi`（H-100/H-101）、`thermal` 6 级降档（H-104/H-117）、DCS 背光（H-110/H-114）、**Synaptics S3910P 多指触控（H-115..H-117）** 均已在真机验收通过；`ddr=1`、`rtc`、**UFS 4.0（Phase 4）**、**Adreno 830 GPU（Phase 5）**、音频/无线（Phase 6）仍待真机验证
+
+
+## H-122 真机实证 Phase 5 Step 6 KGSL-SMMU CB2 + `gen80000_gmu.bin` 载荷校验（2026-12-06）
+
+- **镜像**：`boot-p5-gpu-step6-fix.img`（`adreno8=6`，`patches/kernel-0012`）
+- **实拍日志**：
+  - `adreno8: step 6: smmu scr0=0x200406 sgfsr=0 smr1=0 s2cr1=0x3000010 cb2_off=0x22000`
+  - `adreno8: step 6: CB2 active (8 blks, 6 pt, sctlr=0x27 s2cr1=0x302 fsr=0x400)`
+  - `adreno8: step 6: gen80000_gmu.bin loaded & verified (4 segs, 0x15a50 B)`
+  - `adreno8: rolled back cleanly (cx_gdscr=0x222f001)`
+  - `thermal: hottest sensor 36.9 C`，正常进入 `OpenLaunchd` `#` Shell。
+
+## H-123 真机实证 Phase 5 Step 7 Adreno 830 GMU Cortex-M3 启动成功（2026-12-06）
+
+- **镜像**：`boot-p5-gpu-step7-cm3.img`（`adreno8=7`，`sha256: 031da650...`，`patches/kernel-0012`）
+- **实拍日志**：
+  - `adreno8: step 6: CB2 active (8 blks, 6 pt, sctlr=0x27 s2cr1=0x302 fsr=0x400)`
+  - `adreno8: step 6: gen80000_gmu.bin loaded & verified (4 segs, 0x15a50 B)`
+  - `adreno8: step 7: SCM GPU init (0x42002801, 0x9) -> st=0 ans=0`
+  - **`adreno8: step 7: GMU CM3 STARTED! fw_init=0x100 ao_dt=469604 log_w=5 ver=0x50010019/0xffffffff/0x50000112 fsr=0x400`**
+  - `adreno8: rolled back cleanly (cx_gdscr=0x222f001)`
+  - `thermal: hottest sensor 49.2 C`，零 SMMU 故障，干净回退并进入 `OpenLaunchd` `#` Shell。
