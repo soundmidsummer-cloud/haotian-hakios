@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:49:07 +0000
+Subject: [PATCH] ufs: dump ABL last UPIU and test pure transport NOP OUT ping
+ in Stage 2
+
+---
+ drivers/board/ufs.c | 75 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 0ae4e01..fcf3a97 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2141,6 +2141,60 @@ ufs_probe_try_hibern8_exit(vm_offset_t hc, struct ufs_hiber_diag *d)
+ 	d->uhxs_us = us2;
+ }
+ 
++
++/* Pure transport-layer NOP OUT ping (UPIU 0x00 -> NOP IN 0x20, no LUN/media access) */
++static int
++ufs_probe_nop_out(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t ucd_pa,
++    uint32_t *out_ocs, uint8_t *out_resp_type, uint32_t *out_us)
++{
++	uint8_t cmd_upiu[32];
++	bzero(cmd_upiu, sizeof(cmd_upiu));
++	cmd_upiu[0] = 0x00u; /* UPIU_NOP_OUT */
++
++	ufs_dma_zero32(utrl_va, 64u);
++	ufs_dma_zero32(ucd_va, 512u);
++	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
++
++	uint32_t utrd[8] = {
++		(1u << 28), 0u, 0x0fu, 0u,
++		(uint32_t)ucd_pa, (uint32_t)(ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | 0u,
++	};
++	ufs_dma_write32(utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(hc + 0x58u) & 1u) != 0) {
++		return -4;
++	}
++	wr(hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint32_t elapsed = 0;
++	while ((rd(hc + 0x58u) & 1u) != 0) {
++		if (elapsed >= 200000u) {
++			wr(hc + 0x5cu, ~1u);
++			hakios_barrier();
++			return -5;
++		}
++		delay(10);
++		elapsed += 10;
++	}
++	hakios_barrier();
++	if ((rd(hc + 0x64u) & 1u) != 0) {
++		wr(hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++	uint32_t utrd_out[8];
++	uint8_t resp_upiu[32];
++	ufs_dma_read32(utrd_out, utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp_upiu, ucd_va + 0x80u, sizeof(resp_upiu));
++	if (out_ocs) *out_ocs = utrd_out[2] & 0xffu;
++	if (out_resp_type) *out_resp_type = resp_upiu[0] & 0x3fu;
++	if (out_us) *out_us = elapsed;
++	return ((utrd_out[2] & 0xffu) == 0u && (resp_upiu[0] & 0x3fu) == 0x20u) ? 0 : -6;
++}
++
+ static void
+ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t is,
+     uint32_t orig_ba, uint32_t orig_bau, uint32_t orig_dbr)
+@@ -2152,8 +2206,9 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 		return;
+ 	}
+ 
+-	/* Read-only dump of ABL's UTRD slot 0 at orig_ba (32 bytes) */
++	/* Read-only dump of ABL's UTRD slot 0 and its last 32B Command UPIU */
+ 	uint32_t abl_utrd[8] = { 0 };
++	uint32_t abl_upiu[8] = { 0 };
+ 	uint64_t orig_full = ((uint64_t)orig_bau << 32) | orig_ba;
+ 	if (orig_full != 0 && (orig_full & 0xfffULL) == 0) {
+ 		vm_offset_t orig_map = ml_io_map((vm_offset_t)orig_full, 0x1000u);
+@@ -2161,6 +2216,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 			for (unsigned k = 0; k < 8u; k++) {
+ 				abl_utrd[k] = rd(orig_map + 4u * k);
+ 			}
++			uint64_t abl_ucd = ((uint64_t)abl_utrd[5] << 32) | abl_utrd[4];
++			if (abl_ucd >= orig_full && abl_ucd + 32u <= orig_full + 0x1000u) {
++				for (unsigned k = 0; k < 8u; k++) {
++					abl_upiu[k] = rd(orig_map + (abl_ucd - orig_full) + 4u * k);
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -2194,6 +2255,11 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
+ 	    utrl_pa, orig_bau, orig_ba);
+ 
++	/* 0. Pure transport NOP OUT ping (no media access) */
++	uint32_t nop_ocs = 0, nop_us = 0;
++	uint8_t nop_rt = 0;
++	int nop_rc = ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &nop_ocs, &nop_rt, &nop_us);
++
+ 	/* 1. TEST UNIT READY (LUN 0) -- link already awake in PA_PWRMODE=0x11 (2-lane FAST_MODE) */
+ 	uint8_t cdb[16];
+ 	uint32_t ocs = 0, us = 0;
+@@ -2204,9 +2270,10 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 
+ 	printf("ufs_probe: stage2: dma low4g=%u utrl=%#llx ucd=%#llx data=%#llx\n",
+ 	    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
+-	printf("ufs_probe: stage2: abl_utrd=%#x %#x %#x %#x %#x %#x %#x %#x\n",
+-	    abl_utrd[0], abl_utrd[1], abl_utrd[2], abl_utrd[3],
+-	    abl_utrd[4], abl_utrd[5], abl_utrd[6], abl_utrd[7]);
++	printf("ufs_probe: stage2: abl_upiu=%08x %08x %08x %08x %08x %08x\n",
++	    abl_upiu[0], abl_upiu[1], abl_upiu[2], abl_upiu[3], abl_upiu[4], abl_upiu[5]);
++	printf("ufs_probe: stage2: NOP_OUT rc=%d ocs=%#x resp=%#x in %u us\n",
++	    nop_rc, nop_ocs, nop_rt, nop_us);
+ 	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
+ 	if (rc != 0) {
+ 		uint32_t utrd_d[8];
+-- 
+2.56.1
+
