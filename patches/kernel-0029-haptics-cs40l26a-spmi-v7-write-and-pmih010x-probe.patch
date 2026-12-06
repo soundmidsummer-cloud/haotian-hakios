@@ -1,0 +1,213 @@
+From ffc7c88c33691a3f8ae4258a267e5ddae624d1c5 Mon Sep 17 00:00:00 2001
+From: Vae <vae@localhost>
+Date: Sun, 6 Dec 2026 17:32:21 +0800
+Subject: [PATCH] haptics: add Phase 6 SPMI v7 PMIH010x probe & PM8550 GPIO1
+ CS40L26A wake (cs35l43=3)
+
+---
+ drivers/board/cs35l43.c | 152 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 145 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index 54d9681..b283172 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -1,16 +1,19 @@
+ /*
+- * Phase 6: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers & CS40L26A Haptic
+- * staged bring-up driver for Xiaomi 15 Pro (haotian / SM8750).
++ * Phase 6: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
++ * & PMIH010x SPMI v7 staged bring-up driver for Xiaomi 15 Pro (haotian / SM8750).
+  *
+  * Bus (verified from haotian live FDT, i2c@980000 / qupv3_hub_i2c0):
+  *   SDA = TLMM gpio64, SCL = TLMM gpio65 (100 kHz open-drain GPIO I2C; pins restored after each xfer)
+- *   0x40 = cs35l43 Bottom amp (rst = TLMM gpio107, irq = gpio84, expected DEVID = 0x00035a43)
+- *   0x42 = cs35l43 Top amp    (rst = TLMM gpio108, irq = gpio66, expected DEVID = 0x00035a43)
+- *   0x43 = cs40l26a Haptic    (irq = gpio197, expected DEVID = 0x00040a26)
++ *   0x40 = cs35l43 Bottom amp (rst = TLMM gpio107, irq = gpio84, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
++ *   0x42 = cs35l43 Top amp    (rst = TLMM gpio108, irq = gpio66, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
++ *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, expected DEVID = 0x40a26)
++ *   SPMI 0x7f0/0x7f1/0x7f2 = PMIH010x hv-haptics (DT status="disabled" on haotian; pure read-only check)
+  *
+  * Step-gated via boot-arg cs35l43=N (default 0: off):
+  *   cs35l43=1  pure read-only: inspect TLMM pins + I2C read DEVID/REVID on 0x40/0x42/0x43.
+- *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/OTPID -> restore pins.
++ *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/FABID/RELID -> restore pins.
++ *   cs35l43=3  step 2 + SPMI v7 read-only probe of PMIH010x (0x7f0..0x7f2) & PM8550 GPIO1 (0x188);
++ *              if PM8550 GPIO1 owner==0, release high (10 ms) -> I2C read CS40L26A @0x43 -> restore GPIO1.
+  */
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+@@ -21,6 +24,10 @@
+ #include "board.h"
+ #include "kernel.h"
+ #include "mmio.h"
++#include "spmi.h"
++
++extern void hakios_spmi_lock(void);
++extern void hakios_spmi_unlock(void);
+ 
+ static vm_offset_t cs35_tlmm;
+ #define HAKIOS_TLMM cs35_tlmm
+@@ -44,6 +51,17 @@ static vm_offset_t cs35_tlmm;
+ #define CIRRUS_REG_FABID    0x00000008u
+ #define CIRRUS_REG_RELID    0x0000000cu
+ 
++#define SPMI_ID_PM8550_GPIO1  0x188u    /* PM8550 slave 1, pinctrl@8800 pin 1 */
++#define SPMI_ID_PMIH_HAP_CFG  0x7f0u    /* PMIH010x slave 7, 0xf000 */
++#define SPMI_ID_PMIH_HAP_PTN  0x7f1u    /* PMIH010x slave 7, 0xf100 */
++#define SPMI_ID_PMIH_HAP_V2   0x7f2u    /* PMIH010x slave 7, 0xf200 */
++
++#define PMIC_GPIO_REG_TYPE    0x04u
++#define PMIC_GPIO_REG_STATUS  0x10u
++#define PMIC_GPIO_REG_MODE    0x40u
++#define PMIC_GPIO_REG_OUT_SRC 0x44u
++#define PMIC_GPIO_REG_ENABLE  0x46u
++
+ /* SM8750-aware open-drain line helper: preserves CFG_EGPIO_APPS if EGPIO_PRESENT is set. */
+ static void
+ cs35_i2c_line(unsigned pin, bool high, uint32_t egpio_flag)
+@@ -177,6 +195,123 @@ cs35_probe_chip(const char *tag, uint8_t addr7)
+ 	    tag, addr7, devid, revid, fabid, relid);
+ }
+ 
++static int
++cs35_spmi_find(const struct hakios_spmi *arb, uint32_t spmi_id)
++{
++	for (uint32_t ch = 0; ch < arb->channels; ch++) {
++		if (SPMI_ID_OF(hakios_spmi_channel_map(arb, ch)) == spmi_id) {
++			return (int)ch;
++		}
++	}
++	return -1;
++}
++
++static void
++cs35_spmi_probe_periph(const struct hakios_spmi *arb, const char *name, uint32_t spmi_id)
++{
++	int ch = cs35_spmi_find(arb, spmi_id);
++	uint8_t ts[2] = { 0, 0 };
++	const char *err;
++
++	if (ch < 0) {
++		printf("cs35l43: step 3 spmi %s (%#x): not in arbiter table\n", name, spmi_id);
++		return;
++	}
++	uint32_t owner = hakios_spmi_channel_owner(arb, (uint32_t)ch);
++	hakios_spmi_lock();
++	err = hakios_spmi_read(hakios_spmi_observer(arb, (uint32_t)ch), PMIC_GPIO_REG_TYPE, ts, 2u);
++	hakios_spmi_unlock();
++	if (err != NULL) {
++		printf("cs35l43: step 3 spmi %s (%#x) ch=%d owner=%u: read err (%s)\n", name, spmi_id, ch, owner, err);
++		return;
++	}
++	printf("cs35l43: step 3 spmi %s (%#x) ch=%d owner=%u: type=%#x subtype=%#x\n",
++	    name, spmi_id, ch, owner, ts[0], ts[1]);
++}
++
++static void
++cs35_step3_haptics(void)
++{
++	struct hakios_spmi arb;
++	int ch;
++	uint32_t owner;
++	uint8_t ts[2] = { 0, 0 }, st = 0, cfg[8] = { 0 };
++	const char *err;
++
++	if (!hakios_spmi_map(&arb)) {
++		printf("cs35l43: step 3: cannot map SPMI arbiter\n");
++		return;
++	}
++
++	/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
++	cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
++	cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
++	cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
++
++	/* 3b: Inspect PM8550 GPIO1 (0x188, reset-gpios for CS40L26A @0x43). */
++	ch = cs35_spmi_find(&arb, SPMI_ID_PM8550_GPIO1);
++	if (ch < 0) {
++		printf("cs35l43: step 3: PM8550 GPIO1 (0x188) not found in SPMI table\n");
++		return;
++	}
++	owner = hakios_spmi_channel_owner(&arb, (uint32_t)ch);
++	hakios_spmi_lock();
++	err = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_TYPE, ts, 2u);
++	if (err == NULL) {
++		err = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_STATUS, &st, 1u);
++	}
++	if (err == NULL) {
++		err = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_MODE, cfg, 8u);
++	}
++	hakios_spmi_unlock();
++	if (err != NULL) {
++		printf("cs35l43: step 3: PM8550 GPIO1 ch=%d owner=%u read err (%s)\n", ch, owner, err);
++		return;
++	}
++	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x 40..47=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    ch, owner, ts[0], ts[1], st, cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]);
++
++	if (owner != arb.system || ts[0] != 0x10u || ts[1] < 0x10u || ts[1] > 0x13u) {
++		printf("cs35l43: step 3: PM8550 GPIO1 not owned by APSS (owner=%u) or unknown type: refusing write\n", owner);
++		return;
++	}
++
++	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43), probe DEVID, then restore. */
++	vm_offset_t wch = hakios_spmi_map_write(&arb, (uint32_t)ch);
++	if (wch == 0) {
++		printf("cs35l43: step 3: cannot map SPMI write channel %d\n", ch);
++		return;
++	}
++	hakios_spmi_lock();
++	err = hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, 0x80u); /* output HIGH */
++	if (err == NULL) {
++		err = hakios_spmi_write(wch, PMIC_GPIO_REG_MODE, 0x01u); /* output mode */
++	}
++	if (err == NULL) {
++		err = hakios_spmi_write(wch, PMIC_GPIO_REG_ENABLE, 0x80u); /* enable */
++	}
++	hakios_spmi_unlock();
++	if (err != NULL) {
++		printf("cs35l43: step 3: PM8550 GPIO1 write err (%s)\n", err);
++	} else {
++		delay(10000); /* 10 ms for CS40L26A boot-from-reset */
++		uint8_t st_after = 0;
++		hakios_spmi_lock();
++		(void)hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_STATUS, &st_after, 1u);
++		hakios_spmi_unlock();
++		printf("cs35l43: step 3 after PM8550 GPIO1 high (st=%#x):\n", st_after);
++		cs35_probe_chip("wake-H", CS40_ADDR_HAP);
++	}
++
++	/* Cleanly restore PM8550 GPIO1 registers to inherited ABL state. */
++	hakios_spmi_lock();
++	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, cfg[4]);
++	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_MODE, cfg[0]);
++	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_ENABLE, cfg[6]);
++	hakios_spmi_unlock();
++	printf("cs35l43: step 3 restored PM8550 GPIO1 cleanly\n");
++}
++
+ void
+ hakios_cs35l43_init(void)
+ {
+@@ -221,7 +356,6 @@ hakios_cs35l43_init(void)
+ 	    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
+ 	cs35_probe_chip("wake-B", CS35_ADDR_BOT);
+ 	cs35_probe_chip("wake-T", CS35_ADDR_TOP);
+-	cs35_probe_chip("wake-H", CS40_ADDR_HAP);
+ 
+ 	/* Restore inherited reset pin configuration cleanly. */
+ 	wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
+@@ -229,4 +363,8 @@ hakios_cs35l43_init(void)
+ 	wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
+ 	wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
+ 	printf("cs35l43: step 2 restored rst107/108 cleanly\n");
++
++	if (mode >= 3u) {
++		cs35_step3_haptics();
++	}
+ }
+-- 
+2.43.0
+

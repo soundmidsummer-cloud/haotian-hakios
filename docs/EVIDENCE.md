@@ -2578,3 +2578,17 @@ dmesg 逐字：
   - `cs35l43: wake-H @0x43: NACK / bus busy`（`cs40l26a@0x43` 复位挂 PMIC GPIO `<0x68d 1 1>`，待 SPMI 释放）
   - `cs35l43: step 2 restored rst107/108 cleanly`
   - `thermal: hottest sensor 45.3 C`，并发 Phase 1–3 触控/背光/温控/按键/RTC 全栈稳进 `OpenLaunchd` `#` Shell。
+
+
+## H-134 真机实证 Phase 6 SPMI v7 写通道首通 + `CS40L26A-A1` 线性马达唤醒 + `PMIH010x` 只读探测（2026-12-06）
+
+- **镜像**：`boot-p6-haptics-probe.img`（`cs35l43=3`，`sha256: 3ab101db...`，`patches/kernel-0029`）
+- **实拍日志**：
+  - `cs35l43: step 3 spmi pmih-hap-cfg (0x7f0) ch=577 owner=3: type=0x15 subtype=0xa`
+  - `cs35l43: step 3 spmi pmih-hap-ptn (0x7f1) ch=649 owner=0: type=0x15 subtype=0xb`
+  - `cs35l43: step 3 spmi pmih-hap-v2 (0x7f2) ch=578 owner=3: type=0x31 subtype=0x1`
+  - `cs35l43: step 3 PM8550 GPIO1 (0x188) ch=608 owner=0 type=0x10/0x12 st=0 40..47=00 00 04 00 00 01 00 00`
+  - `cs35l43: step 3 after PM8550 GPIO1 high (st=0):`
+  - **`cs35l43: wake-H @0x43: DEVID=0x40a260 REVID=0xa1 FABID=0x69 RELID=0`**
+  - `cs35l43: step 3 restored PM8550 GPIO1 cleanly`
+- **结论**：首次在 SM8750 真机验证 SPMI v7 写通道（`ARB_V7_WRITE_CHANNEL=0x1000`），成功唤醒并识别 `i2c@980000` 上全部三颗 Cirrus Logic 芯片（双 `CS35L43-A1` + `CS40L26A-A1`），并实证 `PMIH010x hv-haptics` 归属 EE 3 且 DT 禁用。
