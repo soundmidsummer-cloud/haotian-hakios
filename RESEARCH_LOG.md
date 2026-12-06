@@ -51,13 +51,14 @@
 
 ---
 
-## 2026-12-06 · Phase 5 Adreno 830 (Gen8) SM8750 协议审计与真机突破（H-119..H-126）
+## 2026-12-06 · Phase 5 Adreno 830 (Gen8) SM8750 协议审计与真机突破（H-119..H-127）
 
 1. **依赖顺序铁律（D-09）**：
    - 完整审计 `k90-port/xnu/files/bsd/dev/adreno8/` 全部 11 个模块，确认 TrustZone `PAS_AUTH_AND_RESET (0x42000205, PAS 13)` 必须在 GX 3D 核心上电且 CP 就绪之后执行（Step 18）；在 GX 断电态提前触发 PAS 13 会导致 TZ/NoC 立即整机复位。
 2. **SM8750 `gen80000_gmu.bin` 布局与 SMMUv2 位域实证（D-10）**：
    - 解析小米 15 Pro 本机 `gen80000_gmu.bin`（`88,896 B`，15 条 16 B 记录）证实：GMU ITCM（`0x0..0x3fff`）与 DTCM（`0x10004000..0x10007fff`）各仅 16 KiB；`0x4000`（`0x15824 B`）与 `0x100000/0x200000/0x300000` 均属 SMMU 映射 DRAM（`ADRENO8_FW_MEMORY`）。
    - 真机二分实证 ARM SMMUv2 `S2CRn.SHCFG` 位于 `bits [9:8]`（`3u << 8`），SM8750 QHEE/Gunyah EL2 Hypervisor 严格校验 `S2CR` 位域。
-3. **GMU CM3 启动、HFI v2.7.1 与 `OOB_GPU` 唤醒 GX 3D 核心全通（H-122..H-126）**：
-   - 在 `oosexgang/hakios-xnu-kernel@common` 主线架构下，以 `patches/kernel-0009..0014` 零告警实现 `drivers/board/adreno_gen8.c`，真机依次实证 `speed_bin=232`、CX GDSC `132 µs` 上电、KGSL-SMMU CB2 39-bit 3 级页表（0 fault）、GMU CM3 启动（`fw_init=0x100`, `24.5 ms`, `ver=0x50010019/0x50000112`）、HFI v2.7.1（`0x20070001`）Perf(45w)/BW(159w) 表及 `HFI 11/14/10/30` 全部 ACK；确认 XNU 12377 不可对 `ml_io_map_wcomb` 别名调用 `ml_io_unmap`（D-11）。
-   - 核验 Linux 主线 `a6xx.xml` + `a8xx_gpu.c` 证实 Gen8 无 `RBBM_CHIP_ID` MMIO 寄存器（`0x44050001` 源自 DT）；真机实证 `OOB_GPU`（`GMU_HOST2GMU_SET` bit 30 → `GMU_GMU2HOST_INFO` bit 31）在 **359 µs** 内唤醒 GX 3D 核心（`pwr_clk=0x0, rpmh_pwr=0, fsr=0x400`），并首次直接读通 `RBBM_STATUS=0x1` 及写回读校验 `CP_APERTURE_CNTL_HOST (0x81c)` (`0 -> 0x1000 -> 0 PASSED`)，稳态 `39.9 °C` 并发 Phase 1–3 全栈进 `#`。
+3. **GMU CM3 启动、HFI v2.7.1、`OOB_GPU` 唤醒 GX 3D 核心及首个 CP PM4 内存写入全通（H-122..H-127）**：
+   - 在 `oosexgang/hakios-xnu-kernel@common` 主线架构下，以 `patches/kernel-0009..0015` 零告警实现 `drivers/board/adreno_gen8.c`，真机依次实证 `speed_bin=232`、CX GDSC `132 µs` 上电、KGSL-SMMU CB2 39-bit 3 级页表（0 fault）、GMU CM3 启动（`fw_init=0x100`, `24.5 ms`, `ver=0x50010019/0x50000112`）、HFI v2.7.1（`0x20070001`）Perf(45w)/BW(159w) 表及 `HFI 11/14/10/30` 全部 ACK；确认 XNU 12377 不可对 `ml_io_map_wcomb` 别名调用 `ml_io_unmap`（D-11）。
+   - 核验 Linux 主线 `a6xx.xml` + `a8xx_gpu.c` 证实 Gen8 无 `RBBM_CHIP_ID` MMIO 寄存器（`0x44050001` 源自 DT）；真机实证 `OOB_GPU`（`GMU_HOST2GMU_SET` bit 30 → `GMU_GMU2HOST_INFO` bit 31）在 **357–359 µs** 内唤醒 GX 3D 核心（`pwr_clk=0x0, rpmh_pwr=0, fsr=0x400`），并直接读通 `RBBM_STATUS=0x1` 与 `CP_APERTURE_CNTL_HOST (0x81c)` (`0 -> 0x1000 -> 0 PASSED`)。
+   - **H-127 里程碑**：配置 KGSL-SMMU **CB0（GPU SID 0 on SMR0 + LPAC SID 1 on SMR3，`actlr=0x303`）** + TrustZone SCM `0x42000c1b`（`scm_ap=0`）+ `gen80000_sqe.fw`/`gen80000_aqe.fw` + Gen8 非上下文/保护寄存器后，Adreno 830 命令处理器在直通环上 **133 µs** 消费 `CP_INIT` 并回写 `BR=10/10`（`rbbm=0x1, cb0_fsr=0x400, sgfsr=0`），随后 **8 µs** 完成 `CP_MEM_WRITE` 向 DRAM scratch 写入 `0x600dc0de`（`BR=16/16 PASSED`），稳态 `38.4 °C` 并发 Phase 1–3 全栈进 `#`。

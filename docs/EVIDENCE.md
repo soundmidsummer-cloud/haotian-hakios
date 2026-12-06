@@ -2478,3 +2478,20 @@ dmesg 逐字：
   2. Linux 主线 `a6xx.xml` + `a8xx_gpu.c` 证实 Gen8 无 `RBBM_CHIP_ID` MMIO 寄存器（`0x44050001` 来自 DT `qcom,chipid`）；本轮通过直接读 `RBBM_STATUS=0x1`（idle）、`RBBM_STATUS1=0x10`、`RBBM_INT_0_STATUS=0`、`CP_INTERRUPT_STATUS_GLOBAL=0`、`RBBM_GBIF_HALT=0/0` 及写回读校验 `CP_APERTURE_CNTL_HOST (0x81c)` (`0 -> 0x1000 -> 0 PASSED`) 首次实证 APSS 到 GX 3D 核心 MMIO 通路完全打通。
   3. 下一步（Step 11）：配置 KGSL-SMMU CB0（GPU SID 0）+ 加载 `gen80000_sqe.fw` / `gen80000_aqe.fw` + 初始化非上下文/保护寄存器与 CP 直通环，完成首个 3D 核 ringbuffer scratch 写入；随后 Step 12 使用本机签名 `gen80000_zap.mbn`（`e8890669…`）在 GX/CP 就绪后触发 PAS 13 认证（`0x9b09a000`）。
 
+## H-127 真机实证 Phase 5 Step 11 Adreno 830 GPU CB0 + CP SQE/AQE + `CP_INIT` (133 µs) + `CP_MEM_WRITE 0x600dc0de` (8 µs) 一次全通（2026-12-06）
+
+- **镜像**：`haotian-phase5-step11-cp-log.img`（`7,368,704 B`，`sha256: db7e062d93a15bcfe8347bbae855248f7e2772d2495936d5d2111c69be777749`，`patches/kernel-0015`，commit `365d3d2`，cmdline 含 `adreno8=11` 与完整 Phase 1–3 参数，`startup.sh` 设为 `dmesg 60`）
+- **实拍素材**：用户真机实拍照片 `IMG_2891.JPG`..`IMG_2895.JPG`
+- **实拍日志逐字（`IMG_2894.JPG` / `IMG_2895.JPG`）**：
+  - `[  12.967897]: adreno8: step 10: OOB_GPU GX 3D CORE AWAKE in 357 us! pwr_clk=0 rpmh_pwr=0 cx_busy=0x30000000 info=0x80000000 fsr=0x400`
+  - `[  12.967926]: adreno8: step 10: GX CP_APERTURE_CNTL_HOST orig=0 -> BR=0x1000 -> restored=0 (PASSED) fsr=0x400`
+  - **`[  12.968845]: adreno8: step 11: CB0 active (3 pt, sctlr=0x27 actlr=0x303 s2cr0=0x300 s2cr3=0x300 fsr=0x400) scm_ap=0`**
+  - **`[  12.969335]: adreno8: step 11: CP_INIT CONSUMED & IDLE in 133 us! BR=10/10 BV=10/0 rbbm=0x1 cb0_fsr=0x400 sgfsr=0`**
+  - **`[  12.969355]: adreno8: step 11: CP_MEM_WRITE in 8 us: scratch=0x600dc0de (want 0x600dc0de) -> PASSED! BR=16/16 cb0_fsr=0x400`**
+  - `[  12.969363]: adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfa22f000)`
+- **同轮全栈并发状态**：8 核 SMP (`8 processors running`)、按键 (`1256 reads, 0 failed`)、PMK8550 RTC、SCMI 4.0、DCS 背光、Synaptics S3910P (`1439x3199, 125 Hz`)、温控稳态 **`38.4 °C`**，零故障进入 `OpenLaunchd` `#` Shell。
+- **里程碑结论**：
+  1. **Xiaomi 15 Pro（Adreno 830 Gen8）首次在原生 Apple XNU 12377 内核上跑通完整 GPU 3D 核心命令执行链路**：KGSL-SMMU CB0（GPU SID 0 + LPAC SID 1）+ TrustZone `0x42000c1b` SMMU 窗口（`scm_ap=0`）+ `gen80000_sqe.fw`/`gen80000_aqe.fw` 微码加载 + `CP_INIT` 消费回写 RPTR shadow（133 µs）+ `CP_MEM_WRITE` PM4 指令向 DRAM scratch 写入 `0x600dc0de`（8 µs），全程零 SMMU/RBBM/CP 故障（`cb0_fsr=0x400, sgfsr=0`）。
+  2. **下一步（Step 12）**：在 GX + CP 已真机就绪的前提下（严格遵守 D-09），使用本机签名 `gen80000_zap.mbn`（`sha256: e8890669…`）加载至本机 `0x9b09a000` 并调用 TrustZone PAS 13 认证 + `CP_SET_PROTECTED_MODE(0)` 退出安全态。
+
+
