@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 05:37:11 +0000
+Subject: [PATCH] ufs: use uncached <4GiB scratch DRAM (0xBC000000) for Stage 2
+ read-only SCSI+GPT DMA
+
+---
+ drivers/board/ufs.c | 175 +++++++++++++++++++++++++-------------------
+ 1 file changed, 99 insertions(+), 76 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 962de5f..0ae4e01 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -1928,72 +1928,95 @@ ufs_probe_set_rsr(vm_offset_t hc, uint32_t want)
+  * Strictly read-only single-slot SCSI command executor for LUN 0 (slot 0 only).
+  * Hard-refuses any write opcode, host-to-device DD, UPIU W flag, or non-LUN-0 target.
+  */
++
++static void
++ufs_dma_zero32(vm_offset_t dst, uint32_t bytes)
++{
++	volatile uint32_t *p = (volatile uint32_t *)dst;
++	for (uint32_t i = 0; i < bytes / 4u; i++) {
++		p[i] = 0u;
++	}
++}
++
++static void
++ufs_dma_write32(vm_offset_t dst, const void *src, uint32_t bytes)
++{
++	volatile uint32_t *p = (volatile uint32_t *)dst;
++	const uint8_t *b = (const uint8_t *)src;
++	for (uint32_t i = 0; i < bytes / 4u; i++) {
++		uint32_t w;
++		memcpy(&w, b + 4u * i, 4u);
++		p[i] = w;
++	}
++}
++
++static void
++ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
++{
++	const volatile uint32_t *p = (const volatile uint32_t *)src;
++	uint8_t *b = (uint8_t *)dst;
++	for (uint32_t i = 0; i < bytes / 4u; i++) {
++		uint32_t w = p[i];
++		memcpy(b + 4u * i, &w, 4u);
++	}
++}
++
+ static int
+-ufs_probe_exec_ro(vm_offset_t hc, uint8_t *utrl_buf, uint8_t *ucd_buf, uint8_t *data_buf,
++ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
+     uint64_t ucd_pa, uint64_t data_pa,
+-    const uint8_t cdb[16], uint32_t data_len, uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
++    const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
++    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
+ {
+ 	uint8_t op = cdb[0];
+ 	if (op != 0x00u && op != 0x12u && op != 0x25u && op != 0x28u) {
+ 		return -1;
+ 	}
+-	if (data_len > 4096u) {
++	if (data_len > 4096u || (data_len & 3u) != 0) {
+ 		return -2;
+ 	}
+ 	uint32_t dd = (data_len > 0) ? (2u << 25) : 0u; /* DD_IN or DD_NONE, NEVER DD_OUT */
+ 	uint8_t flags = (data_len > 0) ? 0x40u : 0x00u; /* UPIU_FLAG_READ or 0, NEVER WRITE */
+ 	uint32_t dw0 = (1u << 28) | dd;                 /* UTRD_CT_UFS | dd */
+ 
+-	bzero(utrl_buf, 64);
+-	bzero(ucd_buf, 512);
+-	if (data_len > 0) {
+-		bzero(data_buf, data_len);
++	uint8_t cmd_upiu[32];
++	bzero(cmd_upiu, sizeof(cmd_upiu));
++	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
++	cmd_upiu[1] = flags;
++	cmd_upiu[2] = 0x00u; /* LUN 0 strictly */
++	cmd_upiu[3] = 0x00u; /* task tag 0 */
++	cmd_upiu[12] = (uint8_t)(data_len >> 24);
++	cmd_upiu[13] = (uint8_t)(data_len >> 16);
++	cmd_upiu[14] = (uint8_t)(data_len >> 8);
++	cmd_upiu[15] = (uint8_t)data_len;
++	memcpy(cmd_upiu + 16, cdb, 16);
++
++	/* Final belt-and-suspenders read-only invariant check */
++	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || cmd_upiu[2] != 0u) {
++		return -3;
+ 	}
+ 
+-	/* Command UPIU at ucd + 0x00 (32 bytes, big-endian fields) */
+-	ucd_buf[0] = 0x01u; /* UPIU_COMMAND */
+-	ucd_buf[1] = flags;
+-	ucd_buf[2] = 0x00u; /* LUN 0 strictly */
+-	ucd_buf[3] = 0x00u; /* task tag 0 */
+-	ucd_buf[12] = (uint8_t)(data_len >> 24);
+-	ucd_buf[13] = (uint8_t)(data_len >> 16);
+-	ucd_buf[14] = (uint8_t)(data_len >> 8);
+-	ucd_buf[15] = (uint8_t)data_len;
+-	memcpy(ucd_buf + 16, cdb, 16);
++	ufs_dma_zero32(utrl_va, 64u);
++	ufs_dma_zero32(ucd_va, 512u);
++	if (data_len > 0) {
++		ufs_dma_zero32(data_va, data_len);
++	}
++	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
+ 
+-	/* PRDT at ucd + 0x100 (1 entry when data_len > 0) */
+ 	uint32_t prd_cnt = 0;
+ 	if (data_len > 0) {
+-		uint32_t *prd = (uint32_t *)(ucd_buf + 0x100u);
+-		prd[0] = (uint32_t)data_pa;
+-		prd[1] = (uint32_t)(data_pa >> 32);
+-		prd[2] = 0u;
+-		prd[3] = data_len - 1u;
++		uint32_t prd[4] = { (uint32_t)data_pa, (uint32_t)(data_pa >> 32), 0u, data_len - 1u };
++		ufs_dma_write32(ucd_va + 0x100u, prd, sizeof(prd));
+ 		prd_cnt = 1u;
+ 	}
+ 
+-	/* UTRD slot 0 (32 bytes) */
+-	uint32_t *utrd = (uint32_t *)utrl_buf;
+-	utrd[0] = dw0;
+-	utrd[1] = 0u;
+-	utrd[2] = 0x0fu; /* OCS_INVALID */
+-	utrd[3] = 0u;
+-	utrd[4] = (uint32_t)ucd_pa;
+-	utrd[5] = (uint32_t)(ucd_pa >> 32);
+-	utrd[6] = ((0x80u / 4u) << 16) | (0x80u / 4u); /* response @ +0x80, 128 B */
+-	utrd[7] = ((0x100u / 4u) << 16) | prd_cnt;     /* PRDT @ +0x100, prd_cnt */
+-
+-	/* Final belt-and-suspenders read-only invariant check */
+-	if ((utrd[0] & (3u << 25)) == (1u << 25) || (ucd_buf[1] & 0x20u) != 0 || ucd_buf[2] != 0u) {
+-		return -3;
+-	}
+-
+-	/* ufshc@1d84000 is dma-coherent: clean only (never ivac, which discards coherent DMA writes!) */
+-	hakios_cache_clean((uintptr_t)utrl_buf, (uintptr_t)utrl_buf + 64u);
+-	hakios_cache_clean((uintptr_t)ucd_buf, (uintptr_t)ucd_buf + 512u);
+-	if (data_len > 0) {
+-		hakios_cache_clean((uintptr_t)data_buf, (uintptr_t)data_buf + data_len);
+-	}
++	uint32_t utrd[8] = {
++		dw0, 0u, 0x0fu, 0u,
++		(uint32_t)ucd_pa, (uint32_t)(ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | prd_cnt,
++	};
++	ufs_dma_write32(utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
+ 
+ 	if ((rd(hc + 0x58u) & 1u) != 0) {
+ 		return -4;
+@@ -2018,8 +2041,16 @@ ufs_probe_exec_ro(vm_offset_t hc, uint8_t *utrl_buf, uint8_t *ucd_buf, uint8_t *
+ 		hakios_barrier();
+ 	}
+ 
+-	uint32_t ocs = utrd[2] & 0xffu;
+-	uint8_t status = ucd_buf[0x80u + 7u]; /* Response UPIU SCSI status */
++	uint32_t utrd_out[8];
++	uint8_t resp_upiu[32];
++	ufs_dma_read32(utrd_out, utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp_upiu, ucd_va + 0x80u, sizeof(resp_upiu));
++	if (data_len > 0 && out_data != NULL) {
++		ufs_dma_read32(out_data, data_va, data_len);
++	}
++
++	uint32_t ocs = utrd_out[2] & 0xffu;
++	uint8_t status = resp_upiu[7];
+ 	if (out_ocs != NULL) {
+ 		*out_ocs = ocs;
+ 	}
+@@ -2133,30 +2164,21 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 		}
+ 	}
+ 
+-	/* Allocate 16 KiB contiguous DMA buffer, preferring < 4 GiB like ABL's 0x0:d753xxxx */
+-	vm_offset_t dma_va = 0;
+-	bool low4g = true;
+-	kern_return_t kr = kmem_alloc_contig(kernel_map, &dma_va, 0x4000u, PAGE_MASK,
+-	    (ppnum_t)(0x100000000ULL >> PAGE_SHIFT), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+-	if (kr != KERN_SUCCESS || dma_va == 0) {
+-		low4g = false;
+-		kr = kmem_alloc_contig(kernel_map, &dma_va, 0x4000u, PAGE_MASK,
+-		    0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+-	}
+-	if (kr != KERN_SUCCESS || dma_va == 0) {
+-		printf("ufs_probe: stage2: kmem_alloc_contig failed (%d)\n", kr);
+-		return;
+-	}
+-	uint8_t *utrl_buf = (uint8_t *)(dma_va + 0x0000u);
+-	uint8_t *ucd_buf  = (uint8_t *)(dma_va + 0x1000u);
+-	uint8_t *data_buf = (uint8_t *)(dma_va + 0x2000u);
+-	uint64_t utrl_pa = kvtophys((vm_offset_t)utrl_buf);
+-	uint64_t ucd_pa  = kvtophys((vm_offset_t)ucd_buf);
+-	uint64_t data_pa = kvtophys((vm_offset_t)data_buf);
+-	if (utrl_pa == 0 || ucd_pa == 0 || data_pa == 0) {
+-		printf("ufs_probe: stage2: kvtophys failed\n");
++	/* Use 16 KiB < 4 GiB scratch DRAM at 0xBC000000 (tail of OpenDuet 64 MiB window 0xB9000000..0xBD000000) */
++	const uint64_t scratch_pa = 0xBC000000ULL;
++	vm_offset_t dma_va = ml_io_map_wcomb((vm_offset_t)scratch_pa, 0x4000u);
++	if (dma_va == 0) {
++		printf("ufs_probe: stage2: ml_io_map_wcomb(0xBC000000) failed\n");
+ 		return;
+ 	}
++	bool low4g = true;
++	vm_offset_t utrl_va = dma_va + 0x0000u;
++	vm_offset_t ucd_va  = dma_va + 0x1000u;
++	vm_offset_t data_va = dma_va + 0x2000u;
++	uint64_t utrl_pa = scratch_pa + 0x0000ULL;
++	uint64_t ucd_pa  = scratch_pa + 0x1000ULL;
++	uint64_t data_pa = scratch_pa + 0x2000ULL;
++	static uint8_t data_buf[4096];
+ 
+ 	if (!ufs_probe_set_rsr(hc, 0u)) {
+ 		printf("ufs_probe: stage2: failed to stop UTRL (RSR=%#x)\n", rd(hc + 0x60u));
+@@ -2178,7 +2200,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	uint8_t st = 0;
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x00u;
+-	int rc = ufs_probe_exec_ro(hc, utrl_buf, ucd_buf, data_buf, ucd_pa, data_pa, cdb, 0u, &ocs, &st, &us);
++	int rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 0u, NULL, &ocs, &st, &us);
+ 
+ 	printf("ufs_probe: stage2: dma low4g=%u utrl=%#llx ucd=%#llx data=%#llx\n",
+ 	    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
+@@ -2187,10 +2209,11 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	    abl_utrd[4], abl_utrd[5], abl_utrd[6], abl_utrd[7]);
+ 	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
+ 	if (rc != 0) {
+-		uint32_t *utrd = (uint32_t *)utrl_buf;
++		uint32_t utrd_d[8];
+ 		hakios_barrier();
++		ufs_dma_read32(utrd_d, utrl_va, sizeof(utrd_d));
+ 		printf("ufs_probe: stage2: diag IS=%#x HCS=%#x DBR=%#x CNR=%#x utrd_ocs=%#x\n",
+-		    rd(hc + 0x20u), rd(hc + 0x30u), rd(hc + 0x58u), rd(hc + 0x64u), utrd[2] & 0xffu);
++		    rd(hc + 0x20u), rd(hc + 0x30u), rd(hc + 0x58u), rd(hc + 0x64u), utrd_d[2] & 0xffu);
+ 		goto restore;
+ 	}
+ 
+@@ -2198,7 +2221,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x12u;
+ 	cdb[4] = 36u;
+-	rc = ufs_probe_exec_ro(hc, utrl_buf, ucd_buf, data_buf, ucd_pa, data_pa, cdb, 36u, &ocs, &st, &us);
++	rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 36u, data_buf, &ocs, &st, &us);
+ 	if (rc == 0) {
+ 		char vend[9], prod[17], rev[5];
+ 		memcpy(vend, data_buf + 8, 8); vend[8] = '\0';
+@@ -2212,7 +2235,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	/* 3. READ CAPACITY(10) (8 bytes, LUN 0) */
+ 	bzero(cdb, sizeof(cdb));
+ 	cdb[0] = 0x25u;
+-	rc = ufs_probe_exec_ro(hc, utrl_buf, ucd_buf, data_buf, ucd_pa, data_pa, cdb, 8u, &ocs, &st, &us);
++	rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 8u, data_buf, &ocs, &st, &us);
+ 	uint32_t last_lba = 0, blk_sz = 0;
+ 	if (rc == 0) {
+ 		last_lba = ((uint32_t)data_buf[0] << 24) | ((uint32_t)data_buf[1] << 16) |
+@@ -2233,7 +2256,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 		cdb[0] = 0x28u; /* READ(10) */
+ 		cdb[5] = 1u;    /* LBA 1 */
+ 		cdb[8] = 1u;    /* 1 block = 4096 B */
+-		rc = ufs_probe_exec_ro(hc, utrl_buf, ucd_buf, data_buf, ucd_pa, data_pa, cdb, 4096u, &ocs, &st, &us);
++		rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 4096u, data_buf, &ocs, &st, &us);
+ 		if (rc == 0) {
+ 			uint64_t sig = 0, part_lba = 0, first_u = 0, last_u = 0;
+ 			uint32_t num_parts = 0, ent_sz = 0;
+@@ -2252,7 +2275,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 				cdb[0] = 0x28u;
+ 				cdb[5] = (uint8_t)part_lba;
+ 				cdb[8] = 1u;
+-				rc = ufs_probe_exec_ro(hc, utrl_buf, ucd_buf, data_buf, ucd_pa, data_pa, cdb, 4096u, &ocs, &st, &us);
++				rc = ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa, cdb, 4096u, data_buf, &ocs, &st, &us);
+ 				if (rc == 0) {
+ 					unsigned shown = 0;
+ 					printf("ufs_probe: stage2: LUN0 GPT sample:");
+-- 
+2.56.1
+
