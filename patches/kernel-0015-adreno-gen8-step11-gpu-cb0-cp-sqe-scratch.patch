@@ -1,0 +1,821 @@
+From 8d8070e72b0f751187ce8826fe5ca428de6d61ac Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 02:32:50 +0000
+Subject: [PATCH] adreno8: step 11 GPU CB0 (SID 0/1) + SQE/AQE + CP_INIT +
+ CP_MEM_WRITE scratch
+
+---
+ drivers/board/adreno_gen8.c | 730 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 726 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index a4869a9..586b986 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -12,6 +12,7 @@
+  *   adreno8=8  step 7 + HFI queue init + RPMh ARC/BW tables (HFI 15 + HFI 3), then clean rollback.
+  *   adreno8=9  step 8 + HFI START + DCVS 160MHz (retains CX/GMU active; GX stays in slumber until OOB_GPU).
+  *   adreno8=10 step 9 + OOB_GPU wake -> GX 3D core power-on (pwr_clk=0x0) + GX RBBM/CP probe & aperture readback.
++ *   adreno8=11 step 10 + KGSL-SMMU CB0 (GPU SID 0 + LPAC SID 1) + SCM aperture + SQE/AQE + CP_INIT + CP_MEM_WRITE scratch.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+  * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
+@@ -82,6 +83,8 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define SMMU_SIZE               0x40000UL
+ #define SMMU_IDR2               0x0028UL
+ #define SMMU_IDR7               0x003cUL
++#define SMMU_CB_ACTLR           0x04UL
++#define SMMU_GPU_ACTLR          0x303u          /* PREFETCH_DEEP | CPRE | CMTLB */
+ #define SMMU_GRANULE            0x1000u
+ #define SMMU_PHYS_LIMIT         (1ULL << 36)
+ #define SMMU_SMR_VALID          (1u << 31)
+@@ -90,11 +93,22 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define SMMU_CB_SCTLR_ON        (1u | 2u | 4u | 32u) /* M, TRE, AFE, CFRE */
+ #define SMMU_PTE_TABLE          3ULL
+ #define SMMU_PTE_PAGE           (3ULL | (3ULL << 8) | (1ULL << 10) | (1ULL << 11)) /* priv RW, ISH, AF, nG, MAIR[0] */
++#define SMMU_PTE_XN             (3ULL << 53)
+ 
++#define GPU_STREAM              0u              /* gfx3d_user SID 0 */
++#define GPU_MATCH               0u
++#define GPU_CONTEXT             0u
++#define LPAC_STREAM             1u              /* gfx3d_lpac SID 1, shares CB0 */
++#define LPAC_MATCH              3u
+ #define GMU_STREAM              5u              /* haotian.dts: iommus = <&kgsl_smmu 0x05 0x00> */
+ #define GMU_MATCH               1u
+ #define GMU_CONTEXT             2u
+ 
++#define ADRENO8_MEM_READ        1u
++#define ADRENO8_MEM_WRITE       2u
++#define ADRENO8_MEM_EXEC        4u
++#define ADRENO8_MEM_PRIV        8u
++
+ #define GPU_SIZE                0x40000UL
+ #define GPU_REG(dw)             (4UL * (dw))
+ #define GPU_RBBM_GBIF_HALT      GPU_REG(0x00a)
+@@ -280,6 +294,70 @@ adreno8_flush_mem(vm_offset_t va, vm_size_t len)
+ 	__asm__ volatile ("dsb sy" : : : "memory");
+ }
+ 
++static void
++adreno8_inv_mem(vm_offset_t va, vm_size_t len)
++{
++	__asm__ volatile ("dsb sy" : : : "memory");
++	for (vm_offset_t line = va & ~(vm_offset_t)63UL; line < va + len; line += 64UL) {
++		__asm__ volatile ("dc ivac, %0" : : "r" (line) : "memory");
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static int
++adreno8_scm_call4(uint64_t fn, uint64_t nargs, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *ans)
++{
++	int status = SCM_BUSY;
++
++	for (int tries = 0; tries < SCM_BUSY_TRIES && status == SCM_BUSY; tries++) {
++		if (tries != 0) {
++			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
++		}
++		uint64_t session = 0;
++		status = SCM_GAVE_UP;
++		for (uint32_t i = 0; i < SCM_RESUMES_MOST; i++) {
++			register uint64_t x0 __asm__("x0") = (i == 0) ? fn : SCM_INTERRUPTED;
++			register uint64_t x1 __asm__("x1") = nargs;
++			register uint64_t x2 __asm__("x2") = a0;
++			register uint64_t x3 __asm__("x3") = a1;
++			register uint64_t x4 __asm__("x4") = a2;
++			register uint64_t x5 __asm__("x5") = a3;
++			register uint64_t x6 __asm__("x6") = session;
++			register uint64_t x7 __asm__("x7") = 0;
++
++			__asm__ volatile ("smc #0"
++			    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
++			    :
++			    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			session = x6;
++			if (x0 != SCM_INTERRUPTED) {
++				if (ans != NULL) {
++					*ans = x1;
++				}
++				status = (int32_t)x0;
++				break;
++			}
++		}
++	}
++	return status;
++}
++
++static uint64_t
++adreno8_gpu_pte_attr(uint32_t prot)
++{
++	uint64_t attr = 3ULL | (1ULL << 10) | (1ULL << 11) | (2ULL << 8); /* Page, AF, nG, OSH, MAIR[0] */
++	if (!(prot & ADRENO8_MEM_WRITE)) {
++		attr |= (1ULL << 7); /* RO */
++	}
++	if (!(prot & ADRENO8_MEM_PRIV)) {
++		attr |= (1ULL << 6); /* EL0 accessible */
++	}
++	if (!(prot & ADRENO8_MEM_EXEC)) {
++		attr |= SMMU_PTE_XN;
++	}
++	return attr;
++}
++
+ static uint64_t *
+ adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
+ {
+@@ -316,7 +394,8 @@ adreno8_pt_find_by_pa(const struct adreno8_pt_pool *pool, uint64_t pa)
+ }
+ 
+ static bool
+-adreno8_pt_map_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova, vm_offset_t va, uint32_t size)
++adreno8_pt_map_range_attr(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova,
++    vm_offset_t va, uint32_t size, uint64_t pte_attr)
+ {
+ 	for (uint32_t off = 0; off < size; off += SMMU_GRANULE) {
+ 		uint32_t cur = iova + off;
+@@ -356,11 +435,17 @@ adreno8_pt_map_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova,
+ 		if (pa == 0 || pa >= SMMU_PHYS_LIMIT || (pa & (SMMU_GRANULE - 1u)) != 0) {
+ 			return false;
+ 		}
+-		l2[idx2] = pa | SMMU_PTE_PAGE;
++		l2[idx2] = pa | pte_attr;
+ 	}
+ 	return true;
+ }
+ 
++static bool
++adreno8_pt_map_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova, vm_offset_t va, uint32_t size)
++{
++	return adreno8_pt_map_range_attr(pool, l0, iova, va, size, SMMU_PTE_PAGE);
++}
++
+ static void
+ adreno8_step1_look(void)
+ {
+@@ -916,8 +1001,642 @@ adreno8_dep_vote(const struct cmd_db_header *db, uint32_t db_sz, uint32_t level,
+ 	return true;
+ }
+ 
++/* ---- Step 11: KGSL-SMMU CB0 (GPU SID 0 + LPAC SID 1) + SQE/AQE + CP direct ring ---- */
++
++#define A8_BIT(n)               (1u << (n))
++enum {
++	A8_PIPE_NONE = 0, A8_PIPE_BR, A8_PIPE_BV, A8_PIPE_LPAC,
++	A8_PIPE_AQE0, A8_PIPE_AQE1, A8_PIPE_DDE_BR, A8_PIPE_DDE_BV
++};
++struct a8_reg_value { uint32_t reg, value, pipes; };
++struct a8_reg_pair { uint32_t reg, value; };
++struct a8_protect_span { uint32_t reg, start, end, noaccess; };
++
++#define A8_COUNT(a)             (sizeof(a) / sizeof((a)[0]))
++#define A8_CP_GLOBAL_MASK       0x007f007fu
++#define A8_CP_HW_MASK           0x0000077fu
++#define A8_CP_SW_MASK           0x07e83f7fu
++#define A8_GPU_ERROR_MASK       (A8_BIT(1) | A8_BIT(6) | A8_BIT(7) | A8_BIT(9) | \
++	A8_BIT(22) | A8_BIT(23) | A8_BIT(24) | A8_BIT(25) | A8_BIT(28) | A8_BIT(29))
++
++#define GEN8_CP_RB_BASE_LO_GC           0x800u
++#define GEN8_CP_RB_BASE_HI_GC           0x801u
++#define GEN8_CP_RB_CNTL_GC              0x802u
++#define GEN8_CP_RB_RPTR_ADDR_LO_BR      0x804u
++#define GEN8_CP_RB_RPTR_ADDR_HI_BR      0x805u
++#define GEN8_CP_RB_RPTR_BR              0x806u
++#define GEN8_CP_RB_WPTR_GC              0x807u
++#define GEN8_CP_RB_RPTR_ADDR_LO_BV      0x808u
++#define GEN8_CP_RB_RPTR_ADDR_HI_BV      0x809u
++#define GEN8_CP_RB_RPTR_BV              0x80au
++#define GEN8_CP_SMMU_STREAM_ID_LPAC     0x814u
++#define GEN8_CP_SQE_CNTL                0x815u
++#define GEN8_CP_SQE_INSTR_BASE_LO       0x816u
++#define GEN8_CP_AQE_INSTR_BASE_LO_0     0x818u
++#define GEN8_CP_APERTURE_CNTL_HOST      0x81cu
++#define GEN8_CP_APRIV_CNTL_PIPE         0x84du
++#define GEN8_CP_PROTECT_CNTL_PIPE       0x84eu
++#define GEN8_CP_PROTECT_STATUS_PIPE     0x84fu
++#define GEN8_CP_PROTECT_REG_GLOBAL      0x850u
++#define GEN8_CP_PROTECT_REG_PIPE        0x8a0u
++#define GEN8_CP_HW_FAULT_STATUS_PIPE    0x8b3u
++#define GEN8_CP_HW_FAULT_STATUS_MASK_P  0x8b4u
++#define GEN8_CP_INT_STATUS_GLOBAL       0x8b5u
++#define GEN8_CP_INT_MASK_GLOBAL         0x8b6u
++#define GEN8_CP_INT_STATUS_PIPE         0x8b7u
++#define GEN8_CP_INT_MASK_PIPE           0x8b8u
++#define GEN8_CP_PIPE_STATUS_PIPE        0x8b9u
++#define GEN8_CP_SQE_STATUS_PIPE         0x8bbu
++
++#define GEN8_RBBM_GBIF_CLIENT_QOS_CNTL  0x008u
++#define GEN8_RBBM_GBIF_HALT             0x00au
++#define GEN8_RBBM_WAIT_IDLE_CLKS_CNTL   0x010u
++#define GEN8_RBBM_WAIT_IDLE_CLKS_CNTL2  0x011u
++#define GEN8_RBBM_STATUS                0x012u
++#define GEN8_RBBM_INT_HANG_CNTL         0x02fu
++#define GEN8_RBBM_INT_0_MASK            0x062u
++#define GEN8_RBBM_INT_0_STATUS          0x06au
++#define GEN8_RBBM_CGC_P2S_CNTL          0x09du
++#define GEN8_RBBM_PERFCTR_BUSY_MASKED   0x19eu
++#define GEN8_RBBM_NC_MODE_CNTL          0x440u
++#define GEN8_RBBM_SLICE_HANG_CNTL       0x58fu
++#define GEN8_RBBM_SLICE_NC_MODE_CNTL    0x5ecu
++#define GEN8_RBBM_SECVID_TSB_BASE_LO    0xf800u
++#define GEN8_RBBM_SECVID_TSB_BASE_HI    0xf801u
++#define GEN8_RBBM_SECVID_TSB_SIZE       0xf802u
++#define GEN8_RBBM_SECVID_TSB_CNTL       0xf803u
++
++#define GEN8_VSC_KMD_DBG_ECO_CNTL       0xdf0u
++#define GEN8_UCHE_MODE_CNTL             0xe01u
++#define GEN8_UCHE_CACHE_WAYS            0xe04u
++#define GEN8_UCHE_WRITE_THRU_BASE_LO    0xe06u
++#define GEN8_UCHE_WRITE_THRU_BASE_HI    0xe07u
++#define GEN8_UCHE_TRAP_BASE_LO          0xe08u
++#define GEN8_UCHE_TRAP_BASE_HI          0xe09u
++#define GEN8_UCHE_VARB_IDLE_TIMEOUT     0xe10u
++#define GEN8_UCHE_CLIENT_PF             0xe11u
++#define GEN8_UCHE_GBIF_GX_CONFIG        0xe12u
++#define GEN8_UCHE_HW_DBG_CNTL           0xe16u
++#define GEN8_UCHE_CCHE_MODE_CNTL        0xf01u
++#define GEN8_UCHE_CCHE_CACHE_WAYS       0xf02u
++#define GEN8_UCHE_CCHE_WT_BASE_LO       0xf04u
++#define GEN8_UCHE_CCHE_WT_BASE_HI       0xf05u
++#define GEN8_UCHE_CCHE_TRAP_BASE_LO     0xf06u
++#define GEN8_UCHE_CCHE_TRAP_BASE_HI     0xf07u
++#define GEN8_UCHE_CCHE_GC_GMEM_MIN_LO   0xf08u
++#define GEN8_UCHE_CCHE_GC_GMEM_MIN_HI   0xf09u
++#define GEN8_GBIF_HALT                  0x3c45u
++
++#define GEN8_GRAS_NC_MODE_CNTL          0x8700u
++#define GEN8_GRAS_DBG_ECO_CNTL          0x8702u
++#define GEN8_RB_CCU_CNTL                0x8e07u
++#define GEN8_RB_CCU_NC_MODE_CNTL        0x8e08u
++#define GEN8_RB_GC_GMEM_PROTECT         0x8e09u
++#define GEN8_RB_CMP_NC_MODE_CNTL        0x8f00u
++#define GEN8_RB_RESOLVE_PREFETCH_CNTL   0x8f01u
++#define GEN8_RB_CMP_DBG_ECO_CNTL        0x8f02u
++#define GEN8_VPC_FLATSHADE_MODE_CNTL    0x9741u
++#define GEN8_PC_AUTO_VERTEX_STRIDE      0x9e0au
++#define GEN8_PC_VIS_STREAM_CNTL         0x9e0du
++#define GEN8_PC_CHICKEN_BITS_3          0x9e22u
++#define GEN8_PC_CHICKEN_BITS_4          0x9e23u
++#define GEN8_PC_CHICKEN_BITS_1          0x9e50u
++#define GEN8_PC_CTX_SW_STAB_CNTL_1      0x9e64u
++#define GEN8_PC_CHICKEN_BITS_2          0x9f20u
++#define GEN8_VFD_DBG_ECO_CNTL           0xa600u
++#define GEN8_VFD_CB_BV_THRESHOLD        0xa639u
++#define GEN8_VFD_CB_BR_THRESHOLD        0xa63au
++#define GEN8_VFD_CB_BUSY_REQ_CNT        0xa63bu
++#define GEN8_VFD_CB_LP_REQ_CNT          0xa63cu
++#define GEN8_SP_NC_MODE_CNTL            0xae02u
++#define GEN8_SP_CHICKEN_BITS_1          0xae08u
++#define GEN8_SP_CHICKEN_BITS_2          0xae09u
++#define GEN8_SP_CHICKEN_BITS_3          0xae0au
++#define GEN8_SP_PERFCTR_SHADER_MASK     0xae0fu
++#define GEN8_SP_HLSQ_GC_GMEM_MIN_LO     0xae10u
++#define GEN8_SP_HLSQ_GC_GMEM_MIN_HI     0xae11u
++#define GEN8_SP_HLSQ_TIMEOUT_DP         0xae6bu
++#define GEN8_TPL1_DBG_ECO_CNTL          0xb600u
++#define GEN8_TPL1_DBG_ECO_CNTL1         0xb602u
++#define GEN8_TPL1_NC_MODE_CNTL          0xb604u
++#define GEN8_TPL1_BICUBIC_BASE          0xb607u
++
++#define GMU_CX_PWR_CTR_ENABLE           GMU_REG(0x1fc10)
++#define GMU_CX_PWR_CTR_SEL_XO0          GMU_REG(0x1fc40)
++#define GMU_CX_PWR_CTR_SEL_XO1          GMU_REG(0x1fc41)
++#define GMU_AO_GPU_CX_BUSY_MASK         GMU_REG(0x23b0e)
++
++static const struct a8_reg_value a8_noncontext[] = {
++	{ GEN8_CP_SMMU_STREAM_ID_LPAC,    0x00000101u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_GRAS_DBG_ECO_CNTL,         0x00000800u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_AUTO_VERTEX_STRIDE,     0x00000001u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_VIS_STREAM_CNTL,        0x10010000u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_CTX_SW_STAB_CNTL_1,     0x00000002u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_CHICKEN_BITS_1,         0x00000003u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_CHICKEN_BITS_2,         0x00000200u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_CHICKEN_BITS_3,         0x00400000u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_PC_CHICKEN_BITS_4,         0x00500050u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_UCHE_GBIF_GX_CONFIG,       0x010240e0u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RBBM_GBIF_CLIENT_QOS_CNTL, 0x22122212u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RB_CCU_CNTL,               0x00000068u, A8_BIT(A8_PIPE_BR) },
++	{ GEN8_RB_GC_GMEM_PROTECT,        0x0c000000u, A8_BIT(A8_PIPE_BR) },
++	{ GEN8_RB_RESOLVE_PREFETCH_CNTL,  0x00000007u, A8_BIT(A8_PIPE_BR) },
++	{ GEN8_RB_CMP_DBG_ECO_CNTL,       0x00004000u, A8_BIT(A8_PIPE_BR) },
++	{ GEN8_RBBM_NC_MODE_CNTL,         0x00000001u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RBBM_SLICE_NC_MODE_CNTL,   0x00000001u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RBBM_WAIT_IDLE_CLKS_CNTL,  0x00000030u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RBBM_WAIT_IDLE_CLKS_CNTL2, 0x00000030u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_RBBM_CGC_P2S_CNTL,         0x00000040u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_SP_PERFCTR_SHADER_MASK,    0x0000003fu, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_SP_CHICKEN_BITS_1,         A8_BIT(26) | A8_BIT(30), A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_SP_CHICKEN_BITS_2,         A8_BIT(22) | A8_BIT(23), A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_SP_CHICKEN_BITS_3,         0x00300000u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_SP_HLSQ_TIMEOUT_DP,        0x00000080u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_TPL1_DBG_ECO_CNTL,         0x10000000u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_TPL1_DBG_ECO_CNTL1,        0x00000724u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_MODE_CNTL,            0x00080000u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_CCHE_MODE_CNTL,       0x00001000u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_CCHE_CACHE_WAYS,      0x00000800u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_CACHE_WAYS,           0x00080000u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_HW_DBG_CNTL,          A8_BIT(8),   A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_UCHE_VARB_IDLE_TIMEOUT,    0x00000020u, A8_BIT(A8_PIPE_NONE) },
++	{ GEN8_VFD_DBG_ECO_CNTL,          0x00008000u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VFD_CB_BV_THRESHOLD,       0x00500050u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VFD_CB_BR_THRESHOLD,       0x00600060u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VFD_CB_BUSY_REQ_CNT,       0x00200020u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VFD_CB_LP_REQ_CNT,         0x00100020u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VPC_FLATSHADE_MODE_CNTL,   0x00000001u, A8_BIT(A8_PIPE_BR) | A8_BIT(A8_PIPE_BV) },
++	{ GEN8_VSC_KMD_DBG_ECO_CNTL,      A8_BIT(11),  A8_BIT(A8_PIPE_NONE) },
++};
++
++static const struct a8_protect_span a8_protected[] = {
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 0,  0x00000, 0x003a3, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 1,  0x003b4, 0x0043f, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 2,  0x00440, 0x0045f, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 3,  0x00580, 0x005df, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 4,  0x005e0, 0x006ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 5,  0x0074a, 0x0074f, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 6,  0x00759, 0x0077f, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 7,  0x00789, 0x00789, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 8,  0x0078c, 0x0079f, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 9,  0x00800, 0x00829, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 10, 0x00837, 0x008e6, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 11, 0x008e7, 0x009b0, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 12, 0x008ec, 0x009af, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 13, 0x009b1, 0x00c01, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 14, 0x00ce0, 0x00ce1, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 15, 0x00df0, 0x00df0, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 16, 0x00df1, 0x00df1, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 17, 0x00e01, 0x00e01, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 18, 0x00e03, 0x02e02, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 19, 0x03c00, 0x03cc5, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 20, 0x03cc6, 0x05cc5, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 21, 0x08600, 0x087ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 22, 0x08e00, 0x08eff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 23, 0x08f00, 0x08f00, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 24, 0x08f01, 0x090bf, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 25, 0x09600, 0x097ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 26, 0x0981a, 0x09aff, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 27, 0x09e00, 0x09fff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 28, 0x0a600, 0x0a7ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 29, 0x0ae00, 0x0ae00, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 30, 0x0ae02, 0x0ae06, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 31, 0x0ae08, 0x0ae0e, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 32, 0x0ae10, 0x0b17f, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 33, 0x0b600, 0x0d5ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 34, 0x0dc00, 0x0fbff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 35, 0x0fc00, 0x11bff, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 36, 0x18400, 0x1843f, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 37, 0x18440, 0x1857f, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 38, 0x18580, 0x1a57f, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 39, 0x1b400, 0x1d3ff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 40, 0x1f400, 0x1f877, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 41, 0x1f878, 0x1ffff, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 42, 0x1f930, 0x1fc59, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 43, 0x20000, 0x21fff, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 44, 0x27800, 0x2787f, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 45, 0x27880, 0x27c01, 0 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 46, 0x27882, 0x27883, 1 },
++	{ GEN8_CP_PROTECT_REG_GLOBAL + 63, 0x27c02, 0x27c02, 1 },
++};
++
++static const uint32_t a8_bicubic_vals[19] = {
++	0x3fe05ff4u, 0x3fa0ebeeu, 0x3f5193edu, 0x3f0243f0u, 0x00000000u,
++	0x3fd093e8u, 0x3f4133dcu, 0x3ea1dfdbu, 0x3e0283e0u, 0x0000ac2bu,
++	0x0000f01du, 0x00114412u, 0x0021980au, 0x0051ec05u, 0x0000380eu,
++	0x3ff09001u, 0x3fc10bfau, 0x3f9193f7u, 0x3f7227f7u,
++};
++
++static inline uint32_t
++adreno8_pm4_type7(uint32_t opcode, uint32_t count)
++{
++	uint32_t a = opcode, b = count, pa = 1u, pb = 1u;
++	while (a) { pa ^= a & 1u; a >>= 1; }
++	while (b) { pb ^= b & 1u; b >>= 1; }
++	return 0x70000000u | count | (pb << 15) | (opcode << 16) | (pa << 23);
++}
++
+ static void
+-adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t cb_off, uint64_t hfi_pa, uint32_t steps, bool *retain)
++adreno8_gpu_wr(vm_offset_t gpu, uint32_t dw, uint32_t val)
++{
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(gpu + GPU_REG(dw), val);
++}
++
++static uint32_t
++adreno8_gpu_rd(vm_offset_t gpu, uint32_t dw)
++{
++	uint32_t v = rd(gpu + GPU_REG(dw));
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return v;
++}
++
++static bool
++adreno8_gpu_aperture(vm_offset_t gpu, uint32_t pipe)
++{
++	adreno8_gpu_wr(gpu, GEN8_CP_APERTURE_CNTL_HOST, pipe << 12);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return adreno8_gpu_rd(gpu, GEN8_CP_APERTURE_CNTL_HOST) == (pipe << 12);
++}
++
++static bool
++adreno8_gpu_pipe_wr(vm_offset_t gpu, uint32_t pipe, uint32_t dw, uint32_t val)
++{
++	if (!adreno8_gpu_aperture(gpu, pipe)) {
++		return false;
++	}
++	adreno8_gpu_wr(gpu, dw, val);
++	return true;
++}
++
++static bool
++adreno8_gpu_fenced_wptr(vm_offset_t gpu, vm_offset_t gmu, uint32_t wptr)
++{
++	for (unsigned i = 0; i < 200u; i++) {
++		adreno8_gpu_wr(gpu, GEN8_CP_RB_WPTR_GC, wptr);
++		__asm__ volatile ("dsb sy" : : : "memory");
++		uint32_t fence = rd(gmu + GMU_AHB_FENCE_STATUS);
++		__asm__ volatile ("dsb sy" : : : "memory");
++		if (fence == 0xffffffffu) {
++			return false;
++		}
++		if ((fence & 1u) == 0) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static bool
++adreno8_cb0_alloc_map(struct adreno8_pt_pool *pt, uint64_t *l0,
++    uint32_t iova, uint32_t raw_size, uint32_t prot, vm_offset_t *va_out, uint32_t *mapped_out)
++{
++	uint32_t mapped_sz = (raw_size + SMMU_GRANULE - 1u) & ~(SMMU_GRANULE - 1u);
++	vm_size_t alloc_sz = round_page(mapped_sz);
++	vm_offset_t va = 0;
++
++	if (mapped_sz == 0 ||
++	    kmem_alloc(kernel_map, &va, alloc_sz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	if (!adreno8_pt_map_range_attr(pt, l0, iova, va, mapped_sz, adreno8_gpu_pte_attr(prot))) {
++		return false;
++	}
++	*va_out = va;
++	*mapped_out = mapped_sz;
++	return true;
++}
++
++static bool
++adreno8_step11_wait_ring(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t cb0_off,
++    vm_offset_t scratch_va, uint32_t want_rptr, uint64_t *us_out)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++
++	for (unsigned i = 0; i < 2000u; i++) {
++		uint32_t rbbm_int = adreno8_gpu_rd(gpu, GEN8_RBBM_INT_0_STATUS);
++		uint32_t cp_int = adreno8_gpu_rd(gpu, GEN8_CP_INT_STATUS_GLOBAL);
++		uint32_t cb0_fsr = rd(smmu + cb0_off + SMMU_CB_FSR) & SMMU_FSR_ALL;
++		if ((rbbm_int & A8_GPU_ERROR_MASK) || (cp_int & A8_CP_GLOBAL_MASK) || cb0_fsr != 0) {
++			printf("adreno8: step 11: FAULT while waiting rptr=%u: rbbm_int=%#x cp_int=%#x cb0_fsr=%#x far=%#x:%08x syn0=%#x\n",
++			    want_rptr, rbbm_int, cp_int, cb0_fsr,
++			    rd(smmu + cb0_off + SMMU_CB_FAR + 4u), rd(smmu + cb0_off + SMMU_CB_FAR),
++			    rd(smmu + cb0_off + SMMU_CB_FSYNR0));
++			return false;
++		}
++		uint32_t rptr_br = adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR);
++		adreno8_inv_mem(scratch_va, 64u);
++		uint32_t br_sh = *(volatile uint32_t *)scratch_va;
++		uint32_t cx_busy = rd(gmu + GMU_AO_GPU_CX_BUSY);
++		uint32_t rbbm_st = adreno8_gpu_rd(gpu, GEN8_RBBM_STATUS);
++		if (rptr_br == want_rptr && br_sh == want_rptr &&
++		    (cx_busy & (1u << 23)) == 0 && (rbbm_st & ~1u) == 0) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			*us_out = ns / 1000ULL;
++			return true;
++		}
++		delay(100);
++	}
++	adreno8_inv_mem(scratch_va, 64u);
++	printf("adreno8: step 11: TIMEOUT want=%u: wptr=%u br=%u/%u bv=%u/%u rbbm=%#x cx_busy=%#x sgfsr=%#x cb0_fsr=%#x\n",
++	    want_rptr, adreno8_gpu_rd(gpu, GEN8_CP_RB_WPTR_GC),
++	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
++	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BV), *(volatile uint32_t *)(scratch_va + 8u),
++	    adreno8_gpu_rd(gpu, GEN8_RBBM_STATUS), rd(gmu + GMU_AO_GPU_CX_BUSY),
++	    rd(smmu + SMMU_SGFSR), rd(smmu + cb0_off + SMMU_CB_FSR));
++	if (adreno8_gpu_aperture(gpu, A8_PIPE_BR)) {
++		printf("adreno8: step 11: BR hw_fault=%#x int=%#x pipe_st=%#x sqe_st=%#x prot=%#x\n",
++		    adreno8_gpu_rd(gpu, GEN8_CP_HW_FAULT_STATUS_PIPE),
++		    adreno8_gpu_rd(gpu, GEN8_CP_INT_STATUS_PIPE),
++		    adreno8_gpu_rd(gpu, GEN8_CP_PIPE_STATUS_PIPE),
++		    adreno8_gpu_rd(gpu, GEN8_CP_SQE_STATUS_PIPE),
++		    adreno8_gpu_rd(gpu, GEN8_CP_PROTECT_STATUS_PIPE));
++		(void)adreno8_gpu_aperture(gpu, 0u);
++	}
++	return false;
++}
++
++static void
++adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages)
++{
++	static struct adreno8_pt_pool gpu_pt;
++	uint64_t sqe_sz = 0, aqe_sz = 0, l0_pa = 0;
++	int disk = -1;
++	const uint8_t *sqe_img = hakios_image_file("fw-gpu", "gen80000_sqe.fw", &sqe_sz, &disk);
++	const uint8_t *aqe_img = hakios_image_file("fw-gpu", "gen80000_aqe.fw", &aqe_sz, &disk);
++	uint32_t cb0_off = (pages + GPU_CONTEXT) * page_sz;
++
++	if (sqe_img == NULL || sqe_sz < 8u || (sqe_sz & 3u) != 0 ||
++	    aqe_img == NULL || aqe_sz < 8u || (aqe_sz & 3u) != 0) {
++		printf("adreno8: step 11: missing/invalid sqe (%llu B) or aqe (%llu B) in fw-gpu\n", sqe_sz, aqe_sz);
++		return;
++	}
++	uint32_t smr0 = rd(smmu + SMMU_SMR(GPU_MATCH));
++	uint32_t smr3 = rd(smmu + SMMU_SMR(LPAC_MATCH));
++	if (((smr0 & SMMU_SMR_VALID) != 0 && (smr0 & 0x7fffu) != GPU_STREAM) ||
++	    ((smr3 & SMMU_SMR_VALID) != 0 && (smr3 & 0x7fffu) != LPAC_STREAM)) {
++		printf("adreno8: step 11: SMR0=%#x or SMR3=%#x occupied; refusing overwrite\n", smr0, smr3);
++		return;
++	}
++
++	memset(&gpu_pt, 0, sizeof(gpu_pt));
++	uint64_t *l0 = adreno8_pt_alloc(&gpu_pt, &l0_pa);
++	if (l0 == NULL) {
++		printf("adreno8: step 11: CB0 L0 alloc failed\n");
++		return;
++	}
++
++	const uint32_t sqe_iova     = 0x10000000u;
++	const uint32_t aqe_iova     = 0x10020000u;
++	const uint32_t powerup_iova = 0x10030000u;
++	const uint32_t scratch_iova = 0x10040000u;
++	const uint32_t ring_iova    = 0x10050000u;
++	vm_offset_t sqe_va = 0, aqe_va = 0, powerup_va = 0, scratch_va = 0, ring_va = 0;
++	uint32_t sqe_map = 0, aqe_map = 0, powerup_map = 0, scratch_map = 0, ring_map = 0;
++
++	if (!adreno8_cb0_alloc_map(&gpu_pt, l0, sqe_iova, (uint32_t)(sqe_sz - 4u),
++	        ADRENO8_MEM_READ | ADRENO8_MEM_EXEC, &sqe_va, &sqe_map) ||
++	    !adreno8_cb0_alloc_map(&gpu_pt, l0, aqe_iova, (uint32_t)(aqe_sz - 4u),
++	        ADRENO8_MEM_READ | ADRENO8_MEM_EXEC, &aqe_va, &aqe_map) ||
++	    !adreno8_cb0_alloc_map(&gpu_pt, l0, powerup_iova, 4096u,
++	        ADRENO8_MEM_READ | ADRENO8_MEM_WRITE | ADRENO8_MEM_PRIV, &powerup_va, &powerup_map) ||
++	    !adreno8_cb0_alloc_map(&gpu_pt, l0, scratch_iova, 4096u,
++	        ADRENO8_MEM_READ | ADRENO8_MEM_WRITE | ADRENO8_MEM_PRIV, &scratch_va, &scratch_map) ||
++	    !adreno8_cb0_alloc_map(&gpu_pt, l0, ring_iova, 32768u,
++	        ADRENO8_MEM_READ | ADRENO8_MEM_PRIV, &ring_va, &ring_map)) {
++		printf("adreno8: step 11: GPU CB0 buffer alloc/map failed\n");
++		return;
++	}
++	memcpy((void *)sqe_va, sqe_img + 4u, (size_t)(sqe_sz - 4u));
++	memcpy((void *)aqe_va, aqe_img + 4u, (size_t)(aqe_sz - 4u));
++	adreno8_flush_mem(sqe_va, sqe_map);
++	adreno8_flush_mem(aqe_va, aqe_map);
++	adreno8_flush_mem(powerup_va, powerup_map);
++	adreno8_flush_mem(scratch_va, scratch_map);
++	adreno8_flush_mem(ring_va, ring_map);
++	for (unsigned i = 0; i < gpu_pt.count; i++) {
++		adreno8_flush_mem(gpu_pt.va[i], PAGE_SIZE);
++	}
++
++	/* 11a: Program KGSL-SMMU CB0 (GPU SID 0 on SMR0 + LPAC SID 1 on SMR3) + SCM aperture. */
++	uint32_t s2cr0 = SMMU_S2CR_SHCFG_NSH | GPU_CONTEXT;
++	uint64_t ttbr0 = l0_pa | ((uint64_t)GPU_CONTEXT << 48);
++
++	wr(smmu + SMMU_S2CR(GPU_MATCH), SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
++	wr(smmu + SMMU_SMR(GPU_MATCH), SMMU_SMR_VALID | GPU_STREAM);
++	wr(smmu + cb0_off + SMMU_CB_SCTLR, 0u);
++	wr(smmu + cb0_off + SMMU_CB_ACTLR, SMMU_GPU_ACTLR);
++	wr(smmu + page_sz + SMMU_CBA2R(GPU_CONTEXT), SMMU_CBA2R_64_BIT);
++	wr(smmu + page_sz + SMMU_CBAR(GPU_CONTEXT), SMMU_CBAR_STAGE_1);
++	wr(smmu + cb0_off + SMMU_CB_TCR2, SMMU_TCR2);
++	wr(smmu + cb0_off + SMMU_CB_TCR, SMMU_TCR_39_BITS);
++	wr(smmu + cb0_off + SMMU_CB_TTBR0, (uint32_t)ttbr0);
++	wr(smmu + cb0_off + SMMU_CB_TTBR0 + 4u, (uint32_t)(ttbr0 >> 32));
++	wr(smmu + cb0_off + SMMU_CB_TTBR1, 0u);
++	wr(smmu + cb0_off + SMMU_CB_TTBR1 + 4u, 0u);
++	wr(smmu + cb0_off + SMMU_CB_MAIR0, SMMU_MAIR0);
++	wr(smmu + cb0_off + SMMU_CB_MAIR1, 0u);
++	wr(smmu + cb0_off + SMMU_CB_FSR, SMMU_FSR_ALL);
++	if (!adreno8_smmu_cb_sync(smmu, cb0_off, GPU_CONTEXT)) {
++		printf("adreno8: step 11: CB0 TLB sync failed\n");
++		return;
++	}
++	wr(smmu + cb0_off + SMMU_CB_SCTLR, SMMU_CB_SCTLR_ON);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(smmu + SMMU_S2CR(GPU_MATCH), s2cr0);
++	wr(smmu + SMMU_S2CR(LPAC_MATCH), SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
++	wr(smmu + SMMU_SMR(LPAC_MATCH), SMMU_SMR_VALID | LPAC_STREAM);
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(smmu + SMMU_S2CR(LPAC_MATCH), s2cr0);
++	__asm__ volatile ("dsb sy" : : : "memory");
++
++	uint64_t scm_ans = 0;
++	int scm_st = adreno8_scm_call4(0x42000c1bULL, 4ULL,
++	    0xffff0000ULL, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &scm_ans);
++	printf("adreno8: step 11: CB0 active (%u pt, sctlr=%#x actlr=%#x s2cr0=%#x s2cr3=%#x fsr=%#x) scm_ap=%d\n",
++	    gpu_pt.count, rd(smmu + cb0_off + SMMU_CB_SCTLR), rd(smmu + cb0_off + SMMU_CB_ACTLR),
++	    rd(smmu + SMMU_S2CR(GPU_MATCH)), rd(smmu + SMMU_S2CR(LPAC_MATCH)),
++	    rd(smmu + cb0_off + SMMU_CB_FSR), scm_st);
++	if (scm_st != 0) {
++		printf("adreno8: step 11: SCM GPU aperture failed (st=%d ans=%#llx)\n", scm_st, scm_ans);
++		return;
++	}
++
++	/* 11b: Configure GX 3D core registers (direct-ring path matching Linux a8xx_hw_init / k90). */
++	if (!adreno8_gpu_aperture(gpu, 0u)) {
++		printf("adreno8: step 11: aperture 0 failed\n");
++		return;
++	}
++	adreno8_gpu_wr(gpu, GEN8_GBIF_HALT, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_GBIF_HALT, 0u);
++	if (adreno8_gpu_rd(gpu, GEN8_GBIF_HALT) != 0 || adreno8_gpu_rd(gpu, GEN8_RBBM_GBIF_HALT) != 0) {
++		printf("adreno8: step 11: GBIF halt release failed\n");
++		return;
++	}
++	adreno8_gpu_wr(gpu, GEN8_RBBM_INT_0_MASK, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_PERFCTR_BUSY_MASKED, 0xffffffffu);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_GC_GMEM_MIN_LO, 0x04000000u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_GC_GMEM_MIN_HI, 0u);
++	adreno8_gpu_wr(gpu, GEN8_SP_HLSQ_GC_GMEM_MIN_LO, 0x04000000u);
++	adreno8_gpu_wr(gpu, GEN8_SP_HLSQ_GC_GMEM_MIN_HI, 0u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_TRAP_BASE_LO, 0xfffff000u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_TRAP_BASE_HI, 0x1ffffu);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_WRITE_THRU_BASE_LO, 0xfffff000u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_WRITE_THRU_BASE_HI, 0x1ffffu);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_TRAP_BASE_LO, 0xfffff000u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_TRAP_BASE_HI, 0x1ffffu);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_WT_BASE_LO, 0xfffff000u);
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CCHE_WT_BASE_HI, 0x1ffffu);
++	wr(gmu + GMU_CX_PWR_CTR_SEL_XO1, 4u);
++	if (!adreno8_gpu_pipe_wr(gpu, 2u, GEN8_GRAS_NC_MODE_CNTL, 0x60u) ||
++	    !adreno8_gpu_pipe_wr(gpu, 1u, GEN8_GRAS_NC_MODE_CNTL, 0x60u) ||
++	    !adreno8_gpu_pipe_wr(gpu, 1u, GEN8_RB_CCU_NC_MODE_CNTL, 6u) ||
++	    !adreno8_gpu_pipe_wr(gpu, 1u, GEN8_RB_CMP_NC_MODE_CNTL, 0x20006u) ||
++	    !adreno8_gpu_aperture(gpu, 0u)) {
++		printf("adreno8: step 11: NC_MODE_CNTL pipe write failed\n");
++		return;
++	}
++	adreno8_gpu_wr(gpu, GEN8_SP_NC_MODE_CNTL, 0x26u);
++	adreno8_gpu_wr(gpu, GEN8_TPL1_NC_MODE_CNTL, 6u);
++	for (unsigned i = 0; i < A8_COUNT(a8_bicubic_vals); i++) {
++		adreno8_gpu_wr(gpu, GEN8_TPL1_BICUBIC_BASE + i, a8_bicubic_vals[i]);
++	}
++	adreno8_gpu_wr(gpu, GEN8_UCHE_CLIENT_PF, 0x81u);
++	for (unsigned pipe = 0; pipe <= 5u; pipe++) {
++		if (pipe == A8_PIPE_LPAC) {
++			continue;
++		}
++		if (!adreno8_gpu_aperture(gpu, pipe)) {
++			printf("adreno8: step 11: noncontext aperture %u failed\n", pipe);
++			return;
++		}
++		for (unsigned i = 0; i < A8_COUNT(a8_noncontext); i++) {
++			if (a8_noncontext[i].pipes & A8_BIT(pipe)) {
++				adreno8_gpu_wr(gpu, a8_noncontext[i].reg, a8_noncontext[i].value);
++			}
++		}
++	}
++	(void)adreno8_gpu_aperture(gpu, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_INT_HANG_CNTL, 0x40cfffffu);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_SLICE_HANG_CNTL, 1u << 30);
++	wr(gmu + GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
++	uint32_t ctr0 = rd(gmu + GMU_CX_PWR_CTR_SEL_XO0);
++	wr(gmu + GMU_CX_PWR_CTR_SEL_XO0, (ctr0 & ~0xffu) | 0x20u);
++	wr(gmu + GMU_CX_PWR_CTR_ENABLE, 1u);
++
++	uint32_t last_prot = 0;
++	for (unsigned pipe = 1u; pipe <= 2u; pipe++) {
++		(void)adreno8_gpu_pipe_wr(gpu, pipe, GEN8_CP_PROTECT_CNTL_PIPE, 0xffff000bu);
++	}
++	(void)adreno8_gpu_aperture(gpu, 0u);
++	for (unsigned i = 0; i < A8_COUNT(a8_protected); i++) {
++		const struct a8_protect_span *p = &a8_protected[i];
++		last_prot = p->start | ((p->end - p->start) << 18) | (p->noaccess << 31);
++		adreno8_gpu_wr(gpu, p->reg, last_prot);
++	}
++	for (unsigned pipe = 1u; pipe <= 2u; pipe++) {
++		(void)adreno8_gpu_pipe_wr(gpu, pipe, GEN8_CP_PROTECT_REG_PIPE + 15u, last_prot);
++	}
++	for (unsigned pipe = 1u; pipe <= 7u; pipe++) {
++		if (pipe == A8_PIPE_LPAC) {
++			continue;
++		}
++		if (!adreno8_gpu_pipe_wr(gpu, pipe, GEN8_CP_APRIV_CNTL_PIPE, pipe == 1u ? 0x6fu : 0xfu)) {
++			printf("adreno8: step 11: APRIV pipe %u failed\n", pipe);
++			return;
++		}
++		adreno8_gpu_wr(gpu, GEN8_CP_INT_MASK_PIPE, A8_CP_SW_MASK);
++		adreno8_gpu_wr(gpu, GEN8_CP_HW_FAULT_STATUS_MASK_P, A8_CP_HW_MASK);
++	}
++	(void)adreno8_gpu_aperture(gpu, 0u);
++	adreno8_gpu_wr(gpu, GEN8_CP_INT_MASK_GLOBAL, A8_CP_GLOBAL_MASK);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_SECVID_TSB_CNTL, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_SECVID_TSB_BASE_LO, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_SECVID_TSB_BASE_HI, 0u);
++	adreno8_gpu_wr(gpu, GEN8_RBBM_SECVID_TSB_SIZE, 0u);
++
++	/* 11c: Program SQE/AQE microcode bases and direct ringbuffer registers. */
++	const struct a8_reg_pair cp_setup[] = {
++		{ GEN8_CP_SQE_INSTR_BASE_LO,      sqe_iova },
++		{ GEN8_CP_SQE_INSTR_BASE_LO + 1u, 0u },
++		{ GEN8_CP_AQE_INSTR_BASE_LO_0,    aqe_iova },
++		{ GEN8_CP_AQE_INSTR_BASE_LO_0 + 1u, 0u },
++		{ GEN8_CP_RB_BASE_LO_GC,          ring_iova },
++		{ GEN8_CP_RB_BASE_HI_GC,          0u },
++		{ GEN8_CP_RB_CNTL_GC,             0x20cu },
++		{ GEN8_CP_RB_RPTR_ADDR_LO_BR,     scratch_iova },
++		{ GEN8_CP_RB_RPTR_ADDR_HI_BR,     0u },
++		{ GEN8_CP_RB_RPTR_ADDR_LO_BV,     scratch_iova + 8u },
++		{ GEN8_CP_RB_RPTR_ADDR_HI_BV,     0u },
++	};
++	for (unsigned i = 0; i < A8_COUNT(cp_setup); i++) {
++		adreno8_gpu_wr(gpu, cp_setup[i].reg, cp_setup[i].value);
++		if (adreno8_gpu_rd(gpu, cp_setup[i].reg) != cp_setup[i].value) {
++			printf("adreno8: step 11: CP reg %#x readback mismatch\n", cp_setup[i].reg);
++			return;
++		}
++	}
++
++	/* 11d: Release CP SQE and submit CP_INIT (10 dwords) on direct ring. */
++	adreno8_gpu_wr(gpu, GEN8_CP_SQE_CNTL, 1u);
++	if (adreno8_gpu_rd(gpu, GEN8_CP_SQE_CNTL) != 1u) {
++		printf("adreno8: step 11: CP_SQE_CNTL=1 readback failed\n");
++		return;
++	}
++	uint32_t *rb = (uint32_t *)ring_va;
++	rb[0] = adreno8_pm4_type7(0x17u, 1u);
++	rb[1] = 1u << 27;
++	rb[2] = adreno8_pm4_type7(0x48u, 7u);
++	rb[3] = 0x14bu;
++	rb[4] = 3u;
++	rb[5] = 0x20000000u;
++	rb[6] = 2u;
++	rb[7] = powerup_iova;
++	rb[8] = 0u;
++	rb[9] = 1u << 31;
++	adreno8_flush_mem(ring_va, 64u);
++	if (!adreno8_gpu_fenced_wptr(gpu, gmu, 10u)) {
++		printf("adreno8: step 11: fenced WPTR=10 timed out\n");
++		return;
++	}
++	uint64_t init_us = 0;
++	if (!adreno8_step11_wait_ring(gpu, gmu, smmu, cb0_off, scratch_va, 10u, &init_us)) {
++		return;
++	}
++	printf("adreno8: step 11: CP_INIT CONSUMED & IDLE in %llu us! BR=%u/%u BV=%u/%u rbbm=%#x cb0_fsr=%#x sgfsr=%#x\n",
++	    init_us, adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
++	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BV), *(volatile uint32_t *)(scratch_va + 8u),
++	    adreno8_gpu_rd(gpu, GEN8_RBBM_STATUS), rd(smmu + cb0_off + SMMU_CB_FSR), rd(smmu + SMMU_SGFSR));
++
++	/* 11e: Submit CP_MEM_WRITE (6 dwords) writing 0x600dc0de to scratch + 0x100. */
++	const uint32_t magic = 0x600dc0deu;
++	rb[10] = adreno8_pm4_type7(0x3du, 3u);
++	rb[11] = scratch_iova + 0x100u;
++	rb[12] = 0u;
++	rb[13] = magic;
++	rb[14] = adreno8_pm4_type7(0x12u, 0u); /* CP_WAIT_MEM_WRITES */
++	rb[15] = adreno8_pm4_type7(0x26u, 0u); /* CP_WAIT_FOR_IDLE */
++	adreno8_flush_mem(ring_va, 128u);
++	if (!adreno8_gpu_fenced_wptr(gpu, gmu, 16u)) {
++		printf("adreno8: step 11: fenced WPTR=16 timed out\n");
++		return;
++	}
++	uint64_t wr_us = 0;
++	if (!adreno8_step11_wait_ring(gpu, gmu, smmu, cb0_off, scratch_va, 16u, &wr_us)) {
++		return;
++	}
++	adreno8_inv_mem(scratch_va + 0x100u, 64u);
++	uint32_t got = *(volatile uint32_t *)(scratch_va + 0x100u);
++	printf("adreno8: step 11: CP_MEM_WRITE in %llu us: scratch=%#x (want %#x) -> %s! BR=%u/%u cb0_fsr=%#x\n",
++	    wr_us, got, magic, (got == magic) ? "PASSED" : "MISMATCH",
++	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
++	    rd(smmu + cb0_off + SMMU_CB_FSR));
++}
++
++static void
++adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
++    uint32_t cb_off, uint32_t page_sz, uint32_t pages, uint64_t hfi_pa, uint32_t steps, bool *retain)
+ {
+ 	const struct hakios_board *b = hakios_board();
+ 	/* Shared SM8750 OPP table (0 + 10 speeds: 160..832 MHz, identical across all speed bins). */
+@@ -1161,6 +1880,9 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uin
+ 	    ap_orig, ap_br, ap_restored,
+ 	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
+ 	    rd(smmu + cb_off + SMMU_CB_FSR));
++	if (steps >= 11u && ap_br == (1u << 12) && ap_restored == ap_orig) {
++		adreno8_step11_gpu_cp(gpu, gmu, smmu, page_sz, pages);
++	}
+ 
+ out:
+ 	/* Do not ml_io_unmap ml_io_map_wcomb aliases (matches k90-port/adreno8.c:338). */
+@@ -1356,7 +2078,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+ 		printf("adreno8: step 7: GMU CM3 STARTED! fw_init=%#x ao_dt=%u log_w=%u ver=%#x/%#x/%#x fsr=%#x\n",
+ 		    init_res, ao_delta, rd(gmu + GMU_GENERAL_9) & 0xffffu, ver_core, ver_pwr, ver_hfi, cb_fsr);
+ 		if (steps >= 8) {
+-			adreno8_step8_hfi_and_gx(gpu, gmu, smmu, cb_off, hfi_pa, steps, retain);
++			adreno8_step8_hfi_and_gx(gpu, gmu, smmu, cb_off, page_sz, pages, hfi_pa, steps, retain);
+ 		}
+ 	} else {
+ 		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
+-- 
+2.56.1
+
