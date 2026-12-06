@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 04:56:45 +0000
+Subject: [PATCH] ufs: respect dma-coherent on SM8750 ufshc (drop dc ivac after
+ completion, W1C UTRLCNR)
+
+---
+ drivers/board/ufs.c | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 3c451e6..d17f178 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -1986,10 +1986,11 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+ 		return -3;
+ 	}
+ 
+-	hakios_cache_flush((uintptr_t)ufs_probe_utrl, (uintptr_t)ufs_probe_utrl + 64u);
+-	hakios_cache_flush((uintptr_t)ufs_probe_ucd, (uintptr_t)ufs_probe_ucd + 512u);
++	/* ufshc@1d84000 is dma-coherent: clean only (never ivac, which discards coherent DMA writes!) */
++	hakios_cache_clean((uintptr_t)ufs_probe_utrl, (uintptr_t)ufs_probe_utrl + 64u);
++	hakios_cache_clean((uintptr_t)ufs_probe_ucd, (uintptr_t)ufs_probe_ucd + 512u);
+ 	if (data_len > 0) {
+-		hakios_cache_flush((uintptr_t)ufs_probe_data, (uintptr_t)ufs_probe_data + data_len);
++		hakios_cache_clean((uintptr_t)ufs_probe_data, (uintptr_t)ufs_probe_data + data_len);
+ 	}
+ 
+ 	if ((rd(hc + 0x58u) & 1u) != 0) {
+@@ -2009,10 +2010,10 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+ 		elapsed += 10;
+ 	}
+ 
+-	hakios_cache_invalidate((uintptr_t)ufs_probe_utrl, (uintptr_t)ufs_probe_utrl + 64u);
+-	hakios_cache_invalidate((uintptr_t)ufs_probe_ucd, (uintptr_t)ufs_probe_ucd + 512u);
+-	if (data_len > 0) {
+-		hakios_cache_invalidate((uintptr_t)ufs_probe_data, (uintptr_t)ufs_probe_data + data_len);
++	hakios_barrier();
++	if ((rd(hc + 0x64u) & 1u) != 0) {
++		wr(hc + 0x64u, 1u); /* W1C UTRLCNR slot 0 */
++		hakios_barrier();
+ 	}
+ 
+ 	uint32_t ocs = utrd[2] & 0xffu;
+@@ -2124,7 +2125,7 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+ 	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
+ 	if (rc != 0) {
+ 		uint32_t *utrd = (uint32_t *)ufs_probe_utrl;
+-		hakios_cache_invalidate((uintptr_t)ufs_probe_utrl, (uintptr_t)ufs_probe_utrl + 64u);
++		hakios_barrier();
+ 		printf("ufs_probe: stage2: diag IS=%#x HCS=%#x DBR=%#x CNR=%#x utrd_ocs=%#x\n",
+ 		    rd(hc + 0x20u), rd(hc + 0x30u), rd(hc + 0x58u), rd(hc + 0x64u), utrd[2] & 0xffu);
+ 		goto restore;
+-- 
+2.56.1
+
