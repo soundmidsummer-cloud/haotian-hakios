@@ -1,31 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: soundmidsummer-cloud
  <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 08:36:28 +0000
+Date: Sun, 6 Dec 2026 08:41:36 +0000
 Subject: [PATCH] ufs: add Stage 3 JEDEC UFS-PowerDown wake (RPMh rails +
  UFS_RESET + DME_LINKSTARTUP + fDeviceInit)
 
 ---
- drivers/board/ufs.c | 379 +++++++++++++++++++++++++++++++++++++++-----
- 1 file changed, 340 insertions(+), 39 deletions(-)
+ drivers/board/ufs.c | 376 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 337 insertions(+), 39 deletions(-)
 
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 7c88d86..c259bcb 100644
+index 7c88d86..9b51cbd 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -60,6 +60,11 @@
+@@ -60,6 +60,8 @@
  #include "cache.h"
  #include "mmio.h"
  #include "smmu.h"
 +#include "cmd_db.h"
-+static inline void ufs_rpmh_sleep_us(uint32_t us) { delay(us); }
-+#define sleep_us ufs_rpmh_sleep_us
 +#include "rpmh.h"
-+#undef sleep_us
  #include "ufshc.h"
  
  #include "board.h"             /* storage { }: the one partition a write may reach */
-@@ -1968,7 +1973,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -1968,7 +1970,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
      uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
  {
  	uint8_t op = cdb[0];
@@ -34,7 +31,7 @@ index 7c88d86..c259bcb 100644
  		return -1;
  	}
  	if (data_len > 4096u || (data_len & 3u) != 0) {
-@@ -2260,8 +2265,288 @@ ufs_probe_ssu_active(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, ui
+@@ -2260,8 +2262,288 @@ ufs_probe_ssu_active(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, ui
  	return (ocs == 0u && st == 0u) ? 0 : -6;
  }
  
@@ -324,7 +321,7 @@ index 7c88d86..c259bcb 100644
      uint32_t orig_ba, uint32_t orig_bau, uint32_t orig_dbr)
  {
  	const uint32_t is_fatal = (1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17);
-@@ -2306,45 +2591,61 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2306,45 +2588,61 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  	uint64_t data_pa = scratch_pa + 0x2000ULL;
  	static uint8_t data_buf[4096];
  
@@ -422,7 +419,7 @@ index 7c88d86..c259bcb 100644
  	if (rc != 0) {
  		uint32_t utrd_d[8];
  		hakios_barrier();
-@@ -2521,7 +2822,7 @@ ufs_probe_sm8750_readonly(uint32_t level)
+@@ -2521,7 +2819,7 @@ ufs_probe_sm8750_readonly(uint32_t level)
  			printf("ufs_probe: UFSHC UTRLBA=%#x:%08x RSR=%#x DBR=%#x CNR=%#x\n",
  			    utrlbau, utrlba, utrlrsr, utrldbr, utrlcnr);
  			if (level >= 2u) {
