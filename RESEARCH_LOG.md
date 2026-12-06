@@ -47,3 +47,16 @@
    - `drivers/clk/qcom/gcc-sm8750.c` + `arch/arm64/boot/dts/qcom/sm8750.dtsi` + `tools/qupclocks.py` 锁定 `qupv3_1` engine 0 (`spi@a80000`) 的真实偏移为 `clocks = <0x23140 0x23144 0x18004>`、`vote-register = <0x52008>`、`votes = <18 19 20 21 22>`（否定了 H-111 暂借的 SM7325 偏移）。
    - `drivers/pinctrl/qcom/pinctrl-sm8750.c` 锁定 `gpio32..35` 的 `qup1_se0` 复用功能号为 `1`。
    - `drivers/clk/qcom/dispcc-sm8750.c` + `drivers/clk/qcom/gdsc.c` 证实 `mdss_gdsc` (`0x9000`) 带 `POLL_CFG_GDSCR | HW_CTRL` 标志，上电状态位于 `CFG_GDSCR (+0x4 = 0x9004)` 的 `BIT(16)`；结合上游 `backlight.c:322` `ml_io_map(dispcc, 0x4000)` 越界映射，彻底解释了 H-107 `dispcc+0x9000` 读 0 的根因。
+
+
+---
+
+## 2026-12-06 · Phase 5 Adreno 830 (Gen8) SM8750 协议审计与真机突破（H-119..H-125）
+
+1. **依赖顺序铁律（D-09）**：
+   - 完整审计 `k90-port/xnu/files/bsd/dev/adreno8/` 全部 11 个模块，确认 TrustZone `PAS_AUTH_AND_RESET (0x42000205, PAS 13)` 必须在 GX 3D 核心上电且 CP 就绪之后执行（Step 18）；在 GX 断电态提前触发 PAS 13 会导致 TZ/NoC 立即整机复位。
+2. **SM8750 `gen80000_gmu.bin` 布局与 SMMUv2 位域实证（D-10）**：
+   - 解析小米 15 Pro 本机 `gen80000_gmu.bin`（`88,896 B`，15 条 16 B 记录）证实：GMU ITCM（`0x0..0x3fff`）与 DTCM（`0x10004000..0x10007fff`）各仅 16 KiB；`0x4000`（`0x15824 B`）与 `0x100000/0x200000/0x300000` 均属 SMMU 映射 DRAM（`ADRENO8_FW_MEMORY`）。
+   - 真机二分实证 ARM SMMUv2 `S2CRn.SHCFG` 位于 `bits [9:8]`（`3u << 8`），SM8750 QHEE/Gunyah EL2 Hypervisor 严格校验 `S2CR` 位域。
+3. **GMU CM3 启动与 HFI v2.7.1 全通（H-122..H-125）**：
+   - 在 `oosexgang/hakios-xnu-kernel@common` 主线架构下，以 `patches/kernel-0009..0013` 零告警实现 `drivers/board/adreno_gen8.c`，真机依次实证 `speed_bin=232`、CX GDSC `132 µs` 上电、KGSL-SMMU CB2 39-bit 3 级页表（0 fault）、GMU CM3 启动（`fw_init=0x100`, `24.5 ms`, `ver=0x50010019/0x50000112`）、HFI v2.7.1（`0x20070001`）Perf(45w)/BW(159w) 表及 `HFI 11/14/10/30` 全部 ACK；确认 XNU 12377 不可对 `ml_io_map_wcomb` 别名调用 `ml_io_unmap`（D-11）。

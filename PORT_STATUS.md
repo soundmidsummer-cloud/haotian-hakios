@@ -80,11 +80,11 @@
 
 ## 4. 下一步操作清单（立即可执行）
 
-1. **同步推送至 GitHub 分支并触发 `check.yml` + `kernel-macos.yml` 流水线**：
-   - 将已全部通过真机验收的 Phase 2 + Phase 3 补丁栈（`patches/kernel-0007..0008`、`patches/opencore-0006`、`board.dts` `features = "buttons-pmic", "cpufreq-scmi", "touch-synaptics"`）与知识库文档推送到 `haotian/phase1-shell-bringup`。
-2. **可选低风险扫尾（只读）**：
-   - 去掉 `rtc=0` 验证 PMK8550 RTC (`sysctl hw.rtc_seconds`)，并跑纯只读 `ddr=1` 核实 `cmd-db` 中 `MC4`/`SH5` BCM 资源名。
-3. **Phase 4 — UFS 4.0 存储只读探查**：
-   - 先只读核实 `ufshc@1d84000`（`UFSHC_CAP`/`UFSHC_VER` 与 MCQ vs UTRL 兼容性），**严禁开启 `ufs_write`**。
-4. **Phase 5 — Adreno 830 Gen8 分阶段移植**：
-   - 参考 `k90-port` `adreno8/` + Linux 7.4 `a8xx`，强制 `zap=0x9b09a000` 并修复 `adreno.c` 中 `dispcc` `0x4000/0x5000` 硬编码映射。
+1. **Phase 5 Step 10 — `OOB_GPU` 唤醒 Adreno 830 GX 3D 核心**：
+   - 在已通过的 `adreno8=9`（HFI v2.7.1 + Perf/BW + `HFI 11/14/10/30` 全部 ACK，H-125）基础上，发送 `OOB_GPU` 唤醒请求将 GX 3D 核心从 Slumber（`0x3/0xf`）拉起至 `pwr_clk=0x0`，并首次直接读取 3D 核心 `RBBM_CHIP_ID (0x44050001)`。
+2. **Phase 5 Step 11–12 — CP SQE/AQE 微码 + PAS 13 `gen80000_zap.mbn` + 3D 核 Scratch 环验证**：
+   - 严格按 D-09 依赖顺序：先配置 GPU CB0（SID 0）与 CP SQE/AQE，再在 GX/CP 就绪后调用 TrustZone PAS 13 认证 `gen80000_zap.mbn`（强制使用本机 `0x9b09a000`），最后完成首个 3D 核心 ringbuffer scratch 写入验证。
+3. **Phase 6 — 扬声器（双 `CS35L43`）、线性马达（`PMIH010x`）与无线（`WCN7850`）**：
+   - 参考 `dada` `hakios_dada_amp.c` 与 `dodge` `hv-haptics` / `WCN7850` 分步只读探测与移植。
+4. **Phase 7 — ARM64e 原生 PAC 与用户态桌面**：
+   - 移植 `dada` `HAS_STD_PAC` 并接入用户态组件。
