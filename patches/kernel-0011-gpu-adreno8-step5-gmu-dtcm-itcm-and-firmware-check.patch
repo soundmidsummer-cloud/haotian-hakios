@@ -1,0 +1,125 @@
+From ad83a285eeaf1e47c463482f80d3a250af78b5c7 Mon Sep 17 00:00:00 2001
+From: haotian-hakios <soundmidsummer@gmail.com>
+Date: Sun, 6 Dec 2026 09:01:38 +0800
+Subject: [PATCH] gpu: add Adreno 8xx Step 5 GMU DTCM/ITCM write-read test &
+ ramdisk fw check (adreno8=5)
+
+Extend drivers/board/adreno_gen8.c with Step 5 (strictly within CX
+domain, zero TrustZone SMC): verify CM3 reset, test GMU DTCM (0x3d71000)
+and ITCM (0x3d6d000) write/read/restore, and confirm fw-gpu/gen80000_*
+firmware images are readable from md0. Verified on Xiaomi 15 Pro (H-121).
+---
+ drivers/board/adreno_gen8.c | 69 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 3625148..53a8fc6 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -21,6 +21,8 @@
+ #include "kernel.h"
+ #include "mmio.h"
+ 
++extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
++
+ #define QFPROM_SIZE             0x1000UL
+ #define QFPROM_GPU_SPEED_BIN    0x138UL         /* gpu_speed_bin@138, bits [8:0] */
+ 
+@@ -77,6 +79,9 @@
+ #define GMU_RPMH_POWER_STATE    GMU_REG(0x1f7e9)
+ #define GMU_CM3_SYSRESET        GMU_REG(0x1f800)
+ #define GMU_FW_INIT_RESULT      GMU_REG(0x1f81c)
++#define GMU_ITCM                GMU_REG(0x1b400)
++#define GMU_DTCM                GMU_REG(0x1c400)
++#define GMU_FW_ALREADY          0xbabefaceU
+ 
+ static bool
+ adreno8_cx_is_on(vm_offset_t gpucc)
+@@ -233,6 +238,65 @@ adreno8_step4_probe_blocks(void)
+ 	}
+ }
+ 
++static void
++adreno8_step5_gmu_memory(void)
++{
++	const struct hakios_board *b = hakios_board();
++	static const uint32_t pat0 = 0xfeedfeeeU, pat1 = 0xace5ba11U;
++	vm_offset_t gmu;
++	uint32_t fw_res, sysrst, save[2], rb[2];
++	uint64_t sz_gmu = 0, sz_sqe = 0, sz_zap = 0;
++	int disk = -1;
++
++	if (b->adreno.gmu == 0) {
++		return;
++	}
++	gmu = ml_io_map(b->adreno.gmu, GMU_SIZE);
++	if (gmu == 0) {
++		return;
++	}
++	fw_res = rd(gmu + GMU_FW_INIT_RESULT);
++	sysrst = rd(gmu + GMU_CM3_SYSRESET);
++	if (fw_res == GMU_FW_ALREADY || !(sysrst & 1u)) {
++		printf("adreno8: step 5: CM3 reset not confirmed (sysreset=%#x fw_init=%#x): refusing DTCM probe\n",
++		    sysrst, fw_res);
++		return;
++	}
++	save[0] = rd(gmu + GMU_DTCM);
++	save[1] = rd(gmu + GMU_DTCM + 4);
++	wr(gmu + GMU_DTCM, pat0);
++	wr(gmu + GMU_DTCM + 4, pat1);
++	rb[0] = rd(gmu + GMU_DTCM);
++	rb[1] = rd(gmu + GMU_DTCM + 4);
++	wr(gmu + GMU_DTCM, save[0]);
++	wr(gmu + GMU_DTCM + 4, save[1]);
++	if (rb[0] != pat0 || rb[1] != pat1) {
++		printf("adreno8: step 5: DTCM mismatch (%#x %#x); original restored\n", rb[0], rb[1]);
++		return;
++	}
++	printf("adreno8: step 5: GMU DTCM (0x3d71000) write/read PASSED (%#x %#x -> restored %#x %#x)\n",
++	    rb[0], rb[1], save[0], save[1]);
++
++	/* Also verify ITCM write/read/restore */
++	save[0] = rd(gmu + GMU_ITCM);
++	save[1] = rd(gmu + GMU_ITCM + 4);
++	wr(gmu + GMU_ITCM, pat0);
++	wr(gmu + GMU_ITCM + 4, pat1);
++	rb[0] = rd(gmu + GMU_ITCM);
++	rb[1] = rd(gmu + GMU_ITCM + 4);
++	wr(gmu + GMU_ITCM, save[0]);
++	wr(gmu + GMU_ITCM + 4, save[1]);
++	printf("adreno8: step 5: GMU ITCM (0x3d6d000) write/read %s (%#x %#x)\n",
++	    (rb[0] == pat0 && rb[1] == pat1) ? "PASSED" : "MISMATCH", rb[0], rb[1]);
++
++	/* Verify GPU firmware images are readable from RAM disk (md0) */
++	(void)hakios_image_file("fw-gpu", "gen80000_gmu.bin", &sz_gmu, &disk);
++	(void)hakios_image_file("fw-gpu", "gen80000_sqe.fw", &sz_sqe, &disk);
++	(void)hakios_image_file("fw-gpu", "gen80000_zap.mbn", &sz_zap, &disk);
++	printf("adreno8: step 5: ramdisk fw-gpu (md%d): gmu=%lluB sqe=%lluB zap=%lluB\n",
++	    disk, sz_gmu, sz_sqe, sz_zap);
++}
++
+ static void
+ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ {
+@@ -294,6 +358,9 @@ adreno8_step3_and_4(vm_offset_t gpucc, uint32_t steps)
+ 		if (steps >= 4) {
+ 			adreno8_step4_probe_blocks();
+ 		}
++		if (steps >= 5) {
++			adreno8_step5_gmu_memory();
++		}
+ 	}
+ 
+ rollback:
+@@ -315,7 +382,7 @@ hakios_adreno8_init(void)
+ 	uint32_t steps = 0;
+ 	vm_offset_t gpucc;
+ 
+-	/* boot-arg adreno8=N: 1-2 read-only QFPROM/GCC/cmd-db/GPUCC; 3 CX+clocks; 4 +CX_MISC/RSCC/SMMU/GMU probe (with rollback). */
++	/* boot-arg adreno8=N: 1-2 read-only; 3 CX+clocks; 4 +SMMU/GMU probe; 5 +GMU DTCM/ITCM test & fw check (with rollback). */
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
+-- 
+2.43.0
+

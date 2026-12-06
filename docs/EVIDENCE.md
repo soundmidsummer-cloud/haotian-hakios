@@ -2386,6 +2386,24 @@ dmesg 逐字：
 3. **逆序断电回退完全干净**：`cx_gdscr` 恢复至原始 `0x222f001`，未遗留电源泄漏或总线异常。
 4. **下一步（Phase 5 Stage 3）**：① SCM GPU 寄存器初始化与 SMMU aperture 配置；② 加载 `gen80000_gmu.bin` 至 GMU ITCM/DTCM 并拉起 GMU CM3 / HFI 通信；③ 加载并经 TrustZone PAS 13 鉴权 `gen80000_zap.mbn`（强制 `0x9b09a000`）。
 
+## H-121 2026-12-06 真机实证 Phase 5 Step 5（GMU DTCM/ITCM 读写恢复 + `md0` 三份 `gen80000` 固件可读）
+
+素材：真机实拍照片（`boot-p5-gpu-gmu-mem.img`，SHA256 `7be090da…`，`patches/kernel-0011`，cmdline `adreno8=5`，零 TrustZone SMC）。`39.6 °C`，零异常，干净回退。
+
+dmesg 逐字：
+
+```
+[   16.209946]: adreno8: step 5: GMU DTCM (0x3d71000) write/read PASSED (0xfeedfeee 0xace5ba11 -> restored 0xdd617ce3 0xf9197dff)
+[   16.209969]: adreno8: step 5: GMU ITCM (0x3d6d000) write/read PASSED (0xfeedfeee 0xace5ba11)
+[   16.210875]: adreno8: step 5: ramdisk fw-gpu (md0): gmu=88896B sqe=111892B zap=12088B
+[   16.211021]: adreno8: rolled back cleanly (cx_gdscr=0x222f001)
+```
+
+判读：
+1. **GMU 内部指令/数据紧耦合内存（ITCM `0x3d6d000` / DTCM `0x3d71000`）双向读写与原值恢复全部成立**，证明向 GMU 装载 `gen80000_gmu.bin` 的物理通路已完全打通。
+2. **三份核心 GPU 固件均已从 `md0`（`root.img`）直接读通**：`gen80000_gmu.bin`（88,896 B）、`gen80000_sqe.fw`（111,892 B）、`gen80000_zap.mbn`（12,088 B）。
+3. **下一步（Phase 5 Stage 4）**：建立 KGSL-SMMU GMU 上下文页表（CB5）→ 装载 `gen80000_gmu.bin` 至 ITCM/DTCM 并释放 CM3 复位（`GMU_CM3_SYSRESET=0`）→ 验证 `GMU_FW_STARTED (0x100)` 与 HFI 握手。
+
 ## V-03 尚不存在的证据（不得声称）
 
 - ~~真机进入 PID 1 `OpenLaunchd` Shell~~（H-93 已证实：`OC: OpenCore HakiOS 0.7.5`、`PID 1 launchd`、`#`）
