@@ -74,3 +74,16 @@
    - 同时核实 SM8750 的 `UFS_RESET`（Pin 215）采用专用寄存器宏 `UFS_RESET(ufs_reset, 0xe2004, 0xe3000)`（位于 `0x0f1e2004 / 0x0f1e3000`），而非普通 `PINGROUP` 的 `0x1000 * id`。
 3. **一次真机打通唤醒 + `DME_LINKSTARTUP` + LUN 0 SCSI/GPT 只读枚举（H-132）**：
    - `patches/kernel-0027`（`ufs_probe=3`）执行 RPMh 8 路电源轨投票 + `UFS_RESET` 50 µs 脉冲 + `HCE 0→1`（恢复 `SYS1CLK_1US=0x193` 与 `REG_UFS_DEBUG_SPARE_CFG=0x41`）+ `DME_LINKSTARTUP`（**7.89 ms** 建链，`DP=1, UTRLRDY=1`）+ `NOP_OUT`（**360 µs**）+ `fDeviceInit`（2 次轮询清零），随后在 `< 4 GiB` DMA（`0xBC000000`）上一次读出三星 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`**、容量 **`128,635,904` 块 × `4096 B`（490 GiB）** 以及 LUN 0 LBA 1 `"EFI PART"` GPT 头（64 分区）与真实分区表采样（`switch`、`ssd`、`dbg`、`bk01`、`secinfo`、`bk03`、`bk04`、`keystore`），全程零闪存介质写入，稳态 `39.2 °C` 并发全栈进入 `#` Shell。
+
+---
+
+## 2026-12-06 · Phase 6 双 `CS35L43-A1` 功放 + SPMI v7 写通道 + `CS40L26A-A1` 线性马达 130 Hz 纯净振动验收（H-133..H-137）
+
+1. **三芯片同总线实证（H-133, H-134）**：
+   - `haotian` 将下功放 `CS35L43-A1 @0x40`（`rst=gpio107 EGPIO`）、上功放 `CS35L43-A1 @0x42`（`rst=gpio108 EGPIO`）与 X 轴线性马达 `CS40L26A-A1 @0x43`（`rst=PM8550 GPIO1 SPMI 0x188 ch=608 owner=0`）全部挂在 `i2c@980000`（`gpio64/65`）；`PMIH010x hv-haptics@f000` 在本机 DT 为 `disabled` 且 `0x7f0/0x7f2` 归属 EE 3。
+   - `patches/kernel-0028..0029` 首次在 SM8750 真机验证 SPMI v7 写通道（`ARB_V7_WRITE_CHANNEL=0x1000`），成功唤醒全部三颗 Cirrus Logic 芯片。
+2. **`CS40L26A-A1` ROM Buzz 精确调优与硬件中断位归零（H-135..H-137）**：
+   - 对照 Zephyr Cirrus Logic 官方 `cs40l26.c` / `cs40l26-firmware.c` 的 A1 ROM 控表（`HALO_STATE=0x02800fa8`、`F0_OTP=0x02802128`、`BUZZ_FREQ=0x02807008`、`BUZZ_LEVEL=0x0280700c`、`BUZZ_DURATION=0x02807010`、`BUZ_BANK_CMD=0x01800080`）与 `haotian.dts`（`cirrus,f0-default=0x208000` = `130 Hz`）：
+     * H-135 首次验证 ROM Tap #1/#6 物理振动，并定位尾声“啪”源于未先发 `ALLOW_HIBERNATION (0x02000004)` 即硬拉低 `RESET_N`；
+     * H-136 改用 130 Hz / 200 ms ROM Buzz + `PAUSE/ALLOW_HIBERNATION` 软关断，消除尾声啪声与 `AMP_ERR`，但 `eint1=0xc0820000` 的 Bit 23 (`BST_IPK_FLAG`) 指出 `BUZZ_LEVEL=0xa0` 触发升压峰值电流限流致轻微破音；
+     * H-137 将 `BUZZ_LEVEL` 降至 `0x48`（~28%），实测 **`eint1=0xc0020000`**（`BST_IPK=0`、`AMP_ERR=0`），实现纯净、无破音、无啪声的 130 Hz / 200 ms 线性马达共振振动，归档为 `patches/kernel-0030-haptics-cs40l26a-rom-buzz.patch`。

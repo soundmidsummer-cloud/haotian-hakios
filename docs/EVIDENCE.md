@@ -2592,3 +2592,31 @@ dmesg 逐字：
   - **`cs35l43: wake-H @0x43: DEVID=0x40a260 REVID=0xa1 FABID=0x69 RELID=0`**
   - `cs35l43: step 3 restored PM8550 GPIO1 cleanly`
 - **结论**：首次在 SM8750 真机验证 SPMI v7 写通道（`ARB_V7_WRITE_CHANNEL=0x1000`），成功唤醒并识别 `i2c@980000` 上全部三颗 Cirrus Logic 芯片（双 `CS35L43-A1` + `CS40L26A-A1`），并实证 `PMIH010x hv-haptics` 归属 EE 3 且 DT 禁用。
+
+
+## H-135 真机实证 `CS40L26A-A1` 首次 XNU 物理振动（ROM Tap #1/#6）与硬复位啪声定位（2026-12-06）
+
+- **镜像**：`boot-p6-cs40l26-buzz.img`（`cs35l43=4`，`sha256: a591845e...`）
+- **实拍日志**：
+  - **`[ 46.885312]: cs35l43: step 4 CS40L26A ROM BUZZ PASSED! (wake=1 tap1=1 tap6=1 eint1=0xc80a0300 mb2=0x20000002 mb3=0x10000000)`**
+  - `cs35l43: step 3 restored PM8550 GPIO1 cleanly` / `thermal: hottest sensor 38.4 C`
+- **物理反馈与根因**：用户复测确认前面有物理振动、后面伴一声轻微电声“啪”；对照 Cirrus `cs40l26.c`，原因为播放短促 ROM Tap 后未先发送 `ALLOW_HIBERNATION (0x02000004)` 软关断升压/功放，直接拉低 `PM8550 GPIO1` 硬复位导致放电啪声。
+
+
+## H-136 真机实证 `CS40L26A-A1` 130 Hz / 200 ms 共振振动与无啪声软关断 + `BST_IPK` 限流位定位（2026-12-06）
+
+- **镜像**：`boot-p6-cs40l26-buzz130.img`（`cs35l43=4`，`sha256: 13a1a7c689a74467...`，`BUZZ_LEVEL=0xa0`）
+- **实拍日志**：
+  - **`[ 14.292385]: cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ PASSED! (halo=2 cfg=1 play=1 hib=1 eint1=0xc0820000 mb2=0x20000002 mb3=0x10000000)`**
+  - `[ 14.292421]: cs35l43: step 3 restored PM8550 GPIO1 cleanly`
+- **物理反馈与根因**：用户确认“振动正常，但是有点破音”，收尾电声“啪”已消除且 `AMP_ERR` (Bit 27) 清零；中断字 `eint1=0xc0820000` 精确捕获 **Bit 23 (`0x00800000`) = `CS40L26_BST_IPK_FLAG`**，证实 `BUZZ_LEVEL=0xa0`（63%）触发复位默认升压峰值电流限流。
+
+
+## H-137 真机验收 `CS40L26A-A1` 线性马达纯净无破音 130 Hz / 200 ms 共振振动与零故障软关断（2026-12-06）
+
+- **镜像**：`boot-p6-cs40l26-buzz130-clean.img`（`cs35l43=4`，`sha256: 778466f1d65a309a...`，`patches/kernel-0030`，`BUZZ_LEVEL=0x48`）
+- **实拍日志**：
+  - **`[ 13.188357]: cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ PASSED! (halo=2 cfg=1 play=1 hib=1 eint1=0xc0020000 mb2=0x20000002 mb3=0x10000000)`**
+  - `[ 13.723172]: cs35l43: step 3 restored PM8550 GPIO1 cleanly`
+  - 同轮全栈并发：Synaptics S3910P (`touchscreen ready, 1439x3199; polling at 125 Hz`)、DCS 背光、按键/RTC、8 核 SMP、温控 `47.6 °C` 稳进 `OpenLaunchd` `#` Shell。
+- **验收结论**：`eint1` Bit 23 (`BST_IPK_FLAG`) 由 `1` 归零（`0xc0820000 → 0xc0020000`），`AMP_ERR` 为 `0`，用户实机手感确认“现在震动正常了”（无破音、无收尾啪声）。Xiaomi 15 Pro `CS40L26A-A1` 线性马达 XNU 原生驱动闭环正式完成验收。

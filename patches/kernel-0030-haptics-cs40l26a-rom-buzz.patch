@@ -1,0 +1,175 @@
+From 7d888c1cafb897603ff3a44250f77b8d7944aeae Mon Sep 17 00:00:00 2001
+From: Vae <vae@localhost>
+Date: Sun, 6 Dec 2026 18:19:28 +0800
+Subject: [PATCH] haptics: cs40l26a-a1 130 Hz / 200 ms ROM buzz and pop-free
+ hibernation
+
+---
+ drivers/board/cs35l43.c | 117 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 115 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index b283172..a7cbbc8 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -14,6 +14,7 @@
+  *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/FABID/RELID -> restore pins.
+  *   cs35l43=3  step 2 + SPMI v7 read-only probe of PMIH010x (0x7f0..0x7f2) & PM8550 GPIO1 (0x188);
+  *              if PM8550 GPIO1 owner==0, release high (10 ms) -> I2C read CS40L26A @0x43 -> restore GPIO1.
++ *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 2x ROM tap (0x01800001) + MBOX/IRQ verify.
+  */
+ #include <kern/clock.h>
+ #include <libkern/libkern.h>
+@@ -51,6 +52,22 @@ static vm_offset_t cs35_tlmm;
+ #define CIRRUS_REG_FABID    0x00000008u
+ #define CIRRUS_REG_RELID    0x0000000cu
+ 
++#define CS40_REG_IRQ1_EINT1 0x00010010u
++#define CS40_REG_DSP_MBOX2  0x00013004u
++#define CS40_REG_DSP_MBOX3  0x00013008u
++#define CS40_REG_DSP_V1MBOX 0x00013020u
++/* CS40L26A-A1 ROM firmware control map (base 0x02800000) */
++#define CS40_REG_HALO_STATE 0x02800fa8u
++#define CS40_REG_F0_OTP     0x02802128u
++#define CS40_REG_BUZZ_FREQ  0x02807008u
++#define CS40_REG_BUZZ_LEVEL 0x0280700cu
++#define CS40_REG_BUZZ_DUR   0x02807010u
++#define CS40_MBOX_NO_HIBERN 0x02000003u
++#define CS40_MBOX_HIBERN    0x02000004u
++#define CS40_MBOX_PAUSE     0x05000000u
++#define CS40_MBOX_BUZ_PLAY  0x01800080u
++#define CS40_HAOTIAN_F0_Q9  0x00208000u /* haotian.dts cirrus,f0-default = 130 Hz */
++
+ #define SPMI_ID_PM8550_GPIO1  0x188u    /* PM8550 slave 1, pinctrl@8800 pin 1 */
+ #define SPMI_ID_PMIH_HAP_CFG  0x7f0u    /* PMIH010x slave 7, 0xf000 */
+ #define SPMI_ID_PMIH_HAP_PTN  0x7f1u    /* PMIH010x slave 7, 0xf100 */
+@@ -179,6 +196,78 @@ restore:
+ 	return ok;
+ }
+ 
++static bool
++cs35_i2c_write32(uint8_t addr7, uint32_t reg32, uint32_t val32)
++{
++	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
++	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
++	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
++	uint32_t io_scl = rd(GPIO_IO(CS35_PIN_SCL));
++	uint32_t sda_eg = (cfg_sda & CFG_EGPIO_PRESENT) ? CFG_EGPIO_APPS : 0u;
++	uint32_t scl_eg = (cfg_scl & CFG_EGPIO_PRESENT) ? CFG_EGPIO_APPS : 0u;
++	bool ok = false;
++
++	cs35_i2c_line(CS35_PIN_SDA, true, sda_eg);
++	cs35_i2c_line(CS35_PIN_SCL, true, scl_eg);
++	spin_us(10);
++	if (!gpio_get(CS35_PIN_SDA) || !gpio_get(CS35_PIN_SCL)) {
++		goto restore;
++	}
++
++	/* START */
++	cs35_i2c_line(CS35_PIN_SDA, false, sda_eg);
++	spin_us(5);
++	cs35_i2c_line(CS35_PIN_SCL, false, scl_eg);
++	spin_us(5);
++
++	/* Write 7-bit address + 4-byte BE reg addr + 4-byte BE value */
++	if (cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(addr7 << 1)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(reg32 >> 24)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(reg32 >> 16)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(reg32 >> 8)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(reg32 & 0xffu)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(val32 >> 24)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(val32 >> 16)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(val32 >> 8)) &&
++	    cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(val32 & 0xffu))) {
++		ok = true;
++	}
++
++	/* STOP */
++	cs35_i2c_line(CS35_PIN_SDA, false, sda_eg);
++	spin_us(5);
++	cs35_i2c_line(CS35_PIN_SCL, true, scl_eg);
++	spin_us(5);
++	cs35_i2c_line(CS35_PIN_SDA, true, sda_eg);
++	spin_us(5);
++
++restore:
++	wr(GPIO_IO(CS35_PIN_SDA), io_sda & 2u);
++	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
++	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
++	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
++	return ok;
++}
++
++static bool
++cs40_mbox_send(uint32_t cmd, const char *what)
++{
++	uint32_t rb = 0xffffffffu;
++
++	if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
++		printf("cs35l43: step 4 CS40L26A mbox %s (%#x): I2C NACK\n", what, cmd);
++		return false;
++	}
++	for (unsigned i = 0; i < 30u; i++) {
++		delay(1000);
++		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, &rb) && rb == 0u) {
++			return true;
++		}
++	}
++	printf("cs35l43: step 4 CS40L26A mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
++	return false;
++}
++
+ static void
+ cs35_probe_chip(const char *tag, uint8_t addr7)
+ {
+@@ -230,7 +319,7 @@ cs35_spmi_probe_periph(const struct hakios_spmi *arb, const char *name, uint32_t
+ }
+ 
+ static void
+-cs35_step3_haptics(void)
++cs35_step3_haptics(uint32_t mode)
+ {
+ 	struct hakios_spmi arb;
+ 	int ch;
+@@ -301,6 +390,30 @@ cs35_step3_haptics(void)
+ 		hakios_spmi_unlock();
+ 		printf("cs35l43: step 3 after PM8550 GPIO1 high (st=%#x):\n", st_after);
+ 		cs35_probe_chip("wake-H", CS40_ADDR_HAP);
++		if (mode >= 4u) {
++			uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
++			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
++			bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern");
++			bool ok_cfg = ok0 &&
++			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
++			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
++			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
++			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 50 * 4 ms = 200 ms */
++			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
++			bool ok1 = ok_cfg && cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz");
++			delay(260000); /* wait 260 ms for full 200 ms resonant buzz + braking */
++			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
++			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
++			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
++			/* Clean soft ramp-down into hibernation before asserting RESET_N low (no pop). */
++			(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause");
++			delay(20000);
++			bool ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern");
++			delay(80000);
++			printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
++			    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
++			    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
++		}
+ 	}
+ 
+ 	/* Cleanly restore PM8550 GPIO1 registers to inherited ABL state. */
+@@ -365,6 +478,6 @@ hakios_cs35l43_init(void)
+ 	printf("cs35l43: step 2 restored rst107/108 cleanly\n");
+ 
+ 	if (mode >= 3u) {
+-		cs35_step3_haptics();
++		cs35_step3_haptics(mode);
+ 	}
+ }
+-- 
+2.43.0
+
