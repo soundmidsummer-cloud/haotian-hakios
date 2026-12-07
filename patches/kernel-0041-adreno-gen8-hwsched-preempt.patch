@@ -52,7 +52,7 @@ index 42f07f9..d9924af 100644
   * Command buffers for the 3D core to run, in order: each an address and a count of words. As
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index f6b2a99..353fc5d 100644
+index f6b2a99..02eb745 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -104,6 +104,9 @@ extern uint32_t gpu_va;
@@ -92,8 +92,8 @@ index f6b2a99..353fc5d 100644
 -#define GMU_MAX_BLOCKS          12u
 -#define GMU_MAX_PT_PAGES        16u
 +#define GMU_MAX_BLOCKS          16u
-+#define GMU_MAX_PT_PAGES        64u
-+#define SEC_MAX_PT_PAGES        16u
++#define GMU_MAX_PT_PAGES        128u
++#define SEC_MAX_PT_PAGES        128u
  #define GPU_MAX_PT_PAGES        1024u
  
  #define HFI_QUEUE_DWORDS        1024u
@@ -969,7 +969,7 @@ index f6b2a99..353fc5d 100644
  }
  
  static void
-@@ -2761,54 +3262,980 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+@@ -2761,54 +3262,988 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
  	HakiosGPUStart();
  }
  
@@ -1157,21 +1157,26 @@ index f6b2a99..353fc5d 100644
 +	if (mc->sec_l0 == NULL) {
 +		mc->sec_l0 = adreno8_pt_alloc(mc->sec_pt, &mc->sec_l0_pa);
 +		if (mc->sec_l0 == NULL) {
++			printf("adreno8: step 14: CB3 L0 alloc failed\n");
 +			return false;
 +		}
 +	}
 +	uint32_t iova = (mc->sec_next + align - 1u) & ~(align - 1u);
 +	if (iova < ADRENO8_SECURE_IOVA_START || mapped_sz > ADRENO8_SECURE_IOVA_END - iova) {
++		printf("adreno8: step 14: CB3 IOVA out of range (iova=%#x sz=%#x)\n", iova, mapped_sz);
 +		return false;
 +	}
 +	vm_size_t alloc_sz = round_page(mapped_sz);
 +	vm_offset_t va = 0;
 +	if (kmem_alloc(kernel_map, &va, alloc_sz, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("adreno8: step 14: CB3 kmem_alloc failed (sz=%#lx)\n", (unsigned long)alloc_sz);
 +		return false;
 +	}
 +	/* Publish zero fill before MP_ASSIGN transfers ownership to CP_PIXEL; CPU must not touch va afterwards. */
 +	adreno8_flush_mem(va, alloc_sz);
 +	if (!adreno8_pt_map_range_attr(mc->sec_pt, mc->sec_l0, iova, va, mapped_sz, adreno8_gpu_pte_attr(gpu_prot))) {
++		printf("adreno8: step 14: CB3 pt_map failed (iova=%#x sz=%#x pt=%u/%u)\n",
++		    iova, mapped_sz, mc->sec_pt->count, mc->sec_pt->cap);
 +		return false;
 +	}
 +	for (unsigned i = 0; i < mc->sec_pt->count; i++) {
@@ -1188,6 +1193,7 @@ index f6b2a99..353fc5d 100644
 +	for (unsigned i = 0; i < mc->sec_pt->count; i++) {
 +		uint64_t pa = 0;
 +		if (!adreno8_mp_page_phys(mc->sec_pt->va[i], &pa) || pa != mc->sec_pt->pa[i]) {
++			printf("adreno8: step 14: CB3 pt[%u] phys check failed (pa=%#llx)\n", i, pa);
 +			return false;
 +		}
 +		batch[filled++] = (struct adreno8_mp_region){ pa, PAGE_SIZE };
@@ -1211,6 +1217,7 @@ index f6b2a99..353fc5d 100644
 +	for (uint64_t at = 0; at < alloc_sz; ) {
 +		uint64_t pa = 0, next = 0;
 +		if (!adreno8_mp_page_phys(va + at, &pa)) {
++			printf("adreno8: step 14: CB3 data phys check failed at +%#llx (pa=%#llx)\n", at, pa);
 +			return false;
 +		}
 +		uint64_t run = PAGE_SIZE;
@@ -1374,6 +1381,7 @@ index f6b2a99..353fc5d 100644
 +	if (va_bits < 12u) { va_bits = 12u; }
 +	if (sz_bits < 12u) { sz_bits = 12u; }
 +	if (va_bits > 24u || sz_bits > 24u) {
++		printf("adreno8: step 14: MEM_ALLOC bad align kind=%u flags=%#x align=%#x\n", kind, flags, align);
 +		return false;
 +	}
 +	uint32_t va_align = 1u << va_bits;
@@ -1997,7 +2005,7 @@ index f6b2a99..353fc5d 100644
  		goto out;
  	}
  	db = (const struct cmd_db_header *)cmd_db_va;
-@@ -2932,6 +4359,11 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+@@ -2932,6 +4367,11 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
  	if (steps < 9u) {
  		goto out;
  	}
@@ -2009,7 +2017,7 @@ index f6b2a99..353fc5d 100644
  
  	/* Step 9: Ordinary HFI START + minimum DCVS vote (160 MHz, DDR idx 2).
  	 * Once START/DCVS votes RPMh, CX/GMU/SMMU must be retained (no CX GDSC collapse; host cold reset). */
-@@ -3020,9 +4452,10 @@ static void
+@@ -3020,9 +4460,10 @@ static void
  adreno8_step6_and_7(uint32_t steps, bool *retain)
  {
  	const struct hakios_board *b = hakios_board();
@@ -2023,7 +2031,7 @@ index f6b2a99..353fc5d 100644
  	struct adreno8_gmu_block blks[GMU_MAX_BLOCKS];
  	unsigned blk_count = 0;
  	uint64_t *l0 = NULL;
-@@ -3034,9 +4467,12 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3034,9 +4475,12 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  	uint32_t idr0, idr1, scr0, page_sz, pages, cb_off;
  	uint32_t saved_smr = 0, saved_s2cr = 0;
  	bool smmu_touched = false, gmu_started = false;
@@ -2036,7 +2044,7 @@ index f6b2a99..353fc5d 100644
  	memset(blks, 0, sizeof(blks));
  
  	if (b->adreno.smmu == 0 || b->adreno.gmu == 0 || b->adreno.gpu == 0) {
-@@ -3076,7 +4512,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3076,7 +4520,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  		return;
  	}
  
@@ -2045,7 +2053,7 @@ index f6b2a99..353fc5d 100644
  	l0 = adreno8_pt_alloc(&pt, &l0_pa);
  	if (l0 == NULL) {
  		printf("adreno8: step 6: L0 page table alloc failed\n");
-@@ -3105,10 +4541,30 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3105,10 +4549,30 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  		goto cleanup;
  	}
  	uint64_t hfi_pa = kvtophys(blks[blk_count - 1u].va);
@@ -2079,7 +2087,7 @@ index f6b2a99..353fc5d 100644
  	for (unsigned i = 0; i < blk_count; i++) {
  		adreno8_flush_mem(blks[i].va, blks[i].alloc_size);
  	}
-@@ -3175,7 +4631,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3175,7 +4639,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  	wr(gmu + GMU_CM3_BOOT_CONFIG, 0x02u);
  	wr(gmu + GMU_HFI_QTBL_ADDR, GMU_VA_HFI);
  	wr(gmu + GMU_HFI_QTBL_INFO, 1u);
@@ -2088,7 +2096,7 @@ index f6b2a99..353fc5d 100644
  	wr(gmu + GMU_CM3_CFG, 0x4052u);
  	wr(gpu + GPU_GBIF_QSB_SIDE0 + 0u, GPU_GBIF_QSB_VALUE);
  	wr(gpu + GPU_GBIF_QSB_SIDE0 + 4u, GPU_GBIF_QSB_VALUE);
-@@ -3187,6 +4643,14 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3187,6 +4651,14 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  	wr(gmu + GMU_GENERAL_9, 0u);
  	wr(gmu + GMU_GENERAL_10, 0x08000100u);    /* gen8.0.1 / Adreno 830v2 0x44050001 */
  	wr(gmu + GMU_GENERAL_8, (GMU_VA_LOG & ~0xfffu) | (((GMU_LOG_SIZE / 4096u) - 1u) & 0xffu));
@@ -2103,7 +2111,7 @@ index f6b2a99..353fc5d 100644
  	wr(gmu + GMU_SYS_BUS_CONFIG, 1u);
  	wr(gmu + GMU_ICACHE_CONFIG, 1u);
  	wr(gmu + GMU_DCACHE_CONFIG, 1u);
-@@ -3208,7 +4672,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+@@ -3208,7 +4680,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
  		printf("adreno8: step 7: GMU CM3 STARTED! fw_init=%#x ao_dt=%u log_w=%u ver=%#x/%#x/%#x fsr=%#x\n",
  		    init_res, ao_delta, rd(gmu + GMU_GENERAL_9) & 0xffffu, ver_core, ver_pwr, ver_hfi, cb_fsr);
  		if (steps >= 8) {
