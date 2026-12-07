@@ -1,0 +1,212 @@
+From e62e5426866c01d25dda65bcbb15cb3f67fca40c Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 04:41:50 +0000
+Subject: [PATCH] bt-uart: enable PMK8550 GPIO3 (0x0ba) 32.768 kHz sleep_clk,
+ TLMM gpio18/19 wcn_sw func1 & skip loopback in WCN7861 PERI mode
+ (kernel-0034)
+
+---
+ drivers/board/bt_uart.c | 127 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 121 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
+index 774c5d9..8c354f1 100644
+--- a/drivers/board/bt_uart.c
++++ b/drivers/board/bt_uart.c
+@@ -25,10 +25,10 @@
+ #include "bt_hci.h"
+ #include "bt_qca.h"
+ 
+-static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
+-static bool returning, enable_changed, vin_changed, uart_changed, pins_changed, rcg_changed;
+-static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5];
+-static uint8_t saved_vin;
++static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write, sleep_clk_write;
++static bool returning, enable_changed, vin_changed, pull_changed, sleep_clk_changed, gpio19_changed, uart_changed, pins_changed, rcg_changed;
++static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_gpio19;
++static uint8_t saved_vin, saved_pull, saved_sleep_clk[5];
+ static unsigned rails_added;
+ static bool rf_added;
+ #define W (&hakios_board()->bluetooth)
+@@ -208,6 +208,8 @@ inspect(void)
+ 		hakios_say("bt-uart: enable GPIO reg %#x = %#x\n", regs[i], value);
+ 		if (regs[i] == 0x41) {
+ 			saved_vin = value;
++		} else if (regs[i] == 0x42) {
++			saved_pull = value;
+ 		}
+ 		/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x13. */
+ 		if (i == 0 && (value < 0x10 || value > 0x13)) {
+@@ -218,6 +220,89 @@ inspect(void)
+ 	return resources();
+ }
+ 
++/*
++ * Enable PMK8550 GPIO3 (SID 0, PPID 0x0ba, 32.768 kHz alt_sleep_clk) and mux TLMM
++ * gpio18 (wcn_sw_ctrl) / gpio19 (wcn_sw) to func 1 for SM8750 WCN7861 (Peach v2).
++ * Peach has internal_sleep_clock=false; without 0x0ba active, WCN7861 AON wedges on first idle sleep.
++ */
++static void
++enable_wcn_sleep_clk_and_sw_pins(void)
++{
++	struct hakios_spmi arb = { 0 };
++	static const uint8_t kRegs[5] = { 0x42u, 0x41u, 0x44u, 0x40u, 0x46u };
++	static const uint8_t kVals[5] = { 0x05u, 0x00u, 0x02u, 0x01u, 0x80u };
++
++	if (hakios_spmi_map(&arb)) {
++		vm_offset_t obs = 0, wr_ch = 0;
++		unsigned found_ch = 0, owner = 99;
++		for (unsigned n = 0; n < arb.channels; n++) {
++			if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, n)) == 0x0bau) {
++				found_ch = n;
++				owner = hakios_spmi_channel_owner(&arb, n);
++				obs = hakios_spmi_observer(&arb, n);
++				if (owner == arb.system) {
++					wr_ch = hakios_spmi_map_write(&arb, n);
++				}
++				break;
++			}
++		}
++		if (obs) {
++			uint8_t type = 0, sub = 0, before[5] = { 0 }, after[5] = { 0 };
++			hakios_spmi_lock();
++			const char *e1 = hakios_spmi_read(obs, 0x04u, &type, 1);
++			const char *e2 = hakios_spmi_read(obs, 0x05u, &sub, 1);
++			for (unsigned i = 0; i < 5 && !e1 && !e2; i++) {
++				e1 = hakios_spmi_read(obs, kRegs[i], &before[i], 1);
++			}
++			hakios_spmi_unlock();
++			if (!e1 && !e2 && type == 0x10u && sub >= 0x10u && sub <= 0x13u) {
++				bool already = (before[4] & 0x80u) && ((before[3] & 3u) == 1u) && ((before[2] & 0x0fu) == 2u);
++				if (!already && wr_ch) {
++					sleep_clk_write = wr_ch;
++					for (unsigned i = 0; i < 5; i++) {
++						saved_sleep_clk[i] = before[i];
++					}
++					bool ok = true;
++					for (unsigned i = 0; i < 5 && ok; i++) {
++						hakios_spmi_lock();
++						ok = hakios_spmi_write(wr_ch, kRegs[i], kVals[i]) == NULL;
++						hakios_spmi_unlock();
++					}
++					if (ok) {
++						sleep_clk_changed = true;
++					}
++				}
++				hakios_spmi_lock();
++				for (unsigned i = 0; i < 5; i++) {
++					(void)hakios_spmi_read(obs, kRegs[i], &after[i], 1);
++				}
++				hakios_spmi_unlock();
++				hakios_say("bt-uart: sleep_clk(0x0ba) ch=%u owner=%u type=%#x/%#x before=%02x/%02x/%02x/%02x/%02x after=%02x/%02x/%02x/%02x/%02x\n",
++				    found_ch, owner, type, sub,
++				    before[3], before[1], before[0], before[2], before[4],
++				    after[3], after[1], after[0], after[2], after[4]);
++			} else {
++				hakios_say("bt-uart: sleep_clk(0x0ba) ch=%u owner=%u unreadable/bad type=%#x/%#x\n",
++				    found_ch, owner, type, sub);
++			}
++		} else {
++			hakios_say("bt-uart: sleep_clk(0x0ba) not found on SPMI\n");
++		}
++	}
++
++	/* Configure gpio18 (wcn_sw_ctrl) and gpio19 (wcn_sw) to func 1 (AOSS wlan_pdc handshake) */
++	saved_gpio19 = rd(GPIO_CFG(19));
++	uint32_t g18_old = rd(GPIO_CFG(W->sw_ctrl));
++	uint32_t g18_new = (g18_old & ~((0xfu << 2) | (1u << 9))) | (1u << 2);
++	uint32_t g19_new = (saved_gpio19 & ~((0xfu << 2) | (1u << 9))) | (1u << 2);
++	pins_changed = true;
++	gpio19_changed = true;
++	wr(GPIO_CFG(W->sw_ctrl), g18_new);
++	wr(GPIO_CFG(19), g19_new);
++	hakios_say("bt-uart: wcn_sw pins g18=%#x->%#x g19=%#x->%#x\n",
++	    g18_old, rd(GPIO_CFG(W->sw_ctrl)), saved_gpio19, rd(GPIO_CFG(19)));
++}
++
+ /*
+  * SM8750 AOSS QMP mailbox (0x0c300000, 0x400 B) + IPCC_MPROC doorbell (0x00406000, SEND_ID +0x0c = 0).
+  * Sends the 4 WCN7861 wlan_pdc messages (s5f.m / s5f.v upval/dwnval 876) required before BT_EN.
+@@ -337,6 +422,7 @@ static bool
+ power_on(bool peri)
+ {
+ 	if (peri) {
++		enable_wcn_sleep_clk_and_sw_pins();
+ 		(void)aoss_qmp_init_wlan_pdc();
+ 	}
+ 	for (unsigned i = 0; i < W->supply_count; i++) {
+@@ -362,6 +448,12 @@ power_on(bool peri)
+ 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
+ 	sleep_ms(5);
+ 	enable_changed = true;
++	if (peri && saved_pull != 5) {
++		if (!pmic_write(0x42, 5)) {
++			return false;
++		}
++		pull_changed = true;
++	}
+ 	if (peri && saved_vin != 1) {
+ 		hakios_say("bt-uart: BT_EN VIN %u -> 1\n", saved_vin);
+ 		if (!pmic_write(0x41, 1)) {
+@@ -386,7 +478,9 @@ power_on(bool peri)
+ 	}
+ 	hakios_say("bt-uart: BT_EN high\n");
+ 	pins_changed = true;
+-	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
++	if (!peri) {
++		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
++	}
+ 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
+ 		sleep_ms(1);
+ 	}
+@@ -870,9 +964,27 @@ bt_cleanup(void)
+ 			(void)pmic_write(0x41, saved_vin);
+ 			vin_changed = false;
+ 		}
++		if (pull_changed) {
++			(void)pmic_write(0x42, saved_pull);
++			pull_changed = false;
++		}
+ 		enable_changed = false;
+ 		hakios_say("bt-uart: BT_EN low at quiesce\n");
+ 	}
++	if (sleep_clk_changed && sleep_clk_write) {
++		static const uint8_t kRegs[5] = { 0x46u, 0x40u, 0x44u, 0x41u, 0x42u };
++		static const unsigned kIdx[5] = { 4, 3, 2, 1, 0 };
++		for (unsigned i = 0; i < 5; i++) {
++			if (!returning) {
++				hakios_spmi_lock();
++			}
++			(void)hakios_spmi_write(sleep_clk_write, kRegs[i], saved_sleep_clk[kIdx[i]]);
++			if (!returning) {
++				hakios_spmi_unlock();
++			}
++		}
++		sleep_clk_changed = false;
++	}
+ 	if (uart_changed) {
+ 		wr(SE(0x604), 2);            /* abort M and S commands; bounded acknowledgement wait */
+ 		wr(SE(0x634), 2);
+@@ -900,6 +1012,10 @@ bt_cleanup(void)
+ 		for (unsigned i = 0; i < 5; i++) {
+ 			wr(GPIO_CFG(i == 4 ? W->sw_ctrl : W->uart_pins[i]), saved_pins[i]);
+ 		}
++		if (gpio19_changed) {
++			wr(GPIO_CFG(19), saved_gpio19);
++			gpio19_changed = false;
++		}
+ 		pins_changed = false;
+ 	}
+ 	if (added_votes) {
+@@ -1108,7 +1224,6 @@ peri_probe(void)
+ 			return false;
+ 		}
+ 		uart_state("after setup");
+-		uart_loopback();
+ 		bool woke = peri_wake();
+ 		hakios_say("bt-uart: PERI wake=%u; sending GET_VERSION (io_macro=%#x)\n", woke ? 1u : 0u, rd(SE(0x240)));
+ 		int n = peri_cmd("getver", ver_cmd, sizeof(ver_cmd), ev, sizeof(ev));
+-- 
+2.56.1
+
