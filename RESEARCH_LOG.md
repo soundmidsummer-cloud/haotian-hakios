@@ -140,3 +140,14 @@
    - 新增无 libc 静态 `arm64e` 程序 [`tools/gpu_render.c`](tools/gpu_render.c)（`/sbin/gpu_render`, `33,688 B`, CI `47806333055`），CPU 先毒化全部 `18,432,000 B` 画布为 `0x11223344`，通过 `kHakiosHost` 映射到 CB0 后由 Adreno 830 硬件渲染 Frame 0 并核验 11/11 BGRA 像素无误，再调用 `kHakiosShow (0x7f)` 接管 1440×3200 OLED 面板播放 90 帧实时动画并定格遥测屏。
    - 小米 15 Pro 真机实拍（`haotian-phase7c-gpu-render.img`, `pasted.png`）**一次全绿**：**`DRAM VERIFY: PASS 11/11`**、**`CHIP 0X44050001 GMEM 12MB`**、**`FRAMES: 91 TOTAL: 370287 US`**、**`AVG GPU: 4069 US/FRAME`（~245.7 FPS 全屏 1440×3200 硬件渲染速率）**、**`RB A2D + CB0 SMMU + KSHOW OK`**，色彩/步长/字形/边框零畸变。
 
+---
+
+## 2026-12-07 · Phase 7C Step 2A Adreno 830 活体 GMU 动态 DCVS 调频与 Oryon `ISAR2` PAC 上报真机一次验收（H-145）
+
+1. **Oryon ARMv8.8 QARMA3 PAC 特征检测（`patches/kernel-0039`）**：
+   - 在 `0002-platform-arm64.patch` 的 `osfmk/arm/commpage/commpage.c` 中补充 `ID_AA64ISAR1_EL1.APA[7:4]` 与 `ID_AA64ISAR2_EL1.APA3[15:12]` 检测，使非 Apple ARMv8.3+/ARMv8.8 芯片正确导出 `FEAT_PAuth/FEAT_PAuth2/FEAT_FPAC/FEAT_FPACCOMBINE=1`。
+2. **Adreno 830 活体 GMU HFI msg `30` 动态 DCVS 调频器（`patches/kernel-0040`）**：
+   - 保留 Step 9 活体 HFI 队列并在 `adreno8_gpu_submit()` / `adreno8_gpu_worked()` 中以 `100 ms` 周期采样 `CP_ALWAYS_ON_COUNTER` 忙时负载，排空直连环后发 HFI msg `30` 在 SM8750 10 档 OPP（`160..832 MHz`, `bus 2..10`）间按需升降频并联动 `hakios_thermal_step()` 温控封顶；同时路由 `hakios_adreno_core_mhz()` 与 `kern.hakios.gpu_mhz` / `gpu_dcvs_changes`。
+   - 小米 15 Pro 真机实拍（`haotian-phase7c-dcvs.img`, CI `47812686305`, `IMG_3008..3009.JPG`）**一次全绿**：**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测加速比 `2.133×` vs 频率比 `342/160 = 2.1375×` 吻合度 **99.8%**），动画中实时刷新 `LIVE GPU CLOCK: 342 MHZ`。
+
+

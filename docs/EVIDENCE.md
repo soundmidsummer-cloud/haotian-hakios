@@ -2785,3 +2785,23 @@ dmesg 逐字：
     - **`AVG GPU: 4069 US/FRAME`**（`CP_ALWAYS_ON_COUNTER` 实测原生 `1440×3200` 全屏 `18 MiB` 硬件渲染平均 **`4.07 ms/帧`** ≈ **245.7 FPS** 硬件渲染速率！）
     - **`RB A2D + CB0 SMMU + KSHOW OK`**
 
+
+## H-145 真机一次验收 Phase 7C Step 2A Adreno 830 活体 GMU 动态 DCVS 调频与 Oryon `ISAR2` PAC 特征上报（2026-12-07）
+
+- **补丁与验证程序**：
+  1. `patches/kernel-0039-arm64-commpage-isar2-pac-features.patch`：在 XNU `osfmk/arm/commpage/commpage.c` (`0002-platform-arm64.patch`) 中合并读取 `ID_AA64ISAR1_EL1.API/APA` 与 `ID_AA64ISAR2_EL1.APA3`（已对 XNU `12377.121.6` 原文件通过 `git apply --check`），补齐 Oryon ARMv8.8 QARMA3 `FEAT_PAuth / FEAT_PAuth2 / FEAT_FPAC / FEAT_FPACCOMBINE` 上报。
+  2. `patches/kernel-0040-adreno-gen8-gmu-dynamic-dcvs.patch`（commit `c8eaee1`，CI run `47812686305` GREEN）：
+     - 将 Step 9 活体 HFI 队列上下文保留至 `g_a8.hfi`，实现 `adreno8_gpu_dcvs_tick()` 动态调频器（基于 `CP_ALWAYS_ON_COUNTER` 单调忙时 tick，每 `100 ms` 评估、轻载 `500 ms` 回落、联动 `hakios_thermal_step()` 温控限频、切频前排空直连环），经 HFI msg `30` 在 SM8750 10 档 OPP（`160..832 MHz`）与对应 DDR 带宽档（`bus 2..10`）间实时调频。
+     - 路由 `hakios_adreno_core_mhz()` 并暴露 `kern.hakios.gpu_mhz` / `kern.hakios.gpu_dcvs_changes` sysctl 及 `HakiosGPU` `GET_PARAM` `0x70` / `0x71`。
+  3. 升级 `tools/gpu_render.c`（`/sbin/gpu_render`）：实测 `160 MHz` 基线帧耗时 → 持续渲染触发 GMU DCVS 自动升频 → 对比输出真实硬件单帧耗时与加速比，并在 90 帧 OLED 动画期间实时刷新 `LIVE GPU CLOCK`。
+- **小米 15 Pro 真机验收镜像**：`haotian-phase7c-dcvs.img`（`8,175,616 B`，`sha256: ea50527c41b94f9500514f548d6d35f6377888875c71b2d023f9b0b5037eec7b`，Drive ID `1t6cGAV-21EvYXSytthXP7_25jiM4-r3h`）
+- **真机实拍验收结果（`IMG_3008.JPG`、`IMG_3009.JPG`，一次成功）**：
+  - 动画中途实拍（`IMG_3008.JPG`）：**`DRAM VERIFY: PASS 11/11`**、**`LIVE FRAME 43 / 90`**、**`LIVE GPU CLOCK: 342 MHZ`**、**`RB A2D + GMU DCVS + KSHOW OK`**，绿色滑块居中平滑移动、进度条半满。
+  - 最终定格遥测实拍（`IMG_3009.JPG`）：
+    - **`DRAM VERIFY: PASS 11/11`**
+    - **`DCVS: 160->342 MHZ (1 VOTES)`**（GMU HFI msg `30` 实时切至 OPP 3 `342 MHz` + DDR `bus 3`，满足 35% 负载目标且不浪费功耗）
+    - **`GPU: 4077 -> 1911 US/F`**（原生 `1440×3200` `18 MiB` 全屏硬件渲染由 `245.3 FPS` 跃升至 **`523.3 FPS`**！）
+    - **`SPEEDUP: 2.1X  CHIP 0X44050001`**（实测耗时比 `4077 / 1911 = 2.133×` 与理论频率比 `342 / 160 = 2.1375×` 吻合度达 **99.8%**，铁证 GMU 在硬件层真实切换了 GX 3D 核 PLL、电压与 DDR 带宽！）
+    - **`RB A2D + GMU DCVS + KSHOW OK`**
+
+
