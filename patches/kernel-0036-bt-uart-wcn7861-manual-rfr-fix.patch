@@ -1,0 +1,55 @@
+diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
+index 3f23b77..b370a0e 100644
+--- a/drivers/board/bt_uart.c
++++ b/drivers/board/bt_uart.c
+@@ -577,7 +577,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
+ 	wr(SE(0x20), 1);
+ 	wr(SE(0x258), rd(SE(0x258)) & ~1u);
+ 	wr(SE(0x810), rx_depth - 3);
+-	wr(SE(0x814), rx_depth - 2);
++	wr(SE(0x814), peri && rx_depth > 4 ? rx_depth - 4 : rx_depth - 2);
+ 	wr(SE(0x80c), 0);                 /* TX watermark */
+ 	wr(SE(0xe1c), 0xf);
+ 	wr(SE(0x614), 0x7fc0007f);
+@@ -588,7 +588,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
+ 	wr(SE(0x26c), 0);
+ 	wr(SE(0x280), 0);
+ 	wr(SE(0x28c), 8);
+-	wr(SE(0x294), 160);
++	wr(SE(0x294), peri ? 220 : 160);
+ 	wr(SE(0x2a4), 0);
+ 	wr(SE(0x2a8), 0);
+ 	wr(SE(0x2ac), 0);
+@@ -1351,7 +1351,8 @@ uart_set_baud_8m(void)
+ 	wr(SE(0x48), (1u << 4) | 1u);
+ 	wr(SE(0x4c), (1u << 4) | 1u);
+ 	wr(SE(0x630), START);
+-	hakios_say("bt-uart: UART switched to 8000000 baud (128 MHz GPLL0_MAIN * 16/75, div 1)\n");
++	hakios_say("bt-uart: UART switched to 8000000 baud (rcg cmd=%#x cfg=%#x m=%#x n=%#x d=%#x clk=%#x)\n",
++	    rd(RCG(0)), rd(RCG(4)), rd(RCG(8)), rd(RCG(12)), rd(RCG(16)), rd(SE(0x48)));
+ 	return true;
+ }
+ 
+@@ -1727,8 +1728,8 @@ wcn_peri_bringup(bool full)
+ 		return true;
+ 	}
+ 
+-	/* Step 1: Switch PERI UART from 115200 to 8 Mbps with RFR flow hold */
+-	wr(SE(0x254), 3u); /* MANUAL | NOT_READY */
++	/* Step 1: Switch PERI UART from 115200 to 8 Mbps with SE_UART_MANUAL_RFR (0x2ac) flow hold */
++	wr(SE(0x2ac), (1u << 31) | (1u << 1)); /* RFR_MANUAL | RFR_NOT_READY (0x80000002) */
+ 	if (!transmit(baud_cmd, sizeof(baud_cmd))) {
+ 		return false;
+ 	}
+@@ -1736,9 +1737,10 @@ wcn_peri_bringup(bool full)
+ 	if (!uart_set_baud_8m()) {
+ 		return false;
+ 	}
+-	wr(SE(0x254), 0u); /* auto RFR */
++	wr(SE(0x2ac), 0u); /* auto hardware RFR */
+ 	if (!peri_expect("baud8m", 0xfff1u, 2u, 0u, false, ev, sizeof(ev), 2000, &st, &len) || (st != 1u && st != 0u)) {
+ 		hakios_say("bt-uart: PERI baud 8M failed (st=%#x)\n", st);
++		uart_state("baud8m failed");
+ 		return false;
+ 	}
+ 	hakios_say("bt-uart: WCN7861 PERI 8 Mbps ACK PASSED! (st=%#x)\n", st);
