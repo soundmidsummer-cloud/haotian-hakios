@@ -2763,3 +2763,25 @@ dmesg 逐字：
   - **`gpu_check: ALL 5 ADRENO 830 BoardGPU (HakiosGPU) IOKIT TESTS PASSED!`** / `run: pid 2 exited with 0`
   - **`pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!`**（pid 3，子进程 pid 4 触发 `sig=10` `SIGBUS` 硬件击杀）/ `run: pid 3 exited with 0`
   - **`GenericARMPE: the slower cores started too: 8 processors running`**，并发 Synaptics S3910P (`1439x3199, 125 Hz`)、DCS 背光、SPMI v7 按键 (`1256 reads, 10 us each, 0 failed`)、PMK8550 RTC、温控 **`33.0 °C`**，全栈在原生 `arm64e` + Adreno 830 `HakiosGPU` 下一次通过真机验收。
+
+
+## H-144 真机一次验收 Phase 7C Step 1 Adreno 830 原生 1440×3200 硬件渲染直出小米 15 Pro OLED 屏幕（2026-12-07）
+
+- **渲染程序与硬件寄存器核验**：
+  - `tools/gpu_render.c` → `/sbin/gpu_render`（commit `43629a1`，CI run `47806333055` GREEN，`33,688 B` 静态 `CPU_SUBTYPE_ARM64E` Mach-O，`sha256: 2e3a0480fda4a62d0053fc9d935c21be98482ef6637ff8b37ff1c85c5d4d827d`，BSS 0 字节占盘，运行期动态映射 `256 KiB` IB + `18 MiB` `1440×3200×4` BGRA8888 帧缓冲）。
+  - 逐位对照 Mesa `whitebelyash/mesa-unified` (`turnip/gen8`) XML 锁定 Adreno 830 (`A8XX`) 2D 硬件光栅引擎寄存器与事件码：
+    - `GRAS_A2D_BLT_CNTL = 0x8500` / `GRAS_A2D_DEST_TL = 0x8505` / `GRAS_A2D_DEST_BR = 0x8506`（A8XX 从 A6/A7XX 的 `0x8400` 迁移至 `0x8500`）
+    - `RB_CCU_CACHE_CNTL = 0x88e5` = `0x087009F0`（Adreno 830 `12 MiB` GMEM / `6 CCU` sysmem carveout：`color_offset=0x9F0000`, `depth_offset=0x870000`）
+    - `SP_A2D_OUTPUT_INFO = 0xa9bf` = `0x0000f180`、`TPL1_A2D_BLT_CNTL = 0xb2d2` = `0x20000000`（`A6XX_TEX_2D`）
+    - `RB_A2D_BLT_CNTL = 0x8c00` = `0x00f03080`（`SOLID_COLOR | FMT6_8_8_8_8_UNORM | MASK=0xf`）、`RB_A2D_DEST_BUFFER_INFO = 0x8c17` = `0x00000430`（`TILE6_LINEAR | WXYZ=1` → BGRA8888 线性布局）、`RB_A2D_DEST_BUFFER_PITCH = 0x8c1a` = `90`（`5760 >> 6`）
+    - 帧首 `THREAD_BOTH` → `CP_EVENT_WRITE7`（`CCU_INVALIDATE_COLOR=0x19`, `CCU_INVALIDATE_DEPTH=0x18`, `CACHE_INVALIDATE7=0x33`）→ `WFI` → `THREAD_BR`；光栅命令 `CP_BLIT (0x2c, OP=3)`；帧尾 `WFI` → `CP_EVENT_WRITE7`（`CCU_CLEAN_COLOR=0x21`, `CACHE_CLEAN=0x31`）→ `WFI` → `THREAD_BOTH`。
+- **小米 15 Pro 真机验收镜像**：`haotian-phase7c-gpu-render.img`（`8,171,520 B`，`sha256: 918386ea68a2e651f42b7a22a602e8c18e9bbe48b027cf4eacb514b8e70a139e`，Drive ID `1d6hNfKp08Pk-WohQk6Rvp8I6XAfhky_x`）
+- **真机实拍验收结果（`pasted.png`，一次成功）**：
+  - CPU 侧先将整块 `18,432,000 B`（`1125 × 16 KiB` 页）帧缓冲预填 `0x11223344`，Adreno 830 硬件渲染 Frame 0 后经 `kMsmGemCpuPrep` 失效缓存，**11/11 处不同区域 BGRA 像素核验全部精准命中**后才调用 `kHakiosShow (0x7f)` → `MiniIOMobileFramebufferShow` 接管 1440×3200 OLED 屏幕。
+  - 实拍 OLED 画面 100% 由 Adreno 830 硬件绘制且色彩/步长零错位：满屏 12px 白色边框紧贴四边、顶部 `XIAOMI 15 PRO / ADRENO 830 RENDER / HAKIOS XNU ARM64E 1440X3200` 标题卡、8 色校准条（红→橙→黄→绿→青→蓝→紫→白，RGB/BGRA 通道顺序完全准确）、32 级彩虹渐变、12×6 精密棋盘格居中金块、90 帧实时动画滑块与满格绿色进度条，以及底部 GPU 绘制的硬件遥测区：
+    - **`DRAM VERIFY: PASS 11/11`**（绿色徽章）
+    - **`CHIP 0X44050001  GMEM 12MB`**
+    - **`FRAMES: 91  TOTAL: 370287 US`**
+    - **`AVG GPU: 4069 US/FRAME`**（`CP_ALWAYS_ON_COUNTER` 实测原生 `1440×3200` 全屏 `18 MiB` 硬件渲染平均 **`4.07 ms/帧`** ≈ **245.7 FPS** 硬件渲染速率！）
+    - **`RB A2D + CB0 SMMU + KSHOW OK`**
+

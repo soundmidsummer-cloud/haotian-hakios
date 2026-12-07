@@ -129,3 +129,14 @@
    - 在 `adreno8=13` 通过 Step 12 非安全态 `CP_MEM_WRITE 0xcafebabe` 后晋升活体 8192 dw 直连环与 CB0 为常驻 IOKit `HakiosGPU` 服务，完整实现 `adreno8_gpu_*`（动态 VA `0x20000000+0xe0000000`、Gen8 BR/BV 双线程 `CP_THREAD_CONTROL` + `CP_SET_MARKER(0x101/0x100)` + `CP_INDIRECT_BUFFER` + `CP_EVENT_WRITE7(0x31|1<<27)` + `CP_WAIT_TIMESTAMP` + `CP_ALWAYS_ON_COUNTER` 计时），通过 `#if !defined(FAKEKERNEL_H)` 挂入 `adreno.c` 的 `hakios_gpu_*` 入口并在 `BoardGPU.cpp` `kMsmGemCpuPrep` 补齐 `kHakiosHost` 缓存失效。
 2. **独立 `arm64e` Mach MIG 用户态测试 + 真机一次全通（H-143）**：
    - 新增静态 `CPU_SUBTYPE_ARM64E` 实测程序 [`tools/gpu_check.c`](tools/gpu_check.c)（`/sbin/gpu_check`），在小米 15 Pro 真机（`haotian-phase7b-boardgpu.img`, CI `47780912548`, `IMG_3002..3006.JPG`）上**一次全过** 5 项端到端测试：`GET_PARAM` (`chip=0x44050001, gmem=12MiB, freq=832MHz, hbb=16, trap=0x1fffffffff000`) → CB0 动态映射 (`ib@0x20000000`, `out@0x20001000`) → 4× `CP_MEM_WRITE` IB 提交/栅栏等待/DRAM 读回 (`[0xdeadbeef 0x15083000 0x44050001 0xc0ffee01]`) → 16 轮连续提交压测（`subs=17 total=117us`, 平均 ~6.9 µs/次）→ `GEM_CLOSE` TLB 解映射，并发 `pac_check` 与全栈驱动稳态 `33.0 °C` 进 `#`。
+
+---
+
+## 2026-12-07 · Phase 7C Step 1 Adreno 830 原生 1440×3200 硬件渲染直出 OLED 屏幕真机一次验收（H-144）
+
+1. **Adreno 830 (`A8XX`) 2D 硬件光栅管线精确定位（对照 Mesa `turnip/gen8` XML）**：
+   - 核查 Mesa `whitebelyash/mesa-unified` (`turnip/gen8`) `a6xx.xml`/`adreno_pm4.xml`/`fd6_gmem_cache.h`/`tu_clear_blit.cc`，锁定 A8XX 相对 A6/A7XX 的全部关键寄存器差异：`GRAS_A2D_*` 由 `0x8400..0x8406` 迁至 `0x8500..0x8506`、`SP_A2D_OUTPUT_INFO = 0xa9bf`、`TPL1_A2D_BLT_CNTL = 0xb2d2` (`A6XX_TEX_2D`)、`RB_CCU_CACHE_CNTL = 0x88e5` = `0x087009F0`（12 MiB GMEM / 6 CCU sysmem carveout），以及 `CP_EVENT_WRITE7` 缓存清刷事件（`CCU_CLEAN_COLOR=0x21`, `CACHE_CLEAN=0x31`）。
+2. **原生 1440×3200 全屏 `18 MiB` 硬件渲染 + 90 帧实时动画真机一次验收（H-144）**：
+   - 新增无 libc 静态 `arm64e` 程序 [`tools/gpu_render.c`](tools/gpu_render.c)（`/sbin/gpu_render`, `33,688 B`, CI `47806333055`），CPU 先毒化全部 `18,432,000 B` 画布为 `0x11223344`，通过 `kHakiosHost` 映射到 CB0 后由 Adreno 830 硬件渲染 Frame 0 并核验 11/11 BGRA 像素无误，再调用 `kHakiosShow (0x7f)` 接管 1440×3200 OLED 面板播放 90 帧实时动画并定格遥测屏。
+   - 小米 15 Pro 真机实拍（`haotian-phase7c-gpu-render.img`, `pasted.png`）**一次全绿**：**`DRAM VERIFY: PASS 11/11`**、**`CHIP 0X44050001 GMEM 12MB`**、**`FRAMES: 91 TOTAL: 370287 US`**、**`AVG GPU: 4069 US/FRAME`（~245.7 FPS 全屏 1440×3200 硬件渲染速率）**、**`RB A2D + CB0 SMMU + KSHOW OK`**，色彩/步长/字形/边框零畸变。
+
