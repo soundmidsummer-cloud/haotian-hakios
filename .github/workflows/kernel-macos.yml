@@ -4,6 +4,15 @@ name: kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      xnu_arch:
+        description: 'XNU architecture (arm64e = native hardware PAC, arm64 = plain baseline)'
+        required: false
+        default: 'arm64e'
+        type: choice
+        options:
+          - arm64e
+          - arm64
   push:
     branches: [main, haotian-dev, 'haotian/**']
     paths:
@@ -11,12 +20,14 @@ on:
       - 'soc.dtsi'
       - 'upstream.lock'
       - 'patches/*.patch'
+      - 'tools/pac_check.c'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
       - 'board.dts'
       - 'soc.dtsi'
       - 'patches/*.patch'
+      - 'tools/pac_check.c'
 
 permissions:
   contents: read
@@ -26,13 +37,14 @@ env:
   KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+  XNU_ARCH: ${{ inputs.xnu_arch || 'arm64e' }}
   LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
   kernel:
-    name: kernel + loader + OpenDuet + OpenLaunchd (macOS 15)
+    name: kernel (${{ inputs.xnu_arch || 'arm64e' }}) + loader + OpenDuet + OpenLaunchd (macOS 15)
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -107,17 +119,22 @@ jobs:
         working-directory: phone/upstream/kernel
         run: bash scripts/setup-macos.sh --check
 
-      - name: Build XNU kernel
+      - name: Build XNU kernel (${{ env.XNU_ARCH }})
         working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
           bash kernel/build.sh -j"$(sysctl -n hw.logicalcpu)"
           K="$PWD/../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
           test -f "$K"
+          file "$K"
           file "$K" | grep -q 'Mach-O 64-bit'
+          if [ "$XNU_ARCH" = "arm64e" ]; then
+            file "$K" | grep -q 'arm64e'
+            otool -l "$K" | grep -q '__pac_keys'
+          fi
           shasum -a 256 "$K" | tee kernel.sha256
 
-      - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR)
+      - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR, direct-boot PAC handoff)
         working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
@@ -127,7 +144,7 @@ jobs:
           grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"
           shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
 
-      - name: Build OpenDuet.bin and OpenLaunchd (launchd + 0755 root.img) & smoke-test in QEMU
+      - name: Build OpenDuet.bin, OpenLaunchd, arm64e pac_check & smoke-test in QEMU
         working-directory: phone
         run: |
           set -euo pipefail
@@ -140,64 +157,110 @@ jobs:
           cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
           cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
 
-          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" <<'PY'
-          import pathlib, sys
-          hakios, oc, out = map(pathlib.Path, sys.argv[1:4])
+          # Build freestanding arm64e (CPU_SUBTYPE_ARM64E) hardware PAC test binary
+          IPHONEOS_DEPLOYMENT_TARGET=16.5 clang -target arm64e-apple-darwin -O2 -ffreestanding \
+            -fno-builtin -fno-stack-protector -Wall -Wextra -c tools/pac_check.c -o /tmp/pac_check.o
+          ld64.lld -arch arm64e -platform_version 2 16.5 16.5 -e _start \
+            -no_adhoc_codesign -no_fixup_chains -o /tmp/pac_check.lld /tmp/pac_check.o
+          python3 upstream/kernel/kernel/host/llvm/place-kernel.py --program /tmp/pac_check.lld "$OUT/pac_check"
+          chmod 755 "$OUT/pac_check"
+          file "$OUT/pac_check"
+          file "$OUT/pac_check" | grep -q 'arm64e'
+
+          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
+          import pathlib, shutil, subprocess, sys, tempfile
+          hakios, oc, out, xnu_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
           sys.path.insert(0, str(oc))
           from Library import OcBootImageLib, OcDuetLib, OcRamDiskLib
 
           duet = OcDuetLib.build(out / "OpenDuet.bin")
           assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
           launchd = OcRamDiskLib.build_launchd(hakios, out / "launchd")
+          mkapfs = hakios / "tools/apfs/mkapfs.py"
+
+          def make_root(dest: pathlib.Path, screen, startup: str, picker):
+              with tempfile.TemporaryDirectory() as td:
+                  root = pathlib.Path(td) / "root"
+                  for d in ("sbin", "dev", "etc/opencore", "mnt", "tmp"):
+                      (root / d).mkdir(parents=True)
+                  shutil.copy2(launchd, root / "sbin/launchd")
+                  (root / "sbin/launchd").chmod(0o755)
+                  shutil.copy2(out / "pac_check", root / "sbin/pac_check")
+                  (root / "sbin/pac_check").chmod(0o755)
+                  (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
+                  show, timeout, hide = picker
+                  (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
+                  (root / "etc/opencore/version").write_text("1.0\n")
+                  (root / "etc/opencore/screen").write_text(f"{screen[0]} {screen[1]}\n")
+                  (root / "etc/opencore/startup").write_text(startup)
+                  if dest.exists():
+                      dest.unlink()
+                  subprocess.run([sys.executable, str(mkapfs), "-o", str(dest), f"Root={root}"], check=True)
+              return dest
+
           # 1440x3200 at console_scale=2 (16x32 font) -> 90 columns x 100 rows
-          root_img = OcRamDiskLib.build_image(
-              hakios, launchd, out / "root.img", (90, 100),
-              OcRamDiskLib.STARTUP, (True, 5, False)
-          )
-          # Also build a non-interactive QEMU test image (picker off) to verify PID 1 shell boot!
-          qemu_root = OcRamDiskLib.build_image(
-              hakios, launchd, pathlib.Path("/tmp/qemu_root.img"), (80, 25),
-              "sysctl hw.board\nuptime\nps\n", (False, 0, False)
-          )
+          make_root(out / "root.img", (90, 100), OcRamDiskLib.STARTUP, (True, 5, False))
+          if xnu_arch == "arm64e":
+              qemu_startup = (
+                  "sysctl hw.board.name hw.ncpu hw.optional.arm.FEAT_PAuth hw.optional.arm.FEAT_FPAC\n"
+                  "run /sbin/pac_check\n"
+                  "run /sbin/pac_check\n"
+                  "uptime\n"
+                  "ps\n"
+              )
+              qemu_cmdline = "cpus=2 serial=3 rtc=0 rd=md0"
+          else:
+              qemu_startup = "sysctl hw.board\nuptime\nps\n"
+              qemu_cmdline = "cpus=1 serial=3 rtc=0 rd=md0"
+
+          qemu_root = make_root(pathlib.Path("/tmp/qemu_root.img"), (80, 25), qemu_startup, (False, 0, False))
           pay = OcBootImageLib.payload(
               [("loader.efi", (out / "loader.efi").read_bytes()),
                ("kernel", (out / "mach.development.bcm2837").read_bytes()),
                ("ramdisk", qemu_root.read_bytes())],
-              "cpus=1 serial=3 rtc=0 rd=md0"
+              qemu_cmdline
           )
           cfg = OcDuetLib.configure(duet.read_bytes(), None, len(pay), payload_base=0xB9000000)
           pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd root.img | tee SHA256SUMS)
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check root.img | tee SHA256SUMS)
 
-          # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd in QEMU and assert PID 1 shell runs cleanly!
-          python3 - <<'PY'
+          # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
+          python3 - "$XNU_ARCH" <<'PY'
           import subprocess, sys
+          xnu_arch = sys.argv[1]
+          qemu_cpu = "cortex-a710" if xnu_arch == "arm64e" else "cortex-a76"
+          qemu_smp = "2" if xnu_arch == "arm64e" else "1"
           proc = subprocess.Popen(
-              ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "cortex-a76", "-m", "6G",
+              ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", qemu_cpu, "-smp", qemu_smp, "-m", "6G",
                "-accel", "tcg,tb-size=384", "-kernel", "/tmp/qemu_duet.img", "-display", "none",
                "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nic", "none"],
               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
           )
           try:
-              out, _ = proc.communicate(input="\n", timeout=90)
+              out, _ = proc.communicate(input="\n", timeout=180)
           except subprocess.TimeoutExpired:
               proc.kill()
               out, _ = proc.communicate()
-          print("\n".join(out.splitlines()[-45:]))
+          print("\n".join(out.splitlines()[-80:]))
           assert "OC: Handing over to the shell" in out, "QEMU smoke test did not reach OpenLaunchd shell!"
           assert "errno 13" not in out and "PANIC:" not in out, "QEMU smoke test panicked!"
-          print("QEMU end-to-end smoke test PASSED: OpenDuet -> loader.efi -> XNU -> OpenLaunchd shell!")
+          if xnu_arch == "arm64e":
+              assert "ROUNDTRIP-OK" in out, "loader.efi PAC SELFTEST IA did not pass!"
+              assert "KEYMEM mism=0" in out, "loader.efi PAC KEYMEM mismatch!"
+              assert out.count("pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!") >= 2, "arm64e pac_check did not pass twice!"
+          print(f"QEMU end-to-end smoke test PASSED ({xnu_arch}, cpu={qemu_cpu}, smp={qemu_smp})!")
           PY
 
       - name: Summary
         run: |
           {
-            echo "### haotian build + QEMU PID-1 smoke test PASSED"
+            echo "### haotian build (${XNU_ARCH}) + QEMU PID-1 smoke test PASSED"
             echo
             echo '```'
             cat "$GITHUB_WORKSPACE/out-artifacts/SHA256SUMS"
+            echo "arch     ${XNU_ARCH}"
             echo "xcode    ${XCODE_VERSION}"
             echo "sdk      iPhoneOS ${SDK_VERSION}"
             echo '```'
@@ -211,6 +274,7 @@ jobs:
             out-artifacts/loader.efi
             out-artifacts/OpenDuet.bin
             out-artifacts/launchd
+            out-artifacts/pac_check
             out-artifacts/root.img
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256

@@ -1,0 +1,115 @@
+From 6cd476327a5f746d79f972d72cf822f89a7319af Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 07:33:59 +0000
+Subject: [PATCH] arm64e/pac: fix direct-boot secondary CPU PAC handoff and
+ arm64e build flags
+
+1. In arch/arm64/boot/src/run.c, populate and cache-clean other_cpu_start.probe_keys_pa, psci_by_hvc, secondary_probe, secondary_cpu_entry (+0x200), and g_probe_keys_pa unconditionally before kernel handoff (not only in run_on_other_cpu), so direct boot on core 0 (OpenDuet without bootcpu=N, and QEMU SMP) properly programs all 5 PAC keys on secondary CPUs via secondary_cpu_entry and uses the right PSCI conduit. Also issue PSCI_VERSION on core 0 when g_probe_keys_pa != 0 so Gunyah snapshots core 0's PAC keys even for cpus=1.
+2. In kernel/env.sh, avoid passing -march=armv8.2-a when XNU_ARCH=arm64e (which would strip ARMv8.3-A pauth).
+3. In kernel/host/xnu-clang, pass -target "${XNU_ARCH:-arm64}-apple-darwin" instead of hardcoding arm64.
+---
+ arch/arm64/boot/src/othercore_start.c |  2 +-
+ arch/arm64/boot/src/run.c             | 24 ++++++++++++++++++++++++
+ kernel/env.sh                         |  7 ++++++-
+ kernel/host/xnu-clang                 |  2 +-
+ 4 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/src/othercore_start.c b/arch/arm64/boot/src/othercore_start.c
+index d9e42ab..4020a96 100644
+--- a/arch/arm64/boot/src/othercore_start.c
++++ b/arch/arm64/boot/src/othercore_start.c
+@@ -90,7 +90,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
+ 	}
+ 	clean_dcache((uint64_t)(uintptr_t)secondary_probe, (uint64_t)(uintptr_t)secondary_probe + sizeof(secondary_probe));
+ 	/* what the kernel's other cores read with their caches off on the way in (secondary_cpu_entry) */
+-	clean_dcache((uint64_t)(uintptr_t)&secondary_cpu_entry, (uint64_t)(uintptr_t)&secondary_cpu_entry + 0x100);
++	clean_dcache((uint64_t)(uintptr_t)&secondary_cpu_entry, (uint64_t)(uintptr_t)&secondary_cpu_entry + 0x200);
+ 	clean_dcache((uint64_t)(uintptr_t)&g_probe_keys_pa, (uint64_t)(uintptr_t)&g_probe_keys_pa + 8);
+ 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + 64);
+ 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index 422f34e..1214693 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -739,6 +739,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (kernel_mpidr != this_mpidr) {
+ 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+ 	}
++	if (g_probe_keys_pa != 0) {
++		print("pac: secondary_cpu_entry ready (probe_keys_pa=%x, psci_hvc=%d)\n", g_probe_keys_pa, (uint64_t)PLAT->psci_hvc);
++	}
+ 	print("jumping to %x\n", entry_va + slide);
+ 	flush_log();
+ 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
+@@ -746,6 +749,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 
+ 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
+ 	if (loader_save_ctx() == 0) {
++		/*
++		 * Always populate and clean the secondary-CPU PAC/PSCI handoff state before entering
++		 * the kernel (not only in run_on_other_cpu()): direct boot on core 0 (e.g. OpenDuet
++		 * without bootcpu=N) also publishes /chosen/hakios,secondary-entry when the kernel has
++		 * __DATA,__pac_keys, and secondary cores start with MMU/caches off in
++		 * secondary_cpu_entry reading other_cpu_start.probe_keys_pa and psci_by_hvc from RAM.
++		 */
++		other_cpu_start.probe_keys_pa = g_probe_keys_pa;
++		psci_by_hvc = PLAT->psci_hvc;
++		for (int k = 0; k < 8; k++) {
++			secondary_probe[k] = 0;
++		}
+ 		/*
+ 		 * On real hardware (under the Qualcomm hypervisor) dirty data-cache
+ 		 * lines do not survive the MMU-off round trip. UEFI stays resident,
+@@ -765,6 +780,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 				}
+ 			}
+ 		}
++		clean_dcache((uint64_t)(uintptr_t)&other_cpu_start, (uint64_t)(uintptr_t)&other_cpu_start + sizeof(other_cpu_start));
++		clean_dcache((uint64_t)(uintptr_t)&psci_by_hvc, (uint64_t)(uintptr_t)&psci_by_hvc + 8);
++		clean_dcache((uint64_t)(uintptr_t)secondary_probe, (uint64_t)(uintptr_t)secondary_probe + sizeof(secondary_probe));
++		clean_dcache((uint64_t)(uintptr_t)&secondary_cpu_entry, (uint64_t)(uintptr_t)&secondary_cpu_entry + 0x200);
++		clean_dcache((uint64_t)(uintptr_t)&g_probe_keys_pa, (uint64_t)(uintptr_t)&g_probe_keys_pa + 8);
+ 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+ 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+ 		flush_dcache(phys_base, top);
+@@ -801,6 +821,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 				return 1;
+ 			}
+ 		} else {
++			if (g_probe_keys_pa != 0) {
++				/* Same PSCI_VERSION latch as secondary_cpu_entry so the hypervisor snapshots core 0's PAC keys even for cpus=1. */
++				(void)psci_call(0x84000000u, 0, 0, 0);
++			}
+ 			jump_to_kernel(entry_va + slide, ba_pa);
+ 		}
+ 	}
+diff --git a/kernel/env.sh b/kernel/env.sh
+index 7ebb1a7..a354a3d 100644
+--- a/kernel/env.sh
++++ b/kernel/env.sh
+@@ -40,4 +40,9 @@ export XNU_ARCH
+ # built without -- to save UAO across a switch, and to tell user space the FPU has half precision. The Snapdragons'
+ # cores have all of it (Cortex-A55 and A78: ARMv8.2-A, LSE, UAO, FP16); the A78s are what it is tuned for. A machine of
+ # older cores (an ARMv8.0 QEMU CPU) sets XNU_CPU_FLAGS= empty.
+-export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--march=armv8.2-a -mtune=cortex-a78 -D__ARM_ARCH_8_2__=1}"
++if [ "${XNU_ARCH:-arm64}" = arm64e ]; then
++	# arm64e implies ARMv8.3-A + PAuth + LSE + FP16; -march=armv8.2-a would strip pauth
++	export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--D__ARM_ARCH_8_2__=1}"
++else
++	export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--march=armv8.2-a -mtune=cortex-a78 -D__ARM_ARCH_8_2__=1}"
++fi
+diff --git a/kernel/host/xnu-clang b/kernel/host/xnu-clang
+index 50c1d07..1fe1020 100755
+--- a/kernel/host/xnu-clang
++++ b/kernel/host/xnu-clang
+@@ -29,5 +29,5 @@ export XNU_CLANG_DIR    # (and for the linker clang runs: host/llvm/ld)
+ # (XNU_KERNEL_BUILD: set by kernel/build.sh for the kernel's own compiles, which then get XNU_CPU_FLAGS: kernel/env.sh)
+ cpu=()
+ [ -n "${XNU_KERNEL_BUILD:-}" ] && read -r -a cpu <<< "${XNU_CPU_FLAGS:-}"
+-exec "${XNU_CLANG_DIR:-/usr/bin}/$drv" -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-darwin --ld-path="$HB/ld64" \
++exec "${XNU_CLANG_DIR:-/usr/bin}/$drv" -include "$HB/../../hostinc/xnu_clang_compat.h" -target "${XNU_ARCH:-arm64}-apple-darwin" --ld-path="$HB/ld64" \
+   "${quiet[@]}" "${extra[@]}" "${cpu[@]}" "${args[@]}"
+-- 
+2.56.1
+
