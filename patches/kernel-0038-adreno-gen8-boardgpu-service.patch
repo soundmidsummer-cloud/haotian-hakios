@@ -1,0 +1,1178 @@
+From 50ef3cfe6630665cc32586085271a49a04a64b96 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 08:20:08 +0000
+Subject: [PATCH] adreno8: expose live Adreno 830 BoardGPU (HakiosGPU) IOKit
+ service on adreno8=13
+
+---
+ drivers/board/adreno.c      | 121 +++++-
+ drivers/board/adreno_gen8.c | 783 +++++++++++++++++++++++++++++++++---
+ drivers/iokit/BoardGPU.cpp  |   2 +
+ 3 files changed, 855 insertions(+), 51 deletions(-)
+
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+index 1ebc7a6..2c8afdf 100644
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -3403,9 +3403,37 @@ static void gpu_block_stop(void);
+  * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
+  * a panic's in this respect, to see that work.
+  */
++#if !defined(FAKEKERNEL_H)
++extern bool adreno8_gpu_ready(void);
++extern bool adreno8_gpu_owned(void);
++extern bool adreno8_gpu_parameter(uint32_t which, uint64_t *value);
++extern uint64_t adreno8_gpu_address(uint64_t size);
++extern void adreno8_gpu_address_free(uint64_t address, uint64_t size);
++extern void adreno8_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
++    uint64_t *lost, uint32_t *refused);
++extern bool adreno8_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++extern void adreno8_gpu_mapped(void);
++extern bool adreno8_gpu_unmap(uint64_t address, uint64_t size);
++extern void adreno8_gpu_to_memory(void *start, uint64_t size);
++extern bool adreno8_gpu_done(uint32_t fence);
++extern uint32_t adreno8_gpu_last(void);
++extern void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
++extern uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++extern void adreno8_gpu_ib(uint64_t ib[2]);
++extern void adreno8_gpu_report(const char *why);
++extern bool adreno8_gpu_recover(void);
++extern void adreno8_gpu_stop(void);
++#endif
++
+ void
+ hakios_gpu_stop(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_stop();
++		return;
++	}
++#endif
+ 	if (gpu_kept) {
+ 		uint32_t waited = 0;
+ 
+@@ -3432,7 +3460,11 @@ hakios_adreno_stop(void)
+ {
+ 	uint32_t dirty = 0;
+ 
+-	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
++	if ((gpu_kept
++#if !defined(FAKEKERNEL_H)
++	    || adreno8_gpu_ready()
++#endif
++	    ) && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
+ 		HakiosGPUStop();
+ 	}
+ }
+@@ -3440,6 +3472,11 @@ hakios_adreno_stop(void)
+ bool
+ hakios_gpu_ready(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_ready()) {
++		return true;
++	}
++#endif
+ 	return gpu_kept;
+ }
+ 
+@@ -3464,6 +3501,11 @@ hakios_adreno_core_mhz(void)
+ bool
+ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_parameter(which, value);
++	}
++#endif
+ 	if (gpu_profile == NULL) { return false; }
+ 	switch (which) {
+ 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
+@@ -3523,6 +3565,11 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ uint64_t
+ hakios_gpu_address(uint64_t size)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_address(size);
++	}
++#endif
+ 	/*
+ 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
+ 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
+@@ -3553,6 +3600,12 @@ hakios_gpu_address(uint64_t size)
+ void
+ hakios_gpu_address_free(uint64_t address, uint64_t size)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_address_free(address, size);
++		return;
++	}
++#endif
+ 	unsigned at;
+ 
+ 	size = gpu_address_span(size);
+@@ -3604,6 +3657,12 @@ void
+ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+     uint32_t *refused)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_space(used, live, largest, holes, most, lost, refused);
++		return;
++	}
++#endif
+ 	*largest = 0;
+ 	for (unsigned i = 0; i < gpu_free_count; i++) {
+ 		if (gpu_free[i].size > *largest) {
+@@ -3622,18 +3681,34 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
+ bool
+ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_map(address, phys, read_only);
++	}
++#endif
+ 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+ }
+ 
+ void
+ hakios_gpu_mapped(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_mapped();
++		return;
++	}
++#endif
+ 	space_commit(&core_space);
+ }
+ 
+ bool
+ hakios_gpu_unmap(uint64_t address, uint64_t size)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_unmap(address, size);
++	}
++#endif
+ 	uint32_t context = smmu_context(&core_space);
+ 
+ 	for (uint64_t offset = 0; offset < size; offset += 4096) {
+@@ -3661,6 +3736,12 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
+ void
+ hakios_gpu_to_memory(void *start, uint64_t size)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_to_memory(start, size);
++		return;
++	}
++#endif
+ 	to_memory((vm_offset_t)start, size);
+ }
+ 
+@@ -3710,6 +3791,11 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CT
+ bool
+ hakios_gpu_done(uint32_t fence)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_done(fence);
++	}
++#endif
+ 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+ 
+ 	to_memory((vm_offset_t)word, 4);
+@@ -3719,6 +3805,11 @@ hakios_gpu_done(uint32_t fence)
+ uint32_t
+ hakios_gpu_last(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_last();
++	}
++#endif
+ 	return gpu_fence;
+ }
+ 
+@@ -3777,6 +3868,12 @@ gpu_times(void)
+ void
+ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_worked(microseconds, submissions, by);
++		return;
++	}
++#endif
+ 	gpu_times();
+ 	*microseconds = gpu_ticks * 10 / 192;
+ 	*submissions = gpu_timed_count;
+@@ -3794,6 +3891,11 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ uint32_t
+ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_submit(addresses, words, count);
++	}
++#endif
+ 	uint32_t wanted, room = 0;
+ 
+ 	if (count > RING_WORDS / 4) {
+@@ -3853,6 +3955,12 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
+ void
+ hakios_gpu_ib(uint64_t ib[2])
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_ib(ib);
++		return;
++	}
++#endif
+ 	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
+ 	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+ }
+@@ -3861,6 +3969,12 @@ hakios_gpu_ib(uint64_t ib[2])
+ void
+ hakios_gpu_report(const char *why)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_report(why);
++		return;
++	}
++#endif
+ 	uint32_t context = smmu_context(&core_space);
+ 
+ 	if (!gpu_kept) {
+@@ -3938,6 +4052,11 @@ hakios_gpu_report(const char *why)
+ bool
+ hakios_gpu_recover(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_recover();
++	}
++#endif
+ 	uint32_t fence_status;
+ 
+ 	if (!gpu_kept || !gpu_recover) {
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 84a64d6..8a154b7 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -14,6 +14,7 @@
+  *   adreno8=10 step 9 + OOB_GPU wake -> GX 3D core power-on (pwr_clk=0x0) + GX RBBM/CP probe & aperture readback.
+  *   adreno8=11 step 10 + KGSL-SMMU CB0 (GPU SID 0 + LPAC SID 1) + SCM aperture + SQE/AQE + CP_INIT + CP_MEM_WRITE scratch.
+  *   adreno8=12 step 11 + TrustZone PAS 13 gen80000_zap.mbn (0x9b09a000) + CP_SET_PROTECTED_MODE(0) + post-ZAP CP_MEM_WRITE.
++ *   adreno8=13 step 12 + promote live Adreno 830 direct ring & CB0 SMMU into HakiosGPU (BoardGPU) IOKit service.
+  *
+  * Offsets cross-checked against Xiaomi 15 Pro live FDT (haotian), Linux mainline gcc-sm8750.c /
+  * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
+@@ -35,6 +36,8 @@
+ #include "smmu.h"
+ 
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
++extern void HakiosGPUStart(void);
++extern uint32_t gpu_va;
+ 
+ #define QFPROM_SIZE             0x1000UL
+ #define QFPROM_GPU_SPEED_BIN    0x138UL         /* gpu_speed_bin@138, bits [8:0] */
+@@ -182,6 +185,7 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
+ #define GMU_HFI_SIZE            0x4000u
+ #define GMU_MAX_BLOCKS          12u
+ #define GMU_MAX_PT_PAGES        16u
++#define GPU_MAX_PT_PAGES        1024u
+ 
+ #define HFI_QUEUE_DWORDS        1024u
+ #define HFI_MAX_DWORDS          255u
+@@ -207,9 +211,11 @@ struct adreno8_gmu_block {
+ };
+ 
+ struct adreno8_pt_pool {
+-	vm_offset_t va[GMU_MAX_PT_PAGES];
+-	uint64_t pa[GMU_MAX_PT_PAGES];
++	vm_offset_t *va;
++	uint64_t *pa;
++	bool *dirty;
+ 	unsigned count;
++	unsigned cap;
+ };
+ 
+ struct adreno8_hfi_ctx {
+@@ -365,7 +371,7 @@ adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
+ 	vm_offset_t va = 0;
+ 	uint64_t pa;
+ 
+-	if (pool->count >= GMU_MAX_PT_PAGES) {
++	if (pool->count >= pool->cap) {
+ 		return NULL;
+ 	}
+ 	if (kmem_alloc(kernel_map, &va, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -378,65 +384,137 @@ adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
+ 	}
+ 	pool->va[pool->count] = va;
+ 	pool->pa[pool->count] = pa;
++	if (pool->dirty != NULL) {
++		pool->dirty[pool->count] = true;
++	}
+ 	pool->count++;
+ 	*pa_out = pa;
+ 	return (uint64_t *)va;
+ }
+ 
+-static uint64_t *
+-adreno8_pt_find_by_pa(const struct adreno8_pt_pool *pool, uint64_t pa)
++static int
++adreno8_pt_find_idx_by_pa(const struct adreno8_pt_pool *pool, uint64_t pa)
+ {
+ 	for (unsigned i = 0; i < pool->count; i++) {
+ 		if (pool->pa[i] == pa) {
+-			return (uint64_t *)pool->va[i];
++			return (int)i;
+ 		}
+ 	}
+-	return NULL;
++	return -1;
+ }
+ 
+ static bool
+-adreno8_pt_map_range_attr(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova,
+-    vm_offset_t va, uint32_t size, uint64_t pte_attr)
++adreno8_pt_map_one_pa(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova, uint64_t pa, uint64_t pte_attr)
+ {
+-	for (uint32_t off = 0; off < size; off += SMMU_GRANULE) {
+-		uint32_t cur = iova + off;
+-		uint32_t idx0 = (cur >> 30) & 0x1ffu;
+-		uint32_t idx1 = (cur >> 21) & 0x1ffu;
+-		uint32_t idx2 = (cur >> 12) & 0x1ffu;
+-		uint64_t *l1, *l2;
+-		uint64_t pa;
+-
+-		if ((l0[idx0] & 3ULL) == 0) {
+-			uint64_t l1_pa = 0;
+-			l1 = adreno8_pt_alloc(pool, &l1_pa);
+-			if (l1 == NULL) {
+-				return false;
+-			}
+-			l0[idx0] = l1_pa | SMMU_PTE_TABLE;
+-		} else {
+-			l1 = adreno8_pt_find_by_pa(pool, l0[idx0] & ~0xfffULL);
+-			if (l1 == NULL) {
+-				return false;
+-			}
++	if (iova >= (1ULL << 39) || (iova & (SMMU_GRANULE - 1u)) != 0 ||
++	    pa == 0 || pa >= SMMU_PHYS_LIMIT || (pa & (SMMU_GRANULE - 1u)) != 0) {
++		return false;
++	}
++	uint32_t idx0 = (uint32_t)((iova >> 30) & 0x1ffu);
++	uint32_t idx1 = (uint32_t)((iova >> 21) & 0x1ffu);
++	uint32_t idx2 = (uint32_t)((iova >> 12) & 0x1ffu);
++	uint64_t *l1, *l2;
++	int l1_idx, l2_idx;
++
++	if ((l0[idx0] & 3ULL) == 0) {
++		uint64_t l1_pa = 0;
++		l1_idx = (int)pool->count;
++		l1 = adreno8_pt_alloc(pool, &l1_pa);
++		if (l1 == NULL) {
++			return false;
+ 		}
+-		if ((l1[idx1] & 3ULL) == 0) {
+-			uint64_t l2_pa = 0;
+-			l2 = adreno8_pt_alloc(pool, &l2_pa);
+-			if (l2 == NULL) {
+-				return false;
+-			}
+-			l1[idx1] = l2_pa | SMMU_PTE_TABLE;
+-		} else {
+-			l2 = adreno8_pt_find_by_pa(pool, l1[idx1] & ~0xfffULL);
+-			if (l2 == NULL) {
+-				return false;
++		l0[idx0] = l1_pa | SMMU_PTE_TABLE;
++		if (pool->dirty != NULL && pool->count > 0) {
++			pool->dirty[0] = true;
++		}
++	} else {
++		l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL);
++		if (l1_idx < 0) {
++			return false;
++		}
++		l1 = (uint64_t *)pool->va[l1_idx];
++	}
++	if ((l1[idx1] & 3ULL) == 0) {
++		uint64_t l2_pa = 0;
++		l2_idx = (int)pool->count;
++		l2 = adreno8_pt_alloc(pool, &l2_pa);
++		if (l2 == NULL) {
++			return false;
++		}
++		l1[idx1] = l2_pa | SMMU_PTE_TABLE;
++		if (pool->dirty != NULL) {
++			pool->dirty[l1_idx] = true;
++		}
++	} else {
++		l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL);
++		if (l2_idx < 0) {
++			return false;
++		}
++		l2 = (uint64_t *)pool->va[l2_idx];
++	}
++	l2[idx2] = pa | pte_attr;
++	if (pool->dirty != NULL) {
++		pool->dirty[l2_idx] = true;
++	}
++	return true;
++}
++
++static void
++adreno8_pt_unmap_one(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova)
++{
++	if (iova >= (1ULL << 39) || (iova & (SMMU_GRANULE - 1u)) != 0) {
++		return;
++	}
++	uint32_t idx0 = (uint32_t)((iova >> 30) & 0x1ffu);
++	uint32_t idx1 = (uint32_t)((iova >> 21) & 0x1ffu);
++	uint32_t idx2 = (uint32_t)((iova >> 12) & 0x1ffu);
++	if ((l0[idx0] & 3ULL) == 0) {
++		return;
++	}
++	int l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL);
++	if (l1_idx < 0) {
++		return;
++	}
++	uint64_t *l1 = (uint64_t *)pool->va[l1_idx];
++	if ((l1[idx1] & 3ULL) == 0) {
++		return;
++	}
++	int l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL);
++	if (l2_idx < 0) {
++		return;
++	}
++	uint64_t *l2 = (uint64_t *)pool->va[l2_idx];
++	if (l2[idx2] != 0) {
++		l2[idx2] = 0ULL;
++		if (pool->dirty != NULL) {
++			pool->dirty[l2_idx] = true;
++		}
++	}
++}
++
++static void
++adreno8_pt_commit(struct adreno8_pt_pool *pool)
++{
++	for (unsigned i = 0; i < pool->count; i++) {
++		if (pool->dirty == NULL || pool->dirty[i]) {
++			adreno8_flush_mem(pool->va[i], PAGE_SIZE);
++			if (pool->dirty != NULL) {
++				pool->dirty[i] = false;
+ 			}
+ 		}
+-		pa = kvtophys(va + off);
+-		if (pa == 0 || pa >= SMMU_PHYS_LIMIT || (pa & (SMMU_GRANULE - 1u)) != 0) {
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static bool
++adreno8_pt_map_range_attr(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova,
++    vm_offset_t va, uint32_t size, uint64_t pte_attr)
++{
++	for (uint32_t off = 0; off < size; off += SMMU_GRANULE) {
++		uint64_t pa = kvtophys(va + off);
++		if (!adreno8_pt_map_one_pa(pool, l0, (uint64_t)iova + off, pa, pte_attr)) {
+ 			return false;
+ 		}
+-		l2[idx2] = pa | pte_attr;
+ 	}
+ 	return true;
+ }
+@@ -1228,13 +1306,29 @@ static const uint32_t a8_bicubic_vals[19] = {
+ 	0x3ff09001u, 0x3fc10bfau, 0x3f9193f7u, 0x3f7227f7u,
+ };
+ 
++static inline uint32_t
++adreno8_odd_parity(uint32_t x)
++{
++	uint32_t p = 1u;
++	while (x != 0) {
++		p ^= x & 1u;
++		x >>= 1;
++	}
++	return p;
++}
++
++static inline uint32_t
++adreno8_pm4_type4(uint32_t reg, uint32_t count)
++{
++	return (4u << 28) | (count & 0x7fu) | (adreno8_odd_parity(count & 0x7fu) << 7) |
++	    ((reg & 0x7ffffu) << 8) | (adreno8_odd_parity(reg & 0x7ffffu) << 27);
++}
++
+ static inline uint32_t
+ adreno8_pm4_type7(uint32_t opcode, uint32_t count)
+ {
+-	uint32_t a = opcode, b = count, pa = 1u, pb = 1u;
+-	while (a) { pa ^= a & 1u; a >>= 1; }
+-	while (b) { pb ^= b & 1u; b >>= 1; }
+-	return 0x70000000u | count | (pb << 15) | (opcode << 16) | (pa << 23);
++	return 0x70000000u | count | (adreno8_odd_parity(count) << 15) |
++	    (opcode << 16) | (adreno8_odd_parity(opcode) << 23);
+ }
+ 
+ static void
+@@ -1571,9 +1665,558 @@ adreno8_step12_zap_authenticate(void)
+ 	return true;
+ }
+ 
++/* ---- Step 13: Live Adreno 830 BoardGPU (HakiosGPU) IOKit service backend ---- */
++
++#define ADRENO8_CHIP_ID                 0x44050001ULL   /* Adreno 830 (SM8750) */
++#define ADRENO8_GMEM_BYTES              (12ULL * 1024ULL * 1024ULL)
++#define ADRENO8_MAX_FREQ_HZ             832000000ULL
++#define ADRENO8_UCHE_TRAP_BASE          0x1fffffffff000ULL
++#define ADRENO8_VA_START                0x20000000ULL
++#define ADRENO8_VA_SIZE                 0xe0000000ULL
++#define ADRENO8_VA_GRANULE              4096ULL
++#define ADRENO8_RING_WORDS              8192u
++#define ADRENO8_RING_BYTES              (ADRENO8_RING_WORDS * 4u)
++#define ADRENO8_FENCE_AT                0x040u
++#define ADRENO8_BV_FENCE_AT             0x048u
++#define ADRENO8_TIMES_AT                0x400u
++#define ADRENO8_TIMES                   64u
++
++#define GEN8_CP_SCRATCH_GLOBAL_2        0x082cu
++#define GEN8_CP_ALWAYS_ON_COUNTER       0x08e7u
++#define GEN8_CP_IB1_BASE                0x0900u
++#define GEN8_CP_IB1_REM_SIZE            0x0902u
++#define GEN8_CP_IB2_BASE                0x0904u
++#define GEN8_CP_IB2_REM_SIZE            0x0906u
++
++#define GEN8_PM4_WAIT_TIMESTAMP         0x14u
++#define GEN8_PM4_THREAD_CONTROL         0x17u
++#define GEN8_PM4_REG_TO_MEM             0x3eu
++#define GEN8_PM4_INDIRECT_BUFFER        0x3fu
++#define GEN8_PM4_EVENT_WRITE7           0x46u
++#define GEN8_PM4_SET_MARKER             0x65u
++
++#define GEN8_THREAD_BR                  1u
++#define GEN8_THREAD_BV                  2u
++#define GEN8_THREAD_BOTH                3u
++#define GEN8_SYNC_THREADS               (1u << 31)
++#define GEN8_MARKER_IFPC_ON             0x100u
++#define GEN8_MARKER_IFPC_OFF            0x101u
++#define GEN8_EVT_CCU_INV_DEPTH          0x18u
++#define GEN8_EVT_CCU_INV_COLOR          0x19u
++#define GEN8_EVT_CACHE_CLEAN            0x31u
++#define GEN8_EVT_WRITE_FENCE            (1u << 27)
++
++bool adreno8_gpu_ready(void);
++bool adreno8_gpu_owned(void);
++bool adreno8_gpu_parameter(uint32_t which, uint64_t *value);
++uint64_t adreno8_gpu_address(uint64_t size);
++void adreno8_gpu_address_free(uint64_t address, uint64_t size);
++void adreno8_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
++    uint64_t *lost, uint32_t *refused);
++bool adreno8_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++void adreno8_gpu_mapped(void);
++bool adreno8_gpu_unmap(uint64_t address, uint64_t size);
++void adreno8_gpu_to_memory(void *start, uint64_t size);
++bool adreno8_gpu_done(uint32_t fence);
++uint32_t adreno8_gpu_last(void);
++void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
++uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++void adreno8_gpu_ib(uint64_t ib[2]);
++void adreno8_gpu_report(const char *why);
++bool adreno8_gpu_recover(void);
++void adreno8_gpu_stop(void);
++
++static struct {
++	bool ready;
++	vm_offset_t gpu;
++	vm_offset_t gmu;
++	vm_offset_t smmu;
++	uint32_t cb0_off;
++	uint64_t *l0;
++	struct adreno8_pt_pool *pt;
++	vm_offset_t ring_va;
++	uint32_t ring_iova;
++	vm_offset_t scratch_va;
++	uint32_t scratch_iova;
++	uint32_t ring_at;
++	uint32_t fence;
++	uint32_t timed;
++	uint32_t timed_count;
++	uint32_t timed_by[7];
++	uint64_t timed_ticks;
++	struct {
++		uint64_t start;
++		uint64_t size;
++	} va_free[1024];
++	unsigned va_free_count;
++	unsigned va_holes_most;
++	uint64_t va_used;
++	uint64_t va_lost;
++	uint32_t va_live;
++	uint32_t va_refused;
++} g_a8;
++
++static inline uint64_t
++adreno8_va_span(uint64_t size)
++{
++	uint64_t span = (size + ADRENO8_VA_GRANULE - 1ULL) & ~(ADRENO8_VA_GRANULE - 1ULL);
++	return gpu_va >= 2u ? span + ADRENO8_VA_GRANULE : span;
++}
++
++static inline void
++adreno8_ring_put(uint32_t word)
++{
++	((uint32_t *)g_a8.ring_va)[g_a8.ring_at] = word;
++	g_a8.ring_at = (g_a8.ring_at + 1u) & (ADRENO8_RING_WORDS - 1u);
++}
++
++static inline void
++adreno8_ring_cmd(uint32_t opcode, uint32_t count)
++{
++	adreno8_ring_put(adreno8_pm4_type7(opcode, count));
++}
++
++static inline void
++adreno8_ring_reg(uint32_t reg, uint32_t val)
++{
++	adreno8_ring_put(adreno8_pm4_type4(reg, 1u));
++	adreno8_ring_put(val);
++}
++
++static inline void
++adreno8_ring_thread(uint32_t mask)
++{
++	adreno8_ring_cmd(GEN8_PM4_THREAD_CONTROL, 1u);
++	adreno8_ring_put(mask);
++}
++
++static inline void
++adreno8_ring_time(uint32_t which, uint32_t end)
++{
++	adreno8_ring_cmd(GEN8_PM4_REG_TO_MEM, 3u);
++	adreno8_ring_put(GEN8_CP_ALWAYS_ON_COUNTER | (2u << 18) | (1u << 30));
++	adreno8_ring_put(g_a8.scratch_iova + ADRENO8_TIMES_AT + 16u * (which % ADRENO8_TIMES) + 8u * end);
++	adreno8_ring_put(0u);
++}
++
++static void
++adreno8_gpu_times_add(void)
++{
++	if (!g_a8.ready) {
++		return;
++	}
++	volatile uint64_t *times = (volatile uint64_t *)(g_a8.scratch_va + ADRENO8_TIMES_AT);
++	adreno8_inv_mem(g_a8.scratch_va, PAGE_SIZE);
++	uint32_t done = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_FENCE_AT);
++
++	if (done - g_a8.timed > ADRENO8_TIMES) {
++		g_a8.timed = done - ADRENO8_TIMES;
++	}
++	while (g_a8.timed != done) {
++		uint32_t slot = ++g_a8.timed % ADRENO8_TIMES;
++		if (g_a8.timed != 0 && times[2u * slot + 1u] > times[2u * slot]) {
++			static const uint32_t under[6] = { 1920u, 4800u, 9600u, 19200u, 38400u, 76800u };
++			uint64_t ticks = times[2u * slot + 1u] - times[2u * slot];
++			unsigned by = 0;
++
++			while (by < 6u && ticks >= under[by]) {
++				by++;
++			}
++			g_a8.timed_by[by]++;
++			g_a8.timed_ticks += ticks;
++			g_a8.timed_count++;
++		}
++	}
++}
++
++bool
++adreno8_gpu_ready(void)
++{
++	return g_a8.ready;
++}
++
++bool
++adreno8_gpu_owned(void)
++{
++	return g_a8.pt != NULL;
++}
++
++bool
++adreno8_gpu_parameter(uint32_t which, uint64_t *value)
++{
++	if (!g_a8.ready) {
++		return false;
++	}
++	switch (which) {
++	case 0x01: /* GPU_ID */
++	case 0x06: /* GMEM_BASE */
++	case 0x08: /* PP_PGTABLE */
++	case 0x09: /* FAULTS */
++	case 0x0a: /* SUSPENDS */
++	case 0x11: /* RAYTRACING */
++		*value = 0ULL;
++		return true;
++	case 0x02: /* GMEM_SIZE */
++		*value = ADRENO8_GMEM_BYTES;
++		return true;
++	case 0x03: /* CHIP_ID */
++		*value = ADRENO8_CHIP_ID;
++		return true;
++	case 0x04: /* MAX_FREQ */
++		*value = ADRENO8_MAX_FREQ_HZ;
++		return true;
++	case 0x05: /* TIMESTAMP */
++		*value = mach_absolute_time();
++		return true;
++	case 0x07: /* PRIORITIES */
++		*value = 1ULL;
++		return true;
++	case 0x0e: /* VA_START */
++	case 0x0f: /* VA_SIZE */
++		if (gpu_va == 0) {
++			return false;
++		}
++		*value = (which == 0x0e) ? ADRENO8_VA_START : ADRENO8_VA_SIZE;
++		return true;
++	case 0x10: /* HIGHEST_BANK_BIT */
++		*value = 16ULL;
++		return true;
++	case 0x12: /* UBWC_SWIZZLE */
++		*value = 6ULL;
++		return true;
++	case 0x13: /* MACROTILE_MODE */
++		*value = 1ULL;
++		return true;
++	case 0x14: /* UCHE_TRAP_BASE */
++		*value = ADRENO8_UCHE_TRAP_BASE;
++		return true;
++	default:
++		return false;
++	}
++}
++
++uint64_t
++adreno8_gpu_address(uint64_t size)
++{
++	if (!g_a8.ready || size == 0 || size > UINT64_MAX - 2ULL * ADRENO8_VA_GRANULE) {
++		g_a8.va_refused++;
++		return 0ULL;
++	}
++	size = adreno8_va_span(size);
++	for (unsigned i = 0; i < g_a8.va_free_count; i++) {
++		if (g_a8.va_free[i].size >= size) {
++			uint64_t address = g_a8.va_free[i].start;
++			g_a8.va_free[i].start += size;
++			g_a8.va_free[i].size -= size;
++			if (g_a8.va_free[i].size == 0) {
++				memmove(&g_a8.va_free[i], &g_a8.va_free[i + 1u],
++				    (--g_a8.va_free_count - i) * sizeof(g_a8.va_free[0]));
++			}
++			g_a8.va_used += size;
++			g_a8.va_live++;
++			return address;
++		}
++	}
++	g_a8.va_refused++;
++	return 0ULL;
++}
++
++void
++adreno8_gpu_address_free(uint64_t address, uint64_t size)
++{
++	unsigned at;
++
++	size = adreno8_va_span(size);
++	for (at = 0; at < g_a8.va_free_count && g_a8.va_free[at].start < address; at++) {
++	}
++	if ((at > 0 && g_a8.va_free[at - 1u].start + g_a8.va_free[at - 1u].size > address) ||
++	    (at < g_a8.va_free_count && address + size > g_a8.va_free[at].start)) {
++		printf("adreno8: gpu: VA %#llx (%#llx B) already free\n", address, size);
++		return;
++	}
++	g_a8.va_used -= size;
++	g_a8.va_live--;
++	if (at > 0 && g_a8.va_free[at - 1u].start + g_a8.va_free[at - 1u].size == address) {
++		g_a8.va_free[at - 1u].size += size;
++		if (at < g_a8.va_free_count && address + size == g_a8.va_free[at].start) {
++			g_a8.va_free[at - 1u].size += g_a8.va_free[at].size;
++			memmove(&g_a8.va_free[at], &g_a8.va_free[at + 1u],
++			    (--g_a8.va_free_count - at) * sizeof(g_a8.va_free[0]));
++		}
++	} else if (at < g_a8.va_free_count && address + size == g_a8.va_free[at].start) {
++		g_a8.va_free[at].start = address;
++		g_a8.va_free[at].size += size;
++	} else if (g_a8.va_free_count < sizeof(g_a8.va_free) / sizeof(g_a8.va_free[0])) {
++		memmove(&g_a8.va_free[at + 1u], &g_a8.va_free[at],
++		    (g_a8.va_free_count++ - at) * sizeof(g_a8.va_free[0]));
++		g_a8.va_free[at].start = address;
++		g_a8.va_free[at].size = size;
++	} else {
++		g_a8.va_lost += size;
++	}
++	if (g_a8.va_free_count > g_a8.va_holes_most) {
++		g_a8.va_holes_most = g_a8.va_free_count;
++	}
++}
++
++void
++adreno8_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
++    uint64_t *lost, uint32_t *refused)
++{
++	*largest = 0;
++	for (unsigned i = 0; i < g_a8.va_free_count; i++) {
++		if (g_a8.va_free[i].size > *largest) {
++			*largest = g_a8.va_free[i].size;
++		}
++	}
++	*used = g_a8.va_used;
++	*live = g_a8.va_live;
++	*holes = g_a8.va_free_count;
++	*most = g_a8.va_holes_most;
++	*lost = g_a8.va_lost;
++	*refused = g_a8.va_refused;
++}
++
++bool
++adreno8_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++{
++	if (!g_a8.ready || g_a8.pt == NULL || g_a8.l0 == NULL) {
++		return false;
++	}
++	uint32_t prot = ADRENO8_MEM_READ | ADRENO8_MEM_EXEC | (read_only ? 0u : ADRENO8_MEM_WRITE);
++	return adreno8_pt_map_one_pa(g_a8.pt, g_a8.l0, address, phys, adreno8_gpu_pte_attr(prot));
++}
++
++void
++adreno8_gpu_mapped(void)
++{
++	if (g_a8.pt != NULL) {
++		adreno8_pt_commit(g_a8.pt);
++	}
++}
++
++bool
++adreno8_gpu_unmap(uint64_t address, uint64_t size)
++{
++	if (g_a8.pt == NULL || g_a8.l0 == NULL) {
++		return true;
++	}
++	for (uint64_t off = 0; off < size; off += SMMU_GRANULE) {
++		adreno8_pt_unmap_one(g_a8.pt, g_a8.l0, address + off);
++	}
++	adreno8_pt_commit(g_a8.pt);
++	if (!g_a8.ready) {
++		return true;
++	}
++	return adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT);
++}
++
++void
++adreno8_gpu_to_memory(void *start, uint64_t size)
++{
++	if (start == NULL || size == 0) {
++		__asm__ volatile ("dsb sy" : : : "memory");
++		return;
++	}
++	adreno8_flush_mem((vm_offset_t)start, (vm_size_t)size);
++}
++
++bool
++adreno8_gpu_done(uint32_t fence)
++{
++	if (!g_a8.ready) {
++		return false;
++	}
++	if (fence == 0) {
++		return true;
++	}
++	adreno8_inv_mem(g_a8.scratch_va + ADRENO8_FENCE_AT, 64u);
++	uint32_t done = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_FENCE_AT);
++	return (int32_t)(done - fence) >= 0;
++}
++
++uint32_t
++adreno8_gpu_last(void)
++{
++	return g_a8.fence;
++}
++
++void
++adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
++{
++	adreno8_gpu_times_add();
++	*microseconds = g_a8.timed_ticks * 10ULL / 192ULL;
++	*submissions = g_a8.timed_count;
++	memcpy(by, g_a8.timed_by, sizeof(g_a8.timed_by));
++	bzero(g_a8.timed_by, sizeof(g_a8.timed_by));
++	g_a8.timed_ticks = 0;
++	g_a8.timed_count = 0;
++}
++
++uint32_t
++adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
++{
++	uint32_t wanted, room = 0;
++
++	if (!g_a8.ready || count == 0 || count > ADRENO8_RING_WORDS / 4u) {
++		return 0u;
++	}
++	wanted = 64u + 4u * count;
++	for (unsigned i = 0; i < 20000u; i++) {
++		uint32_t rptr = adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR);
++		room = (rptr + ADRENO8_RING_WORDS - g_a8.ring_at - 1u) % ADRENO8_RING_WORDS;
++		if (room >= wanted) {
++			break;
++		}
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	if (room < wanted) {
++		return 0u;
++	}
++	adreno8_gpu_times_add();
++	if (++g_a8.fence == 0) {
++		g_a8.fence = 1u;
++	}
++
++	adreno8_ring_thread(GEN8_SYNC_THREADS | GEN8_THREAD_BR);
++	adreno8_ring_time(g_a8.fence, 0u);
++	adreno8_ring_thread(GEN8_THREAD_BOTH);
++	adreno8_ring_cmd(GEN8_PM4_SET_MARKER, 1u);
++	adreno8_ring_put(GEN8_MARKER_IFPC_OFF);
++	for (uint32_t i = 0; i < count; i++) {
++		adreno8_ring_cmd(GEN8_PM4_INDIRECT_BUFFER, 3u);
++		adreno8_ring_put((uint32_t)addresses[i]);
++		adreno8_ring_put((uint32_t)(addresses[i] >> 32));
++		adreno8_ring_put(words[i]);
++	}
++	adreno8_ring_reg(GEN8_CP_SCRATCH_GLOBAL_2, g_a8.fence);
++	adreno8_ring_thread(GEN8_THREAD_BR);
++	adreno8_ring_cmd(GEN8_PM4_EVENT_WRITE7, 1u);
++	adreno8_ring_put(GEN8_EVT_CCU_INV_DEPTH);
++	adreno8_ring_cmd(GEN8_PM4_EVENT_WRITE7, 1u);
++	adreno8_ring_put(GEN8_EVT_CCU_INV_COLOR);
++	adreno8_ring_thread(GEN8_THREAD_BV);
++	adreno8_ring_cmd(GEN8_PM4_EVENT_WRITE7, 4u);
++	adreno8_ring_put(GEN8_EVT_CACHE_CLEAN | GEN8_EVT_WRITE_FENCE);
++	adreno8_ring_put(g_a8.scratch_iova + ADRENO8_BV_FENCE_AT);
++	adreno8_ring_put(0u);
++	adreno8_ring_put(g_a8.fence);
++	adreno8_ring_thread(GEN8_THREAD_BR);
++	adreno8_ring_cmd(GEN8_PM4_WAIT_TIMESTAMP, 4u);
++	adreno8_ring_put(0u);
++	adreno8_ring_put(g_a8.scratch_iova + ADRENO8_BV_FENCE_AT);
++	adreno8_ring_put(0u);
++	adreno8_ring_put(g_a8.fence);
++	adreno8_ring_time(g_a8.fence, 1u);
++	adreno8_ring_cmd(GEN8_PM4_EVENT_WRITE7, 4u);
++	adreno8_ring_put(GEN8_EVT_CACHE_CLEAN | GEN8_EVT_WRITE_FENCE);
++	adreno8_ring_put(g_a8.scratch_iova + ADRENO8_FENCE_AT);
++	adreno8_ring_put(0u);
++	adreno8_ring_put(g_a8.fence);
++	adreno8_ring_thread(GEN8_THREAD_BOTH);
++	adreno8_ring_cmd(GEN8_PM4_SET_MARKER, 1u);
++	adreno8_ring_put(GEN8_MARKER_IFPC_ON);
++
++	adreno8_flush_mem(g_a8.ring_va, ADRENO8_RING_BYTES);
++	if (!adreno8_gpu_fenced_wptr(g_a8.gpu, g_a8.gmu, g_a8.ring_at)) {
++		printf("adreno8: gpu: submit %u fenced WPTR=%u timed out\n", g_a8.fence, g_a8.ring_at);
++		return 0u;
++	}
++	return g_a8.fence;
++}
++
++void
++adreno8_gpu_ib(uint64_t ib[2])
++{
++	ib[0] = 0ULL;
++	ib[1] = 0ULL;
++	if (!g_a8.ready) {
++		return;
++	}
++	if (adreno8_gpu_aperture(g_a8.gpu, A8_PIPE_BR)) {
++		if (adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_REM_SIZE) != 0) {
++			ib[0] = ((uint64_t)adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE + 1u) << 32) |
++			    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE);
++		}
++		if (adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB2_REM_SIZE) != 0) {
++			ib[1] = ((uint64_t)adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB2_BASE + 1u) << 32) |
++			    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB2_BASE);
++		}
++		(void)adreno8_gpu_aperture(g_a8.gpu, 0u);
++	}
++}
++
++void
++adreno8_gpu_report(const char *why)
++{
++	if (!g_a8.ready) {
++		printf("adreno8: gpu: %s: GPU not active\n", why);
++		return;
++	}
++	adreno8_inv_mem(g_a8.scratch_va, 128u);
++	uint32_t done_br = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_FENCE_AT);
++	uint32_t done_bv = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_BV_FENCE_AT);
++	uint32_t cb0_fsr = rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSR);
++
++	printf("adreno8: gpu: %s: last=%u done=%u (bv=%u) rptr=%u/%u wptr=%u rbbm=%#x int0=%#x cp_int=%#x cb0_fsr=%#x\n",
++	    why, g_a8.fence, done_br, done_bv,
++	    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR),
++	    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BV),
++	    g_a8.ring_at,
++	    adreno8_gpu_rd(g_a8.gpu, GEN8_RBBM_STATUS),
++	    adreno8_gpu_rd(g_a8.gpu, GEN8_RBBM_INT_0_STATUS),
++	    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_INT_STATUS_GLOBAL),
++	    cb0_fsr);
++	if (cb0_fsr & SMMU_FSR_ALL) {
++		printf("adreno8: gpu:   CB0 fault far=%#x:%08x syn0=%#x syn1=%#x\n",
++		    rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FAR + 4u),
++		    rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FAR),
++		    rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSYNR0),
++		    rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSYNR0 + 4u));
++		wr(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSR, SMMU_FSR_ALL);
++	}
++	if (adreno8_gpu_aperture(g_a8.gpu, A8_PIPE_BR)) {
++		printf("adreno8: gpu:   BR hw_fault=%#x int=%#x pipe=%#x sqe=%#x prot=%#x ib1=%#x:%08x(%u)\n",
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_HW_FAULT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_INT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_PIPE_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_SQE_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_PROTECT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE + 1u),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_REM_SIZE));
++		(void)adreno8_gpu_aperture(g_a8.gpu, 0u);
++	}
++}
++
++bool
++adreno8_gpu_recover(void)
++{
++	return false;
++}
++
++void
++adreno8_gpu_stop(void)
++{
++	if (!g_a8.ready) {
++		return;
++	}
++	uint32_t waited = 0;
++	while (g_a8.fence != 0 && !adreno8_gpu_done(g_a8.fence) && waited < 5000u) {
++		delay_for_interval(100, NSEC_PER_USEC);
++		waited++;
++	}
++	g_a8.ready = false;
++	printf("adreno8: gpu: stopped HakiosGPU backend (%s after %u us)\n",
++	    (g_a8.fence == 0 || waited < 5000u) ? "idle" : "still busy", waited * 100u);
++}
++
+ static void
+ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages, uint32_t steps)
+ {
++	static vm_offset_t gpu_pt_va[GPU_MAX_PT_PAGES];
++	static uint64_t gpu_pt_pa[GPU_MAX_PT_PAGES];
++	static bool gpu_pt_dirty[GPU_MAX_PT_PAGES];
+ 	static struct adreno8_pt_pool gpu_pt;
+ 	uint64_t sqe_sz = 0, aqe_sz = 0, l0_pa = 0;
+ 	int disk = -1;
+@@ -1594,7 +2237,14 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+ 		return;
+ 	}
+ 
+-	memset(&gpu_pt, 0, sizeof(gpu_pt));
++	memset(gpu_pt_va, 0, sizeof(gpu_pt_va));
++	memset(gpu_pt_pa, 0, sizeof(gpu_pt_pa));
++	memset(gpu_pt_dirty, 0, sizeof(gpu_pt_dirty));
++	gpu_pt.va = gpu_pt_va;
++	gpu_pt.pa = gpu_pt_pa;
++	gpu_pt.dirty = gpu_pt_dirty;
++	gpu_pt.count = 0;
++	gpu_pt.cap = GPU_MAX_PT_PAGES;
+ 	uint64_t *l0 = adreno8_pt_alloc(&gpu_pt, &l0_pa);
+ 	if (l0 == NULL) {
+ 		printf("adreno8: step 11: CB0 L0 alloc failed\n");
+@@ -1891,6 +2541,36 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+ 	    wr2_us, got2, magic2, (got2 == magic2) ? "PASSED" : "MISMATCH",
+ 	    adreno8_gpu_rd(gpu, GEN8_CP_RB_RPTR_BR), *(volatile uint32_t *)scratch_va,
+ 	    rd(smmu + cb0_off + SMMU_CB_FSR));
++	if (steps < 13u || got2 != magic2) {
++		return;
++	}
++
++	/* Step 13: Promote live Adreno 830 direct ring & CB0 SMMU into HakiosGPU (BoardGPU) IOKit service. */
++	adreno8_pt_commit(&gpu_pt);
++	memset(&g_a8, 0, sizeof(g_a8));
++	g_a8.gpu = gpu;
++	g_a8.gmu = gmu;
++	g_a8.smmu = smmu;
++	g_a8.cb0_off = cb0_off;
++	g_a8.l0 = l0;
++	g_a8.pt = &gpu_pt;
++	g_a8.ring_va = ring_va;
++	g_a8.ring_iova = ring_iova;
++	g_a8.scratch_va = scratch_va;
++	g_a8.scratch_iova = scratch_iova;
++	g_a8.ring_at = 24u;
++	g_a8.va_free[0].start = ADRENO8_VA_START;
++	g_a8.va_free[0].size = ADRENO8_VA_SIZE;
++	g_a8.va_free_count = 1u;
++	g_a8.va_holes_most = 1u;
++	*(volatile uint32_t *)(scratch_va + ADRENO8_FENCE_AT) = 0u;
++	*(volatile uint32_t *)(scratch_va + ADRENO8_BV_FENCE_AT) = 0u;
++	memset((void *)(scratch_va + ADRENO8_TIMES_AT), 0, ADRENO8_TIMES * 16u);
++	adreno8_flush_mem(scratch_va, PAGE_SIZE);
++	g_a8.ready = true;
++	printf("adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=%#llx gmem=12MiB ring=8192dw va=%#llx+%#llx)\n",
++	    ADRENO8_CHIP_ID, ADRENO8_VA_START, ADRENO8_VA_SIZE);
++	HakiosGPUStart();
+ }
+ 
+ static void
+@@ -2152,7 +2832,9 @@ static void
+ adreno8_step6_and_7(uint32_t steps, bool *retain)
+ {
+ 	const struct hakios_board *b = hakios_board();
+-	struct adreno8_pt_pool pt;
++	vm_offset_t pt_va[GMU_MAX_PT_PAGES];
++	uint64_t pt_pa[GMU_MAX_PT_PAGES];
++	struct adreno8_pt_pool pt = { pt_va, pt_pa, NULL, 0u, GMU_MAX_PT_PAGES };
+ 	struct adreno8_gmu_block blks[GMU_MAX_BLOCKS];
+ 	unsigned blk_count = 0;
+ 	uint64_t *l0 = NULL;
+@@ -2165,7 +2847,8 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+ 	uint32_t saved_smr = 0, saved_s2cr = 0;
+ 	bool smmu_touched = false, gmu_started = false;
+ 
+-	memset(&pt, 0, sizeof(pt));
++	memset(pt_va, 0, sizeof(pt_va));
++	memset(pt_pa, 0, sizeof(pt_pa));
+ 	memset(blks, 0, sizeof(blks));
+ 
+ 	if (b->adreno.smmu == 0 || b->adreno.gmu == 0 || b->adreno.gpu == 0) {
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index f2ef688..699b546 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -2135,6 +2135,8 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+ 					waitOver(&r.cpuPrep.timeout, fence);
+ 				}
++			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && b->kernel != NULL) {
++				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
+ 			}
+ 		}
+ 		IOLockUnlock(gGPULock);
+-- 
+2.56.1
+

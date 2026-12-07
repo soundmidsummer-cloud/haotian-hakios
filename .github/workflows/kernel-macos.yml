@@ -21,6 +21,7 @@ on:
       - 'upstream.lock'
       - 'patches/*.patch'
       - 'tools/pac_check.c'
+      - 'tools/gpu_check.c'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
@@ -28,6 +29,7 @@ on:
       - 'soc.dtsi'
       - 'patches/*.patch'
       - 'tools/pac_check.c'
+      - 'tools/gpu_check.c'
 
 permissions:
   contents: read
@@ -157,7 +159,7 @@ jobs:
           cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
           cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
 
-          # Build freestanding arm64e (CPU_SUBTYPE_ARM64E) hardware PAC test binary with Xcode's arm64e toolchain
+          # Build freestanding arm64e (CPU_SUBTYPE_ARM64E) hardware PAC & Adreno 830 BoardGPU test binaries
           xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
@@ -166,6 +168,15 @@ jobs:
           file "$OUT/pac_check"
           otool -hv "$OUT/pac_check"
           file "$OUT/pac_check" | grep -q 'arm64e'
+
+          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+            -fno-builtin -fno-stack-protector -Wall -Wextra \
+            -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$OUT/gpu_check" tools/gpu_check.c
+          chmod 755 "$OUT/gpu_check"
+          file "$OUT/gpu_check"
+          otool -hv "$OUT/gpu_check"
+          file "$OUT/gpu_check" | grep -q 'arm64e'
 
           python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
           import pathlib, shutil, subprocess, sys, tempfile
@@ -187,6 +198,8 @@ jobs:
                   (root / "sbin/launchd").chmod(0o755)
                   shutil.copy2(out / "pac_check", root / "sbin/pac_check")
                   (root / "sbin/pac_check").chmod(0o755)
+                  shutil.copy2(out / "gpu_check", root / "sbin/gpu_check")
+                  (root / "sbin/gpu_check").chmod(0o755)
                   (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
                   show, timeout, hide = picker
                   (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
@@ -224,7 +237,7 @@ jobs:
           pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check root.img | tee SHA256SUMS)
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check root.img | tee SHA256SUMS)
 
           # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
           python3 - "$XNU_ARCH" <<'PY'
