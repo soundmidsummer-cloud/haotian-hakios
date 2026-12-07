@@ -1,0 +1,74 @@
+From 78e75984135e22db8a36ed39fc269e361a2fcbb6 Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:31:19 +0000
+Subject: [PATCH] arm64/commpage: detect standard ARMv8.3+ APA and ARMv8.8
+ QARMA3 APA3 PAC features
+
+---
+ kernel/patches/0002-platform-arm64.patch | 49 ++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 1cdc5da..6486ebe 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -276,6 +276,55 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+  
+  	*commpage_bits |= bits;
++@@ -502,18 +518,36 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
++ 		gARM_FEAT_JSCVT = 1;
++ 		bits |= kHasFeatJSCVT;
++ 	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++-		gARM_FEAT_PAuth = 1;
++-		bits |= kHasFeatPAuth;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++-		gARM_FEAT_PAuth2 = 1;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++-		gARM_FEAT_FPAC = 1;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++-		gARM_FEAT_FPACCOMBINE = 1;
+++	/*
+++	 * Non-Apple ARMv8.3+ cores report PAC in ID_AA64ISAR1_EL1.APA (QARMA5, [7:4])
+++	 * or ID_AA64ISAR2_EL1.APA3 (QARMA3, [15:12], e.g. Qualcomm SM8750 Oryon) using
+++	 * the same 4-bit version encoding as Apple's IMP-DEF API ([11:8]):
+++	 *   1 = FEAT_PAuth, 3 = FEAT_PAuth2, 4 = FEAT_FPAC, 5 = FEAT_FPACCOMBINE.
+++	 */
+++	{
+++		uint64_t isar2 = __builtin_arm_rsr64("ID_AA64ISAR2_EL1");
+++		uint32_t pac_ver = (uint32_t)((isar1 >> 8) & 0xfu);
+++		uint32_t apa = (uint32_t)((isar1 >> 4) & 0xfu);
+++		uint32_t apa3 = (uint32_t)((isar2 >> 12) & 0xfu);
+++		if (apa > pac_ver) {
+++			pac_ver = apa;
+++		}
+++		if (apa3 > pac_ver) {
+++			pac_ver = apa3;
+++		}
+++		if (pac_ver >= 1u) {
+++			gARM_FEAT_PAuth = 1;
+++			bits |= kHasFeatPAuth;
+++		}
+++		if (pac_ver >= 3u) {
+++			gARM_FEAT_PAuth2 = 1;
+++		}
+++		if (pac_ver >= 4u) {
+++			gARM_FEAT_FPAC = 1;
+++		}
+++		if (pac_ver >= 5u) {
+++			gARM_FEAT_FPACCOMBINE = 1;
+++		}
++ 	}
++ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
++ 		gARM_FEAT_DPB = 1;
+ diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+ --- a/osfmk/arm/machine_cpuid.c
+ +++ b/osfmk/arm/machine_cpuid.c
+-- 
+2.56.1
+

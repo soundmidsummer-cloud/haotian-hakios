@@ -60,6 +60,8 @@
 
 #define MSM_PARAM_GMEM_SIZE     0x02u
 #define MSM_PARAM_CHIP_ID       0x03u
+#define MSM_PARAM_CUR_FREQ      0x70u
+#define MSM_PARAM_DCVS_CHANGES  0x71u
 #define MSM_INFO_GET_IOVA       1u
 #define MSM_SUBMIT_CMD_BUF      1u
 #define MSM_SUBMIT_BO_READ      0x0001u
@@ -516,12 +518,14 @@ static void glyph_rows(char ch, uint8_t rows[7])
 		{ 'G', { 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f } },
 		{ 'H', { 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 } },
 		{ 'I', { 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e } },
+		{ 'J', { 0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0e } },
 		{ 'K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } },
 		{ 'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f } },
 		{ 'M', { 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11 } },
 		{ 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
 		{ 'O', { 0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e } },
 		{ 'P', { 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10 } },
+		{ 'Q', { 0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d } },
 		{ 'R', { 0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11 } },
 		{ 'S', { 0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e } },
 		{ 'T', { 0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
@@ -530,11 +534,15 @@ static void glyph_rows(char ch, uint8_t rows[7])
 		{ 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11 } },
 		{ 'X', { 0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11 } },
 		{ 'Y', { 0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04 } },
+		{ 'Z', { 0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f } },
 		{ ':', { 0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00 } },
 		{ '/', { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 } },
 		{ '+', { 0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00 } },
 		{ '-', { 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00 } },
 		{ '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c } },
+		{ '>', { 0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10 } },
+		{ '(', { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 } },
+		{ ')', { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 } },
 	};
 	for (int i = 0; i < 7; i++) rows[i] = 0;
 	if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
@@ -664,9 +672,20 @@ static void build_base_scene(struct ib_ctx *c, uint64_t fb_iova, uint32_t anim_s
 	ib_draw_text(c, 100, 2580, 7, 0xFFFFFFu, line2);
 	ib_draw_text(c, 100, 2690, 7, 0x00E5FFu, line3);
 	ib_draw_text(c, 100, 2800, 7, 0xFFD600u, line4);
-	ib_draw_text(c, 100, 2930, 6, 0x90A8C8u, "RB A2D + CB0 SMMU + KSHOW OK");
+	ib_draw_text(c, 100, 2930, 6, 0x90A8C8u, "RB A2D + GMU DCVS + KSHOW OK");
 
 	ib_end_a2d(c);
+}
+
+static uint64_t get_gpu_param(uint32_t conn, uint32_t param)
+{
+	struct msm_param p;
+	zero_bytes(&p, sizeof(p));
+	p.param = param;
+	if (gpu_ioctl(conn, kMsmGetParam, &p, sizeof(p)) != 0) {
+		return 0;
+	}
+	return p.value;
 }
 
 static int submit_and_wait(uint32_t conn, uint32_t ib_handle, uint32_t fb_handle, uint32_t words)
@@ -745,7 +764,7 @@ gpu_render_main(void)
 	long fd = syscall6(SYS_open, (long)"/dev/console", O_RDWR | O_NOCTTY, 0, 0, 0, 0);
 	if (fd >= 0) out_fd = (int)fd;
 
-	put("gpu_render: starting Adreno 830 1440x3200 hardware render test...\n");
+	put("gpu_render: starting Adreno 830 1440x3200 hardware render + GMU DCVS test...\n");
 
 	long code = 0;
 	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -759,11 +778,9 @@ gpu_render_main(void)
 		syscall6(SYS_exit, 1, 0, 0, 0, 0, 0);
 	}
 
-	struct msm_param p_chip, p_gmem;
-	zero_bytes(&p_chip, sizeof(p_chip)); p_chip.param = MSM_PARAM_CHIP_ID;
-	zero_bytes(&p_gmem, sizeof(p_gmem)); p_gmem.param = MSM_PARAM_GMEM_SIZE;
-	(void)gpu_ioctl(conn, kMsmGetParam, &p_chip, sizeof(p_chip));
-	(void)gpu_ioctl(conn, kMsmGetParam, &p_gmem, sizeof(p_gmem));
+	uint64_t chip_id = get_gpu_param(conn, MSM_PARAM_CHIP_ID);
+	uint64_t gmem_sz = get_gpu_param(conn, MSM_PARAM_GMEM_SIZE);
+	uint64_t base_mhz = get_gpu_param(conn, MSM_PARAM_CUR_FREQ) / 1000000u;
 
 	/* Poison the entire 18 MiB framebuffer on CPU so only real GPU hardware writes can pass */
 	for (size_t i = 0; i < (size_t)FB_W * FB_H; i++) {
@@ -794,7 +811,8 @@ gpu_render_main(void)
 		syscall6(SYS_exit, 3, 0, 0, 0, 0, 0);
 	}
 	put("gpu_render: mapped 18MiB FB @"); put_hex32((uint32_t)i_fb.value);
-	put(" IB @"); put_hex32((uint32_t)i_ib.value); put("\n");
+	put(" IB @"); put_hex32((uint32_t)i_ib.value);
+	put(" start="); put_u64(base_mhz); put("MHz\n");
 
 	/* Reset GPU hardware timer */
 	struct hakios_worked worked;
@@ -806,7 +824,7 @@ gpu_render_main(void)
 	    "RENDERING LIVE...",
 	    "CHIP: 0X44050001  12MB GMEM",
 	    "VERIFYING 1440X3200 DRAM...",
-	    "WAIT FOR 90 ANIMATED FRAMES",
+	    "TESTING GMU DCVS 160->832MHZ",
 	    0x00E5FFu);
 	if (ib.overflow) {
 		put("gpu_render: FAIL IB overflow\n");
@@ -840,45 +858,85 @@ gpu_render_main(void)
 	sh.rowBytes = FB_ROW;
 	(void)gpu_ioctl(conn, kHakiosShow, &sh, sizeof(sh));
 
-	/* Live 90-frame Adreno 830 hardware animation on the OLED panel */
+	/* Phase A: Measure 8-frame baseline at initial 160 MHz (~32 ms < 100 ms DCVS tick) */
+	zero_bytes(&worked, sizeof(worked));
+	(void)gpu_ioctl(conn, kHakiosGPUWorked, &worked, sizeof(worked));
+	for (uint32_t k = 0; k < 8u; k++) {
+		if (submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at) != 0) break;
+	}
+	zero_bytes(&worked, sizeof(worked));
+	(void)gpu_ioctl(conn, kHakiosGPUWorked, &worked, sizeof(worked));
+	uint64_t base_us = worked.submissions ? (worked.microseconds / worked.submissions) : 0;
+
+	/* Phase B: Sustained back-to-back GPU burst (>250 ms) to ramp GMU DCVS 160 -> 832 MHz */
+	uint64_t peak_mhz = base_mhz;
+	for (uint32_t k = 0; k < 240u; k++) {
+		if (submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at) != 0) break;
+		if ((k & 7u) == 7u) {
+			uint64_t cur = get_gpu_param(conn, MSM_PARAM_CUR_FREQ) / 1000000u;
+			if (cur > peak_mhz) peak_mhz = cur;
+			if (peak_mhz >= 832u && k >= 48u) break;
+		}
+	}
+
+	/* Phase C: Measure 30-frame boosted GPU latency at peak GMU DCVS frequency */
+	zero_bytes(&worked, sizeof(worked));
+	(void)gpu_ioctl(conn, kHakiosGPUWorked, &worked, sizeof(worked));
+	for (uint32_t k = 0; k < 30u; k++) {
+		if (submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at) != 0) break;
+	}
+	zero_bytes(&worked, sizeof(worked));
+	(void)gpu_ioctl(conn, kHakiosGPUWorked, &worked, sizeof(worked));
+	uint64_t peak_us = worked.submissions ? (worked.microseconds / worked.submissions) : 0;
+	uint64_t cur_mhz = get_gpu_param(conn, MSM_PARAM_CUR_FREQ) / 1000000u;
+	if (cur_mhz > peak_mhz) peak_mhz = cur_mhz;
+	uint64_t dcvs_votes = get_gpu_param(conn, MSM_PARAM_DCVS_CHANGES);
+
+	/* Phase D: Live 90-frame Adreno 830 hardware animation on the OLED panel */
 	for (uint32_t f = 1u; f <= ANIM_FRAMES; f++) {
-		char l3[48];
+		char l3[48], l4[48];
 		size_t a = append_str(l3, 0, sizeof(l3), "LIVE FRAME ");
 		a = append_u64(l3, a, sizeof(l3), f);
 		append_str(l3, a, sizeof(l3), " / 90");
+		uint64_t live_mhz = get_gpu_param(conn, MSM_PARAM_CUR_FREQ) / 1000000u;
+		a = append_str(l4, 0, sizeof(l4), "LIVE GPU CLOCK: ");
+		a = append_u64(l4, a, sizeof(l4), live_mhz);
+		append_str(l4, a, sizeof(l4), " MHZ");
 		build_base_scene(&ib, i_fb.value, f,
 		    "DRAM VERIFY: PASS 11/11",
 		    "CHIP: 0X44050001  12MB GMEM",
-		    l3,
-		    "ADRENO 830 HARDWARE BLIT OK",
+		    l3, l4,
 		    0x00E676u);
 		if (submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at) != 0) {
 			break;
 		}
 		(void)gpu_ioctl(conn, kHakiosShow, &sh, sizeof(sh));
 	}
-
-	/* Read real Adreno 830 CP_ALWAYS_ON_COUNTER hardware render timing across all frames */
-	zero_bytes(&worked, sizeof(worked));
-	(void)gpu_ioctl(conn, kHakiosGPUWorked, &worked, sizeof(worked));
-	uint64_t avg_us = worked.submissions ? (worked.microseconds / worked.submissions) : 0;
+	dcvs_votes = get_gpu_param(conn, MSM_PARAM_DCVS_CHANGES);
 
 	char l2[64], l3[64], l4[64];
-	size_t p = append_str(l2, 0, sizeof(l2), "CHIP ");
-	p = append_hex32(l2, p, sizeof(l2), (uint32_t)p_chip.value);
-	p = append_str(l2, p, sizeof(l2), "  GMEM ");
-	p = append_u64(l2, p, sizeof(l2), p_gmem.value >> 20);
-	append_str(l2, p, sizeof(l2), "MB");
+	size_t p = append_str(l2, 0, sizeof(l2), "DCVS: ");
+	p = append_u64(l2, p, sizeof(l2), base_mhz);
+	p = append_str(l2, p, sizeof(l2), "->");
+	p = append_u64(l2, p, sizeof(l2), peak_mhz);
+	p = append_str(l2, p, sizeof(l2), " MHZ (");
+	p = append_u64(l2, p, sizeof(l2), dcvs_votes);
+	append_str(l2, p, sizeof(l2), " VOTES)");
 
-	p = append_str(l3, 0, sizeof(l3), "FRAMES: ");
-	p = append_u64(l3, p, sizeof(l3), worked.submissions);
-	p = append_str(l3, p, sizeof(l3), "  TOTAL: ");
-	p = append_u64(l3, p, sizeof(l3), worked.microseconds);
-	append_str(l3, p, sizeof(l3), " US");
+	p = append_str(l3, 0, sizeof(l3), "GPU: ");
+	p = append_u64(l3, p, sizeof(l3), base_us);
+	p = append_str(l3, p, sizeof(l3), " -> ");
+	p = append_u64(l3, p, sizeof(l3), peak_us);
+	append_str(l3, p, sizeof(l3), " US/F");
 
-	p = append_str(l4, 0, sizeof(l4), "AVG GPU: ");
-	p = append_u64(l4, p, sizeof(l4), avg_us);
-	append_str(l4, p, sizeof(l4), " US/FRAME");
+	uint64_t x10 = peak_us ? ((base_us * 10u) / peak_us) : 0;
+	p = append_str(l4, 0, sizeof(l4), "SPEEDUP: ");
+	p = append_u64(l4, p, sizeof(l4), x10 / 10u);
+	p = append_str(l4, p, sizeof(l4), ".");
+	p = append_u64(l4, p, sizeof(l4), x10 % 10u);
+	p = append_str(l4, p, sizeof(l4), "X  CHIP ");
+	p = append_hex32(l4, p, sizeof(l4), (uint32_t)chip_id);
+	(void)gmem_sz;
 
 	/* Final persistent telemetry frame rendered 100% by Adreno 830 */
 	build_base_scene(&ib, i_fb.value, ANIM_FRAMES,

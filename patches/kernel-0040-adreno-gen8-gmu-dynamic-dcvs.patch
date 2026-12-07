@@ -1,0 +1,379 @@
+From 12b095bdef9bc96b45c53aefe889341386d501af Mon Sep 17 00:00:00 2001
+From: soundmidsummer-cloud
+ <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:36:53 +0000
+Subject: [PATCH] adreno8: add live GMU dynamic DCVS governor (160..832 MHz)
+ and sysctl/GET_PARAM telemetry
+
+---
+ drivers/board/adreno.c      |  33 ++++++
+ drivers/board/adreno_gen8.c | 197 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 226 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+index 2c8afdf..42f07f9 100644
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -3406,6 +3406,8 @@ static void gpu_block_stop(void);
+ #if !defined(FAKEKERNEL_H)
+ extern bool adreno8_gpu_ready(void);
+ extern bool adreno8_gpu_owned(void);
++extern uint32_t adreno8_gpu_core_mhz(void);
++extern uint32_t adreno8_gpu_dcvs_changes(void);
+ extern bool adreno8_gpu_parameter(uint32_t which, uint64_t *value);
+ extern uint64_t adreno8_gpu_address(uint64_t size);
+ extern void adreno8_gpu_address_free(uint64_t address, uint64_t size);
+@@ -3488,6 +3490,11 @@ hakios_gpu_ready(void)
+ uint32_t
+ hakios_adreno_core_mhz(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_core_mhz();
++	}
++#endif
+ 	uint32_t hz;
+ 
+ 	if (!gpu_kept || !core_is_on) {
+@@ -3766,6 +3773,32 @@ uint32_t hakios_gpu_kept_seconds = 10;
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
+     "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
+ 
++static int
++sysctl_gpu_mhz SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t mhz = hakios_adreno_core_mhz();
++	return SYSCTL_OUT(req, &mhz, sizeof(mhz));
++}
++
++static int
++sysctl_gpu_dcvs_changes SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t changes = 0;
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		changes = adreno8_gpu_dcvs_changes();
++	}
++#endif
++	return SYSCTL_OUT(req, &changes, sizeof(changes));
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_mhz, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_gpu_mhz, "IU", "live GPU 3D core clock frequency in MHz");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_dcvs_changes, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_gpu_dcvs_changes, "IU", "number of GMU dynamic DCVS frequency transitions");
++
+ extern int hakios_gpu_memory_report(char *out, size_t room);
+ 
+ static int
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 8a154b7..d4eaed7 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -1708,6 +1708,8 @@ adreno8_step12_zap_authenticate(void)
+ 
+ bool adreno8_gpu_ready(void);
+ bool adreno8_gpu_owned(void);
++uint32_t adreno8_gpu_core_mhz(void);
++uint32_t adreno8_gpu_dcvs_changes(void);
+ bool adreno8_gpu_parameter(uint32_t which, uint64_t *value);
+ uint64_t adreno8_gpu_address(uint64_t size);
+ void adreno8_gpu_address_free(uint64_t address, uint64_t size);
+@@ -1726,6 +1728,25 @@ void adreno8_gpu_report(const char *why);
+ bool adreno8_gpu_recover(void);
+ void adreno8_gpu_stop(void);
+ 
++extern uint32_t hakios_thermal_step(uint32_t *of);
++
++/* Shared SM8750 OPP table (levels 1..10: 160..832 MHz) and verified DDR BW indices. */
++#define ADRENO8_OPP_COUNT           10u
++#define ADRENO8_DCVS_TICK_NS        100000000ULL  /* 100 ms evaluation interval */
++#define ADRENO8_DCVS_DOWN_NS        500000000ULL  /* 500 ms light-load hysteresis before stepping down */
++#define ADRENO8_DCVS_UP_PERMILLE    200u          /* >= 20% at 160 MHz -> scale up */
++#define ADRENO8_DCVS_TARGET_PERMILLE 350u         /* target < 35% load at chosen OPP */
++#define ADRENO8_DCVS_DOWN_PERMILLE  100u          /* < 10% at 160 MHz -> scale down */
++#define ADRENO8_DCVS_DRAIN_US       20000u        /* max 20 ms wait for idle ring before HFI msg 30 */
++
++static const uint32_t adreno8_opp_hz[ADRENO8_OPP_COUNT + 1u] = {
++	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
++	525000000u, 607000000u, 660000000u, 734000000u, 832000000u,
++};
++static const uint32_t adreno8_opp_bus[ADRENO8_OPP_COUNT + 1u] = {
++	0u, 2u, 2u, 3u, 4u, 4u, 4u, 6u, 6u, 8u, 10u,
++};
++
+ static struct {
+ 	bool ready;
+ 	vm_offset_t gpu;
+@@ -1734,6 +1755,7 @@ static struct {
+ 	uint32_t cb0_off;
+ 	uint64_t *l0;
+ 	struct adreno8_pt_pool *pt;
++	struct adreno8_hfi_ctx hfi;
+ 	vm_offset_t ring_va;
+ 	uint32_t ring_iova;
+ 	vm_offset_t scratch_va;
+@@ -1744,6 +1766,14 @@ static struct {
+ 	uint32_t timed_count;
+ 	uint32_t timed_by[7];
+ 	uint64_t timed_ticks;
++	uint64_t total_ticks;        /* monotonic retired 19.2 MHz ticks (never reset by worked) */
++	uint32_t dcvs_max;           /* boot-arg adreno8_speed=N (default 10 = 832 MHz, 1 = locked 160 MHz) */
++	uint32_t dcvs_floor;         /* boot-arg adreno8_floor=M (default 1 = 160 MHz) */
++	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..10) */
++	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
++	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
++	uint64_t dcvs_ticks_seen;    /* total_ticks snapshot at last evaluation */
++	uint64_t dcvs_light_since;   /* start of light-load hysteresis window */
+ 	struct {
+ 		uint64_t start;
+ 		uint64_t size;
+@@ -1824,11 +1854,126 @@ adreno8_gpu_times_add(void)
+ 			}
+ 			g_a8.timed_by[by]++;
+ 			g_a8.timed_ticks += ticks;
++			g_a8.total_ticks += ticks;
+ 			g_a8.timed_count++;
+ 		}
+ 	}
+ }
+ 
++/*
++ * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..832 MHz OPP + DDR BW).
++ * Called under BoardGPU's gGPULock from adreno8_gpu_submit() and adreno8_gpu_worked().
++ * Drains the direct ring cleanly before switching GX clock/voltage/DDR bandwidth.
++ */
++static void
++adreno8_gpu_dcvs_tick(void)
++{
++	uint64_t now, since = 0, light = 0, busy_ns, permille;
++	uint32_t want, load_want, floor, step_floor, cap, th_step, th_most = 0;
++
++	if (!g_a8.ready || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_COUNT) {
++		return;
++	}
++	now = mach_absolute_time();
++	if (g_a8.dcvs_ticked == 0) {
++		g_a8.dcvs_ticked = now;
++		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		return;
++	}
++	absolutetime_to_nanoseconds(now - g_a8.dcvs_ticked, &since);
++	if (since < ADRENO8_DCVS_TICK_NS) {
++		return;
++	}
++	busy_ns = (g_a8.total_ticks - g_a8.dcvs_ticks_seen) * 10000ULL / 192ULL;
++	permille = since != 0 ?
++	    (busy_ns * 1000ULL / since) * adreno8_opp_hz[g_a8.dcvs_now] / adreno8_opp_hz[1] : 0ULL;
++	g_a8.dcvs_ticked = now;
++	g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++
++	cap = g_a8.dcvs_max;
++	th_step = hakios_thermal_step(&th_most);
++	if (th_most != 0 && th_step != 0) {
++		if (th_step >= th_most) {
++			cap = 1u;
++		} else {
++			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
++			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
++		}
++	}
++	floor = g_a8.dcvs_floor < 1u ? 1u : (g_a8.dcvs_floor > g_a8.dcvs_max ? g_a8.dcvs_max : g_a8.dcvs_floor);
++	step_floor = (floor > 3u ? floor : 3u);
++	if (step_floor > g_a8.dcvs_max) {
++		step_floor = g_a8.dcvs_max;
++	}
++
++	if (permille >= ADRENO8_DCVS_UP_PERMILLE) {
++		load_want = step_floor;
++		while (load_want < g_a8.dcvs_max &&
++		    (uint64_t)adreno8_opp_hz[load_want] * ADRENO8_DCVS_TARGET_PERMILLE < permille * adreno8_opp_hz[1]) {
++			load_want++;
++		}
++	} else if (permille < ADRENO8_DCVS_DOWN_PERMILLE) {
++		load_want = floor;
++	} else {
++		load_want = g_a8.dcvs_now < step_floor ? g_a8.dcvs_now : step_floor;
++	}
++
++	want = g_a8.dcvs_now;
++	if (load_want > g_a8.dcvs_now) {
++		want = load_want;
++		g_a8.dcvs_light_since = 0;
++	} else if (load_want < g_a8.dcvs_now) {
++		if (g_a8.dcvs_light_since == 0) {
++			g_a8.dcvs_light_since = now;
++		}
++		absolutetime_to_nanoseconds(now - g_a8.dcvs_light_since, &light);
++		if (light >= ADRENO8_DCVS_DOWN_NS) {
++			want = load_want;
++			g_a8.dcvs_light_since = 0;
++		}
++	} else {
++		g_a8.dcvs_light_since = 0;
++	}
++	if (want < floor) {
++		want = floor;
++	}
++	if (want > cap) {
++		want = cap;
++	}
++	if (want == g_a8.dcvs_now) {
++		return;
++	}
++
++	/* Wait briefly until the direct ring is idle before asking GMU to switch GX clock/voltage/DDR. */
++	bool idle = false;
++	for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
++		if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
++			idle = true;
++			break;
++		}
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	if (!idle) {
++		return;
++	}
++
++	const uint32_t msg[3] = { 1u, want, adreno8_opp_bus[want] };
++	if (!adreno8_hfi_send(&g_a8.hfi, 30u, msg, 3u, "dynamic DCVS")) {
++		printf("adreno8: dcvs: vote %u -> %u MHz not ACKed; locking at %u MHz\n",
++		    adreno8_opp_hz[g_a8.dcvs_now] / 1000000u, adreno8_opp_hz[want] / 1000000u,
++		    adreno8_opp_hz[g_a8.dcvs_now] / 1000000u);
++		g_a8.dcvs_max = 1u;
++		return;
++	}
++	uint32_t prev = g_a8.dcvs_now;
++	g_a8.dcvs_now = want;
++	g_a8.dcvs_changes++;
++	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000, changes=%u)\n",
++	    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
++	    want, adreno8_opp_bus[want], permille, g_a8.dcvs_changes);
++}
++
+ bool
+ adreno8_gpu_ready(void)
+ {
+@@ -1841,6 +1986,21 @@ adreno8_gpu_owned(void)
+ 	return g_a8.pt != NULL;
+ }
+ 
++uint32_t
++adreno8_gpu_core_mhz(void)
++{
++	if (!g_a8.ready || g_a8.dcvs_now < 1u || g_a8.dcvs_now > ADRENO8_OPP_COUNT) {
++		return 0u;
++	}
++	return adreno8_opp_hz[g_a8.dcvs_now] / 1000000u;
++}
++
++uint32_t
++adreno8_gpu_dcvs_changes(void)
++{
++	return g_a8.ready ? g_a8.dcvs_changes : 0u;
++}
++
+ bool
+ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ {
+@@ -1890,6 +2050,13 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x14: /* UCHE_TRAP_BASE */
+ 		*value = ADRENO8_UCHE_TRAP_BASE;
+ 		return true;
++	case 0x70: /* HakiOS live GMU-voted GX frequency (Hz) */
++		*value = (g_a8.dcvs_now >= 1u && g_a8.dcvs_now <= ADRENO8_OPP_COUNT) ?
++		    (uint64_t)adreno8_opp_hz[g_a8.dcvs_now] : 0ULL;
++		return true;
++	case 0x71: /* HakiOS live GMU DCVS transition count */
++		*value = (uint64_t)g_a8.dcvs_changes;
++		return true;
+ 	default:
+ 		return false;
+ 	}
+@@ -2045,6 +2212,7 @@ void
+ adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
+ 	adreno8_gpu_times_add();
++	adreno8_gpu_dcvs_tick();
+ 	*microseconds = g_a8.timed_ticks * 10ULL / 192ULL;
+ 	*submissions = g_a8.timed_count;
+ 	memcpy(by, g_a8.timed_by, sizeof(g_a8.timed_by));
+@@ -2074,6 +2242,7 @@ adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 		return 0u;
+ 	}
+ 	adreno8_gpu_times_add();
++	adreno8_gpu_dcvs_tick();
+ 	if (++g_a8.fence == 0) {
+ 		g_a8.fence = 1u;
+ 	}
+@@ -2554,11 +2723,28 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+ 	g_a8.cb0_off = cb0_off;
+ 	g_a8.l0 = l0;
+ 	g_a8.pt = &gpu_pt;
++	if (hfi != NULL) {
++		g_a8.hfi = *hfi;
++	}
+ 	g_a8.ring_va = ring_va;
+ 	g_a8.ring_iova = ring_iova;
+ 	g_a8.scratch_va = scratch_va;
+ 	g_a8.scratch_iova = scratch_iova;
+ 	g_a8.ring_at = 24u;
++	g_a8.dcvs_now = 1u; /* Step 9 voted OPP level 1 (160 MHz, DDR bus idx 2) */
++	g_a8.dcvs_max = ADRENO8_OPP_COUNT;
++	g_a8.dcvs_floor = 1u;
++	uint32_t arg_speed = 0, arg_floor = 0;
++	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
++		if (arg_speed < 1u) { arg_speed = 1u; }
++		if (arg_speed > ADRENO8_OPP_COUNT) { arg_speed = ADRENO8_OPP_COUNT; }
++		g_a8.dcvs_max = arg_speed;
++	}
++	if (PE_parse_boot_argn("adreno8_floor", &arg_floor, sizeof(arg_floor))) {
++		if (arg_floor < 1u) { arg_floor = 1u; }
++		if (arg_floor > g_a8.dcvs_max) { arg_floor = g_a8.dcvs_max; }
++		g_a8.dcvs_floor = arg_floor;
++	}
+ 	g_a8.va_free[0].start = ADRENO8_VA_START;
+ 	g_a8.va_free[0].size = ADRENO8_VA_SIZE;
+ 	g_a8.va_free_count = 1u;
+@@ -2568,8 +2754,9 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+ 	memset((void *)(scratch_va + ADRENO8_TIMES_AT), 0, ADRENO8_TIMES * 16u);
+ 	adreno8_flush_mem(scratch_va, PAGE_SIZE);
+ 	g_a8.ready = true;
+-	printf("adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=%#llx gmem=12MiB ring=8192dw va=%#llx+%#llx)\n",
+-	    ADRENO8_CHIP_ID, ADRENO8_VA_START, ADRENO8_VA_SIZE);
++	printf("adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=%#llx gmem=12MiB ring=8192dw va=%#llx+%#llx dcvs=%u..%uMHz)\n",
++	    ADRENO8_CHIP_ID, ADRENO8_VA_START, ADRENO8_VA_SIZE,
++	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u);
+ 	HakiosGPUStart();
+ }
+ 
+@@ -2820,7 +3007,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
+ 	    rd(smmu + cb_off + SMMU_CB_FSR));
+ 	if (steps >= 11u && ap_br == (1u << 12) && ap_restored == ap_orig) {
+-		adreno8_step11_gpu_cp(gpu, gmu, smmu, page_sz, pages, steps);
++		adreno8_step11_gpu_cp(gpu, gmu, smmu, &ctx, page_sz, pages, steps);
+ 	}
+ 
+ out:
+@@ -2834,7 +3021,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
+ 	const struct hakios_board *b = hakios_board();
+ 	vm_offset_t pt_va[GMU_MAX_PT_PAGES];
+ 	uint64_t pt_pa[GMU_MAX_PT_PAGES];
+-	struct adreno8_pt_pool pt = { pt_va, pt_pa, NULL, 0u, GMU_MAX_PT_PAGES };
++	stru_pool pt = { pt_va, pt_pa, NULL, 0u, GMU_MAX_PT_PAGES };
+ 	struct adreno8_gmu_block blks[GMU_MAX_BLOCKS];
+ 	unsigned blk_count = 0;
+ 	uint64_t *l0 = NULL;
+@@ -3169,3 +3356,5 @@ hakios_adreno8_init(void)
+ 	}
+ 	adreno8_step3_and_4(gpucc, steps);
+ }
++c, steps);
++}
+-- 
+2.56.1
+
