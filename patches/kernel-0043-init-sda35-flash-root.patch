@@ -1,0 +1,36 @@
+diff --git a/init/init.c b/init/init.c
+index 3215a55..e7189b4 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -208,6 +208,31 @@ flash_root(const char *dev)
+ 	 * system services only from the system volume itself, the audio device, the applications in
+ 	 * /Applications, the dyld shared cache, a /hakios. It only becomes the root.
+ 	 */
++	if (stat("/flash/sbin/launchd.ios", &fw_st) == 0) {
++		printf("  sda35 iOS 26.6.2 (23G90) volume: binding LaunchDaemons/xpc and switching root\n");
++		check(synthetic_dir("/flash/hakios"), "a synthetic /hakios on it, for this image");
++		check(bind_dir("/LaunchDaemons", "/flash/System/Library/LaunchDaemons") &&
++		    bind_dir("/empty", "/flash/System/Library/NanoLaunchDaemons") &&
++		    bind_dir("/empty", "/flash/System/Library/LaunchAngels") &&
++		    bind_dir("/xpc", "/flash/System/Library/xpc"), "our launchd jobs on sda35");
++		if (stat("/flash/System/Library/Audio/Plug-Ins/HAL", &fw_st) == 0) {
++			check(bind_dir("/hal", "/flash/System/Library/Audio/Plug-Ins/HAL"), "our audio HAL");
++		}
++		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
++		if (!ok) {
++			printf("  switching the root: %s\n", strerror(errno));
++		}
++		check(ok, "sda35 Darwin volume is the root, RAM boot on /private/preboot");
++		if (ok) {
++			chdir("/");
++			check(bind_dir("/private/preboot", "/hakios"), "RAM boot image on /hakios");
++			if (stat("/annibale", &fw_st) == 0) {
++				(void)bind_dir("/private/preboot", "/annibale");
++			}
++			base = "/hakios";
++		}
++		return;
++	}
+ 	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0) {
+ 		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
+ 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;

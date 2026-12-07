@@ -189,6 +189,120 @@ jobs:
           otool -hv "$OUT/gpu_render"
           file "$OUT/gpu_render" | grep -q 'arm64e'
 
+          # Build authentic Apple Xcode arm64e (CPU_SUBTYPE_ARM64E + real hardware PAC) Stage 8B Darwin 26 (23G90) userland
+          D26="$OUT/darwin26-arm64e"
+          STUBS="${RUNNER_TEMP}/ios-stubs"
+          B26="${RUNNER_TEMP}/p8b"
+          mkdir -p "$D26" "$STUBS/include/IOKit" "$STUBS/Frameworks/IOKit.framework" "$STUBS/Frameworks/CMPhoto.framework" "$B26/src" "$B26/boards"
+          cat > "$STUBS/include/IOKit/IOKitLib.h" <<'HDR'
+          #pragma once
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <mach/mach.h>
+          typedef mach_port_t io_object_t;
+          typedef io_object_t io_registry_entry_t;
+          typedef io_object_t io_service_t;
+          typedef io_object_t io_connect_t;
+          typedef int32_t IOReturn;
+          typedef uint32_t IOOptionBits;
+          #define kIOMasterPortDefault ((mach_port_t)0)
+          #define kIOMainPortDefault   ((mach_port_t)0)
+          extern CFMutableDictionaryRef IOServiceMatching(const char *name);
+          extern io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
+          extern io_registry_entry_t IORegistryEntryFromPath(mach_port_t mainPort, const char *path);
+          extern CFTypeRef IORegistryEntryCreateCFProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef allocator, IOOptionBits options);
+          extern kern_return_t IOObjectRelease(io_object_t object);
+          HDR
+          cat > "$STUBS/Frameworks/IOKit.framework/IOKit.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64e-ios ]
+          install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
+          exports:
+            - targets:     [ arm64-ios, arm64e-ios ]
+              symbols:
+                - _IOCFUnserialize
+                - _IOHIDEventAppendEvent
+                - _IOHIDEventCreateAccelerometerEvent
+                - _IOHIDEventCreateAmbientLightSensorEvent
+                - _IOHIDEventCreateCompassEvent
+                - _IOHIDEventCreateDeviceOrientationEventWithUsage
+                - _IOHIDEventCreateDigitizerEvent
+                - _IOHIDEventCreateDigitizerFingerEvent
+                - _IOHIDEventCreateGyroEvent
+                - _IOHIDEventCreateKeyboardEvent
+                - _IOHIDEventCreateProximtyEvent
+                - _IOHIDEventCreateVendorDefinedEvent
+                - _IOHIDEventSetIntegerValue
+                - _IOHIDEventSystemClientCreateWithType
+                - _IOHIDEventSystemClientScheduleWithDispatchQueue
+                - _IOHIDVirtualServiceClientCreateWithCallbacks
+                - _IOHIDVirtualServiceClientDispatchEvent
+                - _IOHIDVirtualServiceClientRemove
+                - _IOObjectRelease
+                - _IORegistryEntryCreateCFProperty
+                - _IORegistryEntryFromPath
+                - _IOServiceGetMatchingService
+                - _IOServiceMatching
+          ...
+          TBD
+          cat > "$STUBS/Frameworks/CMPhoto.framework/CMPhoto.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64e-ios ]
+          install-name:    '/System/Library/PrivateFrameworks/CMPhoto.framework/CMPhoto'
+          exports:
+            - targets:     [ arm64-ios, arm64e-ios ]
+              symbols:
+                - _CMPhotoDecompressionContainerCreateImageForIndex
+                - _CMPhotoDecompressionContainerCreateThumbnailImageForIndex
+                - _CMPhotoDecompressionContainerDecodeImageForIndexAsync
+                - _CMPhotoDecompressionContainerDecodeImageForIndexAsyncF
+          ...
+          TBD
+          KROOT="$PWD/upstream/kernel"
+          cp "$KROOT/userland/userland/src"/*.c "$B26/src/"
+          cp "$KROOT/userland/userland/src"/*.h "$B26/src/"
+          cp -R "$KROOT/userland/userland/src/board" "$B26/src/"
+          sed -i '' -e 's/0x1c4bc8dfcUL/0x22450fdc0UL/' -e 's/0x1c4cdd3a4UL/0x224675b68UL/' "$B26/src/inject_sb.c"
+          (cd "$KROOT" && python3 tools/boards.py gen --out "$B26/boards")
+          DYN_FLAGS=(-arch arm64e -O1 -mios-version-min=16.0 -I"$STUBS/include" -F"$STUBS/Frameworks")
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios.dylib \
+            -framework CoreFoundation -framework IOKit -lobjc -o "$D26/libhakios.dylib" "$B26/src/inject.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib \
+            -framework CoreFoundation -framework IOKit -weak_framework CMPhoto -lobjc \
+            -o "$D26/libhakios-sb.dylib" "$B26/src/inject_sb.c" -I"$B26/boards" \
+            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib \
+            -framework CoreFoundation -framework IOKit -weak_framework CMPhoto -lobjc \
+            -o "$D26/libhakios-statusbar.dylib" -I"$B26/boards" \
+            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c" "$KROOT/darwin/userland/uncaught.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-poster.dylib" "$KROOT/components/wallpaper/inject_poster.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib \
+            -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \
+            -o "$D26/libhakios-wallpaper.dylib" "$KROOT/components/wallpaper/inject_wallpaper.m"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-backlight.dylib" "$KROOT/components/brightness/inject_backlight.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-brightness.dylib" "$KROOT/components/brightness/inject_brightness.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
+            -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
+            -lobjc -o "$D26/liblocationd-silo.dylib" "$KROOT/components/location/inject_locationd.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \
+            -o "$D26/HakiosAudio" "$KROOT/components/audio/audio_plugin.c"
+          xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+            -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$D26/init" "$KROOT/init/init.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+          chmod 755 "$D26/init"
+          for f in "$D26"/*.dylib "$D26/HakiosAudio"; do
+            codesign --force --sign - "$f"
+            file "$f" | grep -q 'arm64e'
+          done
+          codesign --force --sign - "$D26/init"
+          ls -lh "$D26/"
+          (cd "$D26" && shasum -a 256 * | tee SHA256SUMS)
+
           python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
           import pathlib, shutil, subprocess, sys, tempfile
           hakios, oc, out, xnu_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
@@ -304,6 +418,7 @@ jobs:
             out-artifacts/gpu_check
             out-artifacts/gpu_render
             out-artifacts/root.img
+            out-artifacts/darwin26-arm64e/
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
             out-artifacts/SHA256SUMS
