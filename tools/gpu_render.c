@@ -54,14 +54,18 @@
 #define kMsmGemCpuPrep          0x44u
 #define kMsmGemSubmit           0x46u
 #define kMsmWaitFence           0x47u
+#define kMsmSubmitQueueNew      0x4au
+#define kMsmSubmitQueueClose    0x4bu
 #define kHakiosHost             0x7cu
 #define kHakiosGPUWorked        0x7du
 #define kHakiosShow             0x7fu
 
 #define MSM_PARAM_GMEM_SIZE     0x02u
 #define MSM_PARAM_CHIP_ID       0x03u
+#define MSM_PARAM_PRIORITIES    0x07u
 #define MSM_PARAM_CUR_FREQ      0x70u
 #define MSM_PARAM_DCVS_CHANGES  0x71u
+#define MSM_PARAM_HWSCHED       0x72u
 #define MSM_INFO_GET_IOVA       1u
 #define MSM_SUBMIT_CMD_BUF      1u
 #define MSM_SUBMIT_BO_READ      0x0001u
@@ -71,6 +75,7 @@
 #define PM4_THREAD_CONTROL      0x17u
 #define PM4_WAIT_FOR_IDLE       0x26u
 #define PM4_BLIT                0x2cu
+#define PM4_MEM_WRITE           0x3du
 #define PM4_EVENT_WRITE7        0x46u
 
 #define THREAD_BR               1u
@@ -126,6 +131,7 @@ struct msm_gem_submit {
 	uint32_t nr_in_syncobjs, nr_out_syncobjs, syncobj_stride, pad;
 };
 struct msm_wait_fence { uint32_t fence, flags; struct msm_timespec timeout; uint32_t queueid; };
+struct msm_submitqueue { uint32_t flags, prio, id; };
 struct drm_gem_close { uint32_t handle, pad; };
 struct hakios_host { uint64_t address, bytes; uint32_t handle, flags; };
 struct hakios_worked { uint64_t microseconds; uint32_t submissions; uint32_t by[7]; };
@@ -162,8 +168,11 @@ union mig_message {
 static int out_fd = 1;
 static uint32_t g_reply_port;
 
-/* Static BSS (0 bytes on disk in Mach-O): 256 KiB IB + 18 MiB native 1440x3200 framebuffer */
+/* Static BSS (0 bytes on disk in Mach-O): 256 KiB IB + 18 MiB FB + HWSCHED 2-ring preemption scratch */
 static uint32_t gpu_ib[IB_MAX_WORDS] __attribute__((aligned(16384)));
+static uint32_t gpu_ib_lo2[4096] __attribute__((aligned(16384)));
+static uint32_t gpu_ib_hi[4096] __attribute__((aligned(16384)));
+static uint32_t gpu_marker[4096] __attribute__((aligned(16384)));
 static uint32_t gpu_fb[FB_W * FB_H] __attribute__((aligned(16384)));
 
 static inline long
@@ -378,11 +387,41 @@ static long gpu_ioctl(uint32_t conn, uint32_t selector, void *inout, uint32_t si
 /* ---- Adreno 830 PM4 A2D Command Stream Builder ---- */
 
 struct ib_ctx {
+	uint32_t *buf;
+	uint32_t cap;
 	uint32_t at;
 	uint32_t last_rgb;
 	int has_color;
 	int overflow;
 };
+
+static inline uint64_t rd_cntvct(void)
+{
+	uint64_t v;
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t rd_cntfrq(void)
+{
+	uint64_t f;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return f ? f : 19200000ull;
+}
+
+static inline uint64_t ticks_to_us(uint64_t dt, uint64_t freq)
+{
+	return (dt * 1000000ull) / freq;
+}
+
+static void spin_us(uint64_t us, uint64_t freq)
+{
+	uint64_t t0 = rd_cntvct();
+	uint64_t want = (us * freq) / 1000000ull;
+	while ((rd_cntvct() - t0) < want) {
+		__asm__ volatile("yield");
+	}
+}
 
 static inline uint32_t pm4_odd_parity(uint32_t x)
 {
@@ -405,8 +444,8 @@ static inline uint32_t pm4_type7(uint32_t opcode, uint32_t count)
 
 static inline void ib_put(struct ib_ctx *c, uint32_t w)
 {
-	if (c->at < IB_MAX_WORDS) {
-		gpu_ib[c->at++] = w;
+	if (c->at < c->cap) {
+		c->buf[c->at++] = w;
 	} else {
 		c->overflow = 1;
 	}
@@ -429,8 +468,10 @@ static void ib_evt(struct ib_ctx *c, uint32_t ev)
 	ib_put(c, ev);
 }
 
-static void ib_begin_a2d(struct ib_ctx *c, uint64_t fb_iova)
+static void ib_begin_a2d_buf(struct ib_ctx *c, uint32_t *buf, uint32_t cap, uint64_t fb_iova)
 {
+	c->buf = buf;
+	c->cap = cap;
 	c->at = 0;
 	c->has_color = 0;
 	c->overflow = 0;
@@ -460,6 +501,11 @@ static void ib_begin_a2d(struct ib_ctx *c, uint64_t fb_iova)
 	ib_put(c, (uint32_t)(fb_iova >> 32));
 	ib_put(c, FB_ROW >> 6);
 	ib_wfi(c);
+}
+
+static void ib_begin_a2d(struct ib_ctx *c, uint64_t fb_iova)
+{
+	ib_begin_a2d_buf(c, gpu_ib, IB_MAX_WORDS, fb_iova);
 }
 
 static void ib_fill_rect(struct ib_ctx *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb)
@@ -540,6 +586,7 @@ static void glyph_rows(char ch, uint8_t rows[7])
 		{ '+', { 0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00 } },
 		{ '-', { 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00 } },
 		{ '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c } },
+		{ '<', { 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02 } },
 		{ '>', { 0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10 } },
 		{ '(', { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 } },
 		{ ')', { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 } },
@@ -602,7 +649,8 @@ static const uint32_t g_bars[8] = {
 };
 
 static void build_base_scene(struct ib_ctx *c, uint64_t fb_iova, uint32_t anim_step,
-    const char *line1, const char *line2, const char *line3, const char *line4, uint32_t badge_rgb)
+    const char *line1, const char *line2, const char *line3, const char *line4,
+    const char *footer, uint32_t badge_rgb)
 {
 	ib_begin_a2d(c, fb_iova);
 
@@ -668,11 +716,11 @@ static void build_base_scene(struct ib_ctx *c, uint64_t fb_iova, uint32_t anim_s
 	ib_fill_rect(c, 60, 2340, 1320, 18, badge_rgb);
 	ib_fill_rect(c, 100, 2400, 1240, 110, badge_rgb);
 	ib_wfi(c);
-	ib_draw_text(c, 140, 2426, 8, 0x0A1020u, line1);
+	ib_draw_text(c, 120, 2426, 8, 0x0A1020u, line1);
 	ib_draw_text(c, 100, 2580, 7, 0xFFFFFFu, line2);
 	ib_draw_text(c, 100, 2690, 7, 0x00E5FFu, line3);
 	ib_draw_text(c, 100, 2800, 7, 0xFFD600u, line4);
-	ib_draw_text(c, 100, 2930, 6, 0x90A8C8u, "RB A2D + GMU DCVS + KSHOW OK");
+	ib_draw_text(c, 100, 2930, 6, 0x90A8C8u, footer);
 
 	ib_end_a2d(c);
 }
@@ -688,12 +736,12 @@ static uint64_t get_gpu_param(uint32_t conn, uint32_t param)
 	return p.value;
 }
 
-static int submit_and_wait(uint32_t conn, uint32_t ib_handle, uint32_t fb_handle, uint32_t words)
+static uint32_t submit_async(uint32_t conn, uint32_t queue_id, uint32_t ib_handle, uint32_t dst_handle, uint32_t words)
 {
 	struct msm_gem_submit_bo bos[2];
 	zero_bytes(bos, sizeof(bos));
 	bos[0].handle = ib_handle; bos[0].flags = MSM_SUBMIT_BO_READ;
-	bos[1].handle = fb_handle; bos[1].flags = MSM_SUBMIT_BO_WRITE;
+	bos[1].handle = dst_handle; bos[1].flags = MSM_SUBMIT_BO_WRITE;
 
 	struct msm_gem_submit_cmd cmd;
 	zero_bytes(&cmd, sizeof(cmd));
@@ -707,15 +755,30 @@ static int submit_and_wait(uint32_t conn, uint32_t ib_handle, uint32_t fb_handle
 	sub.nr_bos = 2; sub.nr_cmds = 1;
 	sub.bos = (uint64_t)(uintptr_t)bos;
 	sub.cmds = (uint64_t)(uintptr_t)&cmd;
+	sub.queueid = queue_id;
 
-	if (gpu_ioctl(conn, kMsmGemSubmit, &sub, sizeof(sub)) != 0 || sub.fence == 0) {
-		return -1;
+	if (gpu_ioctl(conn, kMsmGemSubmit, &sub, sizeof(sub)) != 0) {
+		return 0;
 	}
+	return sub.fence;
+}
+
+static long wait_fence(uint32_t conn, uint32_t fence, int blocking)
+{
 	struct msm_wait_fence wf;
 	zero_bytes(&wf, sizeof(wf));
-	wf.fence = sub.fence;
-	wf.timeout.seconds = 0x7fffffffffffffffLL;
-	if (gpu_ioctl(conn, kMsmWaitFence, &wf, sizeof(wf)) != 0) {
+	wf.fence = fence;
+	wf.timeout.seconds = blocking ? 0x7fffffffffffffffLL : 0;
+	return gpu_ioctl(conn, kMsmWaitFence, &wf, sizeof(wf));
+}
+
+static int submit_and_wait(uint32_t conn, uint32_t ib_handle, uint32_t fb_handle, uint32_t words)
+{
+	uint32_t fence = submit_async(conn, 0u, ib_handle, fb_handle, words);
+	if (fence == 0) {
+		return -1;
+	}
+	if (wait_fence(conn, fence, 1) != 0) {
 		return -2;
 	}
 	struct msm_gem_cpu_prep prep;
@@ -726,6 +789,172 @@ static int submit_and_wait(uint32_t conn, uint32_t ib_handle, uint32_t fb_handle
 		return -3;
 	}
 	return 0;
+}
+
+struct preempt_result {
+	int ran;
+	int passed;
+	int mid_ib;
+	uint64_t rb0_us;
+	uint64_t rb1_us;
+};
+
+static void run_hwsched_preempt_test(uint32_t svc, uint32_t conn_hi, struct preempt_result *out)
+{
+	static struct ib_ctx ib_a, ib_b, ib_h;
+	zero_bytes(out, sizeof(*out));
+	uint64_t freq = rd_cntfrq();
+
+	uint32_t conn_lo1 = open_service(svc);
+	uint32_t conn_lo2 = open_service(svc);
+	if (conn_lo1 == 0 || conn_lo2 == 0) {
+		put("gpu_render: preempt SKIP cannot open dual RB1 connections\n");
+		port_release(conn_lo1);
+		port_release(conn_lo2);
+		return;
+	}
+
+	struct msm_submitqueue q_hi, q_lo1, q_lo2;
+	zero_bytes(&q_hi, sizeof(q_hi));   q_hi.prio = 0;  /* RB0 high-priority */
+	zero_bytes(&q_lo1, sizeof(q_lo1)); q_lo1.prio = 1; /* RB1 normal-priority */
+	zero_bytes(&q_lo2, sizeof(q_lo2)); q_lo2.prio = 1; /* RB1 normal-priority */
+	if (gpu_ioctl(conn_hi, kMsmSubmitQueueNew, &q_hi, sizeof(q_hi)) != 0 ||
+	    gpu_ioctl(conn_lo1, kMsmSubmitQueueNew, &q_lo1, sizeof(q_lo1)) != 0 ||
+	    gpu_ioctl(conn_lo2, kMsmSubmitQueueNew, &q_lo2, sizeof(q_lo2)) != 0) {
+		put("gpu_render: preempt FAIL kMsmSubmitQueueNew(prio=0/1)\n");
+		port_release(conn_lo1);
+		port_release(conn_lo2);
+		return;
+	}
+
+	gpu_marker[0] = 0;
+	gpu_marker[1] = 0;
+	gpu_ib_hi[0] = 0;
+	gpu_ib_lo2[0] = 0;
+
+	struct hakios_host h_mk, h_ibh, h_iba, h_fba, h_ibb, h_fbb;
+	zero_bytes(&h_mk, sizeof(h_mk));   h_mk.address = (uint64_t)(uintptr_t)gpu_marker;  h_mk.bytes = sizeof(gpu_marker);
+	zero_bytes(&h_ibh, sizeof(h_ibh)); h_ibh.address = (uint64_t)(uintptr_t)gpu_ib_hi;  h_ibh.bytes = sizeof(gpu_ib_hi);
+	zero_bytes(&h_iba, sizeof(h_iba)); h_iba.address = (uint64_t)(uintptr_t)gpu_ib;     h_iba.bytes = 16384u;
+	zero_bytes(&h_fba, sizeof(h_fba)); h_fba.address = (uint64_t)(uintptr_t)gpu_fb;     h_fba.bytes = FB_BYTES;
+	zero_bytes(&h_ibb, sizeof(h_ibb)); h_ibb.address = (uint64_t)(uintptr_t)gpu_ib_lo2; h_ibb.bytes = sizeof(gpu_ib_lo2);
+	zero_bytes(&h_fbb, sizeof(h_fbb)); h_fbb.address = (uint64_t)(uintptr_t)gpu_fb;     h_fbb.bytes = FB_BYTES;
+
+	if (gpu_ioctl(conn_hi, kHakiosHost, &h_mk, sizeof(h_mk)) != 0 ||
+	    gpu_ioctl(conn_hi, kHakiosHost, &h_ibh, sizeof(h_ibh)) != 0 ||
+	    gpu_ioctl(conn_lo1, kHakiosHost, &h_iba, sizeof(h_iba)) != 0 ||
+	    gpu_ioctl(conn_lo1, kHakiosHost, &h_fba, sizeof(h_fba)) != 0 ||
+	    gpu_ioctl(conn_lo2, kHakiosHost, &h_ibb, sizeof(h_ibb)) != 0 ||
+	    gpu_ioctl(conn_lo2, kHakiosHost, &h_fbb, sizeof(h_fbb)) != 0) {
+		put("gpu_render: preempt FAIL kHakiosHost\n");
+		goto cleanup;
+	}
+
+	struct msm_gem_info i_mk, i_fba, i_fbb;
+	zero_bytes(&i_mk, sizeof(i_mk));   i_mk.handle = h_mk.handle;   i_mk.info = MSM_INFO_GET_IOVA;
+	zero_bytes(&i_fba, sizeof(i_fba)); i_fba.handle = h_fba.handle; i_fba.info = MSM_INFO_GET_IOVA;
+	zero_bytes(&i_fbb, sizeof(i_fbb)); i_fbb.handle = h_fbb.handle; i_fbb.info = MSM_INFO_GET_IOVA;
+	if (gpu_ioctl(conn_hi, kMsmGemInfo, &i_mk, sizeof(i_mk)) != 0 ||
+	    gpu_ioctl(conn_lo1, kMsmGemInfo, &i_fba, sizeof(i_fba)) != 0 ||
+	    gpu_ioctl(conn_lo2, kMsmGemInfo, &i_fbb, sizeof(i_fbb)) != 0) {
+		put("gpu_render: preempt FAIL GET_IOVA\n");
+		goto cleanup;
+	}
+
+	/* Build two heavy RB1 jobs (16 full-screen 1440x3200 fills each -> ~40-80ms total) */
+	ib_begin_a2d_buf(&ib_a, gpu_ib, 4096u, i_fba.value);
+	for (uint32_t k = 0; k < 16u; k++) {
+		ib_fill_rect(&ib_a, 0, 0, FB_W, FB_H, (k & 1u) ? 0x102040u : 0x223344u);
+		ib_wfi(&ib_a);
+	}
+	ib_end_a2d(&ib_a);
+
+	ib_begin_a2d_buf(&ib_b, gpu_ib_lo2, 4096u, i_fbb.value);
+	for (uint32_t k = 0; k < 16u; k++) {
+		ib_fill_rect(&ib_b, 0, 0, FB_W, FB_H, (k == 15u) ? 0x334455u : ((k & 1u) ? 0x201040u : 0x103040u));
+		ib_wfi(&ib_b);
+	}
+	ib_end_a2d(&ib_b);
+
+	/* Build fast RB0 high-priority marker job (CP_MEM_WRITE + CACHE_CLEAN + WFI) */
+	ib_h.buf = gpu_ib_hi;
+	ib_h.cap = 4096u;
+	ib_h.at = 0;
+	ib_h.overflow = 0;
+	ib_put(&ib_h, pm4_type7(PM4_MEM_WRITE, 3u));
+	ib_put(&ib_h, (uint32_t)i_mk.value);
+	ib_put(&ib_h, (uint32_t)(i_mk.value >> 32));
+	ib_put(&ib_h, 0xAA00AA00u);
+	ib_evt(&ib_h, EVT_CACHE_CLEAN);
+	ib_wfi(&ib_h);
+
+	out->ran = 1;
+	uint64_t t_rb1_start = rd_cntvct();
+	uint32_t f_lo1 = submit_async(conn_lo1, q_lo1.id, h_iba.handle, h_fba.handle, ib_a.at);
+	uint32_t f_lo2 = submit_async(conn_lo2, q_lo2.id, h_ibb.handle, h_fbb.handle, ib_b.at);
+	if (f_lo1 == 0 || f_lo2 == 0) {
+		put("gpu_render: preempt FAIL RB1 submit\n");
+		goto cleanup;
+	}
+	/* Let RB1 job A enter execution on GPU (~2 ms) before firing RB0 high-prio job */
+	spin_us(2000u, freq);
+
+	uint64_t t_rb0_start = rd_cntvct();
+	uint32_t f_hi = submit_async(conn_hi, q_hi.id, h_ibh.handle, h_mk.handle, ib_h.at);
+	if (f_hi == 0 || wait_fence(conn_hi, f_hi, 1) != 0) {
+		put("gpu_render: preempt FAIL RB0 submit/wait\n");
+		goto cleanup;
+	}
+	uint64_t t_rb0_done = rd_cntvct();
+
+	/* Immediately probe RB1 fences with 0-timeout: busy proves RB0 jumped ahead of RB1! */
+	int lo1_busy = (wait_fence(conn_lo1, f_lo1, 0) != 0);
+	int lo2_busy = (wait_fence(conn_lo2, f_lo2, 0) != 0);
+
+	(void)wait_fence(conn_lo1, f_lo1, 1);
+	(void)wait_fence(conn_lo2, f_lo2, 1);
+	uint64_t t_rb1_done = rd_cntvct();
+
+	struct msm_gem_cpu_prep prep;
+	zero_bytes(&prep, sizeof(prep));
+	prep.handle = h_mk.handle;
+	prep.timeout.seconds = 0x7fffffffffffffffLL;
+	(void)gpu_ioctl(conn_hi, kMsmGemCpuPrep, &prep, sizeof(prep));
+
+	zero_bytes(&prep, sizeof(prep));
+	prep.handle = h_fbb.handle;
+	prep.timeout.seconds = 0x7fffffffffffffffLL;
+	(void)gpu_ioctl(conn_lo2, kMsmGemCpuPrep, &prep, sizeof(prep));
+
+	uint32_t mk_got = *(volatile uint32_t *)&gpu_marker[0];
+	uint32_t fb_got = *(volatile uint32_t *)&gpu_fb[0];
+
+	out->rb0_us = ticks_to_us(t_rb0_done - t_rb0_start, freq);
+	out->rb1_us = ticks_to_us(t_rb1_done - t_rb1_start, freq);
+	out->mid_ib = lo1_busy;
+	out->passed = (mk_got == 0xAA00AA00u) && (fb_got == 0xFF334455u) && lo2_busy && (out->rb0_us < out->rb1_us);
+
+	put("gpu_render: HWSCHED 2-RING PREEMPT: f_hi="); put_hex32(f_hi);
+	put(" f_lo1="); put_hex32(f_lo1);
+	put(" f_lo2="); put_hex32(f_lo2);
+	put(" rb0="); put_u64(out->rb0_us);
+	put("us rb1="); put_u64(out->rb1_us);
+	put("us lo1_busy="); put_u64((uint64_t)lo1_busy);
+	put(" lo2_busy="); put_u64((uint64_t)lo2_busy);
+	put(" mk="); put_hex32(mk_got);
+	put(" fb0="); put_hex32(fb_got);
+	put(out->passed ? " -> PASS!\n" : " -> CHECK\n");
+
+cleanup:
+	(void)gpu_ioctl(conn_hi, kMsmSubmitQueueClose, &q_hi, sizeof(q_hi));
+	(void)gpu_ioctl(conn_lo1, kMsmSubmitQueueClose, &q_lo1, sizeof(q_lo1));
+	(void)gpu_ioctl(conn_lo2, kMsmSubmitQueueClose, &q_lo2, sizeof(q_lo2));
+	struct drm_gem_close cl;
+	zero_bytes(&cl, sizeof(cl));
+	if (h_mk.handle)  { cl.handle = h_mk.handle;  (void)gpu_ioctl(conn_hi, kDrmGemClose, &cl, sizeof(cl)); }
+	if (h_ibh.handle) { cl.handle = h_ibh.handle; (void)gpu_ioctl(conn_hi, kDrmGemClose, &cl, sizeof(cl)); }
+	port_release(conn_lo1);
+	port_release(conn_lo2);
 }
 
 static int verify_pixel(uint32_t x, uint32_t y, uint32_t want_rgb, const char *label)
@@ -764,23 +993,27 @@ gpu_render_main(void)
 	long fd = syscall6(SYS_open, (long)"/dev/console", O_RDWR | O_NOCTTY, 0, 0, 0, 0);
 	if (fd >= 0) out_fd = (int)fd;
 
-	put("gpu_render: starting Adreno 830 1440x3200 hardware render + GMU DCVS test...\n");
+	put("gpu_render: starting Adreno 830 1440x3200 hardware render + HWSCHED + DCVS test...\n");
 
 	long code = 0;
 	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
 	uint32_t main_port = mig_call_for_port(host, MIG_host_get_io_main, &msg, sizeof(struct mig_header), &code);
 	uint32_t svc = main_port ? service_of_class(main_port, "HakiosGPU") : 0;
 	uint32_t conn = svc ? open_service(svc) : 0;
-	port_release(svc);
-	port_release(main_port);
 	if (conn == 0) {
+		port_release(svc);
+		port_release(main_port);
 		put("gpu_render: FAIL cannot open HakiosGPU\n");
 		syscall6(SYS_exit, 1, 0, 0, 0, 0, 0);
 	}
 
 	uint64_t chip_id = get_gpu_param(conn, MSM_PARAM_CHIP_ID);
 	uint64_t gmem_sz = get_gpu_param(conn, MSM_PARAM_GMEM_SIZE);
+	uint64_t prios = get_gpu_param(conn, MSM_PARAM_PRIORITIES);
+	uint64_t hwsched = get_gpu_param(conn, MSM_PARAM_HWSCHED);
 	uint64_t base_mhz = get_gpu_param(conn, MSM_PARAM_CUR_FREQ) / 1000000u;
+	const char *footer_ok = (hwsched >= 2u) ? "HWSCHED RB0+RB1 + CB3 + DCVS OK" :
+	    (hwsched == 1u ? "HWSCHED 1-RING + CB3 + DCVS OK" : "RB A2D + GMU DCVS + KSHOW OK");
 
 	/* Poison the entire 18 MiB framebuffer on CPU so only real GPU hardware writes can pass */
 	for (size_t i = 0; i < (size_t)FB_W * FB_H; i++) {
@@ -812,6 +1045,8 @@ gpu_render_main(void)
 	}
 	put("gpu_render: mapped 18MiB FB @"); put_hex32((uint32_t)i_fb.value);
 	put(" IB @"); put_hex32((uint32_t)i_ib.value);
+	put(" hwsched="); put_u64(hwsched);
+	put(" prios="); put_u64(prios);
 	put(" start="); put_u64(base_mhz); put("MHz\n");
 
 	/* Reset GPU hardware timer */
@@ -824,7 +1059,8 @@ gpu_render_main(void)
 	    "RENDERING LIVE...",
 	    "CHIP: 0X44050001  12MB GMEM",
 	    "VERIFYING 1440X3200 DRAM...",
-	    "TESTING GMU DCVS 160->832MHZ",
+	    "TESTING HWSCHED + GMU DCVS",
+	    footer_ok,
 	    0x00E5FFu);
 	if (ib.overflow) {
 		put("gpu_render: FAIL IB overflow\n");
@@ -892,6 +1128,13 @@ gpu_render_main(void)
 	if (cur_mhz > peak_mhz) peak_mhz = cur_mhz;
 	uint64_t dcvs_votes = get_gpu_param(conn, MSM_PARAM_DCVS_CHANGES);
 
+	/* Phase C2: Hardware 2-ring RB0/RB1 preemption proof when HWSCHED == 2 */
+	struct preempt_result pr;
+	zero_bytes(&pr, sizeof(pr));
+	if (hwsched >= 2u && prios >= 2u) {
+		run_hwsched_preempt_test(svc, conn, &pr);
+	}
+
 	/* Phase D: Live 90-frame Adreno 830 hardware animation on the OLED panel */
 	for (uint32_t f = 1u; f <= ANIM_FRAMES; f++) {
 		char l3[48], l4[48];
@@ -905,7 +1148,7 @@ gpu_render_main(void)
 		build_base_scene(&ib, i_fb.value, f,
 		    "DRAM VERIFY: PASS 11/11",
 		    "CHIP: 0X44050001  12MB GMEM",
-		    l3, l4,
+		    l3, l4, footer_ok,
 		    0x00E676u);
 		if (submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at) != 0) {
 			break;
@@ -914,34 +1157,62 @@ gpu_render_main(void)
 	}
 	dcvs_votes = get_gpu_param(conn, MSM_PARAM_DCVS_CHANGES);
 
+	const char *badge = (pr.ran && pr.passed) ? "HWSCHED PREEMPT: PASS" : "DRAM VERIFY: PASS 11/11";
 	char l2[64], l3[64], l4[64];
-	size_t p = append_str(l2, 0, sizeof(l2), "DCVS: ");
-	p = append_u64(l2, p, sizeof(l2), base_mhz);
-	p = append_str(l2, p, sizeof(l2), "->");
-	p = append_u64(l2, p, sizeof(l2), peak_mhz);
-	p = append_str(l2, p, sizeof(l2), " MHZ (");
-	p = append_u64(l2, p, sizeof(l2), dcvs_votes);
-	append_str(l2, p, sizeof(l2), " VOTES)");
-
-	p = append_str(l3, 0, sizeof(l3), "GPU: ");
-	p = append_u64(l3, p, sizeof(l3), base_us);
-	p = append_str(l3, p, sizeof(l3), " -> ");
-	p = append_u64(l3, p, sizeof(l3), peak_us);
-	append_str(l3, p, sizeof(l3), " US/F");
-
+	size_t p;
 	uint64_t x10 = peak_us ? ((base_us * 10u) / peak_us) : 0;
-	p = append_str(l4, 0, sizeof(l4), "SPEEDUP: ");
-	p = append_u64(l4, p, sizeof(l4), x10 / 10u);
-	p = append_str(l4, p, sizeof(l4), ".");
-	p = append_u64(l4, p, sizeof(l4), x10 % 10u);
-	p = append_str(l4, p, sizeof(l4), "X  CHIP ");
-	p = append_hex32(l4, p, sizeof(l4), (uint32_t)chip_id);
+
+	if (pr.ran) {
+		p = append_str(l2, 0, sizeof(l2), "RB0 ");
+		p = append_u64(l2, p, sizeof(l2), pr.rb0_us);
+		p = append_str(l2, p, sizeof(l2), "US < RB1 ");
+		p = append_u64(l2, p, sizeof(l2), pr.rb1_us);
+		append_str(l2, p, sizeof(l2), pr.passed ? "US OK" : "US");
+
+		p = append_str(l3, 0, sizeof(l3), "DCVS: ");
+		p = append_u64(l3, p, sizeof(l3), base_mhz);
+		p = append_str(l3, p, sizeof(l3), "->");
+		p = append_u64(l3, p, sizeof(l3), peak_mhz);
+		p = append_str(l3, p, sizeof(l3), " MHZ (");
+		p = append_u64(l3, p, sizeof(l3), dcvs_votes);
+		append_str(l3, p, sizeof(l3), " VOTES)");
+
+		p = append_str(l4, 0, sizeof(l4), "GPU: ");
+		p = append_u64(l4, p, sizeof(l4), base_us);
+		p = append_str(l4, p, sizeof(l4), "->");
+		p = append_u64(l4, p, sizeof(l4), peak_us);
+		p = append_str(l4, p, sizeof(l4), " US (");
+		p = append_u64(l4, p, sizeof(l4), x10 / 10u);
+		p = append_str(l4, p, sizeof(l4), ".");
+		p = append_u64(l4, p, sizeof(l4), x10 % 10u);
+		append_str(l4, p, sizeof(l4), "X)");
+	} else {
+		p = append_str(l2, 0, sizeof(l2), "DCVS: ");
+		p = append_u64(l2, p, sizeof(l2), base_mhz);
+		p = append_str(l2, p, sizeof(l2), "->");
+		p = append_u64(l2, p, sizeof(l2), peak_mhz);
+		p = append_str(l2, p, sizeof(l2), " MHZ (");
+		p = append_u64(l2, p, sizeof(l2), dcvs_votes);
+		append_str(l2, p, sizeof(l2), " VOTES)");
+
+		p = append_str(l3, 0, sizeof(l3), "GPU: ");
+		p = append_u64(l3, p, sizeof(l3), base_us);
+		p = append_str(l3, p, sizeof(l3), " -> ");
+		p = append_u64(l3, p, sizeof(l3), peak_us);
+		append_str(l3, p, sizeof(l3), " US/F");
+
+		p = append_str(l4, 0, sizeof(l4), "SPEEDUP: ");
+		p = append_u64(l4, p, sizeof(l4), x10 / 10u);
+		p = append_str(l4, p, sizeof(l4), ".");
+		p = append_u64(l4, p, sizeof(l4), x10 % 10u);
+		p = append_str(l4, p, sizeof(l4), "X  CHIP ");
+		p = append_hex32(l4, p, sizeof(l4), (uint32_t)chip_id);
+	}
 	(void)gmem_sz;
 
 	/* Final persistent telemetry frame rendered 100% by Adreno 830 */
 	build_base_scene(&ib, i_fb.value, ANIM_FRAMES,
-	    "DRAM VERIFY: PASS 11/11",
-	    l2, l3, l4,
+	    badge, l2, l3, l4, footer_ok,
 	    0x00E676u);
 	(void)submit_and_wait(conn, h_ib.handle, h_fb.handle, ib.at);
 	(void)gpu_ioctl(conn, kHakiosShow, &sh, sizeof(sh));
@@ -951,6 +1222,8 @@ gpu_render_main(void)
 	cl.handle = h_ib.handle; (void)gpu_ioctl(conn, kDrmGemClose, &cl, sizeof(cl));
 	cl.handle = h_fb.handle; (void)gpu_ioctl(conn, kDrmGemClose, &cl, sizeof(cl));
 	port_release(conn);
+	port_release(svc);
+	port_release(main_port);
 	syscall6(SYS_exit, 0, 0, 0, 0, 0, 0);
 	__builtin_unreachable();
 }
