@@ -2640,3 +2640,30 @@ dmesg 逐字：
   - 修复 `SE_GENI_{TX,RX}_PACKING_CFG0/1`（`0x0007b8ee/0x000fbeee → 0x0004380e/0x000c3e0e`）后，`QUP2 SE6`（`GENI_FW_REVISION_RO 0x206`, `QUP HW 0x40000000`, `io_macro=0x31c`）全部 4 组配置均通过 **`bt-uart: loopback: 5 of 5 bytes back, the same`**，`lines CTS 0 RFR 0 TX 1 RX 1`；
   - `EDL_PATCH_GETVER` 与 `HCI_Reset` 尚无回包，`quiesce` 干净下电并恢复全部投票与引脚，`46.1 °C` 进 `#`。
 - **Android 实时取证**：`persist.vendor.qcom.bluetooth.soc = ganges`、`/proc/1944/fd -> /dev/ttyHS0 (898000.qcom,qup_uart)`、PCIe ID `0x110e` (`peach_v2`)、固件 `brhbtfw20.{tlv,mbn}`；`dmesg` 显示 `PDC Init table configured` 与 `BTON: WLAN ON Asserting BT_EN to high`（55 ms 低 / 58 ms 高），为下一步攻克 `Peach v2` H4 回包锁定方向。
+
+
+## H-140 真机验收 Phase 6 `FastConnect 7900 / WCN7861 (Peach v2 / Brahma / ganges)` 全套硬件上电（AOSS QMP `wlan_pdc` + SMPS HPM + `PMK8550 GPIO3` 32.768 kHz `sleep_clk` + `gpio18/19 func 1`）与 PERI 唤醒 + `GET_VERSION` + `ARBITRATE` 握手一次通过（2026-12-06）
+
+- **迭代与定位过程（`patches/kernel-0032..0034`）**：
+  1. `patches/kernel-0032`（`haotian-phase6-bt-peri-log.img`, `IMG_2982.JPG`/`IMG_2983.JPG`）：切换 `PM8550VE_F GPIO3 (0x58a)` 至 `VIN-1`、增加 WCN7861 PERI 协议探测（`bt_peri=1`：`0xFD → 0xFC` + `0x31/0x34` `GET_VERSION`/`ARBITRATE`），实测 `sw-ctrl` 2.26 ms 拉高、自环 5/5 一致，但 PERI 仍静默。
+  2. `patches/kernel-0033`（`haotian-phase6-bt-peri-v2.img`, `IMG_2985..2987.JPG`）：新增 SM8750 AOSS QMP（`0x0c300000` + IPCC `0x00406000`）4 条 `wlan_pdc (s5f)` 初始化消息、8 路 RPMh SMPS 切 `mode=7 (HPM)`、`BT_EN` 冷态 150 ms 放电/150 ms 稳定延时与 UART 引脚上下拉配置；实测 **`aoss_qmp magic=0x4d41494c ver=1`** 在 **1.0 ms** 内全部送通 4/4 条 `wlan_pdc (s5f)`，说明 AOSS 与 HPM 电源全通，但 `IOS 0x1` 下 PERI 仍静默。
+  3. **根因定案（`patches/kernel-0034`）**：对照同芯片 SM8750 实机配置确认 WCN7861 (`Peach v2`) 依赖外部 32.768 kHz `alt_sleep_clk`（`PMK8550 GPIO3`, SPMI `SID 0, PPID 0x0ba`, ch601 `owner=0`），而 UEFI 遗留该脚为关闭态（`00/00/04/00/80`），导致芯片上电首次进入 AON 休眠即卡死；同时将 `TLMM gpio18 (wcn_sw_ctrl)` 与 `gpio19 (wcn_sw)` 切至 `func 1` 并为 `BT_EN` 配置 `DIG_PULL_CTL=5`。
+- **最终验收镜像**：`haotian-phase6-bt-peri-v3.img`（`sha256: 9693c5fd68d5df7d0551aefbbb426fcb2f932fa3716aad1285b4c1559bf1f808`，`patches/kernel-0034`，commit `3bdc0d1`，CI run `47751136992`，`bt=1 bt_peri=1`）
+- **实拍素材**：用户真机实拍照片 `IMG_2988.JPG`、`IMG_2989.JPG`
+- **实拍日志逐字（`IMG_2988.JPG` / `IMG_2989.JPG`）**：
+  - **`[ 27.424041]: bt-uart: sleep_clk(0x0ba) ch=601 owner=0 type=0x10/0x12 before=00/00/04/00/80 after=01/00/05/02/80`**
+  - **`[ 27.424081]: bt-uart: wcn_sw pins g18=0x1->0x5 g19=0x1->0x5`**
+  - **`[ 27.424171]: bt-uart: aoss_qmp magic=0x4d41494c ver=1 mbox_off=0x128 mbox_sz=0x2d8`**
+  - **`[ 27.425089]: bt-uart: aoss_qmp sent 4/4 wlan_pdc (s5f) msgs ok`**
+  - `[ 27.583535]: bt-uart: BT_EN high` → `[ 27.585793]: bt-uart: sw-ctrl high after wait`（`2.26 ms`）
+  - `[ 27.736926]: bt-uart: UART 115200 8N1, CTS/RTS, sampling 16 divider 4, RX started`
+  - **`[ 27.738830]: bt-uart: PERI wake rx byte 0xfc (attempt 1)`**（**1.9 ms 首次即应答，硬件 CTS/RTS 开启**）
+  - **`[ 27.743410]: bt-uart: PERI getver rx +0: 34 00 ff 15 f0 01 01 f0 ff 00 05 00 21 00 00 00`**
+  - **`[ 27.743413]: bt-uart: PERI getver rx +16: 50 6d 00 02 00 02 21 40 ff`**
+  - **`[ 27.743415]: bt-uart: WCN7861 PERI GET_VERSION PASSED! status=0 ssid=0 product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200`**
+  - **`[ 27.745433]: bt-uart: PERI arbitrate rx +0: 34 00 ff 08 f0 01 01 f0 ff 00 08 00`**
+  - **`[ 27.745435]: bt-uart: WCN7861 PERI ARBITRATE status=0 (0=needs_fw, 0x17=patched)`**
+  - **`[ 27.745455]: bt-uart: peri answered: M_IRQ 0 S_IRQ 0 TX FIFO 0 RX FIFO 0 status 0x41000 IOS 0x1`**
+  - 随后干净 `quiesce`（`BT_EN low`、GCC/RF/8 路 RPMh 全部恢复），并发 Phase 1–3 全栈（8 核 SMP、按键、PMK8550 RTC、SCMI 4.0、TSENS `39.9 °C`、DCS 背光、Synaptics S3910P `125 Hz`）零故障进入 `#` Shell（`uptime 5 s`）。
+- **结论**：小米 15 Pro 上 Qualcomm FastConnect 7900 / WCN7861（`Peach v2 / Brahma v2 / ganges`）的**物理链路、时钟、供电、AOSS PDC 与冷启动 PERI 通信协议在 XNU 下已 100% 闭环打通**，真机实证 SoC 标识 **`product=0x21, patch=0x6d50, rom=0x200, soc_id=0x40210200`**、`ARBITRATE status=0 (needs_fw)`。下一步仅剩经已打通的 PERI 通道顺序装载固件（`brhperifw20.tlv` / `brhperinv20.bin` / `tmel_peach_20.elf`）→ 发送 `ACTIVATE BT` → 装载 `brhbtfw20.tlv` / `brhbtnv20.bin` → 接入 `BoardBluetooth`（`bt=2`）。
+

@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 31 补丁、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-06 ｜ 基线：`hakios-xnu-kernel@d07af09` + 34 补丁、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -42,7 +42,7 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（31 内核 + 7 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132/H-134/H-137/H-139）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–6 已验证补丁（`kernel-0001..0031`、`opencore-0001..0007`） |
+| 顺序补丁栈（34 内核 + 7 引导） | **已编译（主机全套单测 + XNU 实编通过，H-113/H-128/H-132/H-134/H-137/H-139/H-140）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–6 已验证补丁（`kernel-0001..0034`、`opencore-0001..0007`） |
 | GitHub Actions `check.yml` + `kernel-macos.yml`（含 CI 内置 QEMU PID 1 门禁） | 已编译 | 自动打齐全部补丁，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `root.img` |
 | 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
 
@@ -76,15 +76,15 @@
 | **UFS 4.0 存储（只读唤醒与 GPT 分区识别）** | **已完成验收（H-129..H-132）** | `ufshc@0x1d84000` (`VER=0x400, HW=0x60010000`, `apps-smmu` SID `0x60` CB0 `M=0`)：经 RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` (`7.89 ms`) + `fDeviceInit` 从 ABL `UFS-PowerDown` 唤醒，`< 4 GiB` DMA (`0xBC000000`) 只读实测 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`（`128,635,904 × 4096 B` = 490 GiB）** 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
 | GPU (**Adreno 830**, Gen8) | **Steps 1–12 内核闭环已完成验收（H-119..H-128）** | `patches/kernel-0009..0016` 真机实测：CX GDSC `132 µs` → CB2 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` `359 µs` GX 唤醒 → CB0 (`scm_ap=0`) + `CP_INIT` (`133 µs`) + `CP_MEM_WRITE 0x600dc0de` (`8 µs`) → **PAS 13 本机 `gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400`, `38.0–39.2 °C`)** 并发全栈进 `#` |
-| 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / 无线 (`FastConnect 7900 / Peach v2`) | **线性马达 (`CS40L26A-A1`) 已完成验收（H-134..H-137）；双功放探测已通过（H-133）；蓝牙 H4 供电/UART 自环已通过（H-138..H-139，HCI 回包推进中）** | `patches/kernel-0028..0031`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音振动验收；蓝牙实证芯片为 `Peach v2 / ganges (0x110e, brhbtfw20)` 走 `QUP2 SE6 (uart@898000)`，修复上游 GENI 打包 Bug 后 4 组自环 5/5 一致且 `sw-ctrl` 2.2 ms 拉高 |
+| 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / 无线 (`FastConnect 7900 / WCN7861`) | **线性马达 (`CS40L26A-A1`) 已完成验收（H-134..H-137）；双功放探测已通过（H-133）；蓝牙 WCN7861 上电与 PERI 握手/芯片识别已完成验收（H-138..H-140）** | `patches/kernel-0028..0034`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音振动验收；蓝牙实证 `PMK8550 GPIO3 (0x0ba)` 32.768 kHz `sleep_clk` + `gpio18/19 func 1` + AOSS QMP `4/4 wlan_pdc (s5f)` + 8 路 HPM + `QUP2 SE6` 一次通过 **`PERI wake 0xFC (1.9 ms)`**、**`GET_VERSION (product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200)`** 与 **`ARBITRATE status=0 (needs_fw)`** |
 | ARM64e 原生 PAC & iOS 26 桌面用户态 | 存在阻塞（Phase 7） | 需移植 `dada` `HAS_STD_PAC` 并配合自备 IPSW（不阻塞 Phase 1–6 内核与驱动真机研发） |
 
 ---
 
 ## 4. 下一步操作清单（立即可执行）
 
-1. **Phase 6 — `FastConnect 7900 / Peach v2 (ganges)` 蓝牙 H4 回包与 PCIe Wi-Fi**：
-   - 继续攻克 `Peach v2 (ganges)` 在 `uart@898000` 的 H4 回包（验证 `WLAN_EN gpio16` + `55 ms BT_EN` 时序与 AOP `wlan_pdc` `s5f` 初始化）；随后推进 `pcie@1c00000` 只读探测与双 `CS35L43` 音频通路。
+1. **Phase 6 — `FastConnect 7900 / WCN7861 (Peach v2)` 蓝牙固件加载 (`bt=2` → `BoardBluetooth`) 与 PCIe Wi-Fi**：
+   - 在已打通的 PERI 通道上实现 `brhperifw20.tlv` / `brhperinv20.bin` / `tmel_peach_20.elf` → `ACTIVATE BT` → `brhbtfw20.tlv` / `brhbtnv20.bin` 下载并接入 `bt_host` / `BoardBluetooth`；随后推进 `pcie@1c00000` 只读探测与双 `CS35L43` 音频通路。
 2. **Phase 4 扩展（可选，纯只读）— 原生块设备只读挂载发布（`/dev/rufs_*` 只读视图，严禁写闪存）**：
    - 如后续需从手机只读分区加载固件/资源，可在现有 `ufs_probe=3` 唤醒 + `< 4 GiB` DMA 基础上发布纯只读块设备节点。
 3. **Phase 7 — GPU 用户态服务（HWSCHED / BO / Metal）、ARM64e 原生 PAC 与 iOS 桌面**：
