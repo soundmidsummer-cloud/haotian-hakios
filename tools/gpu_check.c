@@ -507,9 +507,21 @@ get_param(uint32_t conn, uint32_t param, uint64_t *val)
 	return 0;
 }
 
+void __attribute__((noreturn)) gpu_check_main(void);
+
+__asm__(
+	"	.text\n"
+	"	.globl	_start\n"
+	"	.p2align 2\n"
+	"_start:\n"
+	"	mov	x9, sp\n"
+	"	and	sp, x9, #~15\n"
+	"	b	_gpu_check_main\n");
+
 void __attribute__((noreturn))
-_start(void)
+gpu_check_main(void)
 {
+	static union mig_message msg;
 	long fd = syscall6(SYS_open, (long)"/dev/console", O_RDWR | O_NOCTTY, 0, 0, 0, 0);
 	if (fd >= 0) {
 		out_fd = (int)fd;
@@ -519,7 +531,6 @@ _start(void)
 	put_u64((uint64_t)pid);
 	put(" opening IOKit service HakiosGPU...\n");
 
-	union mig_message msg;
 	long code = 0;
 	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
 	uint32_t main_port = mig_call_for_port(host, MIG_host_get_io_main, &msg, sizeof(struct mig_header), &code);
