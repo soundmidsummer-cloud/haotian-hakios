@@ -103,5 +103,8 @@
 4. **真机全链路突破（`patches/kernel-0033..0034`, H-140）**：
    - `kernel-0033` 实证 SM8750 AOSS QMP（`0x0c300000` + IPCC `0x00406000`）可在 EL1 下 1.0 ms 内打开（`magic=0x4d41494c ver=1`）并送通 4/4 条 `wlan_pdc (s5f)`，配合 8 路 RPMh `mode=7 (HPM)`；
    - `kernel-0034` 定位并修复最关键缺口：开启 **`PMK8550 GPIO3 (SPMI 0x0ba, ch=601, owner=0)` 32.768 kHz `alt_sleep_clk`**（`00/00/04/00/80 → 01/00/05/02/80`）并将 `TLMM gpio18/19 (wcn_sw_ctrl/wcn_sw)` 切至 `func 1`（`0x1 → 0x5`）。真机 **首次尝试即在 1.9 ms 收到 `PERI wake 0xFC`**，随后一次通过 **`WCN7861 PERI GET_VERSION PASSED! (product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200)`** 与 **`ARBITRATE status=0 (needs_fw)`**，标志着 WCN7861 蓝牙硬件上电与冷启动协议全部攻克。
+5. **Phase 6 蓝牙 6.0 完整验收（`patches/kernel-0035..0036`, H-141）**：
+   - 修正 `SE_UART_MANUAL_RFR` 为 `SE(0x2ac) = 0x80000002 / 0`（首次写错至 `SE(0x254)` `SE_BYTE_GRAN`）并配合 SM8750 `gcc_qupv3_wrap2_s6_clk_src` **128 MHz (`GPLL0_MAIN 600 MHz * 16/75`, `div=1`)**，真机一次跑通 **8 Mbps 切速 (`st=0x1`)** → `brhperifw20.tlv` (`61 ms`) + `brhperinv20.bin` (`15 ms`) + `PERI RESET` → `tmel_peach_20.elf` (`146 ms`) → `ACTIVATE BT` → `brhbtfw20.tlv` (`227,932 B, 659 ms`) + `brhbtnv20.bin` (`13,439 B, 370 ms`, 动态补丁 Tag 2/17/27) → `HCI_Reset` → 实证 **`patch 0x6d50 → 0x80ab`, `hci=14/lmp=14 (Bluetooth 6.0) mfr=0x1d`, `BD_ADDR 02:87:50:15:00:01`**，并经 IBS 感知传输层移交 Darwin **`BoardBluetooth`**（`service "bluetooth"`, `/dev/btwake`, Skywalk `com.apple.uart.sk.bluetooth`）。
+
 
 

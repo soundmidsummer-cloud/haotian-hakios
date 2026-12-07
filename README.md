@@ -21,14 +21,14 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
 | 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 板级差异、TZ 禁区 GPIO 与 `dispcc` 映射边界） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机实时 `/sys/firmware/fdt` 逐值对照 **33 项一致，0 差异**（H-86, H-112） |
-| 顺序补丁栈（34 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132, H-134, H-137, H-139, H-140） |
+| 顺序补丁栈（36 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132, H-134, H-137, H-139..H-141） |
 | `macos-15` CI 一键产出全套启动组件 + QEMU PID 1 自动门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `0755 root.img`） |
 | **Phase 1 真机闭环**：`OpenDuet` → `loader.efi` → XNU (`console_scale=2`) → PID 1 `OpenLaunchd` `#` Shell | 真机实拍 `OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、`hw.ncpu: 1`、PID 1 `launchd`（H-93） |
 | **Phase 2 真机验收**：8 核 SMP + 按键 + PMK8550 RTC + SCMI 调频（启动 35 s → 5.44 s）+ TSENS 6 级降档 + DCS 背光 | 真机实拍 `hw.ncpu: 8`（H-94）、SPMI v7 896ch 三键 1256 读 0 错（H-97）、PMK8550 RTC（H-118）、SCMI 4.0 L17/L15（H-101）、TSENS 6 级降档 `89.9→65.7 °C`（H-117）、DSI v2.9 背光变亮（H-110, H-114） |
 | **Phase 3 触控真机验收**：`Synaptics S3910VA0A0-15.20` (`synaptics,tcm-spi`) | `patches/kernel-0008` 真机实拍 `build 4432581`、`1439×3199`、3 指并发 559 帧 `0x11` 报告 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` `features`（H-115..H-117） |
 | **Phase 4 存储真机验收**：SM8750 UFS 4.0 三星 `KLUFG4NHHB-F0G1` (`512GB / 490 GiB`) 只读枚举与 GPT 分区识别 | `patches/kernel-0017..0027` 真机实拍从 ABL `UFS-PowerDown` 唤醒（RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` `7.89 ms` + `fDeviceInit`）后读通 `INQUIRY`、`CAPACITY 128635904×4096B` 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入（H-129..H-132） |
 | **Phase 5 Adreno 830 GPU 全 12 步内核真机验收**：GMU + HFI + GX + CB0 + CP + **PAS 13 `zap` + 非安全态 PM4 写入** | `patches/kernel-0009..0016` 真机实拍 `PAS 13 gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + `post-ZAP CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400, 38.0–39.2 °C`) 并发全栈进 `#`（H-119..H-128） |
-| **Phase 6 音频功放 & 马达 & 蓝牙真机实证**：双 `CS35L43-A1` + `CS40L26A-A1` **130 Hz 共振振动验收** + **`FastConnect 7900 / WCN7861 (Peach v2)` 蓝牙 PERI 握手与芯片识别验收** | `patches/kernel-0028..0034`：双功放 `DEVID=0x35a42`（H-133）；SPMI v7 写通道 + `CS40L26A` 130 Hz/200 ms 无破音共振振动验收（H-134..H-137）；WCN7861 开 `PMK8550 GPIO3 (0x0ba)` 32.768 kHz `sleep_clk` + `gpio18/19 func 1` + AOSS QMP `4/4 wlan_pdc (s5f)` + 8 路 HPM 后一次通过 **`PERI wake 0xFC (1.9 ms)`**、**`GET_VERSION (product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200)`** 与 **`ARBITRATE status=0 (needs_fw)`**（H-138..H-140） |
+| **Phase 6 功放 / 马达 / 蓝牙 6.0 真机验收**：双 `CS35L43-A1` + `CS40L26A-A1` **130 Hz 共振振动验收** + **`FastConnect 7900 / WCN7861` 8 Mbps 蓝牙 6.0 + Darwin `BoardBluetooth` 完整注册** | `patches/kernel-0028..0036`：双功放 `DEVID=0x35a42`（H-133）；SPMI v7 写通道 + `CS40L26A` 130 Hz/200 ms 无破音共振振动验收（H-134..H-137）；WCN7861 全套上电 + **8 Mbps** + PERI/TME-L/BT 固件加载（`patch 0x6d50→0x80ab`, **`hci=14/lmp=14 BT 6.0 mfr=0x1d`**, `BD_ADDR 02:87:50:15:00:01`）并正式注册 Darwin **`BoardBluetooth`**（`"bluetooth"`, `/dev/btwake`, Skywalk `com.apple.uart.sk.bluetooth`, H-138..H-141） |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -74,11 +74,11 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
-| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-140 原始实证台账 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-141 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策与已证伪/中止方案记录（避免重复踩坑） |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0034`、`opencore-0001..0007`） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0036`、`opencore-0001..0007`） |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `boot.img` |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |

@@ -2667,3 +2667,37 @@ dmesg 逐字：
   - 随后干净 `quiesce`（`BT_EN low`、GCC/RF/8 路 RPMh 全部恢复），并发 Phase 1–3 全栈（8 核 SMP、按键、PMK8550 RTC、SCMI 4.0、TSENS `39.9 °C`、DCS 背光、Synaptics S3910P `125 Hz`）零故障进入 `#` Shell（`uptime 5 s`）。
 - **结论**：小米 15 Pro 上 Qualcomm FastConnect 7900 / WCN7861（`Peach v2 / Brahma v2 / ganges`）的**物理链路、时钟、供电、AOSS PDC 与冷启动 PERI 通信协议在 XNU 下已 100% 闭环打通**，真机实证 SoC 标识 **`product=0x21, patch=0x6d50, rom=0x200, soc_id=0x40210200`**、`ARBITRATE status=0 (needs_fw)`。下一步仅剩经已打通的 PERI 通道顺序装载固件（`brhperifw20.tlv` / `brhperinv20.bin` / `tmel_peach_20.elf`）→ 发送 `ACTIVATE BT` → 装载 `brhbtfw20.tlv` / `brhbtnv20.bin` → 接入 `BoardBluetooth`（`bt=2`）。
 
+
+## H-141 真机验收 Phase 6 `FastConnect 7900 / WCN7861 (Peach v2 / Bluetooth 6.0)` 8 Mbps 全套固件加载（PERI + TME-L + `ACTIVATE BT` + `brhbtfw20.tlv` / `brhbtnv20.bin`）与 Darwin `BoardBluetooth` 完整注册（2026-12-06）
+
+- **迭代与修复（`patches/kernel-0035..0036`）**：
+  1. `patches/kernel-0035`（commit `26e2082`，`haotian-phase6-bt-full.img`，`IMG_2990..2992.JPG`）：实现完整 WCN7861 8 Mbps（`128 MHz GPLL0_MAIN * 16/75`, `div=1`）切速、PERI 固件/NVM + Reset、TME-L ELF、ACTIVATE BT、BT TLV/NVM（动态定位 Tag 2/17/27 并补丁 8 Mbps + IBS + 本地管理单播 `BD_ADDR`）、`HCI_Reset`、版本/地址校验与 IBS 感知 `controller_send`/`controller_receive`；首测因手动 RFR 写错至 `SE(0x254)`（`SE_BYTE_GRAN`）导致 `PERI baud8m timed out`。
+  2. `patches/kernel-0036`（commit `2bab7ad`，CI run `47768005047` GREEN）：将手动 RFR 流控更正为 `SE_UART_MANUAL_RFR` (`SE(0x2ac) = 0x80000002 / 0`)，并按 8 Mbps 调优 `RFR_WATERMARK_GAP=4` 与 `STALE=220`。
+- **最终验收镜像**：`haotian-phase6-bt-full-v2.img`（`7,471,104 B`，`sha256: 7bdaa87fdade0f6889ef2a7f0c940930fd4d9278abc34b11d2ec59c0e73e0cb3`，`bt=2 bt_peri=1`，本地测试 `root-phase6-bt-full.img` `/fw/` 含本机 14 份原厂 WCN7861 固件）
+- **实拍素材**：用户真机实拍照片 `IMG_2993.JPG`、`IMG_2994.JPG`、`IMG_2995.JPG`、`IMG_2996.JPG`
+- **实拍日志逐字（`IMG_2994..2996.JPG`）**：
+  - `[ 364.168473]: bt-uart: WCN7861 PERI GET_VERSION PASSED! status=0 product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200`
+  - **`[ 364.191188]: bt-uart: UART switched to 8000000 baud (rcg cmd=0x2 cfg=0x2101 m=0x10 n=0xffc4 d=0xffb4 clk=0x11)`**
+  - **`[ 364.191323]: bt-uart: WCN7861 PERI 8 Mbps ACK PASSED! (st=0x1)`**
+  - `[ 364.191501]: bt-uart: PERI ARBITRATE status=0`
+  - **`[ 364.253336]: bt-uart: PERI loaded /fw/brhperifw20.tlv (19884 B, 82 segs) in 61 ms`**
+  - **`[ 364.260934]: bt-uart: PERI loaded /fw/brhperinv20.bin (741 B, 4 segs) in 15 ms`**
+  - **`[ 367.269414]: bt-uart: WCN7861 PERI RESET + NOTIF PASSED!`**
+  - `[ 367.649620]: bt-uart: TME-L SELECT status=0`
+  - **`[ 367.807251]: bt-uart: PERI loaded /fw/tmel_peach_20.elf (56752 B, 234 segs) in 146 ms`**
+  - **`bt-uart: WCN7861 TME-L LOAD + NOTIF PASSED!`**
+  - **`bt-uart: WCN7861 ACTIVATE BT PASSED! (st=0)`**
+  - `bt-uart: bt_rom_ver: product=0x21 patch=0x6d50 rom=0x200 soc_id=0x40210200`
+  - **`bt-uart: HCI loaded /fw/brhbtfw20.tlv (227932 B, 938 segs) in 659 ms`**
+  - **`bt-uart: HCI loaded /fw/brhbtnv20.bin (13439 B, 56 segs) in 370 ms`**
+  - **`bt-uart: WCN7861 post-FW HCI_Reset PASSED!`**
+  - **`bt-uart: bt_fw_ver: product=0x21 patch=0x80ab rom=0x200 soc_id=0x40210200`**
+  - **`bt-uart: HCI Local Version: hci=14 rev=0 lmp=14 mfr=0x1d sub=0x80ab`**（**Bluetooth 6.0, Qualcomm `0x001d`, patch `0x80ab`**）
+  - **`bt-uart: WCN7861 LIVE BD_ADDR 02:87:50:15:00:01 (patch 0x6d50 -> 0x80ab)`**
+  - **`bt: service "bluetooth" registered (address fa:4c:77:10:55:8c, transport H4BC)`**
+  - **`bt: the Qualcomm controller on the UART is Darwin's: service "bluetooth", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made (bt_quirks=0xff)`**
+  - **`bt-uart: WCN7861 Bluetooth is live and handed to Darwin (BoardBluetooth)!`**
+- **同轮全栈并发状态**：8 核 SMP、SPMI v7 按键 (`1256 reads, 0 failed`)、PMK8550 RTC、SCMI 4.0、DCS 背光、Synaptics S3910P (`1439x3199, 125 Hz`)、温控 `54.6 °C`，零故障进入 `OpenLaunchd` `#` Shell。
+- **Phase 6 蓝牙验收结论**：Xiaomi 15 Pro 原生 **FastConnect 7900 / WCN7861 Bluetooth 6.0** 控制器已从冷态在 XNU 内核下完成 8 Mbps 全套固件引导（`0x6d50 → 0x80ab`）并正式交付 Darwin `BoardBluetooth`（IOKit `"bluetooth"` + `/dev/btwake` + Skywalk `com.apple.uart.sk.bluetooth`），进入 iOS 桌面阶段可直接对接 `bluetoothd`。
+
+
