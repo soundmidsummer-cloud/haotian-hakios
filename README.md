@@ -21,8 +21,8 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
 | 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 板级差异、TZ 禁区 GPIO 与 `dispcc` 映射边界） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机实时 `/sys/firmware/fdt` 逐值对照 **33 项一致，0 差异**（H-86, H-112） |
-| 顺序补丁栈（37 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132, H-134, H-137, H-139..H-142） |
-| `macos-15` CI 一键产出全套启动组件 + QEMU `cortex-a710` 双核 `arm64e` 门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（默认 `XNU_ARCH=arm64e`，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check` + `0755 root.img`） |
+| 顺序补丁栈（38 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过（H-113, H-128, H-132, H-134, H-137, H-139..H-143） |
+| `macos-15` CI 一键产出全套启动组件 + QEMU `cortex-a710` 双核 `arm64e` 门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（默认 `XNU_ARCH=arm64e`，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check` + `gpu_check` + `0755 root.img`） |
 | **Phase 1 真机闭环**：`OpenDuet` → `loader.efi` → XNU (`console_scale=2`) → PID 1 `OpenLaunchd` `#` Shell | 真机实拍 `OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、`hw.ncpu: 1`、PID 1 `launchd`（H-93） |
 | **Phase 2 真机验收**：8 核 SMP + 按键 + PMK8550 RTC + SCMI 调频（启动 35 s → 5.44 s）+ TSENS 6 级降档 + DCS 背光 | 真机实拍 `hw.ncpu: 8`（H-94）、SPMI v7 896ch 三键 1256 读 0 错（H-97）、PMK8550 RTC（H-118）、SCMI 4.0 L17/L15（H-101）、TSENS 6 级降档 `89.9→65.7 °C`（H-117）、DSI v2.9 背光变亮（H-110, H-114） |
 | **Phase 3 触控真机验收**：`Synaptics S3910VA0A0-15.20` (`synaptics,tcm-spi`) | `patches/kernel-0008` 真机实拍 `build 4432581`、`1439×3199`、3 指并发 559 帧 `0x11` 报告 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` `features`（H-115..H-117） |
@@ -30,6 +30,7 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | **Phase 5 Adreno 830 GPU 全 12 步内核真机验收**：GMU + HFI + GX + CB0 + CP + **PAS 13 `zap` + 非安全态 PM4 写入** | `patches/kernel-0009..0016` 真机实拍 `PAS 13 gen80000_zap.mbn` (`0x9b09a000`, `17.1 ms`) + `CP_SET_PROTECTED_MODE(0)` (`8 µs`) + `post-ZAP CP_MEM_WRITE 0xcafebabe` (`8 µs, BR=24/24, cb0_fsr=0x400, 38.0–39.2 °C`) 并发全栈进 `#`（H-119..H-128） |
 | **Phase 6 功放 / 马达 / 蓝牙 6.0 真机验收**：双 `CS35L43-A1` + `CS40L26A-A1` **130 Hz 共振振动验收** + **`FastConnect 7900 / WCN7861` 8 Mbps 蓝牙 6.0 + Darwin `BoardBluetooth` 完整注册** | `patches/kernel-0028..0036`：双功放 `DEVID=0x35a42`（H-133）；SPMI v7 写通道 + `CS40L26A` 130 Hz/200 ms 无破音共振振动验收（H-134..H-137）；WCN7861 全套上电 + **8 Mbps** + PERI/TME-L/BT 固件加载（`patch 0x6d50→0x80ab`, **`hci=14/lmp=14 BT 6.0 mfr=0x1d`**, `BD_ADDR 02:87:50:15:00:01`）并正式注册 Darwin **`BoardBluetooth`**（`"bluetooth"`, `/dev/btwake`, Skywalk `com.apple.uart.sk.bluetooth`, H-138..H-141） |
 | **Phase 7A ARM64e 原生硬件 PAC 真机一次验收**：8 核 Oryon `HAS_STD_PAC` + 真实 `CPU_SUBTYPE_ARM64E` `/sbin/pac_check` | `patches/kernel-0037` + [`tools/pac_check.c`](tools/pac_check.c)：真机实拍 `arm64e` XNU 拉起全 8 核 Oryon（`8 processors running`），两轮 `/sbin/pac_check` 全部通过 `pacia/autia+blraa`、`pacib/pacda/pacdb+pacga`、4020 轮零漂移独立进程密钥及 `bent_return` 触发 **`SIGBUS (sig=10)`** 硬件击杀，并发全栈稳态 **`32.3 °C`** 进 `#`（H-142） |
+| **Phase 7B Adreno 830 `BoardGPU` (`HakiosGPU`) IOKit 服务真机一次验收**：用户态 `arm64e` `/sbin/gpu_check` 5 项全通 | `patches/kernel-0038` + [`tools/gpu_check.c`](tools/gpu_check.c)：`adreno8=13` 注册常驻 IOKit `HakiosGPU`（`chip=0x44050001`, `12 MiB GMEM`, `832 MHz`, `va=0x20000000+0xe0000000`），用户态 `/sbin/gpu_check` 一次通过 `GET_PARAM`、CB0 SMMU 动态映射、4× `CP_MEM_WRITE` IB 提交/栅栏等待/DRAM 读回、16 轮压测（**`subs=17 total=117us`**, 平均 ~6.9 µs/次）及 `GEM_CLOSE` TLB 解映射，并发 `pac_check` + 8 核全栈稳态 **`33.0 °C`** 进 `#`（H-143） |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -75,12 +76,12 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
-| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-142 原始实证台账 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-143 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策与已证伪/中止方案记录（避免重复踩坑） |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0037`、`opencore-0001..0007`） |
-| [`tools/pac_check.c`](tools/pac_check.c) | 独立 `CPU_SUBTYPE_ARM64E` 4 项硬件 PAC 实测程序（`/sbin/pac_check`） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0038`、`opencore-0001..0007`） |
+| [`tools/pac_check.c`](tools/pac_check.c) / [`tools/gpu_check.c`](tools/gpu_check.c) | 独立 `CPU_SUBTYPE_ARM64E` 硬件 PAC 实测与 Adreno 830 `HakiosGPU` IOKit 端到端实测程序 |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `boot.img` |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |

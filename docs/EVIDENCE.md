@@ -2731,3 +2731,35 @@ dmesg 逐字：
   - **`pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!`** / `run: pid 4 exited with 0`
   - **`GenericARMPE: the slower cores started too: 8 processors running`**（8 颗 Oryon 核全部经 `secondary_cpu_entry` 同步 PAC 密钥并上线，零 FPAC 异常）
 - **同轮全栈并发状态**：SPMI v7 按键 (`1256 reads, 0 failed`)、PMK8550 RTC、DCS 背光、Synaptics S3910P (`1439x3199, 125 Hz`)、WCN7861 8 Mbps 蓝牙 6.0 全固件 (`patch 0x6d50→0x80ab`, `BoardBluetooth`)、温控 **`32.3 °C`**，全栈在原生 `arm64e` 8 核内核下零故障并发通过。
+
+
+## H-143 真机一次验收 Phase 7B Adreno 830 `BoardGPU` (`HakiosGPU`) IOKit 服务与用户态 `arm64e` `/sbin/gpu_check` 端到端闭环（2026-12-07）
+
+- **补丁与验证程序**：
+  1. `patches/kernel-0038-adreno-gen8-boardgpu-service.patch`（commit `e93b5a0` / `90a521a`，CI run `47780912548` GREEN）：
+     - 在 `drivers/board/adreno_gen8.c` 中参数化 `struct adreno8_pt_pool`（GMU CB2 保持 16 页栈内数组，GPU CB0 扩容至 1024 页静态 BSS 页表池 + 脏页增量刷 cache + 39-bit 单页映射/解映射），并在 `adreno8=13` 通过 Step 12 非安全态 `CP_MEM_WRITE 0xcafebabe` 后，将活体直连环（`8192 dw`, `ring_iova=0x10050000`）与 KGSL-SMMU CB0 晋升为常驻 IOKit `HakiosGPU` 服务（调用 `HakiosGPUStart()`）。
+     - 完整实现 17 个 `adreno8_gpu_*` 后端函数（含动态 VA 分配器 `0x20000000+0xe0000000`、CB0 映射/解映射与 `TLBIASID/TLBSYNC`、Gen8 BR/BV 双线程 `CP_THREAD_CONTROL` + `CP_SET_MARKER(IFPC_OFF=0x101/IFPC_ON=0x100)` + `CP_INDIRECT_BUFFER` + `CP_EVENT_WRITE7(CACHE_CLEAN|WRITE_FENCE)` + `CP_WAIT_TIMESTAMP` + `CP_ALWAYS_ON_COUNTER` 硬件计时），在 `drivers/board/adreno.c` 中通过 `#if !defined(FAKEKERNEL_H)` 对全部 `hakios_gpu_*` 做透明路由（保持主机 `workbench/adreno_driver_test.c` 零破坏），并在 `drivers/iokit/BoardGPU.cpp` 的 `kMsmGemCpuPrep` 补齐 `kHakiosHost` 缓存失效同步。
+  2. `tools/gpu_check.c` → `/sbin/gpu_check`（Xcode `clang -arch arm64e -static`，`33,272 B`，`sha256: 54fc306c03802f90c733d119ca5bd9a484082f7e614e2b3577e2810c7c954bdc`）：无 libc 静态 `CPU_SUBTYPE_ARM64E` Mach-O 程序，通过原始 Mach MIG 直连 IOKit `HakiosGPUUserClient` 逐项验证 `kMsmGetParam`、`kHakiosHost` + `kMsmGemInfo(GET_IOVA)`、`kMsmGemSubmit` + `kMsmWaitFence` + `kMsmGemCpuPrep`、16 轮连续提交压力测试 + `kHakiosGPUWorked` 硬件计时、以及 `kDrmGemClose` CB0 解映射。
+- **小米 15 Pro 真机验收镜像**：`haotian-phase7b-boardgpu.img`（`8,163,328 B`，`sha256: 325e8dd33fe518f5ca2e621cc895d84833f41f811aac60dc60853ecd6e355648`，Drive ID `118Nmgke9ZZiSOAT_rzsqAPwIrQtq38q2`）
+- **启动参数**：`-v console_screen=1 console_scale=2 cpus=8 rd=md0 buttons=1 rtc=1 scmi_perf_doorbell=2 thermal=2 backlight=2 touchscreen=1 bt_uart=1 adreno8=13`
+- **实拍素材**：用户真机实拍照片 `IMG_3002.JPG`、`IMG_3003.JPG`、`IMG_3004.JPG`、`IMG_3005.JPG`、`IMG_3006.JPG`
+- **实拍日志逐字（`IMG_3003.JPG`、`IMG_3005.JPG`、`IMG_3006.JPG`）**：
+  - `adreno8: step 10: OOB_GPU GX 3D CORE AWAKE in 358 us! pwr_clk=0x0 rpmh_pwr=0x0 cx_busy=0x30000000`
+  - `adreno8: step 11: CB0 active (3 pt, sctlr=0x27 actlr=0x303 s2cr0=0x300 s2cr3=0x300 fsr=0x400) scm_ap=0`
+  - `adreno8: step 11: CP_INIT CONSUMED & IDLE in 133 us! BR=10/10 BV=10/0 rbbm=0x1 cb0_fsr=0x400 sgfsr=0`
+  - `adreno8: step 12: PAS 13 gen80000_zap.mbn AUTHENTICATED at 0x9b09a000 (+0x1000, meta=0xfcc) in 17274 us!`
+  - `adreno8: step 12: CP_SET_PROTECTED_MODE(0) UNSECURE in 7 us! BR=18/18 rbbm=0x1 cb0_fsr=0x400`
+  - `adreno8: step 12: post-ZAP CP_MEM_WRITE in 8 us: scratch=0xcafebabe (want 0xcafebabe) -> PASSED! BR=24/24 cb0_fsr=0x400`
+  - **`adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=0x44050001 gmem=12MiB ring=8192dw va=0x20000000+0xe0000000)`**
+  - `adreno8: retaining CX/SMMU/GMU/GX active (cx_gdscr=0xfa22f800)`
+  - **`gpu_check: pid=2 opening IOKit service HakiosGPU...`**
+  - **`gpu_check: [1/5] GET_PARAM PASS chip=0x0000000044050001 gmem=12MiB freq=832MHz hbb=16 trap=0x0001fffffffff000`**
+  - **`gpu_check: [2/5] CB0 SMMU MAP PASS ib=h1@0x0000000020000000 out=h2@0x0000000020001000`**
+  - `HakiosGPU: submission 1: 1 command buffers, the first at 0x20000000, 18 words`
+  - **`gpu_check: [3/5] IB SUBMIT+FENCE PASS fence=1 out=[0xdeadbeef 0x15083000 0x44050001 0xc0ffee01]`**
+  - `HakiosGPU: submission 2..4: 1 command buffers, the first at 0x20000000, 6 words`
+  - **`gpu_check: [4/5] 16x STRESS+AO_TIME PASS subs=17 total=117us (<0.1ms=17)`**（17 次用户态 GPU 硬件提交由 `CP_ALWAYS_ON_COUNTER` 实测总耗时 **117 µs**，平均约 **6.9 µs/次**，零 SMMU/CP 故障）
+  - **`gpu_check: [5/5] GEM_CLOSE+SMMU_UNMAP PASS`**
+  - **`gpu_check: ALL 5 ADRENO 830 BoardGPU (HakiosGPU) IOKIT TESTS PASSED!`** / `run: pid 2 exited with 0`
+  - **`pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!`**（pid 3，子进程 pid 4 触发 `sig=10` `SIGBUS` 硬件击杀）/ `run: pid 3 exited with 0`
+  - **`GenericARMPE: the slower cores started too: 8 processors running`**，并发 Synaptics S3910P (`1439x3199, 125 Hz`)、DCS 背光、SPMI v7 按键 (`1256 reads, 10 us each, 0 failed`)、PMK8550 RTC、温控 **`33.0 °C`**，全栈在原生 `arm64e` + Adreno 830 `HakiosGPU` 下一次通过真机验收。

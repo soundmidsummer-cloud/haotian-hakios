@@ -119,3 +119,13 @@
 2. **CI `cortex-a710` 双核门禁 + 真机 8 核一次验收（H-142）**：
    - 新增独立静态 `CPU_SUBTYPE_ARM64E` 实测程序 [`tools/pac_check.c`](tools/pac_check.c)（Xcode `clang -arch arm64e -static`），在 CI QEMU `cortex-a710` 双核（run `47774170853`）与小米 15 Pro 真机 8 核 Oryon（`haotian-phase7-arm64e-pac.img`, `IMG_2997..3001.JPG`）上均**一次全过** 4 项验证（`pacia/autia+blraa`、`pacib/pacda/pacdb+pacga`、`4020 rounds key stability` 独立随机进程密钥、`bent_return` 触发 **`SIGBUS (sig=10)`** 硬件击杀），同时并发跑通 Phase 2–6 全部外设（含 WCN7861 8 Mbps 蓝牙 6.0 `BoardBluetooth`，稳态 `32.3 °C`）。
    - **架构观察**：真机 `hw.optional.arm.FEAT_PAuth` 与 `FEAT_FPAC` 读回 `0`（QEMU `cortex-a710` 读回 `1`），系 SM8750 Oryon 采用 ARMv8.8 QARMA3 将 PAC 特征位上报在 `ID_AA64ISAR2_EL1.APA3/GPA3` 而非 `ID_AA64ISAR1_EL1.APA/GPA`；硬件 PAC 与 FPAC 实测全程生效，后续进 iOS 用户态时如需可补 `commpage.c` 对 `ISAR2` 的检测。
+
+---
+
+## 2026-12-07 · Phase 7B Adreno 830 `BoardGPU` (`HakiosGPU`) IOKit 服务与用户态 `arm64e` 提交真机一次验收（H-143）
+
+1. **动态 39-bit CB0 SMMU 页表池 + `BoardGPU` 17 钩子路由（`patches/kernel-0038`）**：
+   - 将 `adreno_gen8.c` 的 `adreno8_pt_pool` 参数化（GMU CB2 保持 16 页栈数组避免爆 16 KiB 内核栈；GPU CB0 扩容为 1024 页静态 BSS 页表池并引入脏页增量刷 cache + 39-bit 单页映射/解映射与 `TLBIASID/TLBSYNC`）。
+   - 在 `adreno8=13` 通过 Step 12 非安全态 `CP_MEM_WRITE 0xcafebabe` 后晋升活体 8192 dw 直连环与 CB0 为常驻 IOKit `HakiosGPU` 服务，完整实现 `adreno8_gpu_*`（动态 VA `0x20000000+0xe0000000`、Gen8 BR/BV 双线程 `CP_THREAD_CONTROL` + `CP_SET_MARKER(0x101/0x100)` + `CP_INDIRECT_BUFFER` + `CP_EVENT_WRITE7(0x31|1<<27)` + `CP_WAIT_TIMESTAMP` + `CP_ALWAYS_ON_COUNTER` 计时），通过 `#if !defined(FAKEKERNEL_H)` 挂入 `adreno.c` 的 `hakios_gpu_*` 入口并在 `BoardGPU.cpp` `kMsmGemCpuPrep` 补齐 `kHakiosHost` 缓存失效。
+2. **独立 `arm64e` Mach MIG 用户态测试 + 真机一次全通（H-143）**：
+   - 新增静态 `CPU_SUBTYPE_ARM64E` 实测程序 [`tools/gpu_check.c`](tools/gpu_check.c)（`/sbin/gpu_check`），在小米 15 Pro 真机（`haotian-phase7b-boardgpu.img`, CI `47780912548`, `IMG_3002..3006.JPG`）上**一次全过** 5 项端到端测试：`GET_PARAM` (`chip=0x44050001, gmem=12MiB, freq=832MHz, hbb=16, trap=0x1fffffffff000`) → CB0 动态映射 (`ib@0x20000000`, `out@0x20001000`) → 4× `CP_MEM_WRITE` IB 提交/栅栏等待/DRAM 读回 (`[0xdeadbeef 0x15083000 0x44050001 0xc0ffee01]`) → 16 轮连续提交压测（`subs=17 total=117us`, 平均 ~6.9 µs/次）→ `GEM_CLOSE` TLB 解映射，并发 `pac_check` 与全栈驱动稳态 `33.0 °C` 进 `#`。

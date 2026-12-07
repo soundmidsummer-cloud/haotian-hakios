@@ -288,6 +288,7 @@ jobs:
             out-artifacts/OpenDuet.bin
             out-artifacts/launchd
             out-artifacts/pac_check
+            out-artifacts/gpu_check
             out-artifacts/root.img
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
