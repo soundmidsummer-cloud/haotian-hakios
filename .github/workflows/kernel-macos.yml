@@ -22,6 +22,7 @@ on:
       - 'patches/*.patch'
       - 'tools/pac_check.c'
       - 'tools/gpu_check.c'
+      - 'tools/gpu_render.c'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
@@ -30,6 +31,7 @@ on:
       - 'patches/*.patch'
       - 'tools/pac_check.c'
       - 'tools/gpu_check.c'
+      - 'tools/gpu_render.c'
 
 permissions:
   contents: read
@@ -178,6 +180,15 @@ jobs:
           otool -hv "$OUT/gpu_check"
           file "$OUT/gpu_check" | grep -q 'arm64e'
 
+          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+            -fno-builtin -fno-stack-protector -Wall -Wextra \
+            -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$OUT/gpu_render" tools/gpu_render.c
+          chmod 755 "$OUT/gpu_render"
+          file "$OUT/gpu_render"
+          otool -hv "$OUT/gpu_render"
+          file "$OUT/gpu_render" | grep -q 'arm64e'
+
           python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
           import pathlib, shutil, subprocess, sys, tempfile
           hakios, oc, out, xnu_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
@@ -200,6 +211,8 @@ jobs:
                   (root / "sbin/pac_check").chmod(0o755)
                   shutil.copy2(out / "gpu_check", root / "sbin/gpu_check")
                   (root / "sbin/gpu_check").chmod(0o755)
+                  shutil.copy2(out / "gpu_render", root / "sbin/gpu_render")
+                  (root / "sbin/gpu_render").chmod(0o755)
                   (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
                   show, timeout, hide = picker
                   (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
@@ -237,7 +250,7 @@ jobs:
           pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check root.img | tee SHA256SUMS)
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render root.img | tee SHA256SUMS)
 
           # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
           python3 - "$XNU_ARCH" <<'PY'
@@ -289,6 +302,7 @@ jobs:
             out-artifacts/launchd
             out-artifacts/pac_check
             out-artifacts/gpu_check
+            out-artifacts/gpu_render
             out-artifacts/root.img
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
