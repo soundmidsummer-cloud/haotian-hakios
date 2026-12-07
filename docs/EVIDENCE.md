@@ -2805,3 +2805,39 @@ dmesg 逐字：
     - **`RB A2D + GMU DCVS + KSHOW OK`**
 
 
+## H-146 真机验收 Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 硬件抢占（2026-12-07）
+
+- **补丁、排障与 CI 构建**：
+  1. `patches/kernel-0041-adreno-gen8-hwsched-preempt.patch`（commit `1f39e93`，`check` Run `47826734159` GREEN，macOS 15 ARM64e `kernel` Run `47826734200` GREEN）：
+     - 受控于 `adreno8=14 adreno8_preempt=1`（`adreno8=13` 保持零回归）：在释放 GMU CM3 复位前配置 HWSCHED 17-header HFI 表、VRB（`0x60100000`, `4 KiB`）与 Trace（`0x60101000`, `16 KiB`）、`GMU_GENERAL_11` 与 `GMU_AHB_FENCE_RANGE_0=0x8a0`。
+     - 实现 `HFI MEM_ALLOC (msg 20)` 回调与 `SCM_MP_ASSIGN` 安全内存移交至 `CB3 / SID 2`、HWCG + `powerup_list`、`RAW131` CP 初始化 + `PAS 13 ZAP`、双硬件上下文注册（`RB0 id=1 prio=0` 高优 + `RB1 id=2 prio=1` 普通）及 `BoardGPU.cpp` 多优先级 submitqueue / 跨环栅栏编码路由（`RB0` 跳过 `gGPUFairMs` 排队等待）。
+     - **实机排障修复**：初版 `3ae21ef` 跑通前 10 次 `MEM_ALLOC` 后在第 11 次 `kind=5`（`flags=0x1007`, `sz=0x20e0000` = `32.875 MiB` 安全 CB3 抢占上下文）报 `HFI START request 20 failed (11 words)`；定位为 `SEC_MAX_PT_PAGES=16u` 不足以映射需要 **23 页** CB3 页表的 `0x20e0000` 空间，提升 `SEC_MAX_PT_PAGES` 与 `GMU_MAX_PT_PAGES` 至 `128u` 并补齐诊断打印后一次全通。
+  2. 升级 `tools/gpu_render.c`（`/sbin/gpu_render`）：在原生 `1440×3200` OLED 硬件渲染 + 活体 GMU 动态 DCVS 之外，新增双连接重负载 `RB1`（普通优先级）vs 高优先级 `RB0` 硬件抢占实测，严格核验 `RB0` 在 `RB1` 仍在途时率先完成且双环 DRAM 像素与 marker 写入均 100% 命中。
+- **小米 15 Pro 真机验收镜像**：
+  - 内核 Step 14 日志实拍镜像：`boot-p7c-hwsched-cb3fix.img`（`sha256: 0566b323d93b098d...`）
+  - ARM64e 全栈 OLED 实拍验收镜像：`haotian-phase7c-hwsched-v2.img`（`8,155,136 B` = `7.78 MiB`，`sha256: 63fd4383c09088e34bcdb353408732990c8bda917e8d9a280447aab1afadf6fd`，基于 CI `47826734200` ARM64e 产物打包，`Platform.OpenCore info` 校验通过）
+- **真机实拍内核 Step 14 逐行实证**：
+  - `adreno8: step 14: SCM_MP_ASSIGN + CB3 READY! iova=0xf0000000 size=0x20e0000 (23 pt, 163 data regs, s2cr2=0x303 fsr=0)`
+  - `adreno8: step 14: MEM_ALLOC kind=5 h=0x5 flags=0x1007 sz=0x20e0000 -> gpu=0xf0000000 gmu=0 [SECURE CB3]`
+  - `adreno8: step 14: HWSCHED START ACKed! (13 MEM_ALLOCs, cb3_on=1, pwr_clk=0x3)`
+  - `adreno8: step 14: powerup list iova=0x10030000 (1592 B, ifpc=81 pre=26 dyn=60)`
+  - `adreno8: step 14: RAW131 CP_INIT ACKed & IDLE! cb0_fsr=0x400 cb3_fsr=0x400`
+  - `step 12: PAS 13 gen80000_zap.mbn AUTHENTICATED at 0x9b09a000 (+0x1000, meta=0xfcc) in 16978 us!`
+  - `adreno8: step 14: RAW131 post-ZAP scratch=0x600dc0de (want 0x600dc0de) -> PASSED!`
+  - `adreno8: step 14: hwctx slot0 (RB0, id=1, flags=0x101072) REGISTERED! q=0x62a1d000 ts=0x12a09000 urec=0`
+  - `adreno8: step 14: hwctx slot1 (RB1, id=2, flags=0x104072) REGISTERED! q=0x62a1e000 ts=0x12a0a000 urec=0x12a0b000`
+  - `adreno8: step 14: RB0 smoke test fence=0x1 done=1 val=0x11110001 (want 0x11110001) -> PASSED!`
+  - `adreno8: step 14: RB1 smoke test fence=0x8000001 done=1 val=0x22220002 (want 0x22220002) -> PASSED!`
+  - `adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=2 preempt=1 cb3=1 va=0x20000000+0xc0000000 dcvs=160..832MHz)`
+- **真机实拍 ARM64e 用户态 + OLED 硬件渲染 & 抢占遥测验收结果**：
+  - `sysctl` 实证 `hw.board.name: haotian`、`hw.ncpu: 8`、`hw.optional.arm.FEAT_PAuth: 1`、`hw.optional.arm.FEAT_PAuth2: 1`、`hw.optional.arm.FEAT_FPAC: 1`；`/sbin/pac_check` 全部 4 项 ARM64e 硬件 PAC 测试通过。
+  - `/sbin/gpu_render` 运行态实拍：`XIAOMI 15 PRO / ADRENO 830 RENDER / HAKIOS XNU ARM64E 1440X3200`、`RENDERING LIVE...`、`CHIP: 0X44050001  12MB GMEM`、`VERIFYING 1440X3200 DRAM...`、`TESTING HWSCHED + GMU DCVS`、`HWSCHED RB0+RB1 + CB3 + DCVS OK`。
+  - `/sbin/gpu_render` 最终定格 OLED 遥测实拍：
+    - **`HWSCHED PREEMPT: PASS`**（绿色验收横幅）
+    - **`RB0 6645US < RB1 34915US OK`**（高优先级 `RB0` 仅用 **`6,645 µs`** 硬件抢占重负载在途 `RB1`（`34,915 µs`），延时低 **`5.25×`**，证明 GMU HWSCHED + `SCM_MP_ASSIGN` CB3 上下文保存/恢复与双环硬件抢占在小米 15 Pro 真机全链路工作！）
+    - **`DCVS: 160->342 MHZ (1 VOTES)`**（HWSCHED 模式下 GMU 动态 DCVS 调频同样工作）
+    - **`GPU: 4080->1912 US (2.1X)`**（原生 `1440×3200` `18 MiB` 帧缓冲实测 `2.134×` 加速，达 **`523.0 FPS`** 硬件渲染速率）
+    - **`HWSCHED RB0+RB1 + CB3 + DCVS OK`**
+
+
+

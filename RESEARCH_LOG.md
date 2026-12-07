@@ -150,4 +150,16 @@
    - 保留 Step 9 活体 HFI 队列并在 `adreno8_gpu_submit()` / `adreno8_gpu_worked()` 中以 `100 ms` 周期采样 `CP_ALWAYS_ON_COUNTER` 忙时负载，排空直连环后发 HFI msg `30` 在 SM8750 10 档 OPP（`160..832 MHz`, `bus 2..10`）间按需升降频并联动 `hakios_thermal_step()` 温控封顶；同时路由 `hakios_adreno_core_mhz()` 与 `kern.hakios.gpu_mhz` / `gpu_dcvs_changes`。
    - 小米 15 Pro 真机实拍（`haotian-phase7c-dcvs.img`, CI `47812686305`, `IMG_3008..3009.JPG`）**一次全绿**：**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测加速比 `2.133×` vs 频率比 `342/160 = 2.1375×` 吻合度 **99.8%**），动画中实时刷新 `LIVE GPU CLOCK: 342 MHZ`。
 
+---
+
+## 2026-12-07 · Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 硬件抢占真机验收（H-146）
+
+1. **GMU HWSCHED 架构与 CB3 `SEC_MAX_PT_PAGES` 关键定位（`patches/kernel-0041`）**：
+   - 新增受控路径 `adreno8=14 adreno8_preempt=1`（`adreno8=13` 零回归）：在释放 GMU CM3 复位前写入 HWSCHED 17-header HFI 表、VRB（`0x60100000`）与 Trace（`0x60101000`）、`GMU_GENERAL_11` 与 `GMU_AHB_FENCE_RANGE_0=0x8a0`；实现 `HFI MEM_ALLOC (msg 20)` 回调分配器与 `SCM_MP_ASSIGN` 安全内存移交（`CB3 / SID 2`）、HWCG + `powerup_list`、`RAW131` CP 初始化 + `PAS 13 ZAP`、`REGISTER_CONTEXT (msg 128)` 双硬件上下文（`RB0 id=1 prio=0` / `RB1 id=2 prio=1`）及 `BoardGPU.cpp` 多优先级 submitqueue / 跨环栅栏路由。
+   - 首测 `3ae21ef` 跑通前 10 个 `MEM_ALLOC` 后在第 11 个 `kind=5`（`flags=0x1007`, `sz=0x20e0000` = `32.875 MiB` 安全 CB3 抢占上下文记录）静默失败；定位为 `SEC_MAX_PT_PAGES=16u` 而映射 `0x20e0000` 实际需 **23 页** CB3 页表。将 `SEC_MAX_PT_PAGES` 与 `GMU_MAX_PT_PAGES` 提至 `128u` 并补齐所有错误路径日志（commit `1f39e93`, CI `47826734200`）后真机一次全通。
+2. **小米 15 Pro 真机全栈验收（H-146）**：
+   - 内核实拍：`SCM_MP_ASSIGN + CB3 READY! iova=0xf0000000 size=0x20e0000 (23 pt, 163 data regs, s2cr2=0x303 fsr=0)`、`HWSCHED START ACKed! (13 MEM_ALLOCs, cb3_on=1)`、`RAW131 CP_INIT ACKed & IDLE!`、`PAS 13 gen80000_zap.mbn` (`16978 us`)、`RAW131 post-ZAP scratch=0x600dc0de -> PASSED!`、`RB0/RB1` 双环冒烟全部 PASSED。
+   - 用户态 `arm64e` `/sbin/gpu_render`（`haotian-phase7c-hwsched-v2.img`）OLED 实拍全绿：**`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`**（`prio=0` RB0 在重负载 `prio=1` RB1 在途期间借 CB3 安全抢占在 `6.65 ms` 率先完成，快 **`5.25×`** 且双环 DRAM 像素与 marker 全部核验通过）、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**（`523.0 FPS`）、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`**。
+
+
 
