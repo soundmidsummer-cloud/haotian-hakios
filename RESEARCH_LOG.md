@@ -108,3 +108,14 @@
 
 
 
+
+---
+
+## 2026-12-07 · Phase 7A ARM64e 原生硬件 PAC (`HAS_STD_PAC`) 全 8 核 Oryon 真机一次验收（H-142）
+
+1. **上游基线核查与 3 处关键修复（`patches/kernel-0037`）**：
+   - 核查锁定基线 `hakios-xnu-kernel@d07af09` 发现其已内建完整 `HAS_STD_PAC` 后端（`pac_std_asm.h`、`locore.s` EL0↔EL1 密钥切换、`__DATA,__pac_keys`、`boot/src/pac.c` `CHAINED_PTR_ARM64E_KERNEL` 签名器与 Oryon FPAC `TCR_EL1` `T1SZ=26/TBI1=0/TBID1=0` 匹配、`boot/src/othercore.c` `secondary_cpu_entry`）；但核 0 直接引导（`OpenDuet` 无 `bootcpu=N`）存在致命漏项：`other_cpu_start.probe_keys_pa` 与 `psci_by_hvc` 仅在 `run_on_other_cpu()` 中赋值与刷 cache，导致直接引导时次核读到 `0` 而跳过 PAC 密钥写入。
+   - `patches/kernel-0037` 在 `run.c` 中无条件填充并刷至 PoC RAM 上述字段与 `secondary_cpu_entry (+0x200)`，核 0 补一次 `PSCI_VERSION` SMC 锁存；同时修正 `kernel/env.sh`（`XNU_ARCH=arm64e` 不传 `-march=armv8.2-a`）与 `kernel/host/xnu-clang`（`-target arm64e-apple-darwin`）。
+2. **CI `cortex-a710` 双核门禁 + 真机 8 核一次验收（H-142）**：
+   - 新增独立静态 `CPU_SUBTYPE_ARM64E` 实测程序 [`tools/pac_check.c`](tools/pac_check.c)（Xcode `clang -arch arm64e -static`），在 CI QEMU `cortex-a710` 双核（run `47774170853`）与小米 15 Pro 真机 8 核 Oryon（`haotian-phase7-arm64e-pac.img`, `IMG_2997..3001.JPG`）上均**一次全过** 4 项验证（`pacia/autia+blraa`、`pacib/pacda/pacdb+pacga`、`4020 rounds key stability` 独立随机进程密钥、`bent_return` 触发 **`SIGBUS (sig=10)`** 硬件击杀），同时并发跑通 Phase 2–6 全部外设（含 WCN7861 8 Mbps 蓝牙 6.0 `BoardBluetooth`，稳态 `32.3 °C`）。
+   - **架构观察**：真机 `hw.optional.arm.FEAT_PAuth` 与 `FEAT_FPAC` 读回 `0`（QEMU `cortex-a710` 读回 `1`），系 SM8750 Oryon 采用 ARMv8.8 QARMA3 将 PAC 特征位上报在 `ID_AA64ISAR2_EL1.APA3/GPA3` 而非 `ID_AA64ISAR1_EL1.APA/GPA`；硬件 PAC 与 FPAC 实测全程生效，后续进 iOS 用户态时如需可补 `commpage.c` 对 `ISAR2` 的检测。

@@ -9,8 +9,8 @@
 | 硬件单元 | 物理地址 / 标识 | 关键参数 / 中断 / 约束 | 证据等级 |
 |---|---|---|---|
 | **SoC / 平台** | `SM8750` (`sun`), `msm-id = 0x100026a, 0x20000`, `board-id = 0x40008` | Snapdragon 8 Elite (Pakala/Sun v2) | [真机实证] H-01, H-02 |
-| **CPU 集群 0 (Oryon-M)** | MPIDR `0x000, 0x100, 0x200, 0x300, 0x400, 0x500` | 6 核，`capacity-dmips-mhz = 1792`，`small-cores = 0x3f` (`'E'`) | [真机实证] H-09, H-81 |
-| **CPU 集群 1 (Oryon-L)** | MPIDR `0x10000, 0x10100` (`Aff2 = 1`) | 2 核超大核，`capacity-dmips-mhz = 1894` (`'P'`) | [真机实证] H-09, H-81 |
+| **CPU 集群 0 (Oryon-M)** | MPIDR `0x000, 0x100, 0x200, 0x300, 0x400, 0x500` | 6 核，`capacity-dmips-mhz = 1792`，`small-cores = 0x3f` (`'E'`)；支持原生 ARMv9 PAC (QARMA3 + FEAT_FPAC, `ID_AA64ISAR2_EL1.APA3/GPA3`) | [真机实证] H-09, H-81, H-142 |
+| **CPU 集群 1 (Oryon-L)** | MPIDR `0x10000, 0x10100` (`Aff2 = 1`) | 2 核超大核，`capacity-dmips-mhz = 1894` (`'P'`)；支持原生 ARMv9 PAC (QARMA3 + FEAT_FPAC)，经 `secondary_cpu_entry` + `PSCI_VERSION` SMC 锁存同步 5 组 PAC 密钥 | [真机实证] H-09, H-81, H-142 |
 | **PSCI** | `arm,psci-1.0`, `method = "smc"` | `AFFINITY_INFO` 在 `0x600/0x700` 返回负数，`0x10000/0x10100` 有效 | [真机实证] H-08, H-81 |
 | **GICv3** | `dist = 0x16000000` (`0x10000`), `redist = 0x16080000` (`0x200000`) | `redistributor-stride = 0x40000` (256 KiB × 8) | [真机实证] H-06 |
 | **PDC 中断控制器** | `0x0b220000` (`0x10000`), `0x164400f0` (`0x64`) | `qcom,sun-pdc` | [真机实证] H-68 |

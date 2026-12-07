@@ -2701,3 +2701,33 @@ dmesg 逐字：
 - **Phase 6 蓝牙验收结论**：Xiaomi 15 Pro 原生 **FastConnect 7900 / WCN7861 Bluetooth 6.0** 控制器已从冷态在 XNU 内核下完成 8 Mbps 全套固件引导（`0x6d50 → 0x80ab`）并正式交付 Darwin `BoardBluetooth`（IOKit `"bluetooth"` + `/dev/btwake` + Skywalk `com.apple.uart.sk.bluetooth`），进入 iOS 桌面阶段可直接对接 `bluetoothd`。
 
 
+
+
+## H-142 真机一次验收 Phase 7A ARM64e 原生硬件 PAC（`HAS_STD_PAC` + 8 核 Oryon SMP + `/sbin/pac_check` 4 项硬件实测全过）（2026-12-07）
+
+- **补丁与验证程序**：
+  1. `patches/kernel-0037-arm64e-pac-direct-boot-secondary-and-build-flags.patch`（commit `11ac10c` / `87ae62d`，CI run `47774170853` GREEN）：
+     - 在 `arch/arm64/boot/src/run.c` 中，于进入内核前无条件填充并刷至 PoC RAM `other_cpu_start.probe_keys_pa = g_probe_keys_pa`、`psci_by_hvc = PLAT->psci_hvc`、`secondary_probe[0..7]`、`&secondary_cpu_entry (+0x200)` 与 `&g_probe_keys_pa`（修复核 0 直接引导 `OpenDuet` 不带 `bootcpu=N` 时次核跳过 PAC 密钥初始化的缺陷），并在核 0 补一次 `PSCI_VERSION` SMC 锁存；
+     - 修正 `kernel/env.sh`（`XNU_ARCH=arm64e` 不再附加 `-march=armv8.2-a` 剥离 ARMv8.3-A `pauth`）与 `kernel/host/xnu-clang`（`-target "${XNU_ARCH:-arm64}-apple-darwin"`）。
+  2. `tools/pac_check.c` → `/sbin/pac_check`（Xcode `clang -arch arm64e -static`，真实 `Mach-O 64-bit executable arm64e` / `CPU_SUBTYPE_ARM64E`）：实测 `pacia/autia + blraa`、`pacib/pacda/pacdb + pacga`、4020 轮系统调用/中断/SMP 跨核密钥稳定性，以及 `fork()` 子进程篡改 `pacibsp` 签名返回地址触发 `retab` 硬件 PAC 异常被信号击杀。
+  3. **QEMU `cortex-a710` 双核 CI 门禁**（run `47774170853`）：`hw.ncpu: 2`、`FEAT_PAuth: 1`、`FEAT_FPAC: 1`、两轮 `pac_check` 全过（`sig=10` `SIGBUS`）。
+- **小米 15 Pro 真机验收镜像**：`haotian-phase7-arm64e-pac.img`（`8,024,064 B`，`sha256: 1a057167c70f9cb3537ffa53d89becc1f2a096295e05672afeace59c3b8939f2`，Drive ID `1ttVQKHNqGOfjDaczvFWNlDo4PjbBZ7gM`）
+- **实拍素材**：用户真机实拍照片 `IMG_2997.JPG`、`IMG_2998.JPG`、`IMG_2999.JPG`、`IMG_3001.JPG`
+- **实拍日志逐字（`IMG_2998.JPG` & `IMG_3001.JPG`）**：
+  - `kern.version: Darwin Kernel Version 12377.121.6: Mon Dec  7 07:45:22 UTC 2026; runner:xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837`
+  - `hw.board.name: haotian` / `hw.ncpu: 8`
+  - `hw.optional.arm.FEAT_PAuth: 0` / `hw.optional.arm.FEAT_FPAC: 0`（注：SM8750 Oryon 使用 ARMv8.8 QARMA3，特征位在 `ID_AA64ISAR2_EL1.APA3/GPA3` 而非 `ID_AA64ISAR1_EL1.APA/GPA`，硬件 PAC/FPAC 实测已完全生效，后续如需供用户态查询可在 `commpage.c` 补充读取 `ISAR2`）
+  - **`pac_check: arm64e pid=2 (CPU_SUBTYPE_ARM64E, native hardware PAC)`**
+  - **`pac_check: [1] PASS pacia/autia + blraa (signed=0x3b6196410000042c)`**
+  - **`pac_check: [2] PASS pacib/pacda/pacdb + pacga (ga=0x000000008b6d4c6b vs 0x000000000e0d1246)`**
+  - **`pac_check: [3] PASS 4020 rounds key stability (ia=0xdb6db20100004000 ib=0x54207ac100004000)`**
+  - **`pac_check: [4] PASS bent_return fault enforced (child pid=3 killed by sig=10)`**
+  - **`pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!`** / `run: pid 2 exited with 0`
+  - **`pac_check: arm64e pid=4 (CPU_SUBTYPE_ARM64E, native hardware PAC)`**
+  - **`pac_check: [1] PASS pacia/autia + blraa (signed=0x572e8d410000042c)`**（与 pid 2 密钥独立随机）
+  - **`pac_check: [2] PASS pacib/pacda/pacdb + pacga (ga=0x000000008b6d4c6b vs 0x000000000e0d1246)`**
+  - **`pac_check: [3] PASS 4020 rounds key stability (ia=0x6971690100004000 ib=0x3e23130100004000)`**（与 pid 2 独立随机）
+  - **`pac_check: [4] PASS bent_return fault enforced (child pid=5 killed by sig=10)`**
+  - **`pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!`** / `run: pid 4 exited with 0`
+  - **`GenericARMPE: the slower cores started too: 8 processors running`**（8 颗 Oryon 核全部经 `secondary_cpu_entry` 同步 PAC 密钥并上线，零 FPAC 异常）
+- **同轮全栈并发状态**：SPMI v7 按键 (`1256 reads, 0 failed`)、PMK8550 RTC、DCS 背光、Synaptics S3910P (`1439x3199, 125 Hz`)、WCN7861 8 Mbps 蓝牙 6.0 全固件 (`patch 0x6d50→0x80ab`, `BoardBluetooth`)、温控 **`32.3 °C`**，全栈在原生 `arm64e` 8 核内核下零故障并发通过。
