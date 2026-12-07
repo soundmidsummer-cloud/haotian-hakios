@@ -1,14 +1,14 @@
-From 12b095bdef9bc96b45c53aefe889341386d501af Mon Sep 17 00:00:00 2001
+From a90efbe5437afaf44cfab3bbbe7e57c685e2f7b6 Mon Sep 17 00:00:00 2001
 From: soundmidsummer-cloud
  <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 11:36:53 +0000
+Date: Mon, 7 Dec 2026 11:41:41 +0000
 Subject: [PATCH] adreno8: add live GMU dynamic DCVS governor (160..832 MHz)
  and sysctl/GET_PARAM telemetry
 
 ---
  drivers/board/adreno.c      |  33 ++++++
- drivers/board/adreno_gen8.c | 197 +++++++++++++++++++++++++++++++++++-
- 2 files changed, 226 insertions(+), 4 deletions(-)
+ drivers/board/adreno_gen8.c | 198 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 227 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
 index 2c8afdf..42f07f9 100644
@@ -69,7 +69,7 @@ index 2c8afdf..42f07f9 100644
  
  static int
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 8a154b7..d4eaed7 100644
+index 8a154b7..19b9555 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -1708,6 +1708,8 @@ adreno8_step12_zap_authenticate(void)
@@ -309,7 +309,17 @@ index 8a154b7..d4eaed7 100644
  	if (++g_a8.fence == 0) {
  		g_a8.fence = 1u;
  	}
-@@ -2554,11 +2723,28 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+@@ -2212,7 +2381,8 @@ adreno8_gpu_stop(void)
+ }
+ 
+ static void
+-adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32_t page_sz, uint32_t pages, uint32_t steps)
++adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
++    const struct adreno8_hfi_ctx *hfi, uint32_t page_sz, uint32_t pages, uint32_t steps)
+ {
+ 	static vm_offset_t gpu_pt_va[GPU_MAX_PT_PAGES];
+ 	static uint64_t gpu_pt_pa[GPU_MAX_PT_PAGES];
+@@ -2554,11 +2724,28 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
  	g_a8.cb0_off = cb0_off;
  	g_a8.l0 = l0;
  	g_a8.pt = &gpu_pt;
@@ -338,7 +348,7 @@ index 8a154b7..d4eaed7 100644
  	g_a8.va_free[0].start = ADRENO8_VA_START;
  	g_a8.va_free[0].size = ADRENO8_VA_SIZE;
  	g_a8.va_free_count = 1u;
-@@ -2568,8 +2754,9 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
+@@ -2568,8 +2755,9 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu, uint32
  	memset((void *)(scratch_va + ADRENO8_TIMES_AT), 0, ADRENO8_TIMES * 16u);
  	adreno8_flush_mem(scratch_va, PAGE_SIZE);
  	g_a8.ready = true;
@@ -350,7 +360,7 @@ index 8a154b7..d4eaed7 100644
  	HakiosGPUStart();
  }
  
-@@ -2820,7 +3007,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+@@ -2820,7 +3008,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
  	    (ap_br == (1u << 12) && ap_restored == ap_orig) ? "PASSED" : "MISMATCH",
  	    rd(smmu + cb_off + SMMU_CB_FSR));
  	if (steps >= 11u && ap_br == (1u << 12) && ap_restored == ap_orig) {
@@ -359,21 +369,6 @@ index 8a154b7..d4eaed7 100644
  	}
  
  out:
-@@ -2834,7 +3021,7 @@ adreno8_step6_and_7(uint32_t steps, bool *retain)
- 	const struct hakios_board *b = hakios_board();
- 	vm_offset_t pt_va[GMU_MAX_PT_PAGES];
- 	uint64_t pt_pa[GMU_MAX_PT_PAGES];
--	struct adreno8_pt_pool pt = { pt_va, pt_pa, NULL, 0u, GMU_MAX_PT_PAGES };
-+	stru_pool pt = { pt_va, pt_pa, NULL, 0u, GMU_MAX_PT_PAGES };
- 	struct adreno8_gmu_block blks[GMU_MAX_BLOCKS];
- 	unsigned blk_count = 0;
- 	uint64_t *l0 = NULL;
-@@ -3169,3 +3356,5 @@ hakios_adreno8_init(void)
- 	}
- 	adreno8_step3_and_4(gpucc, steps);
- }
-+c, steps);
-+}
 -- 
 2.56.1
 
