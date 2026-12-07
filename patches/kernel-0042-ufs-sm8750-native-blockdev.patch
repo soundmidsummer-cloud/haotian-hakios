@@ -1,0 +1,319 @@
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 9b51cbd..c9051bd 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -168,7 +168,15 @@ static volatile struct loader_block *ufs_page;
+ static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by it for a read, here for a write */
+ static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
+ static volatile bool ufs_closing;      /* the run is ending: nothing more is asked of the loader */
+-static volatile bool ufs_asking;       /* a request is about to be raised, or raised and not answered (see hakios_ufs_close) */
++static volatile bool ufs_asking;
++#define UFS_SM8750_DMA_MAX  131072u     /* 128 KiB = 32 x 4 KiB blocks per single READ(10) PRDT */
++static struct loader_block ufs_sm8750_page;
++static bool ufs_sm8750_active;
++static vm_offset_t ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va, ufs_sm8750_data_va;
++static uint64_t ufs_sm8750_ucd_pa, ufs_sm8750_data_pa;
++static uint8_t *ufs_sm8750_bounce;
++static uint64_t ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors;
++static int ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len);       /* a request is about to be raised, or raised and not answered (see hakios_ufs_close) */
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+ static bool ufs_ready, ufs_dead;
+@@ -503,6 +511,11 @@ hakios_ufs_report(const char *when)
+ 	if (!ufs_ready) {
+ 		return;
+ 	}
++	if (ufs_sm8750_active) {
++		printf("ufs_sm8750: %s: %llu reads, %llu bytes, %llu errors (read-only 128 KiB DMA)\n",
++		    when, ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors);
++		return;
++	}
+ 	ufshc_report(when);
+ 	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
+ 	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
+@@ -621,6 +634,10 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
+ 	int error;
+ 
++	if (ufs_sm8750_active) {
++		return ufs_sm8750_read(part, offset, dst, len);
++	}
++
+ 	if (ufs_native_on && ufs_lun[part] != 0xff) {
+ 		error = ufs_read_native(part, offset, dst, len);
+ 		if (error == 0) {
+@@ -1973,7 +1990,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	if (op != 0x00u && op != 0x03u && op != 0x12u && op != 0x25u && op != 0x28u) {
+ 		return -1;
+ 	}
+-	if (data_len > 4096u || (data_len & 3u) != 0) {
++	if (data_len > UFS_SM8750_DMA_MAX || (data_len & 3u) != 0) {
+ 		return -2;
+ 	}
+ 	uint32_t dd = (data_len > 0) ? (2u << 25) : 0u; /* DD_IN or DD_NONE, NEVER DD_OUT */
+@@ -1999,7 +2016,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 
+ 	ufs_dma_zero32(utrl_va, 64u);
+ 	ufs_dma_zero32(ucd_va, 512u);
+-	if (data_len > 0) {
++	if (data_len > 0 && data_len <= 4096u) {
+ 		ufs_dma_zero32(data_va, data_len);
+ 	}
+ 	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
+@@ -2065,6 +2082,70 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	return (ocs == 0u && status == 0u) ? 0 : -6;
+ }
+ 
++static int
++ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
++{
++	if (!ufs_sm8750_active || part >= ufs_parts || ufs_sm8750_bounce == NULL) {
++		return ENXIO;
++	}
++	uint64_t part_sz = ufs_part_bytes(part);
++	if (offset > part_sz || len > part_sz - offset) {
++		return EINVAL;
++	}
++	uint64_t base_lba = ufs_sm8750_page.part[part].start_lba;
++	int error = 0;
++
++	lck_mtx_lock(&ufs_lock);
++	while (len > 0 && error == 0) {
++		uint64_t first_blk = offset / 4096ULL;
++		uint64_t skip = offset % 4096ULL;
++		uint64_t nblks = (skip + len + 4095ULL) / 4096ULL;
++		if (nblks > (UFS_SM8750_DMA_MAX / 4096u)) {
++			nblks = UFS_SM8750_DMA_MAX / 4096u;
++		}
++		uint64_t take = nblks * 4096ULL - skip;
++		if (take > len) {
++			take = len;
++		}
++		uint64_t abs_lba = base_lba + first_blk;
++		if (abs_lba > 0xffffffffULL) {
++			error = EIO;
++			break;
++		}
++		uint8_t cdb[16];
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x28u; /* READ(10) strictly read-only */
++		cdb[2] = (uint8_t)(abs_lba >> 24);
++		cdb[3] = (uint8_t)(abs_lba >> 16);
++		cdb[4] = (uint8_t)(abs_lba >> 8);
++		cdb[5] = (uint8_t)abs_lba;
++		cdb[7] = (uint8_t)(nblks >> 8);
++		cdb[8] = (uint8_t)nblks;
++
++		uint32_t ocs = 0;
++		uint8_t st = 0;
++		int rc = ufs_probe_exec_ro(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++		    cdb, (uint32_t)(nblks * 4096ULL), ufs_sm8750_bounce, &ocs, &st, NULL);
++		if (rc != 0) {
++			if (ufs_sm8750_errors++ < 8) {
++				printf("ufs_sm8750: READ(10) %s lba=%llu+%llu failed rc=%d ocs=%#x st=%#x\n",
++				    ufs_sm8750_page.part[part].name, abs_lba, nblks, rc, ocs, st);
++			}
++			error = EIO;
++			break;
++		}
++		memcpy(dst, ufs_sm8750_bounce + skip, (size_t)take);
++		ufs_sm8750_reads++;
++		ufs_sm8750_bytes += take;
++		offset += take;
++		dst += take;
++		len -= take;
++	}
++	lck_mtx_unlock(&ufs_lock);
++	return error;
++}
++
+ 
+ 
+ static uint32_t __attribute__((unused))
+@@ -2572,20 +2653,22 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
+ 		}
+ 	}
+ 
+-	/* Use 16 KiB < 4 GiB scratch DRAM at 0xBC000000 (tail of OpenDuet 64 MiB window 0xB9000000..0xBD000000) */
++	/* Use < 4 GiB scratch DRAM at 0xBC000000 (tail of OpenDuet 64 MiB window 0xB9000000..0xBD000000) */
+ 	const uint64_t scratch_pa = 0xBC000000ULL;
+-	vm_offset_t dma_va = ml_io_map_wcomb((vm_offset_t)scratch_pa, 0x4000u);
++	const uint32_t dma_map_sz = (level >= 4u) ? (0x10000u + UFS_SM8750_DMA_MAX) : 0x4000u;
++	vm_offset_t dma_va = ml_io_map_wcomb((vm_offset_t)scratch_pa, dma_map_sz);
+ 	if (dma_va == 0) {
+-		printf("ufs_probe: stage2: ml_io_map_wcomb(0xBC000000) failed\n");
++		printf("ufs_probe: stage2: ml_io_map_wcomb(0xBC000000, %#x) failed\n", dma_map_sz);
+ 		return;
+ 	}
+ 	bool low4g = true;
+ 	vm_offset_t utrl_va = dma_va + 0x0000u;
+ 	vm_offset_t ucd_va  = dma_va + 0x1000u;
+-	vm_offset_t data_va = dma_va + 0x2000u;
++	uint32_t data_off   = (level >= 4u) ? 0x10000u : 0x2000u;
++	vm_offset_t data_va = dma_va + data_off;
+ 	uint64_t utrl_pa = scratch_pa + 0x0000ULL;
+ 	uint64_t ucd_pa  = scratch_pa + 0x1000ULL;
+-	uint64_t data_pa = scratch_pa + 0x2000ULL;
++	uint64_t data_pa = scratch_pa + (uint64_t)data_off;
+ 	static uint8_t data_buf[4096];
+ 
+ 	uint8_t cdb[16];
+@@ -2739,6 +2822,86 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
+ 					}
+ 					printf("\n");
+ 				}
++				if (level >= 4u && num_parts > 0u) {
++					bzero(&ufs_sm8750_page, sizeof(ufs_sm8750_page));
++					uint32_t gpt_blks = (num_parts + 31u) / 32u;
++					if (gpt_blks > 8u) {
++						gpt_blks = 8u;
++					}
++					uint32_t nparts = 0u;
++					for (uint32_t bidx = 0u; bidx < gpt_blks && nparts < BLOCK_MAX_PARTS; bidx++) {
++						uint64_t glba = part_lba + bidx;
++						bzero(cdb, sizeof(cdb));
++						cdb[0] = 0x28u;
++						cdb[2] = (uint8_t)(glba >> 24);
++						cdb[3] = (uint8_t)(glba >> 16);
++						cdb[4] = (uint8_t)(glba >> 8);
++						cdb[5] = (uint8_t)glba;
++						cdb[8] = 1u;
++						if (ufs_probe_exec_ro(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa,
++						    cdb, 4096u, data_buf, &ocs, &st, &us) != 0) {
++							break;
++						}
++						for (unsigned e = 0u; e < 32u && nparts < BLOCK_MAX_PARTS; e++) {
++							const uint8_t *ent = data_buf + e * 128u;
++							uint64_t t0 = 0, t1 = 0, s_lba = 0, e_lba = 0;
++							memcpy(&t0, ent + 0, 8);
++							memcpy(&t1, ent + 8, 8);
++							if (t0 == 0 && t1 == 0) {
++								continue;
++							}
++							memcpy(&s_lba, ent + 32, 8);
++							memcpy(&e_lba, ent + 40, 8);
++							if (e_lba < s_lba) {
++								continue;
++							}
++							char pname[36];
++							unsigned k = 0;
++							for (; k < 35u; k++) {
++								uint16_t ch = (uint16_t)ent[56 + 2 * k] |
++								    ((uint16_t)ent[57 + 2 * k] << 8);
++								if (ch == 0) {
++									break;
++								}
++								pname[k] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '_';
++							}
++							pname[k] = '\0';
++							if (k == 0) {
++								continue;
++							}
++							bool dup = false;
++							for (uint32_t j = 0; j < nparts; j++) {
++								if (strcmp(ufs_sm8750_page.part[j].name, pname) == 0) {
++									dup = true;
++									break;
++								}
++							}
++							if (dup) {
++								continue;
++							}
++							memcpy(ufs_sm8750_page.part[nparts].name, pname, k + 1u);
++							ufs_sm8750_page.part[nparts].block_size = 4096u;
++							ufs_sm8750_page.part[nparts].blocks = e_lba - s_lba + 1ULL;
++							ufs_sm8750_page.part[nparts].start_lba = s_lba;
++							ufs_sm8750_page.part[nparts].unit = 0u;
++							ufs_sm8750_page.part[nparts].lun = 0u;
++							ufs_sm8750_page.part[nparts].flags = 0u;
++							nparts++;
++						}
++					}
++					if (nparts > 0u) {
++						ufs_sm8750_page.parts = nparts;
++						ufs_sm8750_page.buffer_size = UFS_SM8750_DMA_MAX;
++						ufs_sm8750_hc = hc;
++						ufs_sm8750_utrl_va = utrl_va;
++						ufs_sm8750_ucd_va = ucd_va;
++						ufs_sm8750_data_va = data_va;
++						ufs_sm8750_ucd_pa = ucd_pa;
++						ufs_sm8750_data_pa = data_pa;
++						ufs_sm8750_active = true;
++						return; /* keep live SM8750 UTRL active for /dev/ufs_* reads */
++					}
++				}
+ 			}
+ 		} else {
+ 			printf("ufs_probe: stage2: LUN0 GPT LBA1 READ(10) failed rc=%d ocs=%#x st=%#x\n", rc, ocs, st);
+@@ -2886,7 +3049,60 @@ hakios_ufs_init(void)
+ 		ufs_probe_sm8750_readonly(probe);
+ 	}
+ 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
+-		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
++		if (!ufs_sm8750_active || ufs_sm8750_page.parts == 0u) {
++			return;         /* the loader was not asked for ufs=2: there is nothing to read through */
++		}
++		ufs_sm8750_bounce = kalloc_data(UFS_SM8750_DMA_MAX, Z_WAITOK);
++		if (ufs_sm8750_bounce == NULL) {
++			printf("ufs_sm8750: bounce alloc failed\n");
++			ufs_sm8750_active = false;
++			return;
++		}
++		ufs_page = &ufs_sm8750_page;
++		ufs_parts = ufs_sm8750_page.parts;
++		ufs_buffer_size = UFS_SM8750_DMA_MAX;
++		ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
++		ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
++		if (ufs_cmajor < 0) {
++			printf("ufs_sm8750: no device numbers\n");
++			ufs_sm8750_active = false;
++			return;
++		}
++		int darwin_idx = -1;
++		for (uint32_t i = 0; i < ufs_parts; i++) {
++			char name[48];
++			ufs_bsize[i] = ufs_sm8750_page.part[i].block_size;
++			snprintf(name, sizeof(name), "ufs_%s", ufs_sm8750_page.part[i].name);
++			if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
++				continue;
++			}
++			snprintf(name, sizeof(name), "rufs_%s", ufs_sm8750_page.part[i].name);
++			(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
++			if (strcmp(ufs_sm8750_page.part[i].name, "darwin") == 0) {
++				darwin_idx = (int)i;
++			}
++			made++;
++		}
++		ufs_ready = true;
++		if (darwin_idx >= 0) {
++			uint64_t dbytes = ufs_sm8750_page.part[darwin_idx].blocks * 4096ULL;
++			(void)hakios_media_publish("disk0", dbytes, 4096u, ufs_bmajor, darwin_idx);
++			static uint8_t hdr[4096];
++			int trc = ufs_sm8750_read((uint32_t)darwin_idx, 0ULL, hdr, sizeof(hdr));
++			char magic[5] = { '?', '?', '?', '?', 0 };
++			if (trc == 0) {
++				for (int k = 0; k < 4; k++) {
++					uint8_t c = hdr[32 + k];
++					magic[k] = (c >= 0x20u && c < 0x7fu) ? (char)c : '.';
++				}
++			}
++			printf("ufs_sm8750: REGISTERED %u LUN0 parts -> /dev/ufs_darwin READY (%llu MiB, lba=%llu, magic=%s, 128 KiB RO DMA)\n",
++			    made, dbytes >> 20, ufs_sm8750_page.part[darwin_idx].start_lba, magic);
++		} else {
++			printf("ufs_sm8750: REGISTERED %u LUN0 parts (no partition named darwin)\n", made);
++		}
++		ufs_workers_start();
++		return;
+ 	}
+ 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
+ 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB);
+@@ -3110,7 +3326,7 @@ hakios_ufs_close(void)
+ {
+ 	uint64_t deadline;
+ 
+-	if (ufs_page == NULL) {
++	if (ufs_page == NULL || ufs_sm8750_active) {
+ 		return;
+ 	}
+ 	ufs_closing = true;
