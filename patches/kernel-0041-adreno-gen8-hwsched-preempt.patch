@@ -2113,7 +2113,7 @@ index f6b2a99..353fc5d 100644
  	} else {
  		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
 diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
-index 699b546..aa99fbd 100644
+index 699b546..94b4739 100644
 --- a/drivers/iokit/BoardGPU.cpp
 +++ b/drivers/iokit/BoardGPU.cpp
 @@ -64,8 +64,10 @@ void hakios_gpu_mapped(void);
@@ -2156,19 +2156,29 @@ index 699b546..aa99fbd 100644
  	struct gpu_buffer * buffer(uint32_t handle);
  	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
  	    uint64_t shift = 0, uint64_t length = 0);
-@@ -1734,7 +1751,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1687,8 +1704,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 	struct msm_gem_submit_bo * bos = NULL;
+ 	struct msm_gem_submit_cmd * cmds = NULL;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+-	uint64_t began, nanos, again;
++	uint32_t words[GPU_SUBMIT_CMDS], count = 0, submitPrio = 0;
++	uint64_t began, nanos, again, prioCount = 1;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+ 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+@@ -1734,7 +1751,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  		delay_for_interval(100, NSEC_PER_USEC);
  		IOLockLock(gGPULock);
  	}
 -	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
-+	uint32_t submitPrio = queuePrio(request->queueid);
-+	uint64_t prioCount = 1;
++	submitPrio = queuePrio(request->queueid);
 +	(void)hakios_gpu_parameter(0x07, &prioCount);
 +	if (gGPUFairMs != 0 && fYields && !(prioCount >= 2 && submitPrio == 0) && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
  		uint64_t waited = mach_absolute_time();
  
  		(void)gpuWait(fLastFence, gGPUFairMs);
-@@ -1844,7 +1864,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1844,7 +1863,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  		IOLockUnlock(gGPULock);
  		goto out;
  	}
@@ -2177,7 +2187,7 @@ index 699b546..aa99fbd 100644
  	/*
  	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
  	 * reset and given this submission again -- after a reset the ring is empty, so there is
-@@ -1856,7 +1876,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1856,7 +1875,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  		gpuSayWhose();
  		gGPUReported = !hakios_gpu_recover();
  		if (!gGPUReported) {
@@ -2186,7 +2196,7 @@ index 699b546..aa99fbd 100644
  		}
  	}
  	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
-@@ -2105,8 +2125,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2105,8 +2124,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		break;
  	case kMsmSetParam:                              /* the program's name, for Linux's lists of who uses the GPU */
  	case kMsmGemCpuFini:
@@ -2208,7 +2218,7 @@ index 699b546..aa99fbd 100644
  	case kMsmGemNew:
  		ret = gemNew(&r.gemNew);
  		break;
-@@ -2116,24 +2148,25 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2116,24 +2147,25 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer: with every submission that named it */
  		/*
  		 * (with all the GPU had been given, before: anybody's -- a widget's wait for its own buffer waited for the wallpaper's
@@ -2240,7 +2250,7 @@ index 699b546..aa99fbd 100644
  				}
  			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && b->kernel != NULL) {
  				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
-@@ -2149,7 +2182,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2149,7 +2181,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		waitBegan = mach_absolute_time();
  		IOLockLock(gGPULock);
  		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */
@@ -2249,7 +2259,7 @@ index 699b546..aa99fbd 100644
  			IOLockUnlock(gGPULock);
  			ret = kIOReturnBadArgument;
  			break;
-@@ -2167,9 +2200,29 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2167,9 +2199,29 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kMsmGemMadvise:
  		r.madvise.retained = 1;
  		break;
