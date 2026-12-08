@@ -289,17 +289,25 @@ jobs:
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
             -lobjc -o "$D26/liblocationd-silo.dylib" "$KROOT/components/location/inject_locationd.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-console.dylib \
+            -o "$D26/libhakios-console.dylib" "$KROOT/darwin/userland/console_log.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \
             -o "$D26/HakiosAudio" "$KROOT/components/audio/audio_plugin.c"
-          xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
-            -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
-            -o "$D26/init" "$KROOT/init/init.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
-          chmod 755 "$D26/init"
-          for f in "$D26"/*.dylib "$D26/HakiosAudio"; do
+          cp "$KROOT/components/audio/audio_plugin.plist" "$D26/HakiosAudio.plist"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -I"$B26/src" \
+            -o "$D26/rwtouch" "$B26/src/rwtouch.c"
+          chmod 755 "$D26/rwtouch"
+          for prog in init child var_store; do
+            xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+              -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+              -o "$D26/$prog" "$KROOT/init/$prog.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+            chmod 755 "$D26/$prog"
+            codesign --force --sign - "$D26/$prog"
+          done
+          for f in "$D26"/*.dylib "$D26/HakiosAudio" "$D26/rwtouch"; do
             codesign --force --sign - "$f"
             file "$f" | grep -q 'arm64e'
           done
-          codesign --force --sign - "$D26/init"
           ls -lh "$D26/"
           (cd "$D26" && shasum -a 256 * | tee SHA256SUMS)
 
