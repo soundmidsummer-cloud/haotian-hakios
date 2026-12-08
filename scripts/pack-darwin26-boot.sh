@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+# Assemble a Phase 8 Darwin 26 (iOS 26.6.2 / 23G90) RAM boot image (and boot.img) for
+# Xiaomi 15 Pro (haotian / SM8750 / Adreno 830) with sda35 flash root (/dev/ufs_darwin):
+#
+#   scripts/pack-darwin26-boot.sh [OPTIONS]
+#
+# Key safety gates enforced before packing:
+#   - H-84: verifies gen80000_zap.mbn (ELF32) and Adreno 830 firmware in fw/ (--plain fw)
+#   - H-85: in --metal 2/annibale (or when --air-dylib is given), verifies arm64e Mach-O
+#           subtype and LC_ID_DYLIB == /annibale/lib/libannibaleair.dylib
+#   - H-90: generates a strict LF (\n) APFS manifest with explicit 0100755 modes for all
+#           executables/dylibs so Windows/NTFS hosts never emit 0100666 (errno 13)
+#   - 64 MiB redline: enforces XNUP payload <= 0x04000000 - 0x1000 (0xB9000000..0xBD000000)
+#           so md0 never collides with live SM8750 UFS DMA at 0xBD000000 (kernel-0044)
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+REPO="soundmidsummer-cloud/haotian-hakios"
+BRANCH=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "haotian/phase1-shell-bringup")
+
+RUN_ID=""
+ARTIFACT_DIR=""
+FW_DIR=""
+AIR_DYLIB=""
+VAR_SKEL=""
+LAUNCHDAEMONS_DIR=""
+XPC_DIR=""
+METAL_ARG="0"
+ROOT_APFS="ufs_darwin"
+EXTRA_ARGS=""
+OUT_IMG=""
+RAMDISK_ONLY=0
+NO_SYNC=0
+
+usage() {
+	cat <<'EOF'
+Usage: scripts/pack-darwin26-boot.sh [OPTIONS]
+
+Options:
+  --artifact-dir DIR     Path to CI artifact directory (contains mach.development.bcm2837,
+                         loader.efi, OpenDuet.bin, darwin26-arm64e/)
+  --run-id ID            Download kernel-macos.yml artifact for GitHub Actions run ID
+  --branch BRANCH        Branch used when auto-selecting latest successful CI run
+  --fw-dir DIR           Directory with phone firmware (gen80000_zap.mbn, gmu, sqe, aqe, ...)
+  --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
+                         2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
+  --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
+  --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
+  --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
+  --xpc DIR              Optional xpc directory to bind over sda35
+  --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
+  --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
+  --out FILE             Output boot.img (or .apfs when --ramdisk-only)
+  --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
+  --no-sync              Skip scripts/sync-upstream.sh and scripts/apply-patches.sh
+  -h, --help             Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--artifact-dir) ARTIFACT_DIR="$2"; shift 2 ;;
+		--run-id) RUN_ID="$2"; shift 2 ;;
+		--branch) BRANCH="$2"; shift 2 ;;
+		--fw-dir) FW_DIR="$2"; shift 2 ;;
+		--metal) METAL_ARG="$2"; shift 2 ;;
+		--air-dylib) AIR_DYLIB="$2"; shift 2 ;;
+		--var-skel) VAR_SKEL="$2"; shift 2 ;;
+		--launchdaemons) LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
+		--xpc) XPC_DIR="$2"; shift 2 ;;
+		--root-apfs) ROOT_APFS="$2"; shift 2 ;;
+		--extra-args) EXTRA_ARGS="$2"; shift 2 ;;
+		--out) OUT_IMG="$2"; shift 2 ;;
+		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
+		--no-sync) NO_SYNC=1; shift ;;
+		-h|--help) usage; exit 0 ;;
+		*) echo "pack-darwin26-boot.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+case "$METAL_ARG" in
+	0|off|none) METAL_MODE=0; METAL_LABEL="software (metal=0)" ;;
+	1|hakios)   METAL_MODE=1; METAL_LABEL="HakiosMetal (metal=1)" ;;
+	2|annibale) METAL_MODE=2; METAL_LABEL="AnnibaleMetal + AnnibaleGPU (metal=2)" ;;
+	*) echo "pack-darwin26-boot.sh: invalid --metal value '$METAL_ARG' (use 0|off, 1|hakios, 2|annibale)" >&2; exit 2 ;;
+esac
+
+PY=$(command -v python3 || command -v python || true)
+[ -n "$PY" ] || { echo "pack-darwin26-boot.sh: python3 is required" >&2; exit 1; }
+
+if [ "$NO_SYNC" -eq 0 ]; then
+	echo "== 1. Syncing pinned upstreams and verifying patch series =="
+	bash "$ROOT/scripts/sync-upstream.sh"
+	bash "$ROOT/scripts/apply-patches.sh"
+fi
+
+MKAPFS="$ROOT/upstream/kernel/tools/apfs/mkapfs.py"
+[ -f "$MKAPFS" ] || { echo "pack-darwin26-boot.sh: missing $MKAPFS (run scripts/sync-upstream.sh)" >&2; exit 1; }
+
+# Resolve CI artifact directory
+if [ -z "$ARTIFACT_DIR" ]; then
+	if [ -n "$RUN_ID" ]; then
+		command -v gh >/dev/null 2>&1 || { echo "pack-darwin26-boot.sh: gh CLI required for --run-id" >&2; exit 1; }
+		ARTIFACT_DIR="$ROOT/work/ci-artifact/$RUN_ID"
+		rm -rf "$ARTIFACT_DIR"
+		mkdir -p "$ARTIFACT_DIR"
+		echo "== Downloading CI artifact for run $RUN_ID =="
+		gh run download "$RUN_ID" --repo "$REPO" --dir "$ARTIFACT_DIR"
+	elif [ -d "$ROOT/work/ci-artifact" ]; then
+		ARTIFACT_DIR=$(find "$ROOT/work/ci-artifact" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1 || true)
+	fi
+	if [ -z "$ARTIFACT_DIR" ] && command -v gh >/dev/null 2>&1; then
+		echo "== Finding latest successful kernel-macos.yml run on '$BRANCH' =="
+		RUN_ID=$(gh run list --repo "$REPO" --workflow kernel-macos.yml --branch "$BRANCH" --status success --limit 1 --json databaseId --jq '.[0].databaseId' || true)
+		if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
+			ARTIFACT_DIR="$ROOT/work/ci-artifact/$RUN_ID"
+			rm -rf "$ARTIFACT_DIR"
+			mkdir -p "$ARTIFACT_DIR"
+			gh run download "$RUN_ID" --repo "$REPO" --dir "$ARTIFACT_DIR"
+		fi
+	fi
+fi
+
+[ -n "$ARTIFACT_DIR" ] && [ -d "$ARTIFACT_DIR" ] || {
+	echo "pack-darwin26-boot.sh: no CI artifact directory found (pass --artifact-dir DIR or --run-id ID)" >&2
+	exit 1
+}
+
+KERNEL_BIN=$(find "$ARTIFACT_DIR" -name "mach.development.bcm2837" -type f | head -n 1 || true)
+LOADER_BIN=$(find "$ARTIFACT_DIR" -name "loader.efi" -type f | head -n 1 || true)
+DUET_BIN=$(find "$ARTIFACT_DIR" -name "OpenDuet.bin" -type f | head -n 1 || true)
+D26_DIR=$(find "$ARTIFACT_DIR" -name "darwin26-arm64e" -type d | head -n 1 || true)
+
+[ -f "$D26_DIR/init" ] || {
+	echo "pack-darwin26-boot.sh: darwin26-arm64e/init missing under $ARTIFACT_DIR" >&2
+	exit 1
+}
+if [ "$RAMDISK_ONLY" -eq 0 ]; then
+	[ -f "$KERNEL_BIN" ] || { echo "pack-darwin26-boot.sh: mach.development.bcm2837 missing under $ARTIFACT_DIR" >&2; exit 1; }
+	[ -f "$LOADER_BIN" ] || { echo "pack-darwin26-boot.sh: loader.efi missing under $ARTIFACT_DIR" >&2; exit 1; }
+	[ -f "$DUET_BIN" ] || { echo "pack-darwin26-boot.sh: OpenDuet.bin missing under $ARTIFACT_DIR" >&2; exit 1; }
+fi
+
+echo "== 2. Pre-flight checks: Darwin 26 userland, H-84 (zap), H-85 (AIR) =="
+echo "   metal mode: $METAL_LABEL"
+echo "   artifacts : $D26_DIR"
+
+REQ_D26=(
+	init child var_store rwtouch HakiosAudio HakiosAudio.plist
+	libhakios.dylib libhakios-sb.dylib libhakios-statusbar.dylib
+	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
+	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
+	liblocationd-silo.dylib
+)
+for item in "${REQ_D26[@]}"; do
+	if [ ! -f "$D26_DIR/$item" ]; then
+		echo "pack-darwin26-boot.sh: missing required darwin26-arm64e artifact: $item" >&2
+		exit 1
+	fi
+done
+
+# Auto-detect firmware dir from phone dump if not explicitly specified
+OC_DIR="$ROOT/upstream/bootloader"
+if [ -z "$FW_DIR" ]; then
+	for cand in \
+		"$ROOT/work/fw" \
+		"$OC_DIR/out/haotian/EFI/OC/Firmware/fw-gpu" \
+		"$OC_DIR/out/haotian/dump/firmware"; do
+		if [ -d "$cand" ] && [ -f "$cand/gen80000_zap.mbn" ]; then
+			FW_DIR="$cand"
+			break
+		fi
+	done
+fi
+
+# H-84 check: gen80000_zap.mbn + Adreno 830 firmware (hard gate for Metal != 0, or whenever --fw-dir is provided)
+if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
+	if [ -z "$FW_DIR" ] || [ ! -d "$FW_DIR" ]; then
+		echo "H-84 FAIL: --metal $METAL_ARG requires --fw-dir containing gen80000_zap.mbn & Adreno 830 firmware" >&2
+		exit 1
+	fi
+	"$PY" - "$FW_DIR" "$METAL_MODE" <<'PY'
+import hashlib, pathlib, sys
+fw = pathlib.Path(sys.argv[1])
+metal_mode = int(sys.argv[2])
+zap = fw / "gen80000_zap.mbn"
+if not zap.is_file():
+    sys.exit(f"H-84 FAIL: missing {zap} (required for Adreno 830 PAS 13 authentication)")
+data = zap.read_bytes()
+if len(data) < 4096 or data[:5] != b"\x7fELF\x01":
+    sys.exit(f"H-84 FAIL: {zap} is not a valid ELF32 zap image ({len(data)} bytes)")
+digest = hashlib.sha256(data).hexdigest()
+note = "matches haotian H-84 digest" if digest.startswith("e8890669") else f"non-reference sha256={digest[:12]}"
+print(f"   H-84 ok   gen80000_zap.mbn ({len(data)} B, ELF32, {note})")
+for name in ("gen80000_gmu.bin", "gen80000_sqe.fw", "gen80000_aqe.fw"):
+    p = fw / name
+    if not p.is_file():
+        if metal_mode != 0:
+            sys.exit(f"H-84 FAIL: missing Adreno 830 firmware {p}")
+        print(f"   H-84 warn optional firmware not in {fw}: {name}")
+    else:
+        print(f"   H-84 ok   {name} ({p.stat().st_size} B)")
+PY
+else
+	echo "   H-84 skip no --fw-dir in software mode (pass --fw-dir to bundle Adreno 830 firmware)"
+fi
+
+# H-85 check: libannibaleair.dylib (hard gate for --metal 2/annibale, or whenever --air-dylib is provided)
+if [ "$METAL_MODE" -eq 2 ] && [ -z "$AIR_DYLIB" ]; then
+	echo "H-85 FAIL: --metal 2 (AnnibaleMetal) requires --air-dylib <arm64e libannibaleair.dylib>" >&2
+	exit 1
+fi
+if [ -n "$AIR_DYLIB" ]; then
+	"$PY" - "$AIR_DYLIB" <<'PY'
+import pathlib, struct, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(f"H-85 FAIL: missing AIR compiler library: {p}")
+data = p.read_bytes()
+if len(data) < 32:
+    sys.exit(f"H-85 FAIL: {p} is too small ({len(data)} bytes)")
+magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds = struct.unpack_from("<IIIIII", data, 0)
+if magic != 0xFEEDFACF:
+    sys.exit(f"H-85 FAIL: {p} is not a 64-bit little-endian Mach-O (magic={magic:#x}; fat binaries must be thin arm64e)")
+if cputype != 0x0100000C or (cpusubtype & 0xFF) != 2:
+    sys.exit(f"H-85 FAIL: {p} is not arm64e (cputype={cputype:#x}, cpusubtype={cpusubtype:#x})")
+off = 32
+install_name = None
+for _ in range(ncmds):
+    if off + 8 > len(data):
+        break
+    cmd, cmdsize = struct.unpack_from("<II", data, off)
+    if cmdsize < 8 or off + cmdsize > len(data):
+        break
+    if cmd == 0xD:  # LC_ID_DYLIB
+        name_off = struct.unpack_from("<I", data, off + 8)[0]
+        raw = data[off + name_off : off + cmdsize]
+        install_name = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+        break
+    off += cmdsize
+expected = "/annibale/lib/libannibaleair.dylib"
+if install_name != expected:
+    sys.exit(f"H-85 FAIL: {p} LC_ID_DYLIB is '{install_name}', expected '{expected}'")
+print(f"   H-85 ok   {p.name} (arm64e, {len(data)} B, install_name={install_name})")
+PY
+fi
+
+echo "== 3. Staging Darwin 26 RAM boot tree & LF 0100755 manifest =="
+STAGE_WORK=$(mktemp -d)
+trap 'rm -rf "$STAGE_WORK"' EXIT
+TREE="$STAGE_WORK/root"
+MANIFEST="$STAGE_WORK/manifest"
+
+mkdir -p \
+	"$TREE/sbin" "$TREE/bin" "$TREE/lib" "$TREE/lib/HakiosAudio.driver" \
+	"$TREE/hal" "$TREE/etc" "$TREE/share" "$TREE/dev" \
+	"$TREE/flash" "$TREE/empty" "$TREE/LaunchDaemons" "$TREE/xpc" \
+	"$TREE/private/var" "$TREE/private/preboot"
+
+# PID 1 is /sbin/launchd (which runs our init, switching root to sda35 /dev/ufs_darwin)
+cp "$D26_DIR/init" "$TREE/sbin/launchd"
+cp "$D26_DIR/init" "$TREE/sbin/init"
+cp "$D26_DIR/child" "$TREE/bin/child"
+cp "$D26_DIR/var_store" "$TREE/bin/var_store"
+cp "$D26_DIR/rwtouch" "$TREE/bin/rwtouch"
+
+for dylib in "$D26_DIR"/*.dylib; do
+	cp "$dylib" "$TREE/lib/"
+done
+if [ -n "$AIR_DYLIB" ]; then
+	cp "$AIR_DYLIB" "$TREE/lib/libannibaleair.dylib"
+fi
+
+cp "$D26_DIR/HakiosAudio" "$TREE/lib/HakiosAudio.driver/HakiosAudio"
+cp "$D26_DIR/HakiosAudio.plist" "$TREE/lib/HakiosAudio.driver/Info.plist"
+
+if [ -n "$LAUNCHDAEMONS_DIR" ] && [ -d "$LAUNCHDAEMONS_DIR" ]; then
+	cp -R "$LAUNCHDAEMONS_DIR"/. "$TREE/LaunchDaemons/"
+fi
+if [ -n "$XPC_DIR" ] && [ -d "$XPC_DIR" ]; then
+	cp -R "$XPC_DIR"/. "$TREE/xpc/"
+fi
+
+MKAPFS_PLAIN=()
+if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
+	mkdir -p "$TREE/fw"
+	cp -R "$FW_DIR"/. "$TREE/fw/"
+	MKAPFS_PLAIN=(--plain fw)
+fi
+
+printf 'Darwin with iOS 26.6.2 (23G90) user space, haotian HakiOS\n' > "$TREE/etc/motd"
+# init.c flash_root_mode=2 automatically maps /sbin/launchd.darwin -> /sbin/launchd.ios on sda35
+printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
+cat > "$TREE/etc/inject.conf" <<'CONF'
+/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
+/hakios/lib/libhakios-sb.dylib SpringBoard
+/hakios/lib/libhakios-statusbar.dylib @apps
+/hakios/lib/libhakios-poster.dylib PosterBoard
+/hakios/lib/libhakios-wallpaper.dylib WallpaperAgent
+/hakios/lib/libhakios-backlight.dylib backboardd
+/hakios/lib/libhakios-brightness.dylib backboardd
+/hakios/lib/libhakios-bluetool.dylib bluetoothd
+/hakios/lib/liblocationd-silo.dylib locationd
+CONF
+
+if [ -n "$VAR_SKEL" ] && [ -f "$VAR_SKEL" ]; then
+	cp "$VAR_SKEL" "$TREE/etc/var.skel"
+else
+	cat > "$TREE/etc/var.skel" <<'SKEL'
+d	755	0	0	/private/var/tmp
+d	755	0	0	/private/var/run
+d	755	0	0	/private/var/db
+d	1777	0	0	/private/var/db/hakios-metal-cache
+d	755	0	0	/private/var/root
+d	755	0	0	/private/var/root/Library
+d	755	0	0	/private/var/root/Library/Preferences
+d	755	0	0	/private/var/root/Library/Preferences/ByHost
+d	755	501	501	/private/var/mobile
+d	700	501	501	/private/var/mobile/tmp
+d	755	501	501	/private/var/mobile/Library
+d	755	501	501	/private/var/mobile/Library/Preferences
+d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
+SKEL
+fi
+
+# 300,000-byte pattern verified by init.c test_files()
+"$PY" -c 'import sys; sys.stdout.buffer.write(bytes((i * 31 + (i >> 8)) & 0xFF for i in range(300000)))' > "$TREE/share/pattern.bin"
+
+# Generate strict LF manifest with explicit 040755 dirs, 0100755 Mach-O executables/dylibs, 0100644 data, 0120755 symlinks
+"$PY" - "$TREE" "$MANIFEST" <<'PY'
+import os, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+manifest = pathlib.Path(sys.argv[2])
+
+lines = []
+for cur, dirs, files in os.walk(tree):
+    dirs.sort()
+    files.sort()
+    rel_cur = pathlib.Path(cur).relative_to(tree)
+    if str(rel_cur) != ".":
+        lines.append(f"040755\t0\t0\t{rel_cur.as_posix()}")
+    for name in files:
+        p = pathlib.Path(cur) / name
+        rel = p.relative_to(tree).as_posix()
+        is_exec = (
+            rel.startswith("sbin/")
+            or rel.startswith("bin/")
+            or rel.endswith(".dylib")
+            or rel == "lib/HakiosAudio.driver/HakiosAudio"
+        )
+        mode = "0100755" if is_exec else "0100644"
+        lines.append(f"{mode}\t0\t0\t{rel}")
+
+# Symlinks created purely in manifest (no host symlink dependency on Windows/NTFS)
+lines.append("0120755\t0\t0\ttmp\t/private/var/tmp")
+lines.append("0120755\t0\t0\thal/HakiosAudio.driver\t/hakios/lib/HakiosAudio.driver")
+
+raw = ("\n".join(lines) + "\n").encode("utf-8")
+assert b"\r" not in raw, "CR byte leaked into LF manifest"
+manifest.write_bytes(raw)
+exec_count = sum(1 for l in lines if l.startswith("0100755\t"))
+print(f"   manifest  {len(lines)} entries ({exec_count} explicit 0100755 executables, strict LF)")
+PY
+
+mkdir -p "$ROOT/work/darwin26"
+RAMDISK_OUT="$ROOT/work/darwin26/darwin26-root.apfs"
+if [ "$RAMDISK_ONLY" -eq 1 ] && [ -n "$OUT_IMG" ]; then
+	RAMDISK_OUT="$OUT_IMG"
+fi
+rm -f "$RAMDISK_OUT"
+"$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
+echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
+
+CMDLINE="cpus=8 serial=3 console_scale=2 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS adreno8=14 adreno8_preempt=1 scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 bt=2 bt_peri=1 metal=$METAL_MODE"
+if [ -n "$EXTRA_ARGS" ]; then
+	CMDLINE="$CMDLINE $EXTRA_ARGS"
+fi
+
+echo "== 4. 64 MiB XNUP payload redline check (0xB9000000..0xBD000000; UFS DMA @ 0xBD000000) =="
+if [ "$RAMDISK_ONLY" -eq 1 ]; then
+	"$PY" - "$RAMDISK_OUT" "$KERNEL_BIN" "$LOADER_BIN" "$CMDLINE" "$OC_DIR" <<'PY'
+import pathlib, sys
+ramdisk = pathlib.Path(sys.argv[1])
+kernel = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
+loader = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
+cmdline = sys.argv[4]
+oc_dir = pathlib.Path(sys.argv[5])
+PAYLOAD_ROOM = 0x04000000 - 0x1000  # 64 MiB - 4 KiB
+rd_sz = ramdisk.stat().st_size
+if kernel and kernel.is_file() and loader and loader.is_file() and (oc_dir / "Library").is_dir():
+    sys.path.insert(0, str(oc_dir))
+    from Library import OcBootImageLib
+    pay = OcBootImageLib.payload(
+        [("loader.efi", loader.read_bytes()),
+         ("kernel", kernel.read_bytes()),
+         ("ramdisk", ramdisk.read_bytes())],
+        cmdline,
+    )
+    total = len(pay)
+    headroom = PAYLOAD_ROOM - total
+    print(f"   loader.efi : {loader.stat().st_size:>10d} B ({loader.stat().st_size / 1048576:5.2f} MiB)")
+    print(f"   kernel     : {kernel.stat().st_size:>10d} B ({kernel.stat().st_size / 1048576:5.2f} MiB)")
+    print(f"   ramdisk    : {rd_sz:>10d} B ({rd_sz / 1048576:5.2f} MiB)")
+    print(f"   XNUP total : {total:>10d} B ({total / 1048576:5.2f} MiB) / {PAYLOAD_ROOM / 1048576:5.2f} MiB max")
+    if total > PAYLOAD_ROOM:
+        sys.exit(f"REDLINE FAIL: XNUP payload exceeds 64 MiB window by {-headroom} bytes!")
+    print(f"   headroom   : {headroom:>10d} B ({headroom / 1048576:5.2f} MiB free before 0xBD000000 UFS DMA)")
+else:
+    if rd_sz > PAYLOAD_ROOM:
+        sys.exit(f"REDLINE FAIL: ramdisk alone ({rd_sz} B) exceeds 64 MiB window!")
+    print(f"   ramdisk    : {rd_sz:>10d} B ({rd_sz / 1048576:5.2f} MiB) [kernel/loader not supplied]")
+PY
+	echo "READY (ramdisk-only): $RAMDISK_OUT"
+	echo "boot-args: $CMDLINE"
+	exit 0
+fi
+
+OUT_IMG=${OUT_IMG:-$ROOT/work/darwin26/boot-darwin26-metal${METAL_MODE}.img}
+mkdir -p "$(dirname "$OUT_IMG")"
+
+EFI_DIR="$OC_DIR/out/haotian/EFI"
+"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" <<'PY'
+import pathlib, sys
+oc_dir = pathlib.Path(sys.argv[1])
+efi_dir = pathlib.Path(sys.argv[2])
+duet_bin = pathlib.Path(sys.argv[3])
+loader_bin = pathlib.Path(sys.argv[4])
+kernel_bin = pathlib.Path(sys.argv[5])
+ramdisk_bin = pathlib.Path(sys.argv[6])
+cmdline = sys.argv[7]
+out_img = pathlib.Path(sys.argv[8])
+
+sys.path.insert(0, str(oc_dir))
+from Library import OcAvbLib, OcBootImageLib, OcConfigurationLib as C, OcDuetLib
+
+PAYLOAD_ROOM = OcDuetLib.PAYLOAD_MAX - 0x1000  # 0x03FFF000
+pay = OcBootImageLib.payload(
+    [("loader.efi", loader_bin.read_bytes()),
+     ("kernel", kernel_bin.read_bytes()),
+     ("ramdisk", ramdisk_bin.read_bytes())],
+    cmdline,
+)
+total = len(pay)
+headroom = PAYLOAD_ROOM - total
+print(f"   loader.efi : {loader_bin.stat().st_size:>10d} B ({loader_bin.stat().st_size / 1048576:5.2f} MiB)")
+print(f"   kernel     : {kernel_bin.stat().st_size:>10d} B ({kernel_bin.stat().st_size / 1048576:5.2f} MiB)")
+print(f"   ramdisk    : {ramdisk_bin.stat().st_size:>10d} B ({ramdisk_bin.stat().st_size / 1048576:5.2f} MiB)")
+print(f"   XNUP total : {total:>10d} B ({total / 1048576:5.2f} MiB) / {PAYLOAD_ROOM / 1048576:5.2f} MiB max")
+if total > PAYLOAD_ROOM:
+    sys.exit(f"REDLINE FAIL: XNUP payload ({total} B) exceeds 64 MiB window by {-headroom} bytes!")
+print(f"   headroom   : {headroom:>10d} B ({headroom / 1048576:5.2f} MiB free before 0xBD000000 UFS DMA)")
+
+# Pack Android boot.img using EFI config/DTB/AVB when phone dump exists, else raw haotian GOP defaults
+dtb_bytes = b""
+header_ver = 4
+payload_base = 0xB9000000
+os_version = 0
+android_cmdline = ""
+page_size = 4096
+fb = (0xFC800000, 1440, 3200, 1440)
+avb_cfg = None
+
+if (efi_dir / "OC/config.plist").is_file():
+    cfg = C.load(efi_dir)
+    uefi = cfg["UEFI"]
+    dtb_path = efi_dir / uefi["DeviceTree"]
+    if dtb_path.is_file():
+        dtb_bytes = dtb_path.read_bytes()
+    fb_base = cfg["Booter"]["Loader"]["FramebufferBase"]
+    out_cfg = uefi["Output"]
+    if fb_base and out_cfg["Width"] and out_cfg["Height"]:
+        fb = (fb_base, out_cfg["Width"], out_cfg["Height"], out_cfg["Stride"] or out_cfg["Width"])
+    fb_fast = cfg["Booter"]["Fastboot"]
+    header_ver = fb_fast["HeaderVersion"]
+    payload_base = uefi["PayloadBase"]
+    os_version = fb_fast["OsVersion"]
+    android_cmdline = fb_fast["Cmdline"]
+    page_size = fb_fast["PageSize"]
+    avb_cfg = fb_fast["Avb"]
+else:
+    print("   note: no phone EFI dump at upstream/bootloader/out/haotian/EFI; packing with haotian GOP defaults (no stock DTB/AVB)")
+
+image = OcDuetLib.boot_image(
+    duet_bin.read_bytes(), pay, dtb_bytes, fb,
+    header_ver, payload_base, os_version, android_cmdline, page_size,
+)
+if avb_cfg and avb_cfg.get("Footer"):
+    image = OcAvbLib.hash_footer(image, avb_cfg["PartitionSize"], avb_cfg["Properties"], avb_cfg["KernelCmdline"])
+out_img.write_bytes(image)
+print(f"   packed    : {out_img} ({len(image)} B, header v{header_ver}, payload_base={payload_base:#x})")
+PY
+
+echo
+echo "READY: $OUT_IMG"
+echo "boot-args: $CMDLINE"
+echo "Boot from RAM (zero flash writes): fastboot boot \"$OUT_IMG\""
