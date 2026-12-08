@@ -67,4 +67,17 @@
 - **背景**：在 `OpenDuet` 纯裸机引导下（无驻留 `UFSDxe`），真机转储 ABL 遗留的末条 Command UPIU（`abl_upiu=62d00001 ... 0000001b 00000030`，H-131）证实高通 `UFSDxe`（`UEFIExitUfsSSURequired=1`）在 `ExitBootServices` 前对 `WLUN 0xD0` 下发了 `START STOP UNIT (PC=3 = UFS-PowerDown)`。依据 JEDEC JESD220F，器件处于 `UFS-PowerDown` 时无法响应任何软件 UPIU（`NOP OUT`、`SSU_ACTIVE`、`TUR` 全部超时）；同时 `apps-smmu@0x15000000` CB0 处于 `M=0, tcr=0` 低位直通态，ABL 自身 DMA 始终位于 `< 4 GiB`。
 - **决策**：
   1. 唤醒序列严格遵循主线 `ufs-qcom` / `pinctrl-sm8750` / JEDEC 规范：先经 RPMh 投票开启 UFS 与 QMP PHY 全部 8 路电源轨（`ldob17` 2504mV VCC、`ldod1` 1200mV VCCQ、`smpi7` 1256mV、`ldoi2` 1200mV、`ldoj1/ldof1/ldog3/ldoi3`），再对 SM8750 专用 `UFS_RESET`（Pin 215：`ctl=0x0f1e2004, io=0x0f1e3000`）施加 50 µs 低脉冲 + 3 ms 释放延时，随后切换 `HCE 0→1`（保留 QMP PHY 校准与 `SYS1CLK_1US=0x193` / `REG_UFS_DEBUG_SPARE_CFG=0x41`）、关闭 TX LCC 并执行 `DME_LINKSTARTUP (0x16)` + `NOP_OUT` + `fDeviceInit` 易失握手。
-  2. DMA 缓冲固定使用 OpenDuet 64 MiB 窗口尾部的 `< 4 GiB` 物理地址 `0xBC000000`（经 `ml_io_map_wcomb` 映射，全程 32-bit 对齐 `volatile` 访问），并继续执行硬白名单纯只读策略（仅允许 LUN 0 `TUR / REQUEST SENSE / INQUIRY / READ CAPACITY(10) / READ(10)`，严禁开启 `ufs_write` 或任何闪存介质写命令）。
+  2. DMA 缓冲固定使用 `< 4 GiB` 物理地址（经 `ml_io_map_wcomb` 映射，全程 32-bit 对齐 `volatile` 访问），并继续执行硬白名单纯只读策略（仅允许 LUN 0 `TUR / REQUEST SENSE / INQUIRY / READ CAPACITY(10) / READ(10)`，严禁开启 `ufs_write` 或任何闪存介质写命令）；其中 `ufs_probe=4` 活体块设备 DMA 已按 D-13 迁至 `0xBD000000`。
+
+
+## D-13 · Phase 8A/8B/8C：UFS 活体 DMA 迁至 `0xBD000000`、`sda35` `flash_root_mode=2` 与 `AnnibaleGPU`/`metal=2` 双栈兼容
+
+- **背景**：
+  1. `OpenDuet` 64 MiB 载荷窗口固定在 `0xB9000000..0xBD000000`。此前 `ufs_probe` 使用 `0xBC000000`（距起点 48 MiB），在装载 48–64 MiB 的 Darwin 26 RAM 引导卷（含 `libannibaleair.dylib` 与固件）时会与 `md0` 载荷重叠；同时 `ufs_serve` 缺少 `buf_map()` 回退无法服务 Cluster I/O 无 KVA 页，`ufs_probe` 裸机代码未以 `!FAKEKERNEL_H` 隔离导致 `workbench/ufs_driver_test` 无法编译。
+  2. 手机闪存 `sda35` 上的 iOS 26.6.2 (`23G90`) 系统卷入口为 `/sbin/launchd.ios`，且可能已存在 `/hakios` 目录，不能无条件失败于 `EEXIST` 或硬编码根路径绑定。
+  3. 本机旧血缘实证通过的 `AnnibaleMetal.bundle` + `libannibaleair.dylib`（H-84/H-85）要求 `AnnibaleGPU`（继承 `IOGPU`）服务、24 字节 `annibale_gem_new`（`handle + iova`）、`type==1` RunningBoard 控制客户端、`GPU_ID=830` / `GMEM_BASE=0x04000000` 及 `IOAcceleratorES` 的 `AnnibaleMetal` / `AnnibaleMetalDevice` 属性；同时必须保持主线 `HakiosGPU` 与 `metal=1`（`HakiosMetal`）零回归。
+- **决策**：
+  1. **`patches/kernel-0044`**：将 `ufs_probe>=4` 活体 DMA 迁至 `0xBD000000`（严格位于 `0xB9000000..0xBD000000` 载荷窗之后，仍在 134 MiB `< 4 GiB` 空闲 RAM 内）；`ufs_sm8750_read` 对 4 KiB 整块对齐读直写目标缓冲免 bounce `memcpy`；`ufs_serve` 补 `buf_map()` 回退；以 `!FAKEKERNEL_H` 隔离裸机探测恢复 `workbench/ufs_driver_test` 52 项全绿；`init/init.c` `sda35` `launchd.ios` 分支设 `flash_root_mode=2`（`run_command` 自动将 `/sbin/launchd.darwin` 映射为 `/sbin/launchd.ios`）、`/flash/hakios` 幂等创建、并用 `in_image()` 可选绑定 `LaunchDaemons/empty/xpc/hal/fw`。
+  2. **`patches/kernel-0045`**：`adreno8_gpu_parameter` 返回 `GPU_ID=830`、`GMEM_BASE=0x04000000`；`BoardGPU.cpp` 为 Adreno 830 (`0x44050001`) 同步注册 `AnnibaleGPU` (`IOGPU`) 别名并兼容 24B `annibale_gem_new` 与 `type==1` RunningBoard 控制客户端；`MiniIOMobileFramebuffer.cpp` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` (`AnnibaleMetal` / `AnnibaleMetalDevice`)。
+  3. **CI 与打包门禁**：`.github/workflows/kernel-macos.yml` 在 `darwin26-arm64e/` 同步编译签名 `libhakios-console.dylib`、`rwtouch`、`child`、`var_store` 与 `HakiosAudio.plist`；新增 `scripts/pack-darwin26-boot.sh` 固化 H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线检查与 `--metal` 模式切换。
+

@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-07 ｜ 基线：`hakios-xnu-kernel@d07af09` + 41 补丁、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-08 ｜ 基线：`hakios-xnu-kernel@d07af09` + 45 补丁、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -28,7 +28,7 @@
 3. **Phase 3 触控（`Synaptics S3910VA0A0-15.20`）已在真机完成验收（H-112, H-115..H-117）**：
    - 实时 `/sys/firmware/fdt` `boards.py compare` **33 项一致、0 差异**；攻克 `tlmm.h` `EGPIO_APPS (BIT 12)`、`SYNA_MAX_PAYLOAD = 4096` 与 HBP→LBP 切换，真机实测 3 指并发 559 帧 `0x11` 报告 0 帧错、`"touch-synaptics"` 已写入 `board.dts`。
 4. **Phase 4 UFS 4.0 存储只读唤醒与 GPT 分区识别已在真机完成验收（H-129..H-132，零闪存写入）**：
-   - 查明 ABL `UFSDxe` 退出前对 `WLUN 0xD0` 下发 `START STOP UNIT (PC=3 = UFS-PowerDown)`（`abl_upiu=62d00001 ... 1b 30`）；经 RPMh 8 路电源轨 + SM8750 Pin 215 `UFS_RESET` (`0x0f1e2004/0x0f1e3000`) 脉冲 + `HCE` + `DME_LINKSTARTUP` (`7.89 ms`) + `NOP_OUT` (`360 µs`) + `fDeviceInit` (`polls=2`)，在 `< 4 GiB` DMA (`0xBC000000`, `apps-smmu CB0 M=0`) 上一次读通三星 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`**、容量 **`128,635,904 × 4096 B`（490 GiB）** 及 LUN 0 `"EFI PART"` 64 项真实 GPT 分区表（`switch/ssd/dbg/bk01/secinfo/bk03/bk04/keystore...`）。
+   - 查明 ABL `UFSDxe` 退出前对 `WLUN 0xD0` 下发 `START STOP UNIT (PC=3 = UFS-PowerDown)`（`abl_upiu=62d00001 ... 1b 30`）；经 RPMh 8 路电源轨 + SM8750 Pin 215 `UFS_RESET` (`0x0f1e2004/0x0f1e3000`) 脉冲 + `HCE` + `DME_LINKSTARTUP` (`7.89 ms`) + `NOP_OUT` (`360 µs`) + `fDeviceInit` (`polls=2`)，在 `< 4 GiB` DMA（`apps-smmu CB0 M=0`）上一次读通三星 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`**、容量 **`128,635,904 × 4096 B`（490 GiB）** 及 LUN 0 `"EFI PART"` 64 项真实 GPT 分区表（`switch/ssd/dbg/bk01/secinfo/bk03/bk04/keystore...`）。
 5. **Phase 5 Adreno 830 (Gen8) GPU 全 12 步内核闭环已在真机完成验收（H-119..H-128）**：
    - 真机跑通 CX GDSC → KGSL-SMMU CB2/CB0 → GMU CM3 → HFI v2.7.1 + START/DCVS → `OOB_GPU` GX 3D 核唤醒 → SQE/AQE `CP_INIT` → TrustZone PAS 13 本机 `gen80000_zap.mbn` 认证 (`0x9b09a000`, `17.1 ms`) → `CP_SET_PROTECTED_MODE(0)` (`8 µs`) → 非安全态 `CP_MEM_WRITE 0xcafebabe` (`8 µs PASSED`)，与 Phase 1–4 同启稳态 **`39.2 °C`** 进 `#` Shell。
 6. **Phase 6 线性马达（`CS40L26A-A1`）与蓝牙 6.0（`FastConnect 7900 / WCN7861` → Darwin `BoardBluetooth`）均已在真机完成验收（H-133..H-141）**：
@@ -41,9 +41,13 @@
 9. **Phase 7C Step 1 Adreno 830 原生 1440×3200 硬件渲染直出小米 15 Pro OLED 屏幕已在真机一次验收通过（H-144）**：
    - `tools/gpu_render.c`（`/sbin/gpu_render`, `43629a1`, CI `47806333055`）：100% 由 Adreno 830 `RB_A2D` / `GRAS_A2D (0x8500)` / `RB_CCU_CACHE_CNTL (0x88e5=0x087009F0)` + `CP_BLIT` 硬件渲染原生 `1440×3200` `18 MiB` BGRA8888 画面，CPU 预毒化 `0x11223344` 后 **`DRAM VERIFY: PASS 11/11`**，经 `kHakiosShow` 实时播放 90 帧动画并定格硬件遥测画面：**`FRAMES: 91  TOTAL: 370287 US`**、**`AVG GPU: 4069 US/FRAME`**（约 **245.7 FPS** 原生 2K+ 硬件渲染速率）、**`RB A2D + CB0 SMMU + KSHOW OK`**！
 10. **Phase 7C Step 2A Adreno 830 活体 GMU 动态 DCVS 调频（`160..832 MHz`）与 Oryon `ISAR2` PAC 上报已在真机一次验收通过（H-145）**：
-   - `patches/kernel-0039..0040`（`c8eaee1`, CI `47812686305`）：`commpage.c` 补齐 `ID_AA64ISAR1.APA/ISAR2.APA3`（真机实测 `FEAT_PAuth/PAuth2/FPAC = 1`）；Adreno 830 活体 GMU HFI msg `30` 动态 DCVS 调频器真机实拍 **`DCVS: 160->342 MHZ (1 VOTES)`**、**`LIVE GPU CLOCK: 342 MHZ`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测 `2.133×` vs 频率比 `2.1375×` 达 **99.8% 线性缩放**）！
+    - `patches/kernel-0039..0040`（`c8eaee1`, CI `47812686305`）：`commpage.c` 补齐 `ID_AA64ISAR1.APA/ISAR2.APA3`（真机实测 `FEAT_PAuth/PAuth2/FPAC = 1`）；Adreno 830 活体 GMU HFI msg `30` 动态 DCVS 调频器真机实拍 **`DCVS: 160->342 MHZ (1 VOTES)`**、**`LIVE GPU CLOCK: 342 MHZ`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测 `2.133×` vs 频率比 `2.1375×` 达 **99.8% 线性缩放**）！
 11. **Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 抢占已在真机完成验收（H-146）**：
-   - `patches/kernel-0041`（`1f39e93`, CI `47826734200`）+ `tools/gpu_render.c`：`adreno8=14 adreno8_preempt=1` 在 GMU CM3 释放复位前建立 HWSCHED 17-header HFI 表 + VRB/Trace；经 `HFI MEM_ALLOC (msg 20)` + `SCM_MP_ASSIGN` 将 `32.875 MiB` 安全抢占记录移交至 `CB3 / SID 2`（`0xf0000000`, `23 pt`, `163 data regs`, `s2cr2=0x303 fsr=0`）；完成 `13 MEM_ALLOCs` + `HWSCHED START ACKed` + `powerup_list` (`ifpc=81 pre=26 dyn=60`) + `RAW131 CP_INIT` + `PAS 13 ZAP (16.98 ms)` + `RAW131 post-ZAP 0x600dc0de` + 双硬件上下文注册（`RB0 id=1 prio=0` / `RB1 id=2 prio=1`）及双环冒烟；用户态 `arm64e` `/sbin/gpu_render` 真机实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×` 硬件抢占胜出，RB1 在途期间 RB0 完成抢占且双环 DRAM 像素/marker 全验）**、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`**！
+    - `patches/kernel-0041`（`1f39e93`, CI `47826734200`）+ `tools/gpu_render.c`：`adreno8=14 adreno8_preempt=1` 在 GMU CM3 释放复位前建立 HWSCHED 17-header HFI 表 + VRB/Trace；经 `HFI MEM_ALLOC (msg 20)` + `SCM_MP_ASSIGN` 将 `32.875 MiB` 安全抢占记录移交至 `CB3 / SID 2`（`0xf0000000`, `23 pt`, `163 data regs`, `s2cr2=0x303 fsr=0`）；完成 `13 MEM_ALLOCs` + `HWSCHED START ACKed` + `powerup_list` (`ifpc=81 pre=26 dyn=60`) + `RAW131 CP_INIT` + `PAS 13 ZAP (16.98 ms)` + `RAW131 post-ZAP 0x600dc0de` + 双硬件上下文注册（`RB0 id=1 prio=0` / `RB1 id=2 prio=1`）及双环冒烟；用户态 `arm64e` `/sbin/gpu_render` 真机实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×` 硬件抢占胜出，RB1 在途期间 RB0 完成抢占且双环 DRAM 像素/marker 全验）**、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`**！
+12. **Phase 8A/8B/8C 内核与 Darwin 26 (`23G90`) 打包基础设施已实现并通过本地主机单测（待真机实测）**：
+    - **`patches/kernel-0042..0044`**：SM8750 原生只读 UFS 4.0 `/dev/ufs_darwin` 块设备（`ufs_probe=4`）活体 DMA 迁至 `0xBD000000`（严格避让 `0xB9000000..0xBD000000` 64 MiB 载荷窗）、4 KiB 整块直读免 bounce `memcpy`、`ufs_serve` 补 `buf_map()` 回退、`!FAKEKERNEL_H` 恢复 `workbench/ufs_driver_test` **52 项全绿**；`init/init.c` `sda35` `launchd.ios` 分支设 `flash_root_mode=2`（自动将 `/sbin/launchd.darwin` 映射为 `/sbin/launchd.ios`）、`/flash/hakios` 幂等创建并用 `in_image()` 可选绑定 `LaunchDaemons/empty/xpc/hal/fw`（`init_test` **1910 项 0 失败**）。
+    - **`patches/kernel-0045`**：`adreno8_gpu_parameter` 返回 `GPU_ID=830`、`GMEM_BASE=0x04000000`；`BoardGPU.cpp` 为 Adreno 830 (`0x44050001`) 同步注册 `AnnibaleGPU` (`IOGPU`) 别名、支持 24B `annibale_gem_new` (`handle+iova`) 与 `type==1` RunningBoard 客户端；`MiniIOMobileFramebuffer.cpp` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` (`AnnibaleMetal` / `AnnibaleMetalDevice`)。
+    - **CI 与打包**：`.github/workflows/kernel-macos.yml` 在 `darwin26-arm64e/` 同步编签 `libhakios-console.dylib`、`rwtouch`、`child`、`var_store` 与 `HakiosAudio.plist`；新增 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 红线检查与 `--metal` 模式）。
 
 ---
 
@@ -53,11 +57,11 @@
 |---|---|---|
 | 真机硬件档案与 FDT 取证 | 已完成验收 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88） |
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
-| 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md) |
+| 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md)（含 D-13） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（41 内核 + 7 引导） | **已编译（主机全套单测 + XNU `arm64e` 实编通过，H-113..H-146）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–7C Step 2B 已验证补丁（`kernel-0001..0041`、`opencore-0001..0007`） |
-| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁） | 已编译 | 自动打齐全部补丁，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check` + `gpu_check` + `gpu_render` + `root.img` |
-| 笔记本拉包脚本 & 云端直出 `boot.img` | 已完成验收 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) + Google Drive 直接交付可引导 `.img`（H-91） |
+| 顺序补丁栈（45 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 编译中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–8C 补丁（`kernel-0001..0045`、`opencore-0001..0007`）；`ufs_driver_test` 52 项 + `init_test` 1910 项全绿 |
+| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 45+7 补丁，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
+| 笔记本拉包脚本 & Phase 8 Darwin 26 打包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh)（已完成验收）与 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（含 H-84/H-85、LF `0100755` manifest、64 MiB 红线与 `--metal` 模式） |
 
 ---
 
@@ -81,25 +85,25 @@
 | CPU 单核 (`cpus=1`) + 内存 + GICv3 + Timer | **已通过设备测试（H-93）** | 真机 `#` Shell 下 `hw.ncpu: 1`、`memory 7935 MB`；单核闭环完成 |
 | SMP 8 核 (`cpus=8`, Oryon 6+2) | **已完成验收（H-94, H-142）** | 真机 `processors 8`、`hw.ncpu: 8`、`8 processors running`；`kernel-0003` (`Aff2=1`) + `kernel-0037` (`arm64e` 次核 PAC 同步) 均成立 |
 | **ARM64e 原生硬件 PAC (`HAS_STD_PAC` + `ISAR2.APA3`)** | **已完成验收（H-142, H-145）** | `patches/kernel-0037, 0039` + `tools/pac_check.c`：真机 8 核 `arm64e` 内核 + `commpage` 补齐 `ISAR1.APA/ISAR2.APA3` + 独立 `CPU_SUBTYPE_ARM64E` `/sbin/pac_check` 两轮全过（`bent_return` 触发 `SIGBUS (sig=10)` 硬件击杀） |
-| 显示（GOP 帧缓冲 + `console_scale=2` + GPU `kHakiosShow` 图形呈现） | **已完成验收（H-91, H-144, H-145）** | `1440×3200@32bpp`（BGRA8888）；文本控制台与 `MiniIOMobileFramebufferShow` 全屏 GPU 硬件实时动画呈现均在真机一次验收 |
+| 显示（GOP 帧缓冲 + `console_scale=2` + `kHakiosShow` + `metal=1/2`） | **基础呈现已完成验收（H-91, H-144, H-145）；`metal=2` 已实现待真机验证** | `1440×3200@32bpp`（BGRA8888）；`patches/kernel-0045` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` 发布 `AnnibaleMetal` / `AnnibaleMetalDevice` |
 | DCS 硬件背光 (`backlight`) | **已通过设备测试（H-110, H-114）** | `backlight=2` 写 `0x51` 后屏幕实际变亮：DSI 控制器 2.9 / `ctrl 0x1f5` / `status 0`；面板 15..16383、2 字节 MSB first |
 | 按键 (`buttons-pmic`) & RTC (`spmi`) | **按键与 RTC 均已完成验收（H-95..H-97, H-118）** | v7 仲裁器 896 通道；PON ch501 / GPIO6 ch618（1256 读 0 失败）；PMK8550 RTC (`0x6100`, ch51, type `0x7`) 真机实证读通 |
 | 温控 (`thermal`) & DDR 带宽探查 (`ddr-rpmh`) | **thermal 已完成验收（H-102/H-104/H-117）**；`ddr-rpmh` 未验 | `thermal=1` 四路 TSENS 稳态；`thermal=2` 实证连续 6 级降档（`89.9→65.7 °C`）并已接入 GPU DCVS 温控限频 |
 | CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 5.44–7.3 s |
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
-| **UFS 4.0 存储（只读唤醒与 GPT 分区识别）** | **已完成验收（H-129..H-132）** | `ufshc@0x1d84000` (`VER=0x400, HW=0x60010000`, `apps-smmu` SID `0x60` CB0 `M=0`)：经 RPMh 8 轨 + Pin 215 `UFS_RESET` + `DME_LINKSTARTUP` (`7.89 ms`) + `fDeviceInit` 从 ABL `UFS-PowerDown` 唤醒，`< 4 GiB` DMA (`0xBC000000`) 只读实测 **`SAMSUNG KLUFG4NHHB-F0G1` rev `1700`（`128,635,904 × 4096 B` = 490 GiB）** 与 LUN 0 64 项 `"EFI PART"` GPT 分区表，零闪存介质写入 |
+| **UFS 4.0 存储（只读唤醒 + `/dev/ufs_darwin` 原生块设备）** | **只读唤醒与 GPT 已完成验收（H-129..H-132）；Phase 8A `ufs_probe=4` 块设备与 `0xBD000000` DMA 已实现（主机 52 项单测全绿，待真机验证）** | `patches/kernel-0017..0027, 0042, 0044`：从 ABL `UFS-PowerDown` 唤醒读通三星 `KLUFG4NHHB-F0G1` 490 GiB + 64 分区 GPT；Phase 8A 活体 DMA 迁至 `0xBD000000` 避开 64 MiB 载荷窗、4 KiB 整块直读免 bounce `memcpy`、`ufs_serve` 补 `buf_map` 回退、`!FAKEKERNEL_H` 隔离裸机探测 |
 | USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
-| **GPU (`Adreno 830` / Gen8 + `HakiosGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占)** | **Steps 1–14 + OLED 渲染 + GMU 动态 DCVS + HWSCHED 双环抢占均已完成验收（H-119..H-128, H-143..H-146）** | `patches/kernel-0009..0016, 0038, 0040..0041` + `tools/gpu_check.c` + `tools/gpu_render.c` 真机验收：`HakiosGPU` 全通、原生 `1440×3200` OLED 硬件渲染（`11/11 PASS`）、GMU 动态 DCVS（`160->342 MHz`, `4080->1912 us`, `2.1×`, `523 FPS`）、**`adreno8=14` HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双环 `RB0`/`RB1` 硬件抢占实拍 `HWSCHED PREEMPT: PASS` (`RB0 6645US < RB1 34915US OK`, `5.25×`)** |
-| 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / **蓝牙 6.0 (`FastConnect 7900 / WCN7861`)** | **蓝牙 6.0 (`BoardBluetooth`) 与线性马达 (`CS40L26A-A1`) 均已完成真机验收（H-134..H-141）；双功放探测已通过（H-133）** | `patches/kernel-0028..0036`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音振动验收；**WCN7861 蓝牙 6.0 8 Mbps 全套固件加载（PERI + TME-L + `ACTIVATE BT` + `brhbtfw20.tlv` / `brhbtnv20.bin`，`patch 0x6d50→0x80ab`, `hci=14/lmp=14 mfr=0x1d`, `BD_ADDR 02:87:50:15:00:01`）并正式注册 Darwin `BoardBluetooth`（`"bluetooth"`、`/dev/btwake`、Skywalk `com.apple.uart.sk.bluetooth`）** |
-| Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) | 未实现（Phase 6） | `pcie@1c00000` (`0000:01:00.0`, `wlan_en=gpio16`)，后续推进 PCIe RC + MHI + `ath12k` |
-| iOS 26 `arm64e` 桌面用户态 | 准备就绪（Phase 8） | 8 核 `arm64e` PAC（H-142, H-145）+ Adreno 830 `HakiosGPU` / OLED 渲染 / GMU DCVS / HWSCHED CB3 双环抢占（H-143..H-146）+ 触控/背光/按键/RTC/蓝牙均已全部验收闭环，可直接配合自备 iOS 26 IPSW + Mesa Turnip/`metal2vulkan` 冲刺 SpringBoard |
+| **GPU (`Adreno 830` / Gen8 + `HakiosGPU` / `AnnibaleGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占)** | **Steps 1–14 + OLED 渲染 + GMU DCVS + HWSCHED 双环抢占已完成验收（H-119..H-128, H-143..H-146）；Phase 8C `AnnibaleGPU`/`metal=2` 兼容层已实现待真机验证** | `patches/kernel-0009..0016, 0038, 0040..0041, 0045`：`HakiosGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占真机全通；`kernel-0045` 补齐 `GPU_ID=830`、`GMEM_BASE=0x04000000`、`AnnibaleGPU` (`IOGPU`) 别名、24B `annibale_gem_new` (`handle+iova`) 与 `type==1` RunningBoard 客户端 |
+| 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / **蓝牙 6.0 (`FastConnect 7900 / WCN7861`)** | **蓝牙 6.0 (`BoardBluetooth`) 与线性马达 (`CS40L26A-A1`) 均已完成真机验收（H-134..H-141）；双功放探测已通过（H-133）** | `patches/kernel-0028..0036`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音共振振动验收；**WCN7861 蓝牙 6.0 8 Mbps 全套固件加载并正式注册 Darwin `BoardBluetooth`（`"bluetooth"`、`/dev/btwake`、Skywalk `com.apple.uart.sk.bluetooth`）** |
+| Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) | 未实现（Phase 6） | `pcie@1c00000` (`0000:01:00.0`, PCI ID `0x110e`, `wlan_en=gpio16`)，后续推进 PCIe RC + MHI + `ath12k` |
+| **iOS 26 (`23G90`) `arm64e` 桌面用户态 (`sda35` + `darwin26-arm64e/`)** | **已实现（本地单测通过，待 CI 产出并上机验证）** | `patches/kernel-0042..0045` + `.github/workflows/kernel-macos.yml` (`darwin26-arm64e/` 完整 dylib/工具链) + `scripts/pack-darwin26-boot.sh`（支持 `--metal 0/1/2`、H-84/H-85 硬校验与 64 MiB 载荷检查） |
 
 ---
 
 ## 4. 下一步操作清单（立即可执行）
 
-1. **Phase 8（最终冲刺）：iOS 26 `arm64e` SpringBoard 桌面**：
-   - 接入自备 iOS 26 IPSW `rootfs` + Mesa Turnip (`turnip/gen8`) + `metal2vulkan`，基于已验收的 8 核 `arm64e` PAC + Adreno 830 HWSCHED (`RB0+RB1`, CB3, GMU DCVS) + 1440×3200 OLED + S3910P 触控 + WCN7861 蓝牙 6.0，在小米 15 Pro 真机点亮 iOS 26 桌面。
+1. **Phase 8 真机实测（`sda35` iOS 26.6.2 `23G90` → SpringBoard 桌面）**：
+   - 待 `kernel-macos.yml` 产出最新 `arm64e` 内核与 `darwin26-arm64e/` 后，先用 `scripts/pack-darwin26-boot.sh --metal 0` 验证 `ufs_probe=4 root_apfs=ufs_darwin` 挂载 `sda35` 并拉起 `/sbin/launchd.ios` 软件桌面；再以 `--metal 2 --fw-dir ... --air-dylib ...` 验证 `AnnibaleGPU` + `AnnibaleMetal` 硬件加速 SpringBoard 桌面。
 2. **可选外设补完（按需并行）**：
    - Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) PCIe RC + MHI + `ath12k`；双 `CS35L43-A1` ADSP/LPAIF 出声。
 
