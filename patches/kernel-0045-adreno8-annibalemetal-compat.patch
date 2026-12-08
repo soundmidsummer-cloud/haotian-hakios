@@ -1,0 +1,432 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 02eb745..2ca7415 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2322,7 +2322,11 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 	}
+ 	switch (which) {
+ 	case 0x01: /* GPU_ID */
++		*value = 830ULL;
++		return true;
+ 	case 0x06: /* GMEM_BASE */
++		*value = 0x04000000ULL;
++		return true;
+ 	case 0x08: /* PP_PGTABLE */
+ 	case 0x09: /* FAULTS */
+ 	case 0x0a: /* SUSPENDS */
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 94b4739..0302d50 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -116,6 +116,11 @@ struct msm_gem_new {
+ 	uint64_t size;
+ 	uint32_t flags, handle;
+ };
++struct annibale_gem_new {
++	struct msm_gem_new request;
++	uint64_t iova;
++};
++static_assert(sizeof(struct annibale_gem_new) == 24, "GEM_NEW with an address");
+ struct msm_gem_info {
+ 	uint32_t handle, info;
+ 	uint64_t value;
+@@ -413,6 +418,70 @@ waitOver(const struct msm_timespec * when, uint32_t fence)
+ 	}
+ }
+ 
++/* PID -> IOGPU role table updated by RunningBoard (`type = 1`) on AnnibaleGPU / IOGPU. */
++struct gpu_pid_role {
++	pid_t    pid;
++	uint8_t  role;
++	uint32_t gen;
++};
++#define GPU_PID_ROLES           64
++#define GPU_ROLE_BACKGROUND     2u
++static IOSimpleLock * gGPURoleLock;
++static struct gpu_pid_role gGPURoles[GPU_PID_ROLES];
++static uint32_t gGPURoleGen;
++
++static void
++gpuRoleSet(pid_t pid, uint8_t role)
++{
++	uint8_t clamped = role > GPU_ROLE_BACKGROUND ? GPU_ROLE_BACKGROUND : role;
++	int empty = -1, oldest = 0;
++
++	if (pid <= 0 || gGPURoleLock == NULL) {
++		return;
++	}
++	IOSimpleLockLock(gGPURoleLock);
++	gGPURoleGen++;
++	for (int i = 0; i < GPU_PID_ROLES; i++) {
++		if (gGPURoles[i].pid == pid) {
++			gGPURoles[i].role = clamped;
++			gGPURoles[i].gen = gGPURoleGen;
++			IOSimpleLockUnlock(gGPURoleLock);
++			return;
++		}
++		if (gGPURoles[i].pid == 0 && empty < 0) {
++			empty = i;
++		}
++		if (gGPURoles[i].gen < gGPURoles[oldest].gen) {
++			oldest = i;
++		}
++	}
++	int slot = empty >= 0 ? empty : oldest;
++	gGPURoles[slot].pid = pid;
++	gGPURoles[slot].role = clamped;
++	gGPURoles[slot].gen = gGPURoleGen;
++	IOSimpleLockUnlock(gGPURoleLock);
++}
++
++static uint8_t
++gpuRoleGet(pid_t pid)
++{
++	uint8_t role = GPU_ROLE_BACKGROUND;
++
++	if (pid <= 0 || gGPURoleLock == NULL) {
++		return role;
++	}
++	IOSimpleLockLock(gGPURoleLock);
++	for (int i = 0; i < GPU_PID_ROLES; i++) {
++		if (gGPURoles[i].pid == pid) {
++			role = gGPURoles[i].role;
++			gGPURoles[i].gen = ++gGPURoleGen;
++			break;
++		}
++	}
++	IOSimpleLockUnlock(gGPURoleLock);
++	return role;
++}
++
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ class HakiosGPU : public IOService
+@@ -437,18 +506,53 @@ HakiosGPU::start(IOService * provider)
+ 	return true;
+ }
+ 
++class IOGPU : public IOService
++{
++	OSDeclareDefaultStructors(IOGPU);
++};
++
++OSDefineMetaClassAndStructors(IOGPU, IOService);
++
++class AnnibaleGPU : public IOGPU
++{
++	OSDeclareDefaultStructors(AnnibaleGPU);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AnnibaleGPU, IOGPU);
++
++static AnnibaleGPU * gAnnibaleGPUService;
++
++bool
++AnnibaleGPU::start(IOService * provider)
++{
++	if (!IOGPU::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "HakiosGPUUserClient");
++	setName("AnnibaleGPU");
++	registerService();
++	return true;
++}
++
+ void
+ HakiosGPUStart(void)
+ {
+ 	IOService * provider = IOService::getPlatform();
+ 	HakiosGPU * gpu;
+ 	uint32_t cached = 0;
++	uint64_t chip_id = 0;
+ 
+ 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
+ 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
+ 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
+ 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
+ 	gGPULock = IOLockAlloc();
++	if (gGPURoleLock == NULL) {
++		gGPURoleLock = IOSimpleLockAlloc();
++	}
+ 	gpu = OSTypeAlloc(HakiosGPU);
+ 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
+ 		OSSafeReleaseNULL(gpu);
+@@ -460,6 +564,22 @@ HakiosGPUStart(void)
+ 		IOLog("HakiosGPU: the service did not start\n");
+ 	}
+ 	gpu->release();
++
++	if (hakios_gpu_parameter(0x03, &chip_id) && chip_id == 0x44050001ULL) {
++		AnnibaleGPU * alias = OSTypeAlloc(AnnibaleGPU);
++		if (alias != NULL && alias->init() && alias->attach(provider)) {
++			if (alias->start(provider)) {
++				gAnnibaleGPUService = alias;
++				alias->retain();
++				IOLog("HakiosGPU: registered AnnibaleGPU (IOGPU) alias for Adreno 830 (chip=%#llx)\n",
++				    (unsigned long long)chip_id);
++			} else {
++				alias->detach(provider);
++				IOLog("HakiosGPU: AnnibaleGPU alias did not start\n");
++			}
++		}
++		OSSafeReleaseNULL(alias);
++	}
+ }
+ 
+ /* The run is ending (board/adreno.c): nobody is in the middle of anything when the GPU goes. */
+@@ -544,6 +664,7 @@ class HakiosGPUUserClient : public IOUserClient
+ 	OSDeclareDefaultStructors(HakiosGPUUserClient);
+ 
+ 	task_t                  fTask;
++	UInt32                  fClientType;
+ 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
+ 	bool                    fClosed;                /* clientClose() gives everything back: nothing more is made (under gGPULock) */
+ 	uint32_t                fNextQueue;
+@@ -587,12 +708,13 @@ class HakiosGPUUserClient : public IOUserClient
+ 	IOReturn userBuffer(struct hakios_user_memory * request);
+ 	void dropKept(struct gpu_kept * k);
+ 	void reap(void);
+-	IOReturn gemNew(struct msm_gem_new * request);
++	IOReturn gemNew(struct msm_gem_new * request, uint64_t * iova = NULL);
+ 	IOReturn surfaceBuffer(struct hakios_surface * request);
+ 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surface * request, uint64_t began);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+ 	IOReturn submit(struct msm_gem_submit * request);
+ 	IOReturn show(const struct hakios_show * request);
++	IOReturn iogpuControlMethod(uint32_t selector, IOExternalMethodArguments * args);
+ 
+ public:
+ 	bool says(uint64_t address, const char * which);
+@@ -813,6 +935,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
+ 	}
+ 	/* (held: the requests that wire its pages name it, and a request from whoever has the connection may come after it is gone) */
+ 	fTask = owningTask;
++	fClientType = type & 0xffffu;
+ 	task_reference(fTask);
+ 	return true;
+ }
+@@ -820,6 +943,11 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
+ bool
+ HakiosGPUUserClient::start(IOService * provider)
+ {
++	if (fClientType == 1u) {
++		fPid = proc_selfpid();
++		proc_name(fPid, fName, sizeof(fName));
++		return IOUserClient::start(provider);
++	}
+ 	if (!hakios_gpu_ready() || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+@@ -1223,7 +1351,7 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
+ }
+ 
+ IOReturn
+-HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
++HakiosGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
+ 	struct gpu_buffer * b;
+@@ -1268,6 +1396,9 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			fBufferCount++;
+ 			fBufferBytes += size;
+ 			request->handle = h + 1;
++			if (iova != NULL) {
++				*iova = b->address;
++			}
+ 			found->memory = NULL;
+ 			fKeptBytes -= size;
+ 			gGPUStat.given_again++;
+@@ -1326,6 +1457,9 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	if (b != NULL) {
+ 		b->memory = memory;
+ 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
++		if (iova != NULL) {
++			*iova = b->address;
++		}
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
+ 	}
+@@ -2065,6 +2199,9 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 	struct gpu_buffer * b;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
++	if (fBuffers == NULL) {
++		return kIOReturnUnsupported;
++	}
+ 	IOLockLock(gGPULock);
+ 	b = fClosed ? NULL : buffer(type);
+ 	if (b != NULL) {
+@@ -2078,13 +2215,64 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 	return ret;
+ }
+ 
++IOReturn
++HakiosGPUUserClient::iogpuControlMethod(uint32_t selector, IOExternalMethodArguments * args)
++{
++	switch (selector) {
++	case 0:
++		if (args->structureOutput == NULL || args->structureOutputSize < 0x40u) {
++			return kIOReturnBadArgument;
++		}
++		bzero(args->structureOutput, 0x40u);
++		args->structureOutputSize = 0x40u;
++		return kIOReturnSuccess;
++	case 2: {
++		uint64_t reg_id = gAnnibaleGPUService != NULL ? gAnnibaleGPUService->getRegistryEntryID() : 1ULL;
++
++		if (args->structureOutput == NULL || args->structureOutputSize < 0x218u) {
++			return kIOReturnBadArgument;
++		}
++		if (reg_id == 0) {
++			reg_id = 1ULL;
++		}
++		bzero(args->structureOutput, 0x218u);
++		memcpy(args->structureOutput, &reg_id, sizeof(reg_id));
++		args->structureOutputSize = 0x218u;
++		return kIOReturnSuccess;
++	}
++	case 4:
++		if (args->structureOutput == NULL || args->structureOutputSize < 0x20u) {
++			return kIOReturnBadArgument;
++		}
++		bzero(args->structureOutput, 0x20u);
++		args->structureOutputSize = 0x20u;
++		return kIOReturnSuccess;
++	case 0x21:
++		if (args->scalarInput == NULL || args->scalarInputCount < 2u) {
++			return kIOReturnBadArgument;
++		}
++		gpuRoleSet((pid_t)(int32_t)args->scalarInput[0], (uint8_t)args->scalarInput[1]);
++		return kIOReturnSuccess;
++	case 0x22:
++		if (args->scalarInput == NULL || args->scalarInputCount < 1u ||
++		    args->scalarOutput == NULL || args->scalarOutputCount < 1u) {
++			return kIOReturnBadArgument;
++		}
++		args->scalarOutput[0] = gpuRoleGet((pid_t)(int32_t)args->scalarInput[0]);
++		args->scalarOutputCount = 1u;
++		return kIOReturnSuccess;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
+ IOReturn
+ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+ {
+ 	union {
+ 		struct msm_param param;
+-		struct msm_gem_new gemNew;
++		struct annibale_gem_new gemNew;
+ 		struct msm_gem_info gemInfo;
+ 		struct msm_gem_cpu_prep cpuPrep;
+ 		struct msm_gem_submit submit;
+@@ -2104,6 +2292,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t zero = 0, patience, waitBegan;
+ 
++	if (fClientType == 1u) {
++		return iogpuControlMethod(selector, args);
++	}
+ 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -2139,7 +2330,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		break;
+ 	}
+ 	case kMsmGemNew:
+-		ret = gemNew(&r.gemNew);
++		ret = gemNew(&r.gemNew.request, size >= sizeof(r.gemNew) ? &r.gemNew.iova : NULL);
+ 		break;
+ 	case kMsmGemInfo:
+ 		ret = gemInfo(&r.gemInfo);
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 71ff88f..5acbf30 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -3179,11 +3179,26 @@ publishDisplayNode(void)
+ /* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
+ #define kAcceleratorPluginNameKey      "MetalPluginName"
+ #define kAcceleratorPluginClassNameKey "MetalPluginClassName"
+-/* ... and the only values they take here: our plug-in's (components/metal/plugin) */
++/* ... and the only values they take here: our plug-in's (components/metal/plugin or AnnibaleMetal) */
+ #define kAcceleratorPluginName         "HakiosMetal"
+ #define kAcceleratorPluginClassName    "HakiosMetalDevice"
++#define kAnnibalePluginName            "AnnibaleMetal"
++#define kAnnibalePluginClassName       "AnnibaleMetalDevice"
+ 
+-static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
++static uint32_t gAcceleratorMetalMode;          /* boot-arg metal=1 (HakiosMetal), metal=2 (AnnibaleMetal) */
++static bool gAcceleratorTakesProperties;        /* boot-arg metal!=0 */
++
++static const char *
++acceleratorPluginName(void)
++{
++	return gAcceleratorMetalMode == 2u ? kAnnibalePluginName : kAcceleratorPluginName;
++}
++
++static const char *
++acceleratorPluginClassName(void)
++{
++	return gAcceleratorMetalMode == 2u ? kAnnibalePluginClassName : kAcceleratorPluginClassName;
++}
+ 
+ class IOAcceleratorES : public IOService
+ {
+@@ -3242,7 +3257,7 @@ IOAcceleratorES::setProperties(OSObject * properties)
+ 
+ 		if (said++ < 4) {
+ 			proc_selfname(who, sizeof(who));
+-			IOLog("IOAcceleratorES: %s asks to set properties on it; boot-arg metal=1 was not given\n", who);
++			IOLog("IOAcceleratorES: %s asks to set properties on it; boot-arg metal=1/2 was not given\n", who);
+ 		}
+ 		return kIOReturnUnsupported;
+ 	}
+@@ -3272,10 +3287,11 @@ IOAcceleratorES::setProperties(OSObject * properties)
+ 			keys->release();
+ 			return kIOReturnBadArgument;
+ 		}
+-		if (value->getLength() != 0 && !value->isEqualTo(key->isEqualTo(kAcceleratorPluginNameKey) ?
+-		    kAcceleratorPluginName : kAcceleratorPluginClassName)) {
++		const char * expected = key->isEqualTo(kAcceleratorPluginNameKey) ?
++		    acceleratorPluginName() : acceleratorPluginClassName();
++		if (value->getLength() != 0 && !value->isEqualTo(expected)) {
+ 			IOLog("IOAcceleratorES: refusing %s from %s: it is \"%s\" or nothing\n", key->getCStringNoCopy(), who,
+-			    key->isEqualTo(kAcceleratorPluginNameKey) ? kAcceleratorPluginName : kAcceleratorPluginClassName);
++			    expected);
+ 			keys->release();
+ 			return kIOReturnBadArgument;
+ 		}
+@@ -3307,16 +3323,23 @@ publishAccelerator(IOService * provider)
+ 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
+ 	uint32_t metal = 0;
+ 
++	gAcceleratorMetalMode = 0;
+ 	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
++	if (gAcceleratorTakesProperties) {
++		gAcceleratorMetalMode = metal;
++	}
+ 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+ 		accelerator->setName("sgx");
+ 		/* (before registerService: whoever finds the service finds it with them) */
+ 		if (gAcceleratorTakesProperties) {
+-			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
+-			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
++			const char * pname = acceleratorPluginName();
++			const char * cname = acceleratorPluginClassName();
++			accelerator->setProperty(kAcceleratorPluginNameKey, pname);
++			accelerator->setProperty(kAcceleratorPluginClassNameKey, cname);
+ 			/* the first line to look for in the log of such a boot */
+-			IOLog("IOAcceleratorES: metal=%u: Metal's plug-in is HakiosMetal (HakiosMetalDevice); user space may "
+-			    "remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n", metal);
++			IOLog("IOAcceleratorES: metal=%u: Metal's plug-in is %s (%s); user space may "
++			    "remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
++			    metal, pname, cname);
+ 		}
+ 		accelerator->registerService();
+ 	}
