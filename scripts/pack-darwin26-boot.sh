@@ -23,6 +23,11 @@ ARTIFACT_DIR=""
 FW_DIR=""
 AIR_DYLIB=""
 VAR_SKEL=""
+IOS_LISTING=""
+IOS_VERSION="${IOS_VERSION:-26.6.2}"
+IOS_BUILD="${IOS_BUILD:-23G90}"
+VAR_APFS=0
+RC_CMD=""
 LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
 METAL_ARG="0"
@@ -48,6 +53,18 @@ Options:
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
   --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
+  --ios-listing FILE     Optional `7z l -slt` listing of the 23G90 root filesystem: builds the real
+                         data-volume skeleton with the kernel repo's mkvarskel.py (init wants >50
+                         directories; the built-in stub has 36)
+  --ios-version VER      Version written into the data volume's manifests (default: 26.6.2)
+  --ios-build BUILD      Build written into those manifests (default: 23G90)
+  --rc-cmd "CMD"         DEBUG: write "exec CMD" into /etc/rc instead of launchd. With
+                         "CMD=/bin/rwtouch read" the boot stops there and its log stays on
+                         the screen (rwtouch prints nothing until something touches).
+  --var-apfs             Use the phone's own data volume (sda36 / darwin_var) as /private/var
+                         instead of a memory filesystem (init.c mount_var_apfs, "var_apfs=1").
+                         The volume is mounted READ-WRITE and iOS will write to it, so this is off
+                         by default: the port's rule is to leave the phone's storage untouched.
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
@@ -68,6 +85,11 @@ while [ $# -gt 0 ]; do
 		--metal) METAL_ARG="$2"; shift 2 ;;
 		--air-dylib) AIR_DYLIB="$2"; shift 2 ;;
 		--var-skel) VAR_SKEL="$2"; shift 2 ;;
+		--ios-listing) IOS_LISTING="$2"; shift 2 ;;
+		--ios-version) IOS_VERSION="$2"; shift 2 ;;
+		--ios-build) IOS_BUILD="$2"; shift 2 ;;
+		--var-apfs) VAR_APFS=1; shift ;;
+		--rc-cmd) RC_CMD="$2"; shift 2 ;;
 		--identity) IDENTITY_BIN="$2"; shift 2 ;;
 		--launchdaemons) LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
 		--xpc) XPC_DIR="$2"; shift 2 ;;
@@ -295,12 +317,14 @@ fi
 
 printf 'Darwin with iOS 26.6.2 (23G90) user space, haotian HakiOS\n' > "$TREE/etc/motd"
 # init.c flash_root_mode=2 automatically maps /sbin/launchd.darwin -> /sbin/launchd.ios on sda35
-if [ -f "$D26_DIR/mkxpc" ]; then
+if [ -n "$RC_CMD" ]; then
+	printf 'exec %s\n' "$RC_CMD" > "$TREE/etc/rc"
+elif [ -f "$D26_DIR/mkxpc" ]; then
 	# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
 	cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"
-	printf 'exec /hakios/bin/mkxpc\\n' > "$TREE/etc/rc"
+	printf 'exec /hakios/bin/mkxpc\n' > "$TREE/etc/rc"
 else
-	printf 'exec /sbin/launchd.darwin\\n' > "$TREE/etc/rc"
+	printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
 fi
 cat > "$TREE/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
@@ -314,8 +338,51 @@ cat > "$TREE/etc/inject.conf" <<'CONF'
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
 
+# --- the data volume's start: the skeleton, and the files iOS expects to find in it ---------------
+#
+# /private/var is a fresh memory filesystem at every boot (init/init.c:1187). init mounts it and then
+# creates what etc/var.skel lists, copying in the files it names -- so anything iOS expects to *exist*
+# there has to be in this image and in that list. Four of them are made here, from a version string
+# and nothing else:
+#
+#   persona.kb          usermanagerd aborts without it, and runningboardd, backboardd and
+#                       SpringBoard then wait behind it (darwin26-boot.md, item 7)
+#   imdsmsrecordstore   Messages' migration mark, kIMDPersistenceLastBuild (a later stage)
+#   com.apple.appstored LastOSBuildVersion, without which appstored migrates at every launch and
+#                       deadlocks on its own lock (a later stage)
+#   MobileTimerFlags    FeatureFlags/core_data, off before 27 (a later stage)
+#
+# The skeleton itself is the one thing that should not be hand-written: iOS's template has a few
+# hundred directories and init asks for more than 50 (init.c:1243). --ios-listing takes the `7z l
+# -slt` listing of the 23G90 root filesystem and runs the kernel repo's mkvarskel.py on it.
+mkdir -p "$TREE/var/keybags" "$TREE/var/mobile/Library/Preferences/ByHost" \
+	"$TREE/var/preferences/FeatureFlags/Domain"
+
+"$PY" - "$TREE" "$IOS_BUILD" "$IOS_VERSION" <<'MANIFESTS'
+import os, plistlib, sys
+tree, build, version = sys.argv[1], sys.argv[2], sys.argv[3]
+prefs = os.path.join(tree, 'var/mobile/Library/Preferences')
+for name in ('com.apple.imdsmsrecordstore.plist', 'ByHost/com.apple.imdsmsrecordstore..plist'):
+	with open(os.path.join(prefs, name), 'wb') as f:
+		plistlib.dump({'kIMDPersistenceLastBuild': build}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.appstored.plist'), 'wb') as f:
+	plistlib.dump({'LastOSBuildVersion': build}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(tree, 'var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist'), 'wb') as f:
+	plistlib.dump({'core_data': {'Enabled': int(version.split('.')[0]) >= 27}}, f)
+with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
+	plistlib.dump({'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1,
+	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
+MANIFESTS
+
 if [ -n "$VAR_SKEL" ] && [ -f "$VAR_SKEL" ]; then
 	cp "$VAR_SKEL" "$TREE/etc/var.skel"
+elif [ -n "$IOS_LISTING" ]; then
+	MKVARSKEL="$ROOT/upstream/kernel/darwin/tools/mkvarskel.py"
+	if [ ! -f "$MKVARSKEL" ]; then
+		echo "pack-darwin26-boot.sh: --ios-listing needs $MKVARSKEL -- run scripts/sync-upstream.sh first" >&2
+		exit 2
+	fi
+	"$PY" "$MKVARSKEL" "$IOS_LISTING" > "$TREE/etc/var.skel"
 else
 	cat > "$TREE/etc/var.skel" <<'SKEL'
 d	755	0	0	/private/var/tmp
@@ -357,7 +424,20 @@ d	755	501	501	/private/var/mobile
 l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
 l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
+	echo "pack-darwin26-boot.sh: WARNING: the built-in var.skel has 36 directories and init asks for" >&2
+	echo "  more than 50 (init.c:1243), and deep paths iOS expects will be missing. Pass --ios-listing" >&2
+	echo "  <\`7z l -slt\` of the 23G90 root filesystem> to generate the real one." >&2
 fi
+
+# the files the skeleton copies in, whichever skeleton that was
+cat >> "$TREE/etc/var.skel" <<'FILES'
+d	700	0	0	/private/var/keybags
+f	600	0	0	/private/var/keybags/persona.kb	/var/keybags/persona.kb
+f	600	501	501	/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist	/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist
+f	600	501	501	/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist	/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist
+f	644	501	501	/private/var/mobile/Library/Preferences/com.apple.appstored.plist	/var/mobile/Library/Preferences/com.apple.appstored.plist
+f	644	0	0	/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist	/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist
+FILES
 
 # 300,000-byte pattern verified by init.c test_files()
 "$PY" -c 'import sys; sys.stdout.buffer.write(bytes((i * 31 + (i >> 8)) & 0xFF for i in range(300000)))' > "$TREE/share/pattern.bin"
@@ -410,6 +490,9 @@ rm -f "$RAMDISK_OUT"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
 CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+if [ "$VAR_APFS" = 1 ]; then
+	CMDLINE="$CMDLINE var_apfs=1"
+fi
 if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	CMDLINE="$CMDLINE adreno8=14 adreno8_preempt=1"
 fi

@@ -1011,6 +1011,36 @@ main(int argc, char **argv, char **envp)
 		printf("mkxpc: bindfs /private/var/xpc -> /System/Library/xpc FAILED errno=%d\n", errno);
 	}
 
+#ifndef HOST_TEST
+	/*
+	 * Two lines for the next boot's log, both about why the desktop may never come up:
+	 *
+	 *  - kern.bootargs as user space sees it. Darwin 26's launchd takes "rd=mdN" there for the
+	 *    restore environment and then runs only the restore boot tasks (no keybagd --init, no
+	 *    usermanagerd --init, so no personas); the kernel is supposed to blank the word out
+	 *    (kernel/patches/0006). If it is still here, that is the reason and nothing else matters.
+	 *  - the persona manifest. usermanagerd aborts without it and runningboardd, backboardd and
+	 *    SpringBoard wait behind it. /private/var is a fresh memory filesystem every boot, so this
+	 *    also checks that init applied the var.skel entry.
+	 */
+	{
+		char ba[1024];
+		size_t n = sizeof(ba);
+		struct stat pst;
+
+		if (sysctlbyname("kern.bootargs", ba, &n, NULL, 0) == 0) {
+			printf("mkxpc: kern.bootargs = %s\n", ba);
+		} else {
+			printf("mkxpc: kern.bootargs: sysctlbyname errno=%d\n", errno);
+		}
+		if (stat("/private/var/keybags/persona.kb", &pst) == 0) {
+			printf("mkxpc: persona.kb present (%lld bytes)\n", (long long)pst.st_size);
+		} else {
+			printf("mkxpc: persona.kb MISSING at /private/var/keybags -- usermanagerd will abort\n");
+		}
+	}
+#endif
+
 run_launchd:
 	{
 		char *largv[] = { "/sbin/launchd.ios", NULL };
