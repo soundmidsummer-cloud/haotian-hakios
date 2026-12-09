@@ -971,6 +971,15 @@ main(int argc, char **argv, char **envp)
 	mkdir("/private/var/xpc", 0755);
 	int copied = copy_dir_files("/System/Library/xpc/", "/private/var/xpc/", in_mem, in_cap);
 	printf("mkxpc: copied %d existing files from /System/Library/xpc/\n", copied);
+	/*
+	 * The volume's own launchd.plist came along with them, if it has one. It is worth more than
+	 * an empty table built from nothing, so it is kept when the scan below finds no job at all.
+	 */
+	struct stat nst;
+	int had_native = stat("/private/var/xpc/launchd.plist", &nst) == 0 && nst.st_size > 0;
+	if (had_native) {
+		printf("mkxpc: the volume has its own launchd.plist (%lld bytes)\n", (long long)nst.st_size);
+	}
 
 	/*
 	 * 4. /private/var/xpc/launchd.plist.
@@ -1009,7 +1018,11 @@ main(int argc, char **argv, char **envp)
 			    seen, denied, n_daemons, n_angels, o.len, o.err);
 		}
 
-		if (!copied && !o.err && o.len > 0) {
+		int keep_native = had_native && !copied && n_daemons + n_angels == 0;
+		if (keep_native) {
+			printf("mkxpc: no job to add, keeping the volume's own launchd.plist\n");
+		}
+		if (!keep_native && !copied && !o.err && o.len > 0) {
 			int fd = open("/private/var/xpc/launchd.plist", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0) {
 				size_t off = 0;
