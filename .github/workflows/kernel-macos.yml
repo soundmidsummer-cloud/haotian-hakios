@@ -23,6 +23,7 @@ on:
       - 'tools/pac_check.c'
       - 'tools/gpu_check.c'
       - 'tools/gpu_render.c'
+      - 'tools/mkxpc.c'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
