@@ -27,6 +27,7 @@ LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
 METAL_ARG="0"
 ROOT_APFS="ufs_darwin"
+IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
 OUT_IMG=""
 RAMDISK_ONLY=0
@@ -45,6 +46,7 @@ Options:
   --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
                          2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
+  --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
@@ -66,6 +68,7 @@ while [ $# -gt 0 ]; do
 		--metal) METAL_ARG="$2"; shift 2 ;;
 		--air-dylib) AIR_DYLIB="$2"; shift 2 ;;
 		--var-skel) VAR_SKEL="$2"; shift 2 ;;
+		--identity) IDENTITY_BIN="$2"; shift 2 ;;
 		--launchdaemons) LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
 		--xpc) XPC_DIR="$2"; shift 2 ;;
 		--root-apfs) ROOT_APFS="$2"; shift 2 ;;
@@ -254,7 +257,7 @@ MANIFEST="$STAGE_WORK/manifest"
 mkdir -p \
 	"$TREE/sbin" "$TREE/bin" "$TREE/lib" "$TREE/lib/HakiosAudio.driver" \
 	"$TREE/hal" "$TREE/etc" "$TREE/share" "$TREE/dev" \
-	"$TREE/flash" "$TREE/empty" "$TREE/LaunchDaemons" "$TREE/xpc" \
+	"$TREE/flash" "$TREE/Cryptexes" \
 	"$TREE/private/var" "$TREE/private/preboot"
 
 # PID 1 is /sbin/launchd (which runs our init, switching root to sda35 /dev/ufs_darwin)
@@ -275,9 +278,11 @@ cp "$D26_DIR/HakiosAudio" "$TREE/lib/HakiosAudio.driver/HakiosAudio"
 cp "$D26_DIR/HakiosAudio.plist" "$TREE/lib/HakiosAudio.driver/Info.plist"
 
 if [ -n "$LAUNCHDAEMONS_DIR" ] && [ -d "$LAUNCHDAEMONS_DIR" ]; then
+	mkdir -p "$TREE/LaunchDaemons" "$TREE/empty"
 	cp -R "$LAUNCHDAEMONS_DIR"/. "$TREE/LaunchDaemons/"
 fi
 if [ -n "$XPC_DIR" ] && [ -d "$XPC_DIR" ]; then
+	mkdir -p "$TREE/xpc"
 	cp -R "$XPC_DIR"/. "$TREE/xpc/"
 fi
 
@@ -290,16 +295,22 @@ fi
 
 printf 'Darwin with iOS 26.6.2 (23G90) user space, haotian HakiOS\n' > "$TREE/etc/motd"
 # init.c flash_root_mode=2 automatically maps /sbin/launchd.darwin -> /sbin/launchd.ios on sda35
-printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
+if [ -f "$D26_DIR/mkxpc" ]; then
+	# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
+	cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"
+	printf 'exec /hakios/bin/mkxpc\\n' > "$TREE/etc/rc"
+else
+	printf 'exec /sbin/launchd.darwin\\n' > "$TREE/etc/rc"
+fi
 cat > "$TREE/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
-/hakios/lib/libhakios-wallpaper.dylib WallpaperAgent
-/hakios/lib/libhakios-backlight.dylib backboardd
-/hakios/lib/libhakios-brightness.dylib backboardd
-/hakios/lib/libhakios-bluetool.dylib bluetoothd
+/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
+/hakios/lib/libhakios-backlight.dylib SpringBoard
+/hakios/lib/libhakios-brightness.dylib SpringBoard
+/hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
 
@@ -310,16 +321,41 @@ else
 d	755	0	0	/private/var/tmp
 d	755	0	0	/private/var/run
 d	755	0	0	/private/var/db
+d	755	0	0	/private/var/db/timezone
+d	755	272	272	/private/var/db/uuidtext
+d	755	272	272	/private/var/db/diagnostics
+d	755	272	272	/private/var/db/diagnostics/timesync
 d	1777	0	0	/private/var/db/hakios-metal-cache
+d	755	0	0	/private/var/log
+d	755	0	0	/private/var/log/com.apple.xpc.launchd
+d	755	0	0	/private/var/cores
+d	755	0	0	/private/var/keybags
+d	755	0	0	/private/var/preferences
+d	755	0	0	/private/var/preferences/FeatureFlags
+d	755	0	0	/private/var/preferences/FeatureFlags/Domain
+d	755	0	0	/private/var/containers
+d	755	0	0	/private/var/containers/Data
+d	755	0	0	/private/var/containers/Shared
+d	755	0	0	/private/var/containers/Bundle
 d	755	0	0	/private/var/root
 d	755	0	0	/private/var/root/Library
+d	755	0	0	/private/var/root/Library/Caches
+d	755	0	0	/private/var/root/Library/Logs
 d	755	0	0	/private/var/root/Library/Preferences
 d	755	0	0	/private/var/root/Library/Preferences/ByHost
-d	755	501	501	/private/var/mobile
-d	700	501	501	/private/var/mobile/tmp
+d	755	0	0	/private/var/logs
+d	755	0	0	/private/var/empty
+d	755	501	501	/private/var/mobile/Containers
+d	755	501	501	/private/var/mobile/Containers/Data
+d	755	501	501	/private/var/mobile/Containers/Shared
 d	755	501	501	/private/var/mobile/Library
+d	755	501	501	/private/var/mobile/Library/Caches
+d	755	501	501	/private/var/mobile/Library/Logs
 d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
+d	755	501	501	/private/var/mobile
+l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
+l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
 fi
 
@@ -354,6 +390,8 @@ for cur, dirs, files in os.walk(tree):
 # Symlinks created purely in manifest (no host symlink dependency on Windows/NTFS)
 lines.append("0120755\t0\t0\ttmp\t/private/var/tmp")
 lines.append("0120755\t0\t0\thal/HakiosAudio.driver\t/hakios/lib/HakiosAudio.driver")
+lines.append("0120755\t0\t0\tCryptexes/OS\t/System/Cryptexes/OS")
+lines.append("0120755\t0\t0\tCryptexes/App\t/System/Cryptexes/App")
 
 raw = ("\n".join(lines) + "\n").encode("utf-8")
 assert b"\r" not in raw, "CR byte leaked into LF manifest"
@@ -371,20 +409,24 @@ rm -f "$RAMDISK_OUT"
 "$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
-CMDLINE="cpus=8 serial=3 console_scale=2 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS adreno8=14 adreno8_preempt=1 scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 bt=2 bt_peri=1 metal=$METAL_MODE"
+CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
+	CMDLINE="$CMDLINE adreno8=14 adreno8_preempt=1"
+fi
 if [ -n "$EXTRA_ARGS" ]; then
 	CMDLINE="$CMDLINE $EXTRA_ARGS"
 fi
 
 echo "== 4. 64 MiB XNUP payload redline check (0xB9000000..0xBD000000; UFS DMA @ 0xBD000000) =="
 if [ "$RAMDISK_ONLY" -eq 1 ]; then
-	"$PY" - "$RAMDISK_OUT" "$KERNEL_BIN" "$LOADER_BIN" "$CMDLINE" "$OC_DIR" <<'PY'
+	"$PY" - "$RAMDISK_OUT" "$KERNEL_BIN" "$LOADER_BIN" "$CMDLINE" "$OC_DIR" "$IDENTITY_BIN" <<'PY'
 import pathlib, sys
 ramdisk = pathlib.Path(sys.argv[1])
 kernel = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
 loader = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
 cmdline = sys.argv[4]
 oc_dir = pathlib.Path(sys.argv[5])
+identity = pathlib.Path(sys.argv[6]) if sys.argv[6] else None
 PAYLOAD_ROOM = 0x04000000 - 0x1000  # 64 MiB - 4 KiB
 rd_sz = ramdisk.stat().st_size
 if kernel and kernel.is_file() and loader and loader.is_file() and (oc_dir / "Library").is_dir():
@@ -393,7 +435,8 @@ if kernel and kernel.is_file() and loader and loader.is_file() and (oc_dir / "Li
     pay = OcBootImageLib.payload(
         [("loader.efi", loader.read_bytes()),
          ("kernel", kernel.read_bytes()),
-         ("ramdisk", ramdisk.read_bytes())],
+         ("ramdisk", ramdisk.read_bytes())]
+        + ([("identity", identity.read_bytes())] if identity else []),
         cmdline,
     )
     total = len(pay)
@@ -419,7 +462,7 @@ OUT_IMG=${OUT_IMG:-$ROOT/work/darwin26/boot-darwin26-metal${METAL_MODE}.img}
 mkdir -p "$(dirname "$OUT_IMG")"
 
 EFI_DIR="$OC_DIR/out/haotian/EFI"
-"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" <<'PY'
+"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" <<'PY'
 import pathlib, sys
 oc_dir = pathlib.Path(sys.argv[1])
 efi_dir = pathlib.Path(sys.argv[2])
@@ -429,6 +472,7 @@ kernel_bin = pathlib.Path(sys.argv[5])
 ramdisk_bin = pathlib.Path(sys.argv[6])
 cmdline = sys.argv[7]
 out_img = pathlib.Path(sys.argv[8])
+identity = pathlib.Path(sys.argv[9]) if sys.argv[9] else None
 
 sys.path.insert(0, str(oc_dir))
 from Library import OcAvbLib, OcBootImageLib, OcConfigurationLib as C, OcDuetLib
@@ -437,7 +481,8 @@ PAYLOAD_ROOM = OcDuetLib.PAYLOAD_MAX - 0x1000  # 0x03FFF000
 pay = OcBootImageLib.payload(
     [("loader.efi", loader_bin.read_bytes()),
      ("kernel", kernel_bin.read_bytes()),
-     ("ramdisk", ramdisk_bin.read_bytes())],
+     ("ramdisk", ramdisk_bin.read_bytes())]
+    + ([("identity", identity.read_bytes())] if identity else []),
     cmdline,
 )
 total = len(pay)
