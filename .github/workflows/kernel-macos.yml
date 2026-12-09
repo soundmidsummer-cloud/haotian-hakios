@@ -304,6 +304,12 @@ jobs:
             chmod 755 "$D26/$prog"
             codesign --force --sign - "$D26/$prog"
           done
+          # mkxpc: PID 1 helper, generates /System/Library/xpc/launchd.plist for launchd_cache_loader
+          xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+            -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$D26/mkxpc" "$PWD/tools/mkxpc.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+          chmod 755 "$D26/mkxpc"
+          codesign --force --sign - "$D26/mkxpc"
           for f in "$D26"/*.dylib "$D26/HakiosAudio" "$D26/rwtouch"; do
             codesign --force --sign - "$f"
             file "$f" | grep -q 'arm64e'
