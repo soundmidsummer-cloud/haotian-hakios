@@ -922,6 +922,23 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 	return added;
 }
 
+/*
+ * "mkxpc_hold=1" anywhere in the boot arguments: libmini carries no strstr, and this is all its
+ * users need of one.
+ */
+static int
+holds(const char *s, const char *w)
+{
+	size_t n = strlen(w);
+
+	for (; *s != '\0'; s++) {
+		if (strncmp(s, w, n) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1051,7 +1068,7 @@ main(int argc, char **argv, char **envp)
 		 * mkxpc_hold=1: stop here, so what is on the console can be read off the screen instead of
 		 * being lost to the reboot that follows a user space that does not come up.
 		 */
-		if (strstr(ba, "mkxpc_hold=1") != NULL) {
+		if (holds(ba, "mkxpc_hold=1")) {
 			printf("mkxpc: holding (mkxpc_hold=1); launchd is not started\n");
 			for (;;) {
 				usleep(1000000);
