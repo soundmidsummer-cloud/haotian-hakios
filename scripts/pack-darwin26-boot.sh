@@ -396,7 +396,6 @@ d	1777	0	0	/private/var/db/hakios-metal-cache
 d	755	0	0	/private/var/log
 d	755	0	0	/private/var/log/com.apple.xpc.launchd
 d	755	0	0	/private/var/cores
-d	755	0	0	/private/var/keybags
 d	755	0	0	/private/var/preferences
 d	755	0	0	/private/var/preferences/FeatureFlags
 d	755	0	0	/private/var/preferences/FeatureFlags/Domain
@@ -430,9 +429,17 @@ SKEL
 fi
 
 # the files the skeleton copies in, whichever skeleton that was
+# init walks var.skel with a running "ok": a directory it cannot make ends the walk and every
+# line after it is skipped (init.c:1194). The one file iOS cannot do without goes first, right
+# after the directory it lives in, so a later failure cannot take it with it.
+{
+	printf 'd\t700\t0\t0\t/private/var/keybags\n'
+	printf 'f\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb\n'
+	cat "$TREE/etc/var.skel"
+} > "$TREE/etc/var.skel.first"
+mv "$TREE/etc/var.skel.first" "$TREE/etc/var.skel"
+
 cat >> "$TREE/etc/var.skel" <<'FILES'
-d	700	0	0	/private/var/keybags
-f	600	0	0	/private/var/keybags/persona.kb	/var/keybags/persona.kb
 f	600	501	501	/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist	/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist
 f	600	501	501	/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist	/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist
 f	644	501	501	/private/var/mobile/Library/Preferences/com.apple.appstored.plist	/var/mobile/Library/Preferences/com.apple.appstored.plist
