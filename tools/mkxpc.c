@@ -972,28 +972,44 @@ main(int argc, char **argv, char **envp)
 	int copied = copy_dir_files("/System/Library/xpc/", "/private/var/xpc/", in_mem, in_cap);
 	printf("mkxpc: copied %d existing files from /System/Library/xpc/\n", copied);
 
-	/* 4. Build /private/var/xpc/launchd.plist from LaunchDaemons + LaunchAngels (Darwin 26 policy) */
+	/*
+	 * 4. /private/var/xpc/launchd.plist.
+	 *
+	 * On iOS 26 the system volume keeps a stub /System/Library/LaunchDaemons -- 8 plists on this
+	 * phone -- and the jobs that matter are the cryptex's own launchd.plist, under
+	 * /System/Cryptexes/OS. Taking the stub list because it is not empty is how a boot ends up with
+	 * nothing to start: launchd finished its early boot and had no daemon to run. The cryptex's
+	 * file wins whenever it is there; the scan is only the fallback.
+	 */
 	struct stat st;
 	{
 		struct obuf o = { out_mem, 0, out_cap, 0 };
+		int copied = 0;
+
+		if (stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
+			int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
+			    "/private/var/xpc/launchd.plist", in_mem, in_cap);
+			printf("mkxpc: launchd.plist taken from the OS cryptex (%d bytes)\n", sz);
+			copied = sz > 0;
+		}
+
 		ob_str(&o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 		           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 		           "<plist version=\"1.0\">\n<dict>\n<key>LaunchDaemons</key>\n<dict>\n");
 		int seen = 0, denied = 0;
-		int n_daemons = scan_job_dir("/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
-		int n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
-		ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
+		int n_daemons = 0, n_angels = 0;
 
-		printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels (%zu bytes, err=%d)\n",
-		    seen, denied, n_daemons, n_angels, o.len, o.err);
-		if (n_daemons == 0 && stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
-			int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
-			    "/private/var/xpc/launchd.plist", in_mem, in_cap);
-			printf("mkxpc: fallback copied OS Cryptex launchd.plist (%d bytes)\n", sz);
-			o.len = 0;
+		if (!copied) {
+			n_daemons = scan_job_dir("/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
+			n_daemons += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
+			n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
+			n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
+			ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
+			printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels (%zu bytes, err=%d)\n",
+			    seen, denied, n_daemons, n_angels, o.len, o.err);
 		}
 
-		if (!o.err && o.len > 0) {
+		if (!copied && !o.err && o.len > 0) {
 			int fd = open("/private/var/xpc/launchd.plist", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0) {
 				size_t off = 0;
