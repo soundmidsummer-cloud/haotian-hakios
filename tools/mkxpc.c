@@ -1038,6 +1038,25 @@ main(int argc, char **argv, char **envp)
 		} else {
 			printf("mkxpc: persona.kb MISSING at /private/var/keybags -- usermanagerd will abort\n");
 		}
+		/*
+		 * Which /private/var this is: init mounts the phone own data volume with var_apfs=1, and a
+		 * memory filesystem without it. launchd keeps its database where only the flash volume has it.
+		 */
+		if (stat("/private/var/db/com.apple.xpc.launchd", &pst) == 0) {
+			printf("mkxpc: /private/var is the volume on the flash (var_apfs took)\n");
+		} else {
+			printf("mkxpc: /private/var is a memory filesystem (var_apfs not in effect)\n");
+		}
+		/*
+		 * mkxpc_hold=1: stop here, so what is on the console can be read off the screen instead of
+		 * being lost to the reboot that follows a user space that does not come up.
+		 */
+		if (strstr(ba, "mkxpc_hold=1") != NULL) {
+			printf("mkxpc: holding (mkxpc_hold=1); launchd is not started\n");
+			for (;;) {
+				usleep(1000000);
+			}
+		}
 	}
 #endif
 
