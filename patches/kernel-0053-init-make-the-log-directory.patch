@@ -1,0 +1,20 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -2556,7 +2556,16 @@
+ 	 * next boot.
+ 	 */
+ 	if (boot_arg("boot_log") != NULL) {
+-		int fd = open("/private/var/log/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
++		int fd;
++
++		/*
++		 * The data volume is fresh: no /private/var/log on it, and the open failed with ENOENT
++		 * before this line existed. /private/var itself is there (init restores the var.skel on it).
++		 */
++		if (mkdir("/private/var/log", 0755) != 0 && errno != EEXIST) {
++			printf("  boot_log: mkdir /private/var/log errno=%d\n", errno);
++		}
++		fd = open("/private/var/log/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+ 
+ 		if (fd >= 0) {
+ 			dup2(fd, 1);
