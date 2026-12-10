@@ -1104,6 +1104,52 @@ main(int argc, char **argv, char **envp)
 			}
 		}
 		/*
+		 * boot_log=1: from here on, everything launchd and the jobs it starts say goes into a file on
+		 * the data volume instead of the console. This runs after init mounted the phone's own volume
+		 * on /private/var (the line above either way), which is the first point where the file can be
+		 * created at all: at init's own stage /private/var is still the memory filesystem, and the open
+		 * there came back ENOENT, which the dump below then reported.
+		 */
+		if (holds(ba, "boot_log=1")) {
+			int fd;
+
+			mkdir("/private/var/log", 0755);
+			fd = open("/private/var/log/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				if (fd > 2) {
+					close(fd);
+				}
+				printf("=== hakios boot log: launchd and the jobs it starts ===\n");
+			} else {
+				printf("mkxpc: boot_log open /private/var/log/hakios-boot.log errno=%d\n", errno);
+			}
+		}
+		/* boot_log_dump=1: print it back, here, where the file is reachable. */
+		if (holds(ba, "boot_log_dump=1")) {
+			static char log[32768];
+			ssize_t n;
+			int fd = open("/private/var/log/hakios-boot.log", O_RDONLY, 0);
+
+			printf("\n=== boot log from the last boot ===\n");
+			if (fd >= 0) {
+				n = read(fd, log, sizeof(log) - 1);
+				close(fd);
+				if (n > 0) {
+					log[n] = 0;
+					printf("%s\n=== end of boot log (%ld bytes) ===\n", log, (long)n);
+				} else {
+					printf("  (empty, errno=%d)\n", errno);
+				}
+			} else {
+				printf("  open /private/var/log/hakios-boot.log errno=%d\n", errno);
+			}
+			for (;;) {
+				usleep(1000000);
+			}
+		}
+		/*
 		 * mkxpc_child=1: launchd as a child of this process instead of this process becoming it.
 		 *
 		 * A daemon that dies takes pid 1 with it when pid 1 *is* launchd: the kernel panics, the
