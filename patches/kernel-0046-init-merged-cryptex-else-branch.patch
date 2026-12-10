@@ -1,0 +1,23 @@
+diff --git a/init/init.c b/init/init.c
+index 3215a55..a4e568a 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -208,7 +208,17 @@ flash_root(const char *dev)
+ 	 * system services only from the system volume itself, the audio device, the applications in
+ 	 * /Applications, the dyld shared cache, a /hakios. It only becomes the root.
+ 	 */
+-	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0) {
++	/*
++	 * An image of ours by two signs, not one: the launchd.darwin mkimage26.py leaves, and a cryptex
++	 * written into it instead of grafted on. On Apple's volume /System/Cryptexes/OS is a link into
++	 * /private/preboot and this function mounts the cryptexes below it, from containers 1 and 2 of the
++	 * same device; an image that carries them has a directory there and nothing to mount. Reading
++	 * the wrong sign costs more than the mounts it skips: the binds below have nowhere to go on such
++	 * an image, and the mounts they leave behind are what switch_root then fails to unmount.
++	 */
++	struct stat cs;
++	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0 ||
++	    (lstat("/flash/System/Cryptexes/OS", &cs) == 0 && !S_ISLNK(cs.st_mode))) {
+ 		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
+ 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+ 		if (!ok) {

@@ -1113,6 +1113,13 @@ run_launchd:
 		printf("mkxpc: execve /sbin/launchd.ios failed errno=%d, trying /sbin/launchd.darwin\n", errno);
 		largv[0] = "/sbin/launchd.darwin";
 		execve("/sbin/launchd.darwin", largv, envp);
+		printf("mkxpc: execve /sbin/launchd.darwin failed errno=%d, trying /sbin/launchd\n", errno);
+		/*
+		 * The volume that is a whole iOS install has Apple's launchd under its own name and neither
+		 * of the two above: it is the image on the phone's flash rather than one mkimage26.py built.
+		 */
+		largv[0] = "/sbin/launchd";
+		execve("/sbin/launchd", largv, envp);
 		printf("mkxpc: execve failed errno=%d\n", errno);
 	}
 	return 1;
