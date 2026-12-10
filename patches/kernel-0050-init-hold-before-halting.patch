@@ -1,0 +1,20 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -2520,6 +2520,17 @@
+ 	configure_inject();
+ 	configure_vnodes();
+ 	run_rc(in_image("/etc/rc"));
++	/*
++	 * init_hold: stay here instead of halting. A boot that stops at this point reboots to Android
++	 * within seconds on this phone, and the console it printed -- the failing checks, the reason the
++	 * rc did not run -- is gone before a camera can be pointed at it.
++	 */
++	if (boot_arg("init_hold") != NULL) {
++		printf("\n  init_hold: staying here, the console above is the record\n");
++		for (;;) {
++			usleep(1000000);
++		}
++	}
+ 	printf("\n=== init: done ===\n");
+ 	reboot(RB_HALT);
+ 	return failures != 0;
