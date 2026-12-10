@@ -1,13 +1,13 @@
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2512,6 +2512,17 @@
- 	test_time();
- 
- 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
+@@ -2515,6 +2515,17 @@
+ 	for (int i = 0; i < failures && i < 64; i++) {
+ 		printf("  FAILED: %s\n", failed[i]);
+ 	}
 +	/*
-+	 * init_hold_early: stop before the rc runs. init_hold (after it) is never reached when the rc
-+	 * mounts and launchd starts and then dies -- init has been replaced by then. This one leaves the
-+	 * whole account on the glass: the failing checks, and whether run_rc() finds its script at all.
++	 * init_hold_early: stop before the rc runs, after the failing checks are listed. init_hold (after
++	 * run_rc) is never reached when the rc mounts and launchd starts and then dies -- init has been
++	 * replaced by then, and the console it printed goes with the reboot.
 +	 */
 +	if (boot_arg("init_hold_early") != NULL) {
 +		printf("\n  init_hold_early: staying here, the console above is the record\n");
@@ -15,6 +15,6 @@
 +			usleep(1000000);
 +		}
 +	}
- 	for (int i = 0; i < failures && i < 64; i++) {
- 		printf("  FAILED: %s\n", failed[i]);
- 	}
+ 	/* daemons that do not run as root get the console as their standard error too */
+ 	chmod("/dev/console", 0666);
+ 	configure_inject();
