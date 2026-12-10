@@ -15,7 +15,7 @@
 +	 */
 +	struct stat cs;
 +	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0 ||
-+	    (lstat("/flash/System/Cryptexes/OS", &cs) == 0 && !S_ISLNK(cs.st_mode))) {
++	    (lstat("/flash/System/Cryptexes/OS", &cs) == 0 && (cs.st_mode & S_IFMT) != S_IFLNK)) {
  		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
  		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
  		if (!ok) {
