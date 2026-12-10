@@ -1,0 +1,19 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -2322,6 +2322,8 @@
+ 	static char script[65536];
+ 
+ 	if (read_whole(path, script, sizeof(script)) < 0) {
++		/* Silence here is how a boot that halts before launchd leaves no sign of why. */
++		printf("  %s: %s\n", path, strerror(errno));
+ 		return;
+ 	}
+ 
+@@ -2485,6 +2487,7 @@
+ 	}
+ 
+ 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
++	printf("  image base \"%s\"\n", base);
+ 	{
+ 		const char *dev = boot_arg("root_apfs");
+ 
