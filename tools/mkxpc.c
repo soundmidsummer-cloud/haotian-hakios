@@ -1113,8 +1113,20 @@ main(int argc, char **argv, char **envp)
 		if (holds(ba, "boot_log=1")) {
 			int fd;
 
-			mkdir("/private/var/log", 0755);
+			{
+				struct stat st;
+				int r;
+
+				r = stat("/private/var/xpc", &st);
+				printf("mkxpc: boot_log: stat /private/var/xpc = %d errno=%d
+", r, errno);
+				r = mkdir("/private/var/log", 0755);
+				printf("mkxpc: boot_log: mkdir /private/var/log = %d errno=%d
+", r, errno);
+			}
 			fd = open("/private/var/xpc/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			printf("mkxpc: boot_log: open = %d errno=%d
+", fd, errno);
 			if (fd >= 0) {
 				dup2(fd, 1);
 				dup2(fd, 2);
