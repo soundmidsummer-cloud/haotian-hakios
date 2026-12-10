@@ -1,11 +1,9 @@
-diff --git a/init/init.c b/init/init.c
-index 3215a55..a4e568a 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -208,7 +208,17 @@ flash_root(const char *dev)
- 	 * system services only from the system volume itself, the audio device, the applications in
- 	 * /Applications, the dyld shared cache, a /hakios. It only becomes the root.
- 	 */
+@@ -262,7 +262,17 @@
+ 		}
+ 		return;
+ 	}
 -	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0) {
 +	/*
 +	 * An image of ours by two signs, not one: the launchd.darwin mkimage26.py leaves, and a cryptex
