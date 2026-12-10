@@ -1,0 +1,19 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -238,7 +238,15 @@
+ 		check(ok, "the system image is the root, the RAM part of the boot on /private/preboot");
+ 		if (ok) {
+ 			chdir("/");
+-			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
++			/*
++			 * The image's own files, the whole of it: this one keeps its bin, lib and etc at its root,
++			 * and everything that reads them after the switch -- the rc, mkxpc, the injected libraries
++			 * -- names them /hakios/..., because that is where the image is now. Binding a /hakios
++			 * inside it found nothing (it has no such directory), and with base left empty init looked
++			 * for its rc in the volume's /etc and halted without a word.
++			 */
++			check(bind_dir("/private/preboot", "/hakios"), "this image back on /hakios");
++			base = "/hakios";
+ 		}
+ 		return;
+ 	}
