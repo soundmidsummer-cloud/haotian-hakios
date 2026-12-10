@@ -1,0 +1,20 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -2512,6 +2512,17 @@
+ 	test_time();
+ 
+ 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
++	/*
++	 * init_hold_early: stop before the rc runs. init_hold (after it) is never reached when the rc
++	 * mounts and launchd starts and then dies -- init has been replaced by then. This one leaves the
++	 * whole account on the glass: the failing checks, and whether run_rc() finds its script at all.
++	 */
++	if (boot_arg("init_hold_early") != NULL) {
++		printf("\n  init_hold_early: staying here, the console above is the record\n");
++		for (;;) {
++			usleep(1000000);
++		}
++	}
+ 	for (int i = 0; i < failures && i < 64; i++) {
+ 		printf("  FAILED: %s\n", failed[i]);
+ 	}
