@@ -1,0 +1,47 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -20,6 +20,11 @@
+ #define RB_HALT         0x08
+ 
+ static int checks, failures;
++/*
++ * The failing checks again, at the end. The list above scrolls off a console of a few dozen
++ * lines, and a boot that stops just after the summary leaves no other record of which they were.
++ */
++static const char *failed[64];
+ 
+ /* Where this program's own image is mounted ("" when it is the root itself). */
+ static const char *base = "";
+@@ -220,6 +225,12 @@
+ 	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0 ||
+ 	    (lstat("/flash/System/Cryptexes/OS", &cs) == 0 && (cs.st_mode & S_IFMT) != S_IFLNK)) {
+ 		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
++		/*
++		 * An image written by mkimage26.py has /hakios in it; one built from Apple's volume does
++		 * not, and the bind below has nowhere to go: run_rc() would find no /hakios/etc/rc, return
++		 * without a word, and init would halt -- no launchd, no mkxpc, nothing on the console.
++		 */
++		check(synthetic_dir("/flash/hakios"), "a synthetic /hakios on it, for this image");
+ 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+ 		if (!ok) {
+ 			printf("  switching the root: %s\n", strerror(errno));
+@@ -314,6 +325,9 @@
+ {
+ 	checks++;
+ 	if (!ok) {
++		if (failures < 64) {
++			failed[failures] = what;
++		}
+ 		failures++;
+ 	}
+ 	printf("[%s] %s\n", ok ? " ok " : "FAIL", what);
+@@ -2487,6 +2501,9 @@
+ 	test_time();
+ 
+ 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
++	for (int i = 0; i < failures && i < 64; i++) {
++		printf("  FAILED: %s\n", failed[i]);
++	}
+ 	/* daemons that do not run as root get the console as their standard error too */
+ 	chmod("/dev/console", 0666);
+ 	configure_inject();
