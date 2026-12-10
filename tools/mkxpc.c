@@ -1103,6 +1103,30 @@ main(int argc, char **argv, char **envp)
 				usleep(1000000);
 			}
 		}
+		/*
+		 * mkxpc_child=1: launchd as a child of this process instead of this process becoming it.
+		 *
+		 * A daemon that dies takes pid 1 with it when pid 1 *is* launchd: the kernel panics, the
+		 * phone reboots, and the lines launchd printed on the way down go with it. Here this process
+		 * stays pid 1 and sleeps, so whatever launchd says -- and it says a great deal on the way to
+		 * a desktop -- stays on the glass to be read.
+		 */
+		if (holds(ba, "mkxpc_child=1")) {
+			pid_t p = fork();
+
+			if (p == 0) {
+				char *largv[] = { "/sbin/launchd", NULL };
+
+				execve("/sbin/launchd", largv, envp);
+				printf("mkxpc: child execve /sbin/launchd errno=%d\n", errno);
+				_exit(127);
+			}
+			printf("mkxpc: launchd started as pid %d (mkxpc_child=1); this process holds pid 1\n",
+			    (int)p);
+			for (;;) {
+				usleep(1000000);
+			}
+		}
 	}
 #endif
 
