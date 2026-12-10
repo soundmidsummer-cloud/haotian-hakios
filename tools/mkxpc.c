@@ -1139,7 +1139,21 @@ main(int argc, char **argv, char **envp)
 		if (holds(ba, "boot_log_dump=1")) {
 			static char log[32768];
 			ssize_t n;
-			int fd = open("/private/var/xpc/hakios-boot.log", O_RDONLY, 0);
+			int fd, console;
+
+			/*
+			 * boot_log=1 and boot_log_dump=1 together: the redirect above sent stdout to the file, so
+			 * the console has to be taken back or the log would be printed into itself.
+			 */
+			console = open("/dev/console", O_WRONLY, 0);
+			if (console >= 0) {
+				dup2(console, 1);
+				dup2(console, 2);
+				if (console > 2) {
+					close(console);
+				}
+			}
+			fd = open("/private/var/xpc/hakios-boot.log", O_RDONLY, 0);
 
 			printf("\n=== boot log from the last boot ===\n");
 			if (fd >= 0) {
