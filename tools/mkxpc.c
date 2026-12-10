@@ -1114,7 +1114,7 @@ main(int argc, char **argv, char **envp)
 			int fd;
 
 			mkdir("/private/var/log", 0755);
-			fd = open("/private/var/log/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			fd = open("/private/var/xpc/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0) {
 				dup2(fd, 1);
 				dup2(fd, 2);
@@ -1123,14 +1123,14 @@ main(int argc, char **argv, char **envp)
 				}
 				printf("=== hakios boot log: launchd and the jobs it starts ===\n");
 			} else {
-				printf("mkxpc: boot_log open /private/var/log/hakios-boot.log errno=%d\n", errno);
+				printf("mkxpc: boot_log open /private/var/xpc/hakios-boot.log errno=%d\n", errno);
 			}
 		}
 		/* boot_log_dump=1: print it back, here, where the file is reachable. */
 		if (holds(ba, "boot_log_dump=1")) {
 			static char log[32768];
 			ssize_t n;
-			int fd = open("/private/var/log/hakios-boot.log", O_RDONLY, 0);
+			int fd = open("/private/var/xpc/hakios-boot.log", O_RDONLY, 0);
 
 			printf("\n=== boot log from the last boot ===\n");
 			if (fd >= 0) {
@@ -1143,7 +1143,7 @@ main(int argc, char **argv, char **envp)
 					printf("  (empty, errno=%d)\n", errno);
 				}
 			} else {
-				printf("  open /private/var/log/hakios-boot.log errno=%d\n", errno);
+				printf("  open /private/var/xpc/hakios-boot.log errno=%d\n", errno);
 			}
 			for (;;) {
 				usleep(1000000);
