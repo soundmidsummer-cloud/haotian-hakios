@@ -1019,6 +1019,18 @@ main(int argc, char **argv, char **envp)
 		}
 
 		int keep_native = had_native && !copied && n_daemons + n_angels == 0;
+
+		/*
+		 * mkxpc_native=1: keep the volume's own launchd.plist even when the scan found jobs. A
+		 * whole iOS volume carries Apple's own table -- 2,279,863 bytes on this one, every job with
+		 * the keys it was written with -- while the scan re-emits each job through bp_emit(), which
+		 * keeps what the pruned image needed and not necessarily the rest. The scan is the fallback
+		 * for a volume without a table of its own; where there is one, it should win.
+		 */
+		if (had_native && !copied && holds(ba, "mkxpc_native=1")) {
+			keep_native = 1;
+			printf("mkxpc: keeping the volume's own launchd.plist (mkxpc_native=1)\n");
+		}
 		if (keep_native) {
 			printf("mkxpc: no job to add, keeping the volume's own launchd.plist\n");
 		}
