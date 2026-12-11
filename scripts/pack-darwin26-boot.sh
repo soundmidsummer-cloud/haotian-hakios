@@ -496,7 +496,7 @@ rm -f "$RAMDISK_OUT"
 "$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
-CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
 if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi
