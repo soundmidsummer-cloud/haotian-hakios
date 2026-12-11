@@ -1,0 +1,16 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -2511,6 +2511,13 @@
+ 	test_devices();
+ 	test_time();
+ 
++	/*
++	 * Which /private/var this boot got. mount_var_apfs() is the only thing that sets var_is_apfs,
++	 * and a fallback to the memory filesystem keeps every check green either way: without this
++	 * line the boot looks the same whether the data volume came up or not.
++	 */
++	printf("  data volume on /private/var: %s\n",
++	    var_is_apfs ? "APFS on the flash" : "a memory filesystem");
+ 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
+ 	for (int i = 0; i < failures && i < 64; i++) {
+ 		printf("  FAILED: %s\n", failed[i]);
