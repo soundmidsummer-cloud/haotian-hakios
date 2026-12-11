@@ -1,0 +1,40 @@
+--- a/init/init.c
++++ b/init/init.c
+@@ -1088,6 +1088,9 @@
+ #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
+ #define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
+ static int var_is_apfs;
++/* which step of mount_var_apfs() stopped it: 0 none, 1 the empty volume, 2 the mount */
++static int var_fail_step;
++static int var_fail_errno;
+ 
+ static uint64_t
+ fnv64(const unsigned char *p, size_t n, uint64_t h)
+@@ -1191,9 +1194,13 @@
+ 		return 0;
+ 	}
+ 	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
++		var_fail_step = 1;
++		var_fail_errno = errno;
+ 		return 0;
+ 	}
+ 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {
++		var_fail_step = 2;
++		var_fail_errno = errno;
+ 		printf("  mount %s on /private/var read-write: %s -- a memory filesystem instead\n", VAR_APFS_DEV, strerror(errno));
+ 		return 0;
+ 	}
+@@ -2516,8 +2523,12 @@
+ 	 * and a fallback to the memory filesystem keeps every check green either way: without this
+ 	 * line the boot looks the same whether the data volume came up or not.
+ 	 */
+-	printf("  data volume on /private/var: %s\n",
++	printf("  data volume on /private/var: %s",
+ 	    var_is_apfs ? "APFS on the flash" : "a memory filesystem");
++	if (!var_is_apfs) {
++		printf(" (step %d, errno %d)", var_fail_step, var_fail_errno);
++	}
++	printf("\n");
+ 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
+ 	for (int i = 0; i < failures && i < 64; i++) {
+ 		printf("  FAILED: %s\n", failed[i]);
