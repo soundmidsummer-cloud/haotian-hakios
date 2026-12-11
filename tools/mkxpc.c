@@ -1027,7 +1027,12 @@ main(int argc, char **argv, char **envp)
 		 * keeps what the pruned image needed and not necessarily the rest. The scan is the fallback
 		 * for a volume without a table of its own; where there is one, it should win.
 		 */
-		if (had_native && !copied && holds(ba, "mkxpc_native=1")) {
+		char nba[1024];
+		size_t nn = sizeof(nba);
+		int want_native = sysctlbyname("kern.bootargs", nba, &nn, NULL, 0) == 0 &&
+		    holds(nba, "mkxpc_native=1");
+
+		if (had_native && !copied && want_native) {
 			keep_native = 1;
 			printf("mkxpc: keeping the volume's own launchd.plist (mkxpc_native=1)\n");
 		}
