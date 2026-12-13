@@ -215,6 +215,7 @@ is_denied(const char *filename)
 		"com.apple.fud", "sepd", "seputil", "camerad", "cameraispd",
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
 		"PerfPowerServices", "ScreenTimeAgent", "thermalmonitord",
+		"lockdown", "ReportCrash", "datamigrator", "purplebuddy",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {
@@ -250,7 +251,6 @@ is_core_job(const char *filename)
 		"com.apple.pluginkit.pkd.plist",
 		"com.apple.SpringBoard.plist",
 		"com.apple.wifid.plist",
-		"com.apple.mobile.lockdown.plist",
 		"com.apple.audiomxd.plist",
 		"com.apple.bluetoothd.plist",
 		"com.apple.securityd.plist",

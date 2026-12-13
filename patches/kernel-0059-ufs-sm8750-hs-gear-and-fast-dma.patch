@@ -1,0 +1,224 @@
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 9226155..0041fd3 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2100,8 +2100,16 @@ ufs_dma_write32(vm_offset_t dst, const void *src, uint32_t bytes)
+ static void
+ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
+ {
+-	const volatile uint32_t *p = (const volatile uint32_t *)src;
+ 	uint8_t *b = (uint8_t *)dst;
++	if (((uintptr_t)src & 7u) == 0 && (bytes & 7u) == 0) {
++		const volatile uint64_t *p64 = (const volatile uint64_t *)src;
++		for (uint32_t i = 0; i < bytes / 8u; i++) {
++			uint64_t w = p64[i];
++			memcpy(b + 8u * i, &w, 8u);
++		}
++		return;
++	}
++	const volatile uint32_t *p = (const volatile uint32_t *)src;
+ 	for (uint32_t i = 0; i < bytes / 4u; i++) {
+ 		uint32_t w = p[i];
+ 		memcpy(b + 4u * i, &w, 4u);
+@@ -2142,9 +2150,8 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 		return -3;
+ 	}
+ 
+-	ufs_dma_zero32(utrl_va, 64u);
+-	ufs_dma_zero32(ucd_va, 512u);
+-	if (data_len > 0 && data_len <= 4096u) {
++	ufs_dma_zero32(ucd_va + 0x80u, 32u);
++	if (op != 0x28u && data_len > 0 && data_len <= 4096u) {
+ 		ufs_dma_zero32(data_va, data_len);
+ 	}
+ 	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
+@@ -2168,18 +2175,25 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	if ((rd(hc + 0x58u) & 1u) != 0) {
+ 		return -4;
+ 	}
++	uint64_t started = mach_absolute_time();
+ 	wr(hc + 0x58u, 1u); /* UTRLDBR slot 0 */
+ 	hakios_barrier();
+ 
+-	uint32_t elapsed = 0;
++	uint64_t elapsed_ns = 0;
+ 	while ((rd(hc + 0x58u) & 1u) != 0) {
+-		if (elapsed >= 500000u) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++		if (elapsed_ns >= 500000000ULL) {
+ 			ufs_probe_clear_slot0(hc);
+ 			return -5;
+ 		}
+-		delay(10);
+-		elapsed += 10;
++		if (elapsed_ns < 500000ULL) {
++			__builtin_arm_yield();
++		} else {
++			delay(10);
++		}
+ 	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++	uint32_t elapsed = (uint32_t)(elapsed_ns / 1000ULL);
+ 
+ 	hakios_barrier();
+ 	if ((rd(hc + 0x64u) & 1u) != 0) {
+@@ -2641,6 +2655,126 @@ ufs_probe_rpmh_power_on(const struct hakios_board *b)
+ 	return ok_cnt;
+ }
+ 
++static void
++ufs_probe_sm8750_set_power_mode(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t ucd_pa)
++{
++	uint32_t want_gear = 3u; /* Default HS-G3 2-lane Rate B (~1.45 GB/s raw, no PHY re-adapt needed) */
++	(void)PE_parse_boot_argn("ufs_gear", &want_gear, sizeof(want_gear));
++	if (want_gear == 0u) {
++		printf("ufs_sm8750: link power mode upgrade skipped (ufs_gear=0)\n");
++		return;
++	}
++	if (want_gear > 4u) {
++		want_gear = 4u;
++	}
++
++	uint32_t r = 0;
++	uint32_t conn_tx = ufs_probe_dme_get(hc, 0x1520u, &r);
++	uint32_t conn_rx = ufs_probe_dme_get(hc, 0x1540u, &r);
++	uint32_t max_hs  = ufs_probe_dme_get(hc, 0x1587u, &r);
++	uint32_t cur_pm  = ufs_probe_dme_get(hc, 0x1571u, &r);
++	uint32_t cur_txg = ufs_probe_dme_get(hc, 0x1568u, &r);
++	uint32_t cur_rxg = ufs_probe_dme_get(hc, 0x1583u, &r);
++
++	uint32_t lanes = conn_tx < conn_rx ? conn_tx : conn_rx;
++	if (lanes == 0u) {
++		lanes = 1u;
++	} else if (lanes > 2u) {
++		lanes = 2u;
++	}
++	uint32_t top_hs = (max_hs > 0u && max_hs < want_gear) ? max_hs : want_gear;
++
++	struct {
++		uint32_t mode;
++		uint32_t gear;
++		uint32_t series;
++		uint32_t term;
++	} tries[8];
++	unsigned ntries = 0u;
++	for (uint32_t g = top_hs; g >= 1u && ntries < 6u; g--) {
++		tries[ntries].mode = 0x11u;   /* FAST_MODE (RX | TX) */
++		tries[ntries].gear = g;
++		tries[ntries].series = 2u;    /* Rate B */
++		tries[ntries].term = 1u;
++		ntries++;
++	}
++	if (ntries < 7u) {
++		tries[ntries].mode = 0x11u;   /* HS-G1 Rate A fallback */
++		tries[ntries].gear = 1u;
++		tries[ntries].series = 1u;
++		tries[ntries].term = 1u;
++		ntries++;
++	}
++	if (ntries < 8u) {
++		tries[ntries].mode = 0x22u;   /* SLOW_MODE PWM-G4 fallback */
++		tries[ntries].gear = 4u;
++		tries[ntries].series = 0u;
++		tries[ntries].term = 0u;
++		ntries++;
++	}
++
++	uint32_t last_upmcrs = 0xffu, last_res = 0xffu, pm_us = 0;
++	for (unsigned i = 0; i < ntries; i++) {
++		uint32_t mode = tries[i].mode;
++		uint32_t gear = tries[i].gear;
++		uint32_t ser  = tries[i].series;
++		uint32_t term = tries[i].term;
++
++		/* Standard JEDEC UniPro DL timeouts before PA_PWRMode change */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x15b0u << 16, 0u, 8191u, NULL);
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x15b1u << 16, 0u, 65535u, NULL);
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x15b2u << 16, 0u, 32767u, NULL);
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0xd041u << 16, 0u, 8191u, NULL);
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0xd042u << 16, 0u, 65535u, NULL);
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0xd043u << 16, 0u, 32767u, NULL);
++
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1560u << 16, 0u, lanes, NULL); /* PA_ActiveTxDataLanes */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1580u << 16, 0u, lanes, NULL); /* PA_ActiveRxDataLanes */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1568u << 16, 0u, gear, NULL);  /* PA_TXGear */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1583u << 16, 0u, gear, NULL);  /* PA_RXGear */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1569u << 16, 0u, term, NULL);  /* PA_TxTermination */
++		(void)ufs_probe_uic_cmd(hc, 0x02u, 0x1584u << 16, 0u, term, NULL);  /* PA_RxTermination */
++		if (mode == 0x11u) {
++			(void)ufs_probe_uic_cmd(hc, 0x02u, 0x156au << 16, 0u, ser, NULL); /* PA_HSSeries */
++			(void)ufs_probe_uic_cmd(hc, 0x02u, 0x15d4u << 16, 0u, gear >= 4u ? 1u : 3u, NULL); /* PA_TxHsAdaptType */
++		}
++
++		wr(hc + 0x20u, 1u << 4); /* clear IS.UPMS */
++		hakios_barrier();
++		last_res = ufs_probe_uic_cmd(hc, 0x02u, 0x1571u << 16, 0u, mode, &pm_us);
++		if (last_res != 0u) {
++			continue;
++		}
++		uint32_t wait_us = 0;
++		while (wait_us < 100000u) {
++			if ((rd(hc + 0x20u) & (1u << 4)) != 0) {
++				break;
++			}
++			delay(10);
++			wait_us += 10u;
++		}
++		wr(hc + 0x20u, 1u << 4);
++		last_upmcrs = (rd(hc + 0x30u) >> 8) & 7u;
++		if (last_upmcrs == 1u) { /* PWR_LOCAL */
++			uint32_t n_ocs = 0, n_us = 0;
++			uint8_t n_rt = 0;
++			if (ufs_probe_nop_out(hc, utrl_va, ucd_va, ucd_pa, &n_ocs, &n_rt, &n_us) == 0) {
++				uint32_t new_pm  = ufs_probe_dme_get(hc, 0x1571u, &r);
++				uint32_t new_txg = ufs_probe_dme_get(hc, 0x1568u, &r);
++				uint32_t new_rxg = ufs_probe_dme_get(hc, 0x1583u, &r);
++				uint32_t new_txl = ufs_probe_dme_get(hc, 0x1560u, &r);
++				uint32_t new_rxl = ufs_probe_dme_get(hc, 0x1580u, &r);
++				printf("ufs_sm8750: link %#x G%u/%u (conn=%u/%u maxHS=G%u) -> %#x G%u/%u lanes=%u/%u ser=%u upmcrs=%u (%uus, nop=%uus)\n",
++				    cur_pm, cur_txg, cur_rxg, conn_tx, conn_rx, max_hs,
++				    new_pm, new_txg, new_rxg, new_txl, new_rxl, ser, last_upmcrs, pm_us + wait_us, n_us);
++				return;
++			}
++		}
++	}
++	printf("ufs_sm8750: link upgrade failed (kept %#x G%u/%u; conn=%u/%u maxHS=G%u last_res=%#x upmcrs=%u)\n",
++	    cur_pm, cur_txg, cur_rxg, conn_tx, conn_rx, max_hs, last_res, last_upmcrs);
++}
++
+ static bool
+ ufs_probe_stage3_wake_powerdown(const struct hakios_board *b, vm_offset_t hc,
+     vm_offset_t utrl_va, vm_offset_t ucd_va, uint64_t utrl_pa, uint64_t ucd_pa)
+@@ -2770,7 +2904,11 @@ ufs_probe_stage3_wake_powerdown(const struct hakios_board *b, vm_offset_t hc,
+ 	}
+ 	printf("ufs_probe: stage3: NOP_OUT rc=%d ocs=%#x resp=%#x (%uus) | fDeviceInit rc=%d ocs=%#x qres=%#x val=%u polls=%u\n",
+ 	    nop_rc, nop_ocs, nop_rt, nop_us, fdi_rc, fdi_ocs, fdi_qres, fdi_val ? 1u : 0u, fdi_polls);
+-	return (nop_rc == 0 && fdi_rc == 0 && !fdi_val);
++	if (nop_rc == 0 && fdi_rc == 0 && !fdi_val) {
++		ufs_probe_sm8750_set_power_mode(hc, utrl_va, ucd_va, ucd_pa);
++		return true;
++	}
++	return false;
+ }
+ 
+ static void
+@@ -3268,6 +3406,19 @@ hakios_ufs_init(void)
+ 			}
+ 			printf("ufs_sm8750: REGISTERED %u LUN0 parts -> /dev/ufs_darwin READY (%llu MiB, lba=%llu, magic=%s, 128 KiB RO DMA @ %#llx)\n",
+ 			    made, dbytes >> 20, ufs_sm8750_page.part[darwin_idx].start_lba, magic, ufs_sm8750_data_pa - 0x10000ULL);
++			uint8_t *bench = (ufs_sm8750_page.part[darwin_idx].blocks >= 128ULL) ? kalloc_data(UFS_SM8750_DMA_MAX, Z_WAITOK) : NULL;
++			if (bench != NULL) {
++				uint64_t t0 = mach_absolute_time(), ns = 0;
++				int brc = 0;
++				for (uint64_t bi = 0; bi < 4ULL && brc == 0; bi++) {
++					brc = ufs_sm8750_read((uint32_t)darwin_idx, bi * UFS_SM8750_DMA_MAX, bench, UFS_SM8750_DMA_MAX);
++				}
++				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++				uint64_t us = ns / 1000ULL;
++				uint64_t mbps = us > 0 ? (512ULL * 1000000ULL) / (us * 1024ULL) : 0ULL;
++				printf("ufs_sm8750: bench 512 KiB RO rc=%d in %llu us (~%llu MB/s)\n", brc, us, mbps);
++				kfree_data(bench, UFS_SM8750_DMA_MAX);
++			}
+ 		} else {
+ 			printf("ufs_sm8750: REGISTERED %u LUN0 parts (no partition named darwin)\n", made);
+ 		}
