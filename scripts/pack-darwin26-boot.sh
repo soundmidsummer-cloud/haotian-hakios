@@ -407,47 +407,96 @@ elif [ -n "$IOS_LISTING" ]; then
 	"$PY" "$MKVARSKEL" "$IOS_LISTING" > "$TREE/etc/var.skel"
 else
 	cat > "$TREE/etc/var.skel" <<'SKEL'
-d	755	0	0	/private/var/tmp
+d	1777	0	0	/private/var/tmp
 d	755	0	0	/private/var/run
+d	755	0	0	/private/var/boot
+d	755	0	0	/private/var/audit
+d	755	0	0	/private/var/cores
+d	755	0	0	/private/var/empty
+d	755	0	0	/private/var/folders
+d	755	0	0	/private/var/hardware
+d	755	0	0	/private/var/installd
+d	755	0	0	/private/var/installd/Library
+d	755	0	0	/private/var/installd/Library/Caches
+d	755	0	0	/private/var/installd/Library/MobileInstallation
+d	755	0	0	/private/var/log
+d	755	0	0	/private/var/log/com.apple.xpc.launchd
+d	755	0	0	/private/var/logs
+d	755	0	0	/private/var/msgs
+d	755	0	0	/private/var/networkd
+d	755	0	0	/private/var/protected
+d	755	0	0	/private/var/spool
+d	755	0	0	/private/var/staged_system_apps
+d	755	0	0	/private/var/vm
+d	755	0	0	/private/var/wireless
+d	755	0	0	/private/var/MobileAsset
+d	755	0	0	/private/var/MobileAsset/AssetsV2
+d	755	0	0	/private/var/MobileSoftwareUpdate
 d	755	0	0	/private/var/db
+d	755	0	0	/private/var/db/com.apple.xpc.launchd
+d	755	0	0	/private/var/db/lockdown
+d	755	0	0	/private/var/db/MobileIdentityData
+d	755	0	0	/private/var/db/ManagedConfiguration
 d	755	0	0	/private/var/db/timezone
 d	755	272	272	/private/var/db/uuidtext
 d	755	272	272	/private/var/db/diagnostics
 d	755	272	272	/private/var/db/diagnostics/timesync
 d	1777	0	0	/private/var/db/hakios-metal-cache
-d	755	0	0	/private/var/log
-d	755	0	0	/private/var/log/com.apple.xpc.launchd
-d	755	0	0	/private/var/cores
+d	755	501	501	/private/var/db/hakios-metal-cache/501
+d	1777	0	0	/private/var/db/arcturus-engine-cache
+d	755	501	501	/private/var/db/arcturus-engine-cache/501
 d	755	0	0	/private/var/preferences
+d	755	0	0	/private/var/preferences/SystemConfiguration
+d	755	0	0	/private/var/preferences/Logging
+d	755	0	0	/private/var/preferences/Logging/Subsystems
 d	755	0	0	/private/var/preferences/FeatureFlags
 d	755	0	0	/private/var/preferences/FeatureFlags/Domain
+d	755	0	0	/private/var/Managed Preferences
+d	755	0	0	/private/var/Managed Preferences/mobile
 d	755	0	0	/private/var/containers
-d	755	0	0	/private/var/containers/Data
-d	755	0	0	/private/var/containers/Shared
 d	755	0	0	/private/var/containers/Bundle
-d	755	0	0	/private/var/root
-d	755	0	0	/private/var/root/Library
-d	755	0	0	/private/var/root/Library/Caches
-d	755	0	0	/private/var/root/Library/Logs
-d	755	0	0	/private/var/root/Library/Preferences
-d	755	0	0	/private/var/root/Library/Preferences/ByHost
-d	755	0	0	/private/var/logs
-d	755	0	0	/private/var/empty
+d	755	0	0	/private/var/containers/Bundle/Application
+d	755	0	0	/private/var/containers/Data
+d	755	0	0	/private/var/containers/Data/System
+d	755	0	0	/private/var/containers/Shared
+d	755	0	0	/private/var/containers/Shared/SystemGroup
+d	755	0	0	/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache
+d	755	0	0	/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library
+d	755	0	0	/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches
+d	700	0	0	/private/var/root
+d	700	0	0	/private/var/root/Library
+d	700	0	0	/private/var/root/Library/Caches
+d	700	0	0	/private/var/root/Library/Logs
+d	700	0	0	/private/var/root/Library/Preferences
+d	700	0	0	/private/var/root/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile
+d	755	501	501	/private/var/mobile/tmp
+d	755	501	501	/private/var/mobile/Documents
+d	755	501	501	/private/var/mobile/Media
 d	755	501	501	/private/var/mobile/Containers
 d	755	501	501	/private/var/mobile/Containers/Data
+d	755	501	501	/private/var/mobile/Containers/Data/Application
+d	755	501	501	/private/var/mobile/Containers/Data/InternalDaemon
+d	755	501	501	/private/var/mobile/Containers/Data/PluginKitPlugin
 d	755	501	501	/private/var/mobile/Containers/Shared
+d	755	501	501	/private/var/mobile/Containers/Shared/AppGroup
 d	755	501	501	/private/var/mobile/Library
+d	755	501	501	/private/var/mobile/Library/Application Support
+d	755	501	501	/private/var/mobile/Library/BackBoard
 d	755	501	501	/private/var/mobile/Library/Caches
+d	755	501	501	/private/var/mobile/Library/CoreDuet
+d	755	501	501	/private/var/mobile/Library/CoreDuet/Knowledge
+d	755	501	501	/private/var/mobile/Library/FrontBoard
 d	755	501	501	/private/var/mobile/Library/Logs
+d	755	501	501	/private/var/mobile/Library/MobileInstallation
 d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
-l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
+d	755	501	501	/private/var/mobile/Library/SpringBoard
+d	755	501	501	/private/var/mobile/Library/UserConfigurationProfiles
+l	/usr/share/zoneinfo	/private/var/db/timezone/zoneinfo
 l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
-	echo "pack-darwin26-boot.sh: WARNING: the built-in var.skel has 35 directories and init asks for" >&2
-	echo "  more than 50 (init.c:1243), and deep paths iOS expects will be missing. Pass --ios-listing" >&2
-	echo "  <\`7z l -slt\` of the 23G90 root filesystem> to generate the real one." >&2
+	echo "pack-darwin26-boot.sh: note: using built-in 86-directory iOS 26 var.skel (pass --ios-listing for an IPSW-exact template)" >&2
 fi
 
 # Assemble etc/var.skel cleanly: persona.kb first, all parent dirs guaranteed before appended files,
