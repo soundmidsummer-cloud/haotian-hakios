@@ -27,6 +27,7 @@ IOS_LISTING=""
 IOS_VERSION="${IOS_VERSION:-26.6.2}"
 IOS_BUILD="${IOS_BUILD:-23G90}"
 VAR_APFS=0
+ALLOW_RO_VAR_APFS=0
 RC_CMD=""
 LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
@@ -59,12 +60,14 @@ Options:
   --ios-version VER      Version written into the data volume's manifests (default: 26.6.2)
   --ios-build BUILD      Build written into those manifests (default: 23G90)
   --rc-cmd "CMD"         DEBUG: write "exec CMD" into /etc/rc instead of launchd. With
-                         "CMD=/bin/rwtouch read" the boot stops there and its log stays on
+                         "CMD=/hakios/bin/rwtouch read" the boot stops there and its log stays on
                          the screen (rwtouch prints nothing until something touches).
   --var-apfs             Use the phone's own data volume (sda36 / darwin_var) as /private/var
                          instead of a memory filesystem (init.c mount_var_apfs, "var_apfs=1").
-                         The volume is mounted READ-WRITE and iOS will write to it, so this is off
-                         by default: the port's rule is to leave the phone's storage untouched.
+                         NOTE: ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS), so this
+                         option is blocked unless --allow-readonly-var-apfs is also passed.
+  --allow-readonly-var-apfs
+                         Explicitly acknowledge that ufs_probe=4 is read-only when passing --var-apfs
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
@@ -76,26 +79,34 @@ Options:
 EOF
 }
 
+need_val() {
+	if [ "$2" -lt 2 ]; then
+		echo "pack-darwin26-boot.sh: $1 requires a value" >&2
+		exit 2
+	fi
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--artifact-dir) ARTIFACT_DIR="$2"; shift 2 ;;
-		--run-id) RUN_ID="$2"; shift 2 ;;
-		--branch) BRANCH="$2"; shift 2 ;;
-		--fw-dir) FW_DIR="$2"; shift 2 ;;
-		--metal) METAL_ARG="$2"; shift 2 ;;
-		--air-dylib) AIR_DYLIB="$2"; shift 2 ;;
-		--var-skel) VAR_SKEL="$2"; shift 2 ;;
-		--ios-listing) IOS_LISTING="$2"; shift 2 ;;
-		--ios-version) IOS_VERSION="$2"; shift 2 ;;
-		--ios-build) IOS_BUILD="$2"; shift 2 ;;
+		--artifact-dir) need_val "$1" $#; ARTIFACT_DIR="$2"; shift 2 ;;
+		--run-id) need_val "$1" $#; RUN_ID="$2"; shift 2 ;;
+		--branch) need_val "$1" $#; BRANCH="$2"; shift 2 ;;
+		--fw-dir) need_val "$1" $#; FW_DIR="$2"; shift 2 ;;
+		--metal) need_val "$1" $#; METAL_ARG="$2"; shift 2 ;;
+		--air-dylib) need_val "$1" $#; AIR_DYLIB="$2"; shift 2 ;;
+		--var-skel) need_val "$1" $#; VAR_SKEL="$2"; shift 2 ;;
+		--ios-listing) need_val "$1" $#; IOS_LISTING="$2"; shift 2 ;;
+		--ios-version) need_val "$1" $#; IOS_VERSION="$2"; shift 2 ;;
+		--ios-build) need_val "$1" $#; IOS_BUILD="$2"; shift 2 ;;
 		--var-apfs) VAR_APFS=1; shift ;;
-		--rc-cmd) RC_CMD="$2"; shift 2 ;;
-		--identity) IDENTITY_BIN="$2"; shift 2 ;;
-		--launchdaemons) LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
-		--xpc) XPC_DIR="$2"; shift 2 ;;
-		--root-apfs) ROOT_APFS="$2"; shift 2 ;;
-		--extra-args) EXTRA_ARGS="$2"; shift 2 ;;
-		--out) OUT_IMG="$2"; shift 2 ;;
+		--allow-readonly-var-apfs) ALLOW_RO_VAR_APFS=1; shift ;;
+		--rc-cmd) need_val "$1" $#; RC_CMD="$2"; shift 2 ;;
+		--identity) need_val "$1" $#; IDENTITY_BIN="$2"; shift 2 ;;
+		--launchdaemons) need_val "$1" $#; LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
+		--xpc) need_val "$1" $#; XPC_DIR="$2"; shift 2 ;;
+		--root-apfs) need_val "$1" $#; ROOT_APFS="$2"; shift 2 ;;
+		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
+		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
 		--no-sync) NO_SYNC=1; shift ;;
 		-h|--help) usage; exit 0 ;;
@@ -109,6 +120,17 @@ case "$METAL_ARG" in
 	2|annibale) METAL_MODE=2; METAL_LABEL="AnnibaleMetal + AnnibaleGPU (metal=2)" ;;
 	*) echo "pack-darwin26-boot.sh: invalid --metal value '$METAL_ARG' (use 0|off, 1|hakios, 2|annibale)" >&2; exit 2 ;;
 esac
+
+if [ "$VAR_APFS" -eq 1 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
+	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write, but haotian ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS) and mount_var_apfs will fail at step 1." >&2
+	echo "  Omit --var-apfs to use the RAM /private/var tmpfs, or pass --allow-readonly-var-apfs if testing a custom writable storage backend." >&2
+	exit 2
+fi
+[ -z "$VAR_SKEL" ] || [ -f "$VAR_SKEL" ] || { echo "pack-darwin26-boot.sh: --var-skel file not found: $VAR_SKEL" >&2; exit 2; }
+[ -z "$IOS_LISTING" ] || [ -f "$IOS_LISTING" ] || { echo "pack-darwin26-boot.sh: --ios-listing file not found: $IOS_LISTING" >&2; exit 2; }
+[ -z "$LAUNCHDAEMONS_DIR" ] || [ -d "$LAUNCHDAEMONS_DIR" ] || { echo "pack-darwin26-boot.sh: --launchdaemons directory not found: $LAUNCHDAEMONS_DIR" >&2; exit 2; }
+[ -z "$XPC_DIR" ] || [ -d "$XPC_DIR" ] || { echo "pack-darwin26-boot.sh: --xpc directory not found: $XPC_DIR" >&2; exit 2; }
+[ -z "$IDENTITY_BIN" ] || [ -f "$IDENTITY_BIN" ] || { echo "pack-darwin26-boot.sh: --identity file not found: $IDENTITY_BIN" >&2; exit 2; }
 
 PY=$(command -v python3 || command -v python || true)
 [ -n "$PY" ] || { echo "pack-darwin26-boot.sh: python3 is required" >&2; exit 1; }
@@ -299,11 +321,11 @@ fi
 cp "$D26_DIR/HakiosAudio" "$TREE/lib/HakiosAudio.driver/HakiosAudio"
 cp "$D26_DIR/HakiosAudio.plist" "$TREE/lib/HakiosAudio.driver/Info.plist"
 
-if [ -n "$LAUNCHDAEMONS_DIR" ] && [ -d "$LAUNCHDAEMONS_DIR" ]; then
+if [ -n "$LAUNCHDAEMONS_DIR" ]; then
 	mkdir -p "$TREE/LaunchDaemons" "$TREE/empty"
 	cp -R "$LAUNCHDAEMONS_DIR"/. "$TREE/LaunchDaemons/"
 fi
-if [ -n "$XPC_DIR" ] && [ -d "$XPC_DIR" ]; then
+if [ -n "$XPC_DIR" ]; then
 	mkdir -p "$TREE/xpc"
 	cp -R "$XPC_DIR"/. "$TREE/xpc/"
 fi
@@ -315,7 +337,7 @@ if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 	MKAPFS_PLAIN=(--plain fw)
 fi
 
-printf 'Darwin with iOS 26.6.2 (23G90) user space, haotian HakiOS\n' > "$TREE/etc/motd"
+printf 'Darwin with iOS %s (%s) user space, haotian HakiOS\n' "$IOS_VERSION" "$IOS_BUILD" > "$TREE/etc/motd"
 # init.c flash_root_mode=2 automatically maps /sbin/launchd.darwin -> /sbin/launchd.ios on sda35
 if [ -n "$RC_CMD" ]; then
 	printf 'exec %s\n' "$RC_CMD" > "$TREE/etc/rc"
@@ -374,7 +396,7 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 MANIFESTS
 
-if [ -n "$VAR_SKEL" ] && [ -f "$VAR_SKEL" ]; then
+if [ -n "$VAR_SKEL" ]; then
 	cp "$VAR_SKEL" "$TREE/etc/var.skel"
 elif [ -n "$IOS_LISTING" ]; then
 	MKVARSKEL="$ROOT/upstream/kernel/darwin/tools/mkvarskel.py"
@@ -411,6 +433,7 @@ d	755	0	0	/private/var/root/Library/Preferences
 d	755	0	0	/private/var/root/Library/Preferences/ByHost
 d	755	0	0	/private/var/logs
 d	755	0	0	/private/var/empty
+d	755	501	501	/private/var/mobile
 d	755	501	501	/private/var/mobile/Containers
 d	755	501	501	/private/var/mobile/Containers/Data
 d	755	501	501	/private/var/mobile/Containers/Shared
@@ -419,32 +442,61 @@ d	755	501	501	/private/var/mobile/Library/Caches
 d	755	501	501	/private/var/mobile/Library/Logs
 d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
-d	755	501	501	/private/var/mobile
 l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
 l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
-	echo "pack-darwin26-boot.sh: WARNING: the built-in var.skel has 36 directories and init asks for" >&2
+	echo "pack-darwin26-boot.sh: WARNING: the built-in var.skel has 35 directories and init asks for" >&2
 	echo "  more than 50 (init.c:1243), and deep paths iOS expects will be missing. Pass --ios-listing" >&2
 	echo "  <\`7z l -slt\` of the 23G90 root filesystem> to generate the real one." >&2
 fi
 
-# the files the skeleton copies in, whichever skeleton that was
-# init walks var.skel with a running "ok": a directory it cannot make ends the walk and every
-# line after it is skipped (init.c:1194). The one file iOS cannot do without goes first, right
-# after the directory it lives in, so a later failure cannot take it with it.
-{
-	printf 'd\t700\t0\t0\t/private/var/keybags\n'
-	printf 'f\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb\n'
-	cat "$TREE/etc/var.skel"
-} > "$TREE/etc/var.skel.first"
-mv "$TREE/etc/var.skel.first" "$TREE/etc/var.skel"
+# Assemble etc/var.skel cleanly: persona.kb first, all parent dirs guaranteed before appended files,
+# and verify size < 32768 bytes (init/init.c mount_writable() skeleton[32768] buffer).
+"$PY" - "$TREE/etc/var.skel" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+orig_lines = [ln for ln in p.read_text(encoding="utf-8").replace("\r\n", "\n").splitlines() if ln.strip()]
+seen_dirs = set()
+for ln in orig_lines:
+    parts = ln.split("\t")
+    if len(parts) >= 5 and parts[0] == "d":
+        seen_dirs.add(parts[4])
 
-cat >> "$TREE/etc/var.skel" <<'FILES'
-f	600	501	501	/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist	/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist
-f	600	501	501	/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist	/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist
-f	644	501	501	/private/var/mobile/Library/Preferences/com.apple.appstored.plist	/var/mobile/Library/Preferences/com.apple.appstored.plist
-f	644	0	0	/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist	/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist
-FILES
+head = [
+    "d\t700\t0\t0\t/private/var/keybags",
+    "f\t600\t0\t0\t/private/var/keybags/persona.kb\t/var/keybags/persona.kb",
+]
+seen_dirs.add("/private/var/keybags")
+orig_lines = [
+    ln for ln in orig_lines
+    if not (len(ln.split("\t")) >= 5 and ln.split("\t")[0] == "d" and ln.split("\t")[4] == "/private/var/keybags")
+]
+
+required_dirs = [
+    ("755", "501", "501", "/private/var/mobile"),
+    ("755", "501", "501", "/private/var/mobile/Library"),
+    ("755", "501", "501", "/private/var/mobile/Library/Preferences"),
+    ("755", "501", "501", "/private/var/mobile/Library/Preferences/ByHost"),
+    ("755", "0", "0", "/private/var/preferences"),
+    ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
+    ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
+]
+tail = []
+for mode, uid, gid, d in required_dirs:
+    if d not in seen_dirs:
+        tail.append(f"d\t{mode}\t{uid}\t{gid}\t{d}")
+        seen_dirs.add(d)
+tail.extend([
+    "f\t600\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist\t/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist",
+    "f\t600\t501\t501\t/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist\t/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist",
+    "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
+])
+out = ("\n".join(head + orig_lines + tail) + "\n").encode("utf-8")
+if len(out) >= 32768:
+    sys.exit(f"pack-darwin26-boot.sh: etc/var.skel is {len(out)} bytes (>= 32768 byte init.c buffer limit)")
+p.write_bytes(out)
+PY
 
 # 300,000-byte pattern verified by init.c test_files()
 "$PY" -c 'import sys; sys.stdout.buffer.write(bytes((i * 31 + (i >> 8)) & 0xFF for i in range(300000)))' > "$TREE/share/pattern.bin"
@@ -465,6 +517,9 @@ for cur, dirs, files in os.walk(tree):
     for name in files:
         p = pathlib.Path(cur) / name
         rel = p.relative_to(tree).as_posix()
+        if p.is_symlink():
+            lines.append(f"0120755\t0\t0\t{rel}\t{os.readlink(p)}")
+            continue
         is_exec = (
             rel.startswith("sbin/")
             or rel.startswith("bin/")

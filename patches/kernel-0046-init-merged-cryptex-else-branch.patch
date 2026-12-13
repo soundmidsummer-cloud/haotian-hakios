@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 8394719a..5e8ab945 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -262,7 +262,17 @@
+@@ -264,7 +264,17 @@ flash_root(const char *dev)
  		}
  		return;
  	}
@@ -17,5 +19,5 @@
 +	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0 ||
 +	    (lstat("/flash/System/Cryptexes/OS", &cs) == 0 && (cs.st_mode & S_IFMT) != S_IFLNK)) {
  		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
- 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
- 		if (!ok) {
+ 		{
+ 			/* which one (mkimage26 writes a new UUID into each): what is on the flash, seen from here */

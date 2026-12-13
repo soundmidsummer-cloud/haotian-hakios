@@ -29,21 +29,20 @@ done
 [ -n "$LLVM_BIN" ] || { echo "LLVM for Windows not found (need clang.exe + lld-link.exe)" >&2; exit 1; }
 
 mkdir -p "$ROOT/work/bin"
-if [ ! -x "$WRAP" ]; then
-	cat > "$WRAP" <<'WRAPPER'
+cat > "$WRAP" <<WRAPPER
 #!/usr/bin/env bash
-# Rewrite MSVC-style /option into lld-link's -option form (both are accepted; only one survives MSYS).
+# Rewrite MSVC-style /option flags into lld-link's -option form without corrupting Unix file paths.
 args=()
-for a in "$@"; do
-	case "$a" in
-		/*) args+=("-${a#/}") ;;
-		*)  args+=("$a") ;;
+for a in "\$@"; do
+	case "\$a" in
+		/*/*) args+=("\$a") ;;
+		/*)   args+=("-\${a#/}") ;;
+		*)    args+=("\$a") ;;
 	esac
 done
-exec "/c/Program Files/LLVM/bin/lld-link.exe" "${args[@]}"
+exec "$LLVM_BIN/lld-link.exe" "\${args[@]}"
 WRAPPER
-	chmod +x "$WRAP"
-fi
+chmod +x "$WRAP"
 
 export PATH="$LLVM_BIN:$ROOT/work/bin:$PATH"
 export LOADER_CC=clang
@@ -78,5 +77,5 @@ PY
 
 echo "board present in the build: $(grep -c 'platform_haotian' "$KERNEL/build/boards/platforms.h" 2>/dev/null || echo '?')"
 echo
-echo "NOTE: without an iPhone device tree (\$IOS/DeviceTree.bin) the loader carries a placeholder"
-echo "      identity and Darwin will not start. See BUILDING.md and PORT_STATUS.md B5."
+echo "NOTE: without an iPhone device tree (\$IOS/DeviceTree.bin) or a payload identity blob (--identity),"
+echo "      the loader carries a placeholder identity and full Darwin 26 will not start. See BUILDING.md."

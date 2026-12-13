@@ -29,17 +29,20 @@ on:
     paths:
       - 'board.dts'
       - 'soc.dtsi'
+      - 'upstream.lock'
       - 'patches/*.patch'
       - 'tools/pac_check.c'
       - 'tools/gpu_check.c'
       - 'tools/gpu_render.c'
+      - 'tools/mkxpc.c'
+      - '.github/workflows/kernel-macos.yml'
 
 permissions:
   contents: read
 
 env:
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
-  KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
   XNU_ARCH: ${{ inputs.xnu_arch || 'arm64e' }}
@@ -162,7 +165,7 @@ jobs:
           cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
           cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
 
-          # Build freestanding arm64e (CPU_SUBTYPE_ARM64E) hardware PAC & Adreno 830 BoardGPU test binaries
+          # Build freestanding hardware PAC (arm64e) & Adreno 830 BoardGPU (${XNU_ARCH}) test binaries
           xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
@@ -172,23 +175,55 @@ jobs:
           otool -hv "$OUT/pac_check"
           file "$OUT/pac_check" | grep -q 'arm64e'
 
-          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
             -o "$OUT/gpu_check" tools/gpu_check.c
           chmod 755 "$OUT/gpu_check"
           file "$OUT/gpu_check"
           otool -hv "$OUT/gpu_check"
-          file "$OUT/gpu_check" | grep -q 'arm64e'
+          file "$OUT/gpu_check" | grep -q "${XNU_ARCH}"
 
-          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
             -o "$OUT/gpu_render" tools/gpu_render.c
           chmod 755 "$OUT/gpu_render"
           file "$OUT/gpu_render"
           otool -hv "$OUT/gpu_render"
-          file "$OUT/gpu_render" | grep -q 'arm64e'
+          file "$OUT/gpu_render" | grep -q "${XNU_ARCH}"
+
+          # Host-side unit test for tools/mkxpc.c (bplist00 + XML1 + deny/fairplayd dedup)
+          cc -DHOST_TEST -O2 -Wall -Wextra -Werror tools/mkxpc.c -o "${RUNNER_TEMP}/mkxpc_host_test"
+          python3 - "${RUNNER_TEMP}/mkxpc_host_test" <<'PY'
+          import pathlib, plistlib, subprocess, sys, tempfile
+          bin_path = sys.argv[1]
+          with tempfile.TemporaryDirectory() as td:
+              root = pathlib.Path(td)
+              ld = root / "LaunchDaemons"
+              ld.mkdir()
+              with (ld / "com.apple.fairplayd.H2.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.fairplayd.H2", "Program": "/usr/libexec/fairplayd.H2", "MachServices": {"com.apple.fairplayd": True}, "ThrottleInterval": 10}, f, fmt=plistlib.FMT_BINARY)
+              with (ld / "com.apple.SpringBoard.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.SpringBoard", "Program": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"}, f, fmt=plistlib.FMT_BINARY)
+              with (ld / "com.apple.notifyd.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.notifyd", "Program": "/usr/sbin/notifyd"}, f, fmt=plistlib.FMT_XML)
+              with (ld / "com.apple.softwareupdated.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.softwareupdated", "Program": "/bin/false", "MachServices": {"com.apple.su": True}}, f, fmt=plistlib.FMT_BINARY)
+              res = subprocess.run(
+                  [bin_path, str(ld / "com.apple.fairplayd.H2.plist"), str(ld / "com.apple.SpringBoard.plist"), str(ld / "com.apple.notifyd.plist"), str(ld / "com.apple.softwareupdated.plist")],
+                  check=True, capture_output=True,
+              )
+              parsed = plistlib.loads(res.stdout)
+              daemons = parsed["LaunchDaemons"]
+              assert "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.notifyd.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.softwareupdated.plist" not in daemons
+              assert daemons["/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"]["ThrottleInterval"] == 600
+              assert daemons["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"]["EnvironmentVariables"]["CA_DISABLE_SECURE_INDICATOR"] == "1"
+              print("mkxpc HOST_TEST PASSED:", len(daemons), "jobs")
+          PY
 
           # Build authentic Apple Xcode arm64e (CPU_SUBTYPE_ARM64E + real hardware PAC) Stage 8B Darwin 26 (23G90) userland
           D26="$OUT/darwin26-arm64e"
@@ -269,14 +304,16 @@ jobs:
           DYN_FLAGS=(-arch arm64e -O1 -mios-version-min=16.0 -I"$STUBS/include" -F"$STUBS/Frameworks")
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios.dylib \
             -framework CoreFoundation -framework IOKit -lobjc -o "$D26/libhakios.dylib" "$B26/src/inject.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -c \
+            -o "$B26/inject_shader_hud.o" "$KROOT/darwin/userland/inject_shader_hud.m"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib \
-            -framework CoreFoundation -framework IOKit -weak_framework CMPhoto -lobjc \
-            -o "$D26/libhakios-sb.dylib" "$B26/src/inject_sb.c" -I"$B26/boards" \
+            -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -weak_framework CMPhoto -lobjc \
+            -o "$D26/libhakios-sb.dylib" "$B26/src/inject_sb.c" "$B26/inject_shader_hud.o" -I"$B26/boards" \
             "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib \
             -framework CoreFoundation -framework IOKit -weak_framework CMPhoto -lobjc \
             -o "$D26/libhakios-statusbar.dylib" -I"$B26/boards" \
-            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c" "$KROOT/darwin/userland/uncaught.c"
+            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c" "$KROOT/darwin/userland/uncaught.c" "$KROOT/darwin/userland/cb_barrier.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib \
             -framework CoreFoundation -lobjc -o "$D26/libhakios-poster.dylib" "$KROOT/components/wallpaper/inject_poster.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib \
@@ -300,14 +337,14 @@ jobs:
           chmod 755 "$D26/rwtouch"
           for prog in init child var_store; do
             xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
-              -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+              -Wall -Wextra -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
               -o "$D26/$prog" "$KROOT/init/$prog.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
             chmod 755 "$D26/$prog"
             codesign --force --sign - "$D26/$prog"
           done
           # mkxpc: PID 1 helper, generates /System/Library/xpc/launchd.plist for launchd_cache_loader
           xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
-            -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -Wall -Wextra -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
             -o "$D26/mkxpc" "$PWD/tools/mkxpc.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
           chmod 755 "$D26/mkxpc"
           codesign --force --sign - "$D26/mkxpc"
@@ -345,7 +382,7 @@ jobs:
                   (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
                   show, timeout, hide = picker
                   (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
-                  (root / "etc/opencore/version").write_text("1.0\n")
+                  (root / "etc/opencore/version").write_text(OcRamDiskLib.__version__ + "\n")
                   (root / "etc/opencore/screen").write_text(f"{screen[0]} {screen[1]}\n")
                   (root / "etc/opencore/startup").write_text(startup)
                   if dest.exists():

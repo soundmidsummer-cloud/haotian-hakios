@@ -1,22 +1,3 @@
-From 7f3cd768a49c96231da97a61c0eb0e7043d3e42b Mon Sep 17 00:00:00 2001
-From: HackiOS 15 Pro Port <noreply@localhost>
-Date: Fri, 4 Dec 2026 11:01:43 +0000
-Subject: [PATCH 5/5] OcRamDiskLib, Devices, OpenCoreBuild: fix Windows 0755
- launchd manifest and add haotian defaults
-
-- OcRamDiskLib: pass explicit Unix mode manifest (040755 dirs, 0100755 launchd)
-  to mkapfs so Windows NTFS builds never pack /sbin/launchd as 0100666 (fixing
-  XNU PID 1 exec EACCES / errno 13), and print hw.board.* sysctls at startup.
-- Include/Devices.json + OcProfileLib + OpenCoreBuild: add haotian native
-  1440x3200 GOP output, PayloadBase 0xB9000000, first_bootargs 'rtc=0', and
-  SM8750 gen80000 / cs35l43 / synaptics firmware staging.
----
- Include/Devices.json               | 15 +++++++++++++++
- Library/OcProfileLib.py            |  8 +++++++-
- Library/OcRamDiskLib.py            | 16 +++++++++++++---
- Platform/OpenCore/OpenCoreBuild.py | 11 ++++++-----
- 4 files changed, 41 insertions(+), 9 deletions(-)
-
 diff --git a/Include/Devices.json b/Include/Devices.json
 index b41cb92..646a626 100644
 --- a/Include/Devices.json
@@ -120,7 +101,7 @@ index f66516c..149d12d 100644
  df
  ps
 diff --git a/Platform/OpenCore/OpenCoreBuild.py b/Platform/OpenCore/OpenCoreBuild.py
-index 0fc718c..72d107a 100644
+index 0fc718c..f680b3e 100644
 --- a/Platform/OpenCore/OpenCoreBuild.py
 +++ b/Platform/OpenCore/OpenCoreBuild.py
 @@ -30,16 +30,16 @@ from Library.OcHakiosLib import find, first, parts, python312
@@ -136,7 +117,8 @@ index 0fc718c..72d107a 100644
      ('fw-cdsp', 'Compute DSP', r'^cdsp[._].*'),
      ('fw-modem', 'Modem', r'^(modem|mba)[._].*'),
      ('fw-haptic', 'Vibration motor', r'.*haptic.*|^aw8\d{3}.*\.bin$'),
-     ('fw-bt', 'Bluetooth', r'^(crbtfw|crnv|htbtfw|htnv|msbtfw|msnv|apbtfw|apnv|hpbtfw|hpnv)\w*|^BT_RAM_CODE.*'),
+-    ('fw-bt', 'Bluetooth', r'^(crbtfw|crnv|htbtfw|htnv|msbtfw|msnv|apbtfw|apnv|hpbtfw|hpnv)\w*|^BT_RAM_CODE.*'),
++    ('fw-bt', 'Bluetooth', r'^(crbtfw|crnv|htbtfw|htnv|msbtfw|msnv|apbtfw|apnv|hpbtfw|hpnv|brhperifw|brhperinv|brhbtfw|brhbtnv)\w*|^tmel_peach.*|^BT_RAM_CODE.*'),
      ('fw-camera', 'Camera', r'^com\.qti\.(sensormodule|tuned)\..*\.bin$'),
 -    ('fw-touch', 'Touch screen', r'.*(goodix|focaltech|novatek|nt36|fts|gt9)\w*\.(bin|img)$'),
 +    ('fw-touch', 'Touch screen', r'.*(goodix|focaltech|novatek|nt36|fts|gt9|synaptics|syna)\w*\.(bin|img)$'),

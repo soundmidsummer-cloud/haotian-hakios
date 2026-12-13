@@ -1,16 +1,5 @@
-From 78e75984135e22db8a36ed39fc269e361a2fcbb6 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 11:31:19 +0000
-Subject: [PATCH] arm64/commpage: detect standard ARMv8.3+ APA and ARMv8.8
- QARMA3 APA3 PAC features
-
----
- kernel/patches/0002-platform-arm64.patch | 49 ++++++++++++++++++++++++
- 1 file changed, 49 insertions(+)
-
 diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
-index 1cdc5da..6486ebe 100644
+index 570165c0..158fd5c5 100644
 --- a/kernel/patches/0002-platform-arm64.patch
 +++ b/kernel/patches/0002-platform-arm64.patch
 @@ -276,6 +276,55 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
@@ -69,6 +58,3 @@ index 1cdc5da..6486ebe 100644
  diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
  --- a/osfmk/arm/machine_cpuid.c
  +++ b/osfmk/arm/machine_cpuid.c
--- 
-2.56.1
-

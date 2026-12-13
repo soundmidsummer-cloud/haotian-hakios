@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 996093e6..b8350027 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2520,6 +2520,25 @@
+@@ -2584,6 +2584,25 @@ main(int argc, char **argv, char **envp)
  	 * run_rc) is never reached when the rc mounts and launchd starts and then dies -- init has been
  	 * replaced by then, and the console it printed goes with the reboot.
  	 */
@@ -26,7 +28,7 @@
  	if (boot_arg("init_hold_early") != NULL) {
  		printf("\n  init_hold_early: staying here, the console above is the record\n");
  		for (;;) {
-@@ -2528,6 +2547,28 @@
+@@ -2592,6 +2611,28 @@ main(int argc, char **argv, char **envp)
  	}
  	/* daemons that do not run as root get the console as their standard error too */
  	chmod("/dev/console", 0666);

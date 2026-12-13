@@ -1,16 +1,5 @@
-From 8d8070e72b0f751187ce8826fe5ca428de6d61ac Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 02:32:50 +0000
-Subject: [PATCH] adreno8: step 11 GPU CB0 (SID 0/1) + SQE/AQE + CP_INIT +
- CP_MEM_WRITE scratch
-
----
- drivers/board/adreno_gen8.c | 730 +++++++++++++++++++++++++++++++++++-
- 1 file changed, 726 insertions(+), 4 deletions(-)
-
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index a4869a9..586b986 100644
+index a4869a9f..586b9868 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -12,6 +12,7 @@
@@ -816,6 +805,3 @@ index a4869a9..586b986 100644
  		}
  	} else {
  		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
--- 
-2.56.1
-

@@ -1,16 +1,5 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 05:26:58 +0000
-Subject: [PATCH] ufs: use kmem_alloc_contig (<4GiB preferred) DMA and dump ABL
- UTRD in Stage 2
-
----
- drivers/board/ufs.c | 159 +++++++++++++++++++++++++-------------------
- 1 file changed, 89 insertions(+), 70 deletions(-)
-
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index db68bf4..962de5f 100644
+index 2be1b5ae..48b470ab 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
 @@ -52,6 +52,8 @@
@@ -22,7 +11,7 @@ index db68bf4..962de5f 100644
  #include <vm/memory_types.h>
  #include "kernel.h"
  #define HAKIOS_MMIO_EXACT
-@@ -1905,9 +1907,8 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_L
+@@ -2015,9 +2017,8 @@ ufs_watch_start(void)
   *   3. Read apps-smmu (0x15000000) IDR0/IDR1/SCR0 and scan SMRs for UFS SID 0x60.
   */
  
@@ -34,7 +23,7 @@ index db68bf4..962de5f 100644
  
  static bool
  ufs_probe_set_rsr(vm_offset_t hc, uint32_t want)
-@@ -1928,41 +1929,42 @@ ufs_probe_set_rsr(vm_offset_t hc, uint32_t want)
+@@ -2038,41 +2039,42 @@ ufs_probe_set_rsr(vm_offset_t hc, uint32_t want)
   * Hard-refuses any write opcode, host-to-device DD, UPIU W flag, or non-LUN-0 target.
   */
  static int
@@ -92,7 +81,7 @@ index db68bf4..962de5f 100644
  		prd[0] = (uint32_t)data_pa;
  		prd[1] = (uint32_t)(data_pa >> 32);
  		prd[2] = 0u;
-@@ -1971,7 +1973,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+@@ -2081,7 +2083,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
  	}
  
  	/* UTRD slot 0 (32 bytes) */
@@ -101,7 +90,7 @@ index db68bf4..962de5f 100644
  	utrd[0] = dw0;
  	utrd[1] = 0u;
  	utrd[2] = 0x0fu; /* OCS_INVALID */
-@@ -1982,15 +1984,15 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+@@ -2092,15 +2094,15 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
  	utrd[7] = ((0x100u / 4u) << 16) | prd_cnt;     /* PRDT @ +0x100, prd_cnt */
  
  	/* Final belt-and-suspenders read-only invariant check */
@@ -121,7 +110,7 @@ index db68bf4..962de5f 100644
  	}
  
  	if ((rd(hc + 0x58u) & 1u) != 0) {
-@@ -2017,7 +2019,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+@@ -2127,7 +2129,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
  	}
  
  	uint32_t ocs = utrd[2] & 0xffu;
@@ -130,7 +119,7 @@ index db68bf4..962de5f 100644
  	if (out_ocs != NULL) {
  		*out_ocs = ocs;
  	}
-@@ -2032,7 +2034,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
+@@ -2142,7 +2144,7 @@ ufs_probe_exec_ro(vm_offset_t hc, uint64_t ucd_pa, uint64_t data_pa,
  
  
  
@@ -139,7 +128,7 @@ index db68bf4..962de5f 100644
  ufs_probe_dme_get(vm_offset_t hc, uint32_t attr, uint32_t *out_res)
  {
  	if ((rd(hc + 0x30u) & (1u << 3)) == 0) {
-@@ -2062,7 +2064,7 @@ struct ufs_hiber_diag {
+@@ -2172,7 +2174,7 @@ struct ufs_hiber_diag {
  	uint32_t ahit, last_ucmd, res, is_now, hcs_now, uccs_us, uhxs_us;
  };
  
@@ -148,7 +137,7 @@ index db68bf4..962de5f 100644
  ufs_probe_try_hibern8_exit(vm_offset_t hc, struct ufs_hiber_diag *d)
  {
  	bzero(d, sizeof(*d));
-@@ -2119,13 +2121,40 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2229,13 +2231,40 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  		return;
  	}
  
@@ -196,7 +185,7 @@ index db68bf4..962de5f 100644
  		return;
  	}
  
-@@ -2143,32 +2172,22 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2253,32 +2282,22 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
  	    utrl_pa, orig_bau, orig_ba);
  
@@ -238,7 +227,7 @@ index db68bf4..962de5f 100644
  		hakios_barrier();
  		printf("ufs_probe: stage2: diag IS=%#x HCS=%#x DBR=%#x CNR=%#x utrd_ocs=%#x\n",
  		    rd(hc + 0x20u), rd(hc + 0x30u), rd(hc + 0x58u), rd(hc + 0x64u), utrd[2] & 0xffu);
-@@ -2179,12 +2198,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2289,12 +2308,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  	bzero(cdb, sizeof(cdb));
  	cdb[0] = 0x12u;
  	cdb[4] = 36u;
@@ -255,7 +244,7 @@ index db68bf4..962de5f 100644
  		printf("ufs_probe: stage2: LUN0 INQUIRY (%u us): \"%s\" \"%s\" rev \"%s\"\n", us, vend, prod, rev);
  	} else {
  		printf("ufs_probe: stage2: LUN0 INQUIRY failed rc=%d ocs=%#x st=%#x\n", rc, ocs, st);
-@@ -2193,13 +2212,13 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2303,13 +2322,13 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  	/* 3. READ CAPACITY(10) (8 bytes, LUN 0) */
  	bzero(cdb, sizeof(cdb));
  	cdb[0] = 0x25u;
@@ -274,7 +263,7 @@ index db68bf4..962de5f 100644
  		uint64_t total_blks = (uint64_t)last_lba + 1ULL;
  		uint64_t gib = (total_blks * (uint64_t)blk_sz) >> 30;
  		printf("ufs_probe: stage2: LUN0 CAPACITY (%u us): blocks=%llu blk_sz=%u (%llu GiB)\n",
-@@ -2214,16 +2233,16 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2324,16 +2343,16 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  		cdb[0] = 0x28u; /* READ(10) */
  		cdb[5] = 1u;    /* LBA 1 */
  		cdb[8] = 1u;    /* 1 block = 4096 B */
@@ -298,7 +287,7 @@ index db68bf4..962de5f 100644
  			printf("ufs_probe: stage2: LUN0 GPT LBA1 (%u us): sig=%#llx (%s) parts=%u x %uB at LBA %llu usable=%llu..%llu\n",
  			    us, sig, sig == 0x5452415020494645ULL ? "EFI PART" : "BAD",
  			    num_parts, ent_sz, part_lba, first_u, last_u);
-@@ -2233,12 +2252,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2343,12 +2362,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  				cdb[0] = 0x28u;
  				cdb[5] = (uint8_t)part_lba;
  				cdb[8] = 1u;
@@ -313,6 +302,3 @@ index db68bf4..962de5f 100644
  						uint64_t t0 = 0, t1 = 0, s_lba = 0, e_lba = 0;
  						memcpy(&t0, ent + 0, 8);
  						memcpy(&t1, ent + 8, 8);
--- 
-2.56.1
-

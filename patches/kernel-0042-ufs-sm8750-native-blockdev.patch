@@ -1,8 +1,8 @@
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 9b51cbd..c9051bd 100644
+index fd6259ce..55b5f614 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -168,7 +168,15 @@ static volatile struct loader_block *ufs_page;
+@@ -183,7 +183,15 @@ static volatile struct loader_watch *ufs_watch;
  static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by it for a read, here for a write */
  static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
  static volatile bool ufs_closing;      /* the run is ending: nothing more is asked of the loader */
@@ -19,7 +19,7 @@ index 9b51cbd..c9051bd 100644
  static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
  static int ufs_bmajor = -1, ufs_cmajor = -1;
  static bool ufs_ready, ufs_dead;
-@@ -503,6 +511,11 @@ hakios_ufs_report(const char *when)
+@@ -518,6 +526,11 @@ hakios_ufs_report(const char *when)
  	if (!ufs_ready) {
  		return;
  	}
@@ -31,7 +31,7 @@ index 9b51cbd..c9051bd 100644
  	ufshc_report(when);
  	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
  	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
-@@ -621,6 +634,10 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -636,6 +649,10 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  {
  	int error;
  
@@ -42,7 +42,7 @@ index 9b51cbd..c9051bd 100644
  	if (ufs_native_on && ufs_lun[part] != 0xff) {
  		error = ufs_read_native(part, offset, dst, len);
  		if (error == 0) {
-@@ -1973,7 +1990,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2083,7 +2100,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  	if (op != 0x00u && op != 0x03u && op != 0x12u && op != 0x25u && op != 0x28u) {
  		return -1;
  	}
@@ -51,7 +51,7 @@ index 9b51cbd..c9051bd 100644
  		return -2;
  	}
  	uint32_t dd = (data_len > 0) ? (2u << 25) : 0u; /* DD_IN or DD_NONE, NEVER DD_OUT */
-@@ -1999,7 +2016,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2109,7 +2126,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  
  	ufs_dma_zero32(utrl_va, 64u);
  	ufs_dma_zero32(ucd_va, 512u);
@@ -60,7 +60,7 @@ index 9b51cbd..c9051bd 100644
  		ufs_dma_zero32(data_va, data_len);
  	}
  	ufs_dma_write32(ucd_va, cmd_upiu, 32u);
-@@ -2065,6 +2082,70 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2175,6 +2192,70 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  	return (ocs == 0u && status == 0u) ? 0 : -6;
  }
  
@@ -131,7 +131,7 @@ index 9b51cbd..c9051bd 100644
  
  
  static uint32_t __attribute__((unused))
-@@ -2572,20 +2653,22 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
+@@ -2682,20 +2763,22 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
  		}
  	}
  
@@ -159,7 +159,7 @@ index 9b51cbd..c9051bd 100644
  	static uint8_t data_buf[4096];
  
  	uint8_t cdb[16];
-@@ -2739,6 +2822,86 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
+@@ -2849,6 +2932,86 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
  					}
  					printf("\n");
  				}
@@ -246,7 +246,7 @@ index 9b51cbd..c9051bd 100644
  			}
  		} else {
  			printf("ufs_probe: stage2: LUN0 GPT LBA1 READ(10) failed rc=%d ocs=%#x st=%#x\n", rc, ocs, st);
-@@ -2886,7 +3049,60 @@ hakios_ufs_init(void)
+@@ -2996,7 +3159,60 @@ hakios_ufs_init(void)
  		ufs_probe_sm8750_readonly(probe);
  	}
  	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
@@ -307,8 +307,8 @@ index 9b51cbd..c9051bd 100644
 +		return;
  	}
  	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
- 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB);
-@@ -3110,7 +3326,7 @@ hakios_ufs_close(void)
+ 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + sizeof(struct loader_watch) + UFS_PAGE - 1) & ~(UFS_PAGE - 1),
+@@ -3222,7 +3438,7 @@ hakios_ufs_close(void)
  {
  	uint64_t deadline;
  

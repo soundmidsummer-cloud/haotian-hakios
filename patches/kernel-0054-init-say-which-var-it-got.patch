@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 9ab0896b..76228a1e 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2511,6 +2511,13 @@
+@@ -2575,6 +2575,13 @@ main(int argc, char **argv, char **envp)
  	test_devices();
  	test_time();
  

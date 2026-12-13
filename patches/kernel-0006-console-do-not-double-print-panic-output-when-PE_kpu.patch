@@ -1,18 +1,5 @@
-From 0000000000000000000000000000000000000006 Mon Sep 17 00:00:00 2001
-From: haotian-hakios <soundmidsummer@gmail.com>
-Date: Fri, 4 Dec 2026 17:05:00 -0800
-Subject: [PATCH 6/6] console: do not double-print panic output when PE_kputc
- falls back to video
-
-On phones with no serial UART (serial_init() == 0), PE_init_kprintf() sets
-PE_kputc = console_write_unbuffered, while loader.efi passes debug=0x8
-(DB_KPRT) which clears disable_serial_output. During panic(), consdebug_putc()
-and consdebug_putc_unbuffered() wrote every character to the video console and
-then called PE_kputc(c), painting every character twice ("ppaanniicc") on the
-screen and halving usable panic log lines. Skip the second call when PE_kputc
-already points to console_write_unbuffered.
----
 diff --git a/kernel/patches/0004-mach.patch b/kernel/patches/0004-mach.patch
+index 53bb8599..d1c4b0d5 100644
 --- a/kernel/patches/0004-mach.patch
 +++ b/kernel/patches/0004-mach.patch
 @@ -331,6 +331,31 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c

@@ -1742,7 +1742,7 @@ buttons: stopping here (buttons_steps=2)
 
 判读：
 
-- v7 的 `ARB_V7_CHANNEL(n)`（core + 0x2000 + 4n）表在真机读对了：**501 = PON（`0x013`）、502 = PM8550 GPIO6（`0x18d`）**，
+- v7 的 `ARB_V7_CHANNEL(n)`（core + 0x2000 + 4n）表在真机读对了：**501 = PON（`0x013`）、618 = PM8550 GPIO6（`0x18d`）**，
   与 `board.dts` 的 `buttons { pon = <0x013>; volume-up = <0x18d>; }` 完全对上。
 - 两个通道的 owner 都是 **system 0**（本系统），中断也归我们——这就是「只读」能成立的前提。
 - 同一份 dmesg 还给出两条 Phase 2 的线索：`MiniIOMobileFramebuffer: display 1125x2436 on a panel of 1440x3200`

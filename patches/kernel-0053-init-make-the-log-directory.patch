@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index b8350027..9ab0896b 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2556,7 +2556,16 @@
+@@ -2620,7 +2620,16 @@ main(int argc, char **argv, char **envp)
  	 * next boot.
  	 */
  	if (boot_arg("boot_log") != NULL) {

@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 08e83904..996093e6 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2515,6 +2515,17 @@
+@@ -2579,6 +2579,17 @@ main(int argc, char **argv, char **envp)
  	for (int i = 0; i < failures && i < 64; i++) {
  		printf("  FAILED: %s\n", failed[i]);
  	}

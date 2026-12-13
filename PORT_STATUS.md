@@ -11,14 +11,14 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-08 ｜ 基线：`hakios-xnu-kernel@d07af09` + 45 补丁、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-13 ｜ 基线：`hakios-xnu-kernel@f6255b62` + 55 补丁（`kernel-0001..0004, 0006..0056`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
 ## 0. 当前全局结论
 
 1. **Phase 1 真机闭环已通过（H-93）**：
-   - 真机完整跑通 `OpenDuet` → `loader.efi`（`PLATFORM HAOTIAN`、`1440×3200@0xFC800000`、8 核枚举）→ XNU 12377 (`console_scale=2` 16×32 大字可读) → PID 1 `OpenLaunchd` (`OC: OpenCore HakiOS 0.7.5`) → `startup.sh` → `#` 交互式 Shell；`kernel-0005`（`recount` 小核越界修复）与 `kernel-0006`（无串口 Panic 双重影修复）均获真机实证。
+   - 真机完整跑通 `OpenDuet` → `loader.efi`（`PLATFORM HAOTIAN`、`1440×3200@0xFC800000`、8 核枚举）→ XNU 12377 (`console_scale=2` 16×32 大字可读) → PID 1 `OpenLaunchd` (`OC: OpenCore HakiOS 0.7.5`) → `startup.sh` → `#` 交互式 Shell；`recount` 小核越界修复（已并入上游 `0bec4f51`）与 `kernel-0006`（无串口 Panic 双重影修复）均获真机实证。
 2. **Phase 2 五大核心子系统与硬件 RTC 已在真机全部验证通过（H-94..H-110, H-117, H-118），并已完成代码安全加固与主机单测全绿修复（H-113, H-114）**：
    - **8 核 SMP（`cpus=8`，H-94）**：6×Oryon-M + 2×Oryon-L (`Aff2=1`) 全部拉起，真机实证 `hw.ncpu: 8`、`8 processors running`。
    - **SPMI v7、PMIC 按键与 RTC（`buttons-pmic` / `rtc`，H-95..H-97, H-118）**：SM8750 v7 仲裁器（`0x70020000`, 896 通道）定位 ch501 (PMK8550 PON) / ch618 (PM8550 GPIO6)，三键按下/松开均有记录，1256 次读 0 失败；PMK8550 RTC (`0x6100`, ch51) 正常读通。
@@ -44,10 +44,9 @@
     - `patches/kernel-0039..0040`（`c8eaee1`, CI `47812686305`）：`commpage.c` 补齐 `ID_AA64ISAR1.APA/ISAR2.APA3`（真机实测 `FEAT_PAuth/PAuth2/FPAC = 1`）；Adreno 830 活体 GMU HFI msg `30` 动态 DCVS 调频器真机实拍 **`DCVS: 160->342 MHZ (1 VOTES)`**、**`LIVE GPU CLOCK: 342 MHZ`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测 `2.133×` vs 频率比 `2.1375×` 达 **99.8% 线性缩放**）！
 11. **Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 抢占已在真机完成验收（H-146）**：
     - `patches/kernel-0041`（`1f39e93`, CI `47826734200`）+ `tools/gpu_render.c`：`adreno8=14 adreno8_preempt=1` 在 GMU CM3 释放复位前建立 HWSCHED 17-header HFI 表 + VRB/Trace；经 `HFI MEM_ALLOC (msg 20)` + `SCM_MP_ASSIGN` 将 `32.875 MiB` 安全抢占记录移交至 `CB3 / SID 2`（`0xf0000000`, `23 pt`, `163 data regs`, `s2cr2=0x303 fsr=0`）；完成 `13 MEM_ALLOCs` + `HWSCHED START ACKed` + `powerup_list` (`ifpc=81 pre=26 dyn=60`) + `RAW131 CP_INIT` + `PAS 13 ZAP (16.98 ms)` + `RAW131 post-ZAP 0x600dc0de` + 双硬件上下文注册（`RB0 id=1 prio=0` / `RB1 id=2 prio=1`）及双环冒烟；用户态 `arm64e` `/sbin/gpu_render` 真机实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×` 硬件抢占胜出，RB1 在途期间 RB0 完成抢占且双环 DRAM 像素/marker 全验）**、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`**！
-12. **Phase 8A/8B/8C 内核与 Darwin 26 (`23G90`) 打包基础设施已实现并通过本地主机单测（待真机实测）**：
-    - **`patches/kernel-0042..0044`**：SM8750 原生只读 UFS 4.0 `/dev/ufs_darwin` 块设备（`ufs_probe=4`）活体 DMA 迁至 `0xBD000000`（严格避让 `0xB9000000..0xBD000000` 64 MiB 载荷窗）、4 KiB 整块直读免 bounce `memcpy`、`ufs_serve` 补 `buf_map()` 回退、`!FAKEKERNEL_H` 恢复 `workbench/ufs_driver_test` **52 项全绿**；`init/init.c` `sda35` `launchd.ios` 分支设 `flash_root_mode=2`（自动将 `/sbin/launchd.darwin` 映射为 `/sbin/launchd.ios`）、`/flash/hakios` 幂等创建并用 `in_image()` 可选绑定 `LaunchDaemons/empty/xpc/hal/fw`（`init_test` **1910 项 0 失败**）。
-    - **`patches/kernel-0045`**：`adreno8_gpu_parameter` 返回 `GPU_ID=830`、`GMEM_BASE=0x04000000`；`BoardGPU.cpp` 为 Adreno 830 (`0x44050001`) 同步注册 `AnnibaleGPU` (`IOGPU`) 别名、支持 24B `annibale_gem_new` (`handle+iova`) 与 `type==1` RunningBoard 客户端；`MiniIOMobileFramebuffer.cpp` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` (`AnnibaleMetal` / `AnnibaleMetalDevice`)。
-    - **CI 与打包**：`.github/workflows/kernel-macos.yml` 在 `darwin26-arm64e/` 同步编签 `libhakios-console.dylib`、`rwtouch`、`child`、`var_store` 与 `HakiosAudio.plist`；新增 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 红线检查与 `--metal` 模式）。
+12. **Phase 8A/8B/8C 与上游 `f6255b62` 同步 + 全仓系统性代码审计修复已完成（本地全项单测通过，CI 验证中）**：
+    - **上游同步（D-14）**：`upstream.lock` 与 `.github/workflows/kernel-macos.yml` 升级至 `oosexgang/hakios-xnu-kernel@f6255b62`；移除已并入上游的 `kernel-0005`（`recount`），54 个补丁无冲突变基并保留上游 `buf_map_range`/`ArcturusDevice`/`inj26.sh` (`inject_shader_hud.m` + `cb_barrier.c`) 改进。
+    - **系统性修复（`patches/kernel-0056` + `opencore-0004/0005/0007` + `tools/` + `scripts/`）**：修复 `pack-darwin26-boot.sh` 内置 `var.skel` 目录倒置（`/private/var/mobile` 落后于子目录导致截断）、`init/init.c` `failed[64]` 悬垂栈指针与 `=0` 参数解析、`tools/mkxpc.c` 启动日志路径冲突/截断与 `bplist00`/XML1 边界问题、`adreno_gen8.c`/`BoardGPU.cpp`/`ufs.c`/`bt_uart.c`/`synaptics.c`/`cs35l43.c`/`scmi_perf.c` 电源/内存/超时与 `loader_return` 停机钩子、`tools/gpu_render.c` 双环无重叠验证及全部打包/采集脚本健壮性问题。
 
 ---
 
@@ -57,11 +56,11 @@
 |---|---|---|
 | 真机硬件档案与 FDT 取证 | 已完成验收 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88） |
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
-| 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md)（含 D-13） |
+| 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md)（含 D-13, D-14） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（45 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 编译中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；涵盖 Phase 1–8C 补丁（`kernel-0001..0045`、`opencore-0001..0007`）；`ufs_driver_test` 52 项 + `init_test` 1910 项全绿 |
-| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 45+7 补丁，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
-| 笔记本拉包脚本 & Phase 8 Darwin 26 打包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh)（已完成验收）与 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（含 H-84/H-85、LF `0100755` manifest、64 MiB 红线与 `--metal` 模式） |
+| 顺序补丁栈（55 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 验证中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；基线 `hakios-xnu-kernel@f6255b62` + `kernel-0001..0004, 0006..0056`、`opencore-0001..0007`；`init_test` 1910 项 + `ufs_driver_test`/`adreno_driver_test`/`touch_synaptics_test`/`scmi_perf_test`/`mkxpc HOST_TEST` 全绿 |
+| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 55+7 补丁并运行 `mkxpc HOST_TEST`，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
+| 笔记本拉包脚本 & Phase 8 Darwin 26 打包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh)（严格校验 `SHA256SUMS` 并保留 CI 测试工具与固件）与 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（含 H-84/H-85、LF `0100755` manifest、64 MiB 红线、`var.skel` 校验与 `--metal` 模式） |
 
 ---
 

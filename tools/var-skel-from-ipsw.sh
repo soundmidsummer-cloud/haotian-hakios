@@ -31,12 +31,12 @@ OUT="${2:-$ROOT/work/rootfs-23G90.slt}"
 [ -f "$IPSW" ] || { echo "var-skel-from-ipsw.sh: no such IPSW: $IPSW" >&2; exit 2; }
 
 SEVENZ=""
-for c in 7z 7zz 7za; do
+for c in 7zz 7z 7za; do
 	if command -v "$c" >/dev/null 2>&1; then SEVENZ=$c; break; fi
 done
 [ -n "$SEVENZ" ] || {
-	echo "var-skel-from-ipsw.sh: 7-Zip not found (7z/7zz/7za)." >&2
-	echo "  Debian/Ubuntu: apt install p7zip-full | macOS: brew install p7zip | Windows: 7-Zip on PATH" >&2
+	echo "var-skel-from-ipsw.sh: 7-Zip not found (7zz/7z/7za)." >&2
+	echo "  Debian/Ubuntu: apt install 7zip | macOS: brew install 7zip | Windows: 7-Zip on PATH" >&2
 	exit 2
 }
 
@@ -44,17 +44,17 @@ echo "== 1. the DMGs in $(basename "$IPSW") =="
 LIST=$("$SEVENZ" l -slt "$IPSW" | tr -d '\r')
 DMGS=$(printf '%s\n' "$LIST" | awk '
 	/^Path = /{p=substr($0,8)}
-	/^Size = /{s=$0; sub(/^Size = /,"",s)}
-	/^$/{ if (p ~ /\.dmg$/) printf "%s %s\n", s, p; p=""; s="" }
-	END{ if (p ~ /\.dmg$/) printf "%s %s\n", s, p }')
+	/^Size = /{s=substr($0,8)}
+	/^$/{ if (p ~ /\.dmg$/ && s ~ /^[0-9]+$/) printf "%s\t%s\n", s, p; p=""; s="" }
+	END{ if (p ~ /\.dmg$/ && s ~ /^[0-9]+$/) printf "%s\t%s\n", s, p }')
 [ -n "$DMGS" ] || { echo "var-skel-from-ipsw.sh: no .dmg inside $IPSW" >&2; exit 2; }
-printf '%s\n' "$DMGS" | sort -rn | awk '{printf "  %10d  %s\n", $1, $2}' | head -10
+printf '%s\n' "$DMGS" | sort -t $'\t' -k1,1rn | awk -F '\t' 'NR <= 10 {printf "  %12s  %s\n", $1, $2}'
 
 if [ -n "$DMG_NAME" ]; then
-	PICK=$(printf '%s\n' "$DMGS" | awk -v want="$DMG_NAME" '$2 ~ want {print $2; exit}')
+	PICK=$(printf '%s\n' "$DMGS" | awk -F '\t' -v want="$DMG_NAME" 'index($2, want) > 0 && !found {print $2; found=1}')
 	[ -n "$PICK" ] || { echo "var-skel-from-ipsw.sh: --dmg '$DMG_NAME' matches none of the above" >&2; exit 2; }
 else
-	PICK=$(printf '%s\n' "$DMGS" | sort -rn | head -1 | awk '{print $2}')
+	PICK=$(printf '%s\n' "$DMGS" | sort -t $'\t' -k1,1rn | awk -F '\t' 'NR == 1 {print $2}')
 fi
 echo "  -> $PICK"
 

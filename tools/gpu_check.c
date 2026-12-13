@@ -534,6 +534,7 @@ gpu_check_main(void)
 	long code = 0;
 	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
 	uint32_t main_port = mig_call_for_port(host, MIG_host_get_io_main, &msg, sizeof(struct mig_header), &code);
+	port_release(host);
 	if (main_port == 0) {
 		put("gpu_check: FAIL host_get_io_main code=");
 		put_hex32((uint32_t)code);
@@ -542,7 +543,7 @@ gpu_check_main(void)
 	}
 	uint32_t svc = service_of_class(main_port, "HakiosGPU");
 	if (svc == 0) {
-		put("gpu_check: FAIL HakiosGPU service not registered (need adreno8=13)\n");
+		put("gpu_check: FAIL HakiosGPU service not registered (need adreno8=13 or 14)\n");
 		port_release(main_port);
 		syscall6(SYS_exit, 1, 0, 0, 0, 0, 0);
 	}

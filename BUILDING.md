@@ -25,9 +25,10 @@ loader 已经不需要它了（Windows 的 LLVM 够用，`scripts/build-loader.s
 
 ```sh
 bash scripts/sync-upstream.sh
+mkdir -p work/pkg/haotian && cp board.dts soc.dtsi README.md work/pkg/haotian/
+python3 upstream/kernel/tools/device.py add --from "$PWD/work/pkg"
 cd upstream/kernel
-python3 tools/device.py add --from "$OLDPWD/../.."     # 本仓根目录即设备包
-python3 tools/boards.py check                          # 期望: 2 boards, 2 SoCs: ok
+python3 tools/boards.py check                          # 期望: 3 boards, 3 SoCs: ok (含 haotian)
 python3 tools/boards.py status haotian
 ```
 
@@ -46,7 +47,7 @@ bash scripts/apply-patches.sh        # patches/*.patch；--check 只验证，--r
 ```sh
 wsl -d Ubuntu-24.04 -- bash -lc 'sudo apt install -y clang lld shellcheck'
 cd upstream/kernel
-arch/arm64/boot/build.sh          # -> arch/arm64/boot/loader.efi
+LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL' bash arch/arm64/boot/build.sh  # -> arch/arm64/boot/loader.efi
 ```
 
 产物是 PE 格式的 EFI 应用；构建脚本会自己从现有设备包生成 `build/boards/platforms.h`，

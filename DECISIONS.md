@@ -81,3 +81,12 @@
   2. **`patches/kernel-0045`**：`adreno8_gpu_parameter` 返回 `GPU_ID=830`、`GMEM_BASE=0x04000000`；`BoardGPU.cpp` 为 Adreno 830 (`0x44050001`) 同步注册 `AnnibaleGPU` (`IOGPU`) 别名并兼容 24B `annibale_gem_new` 与 `type==1` RunningBoard 控制客户端；`MiniIOMobileFramebuffer.cpp` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` (`AnnibaleMetal` / `AnnibaleMetalDevice`)。
   3. **CI 与打包门禁**：`.github/workflows/kernel-macos.yml` 在 `darwin26-arm64e/` 同步编译签名 `libhakios-console.dylib`、`rwtouch`、`child`、`var_store` 与 `HakiosAudio.plist`；新增 `scripts/pack-darwin26-boot.sh` 固化 H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线检查与 `--metal` 模式切换。
 
+
+## D-14 · 上游 `hakios-xnu-kernel@f6255b62` 变基同步与全仓系统性代码审计修复（2026-12-13）
+
+- **背景**：上游 `oosexgang/hakios-xnu-kernel` (`common`) 推进至 `f6255b62`，合入了 `recount` 修复（`0bec4f51`，取代本仓 `kernel-0005`）、`ufs.c` `buf_map_range()` / `buf_unmap_range()`（修复多 UPL 并发下的 `pmap_assert_free`）、`MiniIOMobileFramebuffer` `ArcturusDevice` 以及 `inj26.sh`（`inject_shader_hud.m` + `cb_barrier.c`）。同时系统性代码审计在内核驱动、`init.c`、`mkxpc.c`、打包脚本与测试工具中发现了多处潜在故障（如 `pack-darwin26-boot.sh` 内置 `var.skel` 目录倒置导致 `/private/var/mobile/**` 截断、`init.c` `failed[64]` 悬垂栈指针、`mkxpc.c` 日志路径冲突与截断、`adreno_gen8.c` DCVS 在 RB1 忙时误排空、`ufs.c` 超时清槽写 `0u`、以及 `fetch-ci-and-pack.sh` 覆盖 CI `root.img` 丢失测试工具等）。
+- **决策**：
+  1. 升级 `upstream.lock` 与 `.github/workflows/kernel-macos.yml` 至 `f6255b62`；移除已合入上游的 `kernel-0005`，将其余 54 个内核补丁顺序变基并保留上游 `buf_map_range` / `ArcturusDevice` / `inj26.sh` 改进，在 `patches/kernel-0056-systematic-audit-bugfixes.patch` 中集中落地全部内核/驱动/`init.c` 审计修复。
+  2. 同步修复 `opencore-0004/0005/0007`（OpenDuet GOP 清屏与动态分辨率、WCN7861 固件分组、Phase 7C 安全默认 `first_bootargs`）、`tools/mkxpc.c`（并纳入 CI `HOST_TEST`）、`tools/gpu_render.c` / `gpu_check.c` / `pac_check.c` / `var-skel-from-ipsw.sh`、`scripts/pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `sync-upstream.sh` / `build-loader.sh` / `capture-device.sh` / `boot-now.sh` / `watch-boot.sh` / `watch-screen.py` 与板级/文档描述。
+
+

@@ -1,8 +1,8 @@
 diff --git a/init/init.c b/init/init.c
-index 3215a55..e7189b4 100644
+index e3494831..170861f5 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -208,6 +208,31 @@ flash_root(const char *dev)
+@@ -210,6 +210,31 @@ flash_root(const char *dev)
  	 * system services only from the system volume itself, the audio device, the applications in
  	 * /Applications, the dyld shared cache, a /hakios. It only becomes the root.
  	 */
@@ -33,4 +33,4 @@ index 3215a55..e7189b4 100644
 +	}
  	if (stat("/flash/sbin/launchd.darwin", &fw_st) == 0) {
  		printf("  a system image of ours: its jobs, applications and shared cache are in it\n");
- 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+ 		{

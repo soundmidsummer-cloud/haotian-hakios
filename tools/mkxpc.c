@@ -43,7 +43,7 @@ ob_put(struct obuf *o, const void *p, size_t n)
 	if (o->err || n == 0) {
 		return;
 	}
-	if (o->len + n > o->cap) {
+	if (n > o->cap - o->len) {
 		o->err = 1;
 		return;
 	}
@@ -144,22 +144,27 @@ ob_real(struct obuf *o, double d)
 		ob_str(o, "0.0");
 		return;
 	}
+	int neg = 0;
 	if (d < 0.0) {
-		ob_ch(o, '-');
+		neg = 1;
 		d = -d;
 	}
 	if (d > 1e18) {
 		ob_str(o, "0.0");
 		return;
 	}
+	if (neg) {
+		ob_ch(o, '-');
+	}
 	uint64_t ip = (uint64_t)d;
 	double frac = d - (double)ip;
-	ob_u64(o, ip);
-	ob_ch(o, '.');
 	uint64_t fp = (uint64_t)(frac * 1000000.0 + 0.5);
 	if (fp >= 1000000ULL) {
-		fp = 999999ULL;
+		ip++;
+		fp = 0;
 	}
+	ob_u64(o, ip);
+	ob_ch(o, '.');
 	char buf[6];
 	for (int i = 5; i >= 0; i--) {
 		buf[i] = (char)('0' + (fp % 10));
@@ -188,12 +193,14 @@ has_substr(const char *hay, const char *needle)
 	return 0;
 }
 
+#ifndef HOST_TEST
 static int
 ends_with(const char *s, const char *suf)
 {
 	size_t sl = strlen(s), fl = strlen(suf);
 	return sl >= fl && strcmp(s + sl - fl, suf) == 0;
 }
+#endif
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
 static int
@@ -285,7 +292,7 @@ should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
 	if (key_eq(k, klen, "_Conclave") || key_eq(k, klen, "_LimitLoadToDeviceTree")) {
 		return 1;
 	}
-	if (fairplay && key_eq(k, klen, "KeepAlive")) {
+	if (fairplay && (key_eq(k, klen, "KeepAlive") || key_eq(k, klen, "ThrottleInterval"))) {
 		return 1;
 	}
 	if (core) {
@@ -402,7 +409,7 @@ bp_get_ascii_str(const struct bp *bp, uint64_t idx, const char **sp, size_t *sle
 		return 0;
 	}
 	uint64_t n;
-	if (!bp_read_len(bp, &off, m & 0x0f, &n) || off + n > bp->off_tbl) {
+	if (!bp_read_len(bp, &off, m & 0x0f, &n) || n > bp->off_tbl - off) {
 		return 0;
 	}
 	*sp = (const char *)(bp->buf + off);
@@ -476,7 +483,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 	}
 	if (hi == 0x10) {
 		size_t nb = 1u << lo;
-		if (nb > 16 || off + nb > bp->off_tbl) {
+		if (nb > 16 || nb > bp->off_tbl - off) {
 			return 0;
 		}
 		ob_str(o, "<integer>");
@@ -495,7 +502,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 	}
 	if (hi == 0x20) {
 		size_t nb = 1u << lo;
-		if ((nb != 4 && nb != 8) || off + nb > bp->off_tbl) {
+		if ((nb != 4 && nb != 8) || nb > bp->off_tbl - off) {
 			return 0;
 		}
 		double dv = 0.0;
@@ -514,7 +521,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		return 1;
 	}
 	if (m == 0x33) {
-		if (off + 8 > bp->off_tbl) {
+		if (8 > bp->off_tbl - off) {
 			return 0;
 		}
 		ob_str(o, "<date>2001-01-01T00:00:00Z</date>");
@@ -522,7 +529,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 	}
 	if (hi == 0x40) {
 		uint64_t n;
-		if (!bp_read_len(bp, &off, lo, &n) || off + n > bp->off_tbl) {
+		if (!bp_read_len(bp, &off, lo, &n) || n > bp->off_tbl - off) {
 			return 0;
 		}
 		ob_str(o, "<data>");
@@ -532,7 +539,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 	}
 	if (hi == 0x50) {
 		uint64_t n;
-		if (!bp_read_len(bp, &off, lo, &n) || off + n > bp->off_tbl) {
+		if (!bp_read_len(bp, &off, lo, &n) || n > bp->off_tbl - off) {
 			return 0;
 		}
 		ob_str(o, "<string>");
@@ -722,15 +729,19 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_xml_esc(o, dir_prefix, strlen(dir_prefix));
 		ob_xml_esc(o, filename, strlen(filename));
 		ob_str(o, "</key>\n");
-		if (!bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp)) {
+		if (!bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp) || o->err) {
 			o->len = mark;
 			return 0;
 		}
 		ob_ch(o, '\n');
+		if (o->err) {
+			o->len = mark;
+			return 0;
+		}
 		return 1;
 	}
 
-	/* XML plist fallback: extract outermost <dict>...</dict> */
+	/* XML plist fallback: extract outermost <dict>...</dict> (skip non-core jobs without MachServices) */
 	const char *s = (const char *)in;
 	const char *start = NULL, *end = NULL;
 	for (size_t i = 0; i + 6 <= in_len; i++) {
@@ -751,12 +762,32 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 	if (!end || end <= start) {
 		return 0;
 	}
+	size_t dlen = (size_t)(end - start);
+	if (!core) {
+		static const char ms_tag[] = "<key>MachServices</key>";
+		size_t tlen = sizeof(ms_tag) - 1;
+		int has_ms = 0;
+		for (size_t i = 0; i + tlen <= dlen; i++) {
+			if (memcmp(start + i, ms_tag, tlen) == 0) {
+				has_ms = 1;
+				break;
+			}
+		}
+		if (!has_ms) {
+			return 0;
+		}
+	}
+	size_t mark = o->len;
 	ob_str(o, "<key>");
 	ob_xml_esc(o, dir_prefix, strlen(dir_prefix));
 	ob_xml_esc(o, filename, strlen(filename));
 	ob_str(o, "</key>\n");
-	ob_put(o, start, (size_t)(end - start));
+	ob_put(o, start, dlen);
 	ob_ch(o, '\n');
+	if (o->err) {
+		o->len = mark;
+		return 0;
+	}
 	return 1;
 }
 
@@ -781,6 +812,7 @@ main(int argc, char **argv)
 		if (n <= 0) continue;
 		const char *base = strrchr(argv[i], '/');
 		base = base ? base + 1 : argv[i];
+		if (is_denied(base)) continue;
 		emit_job_plist(ibuf, (size_t)n, base, "/System/Library/LaunchDaemons/", &o);
 	}
 	ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
@@ -790,16 +822,17 @@ main(int argc, char **argv)
 }
 #else
 
-static void
+static int
 path_join(char *dst, size_t cap, const char *a, const char *b)
 {
 	size_t la = strlen(a), lb = strlen(b);
 	if (la + lb + 1 > cap) {
 		dst[0] = 0;
-		return;
+		return 0;
 	}
 	memcpy(dst, a, la);
 	memcpy(dst + la, b, lb + 1);
+	return 1;
 }
 
 static int
@@ -807,6 +840,11 @@ copy_file_raw(const char *src, const char *dst, uint8_t *tmp, size_t tmp_sz)
 {
 	int sfd = open(src, O_RDONLY, 0);
 	if (sfd < 0) {
+		return -1;
+	}
+	struct stat sst;
+	if (fstat(sfd, &sst) != 0 || (sst.st_mode & S_IFMT) != S_IFREG) {
+		close(sfd);
 		return -1;
 	}
 	int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -823,6 +861,7 @@ copy_file_raw(const char *src, const char *dst, uint8_t *tmp, size_t tmp_sz)
 			if (w <= 0) {
 				close(sfd);
 				close(dfd);
+				unlink(dst);
 				return -1;
 			}
 			off += w;
@@ -831,6 +870,10 @@ copy_file_raw(const char *src, const char *dst, uint8_t *tmp, size_t tmp_sz)
 	}
 	close(sfd);
 	close(dfd);
+	if (n < 0) {
+		unlink(dst);
+		return -1;
+	}
 	chmod(dst, 0644);
 	return total;
 }
@@ -860,8 +903,10 @@ copy_dir_files(const char *src_dir, const char *dst_dir, uint8_t *tmp, size_t tm
 				continue;
 			}
 			char sp[512], dp[512];
-			path_join(sp, sizeof(sp), src_dir, de->d_name);
-			path_join(dp, sizeof(dp), dst_dir, de->d_name);
+			if (!path_join(sp, sizeof(sp), src_dir, de->d_name) ||
+			    !path_join(dp, sizeof(dp), dst_dir, de->d_name)) {
+				continue;
+			}
 			int sz = copy_file_raw(sp, dp, tmp, tmp_sz);
 			if (sz >= 0) {
 				copied++;
@@ -900,18 +945,20 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 				continue;
 			}
 			char full[512];
-			path_join(full, sizeof(full), dir_slash, de->d_name);
+			if (!path_join(full, sizeof(full), dir_slash, de->d_name)) {
+				continue;
+			}
 			int fd = open(full, O_RDONLY, 0);
 			if (fd < 0) {
 				continue;
 			}
 			size_t got = 0;
-			ssize_t r;
+			ssize_t r = 0;
 			while (got < ibuf_sz && (r = read(fd, ibuf + got, ibuf_sz - got)) > 0) {
 				got += (size_t)r;
 			}
 			close(fd);
-			if (got > 0 && got < ibuf_sz) {
+			if (r == 0 && got > 0 && got < ibuf_sz) {
 				if (emit_job_plist(ibuf, got, de->d_name, dir_slash, o)) {
 					added++;
 				}
@@ -922,21 +969,64 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 	return added;
 }
 
-/*
- * "mkxpc_hold=1" anywhere in the boot arguments: libmini carries no strstr, and this is all its
- * users need of one.
- */
+/* Whitespace-delimited token check against kern.bootargs (avoids substring false positives). */
 static int
-holds(const char *s, const char *w)
+bootarg_has(const char *s, const char *tok)
 {
-	size_t n = strlen(w);
-
-	for (; *s != '\0'; s++) {
-		if (strncmp(s, w, n) == 0) {
+	size_t n = strlen(tok);
+	if (n == 0) {
+		return 0;
+	}
+	const char *p = s;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		const char *start = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+			p++;
+		}
+		if ((size_t)(p - start) == n && memcmp(start, tok, n) == 0) {
 			return 1;
 		}
 	}
 	return 0;
+}
+
+static int
+read_bootargs(char *buf, size_t cap)
+{
+	if (cap == 0) {
+		return 0;
+	}
+	buf[0] = '\0';
+	size_t n = cap - 1;
+	if (sysctlbyname("kern.bootargs", buf, &n, NULL, 0) != 0) {
+		buf[0] = '\0';
+		return 0;
+	}
+	if (n >= cap) {
+		n = cap - 1;
+	}
+	buf[n] = '\0';
+	return 1;
+}
+
+static void
+exec_launchd(char **envp)
+{
+	char *largv[] = { "/sbin/launchd.ios", NULL };
+	execve("/sbin/launchd.ios", largv, envp);
+	printf("mkxpc: execve /sbin/launchd.ios failed errno=%d, trying /sbin/launchd.darwin\n", errno);
+	largv[0] = "/sbin/launchd.darwin";
+	execve("/sbin/launchd.darwin", largv, envp);
+	printf("mkxpc: execve /sbin/launchd.darwin failed errno=%d, trying /sbin/launchd\n", errno);
+	largv[0] = "/sbin/launchd";
+	execve("/sbin/launchd", largv, envp);
+	printf("mkxpc: execve /sbin/launchd failed errno=%d\n", errno);
 }
 
 int
@@ -944,6 +1034,9 @@ main(int argc, char **argv, char **envp)
 {
 	(void)argc;
 	(void)argv;
+
+	char ba[1024];
+	int have_ba = read_bootargs(ba, sizeof(ba));
 
 	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist\n",
 	    getpid());
@@ -964,97 +1057,90 @@ main(int argc, char **argv, char **envp)
 	uint8_t *in_mem = mmap(NULL, in_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (out_mem == MAP_FAILED || in_mem == MAP_FAILED) {
 		printf("mkxpc: mmap failed errno=%d\n", errno);
+		if (out_mem != MAP_FAILED) {
+			munmap(out_mem, out_cap);
+		}
+		if (in_mem != MAP_FAILED) {
+			munmap(in_mem, in_cap);
+		}
 		goto run_launchd;
 	}
 
 	/* 3. Prepare /private/var/xpc and copy existing /System/Library/xpc/ files */
 	mkdir("/private/var/xpc", 0755);
-	int copied = copy_dir_files("/System/Library/xpc/", "/private/var/xpc/", in_mem, in_cap);
-	printf("mkxpc: copied %d existing files from /System/Library/xpc/\n", copied);
-	/*
-	 * The volume's own launchd.plist came along with them, if it has one. It is worth more than
-	 * an empty table built from nothing, so it is kept when the scan below finds no job at all.
-	 */
+	int xpc_copied = copy_dir_files("/System/Library/xpc/", "/private/var/xpc/", in_mem, in_cap);
+	printf("mkxpc: copied %d existing files from /System/Library/xpc/\n", xpc_copied);
 	struct stat nst;
 	int had_native = stat("/private/var/xpc/launchd.plist", &nst) == 0 && nst.st_size > 0;
 	if (had_native) {
 		printf("mkxpc: the volume has its own launchd.plist (%lld bytes)\n", (long long)nst.st_size);
 	}
 
-	/*
-	 * 4. /private/var/xpc/launchd.plist.
-	 *
-	 * On iOS 26 the system volume keeps a stub /System/Library/LaunchDaemons -- 8 plists on this
-	 * phone -- and the jobs that matter are the cryptex's own launchd.plist, under
-	 * /System/Cryptexes/OS. Taking the stub list because it is not empty is how a boot ends up with
-	 * nothing to start: launchd finished its early boot and had no daemon to run. The cryptex's
-	 * file wins whenever it is there; the scan is only the fallback.
-	 */
+	/* 4. Populate /private/var/xpc/launchd.plist atomically (never clobbering native on error) */
 	struct stat st;
+	int plist_ready = had_native;
 	{
 		struct obuf o = { out_mem, 0, out_cap, 0 };
-		int copied = 0;
+		int want_native = have_ba && bootarg_has(ba, "mkxpc_native=1");
+		int from_cryptex = 0;
 
-		if (stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
-			int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
-			    "/private/var/xpc/launchd.plist", in_mem, in_cap);
-			printf("mkxpc: launchd.plist taken from the OS cryptex (%d bytes)\n", sz);
-			copied = sz > 0;
-		}
-
-		ob_str(&o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-		           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-		           "<plist version=\"1.0\">\n<dict>\n<key>LaunchDaemons</key>\n<dict>\n");
-		int seen = 0, denied = 0;
-		int n_daemons = 0, n_angels = 0;
-
-		if (!copied) {
-			n_daemons = scan_job_dir("/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
-			n_daemons += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
-			n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
-			n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
-			ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
-			printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels (%zu bytes, err=%d)\n",
-			    seen, denied, n_daemons, n_angels, o.len, o.err);
-		}
-
-		int keep_native = had_native && !copied && n_daemons + n_angels == 0;
-
-		/*
-		 * mkxpc_native=1: keep the volume's own launchd.plist even when the scan found jobs. A
-		 * whole iOS volume carries Apple's own table -- 2,279,863 bytes on this one, every job with
-		 * the keys it was written with -- while the scan re-emits each job through bp_emit(), which
-		 * keeps what the pruned image needed and not necessarily the rest. The scan is the fallback
-		 * for a volume without a table of its own; where there is one, it should win.
-		 */
-		char nba[1024];
-		size_t nn = sizeof(nba);
-		int want_native = sysctlbyname("kern.bootargs", nba, &nn, NULL, 0) == 0 &&
-		    holds(nba, "mkxpc_native=1");
-
-		if (had_native && !copied && want_native) {
-			keep_native = 1;
+		if (had_native && want_native) {
 			printf("mkxpc: keeping the volume's own launchd.plist (mkxpc_native=1)\n");
-		}
-		if (keep_native) {
-			printf("mkxpc: no job to add, keeping the volume's own launchd.plist\n");
-		}
-		if (!keep_native && !copied && !o.err && o.len > 0) {
-			int fd = open("/private/var/xpc/launchd.plist", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			if (fd >= 0) {
-				size_t off = 0;
-				while (off < o.len) {
-					ssize_t w = write(fd, o.data + off, o.len - off);
-					if (w <= 0) {
-						printf("mkxpc: write launchd.plist failed errno=%d\n", errno);
-						break;
-					}
-					off += (size_t)w;
+		} else {
+			if (stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
+				int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
+				    "/private/var/xpc/launchd.plist.tmp", in_mem, in_cap);
+				if (sz > 0 && rename("/private/var/xpc/launchd.plist.tmp", "/private/var/xpc/launchd.plist") == 0) {
+					printf("mkxpc: launchd.plist taken from the OS cryptex (%d bytes)\n", sz);
+					from_cryptex = 1;
+					plist_ready = 1;
+				} else {
+					unlink("/private/var/xpc/launchd.plist.tmp");
+					printf("mkxpc: failed to stage OS cryptex launchd.plist (sz=%d errno=%d)\n", sz, errno);
 				}
-				close(fd);
-				chmod("/private/var/xpc/launchd.plist", 0644);
-			} else {
-				printf("mkxpc: open /private/var/xpc/launchd.plist failed errno=%d\n", errno);
+			}
+
+			if (!from_cryptex) {
+				ob_str(&o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+				           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+				           "<plist version=\"1.0\">\n<dict>\n<key>LaunchDaemons</key>\n<dict>\n");
+				int seen = 0, denied = 0;
+				int n_daemons = scan_job_dir("/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
+				n_daemons += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
+				int n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
+				n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
+				ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
+				printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels (%zu bytes, err=%d)\n",
+				    seen, denied, n_daemons, n_angels, o.len, o.err);
+
+				if (had_native && (n_daemons + n_angels == 0 || o.err)) {
+					printf("mkxpc: no valid generated table, keeping the volume's own launchd.plist\n");
+				} else if (!o.err && o.len > 0) {
+					int fd = open("/private/var/xpc/launchd.plist.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+					if (fd >= 0) {
+						size_t off = 0;
+						int werr = 0;
+						while (off < o.len) {
+							ssize_t w = write(fd, o.data + off, o.len - off);
+							if (w <= 0) {
+								werr = errno ? errno : 5;
+								printf("mkxpc: write launchd.plist failed errno=%d\n", werr);
+								break;
+							}
+							off += (size_t)w;
+						}
+						close(fd);
+						if (!werr && off == o.len &&
+						    rename("/private/var/xpc/launchd.plist.tmp", "/private/var/xpc/launchd.plist") == 0) {
+							chmod("/private/var/xpc/launchd.plist", 0644);
+							plist_ready = 1;
+						} else {
+							unlink("/private/var/xpc/launchd.plist.tmp");
+						}
+					} else {
+						printf("mkxpc: open /private/var/xpc/launchd.plist.tmp failed errno=%d\n", errno);
+					}
+				}
 			}
 		}
 	}
@@ -1062,107 +1148,38 @@ main(int argc, char **argv, char **envp)
 	munmap(out_mem, out_cap);
 	munmap(in_mem, in_cap);
 
-	/* 5. Bind /private/var/xpc onto /System/Library/xpc (PID 1 allowed in bindfs_mount) */
-	if (mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/private/var/xpc") == 0) {
-		if (stat("/System/Library/xpc/launchd.plist", &st) == 0) {
-			printf("mkxpc: /System/Library/xpc/launchd.plist READY (%lld bytes)\n",
-			    (long long)st.st_size);
+	/* 5. Bind /private/var/xpc onto /System/Library/xpc (only if a valid launchd.plist is ready) */
+	if (plist_ready) {
+		if (mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/private/var/xpc") == 0) {
+			if (stat("/System/Library/xpc/launchd.plist", &st) == 0) {
+				printf("mkxpc: /System/Library/xpc/launchd.plist READY (%lld bytes)\n",
+				    (long long)st.st_size);
+			} else {
+				printf("mkxpc: bindfs ok, but stat launchd.plist failed errno=%d\n", errno);
+			}
 		} else {
-			printf("mkxpc: bindfs ok, but stat launchd.plist failed errno=%d\n", errno);
+			printf("mkxpc: bindfs /private/var/xpc -> /System/Library/xpc FAILED errno=%d\n", errno);
 		}
 	} else {
-		printf("mkxpc: bindfs /private/var/xpc -> /System/Library/xpc FAILED errno=%d\n", errno);
+		printf("mkxpc: skipping bindfs: no valid /private/var/xpc/launchd.plist\n");
 	}
 
-#ifndef HOST_TEST
-	/*
-	 * Two lines for the next boot's log, both about why the desktop may never come up:
-	 *
-	 *  - kern.bootargs as user space sees it. Darwin 26's launchd takes "rd=mdN" there for the
-	 *    restore environment and then runs only the restore boot tasks (no keybagd --init, no
-	 *    usermanagerd --init, so no personas); the kernel is supposed to blank the word out
-	 *    (kernel/patches/0006). If it is still here, that is the reason and nothing else matters.
-	 *  - the persona manifest. usermanagerd aborts without it and runningboardd, backboardd and
-	 *    SpringBoard wait behind it. /private/var is a fresh memory filesystem every boot, so this
-	 *    also checks that init applied the var.skel entry.
-	 */
+	/* Diagnostics & optional boot_log / hold / child modes */
 	{
-		char ba[1024];
-		size_t n = sizeof(ba);
 		struct stat pst;
 
-		if (sysctlbyname("kern.bootargs", ba, &n, NULL, 0) == 0) {
+		if (have_ba) {
 			printf("mkxpc: kern.bootargs = %s\n", ba);
 		} else {
-			printf("mkxpc: kern.bootargs: sysctlbyname errno=%d\n", errno);
+			printf("mkxpc: kern.bootargs: sysctlbyname failed\n");
 		}
 		if (stat("/private/var/keybags/persona.kb", &pst) == 0) {
 			printf("mkxpc: persona.kb present (%lld bytes)\n", (long long)pst.st_size);
 		} else {
 			printf("mkxpc: persona.kb MISSING at /private/var/keybags -- usermanagerd will abort\n");
 		}
-		/*
-		 * Which /private/var this is: init mounts the phone own data volume with var_apfs=1, and a
-		 * memory filesystem without it. launchd keeps its database where only the flash volume has it.
-		 */
-		if (stat("/private/var/db/com.apple.xpc.launchd", &pst) == 0) {
-			printf("mkxpc: /private/var is the volume on the flash (var_apfs took)\n");
-		} else {
-			printf("mkxpc: /private/var is a memory filesystem (var_apfs not in effect)\n");
-		}
-		/*
-		 * mkxpc_hold=1: stop here, so what is on the console can be read off the screen instead of
-		 * being lost to the reboot that follows a user space that does not come up.
-		 */
-		if (holds(ba, "mkxpc_hold=1")) {
-			printf("mkxpc: holding (mkxpc_hold=1); launchd is not started\n");
-			for (;;) {
-				usleep(1000000);
-			}
-		}
-		/*
-		 * boot_log=1: from here on, everything launchd and the jobs it starts say goes into a file on
-		 * the data volume instead of the console. This runs after init mounted the phone's own volume
-		 * on /private/var (the line above either way), which is the first point where the file can be
-		 * created at all: at init's own stage /private/var is still the memory filesystem, and the open
-		 * there came back ENOENT, which the dump below then reported.
-		 */
-		if (holds(ba, "boot_log=1")) {
-			int fd;
-
-			{
-				struct stat st;
-				int r;
-
-				r = stat("/private/var/xpc", &st);
-				printf("mkxpc: boot_log: stat /private/var/xpc = %d errno=%d\n", r, errno);
-				r = mkdir("/private/var/log", 0755);
-				printf("mkxpc: boot_log: mkdir /private/var/log = %d errno=%d\n", r, errno);
-			}
-			fd = open("/private/var/xpc/hakios-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			printf("mkxpc: boot_log: open = %d errno=%d\n", fd, errno);
-			if (fd >= 0) {
-				dup2(fd, 1);
-				dup2(fd, 2);
-				if (fd > 2) {
-					close(fd);
-				}
-				printf("=== hakios boot log: launchd and the jobs it starts ===\n");
-			} else {
-				printf("mkxpc: boot_log open /private/var/xpc/hakios-boot.log errno=%d\n", errno);
-			}
-		}
-		/* boot_log_dump=1: print it back, here, where the file is reachable. */
-		if (holds(ba, "boot_log_dump=1")) {
-			static char log[32768];
-			ssize_t n;
-			int fd, console;
-
-			/*
-			 * boot_log=1 and boot_log_dump=1 together: the redirect above sent stdout to the file, so
-			 * the console has to be taken back or the log would be printed into itself.
-			 */
-			console = open("/dev/console", O_WRONLY, 0);
+		if (have_ba && bootarg_has(ba, "mkxpc_hold=1")) {
+			int console = open("/dev/console", O_WRONLY, 0);
 			if (console >= 0) {
 				dup2(console, 1);
 				dup2(console, 2);
@@ -1170,68 +1187,96 @@ main(int argc, char **argv, char **envp)
 					close(console);
 				}
 			}
-			fd = open("/private/var/xpc/hakios-boot.log", O_RDONLY, 0);
-
-			printf("\n=== boot log from the last boot ===\n");
+			printf("mkxpc: holding (mkxpc_hold=1); launchd is not started\n");
+			for (;;) {
+				usleep(1000000);
+			}
+		}
+		/*
+		 * boot_log_dump=1 MUST run before boot_log=1 (which truncates the log) so both flags can
+		 * coexist safely, and uses /private/var/log/hakios-boot.log (matching init.c, outside /private/var/xpc).
+		 */
+		if (have_ba && bootarg_has(ba, "boot_log_dump=1")) {
+			static char log[32768];
+			int console = open("/dev/console", O_WRONLY, 0);
+			if (console >= 0) {
+				dup2(console, 1);
+				dup2(console, 2);
+				if (console > 2) {
+					close(console);
+				}
+			}
+			const char *lpath = "/private/var/log/hakios-boot.log";
+			int fd = open(lpath, O_RDONLY, 0);
+			if (fd < 0) {
+				lpath = "/private/var/xpc/hakios-boot.log";
+				fd = open(lpath, O_RDONLY, 0);
+			}
+			printf("\n=== boot log from the last boot (%s) ===\n", lpath);
 			if (fd >= 0) {
-				n = read(fd, log, sizeof(log) - 1);
+				ssize_t rn = read(fd, log, sizeof(log) - 1);
+				int rerr = (rn < 0) ? errno : 0;
 				close(fd);
-				if (n > 0) {
-					log[n] = 0;
-					printf("%s\n=== end of boot log (%ld bytes) ===\n", log, (long)n);
+				if (rn > 0) {
+					log[rn] = 0;
+					printf("%s\n=== end of boot log (%ld bytes) ===\n", log, (long)rn);
+				} else if (rn == 0) {
+					printf("  (empty, 0 bytes)\n");
 				} else {
-					printf("  (empty, errno=%d)\n", errno);
+					printf("  (read error, errno=%d)\n", rerr);
 				}
 			} else {
-				printf("  open /private/var/xpc/hakios-boot.log errno=%d\n", errno);
+				printf("  open boot log failed errno=%d\n", errno);
 			}
 			for (;;) {
 				usleep(1000000);
 			}
 		}
-		/*
-		 * mkxpc_child=1: launchd as a child of this process instead of this process becoming it.
-		 *
-		 * A daemon that dies takes pid 1 with it when pid 1 *is* launchd: the kernel panics, the
-		 * phone reboots, and the lines launchd printed on the way down go with it. Here this process
-		 * stays pid 1 and sleeps, so whatever launchd says -- and it says a great deal on the way to
-		 * a desktop -- stays on the glass to be read.
-		 */
-		if (holds(ba, "mkxpc_child=1")) {
-			pid_t p = fork();
-
-			if (p == 0) {
-				char *largv[] = { "/sbin/launchd", NULL };
-
-				execve("/sbin/launchd", largv, envp);
-				printf("mkxpc: child execve /sbin/launchd errno=%d\n", errno);
-				_exit(127);
+		if (have_ba && bootarg_has(ba, "boot_log=1")) {
+			if (mkdir("/private/var/log", 0755) != 0 && errno != EEXIST) {
+				printf("mkxpc: boot_log: mkdir /private/var/log errno=%d\n", errno);
 			}
-			printf("mkxpc: launchd started as pid %d (mkxpc_child=1); this process holds pid 1\n",
-			    (int)p);
+			/* Append if init.c already opened /private/var/log/hakios-boot.log, otherwise create it. */
+			int fd = open("/private/var/log/hakios-boot.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				if (fd > 2) {
+					close(fd);
+				}
+				printf("=== mkxpc boot log: launchd and the jobs it starts ===\n");
+			} else {
+				printf("mkxpc: boot_log open /private/var/log/hakios-boot.log errno=%d\n", errno);
+			}
+		}
+		if (have_ba && bootarg_has(ba, "mkxpc_child=1")) {
+			pid_t p = fork();
+			if (p < 0) {
+				printf("mkxpc: fork failed errno=%d (mkxpc_child=1)\n", errno);
+			} else if (p == 0) {
+				exec_launchd(envp);
+				_exit(127);
+			} else {
+				int wst = 0;
+				printf("mkxpc: launchd started as pid %d (mkxpc_child=1); this process holds pid 1\n",
+				    (int)p);
+				pid_t w = wait4(p, &wst, 0, NULL);
+				if (w == p) {
+					if (WIFEXITED(wst)) {
+						printf("mkxpc: child pid %d exited with code %d\n", (int)p, WEXITSTATUS(wst));
+					} else {
+						printf("mkxpc: child pid %d terminated by signal %d\n", (int)p, WTERMSIG(wst));
+					}
+				}
+			}
 			for (;;) {
 				usleep(1000000);
 			}
 		}
 	}
-#endif
 
 run_launchd:
-	{
-		char *largv[] = { "/sbin/launchd.ios", NULL };
-		execve("/sbin/launchd.ios", largv, envp);
-		printf("mkxpc: execve /sbin/launchd.ios failed errno=%d, trying /sbin/launchd.darwin\n", errno);
-		largv[0] = "/sbin/launchd.darwin";
-		execve("/sbin/launchd.darwin", largv, envp);
-		printf("mkxpc: execve /sbin/launchd.darwin failed errno=%d, trying /sbin/launchd\n", errno);
-		/*
-		 * The volume that is a whole iOS install has Apple's launchd under its own name and neither
-		 * of the two above: it is the image on the phone's flash rather than one mkimage26.py built.
-		 */
-		largv[0] = "/sbin/launchd";
-		execve("/sbin/launchd", largv, envp);
-		printf("mkxpc: execve failed errno=%d\n", errno);
-	}
+	exec_launchd(envp);
 	return 1;
 }
 #endif

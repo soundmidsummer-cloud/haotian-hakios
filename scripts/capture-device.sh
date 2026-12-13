@@ -22,9 +22,9 @@ done
 command -v adb >/dev/null || { echo "adb not found" >&2; exit 1; }
 
 if [ -z "$SERIAL" ]; then
-	n=$(adb devices | awk 'NR>1 && $2=="device"' | wc -l | tr -d ' ')
+	n=$(adb devices | tr -d '\r' | awk 'NR>1 && $2=="device"' | wc -l | tr -d ' ')
 	[ "$n" = "1" ] || { echo "expected exactly one device in 'adb devices', found $n; use -s" >&2; exit 1; }
-	SERIAL=$(adb devices | awk 'NR>1 && $2=="device" { print $1 }')
+	SERIAL=$(adb devices | tr -d '\r' | awk 'NR>1 && $2=="device" { print $1 }')
 fi
 A=(adb -s "$SERIAL")
 
@@ -63,9 +63,13 @@ if not ok:
     sys.exit(1)
 PY
 
-# --- H-06..H-10, H-14..H-16: the blocks, straight out of the tree ------------------------------
-python3 "$ROOT/work/device/fdtparse.py" "$OUT/haotian.fdt" > "$OUT/tree.txt" 2>&1 || true
-echo "  tree.txt"
+# --- H-06..H-10, H-14..H-16: decompile the live tree when dtc is installed ---------------------
+if command -v dtc >/dev/null 2>&1; then
+	dtc -I dtb -O dts -o "$OUT/haotian.dts" "$OUT/haotian.fdt" 2>/dev/null || true
+	echo "  haotian.dts"
+elif [ -f "$ROOT/upstream/kernel/tools/devicetree.py" ]; then
+	echo "  note: dtc not on PATH; run dtc -I dtb -O dts -o $OUT/haotian.dts $OUT/haotian.fdt before tools/boards.py compare"
+fi
 
 # --- H-11..H-13, H-17: display, as Android actually runs it -------------------------------------
 {

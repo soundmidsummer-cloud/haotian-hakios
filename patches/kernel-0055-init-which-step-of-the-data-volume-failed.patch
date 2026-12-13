@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 76228a1e..da36fbb2 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -1088,6 +1088,9 @@
+@@ -1151,6 +1151,9 @@ static int host_rtc_offset_known;
  #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
  #define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
  static int var_is_apfs;
@@ -10,7 +12,7 @@
  
  static uint64_t
  fnv64(const unsigned char *p, size_t n, uint64_t h)
-@@ -1191,9 +1194,13 @@
+@@ -1254,9 +1257,13 @@ mount_var_apfs(void)
  		return 0;
  	}
  	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
@@ -24,7 +26,7 @@
  		printf("  mount %s on /private/var read-write: %s -- a memory filesystem instead\n", VAR_APFS_DEV, strerror(errno));
  		return 0;
  	}
-@@ -2516,8 +2523,12 @@
+@@ -2580,8 +2587,12 @@ main(int argc, char **argv, char **envp)
  	 * and a fallback to the memory filesystem keeps every check green either way: without this
  	 * line the boot looks the same whether the data volume came up or not.
  	 */

@@ -21,7 +21,7 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
 | 驱动兼容性审计与硬件安全前置条件 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md)（逐项对比 SM8750 板级差异、TZ 禁区 GPIO 与 `dispcc` 映射边界） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | `tools/boards.py check` → `2 boards, 2 SoCs: ok`；与真机实时 `/sys/firmware/fdt` 逐值对照 **33 项一致，0 差异**（H-86, H-112） |
-| 顺序补丁栈（45 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿；`workbench` 全部相关单测通过含 `ufs_driver_test` 52 项 + `init_test` 1910 项（H-113, H-128, H-132, H-134, H-137, H-139..H-146） |
+| 顺序补丁栈（55 内核 + 7 引导）自动校验与主机单测 | [`scripts/apply-patches.sh`](scripts/apply-patches.sh) `--check` 全绿（基线 `hakios-xnu-kernel@f6255b62`）；`workbench` 全部相关单测通过含 `ufs_driver_test` 52 项 + `init_test` 1910 项 + `mkxpc HOST_TEST`（H-113, H-128, H-132, H-134, H-137, H-139..H-146） |
 | `macos-15` CI 一键产出全套启动组件 + QEMU `cortex-a710` 双核 `arm64e` 门禁 | [`.github/workflows/kernel-macos.yml`](.github/workflows/kernel-macos.yml)（默认 `XNU_ARCH=arm64e`，产出 `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `0755 root.img` + 完整 `darwin26-arm64e/` 用户态） |
 | **Phase 1 真机闭环**：`OpenDuet` → `loader.efi` → XNU (`console_scale=2`) → PID 1 `OpenLaunchd` `#` Shell | 真机实拍 `OC: OpenCore HakiOS 0.7.5`、`hw.board.name: haotian`、`hw.ncpu: 1`、PID 1 `launchd`（H-93） |
 | **Phase 2 真机验收**：8 核 SMP + 按键 + PMK8550 RTC + SCMI 调频（启动 35 s → 5.44 s）+ TSENS 6 级降档 + DCS 背光 | 真机实拍 `hw.ncpu: 8`（H-94）、SPMI v7 896ch 三键 1256 读 0 错（H-97）、PMK8550 RTC（H-118）、SCMI 4.0 L17/L15（H-101）、TSENS 6 级降档 `89.9→65.7 °C`（H-117）、DSI v2.9 背光变亮（H-110, H-114） |
@@ -32,7 +32,7 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | **Phase 7A ARM64e 原生硬件 PAC 真机一次验收**：8 核 Oryon `HAS_STD_PAC` + `ISAR2.APA3` + `/sbin/pac_check` | `patches/kernel-0037, 0039` + [`tools/pac_check.c`](tools/pac_check.c)：真机实拍 `arm64e` XNU 拉起全 8 核 Oryon（`8 processors running`），两轮 `/sbin/pac_check` 全部通过含 `bent_return` 触发 **`SIGBUS (sig=10)`** 硬件击杀，并发全栈稳态 **`32.3 °C`** 进 `#`（H-142, H-145） |
 | **Phase 7B Adreno 830 `BoardGPU` (`HakiosGPU`) IOKit 服务真机一次验收**：用户态 `arm64e` `/sbin/gpu_check` 5 项全通 | `patches/kernel-0038` + [`tools/gpu_check.c`](tools/gpu_check.c)：`adreno8=13` 注册常驻 IOKit `HakiosGPU`（`chip=0x44050001`, `12 MiB GMEM`, `832 MHz`, `va=0x20000000+0xe0000000`），用户态 `/sbin/gpu_check` 一次通过 5 项测试（**`subs=17 total=117us`**, 平均 ~6.9 µs/次）并发全栈稳态 **`33.0 °C`**（H-143） |
 | **Phase 7C Step 1 & 2A/2B Adreno 830 原生 `1440×3200` OLED 硬件渲染 + 活体 GMU 动态 DCVS + GMU HWSCHED / CB3 / 双环 `RB0`/`RB1` 硬件抢占真机验收** | `patches/kernel-0040..0041` + [`tools/gpu_render.c`](tools/gpu_render.c)：原生 `1440×3200` `18 MiB` 硬件渲染直出 OLED（`DRAM VERIFY: PASS 11/11`）；活体 GMU HFI 动态 DCVS **`160->342 MHz`** 带来 **`4080->1912 US`（`523 FPS`, `2.13×`）**；`adreno8=14` HWSCHED + `SCM_MP_ASSIGN` 安全 CB3（`23 pt`, `0xf0000000+0x20e0000`）+ 双环 `RB0`/`RB1` 真机实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×` 硬件抢占胜出）**（H-144..H-146） |
-| **Phase 8A/8B/8C（已实现，主机单测全绿，待真机实测）**：UFS `0xBD000000` 安全 DMA + `sda35` `flash_root_mode=2` + `AnnibaleGPU`/`metal=2` + Darwin 26 打包 | `patches/kernel-0042..0045` + [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)：`/dev/ufs_darwin` 只读块设备避让 64 MiB 载荷窗、4 KiB 直读、`buf_map` 回退与 52 项主机单测全绿；`sda35` `launchd.ios` 自动映射；Adreno 830 `AnnibaleGPU` (`IOGPU`) / 24B `annibale_gem_new` / RunningBoard `type==1` / `metal=2` 兼容层；含 H-84/H-85 硬校验与 64 MiB 红线检查 |
+| **Phase 8A/8B/8C + 上游 `f6255b62` 同步与全仓审计修复（主机单测全绿，待真机验证）** | `patches/kernel-0042..0056` + [`tools/mkxpc.c`](tools/mkxpc.c) + [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)：同步 `hakios-xnu-kernel@f6255b62`（保留 `buf_map_range`/`ArcturusDevice`/`inj26.sh`），修复 `var.skel` 顺序截断、`init.c` 悬垂指针、`mkxpc.c` 日志/边界、`adreno_gen8`/`ufs`/`bt_uart`/`synaptics`/`cs35l43` 驱动与打包脚本缺陷 |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -69,7 +69,7 @@ SIGTRAP 退出触发关键进程 panic（H-83）；GPU 服务要先有 `gen80000
 详见 [`docs/FINDINGS-2026-11-28.md`](docs/FINDINGS-2026-11-28.md)。
 
 **9. 小核做引导核时 `cpus=1` 会触发 `recount_track_cpu_kind` 越界写，且无串口机型 Panic 字符成对重影。**
-SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup()` 原用 `popcount` 只分配 1 个槽位（24B）却按下标 `1` 写入，踩坏相邻空闲块导致 IOKit 首线程触发 `_zalloc_uaf_panic`；同时 `PE_kputc` 回退到视频控制台导致 Panic 每个字符画两遍。已分别由 `patches/kernel-0005`（回移上游 `e10c46ac`）与 `patches/kernel-0006` 根治（H-91）。
+SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup()` 原用 `popcount` 只分配 1 个槽位（24B）却按下标 `1` 写入，踩坏相邻空闲块导致 IOKit 首线程触发 `_zalloc_uaf_panic`；同时 `PE_kputc` 回退到视频控制台导致 Panic 每个字符画两遍。前者已并入上游 `0bec4f51`，后者由 `patches/kernel-0006` 根治（H-91）。
 
 ## 知识体系与目录
 
@@ -80,11 +80,11 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-146 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
-| [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-13）与已证伪/中止方案记录 |
+| [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-14）与已证伪/中止方案记录 |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0045`、`opencore-0001..0007`） |
-| [`tools/pac_check.c`](tools/pac_check.c) / [`tools/gpu_check.c`](tools/gpu_check.c) / [`tools/gpu_render.c`](tools/gpu_render.c) | 独立 `CPU_SUBTYPE_ARM64E` 硬件 PAC、Adreno 830 `HakiosGPU` 与原生 `1440×3200` OLED 硬件渲染 / GMU DCVS / HWSCHED RB0+RB1 抢占实测程序 |
-| [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、校验哈希并打包 `OpenLaunchd` `boot.img` |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004, 0006..0056`、`opencore-0001..0007`） |
+| [`tools/pac_check.c`](tools/pac_check.c) / [`tools/gpu_check.c`](tools/gpu_check.c) / [`tools/gpu_render.c`](tools/gpu_render.c) / [`tools/mkxpc.c`](tools/mkxpc.c) | 独立 `CPU_SUBTYPE_ARM64E` 硬件 PAC、Adreno 830 `HakiosGPU` 与原生 `1440×3200` OLED 硬件渲染 / GMU DCVS / HWSCHED RB0+RB1 抢占实测程序，及 Darwin 26 PID 1 `mkxpc` 辅助器 |
+| [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、严格校验 `SHA256SUMS` 并打包 `OpenLaunchd` `boot.img` |
 | [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh) | Phase 8 Darwin 26 (`23G90`) `sda35` 打包脚本（H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线与 `--metal 0/1/2`） |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |

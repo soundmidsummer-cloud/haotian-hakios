@@ -12,7 +12,26 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMG="$ROOT/upstream/bootloader/out/haotian/boot.img"
 [ -f "$IMG" ] || { echo "no image: run opencore pack first ($IMG)" >&2; exit 1; }
 
-if [ "${1:-}" != "--in-fastboot" ]; then
+IN_FASTBOOT=0
+case "${1:-}" in
+	"") ;;
+	--in-fastboot) IN_FASTBOOT=1 ;;
+	-h|--help)
+		echo "usage: $0 [--in-fastboot]" >&2
+		exit 0
+		;;
+	*)
+		echo "boot-now.sh: unknown option: $1" >&2
+		echo "usage: $0 [--in-fastboot]" >&2
+		exit 2
+		;;
+esac
+if [ $# -gt 1 ]; then
+	echo "boot-now.sh: unexpected extra argument: $2" >&2
+	exit 2
+fi
+
+if [ "$IN_FASTBOOT" -eq 0 ]; then
 	echo "[$(date '+%H:%M:%S')] restarting into the bootloader"
 	adb reboot bootloader
 	for _ in $(seq 1 20); do sleep 1; fastboot devices 2>/dev/null | grep -q . && break; done

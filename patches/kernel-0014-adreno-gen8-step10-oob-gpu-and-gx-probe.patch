@@ -1,30 +1,5 @@
-From 16bbb65c817277e9d5a1ff0680e6b1d856129757 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 01:58:45 +0000
-Subject: [PATCH] adreno_gen8: add Step 10 OOB_GPU GX 3D core wake and RBBM/CP
- probe
-
-In Step 9 (H-125), HFI START + DCVS 160 MHz were ACKed by the GMU in 2.9 ms,
-leaving the GX 3D core in slumber (pwr_clk=0x3, rpmh_pwr=0xf) per Adreno Gen8
-power architecture until the host asserts OOB_GPU.
-
-Add adreno8=10:
-- Fix Step 9 gate (steps < 9u) so steps >= 10 proceed through Step 9.
-- Assert OOB_GPU (GMU_HOST2GMU_SET bit 30), wait up to 100 ms for
-  GMU_GMU2HOST_INFO bit 31, clear bit 31 in GMU_GMU2HOST_CLR, and check
-  GMU_PWR_CLK_STATUS[1:0] == 0 (GX power + clock on).
-- Only once GX is awake, read A8XX RBBM/CP status registers (RBBM_STATUS,
-  RBBM_STATUS1, RBBM_GFX_STATUS, RBBM_MISC_STATUS, RBBM_INT_0_STATUS,
-  CP_INTERRUPT_STATUS_GLOBAL, RBBM_GBIF_HALT/ACK) and verify a benign
-  CP_APERTURE_CNTL_HOST (0x81c) write/readback/restore (0 -> 0x1000 -> 0).
-- Also log CX_MISC_SLICE_ENABLE_FINAL (+0x21c) in Step 4.
----
- drivers/board/adreno_gen8.c | 95 ++++++++++++++++++++++++++++++++-----
- 1 file changed, 84 insertions(+), 11 deletions(-)
-
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 6710e4e..a4869a9 100644
+index 6710e4e2..a4869a9f 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -10,10 +10,11 @@
@@ -204,6 +179,3 @@ index 6710e4e..a4869a9 100644
  	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
  		return;
  	}
--- 
-2.56.1
-

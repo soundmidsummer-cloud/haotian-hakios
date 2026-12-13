@@ -44,11 +44,11 @@
 	};
 
 	// The touch controller, for the feature "touch-synaptics": Synaptics S3910P (synaptics,tcm-spi) on
-	// qup1_se0, verified from the phone's live /sys/firmware/fdt (H-88, H-112): spi@a80000 under
-	// qcom,qupv3_1_geni_se@ac0000, MISO/MOSI/CLK/CS on SoC TLMM GPIO 32..35 (function 1, qup1_se0_l0..l3),
-	// reset on GPIO 161, active-low interrupt on GPIO 162, 1.8 V iovdd on RPMh "ldob12", and avdd switched
-	// by SoC TLMM GPIO 114 (touch_avdd_vreg, phandle 0x27), 1440 x 3200. Not listed in `features` yet until
-	// board/synaptics.c is verified on the device (start with touchscreen=-1).
+	// qup1_se0, verified from the phone's live /sys/firmware/fdt (H-88, H-112) and on hardware
+	// (Phase 3, H-115..H-117): spi@a80000 under qcom,qupv3_1_geni_se@ac0000, MISO/MOSI/CLK/CS on
+	// SoC TLMM GPIO 32..35 (function 1, qup1_se0_l0..l3), reset on GPIO 161, active-low interrupt on
+	// GPIO 162, 1.8 V iovdd on RPMh "ldob12", and avdd switched by SoC TLMM GPIO 114
+	// (touch_avdd_vreg, phandle 0x27), 1440 x 3200.
 	//
 	// Clock offsets and vote bits extracted by `tools/qupclocks.py gcc-sm8750.c 1 0` from Linux mainline
 	// drivers/clk/qcom/gcc-sm8750.c (H-112; replacing the unverified SM7325 engine-5 placeholders).
@@ -79,9 +79,9 @@
 	};
 
 
-	// WCN7850 (peach) Bluetooth H4 UART on QUP2 SE6 (hsuart0 = qupv3_se14_4uart, uart@898000 under
-	// qcom,qupv3_2_geni_se@8c0000), extracted from haotian live FDT (bt_peach) + Linux mainline
-	// gcc-sm8750.c / pinctrl-sm8750.c / clk-rpmh.c. Tested read-only first with bt=-1.
+	// WCN7861 (Peach v2 / Brahma) Bluetooth H4 UART on QUP2 SE6 (hsuart0 = qupv3_se14_4uart, uart@898000
+	// under qcom,qupv3_2_geni_se@8c0000), extracted from haotian live FDT (bt_peach) + Linux mainline
+	// gcc-sm8750.c / pinctrl-sm8750.c / clk-rpmh.c and verified on hardware (Phase 6, bt=2 bt_peri=1).
 	bluetooth {
 		serial-engine = <0x00898000>;
 		wrapper = <0x008c0000>;
@@ -96,6 +96,8 @@
 		supplies = "smpd4", "smpd1", "smpf5", "ldof2", "ldof3", "smpg3", "smpi7", "ldok6";
 		supply-mv = <950 976 950 1200 1800 1900 1320 1800>;
 		rf-clock = "rfclka1";               // qcom,sun-rpmh-clk RPMH_RF_CLK1 (bt_rf_clk1)
+		rampatch = "brhbtfw20.tlv";         // WCN7861 BT rampatch (loaded after PERI + TME-L at bt=2 bt_peri=1)
+		nvm = "brhbtnv20.bin";              // WCN7861 fallback BT NVM (Board ID selects brhbtnv20.bXX if present)
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.

@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index 9d7fb533..08e83904 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -2520,6 +2520,17 @@
+@@ -2584,6 +2584,17 @@ main(int argc, char **argv, char **envp)
  	configure_inject();
  	configure_vnodes();
  	run_rc(in_image("/etc/rc"));

@@ -4,8 +4,9 @@
  * (cortex-a710).
  *
  * Built as a static Mach-O 64-bit arm64e executable with no libc/dyld and no
- * global function-pointer tables (so ld64.lld -arch arm64e -no_fixup_chains +
- * place-kernel.py --program produces a standalone /sbin/pac_check).
+ * global function-pointer tables via `xcrun --sdk iphoneos clang -arch arm64e
+ * -static -nostdlib -ffreestanding -Wl,-e,_start -Wl,-pagezero_size,0x100000000`
+ * to produce a standalone /sbin/pac_check.
  *
  * Verifies 4 properties end-to-end under XNU HAS_STD_PAC:
  *   1. Function pointer signing & authenticated call (pacia/autia + blraa).

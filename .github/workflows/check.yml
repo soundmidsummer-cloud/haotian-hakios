@@ -14,7 +14,7 @@ permissions:
 
 env:
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
-  KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
 
@@ -51,7 +51,7 @@ jobs:
 
       - name: Lint port scripts
         working-directory: phone
-        run: shellcheck -S warning scripts/*.sh
+        run: shellcheck -S warning scripts/*.sh tools/*.sh
 
       - name: Bring the haotian package in and run kernel board checks
         working-directory: phone

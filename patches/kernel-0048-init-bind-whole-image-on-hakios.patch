@@ -1,6 +1,8 @@
+diff --git a/init/init.c b/init/init.c
+index dc44a8bb..175c710d 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -238,7 +238,15 @@
+@@ -301,7 +301,15 @@ flash_root(const char *dev)
  		check(ok, "the system image is the root, the RAM part of the boot on /private/preboot");
  		if (ok) {
  			chdir("/");

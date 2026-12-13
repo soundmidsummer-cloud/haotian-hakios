@@ -1,15 +1,5 @@
-From 15198c6be3f1df69663aec6c54a4e92f1c06c79e Mon Sep 17 00:00:00 2001
-From: HackiOS 15 Pro Port <noreply@localhost>
-Date: Fri, 4 Dec 2026 11:01:43 +0000
-Subject: [PATCH 4/5] OpenDuet: mirror UEFI ConOut to GOP framebuffer with full
- ASCII glyphs
-
----
- Platform/OpenDuet/OpenDuet.c | 97 +++++++++++++++++++++++++++++-------
- 1 file changed, 80 insertions(+), 17 deletions(-)
-
 diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
-index 0c1802f..f4506c8 100644
+index 0c1802f..ce946e3 100644
 --- a/Platform/OpenDuet/OpenDuet.c
 +++ b/Platform/OpenDuet/OpenDuet.c
 @@ -181,20 +181,20 @@ static void stripe(unsigned n, uint32_t rgb)
@@ -89,7 +79,7 @@ index 0c1802f..f4506c8 100644
  		code = '?';
  	}
  	uint8_t lit = 0;
-@@ -1270,17 +1283,63 @@ static efi_status gop_blt(efi_gop *self, void *buffer, uint32_t op, uint64_t sx,
+@@ -1270,17 +1283,120 @@ static efi_status gop_blt(efi_gop *self, void *buffer, uint32_t op, uint64_t sx,
  	return EFI_SUCCESS;
  }
  
@@ -100,18 +90,69 @@ index 0c1802f..f4506c8 100644
  	uint8_t cursor_visible;
  } text_mode = { 1, 0, 7, 0, 0, 0 };
  
-+static void con_fb_putc(char ch)
++static int con_fb_metrics(unsigned *scale_out, unsigned *cell_w_out, unsigned *cell_h_out,
++	unsigned *top_y_out, unsigned *cols_out, unsigned *rows_out)
 +{
 +	struct duet_config *c = &duet_config;
 +
 +	if (!screen_ready || c->fb_base == 0 || c->fb_bpp != 32 || c->fb_width < 120) {
-+		return;
++		return 0;
 +	}
 +	unsigned scale = c->fb_width / 240 > 2 ? c->fb_width / 240 : 2;
 +	unsigned cell_w = 6 * scale, cell_h = 9 * scale;
 +	unsigned top_y = 8 * 12 + 4 * scale;
 +	unsigned cols = c->fb_width > 2 * cell_w ? (c->fb_width / cell_w) - 2 : 1;
 +	unsigned rows = c->fb_height > top_y + cell_h ? (c->fb_height - top_y) / cell_h : 1;
++	*scale_out = scale;
++	*cell_w_out = cell_w;
++	*cell_h_out = cell_h;
++	*top_y_out = top_y;
++	*cols_out = cols;
++	*rows_out = rows;
++	return 1;
++}
++
++static void con_fb_clear_row(unsigned row)
++{
++	struct duet_config *c = &duet_config;
++	unsigned scale, cell_w, cell_h, top_y, cols, rows;
++
++	if (!con_fb_metrics(&scale, &cell_w, &cell_h, &top_y, &cols, &rows) || row >= rows) {
++		return;
++	}
++	uint64_t y0 = top_y + (uint64_t)row * cell_h;
++	for (unsigned dy = 0; dy < cell_h && y0 + dy < c->fb_height; dy++) {
++		volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + (y0 + dy) * c->fb_stride * 4);
++		for (uint64_t x = 0; x < c->fb_width; x++) {
++			line[x] = 0x000000;
++		}
++	}
++}
++
++static void con_fb_clear_all(void)
++{
++	struct duet_config *c = &duet_config;
++	unsigned scale, cell_w, cell_h, top_y, cols, rows;
++
++	if (!con_fb_metrics(&scale, &cell_w, &cell_h, &top_y, &cols, &rows)) {
++		return;
++	}
++	for (uint64_t y = top_y; y < c->fb_height; y++) {
++		volatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
++		for (uint64_t x = 0; x < c->fb_width; x++) {
++			line[x] = 0x000000;
++		}
++	}
++}
++
++static void con_fb_putc(char ch)
++{
++	struct duet_config *c = &duet_config;
++	unsigned scale, cell_w, cell_h, top_y, cols, rows;
++
++	if (!con_fb_metrics(&scale, &cell_w, &cell_h, &top_y, &cols, &rows)) {
++		return;
++	}
 +
 +	if (ch == '\r') {
 +		text_mode.cursor_column = 0;
@@ -123,14 +164,20 @@ index 0c1802f..f4506c8 100644
 +		if ((unsigned)text_mode.cursor_row >= rows) {
 +			text_mode.cursor_row = 0;
 +		}
++		con_fb_clear_row((unsigned)text_mode.cursor_row);
 +		return;
 +	}
 +	if ((unsigned)text_mode.cursor_column >= cols) {
 +		text_mode.cursor_column = 0;
 +		text_mode.cursor_row++;
++		if ((unsigned)text_mode.cursor_row >= rows) {
++			text_mode.cursor_row = 0;
++		}
++		con_fb_clear_row((unsigned)text_mode.cursor_row);
 +	}
 +	if ((unsigned)text_mode.cursor_row >= rows) {
 +		text_mode.cursor_row = 0;
++		con_fb_clear_row(0);
 +	}
 +	uint64_t x0 = (uint64_t)((unsigned)text_mode.cursor_column + 1) * cell_w;
 +	uint64_t y0 = top_y + (uint64_t)(unsigned)text_mode.cursor_row * cell_h;
@@ -155,24 +202,39 @@ index 0c1802f..f4506c8 100644
  		s++;
  	}
  	return EFI_SUCCESS;
-@@ -1290,6 +1349,8 @@ static efi_status con_reset(efi_simple_text_output *self, int extended)
+@@ -1290,6 +1406,9 @@ static efi_status con_reset(efi_simple_text_output *self, int extended)
  {
  	(void)self;
  	(void)extended;
 +	text_mode.cursor_column = 0;
 +	text_mode.cursor_row = 0;
++	con_fb_clear_all();
  	return EFI_SUCCESS;
  }
  
-@@ -1331,6 +1392,8 @@ static efi_status con_set_attribute(efi_simple_text_output *self, uint64_t attri
+@@ -1306,11 +1425,13 @@ static efi_status con_query_mode(efi_simple_text_output *self, uint64_t mode, ui
+ 	if (mode != 0) {
+ 		return EFI_UNSUPPORTED;
+ 	}
++	unsigned scale, cell_w, cell_h, top_y, cols = 80, fb_rows = 25;
++	(void)con_fb_metrics(&scale, &cell_w, &cell_h, &top_y, &cols, &fb_rows);
+ 	if (columns) {
+-		*columns = 80;
++		*columns = cols;
+ 	}
+ 	if (rows) {
+-		*rows = 25;
++		*rows = fb_rows;
+ 	}
+ 	return EFI_SUCCESS;
+ }
+@@ -1331,6 +1452,9 @@ static efi_status con_set_attribute(efi_simple_text_output *self, uint64_t attri
  static efi_status con_clear_screen(efi_simple_text_output *self)
  {
  	(void)self;
 +	text_mode.cursor_column = 0;
 +	text_mode.cursor_row = 0;
++	con_fb_clear_all();
  	return EFI_SUCCESS;
  }
  
--- 
-2.56.1
-

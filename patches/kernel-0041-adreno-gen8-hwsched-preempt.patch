@@ -1,8 +1,8 @@
 diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
-index 42f07f9..d9924af 100644
+index 8b3d58e8..cdb1ffaf 100644
 --- a/drivers/board/adreno.c
 +++ b/drivers/board/adreno.c
-@@ -3418,9 +3418,11 @@ extern void adreno8_gpu_mapped(void);
+@@ -3470,9 +3470,11 @@ extern void adreno8_gpu_mapped(void);
  extern bool adreno8_gpu_unmap(uint64_t address, uint64_t size);
  extern void adreno8_gpu_to_memory(void *start, uint64_t size);
  extern bool adreno8_gpu_done(uint32_t fence);
@@ -14,7 +14,7 @@ index 42f07f9..d9924af 100644
  extern void adreno8_gpu_ib(uint64_t ib[2]);
  extern void adreno8_gpu_report(const char *why);
  extern bool adreno8_gpu_recover(void);
-@@ -3835,6 +3837,17 @@ hakios_gpu_done(uint32_t fence)
+@@ -3899,6 +3901,17 @@ hakios_gpu_done(uint32_t fence)
  	return (int32_t)(*word - fence) >= 0;
  }
  
@@ -32,7 +32,7 @@ index 42f07f9..d9924af 100644
  uint32_t
  hakios_gpu_last(void)
  {
-@@ -3916,6 +3929,18 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+@@ -3980,6 +3993,18 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
  	gpu_timed_count = 0;
  }
  
@@ -49,10 +49,10 @@ index 42f07f9..d9924af 100644
 +}
 +
  /*
-  * Command buffers for the 3D core to run, in order: each an address and a count of words. As
-  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
+  * Whether the 3D core's half (GX) has power and its clock, by the GMU's word for it (the CX half, ours for the whole run):
+  * Linux's a6xx_gmu_gx_is_on(). A register of the 3D core read or written while GX has neither is a bus access nobody
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index f6b2a99..02eb745 100644
+index f6b2a991..02eb7451 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -104,6 +104,9 @@ extern uint32_t gpu_va;
@@ -2121,7 +2121,7 @@ index f6b2a99..02eb745 100644
  	} else {
  		printf("adreno8: step 7: GMU CM3 timeout: fw_init=%#x ao_dt=%u hfi=%#x ao_int=%#x fence=%#x sgfsr=%#x cb_fsr=%#x\n",
 diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
-index 699b546..94b4739 100644
+index 1646944d..01b44613 100644
 --- a/drivers/iokit/BoardGPU.cpp
 +++ b/drivers/iokit/BoardGPU.cpp
 @@ -64,8 +64,10 @@ void hakios_gpu_mapped(void);
@@ -2135,7 +2135,7 @@ index 699b546..94b4739 100644
  uint32_t hakios_gpu_last(void);
  void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
  void hakios_gpu_report(const char * why);
-@@ -545,6 +547,10 @@ class HakiosGPUUserClient : public IOUserClient
+@@ -554,6 +556,10 @@ class HakiosGPUUserClient : public IOUserClient
  	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
  	bool                    fClosed;                /* clientClose() gives everything back: nothing more is made (under gGPULock) */
  	uint32_t                fNextQueue;
@@ -2146,7 +2146,7 @@ index 699b546..94b4739 100644
  	uint32_t                fNextBuffer;            /* where the search for a free handle starts: one given back is not the next given */
  	uint32_t                fBufferCount;
  	uint64_t                fBufferBytes;
-@@ -560,6 +566,17 @@ class HakiosGPUUserClient : public IOUserClient
+@@ -569,6 +575,17 @@ class HakiosGPUUserClient : public IOUserClient
  	struct gpu_kept         fKept[GPU_KEPT];
  	uint64_t                fKeptBytes;
  
@@ -2164,7 +2164,7 @@ index 699b546..94b4739 100644
  	struct gpu_buffer * buffer(uint32_t handle);
  	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
  	    uint64_t shift = 0, uint64_t length = 0);
-@@ -1687,8 +1704,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1696,8 +1713,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  	struct msm_gem_submit_bo * bos = NULL;
  	struct msm_gem_submit_cmd * cmds = NULL;
  	uint64_t addresses[GPU_SUBMIT_CMDS];
@@ -2175,8 +2175,8 @@ index 699b546..94b4739 100644
  	IOReturn ret = kIOReturnBadArgument;
  
  	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
-@@ -1734,7 +1751,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
- 		delay_for_interval(100, NSEC_PER_USEC);
+@@ -1746,7 +1763,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		hakios_display_poll_settle();
  		IOLockLock(gGPULock);
  	}
 -	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
@@ -2186,7 +2186,7 @@ index 699b546..94b4739 100644
  		uint64_t waited = mach_absolute_time();
  
  		(void)gpuWait(fLastFence, gGPUFairMs);
-@@ -1844,7 +1863,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1856,7 +1875,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  		IOLockUnlock(gGPULock);
  		goto out;
  	}
@@ -2195,7 +2195,7 @@ index 699b546..94b4739 100644
  	/*
  	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
  	 * reset and given this submission again -- after a reset the ring is empty, so there is
-@@ -1856,7 +1875,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1868,7 +1887,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
  		gpuSayWhose();
  		gGPUReported = !hakios_gpu_recover();
  		if (!gGPUReported) {
@@ -2204,7 +2204,7 @@ index 699b546..94b4739 100644
  		}
  	}
  	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
-@@ -2105,8 +2124,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2118,8 +2137,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		break;
  	case kMsmSetParam:                              /* the program's name, for Linux's lists of who uses the GPU */
  	case kMsmGemCpuFini:
@@ -2226,7 +2226,7 @@ index 699b546..94b4739 100644
  	case kMsmGemNew:
  		ret = gemNew(&r.gemNew);
  		break;
-@@ -2116,24 +2147,25 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2129,24 +2160,25 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer: with every submission that named it */
  		/*
  		 * (with all the GPU had been given, before: anybody's -- a widget's wait for its own buffer waited for the wallpaper's
@@ -2258,7 +2258,7 @@ index 699b546..94b4739 100644
  				}
  			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && b->kernel != NULL) {
  				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
-@@ -2149,7 +2181,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2162,7 +2194,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  		waitBegan = mach_absolute_time();
  		IOLockLock(gGPULock);
  		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */
@@ -2267,7 +2267,7 @@ index 699b546..94b4739 100644
  			IOLockUnlock(gGPULock);
  			ret = kIOReturnBadArgument;
  			break;
-@@ -2167,9 +2199,29 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -2180,9 +2212,29 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  	case kMsmGemMadvise:
  		r.madvise.retained = 1;
  		break;
@@ -2300,7 +2300,7 @@ index 699b546..94b4739 100644
  		if (r.query.data != 0 && r.query.len >= sizeof(zero)) {
  			copyout(&zero, (user_addr_t) r.query.data, sizeof(zero));
 diff --git a/include/board/input.h b/include/board/input.h
-index ea97f63..76dcc5c 100644
+index ea97f63f..76dcc5c3 100644
 --- a/include/board/input.h
 +++ b/include/board/input.h
 @@ -162,7 +162,9 @@ void hakios_gpu_mapped(void);

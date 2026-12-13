@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index c9051bd..54348d8 100644
+index 55b5f614..364efdf5 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
 @@ -52,16 +52,20 @@
@@ -23,7 +23,7 @@ index c9051bd..54348d8 100644
  #include "ufshc.h"
  
  #include "board.h"             /* storage { }: the one partition a write may reach */
-@@ -168,7 +172,8 @@ static volatile struct loader_block *ufs_page;
+@@ -183,7 +187,8 @@ static volatile struct loader_watch *ufs_watch;
  static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by it for a read, here for a write */
  static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
  static volatile bool ufs_closing;      /* the run is ending: nothing more is asked of the loader */
@@ -33,7 +33,7 @@ index c9051bd..54348d8 100644
  #define UFS_SM8750_DMA_MAX  131072u     /* 128 KiB = 32 x 4 KiB blocks per single READ(10) PRDT */
  static struct loader_block ufs_sm8750_page;
  static bool ufs_sm8750_active;
-@@ -176,7 +181,8 @@ static vm_offset_t ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va, ufs_sm8
+@@ -191,7 +196,8 @@ static vm_offset_t ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va, ufs_sm8
  static uint64_t ufs_sm8750_ucd_pa, ufs_sm8750_data_pa;
  static uint8_t *ufs_sm8750_bounce;
  static uint64_t ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors;
@@ -43,7 +43,7 @@ index c9051bd..54348d8 100644
  static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
  static int ufs_bmajor = -1, ufs_cmajor = -1;
  static bool ufs_ready, ufs_dead;
-@@ -511,11 +517,13 @@ hakios_ufs_report(const char *when)
+@@ -526,11 +532,13 @@ hakios_ufs_report(const char *when)
  	if (!ufs_ready) {
  		return;
  	}
@@ -57,7 +57,7 @@ index c9051bd..54348d8 100644
  	ufshc_report(when);
  	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
  	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
-@@ -634,9 +642,11 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -649,9 +657,11 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  {
  	int error;
  
@@ -69,31 +69,7 @@ index c9051bd..54348d8 100644
  
  	if (ufs_native_on && ufs_lun[part] != 0xff) {
  		error = ufs_read_native(part, offset, dst, len);
-@@ -1007,6 +1017,8 @@ ufs_serve(buf_t bp)
- {
- 	uint32_t part = (uint32_t)minor(buf_device(bp));
- 	uint64_t offset, len, size;
-+	uint8_t *dst;
-+	caddr_t mapped = NULL;
- 	int error;
- 
- 	if (ufs_is_var(buf_device(bp))) {
-@@ -1035,7 +1047,13 @@ ufs_serve(buf_t bp)
- 	if (offset + len > size) {
- 		len = size - offset;
- 	}
--	error = ufs_read(part, offset, (uint8_t *)buf_dataptr(bp), len);
-+	dst = (uint8_t *)buf_dataptr(bp);
-+	if (dst != NULL) {
-+		error = ufs_read(part, offset, dst, len);
-+	} else if ((error = buf_map(bp, &mapped)) == 0) {
-+		error = ufs_read(part, offset, (uint8_t *)mapped, len);
-+		buf_unmap(bp);
-+	}
- 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
- 	if (error) {
- 		buf_seterror(bp, error);
-@@ -1918,6 +1936,7 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_L
+@@ -2028,6 +2038,7 @@ ufs_watch_start(void)
  
  /* ---- bringing it up ---- */
  
@@ -101,7 +77,7 @@ index c9051bd..54348d8 100644
  /*
   * Pure read-only SM8750 UFS 4.0 probe (boot-arg ufs_probe=1, zero writes anywhere):
   *   1. Read GCC UFS PHY GDSC (0x77004), branch clocks & RCGs (gcc-sm8750.c).
-@@ -2085,7 +2104,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2195,7 +2206,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  static int
  ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  {
@@ -110,7 +86,7 @@ index c9051bd..54348d8 100644
  		return ENXIO;
  	}
  	uint64_t part_sz = ufs_part_bytes(part);
-@@ -2122,11 +2141,17 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -2232,11 +2243,17 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  		cdb[7] = (uint8_t)(nblks >> 8);
  		cdb[8] = (uint8_t)nblks;
  
@@ -129,7 +105,7 @@ index c9051bd..54348d8 100644
  		if (rc != 0) {
  			if (ufs_sm8750_errors++ < 8) {
  				printf("ufs_sm8750: READ(10) %s lba=%llu+%llu failed rc=%d ocs=%#x st=%#x\n",
-@@ -2135,7 +2160,9 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -2245,7 +2262,9 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  			error = EIO;
  			break;
  		}
@@ -140,7 +116,7 @@ index c9051bd..54348d8 100644
  		ufs_sm8750_reads++;
  		ufs_sm8750_bytes += take;
  		offset += take;
-@@ -2653,12 +2680,16 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
+@@ -2763,12 +2782,16 @@ ufs_probe_stage2_scsi_gpt(const struct hakios_board *b, uint32_t level, vm_offse
  		}
  	}
  
@@ -160,7 +136,7 @@ index c9051bd..54348d8 100644
  		return;
  	}
  	bool low4g = true;
-@@ -3038,17 +3069,23 @@ ufs_probe_sm8750_readonly(uint32_t level)
+@@ -3148,17 +3171,23 @@ ufs_probe_sm8750_readonly(uint32_t level)
  	}
  }
  
@@ -185,7 +161,7 @@ index c9051bd..54348d8 100644
  		if (!ufs_sm8750_active || ufs_sm8750_page.parts == 0u) {
  			return;         /* the loader was not asked for ufs=2: there is nothing to read through */
  		}
-@@ -3096,12 +3133,13 @@ hakios_ufs_init(void)
+@@ -3206,12 +3235,13 @@ hakios_ufs_init(void)
  					magic[k] = (c >= 0x20u && c < 0x7fu) ? (char)c : '.';
  				}
  			}
@@ -201,7 +177,7 @@ index c9051bd..54348d8 100644
  		return;
  	}
  	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
-@@ -3326,9 +3364,15 @@ hakios_ufs_close(void)
+@@ -3438,9 +3468,15 @@ hakios_ufs_close(void)
  {
  	uint64_t deadline;
  
@@ -218,10 +194,10 @@ index c9051bd..54348d8 100644
  	ufs_barrier();
  	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
 diff --git a/init/init.c b/init/init.c
-index e7189b4..63f85d6 100644
+index 170861f5..8394719a 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -210,13 +210,36 @@ flash_root(const char *dev)
+@@ -212,13 +212,36 @@ flash_root(const char *dev)
  	 */
  	if (stat("/flash/sbin/launchd.ios", &fw_st) == 0) {
  		printf("  sda35 iOS 26.6.2 (23G90) volume: binding LaunchDaemons/xpc and switching root\n");
@@ -265,7 +241,7 @@ index e7189b4..63f85d6 100644
  		}
  		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
  		if (!ok) {
-@@ -224,12 +247,18 @@ flash_root(const char *dev)
+@@ -226,12 +249,18 @@ flash_root(const char *dev)
  		}
  		check(ok, "sda35 Darwin volume is the root, RAM boot on /private/preboot");
  		if (ok) {
@@ -287,7 +263,7 @@ index e7189b4..63f85d6 100644
  		}
  		return;
  	}
-@@ -2264,7 +2293,8 @@ run_command(char *line)
+@@ -2272,7 +2301,8 @@ run_command(char *line)
  			}
  		}
  		if (flash_root_mode && strcmp(argv[1], "/sbin/launchd.darwin") == 0) {

@@ -1,18 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 04:16:01 +0000
-Subject: [PATCH] ufs: allow HWCG AHB gate and probe apps-smmu CB0 (read-only)
-
----
- drivers/board/ufs.c | 27 ++++++++++++++++++++++++---
- 1 file changed, 24 insertions(+), 3 deletions(-)
-
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 58c1030..75c0aeb 100644
+index e43e65ce..14a710da 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -1938,8 +1938,10 @@ ufs_probe_sm8750_readonly(void)
+@@ -2048,8 +2048,10 @@ ufs_probe_sm8750_readonly(void)
  	printf("ufs_probe: gcc phy aux=%#x tx0=%#x rx0=%#x rx1=%#x rcg axi=%#x/%#x ice=%#x/%#x uni=%#x/%#x\n",
  	    aux, tx0, rx0, rx1, r_axi, c_axi, r_ice, c_ice, r_uni, c_uni);
  
@@ -25,7 +15,7 @@ index 58c1030..75c0aeb 100644
  	} else {
  		vm_offset_t hc = ml_io_map((vm_offset_t)ufshc_phys, 0x3000u);
  		if (hc == 0) {
-@@ -1986,7 +1988,26 @@ ufs_probe_sm8750_readonly(void)
+@@ -2096,7 +2098,26 @@ ufs_probe_sm8750_readonly(void)
  				uint32_t mask = (smr >> 16) & 0x7fffu;
  				if (((sid ^ ufs_sid) & ~mask) == 0) {
  					uint32_t s2cr = rd(smmu + SMMU_S2CR(i));
@@ -53,6 +43,3 @@ index 58c1030..75c0aeb 100644
  					hits++;
  				}
  			}
--- 
-2.56.1
-
