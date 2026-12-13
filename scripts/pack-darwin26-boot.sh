@@ -37,6 +37,7 @@ IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
 CONSOLE_LOG=""
 EXEC_ENV="backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1"
+NO_BB_INJECT=0
 OUT_IMG=""
 RAMDISK_ONLY=0
 NO_SYNC=0
@@ -75,6 +76,7 @@ Options:
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
   --console-log "NAMES"  Inject libhakios-console.dylib into space-separated process names
   --exec-env "SPEC"      Override kernel exec_env= boot-arg (default: backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1)
+  --no-bb-inject         Do not inject libhakios.dylib into backboardd (matches iola1999 V57AP / superboyyy iOS 26)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
@@ -111,6 +113,7 @@ while [ $# -gt 0 ]; do
 		--root-apfs) need_val "$1" $#; ROOT_APFS="$2"; shift 2 ;;
 		--console-log) need_val "$1" $#; CONSOLE_LOG="$2"; shift 2 ;;
 		--exec-env) need_val "$1" $#; EXEC_ENV="$2"; shift 2 ;;
+		--no-bb-inject) NO_BB_INJECT=1; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -354,8 +357,13 @@ elif [ -f "$D26_DIR/mkxpc" ]; then
 else
 	printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
 fi
-cat > "$TREE/etc/inject.conf" <<'CONF'
-/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
+if [ "$NO_BB_INJECT" -eq 1 ]; then
+	LIBHAKIOS_TARGETS="containermanagerd containermanagerd_system"
+else
+	LIBHAKIOS_TARGETS="backboardd containermanagerd containermanagerd_system"
+fi
+cat > "$TREE/etc/inject.conf" <<CONF
+/hakios/lib/libhakios.dylib $LIBHAKIOS_TARGETS
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
