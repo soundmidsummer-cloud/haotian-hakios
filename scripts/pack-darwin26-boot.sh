@@ -35,6 +35,8 @@ METAL_ARG="0"
 ROOT_APFS="ufs_darwin"
 IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
+CONSOLE_LOG=""
+EXEC_ENV="backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1"
 OUT_IMG=""
 RAMDISK_ONLY=0
 NO_SYNC=0
@@ -56,7 +58,7 @@ Options:
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
   --ios-listing FILE     Optional `7z l -slt` listing of the 23G90 root filesystem: builds the real
                          data-volume skeleton with the kernel repo's mkvarskel.py (init wants >50
-                         directories; the built-in stub has 36)
+                         directories; the built-in stub has 86)
   --ios-version VER      Version written into the data volume's manifests (default: 26.6.2)
   --ios-build BUILD      Build written into those manifests (default: 23G90)
   --rc-cmd "CMD"         DEBUG: write "exec CMD" into /etc/rc instead of launchd. With
@@ -71,6 +73,8 @@ Options:
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
+  --console-log "NAMES"  Inject libhakios-console.dylib into space-separated process names
+  --exec-env "SPEC"      Override kernel exec_env= boot-arg (default: backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
@@ -105,6 +109,8 @@ while [ $# -gt 0 ]; do
 		--launchdaemons) need_val "$1" $#; LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
 		--xpc) need_val "$1" $#; XPC_DIR="$2"; shift 2 ;;
 		--root-apfs) need_val "$1" $#; ROOT_APFS="$2"; shift 2 ;;
+		--console-log) need_val "$1" $#; CONSOLE_LOG="$2"; shift 2 ;;
+		--exec-env) need_val "$1" $#; EXEC_ENV="$2"; shift 2 ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -359,6 +365,9 @@ cat > "$TREE/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
+if [ -n "$CONSOLE_LOG" ]; then
+	printf '/hakios/lib/libhakios-console.dylib %s\n' "$CONSOLE_LOG" >> "$TREE/etc/inject.conf"
+fi
 
 # --- the data volume's start: the skeleton, and the files iOS expects to find in it ---------------
 #
@@ -627,7 +636,7 @@ rm -f "$RAMDISK_OUT"
 "$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
-CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=$EXEC_ENV cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
 if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi
