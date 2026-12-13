@@ -27,6 +27,9 @@
 #include <unistd.h>
 #else
 #include "mini.h"
+#ifndef EEXIST
+#define EEXIST 17
+#endif
 #endif
 
 /* -------- simple append buffer -------- */
