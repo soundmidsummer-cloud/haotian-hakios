@@ -1032,6 +1032,53 @@ exec_launchd(char **envp)
 	printf("mkxpc: execve /sbin/launchd failed errno=%d\n", errno);
 }
 
+static int
+alias_cryptex_dir(const char *dst_dir_slash, const char *src_dir_slash)
+{
+	int dfd = open(src_dir_slash, O_RDONLY | O_DIRECTORY, 0);
+	if (dfd < 0) {
+		return 0;
+	}
+	static char dbuf[16384];
+	off_t pos = 0;
+	ssize_t n;
+	int added = 0;
+	while ((n = getdirentries(dfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+		for (ssize_t off = 0; off < n;) {
+			struct dirent *de = (struct dirent *)(dbuf + off);
+			if (de->d_reclen == 0) {
+				break;
+			}
+			off += de->d_reclen;
+			if (de->d_name[0] == '.' &&
+			    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+				continue;
+			}
+			char dst_path[512], src_path[512], rule[1024];
+			if (!path_join(dst_path, sizeof(dst_path), dst_dir_slash, de->d_name) ||
+			    !path_join(src_path, sizeof(src_path), src_dir_slash, de->d_name)) {
+				continue;
+			}
+			struct stat est;
+			if (stat(dst_path, &est) == 0) {
+				continue;
+			}
+			size_t dlen = strlen(dst_path), slen = strlen(src_path);
+			if (dlen + 1 + slen >= sizeof(rule)) {
+				continue;
+			}
+			memcpy(rule, dst_path, dlen);
+			rule[dlen] = '=';
+			memcpy(rule + dlen + 1, src_path, slen + 1);
+			if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, rule, dlen + 1 + slen) == 0) {
+				added++;
+			}
+		}
+	}
+	close(dfd);
+	return added;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1051,6 +1098,20 @@ main(int argc, char **argv, char **envp)
 		printf("mkxpc: kern.apfs_synthetic dyld alias ok\n");
 	} else {
 		printf("mkxpc: kern.apfs_synthetic dyld alias errno=%d\n", errno);
+	}
+
+	/* 1b. Expose OS/App Cryptex /usr/lib (esp. libobjc-trampolines.dylib) & Frameworks on root APFS */
+	int n_lib = alias_cryptex_dir("/usr/lib/", "/System/Cryptexes/OS/usr/lib/");
+	n_lib += alias_cryptex_dir("/usr/lib/", "/System/Cryptexes/App/usr/lib/");
+	int n_fw = alias_cryptex_dir("/System/Library/Frameworks/", "/System/Cryptexes/OS/System/Library/Frameworks/");
+	int n_pfw = alias_cryptex_dir("/System/Library/PrivateFrameworks/", "/System/Cryptexes/OS/System/Library/PrivateFrameworks/");
+	struct stat tst;
+	if (stat("/usr/lib/libobjc-trampolines.dylib", &tst) == 0) {
+		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib READY (%lld B)\n",
+		    n_lib, n_fw, n_pfw, (long long)tst.st_size);
+	} else {
+		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib MISSING (errno=%d)\n",
+		    n_lib, n_fw, n_pfw, errno);
 	}
 
 	/* 2. Allocate scratch buffers */
