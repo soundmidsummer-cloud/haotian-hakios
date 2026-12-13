@@ -381,7 +381,7 @@ mkdir -p "$TREE/var/keybags" "$TREE/var/mobile/Library/Preferences/ByHost" \
 	"$TREE/var/preferences/FeatureFlags/Domain"
 
 "$PY" - "$TREE" "$IOS_BUILD" "$IOS_VERSION" <<'MANIFESTS'
-import os, plistlib, sys
+import datetime, os, plistlib, sys
 tree, build, version = sys.argv[1], sys.argv[2], sys.argv[3]
 prefs = os.path.join(tree, 'var/mobile/Library/Preferences')
 for name in ('com.apple.imdsmsrecordstore.plist', 'ByHost/com.apple.imdsmsrecordstore..plist'):
@@ -389,6 +389,25 @@ for name in ('com.apple.imdsmsrecordstore.plist', 'ByHost/com.apple.imdsmsrecord
 		plistlib.dump({'kIMDPersistenceLastBuild': build}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.appstored.plist'), 'wb') as f:
 	plistlib.dump({'LastOSBuildVersion': build}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.migration.plist'), 'wb') as f:
+	plistlib.dump({'LastSystemVersion': build, 'DMLastMigrationResults': {'success': True, 'buildVersion': build}}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.purplebuddy.plist'), 'wb') as f:
+	plistlib.dump({'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 99,
+	               'ForceNoBuddy': True, 'SetupState': 'SetupUsingAssistant',
+	               'SetupLastExit': datetime.datetime(2026, 10, 1)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.springboard.plist'), 'wb') as f:
+	plistlib.dump({'BKNoWatchdogs': True, 'FBLaunchWatchdogScale': 20.0,
+	               'SBAutoLockTime': -1, 'SBShowBatteryPercentage': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.frontboard.plist'), 'wb') as f:
+	plistlib.dump({'FBLaunchWatchdogScale': 20.0}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.coremedia.plist'), 'wb') as f:
+	plistlib.dump({'wirelessdisplay_max_count': 0}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.keyboard.preferences.plist'), 'wb') as f:
+	plistlib.dump({'DidShowContinuousPathIntroduction': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.assistant.support.plist'), 'wb') as f:
+	plistlib.dump({'Offline Dictation Status': {}}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.VideoProcessing.plist'), 'wb') as f:
+	plistlib.dump({'threading': 'auto', 'max-threads': '7'}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist'), 'wb') as f:
 	plistlib.dump({'core_data': {'Enabled': int(version.split('.')[0]) >= 27}}, f)
 with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
@@ -493,7 +512,7 @@ d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile/Library/SpringBoard
 d	755	501	501	/private/var/mobile/Library/UserConfigurationProfiles
-l	/usr/share/zoneinfo	/private/var/db/timezone/zoneinfo
+l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
 l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
 	echo "pack-darwin26-boot.sh: note: using built-in 86-directory iOS 26 var.skel (pass --ios-listing for an IPSW-exact template)" >&2
@@ -539,6 +558,14 @@ tail.extend([
     "f\t600\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist\t/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist",
     "f\t600\t501\t501\t/private/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist\t/var/mobile/Library/Preferences/ByHost/com.apple.imdsmsrecordstore..plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.migration.plist\t/var/mobile/Library/Preferences/com.apple.migration.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist\t/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.springboard.plist\t/var/mobile/Library/Preferences/com.apple.springboard.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.frontboard.plist\t/var/mobile/Library/Preferences/com.apple.frontboard.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.coremedia.plist\t/var/mobile/Library/Preferences/com.apple.coremedia.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist\t/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
 ])
 out = ("\n".join(head + orig_lines + tail) + "\n").encode("utf-8")
