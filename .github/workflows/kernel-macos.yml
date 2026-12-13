@@ -299,7 +299,12 @@ jobs:
           cp "$KROOT/userland/userland/src"/*.c "$B26/src/"
           cp "$KROOT/userland/userland/src"/*.h "$B26/src/"
           cp -R "$KROOT/userland/userland/src/board" "$B26/src/"
-          sed -i '' -e 's/0x1c4bc8dfcUL/0x22450fdc0UL/' -e 's/0x1c4cdd3a4UL/0x224675b68UL/' "$B26/src/inject_sb.c"
+          sed -i '' \
+            -e 's/0x1c4bc8dfcUL/0x224533dc0UL/' \
+            -e 's/0x1c4cdd3a4UL/0x224699b68UL/' \
+            -e 's/0x1f0144c30UL/0x2253f2b0cUL/' \
+            -e 's/0x1f1c91480UL/0x27686bde4UL/' \
+            "$B26/src/inject_sb.c"
           (cd "$KROOT" && python3 tools/boards.py gen --out "$B26/boards")
           DYN_FLAGS=(-arch arm64e -O1 -mios-version-min=16.0 -I"$STUBS/include" -F"$STUBS/Frameworks")
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios.dylib \
