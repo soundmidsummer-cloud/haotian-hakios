@@ -20,7 +20,7 @@ index 0cb615aa..01893b57 100644
  
  ### `osfmk/ipc/ipc_policy.c`
 diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
-index ec5d2675..570165c0 100644
+index ec5d2675..3bbc7a8c 100644
 --- a/kernel/patches/0002-platform-arm64.patch
 +++ b/kernel/patches/0002-platform-arm64.patch
 @@ -2081,7 +2081,132 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
@@ -153,19 +153,15 @@ index ec5d2675..570165c0 100644
 + 			/*
 + 			 * Only copy what is displayed
 + 			 */
-+@@ -2779,6 +2823,47 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
++@@ -2779,11 +2823,59 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
   	simple_unlock(&vc_progress_lock);
   }
   
-@@ -2129,7 +2254,25 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2129,7 +2254,21 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   static void
   vc_initialize(__unused struct vc_info * vinfo_p)
   {
 -@@ -2791,8 +2832,13 @@ vc_initialize(__unused struct vc_info * vinfo_p)
-+@@ -2782,8 +2867,15 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
-+ static void
-+ vc_initialize(__unused struct vc_info * vinfo_p)
-+ {
 +-	vinfo.v_rows = vinfo.v_height / ISO_CHAR_HEIGHT;
 +-	vinfo.v_columns = vinfo.v_width / ISO_CHAR_WIDTH;
 ++	unsigned int scale = 1;
@@ -184,7 +180,7 @@ index ec5d2675..570165c0 100644
   	} else if (!vc_uiscale) {
   		vc_uiscale = 1;
   	}
-@@ -2143,7 +2286,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2143,7 +2282,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   void
   initialize_screen(PE_Video * boot_vinfo, unsigned int op)
   {
@@ -193,7 +189,7 @@ index ec5d2675..570165c0 100644
   	boolean_t graphics_now;
   	uint32_t delay;
   
-@@ -2151,7 +2294,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2151,7 +2290,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   	if (boot_vinfo) {
   		struct vc_info new_vinfo = vinfo;
   		boolean_t makeMapping = FALSE;
@@ -202,7 +198,7 @@ index ec5d2675..570165c0 100644
   #ifndef __LP64__
   			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
   #endif
-@@ -2159,7 +2302,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2159,7 +2298,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
   			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
   		}
@@ -211,7 +207,7 @@ index ec5d2675..570165c0 100644
   			gc_acquired = TRUE;
   		} else {
   			if (makeMapping) {
-@@ -2173,7 +2316,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2173,7 +2312,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   				 * Framebuffers would normally use VM_WIMG_RT, which
   				 * io_map doesn't support.  However this buffer is set up
   				 * by the bootloader and doesn't require D$ cleaning, so
@@ -220,7 +216,7 @@ index ec5d2675..570165c0 100644
   				} else {
   					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
   				}
-@@ -2183,7 +2326,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2183,7 +2322,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   			}
   			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
   		}
@@ -229,7 +225,7 @@ index ec5d2675..570165c0 100644
   			gc_ops.show_cursor  = vc_reverse_cursor;
   			gc_ops.update_color = vc_update_color;
   			gc_initialize(&vinfo);
-@@ -2191,7 +2334,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+@@ -2191,7 +2330,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
   		}
   	}
   
