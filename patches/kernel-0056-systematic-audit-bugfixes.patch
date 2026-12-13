@@ -155,10 +155,26 @@ index cdb1ffaf..d237cfc8 100644
  
  bool
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 2ca74155..27fdf393 100644
+index 2ca74155..6204ca0d 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
-@@ -2603,7 +2603,19 @@ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32
+@@ -545,6 +545,15 @@ adreno8_pt_map_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint32_t iova,
+ 	return adreno8_pt_map_range_attr(pool, l0, iova, va, size, SMMU_PTE_PAGE);
+ }
+ 
++static void
++adreno8_pt_unmap_range(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova, uint32_t size)
++{
++	for (uint32_t off = 0; off < size; off += SMMU_GRANULE) {
++		adreno8_pt_unmap_one(pool, l0, iova + off);
++	}
++	adreno8_pt_commit(pool);
++}
++
+ static void
+ adreno8_step1_look(void)
+ {
+@@ -2603,7 +2612,19 @@ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32
  	}
  	struct adreno8_hwctx *s = &g_a8.hwctx[slot];
  	adreno8_gpu_times_add();
@@ -179,7 +195,7 @@ index 2ca74155..27fdf393 100644
  
  	/* Bound outstanding submissions per slot to ADRENO8_HWCTX_DEPTH. */
  	if (s->last >= ADRENO8_HWCTX_DEPTH) {
-@@ -2684,6 +2696,12 @@ adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t
+@@ -2684,6 +2705,12 @@ adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t
  	return adreno8_gpu_submit(addresses, words, count);
  }
  
@@ -192,7 +208,7 @@ index 2ca74155..27fdf393 100644
  uint32_t
  adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
  {
-@@ -2695,6 +2713,10 @@ adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+@@ -2695,6 +2722,10 @@ adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
  	if (g_a8.hwsched) {
  		return adreno8_hwctx_submit_slot(0u, addresses, words, count);
  	}
@@ -203,7 +219,7 @@ index 2ca74155..27fdf393 100644
  	if (count > ADRENO8_RING_WORDS / 4u) {
  		return 0u;
  	}
-@@ -2768,7 +2790,7 @@ adreno8_gpu_ib(uint64_t ib[2])
+@@ -2768,7 +2799,7 @@ adreno8_gpu_ib(uint64_t ib[2])
  {
  	ib[0] = 0ULL;
  	ib[1] = 0ULL;
@@ -212,7 +228,7 @@ index 2ca74155..27fdf393 100644
  		return;
  	}
  	if (adreno8_gpu_aperture(g_a8.gpu, A8_PIPE_BR)) {
-@@ -2791,13 +2813,15 @@ adreno8_gpu_report(const char *why)
+@@ -2791,13 +2822,15 @@ adreno8_gpu_report(const char *why)
  		printf("adreno8: gpu: %s: GPU not active\n", why);
  		return;
  	}
@@ -232,7 +248,7 @@ index 2ca74155..27fdf393 100644
  		    rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY), cb0_fsr, cb3_fsr);
  		for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
  			struct adreno8_hwctx *s = &g_a8.hwctx[i];
-@@ -2814,14 +2838,14 @@ adreno8_gpu_report(const char *why)
+@@ -2814,14 +2847,14 @@ adreno8_gpu_report(const char *why)
  		uint32_t done_br = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_FENCE_AT);
  		uint32_t done_bv = *(volatile uint32_t *)(g_a8.scratch_va + ADRENO8_BV_FENCE_AT);
  
@@ -254,7 +270,7 @@ index 2ca74155..27fdf393 100644
  		    cb0_fsr);
  	}
  	if (cb0_fsr & SMMU_FSR_ALL) {
-@@ -2832,7 +2856,7 @@ adreno8_gpu_report(const char *why)
+@@ -2832,7 +2865,7 @@ adreno8_gpu_report(const char *why)
  		    rd(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSYNR0 + 4u));
  		wr(g_a8.smmu + g_a8.cb0_off + SMMU_CB_FSR, SMMU_FSR_ALL);
  	}
@@ -263,7 +279,7 @@ index 2ca74155..27fdf393 100644
  		printf("adreno8: gpu:   BR hw_fault=%#x int=%#x pipe=%#x sqe=%#x prot=%#x ib1=%#x:%08x(%u)\n",
  		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_HW_FAULT_STATUS_PIPE),
  		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_INT_STATUS_PIPE),
-@@ -2885,6 +2909,13 @@ adreno8_gpu_stop(void)
+@@ -2885,6 +2918,13 @@ adreno8_gpu_stop(void)
  	    waited < 5000u ? "idle" : "still busy", waited * 100u);
  }
  
@@ -277,7 +293,7 @@ index 2ca74155..27fdf393 100644
  static void
  adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
      const struct adreno8_hfi_ctx *hfi, uint32_t page_sz, uint32_t pages, uint32_t steps)
-@@ -3408,7 +3439,8 @@ adreno8_hwsched_alloc_secure_cb3(struct adreno8_hwsched_mem_ctx *mc, uint32_t ma
+@@ -3408,7 +3448,8 @@ adreno8_hwsched_alloc_secure_cb3(struct adreno8_hwsched_mem_ctx *mc, uint32_t ma
  		}
  	}
  	uint32_t iova = (mc->sec_next + align - 1u) & ~(align - 1u);
@@ -287,7 +303,7 @@ index 2ca74155..27fdf393 100644
  		printf("adreno8: step 14: CB3 IOVA out of range (iova=%#x sz=%#x)\n", iova, mapped_sz);
  		return false;
  	}
-@@ -3423,6 +3455,7 @@ adreno8_hwsched_alloc_secure_cb3(struct adreno8_hwsched_mem_ctx *mc, uint32_t ma
+@@ -3423,6 +3464,7 @@ adreno8_hwsched_alloc_secure_cb3(struct adreno8_hwsched_mem_ctx *mc, uint32_t ma
  	if (!adreno8_pt_map_range_attr(mc->sec_pt, mc->sec_l0, iova, va, mapped_sz, adreno8_gpu_pte_attr(gpu_prot))) {
  		printf("adreno8: step 14: CB3 pt_map failed (iova=%#x sz=%#x pt=%u/%u)\n",
  		    iova, mapped_sz, mc->sec_pt->count, mc->sec_pt->cap);
@@ -295,7 +311,7 @@ index 2ca74155..27fdf393 100644
  		return false;
  	}
  	for (unsigned i = 0; i < mc->sec_pt->count; i++) {
-@@ -3538,19 +3571,19 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
+@@ -3538,19 +3580,19 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
  	}
  	if (gpu_prot != 0) {
  		gpu_va = (mc->gpu_next + align - 1u) & ~(align - 1u);
@@ -318,7 +334,7 @@ index 2ca74155..27fdf393 100644
  				return false;
  			}
  		}
-@@ -3559,22 +3592,41 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
+@@ -3559,22 +3601,41 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
  		return false;
  	}
  	adreno8_flush_mem(va, alloc_sz);
@@ -361,7 +377,7 @@ index 2ca74155..27fdf393 100644
  			return false;
  		}
  		if (gmu_cacheable) {
-@@ -3583,6 +3635,9 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
+@@ -3583,6 +3644,9 @@ adreno8_hwsched_alloc_buf(struct adreno8_hwsched_mem_ctx *mc, uint32_t raw_size,
  			mc->gmu_uncached_next = gmu_va + mapped_sz;
  		}
  	}
