@@ -1,0 +1,19 @@
+diff --git a/init/init.c b/init/init.c
+index f4fa128..d81ca1e 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -317,6 +317,14 @@ flash_root(const char *dev)
+ 			check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 			    "our audio HAL on the system image");
+ 		}
++		if (stat(in_image("/lib/HakiosMetal.bundle"), &fw_st) == 0) {
++			check((stat("/flash/System/Library/Extensions", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions")) &&
++			    (stat("/flash/System/Library/Extensions/HakiosMetal.bundle", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions/HakiosMetal.bundle")) &&
++			    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
++			    "HakiosMetal.bundle on the system image");
++		}
+ 		if (stat(in_image("/fw"), &fw_st) == 0) {
+ 			check((stat("/flash/fw", &fw_st) == 0 || synthetic_dir("/flash/fw")) &&
+ 			    bind_dir(in_image("/fw"), "/flash/fw"), "our firmware on /fw");
