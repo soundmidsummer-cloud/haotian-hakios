@@ -216,6 +216,16 @@ export NMB_FC_AIR="$B_BR/function_constant.air"
 export IPHONEOS_DEPLOYMENT_TARGET="$IOS_VER"
 export MACOSX_DEPLOYMENT_TARGET="14.0"
 
+RUST_TARGET="$B_BR/arm64e-apple-ios-pauth.json"
+rustc +nightly -Z unstable-options --print target-spec-json --target arm64e-apple-ios | python3 - "$RUST_TARGET" <<'PY'
+import json, pathlib, sys
+d = json.load(sys.stdin)
+d["abi"] = "pauthtest"
+d["llvm-abiname"] = "pauthtest"
+d.pop("is-builtin", None)
+pathlib.Path(sys.argv[1]).write_text(json.dumps(d, indent=1) + "\n")
+PY
+
 PAUTHTEST_SYSROOT="$SDK" \
 CC_arm64e_apple_ios_pauth="$CC" \
 CFLAGS_arm64e_apple_ios_pauth="-target arm64e-apple-ios${IOS_VER} -isysroot $SDK" \
