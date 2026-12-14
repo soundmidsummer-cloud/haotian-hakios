@@ -33,11 +33,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install build tools (meson, ninja, bison, flex, glslang, spirv-tools, llvm, mako, pyyaml)
+      - name: Install build tools (meson, ninja, bison, flex, glslang, spirv-tools, llvm, Python venv)
         run: |
           set -euo pipefail
-          brew install meson ninja bison flex glslang spirv-tools llvm
-          python3 -m pip install --break-system-packages mako pyyaml || pip3 install --user mako pyyaml
+          brew install ninja bison flex glslang spirv-tools llvm
+          python3 -m venv "$HOME/gpu2-venv"
+          "$HOME/gpu2-venv/bin/pip" install --upgrade pip meson mako pyyaml packaging
+          echo "$HOME/gpu2-venv/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust nightly with rust-src (arm64e PAC -Zpointer-authentication)
         run: |
