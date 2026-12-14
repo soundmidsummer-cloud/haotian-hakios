@@ -1,0 +1,176 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 6204ca0d..50b4df8c 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -195,7 +195,7 @@ extern uint32_t gpu_va;
+ #define GMU_MAX_BLOCKS          16u
+ #define GMU_MAX_PT_PAGES        128u
+ #define SEC_MAX_PT_PAGES        128u
+-#define GPU_MAX_PT_PAGES        1024u
++#define GPU_MAX_PT_PAGES        2048u
+ 
+ #define HFI_QUEUE_DWORDS        1024u
+ #define HFI_MAX_DWORDS          255u
+@@ -2340,6 +2340,8 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x09: /* FAULTS */
+ 	case 0x0a: /* SUSPENDS */
+ 	case 0x11: /* RAYTRACING */
++	case 0x15: /* HAS_PRR */
++	case 0x17: /* AQE */
+ 		*value = 0ULL;
+ 		return true;
+ 	case 0x02: /* GMEM_SIZE */
+@@ -2359,9 +2361,6 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		return true;
+ 	case 0x0e: /* VA_START */
+ 	case 0x0f: /* VA_SIZE */
+-		if (gpu_va == 0) {
+-			return false;
+-		}
+ 		*value = (which == 0x0e) ? ADRENO8_VA_START :
+ 		    (g_a8.hwsched ? ADRENO8_VA_SIZE_HWSCHED : ADRENO8_VA_SIZE);
+ 		return true;
+@@ -2700,7 +2699,22 @@ adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t
+ 	}
+ 	if (g_a8.hwsched) {
+ 		uint32_t slot = (prio == 0u || g_a8.hwctx_count < 2u) ? 0u : 1u;
+-		return adreno8_hwctx_submit_slot(slot, addresses, words, count);
++		if (count <= ADRENO8_HWCTX_MAX_IBS) {
++			return adreno8_hwctx_submit_slot(slot, addresses, words, count);
++		}
++		/* HFI message length is 8-bit dwords (<= 255), so >64 IBs are split sequentially on the same FIFO slot. */
++		uint32_t last_fence = 0u;
++		for (uint32_t off = 0; off < count; off += ADRENO8_HWCTX_MAX_IBS) {
++			uint32_t chunk = count - off;
++			if (chunk > ADRENO8_HWCTX_MAX_IBS) {
++				chunk = ADRENO8_HWCTX_MAX_IBS;
++			}
++			last_fence = adreno8_hwctx_submit_slot(slot, addresses + off, words + off, chunk);
++			if (last_fence == 0u) {
++				return 0u;
++			}
++		}
++		return last_fence;
+ 	}
+ 	return adreno8_gpu_submit(addresses, words, count);
+ }
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 2d8e7656..3b0f550d 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -98,7 +98,6 @@ hakios_drivers_init(void)
+ 	if (CONFIG_VIRTIO_INPUT) {
+ 		hakios_virtio_input_init();  /* boot-arg virtio_input=1: QEMU's pointer and keyboard */
+ 	}
+-	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
+ 	if (CONFIG_PROFILER) {
+ 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */
+ 	}
+@@ -121,6 +120,7 @@ hakios_drivers_init(void)
+ 	if (CONFIG_ADRENO_A8XX) {
+ 		hakios_adreno8_init(); /* boot-arg adreno8=N: Adreno 8xx GPU */
+ 	}
++	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
+ 	hakios_cs35l43_init(); /* boot-arg cs35l43=N: Cirrus CS35L43/CS40L26 I2C probe */
+ 	if (CONFIG_BACKLIGHT) {
+ 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
+diff --git a/drivers/board/synaptics.c b/drivers/board/synaptics.c
+index 614bc137..457a7d30 100644
+--- a/drivers/board/synaptics.c
++++ b/drivers/board/synaptics.c
+@@ -960,7 +960,23 @@ syna_thread(void *arg __unused, wait_result_t w __unused)
+ 		thread_terminate(current_thread());
+ 		return;
+ 	}
+-	if (!tlmm || !gcc || !se || !rsc || !cmd_db || !syna_bring_up()) {
++	bool ready = false;
++	if (tlmm && gcc && se && rsc && cmd_db) {
++		unsigned max_attempts = stop_after_step == 0 ? 3u : 1u;
++		for (unsigned attempt = 1; attempt <= max_attempts && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); attempt++) {
++			if (syna_bring_up()) {
++				ready = true;
++				break;
++			}
++			if (attempt < max_attempts) {
++				printf("synaptics: bring-up attempt %u/%u failed; power-cycling and retrying\n",
++				    attempt, max_attempts);
++				syna_power_off();
++				syna_sleep_ms(150);
++			}
++		}
++	}
++	if (!ready) {
+ 		if (stop_after_step == 0 || stop_after_step > 4) {
+ 			printf("synaptics: touchscreen unavailable\n");
+ 		}
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 9fe8ea62..f108e87f 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -3344,10 +3344,12 @@ publishDisplayNode(void)
+  * resolve via /hakios/lib/HakiosMetal.bundle -> ArcturusEngine.bundle and instantiate ArcturusDevice. */
+ #define kAcceleratorPluginName         "HakiosMetal"
+ #define kAcceleratorPluginClassName    "ArcturusDevice"
++#define kNativeAdrenoPluginClassName   "NativeAdrenoMetalDevice"
+ #define kAnnibalePluginName            "AnnibaleMetal"
+ #define kAnnibalePluginClassName       "AnnibaleMetalDevice"
+ 
+ static uint32_t gAcceleratorMetalMode;          /* boot-arg metal=1 (HakiosMetal), metal=2 (AnnibaleMetal) */
++static bool gAcceleratorAdreno8;                /* boot-arg adreno8>=13: Adreno 830 NativeMetal/Turnip */
+ static bool gAcceleratorTakesProperties;        /* boot-arg metal!=0 */
+ 
+ static const char *
+@@ -3359,7 +3361,10 @@ acceleratorPluginName(void)
+ static const char *
+ acceleratorPluginClassName(void)
+ {
+-	return gAcceleratorMetalMode == 2u ? kAnnibalePluginClassName : kAcceleratorPluginClassName;
++	if (gAcceleratorMetalMode == 2u) {
++		return kAnnibalePluginClassName;
++	}
++	return gAcceleratorAdreno8 ? kNativeAdrenoPluginClassName : kAcceleratorPluginClassName;
+ }
+ 
+ class IOAcceleratorES : public IOService
+@@ -3487,7 +3492,9 @@ publishAccelerator(IOService * provider)
+ 	bool hasMetal = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+ 	bool hasArcturus = !hasMetal && PE_parse_boot_argn("arcturus", &metal, sizeof(metal)) && metal != 0;
+ 
++	uint32_t a8_steps = 0;
+ 	gAcceleratorMetalMode = 0;
++	gAcceleratorAdreno8 = PE_parse_boot_argn("adreno8", &a8_steps, sizeof(a8_steps)) && a8_steps >= 13u;
+ 	gAcceleratorTakesProperties = hasMetal || hasArcturus;
+ 	if (gAcceleratorTakesProperties) {
+ 		gAcceleratorMetalMode = hasArcturus ? 1u : metal;
+diff --git a/init/init.c b/init/init.c
+index 0aa3ee45..f4fa128c 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -254,6 +254,13 @@ flash_root(const char *dev)
+ 			check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 			    "our audio HAL on sda35");
+ 		}
++		if (stat(in_image("/lib/HakiosMetal.bundle"), &fw_st) == 0 &&
++		    stat("/flash/System/Library/Extensions", &fw_st) == 0) {
++			check((stat("/flash/System/Library/Extensions/HakiosMetal.bundle", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions/HakiosMetal.bundle")) &&
++			    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
++			    "HakiosMetal.bundle on sda35 /System/Library/Extensions");
++		}
+ 		if (stat(in_image("/fw"), &fw_st) == 0) {
+ 			check((stat("/flash/fw", &fw_st) == 0 || synthetic_dir("/flash/fw")) &&
+ 			    bind_dir(in_image("/fw"), "/flash/fw"), "our firmware on /fw");
+@@ -344,6 +351,13 @@ flash_root(const char *dev)
+ 	    bind_dir(in_image("/xpc"), "/flash/System/Library/xpc"), "our launchd jobs, not Darwin's");
+ 	check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 	    "our audio device, not Apple's plug-ins");
++	if (stat(in_image("/lib/HakiosMetal.bundle"), &fw_st) == 0 &&
++	    stat("/flash/System/Library/Extensions", &fw_st) == 0) {
++		check((stat("/flash/System/Library/Extensions/HakiosMetal.bundle", &fw_st) == 0 ||
++		    synthetic_dir("/flash/System/Library/Extensions/HakiosMetal.bundle")) &&
++		    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
++		    "HakiosMetal.bundle on /System/Library/Extensions");
++	}
+ 	if (stat("/fw", &fw_st) == 0) {
+ 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
+ 		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");

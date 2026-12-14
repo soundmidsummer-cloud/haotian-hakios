@@ -54,6 +54,8 @@ Options:
   --fw-dir DIR           Directory with phone firmware (gen80000_zap.mbn, gmu, sqe, aqe, ...)
   --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
                          2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
+  --gpu2-dir DIR         Directory containing arm64e HakiosMetal.bundle (+ optional NativeAdrenoMetal.clients)
+  --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients (e.g. "backboardd" or "*")
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
   --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -92,6 +94,9 @@ need_val() {
 	fi
 }
 
+GPU2_DIR=""
+METAL_CLIENTS=""
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--artifact-dir) need_val "$1" $#; ARTIFACT_DIR="$2"; shift 2 ;;
@@ -99,6 +104,8 @@ while [ $# -gt 0 ]; do
 		--branch) need_val "$1" $#; BRANCH="$2"; shift 2 ;;
 		--fw-dir) need_val "$1" $#; FW_DIR="$2"; shift 2 ;;
 		--metal) need_val "$1" $#; METAL_ARG="$2"; shift 2 ;;
+		--gpu2-dir) need_val "$1" $#; GPU2_DIR="$2"; shift 2 ;;
+		--metal-clients) need_val "$1" $#; METAL_CLIENTS="$2"; shift 2 ;;
 		--air-dylib) need_val "$1" $#; AIR_DYLIB="$2"; shift 2 ;;
 		--var-skel) need_val "$1" $#; VAR_SKEL="$2"; shift 2 ;;
 		--ios-listing) need_val "$1" $#; IOS_LISTING="$2"; shift 2 ;;
@@ -325,6 +332,18 @@ for dylib in "$D26_DIR"/*.dylib; do
 done
 if [ -n "$AIR_DYLIB" ]; then
 	cp "$AIR_DYLIB" "$TREE/lib/libannibaleair.dylib"
+fi
+if [ -n "$GPU2_DIR" ]; then
+	[ -d "$GPU2_DIR/HakiosMetal.bundle" ] || { echo "pack-darwin26-boot.sh: missing $GPU2_DIR/HakiosMetal.bundle" >&2; exit 2; }
+	mkdir -p "$TREE/lib/HakiosMetal.bundle"
+	cp -R "$GPU2_DIR/HakiosMetal.bundle"/. "$TREE/lib/HakiosMetal.bundle/"
+	if [ -n "$METAL_CLIENTS" ]; then
+		printf '%s\n' "$METAL_CLIENTS" | tr ',' '\n' > "$TREE/lib/NativeAdrenoMetal.clients"
+	elif [ -f "$GPU2_DIR/NativeAdrenoMetal.clients" ]; then
+		cp "$GPU2_DIR/NativeAdrenoMetal.clients" "$TREE/lib/NativeAdrenoMetal.clients"
+	else
+		printf '*\n' > "$TREE/lib/NativeAdrenoMetal.clients"
+	fi
 fi
 
 cp "$D26_DIR/HakiosAudio" "$TREE/lib/HakiosAudio.driver/HakiosAudio"
@@ -643,6 +662,7 @@ for cur, dirs, files in os.walk(tree):
             or rel.startswith("bin/")
             or rel.endswith(".dylib")
             or rel == "lib/HakiosAudio.driver/HakiosAudio"
+            or rel == "lib/HakiosMetal.bundle/HakiosMetal"
         )
         mode = "0100755" if is_exec else "0100644"
         lines.append(f"{mode}\t0\t0\t{rel}")
