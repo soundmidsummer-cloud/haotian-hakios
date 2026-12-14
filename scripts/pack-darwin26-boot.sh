@@ -359,11 +359,12 @@ else
 fi
 if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# Darwin 26: libhakios26.dylib provides 24 MiB pthread stacks (metal=0 software CA),
-	# async libEDR server (prevents 40s/frame deadlock), virtual HID touch/buttons, and PosterBoard RAM-var fixes.
+	# async libEDR server (prevents 40s/frame deadlock), virtual HID touch/buttons,
+	# 23G90 activation/setup/Siri-orb/CASecureIndicatorLayer/crash-watch fixes, and PosterBoard RAM-var fixes.
+	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
-/hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
@@ -493,6 +494,7 @@ d	755	0	0	/private/var/db/com.apple.xpc.launchd
 d	755	0	0	/private/var/db/lockdown
 d	755	0	0	/private/var/db/MobileIdentityData
 d	755	0	0	/private/var/db/ManagedConfiguration
+d	755	0	0	/private/var/db/eligibilityd
 d	755	0	0	/private/var/db/timezone
 d	755	272	272	/private/var/db/uuidtext
 d	755	272	272	/private/var/db/diagnostics
@@ -664,7 +666,10 @@ rm -f "$RAMDISK_OUT"
 "$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
-CMDLINE="-v console_screen=1 console_scale=2 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=$EXEC_ENV cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+CMDLINE="-v console_screen=1 console_scale=2 crash_console=1 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=$EXEC_ENV cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+if [ "$METAL_MODE" -eq 0 ]; then
+	CMDLINE="$CMDLINE siri_orb=0"
+fi
 if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi

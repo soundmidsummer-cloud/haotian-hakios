@@ -1,0 +1,494 @@
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 78aaff57..8baebfa4 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -1020,8 +1020,24 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
+ 
+ #define HK_USER_ADDR(a) ((a) & 0x0000007fffffffffULL)  /* without the pointer's signature */
+ 
++void hk_crash_log_line(const char *line);
+ void hk_crash_report(const char *name, int pid, int sig);
+ 
++void
++hk_crash_log_line(const char *line)
++{
++	static int mirror = -1;
++
++	loader_log_line(line);
++	if (mirror < 0) {
++		uint32_t v = 0;
++		mirror = PE_parse_boot_argn("crash_console", &v, sizeof(v)) && v != 0 ? 1 : 0;
++	}
++	if (mirror != 0) {
++		printf("%s", line);
++	}
++}
++
+ void
+ hk_crash_report(const char *name, int pid, int sig)
+ {
+@@ -1038,18 +1054,18 @@ hk_crash_report(const char *name, int pid, int sig)
+ 	    name, pid, sig, HK_USER_ADDR(get_saved_state_pc(ss)), HK_USER_ADDR(get_saved_state_lr(ss)),
+ 	    get_saved_state_sp(ss), get_saved_state_far(ss), (unsigned long long)get_saved_state_esr(ss),
+ 	    (unsigned long long)task->task_shared_region_slide);
+-	loader_log_line(line);
++	hk_crash_log_line(line);
+ 	snprintf(line, sizeof(line), "hakios:   x0 %llx x1 %llx x2 %llx x3 %llx x8 %llx x16 %llx\n",
+ 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
+ 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
+-	loader_log_line(line);
++	hk_crash_log_line(line);
+ 	fp = get_saved_state_fp(ss);
+ 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
+ 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+ 			break;
+ 		}
+ 		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
+-		loader_log_line(line);
++		hk_crash_log_line(line);
+ 		if (frame[0] <= fp) {
+ 			break;
+ 		}
+@@ -1082,7 +1098,7 @@ hk_crash_report(const char *name, int pid, int sig)
+ 					continue;
+ 				}
+ 				snprintf(line, sizeof(line), "hakios:   frame image %llx %s\n", info[0], path);
+-				loader_log_line(line);
++				hk_crash_log_line(line);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 96fa390f..9fe8ea62 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -2526,7 +2526,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 	}
+ 	fLastFrame = began;
+-	report = fSwapsShown < 8;
++	report = fSwapsShown < 8 ||
++	    (gKeepConsole != 0 && (fSwapsShown == 10 || fSwapsShown == 20 || fSwapsShown == 50 || (fSwapsShown % 100) == 0));
+ 	if (report) {
+ 		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+diff --git a/kernel/patches/0006-bsd-process.patch b/kernel/patches/0006-bsd-process.patch
+index a8e1ba4a..40ab43aa 100644
+--- a/kernel/patches/0006-bsd-process.patch
++++ b/kernel/patches/0006-bsd-process.patch
+@@ -1495,14 +1495,14 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+  
+ +	/* hakios: who is killed, by whom and why: a SIGKILL otherwise leaves no word ("exec: " is kept) */
+ +	if (signum == SIGKILL && p != PROC_NULL) {
+-+		extern void loader_log_line(const char *line);
+++		extern void hk_crash_log_line(const char *line);
+ +		char line[200];
+ +		proc_t self = current_proc();
+ +
+ +		snprintf(line, sizeof(line), "exec: SIGKILL to %s[%d] from %s[%d], reason namespace %u code %#llx\n",
+ +		    proc_best_name(p), proc_getpid(p), self ? proc_best_name(self) : "?", self ? proc_getpid(self) : -1,
+ +		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? signal_reason->osr_code : 0ull);
+-+		loader_log_line(line);
+++		hk_crash_log_line(line);
+ +	}
+ +
+  	if ((u_int)signum >= NSIG || signum == 0) {
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 3a1cc8dd..2b51caea 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -18,8 +18,10 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <mach/mach_time.h>
++#include <mach-o/dyld.h>
+ #include <objc/runtime.h>
+ #include <objc/message.h>
++#include <objc/objc-exception.h>
+ #include <notify.h>
+ #include <os/lock.h>
+ #include <pthread.h>
+@@ -937,12 +939,43 @@ caenv_from_bootargs(void)
+  * "log out"). Swizzled by selector name only, so nothing here depends on a build of Darwin. (src/inject_sb.c
+  * does the same for Darwin 16.5, by hard-coded address.)
+  */
++static bool
++boot_arg_is_set(const char *word)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	size_t wlen = strlen(word);
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
++		return false;
++	}
++	for (const char *at = strstr(args, word); at != NULL; at = strstr(at + 1, word)) {
++		if ((at == args || at[-1] == ' ') && (at[wlen] == ' ' || at[wlen] == '\0')) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static BOOL
+ sb_is_activated(__unused id self, __unused SEL sel)
+ {
+ 	return YES;
+ }
+ 
++/* Darwin 26 (23G90) SBLockdownManager uses -_setupActivationState (int at +8, 2 = activated). */
++static void
++sb_setup_activation_state(id self, __unused SEL sel)
++{
++	static unsigned calls;
++	int activated = 2;
++
++	memcpy((char *)self + 8, &activated, sizeof(activated));
++	if (++calls <= 2) {
++		say("hakios: SpringBoard: _setupActivationState forced activated=2 (call %u)\n", calls);
++	}
++}
++
+ static void (*orig_set_setup_required_reason)(id, SEL, long);
+ 
+ static void
+@@ -974,6 +1007,110 @@ swizzle(const char *class_name, const char *selector, IMP replacement, IMP *orig
+ 	return 1;
+ }
+ 
++/*
++ * Exclave devices (e.g. V57AP / iPhone18,3) without /private/preboot/Cryptexes/ExclaveOS raise
++ * CASecureIndicatorLayerInvalidName from -[CASecureIndicatorLayer setPrivacyIndicatorType:] even
++ * when CA_DISABLE_SECURE_INDICATOR=1 is set in the environment (Documentation/darwin26-boot.md).
++ */
++static void (*orig_sil_set_privacy_type)(id, SEL, id);
++static void (*orig_sil_set_indicator_name)(id, SEL, id);
++static int sil_guarded;
++
++static void
++sil_blocked_privacy_type(__unused id self, __unused SEL sel, id type)
++{
++	static unsigned said;
++
++	if (said++ < 4) {
++		const char *s = (type != nil && class_respondsToSelector(object_getClass(type), sel_registerName("UTF8String"))) ?
++		    ((const char *(*)(id, SEL))objc_msgSend)(type, sel_registerName("UTF8String")) : "?";
++		say("hakios: %s: CASecureIndicatorLayer setPrivacyIndicatorType:%s blocked (no ExclaveOS)\n",
++		    getprogname(), s != NULL ? s : "?");
++	}
++}
++
++static void
++sil_blocked_indicator_name(__unused id self, __unused SEL sel, id name)
++{
++	static unsigned said;
++
++	if (said++ < 4) {
++		const char *s = (name != nil && class_respondsToSelector(object_getClass(name), sel_registerName("UTF8String"))) ?
++		    ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String")) : "?";
++		say("hakios: %s: CASecureIndicatorLayer setIndicatorName:%s blocked (no ExclaveOS)\n",
++		    getprogname(), s != NULL ? s : "?");
++	}
++}
++
++static void
++guard_secure_indicator(void)
++{
++	Class cls;
++
++	if (sil_guarded || boot_arg_is_set("secure_indicator=1")) {
++		return;
++	}
++	cls = objc_getClass("CASecureIndicatorLayer");
++	if (cls == Nil) {
++		return;
++	}
++	sil_guarded = 1;
++	int h1 = 0, h2 = 0;
++	Method m1 = class_getInstanceMethod(cls, sel_registerName("setPrivacyIndicatorType:"));
++	if (m1 != NULL) {
++		orig_sil_set_privacy_type = (void (*)(id, SEL, id))method_getImplementation(m1);
++		method_setImplementation(m1, (IMP)sil_blocked_privacy_type);
++		h1 = 1;
++	}
++	Method m2 = class_getInstanceMethod(cls, sel_registerName("setIndicatorName:"));
++	if (m2 != NULL) {
++		orig_sil_set_indicator_name = (void (*)(id, SEL, id))method_getImplementation(m2);
++		method_setImplementation(m2, (IMP)sil_blocked_indicator_name);
++		h2 = 1;
++	}
++	say("hakios: %s: CASecureIndicatorLayer guard installed (privacyType=%d indicatorName=%d)\n",
++	    getprogname(), h1, h2);
++}
++
++/*
++ * Siri's orb shader prewarm aborts in SUICOrbView (_MTLReportFailure) whenever Metal is disabled
++ * (MTLCreateSystemDefaultDevice() == nil) or siri_orb=0 is passed. Hooked by selector name when
++ * SiriUIActivation loads so no shared-cache address is hard-coded.
++ */
++static void (*orig_siri_prewarm)(id, SEL);
++static bool siri_orb_watched;
++
++static void
++sb_prewarm_orb_view_shaders(id self, SEL sel)
++{
++	id (*create_dev)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	id device = create_dev != NULL ? create_dev() : nil;
++	bool force_on = boot_arg_is_set("siri_orb=1");
++	bool skip = !force_on && (boot_arg_is_set("siri_orb=0") || device == nil);
++
++	say("hakios: SpringBoard: Siri prewarmOrbViewShaders (Metal=%s): %s\n",
++	    device != nil ? object_getClassName(device) : "nil", skip ? "skipped" : "running");
++	if (skip || orig_siri_prewarm == NULL) {
++		return;
++	}
++	orig_siri_prewarm(self, sel);
++}
++
++static void
++sb_image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
++{
++	if (!sil_guarded && objc_getClass("CASecureIndicatorLayer") != Nil) {
++		guard_secure_indicator();
++	}
++	if (!siri_orb_watched && objc_getClass("SiriPresentationViewController") != Nil) {
++		siri_orb_watched = true;
++		if (swizzle("SiriPresentationViewController", "prewarmOrbViewShaders",
++		    (IMP)sb_prewarm_orb_view_shaders, (IMP *)&orig_siri_prewarm)) {
++			say("hakios: SpringBoard: Siri prewarmOrbViewShaders watched (selector)\n");
++		}
++	}
++}
++
+ /*
+  * The wallpaper. Darwin 26's wallpaper is a "poster" of PosterBoard's, and the first ones are made when the setup
+  * assistant finishes -- which never runs here (refused above). PosterBoard itself will not make a default one on an
+@@ -1037,26 +1174,113 @@ sb_wake_posterboard(void *context)
+ }
+ 
+ static void
+-springboard_fixes(void)
++sb_plain_vibrancy(void *context)
+ {
+-	{
+-		char args[1024] = { 0 };
+-		size_t size = sizeof(args) - 1;
++	(void)context;
++	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
++	say("hakios: SpringBoard: metal=0 plain vibrancy enabled (white lock screen clock)\n");
++}
++
++static int sb_autounlock_done;
++
++static void
++sb_heartbeat(void *context)
++{
++	unsigned tick = (unsigned)(uintptr_t)context;
++	int locked = -1, cover = -1, appear = -1, shell_state = -1;
++	long win_count = -1;
++	Class lsm_cls = objc_getClass("SBLockScreenManager");
++	id lsm = nil;
++
++	if (lsm_cls != Nil) {
++		SEL sh = sel_registerName("sharedInstanceIfExists");
++		if (class_getClassMethod(lsm_cls, sh) != NULL) {
++			lsm = ((id (*)(Class, SEL))objc_msgSend)(lsm_cls, sh);
++		}
++		if (lsm != nil && class_respondsToSelector(object_getClass(lsm), sel_registerName("isUILocked"))) {
++			locked = ((BOOL (*)(id, SEL))objc_msgSend)(lsm, sel_registerName("isUILocked")) ? 1 : 0;
++		}
++	}
++	Class cspm_cls = objc_getClass("SBCoverSheetPresentationManager");
++	if (cspm_cls != Nil && class_getClassMethod(cspm_cls, sel_registerName("sharedInstanceIfExists")) != NULL) {
++		id cspm = ((id (*)(Class, SEL))objc_msgSend)(cspm_cls, sel_registerName("sharedInstanceIfExists"));
++		if (cspm != nil) {
++			if (class_respondsToSelector(object_getClass(cspm), sel_registerName("isPresented"))) {
++				cover = ((BOOL (*)(id, SEL))objc_msgSend)(cspm, sel_registerName("isPresented")) ? 1 : 0;
++			}
++			SEL sl_sel = sel_registerName("coverSheetSlidingViewControllerIfLoaded");
++			if (class_respondsToSelector(object_getClass(cspm), sl_sel)) {
++				id sliding = ((id (*)(id, SEL))objc_msgSend)(cspm, sl_sel);
++				if (sliding != nil && class_respondsToSelector(object_getClass(sliding), sel_registerName("_appearState"))) {
++					appear = ((int32_t (*)(id, SEL))objc_msgSend)(sliding, sel_registerName("_appearState"));
++				}
++			}
++		}
++	}
++	Class app_cls = objc_getClass("UIApplication");
++	if (app_cls != Nil && class_getClassMethod(app_cls, sel_registerName("sharedApplication")) != NULL) {
++		id app = ((id (*)(Class, SEL))objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
++		if (app != nil && class_respondsToSelector(object_getClass(app), sel_registerName("windows"))) {
++			id wins = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
++			if (wins != nil && class_respondsToSelector(object_getClass(wins), sel_registerName("count"))) {
++				win_count = (long)((unsigned long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
++			}
++		}
++	}
++	Class sh_cls = objc_getClass("FBSystemShell");
++	if (sh_cls != Nil && class_getClassMethod(sh_cls, sel_registerName("sharedInstance")) != NULL) {
++		id sh = ((id (*)(Class, SEL))objc_msgSend)(sh_cls, sel_registerName("sharedInstance"));
++		Method sm = sh != nil ? class_getInstanceMethod(object_getClass(sh), sel_registerName("_state")) : NULL;
++		const char *enc = sm != NULL ? method_getTypeEncoding(sm) : NULL;
++		if (enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
++			shell_state = (int)((long (*)(id, SEL))objc_msgSend)(sh, sel_registerName("_state"));
++		}
++	}
++	say("hakios: sb heartbeat #%u (pid %d): shell=%d locked=%d cover=%d appear=%d windows=%ld\n",
++	    tick, getpid(), shell_state, locked, cover, appear, win_count);
+ 
+-		if (!(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "sb_wallpaper=0") != NULL)) {
+-			/* not on the main queue: the service answers from SpringBoard's main thread, so asking there waits on itself */
+-			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+-			    sb_wake_posterboard);
+-			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+-			    sb_restore_wallpaper);
++	if (!sb_autounlock_done && boot_arg_is_set("autounlock=1") && lsm != nil && locked == 1 && appear == 2) {
++		SEL unlock_sel = sel_registerName("unlockUIFromSource:withOptions:");
++		if (class_respondsToSelector(object_getClass(lsm), unlock_sel)) {
++			BOOL ok = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(lsm, unlock_sel, 25, nil);
++			say("hakios: SpringBoard: autounlock requested -> %d\n", (int)ok);
++			sb_autounlock_done = 1;
+ 		}
+ 	}
++	if (tick < 12) {
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(),
++		    (void *)(uintptr_t)(tick + 1), sb_heartbeat);
++	}
++}
++
++static void
++springboard_fixes(void)
++{
++	if (!boot_arg_is_set("sb_wallpaper=0")) {
++		/* not on the main queue: the service answers from SpringBoard's main thread, so asking there waits on itself */
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
++		    sb_wake_posterboard);
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
++		    sb_restore_wallpaper);
++	}
++	if (!boot_arg_is_set("metal=1") && !boot_arg_is_set("metal=2")) {
++		dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, sb_plain_vibrancy);
++	}
+ 	int activation = swizzle("SBLockdownManager", "isActivated", (IMP)sb_is_activated, NULL);
++	const char *act_how = "isActivated";
++	if (!activation) {
++		activation = swizzle("SBLockdownManager", "_setupActivationState", (IMP)sb_setup_activation_state, NULL);
++		act_how = "_setupActivationState";
++	}
+ 	int setup = swizzle("SBSetupManager", "_setSetupRequiredReason:", (IMP)sb_set_setup_required_reason,
+ 	    (IMP *)&orig_set_setup_required_reason);
+ 
+-	say("hakios: SpringBoard: activation %s, setup assistant %s\n",
+-	    activation ? "forced on" : "NOT replaced", setup ? "refused" : "NOT replaced");
++	say("hakios: SpringBoard: activation %s (%s), setup assistant %s\n",
++	    activation ? "forced on" : "NOT replaced", act_how, setup ? "refused" : "NOT replaced");
++	guard_secure_indicator();
++	_dyld_register_func_for_add_image(sb_image_added);
++	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(),
++	    (void *)(uintptr_t)1, sb_heartbeat);
+ }
+ 
+ /*
+@@ -1954,6 +2178,91 @@ edr_server_start(void)
+ 	}
+ }
+ 
++static objc_uncaught_exception_handler prev_uncaught_handler;
++
++static void
++hakios26_say_frame(const char *tag, const char *what, uintptr_t pc)
++{
++	Dl_info info;
++
++	pc &= 0x0000007fffffffffUL;
++	if (pc != 0 && dladdr((void *)pc, &info) && info.dli_fname != NULL) {
++		const char *image = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname;
++		say("hakios: %s: %s %#lx %s`%s+%#lx\n", tag, what, (unsigned long)pc, image,
++		    info.dli_sname != NULL ? info.dli_sname : "?",
++		    (unsigned long)(pc - (uintptr_t)(info.dli_saddr != NULL ? info.dli_saddr : info.dli_fbase)));
++	} else {
++		say("hakios: %s: %s %#lx\n", tag, what, (unsigned long)pc);
++	}
++}
++
++static void
++hakios26_uncaught(id exception)
++{
++	const char *prog = getprogname();
++	id name_obj = exception != nil ? ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("name")) : nil;
++	id reason_obj = exception != nil ? ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("reason")) : nil;
++	id addrs = exception != nil ? ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("callStackReturnAddresses")) : nil;
++	const char *ename = name_obj != nil ? ((const char *(*)(id, SEL))objc_msgSend)(name_obj, sel_registerName("UTF8String")) : "?";
++	const char *ereason = reason_obj != nil ? ((const char *(*)(id, SEL))objc_msgSend)(reason_obj, sel_registerName("UTF8String")) : "(no reason)";
++	long count = addrs != nil ? ((long (*)(id, SEL))objc_msgSend)(addrs, sel_registerName("count")) : 0;
++
++	say("hakios: %s[%d]: UNCAUGHT %s: %.360s\n", prog ? prog : "?", getpid(),
++	    ename ? ename : "?", ereason ? ereason : "(no reason)");
++	for (long i = 0; i < count && i < 12; i++) {
++		id num = ((id (*)(id, SEL, long))objc_msgSend)(addrs, sel_registerName("objectAtIndex:"), i);
++		uintptr_t addr = num != nil ? (uintptr_t)((unsigned long (*)(id, SEL))objc_msgSend)(num, sel_registerName("unsignedLongValue")) : 0;
++		hakios26_say_frame(prog ? prog : "?", "exc", addr);
++	}
++	if (prev_uncaught_handler != NULL) {
++		prev_uncaught_handler(exception);
++	}
++}
++
++static void
++hakios26_trap(int sig, siginfo_t *si, void *context)
++{
++	const char *prog = getprogname();
++	ucontext_t *uc = context;
++	uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
++	uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
++	uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
++
++	say("hakios: %s[%d]: FATAL signal %d addr=%p\n", prog ? prog : "?", getpid(), sig, si ? si->si_addr : NULL);
++	hakios26_say_frame(prog ? prog : "?", "pc", pc);
++	hakios26_say_frame(prog ? prog : "?", "lr", lr);
++	for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0; i++) {
++		uintptr_t *frame = (uintptr_t *)fp;
++		uintptr_t ret = frame[1] & 0x0000007fffffffffUL;
++		if (ret == 0) {
++			break;
++		}
++		hakios26_say_frame(prog ? prog : "?", "fr", ret);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	signal(sig, SIG_DFL);
++	raise(sig);
++}
++
++static void
++install_crash_watch(void)
++{
++	struct sigaction sa;
++
++	prev_uncaught_handler = objc_setUncaughtExceptionHandler(hakios26_uncaught);
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_sigaction = hakios26_trap;
++	sa.sa_flags = SA_SIGINFO;
++	sigaction(SIGTRAP, &sa, NULL);
++	sigaction(SIGILL, &sa, NULL);
++	sigaction(SIGABRT, &sa, NULL);
++	sigaction(SIGSEGV, &sa, NULL);
++	sigaction(SIGBUS, &sa, NULL);
++}
++
+ __attribute__((constructor))
+ static void
+ hakios26_init(void)
+@@ -1961,8 +2270,10 @@ hakios26_init(void)
+ 	const char *name = getprogname();
+ 
+ 	say("hakios: loaded into %s (pid %d)\n", name ? name : "?", getpid());
++	install_crash_watch();
+ 	caenv_from_bootargs();
+ 	if (name != NULL && strcmp(name, "backboardd") == 0) {
++		guard_secure_indicator();
+ 		edr_server_start();
+ 		input_start();
+ 		rw_schedule_samples("backboardd");
