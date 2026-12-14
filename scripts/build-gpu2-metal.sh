@@ -56,7 +56,6 @@ clone_pin "$SRC/nativeadreno" "$ADRENO740_REPO" "$ADRENO740_SHA"
 clone_pin "$SRC/adrenopm4" "$ADRENOPM4_REPO" "$ADRENOPM4_SHA"
 
 PATCHES="$SRC/dada/gpu2/patches"
-RUST_TARGET="$SRC/dada/gpu2/rust/arm64e-apple-ios-pauth.json"
 
 echo "== 2. Applying SM8750/Adreno 830 patches & haotian HakiosGPU/HakiosMetal adaptation =="
 git -C "$SRC/mesa" apply "$PATCHES/mesa-85fda3b-dada.patch"
@@ -216,14 +215,16 @@ export NMB_FC_AIR="$B_BR/function_constant.air"
 export IPHONEOS_DEPLOYMENT_TARGET="$IOS_VER"
 export MACOSX_DEPLOYMENT_TARGET="14.0"
 
+RUST_TARGET_RAW="$B_BR/arm64e-apple-ios.raw.json"
 RUST_TARGET="$B_BR/arm64e-apple-ios-pauth.json"
-rustc +nightly -Z unstable-options --print target-spec-json --target arm64e-apple-ios | python3 - "$RUST_TARGET" <<'PY'
+rustc +nightly -Z unstable-options --print target-spec-json --target arm64e-apple-ios > "$RUST_TARGET_RAW"
+python3 - "$RUST_TARGET_RAW" "$RUST_TARGET" <<'PY'
 import json, pathlib, sys
-d = json.load(sys.stdin)
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
 d["abi"] = "pauthtest"
 d["llvm-abiname"] = "pauthtest"
 d.pop("is-builtin", None)
-pathlib.Path(sys.argv[1]).write_text(json.dumps(d, indent=1) + "\n")
+pathlib.Path(sys.argv[2]).write_text(json.dumps(d, indent=1) + "\n")
 PY
 
 PAUTHTEST_SYSROOT="$SDK" \
