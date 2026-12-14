@@ -79,6 +79,8 @@ Options:
   --console-log "NAMES"  Inject libhakios-console.dylib into space-separated process names
   --exec-env "SPEC"      Override kernel exec_env= boot-arg (default: backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1)
   --no-bb-inject         Do not inject libhakios.dylib into backboardd (matches iola1999 V57AP / superboyyy iOS 26)
+  --dpu-flip MODE        SM8750 DPU 12.0 hardware double-buffer flip mode: 0=off, 1=active, 2=look-only, 3=clocks-only
+                         (default: 1 for --metal 1, 0 otherwise)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
@@ -96,6 +98,7 @@ need_val() {
 
 GPU2_DIR=""
 METAL_CLIENTS=""
+DPU_FLIP=""
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -121,6 +124,7 @@ while [ $# -gt 0 ]; do
 		--console-log) need_val "$1" $#; CONSOLE_LOG="$2"; shift 2 ;;
 		--exec-env) need_val "$1" $#; EXEC_ENV="$2"; shift 2 ;;
 		--no-bb-inject) NO_BB_INJECT=1; shift ;;
+		--dpu-flip) need_val "$1" $#; DPU_FLIP="$2"; shift 2 ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -699,6 +703,18 @@ fi
 if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	CMDLINE="$CMDLINE adreno8=14 adreno8_preempt=1"
 fi
+if [ -z "$DPU_FLIP" ]; then
+	if [ "$METAL_MODE" -eq 1 ]; then
+		DPU_FLIP="1"
+	else
+		DPU_FLIP="0"
+	fi
+fi
+case "$DPU_FLIP" in
+	0) ;;
+	1|2|3) CMDLINE="$CMDLINE dpu_flip=$DPU_FLIP" ;;
+	*) echo "pack-darwin26-boot.sh: invalid --dpu-flip value '$DPU_FLIP' (use 0|1|2|3)" >&2; exit 2 ;;
+esac
 if [ -n "$EXTRA_ARGS" ]; then
 	CMDLINE="$CMDLINE $EXTRA_ARGS"
 fi
