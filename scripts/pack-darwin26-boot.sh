@@ -341,9 +341,12 @@ fi
 
 MKAPFS_PLAIN=()
 if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
-	mkdir -p "$TREE/fw"
+	mkdir -p "$TREE/fw" "$TREE/fw-gpu"
 	cp -R "$FW_DIR"/. "$TREE/fw/"
-	MKAPFS_PLAIN=(--plain fw)
+	for gfw in "$FW_DIR"/gen80000_*; do
+		[ -f "$gfw" ] && cp "$gfw" "$TREE/fw-gpu/"
+	done
+	MKAPFS_PLAIN=(--plain fw --plain fw-gpu)
 fi
 
 printf 'Darwin with iOS %s (%s) user space, haotian HakiOS\n' "$IOS_VERSION" "$IOS_BUILD" > "$TREE/etc/motd"
@@ -666,7 +669,7 @@ rm -f "$RAMDISK_OUT"
 "$PY" "$MKAPFS" -z "${MKAPFS_PLAIN[@]}" -o "$RAMDISK_OUT" "Root=$TREE,manifest=$MANIFEST"
 echo "   ramdisk   $RAMDISK_OUT ($(stat -c %s "$RAMDISK_OUT" 2>/dev/null || stat -f %z "$RAMDISK_OUT") bytes)"
 
-CMDLINE="-v console_screen=1 console_scale=2 crash_console=1 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=$EXEC_ENV cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 metal=$METAL_MODE"
+CMDLINE="-v console_screen=1 console_scale=2 crash_console=1 launchd_unsecure_cache=1 ignition_level=${IGNITION_LEVEL:-1} unentitled_ios_sim_launch=1 exec_env=$EXEC_ENV cpus=8 rd=md0 ufs_probe=4 root_apfs=$ROOT_APFS scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 touchscreen=1 metal=$METAL_MODE"
 if [ "$METAL_MODE" -eq 0 ]; then
 	CMDLINE="$CMDLINE siri_orb=0"
 fi
