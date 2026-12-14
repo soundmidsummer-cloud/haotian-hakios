@@ -29,6 +29,8 @@ ADRENO740_REPO="https://github.com/UniXNU/Adreno740.git"
 ADRENO740_SHA="61eb7d3f5b840ca7fbb26e699cd4309b1e518977"
 ADRENOPM4_REPO="https://github.com/UniXNU/AdrenoPM4.git"
 ADRENOPM4_SHA="282606b528b2595bc4274ea7490b62b323f35a5f"
+GOPFB_REPO="https://github.com/UniXNU/GopFramebuffer.git"
+GOPFB_SHA="f39d82b40cab5a77c9f54c78585e58a6b46dc28e"
 
 mkdir -p "$SRC" "$BUILD" "$OUT"
 
@@ -54,6 +56,7 @@ clone_pin "$SRC/metal2vulkan" "$M2V_REPO" "$M2V_SHA"
 clone_pin "$SRC/nativemetal" "$ADRENOMETAL_REPO" "$ADRENOMETAL_SHA"
 clone_pin "$SRC/nativeadreno" "$ADRENO740_REPO" "$ADRENO740_SHA"
 clone_pin "$SRC/adrenopm4" "$ADRENOPM4_REPO" "$ADRENOPM4_SHA"
+clone_pin "$SRC/NativeMobileDisplay" "$GOPFB_REPO" "$GOPFB_SHA"
 
 PATCHES="$SRC/dada/gpu2/patches"
 
