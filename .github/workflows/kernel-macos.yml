@@ -309,6 +309,14 @@ jobs:
           DYN_FLAGS=(-arch arm64e -O1 -mios-version-min=16.0 -I"$STUBS/include" -F"$STUBS/Frameworks")
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios.dylib \
             -framework CoreFoundation -framework IOKit -lobjc -o "$D26/libhakios.dylib" "$B26/src/inject.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios26.dylib \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+            -Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd -Wl,-U,_IOMobileFramebufferSwapSetLayer \
+            -Wl,-U,_IOMobileFramebufferSwapSetEventWait -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
+            -o "$D26/libhakios26.dylib" "$B26/src/inject26.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib \
+            -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
+            -o "$D26/libhakios-mad.dylib" "$KROOT/components/apple-id/src/inject_mad.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -c \
             -o "$B26/inject_shader_hud.o" "$KROOT/darwin/userland/inject_shader_hud.m"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib \

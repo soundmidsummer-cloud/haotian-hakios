@@ -1,0 +1,93 @@
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 0a760168..2f8415f5 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -125,6 +125,8 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBNotGiven);
+ static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+ /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
+ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
++/* Boot-arg fb_console_keep=1: keep text console visible instead of drawing swaps to the panel (diagnostic). */
++static TUNABLE(uint32_t, gKeepConsole, "fb_console_keep", 0);
+ 
+ /*
+  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
+@@ -2531,6 +2533,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+ 	fOver = false;
++	if (gKeepConsole != 0) {
++		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++			if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
++				layers |= 1u << layer;
++			}
++		}
++		if (!fGraphics) {
++			fGraphics = true;
++			printf("MiniIOMobileFramebuffer: first graphical frame (fb_console_keep=1: keeping text console visible)\n");
++		}
++		composed = mach_absolute_time();
++	} else {
+ 	/* flipping: the frame goes into a buffer the panel is not reading (flipBack), whole and at once -- or, the window server's
+ 	 * one surface over the display, is not drawn here at all: the pipe shows the surface itself (scanoutOf) */
+ 	unsigned flipTo = FLIP_NONE;
+@@ -2713,6 +2727,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	} else if (flipTo != FLIP_NONE) {
+ 		flipShow(flipTo);
+ 	}
++	}       /* (gKeepConsole == 0) */
+ 	if (fScanTarget != 0) {
+ 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
+ 
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index a9fe530b..3a1cc8dd 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -1920,6 +1920,40 @@ rw_schedule_samples(const char *tag)
+ 	    rw_sample);
+ }
+ 
++static void *
++edr_server_thread(__unused void *arg)
++{
++	void *edr = dlopen("/System/Library/PrivateFrameworks/libEDR.framework/libEDR", RTLD_NOW);
++	void (*start)(void) = edr != NULL ? (void (*)(void))dlsym(edr, "EDRServerStartService") : NULL;
++	void (*add_main)(uint32_t) = edr != NULL ? (void (*)(uint32_t))dlsym(edr, "EDRServerAddMainDisplay") : NULL;
++
++	if (start == NULL || add_main == NULL) {
++		say("hakios: no libEDR server to start (%s)\n", edr == NULL ? dlerror() : "its functions are missing");
++		return NULL;
++	}
++	start();
++	add_main(1);
++	say("hakios: libEDR's server started for display 1\n");
++	return NULL;
++}
++
++static void
++edr_server_start(void)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	pthread_t thread;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "edr_server=0") != NULL) {
++		say("hakios: libEDR server skipped (edr_server=0)\n");
++		return;
++	}
++	/* Run off the dyld constructor so dlopen/bootstrap_check_in never deadlocks backboardd before main(). */
++	if (pthread_create(&thread, NULL, edr_server_thread, NULL) == 0) {
++		pthread_detach(thread);
++	}
++}
++
+ __attribute__((constructor))
+ static void
+ hakios26_init(void)
+@@ -1929,6 +1963,7 @@ hakios26_init(void)
+ 	say("hakios: loaded into %s (pid %d)\n", name ? name : "?", getpid());
+ 	caenv_from_bootargs();
+ 	if (name != NULL && strcmp(name, "backboardd") == 0) {
++		edr_server_start();
+ 		input_start();
+ 		rw_schedule_samples("backboardd");
+ 	} else if (name != NULL && strcmp(name, "SpringBoard") == 0) {

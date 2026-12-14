@@ -357,22 +357,42 @@ elif [ -f "$D26_DIR/mkxpc" ]; then
 else
 	printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
 fi
-if [ "$NO_BB_INJECT" -eq 1 ]; then
-	LIBHAKIOS_TARGETS="containermanagerd containermanagerd_system"
+if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
+	# Darwin 26: libhakios26.dylib provides 24 MiB pthread stacks (metal=0 software CA),
+	# async libEDR server (prevents 40s/frame deadlock), virtual HID touch/buttons, and PosterBoard RAM-var fixes.
+	cat > "$TREE/etc/inject.conf" <<CONF
+/hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard
+/hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
+/hakios/lib/libhakios-sb.dylib SpringBoard
+/hakios/lib/libhakios-statusbar.dylib @apps
+/hakios/lib/libhakios-poster.dylib PosterBoard
+/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
+/hakios/lib/libhakios-backlight.dylib SpringBoard
+/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences
+/hakios/lib/libhakios-bluetool.dylib BlueTool
+/hakios/lib/liblocationd-silo.dylib locationd
+CONF
 else
-	LIBHAKIOS_TARGETS="backboardd containermanagerd containermanagerd_system"
-fi
-cat > "$TREE/etc/inject.conf" <<CONF
+	if [ "$NO_BB_INJECT" -eq 1 ]; then
+		LIBHAKIOS_TARGETS="containermanagerd containermanagerd_system"
+	else
+		LIBHAKIOS_TARGETS="backboardd containermanagerd containermanagerd_system"
+	fi
+	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios.dylib $LIBHAKIOS_TARGETS
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
-/hakios/lib/libhakios-brightness.dylib SpringBoard
+/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
+fi
+if [ -f "$D26_DIR/libhakios-mad.dylib" ]; then
+	printf '/hakios/lib/libhakios-mad.dylib mobileactivationd\n' >> "$TREE/etc/inject.conf"
+fi
 if [ -n "$CONSOLE_LOG" ]; then
 	printf '/hakios/lib/libhakios-console.dylib %s\n' "$CONSOLE_LOG" >> "$TREE/etc/inject.conf"
 fi
@@ -413,10 +433,10 @@ with open(os.path.join(prefs, 'com.apple.purplebuddy.plist'), 'wb') as f:
 	               'ForceNoBuddy': True, 'SetupState': 'SetupUsingAssistant',
 	               'SetupLastExit': datetime.datetime(2026, 10, 1)}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.springboard.plist'), 'wb') as f:
-	plistlib.dump({'BKNoWatchdogs': True, 'FBLaunchWatchdogScale': 20.0,
+	plistlib.dump({'BKNoWatchdogs': True, 'FBDisableWatchdog': True, 'FBLaunchWatchdogScale': 20.0,
 	               'SBAutoLockTime': -1, 'SBShowBatteryPercentage': True}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.frontboard.plist'), 'wb') as f:
-	plistlib.dump({'FBLaunchWatchdogScale': 20.0}, f, fmt=plistlib.FMT_BINARY)
+	plistlib.dump({'FBDisableWatchdog': True, 'FBLaunchWatchdogScale': 20.0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.coremedia.plist'), 'wb') as f:
 	plistlib.dump({'wirelessdisplay_max_count': 0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.keyboard.preferences.plist'), 'wb') as f:

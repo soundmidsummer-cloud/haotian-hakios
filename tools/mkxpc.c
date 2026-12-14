@@ -1033,13 +1033,13 @@ exec_launchd(char **envp)
 }
 
 static int
-alias_cryptex_dir(const char *dst_dir_slash, const char *src_dir_slash)
+alias_cryptex_dir_depth(const char *dst_dir_slash, const char *src_dir_slash, int depth)
 {
 	int dfd = open(src_dir_slash, O_RDONLY | O_DIRECTORY, 0);
 	if (dfd < 0) {
 		return 0;
 	}
-	static char dbuf[16384];
+	char dbuf[4096];
 	off_t pos = 0;
 	ssize_t n;
 	int added = 0;
@@ -1061,6 +1061,19 @@ alias_cryptex_dir(const char *dst_dir_slash, const char *src_dir_slash)
 			}
 			struct stat est;
 			if (stat(dst_path, &est) == 0) {
+				if (depth > 0 && (est.st_mode & S_IFMT) == S_IFDIR && ends_with(de->d_name, ".framework")) {
+					char dst_sub[520], src_sub[520];
+					size_t dl = strlen(dst_path), sl = strlen(src_path);
+					if (dl + 2 < sizeof(dst_sub) && sl + 2 < sizeof(src_sub)) {
+						memcpy(dst_sub, dst_path, dl);
+						dst_sub[dl] = '/';
+						dst_sub[dl + 1] = '\0';
+						memcpy(src_sub, src_path, sl);
+						src_sub[sl] = '/';
+						src_sub[sl + 1] = '\0';
+						added += alias_cryptex_dir_depth(dst_sub, src_sub, depth - 1);
+					}
+				}
 				continue;
 			}
 			size_t dlen = strlen(dst_path), slen = strlen(src_path);
@@ -1077,6 +1090,12 @@ alias_cryptex_dir(const char *dst_dir_slash, const char *src_dir_slash)
 	}
 	close(dfd);
 	return added;
+}
+
+static int
+alias_cryptex_dir(const char *dst_dir_slash, const char *src_dir_slash)
+{
+	return alias_cryptex_dir_depth(dst_dir_slash, src_dir_slash, 1);
 }
 
 int
@@ -1104,14 +1123,17 @@ main(int argc, char **argv, char **envp)
 	int n_lib = alias_cryptex_dir("/usr/lib/", "/System/Cryptexes/OS/usr/lib/");
 	n_lib += alias_cryptex_dir("/usr/lib/", "/System/Cryptexes/App/usr/lib/");
 	int n_fw = alias_cryptex_dir("/System/Library/Frameworks/", "/System/Cryptexes/OS/System/Library/Frameworks/");
+	n_fw += alias_cryptex_dir("/System/Library/Frameworks/", "/System/Cryptexes/App/System/Library/Frameworks/");
 	int n_pfw = alias_cryptex_dir("/System/Library/PrivateFrameworks/", "/System/Cryptexes/OS/System/Library/PrivateFrameworks/");
-	struct stat tst;
+	n_pfw += alias_cryptex_dir("/System/Library/PrivateFrameworks/", "/System/Cryptexes/App/System/Library/PrivateFrameworks/");
+	struct stat tst, pst_pkd;
+	int pkd_ok = (stat("/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon", &pst_pkd) == 0);
 	if (stat("/usr/lib/libobjc-trampolines.dylib", &tst) == 0) {
-		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib READY (%lld B)\n",
-		    n_lib, n_fw, n_pfw, (long long)tst.st_size);
+		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib READY (%lld B) | PlugInKitDaemon=%s\n",
+		    n_lib, n_fw, n_pfw, (long long)tst.st_size, pkd_ok ? "READY" : "MISSING");
 	} else {
-		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib MISSING (errno=%d)\n",
-		    n_lib, n_fw, n_pfw, errno);
+		printf("mkxpc: cryptex aliases lib=%d fw=%d pfw=%d | libobjc-trampolines.dylib MISSING (errno=%d) | PlugInKitDaemon=%s\n",
+		    n_lib, n_fw, n_pfw, errno, pkd_ok ? "READY" : "MISSING");
 	}
 
 	/* 2. Allocate scratch buffers */
