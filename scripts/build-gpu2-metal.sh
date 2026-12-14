@@ -72,8 +72,6 @@ PY
 git -C "$SRC/metal2vulkan" apply "$PATCHES/metal2vulkan-720ef1c-dada.patch"
 
 git -C "$SRC/nativemetal" apply "$PATCHES/nativemetal-dada.patch"
-git -C "$SRC/nativemetal" apply "$PATCHES/0202-Return-a-refusing-encoder-instead-of-nil-UniXNU-Adre.patch"
-git -C "$SRC/nativemetal" apply "$PATCHES/0203-Mark-each-process-s-first-Metal-problem-on-the-conso.patch"
 python3 - "$SRC/nativemetal" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
