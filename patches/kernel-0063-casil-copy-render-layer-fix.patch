@@ -1,0 +1,112 @@
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 2b51caea..eaf80e79 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -33,6 +33,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <signal.h>
++#include <sys/stat.h>
+ #include <sys/sysctl.h>
+ #include <sys/ucontext.h>
+ #include <unistd.h>
+@@ -49,6 +50,7 @@ say(const char *format, ...)
+ 	char line[768];
+ 	va_list ap;
+ 	int n, console;
++	static int stderr_is_console = -1;
+ 
+ 	/* (two bytes kept free for the "hakios26: " below: a line that filled the buffer was moved two bytes past
+ 	 * its end, and the fortified memmove trapped -- PosterBoard died of it on every launch, run glass6) */
+@@ -68,7 +70,12 @@ say(const char *format, ...)
+ 		}
+ 	}
+ 	write(2, line, (size_t)n);
+-	if ((console = open("/dev/console", O_WRONLY | O_NOCTTY)) >= 0) {
++	if (stderr_is_console < 0) {
++		struct stat s2, sc;
++		stderr_is_console = (fstat(2, &s2) == 0 && stat("/dev/console", &sc) == 0 &&
++		    S_ISCHR(s2.st_mode) && S_ISCHR(sc.st_mode) && s2.st_rdev == sc.st_rdev) ? 1 : 0;
++	}
++	if (!stderr_is_console && (console = open("/dev/console", O_WRONLY | O_NOCTTY)) >= 0) {
+ 		write(console, line, (size_t)n);
+ 		close(console);
+ 	}
+@@ -1042,10 +1049,25 @@ sil_blocked_indicator_name(__unused id self, __unused SEL sel, id name)
+ 	}
+ }
+ 
++static int
++sil_use_calayer_imp(Class sil_cls, Class base_cls, const char *sel_name)
++{
++	SEL s = sel_registerName(sel_name);
++	Method m_sil = class_getInstanceMethod(sil_cls, s);
++	Method m_base = base_cls != Nil ? class_getInstanceMethod(base_cls, s) : NULL;
++
++	if (m_sil == NULL || m_base == NULL || m_sil == m_base) {
++		return 0;
++	}
++	/* Both IMPs live in QuartzCore and share the exact selector ABI & arm64e PAC key. */
++	method_setImplementation(m_sil, method_getImplementation(m_base));
++	return 1;
++}
++
+ static void
+ guard_secure_indicator(void)
+ {
+-	Class cls;
++	Class cls, base_cls;
+ 
+ 	if (sil_guarded || boot_arg_is_set("secure_indicator=1")) {
+ 		return;
+@@ -1055,7 +1077,8 @@ guard_secure_indicator(void)
+ 		return;
+ 	}
+ 	sil_guarded = 1;
+-	int h1 = 0, h2 = 0;
++	base_cls = objc_getClass("CALayer");
++	int h1 = 0, h2 = 0, h_copy = 0, h_def = 0, h_anim = 0, h_dcv = 0;
+ 	Method m1 = class_getInstanceMethod(cls, sel_registerName("setPrivacyIndicatorType:"));
+ 	if (m1 != NULL) {
+ 		orig_sil_set_privacy_type = (void (*)(id, SEL, id))method_getImplementation(m1);
+@@ -1068,8 +1091,38 @@ guard_secure_indicator(void)
+ 		method_setImplementation(m2, (IMP)sil_blocked_indicator_name);
+ 		h2 = 1;
+ 	}
+-	say("hakios: %s: CASecureIndicatorLayer guard installed (privacyType=%d indicatorName=%d)\n",
+-	    getprogname(), h1, h2);
++	/*
++	 * Even when setPrivacyIndicatorType: is blocked, CA::Transaction::commit() calls
++	 * -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:], which reads the
++	 * default/stored privacyIndicatorType (e.g. "Microphone") and raises
++	 * CASecureIndicatorLayerInvalidName without ExclaveOS. Delegating the render-layer
++	 * methods straight to CALayer makes every CASecureIndicatorLayer commit as a plain CALayer.
++	 */
++	h_copy = sil_use_calayer_imp(cls, base_cls, "_copyRenderLayer:layerFlags:commitFlags:");
++	h_def  = sil_use_calayer_imp(cls, base_cls, "_renderLayerDefinesProperty:");
++	h_anim = sil_use_calayer_imp(cls, base_cls, "_renderLayerPropertyAnimationFlags:");
++	h_dcv  = sil_use_calayer_imp(cls, base_cls, "didChangeValueForKey:");
++	say("hakios: %s: CASecureIndicatorLayer guard installed (privacy=%d name=%d copy=%d def=%d anim=%d dcv=%d)\n",
++	    getprogname(), h1, h2, h_copy, h_def, h_anim, h_dcv);
++	{
++		unsigned mcount = 0;
++		Method *mlist = class_copyMethodList(cls, &mcount);
++		char buf[420];
++		size_t used = 0;
++		buf[0] = '\0';
++		for (unsigned i = 0; i < mcount && used + 4 < sizeof(buf); i++) {
++			const char *mn = sel_getName(method_getName(mlist[i]));
++			int w = snprintf(buf + used, sizeof(buf) - used, "%s%s", i ? " " : "", mn ? mn : "?");
++			if (w < 0 || (size_t)w >= sizeof(buf) - used) {
++				break;
++			}
++			used += (size_t)w;
++		}
++		free(mlist);
++		if (mcount > 0) {
++			say("hakios: %s: CASecureIndicatorLayer methods(%u): %s\n", getprogname(), mcount, buf);
++		}
++	}
+ }
+ 
+ /*
