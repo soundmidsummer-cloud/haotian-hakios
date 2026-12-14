@@ -1231,9 +1231,6 @@ main(int argc, char **argv, char **envp)
 		}
 	}
 
-	munmap(out_mem, out_cap);
-	munmap(in_mem, in_cap);
-
 	/* 5. Bind /private/var/xpc onto /System/Library/xpc (only if a valid launchd.plist is ready) */
 	if (plist_ready) {
 		if (mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/private/var/xpc") == 0) {
@@ -1249,6 +1246,111 @@ main(int argc, char **argv, char **envp)
 	} else {
 		printf("mkxpc: skipping bindfs: no valid /private/var/xpc/launchd.plist\n");
 	}
+
+	/* 5b. Mount HakiosMetal.bundle onto /System/Library/Extensions if init.c did not already bind it */
+	{
+		const char *metal_src = NULL;
+		if (stat("/private/preboot/lib/HakiosMetal.bundle/HakiosMetal", &st) == 0) {
+			metal_src = "/private/preboot/lib/HakiosMetal.bundle";
+		} else if (stat("/hakios/lib/HakiosMetal.bundle/HakiosMetal", &st) == 0) {
+			metal_src = "/hakios/lib/HakiosMetal.bundle";
+		}
+		if (metal_src != NULL &&
+		    stat("/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal", &st) != 0) {
+			if (stat("/System/Library/Extensions", &st) != 0) {
+				static const char ext_dir[] = "/System/Library/Extensions";
+				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, ext_dir, sizeof(ext_dir) - 1);
+			}
+			if (stat("/System/Library/Extensions/HakiosMetal.bundle", &st) != 0) {
+				static const char bdir[] = "/System/Library/Extensions/HakiosMetal.bundle";
+				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, bdir, sizeof(bdir) - 1);
+			}
+			if (mount("bindfs", "/System/Library/Extensions/HakiosMetal.bundle", MNT_RDONLY,
+			    (void *)metal_src) == 0 &&
+			    stat("/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal", &st) == 0) {
+				printf("mkxpc: /System/Library/Extensions/HakiosMetal.bundle READY (%lld B, src=%s)\n",
+				    (long long)st.st_size, metal_src);
+			} else {
+				printf("mkxpc: bindfs %s -> /System/Library/Extensions/HakiosMetal.bundle FAILED errno=%d\n",
+				    metal_src, errno);
+			}
+		} else if (stat("/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal", &st) == 0) {
+			printf("mkxpc: /System/Library/Extensions/HakiosMetal.bundle already mounted (%lld B)\n",
+			    (long long)st.st_size);
+		}
+	}
+
+	/* 5c. Ensure /System/Library/EventTimingProfiles/V57.Default.plist exists (suppresses UIKit Misconfigured Device alert) */
+	if (stat("/System/Library/EventTimingProfiles/V57.Default.plist", &st) != 0) {
+		if (stat("/System/Library/EventTimingProfiles", &st) != 0) {
+			static const char etp_dir[] = "/System/Library/EventTimingProfiles";
+			(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, etp_dir, sizeof(etp_dir) - 1);
+		}
+		int etp_ok = 0;
+		int edfd = open("/System/Library/EventTimingProfiles", O_RDONLY | O_DIRECTORY, 0);
+		if (edfd >= 0) {
+			char dbuf[4096];
+			off_t pos = 0;
+			ssize_t dn;
+			while (!etp_ok && (dn = getdirentries(edfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+				for (ssize_t off = 0; off < dn && !etp_ok;) {
+					struct dirent *de = (struct dirent *)(dbuf + off);
+					if (de->d_reclen == 0) {
+						break;
+					}
+					off += de->d_reclen;
+					size_t nl = strlen(de->d_name);
+					if (nl > 14 && memcmp(de->d_name + nl - 14, ".Default.plist", 14) == 0) {
+						char src_path[512], rule[768];
+						static const char dst_path[] = "/System/Library/EventTimingProfiles/V57.Default.plist";
+						if (path_join(src_path, sizeof(src_path), "/System/Library/EventTimingProfiles/", de->d_name)) {
+							size_t dl = sizeof(dst_path) - 1;
+							size_t sl = strlen(src_path);
+							if (dl + 1 + sl < sizeof(rule)) {
+								memcpy(rule, dst_path, dl);
+								rule[dl] = '=';
+								memcpy(rule + dl + 1, src_path, sl + 1);
+								if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, rule, dl + 1 + sl) == 0 &&
+								    stat(dst_path, &st) == 0) {
+									printf("mkxpc: V57.Default.plist aliased -> %s (%lld B)\n",
+									    de->d_name, (long long)st.st_size);
+									etp_ok = 1;
+								}
+							}
+						}
+					}
+				}
+			}
+			close(edfd);
+		}
+		if (!etp_ok) {
+			mkdir("/private/var/EventTimingProfiles", 0755);
+			(void)copy_dir_files("/System/Library/EventTimingProfiles/", "/private/var/EventTimingProfiles/",
+			    in_mem, in_cap);
+			int efd = open("/private/var/EventTimingProfiles/V57.Default.plist",
+			    O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (efd >= 0) {
+				static const char empty_plist[] =
+				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+				    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+				    "<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+				(void)write(efd, empty_plist, sizeof(empty_plist) - 1);
+				close(efd);
+				chmod("/private/var/EventTimingProfiles/V57.Default.plist", 0644);
+			}
+			if (mount("bindfs", "/System/Library/EventTimingProfiles", MNT_RDONLY,
+			    (void *)"/private/var/EventTimingProfiles") == 0 &&
+			    stat("/System/Library/EventTimingProfiles/V57.Default.plist", &st) == 0) {
+				printf("mkxpc: /System/Library/EventTimingProfiles/V57.Default.plist READY (bindfs, %lld B)\n",
+				    (long long)st.st_size);
+			} else {
+				printf("mkxpc: EventTimingProfiles V57.Default.plist setup FAILED errno=%d\n", errno);
+			}
+		}
+	}
+
+	munmap(out_mem, out_cap);
+	munmap(in_mem, in_cap);
 
 	/* Diagnostics & optional boot_log / hold / child modes */
 	{
