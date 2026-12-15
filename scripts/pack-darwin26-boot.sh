@@ -402,7 +402,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# 23G90 activation/setup/Siri-orb/CASecureIndicatorLayer/crash-watch fixes, and PosterBoard RAM-var fixes.
 	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
-/hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard
+/hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -430,9 +430,9 @@ else
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
 fi
-if [ -f "$D26_DIR/libhakios-mad.dylib" ]; then
-	printf '/hakios/lib/libhakios-mad.dylib mobileactivationd\n' >> "$TREE/etc/inject.conf"
-fi
+# NOTE: Do NOT inject libhakios-mad.dylib into mobileactivationd on haotian arm64e:
+# inj26.sh builds it without hardware PAC, causing mobileactivationd to SIGTRAP (esr 0xf2000001)
+# every 5 seconds. libhakios26.dylib already handles SpringBoard activation (_setupActivationState).
 if [ -n "$CONSOLE_LOG" ]; then
 	printf '/hakios/lib/libhakios-console.dylib %s\n' "$CONSOLE_LOG" >> "$TREE/etc/inject.conf"
 fi
@@ -505,16 +505,17 @@ else
 	cat > "$TREE/etc/var.skel" <<'SKEL'
 d	1777	0	0	/private/var/tmp
 d	755	0	0	/private/var/run
+d	755	202	202	/private/var/run/CoreAudio
 d	755	0	0	/private/var/boot
 d	755	0	0	/private/var/audit
 d	755	0	0	/private/var/cores
 d	755	0	0	/private/var/empty
 d	755	0	0	/private/var/folders
 d	755	0	0	/private/var/hardware
-d	755	0	0	/private/var/installd
-d	755	0	0	/private/var/installd/Library
-d	755	0	0	/private/var/installd/Library/Caches
-d	755	0	0	/private/var/installd/Library/MobileInstallation
+d	755	64	64	/private/var/installd
+d	755	64	64	/private/var/installd/Library
+d	755	64	64	/private/var/installd/Library/Caches
+d	755	64	64	/private/var/installd/Library/MobileInstallation
 d	755	0	0	/private/var/log
 d	755	0	0	/private/var/log/com.apple.xpc.launchd
 d	755	0	0	/private/var/logs
@@ -531,6 +532,7 @@ d	755	0	0	/private/var/MobileSoftwareUpdate
 d	755	0	0	/private/var/db
 d	755	0	0	/private/var/db/com.apple.xpc.launchd
 d	755	0	0	/private/var/db/lockdown
+d	755	0	0	/private/var/db/lsd
 d	755	0	0	/private/var/db/MobileIdentityData
 d	755	0	0	/private/var/db/ManagedConfiguration
 d	755	0	0	/private/var/db/eligibilityd
@@ -551,8 +553,9 @@ d	755	0	0	/private/var/preferences/FeatureFlags/Domain
 d	755	0	0	/private/var/Managed Preferences
 d	755	0	0	/private/var/Managed Preferences/mobile
 d	755	0	0	/private/var/containers
-d	755	0	0	/private/var/containers/Bundle
-d	755	0	0	/private/var/containers/Bundle/Application
+d	775	64	64	/private/var/containers/Bundle
+d	775	64	64	/private/var/containers/Bundle/Application
+d	775	64	64	/private/var/containers/Bundle/System
 d	755	0	0	/private/var/containers/Data
 d	755	0	0	/private/var/containers/Data/System
 d	755	0	0	/private/var/containers/Shared
@@ -579,8 +582,11 @@ d	755	501	501	/private/var/mobile/Containers/Shared
 d	755	501	501	/private/var/mobile/Containers/Shared/AppGroup
 d	755	501	501	/private/var/mobile/Library
 d	755	501	501	/private/var/mobile/Library/Application Support
+d	755	501	501	/private/var/mobile/Library/Audio
 d	755	501	501	/private/var/mobile/Library/BackBoard
 d	755	501	501	/private/var/mobile/Library/Caches
+d	755	501	501	/private/var/mobile/Library/Caches/com.apple.LaunchServices
+d	755	501	501	/private/var/mobile/Library/Caches/com.apple.IconServices
 d	755	501	501	/private/var/mobile/Library/CoreDuet
 d	755	501	501	/private/var/mobile/Library/CoreDuet/Knowledge
 d	755	501	501	/private/var/mobile/Library/FrontBoard
@@ -761,6 +767,10 @@ if [ "$METAL_MODE" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" th_clear="*) ;;
 		*) CMDLINE="$CMDLINE th_clear=780" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" th_critical="*) ;;
+		*) CMDLINE="$CMDLINE th_critical=1020" ;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" th_period_ms="*) ;;
