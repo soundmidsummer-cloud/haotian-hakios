@@ -1,0 +1,54 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] loader: emit /product/audio/acoustic-id (8023) for iOS 26 VirtualAudio haptics & audio
+
+On iOS 26 (Darwin 26 / V57AP), MobileGestalt reads /product/audio/acoustic-id
+(AcousticID = 8023 -> /Library/Audio/Tunings/AID8023) so VirtualAudio.plugin
+routes the Actuator haptic device and Speaker device through HakiosAudio.driver.
+Without this node audiomxd never opens /dev/hakios-haptic. Overridable via
+boot-arg acoustic_id=N (0 disables).
+
+---
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -203,6 +203,8 @@
+ 	int torch_requested = 0;
+ 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
+ 	int camera_requested = 0;
++	/* MobileGestalt's AcousticID (/product/audio/acoustic-id): 8023 = V57/iOS 26 AID8023; acoustic_id=0 omits */
++	uint32_t acoustic_id = 8023;
+ 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
+ 	gamut_p3 = 0;
+ 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
+@@ -237,6 +239,13 @@
+ 		    (c[9] == 0 || c[9] == ' ');
+ 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
+ 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
++		if (starts_with(c, "acoustic_id=") && (c == pi.cmdline || c[-1] == ' ') && c[12] >= '0' && c[12] <= '9') {
++			uint32_t v = 0;
++			for (const char *p = c + 12; *p >= '0' && *p <= '9'; p++) {
++				v = v * 10u + (uint32_t)(*p - '0');
++			}
++			acoustic_id = v;
++		}
+ 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+ 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
+ 		    (c[5] == 0 || c[5] == ' ')) {
+@@ -625,6 +634,17 @@
+ 	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
+ 	dt_end(&w);
+ 	/*
++	 * MobileGestalt's AcousticID (/Library/Audio/Tunings/AID<n>): iOS 26's VirtualAudio.plugin
++	 * chooses its Speaker and Actuator virtual devices by this number (8023 for V57 / iPhone 17).
++	 * Without it audiomxd never routes Actuator haptics to /dev/hakios-haptic.
++	 */
++	if (acoustic_id != 0) {
++		dt_begin(&w, "audio");
++		dt_prop_u32(&w, "acoustic-id", acoustic_id);
++		dt_end(&w);
++		print("product/audio: acoustic-id %u\n", (unsigned)acoustic_id);
++	}
++	/*
+ 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
+ 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
+ 	 * MobileGestalt's video-camera). The rest of the iPhone's camera is not here, nor said to be.
