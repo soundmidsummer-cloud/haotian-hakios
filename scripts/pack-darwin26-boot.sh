@@ -55,7 +55,8 @@ Options:
   --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
                          2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
   --gpu2-dir DIR         Directory containing arm64e HakiosMetal.bundle (+ optional NativeAdrenoMetal.clients)
-  --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients (e.g. "backboardd" or "*")
+  --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
+                         (default for --metal 1: backboardd,SpringBoard,Preferences,PosterBoard,CollectionsPoster)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
   --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -78,9 +79,12 @@ Options:
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
   --console-log "NAMES"  Inject libhakios-console.dylib into space-separated process names
   --exec-env "SPEC"      Override kernel exec_env= boot-arg (default: backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1)
-  --no-bb-inject         Do not inject libhakios.dylib into backboardd (matches iola1999 V57AP / superboyyy iOS 26)
-  --dpu-flip MODE        SM8750 DPU 12.0 hardware double-buffer flip mode: 0=off, 1=active, 2=look-only, 3=clocks-only
+  --no-bb-inject         DEBUG ONLY: skip libhakios26.dylib (breaks CASecureIndicatorLayer & touch on 23G90)
+  --dpu-flip MODE        SM8750 DPU 12.0 hardware flip mode: 0=off, 1=active, 2=look-only, 3=clocks-only
                          (default: 1 for --metal 1, 0 otherwise)
+  --dpu-scale MODE       SM8750 DPU 12.0 QSEED3LITE hardware scaling + 3-buffer ring: 0=off, 1=on
+                         (default: 1 when --dpu-flip 1)
+  --no-haptics           Disable CS40L26A live Darwin haptics (cs35l43=5)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
@@ -99,6 +103,8 @@ need_val() {
 GPU2_DIR=""
 METAL_CLIENTS=""
 DPU_FLIP=""
+DPU_SCALE=""
+ENABLE_HAPTICS=1
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -125,6 +131,8 @@ while [ $# -gt 0 ]; do
 		--exec-env) need_val "$1" $#; EXEC_ENV="$2"; shift 2 ;;
 		--no-bb-inject) NO_BB_INJECT=1; shift ;;
 		--dpu-flip) need_val "$1" $#; DPU_FLIP="$2"; shift 2 ;;
+		--dpu-scale) need_val "$1" $#; DPU_SCALE="$2"; shift 2 ;;
+		--no-haptics) ENABLE_HAPTICS=0; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -343,11 +351,12 @@ if [ -n "$GPU2_DIR" ]; then
 	cp -R "$GPU2_DIR/HakiosMetal.bundle"/. "$TREE/lib/HakiosMetal.bundle/"
 	if [ -n "$METAL_CLIENTS" ]; then
 		printf '%s\n' "$METAL_CLIENTS" | tr ',' '\n' > "$TREE/lib/NativeAdrenoMetal.clients"
-	elif [ -f "$GPU2_DIR/NativeAdrenoMetal.clients" ]; then
-		cp "$GPU2_DIR/NativeAdrenoMetal.clients" "$TREE/lib/NativeAdrenoMetal.clients"
 	else
-		printf '*\n' > "$TREE/lib/NativeAdrenoMetal.clients"
+		# Verified haotian flagship 5-process UI allowlist: keeps SpringBoard/backboardd/Preferences/Poster
+		# on Adreno 830 Metal while avoiding wildcard (*) icon corruption from gpu2-dir's default file.
+		printf '%s\n' backboardd SpringBoard Preferences PosterBoard CollectionsPoster > "$TREE/lib/NativeAdrenoMetal.clients"
 	fi
+	echo "   metal-ui  $(tr '\n' ',' < "$TREE/lib/NativeAdrenoMetal.clients" | sed 's/,$//')"
 fi
 
 cp "$D26_DIR/HakiosAudio" "$TREE/lib/HakiosAudio.driver/HakiosAudio"
@@ -382,6 +391,9 @@ elif [ -f "$D26_DIR/mkxpc" ]; then
 	printf 'exec /hakios/bin/mkxpc\n' > "$TREE/etc/rc"
 else
 	printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
+fi
+if [ "$NO_BB_INJECT" -eq 1 ]; then
+	echo "WARNING: --no-bb-inject skips libhakios26.dylib (will break CASecureIndicatorLayer and touch on Darwin 26 23G90!)" >&2
 fi
 if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# Darwin 26: libhakios26.dylib provides 24 MiB pthread stacks (metal=0 software CA),
@@ -715,6 +727,51 @@ case "$DPU_FLIP" in
 	1|2|3) CMDLINE="$CMDLINE dpu_flip=$DPU_FLIP" ;;
 	*) echo "pack-darwin26-boot.sh: invalid --dpu-flip value '$DPU_FLIP' (use 0|1|2|3)" >&2; exit 2 ;;
 esac
+if [ -z "$DPU_SCALE" ]; then
+	if [ "$DPU_FLIP" = "1" ]; then
+		DPU_SCALE="1"
+	else
+		DPU_SCALE="0"
+	fi
+fi
+case "$DPU_SCALE" in
+	0)
+		if [ "$DPU_FLIP" = "1" ]; then
+			CMDLINE="$CMDLINE dpu_scale=0"
+		fi
+		;;
+	1)
+		if [ "$DPU_FLIP" = "1" ]; then
+			CMDLINE="$CMDLINE dpu_scale=1"
+		fi
+		;;
+	*) echo "pack-darwin26-boot.sh: invalid --dpu-scale value '$DPU_SCALE' (use 0|1)" >&2; exit 2 ;;
+esac
+# Solidify verified haotian flagship tuning for --metal 1 (prevent regressions like BO-spam or thermal lag).
+if [ "$METAL_MODE" -eq 1 ]; then
+	case " $EXTRA_ARGS " in
+		*" pandora_tu_debug="*) ;;
+		*) CMDLINE="$CMDLINE pandora_tu_debug=nocb" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" th_trip="*) ;;
+		*) CMDLINE="$CMDLINE th_trip=850" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" th_clear="*) ;;
+		*) CMDLINE="$CMDLINE th_clear=780" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" th_period_ms="*) ;;
+		*) CMDLINE="$CMDLINE th_period_ms=500" ;;
+	esac
+fi
+if [ "$ENABLE_HAPTICS" -eq 1 ]; then
+	case " $EXTRA_ARGS " in
+		*" cs35l43="*) ;;
+		*) CMDLINE="$CMDLINE cs35l43=5" ;;
+	esac
+fi
 if [ -n "$EXTRA_ARGS" ]; then
 	CMDLINE="$CMDLINE $EXTRA_ARGS"
 fi
