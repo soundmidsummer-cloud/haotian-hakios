@@ -215,7 +215,7 @@ is_denied(const char *filename)
 		"com.apple.fud", "sepd", "seputil", "camerad", "cameraispd",
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
 		"PerfPowerServices", "ScreenTimeAgent", "thermalmonitord",
-		"lockdown", "ReportCrash", "datamigrator", "purplebuddy",
+		"lockdown", "ReportCrash", "datamigrator", "purplebuddy", "nearbyd",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {
