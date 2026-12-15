@@ -1,0 +1,60 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] metal2vulkan: answer gpuCoreCount, maxVertexAmplificationCount and maxComputeThreadgroupMemory
+
+The 15 Dec on-device log (gpu2 stack) had three "native-metal: no device answer: the device has no
+answer for ..." -- AdrenoMetal's installAnswers() installs a method only where the runtime answers:
+
+- gpuCoreCount: gpu_core_count() reads only the NVIDIA, AMD and Arm shader-core extensions; Turnip
+  (Qualcomm freedreno) lists none. Read the chip instead: mesa freedreno_devices.py (85fda3b, a8xx)
+  gives the Adreno 830 num_ccu = 6 (num_slices = 3), the shader processors -- the count Apple
+  silicon calls cores and MetalFX's supportsDevice: asks for.
+- maxVertexAmplificationCount: answered 1, the most the runtime draws (render.rs AmplificationCount);
+  it was left to Metal's measured number (none).
+- maxComputeThreadgroupMemory: answered with the device's threadgroup memory length (the Vulkan
+  limit, 32 KiB on this Adreno), likewise previously none.
+
+Applies on metal2vulkan 720ef1c after dada's gpu2/patches/metal2vulkan-720ef1c-dada.patch.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/device/properties.rs b/crates/metal2vulkan-runtime/src/device/properties.rs
+index 1050c515e..7bd995f85 100644
+--- a/crates/metal2vulkan-runtime/src/device/properties.rs
++++ b/crates/metal2vulkan-runtime/src/device/properties.rs
+@@ -145,6 +145,20 @@ unsafe fn gpu_core_count(instance: &ash::Instance, physical: vk::PhysicalDevice)
+         properties = properties.push_next(&mut arm_cores);
+     }
+     if !(nvidia || amd || amd_active || arm) {
++        // haotian: Turnip's Qualcomm freedreno driver lists none of the extensions above; the
++        // cores are read from the chip instead. mesa's freedreno_devices.py (a8xx, 85fda3b)
++        // gives the Adreno 830 num_ccu = 6 (num_slices = 3): its shader processors, the count
++        // gpuCoreCount is on Apple silicon and the one MetalFX's supportsDevice: asks for.
++        // 0x5143 is Qualcomm's vendor ID; the Adreno 830's name carries "830".
++        // SAFETY: the caller's contract.
++        let properties = unsafe { instance.get_physical_device_properties(physical) };
++        if properties.vendor_id == 0x5143
++            && unsafe { std::ffi::CStr::from_ptr(properties.device_name.as_ptr()) }
++                .to_string_lossy()
++                .contains("830")
++        {
++            return Some(6);
++        }
+         return None;
+     }
+     // SAFETY: the caller's contract; each structure chained is of an extension the device lists.
+diff --git a/crates/metal2vulkan-runtime/src/private_properties.rs b/crates/metal2vulkan-runtime/src/private_properties.rs
+index 291a247c5..4b2ea2124 100644
+--- a/crates/metal2vulkan-runtime/src/private_properties.rs
++++ b/crates/metal2vulkan-runtime/src/private_properties.rs
+@@ -615,7 +615,11 @@ impl Answers<'_> {
+         let side_2d = largest_side(TextureType::Type2D).unwrap_or(0);
+         Some(match property {
+             C::GpuCoreCount => u64::from(self.properties.gpu_core_count?),
+-            C::MaxVertexAmplificationCount | C::MaxComputeThreadgroupMemory => return None,
++            // haotian: answered instead of left to Metal's measured number. The runtime draws one
++            // amplification (render.rs, AmplificationCount: anything above one is refused), and
++            // the threadgroup memory a kernel gets is the Vulkan limit the runtime lives by.
++            C::MaxVertexAmplificationCount => 1,
++            C::MaxComputeThreadgroupMemory => self.properties.max_threadgroup_memory_length,
+             C::DeviceLinearTextureAlignmentBytes
+             | C::LinearTextureAlignmentBytes
+             | C::IosurfaceTextureAlignmentBytes

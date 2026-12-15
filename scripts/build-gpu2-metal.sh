@@ -97,6 +97,10 @@ assert '"RedwoodMetal"' in s
 p.write_text(s.replace('"RedwoodMetal"', '"HakiosMetal"'))
 PY
 
+# haotian: fixes on top of dada's adaptation, from the 15 Dec on-device log (patches/gpu2/README.md)
+git -C "$SRC/metal2vulkan" apply "$ROOT/patches/gpu2/0001-metal2vulkan-answer-gpuCoreCount-amplification-and-threadgroup-memory.patch"
+git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0002-adrenometal-binary-archive-opens-empty.patch"
+
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
 # Clamp deployment target to what the installed Xcode iPhoneOS SDK supports (e.g. 18.x or 26.0)
