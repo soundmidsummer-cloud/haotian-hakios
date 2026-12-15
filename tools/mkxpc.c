@@ -216,7 +216,7 @@ is_denied(const char *filename)
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
 		"PerfPowerServices", "ScreenTimeAgent", "thermalmonitord",
 		"lockdown", "ReportCrash", "datamigrator", "purplebuddy", "nearbyd",
-		"locationd", "wifi", "WiFi",
+		"locationd", "wifi", "WiFi", "nanotimekit", "spaceattributiond",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {
@@ -921,6 +921,80 @@ copy_dir_files(const char *src_dir, const char *dst_dir, uint8_t *tmp, size_t tm
 }
 
 static int
+copy_tunings_tree(const char *src_dir, const char *dst_dir,
+    const char *board_lo, const char *board_hi, uint8_t *tmp, size_t tmp_sz, int depth)
+{
+	if (depth > 3) {
+		return 0;
+	}
+	int dfd = open(src_dir, O_RDONLY | O_DIRECTORY, 0);
+	if (dfd < 0) {
+		return 0;
+	}
+	mkdir(dst_dir, 0755);
+	chmod(dst_dir, 0755);
+	char dbuf[4096];
+	off_t pos = 0;
+	ssize_t n;
+	int copied = 0;
+	size_t blo_len = strlen(board_lo);
+	size_t bhi_len = strlen(board_hi);
+	while ((n = getdirentries(dfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+		for (ssize_t off = 0; off < n;) {
+			struct dirent *de = (struct dirent *)(dbuf + off);
+			if (de->d_reclen == 0) {
+				break;
+			}
+			off += de->d_reclen;
+			if (de->d_name[0] == '.') {
+				continue;
+			}
+			char sp[512], dp[512];
+			if (!path_join(sp, sizeof(sp), src_dir, de->d_name) ||
+			    !path_join(dp, sizeof(dp), dst_dir, de->d_name)) {
+				continue;
+			}
+			struct stat est;
+			if (stat(sp, &est) != 0) {
+				continue;
+			}
+			if ((est.st_mode & S_IFMT) == S_IFDIR) {
+				char sp_sl[516], dp_sl[516];
+				if (path_join(sp_sl, sizeof(sp_sl), sp, "/") &&
+				    path_join(dp_sl, sizeof(dp_sl), dp, "/")) {
+					copied += copy_tunings_tree(sp_sl, dp_sl, board_lo, board_hi, tmp, tmp_sz, depth + 1);
+				}
+				continue;
+			}
+			if ((est.st_mode & S_IFMT) != S_IFREG || est.st_size > 2 * 1024 * 1024) {
+				continue;
+			}
+			if (copy_file_raw(sp, dp, tmp, tmp_sz) >= 0) {
+				copied++;
+			}
+			/* Mirror <board>_* filenames to v57_* / V57_* so VirtualAudio finds v57_actuator_general etc. */
+			if (blo_len > 0 && strncmp(de->d_name, board_lo, blo_len) == 0 && de->d_name[blo_len] == '_') {
+				char alt_name[256], ap[512];
+				if (path_join(alt_name, sizeof(alt_name), "v57", de->d_name + blo_len) &&
+				    path_join(ap, sizeof(ap), dst_dir, alt_name) &&
+				    copy_file_raw(sp, ap, tmp, tmp_sz) >= 0) {
+					copied++;
+				}
+			} else if (bhi_len > 0 && strncmp(de->d_name, board_hi, bhi_len) == 0 && de->d_name[bhi_len] == '_') {
+				char alt_name[256], ap[512];
+				if (path_join(alt_name, sizeof(alt_name), "V57", de->d_name + bhi_len) &&
+				    path_join(ap, sizeof(ap), dst_dir, alt_name) &&
+				    copy_file_raw(sp, ap, tmp, tmp_sz) >= 0) {
+					copied++;
+				}
+			}
+		}
+	}
+	close(dfd);
+	return copied;
+}
+
+static int
 scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_sz,
     int *seen_out, int *denied_out)
 {
@@ -1346,6 +1420,172 @@ main(int argc, char **argv, char **envp)
 			} else {
 				printf("mkxpc: EventTimingProfiles V57.Default.plist setup FAILED errno=%d\n", errno);
 			}
+		}
+	}
+
+	/* 5d. Ensure /Library/Audio/Tunings/AID8023 (iOS 26 AcousticID=8023) or V57 exists for VirtualAudio haptics & audio */
+	{
+		char found_aid[64];
+		char found_board[64];
+		found_aid[0] = '\0';
+		found_board[0] = '\0';
+		int tfd = open("/Library/Audio/Tunings", O_RDONLY | O_DIRECTORY, 0);
+		if (tfd >= 0) {
+			char dbuf[4096];
+			off_t pos = 0;
+			ssize_t dn;
+			printf("mkxpc: /Library/Audio/Tunings:");
+			while ((dn = getdirentries(tfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+				for (ssize_t off = 0; off < dn;) {
+					struct dirent *de = (struct dirent *)(dbuf + off);
+					if (de->d_reclen == 0) {
+						break;
+					}
+					off += de->d_reclen;
+					if (de->d_name[0] == '.') {
+						continue;
+					}
+					printf(" %s", de->d_name);
+					if (found_aid[0] == '\0' && strncmp(de->d_name, "AID", 3) == 0 &&
+					    strcmp(de->d_name, "AID8023") != 0) {
+						size_t nl = strlen(de->d_name);
+						if (nl < sizeof(found_aid)) {
+							memcpy(found_aid, de->d_name, nl + 1);
+						}
+					} else if (found_board[0] == '\0' && strcmp(de->d_name, "Generic") != 0 &&
+					    strcmp(de->d_name, "VirtualAudio") != 0 && strcmp(de->d_name, "V57") != 0 &&
+					    strncmp(de->d_name, "AID", 3) != 0) {
+						char probe_vad[512], probe_hap[512];
+						struct stat pst;
+						if ((path_join(probe_vad, sizeof(probe_vad), "/Library/Audio/Tunings/", de->d_name) &&
+						     path_join(probe_hap, sizeof(probe_hap), probe_vad, "/VAD") &&
+						     stat(probe_hap, &pst) == 0) ||
+						    (path_join(probe_hap, sizeof(probe_hap), probe_vad, "/Haptics") &&
+						     stat(probe_hap, &pst) == 0)) {
+							size_t nl = strlen(de->d_name);
+							if (nl < sizeof(found_board)) {
+								memcpy(found_board, de->d_name, nl + 1);
+							}
+						}
+					}
+				}
+			}
+			printf("\n");
+			close(tfd);
+		}
+		if (stat("/Library/Audio/Tunings/AID8023", &st) == 0) {
+			printf("mkxpc: /Library/Audio/Tunings/AID8023 already present\n");
+		} else if (found_aid[0] != '\0') {
+			static const char aid_dst[] = "/Library/Audio/Tunings/AID8023";
+			char aid_src[256], rule[512];
+			if (path_join(aid_src, sizeof(aid_src), "/Library/Audio/Tunings/", found_aid)) {
+				size_t dl = sizeof(aid_dst) - 1, sl = strlen(aid_src);
+				if (dl + 1 + sl < sizeof(rule)) {
+					memcpy(rule, aid_dst, dl);
+					rule[dl] = '=';
+					memcpy(rule + dl + 1, aid_src, sl + 1);
+					if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, rule, dl + 1 + sl) == 0 &&
+					    stat(aid_dst, &st) == 0) {
+						printf("mkxpc: /Library/Audio/Tunings/AID8023 aliased -> %s\n", found_aid);
+					} else {
+						printf("mkxpc: /Library/Audio/Tunings/AID8023 alias -> %s FAILED errno=%d\n",
+						    found_aid, errno);
+					}
+				}
+			}
+		} else if (stat("/Library/Audio/Tunings/V57", &st) != 0 && found_board[0] != '\0') {
+			char src_root[256], blo[64], bhi[64];
+			size_t bl = strlen(found_board);
+			for (size_t i = 0; i < bl; i++) {
+				char c = found_board[i];
+				blo[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+				bhi[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+			}
+			blo[bl] = '\0';
+			bhi[bl] = '\0';
+			mkdir("/private/var/AudioTunings", 0755);
+			mkdir("/private/var/AudioTunings/V57", 0755);
+			if (path_join(src_root, sizeof(src_root), "/Library/Audio/Tunings/", found_board)) {
+				char src_sl[260];
+				if (path_join(src_sl, sizeof(src_sl), src_root, "/")) {
+					int ncopy = copy_tunings_tree(src_sl, "/private/var/AudioTunings/V57/",
+					    blo, bhi, in_mem, in_cap, 0);
+					static const char v57_dir[] = "/Library/Audio/Tunings/V57";
+					(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, v57_dir, sizeof(v57_dir) - 1);
+					if (mount("bindfs", v57_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
+						printf("mkxpc: /Library/Audio/Tunings/V57 READY from %s (%d files)\n",
+						    found_board, ncopy);
+					} else {
+						printf("mkxpc: /Library/Audio/Tunings/V57 bindfs FAILED errno=%d (src=%s, %d files)\n",
+						    errno, found_board, ncopy);
+					}
+				}
+			}
+		}
+	}
+
+	/* 5e. Alias Cryptex App bundles (e.g. MobileSafari.app) into /Applications and report inventory */
+	{
+		int cfd = open("/System/Cryptexes/App/System/Applications", O_RDONLY | O_DIRECTORY, 0);
+		int cryptex_bound = 0;
+		if (cfd >= 0) {
+			char dbuf[4096];
+			off_t pos = 0;
+			ssize_t dn;
+			while ((dn = getdirentries(cfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+				for (ssize_t off = 0; off < dn;) {
+					struct dirent *de = (struct dirent *)(dbuf + off);
+					if (de->d_reclen == 0) {
+						break;
+					}
+					off += de->d_reclen;
+					size_t nl = strlen(de->d_name);
+					if (nl < 5 || memcmp(de->d_name + nl - 4, ".app", 4) != 0) {
+						continue;
+					}
+					char dst_p[320], src_p[384], rule[768];
+					if (path_join(dst_p, sizeof(dst_p), "/Applications/", de->d_name) &&
+					    stat(dst_p, &st) != 0 &&
+					    path_join(src_p, sizeof(src_p), "/System/Cryptexes/App/System/Applications/", de->d_name)) {
+						size_t dl = strlen(dst_p), sl = strlen(src_p);
+						if (dl + 1 + sl < sizeof(rule)) {
+							memcpy(rule, dst_p, dl);
+							rule[dl] = '=';
+							memcpy(rule + dl + 1, src_p, sl + 1);
+							if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, rule, dl + 1 + sl) == 0) {
+								cryptex_bound++;
+							}
+						}
+					}
+				}
+			}
+			close(cfd);
+		}
+		int afd = open("/Applications", O_RDONLY | O_DIRECTORY, 0);
+		int app_cnt = 0;
+		if (afd >= 0) {
+			char dbuf[4096];
+			off_t pos = 0;
+			ssize_t dn;
+			printf("mkxpc: /Applications (cryptex+%d):", cryptex_bound);
+			while ((dn = getdirentries(afd, dbuf, sizeof(dbuf), &pos)) > 0) {
+				for (ssize_t off = 0; off < dn;) {
+					struct dirent *de = (struct dirent *)(dbuf + off);
+					if (de->d_reclen == 0) {
+						break;
+					}
+					off += de->d_reclen;
+					size_t nl = strlen(de->d_name);
+					if (nl >= 5 && memcmp(de->d_name + nl - 4, ".app", 4) == 0) {
+						if (app_cnt < 10) {
+							printf(" %s", de->d_name);
+						}
+						app_cnt++;
+					}
+				}
+			}
+			printf(" (total=%d)\n", app_cnt);
+			close(afd);
 		}
 	}
 
