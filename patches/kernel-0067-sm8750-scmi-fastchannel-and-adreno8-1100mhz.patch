@@ -1,0 +1,847 @@
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+index d237cfc..234c882 100644
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -3472,6 +3472,8 @@ extern void adreno8_gpu_to_memory(void *start, uint64_t size);
+ extern bool adreno8_gpu_done(uint32_t fence);
+ extern bool adreno8_gpu_fence_valid(uint32_t fence);
+ extern uint32_t adreno8_gpu_last(void);
++extern uint32_t adreno8_gpu_irq_count(void);
++extern void adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ extern void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ extern uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ extern uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+@@ -3925,6 +3927,31 @@ hakios_gpu_last(void)
+ 	return gpu_fence;
+ }
+ 
++uint32_t
++hakios_gpu_irq_count(void)
++{
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		return adreno8_gpu_irq_count();
++	}
++#endif
++	return 0u;
++}
++
++void
++hakios_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
++{
++#if !defined(FAKEKERNEL_H)
++	if (adreno8_gpu_owned()) {
++		adreno8_gpu_irq_pause(seen, poll_us, max_us);
++		return;
++	}
++#endif
++	(void)seen;
++	(void)max_us;
++	delay_for_interval(poll_us, NSEC_PER_USEC);
++}
++
+ /* The core is to write down what time it is: at one end of submission `fence`. */
+ static void
+ ring_time(uint32_t fence, uint32_t end)
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index d075375..438c32d 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -20,6 +20,8 @@
+  * gpucc-sm8750.c / a8xx_gpu.c / a6xx.xml, and reference SM8750 adreno8_*.c.
+  */
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+@@ -38,6 +40,15 @@
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+ extern void HakiosGPUStart(void);
+ extern uint32_t gpu_va;
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
++extern void gic_v3_spi_mask(uint32_t intid);
++extern void gic_v3_spi_detach(uint32_t intid);
++
++#define ADRENO8_HFI_INTID       (32u + 0x130u)  /* SM8750 GMU HFI SPI 304 -> GICv3 INTID 336 */
++#define ADRENO8_HFI_IRQ_FLOOD   20000u          /* >20k IRQs in 100 ms -> mask & revert to polling */
++
++static uint32_t g_a8_speed_bin;
++static uint32_t g_a8_opp_count = 10u;
+ 
+ #define QFPROM_SIZE             0x1000UL
+ #define QFPROM_GPU_SPEED_BIN    0x138UL         /* gpu_speed_bin@138, bits [8:0] */
+@@ -568,7 +579,8 @@ adreno8_step1_look(void)
+ 		qfprom = ml_io_map(b->adreno.qfprom, QFPROM_SIZE);
+ 		if (qfprom != 0) {
+ 			uint32_t raw = rd(qfprom + QFPROM_GPU_SPEED_BIN);
+-			printf("adreno8: qfprom+0x138=%#x (speed_bin=%u)\n", raw, raw & 0x1ffu);
++			g_a8_speed_bin = raw & 0x1ffu;
++			printf("adreno8: qfprom+0x138=%#x (speed_bin=%u)\n", raw, g_a8_speed_bin);
+ 		}
+ 	}
+ 	if (b->clocks.gcc != 0) {
+@@ -1954,6 +1966,8 @@ void adreno8_gpu_to_memory(void *start, uint64_t size);
+ bool adreno8_gpu_done(uint32_t fence);
+ bool adreno8_gpu_fence_valid(uint32_t fence);
+ uint32_t adreno8_gpu_last(void);
++uint32_t adreno8_gpu_irq_count(void);
++void adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+@@ -1965,23 +1979,31 @@ void adreno8_gpu_stop(void);
+ extern uint32_t hakios_thermal_step(uint32_t *of);
+ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ 
+-/* Shared SM8750 OPP table (levels 1..10: 160..832 MHz) and verified DDR BW indices. */
+-#define ADRENO8_OPP_COUNT           10u
+-#define ADRENO8_DCVS_TICK_NS        100000000ULL  /* 100 ms evaluation interval */
+-#define ADRENO8_DCVS_DOWN_NS        500000000ULL  /* 500 ms light-load hysteresis before stepping down */
+-#define ADRENO8_DCVS_UP_PERMILLE    200u          /* >= 20% at 160 MHz -> scale up */
+-#define ADRENO8_DCVS_TARGET_PERMILLE 350u         /* target < 35% load at chosen OPP */
+-#define ADRENO8_DCVS_DOWN_PERMILLE  100u          /* < 10% at 160 MHz -> scale down */
+-#define ADRENO8_DCVS_DRAIN_US       20000u        /* max 20 ms wait for idle ring before HFI msg 30 */
+-#define ADRENO8_DCVS_BOOST_MS_DEF   1500u         /* hold touch-boosted OPP for 1500 ms after last touch */
+-#define ADRENO8_DCVS_BOOST_LVL_DEF  8u            /* OPP 8 = 660 MHz (DDR bus idx 6) */
+-
+-static const uint32_t adreno8_opp_hz[ADRENO8_OPP_COUNT + 1u] = {
++/* SM8750 OPP table: 1..10 shared across all bins (160..832 MHz); 11..14 for speed_bin 232 (900..1100 MHz). */
++#define ADRENO8_OPP_BASE_COUNT       10u
++#define ADRENO8_OPP_MAX_COUNT        14u
++#define ADRENO8_DCVS_TICK_MS_DEF     16u          /* 16 ms (1 frame @ 60 Hz) evaluation interval */
++#define ADRENO8_DCVS_DOWN_NS         300000000ULL /* 300 ms light-load hysteresis before stepping down */
++#define ADRENO8_DCVS_UP_PERMILLE     200u         /* >= 20% at 160 MHz -> scale up */
++#define ADRENO8_DCVS_TARGET_PERMILLE 250u         /* target < 25% load at chosen OPP */
++#define ADRENO8_DCVS_DOWN_PERMILLE   100u         /* < 10% at 160 MHz -> scale down */
++#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring before HFI msg 30 */
++#define ADRENO8_DCVS_BOOST_MS_DEF    1500u        /* hold touch-boosted OPP for 1500 ms after last touch */
++#define ADRENO8_DCVS_BOOST_LVL_DEF   11u          /* OPP 11 = 900 MHz (DDR bus idx 10; clamped to dcvs_max) */
++
++static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+ 	525000000u, 607000000u, 660000000u, 734000000u, 832000000u,
++	900000000u, 967000000u, 1050000000u, 1100000000u,
+ };
+-static const uint32_t adreno8_opp_bus[ADRENO8_OPP_COUNT + 1u] = {
++static const uint32_t adreno8_opp_lvl[ADRENO8_OPP_MAX_COUNT + 1u] = {
++	0u, 0x32u, 0x34u, 0x38u, 0x3cu, 0x40u,
++	0x50u, 0x80u, 0x90u, 0xc0u, 0xe0u,
++	0x100u, 0x140u, 0x1a0u, 0x1c0u,
++};
++static const uint32_t adreno8_opp_bus[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 2u, 2u, 3u, 4u, 4u, 4u, 6u, 6u, 8u, 10u,
++	10u, 11u, 11u, 11u,
+ };
+ 
+ struct adreno8_hwctx {
+@@ -2025,11 +2047,12 @@ static struct {
+ 	uint32_t timed_by[7];
+ 	uint64_t timed_ticks;
+ 	uint64_t total_ticks;        /* monotonic retired 19.2 MHz ticks (never reset by worked) */
+-	uint32_t dcvs_max;           /* boot-arg adreno8_speed=N (default 10 = 832 MHz, 1 = locked 160 MHz) */
++	uint32_t dcvs_max;           /* boot-arg adreno8_speed=N (default g_a8_opp_count: 14=1100MHz bin232, 10=832MHz) */
+ 	uint32_t dcvs_floor;         /* boot-arg adreno8_floor=M (default 1 = 160 MHz) */
+ 	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
+-	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 8 = 660 MHz) */
+-	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..10) */
++	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
++	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
++	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..g_a8_opp_count) */
+ 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
+ 	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
+ 	uint64_t dcvs_ticks_seen;    /* total_ticks snapshot at last evaluation */
+@@ -2046,19 +2069,110 @@ static struct {
+ 	uint32_t va_refused;
+ } g_a8;
+ 
++static uint32_t g_a8_hfi_irqs;
++static bool g_a8_hfi_irq_on;
++static uint64_t g_a8_hfi_irq_window;
++static uint32_t g_a8_hfi_irq_in_window;
++
++static void
++adreno8_hfi_interrupt(void *context __unused, uint32_t intid)
++{
++	uint64_t now = mach_absolute_time(), ns = 0;
++	uint32_t info = rd(g_a8.gmu + GMU_GMU2HOST_INFO);
++
++	wr(g_a8.gmu + GMU_GMU2HOST_CLR, info & 5u);
++	absolutetime_to_nanoseconds(now - g_a8_hfi_irq_window, &ns);
++	if (ns >= 100ULL * NSEC_PER_MSEC) {
++		g_a8_hfi_irq_window = now;
++		g_a8_hfi_irq_in_window = 0;
++	}
++	if (++g_a8_hfi_irq_in_window > ADRENO8_HFI_IRQ_FLOOD) {
++		wr(g_a8.gmu + GMU_GMU2HOST_MASK, ~0u);
++		gic_v3_spi_mask(intid);
++		g_a8_hfi_irq_on = false;
++	}
++	__atomic_fetch_add(&g_a8_hfi_irqs, 1u, __ATOMIC_RELAXED);
++	thread_wakeup((event_t)&g_a8_hfi_irqs);
++}
++
++static void
++adreno8_hfi_irq_attach(void)
++{
++	uint32_t wanted = 1u;
++
++	(void)PE_parse_boot_argn("gpu_irq", &wanted, sizeof(wanted));
++	if (wanted == 0u || !g_a8.hwsched || g_a8.gmu == 0) {
++		printf("adreno8: GPU waits poll (gpu_irq=%u, hwsched=%u)\n", wanted, g_a8.hwsched ? 1u : 0u);
++		return;
++	}
++	g_a8_hfi_irq_window = mach_absolute_time();
++	g_a8_hfi_irq_in_window = 0;
++	if (gic_v3_spi_attach(ADRENO8_HFI_INTID, false, adreno8_hfi_interrupt, NULL) != KERN_SUCCESS) {
++		printf("adreno8: GMU HFI interrupt %u attach failed; waits poll\n", ADRENO8_HFI_INTID);
++		return;
++	}
++	g_a8_hfi_irq_on = true;
++	wr(g_a8.gmu + GMU_GMU2HOST_MASK, ~1u); /* unmask bit 0: HFI MSGQ interrupt */
++	__asm__ volatile ("dsb sy" : : : "memory");
++	printf("adreno8: GPU waits sleep on GMU HFI interrupt %u (gpu_irq=1)\n", ADRENO8_HFI_INTID);
++}
++
++static void
++adreno8_hfi_irq_detach(void)
++{
++	if (!g_a8_hfi_irq_on) {
++		return;
++	}
++	if (g_a8.gmu != 0) {
++		wr(g_a8.gmu + GMU_GMU2HOST_MASK, ~0u);
++		wr(g_a8.gmu + GMU_GMU2HOST_CLR, ~0u);
++		__asm__ volatile ("dsb sy" : : : "memory");
++	}
++	gic_v3_spi_mask(ADRENO8_HFI_INTID);
++	gic_v3_spi_detach(ADRENO8_HFI_INTID);
++	g_a8_hfi_irq_on = false;
++	thread_wakeup((event_t)&g_a8_hfi_irqs);
++}
++
++uint32_t
++adreno8_gpu_irq_count(void)
++{
++	return __atomic_load_n(&g_a8_hfi_irqs, __ATOMIC_RELAXED);
++}
++
++void
++adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
++{
++	if (!g_a8_hfi_irq_on) {
++		delay_for_interval(poll_us, NSEC_PER_USEC);
++		return;
++	}
++	assert_wait_timeout((event_t)&g_a8_hfi_irqs, THREAD_UNINT, max_us, NSEC_PER_USEC);
++	if (__atomic_load_n(&g_a8_hfi_irqs, __ATOMIC_RELAXED) != seen) {
++		clear_wait(current_thread(), THREAD_AWAKENED);
++	} else {
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ static void
+ adreno8_dcvs_parse_args(void)
+ {
+-	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0;
++	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0, arg_tick_ms = 0;
++	uint32_t opp_max = g_a8_opp_count;
+ 
++	if (opp_max < 1u || opp_max > ADRENO8_OPP_MAX_COUNT) {
++		opp_max = ADRENO8_OPP_BASE_COUNT;
++	}
+ 	g_a8.dcvs_now = 1u;
+-	g_a8.dcvs_max = ADRENO8_OPP_COUNT;
++	g_a8.dcvs_max = opp_max;
+ 	g_a8.dcvs_floor = 1u;
+ 	g_a8.dcvs_boost_ms = ADRENO8_DCVS_BOOST_MS_DEF;
+ 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
++	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+ 		if (arg_speed < 1u) { arg_speed = 1u; }
+-		if (arg_speed > ADRENO8_OPP_COUNT) { arg_speed = ADRENO8_OPP_COUNT; }
++		if (arg_speed > opp_max) { arg_speed = opp_max; }
+ 		g_a8.dcvs_max = arg_speed;
+ 	}
+ 	if (PE_parse_boot_argn("adreno8_floor", &arg_floor, sizeof(arg_floor))) {
+@@ -2072,9 +2186,14 @@ adreno8_dcvs_parse_args(void)
+ 	}
+ 	if (PE_parse_boot_argn("adreno8_boost_lvl", &arg_boost_lvl, sizeof(arg_boost_lvl))) {
+ 		if (arg_boost_lvl < 1u) { arg_boost_lvl = 1u; }
+-		if (arg_boost_lvl > ADRENO8_OPP_COUNT) { arg_boost_lvl = ADRENO8_OPP_COUNT; }
++		if (arg_boost_lvl > opp_max) { arg_boost_lvl = opp_max; }
+ 		g_a8.dcvs_boost_lvl = arg_boost_lvl;
+ 	}
++	if (PE_parse_boot_argn("adreno8_tick_ms", &arg_tick_ms, sizeof(arg_tick_ms))) {
++		if (arg_tick_ms < 4u) { arg_tick_ms = 4u; }
++		if (arg_tick_ms > 200u) { arg_tick_ms = 200u; }
++		g_a8.dcvs_tick_ns = (uint64_t)arg_tick_ms * NSEC_PER_MSEC;
++	}
+ 	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
+ 		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
+ 	}
+@@ -2207,10 +2326,10 @@ adreno8_gpu_times_add(void)
+ }
+ 
+ /*
+- * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..832 MHz OPP + DDR BW).
++ * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..1100 MHz OPP + DDR BW).
+  * Called under BoardGPU's gGPULock from adreno8_gpu_submit* and adreno8_gpu_worked().
+  * Incorporates Touch Boost (hakios_touch_last, adreno8_boost_ms / adreno8_boost_lvl) so the very
+- * first swipe/scroll frame runs at 660+ MHz instead of waiting 100 ms at 160 MHz, while still
++ * first swipe/scroll frame runs at 900+ MHz instead of waiting at 160 MHz, while still
+  * strictly respecting thermal throttling caps.
+  * Drains the active pipeline cleanly before switching GX clock/voltage/DDR bandwidth.
+  */
+@@ -2223,7 +2342,7 @@ adreno8_gpu_dcvs_tick(void)
+ 	bool touch_active = false;
+ 	bool fast_boost = false;
+ 
+-	if (!g_a8.ready || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_COUNT) {
++	if (!g_a8.ready || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_MAX_COUNT) {
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
+@@ -2262,7 +2381,7 @@ adreno8_gpu_dcvs_tick(void)
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - g_a8.dcvs_ticked, &since);
+-	if (since < ADRENO8_DCVS_TICK_NS) {
++	if (since < g_a8.dcvs_tick_ns) {
+ 		if (touch_active && g_a8.dcvs_now < boost_target) {
+ 			want = boost_target;
+ 			fast_boost = true;
+@@ -2389,7 +2508,7 @@ adreno8_gpu_owned(void)
+ uint32_t
+ adreno8_gpu_core_mhz(void)
+ {
+-	if (!g_a8.ready || g_a8.dcvs_now < 1u || g_a8.dcvs_now > ADRENO8_OPP_COUNT) {
++	if (!g_a8.ready || g_a8.dcvs_now < 1u || g_a8.dcvs_now > ADRENO8_OPP_MAX_COUNT) {
+ 		return 0u;
+ 	}
+ 	return adreno8_opp_hz[g_a8.dcvs_now] / 1000000u;
+@@ -2429,7 +2548,8 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		*value = ADRENO8_CHIP_ID;
+ 		return true;
+ 	case 0x04: /* MAX_FREQ */
+-		*value = ADRENO8_MAX_FREQ_HZ;
++		*value = (g_a8_opp_count >= 1u && g_a8_opp_count <= ADRENO8_OPP_MAX_COUNT) ?
++		    (uint64_t)adreno8_opp_hz[g_a8_opp_count] : ADRENO8_MAX_FREQ_HZ;
+ 		return true;
+ 	case 0x05: /* TIMESTAMP */
+ 		*value = mach_absolute_time();
+@@ -2455,7 +2575,7 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		*value = ADRENO8_UCHE_TRAP_BASE;
+ 		return true;
+ 	case 0x70: /* HakiOS live GMU-voted GX frequency (Hz) */
+-		*value = (g_a8.dcvs_now >= 1u && g_a8.dcvs_now <= ADRENO8_OPP_COUNT) ?
++		*value = (g_a8.dcvs_now >= 1u && g_a8.dcvs_now <= ADRENO8_OPP_MAX_COUNT) ?
+ 		    (uint64_t)adreno8_opp_hz[g_a8.dcvs_now] : 0ULL;
+ 		return true;
+ 	case 0x71: /* HakiOS live GMU DCVS transition count */
+@@ -3005,6 +3125,7 @@ adreno8_gpu_stop(void)
+ 			waited++;
+ 		}
+ 	}
++	adreno8_hfi_irq_detach();
+ 	g_a8.ready = false;
+ 	printf("adreno8: gpu: stopped HakiosGPU backend (%s after %u us)\n",
+ 	    waited < 5000u ? "idle" : "still busy", waited * 100u);
+@@ -4324,10 +4445,12 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 		}
+ 	}
+ 
+-	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums)\n",
++	adreno8_hfi_irq_attach();
++	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums tick=%llums irq=%u)\n",
+ 	    nslots, preempt ? 1u : 0u, mctx.sec_cb3_on ? 1u : 0u, ADRENO8_VA_START, ADRENO8_VA_SIZE_HWSCHED,
+ 	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u,
+-	    adreno8_opp_hz[g_a8.dcvs_boost_lvl] / 1000000u, g_a8.dcvs_boost_ms);
++	    adreno8_opp_hz[g_a8.dcvs_boost_lvl] / 1000000u, g_a8.dcvs_boost_ms,
++	    g_a8.dcvs_tick_ns / NSEC_PER_MSEC, g_a8_hfi_irq_on ? 1u : 0u);
+ 	HakiosGPUStart();
+ }
+ 
+@@ -4337,14 +4460,6 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+     uint32_t cb_off, uint32_t page_sz, uint32_t pages, uint64_t hfi_pa, uint32_t steps, bool *retain)
+ {
+ 	const struct hakios_board *b = hakios_board();
+-	/* Shared SM8750 OPP table (0 + 10 speeds: 160..832 MHz, identical across all speed bins). */
+-	static const uint32_t gx_hz[11] = {
+-		0, 160000000, 222000000, 342000000, 389000000, 443000000,
+-		525000000, 607000000, 660000000, 734000000, 832000000,
+-	};
+-	static const uint32_t gx_lvl[11] = {
+-		0, 0x32, 0x34, 0x38, 0x3c, 0x40, 0x50, 0x80, 0x90, 0xc0, 0xe0,
+-	};
+ 	static const uint32_t gmu_hz[3] = { 0, 500000000, 650000000 };
+ 	static const uint32_t gmu_lvl[3] = { 0, 0x40, 0x80 };
+ 	static const uint32_t bw_kb[ADRENO8_BW_COUNT] = {
+@@ -4367,6 +4482,7 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	const struct cmd_db_header *db;
+ 	uint32_t db_sz = b->rpmh.cmd_db_size;
+ 	uint32_t tbl[64], bw[159];
++	uint32_t gx_v[ADRENO8_OPP_MAX_COUNT + 1u], gx_dep[ADRENO8_OPP_MAX_COUNT + 1u];
+ 	uint32_t bw_votes[ADRENO8_BW_COUNT][ADRENO8_BCM_COUNT];
+ 	uint32_t ddr_addr[ADRENO8_BCM_COUNT];
+ 	struct adreno8_bcm_db aux[ADRENO8_BCM_COUNT];
+@@ -4406,22 +4522,35 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 		goto out;
+ 	}
+ 
+-	/* 8b: Build & send HFI Perf Table (msg 15). */
++	/* 8b: Build & send HFI Perf Table (msg 15): 10 OPPs shared + 4 extra OPPs (900..1100 MHz) for SM8750 bin 232. */
++	uint32_t want_n = (g_a8_speed_bin == 232u) ? (ADRENO8_OPP_MAX_COUNT + 1u) : (ADRENO8_OPP_BASE_COUNT + 1u);
++	uint32_t gx_n = 0;
++	for (uint32_t i = 0; i < want_n; i++) {
++		uint32_t v = 0, dep = 0;
++		if (!adreno8_arc_vote(db, db_sz, "gfx.lvl", "gmxc.lvl", adreno8_opp_lvl[i], &v) ||
++		    !adreno8_dep_vote(db, db_sz, adreno8_opp_lvl[i], &dep)) {
++			if (i <= ADRENO8_OPP_BASE_COUNT) {
++				printf("adreno8: step 8: GX ARC vote failed at idx %u (lvl %#x)\n", i, adreno8_opp_lvl[i]);
++				goto out;
++			}
++			printf("adreno8: step 8: cmd-db lacks bin-232 lvl %#x (%u MHz); capping at %u OPPs (%u MHz)\n",
++			    adreno8_opp_lvl[i], adreno8_opp_hz[i] / 1000000u, i - 1u, adreno8_opp_hz[i - 1u] / 1000000u);
++			break;
++		}
++		gx_v[i] = v;
++		gx_dep[i] = dep;
++		gx_n = i + 1u;
++	}
++	g_a8_opp_count = gx_n - 1u;
+ 	uint32_t at = 0;
+ 	tbl[at++] = 0u;         /* v0 */
+ 	tbl[at++] = 1u;         /* HFI_TABLE_GPU_PERF */
+-	tbl[at++] = 11u;
++	tbl[at++] = gx_n;
+ 	tbl[at++] = 3u;
+-	for (unsigned i = 0; i < 11u; i++) {
+-		uint32_t v = 0, dep = 0;
+-		if (!adreno8_arc_vote(db, db_sz, "gfx.lvl", "gmxc.lvl", gx_lvl[i], &v) ||
+-		    !adreno8_dep_vote(db, db_sz, gx_lvl[i], &dep)) {
+-			printf("adreno8: step 8: GX ARC vote failed at idx %u\n", i);
+-			goto out;
+-		}
+-		tbl[at++] = v;
+-		tbl[at++] = dep;
+-		tbl[at++] = gx_hz[i] / 1000u;
++	for (uint32_t i = 0; i < gx_n; i++) {
++		tbl[at++] = gx_v[i];
++		tbl[at++] = gx_dep[i];
++		tbl[at++] = adreno8_opp_hz[i] / 1000u;
+ 	}
+ 	tbl[at++] = 3u;
+ 	tbl[at++] = 2u;
+@@ -4437,7 +4566,8 @@ adreno8_step8_hfi_and_gx(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	if (!adreno8_hfi_send(&ctx, 15u, tbl, at, "perf table")) {
+ 		goto out;
+ 	}
+-	printf("adreno8: step 8: HFI perf table (%uw) ACKed\n", at);
++	printf("adreno8: step 8: HFI perf table (%uw, %u OPPs up to %u MHz, bin %u) ACKed\n",
++	    at, g_a8_opp_count, adreno8_opp_hz[g_a8_opp_count] / 1000000u, g_a8_speed_bin);
+ 	if (steps == 81u) {
+ 		goto out;
+ 	}
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index 0b46198..34c486c 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -15,6 +15,7 @@
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
++#include <mach/vm_param.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -24,19 +25,24 @@
+ #include "log.h"
+ #include <sys/systm.h>
+ 
+-#define SCMI_SHMEM_SIZE 0x80UL
+-#define SCMI_MAILBOX_SIZE 0x1000UL
+-#define SCMI_WORDS        ((SCMI_SHMEM_SIZE - 0x1c) / 4)
++#define SCMI_SHMEM_SIZE         0x80UL
++#define SCMI_SHMEM_SIZE_V2      0x200UL
++#define SCMI_MAILBOX_SIZE       0x1000UL
++#define SCMI_WORDS_MAX          ((SCMI_SHMEM_SIZE_V2 - 0x1c) / 4)
+ #define SCMI_PERF               0x13
+ #define SCMI_VERSION            0x0
+ #define SCMI_ATTRIBUTES         0x1
+-#define SCMI_PERF_DOMAIN_ATTRIBUTES 0x3
+-#define SCMI_PERF_LIMITS_GET    0x6
+-#define SCMI_PERF_LEVEL_SET     0x7
+-#define SCMI_PERF_LEVEL_GET     0x8
+-#define SCMI_DOMAINS_MAX  4
++#define SCMI_PERF_DOMAIN_ATTRIBUTES     0x3
++#define SCMI_PERF_DESCRIBE_LEVELS       0x4
++#define SCMI_PERF_LIMITS_GET            0x6
++#define SCMI_PERF_LEVEL_SET             0x7
++#define SCMI_PERF_LEVEL_GET             0x8
++#define SCMI_PERF_DESCRIBE_FASTCHANNEL  0xb
++#define SCMI_DOMAINS_MAX        4
++#define SCMI_LEVELS_MAX         64u
+ 
+ static vm_offset_t scmi_shmem, scmi_mailbox;
++static vm_size_t scmi_shmem_size = SCMI_SHMEM_SIZE;
+ static uint32_t scmi_token, scmi_doorbell;
+ static uint32_t scmi_doorbell_v2;                /* cpucp-v2 (SM8750): the header word at +4, then header | 1 at +0 */
+ static uint32_t scmi_header;                     /* the last message's header, for that pair */
+@@ -44,6 +50,12 @@ static unsigned scmi_domains;                   /* domains with their level, lim
+ static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
+ static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
+ static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
++static uint32_t scmi_fc_mode = 1;               /* boot-arg scmi_fc=0 disables fast-channel writes */
++static volatile uint32_t *scmi_fc_level[SCMI_DOMAINS_MAX];
++static volatile uint8_t *scmi_fc_bell[SCMI_DOMAINS_MAX];
++static uint32_t scmi_fc_bell_width[SCMI_DOMAINS_MAX];
++static uint64_t scmi_fc_bell_set[SCMI_DOMAINS_MAX], scmi_fc_bell_keep[SCMI_DOMAINS_MAX];
++static unsigned scmi_fc_said;
+ static LCK_GRP_DECLARE(scmi_lock_group, "hakios-scmi-perf");
+ static LCK_MTX_DECLARE(scmi_lock, &scmi_lock_group);   /* one message on the channel at a time */
+ 
+@@ -76,12 +88,13 @@ static int
+ scmi_query(uint32_t message, const uint32_t *in, unsigned nin, uint32_t *out, unsigned nout, unsigned *nanswer)
+ {
+ 	uint32_t header, length;
+-	unsigned i, words;
++	unsigned i, words, max_words;
+ 
++	max_words = (unsigned)((scmi_shmem_size - 0x1c) / 4);
+ 	for (i = 0; i < 1000 && !(*scmi_word(0x4) & 1); i++) {
+ 		delay_for_interval(10, NSEC_PER_USEC);
+ 	}
+-	if (nin > SCMI_WORDS || !(*scmi_word(0x4) & 1)) {
++	if (nin > max_words || !(*scmi_word(0x4) & 1)) {
+ 		return -100;
+ 	}
+ 	header = ((++scmi_token & 0x3ff) << 18) | (SCMI_PERF << 10) | message;
+@@ -108,7 +121,7 @@ scmi_query(uint32_t message, const uint32_t *in, unsigned nin, uint32_t *out, un
+ 		return -103;
+ 	}
+ 	length = *scmi_word(0x14);
+-	if (length < 8 || length > SCMI_SHMEM_SIZE - 0x18 || (length & 3)) {
++	if (length < 8 || length > scmi_shmem_size - 0x18 || (length & 3)) {
+ 		return -104;
+ 	}
+ 	words = (length - 8) / 4;
+@@ -126,6 +139,152 @@ int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
+ int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+ static int scmi_set(unsigned domain, uint32_t level);
+ 
++/*
++ * Query PERFORMANCE_DESCRIBE_LEVELS (SCMI 4.0: 5 words/entry when version >= 4.0) for a domain whose
++ * firmware refuses PERFORMANCE_LIMITS_GET (SM8750). Picks the highest real firmware level key whose
++ * frequency does not exceed sustained_khz (falling back to the highest key if sustained_khz is 0),
++ * because SM8750's sustained level index attribute can name a non-existent or turbo-only level.
++ */
++static bool
++scmi_describe_levels(uint32_t domain, uint32_t version, bool indexed, uint32_t sustained_khz, uint32_t *top_out)
++{
++	uint32_t answer[SCMI_WORDS_MAX];
++	unsigned entry = version >= 0x40000 ? 5u : 3u;
++	unsigned words = 0, count = 0;
++	uint32_t min_key = UINT32_MAX, max_key = 0, min_khz = UINT32_MAX, max_khz = 0;
++	uint32_t best_key = 0, best_khz = 0;
++	bool have_best = false;
++
++	for (uint32_t skip = 0, asked = 0; skip < SCMI_LEVELS_MAX && asked < SCMI_LEVELS_MAX; asked++) {
++		uint32_t in[2] = { domain, skip }, n, left;
++
++		if (scmi_query(SCMI_PERF_DESCRIBE_LEVELS, in, 2, answer, SCMI_WORDS_MAX, &words) != 0 || words < 1) {
++			break;
++		}
++		n = answer[0] & 0xfffu;
++		left = answer[0] >> 16;
++		if (n == 0 || 1u + entry * n > words) {
++			break;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			const uint32_t *e = &answer[1u + entry * i];
++			uint32_t key = (entry == 5u && indexed) ? e[4] : e[0];
++			uint32_t khz = (entry == 5u && e[3] != 0) ? e[3] : e[0];
++
++			if (key < min_key) {
++				min_key = key;
++			}
++			if (key > max_key) {
++				max_key = key;
++			}
++			if (khz < min_khz) {
++				min_khz = khz;
++			}
++			if (khz > max_khz) {
++				max_khz = khz;
++			}
++			if (sustained_khz == 0 || khz <= sustained_khz) {
++				if (!have_best || khz > best_khz || (khz == best_khz && key > best_key)) {
++					best_key = key;
++					best_khz = khz;
++					have_best = true;
++				}
++			}
++			count++;
++		}
++		skip += n;
++		if (left == 0) {
++			break;
++		}
++	}
++	if (count == 0) {
++		return false;
++	}
++	if (!have_best) {
++		best_key = max_key;
++		best_khz = max_khz;
++	}
++	hakios_say("scmi-perf: domain %u levels: %u entries (%u..%u kHz, keys %u..%u), target key %u (%u kHz)\n",
++	    domain, count, min_khz, max_khz, min_key, max_key, best_key, best_khz);
++	*top_out = best_key;
++	return true;
++}
++
++/*
++ * Query and map LEVEL_SET's fast channel (PERFORMANCE_DESCRIBE_FASTCHANNEL, SCMI 3.x/4.x).
++ * Direct MMIO writes bypass mailbox LEVEL_SET refusals on SM8750/SM8850 CPUCP firmware.
++ */
++static void
++scmi_fastchannel(uint32_t domain)
++{
++	uint32_t in[2] = { domain, SCMI_PERF_LEVEL_SET }, a[11] = { 0 };
++	uint64_t addr, bell, page;
++	vm_offset_t mapped;
++	unsigned words = 0;
++	int status;
++
++	(void)PE_parse_boot_argn("scmi_fc", &scmi_fc_mode, sizeof(scmi_fc_mode));
++	status = scmi_query(SCMI_PERF_DESCRIBE_FASTCHANNEL, in, 2, a, 11, &words);
++	addr = (uint64_t)a[3] << 32 | a[2];
++	bell = (uint64_t)a[6] << 32 | a[5];
++	hakios_say("scmi-perf: domain %u: LEVEL_SET fast channel: status %d, %u words: attributes %#x, rate limit %u us, "
++	    "at %#llx, %u bytes, doorbell %#llx set %#llx keep %#llx\n", domain, status, words, a[0], a[1], addr, a[4],
++	    bell, (uint64_t)a[8] << 32 | a[7], (uint64_t)a[10] << 32 | a[9]);
++	if (status != 0 || words < 5 || a[4] != 4 || addr == 0 || (addr & 3) != 0 || (addr >> 40) != 0 ||
++	    scmi_fc_mode == 0) {
++		return;
++	}
++	page = addr & ~(uint64_t)PAGE_MASK;
++	mapped = ml_io_map((vm_offset_t)page, PAGE_SIZE);
++	if (mapped == 0) {
++		return;
++	}
++	scmi_fc_level[domain] = (volatile uint32_t *)(mapped + (vm_offset_t)(addr - page));
++	if ((a[0] & 1) && words >= 11 && bell != 0 && (bell >> 40) == 0) {
++		uint64_t bpage = bell & ~(uint64_t)PAGE_MASK;
++		vm_offset_t bmapped = ml_io_map((vm_offset_t)bpage, PAGE_SIZE);
++
++		if (bmapped != 0) {
++			scmi_fc_bell_width[domain] = 1u << ((a[0] >> 1) & 3);
++			scmi_fc_bell_set[domain] = (uint64_t)a[8] << 32 | a[7];
++			scmi_fc_bell_keep[domain] = (uint64_t)a[10] << 32 | a[9];
++			scmi_fc_bell[domain] = (volatile uint8_t *)(bmapped + (vm_offset_t)(bell - bpage));
++		}
++	}
++	hakios_say("scmi-perf: domain %u: fast channel mapped (reads %u now)%s\n", domain, *scmi_fc_level[domain],
++	    scmi_fc_bell[domain] != NULL ? ", with a doorbell" : "");
++}
++
++static bool
++scmi_fc_write(unsigned domain, uint32_t level)
++{
++	volatile uint8_t *b;
++
++	if (domain >= SCMI_DOMAINS_MAX || scmi_fc_level[domain] == NULL || scmi_fc_mode == 0) {
++		return false;
++	}
++	b = scmi_fc_bell[domain];
++	*scmi_fc_level[domain] = level;
++	hakios_barrier();
++	if (b != NULL) {
++		uint64_t keep = scmi_fc_bell_keep[domain], set = scmi_fc_bell_set[domain];
++
++		switch (scmi_fc_bell_width[domain]) {
++		case 1: *b = (uint8_t)((*b & keep) | set); break;
++		case 2: *(volatile uint16_t *)b = (uint16_t)((*(volatile uint16_t *)b & keep) | set); break;
++		case 4: *(volatile uint32_t *)b = (uint32_t)((*(volatile uint32_t *)b & keep) | set); break;
++		default: *(volatile uint64_t *)b = (*(volatile uint64_t *)b & keep) | set; break;
++		}
++		hakios_barrier();
++	}
++	if (scmi_fc_said < 6) {
++		scmi_fc_said++;
++		hakios_say("scmi-perf: domain %u: fast channel wrote level %u (reads %u)\n", domain, level,
++		    *scmi_fc_level[domain]);
++	}
++	return true;
++}
++
+ void
+ hakios_scmi_perf_init(void)
+ {
+@@ -151,7 +310,8 @@ hakios_scmi_perf_init(void)
+ 		hakios_say("scmi-perf: invalid channel description\n");
+ 		return;
+ 	}
+-	scmi_shmem = ml_io_map(board->scmi_perf.shmem, SCMI_SHMEM_SIZE);
++	scmi_shmem_size = scmi_doorbell_v2 != 0 ? SCMI_SHMEM_SIZE_V2 : SCMI_SHMEM_SIZE;
++	scmi_shmem = ml_io_map(board->scmi_perf.shmem, scmi_shmem_size);
+ 	scmi_mailbox = ml_io_map(board->scmi_perf.mailbox, SCMI_MAILBOX_SIZE);
+ 	if (!scmi_shmem || !scmi_mailbox) {
+ 		hakios_say("scmi-perf: cannot map SCMI channel\n");
+@@ -167,8 +327,8 @@ hakios_scmi_perf_init(void)
+ 	hakios_say("scmi-perf: SCMI performance %u.%u, %u domains\n",
+ 	    version >> 16, version & 0xffff, domains);
+ 	for (uint32_t domain = 0; domain < domains; domain++) {
+-		uint32_t level = 0, limits[2] = { 0, 0 }, attr[4], sustained = 0;
+-		bool have_level, have_limits, indexed = false;
++		uint32_t level = 0, limits[2] = { 0, 0 }, attr[4] = { 0 }, sustained = 0, sustained_khz = 0;
++		bool have_level, have_limits, indexed = false, has_fc = false;
+ 
+ 		/* what this agent may do with the domain, as the firmware says (PERFORMANCE_DOMAIN_ATTRIBUTES) */
+ 		if (scmi_query(SCMI_PERF_DOMAIN_ATTRIBUTES, &domain, 1, attr, 4, &words) == 0 && words >= 1) {
+@@ -176,6 +336,8 @@ hakios_scmi_perf_init(void)
+ 			    "level indexing %u, sustained %u kHz at level %u\n", domain, attr[0], attr[0] >> 31, (attr[0] >> 30) & 1,
+ 			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, words >= 4 ? attr[3] : 0);
+ 			indexed = (attr[0] >> 25) & 1;
++			has_fc = (attr[0] >> 27) & 1;
++			sustained_khz = words >= 4 ? attr[2] : 0;
+ 			sustained = words >= 4 ? attr[3] : 0;
+ 		}
+ 
+@@ -186,13 +348,21 @@ hakios_scmi_perf_init(void)
+ 		have_limits = scmi_query(SCMI_PERF_LIMITS_GET, &domain, 1, limits, 2, &words) == 0 && words >= 2;
+ 		if (have_limits) {
+ 			hakios_say("scmi-perf: domain %u limits %u..%u\n", domain, limits[1], limits[0]);
+-		} else if (sustained > level) {
+-			/* Firmware with set_limits=0 refuses PERFORMANCE_LIMITS_GET (SM8750): raise to sustained, hold found as floor. */
+-			limits[0] = sustained;
+-			limits[1] = level;
+-			have_limits = true;
+-			hakios_say("scmi-perf: domain %u no limits from the firmware: top %u (sustained), floor %u (found)\n",
+-			    domain, limits[0], limits[1]);
++		} else {
++			uint32_t top_lvl = sustained;
++			bool described = false;
++
++			if (scmi_doorbell_v2 != 0 && indexed) {
++				described = scmi_describe_levels(domain, version, indexed, sustained_khz, &top_lvl);
++			}
++			if (top_lvl > level) {
++				/* Firmware with set_limits=0 refuses PERFORMANCE_LIMITS_GET (SM8750): raise to described/sustained top. */
++				limits[0] = top_lvl;
++				limits[1] = level;
++				have_limits = true;
++				hakios_say("scmi-perf: domain %u no limits from the firmware: top %u (%s), floor %u (found)\n",
++				    domain, limits[0], described ? "levels" : "sustained", limits[1]);
++			}
+ 		}
+ 		/* only a prefix of domains that answered both is handed on: a gap would shift the numbering */
+ 		if (!have_level || !have_limits || domain != scmi_domains || limits[0] < level) {
+@@ -208,6 +378,9 @@ hakios_scmi_perf_init(void)
+ 			    "and not held back by thermal\n", domain);
+ 			continue;
+ 		}
++		if (enabled >= 2 && scmi_doorbell_v2 != 0 && has_fc) {
++			scmi_fastchannel(domain);
++		}
+ 		scmi_found[domain] = scmi_now[domain] = level;
+ 		scmi_top[domain] = limits[0];
+ 		scmi_floor[domain] = MAX(level, limits[1]);
+@@ -218,6 +391,18 @@ hakios_scmi_perf_init(void)
+ 			int status = scmi_set(domain, scmi_top[domain]);
+ 			uint32_t level = 0;
+ 
++			/* On SM8750 cpucp-v2 without fast channel, step down if warm LMh rejects the top key instead of giving up. */
++			if (status != 0 && scmi_doorbell_v2 != 0 && scmi_top[domain] > scmi_found[domain]) {
++				for (uint32_t try_lvl = scmi_top[domain] - 1; try_lvl > scmi_found[domain]; try_lvl--) {
++					status = scmi_set(domain, try_lvl);
++					if (status == 0) {
++						hakios_say("scmi-perf: domain %u stepped down from %u to accepted level %u\n",
++						    domain, scmi_top[domain], try_lvl);
++						scmi_top[domain] = try_lvl;
++						break;
++					}
++				}
++			}
+ 			lck_mtx_lock(&scmi_lock);
+ 			if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) != 0 || words < 1) {
+ 				level = UINT32_MAX;
+@@ -286,6 +471,9 @@ hakios_scmi_perf_quiesce(void)
+ 			continue;
+ 		}
+ 		status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
++		if (scmi_fc_write(domain, scmi_found[domain]) && status != 0) {
++			status = 0;
++		}
+ 		if (status == 0) {
+ 			scmi_now[domain] = scmi_found[domain];
+ 		}
+@@ -334,6 +522,9 @@ scmi_set(unsigned domain, uint32_t level)
+ 	 */
+ 	scmi_now[domain] = UINT32_MAX;
+ 	status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
++	if (scmi_fc_write(domain, level) && status != 0) {
++		status = 0;
++	}
+ 	if (status == 0) {
+ 		scmi_now[domain] = level;
+ 	} else if (status >= -100) {
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index ade4c14..d03c973 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -69,6 +69,8 @@ extern uint32_t gpu_log;
+ bool hakios_gpu_done(uint32_t fence);
+ bool hakios_gpu_fence_valid(uint32_t fence);
+ uint32_t hakios_gpu_last(void);
++uint32_t hakios_gpu_irq_count(void);
++void hakios_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+ void hakios_gpu_report(const char * why);
+ void hakios_gpu_ib(uint64_t ib[2]);
+@@ -297,6 +299,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 
+ 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+ 	for (uint32_t iter = 0;; iter++) {
++		uint32_t irqSeen = hakios_gpu_irq_count();
+ 		if (hakios_gpu_done(fence)) {
+ 			if (iter != 0) {
+ 				gGPUStat.waits++;
+@@ -304,12 +307,19 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 			}
+ 			return true;
+ 		}
+-		if (mach_absolute_time() - began >= patience || gGPUReported) {
++		uint64_t elapsed = mach_absolute_time() - began;
++		if (elapsed >= patience || gGPUReported) {
+ 			break;                  /* (a GPU that has stopped answering is not waited for again) */
+ 		}
+ 		const uint32_t askUs = iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
++		uint64_t remNs = 0;
++		absolutetime_to_nanoseconds(patience - elapsed, &remNs);
++		uint32_t maxUs = (remNs / NSEC_PER_USEC < 2000ULL) ? (uint32_t)(remNs / NSEC_PER_USEC) : 2000u;
++		if (maxUs < 50u) {
++			maxUs = 50u;
++		}
+ 		IOLockUnlock(gGPULock);
+-		delay_for_interval(askUs, NSEC_PER_USEC);
++		hakios_gpu_irq_pause(irqSeen, askUs, maxUs);
+ 		IOLockLock(gGPULock);
+ 	}
+ 	/*
+diff --git a/include/board/input.h b/include/board/input.h
+index 76dcc5c..a62d841 100644
+--- a/include/board/input.h
++++ b/include/board/input.h
+@@ -166,6 +166,8 @@ uint32_t hakios_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const
+ bool hakios_gpu_done(uint32_t fence);
+ bool hakios_gpu_fence_valid(uint32_t fence);
+ uint32_t hakios_gpu_last(void);
++uint32_t hakios_gpu_irq_count(void);
++void hakios_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ void hakios_gpu_report(const char *why);
+ bool hakios_gpu_recover(void);
