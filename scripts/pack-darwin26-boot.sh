@@ -56,7 +56,7 @@ Options:
                          2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
   --gpu2-dir DIR         Directory containing arm64e HakiosMetal.bundle (+ optional NativeAdrenoMetal.clients)
   --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
-                         (default for --metal 1: backboardd,SpringBoard,Preferences,PosterBoard,CollectionsPoster)
+                         (default for --metal 1: backboardd,SpringBoard,PosterBoard,CollectionsPoster)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
   --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -352,9 +352,10 @@ if [ -n "$GPU2_DIR" ]; then
 	if [ -n "$METAL_CLIENTS" ]; then
 		printf '%s\n' "$METAL_CLIENTS" | tr ',' '\n' > "$TREE/lib/NativeAdrenoMetal.clients"
 	else
-		# Verified haotian flagship 5-process UI allowlist: keeps SpringBoard/backboardd/Preferences/Poster
-		# on Adreno 830 Metal while avoiding wildcard (*) icon corruption from gpu2-dir's default file.
-		printf '%s\n' backboardd SpringBoard Preferences PosterBoard CollectionsPoster > "$TREE/lib/NativeAdrenoMetal.clients"
+		# Verified haotian flagship 4-process UI allowlist: keeps backboardd compositing, SpringBoard,
+		# and Posters on Adreno 830 Metal while letting Preferences (Settings) render instantaneously
+		# on CPU CoreAnimation without Metal heap OOM white-screens or wildcard (*) icon corruption.
+		printf '%s\n' backboardd SpringBoard PosterBoard CollectionsPoster > "$TREE/lib/NativeAdrenoMetal.clients"
 	fi
 	echo "   metal-ui  $(tr '\n' ',' < "$TREE/lib/NativeAdrenoMetal.clients" | sed 's/,$//')"
 fi
