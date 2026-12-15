@@ -1,5 +1,1079 @@
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 8baebfa..4a30387 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -57,6 +57,7 @@ extern void hakios_mpss_stop(void);
+ extern void hakios_mpss_quiesce(void);
+ extern void hakios_ddr_quiesce(void);
+ extern void hakios_haptic_quiesce(void);
++extern void hakios_cs35l43_quiesce(void);
+ extern void hakios_imu_quiesce(void);
+ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+@@ -626,6 +627,7 @@ loader_return(void)
+ 	hakios_mpss_quiesce();         /* nor the modem */
+ 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+ 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
++	hakios_cs35l43_quiesce();      /* haotian CS40L26A PM8550 GPIO1 reset restored, if released */
+ 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
+ 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 438c32d..ffb1b1a 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -40,6 +40,7 @@
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+ extern void HakiosGPUStart(void);
+ extern uint32_t gpu_va;
++extern uint32_t gpu_log;
+ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+ extern void gic_v3_spi_mask(uint32_t intid);
+ extern void gic_v3_spi_detach(uint32_t intid);
+@@ -1135,7 +1136,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
+ 		return false;
+ 	}
+ 	t0 = mach_absolute_time();
+-	for (;;) {
++	for (uint32_t polls = 0;; polls++) {
+ 		bool ack = false;
+ 		if (!adreno8_hfi_pump(ctx, msg[0], what, &ack)) {
+ 			return false;
+@@ -1148,7 +1149,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
+ 			printf("adreno8: HFI %u (%s) timed out\n", id, what);
+ 			return false;
+ 		}
+-		delay(100);
++		delay(polls < 25u ? 20u : 100u);
+ 	}
+ }
+ 
+@@ -1987,9 +1988,11 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ #define ADRENO8_DCVS_UP_PERMILLE     200u         /* >= 20% at 160 MHz -> scale up */
+ #define ADRENO8_DCVS_TARGET_PERMILLE 250u         /* target < 25% load at chosen OPP */
+ #define ADRENO8_DCVS_DOWN_PERMILLE   100u         /* < 10% at 160 MHz -> scale down */
+-#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring before HFI msg 30 */
++#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring when drain is enabled */
+ #define ADRENO8_DCVS_BOOST_MS_DEF    1500u        /* hold touch-boosted OPP for 1500 ms after last touch */
+ #define ADRENO8_DCVS_BOOST_LVL_DEF   11u          /* OPP 11 = 900 MHz (DDR bus idx 10; clamped to dcvs_max) */
++#define ADRENO8_DCVS_FRAME_US_DEF    3000u        /* boost immediately if any single submit exceeds 3 ms */
++#define ADRENO8_DCVS_THERMAL_MIN     4u           /* OPP 4 = 389 MHz floor under non-critical thermal step */
+ 
+ static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+@@ -2052,10 +2055,13 @@ static struct {
+ 	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
+ 	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
+ 	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
++	uint32_t dcvs_frame_us;      /* boot-arg adreno8_frame_us=US (default 3000 us, 0 = load-only) */
++	bool dcvs_drain;             /* boot-arg adreno8_dcvs_drain (default 0 on HWSCHED, 1 on legacy ring) */
+ 	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..g_a8_opp_count) */
+ 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
+ 	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
+ 	uint64_t dcvs_ticks_seen;    /* total_ticks snapshot at last evaluation */
++	uint64_t dcvs_longest_ticks; /* longest single submission retired since last evaluation */
+ 	uint64_t dcvs_light_since;   /* start of light-load hysteresis window */
+ 	struct {
+ 		uint64_t start;
+@@ -2158,7 +2164,8 @@ adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
+ static void
+ adreno8_dcvs_parse_args(void)
+ {
+-	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0, arg_tick_ms = 0;
++	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0;
++	uint32_t arg_tick_ms = 0, arg_frame_us = 0, arg_drain = 0;
+ 	uint32_t opp_max = g_a8_opp_count;
+ 
+ 	if (opp_max < 1u || opp_max > ADRENO8_OPP_MAX_COUNT) {
+@@ -2170,6 +2177,9 @@ adreno8_dcvs_parse_args(void)
+ 	g_a8.dcvs_boost_ms = ADRENO8_DCVS_BOOST_MS_DEF;
+ 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
+ 	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
++	g_a8.dcvs_frame_us = ADRENO8_DCVS_FRAME_US_DEF;
++	g_a8.dcvs_drain = !g_a8.hwsched;
++	g_a8.dcvs_longest_ticks = 0;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+ 		if (arg_speed < 1u) { arg_speed = 1u; }
+ 		if (arg_speed > opp_max) { arg_speed = opp_max; }
+@@ -2194,6 +2204,13 @@ adreno8_dcvs_parse_args(void)
+ 		if (arg_tick_ms > 200u) { arg_tick_ms = 200u; }
+ 		g_a8.dcvs_tick_ns = (uint64_t)arg_tick_ms * NSEC_PER_MSEC;
+ 	}
++	if (PE_parse_boot_argn("adreno8_frame_us", &arg_frame_us, sizeof(arg_frame_us))) {
++		if (arg_frame_us > 50000u) { arg_frame_us = 50000u; }
++		g_a8.dcvs_frame_us = arg_frame_us;
++	}
++	if (PE_parse_boot_argn("adreno8_dcvs_drain", &arg_drain, sizeof(arg_drain))) {
++		g_a8.dcvs_drain = (arg_drain != 0u);
++	}
+ 	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
+ 		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
+ 	}
+@@ -2244,6 +2261,9 @@ adreno8_hwsched_note_retire(const uint32_t *msg)
+ 	g_a8.timed_by[by]++;
+ 	g_a8.timed_ticks += ticks;
+ 	g_a8.total_ticks += ticks;
++	if (ticks > g_a8.dcvs_longest_ticks) {
++		g_a8.dcvs_longest_ticks = ticks;
++	}
+ 	g_a8.timed_count++;
+ }
+ 
+@@ -2320,6 +2340,9 @@ adreno8_gpu_times_add(void)
+ 			g_a8.timed_by[by]++;
+ 			g_a8.timed_ticks += ticks;
+ 			g_a8.total_ticks += ticks;
++			if (ticks > g_a8.dcvs_longest_ticks) {
++				g_a8.dcvs_longest_ticks = ticks;
++			}
+ 			g_a8.timed_count++;
+ 		}
+ 	}
+@@ -2328,15 +2351,14 @@ adreno8_gpu_times_add(void)
+ /*
+  * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..1100 MHz OPP + DDR BW).
+  * Called under BoardGPU's gGPULock from adreno8_gpu_submit* and adreno8_gpu_worked().
+- * Incorporates Touch Boost (hakios_touch_last, adreno8_boost_ms / adreno8_boost_lvl) so the very
+- * first swipe/scroll frame runs at 900+ MHz instead of waiting at 160 MHz, while still
+- * strictly respecting thermal throttling caps.
+- * Drains the active pipeline cleanly before switching GX clock/voltage/DDR bandwidth.
++ * Incorporates Touch Boost (hakios_touch_last) and per-frame latency boost (adreno8_frame_us),
++ * and on HWSCHED sends HFI msg 30 directly without stalling gGPULock on a 20 ms pipeline drain
++ * (matching Linux a6xx_gmu_set_freq / ios-hyper; override with adreno8_dcvs_drain=1).
+  */
+ static void
+ adreno8_gpu_dcvs_tick(void)
+ {
+-	uint64_t now, since = 0, light = 0, busy_ns, permille = 0;
++	uint64_t now, since = 0, light = 0, busy_ns, permille = 0, longest_us = 0;
+ 	uint32_t want, load_want, floor, step_floor, cap, th_step, th_most = 0;
+ 	uint32_t boost_target = 1u;
+ 	bool touch_active = false;
+@@ -2355,6 +2377,9 @@ adreno8_gpu_dcvs_tick(void)
+ 		} else {
+ 			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
+ 			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
++			if (cap < ADRENO8_DCVS_THERMAL_MIN && g_a8.dcvs_max >= ADRENO8_DCVS_THERMAL_MIN) {
++				cap = ADRENO8_DCVS_THERMAL_MIN;
++			}
+ 		}
+ 	}
+ 	if (g_a8.dcvs_boost_ms > 0u && g_a8.dcvs_boost_lvl > 1u) {
+@@ -2372,6 +2397,7 @@ adreno8_gpu_dcvs_tick(void)
+ 	if (g_a8.dcvs_ticked == 0) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		g_a8.dcvs_longest_ticks = 0;
+ 		if (touch_active && g_a8.dcvs_now < boost_target) {
+ 			want = boost_target;
+ 			fast_boost = true;
+@@ -2391,10 +2417,12 @@ adreno8_gpu_dcvs_tick(void)
+ 		return;
+ 	}
+ 	busy_ns = (g_a8.total_ticks - g_a8.dcvs_ticks_seen) * 10000ULL / 192ULL;
++	longest_us = g_a8.dcvs_longest_ticks * 10ULL / 192ULL;
+ 	permille = since != 0 ?
+ 	    (busy_ns * 1000ULL / since) * adreno8_opp_hz[g_a8.dcvs_now] / adreno8_opp_hz[1] : 0ULL;
+ 	g_a8.dcvs_ticked = now;
+ 	g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++	g_a8.dcvs_longest_ticks = 0;
+ 
+ 	floor = g_a8.dcvs_floor < 1u ? 1u : (g_a8.dcvs_floor > g_a8.dcvs_max ? g_a8.dcvs_max : g_a8.dcvs_floor);
+ 	if (touch_active && boost_target > floor) {
+@@ -2417,6 +2445,20 @@ adreno8_gpu_dcvs_tick(void)
+ 		load_want = g_a8.dcvs_now < step_floor ? g_a8.dcvs_now : step_floor;
+ 	}
+ 
++	/* Per-frame latency target (adreno8_frame_us): boost immediately if any single submission
++	 * exceeded the target at the current clock, even when overall window utilization is low. */
++	if (g_a8.dcvs_frame_us != 0u && longest_us > (uint64_t)g_a8.dcvs_frame_us) {
++		uint32_t frame_want = g_a8.dcvs_now;
++		while (frame_want < g_a8.dcvs_max &&
++		    (uint64_t)adreno8_opp_hz[frame_want] * (uint64_t)g_a8.dcvs_frame_us <
++		    longest_us * (uint64_t)adreno8_opp_hz[g_a8.dcvs_now]) {
++			frame_want++;
++		}
++		if (frame_want > load_want) {
++			load_want = frame_want;
++		}
++	}
++
+ 	want = g_a8.dcvs_now;
+ 	if (load_want > g_a8.dcvs_now) {
+ 		want = load_want;
+@@ -2444,33 +2486,36 @@ adreno8_gpu_dcvs_tick(void)
+ 	}
+ 
+ do_vote:
+-	/* Wait briefly until the GPU pipeline is idle before asking GMU to switch GX clock/voltage/DDR. */
+-	bool idle = false;
+-	for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
+-		if (g_a8.hwsched) {
+-			bool all_done = true;
+-			for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
+-				if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
+-				    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
+-					all_done = false;
++	/* Only drain the GPU pipeline when explicitly requested (legacy ring or adreno8_dcvs_drain=1).
++	 * On SM8750 HWSCHED, GMU handles HFI msg 30 GX_BW_PERF_VOTE cleanly while CP is executing. */
++	if (g_a8.dcvs_drain) {
++		bool idle = false;
++		for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
++			if (g_a8.hwsched) {
++				bool all_done = true;
++				for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
++					if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
++					    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
++						all_done = false;
++						break;
++					}
++				}
++				if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
++					idle = true;
++					break;
++				}
++			} else {
++				if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
++				    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
++					idle = true;
+ 					break;
+ 				}
+ 			}
+-			if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
+-				idle = true;
+-				break;
+-			}
+-		} else {
+-			if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
+-			    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
+-				idle = true;
+-				break;
+-			}
++			delay_for_interval(100, NSEC_PER_USEC);
++		}
++		if (!idle) {
++			return;
+ 		}
+-		delay_for_interval(100, NSEC_PER_USEC);
+-	}
+-	if (!idle) {
+-		return;
+ 	}
+ 
+ 	const uint32_t msg[3] = { 1u, want, adreno8_opp_bus[want] };
+@@ -2487,10 +2532,14 @@ do_vote:
+ 	if (fast_boost) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		g_a8.dcvs_longest_ticks = 0;
++	}
++	if (gpu_log != 0u || g_a8.dcvs_changes <= 6u || (g_a8.dcvs_changes % 64u) == 0u) {
++		printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000, max=%lluus%s, changes=%u)\n",
++		    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
++		    want, adreno8_opp_bus[want], permille, longest_us,
++		    touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
+ 	}
+-	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000%s, changes=%u)\n",
+-	    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
+-	    want, adreno8_opp_bus[want], permille, touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
+ }
+ 
+ bool
+@@ -2810,7 +2859,7 @@ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32
+ 	struct adreno8_hwctx *s = &g_a8.hwctx[slot];
+ 	adreno8_gpu_times_add();
+ 	bool other_busy = false;
+-	if (slot == 0u) {
++	if (g_a8.dcvs_drain && slot == 0u) {
+ 		for (uint32_t i = 1u; i < g_a8.hwctx_count; i++) {
+ 			if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
+ 			    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index bf9a263..cf9ad93 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -1,12 +1,12 @@
+ /*
+- * Phase 6: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
+- * & PMIH010x SPMI v7 staged bring-up driver for Xiaomi 15 Pro (haotian / SM8750).
++ * Phase 6 / Stage B: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
++ * & PMIH010x SPMI v7 driver for Xiaomi 15 Pro (haotian / SM8750).
+  *
+  * Bus (verified from haotian live FDT, i2c@980000 / qupv3_hub_i2c0):
+  *   SDA = TLMM gpio64, SCL = TLMM gpio65 (100 kHz open-drain GPIO I2C; pins restored after each xfer)
+  *   0x40 = cs35l43 Bottom amp (rst = TLMM gpio107, irq = gpio84, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
+  *   0x42 = cs35l43 Top amp    (rst = TLMM gpio108, irq = gpio66, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
+- *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, expected DEVID = 0x40a26)
++ *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, H-134 verified DEVID = 0x40a260 REVID = 0xa1)
+  *   SPMI 0x7f0/0x7f1/0x7f2 = PMIH010x hv-haptics (DT status="disabled" on haotian; pure read-only check)
+  *
+  * Step-gated via boot-arg cs35l43=N (default 0: off):
+@@ -14,27 +14,47 @@
+  *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/FABID/RELID -> restore pins.
+  *   cs35l43=3  step 2 + SPMI v7 read-only probe of PMIH010x (0x7f0..0x7f2) & PM8550 GPIO1 (0x188);
+  *              if PM8550 GPIO1 owner==0, release high (10 ms) -> I2C read CS40L26A @0x43 -> restore GPIO1.
+- *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 2x ROM tap (0x01800001) + MBOX/IRQ verify.
++ *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 130Hz/200ms ROM buzz + verify + restore.
++ *   cs35l43=5  live Darwin haptics service: release PM8550 GPIO1, wake CS40L26A ROM firmware (F0=130Hz,
++ *              clean buzz level 0x48, boost peak current capped <= 2.6 A), create /dev/hakios-haptic,
++ *              publish AHSFirmwareReadyNotifier (HakiosHapticsReady), and serve Actuator PCM waveforms
++ *              until quiesce with a 1000 ms burst cap, 6 s heat budget, thread_call watchdog, and IRQ fault guard.
+  */
+ #include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <miscfs/devfs/devfs.h>
+ #include <pexpert/pexpert.h>
++#include <sys/conf.h>
+ #include <sys/systm.h>
++#include <sys/uio.h>
+ 
+ #include "board.h"
+ #include "kernel.h"
++#include "log.h"
+ #include "mmio.h"
+ #include "spmi.h"
+ 
+ extern void hakios_spmi_lock(void);
+ extern void hakios_spmi_unlock(void);
++extern void HakiosHapticsReady(void);
++extern void HakiosHapticsGone(void);
++
++void hakios_cs35l43_init(void);
++void hakios_cs35l43_quiesce(void);
+ 
+ static vm_offset_t cs35_tlmm;
+ #define HAKIOS_TLMM cs35_tlmm
+ #include "tlmm.h"
+ #include "time.h"
+ 
++static LCK_GRP_DECLARE(cs35_bus_grp, "cs35-i2c");
++static LCK_MTX_DECLARE(cs35_bus_mtx, &cs35_bus_grp);
++
+ #define CS35_PIN_SDA        64u
+ #define CS35_PIN_SCL        65u
+ #define CS35_PIN_RST_BOT    107u
+@@ -52,11 +72,12 @@ static vm_offset_t cs35_tlmm;
+ #define CIRRUS_REG_FABID    0x00000008u
+ #define CIRRUS_REG_RELID    0x0000000cu
+ 
++#define CS40_REG_BST_IPK    0x00003808u
+ #define CS40_REG_IRQ1_EINT1 0x00010010u
+ #define CS40_REG_DSP_MBOX2  0x00013004u
+ #define CS40_REG_DSP_MBOX3  0x00013008u
+ #define CS40_REG_DSP_V1MBOX 0x00013020u
+-/* CS40L26A-A1 ROM firmware control map (base 0x02800000) */
++/* CS40L26A-A1 ROM firmware control map (base 0x02800000, verified H-134..H-137) */
+ #define CS40_REG_HALO_STATE 0x02800fa8u
+ #define CS40_REG_F0_OTP     0x02802128u
+ #define CS40_REG_BUZZ_FREQ  0x02807008u
+@@ -66,7 +87,11 @@ static vm_offset_t cs35_tlmm;
+ #define CS40_MBOX_HIBERN    0x02000004u
+ #define CS40_MBOX_PAUSE     0x05000000u
+ #define CS40_MBOX_BUZ_PLAY  0x01800080u
++#define CS40_MBOX_ROM(n)    (0x01800000u + ((n) & 0x3fu))
++#define CS40_ROM_EFFECTS    39u
+ #define CS40_HAOTIAN_F0_Q9  0x00208000u /* haotian.dts cirrus,f0-default = 130 Hz */
++#define CS40_BST_IPK_CAP    0x24u       /* (0x24 + 16) * 50 mA = 2.6 A max peak boost current */
++#define CS40_IRQ1_FAULTS    ((1u << 20) | (1u << 21) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28))
+ 
+ #define SPMI_ID_PM8550_GPIO1  0x188u    /* PM8550 slave 1, pinctrl@8800 pin 1 */
+ #define SPMI_ID_PMIH_HAP_CFG  0x7f0u    /* PMIH010x slave 7, 0xf000 */
+@@ -79,6 +104,63 @@ static vm_offset_t cs35_tlmm;
+ #define PMIC_GPIO_REG_OUT_SRC 0x44u
+ #define PMIC_GPIO_REG_ENABLE  0x46u
+ 
++/* Live CS40L26A haptics service state (cs35l43=5) */
++#define CS40_HAPTIC_MAX_MS    1000u
++#define CS40_GUARD_MS         (CS40_HAPTIC_MAX_MS + 250u)
++#define CS40_ACTIVE_US        30000ull
++#define CS40_SILENT_BELOW     256u
++#define CS40_TAP_US           60000ull
++#define CS40_SETTLE_US        4000ull
++#define CS40_BUZZ_RENEW_US    180000ull
++#define CS40_HEAT_MAX_US      6000000ull
++#define CS40_TOLD_EVENTS      64u
++
++static volatile bool cs40_leaving;
++static volatile bool cs40_broken;
++static bool cs40_released;
++static vm_offset_t cs40_spmi_wch;
++static uint8_t cs40_saved_mode;
++static uint8_t cs40_saved_out;
++static uint8_t cs40_saved_en;
++static uint32_t cs40_tap_effect;
++static bool cs40_tap_buzz;
++static thread_call_t cs40_guard_call;
++static volatile uint64_t cs40_guarded_us;
++static volatile uint64_t cs40_heard_us;
++static volatile uint64_t cs40_quiet_us;
++static volatile uint64_t cs40_onset_us;
++static volatile uint32_t cs40_heard_peak;
++static uint64_t cs40_written_frames;
++static uint32_t cs40_taps, cs40_loops, cs40_capped;
++
++static inline uint64_t
++cs40_now_us(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ull;
++}
++
++static void
++cs40_reset_restore(void)
++{
++	if (!cs40_released || cs40_spmi_wch == 0) {
++		return;
++	}
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		hakios_spmi_lock();
++	}
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_OUT_SRC, cs40_saved_out);
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_MODE, cs40_saved_mode);
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_ENABLE, cs40_saved_en);
++	if (lock) {
++		hakios_spmi_unlock();
++	}
++	cs40_released = false;
++}
++
+ /* SM8750-aware open-drain line helper: preserves CFG_EGPIO_APPS if EGPIO_PRESENT is set. */
+ static void
+ cs35_i2c_line(unsigned pin, bool high, uint32_t egpio_flag)
+@@ -119,7 +201,7 @@ cs35_i2c_read_byte(unsigned sda, unsigned scl, uint32_t sda_eg, uint32_t scl_eg,
+ 	uint8_t b = 0;
+ 
+ 	for (int bit = 7; bit >= 0; bit--) {
+-		b = (uint8_t)((b << 1) | (cs35_i2c_bit(sda, scl, sda_eg, scl_eg, true) ? 1u : 0u));
++		b = (uint8_t)(((unsigned)b << 1) | (cs35_i2c_bit(sda, scl, sda_eg, scl_eg, true) ? 1u : 0u));
+ 	}
+ 	(void)cs35_i2c_bit(sda, scl, sda_eg, scl_eg, !more);
+ 	return b;
+@@ -128,6 +210,10 @@ cs35_i2c_read_byte(unsigned sda, unsigned scl, uint32_t sda_eg, uint32_t scl_eg,
+ static bool
+ cs35_i2c_read32(uint8_t addr7, uint32_t reg32, uint32_t *val_out)
+ {
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		lck_mtx_lock(&cs35_bus_mtx);
++	}
+ 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
+ 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
+ 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
+@@ -170,7 +256,7 @@ cs35_i2c_read32(uint8_t addr7, uint32_t reg32, uint32_t *val_out)
+ 	spin_us(5);
+ 
+ 	/* Read 4-byte big-endian register value */
+-	if (!cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)((addr7 << 1) | 1u))) {
++	if (!cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(((unsigned)addr7 << 1) | 1u))) {
+ 		goto stop_and_restore;
+ 	}
+ 	rb[0] = cs35_i2c_read_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, true);
+@@ -193,12 +279,19 @@ restore:
+ 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
+ 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
+ 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
++	if (lock) {
++		lck_mtx_unlock(&cs35_bus_mtx);
++	}
+ 	return ok;
+ }
+ 
+ static bool
+ cs35_i2c_write32(uint8_t addr7, uint32_t reg32, uint32_t val32)
+ {
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		lck_mtx_lock(&cs35_bus_mtx);
++	}
+ 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
+ 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
+ 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
+@@ -246,28 +339,289 @@ restore:
+ 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
+ 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
+ 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
++	if (lock) {
++		lck_mtx_unlock(&cs35_bus_mtx);
++	}
+ 	return ok;
+ }
+ 
+ static bool
+-cs40_mbox_send(uint32_t cmd, const char *what)
++cs40_mbox_send(uint32_t cmd, const char *what, bool wait_clear)
+ {
+ 	uint32_t rb = 0xffffffffu;
++	bool wrote = false;
+ 
+-	if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
+-		printf("cs35l43: step 4 CS40L26A mbox %s (%#x): I2C NACK\n", what, cmd);
++	for (unsigned attempt = 0; attempt < 5u; attempt++) {
++		if (cs40_broken || cs40_leaving) {
++			return false;
++		}
++		if (cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
++			wrote = true;
++			break;
++		}
++		hakios_wait_ms(1, cs40_leaving);
++	}
++	if (!wrote) {
++		hakios_say("cs40l26: mbox %s (%#x): I2C NACK\n", what, cmd);
+ 		return false;
+ 	}
+-	for (unsigned i = 0; i < 30u; i++) {
+-		delay(1000);
++	if (!wait_clear) {
++		return true;
++	}
++	for (unsigned i = 0; i < 40u; i++) {
++		hakios_wait_ms(1, cs40_leaving);
+ 		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, &rb) && rb == 0u) {
+ 			return true;
+ 		}
+ 	}
+-	printf("cs35l43: step 4 CS40L26A mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
++	hakios_say("cs40l26: mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
+ 	return false;
+ }
+ 
++static void
++cs40_give_up(const char *why)
++{
++	if (cs40_broken) {
++		return;
++	}
++	cs40_broken = true;
++	hakios_say("cs40l26: %s: holding CS40L26A in reset\n", why);
++	cs40_reset_restore();
++}
++
++static void
++cs40_guard_fired(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	uint64_t began = cs40_guarded_us;
++
++	if (began != 0 && !cs40_leaving && !cs40_broken &&
++	    cs40_now_us() - began >= (uint64_t)CS40_GUARD_MS * 1000ull) {
++		cs40_give_up("WATCHDOG: vibration exceeded limit");
++	}
++}
++
++static void
++cs40_guard_start(void)
++{
++	uint64_t deadline;
++
++	cs40_guarded_us = cs40_now_us();
++	if (cs40_guard_call != NULL) {
++		clock_interval_to_deadline(CS40_GUARD_MS + 1u, NSEC_PER_MSEC, &deadline);
++		thread_call_enter_delayed(cs40_guard_call, deadline);
++	}
++}
++
++static bool
++cs40_motor_stop(void)
++{
++	bool ok = cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
++
++	cs40_guarded_us = 0;
++	if (cs40_guard_call != NULL) {
++		thread_call_cancel(cs40_guard_call);
++	}
++	if (!ok) {
++		cs40_give_up("stop mailbox failed");
++	}
++	return ok;
++}
++
++static bool
++cs40_healthy(const char *when)
++{
++	uint32_t flags = 0;
++
++	if (cs40_broken || cs40_leaving) {
++		return false;
++	}
++	if (!cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &flags)) {
++		cs40_give_up("IRQ1_EINT1 read failed");
++		return false;
++	}
++	if ((flags & CS40_IRQ1_FAULTS) != 0) {
++		hakios_say("cs40l26: %s: hardware fault latched %#x\n", when, flags);
++		cs40_give_up("hardware fault");
++		return false;
++	}
++	return true;
++}
++
++static int
++cs40_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++/* Called from HakiosAudio.driver (audiomxd Actuator I/O thread): strictly non-blocking. */
++static int
++cs40_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t samples[256];
++	int error = 0;
++
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t bytes = uio_resid(uio);
++		uint32_t peak = 0;
++
++		if (bytes > (user_ssize_t)sizeof(samples)) {
++			bytes = sizeof(samples);
++		}
++		bytes &= ~(user_ssize_t)1;
++		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
++			break;
++		}
++		for (unsigned i = 0; i < (unsigned)(bytes / 2); i++) {
++			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
++			if (v > peak) {
++				peak = v;
++			}
++		}
++		cs40_written_frames += (uint64_t)(bytes / 2);
++		if (peak > CS40_SILENT_BELOW) {
++			uint64_t now = cs40_now_us();
++			if (cs40_heard_us == 0 || cs40_quiet_us > cs40_heard_us || now - cs40_heard_us >= CS40_ACTIVE_US) {
++				cs40_onset_us = now;
++				cs40_heard_peak = 0;
++			}
++			cs40_heard_us = now;
++			if (peak > cs40_heard_peak) {
++				cs40_heard_peak = peak;
++			}
++		} else {
++			cs40_quiet_us = cs40_now_us();
++		}
++	}
++	return error;
++}
++
++static const struct cdevsw cs40_haptic_cdevsw = {
++	.d_open = cs40_haptic_open, .d_close = cs40_haptic_open, .d_read = eno_rdwrt, .d_write = cs40_haptic_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static bool
++cs40_play_tap(void)
++{
++	if (cs40_tap_buzz) {
++		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 5u); /* 20 ms crisp 130 Hz pulse */
++		return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
++	}
++	return cs40_mbox_send(CS40_MBOX_ROM(cs40_tap_effect), "rom-tap", false);
++}
++
++static bool
++cs40_play_buzz(void)
++{
++	(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 200 ms resonant 130 Hz buzz */
++	return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz", false);
++}
++
++static void
++cs40_serve_thread(__unused void *param, __unused wait_result_t result)
++{
++	enum { IDLE, TAP, LOOP, REST } state = IDLE;
++	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, renewed = 0, heat = 0;
++	uint64_t last = cs40_now_us();
++	int major = cdevsw_add(-1, &cs40_haptic_cdevsw);
++
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		hakios_say("cs40l26: failed to create /dev/hakios-haptic\n");
++		cs40_reset_restore();
++		thread_terminate(current_thread());
++	}
++	hakios_say("cs40l26: LIVE Darwin haptics active (/dev/hakios-haptic, tap=%s%u, buzz=130Hz/0x48)\n",
++	    cs40_tap_buzz ? "buzz20ms/" : "rom#", cs40_tap_effect);
++	HakiosHapticsReady();
++
++	while (!cs40_broken && !cs40_leaving) {
++		uint64_t now = cs40_now_us();
++		bool active = cs40_heard_us != 0 && now >= cs40_heard_us && (now - cs40_heard_us) < CS40_ACTIVE_US;
++		uint32_t peak = cs40_heard_peak;
++		uint64_t passed = now > last ? now - last : 0ull;
++
++		last = now;
++		heat = state == LOOP ? heat + passed : (heat > passed / 2ull ? heat - passed / 2ull : 0ull);
++		switch (state) {
++		case IDLE:
++		case TAP:
++			if (active && cs40_onset_us != tap_onset && now >= cs40_onset_us &&
++			    (now - cs40_onset_us) >= CS40_SETTLE_US) {
++				tap_onset = cs40_onset_us;
++				if (!cs40_play_tap()) {
++					cs40_give_up("tap mailbox failed");
++					break;
++				}
++				state = TAP;
++				since = now;
++				cs40_taps++;
++				if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
++					hakios_say("cs40l26: tap %u (peak %u)\n", cs40_taps, peak);
++				}
++				break;
++			}
++			if (state == IDLE) {
++				break;
++			}
++			if (active && cs40_quiet_us < tap_onset && now - since > CS40_TAP_US) {
++				cs40_guard_start();
++				if (cs40_mbox_send(CS40_MBOX_PAUSE, "pre-buzz-pause", true) && cs40_play_buzz()) {
++					state = LOOP;
++					renewed = now;
++					cs40_loops++;
++					if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
++						hakios_say("cs40l26: vibration %u (peak %u, max %u ms)\n",
++						    cs40_loops, peak, CS40_HAPTIC_MAX_MS);
++					}
++				} else {
++					cs40_give_up("vibration mailbox failed");
++				}
++			} else if (!active && now - since > CS40_TAP_US) {
++				state = IDLE;
++			}
++			break;
++		case LOOP:
++			if (!active || now - since > (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull || heat > CS40_HEAT_MAX_US) {
++				bool cut = active;
++				if (cut) {
++					cs40_capped++;
++					rest_until = now + (heat > CS40_HEAT_MAX_US ? 2ull : 1ull) *
++					    (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull;
++				}
++				if (cs40_motor_stop()) {
++					state = cut ? REST : IDLE;
++				}
++			} else if (now - renewed >= CS40_BUZZ_RENEW_US) {
++				renewed = now;
++				if (!cs40_play_buzz()) {
++					cs40_give_up("vibration renew failed");
++				}
++			}
++			break;
++		case REST:
++			if (now >= rest_until) {
++				state = IDLE;
++			}
++			break;
++		}
++		if (!cs40_broken && !cs40_leaving && state != IDLE && state != REST && now - last_look > 50000ull) {
++			last_look = now;
++			if (!cs40_healthy("while playing")) {
++				break;
++			}
++		}
++		hakios_wait_ms(4, cs40_leaving);
++	}
++
++	if (!cs40_leaving) {
++		HakiosHapticsGone();
++		hakios_say("cs40l26: stopped (%u taps, %u vibrations, %u capped)\n",
++		    cs40_taps, cs40_loops, cs40_capped);
++	}
++	thread_terminate(current_thread());
++}
++
+ static void
+ cs35_probe_chip(const char *tag, uint8_t addr7)
+ {
+@@ -332,10 +686,12 @@ cs35_step3_haptics(uint32_t mode)
+ 		return;
+ 	}
+ 
+-	/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
++	if (mode < 5u) {
++		/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
++		cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
++		cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
++		cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
++	}
+ 
+ 	/* 3b: Inspect PM8550 GPIO1 (0x188, reset-gpios for CS40L26A @0x43). */
+ 	ch = cs35_spmi_find(&arb, SPMI_ID_PM8550_GPIO1);
+@@ -357,20 +713,25 @@ cs35_step3_haptics(uint32_t mode)
+ 		printf("cs35l43: step 3: PM8550 GPIO1 ch=%d owner=%u read err (%s)\n", ch, owner, err);
+ 		return;
+ 	}
+-	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x 40..47=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+-	    ch, owner, ts[0], ts[1], st, cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]);
++	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x\n",
++	    ch, owner, ts[0], ts[1], st);
+ 
+ 	if (owner != arb.system || ts[0] != 0x10u || ts[1] < 0x10u || ts[1] > 0x13u) {
+ 		printf("cs35l43: step 3: PM8550 GPIO1 not owned by APSS (owner=%u) or unknown type: refusing write\n", owner);
+ 		return;
+ 	}
+ 
+-	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43), probe DEVID, then restore. */
++	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43). */
+ 	vm_offset_t wch = hakios_spmi_map_write(&arb, (uint32_t)ch);
+ 	if (wch == 0) {
+ 		printf("cs35l43: step 3: cannot map SPMI write channel %d\n", ch);
+ 		return;
+ 	}
++	cs40_spmi_wch = wch;
++	cs40_saved_mode = cfg[0];
++	cs40_saved_out = cfg[4];
++	cs40_saved_en = cfg[6];
++
+ 	hakios_spmi_lock();
+ 	err = hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, 0x80u); /* output HIGH */
+ 	if (err == NULL) {
+@@ -382,55 +743,103 @@ cs35_step3_haptics(uint32_t mode)
+ 	hakios_spmi_unlock();
+ 	if (err != NULL) {
+ 		printf("cs35l43: step 3: PM8550 GPIO1 write err (%s)\n", err);
+-	} else {
+-		delay(10000); /* 10 ms for CS40L26A boot-from-reset */
+-		uint8_t st_after = 0;
+-		hakios_spmi_lock();
+-		(void)hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_STATUS, &st_after, 1u);
+-		hakios_spmi_unlock();
+-		printf("cs35l43: step 3 after PM8550 GPIO1 high (st=%#x):\n", st_after);
+-		cs35_probe_chip("wake-H", CS40_ADDR_HAP);
+-		if (mode >= 4u) {
+-			uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
+-			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
+-			bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern");
+-			bool ok_cfg = ok0 &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 50 * 4 ms = 200 ms */
+-			bool ok1 = false, ok_hib = false;
+-			if (ok_cfg) {
+-				(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
+-				ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz");
+-				if (ok1) {
+-					delay(260000); /* wait 260 ms for full 200 ms resonant buzz + braking */
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
+-					/* Clean soft ramp-down into hibernation before asserting RESET_N low (no pop). */
+-					(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause");
+-					delay(20000);
+-				}
++		return;
++	}
++	cs40_released = true;
++	delay(15000); /* 15 ms for CS40L26A ROM boot-from-reset */
++
++	uint32_t devid = 0, revid = 0;
++	if (!cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_DEVID, &devid) ||
++	    !cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_REVID, &revid)) {
++		printf("cs35l43: CS40L26A @0x43 did not answer after reset release\n");
++		cs40_reset_restore();
++		return;
++	}
++	printf("cs35l43: wake-H @0x43: DEVID=%#x REVID=%#x\n", devid, revid);
++
++	if (mode == 4u) {
++		uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
++		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
++		bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true);
++		bool ok_cfg = ok0 &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u);
++		bool ok1 = false, ok_hib = false;
++		if (ok_cfg) {
++			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
++			ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz", true);
++			if (ok1) {
++				delay(260000);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
++				(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
++				delay(20000);
+ 			}
+-			if (ok0) {
+-				ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern");
+-				if (ok_hib) {
+-					delay(80000);
+-				}
++		}
++		if (ok0) {
++			ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern", true);
++			if (ok_hib) {
++				delay(80000);
+ 			}
+-			printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
+-			    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
+-			    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
+ 		}
++		printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
++		    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
++		    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
++		cs40_reset_restore();
++		return;
+ 	}
+ 
+-	/* Cleanly restore PM8550 GPIO1 registers to inherited ABL state. */
+-	hakios_spmi_lock();
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, cfg[4]);
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_MODE, cfg[0]);
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_ENABLE, cfg[6]);
+-	hakios_spmi_unlock();
++	if (mode >= 5u) {
++		uint32_t id24 = devid & 0xffffffu;
++		uint32_t halo = 0, ipk = 0, tap_arg = 0, buzz_arg = 0;
++		thread_t thread;
++
++		if (id24 != 0x40a260u && id24 != 0x40a26u && id24 != 0x40a270u) {
++			hakios_say("cs40l26: unknown DEVID %#x: leaving in reset\n", devid);
++			cs40_reset_restore();
++			return;
++		}
++		if (PE_parse_boot_argn("haptic_tap_effect", &tap_arg, sizeof(tap_arg)) && tap_arg < CS40_ROM_EFFECTS) {
++			cs40_tap_effect = tap_arg;
++		}
++		if (PE_parse_boot_argn("haptic_tap_buzz", &buzz_arg, sizeof(buzz_arg))) {
++			cs40_tap_buzz = (buzz_arg != 0u);
++		}
++		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
++		if (!cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true)) {
++			cs40_reset_restore();
++			return;
++		}
++		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
++		/* Cap boost peak current <= 2.6 A (never raise above chip default). */
++		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_BST_IPK, &ipk) && (ipk & 0xffu) > CS40_BST_IPK_CAP) {
++			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BST_IPK, (ipk & ~0xffu) | CS40_BST_IPK_CAP);
++		}
++		if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u)) {
++			hakios_say("cs40l26: ROM F0/buzz config write failed: leaving in reset\n");
++			cs40_reset_restore();
++			return;
++		}
++		cs40_guard_call = thread_call_allocate(cs40_guard_fired, NULL);
++		hakios_say("cs40l26: armed (halo=%u ipk=%#x); starting /dev/hakios-haptic server\n", halo, ipk);
++		if (kernel_thread_start(cs40_serve_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_set_thread_name(thread, "cs40l26-haptic");
++			thread_deallocate(thread);
++			return; /* keep PM8550 GPIO1 released until cs40_give_up() or quiesce */
++		}
++		hakios_say("cs40l26: failed to start server thread: leaving in reset\n");
++		cs40_reset_restore();
++		return;
++	}
++
++	/* mode == 3: clean restore after probe */
++	cs40_reset_restore();
+ 	printf("cs35l43: step 3 restored PM8550 GPIO1 cleanly\n");
+ }
+ 
+@@ -457,40 +866,55 @@ hakios_cs35l43_init(void)
+ 		return;
+ 	}
+ 
+-	uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
+-	uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
+-	uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
+-	uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
+-	printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
+-	    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
+-	    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
+-	    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
+-
+-	cs35_probe_chip("cold-B", CS35_ADDR_BOT);
+-	cs35_probe_chip("cold-T", CS35_ADDR_TOP);
+-	cs35_probe_chip("cold-H", CS40_ADDR_HAP);
++	if (mode < 5u) {
++		uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
++		uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
++		uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
++		uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
++		printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
++		    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
++		    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
++		    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
++
++		cs35_probe_chip("cold-B", CS35_ADDR_BOT);
++		cs35_probe_chip("cold-T", CS35_ADDR_TOP);
++		cs35_probe_chip("cold-H", CS40_ADDR_HAP);
++
++		if (mode < 2u) {
++			return;
++		}
+ 
+-	if (mode < 2u) {
+-		return;
++		/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
++		gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
++		gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
++		delay(5000);
++		printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
++		    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
++		cs35_probe_chip("wake-B", CS35_ADDR_BOT);
++		cs35_probe_chip("wake-T", CS35_ADDR_TOP);
++
++		/* Restore inherited reset pin configuration cleanly. */
++		wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
++		wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
++		wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
++		wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
++		printf("cs35l43: step 2 restored rst107/108 cleanly\n");
+ 	}
+ 
+-	/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
+-	gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
+-	gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
+-	delay(5000);
+-	printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
+-	    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
+-	cs35_probe_chip("wake-B", CS35_ADDR_BOT);
+-	cs35_probe_chip("wake-T", CS35_ADDR_TOP);
+-
+-	/* Restore inherited reset pin configuration cleanly. */
+-	wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
+-	wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
+-	wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
+-	wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
+-	printf("cs35l43: step 2 restored rst107/108 cleanly\n");
+-
+ 	if (mode >= 3u) {
+ 		cs35_step3_haptics(mode);
+ 	}
+ }
++
++/* Called on loader return / panic with preemption disabled: restore PM8550 GPIO1 reset without sleeping. */
++void
++hakios_cs35l43_quiesce(void)
++{
++	if (!cs40_released) {
++		return;
++	}
++	cs40_leaving = true;
++	cs40_reset_restore();
++	hakios_say("cs40l26: quiesced back to reset (%u taps, %u vibrations, %u capped, %llu frames)\n",
++	    cs40_taps, cs40_loops, cs40_capped, (unsigned long long)cs40_written_frames);
++}
 diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
-index 55e2585..59f15da 100644
+index 55e2585..c9fca50 100644
 --- a/drivers/board/dpu_sm8750.c
 +++ b/drivers/board/dpu_sm8750.c
 @@ -1,36 +1,35 @@
@@ -499,7 +1573,25 @@ index 55e2585..59f15da 100644
  	}
  }
  
-@@ -316,6 +652,18 @@ dpu_copy_frame(uint8_t *dst, const uint8_t *src, uint32_t height, uint32_t row_b
+@@ -302,20 +638,32 @@ dpu_copy_frame(uint8_t *dst, const uint8_t *src, uint32_t height, uint32_t row_b
+ 	const bool odd = (width & 1u) != 0;
+ 
+ 	for (uint32_t y = 0; y < height; y++) {
+-		const volatile uint64_t *from = (const volatile uint64_t *)(src + (size_t)y * row_bytes);
+-		volatile uint64_t *to = (volatile uint64_t *)(dst + (size_t)y * row_bytes);
++		const volatile uint64_t *from = (const volatile uint64_t *)(const void *)(src + (size_t)y * row_bytes);
++		volatile uint64_t *to = (volatile uint64_t *)(void *)(dst + (size_t)y * row_bytes);
+ 
+ 		for (uint32_t x = 0; x < words64; x++) {
+ 			to[x] = from[x];
+ 		}
+ 		if (odd) {
+-			const volatile uint32_t *from32 = (const volatile uint32_t *)(src + (size_t)y * row_bytes);
+-			volatile uint32_t *to32 = (volatile uint32_t *)(dst + (size_t)y * row_bytes);
++			const volatile uint32_t *from32 = (const volatile uint32_t *)(const void *)(src + (size_t)y * row_bytes);
++			volatile uint32_t *to32 = (volatile uint32_t *)(void *)(dst + (size_t)y * row_bytes);
+ 			to32[width - 1u] = from32[width - 1u];
+ 		}
  	}
  }
  
@@ -546,8 +1638,8 @@ index 55e2585..59f15da 100644
 +	uint32_t scaled_end = scale_pa2 + DPU_SCALE_SLOT_BYTES;
 +	bool can_map_scale = (g_dpu.scale_en != 0) && (g_dpu.pipes == 0x3u) &&
 +	    (g_dpu.pipe_off[0] == 0u) && (g_dpu.pipe_off[1] == 0u) &&
-+	    ((uint64_t)scaled_end <= SPLASH_PHYS + SPLASH_SIZE) &&
-+	    (scale_pa2 >= pa1 ? true : false) && (scale_pa1 >= (uint32_t)fb_phys + DPU_SCALE_SLOT_BYTES);
++	    ((uint64_t)fb_phys + 3ULL * (uint64_t)DPU_SCALE_SLOT_BYTES <= SPLASH_PHYS + SPLASH_SIZE) &&
++	    (scale_pa2 >= pa1);
 +	uint32_t map_start = can_map_scale ? extra_start : pa1;
 +	uint32_t map_end = can_map_scale ? (scaled_end > unscaled_end ? scaled_end : unscaled_end) : unscaled_end;
 +	uint32_t map_bytes = map_end - map_start;
@@ -871,8 +1963,8 @@ index 55e2585..59f15da 100644
 +		if (src != NULL && dst != NULL && g_dpu.scale_w != 0 && g_dpu.scale_h != 0) {
 +			for (uint32_t y = 0; y < g_dpu.panel_h; y++) {
 +				uint32_t sy = (uint32_t)((uint64_t)y * g_dpu.scale_h / g_dpu.panel_h);
-+				const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * g_dpu.scale_stride);
-+				uint32_t *drow = (uint32_t *)(dst + (size_t)y * g_dpu.row_bytes);
++				const uint32_t *srow = (const uint32_t *)(const void *)(src + (size_t)sy * g_dpu.scale_stride);
++				uint32_t *drow = (uint32_t *)(void *)(dst + (size_t)y * g_dpu.row_bytes);
 +
 +				for (uint32_t x = 0; x < g_dpu.panel_w; x++) {
 +					uint32_t sx = (uint32_t)((uint64_t)x * g_dpu.scale_w / g_dpu.panel_w);
@@ -1132,1051 +2224,3 @@ index fc85c83..a42c53e 100644
  		}
  		if (surfaces[0] != NULL) {
  			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
-diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 438c32d..cf787cf 100644
---- a/drivers/board/adreno_gen8.c
-+++ b/drivers/board/adreno_gen8.c
-@@ -1135,7 +1135,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
- 		return false;
- 	}
- 	t0 = mach_absolute_time();
--	for (;;) {
-+	for (uint32_t polls = 0;; polls++) {
- 		bool ack = false;
- 		if (!adreno8_hfi_pump(ctx, msg[0], what, &ack)) {
- 			return false;
-@@ -1148,7 +1148,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
- 			printf("adreno8: HFI %u (%s) timed out\n", id, what);
- 			return false;
- 		}
--		delay(100);
-+		delay(polls < 25u ? 20u : 100u);
- 	}
- }
- 
-@@ -1987,9 +1987,11 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
- #define ADRENO8_DCVS_UP_PERMILLE     200u         /* >= 20% at 160 MHz -> scale up */
- #define ADRENO8_DCVS_TARGET_PERMILLE 250u         /* target < 25% load at chosen OPP */
- #define ADRENO8_DCVS_DOWN_PERMILLE   100u         /* < 10% at 160 MHz -> scale down */
--#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring before HFI msg 30 */
-+#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring when drain is enabled */
- #define ADRENO8_DCVS_BOOST_MS_DEF    1500u        /* hold touch-boosted OPP for 1500 ms after last touch */
- #define ADRENO8_DCVS_BOOST_LVL_DEF   11u          /* OPP 11 = 900 MHz (DDR bus idx 10; clamped to dcvs_max) */
-+#define ADRENO8_DCVS_FRAME_US_DEF    3000u        /* boost immediately if any single submit exceeds 3 ms */
-+#define ADRENO8_DCVS_THERMAL_MIN     4u           /* OPP 4 = 389 MHz floor under non-critical thermal step */
- 
- static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
- 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
-@@ -2052,10 +2054,13 @@ static struct {
- 	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
- 	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
- 	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
-+	uint32_t dcvs_frame_us;      /* boot-arg adreno8_frame_us=US (default 3000 us, 0 = load-only) */
-+	bool dcvs_drain;             /* boot-arg adreno8_dcvs_drain (default 0 on HWSCHED, 1 on legacy ring) */
- 	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..g_a8_opp_count) */
- 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
- 	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
- 	uint64_t dcvs_ticks_seen;    /* total_ticks snapshot at last evaluation */
-+	uint64_t dcvs_longest_ticks; /* longest single submission retired since last evaluation */
- 	uint64_t dcvs_light_since;   /* start of light-load hysteresis window */
- 	struct {
- 		uint64_t start;
-@@ -2158,7 +2163,8 @@ adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
- static void
- adreno8_dcvs_parse_args(void)
- {
--	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0, arg_tick_ms = 0;
-+	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0;
-+	uint32_t arg_tick_ms = 0, arg_frame_us = 0, arg_drain = 0;
- 	uint32_t opp_max = g_a8_opp_count;
- 
- 	if (opp_max < 1u || opp_max > ADRENO8_OPP_MAX_COUNT) {
-@@ -2170,6 +2176,9 @@ adreno8_dcvs_parse_args(void)
- 	g_a8.dcvs_boost_ms = ADRENO8_DCVS_BOOST_MS_DEF;
- 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
- 	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
-+	g_a8.dcvs_frame_us = ADRENO8_DCVS_FRAME_US_DEF;
-+	g_a8.dcvs_drain = !g_a8.hwsched;
-+	g_a8.dcvs_longest_ticks = 0;
- 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
- 		if (arg_speed < 1u) { arg_speed = 1u; }
- 		if (arg_speed > opp_max) { arg_speed = opp_max; }
-@@ -2194,6 +2203,13 @@ adreno8_dcvs_parse_args(void)
- 		if (arg_tick_ms > 200u) { arg_tick_ms = 200u; }
- 		g_a8.dcvs_tick_ns = (uint64_t)arg_tick_ms * NSEC_PER_MSEC;
- 	}
-+	if (PE_parse_boot_argn("adreno8_frame_us", &arg_frame_us, sizeof(arg_frame_us))) {
-+		if (arg_frame_us > 50000u) { arg_frame_us = 50000u; }
-+		g_a8.dcvs_frame_us = arg_frame_us;
-+	}
-+	if (PE_parse_boot_argn("adreno8_dcvs_drain", &arg_drain, sizeof(arg_drain))) {
-+		g_a8.dcvs_drain = (arg_drain != 0u);
-+	}
- 	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
- 		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
- 	}
-@@ -2244,6 +2260,9 @@ adreno8_hwsched_note_retire(const uint32_t *msg)
- 	g_a8.timed_by[by]++;
- 	g_a8.timed_ticks += ticks;
- 	g_a8.total_ticks += ticks;
-+	if (ticks > g_a8.dcvs_longest_ticks) {
-+		g_a8.dcvs_longest_ticks = ticks;
-+	}
- 	g_a8.timed_count++;
- }
- 
-@@ -2320,6 +2339,9 @@ adreno8_gpu_times_add(void)
- 			g_a8.timed_by[by]++;
- 			g_a8.timed_ticks += ticks;
- 			g_a8.total_ticks += ticks;
-+			if (ticks > g_a8.dcvs_longest_ticks) {
-+				g_a8.dcvs_longest_ticks = ticks;
-+			}
- 			g_a8.timed_count++;
- 		}
- 	}
-@@ -2328,15 +2350,14 @@ adreno8_gpu_times_add(void)
- /*
-  * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..1100 MHz OPP + DDR BW).
-  * Called under BoardGPU's gGPULock from adreno8_gpu_submit* and adreno8_gpu_worked().
-- * Incorporates Touch Boost (hakios_touch_last, adreno8_boost_ms / adreno8_boost_lvl) so the very
-- * first swipe/scroll frame runs at 900+ MHz instead of waiting at 160 MHz, while still
-- * strictly respecting thermal throttling caps.
-- * Drains the active pipeline cleanly before switching GX clock/voltage/DDR bandwidth.
-+ * Incorporates Touch Boost (hakios_touch_last) and per-frame latency boost (adreno8_frame_us),
-+ * and on HWSCHED sends HFI msg 30 directly without stalling gGPULock on a 20 ms pipeline drain
-+ * (matching Linux a6xx_gmu_set_freq / ios-hyper; override with adreno8_dcvs_drain=1).
-  */
- static void
- adreno8_gpu_dcvs_tick(void)
- {
--	uint64_t now, since = 0, light = 0, busy_ns, permille = 0;
-+	uint64_t now, since = 0, light = 0, busy_ns, permille = 0, longest_us = 0;
- 	uint32_t want, load_want, floor, step_floor, cap, th_step, th_most = 0;
- 	uint32_t boost_target = 1u;
- 	bool touch_active = false;
-@@ -2355,6 +2376,9 @@ adreno8_gpu_dcvs_tick(void)
- 		} else {
- 			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
- 			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
-+			if (cap < ADRENO8_DCVS_THERMAL_MIN && g_a8.dcvs_max >= ADRENO8_DCVS_THERMAL_MIN) {
-+				cap = ADRENO8_DCVS_THERMAL_MIN;
-+			}
- 		}
- 	}
- 	if (g_a8.dcvs_boost_ms > 0u && g_a8.dcvs_boost_lvl > 1u) {
-@@ -2372,6 +2396,7 @@ adreno8_gpu_dcvs_tick(void)
- 	if (g_a8.dcvs_ticked == 0) {
- 		g_a8.dcvs_ticked = now;
- 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
-+		g_a8.dcvs_longest_ticks = 0;
- 		if (touch_active && g_a8.dcvs_now < boost_target) {
- 			want = boost_target;
- 			fast_boost = true;
-@@ -2391,10 +2416,12 @@ adreno8_gpu_dcvs_tick(void)
- 		return;
- 	}
- 	busy_ns = (g_a8.total_ticks - g_a8.dcvs_ticks_seen) * 10000ULL / 192ULL;
-+	longest_us = g_a8.dcvs_longest_ticks * 10ULL / 192ULL;
- 	permille = since != 0 ?
- 	    (busy_ns * 1000ULL / since) * adreno8_opp_hz[g_a8.dcvs_now] / adreno8_opp_hz[1] : 0ULL;
- 	g_a8.dcvs_ticked = now;
- 	g_a8.dcvs_ticks_seen = g_a8.total_ticks;
-+	g_a8.dcvs_longest_ticks = 0;
- 
- 	floor = g_a8.dcvs_floor < 1u ? 1u : (g_a8.dcvs_floor > g_a8.dcvs_max ? g_a8.dcvs_max : g_a8.dcvs_floor);
- 	if (touch_active && boost_target > floor) {
-@@ -2417,6 +2444,20 @@ adreno8_gpu_dcvs_tick(void)
- 		load_want = g_a8.dcvs_now < step_floor ? g_a8.dcvs_now : step_floor;
- 	}
- 
-+	/* Per-frame latency target (adreno8_frame_us): boost immediately if any single submission
-+	 * exceeded the target at the current clock, even when overall window utilization is low. */
-+	if (g_a8.dcvs_frame_us != 0u && longest_us > (uint64_t)g_a8.dcvs_frame_us) {
-+		uint32_t frame_want = g_a8.dcvs_now;
-+		while (frame_want < g_a8.dcvs_max &&
-+		    (uint64_t)adreno8_opp_hz[frame_want] * (uint64_t)g_a8.dcvs_frame_us <
-+		    longest_us * (uint64_t)adreno8_opp_hz[g_a8.dcvs_now]) {
-+			frame_want++;
-+		}
-+		if (frame_want > load_want) {
-+			load_want = frame_want;
-+		}
-+	}
-+
- 	want = g_a8.dcvs_now;
- 	if (load_want > g_a8.dcvs_now) {
- 		want = load_want;
-@@ -2444,33 +2485,36 @@ adreno8_gpu_dcvs_tick(void)
- 	}
- 
- do_vote:
--	/* Wait briefly until the GPU pipeline is idle before asking GMU to switch GX clock/voltage/DDR. */
--	bool idle = false;
--	for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
--		if (g_a8.hwsched) {
--			bool all_done = true;
--			for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
--				if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
--				    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
--					all_done = false;
-+	/* Only drain the GPU pipeline when explicitly requested (legacy ring or adreno8_dcvs_drain=1).
-+	 * On SM8750 HWSCHED, GMU handles HFI msg 30 GX_BW_PERF_VOTE cleanly while CP is executing. */
-+	if (g_a8.dcvs_drain) {
-+		bool idle = false;
-+		for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
-+			if (g_a8.hwsched) {
-+				bool all_done = true;
-+				for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
-+					if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
-+					    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
-+						all_done = false;
-+						break;
-+					}
-+				}
-+				if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
-+					idle = true;
-+					break;
-+				}
-+			} else {
-+				if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
-+				    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
-+					idle = true;
- 					break;
- 				}
- 			}
--			if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
--				idle = true;
--				break;
--			}
--		} else {
--			if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
--			    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
--				idle = true;
--				break;
--			}
-+			delay_for_interval(100, NSEC_PER_USEC);
-+		}
-+		if (!idle) {
-+			return;
- 		}
--		delay_for_interval(100, NSEC_PER_USEC);
--	}
--	if (!idle) {
--		return;
- 	}
- 
- 	const uint32_t msg[3] = { 1u, want, adreno8_opp_bus[want] };
-@@ -2487,10 +2531,14 @@ do_vote:
- 	if (fast_boost) {
- 		g_a8.dcvs_ticked = now;
- 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
-+		g_a8.dcvs_longest_ticks = 0;
-+	}
-+	if (gpu_log != 0u || g_a8.dcvs_changes <= 6u || (g_a8.dcvs_changes % 64u) == 0u) {
-+		printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000, max=%lluus%s, changes=%u)\n",
-+		    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
-+		    want, adreno8_opp_bus[want], permille, longest_us,
-+		    touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
- 	}
--	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000%s, changes=%u)\n",
--	    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
--	    want, adreno8_opp_bus[want], permille, touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
- }
- 
- bool
-@@ -2810,7 +2858,7 @@ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32
- 	struct adreno8_hwctx *s = &g_a8.hwctx[slot];
- 	adreno8_gpu_times_add();
- 	bool other_busy = false;
--	if (slot == 0u) {
-+	if (g_a8.dcvs_drain && slot == 0u) {
- 		for (uint32_t i = 1u; i < g_a8.hwctx_count; i++) {
- 			if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
- 			    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
-diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
-index bf9a263..1952b81 100644
---- a/drivers/board/cs35l43.c
-+++ b/drivers/board/cs35l43.c
-@@ -1,12 +1,12 @@
- /*
-- * Phase 6: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
-- * & PMIH010x SPMI v7 staged bring-up driver for Xiaomi 15 Pro (haotian / SM8750).
-+ * Phase 6 / Stage B: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
-+ * & PMIH010x SPMI v7 driver for Xiaomi 15 Pro (haotian / SM8750).
-  *
-  * Bus (verified from haotian live FDT, i2c@980000 / qupv3_hub_i2c0):
-  *   SDA = TLMM gpio64, SCL = TLMM gpio65 (100 kHz open-drain GPIO I2C; pins restored after each xfer)
-  *   0x40 = cs35l43 Bottom amp (rst = TLMM gpio107, irq = gpio84, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
-  *   0x42 = cs35l43 Top amp    (rst = TLMM gpio108, irq = gpio66, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
-- *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, expected DEVID = 0x40a26)
-+ *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, H-134 verified DEVID = 0x40a260 REVID = 0xa1)
-  *   SPMI 0x7f0/0x7f1/0x7f2 = PMIH010x hv-haptics (DT status="disabled" on haotian; pure read-only check)
-  *
-  * Step-gated via boot-arg cs35l43=N (default 0: off):
-@@ -14,27 +14,47 @@
-  *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/FABID/RELID -> restore pins.
-  *   cs35l43=3  step 2 + SPMI v7 read-only probe of PMIH010x (0x7f0..0x7f2) & PM8550 GPIO1 (0x188);
-  *              if PM8550 GPIO1 owner==0, release high (10 ms) -> I2C read CS40L26A @0x43 -> restore GPIO1.
-- *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 2x ROM tap (0x01800001) + MBOX/IRQ verify.
-+ *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 130Hz/200ms ROM buzz + verify + restore.
-+ *   cs35l43=5  live Darwin haptics service: release PM8550 GPIO1, wake CS40L26A ROM firmware (F0=130Hz,
-+ *              clean buzz level 0x48, boost peak current capped <= 2.6 A), create /dev/hakios-haptic,
-+ *              publish AHSFirmwareReadyNotifier (HakiosHapticsReady), and serve Actuator PCM waveforms
-+ *              until quiesce with a 1000 ms burst cap, 6 s heat budget, thread_call watchdog, and IRQ fault guard.
-  */
- #include <kern/clock.h>
-+#include <kern/locks.h>
-+#include <kern/thread.h>
-+#include <kern/thread_call.h>
- #include <libkern/libkern.h>
- #include <mach/mach_types.h>
-+#include <machine/machine_routines.h>
-+#include <miscfs/devfs/devfs.h>
- #include <pexpert/pexpert.h>
-+#include <sys/conf.h>
- #include <sys/systm.h>
-+#include <sys/uio.h>
- 
- #include "board.h"
- #include "kernel.h"
-+#include "log.h"
- #include "mmio.h"
- #include "spmi.h"
- 
- extern void hakios_spmi_lock(void);
- extern void hakios_spmi_unlock(void);
-+extern void HakiosHapticsReady(void);
-+extern void HakiosHapticsGone(void);
-+
-+void hakios_cs35l43_init(void);
-+void hakios_cs35l43_quiesce(void);
- 
- static vm_offset_t cs35_tlmm;
- #define HAKIOS_TLMM cs35_tlmm
- #include "tlmm.h"
- #include "time.h"
- 
-+static LCK_GRP_DECLARE(cs35_bus_grp, "cs35-i2c");
-+static LCK_MTX_DECLARE(cs35_bus_mtx, &cs35_bus_grp);
-+
- #define CS35_PIN_SDA        64u
- #define CS35_PIN_SCL        65u
- #define CS35_PIN_RST_BOT    107u
-@@ -52,11 +72,12 @@ static vm_offset_t cs35_tlmm;
- #define CIRRUS_REG_FABID    0x00000008u
- #define CIRRUS_REG_RELID    0x0000000cu
- 
-+#define CS40_REG_BST_IPK    0x00003808u
- #define CS40_REG_IRQ1_EINT1 0x00010010u
- #define CS40_REG_DSP_MBOX2  0x00013004u
- #define CS40_REG_DSP_MBOX3  0x00013008u
- #define CS40_REG_DSP_V1MBOX 0x00013020u
--/* CS40L26A-A1 ROM firmware control map (base 0x02800000) */
-+/* CS40L26A-A1 ROM firmware control map (base 0x02800000, verified H-134..H-137) */
- #define CS40_REG_HALO_STATE 0x02800fa8u
- #define CS40_REG_F0_OTP     0x02802128u
- #define CS40_REG_BUZZ_FREQ  0x02807008u
-@@ -66,7 +87,11 @@ static vm_offset_t cs35_tlmm;
- #define CS40_MBOX_HIBERN    0x02000004u
- #define CS40_MBOX_PAUSE     0x05000000u
- #define CS40_MBOX_BUZ_PLAY  0x01800080u
-+#define CS40_MBOX_ROM(n)    (0x01800000u + ((n) & 0x3fu))
-+#define CS40_ROM_EFFECTS    39u
- #define CS40_HAOTIAN_F0_Q9  0x00208000u /* haotian.dts cirrus,f0-default = 130 Hz */
-+#define CS40_BST_IPK_CAP    0x24u       /* (0x24 + 16) * 50 mA = 2.6 A max peak boost current */
-+#define CS40_IRQ1_FAULTS    ((1u << 20) | (1u << 21) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28))
- 
- #define SPMI_ID_PM8550_GPIO1  0x188u    /* PM8550 slave 1, pinctrl@8800 pin 1 */
- #define SPMI_ID_PMIH_HAP_CFG  0x7f0u    /* PMIH010x slave 7, 0xf000 */
-@@ -79,6 +104,63 @@ static vm_offset_t cs35_tlmm;
- #define PMIC_GPIO_REG_OUT_SRC 0x44u
- #define PMIC_GPIO_REG_ENABLE  0x46u
- 
-+/* Live CS40L26A haptics service state (cs35l43=5) */
-+#define CS40_HAPTIC_MAX_MS    1000u
-+#define CS40_GUARD_MS         (CS40_HAPTIC_MAX_MS + 250u)
-+#define CS40_ACTIVE_US        30000ull
-+#define CS40_SILENT_BELOW     256u
-+#define CS40_TAP_US           60000ull
-+#define CS40_SETTLE_US        4000ull
-+#define CS40_BUZZ_RENEW_US    180000ull
-+#define CS40_HEAT_MAX_US      6000000ull
-+#define CS40_TOLD_EVENTS      64u
-+
-+static volatile bool cs40_leaving;
-+static volatile bool cs40_broken;
-+static bool cs40_released;
-+static vm_offset_t cs40_spmi_wch;
-+static uint8_t cs40_saved_mode;
-+static uint8_t cs40_saved_out;
-+static uint8_t cs40_saved_en;
-+static uint32_t cs40_tap_effect;
-+static bool cs40_tap_buzz;
-+static thread_call_t cs40_guard_call;
-+static volatile uint64_t cs40_guarded_us;
-+static volatile uint64_t cs40_heard_us;
-+static volatile uint64_t cs40_quiet_us;
-+static volatile uint64_t cs40_onset_us;
-+static volatile uint32_t cs40_heard_peak;
-+static uint64_t cs40_written_frames;
-+static uint32_t cs40_taps, cs40_loops, cs40_capped;
-+
-+static inline uint64_t
-+cs40_now_us(void)
-+{
-+	uint64_t ns = 0;
-+
-+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-+	return ns / 1000ull;
-+}
-+
-+static void
-+cs40_reset_restore(void)
-+{
-+	if (!cs40_released || cs40_spmi_wch == 0) {
-+		return;
-+	}
-+	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
-+	if (lock) {
-+		hakios_spmi_lock();
-+	}
-+	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_OUT_SRC, cs40_saved_out);
-+	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_MODE, cs40_saved_mode);
-+	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_ENABLE, cs40_saved_en);
-+	if (lock) {
-+		hakios_spmi_unlock();
-+	}
-+	cs40_released = false;
-+}
-+
- /* SM8750-aware open-drain line helper: preserves CFG_EGPIO_APPS if EGPIO_PRESENT is set. */
- static void
- cs35_i2c_line(unsigned pin, bool high, uint32_t egpio_flag)
-@@ -128,6 +210,10 @@ cs35_i2c_read_byte(unsigned sda, unsigned scl, uint32_t sda_eg, uint32_t scl_eg,
- static bool
- cs35_i2c_read32(uint8_t addr7, uint32_t reg32, uint32_t *val_out)
- {
-+	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
-+	if (lock) {
-+		lck_mtx_lock(&cs35_bus_mtx);
-+	}
- 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
- 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
- 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
-@@ -193,12 +279,19 @@ restore:
- 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
- 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
- 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
-+	if (lock) {
-+		lck_mtx_unlock(&cs35_bus_mtx);
-+	}
- 	return ok;
- }
- 
- static bool
- cs35_i2c_write32(uint8_t addr7, uint32_t reg32, uint32_t val32)
- {
-+	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
-+	if (lock) {
-+		lck_mtx_lock(&cs35_bus_mtx);
-+	}
- 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
- 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
- 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
-@@ -246,28 +339,289 @@ restore:
- 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
- 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
- 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
-+	if (lock) {
-+		lck_mtx_unlock(&cs35_bus_mtx);
-+	}
- 	return ok;
- }
- 
- static bool
--cs40_mbox_send(uint32_t cmd, const char *what)
-+cs40_mbox_send(uint32_t cmd, const char *what, bool wait_clear)
- {
- 	uint32_t rb = 0xffffffffu;
-+	bool wrote = false;
- 
--	if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
--		printf("cs35l43: step 4 CS40L26A mbox %s (%#x): I2C NACK\n", what, cmd);
-+	for (unsigned attempt = 0; attempt < 5u; attempt++) {
-+		if (cs40_broken || cs40_leaving) {
-+			return false;
-+		}
-+		if (cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
-+			wrote = true;
-+			break;
-+		}
-+		hakios_wait_ms(1, cs40_leaving);
-+	}
-+	if (!wrote) {
-+		hakios_say("cs40l26: mbox %s (%#x): I2C NACK\n", what, cmd);
- 		return false;
- 	}
--	for (unsigned i = 0; i < 30u; i++) {
--		delay(1000);
-+	if (!wait_clear) {
-+		return true;
-+	}
-+	for (unsigned i = 0; i < 40u; i++) {
-+		hakios_wait_ms(1, cs40_leaving);
- 		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, &rb) && rb == 0u) {
- 			return true;
- 		}
- 	}
--	printf("cs35l43: step 4 CS40L26A mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
-+	hakios_say("cs40l26: mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
- 	return false;
- }
- 
-+static void
-+cs40_give_up(const char *why)
-+{
-+	if (cs40_broken) {
-+		return;
-+	}
-+	cs40_broken = true;
-+	hakios_say("cs40l26: %s: holding CS40L26A in reset\n", why);
-+	cs40_reset_restore();
-+}
-+
-+static void
-+cs40_guard_fired(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
-+{
-+	uint64_t began = cs40_guarded_us;
-+
-+	if (began != 0 && !cs40_leaving && !cs40_broken &&
-+	    cs40_now_us() - began >= (uint64_t)CS40_GUARD_MS * 1000ull) {
-+		cs40_give_up("WATCHDOG: vibration exceeded limit");
-+	}
-+}
-+
-+static void
-+cs40_guard_start(void)
-+{
-+	uint64_t deadline;
-+
-+	cs40_guarded_us = cs40_now_us();
-+	if (cs40_guard_call != NULL) {
-+		clock_interval_to_deadline(CS40_GUARD_MS + 1u, NSEC_PER_MSEC, &deadline);
-+		thread_call_enter_delayed(cs40_guard_call, deadline);
-+	}
-+}
-+
-+static bool
-+cs40_motor_stop(void)
-+{
-+	bool ok = cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
-+
-+	cs40_guarded_us = 0;
-+	if (cs40_guard_call != NULL) {
-+		thread_call_cancel(cs40_guard_call);
-+	}
-+	if (!ok) {
-+		cs40_give_up("stop mailbox failed");
-+	}
-+	return ok;
-+}
-+
-+static bool
-+cs40_healthy(const char *when)
-+{
-+	uint32_t flags = 0;
-+
-+	if (cs40_broken || cs40_leaving) {
-+		return false;
-+	}
-+	if (!cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &flags)) {
-+		cs40_give_up("IRQ1_EINT1 read failed");
-+		return false;
-+	}
-+	if ((flags & CS40_IRQ1_FAULTS) != 0) {
-+		hakios_say("cs40l26: %s: hardware fault latched %#x\n", when, flags);
-+		cs40_give_up("hardware fault");
-+		return false;
-+	}
-+	return true;
-+}
-+
-+static int
-+cs40_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
-+{
-+	return 0;
-+}
-+
-+/* Called from HakiosAudio.driver (audiomxd Actuator I/O thread): strictly non-blocking. */
-+static int
-+cs40_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-+{
-+	int16_t samples[256];
-+	int error = 0;
-+
-+	while (uio_resid(uio) >= 2) {
-+		user_ssize_t bytes = uio_resid(uio);
-+		uint32_t peak = 0;
-+
-+		if (bytes > (user_ssize_t)sizeof(samples)) {
-+			bytes = sizeof(samples);
-+		}
-+		bytes &= ~(user_ssize_t)1;
-+		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
-+			break;
-+		}
-+		for (user_ssize_t i = 0; i < bytes / 2; i++) {
-+			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
-+			if (v > peak) {
-+				peak = v;
-+			}
-+		}
-+		cs40_written_frames += (uint64_t)(bytes / 2);
-+		if (peak > CS40_SILENT_BELOW) {
-+			uint64_t now = cs40_now_us();
-+			if (cs40_heard_us == 0 || cs40_quiet_us > cs40_heard_us || now - cs40_heard_us >= CS40_ACTIVE_US) {
-+				cs40_onset_us = now;
-+				cs40_heard_peak = 0;
-+			}
-+			cs40_heard_us = now;
-+			if (peak > cs40_heard_peak) {
-+				cs40_heard_peak = peak;
-+			}
-+		} else {
-+			cs40_quiet_us = cs40_now_us();
-+		}
-+	}
-+	return error;
-+}
-+
-+static const struct cdevsw cs40_haptic_cdevsw = {
-+	.d_open = cs40_haptic_open, .d_close = cs40_haptic_open, .d_read = eno_rdwrt, .d_write = cs40_haptic_write,
-+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
-+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
-+};
-+
-+static bool
-+cs40_play_tap(void)
-+{
-+	if (cs40_tap_buzz) {
-+		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 5u); /* 20 ms crisp 130 Hz pulse */
-+		return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
-+	}
-+	return cs40_mbox_send(CS40_MBOX_ROM(cs40_tap_effect), "rom-tap", false);
-+}
-+
-+static bool
-+cs40_play_buzz(void)
-+{
-+	(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 200 ms resonant 130 Hz buzz */
-+	return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz", false);
-+}
-+
-+static void
-+cs40_serve_thread(__unused void *param, __unused wait_result_t result)
-+{
-+	enum { IDLE, TAP, LOOP, REST } state = IDLE;
-+	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, renewed = 0, heat = 0;
-+	uint64_t last = cs40_now_us();
-+	int major = cdevsw_add(-1, &cs40_haptic_cdevsw);
-+
-+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
-+		hakios_say("cs40l26: failed to create /dev/hakios-haptic\n");
-+		cs40_reset_restore();
-+		thread_terminate(current_thread());
-+	}
-+	hakios_say("cs40l26: LIVE Darwin haptics active (/dev/hakios-haptic, tap=%s%u, buzz=130Hz/0x48)\n",
-+	    cs40_tap_buzz ? "buzz20ms/" : "rom#", cs40_tap_effect);
-+	HakiosHapticsReady();
-+
-+	while (!cs40_broken && !cs40_leaving) {
-+		uint64_t now = cs40_now_us();
-+		bool active = cs40_heard_us != 0 && now >= cs40_heard_us && (now - cs40_heard_us) < CS40_ACTIVE_US;
-+		uint32_t peak = cs40_heard_peak;
-+		uint64_t passed = now > last ? now - last : 0ull;
-+
-+		last = now;
-+		heat = state == LOOP ? heat + passed : (heat > passed / 2ull ? heat - passed / 2ull : 0ull);
-+		switch (state) {
-+		case IDLE:
-+		case TAP:
-+			if (active && cs40_onset_us != tap_onset && now >= cs40_onset_us &&
-+			    (now - cs40_onset_us) >= CS40_SETTLE_US) {
-+				tap_onset = cs40_onset_us;
-+				if (!cs40_play_tap()) {
-+					cs40_give_up("tap mailbox failed");
-+					break;
-+				}
-+				state = TAP;
-+				since = now;
-+				cs40_taps++;
-+				if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
-+					hakios_say("cs40l26: tap %u (peak %u)\n", cs40_taps, peak);
-+				}
-+				break;
-+			}
-+			if (state == IDLE) {
-+				break;
-+			}
-+			if (active && cs40_quiet_us < tap_onset && now - since > CS40_TAP_US) {
-+				cs40_guard_start();
-+				if (cs40_mbox_send(CS40_MBOX_PAUSE, "pre-buzz-pause", true) && cs40_play_buzz()) {
-+					state = LOOP;
-+					renewed = now;
-+					cs40_loops++;
-+					if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
-+						hakios_say("cs40l26: vibration %u (peak %u, max %u ms)\n",
-+						    cs40_loops, peak, CS40_HAPTIC_MAX_MS);
-+					}
-+				} else {
-+					cs40_give_up("vibration mailbox failed");
-+				}
-+			} else if (!active && now - since > CS40_TAP_US) {
-+				state = IDLE;
-+			}
-+			break;
-+		case LOOP:
-+			if (!active || now - since > (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull || heat > CS40_HEAT_MAX_US) {
-+				bool cut = active;
-+				if (cut) {
-+					cs40_capped++;
-+					rest_until = now + (heat > CS40_HEAT_MAX_US ? 2ull : 1ull) *
-+					    (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull;
-+				}
-+				if (cs40_motor_stop()) {
-+					state = cut ? REST : IDLE;
-+				}
-+			} else if (now - renewed >= CS40_BUZZ_RENEW_US) {
-+				renewed = now;
-+				if (!cs40_play_buzz()) {
-+					cs40_give_up("vibration renew failed");
-+				}
-+			}
-+			break;
-+		case REST:
-+			if (now >= rest_until) {
-+				state = IDLE;
-+			}
-+			break;
-+		}
-+		if (!cs40_broken && !cs40_leaving && state != IDLE && state != REST && now - last_look > 50000ull) {
-+			last_look = now;
-+			if (!cs40_healthy("while playing")) {
-+				break;
-+			}
-+		}
-+		hakios_wait_ms(4, cs40_leaving);
-+	}
-+
-+	if (!cs40_leaving) {
-+		HakiosHapticsGone();
-+		hakios_say("cs40l26: stopped (%u taps, %u vibrations, %u capped)\n",
-+		    cs40_taps, cs40_loops, cs40_capped);
-+	}
-+	thread_terminate(current_thread());
-+}
-+
- static void
- cs35_probe_chip(const char *tag, uint8_t addr7)
- {
-@@ -332,10 +686,12 @@ cs35_step3_haptics(uint32_t mode)
- 		return;
- 	}
- 
--	/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
--	cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
--	cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
--	cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
-+	if (mode < 5u) {
-+		/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
-+		cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
-+		cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
-+		cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
-+	}
- 
- 	/* 3b: Inspect PM8550 GPIO1 (0x188, reset-gpios for CS40L26A @0x43). */
- 	ch = cs35_spmi_find(&arb, SPMI_ID_PM8550_GPIO1);
-@@ -357,20 +713,25 @@ cs35_step3_haptics(uint32_t mode)
- 		printf("cs35l43: step 3: PM8550 GPIO1 ch=%d owner=%u read err (%s)\n", ch, owner, err);
- 		return;
- 	}
--	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x 40..47=%02x %02x %02x %02x %02x %02x %02x %02x\n",
--	    ch, owner, ts[0], ts[1], st, cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]);
-+	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x\n",
-+	    ch, owner, ts[0], ts[1], st);
- 
- 	if (owner != arb.system || ts[0] != 0x10u || ts[1] < 0x10u || ts[1] > 0x13u) {
- 		printf("cs35l43: step 3: PM8550 GPIO1 not owned by APSS (owner=%u) or unknown type: refusing write\n", owner);
- 		return;
- 	}
- 
--	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43), probe DEVID, then restore. */
-+	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43). */
- 	vm_offset_t wch = hakios_spmi_map_write(&arb, (uint32_t)ch);
- 	if (wch == 0) {
- 		printf("cs35l43: step 3: cannot map SPMI write channel %d\n", ch);
- 		return;
- 	}
-+	cs40_spmi_wch = wch;
-+	cs40_saved_mode = cfg[0];
-+	cs40_saved_out = cfg[4];
-+	cs40_saved_en = cfg[6];
-+
- 	hakios_spmi_lock();
- 	err = hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, 0x80u); /* output HIGH */
- 	if (err == NULL) {
-@@ -382,55 +743,103 @@ cs35_step3_haptics(uint32_t mode)
- 	hakios_spmi_unlock();
- 	if (err != NULL) {
- 		printf("cs35l43: step 3: PM8550 GPIO1 write err (%s)\n", err);
--	} else {
--		delay(10000); /* 10 ms for CS40L26A boot-from-reset */
--		uint8_t st_after = 0;
--		hakios_spmi_lock();
--		(void)hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_STATUS, &st_after, 1u);
--		hakios_spmi_unlock();
--		printf("cs35l43: step 3 after PM8550 GPIO1 high (st=%#x):\n", st_after);
--		cs35_probe_chip("wake-H", CS40_ADDR_HAP);
--		if (mode >= 4u) {
--			uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
--			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
--			bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern");
--			bool ok_cfg = ok0 &&
--			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
--			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
--			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
--			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 50 * 4 ms = 200 ms */
--			bool ok1 = false, ok_hib = false;
--			if (ok_cfg) {
--				(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
--				ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz");
--				if (ok1) {
--					delay(260000); /* wait 260 ms for full 200 ms resonant buzz + braking */
--					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
--					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
--					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
--					/* Clean soft ramp-down into hibernation before asserting RESET_N low (no pop). */
--					(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause");
--					delay(20000);
--				}
-+		return;
-+	}
-+	cs40_released = true;
-+	delay(15000); /* 15 ms for CS40L26A ROM boot-from-reset */
-+
-+	uint32_t devid = 0, revid = 0;
-+	if (!cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_DEVID, &devid) ||
-+	    !cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_REVID, &revid)) {
-+		printf("cs35l43: CS40L26A @0x43 did not answer after reset release\n");
-+		cs40_reset_restore();
-+		return;
-+	}
-+	printf("cs35l43: wake-H @0x43: DEVID=%#x REVID=%#x\n", devid, revid);
-+
-+	if (mode == 4u) {
-+		uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
-+		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
-+		bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true);
-+		bool ok_cfg = ok0 &&
-+		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
-+		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
-+		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
-+		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u);
-+		bool ok1 = false, ok_hib = false;
-+		if (ok_cfg) {
-+			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
-+			ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz", true);
-+			if (ok1) {
-+				delay(260000);
-+				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
-+				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
-+				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
-+				(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
-+				delay(20000);
- 			}
--			if (ok0) {
--				ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern");
--				if (ok_hib) {
--					delay(80000);
--				}
-+		}
-+		if (ok0) {
-+			ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern", true);
-+			if (ok_hib) {
-+				delay(80000);
- 			}
--			printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
--			    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
--			    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
- 		}
-+		printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
-+		    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
-+		    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
-+		cs40_reset_restore();
-+		return;
- 	}
- 
--	/* Cleanly restore PM8550 GPIO1 registers to inherited ABL state. */
--	hakios_spmi_lock();
--	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, cfg[4]);
--	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_MODE, cfg[0]);
--	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_ENABLE, cfg[6]);
--	hakios_spmi_unlock();
-+	if (mode >= 5u) {
-+		uint32_t id24 = devid & 0xffffffu;
-+		uint32_t halo = 0, ipk = 0, tap_arg = 0, buzz_arg = 0;
-+		thread_t thread;
-+
-+		if (id24 != 0x40a260u && id24 != 0x40a26u && id24 != 0x40a270u) {
-+			hakios_say("cs40l26: unknown DEVID %#x: leaving in reset\n", devid);
-+			cs40_reset_restore();
-+			return;
-+		}
-+		if (PE_parse_boot_argn("haptic_tap_effect", &tap_arg, sizeof(tap_arg)) && tap_arg < CS40_ROM_EFFECTS) {
-+			cs40_tap_effect = tap_arg;
-+		}
-+		if (PE_parse_boot_argn("haptic_tap_buzz", &buzz_arg, sizeof(buzz_arg))) {
-+			cs40_tap_buzz = (buzz_arg != 0u);
-+		}
-+		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
-+		if (!cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true)) {
-+			cs40_reset_restore();
-+			return;
-+		}
-+		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
-+		/* Cap boost peak current <= 2.6 A (never raise above chip default). */
-+		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_BST_IPK, &ipk) && (ipk & 0xffu) > CS40_BST_IPK_CAP) {
-+			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BST_IPK, (ipk & ~0xffu) | CS40_BST_IPK_CAP);
-+		}
-+		if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) ||
-+		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) ||
-+		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) ||
-+		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u)) {
-+			hakios_say("cs40l26: ROM F0/buzz config write failed: leaving in reset\n");
-+			cs40_reset_restore();
-+			return;
-+		}
-+		cs40_guard_call = thread_call_allocate(cs40_guard_fired, NULL);
-+		hakios_say("cs40l26: armed (halo=%u ipk=%#x); starting /dev/hakios-haptic server\n", halo, ipk);
-+		if (kernel_thread_start(cs40_serve_thread, NULL, &thread) == KERN_SUCCESS) {
-+			thread_set_thread_name(thread, "cs40l26-haptic");
-+			thread_deallocate(thread);
-+			return; /* keep PM8550 GPIO1 released until cs40_give_up() or quiesce */
-+		}
-+		hakios_say("cs40l26: failed to start server thread: leaving in reset\n");
-+		cs40_reset_restore();
-+		return;
-+	}
-+
-+	/* mode == 3: clean restore after probe */
-+	cs40_reset_restore();
- 	printf("cs35l43: step 3 restored PM8550 GPIO1 cleanly\n");
- }
- 
-@@ -457,40 +866,55 @@ hakios_cs35l43_init(void)
- 		return;
- 	}
- 
--	uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
--	uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
--	uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
--	uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
--	printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
--	    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
--	    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
--	    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
--
--	cs35_probe_chip("cold-B", CS35_ADDR_BOT);
--	cs35_probe_chip("cold-T", CS35_ADDR_TOP);
--	cs35_probe_chip("cold-H", CS40_ADDR_HAP);
-+	if (mode < 5u) {
-+		uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
-+		uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
-+		uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
-+		uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
-+		printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
-+		    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
-+		    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
-+		    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
-+
-+		cs35_probe_chip("cold-B", CS35_ADDR_BOT);
-+		cs35_probe_chip("cold-T", CS35_ADDR_TOP);
-+		cs35_probe_chip("cold-H", CS40_ADDR_HAP);
-+
-+		if (mode < 2u) {
-+			return;
-+		}
- 
--	if (mode < 2u) {
--		return;
-+		/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
-+		gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
-+		gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
-+		delay(5000);
-+		printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
-+		    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
-+		cs35_probe_chip("wake-B", CS35_ADDR_BOT);
-+		cs35_probe_chip("wake-T", CS35_ADDR_TOP);
-+
-+		/* Restore inherited reset pin configuration cleanly. */
-+		wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
-+		wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
-+		wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
-+		wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
-+		printf("cs35l43: step 2 restored rst107/108 cleanly\n");
- 	}
- 
--	/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
--	gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
--	gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
--	delay(5000);
--	printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
--	    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
--	cs35_probe_chip("wake-B", CS35_ADDR_BOT);
--	cs35_probe_chip("wake-T", CS35_ADDR_TOP);
--
--	/* Restore inherited reset pin configuration cleanly. */
--	wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
--	wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
--	wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
--	wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
--	printf("cs35l43: step 2 restored rst107/108 cleanly\n");
--
- 	if (mode >= 3u) {
- 		cs35_step3_haptics(mode);
- 	}
- }
-+
-+/* Called on loader return / panic with preemption disabled: restore PM8550 GPIO1 reset without sleeping. */
-+void
-+hakios_cs35l43_quiesce(void)
-+{
-+	if (!cs40_released) {
-+		return;
-+	}
-+	cs40_leaving = true;
-+	cs40_reset_restore();
-+	hakios_say("cs40l26: quiesced back to reset (%u taps, %u vibrations, %u capped, %llu frames)\n",
-+	    cs40_taps, cs40_loops, cs40_capped, (unsigned long long)cs40_written_frames);
-+}
-diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
-index 8baebfa..4a30387 100644
---- a/arch/arm64/kernel/loader_return.c
-+++ b/arch/arm64/kernel/loader_return.c
-@@ -57,6 +57,7 @@ extern void hakios_mpss_stop(void);
- extern void hakios_mpss_quiesce(void);
- extern void hakios_ddr_quiesce(void);
- extern void hakios_haptic_quiesce(void);
-+extern void hakios_cs35l43_quiesce(void);
- extern void hakios_imu_quiesce(void);
- extern void hakios_goodix_quiesce(void);
- extern void hakios_fts_quiesce(void);
-@@ -626,6 +627,7 @@ loader_return(void)
- 	hakios_mpss_quiesce();         /* nor the modem */
- 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
- 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
-+	hakios_cs35l43_quiesce();      /* haotian CS40L26A PM8550 GPIO1 reset restored, if released */
- 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
- 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
- 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
