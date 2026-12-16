@@ -80,13 +80,25 @@ bash scripts/fetch-ci-and-pack.sh
 
 脚本会自动同步上游、应用全部补丁、拉取当前分支最近一次成功的 `kernel-macos.yml` 产物、校验 SHA-256、强制写入最新 `board.dts` / `soc.dtsi`（含 `tlmm = 0x0f100000`）与 `0755` `root.img`、执行 `opencore validate` 并打出 Header v4 + AVB 的 `upstream/bootloader/out/haotian/boot.img`。
 
+打包完成后脚本在镜像旁写 **构建记录**（`scripts/pack_record.py`）：
+
+- `boot.img.sha256`：`<sha256>  boot.img`（可在该目录 `shasum -a 256 -c boot.img.sha256` 或 `sha256sum -c` 复核）
+- `boot.img.build.json`：`boot_img` 的 SHA256/字节数、`kernel`/`loader`/`OpenDuet`/`launchd`/`root.img` 输入哈希、artifact `build-manifest.json` 的 sha256 / `git.head` / `ci_run_id` / 补丁数、打包时的 repo HEAD 与 `cmdline`/`pack_args`
+
+信任检查：下载的 CI 产物必须带 `build-manifest.json`，其 `git.head` 必须等于 workflow run 的 `headSha`、`build.ci_run_id` 必须等于 run id；`OpenDuet.bin`/`launchd`/`root.img` 缺失直接报错（不再保留旧的本地 EFI 文件）。`git.head` 与 repo HEAD 不同时仍可打包取产物，但记录会标 `head_matches_repo=false`、`allow_different_head=true` 并打印说明。脚本可单独复查：`bash scripts/verify-build-gates.sh --pack upstream/bootloader/out/haotian`（校验 `.sha256`/`.build.json`/输入/manifest/repo HEAD 新鲜度，全部 `ok` 才 PASS）。
+
+直接由本机 `scripts/pack-darwin26-boot.sh` 打包（`--artifact-dir` 或 `--run-id`）时同样先做 artifact 信任检查（`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 必须等于 manifest `build.artifact_file_sha256`，`git.head != repo HEAD` 默认中止、`--allow-different-head` 才放行并记录），打包前删除旧镜像与旧 sidecar，打包后写同样的 `.sha256`/`.build.json`。新增选项 `--fb-console-keep 1`：在 `--extra-args` 未设置 `fb_console_keep=` 时追加 `fb_console_keep=1`（诊断用：让内核帧缓冲控制台保留在 Metal UI 之上；默认 0 不改变原 boot-args）。Darwin 26 载荷新增必需文件 `darwin26-arm64e/haptic_check`（复制到 `/hakios/bin/haptic_check`），缺少它的旧 CI 产物会在预检阶段明确失败。
+
 ## 6. 上机（纯 RAM 运行，不写手机闪存）
 
 ```sh
-bash scripts/boot-now.sh
+bash scripts/boot-now.sh                     # 默认镜像 upstream/bootloader/out/haotian/boot.img
+bash scripts/boot-now.sh --img /path/boot.img  # 指定其它已记录镜像
 # 若启动失败触发 ABL slot dirty 停在 fastboot，执行以下一行立即恢复 Android：
 # fastboot --set-active=a && fastboot continue
 ```
+
+`boot-now.sh` 在接触 `adb`/`fastboot` **之前**校验构建记录：`<img>.sha256` 与 `<img>.build.json` 缺失 → 拒绝启动（exit 1）；存在则必须通过 `python3 scripts/pack_record.py verify --img <img>`（镜像实际 SHA256 同时等于 `.sha256` 与 `build.json boot_img.sha256`，输入与 artifact manifest 一致），否则中止；通过后打印 `boot.img sha256`、`manifest_head`、`ci_run_id`、`recorded_at`。仅在调试时用 `--allow-unrecorded` 跳过该门禁（打印 WARNING；任何真机首启都不应使用）。
 
 Phase 1 真机验收判据，按顺序：
 
@@ -134,3 +146,12 @@ otool -D  libannibaleair.dylib            # 期望: /annibale/lib/libannibaleair
 - `bash scripts/verify-build-gates.sh --built out-artifacts`：校验产物非空/Mach-O/PE magic、内核二进制含 haptics/GPU/BT/触控等关键驱动字符串、`HakiosAudio` 含 Actuator I/O 标记、manifest 与磁盘 SHA256 及 `SHA256SUMS` 一致；失败则 CI 不上传。
 - 完整缺陷清单与 schema：见 [`docs/BUILD_INTEGRITY.md`](docs/BUILD_INTEGRITY.md)。
 - 本地（无工具链）只可跑 `--static` 与生成源码 manifest；`--built` 需 macOS CI 或等价的真实产物目录。
+
+## 2026-12-16 补充（A-12 Round-2）：boot.img 构建记录 / 信任检查 / `--pack` 门禁
+
+- `python3 scripts/pack_record.py selftest`（`check.yml` 新增步骤）：临时目录内合成镜像/产物/manifest/临时 git 仓，正向 + 反向（镜像改字节、`.sha256` 缺失/错误/文件名不符、manifest 产物哈希被改、输入被改/缺失、repo HEAD 前进、head 不同时 write 拒绝/放行）。
+- `bash scripts/verify-build-gates.sh --pack DIR`：校验 `DIR/boot.img` + `DIR/boot.img.sha256` + `DIR/boot.img.build.json`，逐项 `ok`/`FAIL`，任一失败 exit 1。
+- `pack-darwin26-boot.sh` 增加 `--fb-console-keep 0|1`、`--allow-different-head`，要求 `darwin26-arm64e/haptic_check`，删除旧镜像+sidecar 并用临时文件 + `os.replace` 原子写镜像。
+- `fetch-ci-and-pack.sh` 校验 manifest `git.head == gh run view headSha`、`ci_run_id == RUN_ID`，`OpenDuet.bin`/`launchd`/`root.img`/（新产物）`haptic_check` 必须存在；`boot-now.sh` 拒绝无构建记录的镜像（`--allow-unrecorded` 仅供调试）。
+- `--static` / `--built` 新增字面量：`tools/haptic_check.c`（`/dev/hakios-haptic`、`haptic_check: PASS`）、内核 `cs40l26: tap write failed`（0074）/`cs40l26: vibration write failed`/`cs40l26: actuator waveform below threshold`/`cs40l26: ...` 源码 `ENXIO`（0076）、`audio_plugin.c` `sink_open(void)`（0075）与 `hakios: audio: actuator write failed (errno %d)`（0076）、`HakiosAudio` `actuator write failed`、`kernel-macos.yml` 含 `tools/haptic_check.c` 与 `haptic_check`、`gpu2-metal-macos.yml` paths 含 `patches/gpu2/*.patch`。合并 `kernel-0076` 与 haptics/GPU 代理改动后整树通过。
+- 完整字段/流程/同步清单：见 [`docs/BUILD_INTEGRITY.md`](docs/BUILD_INTEGRITY.md) §7、§8。

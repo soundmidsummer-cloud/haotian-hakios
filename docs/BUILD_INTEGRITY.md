@@ -1,6 +1,8 @@
 # BUILD_INTEGRITY — 防漏补丁 / 防漏编译 / 可追溯构建体系
 
-> 证据编号：**A-03（构建完整性改造；已由真实 CI run `49750434097`（A-10）与本机复验通过）**。
+> 证据编号：**A-03（构建完整性改造；已由真实 CI run `49750434097`（A-10）与 run `49760150013`（A-11，`35feedb`，74 kernel + 7 opencore 补丁编译通过）及本机复验通过）**。
+>
+> A-12 Round-2 加固（§7、§8：`pack_record.py` 构建记录、`--pack` 门禁、打包信任检查、0076/haptic_check 门禁字面量）**仅在本机用合成夹具与本机 `--static`/`--built` 复跑验证，未经过真实 macOS 打包或真机首启**；CI 产物仍不含 `boot.img`（打包在本机 macOS 进行）。
 
 ## 1. 已发现的完整性缺陷（本次审计，2026-12-16）
 
@@ -14,7 +16,7 @@
 | G-06 | 文档补丁计数漂移（README/PORT_STATUS 曾写 55；Round-2 前为 72） | README.md:24, PORT_STATUS.md:14 | 现统一为 **74 kernel + 7 opencore**（见 §5） |
 | G-07 | `upstream.lock` 的 `common` 已被上游推进 3 个提交（`e0a081ab`），`pins` 定时任务失败（run `49669118112`）——按设计提示需人工复核，但门禁不区分"锁定未动"与"上游有更新" | `sync-upstream.sh --check` 输出 | 保留 `pins` 语义；在 AUDIT §0 记录；升级上游须单独决策 |
 | G-08 | 历史遗留：`pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，蓝牙 H-141 成果在默认镜像里不会自动启动 | pack 脚本 CMDLINE | 登记为回归风险（REGRESSION_MATRIX），需专项决策默认值 |
-| G-09 | 最新 `boot.img` 未记录来源/SHA256；本次无法从匿名 API 下载 CI 产物（403）核对 | A-00 §0 | 本次起每次打包/上机必须在台账记录 manifest 摘要；下一轮真机测试填表 |
+| G-09 | 最新 `boot.img` 未记录来源/SHA256；本次无法从匿名 API 下载 CI 产物（403）核对 | A-00 §0 | **A-12 Round-2 脚本层已修复**（未真机验证）：`scripts/pack_record.py` 在每次打包后写 `boot.img.sha256` + `boot.img.build.json`（镜像 SHA256/字节、kernel/loader/OpenDuet/launchd/root/identity 输入哈希、artifact manifest sha256/head/ci_run_id/补丁数、repo HEAD）；`verify-build-gates.sh --pack DIR` 复验；`boot-now.sh` 拒绝无记录镜像。真机首启仍须把 `boot.img` sha256 + build.json 摘要记入 `EVIDENCE_LEDGER` |
 
 ## 2. `build-manifest.json` 字段（schema 1）
 
@@ -33,20 +35,28 @@
 
 ## 3. `scripts/verify-build-gates.sh`
 
-### `--static`（每次 push；本机与真实 CI 均通过；脚本共 4 段）
-1. 补丁序列编号/重号/空位检查（`build_manifest.py --numbering`，Python）；仓库关键文件存在（board.dts/soc.dtsi/upstream.lock/脚本/tools/mkxpc/工作流）。
-2. `kernel-macos.yml` 必须含全部构建输入 path 触发（`board.dts`、`soc.dtsi`、`upstream.lock`、`patches/*.patch`、`patches/gpu2/*.patch`、`tools/*.c`、`tools/*.h`、`tools/**`、`scripts/pack-darwin26-boot.sh`、`scripts/fetch-ci-and-pack.sh`、`scripts/build-gpu2-metal.sh`、`scripts/build-manifest.sh`、`scripts/build_manifest.py`、`scripts/verify-build-gates.sh`、`scripts/apply-patches.sh`、`README.md`）与关键产物字样（`HakiosAudio`、`HakiosAudio.plist`、`libhakios26.dylib`、`libhakios-brightness.dylib`、`mkxpc`、`--static`/`--built` 门禁、`build-manifest.json`）；`check.yml` 必须调静态门禁；`apply-patches.sh --check` 必须在 CI 执行；`kernel-macos.yml` 与 `check.yml` 的 env `KERNEL_SHA`/`BOOTLOADER_SHA` 必须分别等于 `upstream.lock` 的 `[kernel]`/`[bootloader]` `sha`（awk 按 `sync-upstream.sh` 同款解析，不一致即 FAIL）。
-3. 内核构建清单（`upstream/kernel/kernel/patches/0001-build.patch`）必须包含：`cs35l43.c`、`dpu_sm8750.c`、`ufs.c`、`ufshc.c`、`synaptics.c`、`bt_uart.c`、`adreno_gen8.c`、`backlight.c`、`buttons.c`、`scmi_perf.c`、`thermal.c`、`haptic.c`、`BoardHaptics.cpp`；源码必须含 haptics 关键调用/日志点、`audio_plugin.c` Actuator 日志（`hakios: audio: the actuator plays:`）及 `kernel-0073` 的 `actuator opened /dev/hakios-haptic`；loader 必须含 `acoustic_id = 8023`。若 `upstream/` 未暂存则打印 skip（本地离线可用）。
-4. `pack-darwin26-boot.sh`：`ENABLE_HAPTICS=1`、`cs35l43=5`、`--no-haptics`、`metal=$METAL_MODE`；`fb_console_keep` 诊断补丁存在；`kernel-macos.yml` 使用 `out-artifacts`。
+### `--static`（每次 push；脚本共 4 段）
+1. 补丁序列编号/重号/空位检查（`build_manifest.py --numbering`，Python）；仓库关键文件存在（board.dts/soc.dtsi/upstream.lock/脚本/`scripts/pack_record.py`/tools/mkxpc/`tools/haptic_check.c`/工作流）。
+2. `kernel-macos.yml` 必须含全部构建输入 path 触发（`board.dts`、`soc.dtsi`、`upstream.lock`、`patches/*.patch`、`patches/gpu2/*.patch`、`tools/*.c`、`tools/*.h`、`tools/**`、`scripts/pack-darwin26-boot.sh`、`scripts/fetch-ci-and-pack.sh`、`scripts/build-gpu2-metal.sh`、`scripts/build-manifest.sh`、`scripts/build_manifest.py`、`scripts/verify-build-gates.sh`、`scripts/apply-patches.sh`、`README.md`）与关键产物字样（`HakiosAudio`、`HakiosAudio.plist`、`libhakios26.dylib`、`libhakios-brightness.dylib`、`mkxpc`、`--static`/`--built` 门禁、`build-manifest.json`、`tools/haptic_check.c`、`haptic_check`）；`gpu2-metal-macos.yml` 的 paths 必须含 `patches/gpu2/*.patch` 与 `scripts/build-gpu2-metal.sh`；`check.yml` 必须调静态门禁；`apply-patches.sh --check` 必须在 CI 执行；`kernel-macos.yml` 与 `check.yml` 的 env `KERNEL_SHA`/`BOOTLOADER_SHA` 必须分别等于 `upstream.lock` 的 `[kernel]`/`[bootloader]` `sha`（awk 按 `sync-upstream.sh` 同款解析，不一致即 FAIL）。
+3. 内核构建清单（`upstream/kernel/kernel/patches/0001-build.patch`）必须包含：`cs35l43.c`、`dpu_sm8750.c`、`ufs.c`、`ufshc.c`、`synaptics.c`、`bt_uart.c`、`adreno_gen8.c`、`backlight.c`、`buttons.c`、`scmi_perf.c`、`thermal.c`、`haptic.c`、`BoardHaptics.cpp`；源码必须含 haptics 关键调用/日志点、`audio_plugin.c` Actuator 日志（`hakios: audio: the actuator plays:`）、`kernel-0073` 的 `actuator opened /dev/hakios-haptic`、`kernel-0075` 的 `sink_open(void)`、`kernel-0076` 的 `hakios: audio: actuator write failed (errno %d)`；`cs35l43.c` 必须含 `kernel-0074` 的 `cs40l26: tap write failed (dur=%u mbox=%u)`、`kernel-0076` 的 `cs40l26: vibration write failed (dur=%u mbox=%u)`、`cs40l26: actuator waveform below threshold (peak=%u), not played` 与 `ENXIO`；loader 必须含 `acoustic_id = 8023`。若 `upstream/` 未暂存则打印 skip（本地离线可用）。
+4. `pack-darwin26-boot.sh`：`ENABLE_HAPTICS=1`、`cs35l43=5`、`--no-haptics`、`metal=$METAL_MODE`；`fb_console_keep` 诊断补丁存在；`kernel-macos.yml` 使用 `out-artifacts`；A-12 新增：pack 脚本含 `pack_record.py`、`--fb-console-keep`、`fb_console_keep=1`、`haptic_check`、`--allow-different-head`、`build-manifest.json`、打包前删除旧镜像+sidecar（`rm -f "$OUT_IMG" "${OUT_IMG}.sha256" "${OUT_IMG}.build.json"`）、原子写（`os.replace(tmp_img, out_img)`）；`fetch-ci-and-pack.sh` 含 `pack_record.py`、`RUN_HEAD`、`haptic_check`；`boot-now.sh` 含 `pack_record.py` 与 `--allow-unrecorded`；`pack_record.py` 含 `.build.json`、`.sha256`、`selftest`；`tools/haptic_check.c` 含 `/dev/hakios-haptic` 与 `haptic_check: PASS`。
+
+### `--pack DIR`（本机打包后；`boot-now.sh` 之前）
+DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以 `ok`/`FAIL` 输出（`GITHUB_ACTIONS=true` 时失败项带 `::error title=build-gate::`），任一失败退出码非 0。实现为 `pack_record.py verify --img DIR/boot.img --repo <repo> --gates` 包装：
+- `boot.img` 存在非空；`.sha256` 恰为一行 `<64 位小写 hex>  boot.img\n` 且等于实际 SHA256；
+- `.build.json` 可解析、`schema==1`、`tool=="pack_record.py"`、`producer` 非空、`recorded_at` 为 UTC ISO；`boot_img.name/sha256/bytes` 与实际一致；
+- `inputs.*`（kernel/loader/open_det/launchd/root_img/identity 中已记录的）文件仍在 → SHA256/字节必须与记录一致（文件不在仅打印 note，不算失败）；
+- artifact manifest 仍在 → `manifest_sha256`、`git.head`、`build.ci_run_id` 与记录一致；位于 artifact 目录内（或同名）的已记录输入必须等于 manifest `build.artifact_file_sha256` 对应项；
+- `repo.head` 必须等于当前 `git rev-parse HEAD`（不一致 = 记录过期 → 失败）。
 
 ### `--built OUT`（macOS runner 构建与 QEMU 冒烟之后、上传之前；脚本先跑 `--static` 1–4 段，再跑 5–8 段；已对真实 CI artifact 复跑 PASS）
 1. 补丁序列编号与仓库关键文件（同 `--static` 第 1 段）。
 2. CI 触发与 lock 一致性（同 `--static` 第 2 段）。
 3. 内核构建清单与驱动源码（同 `--static` 第 3 段；`upstream/` 未暂存则 skip）。
 4. pack 脚本默认值与 boot-args（同 `--static` 第 4 段）。
-5. 必需产物存在且非空：`mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin`、`launchd`、`root.img`、`pac_check`、`gpu_check`、`gpu_render`、`SHA256SUMS`、`build-manifest.json`、`darwin26-arm64e/{HakiosAudio,HakiosAudio.plist,libhakios26.dylib,libhakios.dylib,libhakios-statusbar.dylib,libhakios-poster.dylib,libhakios-wallpaper.dylib,libhakios-backlight.dylib,libhakios-brightness.dylib,libhakios-bluetool.dylib,libhakios-console.dylib,libhakios-mad.dylib,libhakios-sb.dylib,liblocationd-silo.dylib,mkxpc,rwtouch,init,child,var_store,SHA256SUMS}`。
-6. Magic：kernel/launchd/pac_check/gpu_check/gpu_render 为 64 位 Mach-O（`cffaedfe`/`feedfacf`）；`loader.efi` 为 PE（`MZ`）；`OpenDuet.bin` 是 `OcDuetLib.build()` 生成的**扁平 arm64 镜像**（非 PE，偏移 56 处必须是 `ARMd` 头，且文件大小必须是 4096 的整数倍，见 `xnu-opencore Library/OcDuetLib.py:54-84`）。<br>失败时脚本在 `GITHUB_ACTIONS=true` 下输出 `::error title=build-gate::…`，可在匿名 Actions API 的 check-run annotations 里读到具体失败项（实测 run `49748674782` 即由此定位 `OpenDuet.bin` 误判为 PE）。
-7. 符号/字符串：内核必须包含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`synaptics: `（不要再找只出现在注释里的 `S3910`）、`WCN7861`、`cs35l43`、`dpu_sm8750`、`BoardBluetooth`、`HakiosHaptics`；`HakiosAudio` 必须含 `hakios: audio: the actuator plays:`、`actuator opened /dev/hakios-haptic`（kernel-0073 标记）；plist 必须含 `HakiosAudio`；`loader.efi` 必须含 `product/audio: acoustic-id` 打印串。
+5. 必需产物存在且非空：`mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin`、`launchd`、`root.img`、`pac_check`、`gpu_check`、`gpu_render`、`haptic_check`、`SHA256SUMS`、`build-manifest.json`、`darwin26-arm64e/{HakiosAudio,HakiosAudio.plist,libhakios26.dylib,libhakios.dylib,libhakios-statusbar.dylib,libhakios-poster.dylib,libhakios-wallpaper.dylib,libhakios-backlight.dylib,libhakios-brightness.dylib,libhakios-bluetool.dylib,libhakios-console.dylib,libhakios-mad.dylib,libhakios-sb.dylib,liblocationd-silo.dylib,mkxpc,rwtouch,init,child,var_store,haptic_check,SHA256SUMS}`。
+6. Magic：kernel/launchd/pac_check/gpu_check/gpu_render/haptic_check 为 64 位 Mach-O（`cffaedfe`/`feedfacf`）；`loader.efi` 为 PE（`MZ`）；`OpenDuet.bin` 是 `OcDuetLib.build()` 生成的**扁平 arm64 镜像**（非 PE，偏移 56 处必须是 `ARMd` 头，且文件大小必须是 4096 的整数倍，见 `xnu-opencore Library/OcDuetLib.py:54-84`）。<br>失败时脚本在 `GITHUB_ACTIONS=true` 下输出 `::error title=build-gate::…`，可在匿名 Actions API 的 check-run annotations 里读到具体失败项（实测 run `49748674782` 即由此定位 `OpenDuet.bin` 误判为 PE）。
+7. 符号/字符串：内核必须包含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`cs40l26: tap write failed`（kernel-0074）、`cs40l26: vibration write failed`、`cs40l26: actuator waveform below threshold`（kernel-0076）、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`synaptics: `（不要再找只出现在注释里的 `S3910`）、`WCN7861`、`cs35l43`、`dpu_sm8750`、`BoardBluetooth`、`HakiosHaptics`；`HakiosAudio` 必须含 `hakios: audio: the actuator plays:`、`actuator opened /dev/hakios-haptic`（kernel-0073 标记）、`actuator write failed`（kernel-0076 标记）；`darwin26-arm64e/haptic_check` 与顶层 `haptic_check` 都必须含 `/dev/hakios-haptic`；plist 必须含 `HakiosAudio`；`loader.efi` 必须含 `product/audio: acoustic-id` 打印串。
 8. 一致性：manifest `build.ok == true`、有 `ci_run_id`；manifest 列出的每个文件 SHA256 与磁盘一致；顶层 `SHA256SUMS` 每行与磁盘一致；`darwin26-arm64e/SHA256SUMS` 每行与磁盘一致；manifest `build.darwin26_arm64e_sha256` 每个条目（sha256 与 bytes）都存在于 `darwin26-arm64e/` 且与磁盘一致；任一项不符以 `::error` 注解报出。之后另打印源码状态对比（`build_manifest.py --check`），差异仅提示（允许验证旧产物），不作为 `--built` 失败条件。
 
 ## 4. CI 工作流变更
@@ -58,13 +68,15 @@
   - Artifact 上传追加 `out-artifacts/build-manifest.json`（保留 14 天，名称 `haotian-kernel-<sha>`）。
 - `check.yml`
   - 补丁应用之后新增 `bash scripts/verify-build-gates.sh --static`（`shellcheck scripts/*.sh tools/*.sh` 保持不变）。
+  - A-12 新增步骤 `python3 scripts/pack_record.py selftest`（在静态门禁之后、shellcheck 之前；临时目录内构造合成夹具，覆盖正/反向用例）。
+  - 注：`tools/haptic_check.c`、`kernel-macos.yml` 的 `haptic_check` 构建/上传/codesign 与 `gpu2-metal-macos.yml` 的 `patches/gpu2/*.patch` path 触发由 haptics/GPU 代理并行提交，不在本文件所属改动内；`--static` §1/§2 会校验它们已合入。
 - `gpu2-metal-macos.yml` 未改（其自身构建 gpu2 产物；`patches/gpu2` 已并入 kernel-macos paths，`--static` 校验其存在）。
 
 ## 5. 本次提交后的基线数字
 
-- 分支 `haotian/phase1-shell-bringup`；内核补丁 **74** 个（`kernel-0001..0075`，缺 `0005` 已并入上游），opencore 补丁 **7** 个；顺序应用 74/74 通过（`--cached` 模拟，`refs/kernel` 干净树）。
-- 新增补丁：`kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志，A-10 已编译）、`kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`（仅日志）、`kernel-0075-audio-actuator-and-sink-retry.patch`（用户态设备 fd 重试）。
-- 静态门禁输出：`== build gates (static): PASS ==`。
+- 分支 `haotian/phase1-shell-bringup`；内核补丁 **75** 个（`kernel-0001..0076`，缺 `0005` 已并入上游；其中 `kernel-0076` 由 A-12 haptics 代理并行提交，合入前为 74 个——A-11 CI 产物 `49760150013` 即 74+7），opencore 补丁 **7** 个；顺序应用通过（A-11 真实 CI 74/74，`--cached` 模拟，`refs/kernel` 干净树）。
+- 新增补丁：`kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志，A-10 已编译）、`kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`（仅日志）、`kernel-0075-audio-actuator-and-sink-retry.patch`（用户态设备 fd 重试）、`kernel-0076-haptics-driver-error-visibility.patch`（cs40l26 振动写失败/阈值日志 + ENXIO 返回 + audio_plugin 写失败日志；并行代理提交）。
+- 静态门禁输出：`== build gates (static): PASS ==`（A-12 新增字面量需 0076 与 haptics/GPU 代理的 `tools/haptic_check.c`、`kernel-macos.yml`、`gpu2-metal-macos.yml` 合入后才在整树通过；合入前仅在新增项上报 FAIL）。
 
 ## 5.1 真实 CI 验证结果（2026-12-16，提交 `09088a9`→`7ccd995`）
 
@@ -89,6 +101,63 @@
 ## 6. 仍需人工/后续完成
 
 - ~~触发一次新的 `kernel` 工作流验证 `--built` 门禁与 manifest 生成~~ — **已完成（run `49750434097` success）**；该 run 的 manifest 摘要与 SHA256 已记入 `EVIDENCE_LEDGER.md` A-10。
-- 把"上机 boot.img 的 SHA256 + 源码 commit + CI run id"硬性写进 `scripts/boot-now.sh`/打包脚本输出（当前只到 CI 产物层；本地 `pack-darwin26-boot.sh` 仍不落 build record）。
+- ~~把"上机 boot.img 的 SHA256 + 源码 commit + CI run id"硬性写进 `scripts/boot-now.sh`/打包脚本输出~~ — **A-12 已在脚本层实现（§7），仅本机合成夹具验证**；真机首启仍待执行。
 - `upstream.lock` 仍锁 `f6255b62`；上游 `common` 的 3 个新提交需人工评审后按 D-18 更新并重跑门禁。
 - `boot.img` 来源/SHA256 需在下一轮真机测试时按 A-10 的产物哈希补齐台账。
+
+## 7. A-12 Round-2：`boot.img` 构建记录与打包信任链（`scripts/pack_record.py`）
+
+仅用 Python 标准库（`hashlib`/`json`/`pathlib`/`subprocess`），Windows/Linux/macOS 同行为；记录 JSON 为确定性的 `sort_keys` + 2 空格缩进 + 结尾 LF，写入用同目录临时文件 + `os.replace`。
+
+### 7.1 三个子命令
+
+- `pack_record.py write --img FILE --producer NAME [--artifact-dir DIR] [--manifest FILE] [--kernel F --loader F --openduet F --launchd F --root F --identity F] [--cmdline S] [--repo DIR] [--pack-args JSON] [--allow-different-head] [--now ISO]`
+  - 在镜像**完全写完后**计算 SHA256/字节，在镜像旁写：
+    - `<img>.sha256`：`<64 位小写 hex>  <镜像 basename>\n`，可在该目录直接 `shasum -a 256 -c boot.img.sha256` / `sha256sum -c boot.img.sha256`；
+    - `<img>.build.json`（schema 1）。
+  - `--manifest` 省略时自动取 `<artifact-dir>/build-manifest.json`（存在则用）。
+  - artifact manifest `git.head` 与 `--repo` HEAD 不同 → 默认拒绝（exit 1）；`--allow-different-head` 时才继续并把 `artifact.allow_different_head=true`、`head_matches_repo=false` 写入记录。
+- `pack_record.py verify --img FILE [--repo DIR] [--gates]`：校验 `.sha256`/`.build.json`/输入文件/artifact manifest/`repo.head` 新鲜度，规则见 §3 `--pack`；`--gates` 输出 `ok <msg>`/`fail <msg>` 供门禁转为 `ok`/`FAIL`。退出码 1 = 任一失败。
+- `pack_record.py selftest`：`tempfile` 内造合成镜像 + 产物 + manifest + 临时 git 仓库；正向 write/verify；反向：镜像改 1 字节、`.sha256` 缺失/错误/文件名不符、manifest 产物哈希被改（含记录里的 `manifest_sha256` 同步被改的情形）、输入文件被改、输入文件缺失仅 note、repo HEAD 前进、head 不同时 write 无/有 `--allow-different-head`。输出 `PASS`/`FAIL` 行与 `== pack_record.py selftest: N passed, M failed ==`，全过才 exit 0（本机 22 passed, 0 failed；未在 `check.yml` 之外的平台运行过）。
+
+### 7.2 `<img>.build.json` 字段（schema 1）
+
+- `schema`: 1；`tool`: `"pack_record.py"`；`recorded_at`: UTC ISO（`YYYY-MM-DDTHH:MM:SSZ`，可用 `--now` 覆盖）；`producer`: 打包脚本名。
+- `boot_img`: `{path(abs), name, sha256, bytes}`（镜像写完后实测）。
+- `inputs`: `kernel`/`loader`/`open_det`/`launchd`/`root_img`/`identity` 中实际传入的键，值为 `{path(abs), sha256, bytes}`；未传入的键省略。
+- `artifact`: `{dir, manifest_path, manifest_sha256, manifest_head, manifest_head_clean, ci_run_id, ci_workflow, patch_count:{kernel, opencore}|null, head_matches_repo:bool|null, allow_different_head:bool}`；无 manifest 时除 `dir`/`allow_different_head` 外为 `null`。
+- `repo`: `{root, head, branch, worktree_clean}`（未传 `--repo` 或非 git 时后三项为 `null`）。
+- `cmdline`: 写入的 boot-args；`pack_args`: 打包选项 JSON 对象（`pack-darwin26-boot.sh` 记录 `metal_mode/metal_arg/extra_args/fb_console_keep/enable_haptics/enable_bt/dpu_flip/dpu_scale/var_apfs/run_id`；`fetch-ci-and-pack.sh` 记录 `ci_run_id/pack`）。
+
+### 7.3 打包脚本信任检查与输出变更
+
+- `scripts/pack-darwin26-boot.sh`
+  - 新增 `--fb-console-keep 0|1`（默认 0）：为 1 且 `--extra-args` 未含 `fb_console_keep=` 时追加 `fb_console_keep=1`；非法值 exit 2；`--extra-args` 已设置时不覆盖（值 0 也保留）。
+  - 新增 `--allow-different-head`（见 usage）。
+  - `REQ_D26` 加入 `haptic_check`，`darwin26-arm64e/haptic_check` 复制到树内 `bin/haptic_check`（0755，manifest 中为 0100755）；旧 CI 产物缺 `haptic_check` 会在预检阶段明确报错（`missing required darwin26-arm64e artifact: haptic_check`）。
+  - 参数校验后、同步/打包前删除旧 `$OUT_IMG`、`$OUT_IMG.sha256`、`$OUT_IMG.build.json`，失败运行不会留下"看起来是当前产物"的旧镜像；最终镜像先写同目录 `.tmp` 再 `os.replace`。
+  - 存在 `$ARTIFACT_DIR/build-manifest.json` 时（§1b）：要求 `build.ok == true`；`mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin` 的 SHA256/字节必须等于 manifest `build.artifact_file_sha256[rel]`；`git.head != repo HEAD` 默认中止（提示重跑 CI 或 `--allow-different-head`）。无 manifest 时打印 warning 继续（记录无 manifest 来源）。
+  - 打包成功后调用 `pack_record.py write`（`--kernel/--loader/--openduet/--root <生成的 ramdisk>/--identity(可选)/--cmdline/--repo/--artifact-dir/--manifest(存在时)/--allow-different-head/--pack-args`），输出 `boot.img sha256: <hex>` 与记录路径；原有 `READY:`/`boot-args:` 行保持不变。
+- `scripts/fetch-ci-and-pack.sh`
+  - 下载后要求 artifact 含 `build-manifest.json`；`gh run view "$RUN_ID" --json headSha` 取 workflow run head；要求 manifest `git.head == run head`、`build.ok == true`、`build.ci_run_id == RUN_ID`，否则中止；打印 manifest sha256/head/ci_run_id/补丁数。
+  - `OpenDuet.bin`/`launchd`/`root.img` 缺失改为硬失败（列出缺失项）；EFI 安装改为无条件复制，不再"缺了就保留旧的本地 EFI 文件"。
+  - 重建 `root.img` 时把 artifact 的 `haptic_check`（优先顶层 `$ART_DIR/haptic_check`）复制到 `root/sbin/haptic_check`（0755）；artifact 无 `haptic_check` 打 warning（旧产物），manifest 列出 `haptic_check` 但文件缺失则报错，复制失败则硬失败。
+  - `Platform.OpenCore pack/info` 之后写入 `out/haotian/boot.img.sha256` + `.build.json`（`--launchd/--root` 记录 artifact 的 launchd/root.img；repo HEAD 与 build head 不同时打印说明并传 `--allow-different-head`，因为 manifest 已绑定并校验到 workflow run head）；结尾打印 `boot.img sha256`、`manifest head (workflow run)`、build record 路径。
+- `scripts/boot-now.sh`
+  - 新增 `--img FILE`（默认不变）与 `--allow-unrecorded`；参数解析改为循环（未知参数 exit 2）。
+  - 在 `adb reboot` / `fastboot` 之前：`<img>.sha256` 或 `<img>.build.json` 缺失 → 拒绝（exit 1），除非 `--allow-unrecorded`（打印 WARNING 后跳过记录校验）；两者齐全 → `pack_record.py verify --img` 必须通过（实际 SHA256 == `.sha256` == `build.json boot_img.sha256`；输入/manifest 一致），否则中止；随后打印 `boot.img sha256`、`recorded_at`、`manifest_head`、`ci_run_id`。
+- `scripts/verify-build-gates.sh --pack DIR`：见 §3；`check.yml` 新增 `pack_record.py selftest` 步骤。
+
+## 8. 跨代理同步清单（A-12 门禁依赖的字面量/文件）
+
+`--static`/`--built` 的下列新增断言要求合并后的树满足；本分支单独运行时这些项会 FAIL（属预期，未放宽门禁）：
+
+| 位置 | 依赖 | 负责方 |
+|---|---|---|
+| `tools/haptic_check.c` | 含 `/dev/hakios-haptic`、`haptic_check: PASS` | haptics 代理（`wt/a12-haptics` 已含） |
+| `.github/workflows/kernel-macos.yml` | 含 `tools/haptic_check.c`、`haptic_check`（构建顶层 `$OUT/haptic_check` 与 `$D26/haptic_check`、签名、写入 `root/sbin/haptic_check`、上传 `out-artifacts/haptic_check`） | haptics/协调者（非本代理所有权） |
+| `.github/workflows/gpu2-metal-macos.yml` | `on.push.paths` 含 `'patches/gpu2/*.patch'` | 协调者（非本代理所有权） |
+| `patches/kernel-0076-*.patch` + 应用到上游的内核树 | `cs35l43.c`：`cs40l26: vibration write failed (dur=%u mbox=%u)`、`cs40l26: actuator waveform below threshold (peak=%u), not played`、`ENXIO`；`audio_plugin.c`：`hakios: audio: actuator write failed (errno %d)`、`sink_open(void)`（0075） | haptics 代理（`wt/a12-haptics` 已含） |
+| 新 CI 产物 | `darwin26-arm64e/haptic_check`、顶层 `haptic_check`、内核含 0074/0076 字符串、`HakiosAudio` 含 `actuator write failed` | 合并后下一次 `kernel-macos.yml` run |
+
+旧产物 `work/tmp/art3/x`（A-11）复跑 `--built` 只在上述新增项（`haptic_check` 文件/字符串、0076 内核/插件字符串）上报 FAIL；§7 manifest/SHA256SUMS 一致性仍 PASS。

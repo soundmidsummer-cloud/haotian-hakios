@@ -53,6 +53,10 @@ jobs:
         working-directory: phone
         run: bash scripts/verify-build-gates.sh --static
 
+      - name: pack_record.py selftest (boot.img build record + verifier)
+        working-directory: phone
+        run: python3 scripts/pack_record.py selftest
+
       - name: Lint port scripts
         working-directory: phone
         run: shellcheck -S warning scripts/*.sh tools/*.sh
