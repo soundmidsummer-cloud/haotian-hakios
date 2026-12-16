@@ -1,0 +1,44 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] haptics: report CS40L26A tap BUZZ_DUR/mailbox write failures
+
+Diagnostic only: cs40_play_tap() throws away the BUZZ_DUR write result before
+asking the mailbox to play the 32 ms tap buzz, so a tap that never reaches the
+motor leaves only the mailbox error (if any) in the log, and a successful one
+leaves only "tap N (peak P)".  With this patch the tap path keeps both results
+and, when either fails, says so once per event for the first eight:
+
+  cs40l26: tap write failed (dur=%u mbox=%u)
+
+The returned value is unchanged (the mailbox result, exactly as before); no
+state machine, threshold or timing is touched.  The ROM-bank tap path stays as
+it was: its mailbox failure is already reported by cs40_mbox_send().
+---
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -134,6 +134,7 @@
+ static volatile uint32_t cs40_heard_peak;
+ static uint64_t cs40_written_frames;
+ static uint32_t cs40_taps, cs40_loops, cs40_capped;
++static uint32_t cs40_tap_fail_logged;
+ 
+ static inline uint64_t
+ cs40_now_us(void)
+@@ -522,8 +523,15 @@
+ cs40_play_tap(void)
+ {
+ 	if (cs40_tap_buzz) {
+-		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 8u); /* 32 ms crisp 130 Hz pulse */
+-		return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
++		bool dur_ok = cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 8u); /* 32 ms crisp 130 Hz pulse */
++		bool mbox_ok = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
++
++		if ((!dur_ok || !mbox_ok) && cs40_tap_fail_logged < 8u) {
++			cs40_tap_fail_logged++;
++			hakios_say("cs40l26: tap write failed (dur=%u mbox=%u)\n",
++			    dur_ok ? 1u : 0u, mbox_ok ? 1u : 0u);
++		}
++		return mbox_ok;
+ 	}
+ 	return cs40_mbox_send(CS40_MBOX_ROM(cs40_tap_effect), "rom-tap", false);
+ }

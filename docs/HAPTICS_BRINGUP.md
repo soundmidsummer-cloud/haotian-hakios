@@ -1,6 +1,6 @@
 # HAPTICS_BRINGUP — CS40L26A-A1 线性马达全链路定位（Phase A，第一优先级）
 
-> 证据：**A-02（代码审计 + 视频取证 + 新增诊断补丁）**；不宣称本轮完成了任何真机验收。历史上 H-134..H-137 只证明"内核直接写马达可振"；H-142 系列之后的 Darwin 桌面触觉链路**尚未验收**。
+> 证据：**A-02（代码审计 + 视频取证 + 新增诊断补丁）**、**A-10（CI 构建与产物哈希）** 及 §6 Round-2 修订；不宣称本轮完成了任何真机验收。历史上 H-134..H-137 只证明"内核直接写马达可振"；H-142 系列之后的 Darwin 桌面触觉链路**尚未验收**。
 
 ## 0. 一句话结论
 
@@ -38,12 +38,16 @@
      - 成功 → `hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver`
      - 失败 → `hakios: audio: actuator opened without /dev/hakios-haptic (errno N): haptics will not be felt`
    - 与已有的 `hakios: audio: the actuator plays: N frames, peak P` / `the actuator stops: …` 以及内核 `cs40l26: /dev/hakios-haptic opened by userland` / `first non-zero actuator waveform` / `tap N` / `vibration N` 组成完整观测点。
-2. **构建门禁**（`scripts/verify-build-gates.sh`）：静态确认 `0001-build.patch` 含 `cs35l43.c`、`BoardHaptics.cpp`；源码含 `HakiosHapticsReady();` 调用与各日志点；`pack-darwin26-boot.sh` 默认 `ENABLE_HAPTICS=1` + `cs35l43=5`；构建后 `--built` 确认内核二进制含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic opened by userland`、`HakiosHaptics`。
-3. **文档/证据**：A-01/A-02 已入 `EVIDENCE_LEDGER.md`。
+   - `kernel-0073` 已在 CI 真实编译并进入 artifact（run `49750434097`，commit `7ccd995`，`HakiosAudio` sha256 `6d6c6e29…` 含 `actuator opened /dev/hakios-haptic`，见 A-10）。
+2. **诊断补丁 `patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`**（仅日志，不改行为）：
+   - `cs40_play_tap()` 不再丢弃 `BUZZ_DUR=8` 写的返回值，并与 `cs40_mbox_send()` 的结果一并保留；任一失败时打印 `cs40l26: tap write failed (dur=%u mbox=%u)`（静态计数器限定最多前 8 次）。返回值仍严格等于原来的 mailbox 结果；状态机、门限、时序均不变；成功 tap 的 ack 未加（避免新增 I/O 读取）。
+   - 本补丁尚未经 CI 编译（仅本地对已含 `kernel-0073` 的源码树 `git apply --check`、`patch --dry-run` 及临时 git 仓库 `git apply --cached` 验证通过）。
+3. **构建门禁**（`scripts/verify-build-gates.sh`）：静态确认 `0001-build.patch` 含 `cs35l43.c`、`BoardHaptics.cpp`；源码含 `HakiosHapticsReady();` 调用与各日志点；`pack-darwin26-boot.sh` 默认 `ENABLE_HAPTICS=1` + `cs35l43=5`；构建后 `--built` 确认内核二进制含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic opened by userland`、`HakiosHaptics`。
+4. **文档/证据**：A-01/A-02 已入 `EVIDENCE_LEDGER.md`。
 
 ## 4. 下一次上机验证步骤（按顺序，一次启动即可判定断点）
 
-准备：`pack-darwin26-boot.sh --metal 1`（不带 `fb_console_keep` 或将其关闭，保证桌面可见可交互），boot-args 保持默认 `cs35l43=5`、`acoustic_id=8023`；构建需含 `kernel-0073`。
+准备：`pack-darwin26-boot.sh --metal 1`（不带 `fb_console_keep` 或将其关闭，保证桌面可见可交互），boot-args 保持默认 `cs35l43=5`、`acoustic_id=8023`；构建需含 `kernel-0073`/`kernel-0074`。
 
 启动后在控制台/日志中依次查：
 
@@ -61,3 +65,28 @@
 - 系统触觉事件 → 马达物理振动（级别 C）。
 - 键盘反馈、系统开关、长按操作均触发。
 - 多次重复无失效；冷启动后可工作；不影响电源/音频驱动；无异常共振/卡死/持续通电（热预算与软关断日志正常）。
+
+## 6. Round-2（多 Agent 审计后修订，2026-12-16）
+
+> 本节只修订文档与诊断手段，**没有新的真机验证**；以下为基于代码、视频与 CI 产物的审计结论，验收状态不变（§5 未满足）。
+
+### 6.1 对"桌面不振动"的最可能解释：可能从未产生过触觉事件
+
+- 最可能的原因不是内核/音频链路，而是**没有任何触觉事件被生成**：录屏中屏幕全程被 `fb_console_keep=1` 的内核文本控制台占满，SpringBoard 又因 gpu2-metal 堆 OOM（128 KiB 堆，`heap texture 122x122 … 61440 available … OutOfMemory(Heap)`）被反复采样/卡住（见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`、A-01）。
+- 内核/音频链路在视频里**零 I/O 日志**：没有 `actuator opened …`、`the actuator plays:`、`/dev/hakios-haptic opened by userland`、`tap N` / `vibration N`（A-01、A-02），因此"马达不工作"目前不能归因于驱动。
+- `kernel-0073` 已由 CI 真实编译并进入产物（run `49750434097`，commit `7ccd995`；artifact 中 `HakiosAudio` sha256 `6d6c6e2987bd…`，含 `actuator opened /dev/hakios-haptic` 字符串），A-02 原先"未编译（无 macOS）"的记载已按 A-10 更正。
+
+### 6.2 审计发现的薄弱点（不改变验收结论）
+
+| # | 薄弱点 | 现状 / 处理 |
+|---|---|---|
+| 1 | `cs40_play_tap()` 丢弃 `BUZZ_DUR` 写的返回值，且无 ack（`EINT1`/mailbox 回执）日志 | `kernel-0074`（仅诊断）：保留 `BUZZ_DUR` 写与 mailbox 两个结果，任一失败时打印 `cs40l26: tap write failed (dur=%u mbox=%u)`，静态计数限定最多前 8 次；返回值不变。成功 tap 的 ack 未加（避免新增 I/O 读取改变时序） |
+| 2 | 门限口径不一致：用户态 `audio_plugin.c` 以 `peak > 0` 计数（`the actuator plays` / `haptic_played`），内核以 `peak > CS40_SILENT_BELOW`（=64，`kernel-0069` 由 256 下调）才认为"听到"；峰值 1..64 的波形只会在用户态日志出现、内核不触发 tap | 记录在案；是否继续调门限需真机波形数据后再定，本轮不改阈值 |
+| 3 | `CS40_ACTIVE_US = 30000`（30 ms "仍在发声"窗口）与未知的 HAL I/O 周期可能失配：若相邻非静音写入间隔超过 30 ms 或 HAL 写入节奏长于 30 ms，连续波形会被判成新的 onset（多次 tap）或判为静音回落 | 记录为待验证项；真机上对照 `first non-zero actuator waveform`、`tap N` 与用户态 `the actuator plays` 的时间戳确认，本轮不改时序 |
+| 4 | `audio_plugin.c` 的 haptic fd 失败会把 `haptic` 锁存为 `-2`（`haptic_open()` 仅在 `-1` 时尝试一次，失败后不再重试） | 属用户态音频插件；归音频模块的单独补丁处理（不在本触觉补丁范围），集成后核对 |
+
+### 6.3 下一步（与 §4 相同，未变）
+
+1. 真机测试：使用含 `kernel-0073`/`kernel-0074` 的镜像，按 §4 执行（关闭 `fb_console_keep`，保证桌面可见、SpringBoard 可交互）。
+2. `haptic_check` 独立测试工具（级别 B：直接向 `/dev/hakios-haptic` 写测试 PCM 验证马达响应）仍为**提案**，尚未实现。
+3. 验收状态：**仍未满足**（§5 的级别 C 无新证据）；本轮未做任何真机验证。
