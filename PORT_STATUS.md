@@ -58,8 +58,8 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md)（含 D-13, D-14） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（55 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 验证中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；基线 `hakios-xnu-kernel@f6255b62` + `kernel-0001..0004, 0006..0056`、`opencore-0001..0007`；`init_test` 1910 项 + `ufs_driver_test`/`adreno_driver_test`/`touch_synaptics_test`/`scmi_perf_test`/`mkxpc HOST_TEST` 全绿 |
-| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 55+7 补丁并运行 `mkxpc HOST_TEST`，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
+| 顺序补丁栈（72 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 验证中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；基线 `hakios-xnu-kernel@f6255b62` + `kernel-0001..0004, 0006..0073`、`opencore-0001..0007`；`init_test` 1910 项 + `ufs_driver_test`/`adreno_driver_test`/`touch_synaptics_test`/`scmi_perf_test`/`mkxpc HOST_TEST` 全绿 |
+| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 72+7 补丁并运行 `mkxpc HOST_TEST`，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
 | 笔记本拉包脚本 & Phase 8 Darwin 26 打包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh)（严格校验 `SHA256SUMS` 并保留 CI 测试工具与固件）与 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（含 H-84/H-85、LF `0100755` manifest、64 MiB 红线、`var.skel` 校验与 `--metal` 模式） |
 
 ---
@@ -115,7 +115,7 @@
 - CI：最新成功 kernel 构建 `49694649749` = `6ee9ace`（`01:47Z`）；HEAD `2990efb`（仅改 pack 脚本）未触发 kernel；已在 `kernel-macos.yml` 补齐 paths（`scripts/*`、`tools/*`、`gpu2` 补丁）并加静态/后置门禁与 `build-manifest.json`。
 - 视频 A-01（`IMG_3299.MOV`，对应 `6ee9ace` 构建，boot-args `metal=1 cs35l43=5 fb_console_keep=1`）：
   - 已证：`cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic` 存在；UFS/Adreno/背光/SCMI/thermal 启动日志正常；全程无 panic。
-  - 阻塞：gpu2-metal `heap texture 122x122 ... OutOfMemory(Heap)`（SpringBoard）；SpringBoard 被反复线程采样（无响应）；mobileactivationd `signal 5`（旧包 `libhakios-mad` 注入，`d5c95ff` 已停注）；音频 HAL 对象多项属性（`srnd` 等）缺失；**无**任何用户态打开 `/dev/hakios-haptic` 或 `the actuator plays:` 日志（触觉断点在 iOS/HAL 段，不在内核驱动）。
+  - 阻塞：gpu2-metal `heap texture 122x122 ... OutOfMemory(Heap)`（SpringBoard）；SpringBoard 被反复线程采样（无响应）；mobileactivationd `signal 5`（旧包 `libhakios-mad` 注入，`d5c95ff` 已停注）；音频 HAL 对象多项属性（`srnd` 等）缺失；**无**任何用户态打开 `/dev/hakios-haptic` 或 `the actuator plays:` 日志（内核服务已启动；无用户态/HAL I/O 证据，断点待 kernel-0073 日志定位，见 HAPTICS_BRINGUP.md）。
   - 视频画面全程被内核文本控制台占据（`fb_console_keep=1`），不能据此验证桌面外观、触控、外放、电池、Wi-Fi 等。
 - 状态更正：
   - 震动：**未完成验收**（内核就绪，用户态无 I/O；见 `docs/HAPTICS_BRINGUP.md`；新增 `kernel-0073` 诊断日志）。

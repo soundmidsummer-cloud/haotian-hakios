@@ -48,8 +48,10 @@ done
 echo "== 2. CI triggers: kernel workflow must rebuild on every build input =="
 WF="$ROOT/.github/workflows/kernel-macos.yml"
 for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'tools/*.c'" "'tools/*.h'" \
-           "'scripts/pack-darwin26-boot.sh'" "'scripts/fetch-ci-and-pack.sh'" "'scripts/build-manifest.sh'" \
-           "'scripts/build_manifest.py'" "'scripts/verify-build-gates.sh'" "'patches/gpu2/*.patch'"; do
+           "'tools/**'" "'scripts/pack-darwin26-boot.sh'" "'scripts/fetch-ci-and-pack.sh'" \
+           "'scripts/build-gpu2-metal.sh'" "'scripts/build-manifest.sh'" \
+           "'scripts/build_manifest.py'" "'scripts/verify-build-gates.sh'" "'scripts/apply-patches.sh'" \
+           "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
 for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'mkxpc' \
@@ -58,6 +60,33 @@ for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brig
 done
 if LC_ALL=C grep -q -F 'bash scripts/apply-patches.sh --check' "$WF"; then ok "CI runs apply-patches --check"; else fail "CI does not run apply-patches --check"; fi
 if LC_ALL=C grep -q -F 'verify-build-gates.sh' "$ROOT/.github/workflows/check.yml"; then ok "check.yml runs static gates"; else fail "check.yml does not run verify-build-gates.sh"; fi
+
+lock_get() { # lock_get <section> <key> <lockfile> (same parsing as scripts/sync-upstream.sh)
+	awk -v sec="[$1]" -v key="$2" '
+		$0 == sec { insec = 1; next }
+		/^\[/     { insec = 0 }
+		insec && $0 ~ "^" key "[ \t]*=" {
+			sub("^" key "[ \t]*=[ \t]*", ""); gsub(/[ \t\r]+$/, ""); print; exit
+		}' "$3"
+}
+env_get() { # env_get <KEY> <workflow>
+	awk -v key="$1" '
+		$0 ~ "^[ \t]+" key ":" {
+			sub("^[ \t]+" key ":[ \t]*", ""); gsub(/["\r]/, ""); gsub(/[ \t]+$/, ""); print; exit
+		}' "$2"
+}
+for key in KERNEL_SHA BOOTLOADER_SHA; do
+	if [ "$key" = "KERNEL_SHA" ]; then sec=kernel; else sec=bootloader; fi
+	want=$(lock_get "$sec" sha "$ROOT/upstream.lock")
+	for wf in "$ROOT/.github/workflows/kernel-macos.yml" "$ROOT/.github/workflows/check.yml"; do
+		got=$(env_get "$key" "$wf")
+		if [ -n "$want" ] && [ "$got" = "$want" ]; then
+			ok "${wf#$ROOT/} $key matches upstream.lock [$sec] (${want:0:10})"
+		else
+			fail "${wf#$ROOT/} $key '$got' != upstream.lock [$sec] sha '$want'"
+		fi
+	done
+done
 
 echo "== 3. kernel build list and driver sources (after patches) =="
 if [ -f "$K/kernel/patches/0001-build.patch" ]; then
@@ -75,6 +104,7 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		done
 		has "$K/drivers/iokit/BoardHaptics.cpp" 'AHSFirmwareReadyNotifier' "BoardHaptics.cpp defines AHSFirmwareReadyNotifier"
 		has "$K/components/audio/audio_plugin.c" 'hakios: audio: the actuator plays:' "audio plugin reports Actuator I/O"
+		has "$K/components/audio/audio_plugin.c" 'actuator opened /dev/hakios-haptic' "audio plugin logs actuator-open result (kernel-0073)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -108,14 +138,17 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios.dylib darwin26-arm64e/libhakios-statusbar.dylib darwin26-arm64e/libhakios-poster.dylib \
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
-         darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/SHA256SUMS; do
+         darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
+         darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
+         darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
+         darwin26-arm64e/child darwin26-arm64e/var_store darwin26-arm64e/SHA256SUMS; do
 	need_file "$DIR/$a"
 done
 [ -f "$DIR/pac_check" ] && ok "pac_check present" || fail "pac_check missing"
 [ -f "$DIR/gpu_check" ] && ok "gpu_check present" || fail "gpu_check missing"
 [ -f "$DIR/gpu_render" ] && ok "gpu_render present" || fail "gpu_render missing"
 
-python3 - "$DIR" <<'PY'
+python3 - "$DIR" <<'PY' || fails=$((fails + 1))
 import os, pathlib, sys
 d = pathlib.Path(sys.argv[1]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
 def err(msg):
@@ -127,6 +160,7 @@ for name, kind in want.items():
     p = d / name
     if not p.is_file() or p.stat().st_size == 0:
         err(f'  FAIL artifact empty/missing: {name}'); bad += 1; continue
+    size = p.stat().st_size
     head = p.read_bytes()[:4]
     if kind == 'macho' and head not in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf'):
         err(f'  FAIL {name}: not a 64-bit Mach-O (magic {head.hex()})'); bad += 1
@@ -134,11 +168,12 @@ for name, kind in want.items():
         err(f'  FAIL {name}: not a PE/COFF image (magic {head.hex()})'); bad += 1
     elif kind == 'armd' and p.read_bytes()[56:60] != b'ARMd':
         err(f'  FAIL {name}: not a flat OpenDuet image (no ARMd header at offset 56)'); bad += 1
+    elif kind == 'armd' and size % 4096 != 0:
+        err(f'  FAIL {name}: flat OpenDuet image size {size} is not a multiple of 4096'); bad += 1
     else:
-        print(f'  ok   {name}: {kind} magic, {p.stat().st_size} bytes')
+        print(f'  ok   {name}: {kind} magic, {size} bytes')
 sys.exit(1 if bad else 0)
 PY
-if [ $? -ne 0 ]; then fails=$((fails + 1)); fi
 
 echo "== 6. linked driver symbols in built kernel =="
 KERN="$DIR/mach.development.bcm2837"
@@ -148,10 +183,12 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
 has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "HakiosAudio plugin contains actuator I/O marker"
+has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
 has "$DIR/darwin26-arm64e/HakiosAudio.plist" 'HakiosAudio' "HakiosAudio.plist names its factory"
+has "$DIR/loader.efi" 'product/audio: acoustic-id' "loader contains product/audio acoustic-id print"
 
 echo "== 7. manifest matches artifacts on disk =="
-python3 - "$DIR" "$ROOT" <<'PY'
+python3 - "$DIR" "$ROOT" <<'PY' || fails=$((fails + 1))
 import hashlib, json, os, pathlib, sys
 d, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
 def err(msg):
@@ -182,10 +219,31 @@ if (d / 'SHA256SUMS').is_file():
         p = d / name
         if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != h:
             err(f'  FAIL SHA256SUMS mismatch: {name}'); bad += 1
+d26 = d / 'darwin26-arm64e'
+if (d26 / 'SHA256SUMS').is_file():
+    for line in (d26 / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        h, _, name = line.partition('  ')
+        p = d26 / name
+        if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != h:
+            err(f'  FAIL darwin26-arm64e/SHA256SUMS mismatch: {name}'); bad += 1
+else:
+    err('  FAIL missing darwin26-arm64e/SHA256SUMS'); bad += 1
+d26map = b.get('darwin26_arm64e_sha256') or {}
+if not d26map:
+    err('  FAIL manifest has no build.darwin26_arm64e_sha256'); bad += 1
+for name, rec in d26map.items():
+    p = d26 / name
+    if not p.is_file():
+        err(f'  FAIL manifest darwin26 entry missing on disk: {name}'); bad += 1; continue
+    data = p.read_bytes()
+    if hashlib.sha256(data).hexdigest() != rec.get('sha256') or len(data) != rec.get('bytes'):
+        err(f'  FAIL darwin26-arm64e/{name}: sha256/bytes differ from manifest'); bad += 1
 print('  ok   manifest and SHA256SUMS agree with artifacts' if bad == 0 else f'  FAIL {bad} artifact mismatches')
 sys.exit(1 if bad else 0)
 PY
-if [ $? -ne 0 ]; then fails=$((fails + 1)); fi
 
 echo "== 8. source state matches manifest built from =="
 if python3 "$ROOT/scripts/build_manifest.py" --repo "$ROOT" --check "$DIR/build-manifest.json" 2>/dev/null; then
