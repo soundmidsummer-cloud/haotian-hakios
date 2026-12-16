@@ -1,0 +1,134 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] haptics: report CS40L26A write failures and a driver that is not live
+
+Diagnostics and error visibility only: no state machine, threshold, timing or
+boot-arg change.
+
+  - cs40_play_buzz() threw away the BUZZ_DUR write result the same way the tap
+    path did before kernel-0074.  It now keeps both the BUZZ_DUR write and the
+    mailbox result and, when either fails, says so for the first eight:
+
+      cs40l26: vibration write failed (dur=%u mbox=%u)
+
+    Its return value is unchanged (the mailbox result).
+
+  - cs40_haptic_open() and cs40_haptic_write() returned success even when the
+    driver was no longer live (cs40_broken or cs40_leaving, the same guard
+    cs40_healthy() and cs40_mbox_send() use), so a dead driver looked like a
+    working one to userland.  Both now return ENXIO.  The normal path is
+    unchanged.
+
+  - cs40_haptic_write() logged "first non-zero actuator waveform" for any
+    peak > 0 but only played a waveform whose peak exceeds
+    CS40_SILENT_BELOW (64).  A first write of 1..64 was therefore silent with
+    nothing in the log to say why.  The first such write now says, once:
+
+      cs40l26: actuator waveform below threshold (peak=%u), not played
+
+  - audio_plugin.c: actuator_write() ignored the result of write() to
+    /dev/hakios-haptic.  It now says, once, when that write fails:
+
+      hakios: audio: actuator write failed (errno %d)
+
+    The open/retry logic added by kernel-0075 is unchanged.
+---
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -30,6 +30,7 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/conf.h>
++#include <sys/errno.h>
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+ 
+@@ -126,6 +127,7 @@
+ static bool cs40_tap_buzz = true;       /* H-137 verified 130 Hz ROM buzz pulse (haptic_tap_buzz=0 for ROM bank) */
+ static bool cs40_opened_logged;
+ static bool cs40_wrote_logged;
++static bool cs40_below_logged;
+ static thread_call_t cs40_guard_call;
+ static volatile uint64_t cs40_guarded_us;
+ static volatile uint64_t cs40_heard_us;
+@@ -135,6 +137,7 @@
+ static uint64_t cs40_written_frames;
+ static uint32_t cs40_taps, cs40_loops, cs40_capped;
+ static uint32_t cs40_tap_fail_logged;
++static uint32_t cs40_buzz_fail_logged;
+ 
+ static inline uint64_t
+ cs40_now_us(void)
+@@ -453,6 +456,9 @@
+ static int
+ cs40_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	if (cs40_broken || cs40_leaving) {
++		return ENXIO;
++	}
+ 	if (!cs40_opened_logged) {
+ 		cs40_opened_logged = true;
+ 		hakios_say("cs40l26: /dev/hakios-haptic opened by userland\n");
+@@ -473,6 +479,9 @@
+ 	int16_t samples[256];
+ 	int error = 0;
+ 
++	if (cs40_broken || cs40_leaving) {
++		return ENXIO;
++	}
+ 	while (uio_resid(uio) >= 2) {
+ 		user_ssize_t bytes = uio_resid(uio);
+ 		uint32_t peak = 0;
+@@ -507,6 +516,10 @@
+ 				cs40_heard_peak = peak;
+ 			}
+ 		} else {
++			if (peak > 0 && !cs40_below_logged) {
++				cs40_below_logged = true;
++				hakios_say("cs40l26: actuator waveform below threshold (peak=%u), not played\n", peak);
++			}
+ 			cs40_quiet_us = cs40_now_us();
+ 		}
+ 	}
+@@ -539,8 +552,15 @@
+ static bool
+ cs40_play_buzz(void)
+ {
+-	(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 200 ms resonant 130 Hz buzz */
+-	return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz", false);
++	bool dur_ok = cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 200 ms resonant 130 Hz buzz */
++	bool mbox_ok = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz", false);
++
++	if ((!dur_ok || !mbox_ok) && cs40_buzz_fail_logged < 8u) {
++		cs40_buzz_fail_logged++;
++		hakios_say("cs40l26: vibration write failed (dur=%u mbox=%u)\n",
++		    dur_ok ? 1u : 0u, mbox_ok ? 1u : 0u);
++	}
++	return mbox_ok;
+ }
+ 
+ static void
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -1207,7 +1207,7 @@
+ static void
+ actuator_write(const int16_t *samples, UInt32 frames)
+ {
+-	static bool said;
++	static bool said, write_failed_said;
+ 	int peak = 0, fd = __atomic_load_n(&haptic, __ATOMIC_ACQUIRE);
+ 
+ 	for (UInt32 i = 0; i < frames; i++) {
+@@ -1216,7 +1216,10 @@
+ 		peak = v > peak ? v : peak;
+ 	}
+ 	if (fd >= 0) {
+-		(void)write(fd, samples, (size_t)frames * 2);
++		if (write(fd, samples, (size_t)frames * 2) < 0 && !write_failed_said) {
++			write_failed_said = true;
++			say("hakios: audio: actuator write failed (errno %d)\n", errno);
++		}
+ 	}
+ 	if (peak > 0) {
+ 		haptic_played++;
