@@ -9,6 +9,7 @@ on:
     paths:
       - 'scripts/build-gpu2-metal.sh'
       - '.github/workflows/gpu2-metal-macos.yml'
+      - 'patches/gpu2/*.patch'
 
 permissions:
   contents: read

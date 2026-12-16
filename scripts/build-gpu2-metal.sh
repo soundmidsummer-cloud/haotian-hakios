@@ -100,6 +100,8 @@ PY
 # haotian: fixes on top of dada's adaptation, from the 15 Dec on-device log (patches/gpu2/README.md)
 git -C "$SRC/metal2vulkan" apply "$ROOT/patches/gpu2/0001-metal2vulkan-answer-gpuCoreCount-amplification-and-threadgroup-memory.patch"
 git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0002-adrenometal-binary-archive-opens-empty.patch"
+# 0003: diagnostics only (heap refusal fields, first heaps, fallback ok/failed); see docs/GPU_HEAP_BRINGUP.md
+git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
