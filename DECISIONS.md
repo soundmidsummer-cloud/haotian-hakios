@@ -90,3 +90,19 @@
   2. 同步修复 `opencore-0004/0005/0007`（OpenDuet GOP 清屏与动态分辨率、WCN7861 固件分组、Phase 7C 安全默认 `first_bootargs`）、`tools/mkxpc.c`（并纳入 CI `HOST_TEST`）、`tools/gpu_render.c` / `gpu_check.c` / `pac_check.c` / `var-skel-from-ipsw.sh`、`scripts/pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `sync-upstream.sh` / `build-loader.sh` / `capture-device.sh` / `boot-now.sh` / `watch-boot.sh` / `watch-screen.py` 与板级/文档描述。
 
 
+
+---
+
+## 2026-12-16 新增决策
+
+### D-15 补丁编号唯一且连续，空位只允许"已并入上游"的历史项
+`patches/<group>-NNNN-*.patch` 的 NNNN 在同组内不得重复；新补丁递增分配；`kernel-0005`（`recount_track_cpu_kind` UAF，H-91）已并入上游 `hakios-xnu-kernel@0bec4f51/f6255b62`，其编号永不复用并在 `scripts/build_manifest.py` 的 `ALLOWED_GAPS` 中登记。原重号 `kernel-0071-boardgpu-…` 更名为 `kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch`（应用顺序不变）。
+
+### D-16 每次构建必须产出 `build-manifest.json`，并以符号/产物门禁作为上传前置
+CI 的 `kernel` 工作流在 QEMU 冒烟之后运行 `scripts/build_manifest.py` 写入 `out-artifacts/build-manifest.json`（commit/补丁 SHA256/工具链/run id/全部产物 SHA256）并执行 `scripts/verify-build-gates.sh --built out-artifacts`；门禁失败则不上传 artifact。`verify-build-gates.sh --static` 在 `check.yml` 与 `kernel` 补丁应用后必须通过。这一决策的直接原因是：历史已多次出现"修复未编入/被旧包覆盖"（任务书；视频 A-01 也显示录制包仍带 `d5c95ff` 前的 `libhakios-mad` 注入崩溃）。
+
+### D-17 证据编号职责分离：`H-*` 只记录真机实测，`A-*` 记录审计/视频/代码轮次
+`H-01..H-146` 原文不改；下一条真机测试从 **H-147** 开始。审计、视频取证、构建门禁结论使用 `A-00..A-09`，避免把静态/视频分析伪装成真机测试。
+
+### D-18 `upstream.lock` 不自动跟随上游前进
+`sync-upstream.sh --check` 报 `kernel@common -> e0a081ab`、`k90-port` 前移时只作提示（`pins` 定时任务失败属设计内信号）；须人工审阅 diff（BoardGPU/Arcturus/mescal 3 个提交）并单独提交更新后在最新 lock 上重跑 `apply-patches --check`、`--static` 与 macOS CI `--built`。

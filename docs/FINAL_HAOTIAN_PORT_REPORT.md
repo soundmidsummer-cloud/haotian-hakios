@@ -1,0 +1,60 @@
+# FINAL_HAOTIAN_PORT_REPORT — 2026-12-16 轮次交付与真机状态
+
+> 本报告是本轮（2026-12-16）在 `haotian/phase1-shell-bringup` 上的实际交付记录。**本轮没有完成任何新的真机测试**（设备在会话开头可见后从 adb 断开；本机 Windows 无 Xcode/iPhoneOS SDK/QEMU，无法重编 XNU）。凡未达真机验收标准的一律未标记为"已完成验收"。
+
+## 1. 本轮实际完成
+
+| 交付 | 位置 | 验证 |
+|---|---|---|
+| 精确检出目标分支并建立基线（HEAD `2990efb`、无 submodule、lock sha、sync 漂移、CI run 记录） | 本文档 §0、`docs/HAOTIAN_FULL_PORT_AUDIT.md` §0 | 命令实测 |
+| 五份核心清单（A 已实现 / B 已编译未验 / C 真机验证 / D 失败回归未实现 / E 编译打包链） | `docs/HAOTIAN_FULL_PORT_AUDIT.md` §6 | 代码+证据逐条标注 |
+| 最新上机视频全量分析（完整下载 627,570,636 B、199.8 s、抽帧+音轨 FFT、8 张截图入库） | `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` + `docs/assets/video-2026-12-16/` | A-01 |
+| 震动全链路定位（10 层逐层证据、三种测试区分、下一步判定树） | `docs/HAPTICS_BRINGUP.md` | A-02 |
+| 震动诊断补丁（HAL 插件打开 `/dev/hakios-haptic` 时明确打印成功/errno） | `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch` | 72 个内核补丁顺序应用通过（模拟索引）；未编译（无 macOS） |
+| 补丁重号修复（`kernel-0071` 重号 → 后者改为 `0072`） | `patches/kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch` | `apply-patches.sh --check` 全绿 |
+| `build-manifest.json` 生成器 + 包装脚本 | `scripts/build_manifest.py`, `scripts/build-manifest.sh` | 本机生成成功；`--check`/`--numbering` 可用 |
+| 构建完整性门禁（静态 + 构建后） | `scripts/verify-build-gates.sh` | `--static` PASS；`--built` 以合成产物树自测通过（真实 CI 待下次 macOS 运行） |
+| CI 修正：kernel 触发路径补齐、静态/后置门禁接入、manifest 生成+上传 | `.github/workflows/kernel-macos.yml`, `.github/workflows/check.yml` | 语法人工核对；`--static` 检查 workflow 必需字样通过 |
+| 构建完整性/回归/子系统文档 | `docs/BUILD_INTEGRITY.md`, `docs/REGRESSION_MATRIX.md`, `docs/ALS_BRINGUP.md`, `docs/BATTERY_CHARGING_BRINGUP.md`, `docs/AUDIO_BRINGUP.md`, `docs/WIFI_BRINGUP.md`, `docs/MODEM_BRINGUP.md` | — |
+| 基础文档同步更新（基线数字 72+7、新证据编号 A-01..A-09、新决策 D-15..D-17） | `README.md`, `PORT_STATUS.md`, `DRIVER_AUDIT.md`, `HARDWARE_MATRIX.md`, `EVIDENCE_LEDGER.md`, `RESEARCH_LOG.md`, `DECISIONS.md`, `BUILDING.md` | 见各文件修订段 |
+
+## 2. 12 项目标功能实际完成情况（诚实状态）
+
+| 功能 | 状态 | 本轮结论 |
+|---|---|---|
+| 震动 | **未完成验收**（内核就绪，用户态无 I/O 证据） | 视频证明 `cs40l26` 服务 + `AHSFirmwareReadyNotifier` 已启动且 `/dev/hakios-haptic` 存在；无 `opened by userland` / `the actuator plays:` / `tap` 日志；音轨无 130 Hz 蜂鸣。已加诊断日志待下轮判定断点在 VirtualAudio 路由 / haptic server / 属性缺失 / 无触觉事件 |
+| 自动亮度 | **未实现** | 无 haotian ALS 证据/驱动/服务；只有手动 DCS 背光验收（H-110/H-114）。先做 Android/FDT 只读定位 |
+| 电池状态 | **未实现/未接线** | 上游通用 `BoardBattery`/`battery.c` 未对 haotian 启用，视频无相关参数/日志 |
+| 充电 | **未实现** | 同上；写入充电寄存器前必须确认真实器件与安全条件 |
+| 双扬声器外放 | **未实现/未验收** | 仅双 CS35L43 识别（H-133）；HAL 插件已加载并被查询属性（`srnd` 等缺失），无音频 I/O 日志；ADSP/LPAIF 出声未做 |
+| Wi-Fi | **未实现** | 仅上游 WCN6750 通用代码；haotian WCN7861 需走 PCIe RC/MHI/固件；未起步 |
+| 蓝牙 | **历史验收（H-138..H-141），最新默认镜像存在回归风险** | 验收记录在台账；但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，视频启动也未启用 → H-141 成果不会自动出现，需恢复默认/专项回归 |
+| 基带/SIM/蜂窝 | **未实现** | 无 haotian 证据、无启用日志；只读取证尚未开始 |
+| 构建防漏编/可追溯 | **工具与门禁已就位（静态通过，CI 后置门禁待真实运行）** | 见 §1；同时发现并修复 G-01..G-03/G-07 等缺陷 |
+| 既有桌面不回归 | **存在已知回归阻塞** | 视频（`6ee9ace` 构建）显示：gpu2-metal heap 128 KiB OOM（122×122 纹理 69,632 B）、SpringBoard 被反复采样（无响应）、mobileactivationd signal 5、控制台覆盖（`fb_console_keep=1`）。均未在本轮修复（不在可控验证范围），列为 Phase A 立即项 |
+| 文档/证据维护 | **已更新** | 新增 A-00..A-09；H-* 编号保留给下一次真机测试（下一个可用 H-147） |
+
+## 3. 关键证据（本轮新增编号，均为审计/视频/代码，不是新真机测试）
+
+- **A-00** 全仓基线审计（`docs/HAOTIAN_FULL_PORT_AUDIT.md`）：分支 `haotian/phase1-shell-bringup` HEAD `2990efb`；72+7 补丁顺序应用通过；`upstream.lock` kernel common 已移至 `e0a081ab`；最新成功 kernel CI run `49694649749`（`6ee9ace`）；HEAD 未触发 kernel 构建；`boot.img` 哈希无记录。
+- **A-01** 视频 `IMG_3299.MOV` 诊断（`docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`）：对应 `6ee9ace` 构建、`metal=1 cs35l43=5 fb_console_keep=1`；内核 haptics 服务与 notifier 已启动；无任何系统触觉/音频 I/O 日志；gpu2-metal heap OOM、SpringBoard 卡顿、mobileactivationd 崩溃；全程无 panic。
+- **A-02** 触觉全链路审计与 `kernel-0073` 诊断补丁（`docs/HAPTICS_BRINGUP.md`）。
+- **A-03** 构建完整性改造（`docs/BUILD_INTEGRITY.md`）：G-01..G-09；`build-manifest.json` schema 1；`--static` PASS。
+- **A-04..A-08** 音频 / ALS / 电池充电 / Wi-Fi / 基带审计（各 `*_BRINGUP.md`）。
+- **A-09** 回归矩阵现状（`docs/REGRESSION_MATRIX.md`）。
+
+## 4. 下一步（按优先级，全部可在下一轮执行）
+
+**Phase A（P0）**
+1. 推送/触发 `kernel` 工作流构建 HEAD（含 `kernel-0070..0073`），检查 `--static`/`--built` 通过，保存 `out-artifacts/build-manifest.json`。
+2. 修 gpu2-metal heap OOM（`BoardGPU.cpp`/gpu2-metal 分配策略）；复测 SpringBoard 可响应、桌面可见（先不带 `fb_console_keep=1`）。
+3. 用 `kernel-0073` 日志判定触觉断点并修复（VirtualAudio `AID8023` 文件、HAL 属性、haptic server 启动）。
+4. 恢复蓝牙默认加载参数（`bt=2 bt_peri=1`）或提供专项回归镜像并重验 H-141。
+
+**Phase B–D**：ALS 只读定位 → 电池/充电只读取证 → 双 CS35L43 出声 → Wi-Fi PCIe/MHI → 基带只读取证。详见各 `*_BRINGUP.md` 的分步判据。
+
+## 5. 已知限制 / 未完成事项
+- 未能重编内核或运行 macOS host 单测（无工具链）；`kernel-0073` 与 CI 改动只做了静态/序列检查，**必须由下一次 macOS CI 编译验证**。
+- 未能执行真机启动/刷写（设备在会话中从 adb 消失；且按红线只允许 RAM `fastboot boot`）；所有真机状态来自用户录像与仓库历史证据。
+- 匿名 GitHub API 无法下载 Actions 日志/产物（403），无法对 `6ee9ace` 内核二进制做离线反汇编；`--built` 门禁以合成产物自测通过。
+- `boot.img` 来源/SHA256 仍未自动化入库，需在下轮上机时按 `docs/BUILD_INTEGRITY.md` §6 补记。

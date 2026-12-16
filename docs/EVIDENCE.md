@@ -2841,3 +2841,17 @@ dmesg 逐字：
 
 
 
+
+---
+
+## 附录 · 2026-12-16 审计 / 视频取证（A-00..A-09）
+
+本轮未做真机实测；以下为审计与视频取证的入口，原始细节见对应文档：
+
+- **A-00** 全仓基线、补丁栈（72 kernel + 7 opencore，`kernel-0071` 重号改 `0072`）、CI 溯源（最新 kernel 成功 run `49694649749`=`6ee9ace`；HEAD `2990efb` 未触发 kernel）→ `docs/HAOTIAN_FULL_PORT_AUDIT.md`
+- **A-01** 视频 `IMG_3299.MOV`（`sha256: 4376fd59…`，199.8 s，完整下载抽帧+音轨频谱）：`metal=1 cs35l43=5 fb_console_keep=1`；`cs40l26: LIVE Darwin haptics active` + `AHSFirmwareReadyNotifier registered` 已出现；**无**用户态 `/dev/hakios-haptic` 打开/写入日志；gpu2-metal 122×122 纹理 69,632 B 在 131,072 B 堆 OOM；SpringBoard 线程采样；mobileactivationd `signal 5`；无 panic → `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` + `docs/assets/video-2026-12-16/`
+- **A-02** 触觉链路 10 层审计 + `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（只加日志）→ `docs/HAPTICS_BRINGUP.md`
+- **A-03** 构建完整性：`scripts/build_manifest.py`、`scripts/verify-build-gates.sh --static/--built`、workflow 更新 → `docs/BUILD_INTEGRITY.md`
+- **A-04..A-08** 音频 / ALS / 电池充电 / Wi-Fi / 基带审计 → `docs/{AUDIO,ALS,BATTERY_CHARGING,WIFI,MODEM}_BRINGUP.md`
+- **A-09** 回归矩阵 → `docs/REGRESSION_MATRIX.md`
+- 下一条真机实测证据编号从 **H-147** 开始。

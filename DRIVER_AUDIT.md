@@ -41,3 +41,18 @@
 | **线性马达 (`Cirrus CS40L26A-A1`)** | `drivers/board/cs35l43.c` (`patches/kernel-0029..0030`) | `i2c@980000` (`gpio64/65`) `@0x43`，`rst = PM8550 GPIO1 (SPMI 0x188 ch=608 owner=0)`，`irq = gpio197`，`f0-default = 0x208000 (130 Hz)`（注：`PMIH010x hv-haptics@f000` DT 为 `disabled` 且 `0x7f0/0x7f2` `owner=3`） | H-134..H-137 真机实证：经 SPMI v7 写通道拉高 `PM8550 GPIO1` 读出 `DEVID=0x40a260 REVID=0xa1`；通过 Halo DSP 邮箱 `0x00013020` 与 A1 ROM 控表（`0x02807008..7010`）实测 **130 Hz / 200 ms 纯净无破音共振振动**（`BUZZ_LEVEL=0x48` 消除 `BST_IPK` 限流位 Bit 23，`eint1=0xc0020000`），并经 `PAUSE + ALLOW_HIBERNATION` 实现无啪声软关断 | 低风险（已通过实机物理振动 + 零故障中断寄存器验收） | **已完成真机验收 (H-134..H-137：130 Hz / 200 ms 无破音共振振动 + 软关断)** |
 | **蓝牙 (`FastConnect 7900 / WCN7861 / Peach v2`, `Bluetooth 6.0`)** | `drivers/board/bt_uart.c` + `bt_host.c` (`patches/kernel-0031..0036`) | `QUP2 SE6` (`uart@898000`, `wrapper=0x8c0000`, `gpio24..27` mux 1, **8 Mbps** = `128 MHz GPLL0_MAIN*16/75`, `div=1`, `SE_UART_MANUAL_RFR=0x2ac`), `enable_ppid=0x58a` (`VIN-1`), `sleep_clk=0x0ba` (`32.768 kHz`), `wcn_sw=gpio18/19` func 1, `AOSS QMP 0x0c300000 + IPCC 0x00406000` (`wlan_pdc s5f`), 8 路 RPMh HPM + `rfclka1` | H-138..H-141 全栈真机验收闭环：① GENI 打包修复 + `sleep_clk(0x0ba)` + `gpio18/19` + AOSS QMP + HPM；② `SE(0x2ac)=0x80000002` 切 **8 Mbps ACK (`st=0x1`)** → `brhperifw20.tlv` (`61 ms`) + `brhperinv20.bin` (`15 ms`) + `PERI RESET` → `tmel_peach_20.elf` (`146 ms`) → `ACTIVATE BT` → `brhbtfw20.tlv` (`659 ms`) + `brhbtnv20.bin` (`370 ms`) → `HCI_Reset`；③ 实证 **`patch 0x6d50→0x80ab`, `hci=14/lmp=14 (BT 6.0) mfr=0x1d`, `BD_ADDR 02:87:50:15:00:01`**；④ 经 IBS 感知传输层移交 Darwin **`BoardBluetooth`**（`"bluetooth"`、`/dev/btwake`、Skywalk `com.apple.uart.sk.bluetooth`） | 低风险（`bt=2 bt_peri=1` 全链真机验收，`quiesce` 干净释放全部时钟、供电与引脚；进入 iOS 桌面直接对接 `bluetoothd`） | **已完成真机验收 (H-138..H-141：8 Mbps Bluetooth 6.0 全固件引导 + Darwin `BoardBluetooth` 正式注册)** |
 | **Wi-Fi (`FastConnect 7900 / Peach v2`, `0x110e`)** | **需新增**（PCIe RC + MHI） | `pcie@1c00000` (`0000:01:00.0`, PCI ID `0x110e`, `wlan_en=gpio16`) | 不同于上游 SM7325 AHB `wcn6750` 与 `WCN7850 (0x1107)` | 后期模块（Phase 6） | **未实现** |
+
+---
+
+## 4. 2026-12-16 审计补充（证据 A-00..A-09；未新增真机测试）
+
+| 驱动/专项 | 结论 | 依据 |
+|---|---|---|
+| **Darwin 触觉全链路（CS40L26A + AHSFirmwareReadyNotifier + HakiosAudio Actuator）** | 内核服务侧在最新视频构建中已启动并注册通知器；**用户态无任何打开 `/dev/hakios-haptic`/写 Actuator 波形日志** → 系统级触觉未验收；新增 `kernel-0073` 诊断日志定位 `start_io` | `docs/HAPTICS_BRINGUP.md`、视频 A-01 |
+| **gpu2-metal heap 分配** | 确定性缺陷：SpringBoard 122×122 纹理 69,632 B 申请于 131,072 B 堆（已用 69,632 B，余 61,440 B）→ `OutOfMemory(Heap)`；Phase A 首修 | 视频 A-01（90 s 截图） |
+| **自动亮度（ALS）** | 未实现：无 haotian 器件定位/驱动/IOKit 服务；仅手动 DCS 背光已验收（H-110/H-114） | `docs/ALS_BRINGUP.md` |
+| **电池状态 / 充电** | 未接线：`battery.c`(battery-uefi)、`adsp.c` battmgr、`BoardBattery.cpp` 为上游通用实现，haotian 无启用参数/证据；充电控制写入前必须确认真实 charger 器件与保护条件 | `docs/BATTERY_CHARGING_BRINGUP.md` |
+| **Wi-Fi（WCN7861 PCIe 0x110e）** | 未实现：`wifi.c` 是 WCN6750/WPSS 路径，不可套用；需按 PCIe RC→PHY→MHI→固件→ath12k/Skywalk 分阶段 | `docs/WIFI_BRINGUP.md` |
+| **基带/蜂窝** | 未实现/未适配：`mpss.c`/`qmi.c` 为通用栈，haotian 无节点与启用记录；只读取证先行，严禁 NV/IMEI/校准写入 | `docs/MODEM_BRINGUP.md` |
+| **蓝牙回归风险** | H-141 验收有效，但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，最新录屏未启用 → 默认镜像不会自动加载蓝牙固件 | `docs/REGRESSION_MATRIX.md`、pack 脚本 |
+| **构建完整性** | 72+7 补丁顺序应用通过；`kernel-0071` 重号已改 `0072`；新增 manifest 与 `--static/--built` 门禁 | `docs/BUILD_INTEGRITY.md` |

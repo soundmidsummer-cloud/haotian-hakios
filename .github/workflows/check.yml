@@ -49,6 +49,10 @@ jobs:
           bash scripts/apply-patches.sh --check
           bash scripts/apply-patches.sh
 
+      - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
+        working-directory: phone
+        run: bash scripts/verify-build-gates.sh --static
+
       - name: Lint port scripts
         working-directory: phone
         run: shellcheck -S warning scripts/*.sh tools/*.sh

@@ -68,3 +68,22 @@
 | **H-145** | **真机一次验收 Phase 7C Step 2A Adreno 830 活体 GMU 动态 DCVS 调频（99.8% 线性硬件加速）与 Oryon `ISAR2` PAC 特征上报**（2026-12-07） | `patches/kernel-0039..0040` + `tools/gpu_render.c` (`haotian-phase7c-dcvs.img`, `c8eaee1`, CI `47812686305`, `IMG_3008..3009.JPG`) 真机实拍：`commpage.c` 补齐 `ISAR1.APA/ISAR2.APA3`；Adreno 830 活体 HFI msg `30` 动态 DCVS 调频器实测 **`DCVS: 160->342 MHZ (1 VOTES)`**、**`LIVE FRAME 43 / 90` + `LIVE GPU CLOCK: 342 MHZ`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测 `2.133×` vs 频率比 `2.1375×` 吻合度 **99.8%**）、**`RB A2D + GMU DCVS + KSHOW OK`** | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) H-145 |
 | **H-146** | **真机验收 Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 硬件抢占（`5.25×` 胜出）**（2026-12-07） | `patches/kernel-0041` (`1f39e93`, CI `47826734200`) + `tools/gpu_render.c` (`haotian-phase7c-hwsched-v2.img`, `sha256: 63fd4383...afadf6fd`) 真机实拍：内核 `adreno8=14` 完成 `SCM_MP_ASSIGN + CB3 READY! iova=0xf0000000 size=0x20e0000 (23 pt, 163 data regs, s2cr2=0x303 fsr=0)`、`HWSCHED START ACKed! (13 MEM_ALLOCs, cb3_on=1)`、`RAW131 CP_INIT` + `PAS 13 ZAP (16978 us)` + `post-ZAP 0x600dc0de`、`RB0/RB1` 双上下文注册与双环冒烟；用户态 `arm64e` `/sbin/gpu_render` OLED 实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×`）**、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`** | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) H-146 |
 | **V-01 .. V-03** | 自动校验与未验证边界 | `boards.py check` + `compare` (`33 as in tree, 0 differ`)；严格列出尚未在真机验证的功能 | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) |
+
+---
+
+## 2026-12-16 审计 / 视频 / 构建完整性轮次（证据编号 A-00 .. A-09）
+
+> 编号说明：`H-*` 继续保留给真机实测（下一条可用 **H-147**）；本轮没有新的真机测试，新增的是只读审计、视频取证与构建门禁证据，统一使用 `A-*`，避免与历史真机证据混淆。`H-01..H-146` 不作任何改写。
+
+| 编号 | 内容 | 证据位置 |
+|---|---|---|
+| **A-00** | 全仓基线审计：分支 `haotian/phase1-shell-bringup` HEAD `2990efb`（工作区初始干净、无 submodule），`upstream.lock` sha256 `2f34c0c3…`，上游 `kernel@common` 已移至 `e0a081ab`、`k90-port` 已移；72 kernel（缺 0005 已并入上游、0071 重号已改 0072）+ 7 opencore 补丁顺序应用通过；最新成功 kernel CI run `49694649749`（`6ee9ace`, 14 步 success），HEAD `2990efb` 只触发 check 未触发 kernel；`boot.img` SHA256 无记录；本机真机 adb 出现后断开 | [`docs/HAOTIAN_FULL_PORT_AUDIT.md`](docs/HAOTIAN_FULL_PORT_AUDIT.md) |
+| **A-01** | 视频 `IMG_3299.MOV`（`627,570,636 B`, `sha256: 4376fd59…`, 199.8 s, 2160×3840 竖屏 HEVC/AAC）全量抽帧+音轨 FFT 诊断：boot-args `metal=1 … cs35l43=5 fb_console_keep=1`、录制于 `2026-12-16 01:48Z` 后（对应 `6ee9ace`）；证实 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic` 存在；**无**用户态打开/写入/`the actuator plays:`；gpu2-metal `heap texture 122x122 … 61440 available … OutOfMemory(Heap)`；SpringBoard 反复被采样、mobileactivationd `signal 5`、poster identity `5`；全程无 panic | [`docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`](docs/DIAGNOSTIC_VIDEO_ANALYSIS.md) + `docs/assets/video-2026-12-16/` |
+| **A-02** | 触觉全链路 10 层审计 + 新增 `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志：Actuator `start_io` 打开 `/dev/hakios-haptic` 成功/errno）；静态+序列验证通过，未编译（无 macOS） | [`docs/HAPTICS_BRINGUP.md`](docs/HAPTICS_BRINGUP.md) |
+| **A-03** | 构建完整性：`scripts/build_manifest.py`/`build-manifest.sh`（manifest schema 1）、`scripts/verify-build-gates.sh --static/--built`、`kernel-macos.yml`/`check.yml` 接入；静态门禁 PASS，`--built` 合成产物树自测通过；缺陷 G-01..G-09 | [`docs/BUILD_INTEGRITY.md`](docs/BUILD_INTEGRITY.md) |
+| **A-04** | 双 CS35L43 外放审计：HAL 插件已加载、`Actuator` 等对象被查询但 `srnd/aerE/cfsz/ds0r/evAd/evAS/dsHS/dsDr` 缺失，无音频/触觉 I/O；内核侧 CS35L43 初始化/ADSP 无声路径未实现 | [`docs/AUDIO_BRINGUP.md`](docs/AUDIO_BRINGUP.md) |
+| **A-05** | 自动亮度审计：全仓无 haotian ALS 代码/配置/证据；只有手动 DCS 背光（H-110/H-114）；列出 ADB/FDT 只读定位清单 | [`docs/ALS_BRINGUP.md`](docs/ALS_BRINGUP.md) |
+| **A-06** | 电池/充电审计：上游 `BoardBattery`/`battery.c`(battery-uefi)/`adsp battmgr` 为通用实现，haotian 未启用/无证据；区分状态读取与充电控制，列只读取证清单 | [`docs/BATTERY_CHARGING_BRINGUP.md`](docs/BATTERY_CHARGING_BRINGUP.md) |
+| **A-07** | Wi-Fi 审计：`wifi.c` 为 WCN6750/WPSS 通用路径，不适用于 haotian WCN7861 PCIe `0x110e`；列 10 阶段路线 | [`docs/WIFI_BRINGUP.md`](docs/WIFI_BRINGUP.md) |
+| **A-08** | 基带审计：`mpss.c/qmi.c` 等为通用栈，无 haotian 节点/启用记录；只读取证先行，严禁 NV/IMEI/校准写入 | [`docs/MODEM_BRINGUP.md`](docs/MODEM_BRINGUP.md) |
+| **A-09** | 回归矩阵现状：既有成果按"保护项 × 当前判读 × 复核动作"登记；蓝牙 H-141 默认参数回归风险、gpu2-metal heap OOM、SpringBoard 无响应等列为阻塞 | [`docs/REGRESSION_MATRIX.md`](docs/REGRESSION_MATRIX.md) |

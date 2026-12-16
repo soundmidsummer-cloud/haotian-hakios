@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-13 ｜ 基线：`hakios-xnu-kernel@f6255b62` + 55 补丁（`kernel-0001..0004, 0006..0056`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-16（审计/视频轮次，见文末"2026-12-16 修订"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 72 补丁（`kernel-0001..0004, 0006..0073`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -106,3 +106,20 @@
 2. **可选外设补完（按需并行）**：
    - Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) PCIe RC + MHI + `ath12k`；双 `CS35L43-A1` ADSP/LPAIF 出声。
 
+
+---
+
+## 2026-12-16 修订（审计 + 视频 + 构建完整性；证据 A-00..A-09，无新增真机测试）
+
+- 分支/基线：`haotian/phase1-shell-bringup` HEAD `2990efb`；`upstream.lock` kernel 上游 `common` 已移至 `e0a081ab`（BoardGPU/Arcturus 等 3 提交，待人工复核，不自动升级）；`k90-port` 参考同样前移。
+- CI：最新成功 kernel 构建 `49694649749` = `6ee9ace`（`01:47Z`）；HEAD `2990efb`（仅改 pack 脚本）未触发 kernel；已在 `kernel-macos.yml` 补齐 paths（`scripts/*`、`tools/*`、`gpu2` 补丁）并加静态/后置门禁与 `build-manifest.json`。
+- 视频 A-01（`IMG_3299.MOV`，对应 `6ee9ace` 构建，boot-args `metal=1 cs35l43=5 fb_console_keep=1`）：
+  - 已证：`cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic` 存在；UFS/Adreno/背光/SCMI/thermal 启动日志正常；全程无 panic。
+  - 阻塞：gpu2-metal `heap texture 122x122 ... OutOfMemory(Heap)`（SpringBoard）；SpringBoard 被反复线程采样（无响应）；mobileactivationd `signal 5`（旧包 `libhakios-mad` 注入，`d5c95ff` 已停注）；音频 HAL 对象多项属性（`srnd` 等）缺失；**无**任何用户态打开 `/dev/hakios-haptic` 或 `the actuator plays:` 日志（触觉断点在 iOS/HAL 段，不在内核驱动）。
+  - 视频画面全程被内核文本控制台占据（`fb_console_keep=1`），不能据此验证桌面外观、触控、外放、电池、Wi-Fi 等。
+- 状态更正：
+  - 震动：**未完成验收**（内核就绪，用户态无 I/O；见 `docs/HAPTICS_BRINGUP.md`；新增 `kernel-0073` 诊断日志）。
+  - 双扬声器外放 / 自动亮度 / 电池状态 / 充电 / Wi-Fi / 基带：**未实现/未接线**（见 `docs/*_BRINGUP.md`）。
+  - 蓝牙：历史验收 H-138..H-141 有效，但 pack 默认 boot-args 无 `bt=2 bt_peri=1` → 默认镜像不启用，存在回归风险（`docs/REGRESSION_MATRIX.md`）。
+  - `metal=2`/`AnnibaleGPU`、`ufs_probe=4` 块设备：仍为"已实现待真机复验"。
+- 新增文档：`docs/HAOTIAN_FULL_PORT_AUDIT.md`、`DIAGNOSTIC_VIDEO_ANALYSIS.md`、`HAPTICS_BRINGUP.md`、`BUILD_INTEGRITY.md`、`REGRESSION_MATRIX.md`、`AUDIO_BRINGUP.md`、`ALS_BRINGUP.md`、`BATTERY_CHARGING_BRINGUP.md`、`WIFI_BRINGUP.md`、`MODEM_BRINGUP.md`、`FINAL_HAOTIAN_PORT_REPORT.md`。

@@ -20,10 +20,17 @@ on:
       - 'soc.dtsi'
       - 'upstream.lock'
       - 'patches/*.patch'
-      - 'tools/pac_check.c'
-      - 'tools/gpu_check.c'
-      - 'tools/gpu_render.c'
-      - 'tools/mkxpc.c'
+      - 'patches/gpu2/*.patch'
+      - 'tools/*.c'
+      - 'tools/*.h'
+      - 'tools/**'
+      - 'scripts/pack-darwin26-boot.sh'
+      - 'scripts/fetch-ci-and-pack.sh'
+      - 'scripts/build-gpu2-metal.sh'
+      - 'scripts/build-manifest.sh'
+      - 'scripts/build_manifest.py'
+      - 'scripts/verify-build-gates.sh'
+      - 'scripts/apply-patches.sh'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
@@ -31,10 +38,17 @@ on:
       - 'soc.dtsi'
       - 'upstream.lock'
       - 'patches/*.patch'
-      - 'tools/pac_check.c'
-      - 'tools/gpu_check.c'
-      - 'tools/gpu_render.c'
-      - 'tools/mkxpc.c'
+      - 'patches/gpu2/*.patch'
+      - 'tools/*.c'
+      - 'tools/*.h'
+      - 'tools/**'
+      - 'scripts/pack-darwin26-boot.sh'
+      - 'scripts/fetch-ci-and-pack.sh'
+      - 'scripts/build-gpu2-metal.sh'
+      - 'scripts/build-manifest.sh'
+      - 'scripts/build_manifest.py'
+      - 'scripts/verify-build-gates.sh'
+      - 'scripts/apply-patches.sh'
       - '.github/workflows/kernel-macos.yml'
 
 permissions:
@@ -111,6 +125,10 @@ jobs:
           set -euo pipefail
           bash scripts/apply-patches.sh --check
           bash scripts/apply-patches.sh
+
+      - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
+        working-directory: phone
+        run: bash scripts/verify-build-gates.sh --static
 
       - name: Stage haotian device package and check board tables
         working-directory: phone
@@ -458,6 +476,25 @@ jobs:
           print(f"QEMU end-to-end smoke test PASSED ({xnu_arch}, cpu={qemu_cpu}, smp={qemu_smp})!")
           PY
 
+      - name: Build manifest + post-build gates (linked symbols, artifacts, SHA256)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          XNU_V=$(strings "$OUT/mach.development.bcm2837" | grep -oE 'xnu-12377[0-9.]*' | head -1 || true)
+          COMPILER=$(clang --version | head -1)
+          python3 scripts/build_manifest.py --repo "$PWD" --out "$OUT/build-manifest.json" \
+            --xnu-version "${XNU_V:-12377}" --xnu-arch "$XNU_ARCH" \
+            --compiler "$COMPILER" --sdk "iPhoneOS ${SDK_VERSION:-unknown}" --config "bcm2837 development" \
+            --command "bash kernel/build.sh -j\$(sysctl -n hw.logicalcpu); bash arch/arm64/boot/build.sh" \
+            --build-ok 1 --ci-run-id "${GITHUB_RUN_ID}" --ci-workflow "${GITHUB_WORKFLOW}" \
+            --artifacts-dir "$OUT" \
+            --artifact "kernel=$OUT/mach.development.bcm2837" --artifact "loader=$OUT/loader.efi" \
+            --artifact "opencore=$OUT/OpenDuet.bin" --artifact "launchd=$OUT/launchd" \
+            --artifact "root=$OUT/root.img"
+          cp "$OUT/build-manifest.json" build-manifest.json
+          bash scripts/verify-build-gates.sh --built "$OUT"
+
       - name: Summary
         run: |
           {
@@ -487,5 +524,6 @@ jobs:
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
             out-artifacts/SHA256SUMS
+            out-artifacts/build-manifest.json
           if-no-files-found: error
           retention-days: 14

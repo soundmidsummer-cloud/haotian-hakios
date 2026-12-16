@@ -124,3 +124,13 @@ otool -D  libannibaleair.dylib            # 期望: /annibale/lib/libannibaleair
 
 旧血缘的 `userland/build.sh` 已把这两条检查写成硬失败（`patches/legacy-haotian/kernel-0002`）；
 新主线请把同样的检查放在打包之前，不要依赖“有就拷、没有就跳过”。
+
+---
+
+## 2026-12-16 补充：构建完整性门禁（A-03）
+
+- `bash scripts/verify-build-gates.sh --static`：每次 push（`check.yml`）与 kernel 构建补丁应用后运行；检查补丁编号/重号/允许空位（`kernel-0005` 已并入上游）、kernel 构建清单含关键驱动（`cs35l43.c`、`BoardHaptics.cpp` 等）、workflow 触发路径与产物字样、pack 默认 `cs35l43=5`、loaders `acoustic_id=8023`。
+- `python3 scripts/build_manifest.py --out build-manifest.json ...`（或 `scripts/build-manifest.sh`）：CI 在 macOS 构建与 QEMU 冒烟后生成 `out-artifacts/build-manifest.json`（分支/HEAD/工作区、`upstream.lock` sha256、全部补丁 SHA256、XNU 版本/架构、编译器/SDK、构建命令、CI run id、产物及目录全部 SHA256），并随 artifact 上传 14 天；`--check FILE` 校验源码状态与构建时一致。
+- `bash scripts/verify-build-gates.sh --built out-artifacts`：校验产物非空/Mach-O/PE magic、内核二进制含 haptics/GPU/BT/触控等关键驱动字符串、`HakiosAudio` 含 Actuator I/O 标记、manifest 与磁盘 SHA256 及 `SHA256SUMS` 一致；失败则 CI 不上传。
+- 完整缺陷清单与 schema：见 [`docs/BUILD_INTEGRITY.md`](docs/BUILD_INTEGRITY.md)。
+- 本地（无工具链）只可跑 `--static` 与生成源码 manifest；`--built` 需 macOS CI 或等价的真实产物目录。

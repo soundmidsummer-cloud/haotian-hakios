@@ -1,0 +1,28 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] audio: say when the Actuator starts and whether /dev/hakios-haptic opened
+
+Diagnostic only: iOS gives the Actuator device no haptic I/O until VirtualAudio routes it,
+and the kernel-side motor service is silent about a missing userland client.  With this
+patch the first start_io() of the "Actuator" object says either
+
+  hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver
+
+or, when the node is absent (motor service not started: cs35l43=5 missing or driver gave
+up), the errno it got.  No behaviour change: the same open() and the same latch.
+
+---
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -1159,6 +1159,11 @@
+ 		int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
+ 
+ 		__atomic_store_n(&haptic, fd >= 0 ? fd : -2, __ATOMIC_RELEASE);
++		if (fd >= 0) {
++			say("hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver\n");
++		} else {
++			say("hakios: audio: actuator opened without /dev/hakios-haptic (errno %d): haptics will not be felt\n", errno);
++		}
+ 	}
+ 	haptic_played = 0;
+ 	haptic_peak = 0;

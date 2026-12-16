@@ -53,3 +53,15 @@
 | **音频功放 & 编解码器** | 双 `Cirrus CS35L43-A1` (`DEVID=0x35a42, REVID=0xa1, FABID=0x69`) + `CS40L26A` | `i2c@980000` (`gpio64` SDA / `gpio65` SCL): Bottom `@0x40` (`rst=gpio107 EGPIO`, `irq=gpio84`), Top `@0x42` (`rst=gpio108 EGPIO`, `irq=gpio66`), Haptic `cs40l26a@0x43` (`irq=gpio197`, PMIC rst)；`codec-reset = gpio101` | `/odm/firmware/{B,T}-cs35l43-*.bin`, `cs35l43-dsp1-spk-prot.wmfw`, `cs40l26*.{wmfw,bin}` | [真机实证] H-88, H-133 |
 | **高压线性马达** | **`Cirrus CS40L26A-A1`** (`DEVID=0x40a260, REVID=0xa1, FABID=0x69`) | `i2c@980000` `@0x43`，`rst = PM8550 GPIO1` (`SPMI 0x188 ch=608 owner=0`), `irq = gpio197`, `f0 = 130 Hz (0x208000)`, A1 ROM Buzz (`0x02807008..7010`, `0x01800080`), 无限流安全幅值 `0x48`（`BST_IPK=0`）（注：`PMIH010x` 在本机 DT 为 `disabled`） | `cs40l26.wmfw`, `cs40l26.bin`, `cs40l26-calib.bin`（ROM Buzz 无需加载外部固件即可纯净震动） | [真机实证] H-134..H-137 |
 | **无线 & 蓝牙 (`FastConnect 7900 / WCN7861 / Peach v2`)** | **`WCN7861 / Peach v2 / Bluetooth 6.0`** (`soc_id=0x40210200, product=0x21, rom=0x200, patch 0x6d50→0x80ab, hci=14/lmp=14, mfr=0x1d`, PCI ID `0x110e`) | BT UART: `QUP2 SE6` (`uart@898000`, `wrapper=0x8c0000`, `QUP HW 0x40000000`, `gpio24..27` mux 1, **8 Mbps = `128 MHz GPLL0_MAIN*16/75`, `div=1`**, `SE_UART_MANUAL_RFR=0x2ac`), `BT_EN = PM8550VE_F GPIO3 (0x58a VIN-1)`, **`sleep_clk = PMK8550 GPIO3 (0x0ba ch=601, 32.768 kHz)`**, `wcn_sw = gpio18/19 func 1`, **AOSS QMP `0x0c300000` + IPCC `0x00406000` (`wlan_pdc s5f`)**, 8 路 RPMh HPM + `rfclka1`; 已移交 Darwin `BoardBluetooth` (`/dev/btwake`, `com.apple.uart.sk.bluetooth`); Wi-Fi: `pcie@1c00000` (`0000:01:00.0`) | `brhperifw20.tlv`, `brhperinv20.bin`, `tmel_peach_20.elf`, `brhbtfw20.tlv`, `brhbtnv20.bin`（已全通验真 H-141） | [真机实证] H-138..H-141 |
+
+---
+
+## 4. 2026-12-16 审计补充：尚未取证 / 未确认项（A-00..A-09）
+
+| 硬件项 | 当前已知 | 缺口（必须先只读取证） |
+|---|---|---|
+| 环境光传感器（ALS） | 未定位；仓库无任何 ALS 节点/驱动/日志 | Android `dumpsys sensorservice`、`/sys/class/sensors`、FDT 传感器节点、原理/总线/中断/供电；不得猜测型号 |
+| 充电器 / Fuel Gauge / USB 检测 | 仅有上游通用 battery/charger 框架；haotian 未启用（无 `adsp=`/`battery`/`battmgr=` 启动参数记录） | Android `/sys/class/power_supply/*`、`dumpsys battery`、PMIC/外部 charger 器件与寄存器、JEITA/温保与 owner |
+| Wi-Fi 子链路 | `pcie@1c00000` (`0000:01:00.0`, `0x110e`, `wlan_en=gpio16`)；WCN7861 与蓝牙同芯片（蓝牙侧 AOSS QMP/HPM/sleep_clk 已实证 H-140/H-141） | PCIe RC/PHY 基址、时钟/复位、MHI、WLAN 固件与校准文件清单（只读）、ath12k/Skywalk 对接 |
+| 基带（MPSS） | 无任何真机证据 | FDT `mpss`/SMEM/SMP2P/GLINK/QRTR 节点、固件清单、分区只读确认；禁止 NV/IMEI/校准写入 |
+| 视频观测到的用户态缺陷 | gpu2-metal heap 128 KiB OOM（122×122 纹理）、SpringBoard 无响应被采样、mobileactivationd `signal 5`、`srnd` 等 HAL 属性缺失 | 见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` §5 修复线索 |
