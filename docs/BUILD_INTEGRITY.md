@@ -43,7 +43,7 @@
 
 ### `--built OUT`（macOS runner 构建与 QEMU 冒烟之后、上传之前；本机以合成产物树自测通过）
 1. 必需产物存在且非空：`mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin`、`launchd`、`root.img`、`pac_check`、`gpu_check`、`gpu_render`、`SHA256SUMS`、`build-manifest.json`、`darwin26-arm64e/{HakiosAudio,HakiosAudio.plist,libhakios26.dylib,libhakios.dylib,libhakios-*.dylib,SHA256SUMS}`。
-2. Magic：kernel/launchd/pac_check/gpu_check/gpu_render 为 64 位 Mach-O（`cffaedfe`/`feedfacf`），loader/OpenDuet 为 PE（`MZ`）。
+2. Magic：kernel/launchd/pac_check/gpu_check/gpu_render 为 64 位 Mach-O（`cffaedfe`/`feedfacf`）；`loader.efi` 为 PE（`MZ`）；`OpenDuet.bin` 是 `OcDuetLib.build()` 生成的**扁平 arm64 镜像**（非 PE，偏移 56 处必须是 `ARMd` 头 + 4 KiB 对齐，见 `xnu-opencore Library/OcDuetLib.py:54-84`）。<br>失败时脚本在 `GITHUB_ACTIONS=true` 下输出 `::error title=build-gate::…`，可在匿名 Actions API 的 check-run annotations 里读到具体失败项（实测 run `49748674782` 即由此定位 `OpenDuet.bin` 误判为 PE）。
 3. 符号/字符串：内核必须包含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`S3910`、`WCN7861`、`cs35l43`、`dpu_sm8750`、`BoardBluetooth`、`HakiosHaptics`；`HakiosAudio` 必须含 `hakios: audio: the actuator plays:`；plist 必须含 `HakiosAudio`。
 4. 一致性：manifest `build.ok == true`、有 `ci_run_id`；manifest 列出的每个文件 SHA256 与磁盘一致；`SHA256SUMS` 每行与磁盘一致。
 5. 源码状态对比仅提示（允许验证旧产物），不作为 `--built` 失败条件。

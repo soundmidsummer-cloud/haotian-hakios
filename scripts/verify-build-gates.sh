@@ -120,7 +120,7 @@ import os, pathlib, sys
 d = pathlib.Path(sys.argv[1]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
 def err(msg):
     print(msg); ci and print('::error title=build-gate::' + msg.strip())
-want = {'mach.development.bcm2837': 'macho', 'loader.efi': 'pe', 'OpenDuet.bin': 'pe',
+want = {'mach.development.bcm2837': 'macho', 'loader.efi': 'pe', 'OpenDuet.bin': 'armd',
         'launchd': 'macho', 'root.img': 'any', 'pac_check': 'macho', 'gpu_check': 'macho', 'gpu_render': 'macho'}
 bad = 0
 for name, kind in want.items():
@@ -132,6 +132,8 @@ for name, kind in want.items():
         err(f'  FAIL {name}: not a 64-bit Mach-O (magic {head.hex()})'); bad += 1
     elif kind == 'pe' and head[:2] != b'MZ':
         err(f'  FAIL {name}: not a PE/COFF image (magic {head.hex()})'); bad += 1
+    elif kind == 'armd' and p.read_bytes()[56:60] != b'ARMd':
+        err(f'  FAIL {name}: not a flat OpenDuet image (no ARMd header at offset 56)'); bad += 1
     else:
         print(f'  ok   {name}: {kind} magic, {p.stat().st_size} bytes')
 sys.exit(1 if bad else 0)
