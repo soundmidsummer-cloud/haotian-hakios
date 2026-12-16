@@ -99,7 +99,7 @@
 
 - 形态与 `tools/gpu_check.c` 相同：无 libc/无 dyld 的静态 arm64e（`-arch "${XNU_ARCH}"`）Mach-O，`_start` 从栈上取 `argc/argv`，直接 `svc #0x80` 系统调用（`write=4`、`open=5`、`close=6`、`select=93`、`gettimeofday=116`），输出 `write(1, ...)`，`/dev/console` 可打开时切到它（与 `gpu_check.c` 一致）。睡眠沿用 `tools/qemu-init/text.c` 的 `SYS_select(0,0,0,0,&timeval,0)` + `gettimeofday`。
 - 只做一件事：以 `O_WRONLY|O_NONBLOCK` 打开 `/dev/hakios-haptic`，按 HAL（`audio_plugin.c: actuator_write()`）的方式写 **S16LE 单声道、48 kHz 标称、每次 `frames*2` 字节**的原始 PCM。**不** `ioctl`、**不** `read`、不碰任何寄存器/`sysctl`/重启；只写测试节点（以及可选的 `/dev/console` 输出）。
-- 波形：内部生成 4800 帧（100 ms，130 Hz 在 48 kHz 下正好 13 个整周期）的正弦块并归一到**峰值恰为 8000**（两遍旋转振荡器 + 缩放，无 libm），与 960 帧（20 ms）全零块一起使用；每次写之前工具自检峰值，不等于 8000 直接 `FAIL`（退出码 3）。
+- 波形：内部生成 4800 帧（100 ms，130 Hz 在 48 kHz 下正好 13 个整周期）的正弦块并归一到**峰值恰为 8000**（两遍旋转振荡器 + 缩放，无 libm），与 960 帧（20 ms）全零块一起使用；工具在 open 之前自检正弦峰值，不等于 8000 直接 `FAIL`（退出码 3）。
 - 用法：`haptic_check [tap | hold [MS] | seq [N]]`，默认 `tap`。输出每行带 `haptic_check:` 与（open 相关行）`/dev/hakios-haptic`，最后一行是 `haptic_check: PASS` 或 `haptic_check: FAIL ...`。
 
 | 模式 | 写入序列 | 时长（含睡眠） | 驱动的预期反应（`cs35l43.c`） |
@@ -119,12 +119,12 @@
 - Darwin 26 用户态目录：复制为 `$D26/haptic_check`（artifact 中 `darwin26-arm64e/haptic_check`，`chmod 755`），ad-hoc `codesign --force --sign -` 并校验 `file | grep -q "${XNU_ARCH}"`；因此出现在 `darwin26-arm64e/SHA256SUMS` 中，并被 `build-manifest` 的目录哈希覆盖。
 - `root.img`（OpenLaunchd，arm64e QEMU 冒烟用的同一镜像）：`/sbin/haptic_check`（0755），与 `/sbin/pac_check`、`/sbin/gpu_check`、`/sbin/gpu_render` 并列。
 - 顶层产物：`out-artifacts/haptic_check` 列入顶层 `SHA256SUMS` 与 `upload-artifact` 路径。
-- **打包脚本未改（不属本轮文件所有权）**：
-  - `scripts/pack-darwin26-boot.sh` 仍只校验/复制 `init child var_store rwtouch HakiosAudio HakiosAudio.plist *.dylib` —— `haptic_check` 目前在 artifact 的 `darwin26-arm64e/` 里，但**不会**被该脚本装进 Darwin RAM 启动树（`/hakios/...`）。
-  - `scripts/fetch-ci-and-pack.sh` 在用 artifact 重建 `root.img` 时只回填 `pac_check/gpu_check/gpu_render` —— 经它重建的 `root.img` **不含** `/sbin/haptic_check`；只有直接使用 CI 原始 artifact 的 `root.img` 才有。
-- 因此本轮可用的真机入口：
-  1. **OpenLaunchd（推荐，路径已由构建产出）**：使用 CI 原始 artifact 的 `root.img` 启动 OpenLaunchd，在 shell 里执行 `run /sbin/haptic_check`（或 `run /sbin/haptic_check hold 300`、`run /sbin/haptic_check seq 3`）；或把同样一行写进 `EFI/OC/Tools/startup.sh`（对应 OpenLaunchd 镜像内 `/etc/opencore/startup`，开机自动逐行执行）。`run` 会把其后的词作为 argv 传给程序（`tools/qemu-init/main.c`）。这是与 QEMU 冒烟中 `run /sbin/pac_check` 相同的机制；**尚未在真机运行**。
-  2. **Darwin 系统内（`darwin26-arm64e/haptic_check`）**：需先由打包脚本把文件安装进 Darwin 启动树，再经 `--launchdaemons DIR` 的 LaunchDaemon 作业或交互 shell 调用；**当前打包脚本未安装它，该路径未打通、未验证**。
+- **打包链路（A-12 合并后已接通，真机未验证）**：
+  - `scripts/pack-darwin26-boot.sh`：`haptic_check` 已列入 `REQ_D26`，由 `$D26_DIR/haptic_check` 复制到 Darwin 启动树 `bin/haptic_check`（0755；启动后位于 `/hakios/bin/haptic_check`）。
+  - `scripts/fetch-ci-and-pack.sh`：用 artifact 重建 `root.img` 时把 artifact 顶层 `haptic_check` 回填为 `/sbin/haptic_check`（artifact 缺该文件时警告；manifest 列出但文件缺失则报错）。
+- 因此可用的真机入口：
+  1. **OpenLaunchd（推荐）**：使用 CI 原始 artifact 的 `root.img` 启动 OpenLaunchd，在 shell 里执行 `run /sbin/haptic_check`（或 `run /sbin/haptic_check hold 300`、`run /sbin/haptic_check seq 3`）；或把同样一行写进 `EFI/OC/Tools/startup.sh`（对应 OpenLaunchd 镜像内 `/etc/opencore/startup`，开机自动逐行执行）。`run` 会把其后的词作为 argv 传给程序（`tools/qemu-init/main.c`）。这是与 QEMU 冒烟中 `run /sbin/pac_check` 相同的机制；**尚未在真机运行**。
+  2. **Darwin 系统内（`/hakios/bin/haptic_check`）**：由 `--launchdaemons DIR` 的 LaunchDaemon 作业或交互 shell 调用；pack 已安装该文件，但**整条路径未在真机验证**。
 
 ### 7.3 `patches/kernel-0076-haptics-driver-error-visibility.patch`（仅诊断/错误可见性）
 
@@ -173,5 +173,5 @@
   3. **真机 Darwin 桌面路径**（镜像默认 `cs35l43=5`、`acoustic_id=8023`、关闭 `fb_console_keep`）：按 §4 观察 `actuator opened` / `the actuator plays:` / `actuator write failed (errno N)` 与内核 `tap N` / `vibration M` / 失败行。
      - 若 `haptic_check` 全 PASS（有 `tap`/`vibration`、无失败行、马达物理振动）而桌面仍不振动 → 断点在 HAL 路由/触觉事件（§4 步骤 2/5），不再怀疑内核驱动。
      - 若 `haptic_check` 在 L1/L4/L5/L6 失败 → 先按对应层修内核/驱动，再谈桌面。
-  4. 若要在 Darwin 系统内直接跑 `haptic_check`：先由 `pack-darwin26-boot.sh` 的所有者把 `darwin26-arm64e/haptic_check` 装入 Darwin 启动树（以及让 `fetch-ci-and-pack.sh` 在重建 `root.img` 时回填 `haptic_check`），再经 `--launchdaemons DIR` 的 LaunchDaemon 作业或交互 shell 调用；**该路径未打通、未验证**。
+  4. 若要在 Darwin 系统内直接跑 `haptic_check`：`pack-darwin26-boot.sh` 已把它装入 Darwin 启动树 `bin/haptic_check`（挂载后 `/hakios/bin/haptic_check`），`fetch-ci-and-pack.sh` 重建的 `root.img` 也已回填 `/sbin/haptic_check`；再经 `--launchdaemons DIR` 的 LaunchDaemon 作业或交互 shell 调用；**该路径未在真机验证**。
   5. 真机结果（无论成败）按 `H-147` 编号记入 `EVIDENCE_LEDGER.md`（由协调者执行），并回填本节状态；在拿到真机结果前，本文件不宣称任何触觉验收。

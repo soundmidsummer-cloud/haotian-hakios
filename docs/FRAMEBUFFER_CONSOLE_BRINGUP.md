@@ -13,7 +13,7 @@
 3. **`keep!=0`**：`show()` 仍等 GPU 栅栏、仍打印 `swap ID (#N)`、仍归还 swap 队列并递增 `fSwapsShown`，但**整段绘制/拷贝/翻转都被跳过**：没有任何用户态帧被送到面板；面板一直扫描内核文本控制台写入的启动帧缓冲（`0xFC800000`）。因此 2026-12-16 诊断视频 199.8 s 全是控制台，是**呈现被抑制**的结果，不是"文本盖在 SpringBoard 画面上"。
 4. 控制台**不会覆盖**已呈现的 SpringBoard 扫描输出：`keep=0` 时控制台在首帧绘制/翻转**之前**就被停用；`keep!=0` 时根本没有用户态帧上屏。两者唯一共享的物理内存是 `0xFC800000`（启动帧缓冲 = QSEED 三缓冲 slot0 / 双缓冲 buf0，见 §1.4）。
 5. 视频 A-01 **证明**：用户态进程活着，持续提交 swap，且这些 swap 被内核接收、GPU 完成（复核帧可读 `swap 1201 (#1200)`@120 s、`swap 4001 (#4000)`@180 s、`swap 4901 (#4900)`@195 s，均 `0 failed` 的 surface probe 同时出现）。**不证明**：UI 完整、可交互、设置/电话可用，或 gpu2-metal 128 KiB 堆 OOM 与 SpringBoard 被采样的因果关系。
-6. 复测不需要新补丁：**默认镜像就是 `keep=0`**。A/B 协议见 §3；`--fb-console-keep 0|1` 是 A-12 计划新增的打包选项（§4）。
+6. 复测不需要新补丁：**默认镜像就是 `keep=0`**。A/B 协议见 §3；`--fb-console-keep 0|1` 已在 A-12 实装（§4）。
 
 ## 1. 机制
 
@@ -156,9 +156,9 @@
 
 **建议的记录项**：两次 `boot.img` 的路径/SHA256 与 `build-manifest.json` 摘要（见 `docs/BUILD_INTEGRITY.md` §6 的待办）、CI run/commit、A/B 各自 boot-args 全文、录屏文件、返回的 loader 日志（`swap` 最大 `#N`、DPU flip 统计、gpu2 OOM、SpringBoard 采样/崩溃行）、屏幕观察结论（按上表 ①②③④）。真机测试编号沿用 `H-*`（下一条 H-147；`DECISIONS.md` D-17）。
 
-## 4. `--fb-console-keep 0|1`（A-12 计划新增；base `9c188c8` 尚不存在）
+## 4. `--fb-console-keep 0|1`（A-12 已实装）
 
-截至 base `9c188c8`，`scripts/pack-darwin26-boot.sh` **没有** `--fb-console-keep` 选项：usage 只有 `--extra-args "ARGS"    Extra kernel boot-args appended to cmdline`（`:95`），解析 `:148`，`EXTRA_ARGS` 在 `:835-837` 追加；`CMDLINE` 初始串在 `:727`。协调者/构建 Agent 将在 A-12 加入 `--fb-console-keep 0|1`（默认 `0`）；本节描述**预期语义**（与 `wt/a12-build` 中的实现草案一致，最终以协调者提交为准）：
+`scripts/pack-darwin26-boot.sh` 在 A-12 已加入 `--fb-console-keep 0|1`（默认 `0`）：变量默认 `:44`、usage `:98`、解析 `:157`、取值校验 `:184-186`、追加块 `:877-882`；`CMDLINE` 初始串在 `:805`，`EXTRA_ARGS` 在末尾 `:920-921` 拼接。语义（与 A-12 合并后脚本一致）：
 
 - usage 增加：`--fb-console-keep 0|1  Append fb_console_keep=1 to boot-args (default: 0; keeps the kernel framebuffer console on screen above the Metal UI; skipped when --extra-args already sets fb_console_keep=)`。
 - 变量默认 `FB_CONSOLE_KEEP=0`；解析 `--fb-console-keep VALUE`；校验仅允许 `0|1`，其它值 stderr 报错并 `exit 2`（与 `--dpu-flip`/`--dpu-scale` 相同的风格）。
@@ -244,5 +244,5 @@
   1. B 组（默认 `keep=0`）下控制台是否在首帧释放、屏上是否出现 SpringBoard 画面；按 §3 的 ①②③④ 判读，必要时加测 `--dpu-flip 0`/`--dpu-scale 0` 隔离 DPU 路径。
   2. B 组释放后 loader 日志是否仍收齐 `swap`/驱动 `hakios_say`/`hakios_tl`/`/dev/console` 行；实际取回通道（返回加载器取回或 `bench` `BENCH_FOLLOW`）在 haotian 上是否可用。
   3. `boot_log=1`/`boot_log_dump=1`（是否需并入 `--extra-args`，数据卷是否可写 — 取决于 `var_apfs`/加密卷状态）与 `--console-log "SpringBoard backboardd"` 在真机上是否按 §1.6 落盘/落 loader 日志。
-  4. A-12 的 `--fb-console-keep` 实装后：打包输出 boot-args 与 §4 语义一致（0 默认不出现；1 追加一次；与 `--extra-args` 的覆盖顺序）。
+  4. `--fb-console-keep`（已实装）：打包输出 boot-args 与 §4 语义一致（0 默认不出现；1 追加一次；与 `--extra-args` 的覆盖顺序）。
   5. 若 B 组能显示 UI：再复测桌面完整性/触控，并回到 `HAPTICS_BRINGUP.md` §4 的触觉级别 C 验收；若 B 组仍不可用：按 §3 ② / ④ 分别定位（DPU 呈现 vs 用户态卡死/gpu2 堆 OOM）。

@@ -227,7 +227,7 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 
 ## 9. 下次上机验证计划
 
-前置：用含 0003 的 gpu2-metal 工作流产物（artifact `haotian-gpu2-metal-arm64e-<sha>`，含 `HakiosMetal.bundle`、`NativeAdrenoMetal.clients`、`SHA256SUMS.txt`）经 `scripts/pack-darwin26-boot.sh --gpu2-dir DIR` 打包（`pack-darwin26-boot.sh:57,126,361-363`）。记录产物 `SHA256SUMS.txt` 以便和日志对应。
+前置：用含 0003 的 gpu2-metal 工作流产物（artifact `haotian-gpu2-metal-arm64e-<sha>`，含 `HakiosMetal.bundle`、`NativeAdrenoMetal.clients`、`SHA256SUMS.txt`）经 `scripts/pack-darwin26-boot.sh --gpu2-dir DIR` 打包（`pack-darwin26-boot.sh:59` 选项、`:134` 解析、`:439-441` 复制到 `$TREE/lib/HakiosMetal.bundle`）。记录产物 `SHA256SUMS.txt` 以便和日志对应。
 
 在串口/内核控制台日志里按顺序查：
 
@@ -250,7 +250,7 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 
 - `.github/workflows/gpu2-metal-macos.yml`（`gpu2-metal`）：只在 `macos-15` 上跑 `scripts/build-gpu2-metal.sh`（`GPU2_OUT=$PWD/out-gpu2`），把 `HakiosMetal.bundle/`、`NativeAdrenoMetal.clients` 与 `SHA256SUMS.txt` 上传为 artifact `haotian-gpu2-metal-arm64e-${{ github.sha }}`（保留 30 天）。本轮把 `'patches/gpu2/*.patch'` 加入其 `push.paths`（`:12`），因此改 0003 会触发 gpu2 构建（此前只由脚本/workflow 自身变更触发）。
 - `.github/workflows/kernel-macos.yml` 虽在 `paths` 里列了 `patches/gpu2/*.patch` 与 `scripts/build-gpu2-metal.sh`（`:23,29,42,48`），但**从不构建 gpu2**；内核 artifact 不含 `HakiosMetal.bundle`。
-- 因此镜像里的 bundle 只能通过 `scripts/pack-darwin26-boot.sh --gpu2-dir DIR` 放入（`:57` 选项说明、`:126` 解析、`:361-363` 复制到 `$TREE/lib/HakiosMetal.bundle`；clients 列表 `:364-372`），`DIR` 由打包者从 gpu2 artifact 解出或本机 macOS 构建得到。
+- 因此镜像里的 bundle 只能通过 `scripts/pack-darwin26-boot.sh --gpu2-dir DIR` 放入（`:59` 选项说明、`:134` 解析、`:439-441` 复制到 `$TREE/lib/HakiosMetal.bundle`；clients 列表 `:442-450`），`DIR` 由打包者从 gpu2 artifact 解出或本机 macOS 构建得到。
 - **内核/控制台日志无法显示 bundle 版本**：`Info.plist` 由脚本写死 `CFBundleVersion=1`、`CFBundleShortVersionString=1`（构建脚本 `:286-296`），bundle 内没有提交哈希/构建号；只有 Turnip 侧带 `-Dtu-build-id=$BUILD_ID`（mesa HEAD+diff 的 sha256 前 40 位，`:178-180`），metal2vulkan/nativemetal 的 `NMB_RUNTIME_ID` 在构建脚本里导出但未被 nativemetal/bridge 源码引用（grep 无命中），也不打印。因此下一次上机请以打包时的 `SHA256SUMS.txt` 对日志做关联；是否给 bundle 加可打印版本号留作后续可选改进（本轮未做，避免越界）。
 
 ## 11. 风险与未知
@@ -260,4 +260,4 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 - `native-metal: heap created #N` 是全进程共享的静态计数：一个进程先建的 8 个堆会占满名额（可能大多是无关的小堆），若 SpringBoard 的 131,072 堆排在第 9 个之后就不会被打印——这是“前 8 次”限流的已知取舍；若下次没看到 131,072 的 `heap created`，可考虑把限额提到更多或按大小过滤（本轮严格按任务要求取 8）。
 - 兜底成功时 `own.resourceOptions` 只是把堆的 storage/cpuCache 位赋给独立纹理（dada 原逻辑）；`own` 的 `hazardTrackingMode` 等仍为描述符原值——诊断只打印不修改。
 - `allowGPUOptimizedContents` 未透传（§4）：若客户端用 `optimized=NO` 的描述符查询/创建，两边都按 `true` 处理，仍一致，但与系统 Metal 的未压缩行为可能不同；属于另一条潜在差异，本轮未改。
-- 文档漂移提示：`docs/BUILD_INTEGRITY.md:61` 写“gpu2-metal-macos.yml 未改”，本轮按任务要求改了它的 `push.paths`，该句已过时（本轮未改该文件，留待文档维护者）。
+- 文档同步：`docs/BUILD_INTEGRITY.md` 已同步记录 `gpu2-metal-macos.yml` 的 `patches/gpu2/*.patch` 触发路径（A-12 合并后）。

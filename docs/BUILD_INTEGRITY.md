@@ -13,7 +13,7 @@
 | G-03 | 无构建清单：无法回答"上机镜像来自哪个 commit/补丁/工具链/产物 SHA256"；`boot.img` 哈希未入库 | `PORT_STATUS.md`/仓库中无 manifest；A-00 §0 | 新增 `scripts/build_manifest.py` + `build-manifest.sh`；CI 产出并上传 `out-artifacts/build-manifest.json` |
 | G-04 | 构建后只校验 `Mach-O arm64e`/`__pac_keys`，**不校验关键驱动是否真的编译链接进内核**，历史上出现过"修复未编入/被覆盖"（任务书背景；本次视频也说明注入包可能来自旧 build） | `kernel-macos.yml` 原步骤 130-153 | 新增 `scripts/verify-build-gates.sh --built`：产物 magic + 内核/插件字符串符号门禁 + manifest/SHA256 一致性 |
 | G-05 | CI 不校验"驱动源文件是否在构建清单中"、"HAL 插件是否被构建"、"boot-arg 是否默认保留 haptics" | 无对应检查 | 新增 `verify-build-gates.sh --static`，在 `check.yml` 与 `kernel-macos.yml` 都跑 |
-| G-06 | 文档补丁计数漂移（README/PORT_STATUS 曾写 55；Round-2 前为 72） | README.md:24, PORT_STATUS.md:14 | 现统一为 **74 kernel + 7 opencore**（见 §5） |
+| G-06 | 文档补丁计数漂移（README/PORT_STATUS 曾写 55；Round-2 前为 72） | README.md:24, PORT_STATUS.md:14 | A-11 起 74 kernel + 7 opencore；A-12 合并 kernel-0076 后为 **75 kernel + 7 opencore**（74+7 为 CI run `49760150013` 的数字，见 §5） |
 | G-07 | `upstream.lock` 的 `common` 已被上游推进 3 个提交（`e0a081ab`），`pins` 定时任务失败（run `49669118112`）——按设计提示需人工复核，但门禁不区分"锁定未动"与"上游有更新" | `sync-upstream.sh --check` 输出 | 保留 `pins` 语义；在 AUDIT §0 记录；升级上游须单独决策 |
 | G-08 | 历史遗留：`pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，蓝牙 H-141 成果在默认镜像里不会自动启动 | pack 脚本 CMDLINE | 登记为回归风险（REGRESSION_MATRIX），需专项决策默认值 |
 | G-09 | 最新 `boot.img` 未记录来源/SHA256；本次无法从匿名 API 下载 CI 产物（403）核对 | A-00 §0 | **A-12 Round-2 脚本层已修复**（未真机验证）：`scripts/pack_record.py` 在每次打包后写 `boot.img.sha256` + `boot.img.build.json`（镜像 SHA256/字节、kernel/loader/OpenDuet/launchd/root/identity 输入哈希、artifact manifest sha256/head/ci_run_id/补丁数、repo HEAD）；`verify-build-gates.sh --pack DIR` 复验；`boot-now.sh` 拒绝无记录镜像。真机首启仍须把 `boot.img` sha256 + build.json 摘要记入 `EVIDENCE_LEDGER` |
@@ -70,7 +70,7 @@ DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以
   - 补丁应用之后新增 `bash scripts/verify-build-gates.sh --static`（`shellcheck scripts/*.sh tools/*.sh` 保持不变）。
   - A-12 新增步骤 `python3 scripts/pack_record.py selftest`（在静态门禁之后、shellcheck 之前；临时目录内构造合成夹具，覆盖正/反向用例）。
   - 注：`tools/haptic_check.c`、`kernel-macos.yml` 的 `haptic_check` 构建/上传/codesign 与 `gpu2-metal-macos.yml` 的 `patches/gpu2/*.patch` path 触发由 haptics/GPU 代理并行提交，不在本文件所属改动内；`--static` §1/§2 会校验它们已合入。
-- `gpu2-metal-macos.yml` 未改（其自身构建 gpu2 产物；`patches/gpu2` 已并入 kernel-macos paths，`--static` 校验其存在）。
+- `gpu2-metal-macos.yml`：A-12 已把 `'patches/gpu2/*.patch'` 加入其 `push.paths`（`:12`），改 gpu2 补丁会触发独立的 gpu2 构建；kernel-macos 仍不构建 gpu2，内核 artifact 不含 `HakiosMetal.bundle`。
 
 ## 5. 本次提交后的基线数字
 
