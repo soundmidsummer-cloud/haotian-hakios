@@ -1,0 +1,80 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] AdrenoMetal: diagnostics for heap texture refusals, heap creation and the standalone fallback
+
+The 15 Dec on-device video log (gpu2 stack, SpringBoard) repeats:
+
+  gpu2-metal(SpringBoard 30): heap texture refused: 122x122 pf 80 usage 5 mips 1 (size 69632 align 4096)
+  in a heap of 131072, 69632 used, 131072 allocated, 61440 available at its alignment; type 0, at any
+  offset: heap texture: OutOfMemory(Heap)
+
+This adds diagnostics only (no behaviour change; the refusal, the NBLOG and the automatic heap's
+fallback to a standalone texture are as dada wrote them):
+
+- the refusal console line (first 40) also prints the descriptor the heap was asked for:
+  optimized (allowGPUOptimizedContents), textureType, samples, storageMode, resourceOptions,
+  cpuCacheMode, hazardTrackingMode, arrayLength, depth. pf/usage/mips were already printed; size
+  and align are the runtime's own heapTextureSizeAndAlignWithDescriptor answer for that descriptor.
+- newHeapWithDescriptor: prints the first 8 heaps a process makes: requested size, the size the
+  heap keeps (heap_size rounds up to 16 KiB), type, storageMode and the resource options.
+- the automatic heap's fallback to a standalone texture prints "native-metal: heap fallback ok
+  (N so far)" on the first and every 50th success, and "native-metal: heap fallback standalone
+  failed (N so far)" on the first and every 50th failure (the client then receives nil).
+
+Why: the runtime answers heapTextureSizeAndAlignWithDescriptor: and places a heap texture from
+the same Device::heap_plan (texture/heap.rs), so the client-visible 69,632 B at 4,096 and the
+allocator's requirement agree; a 131,072-byte heap holds one such texture, not two. These lines
+show whether the client asked for the size (heap created #N), with which modes it asked
+(optimized=), and whether the fallback after the refusal actually gave SpringBoard a texture.
+
+Applies on AdrenoMetal c6d29ca after dada's gpu2/patches/nativemetal-dada.patch and
+patches/gpu2/0002-adrenometal-binary-archive-opens-empty.patch.
+
+---
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1956,9 +1956,12 @@
+   if(told.fetch_add(1)<40) {
+    uint64_t sa[2]={0,0};nmb_device_heap_texture_size_and_align(gDevice,&descriptor,sa);
+    consoleLine([NSString stringWithFormat:@"heap texture refused: %lux%lu pf %lu usage %lu mips %lu (size %llu align %llu) in a heap of %llu, %llu used, "
+-    "%llu allocated, %llu available at its alignment; type %lu, at %@: %@",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,
++    "%llu allocated, %llu available at its alignment; type %lu, at %@: %@; optimized=%d textureType=%lu samples=%lu storageMode=%lu resourceOptions=%lu "
++    "cpuCacheMode=%lu hazardTrackingMode=%lu arrayLength=%lu depth=%lu",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,
+     (unsigned long)d.usage,(unsigned long)d.mipmapLevelCount,sa[0],sa[1],nmb_heap_size(_handle),nmb_heap_used_size(_handle),nmb_heap_allocated_size(_handle),
+-    nmb_heap_max_available_size(_handle,sa[1]?sa[1]:1),(unsigned long)self.heapType,offset==UINT64_MAX?@"any offset":@(offset),lastError()]);
++    nmb_heap_max_available_size(_handle,sa[1]?sa[1]:1),(unsigned long)self.heapType,offset==UINT64_MAX?@"any offset":@(offset),lastError(),
++    (int)(d.allowGPUOptimizedContents?1:0),(unsigned long)d.textureType,(unsigned long)d.sampleCount,(unsigned long)d.storageMode,(unsigned long)d.resourceOptions,
++    (unsigned long)d.cpuCacheMode,(unsigned long)d.hazardTrackingMode,(unsigned long)d.arrayLength,(unsigned long)d.depth]);
+   }
+   NBLOG(@"native-metal: heap texture refused: %@",lastError());
+   // dada: an automatic heap's texture that does not fit is made on its own instead of refused: CoreAnimation draws nothing where its heap
+@@ -1969,8 +1972,15 @@
+    if(id<MTLTexture> t=[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:own]) {
+     static std::atomic<uint64_t> apart{0};
+     if(apart.fetch_add(1)%50==0)consoleLine([NSString stringWithFormat:@"heap texture made apart (%llu so far)",(unsigned long long)apart.load()]);
++    // haotian (0003): did the fallback that follows the refusal hand the client a texture? First and every 50th.
++    static std::atomic<uint64_t> fallbacks{0};
++    const uint64_t fallbackNth=fallbacks.fetch_add(1)+1;
++    if(fallbackNth==1 || fallbackNth%50==0)consoleLine([NSString stringWithFormat:@"native-metal: heap fallback ok (%llu so far)",(unsigned long long)fallbackNth]);
+     return t;
+    }
++   // haotian (0003): the fallback made nothing either, so the client gets nil; counted, first and every 50th.
++   static std::atomic<uint64_t> fallbacksFailed{0};
++   if(fallbacksFailed.fetch_add(1)%50==0)consoleLine([NSString stringWithFormat:@"native-metal: heap fallback standalone failed (%llu so far)",(unsigned long long)fallbacksFailed.load()]);
+   }
+   return nil;
+  }
+@@ -2200,6 +2210,14 @@
+  if(!d)return nil;
+  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
+  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
++ // haotian (0003): the first 8 heaps a process makes, with the size it asked and the size the heap keeps (rounded to 16 KiB), type and modes.
++ static std::atomic<int> heapsMade{0};
++ const int heapsMadeNth=heapsMade.fetch_add(1);
++ if(heapsMadeNth<8)consoleLine([NSString stringWithFormat:@"native-metal: heap created #%d: size %llu (heap %llu), type %lu, storageMode %lu, resourceOptions %lu, cpuCacheMode %lu, hazardTrackingMode %lu",
++  heapsMadeNth+1,(unsigned long long)d.size,(unsigned long long)nmb_heap_size(handle),(unsigned long)d.type,
++  (unsigned long)((d.resourceOptions&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift),(unsigned long)d.resourceOptions,
++  (unsigned long)((d.resourceOptions&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift),
++  (unsigned long)((d.resourceOptions&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift)]);
+  NBHeap *heap=[NBHeap new];heap.handle=handle;heap.options=d.resourceOptions;heap.heapType=d.type;return (id<MTLHeap>)heap;
+ }
+ - (id)newResourceGroupFromResources:(const id __unsafe_unretained [])resources count:(NSUInteger)count {
