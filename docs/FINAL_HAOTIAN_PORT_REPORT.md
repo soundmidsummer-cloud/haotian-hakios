@@ -14,6 +14,7 @@
 | 震动全链路定位（10 层逐层证据、三种测试区分、下一步判定树） | `docs/HAPTICS_BRINGUP.md` | A-02 |
 | 震动诊断补丁（HAL 插件打开 `/dev/hakios-haptic` 时打印成功/errno；tap `BUZZ_DUR`/mailbox 失败日志） | `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`、`patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch` | 0073 已随 CI artifact `7ccd995` 编译（A-10）；0074 仅顺序验证，待下一轮 CI |
 | 补丁重号修复（`kernel-0071` 重号 → 后者改为 `0072`） | `patches/kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch` | `apply-patches.sh --check` 全绿 |
+| 音频 fd 重试（用户态 HAL） | `patches/kernel-0075-audio-actuator-and-sink-retry.patch` | 74 补丁顺序应用通过；CI 编译结果见 A-11 |
 | `build-manifest.json` 生成器 + 包装脚本 | `scripts/build_manifest.py`, `scripts/build-manifest.sh` | 本机生成成功；`--check`/`--numbering` 可用 |
 | 构建完整性门禁（静态 + 构建后） | `scripts/verify-build-gates.sh` | `--static` PASS；`--built` 已对真实 artifact 复跑 PASS（A-10） |
 | CI 修正：kernel 触发路径补齐、静态/后置门禁接入、manifest 生成+上传 | `.github/workflows/kernel-macos.yml`, `.github/workflows/check.yml` | 语法人工核对；`--static` 检查 workflow 必需字样通过 |

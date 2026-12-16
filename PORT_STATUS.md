@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-16（审计/视频轮次，见文末"2026-12-16 修订"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 72 补丁（`kernel-0001..0004, 0006..0073`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-16（审计/视频轮次，见文末"2026-12-16 修订"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 74 补丁（`kernel-0001..0004, 0006..0075`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -58,8 +58,8 @@
 | 驱动审计矩阵与安全前置条件 | 已实现 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) |
 | 证据总台账与研究/决策记录 | 已实现 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md)、[`RESEARCH_LOG.md`](RESEARCH_LOG.md)、[`DECISIONS.md`](DECISIONS.md)（含 D-13, D-14） |
 | 设备包 `board.dts` + `soc.dtsi`（含 `tlmm=0x0f100000` 与 SM8750 `qup1_se0` 时钟修正） | 已完成验收 | `boards.py check` 通过；实时真机 FDT `compare` **33 项一致、0 差异**（H-86, H-112） |
-| 顺序补丁栈（72 内核 + 7 引导） | **已实现（主机单测全绿 + macOS CI 验证中）** | `scripts/apply-patches.sh --check` 顺序校验全绿；基线 `hakios-xnu-kernel@f6255b62` + `kernel-0001..0004, 0006..0073`、`opencore-0001..0007`；`init_test` 1910 项 + `ufs_driver_test`/`adreno_driver_test`/`touch_synaptics_test`/`scmi_perf_test`/`mkxpc HOST_TEST` 全绿 |
-| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 72+7 补丁并运行 `mkxpc HOST_TEST`，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
+| 顺序补丁栈（74 内核 + 7 引导） | **已实现并已由 macOS CI 真实验证（A-10/A-11）** | `scripts/apply-patches.sh --check` 顺序校验全绿；基线 `hakios-xnu-kernel@f6255b62` + `kernel-0001..0004, 0006..0075`、`opencore-0001..0007`；`init_test` 1910 项 + `ufs_driver_test`/`adreno_driver_test`/`touch_synaptics_test`/`scmi_perf_test`/`mkxpc HOST_TEST` 全绿 |
+| GitHub Actions `check.yml` + `kernel-macos.yml`（默认 `arm64e` + QEMU `cortex-a710` 双核 PAC 门禁 + `darwin26-arm64e/`） | 已实现 | 自动打齐全部 74+7 补丁并运行 `mkxpc HOST_TEST`，产出 `arm64e` `kernel` + `loader.efi` + `OpenDuet.bin` + `launchd` + `pac_check`/`gpu_check`/`gpu_render` + `root.img` + 完整 `darwin26-arm64e/` 用户态 |
 | 笔记本拉包脚本 & Phase 8 Darwin 26 打包脚本 | 已实现 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh)（严格校验 `SHA256SUMS` 并保留 CI 测试工具与固件）与 [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)（含 H-84/H-85、LF `0100755` manifest、64 MiB 红线、`var.skel` 校验与 `--metal` 模式） |
 
 ---

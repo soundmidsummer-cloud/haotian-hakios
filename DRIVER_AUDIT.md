@@ -55,4 +55,4 @@
 | **Wi-Fi（WCN7861 PCIe 0x110e）** | 未实现：`wifi.c` 是 WCN6750/WPSS 路径，不可套用；需按 PCIe RC→PHY→MHI→固件→ath12k/Skywalk 分阶段 | `docs/WIFI_BRINGUP.md` |
 | **基带/蜂窝** | 未实现/未适配：`mpss.c`/`qmi.c` 为通用栈，haotian 无节点与启用记录；只读取证先行，严禁 NV/IMEI/校准写入 | `docs/MODEM_BRINGUP.md` |
 | **蓝牙回归风险** | H-141 验收有效，但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，最新录屏未启用 → 默认镜像不会自动加载蓝牙固件 | `docs/REGRESSION_MATRIX.md`、pack 脚本 |
-| **构建完整性** | 72+7 补丁顺序应用通过；`kernel-0071` 重号已改 `0072`；新增 manifest 与 `--static/--built` 门禁 | `docs/BUILD_INTEGRITY.md` |
+| **构建完整性** | 74+7 补丁顺序应用通过；`kernel-0071` 重号已改 `0072`；新增 `kernel-0073/0074/0075`（诊断/重试）与 manifest、`--static/--built` 门禁 | `docs/BUILD_INTEGRITY.md` |

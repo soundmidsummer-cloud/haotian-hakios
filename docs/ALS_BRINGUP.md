@@ -38,7 +38,7 @@
 ## haotian 缺什么
 1. `board.dts`：`features` 仅 `"buttons-pmic","cpufreq-scmi","touch-synaptics","bluetooth-wcn-uart"`（`:19`），**无 `"adsp"`**（内核 feature 枚举 `drivers/board/board.h:30-70` 里也没有 `"sensors"`，`sensors` 只由 boot-arg 控制）；无 `adsp { firmware, memory, memory-size }`（模板 `arch/arm64/boot/dts/_template/board.dts:219-230`）；无任何 sensors/ALS 节点。
 2. `soc.dtsi`：有 `rpmh { cmd-db, rsc, tcs-offset }`（`:43-48`），但**无 `ipc { aoss, ipcc, smem, smem-size, smem-lock }`**（模板 `_template/soc.dtsi:136-145`），也无 `lpass`。因此即使加 `adsp=1`，当前也只会在 `adsp.c:3341-3350` 打印 disabled 后返回，ADSP→SSC 不会启动。
-3. `scripts/pack-darwin26-boot.sh:715` 的 CMDLINE 含 `backlight=2`，**无 `bl_auto=1`、`adsp=1`、`sensors=1`**；临时可用 `--extra-args` 追加（`:136, :786-787`）。
+3. `scripts/pack-darwin26-boot.sh:727` 的 CMDLINE 含 `backlight=2`，**无 `bl_auto=1`、`adsp=1`、`sensors=1`**；临时可用 `--extra-args` 追加（`:148`）。
 4. 器件证据：仓库内没有 haotian 的 FDT/Android 只读证据能判定 ALS 落点；**不得假设**它与上游 redwood 一样是 hub 上的 `ambient_light`。
 5. `/fw/sensors`：`fastrpc.c` 需要镜像带 `sensors/manifest` 及 registry/config（本工作树 `upstream/kernel/firmware/` 只有 README，redwood 的文件未随仓）；haotian 的必须从本机 Android 分区只读提取。
 6. ADSP 固件与 `adsp { }` 本身未配置（`adsp.mdt`+`adsp.bNN` 需本机签名固件，与 `AUDIO_BRINGUP.md` 同一前提）。

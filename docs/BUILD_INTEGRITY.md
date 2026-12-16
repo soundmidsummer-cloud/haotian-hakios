@@ -11,7 +11,7 @@
 | G-03 | 无构建清单：无法回答"上机镜像来自哪个 commit/补丁/工具链/产物 SHA256"；`boot.img` 哈希未入库 | `PORT_STATUS.md`/仓库中无 manifest；A-00 §0 | 新增 `scripts/build_manifest.py` + `build-manifest.sh`；CI 产出并上传 `out-artifacts/build-manifest.json` |
 | G-04 | 构建后只校验 `Mach-O arm64e`/`__pac_keys`，**不校验关键驱动是否真的编译链接进内核**，历史上出现过"修复未编入/被覆盖"（任务书背景；本次视频也说明注入包可能来自旧 build） | `kernel-macos.yml` 原步骤 130-153 | 新增 `scripts/verify-build-gates.sh --built`：产物 magic + 内核/插件字符串符号门禁 + manifest/SHA256 一致性 |
 | G-05 | CI 不校验"驱动源文件是否在构建清单中"、"HAL 插件是否被构建"、"boot-arg 是否默认保留 haptics" | 无对应检查 | 新增 `verify-build-gates.sh --static`，在 `check.yml` 与 `kernel-macos.yml` 都跑 |
-| G-06 | 文档补丁计数漂移（README/PORT_STATUS 仍写 55，实际 71→72） | README.md:24, PORT_STATUS.md:14 | 本次统一为 72 kernel + 7 opencore（见 §5） |
+| G-06 | 文档补丁计数漂移（README/PORT_STATUS 曾写 55；Round-2 前为 72） | README.md:24, PORT_STATUS.md:14 | 现统一为 **74 kernel + 7 opencore**（见 §5） |
 | G-07 | `upstream.lock` 的 `common` 已被上游推进 3 个提交（`e0a081ab`），`pins` 定时任务失败（run `49669118112`）——按设计提示需人工复核，但门禁不区分"锁定未动"与"上游有更新" | `sync-upstream.sh --check` 输出 | 保留 `pins` 语义；在 AUDIT §0 记录；升级上游须单独决策 |
 | G-08 | 历史遗留：`pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，蓝牙 H-141 成果在默认镜像里不会自动启动 | pack 脚本 CMDLINE | 登记为回归风险（REGRESSION_MATRIX），需专项决策默认值 |
 | G-09 | 最新 `boot.img` 未记录来源/SHA256；本次无法从匿名 API 下载 CI 产物（403）核对 | A-00 §0 | 本次起每次打包/上机必须在台账记录 manifest 摘要；下一轮真机测试填表 |
@@ -62,8 +62,8 @@
 
 ## 5. 本次提交后的基线数字
 
-- 分支 `haotian/phase1-shell-bringup`；内核补丁 **72** 个（`kernel-0001..0073`，缺 `0005` 已并入上游），opencore 补丁 **7** 个；顺序应用 72/72 通过（`--cached` 模拟，`refs/kernel` 干净树）。
-- 新增补丁 `kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志）。
+- 分支 `haotian/phase1-shell-bringup`；内核补丁 **74** 个（`kernel-0001..0075`，缺 `0005` 已并入上游），opencore 补丁 **7** 个；顺序应用 74/74 通过（`--cached` 模拟，`refs/kernel` 干净树）。
+- 新增补丁：`kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志，A-10 已编译）、`kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`（仅日志）、`kernel-0075-audio-actuator-and-sink-retry.patch`（用户态设备 fd 重试）。
 - 静态门禁输出：`== build gates (static): PASS ==`。
 
 ## 5.1 真实 CI 验证结果（2026-12-16，提交 `09088a9`→`7ccd995`）

@@ -87,7 +87,7 @@
 | 文件 | 视频时间 | 内容 |
 |---|---|---|
 | `00_bootargs_13s.jpg` | 13.0 s | boot-args 全行（`metal=1`, `cs35l43=5`, `fb_console_keep=1`） |
-| `01_haptics_service_and_adreno_7s.jpg` | 7.0 s | `cs40l26: LIVE Darwin haptics active …`、`HakiosHaptics: AHSFirmwareReadyNotifier registered`、`backlight: dcs … 15..16383`（多核 console 叠印；原 7.1 s 帧实际是 init/APFS 段，已更正） |
+| `01_haptics_service_and_adreno_7s.jpg` | 7.0 s | `HakiosHaptics: AHSFirmwareReadyNotifier registered`、`backlight: dcs … 15..16383`、thermal/HakiosGPU/`load_init_program`（多核 console 叠印；`cs40l26: LIVE Darwin haptics active` 实际出现在 6.9 s 帧，未单独入库；原 7.1 s 帧为 init/APFS 段，已更正） |
 | `02_dev_nodes_9s.jpg` | 9.0 s | `/dev` 节点列表含 `/dev/hakios-haptic`、`/dev/hakios-audio` |
 | `03_audio_objects_srnd_46s.jpg` | 46.0 s | `hakios: audio: asked of object 5/7 (Hawking/Actuator) what it does not have: 'aerE' 'cfsz' 'ds0r' …` |
 | `04_gpu2_heap_oom_90s.jpg` | 90.0 s | `gpu2-metal(SpringBoard 30): … heap texture: 122x122 … 69632 … 61440 available … OutOfMemory(Heap)` |
