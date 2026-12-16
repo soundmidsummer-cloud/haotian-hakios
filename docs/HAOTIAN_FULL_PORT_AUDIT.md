@@ -13,9 +13,9 @@
 | 最近 50 提交 | 2026-12-10..2026-12-16，主线为"Add files via upload"直推；见 §8 |
 | `upstream.lock` | `sha256: 2f34c0c372c20624e1eec9a2e316311690fcbe9c27236c88223466b8792aed1b`；锁定 kernel `f6255b62…`、bootloader `4a434f8…`、参考 `f1ae906…` / `aca2995…` |
 | 当前差分（`scripts/sync-upstream.sh --check`） | **kernel `MOVED`**：`common` 已到 `e0a081ab`（3 个提交：BoardGPU spare buffers/hang blame/4 GiB 上限、ArcturusEngineCA CAMetalLayer drawable 解卡、mescal）；k90 参考 `MOVED`；bootloader/dada 未动 |
-| 补丁栈 | 71 个 `kernel-*.patch` + 7 个 `opencore-*.patch` = 78；`scripts/apply-patches.sh --check` 全部顺序干净应用（对锁定 SHA）。`kernel-0005` 已并入上游（`ALLOWED_GAPS`） |
+| 补丁栈 | 72 个 `kernel-*.patch` + 7 个 `opencore-*.patch` = 79；`scripts/apply-patches.sh --check` 全部顺序干净应用（对锁定 SHA）。`kernel-0005` 已并入上游（`ALLOWED_GAPS`） |
 | 系列缺陷（本次修复） | `patches/kernel-0071-*` 出现**两个同号**文件（`0071-apfs-synth…` 与 `0071-boardgpu…`）；已将后者改名为 `kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch`，顺序不变，`--check` 仍全绿 |
-| 文档漂移 | `README.md`/`PORT_STATUS.md` 仍写"55 内核补丁"，实际 71；`PORT_STATUS.md` 最后更新 2026-12-13，未收录 H-146 之后的 Phase 8 变更（如 `kernel-0057..0072`、`gpu2/`、`metal=2`） |
+| 文档漂移 | `README.md`/`PORT_STATUS.md` 仍写"55 内核补丁"，实际 72；`PORT_STATUS.md` 最后更新 2026-12-13，未收录 H-146 之后的 Phase 8 变更（如 `kernel-0057..0073`、`gpu2/`、`metal=2`） |
 | 最新成功编译 | GitHub Actions `kernel` run **`49694649749`**（`macos-15`，`2026-12-16T01:39:29Z–01:47:30Z`），commit **`6ee9ace`**，全部 14 步 success，产物 artifact `haotian-kernel-6ee9ace…` |
 | 最新上机 boot.img | **仓库与 CI 均未固化其 SHA256**；`scripts/fetch-ci-and-pack.sh` / `pack-darwin26-boot.sh` 在笔记本侧本地打包，产物不入库。可追溯到源码 `6ee9ace` + pack 脚本本地改动（无记录）；本机 workspace 无 `boot.img` |
 | 最新上机诊断视频 | `IMG_3299.MOV`（`627,570,636 B`，`sha256: 4376fd59…`），录制时刻 `2026-12-16 01:48:13Z` 起，对应 `6ee9ace` 构建，boot-args 含 `metal=1 cs35l43=5 fb_console_keep=1`（详见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`，证据 A-01） |
@@ -33,7 +33,7 @@
 ┌───────┴─────────────────────────────── boot.img (XNUP v4 payload, 0xB9000000..0xBD000000 64 MiB 窗口) ──────────┐
 │ OpenDuet.bin (opencore 补丁 0001..0007; OcRamDiskLib 修正 0100755, OcProfileLib 修正机型)                       │
 │   └─ loader.efi (arch/arm64/boot, 锁定 kernel@f6255b62; PAYLOAD_BASE=0xB9000000, Aff2=1 8 核枚举, arm64e PAC 交接) │
-│        └─ XNU 12377 (arm64e, HAS_STD_PAC; 71 个 kernel 补丁)                                                    │
+│        └─ XNU 12377 (arm64e, HAS_STD_PAC; 72 个 kernel 补丁)                                                    │
 │             ├─ drivers/board/*.c  (同步轮询/线程化的板级驱动: spmi, buttons, rtc, scmi_perf, thermal, backlight,   │
 │             │                     synaptics, ufs, ufshc, dpu_sm8750, adreno_gen8, cs35l43(+CS40L26), bt_uart)     │
 │             ├─ drivers/iokit/*.cpp (IOKit 服务: HakiosGPU/AnnibaleGPU, BoardHaptics, BoardBattery,               │
@@ -151,7 +151,7 @@ H-93（PID1 shell）、H-94（8 核）、H-97（按键）、H-100/101（SCMI）�
 | SpringBoard 无响应/被采样；PosterBoard identity 失败 | 存在阻塞 | A-01（45–199 s） |
 | mobileactivationd signal 5 崩溃 | 旧打包问题（`d5c95ff` 已停注 `libhakios-mad`）；视频所用包仍出现 | A-01（45–55 s）；`d5c95ff` 提交注释 |
 | 双扬声器外放 | 未实现/未验收 | 无 I/O 日志；A-01 仅 `srnd` 等属性缺失 |
-| 自动亮度（ALS） | 未实现（无 haotian ALS 定位/驱动/服务） | grep 全仓无 ALS/lux 实现 |
+| 自动亮度（ALS） | 未启用/未验证（上游链路已有，缺 ADSP/SSC 板级启用与证据） | 上游 `backlight.c` auto/lux + `ssc.c` QMI `ambient_light` + `inject.c` HID ALS + `libhakios-brightness`；haotian 无板级启用/证据（`docs/ALS_BRINGUP.md`） |
 | 电池状态显示 | 未接线（上游通用 `BoardBattery`/`battery.c`，haotian 无 boot-arg/证据） | A-01 无相关日志 |
 | 充电功能 | 未实现（未确认真实 charger IC/PMIC 控制路径） | 同上 |
 | Wi-Fi | 未实现（仅上游 WCN6750 通用 `wifi.c`，无 WCN7861 PCIe/MHI） | `DRIVER_AUDIT.md` 第 43 行 |
@@ -162,7 +162,7 @@ H-93（PID1 shell）、H-94（8 核）、H-97（按键）、H-100/101（SCMI）�
 ### E. 编译链 / 补丁链 / 依赖链 / 打包链
 | 链 | 现状 | 缺口 |
 |---|---|---|
-| 补丁链 | `apply-patches.sh` 顺序应用 71+7；`--check` 全绿；CI 内执行 | 历史上重号/漏编无自动拦截；本次加静态门禁（编号连续、构建清单、CI 触发、boot-arg） |
+| 补丁链 | `apply-patches.sh` 顺序应用 72+7；`--check` 全绿；CI 内执行 | 历史上重号/漏编无自动拦截；本次加静态门禁（编号连续、构建清单、CI 触发、boot-arg） |
 | 编译链 | `macos-15` + Xcode iPhoneOS SDK + brew llvm/lld/autotools/python/qemu；`kernel/build.sh`；`arch/arm64/boot/build.sh`；QEMU `cortex-a710` 2 核 arm64e 冒烟 | HEAD 改动若只动 `scripts/*` 不会触发 kernel 构建（本次已在 paths 补齐）；构建后原先只验证 `arm64e`/`__pac_keys`，未验证关键驱动符号是否真进内核 → 本次加 `--built` 符号/产物门禁 |
 | 打包链 | `pack-darwin26-boot.sh`（XNUP、var.skel、manifest LF 0100755、64 MiB 红线、H-84/H-85 校验、`--metal 0/1/2`、`--no-haptics`、`--no-bb-inject`、`--console-log`）；`fetch-ci-and-pack.sh`（拉 artifact + 校验 SHA256SUMS） | boot.img 哈希未回写任何台账；`pack` 默认 `bt=` 未启用蓝牙；ALS/电池/Wi-Fi 未纳入 |
 | 上机链 | `fastboot boot`（RAM），`boot-now.sh` 倒计时 | 需人工记录镜像 SHA256/commit；本次因设备断开未能执行 |
