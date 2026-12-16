@@ -134,7 +134,7 @@ if [ $? -ne 0 ]; then fails=$((fails + 1)); fi
 echo "== 6. linked driver symbols in built kernel =="
 KERN="$DIR/mach.development.bcm2837"
 for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier registered' 'cs40l26: /dev/hakios-haptic opened by userland' \
-           'first non-zero actuator waveform' 'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'S3910' 'WCN7861' \
+           'first non-zero actuator waveform' 'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
