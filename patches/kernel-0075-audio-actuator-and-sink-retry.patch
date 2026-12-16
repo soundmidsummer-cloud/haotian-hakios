@@ -1,0 +1,107 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] audio: try the actuator and speaker devices again when they were not open
+
+The HAL plug-in opened /dev/hakios-haptic once, the first time the Actuator started,
+and latched its failure (-2) for the rest of the run; /dev/hakios-audio was opened
+once in initialize() and a failure there left every write refused.  Neither node can
+appear before the driver that makes it has run, so a plug-in that started first never
+recovered.
+
+haptic_open() now opens whenever the stored descriptor is negative, keeping the
+__atomic load/store.  A successful open is said every time; the failure is said once
+so that a start that tries again does not repeat it on the console.
+
+The sink gets a small sink_open() that opens /dev/hakios-audio when sink < 0.  It is
+called from initialize() (as before) and from start_io() for the Speaker, before
+"playing", so the HAL's start thread retries what initialize() could not open.  The
+message is unchanged and said once when it opens and once when it does not.  Nothing
+is opened on the I/O thread: do_io_operation() is untouched.
+
+No audio protocol, timing, property or boot-arg changes.
+
+---
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -271,6 +271,7 @@
+ /* the volume's changes, one at a time, so that the kernel is given them in the order they were made */
+ static pthread_mutex_t volume_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int sink = -1;                   /* /dev/hakios-audio */
++static bool sink_failed_said;           /* its failing to open has been said (it is tried again when the speaker starts) */
+ static Float64 ticks_per_frame;
+ static UInt64 written, refused;         /* frames since the speaker's I/O started */
+ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+@@ -385,6 +386,29 @@
+ 	return 1;
+ }
+ 
++/*
++ * /dev/hakios-audio, opened when it is not open yet: in initialize(), and again when the speaker starts
++ * to play if it was not there then. Said when it opens, and once when it does not (a later start that
++ * tries again and fails has nothing new to say).
++ */
++static void
++sink_open(void)
++{
++	int fd;
++
++	if (sink >= 0) {
++		return;
++	}
++	fd = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
++	if (fd >= 0) {
++		sink = fd;
++		say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, "open");
++	} else if (!sink_failed_said) {
++		sink_failed_said = true;
++		say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, strerror(errno));
++	}
++}
++
+ static OSStatus
+ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
+ {
+@@ -393,8 +417,7 @@
+ 	host = the_host;
+ 	mach_timebase_info(&timebase);
+ 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
+-	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
+-	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
++	sink_open();
+ 	return 0;
+ }
+ 
+@@ -1049,6 +1072,7 @@
+ 	if (first) {
+ 		/* (the speaker's: the actuator has an output too, and starting it is no reason to count the speaker's afresh) */
+ 		if (d->object == OBJECT_SPEAKER) {
++			sink_open();
+ 			say("hakios: audio: playing\n");
+ 		}
+ 		if (d->object == OBJECT_ACTUATOR) {
+@@ -1145,7 +1169,7 @@
+  * tree says the phone's haptics are "closed-loop": see mkidentity.py.) Said the first time, and when
+  * the actuator stops how often and how loud.
+  */
+-static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
++static int haptic = -1;          /* the motor driver; negative: not open (tried again when the actuator starts) */
+ static unsigned haptic_played;   /* I/O cycles with something to feel in them, since the actuator started */
+ static int haptic_peak;
+ static unsigned haptic_bursts;   /* ...and stretches of them between silences: one a feedback (counted, not said, on the I/O thread) */
+@@ -1155,13 +1179,15 @@
+ static void
+ haptic_open(void)
+ {
+-	if (__atomic_load_n(&haptic, __ATOMIC_ACQUIRE) == -1) {
++	if (__atomic_load_n(&haptic, __ATOMIC_ACQUIRE) < 0) {
++		static bool failed_said;        /* the failure is said once: a retry at every start is not news */
+ 		int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
+ 
+ 		__atomic_store_n(&haptic, fd >= 0 ? fd : -2, __ATOMIC_RELEASE);
+ 		if (fd >= 0) {
+ 			say("hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver\n");
+-		} else {
++		} else if (!failed_said) {
++			failed_said = true;
+ 			say("hakios: audio: actuator opened without /dev/hakios-haptic (errno %d): haptics will not be felt\n", errno);
+ 		}
+ 	}
