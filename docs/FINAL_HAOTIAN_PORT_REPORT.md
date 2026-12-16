@@ -1,6 +1,8 @@
 # FINAL_HAOTIAN_PORT_REPORT — 2026-12-16 轮次交付与真机状态
 
-> 本报告是本轮（2026-12-16）在 `haotian/phase1-shell-bringup` 上的实际交付记录。**本轮没有完成任何新的真机测试**（设备在会话开头可见后从 adb 断开；本机 Windows 无 Xcode/iPhoneOS SDK/QEMU，无法重编 XNU）。凡未达真机验收标准的一律未标记为"已完成验收"。
+> 本报告是本轮（2026-12-16）在 `haotian/phase1-shell-bringup` 上的实际交付记录。**本轮没有完成任何新的真机测试**（设备在会话开头可见后从 adb 断开；本机 Windows 无 Xcode/iPhoneOS SDK/QEMU，无法本地重编 XNU）。凡未达真机验收标准的一律未标记为"已完成验收"。
+>
+> **续记（2026-12-16 晚，A-10）**：本轮提交已推送到远端分支（`09088a9`→`ab523bc`→`e078c89`→`7ccd995`）。`check` run `49750434149` 与 `kernel` run **`49750434097`** 均 **success**：真实 macOS CI 完成 72+7 补丁应用、`--static` 门禁、XNU arm64e 构建、loader、OpenDuet/OpenLaunchd/QEMU 冒烟、`build-manifest.json` 生成、`--built` 门禁并上传 artifact `haotian-kernel-7ccd995…`（含 manifest）。已下载该 artifact 并在本地复跑 `--built` 得到 PASS；关键 SHA256 记入 `EVIDENCE_LEDGER.md` A-10。过程中修掉两处门禁误判（`S3910` 仅注释出现→改 `synaptics: `；`OpenDuet.bin` 是扁平 `ARMd` 镜像非 PE）。**仍未做**：真机启动/触碰测试、gpu2-metal heap OOM 修复、触觉链路实证、蓝牙默认参数恢复。
 
 ## 1. 本轮实际完成
 
@@ -30,7 +32,7 @@
 | Wi-Fi | **未实现** | 仅上游 WCN6750 通用代码；haotian WCN7861 需走 PCIe RC/MHI/固件；未起步 |
 | 蓝牙 | **历史验收（H-138..H-141），最新默认镜像存在回归风险** | 验收记录在台账；但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，视频启动也未启用 → H-141 成果不会自动出现，需恢复默认/专项回归 |
 | 基带/SIM/蜂窝 | **未实现** | 无 haotian 证据、无启用日志；只读取证尚未开始 |
-| 构建防漏编/可追溯 | **工具与门禁已就位（静态通过，CI 后置门禁待真实运行）** | 见 §1；同时发现并修复 G-01..G-03/G-07 等缺陷 |
+| 构建防漏编/可追溯 | **工具与门禁已就位并经真实 CI 验证（A-10，run `49750434097` success）** | 见 §1；同时发现并修复 G-01..G-03/G-07 等缺陷；真实产物 `build-manifest.json` 已产出并入库证据（SHA256 见 A-10） |
 | 既有桌面不回归 | **存在已知回归阻塞** | 视频（`6ee9ace` 构建）显示：gpu2-metal heap 128 KiB OOM（122×122 纹理 69,632 B）、SpringBoard 被反复采样（无响应）、mobileactivationd signal 5、控制台覆盖（`fb_console_keep=1`）。均未在本轮修复（不在可控验证范围），列为 Phase A 立即项 |
 | 文档/证据维护 | **已更新** | 新增 A-00..A-09；H-* 编号保留给下一次真机测试（下一个可用 H-147） |
 
@@ -56,5 +58,5 @@
 ## 5. 已知限制 / 未完成事项
 - 未能重编内核或运行 macOS host 单测（无工具链）；`kernel-0073` 与 CI 改动只做了静态/序列检查，**必须由下一次 macOS CI 编译验证**。
 - 未能执行真机启动/刷写（设备在会话中从 adb 消失；且按红线只允许 RAM `fastboot boot`）；所有真机状态来自用户录像与仓库历史证据。
-- 匿名 GitHub API 无法下载 Actions 日志/产物（403），无法对 `6ee9ace` 内核二进制做离线反汇编；`--built` 门禁以合成产物自测通过。
+- 匿名 GitHub API 无法下载 Actions 日志/产物（403）；后续用仓库凭据通过认证 API 读取运行状态/日志与下载 artifact，完成 A-10 的真实产物核对（未在输出中暴露凭据）。
 - `boot.img` 来源/SHA256 仍未自动化入库，需在下轮上机时按 `docs/BUILD_INTEGRITY.md` §6 补记。

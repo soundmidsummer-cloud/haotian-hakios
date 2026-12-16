@@ -65,8 +65,25 @@
 - 新增补丁 `kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（仅日志）。
 - 静态门禁输出：`== build gates (static): PASS ==`。
 
+## 5.1 真实 CI 验证结果（2026-12-16，提交 `09088a9`→`7ccd995`）
+
+| 运行 | Commit | 结果 | 说明 |
+|---|---|---|---|
+| check `49746352925` | `09088a9` | success | Ubuntu 侧 72+7 补丁、`--static`、shellcheck 全通过 |
+| kernel `49746352817` | `09088a9` | failure @ step 14 | 门禁误判 `S3910`（只在 `synaptics.c` 注释里，未编入二进制） |
+| kernel `49747012846` | `ab523bc` | failure @ step 14 | 改用 `synaptics: `；随后暴露 `OpenDuet.bin` 不是 PE（`magic 40000014`，偏移 56 是 `ARMd`，为 `OcDuetLib.build()` 的扁平 arm64 镜像） |
+| kernel `49748674782` | `e078c89` | failure @ step 14 | 给门禁加 `::error` annotation 后精确读到 `FAIL OpenDuet.bin: not a PE/COFF image (magic 40000014)` |
+| **kernel `49750434097`** | **`7ccd995`** | **success** | 全流程 success：补丁、`--static`、XNU arm64e、loader、OpenDuet/OpenLaunchd/QEMU 冒烟、manifest、`--built`、上传 artifact `haotian-kernel-7ccd995…`（`16976053988`，8,446,272 B） |
+| check `49750434149` | `7ccd995` | success | 同上 Linux 侧复核 |
+
+- 下载的 `build-manifest.json`（`sha256: ffe61b19…`）：`head=7ccd99574d35`（clean）、`lock sha256 2f34c0c3…`、79 补丁（kernel 72/opencore 7）、`xnu-arch=arm64e`、`compiler Homebrew clang 23.1.7`、`sdk iPhoneOS 18.5`、`build.ok=true`、`ci_run_id=49750434097`、31 个产物文件 + 20 个 `darwin26-arm64e` 文件全部 SHA256。
+- 关键产物 SHA256：kernel `eec5efd1…`（22,195,168 B）、loader.efi `fa280676…`、OpenDuet.bin `f7c1d1f4…`、launchd `7a98ad7d…`、root.img `2cb30ca0…`、`HakiosAudio 6d6c6e29…`（已含 `kernel-0073` 的 `actuator opened /dev/hakios-haptic: …` 诊断字符串）、`libhakios26.dylib 5c7a707d…`。
+- 本地对下载产物复跑 `verify-build-gates.sh --built <artifact>/` → `PASS`。
+- 另下载核对旧 artifact（6ee9ace，`16952832267`）：13 个内核字面量、`synaptics: `、`HakiosAudio` 插件标记与 plist 均命中。
+
 ## 6. 仍需人工/后续完成
 
-- 触发一次新的 `kernel` 工作流（HEAD 含 0070..0073、pack 脚本、workflow 自身），由真实构建验证 `--built` 门禁与 manifest 生成；并把该 run 的 `build-manifest.json` 摘要记入 `EVIDENCE_LEDGER.md`。
-- 把"上机 boot.img 的 SHA256 + 源码 commit + CI run id"作为硬要求写进 `scripts/boot-now.sh` 输出/台账（当前无自动写入）。
-- 为 `pack-darwin26-boot.sh` 增加"打印 manifest 摘要 + 将 `boot.img` SHA256 写入 `work/darwin26/build-record.json`"（建议，未在本次改动以保持变更面最小）。
+- ~~触发一次新的 `kernel` 工作流验证 `--built` 门禁与 manifest 生成~~ — **已完成（run `49750434097` success）**；该 run 的 manifest 摘要与 SHA256 已记入 `EVIDENCE_LEDGER.md` A-10。
+- 把"上机 boot.img 的 SHA256 + 源码 commit + CI run id"硬性写进 `scripts/boot-now.sh`/打包脚本输出（当前只到 CI 产物层；本地 `pack-darwin26-boot.sh` 仍不落 build record）。
+- `upstream.lock` 仍锁 `f6255b62`；上游 `common` 的 3 个新提交需人工评审后按 D-18 更新并重跑门禁。
+- `boot.img` 来源/SHA256 需在下一轮真机测试时按 A-10 的产物哈希补齐台账。

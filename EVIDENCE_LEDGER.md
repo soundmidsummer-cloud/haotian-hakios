@@ -87,3 +87,21 @@
 | **A-07** | Wi-Fi 审计：`wifi.c` 为 WCN6750/WPSS 通用路径，不适用于 haotian WCN7861 PCIe `0x110e`；列 10 阶段路线 | [`docs/WIFI_BRINGUP.md`](docs/WIFI_BRINGUP.md) |
 | **A-08** | 基带审计：`mpss.c/qmi.c` 等为通用栈，无 haotian 节点/启用记录；只读取证先行，严禁 NV/IMEI/校准写入 | [`docs/MODEM_BRINGUP.md`](docs/MODEM_BRINGUP.md) |
 | **A-09** | 回归矩阵现状：既有成果按"保护项 × 当前判读 × 复核动作"登记；蓝牙 H-141 默认参数回归风险、gpu2-metal heap OOM、SpringBoard 无响应等列为阻塞 | [`docs/REGRESSION_MATRIX.md`](docs/REGRESSION_MATRIX.md) |
+
+### A-10 构建完整性门禁的真实 CI 验证（2026-12-16，run `49750434097`）
+
+- 本仓提交已推送到 `haotian/phase1-shell-bringup`：`09088a9`（审计+门禁+0073）→ `ab523bc`（门禁用 `synaptics: ` 替代仅在注释出现的 `S3910`）→ `e078c89`（失败项输出 `::error` annotation）→ `7ccd995`（`OpenDuet.bin` 是 `OcDuetLib.build()` 的扁平 `ARMd` 镜像，不是 PE）。
+- `check` run `49750434149`（ubuntu-24.04）：success（含 72+7 补丁顺序应用、`verify-build-gates.sh --static`、shellcheck、boards.py、loader.efi、ocvalidate/OpenDuet 构建）。
+- `kernel` run `49750434097`（macos-15，commit `7ccd995`，2026-12-16T08:14:36Z–08:21:22Z）：**全部步骤 success**，包括新增的 `verify-build-gates.sh --static`、manifest 生成、`verify-build-gates.sh --built out-artifacts`、artifact 上传。
+- 产物 artifact `haotian-kernel-7ccd995…`（id `16976053988`，`8,446,272 B`）已下载核对；其中 `build-manifest.json`（`sha256: ffe61b19…`）记录：schema 1、`git.head=7ccd99574d35`（clean）、`upstream.lock` sha256 `2f34c0c3…`、79 个补丁（kernel 72 / opencore 7）、`xnu-arch=arm64e`、compiler Homebrew clang 23.1.7、SDK iPhoneOS 18.5、build.ok=true、CI run id `49750434097`、31 个产物文件与 20 个 `darwin26-arm64e` 文件 SHA256。关键产物 SHA256：
+  - kernel `eec5efd1f6fdaee2616d580b390cd442212a3e0e58ee8382ec9ac39b4026de66`（22,195,168 B）
+  - loader.efi `fa2806767e8ba2855913503a6aaa2052f1e14943b99fc1453352ad63b86afb54`
+  - OpenDuet.bin `f7c1d1f42bb726dffdb22d4817ca46373b702f1df83c41e21e71f6b47a69934a`
+  - launchd `7a98ad7d69e1589c410381dfa1cfb37c7c06a9d403dbf10bd85248fdfbd3ce2f`
+  - root.img `2cb30ca08596cebf45dc544b98f080f400be49ea38094b3fa0ced4fe07b8dc56`
+  - `HakiosAudio` `6d6c6e2987bd77932f86db63826622355b0f4eed5e4449d6c38ed14a924d815e`（含 `kernel-0073` 新增字符串 `actuator opened /dev/hakios-haptic: …` 与 `actuator opened without /dev/hakios-haptic (errno %d): …`）
+  - `libhakios26.dylib` `5c7a707d92971bea0c977b96414cec4b512730f035c437103f548ed17e852caa`
+- 本地对下载产物复跑 `bash scripts/verify-build-gates.sh --built <artifact>/`：`build gates (built): PASS`。
+- 诊断出的两处门禁误判（均已修，被 CI 实跑证明）：① `S3910` 只出现在 `synaptics.c` 注释（非字符串字面量），改为 `synaptics: `；② `OpenDuet.bin` 为扁平 arm64 `ARMd` 镜像（magic `40000014`，偏移 56 `ARMd`），不是 PE。
+- 6ee9ace 的旧 artifact（`16952832267`）也下载核对过：kernel `22,195,168 B` 等 13 个关键日志字符串、`synaptics: `、`HakiosAudio`/plist 均命中，用于确认门禁符号表与真实产物一致。
+- 未下载到 `boot.img`（本地打包产物不在仓内）；本次提供的是 CI 侧 kernel/loader/OpenDuet/launchd/root.img/darwin26-arm64e 的完整哈希链。

@@ -123,3 +123,13 @@
   - 蓝牙：历史验收 H-138..H-141 有效，但 pack 默认 boot-args 无 `bt=2 bt_peri=1` → 默认镜像不启用，存在回归风险（`docs/REGRESSION_MATRIX.md`）。
   - `metal=2`/`AnnibaleGPU`、`ufs_probe=4` 块设备：仍为"已实现待真机复验"。
 - 新增文档：`docs/HAOTIAN_FULL_PORT_AUDIT.md`、`DIAGNOSTIC_VIDEO_ANALYSIS.md`、`HAPTICS_BRINGUP.md`、`BUILD_INTEGRITY.md`、`REGRESSION_MATRIX.md`、`AUDIO_BRINGUP.md`、`ALS_BRINGUP.md`、`BATTERY_CHARGING_BRINGUP.md`、`WIFI_BRINGUP.md`、`MODEM_BRINGUP.md`、`FINAL_HAOTIAN_PORT_REPORT.md`。
+
+---
+
+## 2026-12-16 CI 验证补充（A-10）
+
+- `kernel` run **`49750434097`**（macos-15，`7ccd995`，08:14:36Z–08:21:22Z）**全部步骤 success**：72+7 补丁应用、`--static` 门禁、XNU arm64e 构建、loader、OpenDuet/OpenLaunchd/QEMU `cortex-a710` 冒烟、manifest 生成、`--built` 门禁、artifact 上传（含 `out-artifacts/build-manifest.json`）。
+- `check` run `49750434149` success（Linux 侧补丁、静态门禁、shellcheck、boards.py、loader.efi 验证均通过）。
+- 失败→修正记录：`49746352817`/`49747012846`/`49748674782` 均卡在新增的 `--built` 门禁（`S3910` 仅注释出现；`OpenDuet.bin` 实为扁平 `ARMd` 镜像非 PE），修正后一次通过。
+- 新产物 `haotian-kernel-7ccd995…`（`16976053988`，8,446,272 B）manifest：`kernel=eec5efd1…`、`loader=fa280676…`、`opencore=f7c1d1f4…`、`launchd=7a98ad7d…`、`root=2cb30ca0…`；`HakiosAudio=6d6c6e29…` 已含 `kernel-0073` 诊断字符串；本地对下载产物复跑 `--built` PASS。
+- 下一步（Phase A 仍未完成，需真机）：修 gpu2-metal heap OOM/SpringBoard 卡顿；用新 `HakiosAudio` 日志判定触觉断点；恢复蓝牙默认参数。
