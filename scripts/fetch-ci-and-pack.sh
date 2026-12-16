@@ -208,13 +208,16 @@ with tempfile.TemporaryDirectory() as td:
     if fw_gpu_src.is_dir() and any(fw_gpu_src.iterdir()):
         shutil.copytree(fw_gpu_src, root / "fw-gpu")
         plain_args += ["--plain", "fw-gpu"]
-    if work_fw.is_dir() and any(work_fw.iterdir()):
-        shutil.copytree(work_fw, root / "fw")
+    # board.dts bluetooth { } names no firmware = "fw-bt": bt_uart.c looks in /fw (its default), so
+    # both the local work/fw dump and the staged OC/Firmware/fw-bt set are merged into one root/fw.
+    fw_srcs = [p for p in (work_fw, efi / "OC/Firmware/fw-bt") if p.is_dir() and any(p.iterdir())]
+    if fw_srcs:
+        fw_dst = root / "fw"
+        fw_dst.mkdir(parents=True, exist_ok=True)
+        for src in fw_srcs:
+            shutil.copytree(src, fw_dst, dirs_exist_ok=True)
         plain_args += ["--plain", "fw"]
-    fw_bt_src = efi / "OC/Firmware/fw-bt"
-    if fw_bt_src.is_dir() and any(fw_bt_src.iterdir()):
-        shutil.copytree(fw_bt_src, root / "fw-bt")
-        plain_args += ["--plain", "fw-bt"]
+        print(f"   root/fw   staged from: {', '.join(str(s) for s in fw_srcs)}")
 
     lines = []
     for cur, dirs, files in os.walk(root):
