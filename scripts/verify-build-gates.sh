@@ -19,7 +19,12 @@ esac
 
 fails=0
 ok()   { printf '  ok   %s\n' "$1"; }
-fail() { printf '  FAIL %s\n' "$1" >&2; fails=$((fails + 1)); }
+fail() {
+	printf '  FAIL %s\n' "$1" >&2
+	fails=$((fails + 1))
+	[ "${GITHUB_ACTIONS:-}" = "true" ] && printf '::error title=build-gate::%s\n' "$1"
+	return 0
+}
 skip() { printf '  skip %s\n' "$1"; }
 need_file() { [ -s "$1" ] && ok "$1" || fail "missing or empty: ${1#$ROOT/}"; }
 has() { # has <file> <literal string> <label>
@@ -111,20 +116,22 @@ done
 [ -f "$DIR/gpu_render" ] && ok "gpu_render present" || fail "gpu_render missing"
 
 python3 - "$DIR" <<'PY'
-import pathlib, sys
-d = pathlib.Path(sys.argv[1])
+import os, pathlib, sys
+d = pathlib.Path(sys.argv[1]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
+def err(msg):
+    print(msg); ci and print('::error title=build-gate::' + msg.strip())
 want = {'mach.development.bcm2837': 'macho', 'loader.efi': 'pe', 'OpenDuet.bin': 'pe',
         'launchd': 'macho', 'root.img': 'any', 'pac_check': 'macho', 'gpu_check': 'macho', 'gpu_render': 'macho'}
 bad = 0
 for name, kind in want.items():
     p = d / name
     if not p.is_file() or p.stat().st_size == 0:
-        print(f'  FAIL artifact empty/missing: {name}'); bad += 1; continue
+        err(f'  FAIL artifact empty/missing: {name}'); bad += 1; continue
     head = p.read_bytes()[:4]
     if kind == 'macho' and head not in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf'):
-        print(f'  FAIL {name}: not a 64-bit Mach-O (magic {head.hex()})'); bad += 1
+        err(f'  FAIL {name}: not a 64-bit Mach-O (magic {head.hex()})'); bad += 1
     elif kind == 'pe' and head[:2] != b'MZ':
-        print(f'  FAIL {name}: not a PE/COFF image (magic {head.hex()})'); bad += 1
+        err(f'  FAIL {name}: not a PE/COFF image (magic {head.hex()})'); bad += 1
     else:
         print(f'  ok   {name}: {kind} magic, {p.stat().st_size} bytes')
 sys.exit(1 if bad else 0)
@@ -143,25 +150,27 @@ has "$DIR/darwin26-arm64e/HakiosAudio.plist" 'HakiosAudio' "HakiosAudio.plist na
 
 echo "== 7. manifest matches artifacts on disk =="
 python3 - "$DIR" "$ROOT" <<'PY'
-import hashlib, json, pathlib, subprocess, sys
-d, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+import hashlib, json, os, pathlib, sys
+d, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
+def err(msg):
+    print(msg); ci and print('::error title=build-gate::' + msg.strip())
 m = json.loads((d / 'build-manifest.json').read_text(encoding='utf-8'))
 b = m.get('build') or {}
 if b.get('ok') is not True:
-    print('  FAIL manifest build.ok is not true'); sys.exit(1)
+    err('  FAIL manifest build.ok is not true'); sys.exit(1)
 if not b.get('ci_run_id'):
-    print('  FAIL manifest has no ci_run_id'); sys.exit(1)
+    err('  FAIL manifest has no ci_run_id'); sys.exit(1)
 bad = 0
 for rel, rec in (b.get('artifact_file_sha256') or {}).items():
     p = d / rel
     if not p.is_file():
-        print(f'  FAIL manifest lists missing file {rel}'); bad += 1; continue
+        err(f'  FAIL manifest lists missing file {rel}'); bad += 1; continue
     got = hashlib.sha256(p.read_bytes()).hexdigest()
     if got != rec['sha256']:
-        print(f'  FAIL {rel}: sha256 differs from manifest'); bad += 1
+        err(f'  FAIL {rel}: sha256 differs from manifest'); bad += 1
 for name, rec in (b.get('artifacts') or {}).items():
     if not rec:
-        print(f'  FAIL manifest artifact {name} missing at build time'); bad += 1
+        err(f'  FAIL manifest artifact {name} missing at build time'); bad += 1
 if (d / 'SHA256SUMS').is_file():
     for line in (d / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
         line = line.strip()
@@ -170,7 +179,7 @@ if (d / 'SHA256SUMS').is_file():
         h, _, name = line.partition('  ')
         p = d / name
         if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != h:
-            print(f'  FAIL SHA256SUMS mismatch: {name}'); bad += 1
+            err(f'  FAIL SHA256SUMS mismatch: {name}'); bad += 1
 print('  ok   manifest and SHA256SUMS agree with artifacts' if bad == 0 else f'  FAIL {bad} artifact mismatches')
 sys.exit(1 if bad else 0)
 PY

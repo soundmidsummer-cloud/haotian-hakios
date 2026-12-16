@@ -480,9 +480,11 @@ jobs:
         working-directory: phone
         run: |
           set -euo pipefail
+          trap 'echo "::error title=manifest-step::failed at line $LINENO: $BASH_COMMAND"' ERR
           OUT="$GITHUB_WORKSPACE/out-artifacts"
           XNU_V=$(strings "$OUT/mach.development.bcm2837" | grep -oE 'xnu-12377[0-9.]*' | head -1 || true)
-          COMPILER=$(clang --version | head -1)
+          COMPILER=$(clang --version | sed -n '1p' || true)
+          echo "manifest: xnu=${XNU_V:-12377} arch=$XNU_ARCH compiler=$COMPILER sdk=${SDK_VERSION:-unknown}"
           python3 scripts/build_manifest.py --repo "$PWD" --out "$OUT/build-manifest.json" \
             --xnu-version "${XNU_V:-12377}" --xnu-arch "$XNU_ARCH" \
             --compiler "$COMPILER" --sdk "iPhoneOS ${SDK_VERSION:-unknown}" --config "bcm2837 development" \
