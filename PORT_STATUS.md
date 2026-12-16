@@ -133,3 +133,9 @@
 - 失败→修正记录：`49746352817`/`49747012846`/`49748674782` 均卡在新增的 `--built` 门禁（`S3910` 仅注释出现；`OpenDuet.bin` 实为扁平 `ARMd` 镜像非 PE），修正后一次通过。
 - 新产物 `haotian-kernel-7ccd995…`（`16976053988`，8,446,272 B）manifest：`kernel=eec5efd1…`、`loader=fa280676…`、`opencore=f7c1d1f4…`、`launchd=7a98ad7d…`、`root=2cb30ca0…`；`HakiosAudio=6d6c6e29…` 已含 `kernel-0073` 诊断字符串；本地对下载产物复跑 `--built` PASS。
 - 下一步（Phase A 仍未完成，需真机）：修 gpu2-metal heap OOM/SpringBoard 卡顿；用新 `HakiosAudio` 日志判定触觉断点；恢复蓝牙默认参数。
+
+## 2026-12-16 Round-2（多 Agent 审计/修复，A-11）
+- 7 个并行只读子 Agent + 6 个 worktree 修复分支 + 独立复核（PASS WITH FIXES）；合并后提交 `cd4be9b`，文档修正 `35feedb`。
+- 新增 `kernel-0074`（CS40L26 tap 诊断日志）、`kernel-0075`（Actuator/Speaker fd 重试）；补丁栈 **74 内核 + 7 opencore**。门禁加固；`pack-darwin26-boot.sh` 在 `--fw-dir` 含 5 个 WCN7861 固件时自动 `bt=2 bt_peri=1`（`--bt/--no-bt`）；`fetch-ci-and-pack.sh` 将 `fw-bt` 合并进 `/fw`。
+- CI：`kernel` run **`49760150013`**（`35feedb`）success（74 补丁编译、`--built` 门禁、artifact `16981771782`）；`check` run `49760150048` success。产物 `kernel=14a18722…`、`HakiosAudio=8642700d…`、manifest `1f054ea5…`；内核含 `cs40l26: tap write failed (dur=%u mbox=%u)`。
+- 文档更正：`ALS_BRINGUP.md`/`MODEM_BRINGUP.md` 重写（上游 ALS 链路已存在；mpss.c 为 SM7325 专用）；触觉断点最可能是无事件（控制台遮挡 + gpu2 堆 OOM/SpringBoard 卡顿）。真机验收状态未变。

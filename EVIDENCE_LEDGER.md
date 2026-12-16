@@ -71,7 +71,7 @@
 
 ---
 
-## 2026-12-16 审计 / 视频 / 构建完整性轮次（证据编号 A-00 .. A-10）
+## 2026-12-16 审计 / 视频 / 构建完整性轮次（证据编号 A-00 .. A-11）
 
 > 编号说明：`H-*` 继续保留给真机实测（下一条可用 **H-147**）；本轮没有新的真机测试，新增的是只读审计、视频取证与构建门禁证据，统一使用 `A-*`，避免与历史真机证据混淆。`H-01..H-146` 不作任何改写。
 
@@ -105,3 +105,36 @@
 - 诊断出的两处门禁误判（均已修，被 CI 实跑证明）：① `S3910` 只出现在 `synaptics.c` 注释（非字符串字面量），改为 `synaptics: `；② `OpenDuet.bin` 为扁平 arm64 `ARMd` 镜像（magic `40000014`，偏移 56 `ARMd`），不是 PE。
 - 6ee9ace 的旧 artifact（`16952832267`）也下载核对过：kernel `22,195,168 B` 等 13 个关键日志字符串、`synaptics: `、`HakiosAudio`/plist 均命中，用于确认门禁符号表与真实产物一致。
 - 未下载到 `boot.img`（本地打包产物不在仓内）；本次提供的是 CI 侧 kernel/loader/OpenDuet/launchd/root.img/darwin26-arm64e 的完整哈希链。
+
+### A-11 多智能体并行审计 / Worktree 修复 / 独立复核轮次（2026-12-16）
+
+> 证据类型：多 Agent 审计 + 代码/脚本/文档修改 + 真实 CI 编译验证；**无新增真机测试**。
+
+**执行记录（Harness 原生 subagent，均为独立上下文）**
+- Round-1 只读审计（7 个并行）：`kernel-expert`、`haptics-expert`、`audio-power-expert`、`sensor-expert`、`wireless-expert`、`modem-expert`、`verifier`。
+- Round-2 修复（6 个独立 Git Worktree 分支）：`round2/kernel`（1ae0930）、`round2/haptics`（c2f3f4b）、`round2/audio`（822a9ab）、`round2/sensor`（fe20a83）、`round2/wireless`（c289b36）、`round2/modem`（015974d）；由 Coordinator 合并为 4a4271a、fea5f3b、b8b3969、926a1c7、af1043d、cd4be9b。
+- Round-2 独立复核：`verifier-r2`，结论 **PASS WITH FIXES（仅文档级）**；随后由 `35feedb` 修正计数（74+7）、帧注释/时间（7.0 s）、行号引用、`kernel-0075` 相关表述。复核确认 74 补丁顺序应用、`--static`/`--built` 通过（含故意破坏输入的失败路径）。
+
+**Round-1 关键发现（均已反映到文档/门禁/补丁）**
+- 构建：`kernel-0073` 字面量未被门禁检查；workflow env 的 `KERNEL_SHA/BOOTLOADER_SHA` 与 `upstream.lock` 无联动；`README.md` 进设备包却不在触发路径；`boot.img` 打包/上机仍无 SHA256 指纹（未修，列为后续）。
+- 触觉：最可能"桌面不振动"的原因是**从未产生触觉事件**（屏幕被 `fb_console_keep=1` 控制台覆盖 + SpringBoard 被 gpu2-metal 128 KiB 堆 OOM 卡住），内核/音频链路零 I/O 日志；`cs40_play_tap()` 丢弃 `BUZZ_DUR` 写返回值且无 ack 日志；用户态 `peak>0` 与内核 `peak>64` 门限不一致；`CS40_ACTIVE_US=30ms` 与 HAL 周期待真机核对。
+- 音频/电源：`sound.c`/`speaker.c` 仅 AW88261 且在 haotian 自禁用；缺 `adsp{}/speaker{}/ipc{}/lpass/audio-stream`；HAL 插件已加载/绑定但 Apple 私有 selector（`srnd` 等）未实现且语义未知（不臆造）；`audio_plugin.c` 的 haptic/sink fd 失败曾永久锁存 → 已由 `kernel-0075` 改为重试。
+- 传感器（重大更正）：上游已有完整 ALS→自动亮度链路（`backlight.c` auto/lux + `backlight_core.h` 曲线 + `ssc.c` QMI `ambient_light` + `inject.c` HID ALS + `libhakios-brightness`），haotian 缺的是 ADSP/SSC 板级启用与证据；`ssc.c:672` 源名硬编码 `"stk3a5x"`、`inject.c` 仅认字面 `sensors=1`。`ALS_BRINGUP.md` 已重写。
+- 无线：`pack-darwin26-boot.sh` 默认无 `bt=2 bt_peri=1`（已在固件 5 文件齐全时自动追加，`--bt/--no-bt` 可覆盖）；`fetch-ci-and-pack.sh` 把 `fw-bt` 放 `/fw-bt` 而 `bt_uart.c` 查 `/fw`（已改为合并进 `/fw`）；`wifi.c` 为 WCN6750/WPSS 门控栈，与 WCN7861 PCIe `0x110e` 无关；参考仓有两条 SM8750 方法（dodge loader 侧 MHI+handoff；k90 内核 PCIe+MHI+ath12k）。
+- 基带：`mpss.c` 是 SM7325/redwood 专用且被 `HAKIOS_HAS_MODEM_SM7325` 门禁挡住（haotian 惰性）；RMTFS 会写 `modemst/modemst2/fsc/fsg`（红线）；k90-port 有 SM8750 方法可参考。`MODEM_BRINGUP.md` 已重写。
+
+**Round-2 代码/脚本改动**
+- `patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`：`cs40_play_tap()` 保留 `BUZZ_DUR` 写与 mailbox 结果，任一失败打印 `cs40l26: tap write failed (dur=%u mbox=%u)`（前 8 次），返回值不变。
+- `patches/kernel-0075-audio-actuator-and-sink-retry.patch`：`haptic_open()` 在 fd `<0` 时每次 `start_io` 重试（失败日志仅首次）；新增 `sink_open()` 供 `initialize()` 与 Speaker `start_io` 重开 `/dev/hakios-audio`。
+- `scripts/verify-build-gates.sh`：`KERNEL_SHA/BOOTLOADER_SHA` 对账 `upstream.lock`；补 `README.md`/`tools/**`/`build-gpu2-metal.sh`/`apply-patches.sh` 触发检查；静态查 0073 字面量；`--built` 增查 HakiosAudio 0073 标记、loader `product/audio: acoustic-id`、darwin26 全部文件清单、`darwin26-arm64e/SHA256SUMS` 与 manifest `darwin26_arm64e_sha256` 映射、ARMd 4 KiB 对齐；修复 heredoc python 的 `set -e` 死代码。
+- `scripts/pack-darwin26-boot.sh`：`ENABLE_BT=auto/--bt/--no-bt`；`--fw-dir` 顶层含 5 个 WCN7861 固件时自动追加 `bt=2 bt_peri=1`。`scripts/fetch-ci-and-pack.sh`：`fw-bt` 合并进 `/fw`。
+- 文档：`ALS_BRINGUP.md`、`MODEM_BRINGUP.md`、`WIFI_BRINGUP.md`、`AUDIO_BRINGUP.md`、`BATTERY_CHARGING_BRINGUP.md`、`REGRESSION_MATRIX.md`、`HAPTICS_BRINGUP.md`、`BUILD_INTEGRITY.md`、`FINAL_HAOTIAN_PORT_REPORT.md`、`DIAGNOSTIC_VIDEO_ANALYSIS.md`（01 帧换为 7.0 s 正确帧）及计数修正。
+
+**CI 验证（真实运行）**
+- `check` `49757240372`（cd4be9b）：success（74+7 补丁、静态门禁、shellcheck、boards.py）。
+- `kernel` `49757240216`（cd4be9b）：第 1 次在 step 11 失败于外部 SDK 下载（`build.sh: download failed: macos-sdks/…MacOSX26.5.sdk.tar.xz`），非代码问题；rerun 因 macOS runner 容量不足被取消（"job was not acquired by Runner"）。
+- `kernel` **`49760150013`**（最终提交 `35feedb`，2026-12-16T09:16:39Z–09:24:59Z）：**全部 success**——74 补丁编译（含 0074/0075）、loader、QEMU 冒烟、manifest、更新后的 `--built` 门禁、artifact 上传。`check` `49760150048` success。
+- Artifact `haotian-kernel-35feedb…`（id `16981771782`，`8,446,628 B`）已下载核对；`build-manifest.json` sha256 `1f054ea55831fe8d…`：`head=35feedb2e5ee`（clean）、81 补丁（kernel 74 / opencore 7）、arm64e、`build.ok=true`、run `49760150013`；`kernel=14a187227caf94b4…`（22,195,240 B）、`loader=fa280676…`、`opencore=f7c1d1f4…`、`launchd=7a98ad7d…`、`root=2cb30ca0…`、`HakiosAudio=8642700dc5c3ca84…`（88,208 B）。内核二进制含 `cs40l26: tap write failed (dur=%u mbox=%u)`（0074），`HakiosAudio` 含 `actuator opened /dev/hakios-haptic`（0073）。本地 `verify-build-gates.sh --built work/tmp/art3/x` → **PASS**。
+
+**仍未完成（不在本轮可验证范围）**
+- 真机测试/验收（设备未连接）：触觉级别 C、自动亮度、音频、电池/充电、Wi-Fi、基带均无新真机证据；`gpu2-metal` 堆 OOM / SpringBoard 卡顿未修；`haptic_check` 工具未实现；`boot.img` SHA256 未在打包时落盘；基带只读门禁建议未实现。

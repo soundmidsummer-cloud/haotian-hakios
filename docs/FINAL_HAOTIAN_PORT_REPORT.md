@@ -12,9 +12,9 @@
 | 五份核心清单（A 已实现 / B 已编译未验 / C 真机验证 / D 失败回归未实现 / E 编译打包链） | `docs/HAOTIAN_FULL_PORT_AUDIT.md` §6 | 代码+证据逐条标注 |
 | 最新上机视频全量分析（完整下载 627,570,636 B、199.8 s、抽帧+音轨 FFT、8 张截图入库） | `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` + `docs/assets/video-2026-12-16/` | A-01 |
 | 震动全链路定位（10 层逐层证据、三种测试区分、下一步判定树） | `docs/HAPTICS_BRINGUP.md` | A-02 |
-| 震动诊断补丁（HAL 插件打开 `/dev/hakios-haptic` 时打印成功/errno；tap `BUZZ_DUR`/mailbox 失败日志） | `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`、`patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch` | 0073 已随 CI artifact `7ccd995` 编译（A-10）；0074 仅顺序验证，待下一轮 CI |
+| 震动诊断补丁（HAL 插件打开 `/dev/hakios-haptic` 时打印成功/errno；tap `BUZZ_DUR`/mailbox 失败日志） | `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`、`patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch` | 0073 已随 CI artifact `7ccd995` 编译（A-10）；0074/0075 已随 `35feedb` 编译（A-11，内核含 `cs40l26: tap write failed`） |
 | 补丁重号修复（`kernel-0071` 重号 → 后者改为 `0072`） | `patches/kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch` | `apply-patches.sh --check` 全绿 |
-| 音频 fd 重试（用户态 HAL） | `patches/kernel-0075-audio-actuator-and-sink-retry.patch` | 74 补丁顺序应用通过；CI 编译结果见 A-11 |
+| 音频 fd 重试（用户态 HAL） | `patches/kernel-0075-audio-actuator-and-sink-retry.patch` | 已随 CI run `49760150013`（`35feedb`）与 74 补丁一起编译通过（A-11） |
 | `build-manifest.json` 生成器 + 包装脚本 | `scripts/build_manifest.py`, `scripts/build-manifest.sh` | 本机生成成功；`--check`/`--numbering` 可用 |
 | 构建完整性门禁（静态 + 构建后） | `scripts/verify-build-gates.sh` | `--static` PASS；`--built` 已对真实 artifact 复跑 PASS（A-10） |
 | CI 修正：kernel 触发路径补齐、静态/后置门禁接入、manifest 生成+上传 | `.github/workflows/kernel-macos.yml`, `.github/workflows/check.yml` | 语法人工核对；`--static` 检查 workflow 必需字样通过 |
@@ -61,3 +61,11 @@
 - 未能执行真机启动/刷写（设备在会话中从 adb 消失；且按红线只允许 RAM `fastboot boot`）；所有真机状态来自用户录像与仓库历史证据。
 - 匿名 GitHub API 无法下载 Actions 日志/产物（403）；后续用仓库凭据通过认证 API 读取运行状态/日志与下载 artifact，完成 A-10 的真实产物核对（未在输出中暴露凭据）。
 - `boot.img` 来源/SHA256 仍未自动化入库，需在下轮上机时按 `docs/BUILD_INTEGRITY.md` §6 补记。
+
+## 6. Round-2：多智能体并行审计与修复（2026-12-16，A-11）
+
+- **执行方式**：Harness 原生子 Agent——Round-1 并行 7 个只读审计（kernel / haptics / audio-power / sensor / wireless / modem / verifier）；Round-2 在 6 个独立 git worktree（`round2/{kernel,haptics,audio,sensor,wireless,modem}`）并行修复，Coordinator 合并，`verifier-r2` 独立复核（结论 PASS WITH FIXES，仅文档级，已在 `35feedb` 修正）。
+- **代码/脚本修复**：`kernel-0074`（CS40L26 tap `BUZZ_DUR`/mailbox 失败诊断日志）；`kernel-0075`（Actuator/Speaker 设备 fd 失败后在 `start_io` 重试，I/O 线程不打开设备）；`verify-build-gates.sh` 加固（workflow SHA 对账、0073 字面量、darwin26 SHA256SUMS/映射、loader acoustic-id、ARMd 4 KiB 对齐、失败路径 annotation）；`pack-darwin26-boot.sh` 在 `--fw-dir` 含 5 个 BT 固件时自动追加 `bt=2 bt_peri=1`（`--bt/--no-bt` 可覆盖）；`fetch-ci-and-pack.sh` 将 `fw-bt` 合并进 `/fw`。
+- **文档更正**：`ALS_BRINGUP.md` 重写（上游已有 ALS→自动亮度链路；haotian 缺 ADSP/SSC 启用与证据）；`MODEM_BRINGUP.md` 重写（`mpss.c` 为 SM7325 专用且被门禁挡住；RMTFS 写回红线；k90 SM8750 方法）；`WIFI_BRINGUP.md`/`AUDIO_BRINGUP.md`/`BATTERY_CHARGING_BRINGUP.md`/`REGRESSION_MATRIX.md`/`HAPTICS_BRINGUP.md` 修正；诊断视频 01 帧替换为真实 7.0 s 帧；补丁计数统一为 74+7。
+- **真实 CI 验证**：`kernel` run `49760150013`（commit `35feedb`，74 补丁）**success**；`check` run `49760150048` success；artifact `16981771782`（`kernel=14a18722…`、`HakiosAudio=8642700d…`、manifest `1f054ea5…`）本地 `--built` PASS。第一次尝试失败于外部 SDK 下载（非代码），重跑曾因 macOS runner 容量被取消，最终一次通过。
+- **仍未做**：任何真机测试；gpu2-metal 堆 OOM/SpringBoard 卡顿修复；`haptic_check` 工具；`boot.img` SHA256 落盘；基带只读门禁建议。

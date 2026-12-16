@@ -41,7 +41,7 @@
    - `kernel-0073` 已在 CI 真实编译并进入 artifact（run `49750434097`，commit `7ccd995`，`HakiosAudio` sha256 `6d6c6e29…` 含 `actuator opened /dev/hakios-haptic`，见 A-10）。
 2. **诊断补丁 `patches/kernel-0074-haptics-cs40l26-tap-write-diagnostics.patch`**（仅日志，不改行为）：
    - `cs40_play_tap()` 不再丢弃 `BUZZ_DUR=8` 写的返回值，并与 `cs40_mbox_send()` 的结果一并保留；任一失败时打印 `cs40l26: tap write failed (dur=%u mbox=%u)`（静态计数器限定最多前 8 次）。返回值仍严格等于原来的 mailbox 结果；状态机、门限、时序均不变；成功 tap 的 ack 未加（避免新增 I/O 读取）。
-   - 本补丁尚未经 CI 编译（仅本地对已含 `kernel-0073` 的源码树 `git apply --check`、`patch --dry-run` 及临时 git 仓库 `git apply --cached` 验证通过）。
+   - **已由 CI 真实编译**：run `49760150013`（commit `35feedb`，74 补丁）success，内核二进制含 `cs40l26: tap write failed (dur=%u mbox=%u)`（A-11）；尚无真机运行证据。
 3. **构建门禁**（`scripts/verify-build-gates.sh`）：静态确认 `0001-build.patch` 含 `cs35l43.c`、`BoardHaptics.cpp`；源码含 `HakiosHapticsReady();` 调用与各日志点；`pack-darwin26-boot.sh` 默认 `ENABLE_HAPTICS=1` + `cs35l43=5`；构建后 `--built` 确认内核二进制含 `cs40l26: LIVE Darwin haptics active`、`AHSFirmwareReadyNotifier registered`、`/dev/hakios-haptic opened by userland`、`HakiosHaptics`。
 4. **文档/证据**：A-01/A-02 已入 `EVIDENCE_LEDGER.md`。
 

@@ -76,10 +76,14 @@
 | kernel `49748674782` | `e078c89` | failure @ step 14 | 给门禁加 `::error` annotation 后精确读到 `FAIL OpenDuet.bin: not a PE/COFF image (magic 40000014)` |
 | **kernel `49750434097`** | **`7ccd995`** | **success** | 全流程 success：补丁、`--static`、XNU arm64e、loader、OpenDuet/OpenLaunchd/QEMU 冒烟、manifest、`--built`、上传 artifact `haotian-kernel-7ccd995…`（`16976053988`，8,446,272 B） |
 | check `49750434149` | `7ccd995` | success | 同上 Linux 侧复核 |
+| check `49757240372` / `49760150048` | `cd4be9b` / `35feedb` | success | Round-2 后：74+7 补丁、新静态门禁（workflow SHA 对账、0073 字面量等）、shellcheck 全过 |
+| kernel `49757240216` | `cd4be9b` | failure（外部原因） | step 11 失败于 `build.sh: download failed: … MacOSX26.5.sdk.tar.xz`（与补丁无关）；rerun 因 macOS runner 容量被取消 |
+| **kernel `49760150013`** | **`35feedb`** | **success** | **74 补丁（含 0074/0075）编译通过**、loader、QEMU 冒烟、manifest、更新后的 `--built` 门禁（darwin26 SHA256SUMS/映射、0073 标记、loader acoustic-id 等）、上传 artifact `haotian-kernel-35feedb…`（`16981771782`，8,446,628 B） |
 
 - 下载的 `build-manifest.json`（`sha256: ffe61b19…`）：`head=7ccd99574d35`（clean）、`lock sha256 2f34c0c3…`、79 补丁（kernel 72/opencore 7）、`xnu-arch=arm64e`、`compiler Homebrew clang 23.1.7`、`sdk iPhoneOS 18.5`、`build.ok=true`、`ci_run_id=49750434097`、31 个产物文件 + 20 个 `darwin26-arm64e` 文件全部 SHA256。
 - 关键产物 SHA256：kernel `eec5efd1…`（22,195,168 B）、loader.efi `fa280676…`、OpenDuet.bin `f7c1d1f4…`、launchd `7a98ad7d…`、root.img `2cb30ca0…`、`HakiosAudio 6d6c6e29…`（已含 `kernel-0073` 的 `actuator opened /dev/hakios-haptic: …` 诊断字符串）、`libhakios26.dylib 5c7a707d…`。
 - 本地对下载产物复跑 `verify-build-gates.sh --built <artifact>/` → `PASS`。
+- **35feedb 产物（A-11）**：`build-manifest.json` sha256 `1f054ea5…`，head `35feedb2e5ee`（clean）、81 补丁（74+7）、`kernel=14a187227caf94b4…`（22,195,240 B，含 0074 字符串 `cs40l26: tap write failed (dur=%u mbox=%u)`）、`HakiosAudio=8642700dc5c3ca84…`（88,208 B，含 0073 字符串）、loader/opencore/launchd/root 哈希同前；本地 `--built work/tmp/art3/x` PASS。更新后的门禁脚本已真实运行于 macOS runner 并随产物上传 manifest。
 - 另下载核对旧 artifact（6ee9ace，`16952832267`）：13 个内核字面量、`synaptics: `、`HakiosAudio` 插件标记与 plist 均命中。
 
 ## 6. 仍需人工/后续完成
