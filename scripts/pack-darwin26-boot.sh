@@ -85,6 +85,13 @@ Options:
   --dpu-scale MODE       SM8750 DPU 12.0 QSEED3LITE hardware scaling + 3-buffer ring: 0=off, 1=on
                          (default: 1 when --dpu-flip 1)
   --no-haptics           Disable CS40L26A live Darwin haptics (cs35l43=5)
+  --bt                   Force WCN7861 Bluetooth on: appends "bt=2 bt_peri=1" unless
+                         --extra-args already sets bt=. Warns (but still appends) when the
+                         5 WCN7861 firmware files are not found in --fw-dir.
+  --no-bt                Disable automatic Bluetooth boot-args (no bt=2 bt_peri=1)
+                         (default: auto -- append "bt=2 bt_peri=1" only when --fw-dir
+                         contains brhperifw20.tlv, brhperinv20.bin, tmel_peach_20.elf,
+                         brhbtfw20.tlv and brhbtnv20.bin at its top level)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
@@ -105,6 +112,9 @@ METAL_CLIENTS=""
 DPU_FLIP=""
 DPU_SCALE=""
 ENABLE_HAPTICS=1
+ENABLE_BT=auto
+# WCN7861 (FastConnect 7900 / Peach v2) Bluetooth firmware staged into /fw: bt_uart.c loads all five at bt=2 bt_peri=1
+BT_FW_FILES=(brhperifw20.tlv brhperinv20.bin tmel_peach_20.elf brhbtfw20.tlv brhbtnv20.bin)
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -133,6 +143,8 @@ while [ $# -gt 0 ]; do
 		--dpu-flip) need_val "$1" $#; DPU_FLIP="$2"; shift 2 ;;
 		--dpu-scale) need_val "$1" $#; DPU_SCALE="$2"; shift 2 ;;
 		--no-haptics) ENABLE_HAPTICS=0; shift ;;
+		--bt) ENABLE_BT=1; shift ;;
+		--no-bt) ENABLE_BT=0; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -781,6 +793,43 @@ if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" cs35l43="*) ;;
 		*) CMDLINE="$CMDLINE cs35l43=5" ;;
+	esac
+fi
+# WCN7861 Bluetooth (H-141: verified with explicit bt=2 bt_peri=1). Auto mode only enables it when
+# the 5 firmware files are staged at the top level of FW_DIR (they are copied to /fw, where bt_uart.c looks).
+if [ "$ENABLE_BT" != "0" ]; then
+	case " $EXTRA_ARGS " in
+		*" bt="*)
+			echo "   bt        boot-arg bt= already set in --extra-args; leaving Bluetooth args untouched"
+			;;
+		*)
+			BT_FW_OK=0
+			BT_FW_NOTE=""
+			if [ -z "$FW_DIR" ] || [ ! -d "$FW_DIR" ]; then
+				BT_FW_NOTE="no --fw-dir (and none auto-detected), so the WCN7861 firmware is not staged in /fw"
+			else
+				BT_FW_MISSING=""
+				for _btfw in "${BT_FW_FILES[@]}"; do
+					if [ ! -f "$FW_DIR/$_btfw" ]; then
+						BT_FW_MISSING="${BT_FW_MISSING:+$BT_FW_MISSING }$_btfw"
+					fi
+				done
+				if [ -z "$BT_FW_MISSING" ]; then
+					BT_FW_OK=1
+				else
+					BT_FW_NOTE="missing in $FW_DIR: $BT_FW_MISSING"
+				fi
+			fi
+			if [ "$BT_FW_OK" -eq 1 ]; then
+				CMDLINE="$CMDLINE bt=2 bt_peri=1"
+				echo "   bt        enabled bt=2 bt_peri=1 (all 5 WCN7861 firmware files present in $FW_DIR)"
+			elif [ "$ENABLE_BT" = "1" ]; then
+				CMDLINE="$CMDLINE bt=2 bt_peri=1"
+				echo "pack-darwin26-boot.sh: WARNING: --bt forces bt=2 bt_peri=1, but $BT_FW_NOTE; the PERI/TME-L/HCI firmware download will fail (bt_uart.c logs 'PERI fw /fw/... missing')" >&2
+			else
+				echo "   bt        auto: bt=2 bt_peri=1 not added ($BT_FW_NOTE)"
+			fi
+			;;
 	esac
 fi
 if [ -n "$EXTRA_ARGS" ]; then
