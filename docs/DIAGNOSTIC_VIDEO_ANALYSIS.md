@@ -14,9 +14,9 @@
 | 屏幕日志墙钟 | `2026-12-16 01:48:13` UTC 起的 `launchd` 启动 | 视频录制于 2026-12-16 09:48 CST 之后 |
 | CI 构建 | 该时刻前最后一次成功 kernel 构建：run `49694649749`（commit `6ee9ace`，`01:39:29–01:47:30Z`） | **视频对应 `6ee9ace` 的 kernel 构建产物** |
 | 分支当前 HEAD | `2990efb`（09:39 CST 推送，仅改 `scripts/pack-darwin26-boot.sh` 两行 inject.conf） | HEAD 未重新触发 kernel 工作流（见 `docs/BUILD_INTEGRITY.md` G-01） |
-| 打包 | 视频 boot-args 含 `fb_console_keep=1` | 非仓库默认值（`kernel-0061` 的诊断可选项）；由录制者打包时附加，**不是** `pack-darwin26-boot.sh` 默认行为 |
+| 打包 | 视频 boot-args 含 `fb_console_keep=1` | 非仓库默认值（`kernel-0061` 的诊断可选项）；由录制者经 `--extra-args` 附加，**不是** `pack-darwin26-boot.sh` 默认行为；视频 boot-args 中它位于脚本自动追加的 `cs35l43=5` 之后（最后一个参数），与脚本把 `EXTRA_ARGS` 追加在末尾的顺序一致 |
 
-> 结论：这是当前分支最新 kernel 构建跑在真机上的 log 录屏，但 boot-args 打开了 `fb_console_keep=1`，整个 199.8 s 期间屏幕被内核文本控制台占满——**视频里看不到任何 iOS 桌面画面、图标、壁纸、锁屏、设置界面**，也不能观察手指触控或马达/扬声器的物理动作。用户所述"已进入 iOS 桌面"在本视频中只能由后台进程日志（SpringBoard/backboardd 存活）间接支持，不能由画面直接证实。
+> 结论：这是当前分支最新 kernel 构建跑在真机上的 log 录屏，但 boot-args 打开了 `fb_console_keep=1`（经 `--extra-args` 附加，非脚本默认），`show()` 因此跳过所有用户态帧的绘制与翻转（`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md` §1.2），整个 199.8 s 面板只扫描内核文本控制台写入的启动帧缓冲——**视频里看不到任何 iOS 桌面画面、图标、壁纸、锁屏、设置界面**，也不能观察手指触控或马达/扬声器的物理动作。用户所述"已进入 iOS 桌面"在本视频中只能由后台进程日志（SpringBoard/backboardd 存活、swap 持续被 `show()` 接收并完成 GPU 栅栏）间接支持，不能由画面直接证实。
 
 ## 1. 时间线总览
 
@@ -31,9 +31,9 @@
 | `T+00:13–00:18` | `launchd` 启动；`FIPSPOST_USER` keybag 检查：`/private/var/keybags/systembag.kb` 不存在等"data volume not initialized"类提示；`load_init_program: attempting to load /usr/appleinternal/sbin/launchd.development / /sbin/launchd`；`=== init: process 1, started as /sbin/launchd ===` | launchd/init、数据卷 | 用户态正常接手；keybag 缺失属新数据卷首次启动的正常输出 |
 | `T+00:20–00:30` | launchd 拉起系统服务；`thermal: hottest sensor 74.9 → 93.8 → 70.7 °C`；`scmi-perf: fast channel` 写入；`xpcroleaccountd`、`dirs_cleaner`、`tzinit`、`finish-restore`、`launchd_cache_loader`、`mobileassetd`… | thermal/scmi_perf/launchd | 启动后短时高温（最高约 93.8 °C）随后回落；SCMI 调频生效 |
 | `T+00:45–00:56` | `mobileactivation[85]/[89] signal 5 pc …`、`posterboard: failed to delete identity: 5`、`SpringBoard: watching its poster setup (all three steps)`；`hakios: audio: asked of object 7 (Actuator)/5 (Hawking)/9 (Codec) what it does not have: 'srnd' (0x73726e64)`（多次）；`gpu2-metal(backboardd 39): surface taken in: 1 1206x2622 pf 80`、`HakiosGPU: surface 1 for pid 39 (1266x2622 'BGRA')` | mobileactivationd、PosterBoard、HakiosAudio 插件、GPU | ① mobileactivationd 收到 SIGTRAP(signal 5) 崩溃——对应 `d5c95ff` 已移除 `libhakios-mad.dylib` 注入的旧问题（说明视频所用包仍带该注入或等效旧打包）；② 音频 HAL 插件对象存在但被问及 `srnd` 等属性时答复"没有"；③ backboardd 的 Metal 表面已建立（截图 `03_...`、`05_...`） |
-| `T+00:56–01:10` | `SBSUIWallpaperService`/`wallpaper missing`/`poster setup` 反复；`gpu2-metal(SpringBoard 30): native-metal: heap texture refused: heap texture: 122x122 pf 80 usage 5 mips 1 (size 69632 alignment 4096) in a heap of 131072, 69632 used, 131072 allocated, 61440 available … OutOfMemory(Heap)` 连续出现 | SpringBoard、gpu2-metal（AnnibaleMetal/Turnip 路径） | **可复现的确定性缺陷**：gpu2-metal 把 SpringBoard 的 122×122 纹理（69,632 B）放进仅 131,072 B 的堆，已用 69,632 B、剩 61,440 B，必然 OOM；UI 纹理申请被拒（截图 `04_...`） |
-| `T+01:10–01:45` | SpringBoard 线程被反复采样：`hakios26: sample SpringBoard t… fr lldbdispatch.dylib`、`libsystem_pthread`、`dispatch`、随后 `lilvulkan_freedreno.dylib`、`HakiosMetal` 帧；`pandora-metal wrapped: N cleanings, 0 MiB in …`；`HakiosGPU: 119 submissions in 5016 ms: 2036 command buffers …`；`gpu2-metal(backboardd 39): surface probe: 109–116 frames (0 failed)`；`thermal 75–84 °C` | SpringBoard 卡顿/挂起检测、backboardd、HakiosGPU、gpu2-metal | SpringBoard 主线程被判定长时间不响应（触发线程采样）；渲染在跑但画面帧很少、UI 逻辑卡在等待/轮询 |
-| `T+01:45–01:59.8` | 持续采样 `SpringBoard t0…t9`（帧落在 `lilvulkan_freedreno`/`HakiosMetal`）；`gpu2-metal(backboardd 39): surface probe: 113–120 frames (0 failed)`；`HakiosGPU: 6–292 submissions …`；无 panic，无看门狗复位 | 同上 | 系统未崩溃，但 SpringBoard 未进入可用交互状态，直到录屏结束 |
+| `T+00:56–01:10` | `SBSUIWallpaperService`/`wallpaper missing`/`poster setup` 反复；`gpu2-metal(SpringBoard 30): heap texture refused: 122x122 pf 80 usage 5 mips 1 (size 69632 align 4096) in a heap of 131072, 69632 used, 131072 allocated, 61440 available at its alignment; type 0, at any offset: heap texture: OutOfMemory(Heap)` 连续出现 | SpringBoard、gpu2-metal（AnnibaleMetal/Turnip 路径） | **确定性放不下（客户端自选的 131,072 B 堆）**：该堆 = 2×65,536，已放一块 69,632 B 纹理、剩 61,440 B，第二块放不下；查询与分配同为 69,632 B @ 4,096（非硬编码 128 KiB、非内核 BoardGPU 限制）；dada 前端在拒绝日志之后兜底为独立纹理，是否成功未记录；详见 `docs/GPU_HEAP_BRINGUP.md`（截图 `04_...`） |
+| `T+01:10–01:45` | SpringBoard 线程被反复采样：`hakios26: sample SpringBoard t… fr lldbdispatch.dylib`、`libsystem_pthread`、`dispatch`、随后 `lilvulkan_freedreno.dylib`、`HakiosMetal` 帧；`pandora-metal wrapped: N cleanings, 0 MiB in …`；`HakiosGPU: 119 submissions in 5016 ms: 2036 command buffers …`；`gpu2-metal(backboardd 39): surface probe: 109–116 frames (0 failed)`；`thermal 75–84 °C` | SpringBoard 卡顿/挂起检测、backboardd、HakiosGPU、gpu2-metal | SpringBoard 主线程被判定长时间不响应（触发线程采样）；但 swap 提交持续且均通过 GPU 完成检查（帧上可读 180 s `swap 4001 (#4000)`、195 s `swap 4901 (#4900)`，约 47–60 次/s）；`fb_console_keep=1` 使这些帧未被呈现到面板；UI 逻辑卡在等待/轮询为推断 |
+| `T+01:45–01:59.8` | 持续采样 `SpringBoard t0…t9`（帧落在 `lilvulkan_freedreno`/`HakiosMetal`）；`gpu2-metal(backboardd 39): surface probe: 113–120 frames (0 failed)`；`HakiosGPU: 6–292 submissions …`；无 panic，无看门狗复位 | 同上 | 系统未崩溃；SpringBoard 主线程持续被采样（判定不响应）；是否进入可交互状态未验证（本次无触控操作，且画面被 `fb_console_keep=1` 抑制呈现） |
 
 ## 2. 视频中读到的 boot-args（`T+00:13`，逐字识别，左端被屏幕裁剪）
 
@@ -48,19 +48,19 @@
 要点：
 - `metal=1`（不是 `metal=2`）：HakiosGPU/HakiosMetal 路径；同一镜像里 `gpu2-metal`（AnnibaleMetal/Turnip）也在被 SpringBoard/backboardd 使用，两条 Metal 栈同时在线（与代码 `BoardGPU.cpp`/`gpu2-metal` 逻辑需对照）。
 - `cs35l43=5` **确实在 boot-args 里**，且内核日志证实已进入 `LIVE Darwin haptics active`——所以"震动不工作"**不是内核没有启动 CS40L26A 服务**。
-- `fb_console_keep=1` 是录制时附加的诊断参数，导致文本控制台覆盖全部图形输出。
+- `fb_console_keep=1` 是录制时经 `--extra-args` 附加的诊断参数（不是脚本默认；`keep=1` 时 `show()` 仍接收并统计每个 swap、等 GPU 栅栏完成，但跳过全部绘制/拷贝/翻转，`MiniIOMobileFramebuffer.cpp:2579-2590`，屏上仍是内核控制台——不是"文本盖在 SpringBoard 画面上"）。
 
 ## 3. 逐项诊断结论（对应用户 12 问）
 
 | # | 检查项 | 视频可见事实 | 结论/边界 |
 |---|---|---|---|
-| 1 | iOS 桌面真实运行状态 | 画面始终为文本控制台；日志里 SpringBoard(pid 30) 心跳/采样、backboardd(pid 39) 表面探测持续存在 | 后台 SpringBoard/backboardd 存活；**画面无法证实桌面已显示**；且 SpringBoard 被判定长时间无响应（反复线程采样） |
+| 1 | iOS 桌面真实运行状态 | 画面始终为文本控制台；日志里 SpringBoard(pid 30) 心跳/采样、backboardd(pid 39) 表面探测持续存在 | 后台 SpringBoard/backboardd 存活，swap 持续被内核接收并完成 GPU 栅栏（180 s `swap 4001 (#4000)`、195 s `swap 4901 (#4900)`），但被 `fb_console_keep=1` 抑制呈现；**画面无法证实桌面已显示**；且 SpringBoard 主线程被判定长时间无响应（反复线程采样） |
 | 2 | 桌面应用启动 | 45–55 s 可见 `mobileactivationd` `signal 5` 崩溃、PosterBoard 身份删除失败；未见解锁/桌面完成日志 | 桌面 UI 启动链**存在故障**（至少录制此包如此） |
 | 3 | 设置/电话以外系统功能 | 日志中仅见服务拉起（launchd、audio 插件、Bluetooth 相关库文件）；未见设置/电话界面 | 无法从视频确认除日志外的功能可用性 |
 | 4 | 触控 | `touchscreen=1` 已传入，`/dev/rwtouch` 等节点在 `/dev` 列表中；视频里无人触碰屏幕 | 驱动侧参数存在，不等于触控功能通过；**本次视频不能验证触控** |
-| 5 | 显示与图形渲染 | DSI `0x20090000 ctrl 0x1f5 on`、`backlight: dcs` 成功；backboardd/SpringBoard 的 surface/graphics 日志持续 | 显示控制器与背光在工作；UI 渲染存在 gpu2-metal 堆 OOM 与 SpringBoard 卡顿 |
+| 5 | 显示与图形渲染 | DSI `0x20090000 ctrl 0x1f5 on`、`backlight: dcs` 成功；backboardd/SpringBoard 的 surface/graphics 日志持续 | 显示控制器与背光在工作；用户态 swap 持续到达 `show()`、backboardd surface probe 0 failed 持续出现，但 `fb_console_keep=1` 下未被呈现，画面正确性无法判断；SpringBoard 侧有 gpu2-metal 堆拒绝日志（见 `docs/GPU_HEAP_BRINGUP.md`）与线程采样 |
 | 6 | 亮度调节 | 仅见背光驱动初始 `15..16383` 成功日志；未见任何亮度变更/自动亮度日志 | 初始背光正常；**无自动亮度/传感器 lux 证据** |
-| 7 | 震动测试及表现 | 内核 7 s 打出 `cs40l26: LIVE Darwin haptics active` + `AHSFirmwareReadyNotifier registered`；`/dev/hakios-haptic` 存在；**全程未见** `cs40l26: /dev/hakios-haptic opened by userland`、`cs40l26: tap N`、`vibration N`、`hakios: audio: the actuator plays:` 任一后续日志；音轨也无 130 Hz 蜂鸣特征（见 §4） | 内核侧已就绪；**从用户态到马达的这一段在本次录屏中没有任何一次事件**。没有证据说明驱动坏了，证据指向"iOS/音频 HAL 没有向 Actuator 写波形"或"没有触发触觉事件"（界面被日志覆盖也不可交互） |
+| 7 | 震动测试及表现 | 内核 7 s 打出 `cs40l26: LIVE Darwin haptics active` + `AHSFirmwareReadyNotifier registered`；`/dev/hakios-haptic` 存在；**全程未见** `cs40l26: /dev/hakios-haptic opened by userland`、`cs40l26: tap N`、`vibration N`、`hakios: audio: the actuator plays:` 任一后续日志；音轨也无 130 Hz 蜂鸣特征（见 §4） | 内核侧已就绪；**从用户态到马达的这一段在本次录屏中没有任何一次事件**。没有证据说明驱动坏了，证据指向"iOS/音频 HAL 没有向 Actuator 写波形"或"没有触发触觉事件"（屏上只有内核控制台不阻断触控事件本身，但本次无人操作、SpringBoard 被采样，交互性未证） |
 | 8 | 外放音频 | `Actuator`/`Hawking`/`Codec`/`Speaker` HAL 对象被系统询问属性（`srnd`、`aerE`、`cfsz`、`ds0r`、`evAd`、`evAS`、`dsHS`、`dsDr` 等均答"没有"）；未见 `hakios: audio: the actuator plays:` 或扬声器输出帧计数；音轨仅有环境噪声与突发拍击(见 §4) | HAL 插件已加载并被 VirtualAudio 查询，但**没有音频/触觉 I/O 的实证**；双 CS35L43 出声链路仍未打通 |
 | 9 | 蓝牙/Wi-Fi 界面及状态 | 未见 Wi-Fi/BT 状态日志；boot-args 无 `bt=`（也未禁用），无 `wifi_step=` | 本次启动未启用蓝牙固件加载参数（H-141 的 `bt=2 bt_peri=1` 未传），不能据此判断蓝牙回归；Wi-Fi 无实现、无日志 |
 | 10 | 电池信息与充电状态 | 未见 `battery:`/`charger:`/`IOPMPowerSource`/`adsp=`/`battmgr=` 相关日志，boot-args 无 `adsp=1`/`battmgr`/`battery` 参数 | 本镜像**未启用**电池/充电链路；iOS 电池显示与充电未验收 |
@@ -76,7 +76,7 @@
 
 ## 5. 可执行修复线索（按优先级）
 
-1. **gpu2-metal 堆 OOM（确定性 bug）**：`BoardGPU.cpp`/AnnibaleMetal 侧堆分配上限 128 KiB，SpringBoard 需要 122×122 纹理（69,632 B）时与已用 69,632 B 冲突。应改为按需增长或提高堆上限/复用槽位，并加一条"堆不足时丢弃最旧纹理"策略；这是 Phase A 修复桌面可用性的第一候选。
+1. **gpu2-metal 堆拒绝（A-12 已更正根因，见 `docs/GPU_HEAP_BRINGUP.md`）**：131,072 B 是客户端（CoreAnimation/SpringBoard）传给 `newHeapWithDescriptor:` 的 `MTLHeapDescriptor.size`（=2×65,536），不是 `BoardGPU.cpp`/内核的 128 KiB 上限；运行时 `heapTextureSizeAndAlignWithDescriptor:` 与分配器用同一 `heap_plan` 回答 69,632 B @ 4,096，因此该堆只能放一块 122×122 BGRA8 纹理。dada 的 nativemetal 前端在拒绝日志之后已兜底为独立纹理（是否成功、是否与 SpringBoard 采样有因果均未证）。A-12 增诊断补丁 `patches/gpu2/0003`（拒绝字段、前 8 次建堆、兜底成功/失败计数），不改堆大小。
 2. **SpringBoard 无响应**：与 #1 及 `pandora-metal`/`HakiosMetal` 双栈并存有关，需在修堆后复测并采集 SpringBoard 采样帧符号（`lilvulkan_freedreno`/`HakiosMetal`）。
 3. **mobileactivationd `signal 5`**：对照 `d5c95ff` 已移除 `libhakios-mad.dylib` 注入；确认最新打包不再注入该 dylib（当前 `pack-darwin26-boot.sh` 已无该注入，说明录制包来自旧包或额外参数）。
 4. **震动"没反应"**：内核链路与通知器已实证启动，下一步不是改马达驱动，而是验证 `AHSFirmwareReadyNotifier` 是否被 `audiomxd`/`AVHapticServer` 看到、`AID8023` 调音文件是否随系统镜像存在、以及界面可交互后是否有 `hakios: audio: the actuator plays:` / `cs40l26: opened by userland` 日志（详见 `docs/HAPTICS_BRINGUP.md`）。
@@ -97,7 +97,7 @@
 
 ## 7. 本次视频不能得出的结论（边界）
 
-- 不能据此认定"桌面已正常显示/可交互"：画面全程被 `fb_console_keep=1` 文本控制台占据。
+- 不能据此认定"桌面已正常显示/可交互"：`fb_console_keep=1` 使用户态帧全程未被呈现，画面只有内核文本控制台（机制见 `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`）；同时 SpringBoard 主线程被判定不响应，交互性未测。
 - 不能据此判断触控、自动亮度、电池显示、充电、外放、Wi-Fi、蓝牙、蜂窝/基带当前状态。
 - 不能据此认定震动驱动失效：内核服务与通知器有日志，但用户态没有任何一次写入 `Actuator` 或打开 `/dev/hakios-haptic` 的记录。
 - 视频对应 `6ee9ace` 构建，不是分支 HEAD `2990efb`（后者未触发 kernel 构建）。

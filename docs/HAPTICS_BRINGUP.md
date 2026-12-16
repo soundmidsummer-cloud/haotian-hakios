@@ -168,7 +168,7 @@
 
 - **状态**：`haptic_check` 与 `kernel-0076` **未编译**（本机无 macOS/Xcode，等 CI）、**未真机验证**；**没有 H-147**；§5 级别 C 验收仍未满足。本轮没有修改任何门限、状态机或时序。
 - 建议顺序：
-  1. **CI 编译验证**：推送后确认 `kernel-macos.yml` 顺序套用 75 个补丁、构建并校验 `haptic_check`（arm64e、`otool`、签名、`root.img` `/sbin/haptic_check`、顶层与 `darwin26-arm64e/SHA256SUMS` 均含它），以及 `--built` 门禁/产物字符串含 `cs40l26: vibration write failed (dur=%u mbox=%u)`、`cs40l26: actuator waveform below threshold (peak=%u), not played`、`hakios: audio: actuator write failed (errno %d)`。（门禁脚本归其他模块，若尚未加这些字符串检查则人工在产物上核对。）
+  1. **CI 编译验证（已完成，A-12.7）**：`kernel` run `49772375219`（HEAD `0953915`）success —— 顺序套用 75 个补丁、构建并签名 `haptic_check`（arm64e；artifact 中顶层与 `darwin26-arm64e/haptic_check` sha256 `f36c325a…`，52,080 B）、`root.img` 含 `/sbin/haptic_check`、`--built` 门禁通过；内核含 `cs40l26: vibration write failed (dur=%u mbox=%u)`、`cs40l26: actuator waveform below threshold (peak=%u), not played`，`HakiosAudio` 含 `hakios: audio: actuator write failed (errno %d)`。
   2. **真机级别 B（不依赖 HAL/桌面）**：用含 `kernel-0076` 的原始 artifact `root.img` 启动 OpenLaunchd，依次 `run /sbin/haptic_check tap`、`run /sbin/haptic_check seq 3`、`run /sbin/haptic_check hold 300`，录视频 + 外部麦克风；按 §7.4 L1→L6 判读。这第一次直接回答"内核 PCM→tap/LOOP→马达"是否工作。
   3. **真机 Darwin 桌面路径**（镜像默认 `cs35l43=5`、`acoustic_id=8023`、关闭 `fb_console_keep`）：按 §4 观察 `actuator opened` / `the actuator plays:` / `actuator write failed (errno N)` 与内核 `tap N` / `vibration M` / 失败行。
      - 若 `haptic_check` 全 PASS（有 `tap`/`vibration`、无失败行、马达物理振动）而桌面仍不振动 → 断点在 HAL 路由/触觉事件（§4 步骤 2/5），不再怀疑内核驱动。

@@ -246,3 +246,8 @@
   3. `boot_log=1`/`boot_log_dump=1`（是否需并入 `--extra-args`，数据卷是否可写 — 取决于 `var_apfs`/加密卷状态）与 `--console-log "SpringBoard backboardd"` 在真机上是否按 §1.6 落盘/落 loader 日志。
   4. `--fb-console-keep`（已实装）：打包输出 boot-args 与 §4 语义一致（0 默认不出现；1 追加一次；与 `--extra-args` 的覆盖顺序）。
   5. 若 B 组能显示 UI：再复测桌面完整性/触控，并回到 `HAPTICS_BRINGUP.md` §4 的触觉级别 C 验收；若 B 组仍不可用：按 §3 ② / ④ 分别定位（DPU 呈现 vs 用户态卡死/gpu2 堆 OOM）。
+
+## 7. A-12 实现状态补充
+
+- `--fb-console-keep 0|1` 已实装于 `scripts/pack-darwin26-boot.sh`，CLI 语义（默认 0 不追加；1 追加一次；非法值 exit 2；`--extra-args` 已含 `fb_console_keep=` 时不重复追加）经 Round-3 verifier 与本轮 harness 验证；**未真机运行**，A/B 复测协议仍按 §3。
+- CI：`kernel` run `49772375219`（HEAD `0953915`，75 补丁）success，`check` run `49772376670` success；本文件新增于 A-12，未修改内核/脚本。

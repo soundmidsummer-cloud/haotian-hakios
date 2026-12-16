@@ -34,7 +34,7 @@
 | 蓝牙 | **历史验收（H-138..H-141），最新默认镜像存在回归风险** | 验收记录在台账；但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，视频启动也未启用 → H-141 成果不会自动出现，需恢复默认/专项回归 |
 | 基带/SIM/蜂窝 | **未实现** | 无 haotian 证据、无启用日志；只读取证尚未开始 |
 | 构建防漏编/可追溯 | **工具与门禁已就位并经真实 CI 验证（A-10，run `49750434097` success）** | 见 §1；同时发现并修复 G-01..G-03/G-07 等缺陷；真实产物 `build-manifest.json` 已产出并入库证据（SHA256 见 A-10） |
-| 既有桌面不回归 | **存在已知回归阻塞** | 视频（`6ee9ace` 构建）显示：gpu2-metal heap 128 KiB OOM（122×122 纹理 69,632 B）、SpringBoard 被反复采样（无响应）、mobileactivationd signal 5、控制台覆盖（`fb_console_keep=1`）。均未在本轮修复（不在可控验证范围），列为 Phase A 立即项 |
+| 既有桌面不回归 | **存在已知回归阻塞** | 视频（`6ee9ace` 构建）显示：gpu2-metal 客户端 131,072 B 堆拒绝第二块 122×122 纹理（见 `docs/GPU_HEAP_BRINGUP.md`）、SpringBoard 被反复采样（无响应）、mobileactivationd signal 5、`fb_console_keep=1` 使 `show()` 不呈现用户态帧（屏上全程只有内核文本控制台；非 console 覆盖 UI）。A-12 未在真机复测；列为 Phase A 立即项 |
 | 文档/证据维护 | **已更新** | 新增 A-00..A-09；H-* 编号保留给下一次真机测试（下一个可用 H-147） |
 
 ## 3. 关键证据（本轮新增编号，均为审计/视频/代码，不是新真机测试）
@@ -50,7 +50,7 @@
 
 **Phase A（P0）**
 1. ~~推送/触发 `kernel` 工作流构建 HEAD（含 `kernel-0070..0073`），检查 `--static`/`--built` 通过，保存 `out-artifacts/build-manifest.json`。~~ — **已完成（A-10：`kernel` run `49750434097`，commit `7ccd995`，success；`--static`/`--built` 通过并保存 `build-manifest.json`，摘要与 SHA256 记入 `EVIDENCE_LEDGER.md` A-10）**。
-2. 修 gpu2-metal heap OOM（`BoardGPU.cpp`/gpu2-metal 分配策略）；复测 SpringBoard 可响应、桌面可见（先不带 `fb_console_keep=1`）。
+2. gpu2-metal 堆拒绝：按 `docs/GPU_HEAP_BRINGUP.md` 用 0003 诊断上机确认兜底是否成功及与 SpringBoard 采样的关系；复测 SpringBoard 可响应、桌面可见（用默认 `fb_console_keep=0` 重打包，即不加 `--extra-args fb_console_keep=1`；见 `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md` §3）。
 3. 用 `kernel-0073` 日志判定触觉断点并修复（VirtualAudio `AID8023` 文件、HAL 属性、haptic server 启动）。
 4. 恢复蓝牙默认加载参数（`bt=2 bt_peri=1`）或提供专项回归镜像并重验 H-141。
 
@@ -69,3 +69,28 @@
 - **文档更正**：`ALS_BRINGUP.md` 重写（上游已有 ALS→自动亮度链路；haotian 缺 ADSP/SSC 启用与证据）；`MODEM_BRINGUP.md` 重写（`mpss.c` 为 SM7325 专用且被门禁挡住；RMTFS 写回红线；k90 SM8750 方法）；`WIFI_BRINGUP.md`/`AUDIO_BRINGUP.md`/`BATTERY_CHARGING_BRINGUP.md`/`REGRESSION_MATRIX.md`/`HAPTICS_BRINGUP.md` 修正；诊断视频 01 帧替换为真实 7.0 s 帧；补丁计数统一为 74+7。
 - **真实 CI 验证**：`kernel` run `49760150013`（commit `35feedb`，74 补丁）**success**；`check` run `49760150048` success；artifact `16981771782`（`kernel=14a18722…`、`HakiosAudio=8642700d…`、manifest `1f054ea5…`）本地 `--built` PASS。第一次尝试失败于外部 SDK 下载（非代码），重跑曾因 macOS runner 容量被取消，最终一次通过。
 - **仍未做**：任何真机测试；gpu2-metal 堆 OOM/SpringBoard 卡顿修复；`haptic_check` 工具；`boot.img` SHA256 落盘；基带只读门禁建议。
+
+## 7. A-12 轮次：桌面稳定性、触觉事件与震动闭环（2026-12-16，A-12）
+
+> 执行方式：5 个 Harness 原生 subagent 并行（Round-1 只读审计：GPU / 帧缓冲 / 触觉 / 构建打包 / 独立复核；Round-2 独立 worktree 修复：`wt/a12-{gpu,fb,haptics,build}`；Round-3 独立复核），协调者合并与回归。**本轮无真机测试**（无 adb 设备、本机无 macOS；未新增 `H-*`，下一条为 H-147）。
+
+### 7.1 实际完成（有代码 + 本地/CI 证据）
+
+| 项 | 交付物 | 证据 |
+|---|---|---|
+| GPU 堆拒绝根因 + 诊断 | `docs/GPU_HEAP_BRINGUP.md`；`patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch`（仅诊断）；`scripts/build-gpu2-metal.sh` 套用；`gpu2-metal-macos.yml` 增 `patches/gpu2/*.patch` 触发 | 根因：客户端 131,072 B 堆（2×65,536）放不下第二块 69,632 B 纹理；查询与分配同为 69,632@4096；dada 前端拒绝后有独立纹理兜底；非硬编码 128 KiB、非 BoardGPU 限制；**未建 0004**。0003 尚未经 macOS 编译（gpu2 run 因 runner 容量被取消） |
+| 帧缓冲控制台 / SpringBoard | `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`；`pack-darwin26-boot.sh --fb-console-keep 0|1`（默认 0） | `fb_console_keep` 默认 0、视频的 `=1` 来自 `--extra-args`；`keep=1` 时 `show()` 跳过绘制/翻转、不呈现用户态帧；`keep=0` 在首帧/首次 show 释放控制台且不覆盖 SpringBoard；视频 swap #1200@120 s/#4000@180 s/#4900@195 s；A/B 协议见文档 §3 |
+| 触觉独立测试工具 | `tools/haptic_check.c`（`tap`/`hold [MS]`/`seq [N]`，≤5 脉冲/≤3 s，无 ioctl/新寄存器）；`kernel-macos.yml` 构建 `$OUT/haptic_check` + `$D26/haptic_check`（签名）+ `root.img:/sbin/haptic_check` + SHA256SUMS/上传；`pack-darwin26-boot.sh` 装进 Darwin 树 `bin/haptic_check`；`fetch-ci-and-pack.sh` 回填 `/sbin/haptic_check` | CI run `49772375219` 编译通过；artifact `16987053813` 中 `haptic_check` sha256 `f36c325a…`（52,080 B）；verifier 本机交叉编译 arm64e 汇编 0 warning、无外部符号 |
+| 触觉驱动错误可见性 | `patches/kernel-0076-haptics-driver-error-visibility.patch`（buzz 失败日志、`cs40_haptic_open/write` 死驱动 ENXIO、0<peak≤64 日志、HAL 写失败日志）；`docs/HAPTICS_BRINGUP.md` §7（6 层判读表） | 75 补丁顺序应用（tree `0f871cdd…`）；CI 编译通过，内核含 `cs40l26: vibration write failed` / `actuator waveform below threshold`，HakiosAudio 含 `actuator write failed` |
+| `boot.img` SHA256 自动记录 | `scripts/pack_record.py`（`<img>.sha256` + `<img>.build.json` schema 1）；`pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `boot-now.sh` 挂钩；`verify-build-gates.sh --pack DIR`；`check.yml` selftest（22 项）；`docs/BUILD_INTEGRITY.md`、`BUILDING.md` | 本地 `pack_record.py selftest` 22/22；对真实 run `49772375219` manifest 夹具 `--pack` PASS、破坏镜像 → FAIL；`boot-now.sh` 未记录/不匹配拒绝；真实 macOS 打包流程未跑 |
+| 门禁/CI | `verify-build-gates.sh` 增 0074/0076/haptic_check 断言；`check.yml` 增 selftest；`kernel-macos.yml` 构建 haptic_check | `check` run `49772376670` success；`kernel` run **`49772375219`**（HEAD `0953915`，75+7 补丁）success；artifact `16987053813`（8,460,515 B，manifest sha256 `30bde134…`、kernel `71aa5e6f…`、loader `fa280676…`、OpenDuet `f7c1d1f4…`、launchd `7a98ad7d…`、root `a77c94d6…`、HakiosAudio `ce2973f4…`、haptic_check `f36c325a…`）；本地 `--built` PASS |
+| 文档更正 | 修正"BoardGPU 128 KiB 上限/确定性 bug"与"文本控制台覆盖/盖住 UI/SpringBoard 未渲染"两类误判（DIAG/DRIVER_AUDIT/HAOTIAN/FINAL/ALS/RESEARCH/REGRESSION/EVIDENCE_LEDGER/PORT_STATUS/HARDWARE_MATRIX）；补丁计数统一 75+7=82 | verifier Round-3 结论 **PASS WITH FIXES（仅文档）**，修正已落地 |
+
+### 7.2 未完成（无真机证据，不得标为已验收）
+
+- **桌面稳定性/交互**：无真机；默认 `fb_console_keep=0` 重打包后的 A/B（是否出现 SpringBoard 画面、是否可交互）未测；SpringBoard 被反复采样与 gpu2 堆拒绝的因果未证。
+- **GPU**：`gpu2-metal` run `49772375184` 因 macOS runner 容量被系统取消（annotation：`not acquired by Runner of type hosted`），0003 尚未在 macOS 编译；需重新触发并用新 bundle 上机看 `optimized=`/`heap created`/`heap fallback ok|failed`。
+- **触觉**：`haptic_check` 真机运行（级别 B）与系统触觉（级别 C：键盘/开关/长按、冷启动）均未做；**震动功能未完成验收**。
+- **boot.img 指纹**：两条打包流在真实 macOS 上落盘 `boot.img.sha256`/`boot.img.build.json` 未实跑；下次上机须记录 SHA256 + 源码 commit + CI run id。
+- **既有功能回归**：本轮无真机测试；桌面/显示/触控/蓝牙的回归确认只能在下次上机完成（蓝牙默认 `bt=2 bt_peri=1` 的自动追加逻辑仍在，本轮未改未测）。
+- 自动亮度、外放音频、电池/充电、Wi-Fi、基带：自 A-11 起无变化（见各专项 bringup 文档）。

@@ -161,3 +161,14 @@ DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以
 | 新 CI 产物 | `darwin26-arm64e/haptic_check`、顶层 `haptic_check`、内核含 0074/0076 字符串、`HakiosAudio` 含 `actuator write failed` | 合并后下一次 `kernel-macos.yml` run |
 
 旧产物 `work/tmp/art3/x`（A-11）复跑 `--built` 只在上述新增项（`haptic_check` 文件/字符串、0076 内核/插件字符串）上报 FAIL；§7 manifest/SHA256SUMS 一致性仍 PASS。
+
+### A-12 CI 验证（真实运行，2026-12-16）
+
+- 分支 `haotian/phase1-shell-bringup`，HEAD `0953915`（75 内核 + 7 opencore = 82 补丁）。
+- `check` run **`49772376670`**：**success**（步骤：顺序补丁检查并应用、静态门禁、`pack_record.py selftest`、shellcheck、`board` 检查、loader.efi、OpenCore 补丁等）。
+- `kernel` run **`49772375219`**（2026-12-16T10:23:11Z–10:30:38Z）：**success** —— 75 补丁应用、XNU arm64e 编译、`loader.efi`、`haptic_check` 构建/签名、OpenDuet/OpenLaunchd/QEMU 冒烟、manifest 生成、`--built` 门禁、artifact 上传全部通过。
+- Artifact `haotian-kernel-0953915e44109e25951426d7bed28588e46e0767`（id `16987053813`，8,460,515 B，API digest `sha256:e683b5f4…`）已下载核对：`build-manifest.json` sha256 `30bde134d7b936887e8122355d17e384e21b15564bec4ee392ea418bb9de0d19`、`head=0953915…` clean、`build.ok=true`、`patch_series` 82（kernel 75 / opencore 7）、33 个产物 + 21 个 d26 文件哈希全部与磁盘一致；关键哈希：kernel `71aa5e6f…`（22,195,296 B）、loader `fa280676…`、OpenDuet `f7c1d1f4…`、launchd `7a98ad7d…`、root.img `a77c94d6…`（4,194,304 B）、HakiosAudio `ce2973f4…`（88,272 B）、haptic_check `f36c325a…`（52,080 B）。本地 `verify-build-gates.sh --built` 对该 artifact **PASS**（含 0074/0076 字符串与 haptic_check 断言）。
+- `--pack` 门禁：用该 artifact 的 manifest 与合成 `boot.img` 跑 `pack_record.py write` → `verify-build-gates.sh --pack` **PASS**；篡改镜像字节后 2 FAIL；`sha256sum -c boot.img.sha256` OK。
+- `gpu2-metal` run `49772375184`（HEAD `0953915`）：**被 GitHub 系统取消**（annotation `The job was not acquired by Runner of type hosted even after multiple attempts`，macOS runner 容量限制），非代码失败；`patches/gpu2/0003` 尚未经 macOS 编译。已重新 dispatch（仍需 runner 容量）。
+
+旧产物 `work/tmp/art3/x`（A-11）复跑 `--built` 只在上述新增项（`haptic_check` 文件/字符串、0076 内核/插件字符串）上报 FAIL；§7 manifest/SHA256SUMS 一致性仍 PASS。

@@ -49,10 +49,13 @@
 | 驱动/专项 | 结论 | 依据 |
 |---|---|---|
 | **Darwin 触觉全链路（CS40L26A + AHSFirmwareReadyNotifier + HakiosAudio Actuator）** | 内核服务侧在最新视频构建中已启动并注册通知器；**用户态无任何打开 `/dev/hakios-haptic`/写 Actuator 波形日志** → 系统级触觉未验收；新增 `kernel-0073` 诊断日志定位 `start_io` | `docs/HAPTICS_BRINGUP.md`、视频 A-01 |
-| **gpu2-metal heap 分配** | 确定性缺陷：SpringBoard 122×122 纹理 69,632 B 申请于 131,072 B 堆（已用 69,632 B，余 61,440 B）→ `OutOfMemory(Heap)`；Phase A 首修 | 视频 A-01（90 s 截图） |
+| **gpu2-metal heap 分配** | 已定位：客户端自选 131,072 B 堆（2×65,536）装不下第二块 69,632 B 纹理（查询与分配同为 69,632@4096）；dada 前端拒绝后有独立纹理兜底；A-12 新增 0003 纯诊断（拒绝字段/建堆/兜底计数）；是否影响桌面待真机 | 视频 A-01（90 s 截图）；`docs/GPU_HEAP_BRINGUP.md` |
 | **自动亮度（ALS）** | 未实现：无 haotian 器件定位/驱动/IOKit 服务；仅手动 DCS 背光已验收（H-110/H-114） | `docs/ALS_BRINGUP.md` |
 | **电池状态 / 充电** | 未接线：`battery.c`(battery-uefi)、`adsp.c` battmgr、`BoardBattery.cpp` 为上游通用实现，haotian 无启用参数/证据；充电控制写入前必须确认真实 charger 器件与保护条件 | `docs/BATTERY_CHARGING_BRINGUP.md` |
 | **Wi-Fi（WCN7861 PCIe 0x110e）** | 未实现：`wifi.c` 是 WCN6750/WPSS 路径，不可套用；需按 PCIe RC→PHY→MHI→固件→ath12k/Skywalk 分阶段 | `docs/WIFI_BRINGUP.md` |
 | **基带/蜂窝** | 未实现/未适配：`mpss.c`/`qmi.c` 为通用栈，haotian 无节点与启用记录；只读取证先行，严禁 NV/IMEI/校准写入 | `docs/MODEM_BRINGUP.md` |
 | **蓝牙回归风险** | H-141 验收有效，但 `pack-darwin26-boot.sh` 默认 boot-args 不含 `bt=2 bt_peri=1`，最新录屏未启用 → 默认镜像不会自动加载蓝牙固件 | `docs/REGRESSION_MATRIX.md`、pack 脚本 |
-| **构建完整性** | 74+7 补丁顺序应用通过；`kernel-0071` 重号已改 `0072`；新增 `kernel-0073/0074/0075`（诊断/重试）与 manifest、`--static/--built` 门禁 | `docs/BUILD_INTEGRITY.md` |
+| **构建完整性** | 75+7 补丁顺序应用通过；`kernel-0071` 重号已改 `0072`；新增 `kernel-0073/0074/0075/0076`（诊断/重试/错误可见性）与 manifest、`--static/--built/--pack` 门禁、`pack_record.py`、`haptic_check` | `docs/BUILD_INTEGRITY.md` |
+| **触觉独立测试工具** | `tools/haptic_check.c`（`tap`/`hold`/`seq`，仅用 `/dev/hakios-haptic` 现有写接口，≤5 脉冲/≤3 s）；CI 构建并进 `root.img:/sbin` 与 Darwin 树 `bin/` | `docs/HAPTICS_BRINGUP.md` §7；A-12.4 |
+| **boot.img 指纹** | `scripts/pack_record.py`：打包后落盘 `<img>.sha256` + `<img>.build.json`；`pack-darwin26-boot.sh`/`fetch-ci-and-pack.sh`/`boot-now.sh` 接线；`verify-build-gates.sh --pack` 门禁 | `docs/BUILD_INTEGRITY.md`；A-12.6 |
+| **帧缓冲控制台** | `fb_console_keep` 默认 0；`--fb-console-keep 0|1` 打包选项；`keep=1` 时 `show()` 不呈现用户态帧（视频现象来源），`keep=0` 首帧释放控制台 | `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`；A-12.3 |

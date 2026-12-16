@@ -8,7 +8,7 @@
 - 手动背光：`drivers/board/backlight.c`（`board.dts` 的 `backlight {}`、DCS 0x51、`backlight=2`），真机已验证（H-110/H-114）。
 - **上游已实现完整的 ALS→自动亮度链路**（下节），不需要从零设计；**自动回路由内核完成**，不依赖 CoreBrightness 是否接受 HID 光服务。
 - **haotian 缺失**：`board.dts` 无 `adsp { }`/sensors/ALS 节点，`features` 无 `"adsp"`；`soc.dtsi` 无 `ipc { }`、无 `lpass`；打包 CMDLINE 无 `bl_auto=1 adsp=1 sensors=1`；**尚无器件落点证据**说明 haotian 的 ALS 挂在 ADSP/SSC（QMI）还是 AP 侧 I2C/SPMI。
-- 当前上机状态不允许目视验收：`fb_console_keep=1` 让文本控制台盖住界面，且 gpu2-metal heap OOM 使 SpringBoard 卡顿/被采样（A-01，`docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`、`PORT_STATUS.md:116-119`）。
+- 当前上机状态不允许目视验收：`fb_console_keep=1` 使用户态帧不被 `show()` 绘制/翻转（屏上只有文本控制台，非 console 盖住界面），且 SpringBoard 被反复采样（A-01，`docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`、`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`）。
 
 ## 上游已有的端到端链路（代码事实，已逐行核对）
 
@@ -48,7 +48,7 @@
 - `ssc.c:937-943` 只等 `ssc.peer`（service 400 到达）**10 s**（1000×10 ms）；超时打印 `no sensor hub (service 400) ... no sensors` 并结束线程。`hakios_ssc_dsp_up()` 仅在 `adsp.c:3321` 调用一次、无重试 → 若 hub 注册晚于 10 s，本次启动永久无传感器。
 - `ssc.c`/`fastrpc.c` **无 host 测试**：`workbench/adsp_driver_test.c:101-106` 直接 stub 掉 `hakios_ssc_dsp_up`/`hakios_fastrpc_*` 并注明 "not under test here"；`workbench/run.sh:147` 列表无 ssc/fastrpc 测试。
 - `ALSSensorType=0` 为单色传感器：CoreBrightness 的 ALS 管理器是否接受该 HID 服务、Settings 自动亮度开关是否回显，**未验证**（内核自动回路不依赖它）。
-- 目视验收被阻塞：`fb_console_keep=1` 隐藏 UI，gpu2-metal heap OOM（122×122 纹理 69,632 B vs 131,072 B 堆）使 SpringBoard 无响应（A-01）。
+- 目视验收被阻塞：`fb_console_keep=1` 使用户态帧不被呈现（UI 因此不可见；机制见 `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`），同录屏中 SpringBoard 被反复采样（判定不响应；A-01）。
 
 ## 必须先做的只读定位（下次真机/ADB 可用时）
 1. Android 侧（只读，不写任何分区）：`dumpsys sensorservice`（找 ambient light / RGB sensor 的型号、type、bus、handle）；`/sys/class/sensors/*`、`/sys/bus/iio/devices/*`；`/vendor/etc/sensors/*.json` 与 `/vendor/etc/sensors/config/*.json`、`/mnt/vendor/persist/sensors/registry/`（即 `fastrpc.c` 需要提供的文件，只读）；`dmesg | grep -iE "sensor|als|stk|light|lpass|adsp|ssc"`；`getprop | grep -iE "adsp|sensor|ssc"`。
@@ -66,7 +66,7 @@
 3. 用户态无需新代码：`inject.c` 的 HID 光服务与 `libhakios-brightness` 已存在；`brightness_fixes()` 是否重启取决于 backboardd/触控回归，不影响内核自动回路。
 
 ## 真机验证要求（本轮均未做）
-前置：内核含上述 dts/boot-args；`backlight=2`；**不带 `fb_console_keep`**（或 =0）；SpringBoard 可见可交互（需先解决/绕开 gpu2-metal heap OOM）；`bl_auto=1`（或 Settings 自动亮度开关）且 `adsp=1 sensors=1`。
+前置：内核含上述 dts/boot-args；`backlight=2`；**不带 `fb_console_keep`**（默认 0；不要传 `--extra-args fb_console_keep=1` 或 `--fb-console-keep 1`）；SpringBoard 可见可交互（现场判定）；`bl_auto=1`（或 Settings 自动亮度开关）且 `adsp=1 sensors=1`。
 - 只读观察：`hw.backlight.als` 为真实器件名（非 `virtual`，也不应错成 `stk3a5x`）；`hw.backlight.lux`（毫勒克斯）随遮挡变化；`hw.backlight.backend=dcs`、`hw.backlight.auto=1`、`hw.backlight.shown/raw` 随之移动。
 - 日志：`adsp: THE AUDIO DSP IS UP AND LINKED ...`；无 `adsp: ... lists no "adsp"` / `SoC file does not say ...`；无 `ssc: no sensor hub (service 400) ...`；`fastrpc: attach to the sensors' domain: done`；`ssc: the light sensor is there (after N s)` / `started (on change)` / `light sensor sample ...`；`hakios: motion: light <N> lux`（HID 服务路径）；`hakios-brightness: ... DisplayBrightnessAuto`（Settings 路径）。
 - 设置界面：自动亮度开关与 `hw.backlight.auto` 一致（CoreBrightness 接受度，未验证项）。

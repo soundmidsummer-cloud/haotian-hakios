@@ -261,3 +261,8 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 - 兜底成功时 `own.resourceOptions` 只是把堆的 storage/cpuCache 位赋给独立纹理（dada 原逻辑）；`own` 的 `hazardTrackingMode` 等仍为描述符原值——诊断只打印不修改。
 - `allowGPUOptimizedContents` 未透传（§4）：若客户端用 `optimized=NO` 的描述符查询/创建，两边都按 `true` 处理，仍一致，但与系统 Metal 的未压缩行为可能不同；属于另一条潜在差异，本轮未改。
 - 文档同步：`docs/BUILD_INTEGRITY.md` 已同步记录 `gpu2-metal-macos.yml` 的 `patches/gpu2/*.patch` 触发路径（A-12 合并后）。
+
+### A-12 CI 状态（补充）
+
+- `gpu2-metal` 工作流 run `49772375184`（HEAD `0953915`）因 macOS runner 容量被 GitHub 系统取消（annotation：`The job was not acquired by Runner of type hosted even after multiple attempts`），**非代码失败**；`patches/gpu2/0003` 尚未经 macOS 编译。协调者已重新 `workflow_dispatch`，需等 runner 容量恢复后确认 0003 编译通过并生成新 bundle。
+- 0003 的 ObjC++ 格式串参数数（拒绝行 23、建堆行 8、兜底行 1/1）已由 verifier 逐项核对，但未经真实编译器验证；首次 macOS 构建时须确认无 warning/error。

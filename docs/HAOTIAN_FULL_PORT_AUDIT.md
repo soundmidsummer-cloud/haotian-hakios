@@ -13,7 +13,7 @@
 | 最近 50 提交 | 2026-12-10..2026-12-16，主线为"Add files via upload"直推；见 §8 |
 | `upstream.lock` | `sha256: 2f34c0c372c20624e1eec9a2e316311690fcbe9c27236c88223466b8792aed1b`；锁定 kernel `f6255b62…`、bootloader `4a434f8…`、参考 `f1ae906…` / `aca2995…` |
 | 当前差分（`scripts/sync-upstream.sh --check`） | **kernel `MOVED`**：`common` 已到 `e0a081ab`（3 个提交：BoardGPU spare buffers/hang blame/4 GiB 上限、ArcturusEngineCA CAMetalLayer drawable 解卡、mescal）；k90 参考 `MOVED`；bootloader/dada 未动 |
-| 补丁栈 | **74** 个 `kernel-*.patch` + 7 个 `opencore-*.patch` = 81（A-00 基线时为 72+7；Round-2 新增 `kernel-0074`/`0075`）；`scripts/apply-patches.sh --check` 全部顺序干净应用（对锁定 SHA）。`kernel-0005` 已并入上游（`ALLOWED_GAPS`） |
+| 补丁栈 | **75** 个 `kernel-*.patch` + 7 个 `opencore-*.patch` = 82（A-00 基线 72+7；Round-2 新增 `kernel-0074`/`0075`；A-12 新增 `kernel-0076`）；`scripts/apply-patches.sh --check` 全部顺序干净应用（对锁定 SHA）。`kernel-0005` 已并入上游（`ALLOWED_GAPS`） |
 | 系列缺陷（本次修复） | `patches/kernel-0071-*` 出现**两个同号**文件（`0071-apfs-synth…` 与 `0071-boardgpu…`）；已将后者改名为 `kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch`，顺序不变，`--check` 仍全绿 |
 | 文档漂移 | `README.md`/`PORT_STATUS.md` 仍写"55 内核补丁"，实际 72；`PORT_STATUS.md` 最后更新 2026-12-13，未收录 H-146 之后的 Phase 8 变更（如 `kernel-0057..0073`、`gpu2/`、`metal=2`） |
 | 最新成功编译 | GitHub Actions `kernel` run **`49694649749`**（`macos-15`，`2026-12-16T01:39:29Z–01:47:30Z`），commit **`6ee9ace`**，全部 14 步 success，产物 artifact `haotian-kernel-6ee9ace…` |
@@ -33,7 +33,7 @@
 ┌───────┴─────────────────────────────── boot.img (XNUP v4 payload, 0xB9000000..0xBD000000 64 MiB 窗口) ──────────┐
 │ OpenDuet.bin (opencore 补丁 0001..0007; OcRamDiskLib 修正 0100755, OcProfileLib 修正机型)                       │
 │   └─ loader.efi (arch/arm64/boot, 锁定 kernel@f6255b62; PAYLOAD_BASE=0xB9000000, Aff2=1 8 核枚举, arm64e PAC 交接) │
-│        └─ XNU 12377 (arm64e, HAS_STD_PAC; 74 个 kernel 补丁)                                                    │
+│        └─ XNU 12377 (arm64e, HAS_STD_PAC; 75 个 kernel 补丁)                                                    │
 │             ├─ drivers/board/*.c  (同步轮询/线程化的板级驱动: spmi, buttons, rtc, scmi_perf, thermal, backlight,   │
 │             │                     synaptics, ufs, ufshc, dpu_sm8750, adreno_gen8, cs35l43(+CS40L26), bt_uart)     │
 │             ├─ drivers/iokit/*.cpp (IOKit 服务: HakiosGPU/AnnibaleGPU, BoardHaptics, BoardBattery,               │
@@ -59,7 +59,7 @@
 | loader.efi | `Aff2=1` 8 核 MPIDR、`XNU_ARCH=arm64e` PAC 密钥交接、`identity`/`product` 节点、`acoustic-id=8023`、`haptics` 节点 | 已通过设备测试（`kernel-0070` acoustic-id 属新增，仅代码审阅+视频 boot-args 间接可见；`product/audio` 行未在视频抓到） | H-81, H-142；`run.c:634-650`；A-01 |
 | XNU 早期 | VM/调度/PAC/GICv3/`cpus=8` | 已通过设备测试 | H-93, H-94, H-142 |
 | XNU → PID1 | `OpenLaunchd` / `mkxpc` → `launchd.ios`（`init.c`, `tools/mkxpc.c`） | 已通过设备测试（QEMU + 真机日志） | H-90, H-93；A-01（`process 1, started as /sbin/launchd`） |
-| Darwin 26 用户态 | `darwin26-arm64e/` 注入库与 `HakiosAudio.driver`；`sda35` 系统卷 | 部分：QEMU 冒烟通过；真机 SpringBoard/backboardd 存活但界面被 `fb_console_keep` 覆盖且 SpringBoard 卡顿/采样 | A-01；`PORT_STATUS.md` §3 |
+| Darwin 26 用户态 | `darwin26-arm64e/` 注入库与 `HakiosAudio.driver`；`sda35` 系统卷 | 部分：QEMU 冒烟通过；真机 SpringBoard/backboardd 存活、swap 持续到达 `show()`（180 s `swap 4001 (#4000)`、195 s `swap 4901 (#4900)`），但 `fb_console_keep=1` 使 `show()` 跳过绘制/翻转、屏上只有内核控制台；SpringBoard 被采样（判定不响应） | A-01；`PORT_STATUS.md` §3；`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md` |
 
 ## 3. 设备硬件结构（摘要，详见 `HARDWARE_MATRIX.md`）
 
@@ -137,7 +137,7 @@
 - `kernel-0057..0065`：Phase 8 注入/EDR/console/Apfs 合成/ibook 修补等（视频仅见其日志副作用）。
 - `kernel-0066..0069`：DPU flip/scale、SCMI fast channel、GPU 1100 MHz、`cs40l26` haptics 在线服务（视频证实 cs40l26 在线，其余只在开启的 boot-args 下部分输出）。
 - `kernel-0070`（`acoustic-id=8023`）、`0071`（APFS synth identity HAL/audio log）、`0072`（BoardGPU NTNL 静音）：仅在 HEAD 仓库代码，**`0071-apfs`/`0072` 未被任何 CI 编译**（`6ee9ace` 之后的 `2990efb` 未触发 kernel；需重跑 kernel）。
-- `gpu2/0001..0002`：AnnibaleMetal/Turnip 修改，已编但视频报 heap OOM。
+- `gpu2/0001..0002`：AnnibaleMetal/Turnip 修改；A-12 增 `0003`（仅诊断：拒绝字段/建堆/兜底计数）。视频报的 heap 拒绝根因是客户端 131,072 B 堆放不下第二块 69,632 B 纹理（查询与分配同为 69,632@4096），dada 前端已有独立纹理兜底，见 `docs/GPU_HEAP_BRINGUP.md`。
 - WCN7861 蓝牙全栈：验收记录在 H-141，但最新 `pack-darwin26-boot.sh` 默认 boot-args 无 `bt=2 bt_peri=1`，且视频录制参数未传 → **最新镜像未保留蓝牙自动启用**（回归风险，见 REGRESSION_MATRIX）。
 
 ### C. 已通过真机验证（有日志/实拍，按证据编号）
@@ -147,7 +147,7 @@ H-93（PID1 shell）、H-94（8 核）、H-97（按键）、H-100/101（SCMI）�
 | 项 | 状态 | 证据 |
 |---|---|---|
 | 震动（iOS 桌面触觉事件 → 马达） | **存在阻塞/未验收**：内核服务+通知器已启动；无用户态打开/写入/播放日志；无法确认 audiomxd 是否启动 haptic server、AID8023 是否在场、虚拟音频是否路由 Actuator | A-01（视频 7 s / 46 s） |
-| gpu2-metal 堆 OOM（122×122 纹理 69,632 B 申请于 128 KiB 堆） | **存在阻塞（确定性 bug）** | A-01（90 s） |
+| gpu2-metal 堆拒绝（122×122 纹理 69,632 B 申请于客户端 131,072 B 堆） | **已定位/机制更正；是否影响桌面待真机**（非硬编码 128 KiB、非内核 BoardGPU 限制；查询==分配 69,632@4096；拒绝后 dada 前端兜底为独立纹理；0003 增诊断） | A-01（90 s）；`docs/GPU_HEAP_BRINGUP.md` |
 | SpringBoard 无响应/被采样；PosterBoard identity 失败 | 存在阻塞 | A-01（45–199 s） |
 | mobileactivationd signal 5 崩溃 | 旧打包问题（`d5c95ff` 已停注 `libhakios-mad`）；视频所用包仍出现 | A-01（45–55 s）；`d5c95ff` 提交注释 |
 | 双扬声器外放 | 未实现/未验收 | 无 I/O 日志；A-01 仅 `srnd` 等属性缺失 |
@@ -162,7 +162,7 @@ H-93（PID1 shell）、H-94（8 核）、H-97（按键）、H-100/101（SCMI）�
 ### E. 编译链 / 补丁链 / 依赖链 / 打包链
 | 链 | 现状 | 缺口 |
 |---|---|---|
-| 补丁链 | `apply-patches.sh` 顺序应用 74+7；`--check` 全绿；CI 内执行 | 历史上重号/漏编无自动拦截；本次加静态门禁（编号连续、构建清单、CI 触发、boot-arg） |
+| 补丁链 | `apply-patches.sh` 顺序应用 75+7；`--check` 全绿；CI 内执行 | 历史上重号/漏编无自动拦截；本次加静态门禁（编号连续、构建清单、CI 触发、boot-arg） |
 | 编译链 | `macos-15` + Xcode iPhoneOS SDK + brew llvm/lld/autotools/python/qemu；`kernel/build.sh`；`arch/arm64/boot/build.sh`；QEMU `cortex-a710` 2 核 arm64e 冒烟 | HEAD 改动若只动 `scripts/*` 不会触发 kernel 构建（本次已在 paths 补齐）；构建后原先只验证 `arm64e`/`__pac_keys`，未验证关键驱动符号是否真进内核 → 本次加 `--built` 符号/产物门禁 |
 | 打包链 | `pack-darwin26-boot.sh`（XNUP、var.skel、manifest LF 0100755、64 MiB 红线、H-84/H-85 校验、`--metal 0/1/2`、`--no-haptics`、`--no-bb-inject`、`--console-log`）；`fetch-ci-and-pack.sh`（拉 artifact + 校验 SHA256SUMS） | boot.img 哈希未回写任何台账；`pack` 默认 `bt=` 未启用蓝牙；ALS/电池/Wi-Fi 未纳入 |
 | 上机链 | `fastboot boot`（RAM），`boot-now.sh` 倒计时 | 需人工记录镜像 SHA256/commit；本次因设备断开未能执行 |
@@ -200,7 +200,7 @@ H-93（PID1 shell）、H-94（8 核）、H-97（按键）、H-100/101（SCMI）�
 3. **待办**：把最新 `boot.img` 的 SHA256 与对应 commit 写入 `EVIDENCE_LEDGER.md`（`boot-now.sh`/打包脚本应把 `build-manifest.json` 摘要打印并落盘）；HEAD 触发 kernel 构建以编入 `kernel-0071/0072`。
 
 ## 10. 下一阶段任务顺序（依赖优先）
-- **Phase A（立即）**：① 重跑 `kernel` 工作流编 HEAD（含 0070/0071/0072）并过 `--built` 门禁；② 修 gpu2-metal heap OOM（BoardGPU/AnnibaleMetal 堆增长或淘汰）；③ 桌面界面可见且 SpringBoard 不卡（关闭 `fb_console_keep` 或提供可切换日志）；④ 震动链路定位（见 `docs/HAPTICS_BRINGUP.md`：确认 `AID8023`、`audiomxd`/`AVHapticServer` 是否打开 `/dev/hakios-haptic`，补用户态触发日志与按键振动测试）。
+- **Phase A（立即）**：① 重跑 `kernel` 工作流编 HEAD（含 0070/0071/0072）并过 `--built` 门禁；② gpu2-metal 堆拒绝：已更正根因并加 0003 诊断，待真机确认兜底结果与是否影响桌面；③ 桌面界面可见且 SpringBoard 不卡（用默认 `fb_console_keep=0` 重打包；无运行时切换；见 `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`）；④ 震动链路定位（见 `docs/HAPTICS_BRINGUP.md`：确认 `AID8023`、`audiomxd`/`AVHapticServer` 是否打开 `/dev/hakios-haptic`，补用户态触发日志与按键振动测试）。
 - **Phase B（并行）**：自动亮度（先只读定位 ALS：ADB/FDT/dumpsys sensorservice/sysfs）；电池状态（只读确认电量计/charger 器件与接口）；充电（确认 charger IC/PMIC 寄存器与安全边界后再写）；双 CS35L43 出声（ADSP/ADMF/AudioReach 或 LPAIF 路径 + `cs35l43-dsp1-spk-prot.wmfw`）。
 - **Phase C**：Wi-Fi PCIe RC/MHI/ath12k/固件（按 `wifi_step` 分阶段）；蓝牙把 `bt=2 bt_peri=1` 恢复到默认/回归并重验冷启动；重连稳定性。
 - **Phase D**：基带只读起步（MPSS/QRTR/QMI 证据、SIM 状态），严禁 NV/IMEI/校准写入。

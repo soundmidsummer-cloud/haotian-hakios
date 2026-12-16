@@ -64,4 +64,4 @@
 | 充电器 / Fuel Gauge / USB 检测 | 仅有上游通用 battery/charger 框架；haotian 未启用（无 `adsp=`/`battery`/`battmgr=` 启动参数记录） | Android `/sys/class/power_supply/*`、`dumpsys battery`、PMIC/外部 charger 器件与寄存器、JEITA/温保与 owner |
 | Wi-Fi 子链路 | `pcie@1c00000` (`0000:01:00.0`, `0x110e`, `wlan_en=gpio16`)；WCN7861 与蓝牙同芯片（蓝牙侧 AOSS QMP/HPM/sleep_clk 已实证 H-140/H-141） | PCIe RC/PHY 基址、时钟/复位、MHI、WLAN 固件与校准文件清单（只读）、ath12k/Skywalk 对接 |
 | 基带（MPSS） | 无任何真机证据 | FDT `mpss`/SMEM/SMP2P/GLINK/QRTR 节点、固件清单、分区只读确认；禁止 NV/IMEI/校准写入 |
-| 视频观测到的用户态缺陷 | gpu2-metal heap 128 KiB OOM（122×122 纹理）、SpringBoard 无响应被采样、mobileactivationd `signal 5`、`srnd` 等 HAL 属性缺失 | 见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` §5 修复线索 |
+| 视频观测到的用户态缺陷 | gpu2-metal 客户端 131,072 B 堆拒绝 122×122 纹理（`docs/GPU_HEAP_BRINGUP.md`）、SpringBoard 被反复采样（判定不响应；交互性未测）、mobileactivationd `signal 5`、`srnd` 等 HAL 属性缺失 | 见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` §5 修复线索 |

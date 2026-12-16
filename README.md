@@ -84,7 +84,7 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-14）与已证伪/中止方案记录 |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
-| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004, 0006..0075`、`opencore-0001..0007`；`0071` 重号已改为 `0072`；`0073` 触觉/音频打开日志、`0074` CS40L26 tap 诊断、`0075` Actuator/Speaker 设备重试） |
+| [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004, 0006..0076`、`opencore-0001..0007`；`0071` 重号已改为 `0072`；`0073` 触觉/音频打开日志、`0074` CS40L26 tap 诊断、`0075` Actuator/Speaker 设备重试、`0076` 触觉驱动错误可见性/阈值日志） |
 | [`tools/pac_check.c`](tools/pac_check.c) / [`tools/gpu_check.c`](tools/gpu_check.c) / [`tools/gpu_render.c`](tools/gpu_render.c) / [`tools/mkxpc.c`](tools/mkxpc.c) | 独立 `CPU_SUBTYPE_ARM64E` 硬件 PAC、Adreno 830 `HakiosGPU` 与原生 `1440×3200` OLED 硬件渲染 / GMU DCVS / HWSCHED RB0+RB1 抢占实测程序，及 Darwin 26 PID 1 `mkxpc` 辅助器 |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、严格校验 `SHA256SUMS` 并打包 `OpenLaunchd` `boot.img` |
 | [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh) | Phase 8 Darwin 26 (`23G90`) `sda35` 打包脚本（H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线与 `--metal 0/1/2`） |
