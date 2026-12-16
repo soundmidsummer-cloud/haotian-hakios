@@ -213,6 +213,15 @@ jobs:
           otool -hv "$OUT/gpu_render"
           file "$OUT/gpu_render" | grep -q "${XNU_ARCH}"
 
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
+            -fno-builtin -fno-stack-protector -Wall -Wextra \
+            -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$OUT/haptic_check" tools/haptic_check.c
+          chmod 755 "$OUT/haptic_check"
+          file "$OUT/haptic_check"
+          otool -hv "$OUT/haptic_check"
+          file "$OUT/haptic_check" | grep -q "${XNU_ARCH}"
+
           # Host-side unit test for tools/mkxpc.c (bplist00 + XML1 + deny/fairplayd dedup)
           cc -DHOST_TEST -O2 -Wall -Wextra -Werror tools/mkxpc.c -o "${RUNNER_TEMP}/mkxpc_host_test"
           python3 - "${RUNNER_TEMP}/mkxpc_host_test" <<'PY'
@@ -365,6 +374,8 @@ jobs:
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \
             -o "$D26/HakiosAudio" "$KROOT/components/audio/audio_plugin.c"
           cp "$KROOT/components/audio/audio_plugin.plist" "$D26/HakiosAudio.plist"
+          cp "$OUT/haptic_check" "$D26/haptic_check"
+          chmod 755 "$D26/haptic_check"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -I"$B26/src" \
             -o "$D26/rwtouch" "$B26/src/rwtouch.c"
           chmod 755 "$D26/rwtouch"
@@ -385,6 +396,8 @@ jobs:
             codesign --force --sign - "$f"
             file "$f" | grep -q 'arm64e'
           done
+          codesign --force --sign - "$D26/haptic_check"
+          file "$D26/haptic_check" | grep -q "${XNU_ARCH}"
           ls -lh "$D26/"
           (cd "$D26" && shasum -a 256 * | tee SHA256SUMS)
 
@@ -412,6 +425,8 @@ jobs:
                   (root / "sbin/gpu_check").chmod(0o755)
                   shutil.copy2(out / "gpu_render", root / "sbin/gpu_render")
                   (root / "sbin/gpu_render").chmod(0o755)
+                  shutil.copy2(out / "haptic_check", root / "sbin/haptic_check")
+                  (root / "sbin/haptic_check").chmod(0o755)
                   (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
                   show, timeout, hide = picker
                   (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
@@ -449,7 +464,7 @@ jobs:
           pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render root.img | tee SHA256SUMS)
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render haptic_check root.img | tee SHA256SUMS)
 
           # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
           python3 - "$XNU_ARCH" <<'PY'
@@ -523,6 +538,7 @@ jobs:
             out-artifacts/pac_check
             out-artifacts/gpu_check
             out-artifacts/gpu_render
+            out-artifacts/haptic_check
             out-artifacts/root.img
             out-artifacts/darwin26-arm64e/
             out-artifacts/kernel.sha256
