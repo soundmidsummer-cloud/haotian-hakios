@@ -41,6 +41,8 @@ NO_BB_INJECT=0
 OUT_IMG=""
 RAMDISK_ONLY=0
 NO_SYNC=0
+FB_CONSOLE_KEEP=0
+ALLOW_DIFFERENT_HEAD=0
 
 usage() {
 	cat <<'EOF'
@@ -93,6 +95,12 @@ Options:
                          contains brhperifw20.tlv, brhperinv20.bin, tmel_peach_20.elf,
                          brhbtfw20.tlv and brhbtnv20.bin at its top level)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
+  --fb-console-keep 0|1  Append fb_console_keep=1 to boot-args (default: 0; keeps the kernel
+                         framebuffer console on screen above the Metal UI; skipped when
+                         --extra-args already sets fb_console_keep=)
+  --allow-different-head Acknowledge that the CI artifact's build-manifest.json git.head differs
+                         from the repo HEAD (default: abort; the acknowledgement is recorded in
+                         boot.img.build.json as artifact.allow_different_head=true)
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
   --no-sync              Skip scripts/sync-upstream.sh and scripts/apply-patches.sh
@@ -146,6 +154,8 @@ while [ $# -gt 0 ]; do
 		--bt) ENABLE_BT=1; shift ;;
 		--no-bt) ENABLE_BT=0; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
+		--fb-console-keep) need_val "$1" $#; FB_CONSOLE_KEEP="$2"; shift 2 ;;
+		--allow-different-head) ALLOW_DIFFERENT_HEAD=1; shift ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
 		--no-sync) NO_SYNC=1; shift ;;
@@ -171,6 +181,17 @@ fi
 [ -z "$LAUNCHDAEMONS_DIR" ] || [ -d "$LAUNCHDAEMONS_DIR" ] || { echo "pack-darwin26-boot.sh: --launchdaemons directory not found: $LAUNCHDAEMONS_DIR" >&2; exit 2; }
 [ -z "$XPC_DIR" ] || [ -d "$XPC_DIR" ] || { echo "pack-darwin26-boot.sh: --xpc directory not found: $XPC_DIR" >&2; exit 2; }
 [ -z "$IDENTITY_BIN" ] || [ -f "$IDENTITY_BIN" ] || { echo "pack-darwin26-boot.sh: --identity file not found: $IDENTITY_BIN" >&2; exit 2; }
+case "$FB_CONSOLE_KEEP" in
+	0|1) ;;
+	*) echo "pack-darwin26-boot.sh: invalid --fb-console-keep value '$FB_CONSOLE_KEEP' (use 0|1)" >&2; exit 2 ;;
+esac
+
+# A failed pack must never leave a previous image + sidecars that look like the current output.
+if [ "$RAMDISK_ONLY" -eq 0 ]; then
+	OUT_IMG=${OUT_IMG:-$ROOT/work/darwin26/boot-darwin26-metal${METAL_MODE}.img}
+	mkdir -p "$(dirname "$OUT_IMG")"
+	rm -f "$OUT_IMG" "${OUT_IMG}.sha256" "${OUT_IMG}.build.json"
+fi
 
 PY=$(command -v python3 || command -v python || true)
 [ -n "$PY" ] || { echo "pack-darwin26-boot.sh: python3 is required" >&2; exit 1; }
@@ -228,12 +249,67 @@ if [ "$RAMDISK_ONLY" -eq 0 ]; then
 	[ -f "$DUET_BIN" ] || { echo "pack-darwin26-boot.sh: OpenDuet.bin missing under $ARTIFACT_DIR" >&2; exit 1; }
 fi
 
+ARTIFACT_MANIFEST="$ARTIFACT_DIR/build-manifest.json"
+REPO_HEAD=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)
+echo "== 1b. Artifact trust check (build-manifest.json) =="
+if [ -f "$ARTIFACT_MANIFEST" ]; then
+	"$PY" - "$ARTIFACT_DIR" "$ARTIFACT_MANIFEST" "$KERNEL_BIN" "$LOADER_BIN" "$DUET_BIN" "$REPO_HEAD" "$ALLOW_DIFFERENT_HEAD" <<'PY'
+import hashlib, json, pathlib, sys
+art = pathlib.Path(sys.argv[1])
+mp = pathlib.Path(sys.argv[2])
+inputs = [("kernel", sys.argv[3]), ("loader", sys.argv[4]), ("OpenDuet", sys.argv[5])]
+repo_head = sys.argv[6]
+allow = sys.argv[7] == "1"
+raw = mp.read_bytes()
+try:
+    m = json.loads(raw.decode("utf-8"))
+except Exception as exc:
+    sys.exit(f"TRUST FAIL: {mp} is not valid JSON: {exc}")
+b = m.get("build") if isinstance(m.get("build"), dict) else {}
+if b.get("ok") is not True:
+    sys.exit(f"TRUST FAIL: {mp} build.ok is not true; refusing an incomplete CI artifact")
+amap = b.get("artifact_file_sha256") if isinstance(b.get("artifact_file_sha256"), dict) else {}
+for label, path_s in inputs:
+    if not path_s:
+        continue
+    p = pathlib.Path(path_s)
+    if not p.is_file():
+        sys.exit(f"TRUST FAIL: {label} file not found: {p}")
+    try:
+        rel = p.resolve().relative_to(art.resolve()).as_posix()
+    except ValueError:
+        sys.exit(f"TRUST FAIL: {label} {p} is not inside artifact dir {art}")
+    rec = amap.get(rel)
+    if not isinstance(rec, dict) or not rec.get("sha256"):
+        sys.exit(f"TRUST FAIL: {mp.name} has no build.artifact_file_sha256 entry for {rel}")
+    data = p.read_bytes()
+    got = hashlib.sha256(data).hexdigest()
+    if got != rec["sha256"] or (rec.get("bytes") is not None and len(data) != rec.get("bytes")):
+        sys.exit(f"TRUST FAIL: {rel} sha256/bytes differ from {mp.name} (disk {got[:16]}.. {len(data)} B vs manifest {str(rec['sha256'])[:16]}.. {rec.get('bytes')} B)")
+    print(f"   ok   {rel:28s} matches manifest ({len(data)} B, {got[:16]}..)")
+git = m.get("git") if isinstance(m.get("git"), dict) else {}
+mhead = git.get("head") or ""
+ps = m.get("patch_series") if isinstance(m.get("patch_series"), dict) else {}
+bg = ps.get("by_group") if isinstance(ps.get("by_group"), dict) else {}
+counts = " ".join(f"{k}={v.get('count')}" for k, v in sorted(bg.items()) if isinstance(v, dict))
+print(f"   manifest {mp.name} sha256={hashlib.sha256(raw).hexdigest()}")
+print(f"   manifest head={mhead or 'unknown'} ci_run_id={b.get('ci_run_id')} patch_series: {counts or 'n/a'}")
+if mhead and repo_head and mhead != repo_head:
+    if allow:
+        print(f"   WARNING: manifest head {mhead} != repo HEAD {repo_head}; acknowledged with --allow-different-head")
+    else:
+        sys.exit(f"TRUST FAIL: artifact build-manifest.json git.head {mhead} != repo HEAD {repo_head}; the artifact was built from another commit. Re-run CI on this commit or pass --allow-different-head to acknowledge (recorded in boot.img.build.json).")
+PY
+else
+	echo "   WARNING: no build-manifest.json in $ARTIFACT_DIR; recording boot.img without manifest provenance" >&2
+fi
+
 echo "== 2. Pre-flight checks: Darwin 26 userland, H-84 (zap), H-85 (AIR) =="
 echo "   metal mode: $METAL_LABEL"
 echo "   artifacts : $D26_DIR"
 
 REQ_D26=(
-	init child var_store rwtouch HakiosAudio HakiosAudio.plist
+	init child var_store rwtouch haptic_check HakiosAudio HakiosAudio.plist
 	libhakios.dylib libhakios-sb.dylib libhakios-statusbar.dylib
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
@@ -350,6 +426,8 @@ cp "$D26_DIR/init" "$TREE/sbin/init"
 cp "$D26_DIR/child" "$TREE/bin/child"
 cp "$D26_DIR/var_store" "$TREE/bin/var_store"
 cp "$D26_DIR/rwtouch" "$TREE/bin/rwtouch"
+cp "$D26_DIR/haptic_check" "$TREE/bin/haptic_check"
+chmod 755 "$TREE/bin/haptic_check"
 
 for dylib in "$D26_DIR"/*.dylib; do
 	cp "$dylib" "$TREE/lib/"
@@ -795,6 +873,13 @@ if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 		*) CMDLINE="$CMDLINE cs35l43=5" ;;
 	esac
 fi
+# Optional diagnostic: keep the kernel framebuffer console visible above the Metal UI
+if [ "$FB_CONSOLE_KEEP" = "1" ]; then
+	case " $EXTRA_ARGS " in
+		*" fb_console_keep="*) ;;
+		*) CMDLINE="$CMDLINE fb_console_keep=1" ;;
+	esac
+fi
 # WCN7861 Bluetooth (H-141: verified with explicit bt=2 bt_peri=1). Auto mode only enables it when
 # the 5 firmware files are staged at the top level of FW_DIR (they are copied to /fw, where bt_uart.c looks).
 if [ "$ENABLE_BT" != "0" ]; then
@@ -882,7 +967,7 @@ mkdir -p "$(dirname "$OUT_IMG")"
 
 EFI_DIR="$OC_DIR/out/haotian/EFI"
 "$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" <<'PY'
-import pathlib, sys
+import os, pathlib, sys
 oc_dir = pathlib.Path(sys.argv[1])
 efi_dir = pathlib.Path(sys.argv[2])
 duet_bin = pathlib.Path(sys.argv[3])
@@ -950,9 +1035,44 @@ image = OcDuetLib.boot_image(
 )
 if avb_cfg and avb_cfg.get("Footer"):
     image = OcAvbLib.hash_footer(image, avb_cfg["PartitionSize"], avb_cfg["Properties"], avb_cfg["KernelCmdline"])
-out_img.write_bytes(image)
+# Write to a sibling temp file and atomically replace: OUT_IMG only ever holds a complete image.
+tmp_img = out_img.with_name(out_img.name + ".tmp")
+tmp_img.write_bytes(image)
+os.replace(tmp_img, out_img)
 print(f"   packed    : {out_img} ({len(image)} B, header v{header_ver}, payload_base={payload_base:#x})")
 PY
+
+echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" <<'PY'
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({
+    "metal_mode": int(a[0]),
+    "metal_arg": a[1],
+    "extra_args": a[2],
+    "fb_console_keep": int(a[3]),
+    "enable_haptics": int(a[4]),
+    "enable_bt": a[5],
+    "dpu_flip": a[6],
+    "dpu_scale": a[7],
+    "var_apfs": int(a[8]),
+    "run_id": a[9],
+}, sort_keys=True))
+PY
+)
+PACK_RECORD_ARGS=(write --img "$OUT_IMG" --producer pack-darwin26-boot.sh --artifact-dir "$ARTIFACT_DIR" \
+	--kernel "$KERNEL_BIN" --loader "$LOADER_BIN" --openduet "$DUET_BIN" --root "$RAMDISK_OUT" \
+	--cmdline "$CMDLINE" --repo "$ROOT")
+if [ -n "$IDENTITY_BIN" ]; then
+	PACK_RECORD_ARGS+=(--identity "$IDENTITY_BIN")
+fi
+if [ -f "$ARTIFACT_MANIFEST" ]; then
+	PACK_RECORD_ARGS+=(--manifest "$ARTIFACT_MANIFEST")
+fi
+if [ "$ALLOW_DIFFERENT_HEAD" -eq 1 ]; then
+	PACK_RECORD_ARGS+=(--allow-different-head)
+fi
+"$PY" "$ROOT/scripts/pack_record.py" "${PACK_RECORD_ARGS[@]}" --pack-args "$PACK_ARGS_JSON"
 
 echo
 echo "READY: $OUT_IMG"

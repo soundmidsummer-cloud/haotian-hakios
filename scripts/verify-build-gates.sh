@@ -3,9 +3,14 @@
 #
 #   scripts/verify-build-gates.sh --static         # source tree only: patch series, build lists, CI triggers, boot-args
 #   scripts/verify-build-gates.sh --built DIR      # static + post-build artifact/symbol gates on out-artifacts DIR
+#   scripts/verify-build-gates.sh --pack DIR       # packed boot.img record gate on DIR (DIR/boot.img plus the
+#                                                  #   sidecars DIR/boot.img.sha256 and DIR/boot.img.build.json written
+#                                                  #   by scripts/pack_record.py; checks record sha256/inputs/artifact
+#                                                  #   manifest consistency and record repo.head == current HEAD)
 #
 # --static is cheap and runs on every push (check.yml) and before every kernel build.
 # --built runs on the macOS runner after the QEMU smoke test and must pass before artifacts are uploaded.
+# --pack runs locally after scripts/fetch-ci-and-pack.sh or scripts/pack-darwin26-boot.sh.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,7 +19,8 @@ DIR=""
 case "${1:-}" in
 	--static) MODE=static ;;
 	--built)  MODE=built; DIR=${2:?--built needs the out-artifacts directory}; [ -d "$DIR" ] || { echo "no such directory: $DIR" >&2; exit 1; } ;;
-	*) echo "usage: $0 --static | --built DIR" >&2; exit 2 ;;
+	--pack)   MODE=pack; DIR=${2:?--pack needs the directory holding boot.img}; [ -d "$DIR" ] || { echo "no such directory: $DIR" >&2; exit 1; } ;;
+	*) echo "usage: $0 --static | --built DIR | --pack DIR" >&2; exit 2 ;;
 esac
 
 fails=0
@@ -32,6 +38,32 @@ has() { # has <file> <literal string> <label>
 }
 K="$ROOT/upstream/kernel"
 
+if [ "$MODE" = "pack" ]; then
+	echo "== pack record gate: $DIR (boot.img + boot.img.sha256 + boot.img.build.json) =="
+	if ! command -v python3 >/dev/null 2>&1; then
+		fail "python3 not found for pack record verification"
+	elif [ ! -s "$DIR/boot.img" ]; then
+		fail "missing or empty: $DIR/boot.img"
+	else
+		rc=0
+		out=$(python3 "$ROOT/scripts/pack_record.py" verify --img "$DIR/boot.img" --repo "$ROOT" --gates 2>&1) || rc=$?
+		while IFS= read -r line; do
+			case "$line" in
+				"ok "*) ok "${line#ok }" ;;
+				"fail "*) fail "${line#fail }" ;;
+				"") ;;
+				*) fail "pack_record.py: $line" ;;
+			esac
+		done <<< "$out"
+		if [ "$rc" -ne 0 ] && [ "$fails" -eq 0 ]; then
+			fail "pack_record.py verify exited $rc"
+		fi
+	fi
+	echo "== build gates (pack): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
+	[ "$fails" -eq 0 ]
+	exit $?
+fi
+
 echo "== 1. patch series numbering and lock =="
 if command -v python3 >/dev/null 2>&1; then
 	if python3 "$ROOT/scripts/build_manifest.py" --repo "$ROOT" --numbering; then :; else fail "patch series numbering"; fi
@@ -41,7 +73,8 @@ fi
 need_file "$ROOT/board.dts"; need_file "$ROOT/soc.dtsi"; need_file "$ROOT/upstream.lock"
 for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci-and-pack.sh \
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
-         tools/mkxpc.c .github/workflows/kernel-macos.yml .github/workflows/check.yml; do
+         scripts/pack_record.py tools/mkxpc.c tools/haptic_check.c \
+         .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml; do
 	need_file "$ROOT/$f"
 done
 
@@ -55,8 +88,13 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
 for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'mkxpc' \
-           'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json'; do
+           'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
+           'tools/haptic_check.c' 'haptic_check'; do
 	if LC_ALL=C grep -q -F -- "$lit" "$WF"; then ok "kernel-macos.yml builds/checks $lit"; else fail "kernel-macos.yml missing $lit"; fi
+done
+G2WF="$ROOT/.github/workflows/gpu2-metal-macos.yml"
+for pat in "'patches/gpu2/*.patch'" "'scripts/build-gpu2-metal.sh'"; do
+	if LC_ALL=C grep -q -F -- "$pat" "$G2WF"; then ok "gpu2-metal-macos.yml path trigger $pat"; else fail "gpu2-metal-macos.yml path trigger missing $pat"; fi
 done
 if LC_ALL=C grep -q -F 'bash scripts/apply-patches.sh --check' "$WF"; then ok "CI runs apply-patches --check"; else fail "CI does not run apply-patches --check"; fi
 if LC_ALL=C grep -q -F 'verify-build-gates.sh' "$ROOT/.github/workflows/check.yml"; then ok "check.yml runs static gates"; else fail "check.yml does not run verify-build-gates.sh"; fi
@@ -99,12 +137,18 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 	done
 	if [ -f "$K/drivers/board/cs35l43.c" ]; then
 		for lit in 'HakiosHapticsReady();' 'cs40l26: LIVE Darwin haptics active' \
-		           'cs40l26: /dev/hakios-haptic opened by userland' 'first non-zero actuator waveform'; do
+		           'cs40l26: /dev/hakios-haptic opened by userland' 'first non-zero actuator waveform' \
+		           'cs40l26: tap write failed (dur=%u mbox=%u)' \
+		           'cs40l26: vibration write failed (dur=%u mbox=%u)' \
+		           'cs40l26: actuator waveform below threshold (peak=%u), not played' \
+		           'ENXIO'; do
 			has "$K/drivers/board/cs35l43.c" "$lit" "cs35l43.c contains '$lit'"
 		done
 		has "$K/drivers/iokit/BoardHaptics.cpp" 'AHSFirmwareReadyNotifier' "BoardHaptics.cpp defines AHSFirmwareReadyNotifier"
 		has "$K/components/audio/audio_plugin.c" 'hakios: audio: the actuator plays:' "audio plugin reports Actuator I/O"
 		has "$K/components/audio/audio_plugin.c" 'actuator opened /dev/hakios-haptic' "audio plugin logs actuator-open result (kernel-0073)"
+		has "$K/components/audio/audio_plugin.c" 'sink_open(void)' "audio plugin has sink_open() retry helper (kernel-0075)"
+		has "$K/components/audio/audio_plugin.c" 'hakios: audio: actuator write failed (errno %d)' "audio plugin logs actuator write failure (kernel-0076)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -123,6 +167,24 @@ has "$PK" '--no-haptics' 'explicit --no-haptics opt-out documented'
 if LC_ALL=C grep -q -l -F 'fb_console_keep=1' "$ROOT"/patches/kernel-*.patch 2>/dev/null; then ok "kernel patch provides fb_console_keep diagnostic tunable"; else fail "fb_console_keep diagnostic patch missing"; fi
 if LC_ALL=C grep -q -F 'metal=$METAL_MODE' "$PK"; then ok "metal mode passed through to boot-args"; else fail "metal mode not in boot-args"; fi
 if LC_ALL=C grep -q -F 'out-artifacts' "$WF"; then ok "kernel workflow uses out-artifacts"; else fail "kernel workflow missing out-artifacts"; fi
+has "$PK" 'pack_record.py' 'pack script records boot.img build record via pack_record.py'
+has "$PK" '--fb-console-keep' 'pack script documents --fb-console-keep'
+has "$PK" 'fb_console_keep=1' 'pack script emits fb_console_keep=1 when enabled'
+has "$PK" 'haptic_check' 'pack script stages darwin26 haptic_check'
+has "$PK" '--allow-different-head' 'pack script documents --allow-different-head'
+has "$PK" 'build-manifest.json' 'pack script checks artifact build-manifest.json'
+has "$PK" 'rm -f "$OUT_IMG" "${OUT_IMG}.sha256" "${OUT_IMG}.build.json"' 'pack script removes stale image+sidecars before packing'
+has "$PK" 'os.replace(tmp_img, out_img)' 'pack script writes boot.img atomically (tmp + os.replace)'
+has "$ROOT/scripts/fetch-ci-and-pack.sh" 'pack_record.py' 'fetch script records boot.img build record via pack_record.py'
+has "$ROOT/scripts/fetch-ci-and-pack.sh" 'RUN_HEAD' 'fetch script checks manifest head vs workflow run head'
+has "$ROOT/scripts/fetch-ci-and-pack.sh" 'haptic_check' 'fetch script stages haptic_check into rebuilt root.img'
+has "$ROOT/scripts/boot-now.sh" 'pack_record.py' 'boot-now verifies the build record via pack_record.py'
+has "$ROOT/scripts/boot-now.sh" '--allow-unrecorded' 'boot-now refuses unrecorded images (override --allow-unrecorded)'
+has "$ROOT/scripts/pack_record.py" '.build.json' 'pack_record.py writes the <img>.build.json sidecar'
+has "$ROOT/scripts/pack_record.py" '.sha256' 'pack_record.py writes the <img>.sha256 sidecar'
+has "$ROOT/scripts/pack_record.py" 'selftest' 'pack_record.py has a selftest command'
+has "$ROOT/tools/haptic_check.c" '/dev/hakios-haptic' 'haptic_check targets /dev/hakios-haptic'
+has "$ROOT/tools/haptic_check.c" 'haptic_check: PASS' 'haptic_check prints its PASS marker'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
@@ -141,12 +203,14 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
-         darwin26-arm64e/child darwin26-arm64e/var_store darwin26-arm64e/SHA256SUMS; do
+         darwin26-arm64e/child darwin26-arm64e/var_store darwin26-arm64e/haptic_check \
+         darwin26-arm64e/SHA256SUMS; do
 	need_file "$DIR/$a"
 done
 [ -f "$DIR/pac_check" ] && ok "pac_check present" || fail "pac_check missing"
 [ -f "$DIR/gpu_check" ] && ok "gpu_check present" || fail "gpu_check missing"
 [ -f "$DIR/gpu_render" ] && ok "gpu_render present" || fail "gpu_render missing"
+[ -f "$DIR/haptic_check" ] && ok "haptic_check present" || fail "haptic_check missing"
 
 python3 - "$DIR" <<'PY' || fails=$((fails + 1))
 import os, pathlib, sys
@@ -154,7 +218,8 @@ d = pathlib.Path(sys.argv[1]); ci = os.environ.get('GITHUB_ACTIONS') == 'true'
 def err(msg):
     print(msg); ci and print('::error title=build-gate::' + msg.strip())
 want = {'mach.development.bcm2837': 'macho', 'loader.efi': 'pe', 'OpenDuet.bin': 'armd',
-        'launchd': 'macho', 'root.img': 'any', 'pac_check': 'macho', 'gpu_check': 'macho', 'gpu_render': 'macho'}
+        'launchd': 'macho', 'root.img': 'any', 'pac_check': 'macho', 'gpu_check': 'macho', 'gpu_render': 'macho',
+        'haptic_check': 'macho'}
 bad = 0
 for name, kind in want.items():
     p = d / name
@@ -178,12 +243,17 @@ PY
 echo "== 6. linked driver symbols in built kernel =="
 KERN="$DIR/mach.development.bcm2837"
 for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier registered' 'cs40l26: /dev/hakios-haptic opened by userland' \
-           'first non-zero actuator waveform' 'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
+           'first non-zero actuator waveform' 'cs40l26: tap write failed' \
+           'cs40l26: vibration write failed' 'cs40l26: actuator waveform below threshold' \
+           'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
 has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "HakiosAudio plugin contains actuator I/O marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
+has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"
+has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
+has "$DIR/haptic_check" '/dev/hakios-haptic' "haptic_check (top-level artifact) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/HakiosAudio.plist" 'HakiosAudio' "HakiosAudio.plist names its factory"
 has "$DIR/loader.efi" 'product/audio: acoustic-id' "loader contains product/audio acoustic-id print"
 
