@@ -175,3 +175,14 @@
 - 结论：触觉断点在用户态/音频路由侧，非内核驱动；gpu2-metal 堆不足为桌面可用性首要缺陷。
 - 新增 `kernel-0073`（HAL Actuator `start_io` 打开 `/dev/hakios-haptic` 结果日志）仅诊断；未编译（历史快照；后由 CI run `49750434097` 编译，见 A-10；0076 与 haptic_check 由 `49772375219` 编译，见 A-12）。
 - `build_manifest.py` 的 `ALLOWED_GAPS` 记录 `('kernel', 5)`（0005 已并入上游 0bec4f51/f6255b62，编号永不复用）。
+
+---
+
+## 2026-12-17 收尾复核：上游 `e0a081ab` diff 人工审阅与 schedule 失败归因（证据 A-12.1.8）
+
+1. **状态复核**：HEAD `89f4c2e`（`haotian/phase1-shell-bringup`，worktree clean），75 kernel + 7 opencore + 3 gpu2 补丁；`--static` PASS、`--built work/tmp/art6/x` PASS；最新 `check` run `49947511419` success；`adb devices`/`fastboot devices` 为空，**无 H-147**。
+2. **漂移实测**：`git ls-remote` 得 `common=e0a081abc507…`（pin `f6255b62`）、`k90-port=c8102945b3dd…`（pin `aca2995634`）、`xnu-opencore main=4a434f86b9…`（same）、`hakios-arm64e-dada main=f1ae906fcc4…`（same）；本分支 `sync-upstream.sh --check` 报 `kernel MOVED`、`sm8750-k90 MOVED`（exit 1）。`ref` 与 `role` 是不同字段：日志末尾 `(main)`/`(reference)` 为 role，比较本身用的是 `refs/heads/common` 与 `refs/heads/k90-port`，无误判。
+3. **上游 3 提交逐项审阅**（`609 insertions / 53 deletions`，3 文件）：`ca471628` mescal Weather 同步签名（提交说明自述 "Not run on the phone yet"）；`2d101f8c` `ArcturusEngineCA.m` 的 `CAMetalLayer` drawable 解卡（`-nextDrawable` ≥400 ms 切 `textureUsage` 强制 flush，防 `0x8badf00d`/黑帧）+ 客户端 gating 重构（`HM_POSTERS`、`metal_not=`/`arcturus_not=`、`metal_apps=0`、`hm_owner_app`）；`e0a081ab` `BoardGPU.cpp` 的 `GPU_BUFFER_MAX (4ull << 30)`（原 256 MiB）、`hang blame`（重复 hang 的 pid 归责/终止）、`gpu_spare` 预分配 spare buffers（1..32 MiB 后台线程）。
+4. **与 A-12 结论的关系**：`e0a081ab` 改的是内核 `HakiosGPU::gemNew` GEM buffer 上限与 hang 归责，A-12 的 `OutOfMemory(Heap)` 是 nativemetal/Metal heap（客户端 `MTLHeapDescriptor.size=131072`、`69,632 B @4096` 查询==分配、`0003` 诊断）。层次不同，吸收该提交不修 A-12 根因，`docs/GPU_HEAP_BRINGUP.md` 结论不变。
+5. **兼容性实测（不吸收的量化依据）**：`git archive e0a081ab` 导出 1412 文件，按顺序 `git apply --check` 当前 75 个内核补丁 → **62 通过 / 13 拒绝**；首个 `kernel-0041-adreno-gen8-hwsched-preempt.patch`（H-146 真机验收项），其余为 `0045`/`0056`/`0059`/`0064`/`0065`/`0066`/`0067`/`0068`/`0069`/`0071`/`0074`/`0076`。`BoardGPU.cpp` 被上游改动 402 行，与本仓 8 个补丁改同一文件。结论：维持 `KERNEL_SHA=f6255b62` / `BOOTLOADER_SHA=4a434f86`，不开变基轮次（D-18 补充）。
+6. **schedule `49818071333` 归因**：定时事件检出默认分支 `main` `4a961ba`（env `KERNEL_SHA=d07af09f92`，与本分支不同 pin 集）；`pins` job 报两项 MOVED，另一个 job 的 `apply-patches.sh --check` 在 `d07af09` 上于 `kernel-0067` 失败（4 个文件 `patch does not apply`）。**均非目标分支回归**（D-19）；判定健康度以本分支 push/dispatch runs 和本地三类门禁为准。

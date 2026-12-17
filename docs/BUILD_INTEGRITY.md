@@ -172,3 +172,16 @@ DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以
 - `gpu2-metal`：`49772375184`、`49776048019` 两次运行均因 macOS runner 容量被 GitHub 系统取消（`The job was not acquired by Runner of type hosted even after multiple attempts`），非代码失败；**A-12.1 成功构建**：`workflow_dispatch` run **`49941828204`**（HEAD `6c47f39`，2026-12-17T00:29:49Z–00:38:32Z）`conclusion=success`，artifact `17066535929`（11,823,933 B，zip sha256 `b5407cfd…`），`HakiosMetal` sha256 `5c9c2c143e2fe054648f3e62598ecb721187b4ab799ee8c5cb8d78413b99a6b0`（19,437,968 B）中核对到 0003 全部诊断格式串；**仍未上机**。
 
 旧产物 `work/tmp/art3/x`（A-11）复跑 `--built` 只在上述新增项（`haptic_check` 文件/字符串、0076 内核/插件字符串）上报 FAIL；§7 manifest/SHA256SUMS 一致性仍 PASS。
+
+## 9. 已知非回归性 CI 信号：`pins` 漂移告警与 `main` 分支 schedule 失败（A-12.1.8 / D-18 / D-19）
+
+判定本分支健康度**只看** `haotian/phase1-shell-bringup` 上 push/dispatch 触发的 `check` / `kernel` / `gpu2-metal` runs，以及本地 `--static` / `--built` / `--pack`。以下两类失败是设计内/分支外的信号，不得记为目标分支回归：
+
+1. **`pins` 定时任务（`check.yml`）失败 = 上游 pin 漂移告警，不是构建失败。** 该 job 带 `if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`，运行 `bash scripts/sync-upstream.sh --check`，用 `git ls-remote <repo> refs/heads/<ref>` 对比 `upstream.lock` 中的 `sha`。当前实际状态：`kernel@common` pin `f6255b626910…` → 远端 `e0a081abc507…`、`sm8750-k90@k90-port` pin `aca2995634d4…` → 远端 `c8102945b3dd…`（`bootloader@main 4a434f86b9…`、`sm8750-sibling@main f1ae906fcc4…` 仍相同）；本分支直接运行该脚本同样报两项 MOVED 并 exit 1。按 D-18，**不自动更新 lock**。
+2. **schedule run `49818071333` 在 `main` 分支上，与本分支无关。** 定时事件检出默认分支 `main`（`4a961bace6a6…`），env 为 `KERNEL_SHA: d07af09f92ab…`（`ref main`）、`BOOTLOADER_SHA: 4a434f86b9…`，与本分支 `[kernel] ref=common / sha=f6255b62` 是不同 pin 集：
+   - job `upstream commits vs upstream.lock`：`kernel MOVED pinned d07af09f92, upstream e0a081abc5 (main)`、`sm8750-k90 MOVED pinned aca2995634, upstream c8102945b3 (reference)` → `an upstream pin moved: review the diff, then update upstream.lock deliberately.`（exit 1）。
+   - job `patches, device package, OpenDuet & scripts`：`apply-patches.sh --check` 在 `d07af09` 的 `main` 补丁栈上于 `kernel-0067-sm8750-scmi-fastchannel-and-adreno8-1100mhz.patch` 失败（`drivers/board/adreno.c:3472`、`adreno_gen8.c:1954`、`drivers/iokit/BoardGPU.cpp:69`、`include/board/input.h:166` 均 `patch does not apply`），后续 7 个步骤 skipped。属 `main` 分支补丁栈与上游漂移的独立问题。
+
+**上游 diff 已按 D-18 人工审阅，结论为不吸收（详见 `DECISIONS.md` D-18 补充）**：`f6255b62..e0a081ab` 为 3 提交 / 3 文件 / `609 insertions, 53 deletions`（mescal Weather 签名、ArcturusEngineCA `CAMetalLayer` drawable unstick + 客户端 gating、BoardGPU `GPU_BUFFER_MAX` 256 MiB→4 GiB / hang blame / spare buffers）。其中 BoardGPU 改动是内核 `HakiosGPU::gemNew` 的 GEM buffer 上限，**不同于** A-12 定位的 nativemetal 用户态 Metal heap（131,072 B 堆 / 69,632 B 纹理），不构成对 `docs/GPU_HEAP_BRINGUP.md` 的反驳。实测把本分支 75 个内核补丁顺序 `git apply --check` 到 `e0a081ab` 导出树：**62 通过 / 13 拒绝**（首个 `kernel-0041-adreno-gen8-hwsched-preempt.patch`，H-146 真机验收项；另含 `0045`/`0056`/`0059`/`0064`/`0065`/`0066`/`0067`/`0068`/`0069`/`0071`/`0074`/`0076`）。吸收新 pin 需变基至少 13 个补丁且踩到已真机验收成果，故本轮维持 `KERNEL_SHA=f6255b62`、`BOOTLOADER_SHA=4a434f86` 与 `--static` 的 workflow/upstream.lock SHA 对账不变。
+
+**当前分支的绿色基线（对照用）**：HEAD `89f4c2e`，`check` `49947511419` success；`kernel` `49946021651`（`faff106`）success，artifact `17067990808`，manifest `e972796b…`；本地 `--static` 与 `--built work/tmp/art6/x` 均 PASS。

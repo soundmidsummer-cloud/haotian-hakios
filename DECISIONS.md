@@ -106,3 +106,22 @@ CI 的 `kernel` 工作流在 QEMU 冒烟之后运行 `scripts/build_manifest.py`
 
 ### D-18 `upstream.lock` 不自动跟随上游前进
 `sync-upstream.sh --check` 报 `kernel@common -> e0a081ab`、`k90-port` 前移时只作提示（`pins` 定时任务失败属设计内信号）；须人工审阅 diff（BoardGPU/Arcturus/mescal 3 个提交）并单独提交更新后在最新 lock 上重跑 `apply-patches --check`、`--static` 与 macOS CI `--built`。
+
+### D-18 补充 · 上游 `e0a081ab` diff 人工审阅结论（2026-12-17，A-12.1.8）
+
+D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62` / `bootloader@4a434f86` 不变，不吸收本轮上游前进**。依据：
+
+1. **漂移实测**：`git ls-remote` 显示 `oosexgang/hakios-xnu-kernel` 的 `refs/heads/common` 已到 `e0a081abc507…`（pin `f6255b626910…`）、`iola1999/hackios-xnu-kernel` 的 `refs/heads/k90-port` 已到 `c8102945b3dd…`（pin `aca2995634d4…`）；`bootloader`（`4a434f86b9`，main）与 `sm8750-sibling`（`f1ae906fcc4`，main）仍相同。目标分支上直接运行 `bash scripts/sync-upstream.sh --check` 报 `kernel MOVED`、`sm8750-k90 MOVED`，退出码 1 —— 与 `check.yml` 的 `pins` 定时任务语义一致。
+2. **上游 3 个提交的范围**（`f6255b62..e0a081ab`，`609 insertions / 53 deletions`，仅 3 文件）：
+   - `ca471628` `components/apple-id/src/inject_mescal.m` —— Weather 的 `+[AMSMescal signatureFromData:type:bag:error:]` 同步签名形态改走 sapd；提交说明自述 **"Not run on the phone yet"**。与本项目触觉/桌面/GPU 主链路无关。
+   - `2d101f8c` `graphics/arcturus/runtime/ArcturusEngineCA.m` —— `CAMetalLayer` drawable 死锁恢复（`-nextDrawable` ≥400 ms 时切 `textureUsage` 强制队列 flush，避免 `0x8badf00d`/黑帧），以及客户端 gating 重构（`HM_POSTERS`、`metal_not=/arcturus_not=`、`metal_apps=0`、已安装 app bundle 判定）。作用于上游 Arcturus 图形运行时，**不是** gpu2-metal / nativemetal bundle。
+   - `e0a081ab` `drivers/iokit/BoardGPU.cpp` —— 内核 `HakiosGPU` 侧：`GPU_BUFFER_MAX` 由 256 MiB 放宽到 `4ull << 30`、`hang blame`（重复 GPU hang 的 pid 归责与终止）、预分配 spare buffers（1..32 MiB 后台线程，`gpu_spare=0` 可关）。
+3. **与 A-12 根因不是同一问题，不构成对既有结论的反驳**：A-12/A-12.1 定位的 `OutOfMemory(Heap)` 是**用户态 nativemetal/Metal heap**（客户端 `MTLHeapDescriptor.size=131072`、查询与分配同为 `69,632 B @4096`、`patches/gpu2/0003` 诊断）；`e0a081ab` 改的是**内核 `HakiosGPU::gemNew` 的 GEM buffer 上限**与 hang 归责。二者层次不同，吸收该提交**不会**修复 A-12 的 131,072 B 堆拒绝，也未改变 `docs/GPU_HEAP_BRINGUP.md` 的结论。
+4. **吸收代价的实测证据**：把当前 75 个内核补丁按序 `git apply --check` 到 `e0a081ab` 导出的树上，**仅 62 个可应用、13 个被拒**，首个为 `kernel-0041-adreno-gen8-hwsched-preempt.patch`（H-146 真机验收的 GMU HWSCHED/CB3 双环抢占）。被拒清单还包括 `kernel-0045`（AnnibaleMetal 兼容）、`kernel-0056`（系统性审计修复）、`kernel-0067`、`kernel-0068`、`kernel-0069`、`kernel-0071`、`kernel-0074`、`kernel-0076` 等。即吸收新 pin 需要对至少 13 个补丁变基，其中含多项已真机验收成果，且 `BoardGPU.cpp` 被 `e0a081ab` 改动 402 行。按"严格保护已能进入桌面的启动链/图形/触控/蓝牙成果不回归"，本轮**不执行**变基。
+5. **后续触发条件**：如需吸收，必须单独开轮次：先更新 `upstream.lock` 与两个 workflow 的 `KERNEL_SHA`，逐项审阅 13 个补丁的变基语义，重跑 `apply-patches --check`、`--static`、macOS `kernel` CI 与 `--built`，并在真机复测 H-146 相关 GPU 抢占后再合并。在此之前，`pins` 定时任务持续报红属**设计内告警**，不得据此判定目标分支回归。
+
+### D-19 定时 `check` 失败必须与目标分支回归区分（2026-12-17，A-12.1.8）
+`check.yml` 的 `pins` job 带 `if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`，且定时事件默认检出**默认分支 `main`**，不是 `haotian/phase1-shell-bringup`。因此 schedule run `49818071333`（`4a961ba`，`main`）的两个失败 job 均非本分支回归：
+- `upstream commits vs upstream.lock`：`sync-upstream.sh --check` 报 `kernel pinned d07af09f92 → e0a081abc5`、`sm8750-k90 pinned aca2995634 → c8102945b3`；`main` 分支 env 的 `KERNEL_SHA=d07af09f92`（ref main），与本分支 `[kernel] ref=common / sha=f6255b62` 是**不同 pin 集**。
+- `patches, device package, OpenDuet & scripts`：`apply-patches.sh --check` 在 `main` 的 `d07af09` 上于 `kernel-0067-sm8750-scmi-fastchannel-and-adreno8-1100mhz.patch` 失败（`drivers/board/adreno.c`、`adreno_gen8.c`、`drivers/iokit/BoardGPU.cpp`、`include/board/input.h` 均 `patch does not apply`），属 `main` 分支补丁栈与上游漂移的独立问题。
+判定目标分支健康度只看该分支 push/dispatch 触发的 `check`/`kernel`/`gpu2-metal` runs 与本地 `--static`/`--built`/`--pack`，不得把 `main` 的 schedule 失败记为目标分支回归。
