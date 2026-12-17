@@ -94,3 +94,12 @@
 - **boot.img 指纹**：两条打包流在真实 macOS 上落盘 `boot.img.sha256`/`boot.img.build.json` 未实跑；下次上机须记录 SHA256 + 源码 commit + CI run id。
 - **既有功能回归**：本轮无真机测试；桌面/显示/触控/蓝牙的回归确认只能在下次上机完成（蓝牙默认 `bt=2 bt_peri=1` 的自动追加逻辑仍在，本轮未改未测）。
 - 自动亮度、外放音频、电池/充电、Wi-Fi、基带：自 A-11 起无变化（见各专项 bringup 文档）。
+
+## 8. A-12.1 轮次：真机验证准备与遗留收敛（2026-12-17，A-12.1）
+
+- 3 个独立子 Agent（`a121-gpu` / `a121-haptics` / `a121-device`）+ 合并前独立复核 `a121-verifier`（**PASS WITH FIXES，仅文档**）；合并 `e6af4cc`/`a0183a7`/`50c4588`，修正 `faff106`。证据 **A-12.1.1–A-12.1.7**；**无真机、无 H-147**。
+- **GPU 0003 已真实编译**：`gpu2-metal` run `49941828204`（HEAD `6c47f39`）success；artifact `17066535929`；`HakiosMetal` `5c9c2c14…`（19,437,968 B）含 0003 全部格式串；**未上机**。前期两次 run 取消为 runner 容量（非代码）。
+- **HAPTICS_BRINGUP.md**：清除 A-11 遗留口径，统一控制台事实；新增"写 PASS ≠ 物理振动 PASS"规则、H-147 完整判读表（§7.6：Step 0 / L1–L6 / haptic_check 输出与退出码 / P1→P2→P3）、§7.7 状态；区分顶层 `haptic_check` `7cd2384c…`（33,144 B，未签名）与 d26 `f36c325a…`（52,080 B，签名）。
+- **A12_1_DEVICE_TEST_RUNBOOK.md**（新，384 行）：基于 run `49776335958` artifact `16987868158`（manifest `c1e7b5bf…`、kernel `1cae9a4f…`）与 `--pack` 夹具验证；含镜像/源码/artifact 绑定验收、仅 RAM `fastboot boot` 安全流程、10 步真机清单、触觉级别 B/C 记录模板（H-147/H-148 留空）、清理回滚。真实 macOS 打包的 `boot.img*` 仍不存在。
+- **CI（HEAD `faff106`）**：`check` `49946021676` success；`kernel` `49946021651` success；artifact `17067990808`（8,460,524 B，digest `sha256:4ad2e3e8…`，manifest `e972796b…`，head `faff106` clean，82 补丁，kernel `1adb5b41…`）；本地 `--built work/tmp/art6/x` **PASS**。
+- **仍未做**：任何真机测试（无 adb 设备）、H-147、级别 B/C 验收、真实 macOS 打包记录、0003 上机日志、默认 keep=0 桌面 A/B、蓝牙回归。下一次上机按 `docs/A12_1_DEVICE_TEST_RUNBOOK.md` 执行并记录。

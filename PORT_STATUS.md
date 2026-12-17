@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-16（A-12 轮次，见文末"2026-12-16 A-12 轮次"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 75 补丁（`kernel-0001..0004, 0006..0076`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-17（A-12.1 轮次，见文末"2026-12-17 A-12.1 轮次"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 75 补丁（`kernel-0001..0004, 0006..0076`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -157,3 +157,17 @@
 - 新增/更新文档：`docs/GPU_HEAP_BRINGUP.md`（新）、`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`（新）、`docs/HAPTICS_BRINGUP.md` §7（新）、`docs/BUILD_INTEGRITY.md`（A-12 章节）、`BUILDING.md`（A-12）、`EVIDENCE_LEDGER.md`（A-12.1–A-12.8）、`REGRESSION_MATRIX.md`（A-12 增量）、`FINAL_HAOTIAN_PORT_REPORT.md` §7、`DIAGNOSTIC_VIDEO_ANALYSIS.md`/`DRIVER_AUDIT.md`/`HAOTIAN_FULL_PORT_AUDIT.md`/`ALS_BRINGUP.md`/`RESEARCH_LOG.md`/`HARDWARE_MATRIX.md`/`README.md`（计数与口径更正）。
 
 - 仍未完成（需真机/后续）：A/B 控制台真机复测与桌面可交互性（默认 keep=0）；0003 的 gpu2-metal macOS 构建与真机日志（`heap created` / `fallback ok|failed`）；`haptic_check` 真机运行（级别 B）与系统触觉（级别 C）验收；`boot.img` 实跑 macOS 打包落盘；蓝牙默认参数回归复核（本轮未改未测）；自动亮度/音频/电池充电/Wi-Fi/基带专项（自 A-11 起无变化）。
+
+---
+
+## 2026-12-17 A-12.1 轮次：真机验证准备与遗留收敛
+
+- 执行方式：3 个独立子 Agent 并行（`a121-gpu`：wt/a121-gpu `384fe2b`；`a121-haptics`：wt/a121-haptics `f9d366e`；`a121-device`：wt/a121-device `99a059c`+`0535803`），合并前独立复核 `a121-verifier`（**PASS WITH FIXES，仅文档**）；协调者合并 `e6af4cc`/`a0183a7`/`50c4588` 并落地全部修正 `faff106`。证据编号 **A-12.1**（`EVIDENCE_LEDGER.md` A-12.1.1–A-12.1.7）。**无真机测试、无 H-147**。
+
+- 结果：
+  - **GPU 0003 已真实编译（A-12.1.2）**：`gpu2-metal` run `49941828204`（HEAD `6c47f39`，2026-12-17T00:29:49Z–00:38:32Z）**success**；artifact `17066535929`（11,823,933 B，zip sha256 `b5407cfd…`）；`HakiosMetal` 19,437,968 B sha256 `5c9c2c14…` 实测含 0003 全部格式串（`heap created #%d…`、`optimized=%d…`、`heap fallback ok/failed…`）。早期 `49772375184`/`49776048019` 为 runner 容量取消（非代码）。**未上机**。
+  - **触觉文档/判读表（A-12.1.3）**：`docs/HAPTICS_BRINGUP.md` 清除 A-11 遗留口径；与 `FRAMEBUFFER_CONSOLE_BRINGUP.md` 统一；新增"写 PASS ≠ 物理振动 PASS"规则、H-147 判读表（Step 0 / L1–L6 / haptic_check 精确输出与退出码 / P1→P2→P3 单次顺序）、§7.7 状态；区分顶层 `haptic_check` `7cd2384c…`（33,144 B，未签名，`root.img:/sbin`）与 d26 `f36c325a…`（52,080 B，签名）。
+  - **真机 runbook（A-12.1.4）**：新增 `docs/A12_1_DEVICE_TEST_RUNBOOK.md`（384 行）：基于最新 kernel run `49776335958`（HEAD `6c47f39`，artifact `16987868158`，manifest `c1e7b5bf…`，kernel `1cae9a4f…`）与 `pack_record/--pack` 夹具验证；含镜像/源码/artifact 绑定检查、仅 RAM `fastboot boot` 的安全步骤（禁止 flash/erase/分区写入）、10 步真机检查清单、触觉级别 B/C 记录模板（H-147/H-148 留空）、清理回滚。真实 macOS 打包产物 `boot.img*` 仍不存在。
+  - **合并后 CI（A-12.1.6，HEAD `faff106`）**：`check` run `49946021676` success；`kernel` run **`49946021651`** success（00:56:26Z–01:03:50Z）；artifact `17067990808`（8,460,524 B，API digest `sha256:4ad2e3e8…`）已下载：manifest `e972796b…`、head `faff106` clean、82 补丁、kernel `1adb5b41…`、其余二进制与 `6c47f39` 一致；本地 `--built work/tmp/art6/x` **PASS**。`pack-darwin26-boot.sh` 修正了 `--fb-console-keep` 帮助文本（原"above the Metal UI"改为"show() 跳过用户态绘制/翻转、非覆盖"），因此本 HEAD 触发新 kernel 构建。
+
+- 下一步（仍需真机，按 `docs/A12_1_DEVICE_TEST_RUNBOOK.md`）：macOS 上按 A.3 打包并落 `boot.img.sha256`/`boot.img.build.json` → `pack_record.py verify` + `verify-build-gates.sh --pack` → 仅 RAM `fastboot boot` → 依次 A/B 桌面可见性、`haptic_check`（级别 B）、桌面触觉（级别 C）、冷启动；结果按 H-147 起记入 `EVIDENCE_LEDGER.md`。`docs/HAPTICS_BRINGUP.md` §7.6/§7.7 与 `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md` §3 为判读依据。
