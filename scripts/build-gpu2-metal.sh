@@ -97,10 +97,12 @@ assert '"RedwoodMetal"' in s
 p.write_text(s.replace('"RedwoodMetal"', '"HakiosMetal"'))
 PY
 
-# haotian: fixes on top of dada's adaptation, from the 15 Dec on-device log (patches/gpu2/README.md)
+# haotian: fixes on top of dada's adaptation, from on-device logs (patches/gpu2/README.md).
+# Note: 0002-adrenometal-binary-archive-opens-empty.patch is intentionally NOT applied:
+# on-device video IMG_3315.MOV proved an empty archive triggers a 12s BinaryArchiveMiss storm
+# in backboardd across QuartzCore render pipelines and drives SoC temp from 74.9 C to 89.6 C.
 git -C "$SRC/metal2vulkan" apply "$ROOT/patches/gpu2/0001-metal2vulkan-answer-gpuCoreCount-amplification-and-threadgroup-memory.patch"
-git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0002-adrenometal-binary-archive-opens-empty.patch"
-# 0003: diagnostics only (heap refusal fields, first heaps, fallback ok/failed); see docs/GPU_HEAP_BRINGUP.md
+# 0003: diagnostics only (heap refusal fields, first heaps, fallback ok/failed); applies independently of 0002.
 git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"

@@ -149,6 +149,9 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		has "$K/components/audio/audio_plugin.c" 'actuator opened /dev/hakios-haptic' "audio plugin logs actuator-open result (kernel-0073)"
 		has "$K/components/audio/audio_plugin.c" 'sink_open(void)' "audio plugin has sink_open() retry helper (kernel-0075)"
 		has "$K/components/audio/audio_plugin.c" 'hakios: audio: actuator write failed (errno %d)' "audio plugin logs actuator write failure (kernel-0076)"
+		has "$K/drivers/board/adreno_gen8.c" 'adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT)' "adreno_gen8.c syncs CB0 TLB on map/unmap (kernel-0077)"
+		has "$K/drivers/iokit/MiniIOMobileFramebuffer.cpp" 'hakios_display_reveal_console(void)' "MiniIOMobileFramebuffer defines hakios_display_reveal_console (kernel-0077)"
+		has "$K/drivers/iokit/BoardGPU.cpp" 'hakios_display_reveal_console();' "BoardGPU reveals console on fatal GPU hang (kernel-0077)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -164,6 +167,19 @@ PK="$ROOT/scripts/pack-darwin26-boot.sh"
 has "$PK" 'ENABLE_HAPTICS=1' 'haptics enabled by default in pack script'
 has "$PK" 'cs35l43=5' 'cs35l43=5 boot-arg emitted when enabled'
 has "$PK" '--no-haptics' 'explicit --no-haptics opt-out documented'
+has "$PK" 'adreno8_preempt=0' 'adreno8_preempt=0 default in pack script (K90 HWSCHED stability)'
+has "$PK" 'adreno8_dcvs_drain=1' 'adreno8_dcvs_drain=1 default in pack script (K90 HFI 30 drain)'
+if LC_ALL=C grep -q -F 'libhakios-brightness.dylib SpringBoard backboardd' "$PK"; then
+	fail "pack script still injects libhakios-brightness.dylib into backboardd (breaks HakiOS touch screen)"
+else
+	ok "pack script does not inject libhakios-brightness.dylib into backboardd"
+fi
+if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
+   LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
+	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
+else
+	ok "build-gpu2-metal.sh does not apply retired gpu2/0002 patch"
+fi
 if LC_ALL=C grep -q -l -F 'fb_console_keep=1' "$ROOT"/patches/kernel-*.patch 2>/dev/null; then ok "kernel patch provides fb_console_keep diagnostic tunable"; else fail "fb_console_keep diagnostic patch missing"; fi
 if LC_ALL=C grep -q -F 'metal=$METAL_MODE' "$PK"; then ok "metal mode passed through to boot-args"; else fail "metal mode not in boot-args"; fi
 if LC_ALL=C grep -q -F 'out-artifacts' "$WF"; then ok "kernel workflow uses out-artifacts"; else fail "kernel workflow missing out-artifacts"; fi
@@ -245,6 +261,7 @@ KERN="$DIR/mach.development.bcm2837"
 for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier registered' 'cs40l26: /dev/hakios-haptic opened by userland' \
            'first non-zero actuator waveform' 'cs40l26: tap write failed' \
            'cs40l26: vibration write failed' 'cs40l26: actuator waveform below threshold' \
+           '=== HakiOS: GPU fault - text console revealed ===' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"

@@ -32,7 +32,7 @@ RC_CMD=""
 LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
 METAL_ARG="0"
-ROOT_APFS="ufs_darwin"
+ROOT_APFS="ufs_darwin2"
 IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
 CONSOLE_LOG=""
@@ -78,7 +78,7 @@ Options:
                          Explicitly acknowledge that ufs_probe=4 is read-only when passing --var-apfs
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
-  --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin)
+  --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin2)
   --console-log "NAMES"  Inject libhakios-console.dylib into space-separated process names
   --exec-env "SPEC"      Override kernel exec_env= boot-arg (default: backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1)
   --no-bb-inject         DEBUG ONLY: skip libhakios26.dylib (breaks CASecureIndicatorLayer & touch on 23G90)
@@ -506,7 +506,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
-/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences
+/hakios/lib/libhakios-brightness.dylib SpringBoard Preferences
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
@@ -523,11 +523,13 @@ else
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
-/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences
+/hakios/lib/libhakios-brightness.dylib SpringBoard Preferences
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
 fi
+# NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
+# brightness hooks in backboardd cause it to stop taking "HakiOS touch screen" intermittently).
 # NOTE: Do NOT inject libhakios-mad.dylib into mobileactivationd on haotian arm64e:
 # inj26.sh builds it without hardware PAC, causing mobileactivationd to SIGTRAP (esr 0xf2000001)
 # every 5 seconds. libhakios26.dylib already handles SpringBoard activation (_setupActivationState).
@@ -818,7 +820,18 @@ if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi
 if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
-	CMDLINE="$CMDLINE adreno8=14 adreno8_preempt=1"
+	case " $EXTRA_ARGS " in
+		*" adreno8="*) ;;
+		*) CMDLINE="$CMDLINE adreno8=14" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" adreno8_preempt="*) ;;
+		*) CMDLINE="$CMDLINE adreno8_preempt=0" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" adreno8_dcvs_drain="*) ;;
+		*) CMDLINE="$CMDLINE adreno8_dcvs_drain=1" ;;
+	esac
 fi
 if [ -z "$DPU_FLIP" ]; then
 	if [ "$METAL_MODE" -eq 1 ]; then
