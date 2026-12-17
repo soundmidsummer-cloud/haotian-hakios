@@ -156,6 +156,10 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		has "$K/userland/userland/src/inject26.c" 'touch_watchdog_thread' "inject26.c includes TouchDetectionMode digitizer self-heal (kernel-0078)"
 		has "$K/drivers/board/scmi_perf.c" 'scmi_gov_thread' "scmi_perf.c includes dynamic SCMI CPU governor (kernel-0079)"
 		has "$K/drivers/board/adreno_gen8.c" 'GPU OOB released for IFPC inter-frame GX collapse' "adreno_gen8.c releases OOB_GPU for IFPC (kernel-0079)"
+		has "$K/init/init.c" 'AnnibaleMetal.bundle on sda35 /System/Library/Extensions' "init.c bind-mounts AnnibaleMetal.bundle (kernel-0080)"
+		has "$K/drivers/board/adreno_gen8.c" 'adreno8_smmu_cb_sync_range(' "adreno_gen8.c uses per-range TLBIVA unmap sync (kernel-0080)"
+		has "$K/drivers/board/adreno_gen8.c" 'uint32_t ifpc = 0u;' "adreno_gen8.c defaults adreno8_ifpc to 0 (kernel-0080)"
+		has "$K/drivers/iokit/BoardGPU.cpp" '#define GPU_KEPT                512' "BoardGPU expands GPU_KEPT pool to 512 (kernel-0080)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -173,6 +177,8 @@ has "$PK" 'cs35l43=5' 'cs35l43=5 boot-arg emitted when enabled'
 has "$PK" '--no-haptics' 'explicit --no-haptics opt-out documented'
 has "$PK" 'adreno8_preempt=0' 'adreno8_preempt=0 default in pack script (K90 HWSCHED stability)'
 has "$PK" 'adreno8_dcvs_drain=1' 'adreno8_dcvs_drain=1 default in pack script (K90 HFI 30 drain)'
+has "$PK" '--annibale-dir' 'pack script supports --annibale-dir for K90 AnnibaleMetal (--metal 2)'
+has "$ROOT/scripts/build-annibale-metal.sh" 'libannibaleair.dylib' 'build-annibale-metal.sh builds K90 libannibaleair.dylib'
 if LC_ALL=C grep -q -F 'libhakios-brightness.dylib SpringBoard backboardd' "$PK"; then
 	fail "pack script still injects libhakios-brightness.dylib into backboardd (breaks HakiOS touch screen)"
 else
@@ -269,10 +275,15 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            '=== HakiOS: GPU fault - text console revealed ===' \
            'scmi-gov: dynamic CPU governor active' \
            'GPU OOB released for IFPC inter-frame GX collapse' \
-           'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
+           'TLB range sync timed out' \
+           'BV hw_fault=' \
+           'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
+if [ -f "$DIR/darwin26-arm64e/init" ]; then
+	has "$DIR/darwin26-arm64e/init" 'AnnibaleMetal.bundle on sda35 /System/Library/Extensions' 'darwin26 init contains kernel-0080 AnnibaleMetal.bundle mount'
+fi
 has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "HakiosAudio plugin contains actuator I/O marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"

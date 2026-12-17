@@ -57,6 +57,7 @@ Options:
   --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
                          2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
   --gpu2-dir DIR         Directory containing arm64e HakiosMetal.bundle (+ optional NativeAdrenoMetal.clients)
+  --annibale-dir DIR     Directory containing arm64e AnnibaleMetal.bundle + libannibaleair.dylib (for --metal 2)
   --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
                          (default for --metal 1: backboardd,SpringBoard,PosterBoard,CollectionsPoster)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
@@ -117,6 +118,7 @@ need_val() {
 }
 
 GPU2_DIR=""
+ANNIBALE_DIR=""
 METAL_CLIENTS=""
 DPU_FLIP=""
 DPU_SCALE=""
@@ -133,6 +135,7 @@ while [ $# -gt 0 ]; do
 		--fw-dir) need_val "$1" $#; FW_DIR="$2"; shift 2 ;;
 		--metal) need_val "$1" $#; METAL_ARG="$2"; shift 2 ;;
 		--gpu2-dir) need_val "$1" $#; GPU2_DIR="$2"; shift 2 ;;
+		--annibale-dir) need_val "$1" $#; ANNIBALE_DIR="$2"; shift 2 ;;
 		--metal-clients) need_val "$1" $#; METAL_CLIENTS="$2"; shift 2 ;;
 		--air-dylib) need_val "$1" $#; AIR_DYLIB="$2"; shift 2 ;;
 		--var-skel) need_val "$1" $#; VAR_SKEL="$2"; shift 2 ;;
@@ -171,6 +174,10 @@ case "$METAL_ARG" in
 	2|annibale) METAL_MODE=2; METAL_LABEL="AnnibaleMetal + AnnibaleGPU (metal=2)" ;;
 	*) echo "pack-darwin26-boot.sh: invalid --metal value '$METAL_ARG' (use 0|off, 1|hakios, 2|annibale)" >&2; exit 2 ;;
 esac
+
+if [ -n "$ANNIBALE_DIR" ] && [ -z "$AIR_DYLIB" ] && [ -f "$ANNIBALE_DIR/libannibaleair.dylib" ]; then
+	AIR_DYLIB="$ANNIBALE_DIR/libannibaleair.dylib"
+fi
 
 if [ "$VAR_APFS" -eq 1 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
 	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write, but haotian ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS) and mount_var_apfs will fail at step 1." >&2
@@ -435,6 +442,17 @@ for dylib in "$D26_DIR"/*.dylib; do
 done
 if [ -n "$AIR_DYLIB" ]; then
 	cp "$AIR_DYLIB" "$TREE/lib/libannibaleair.dylib"
+fi
+if [ -n "$ANNIBALE_DIR" ]; then
+	[ -d "$ANNIBALE_DIR/AnnibaleMetal.bundle" ] || { echo "pack-darwin26-boot.sh: missing $ANNIBALE_DIR/AnnibaleMetal.bundle" >&2; exit 2; }
+	[ -f "$ANNIBALE_DIR/AnnibaleMetal.bundle/AnnibaleMetal" ] || { echo "pack-darwin26-boot.sh: missing $ANNIBALE_DIR/AnnibaleMetal.bundle/AnnibaleMetal" >&2; exit 2; }
+	[ -f "$ANNIBALE_DIR/AnnibaleMetal.bundle/Info.plist" ] || { echo "pack-darwin26-boot.sh: missing $ANNIBALE_DIR/AnnibaleMetal.bundle/Info.plist" >&2; exit 2; }
+	mkdir -p "$TREE/lib/AnnibaleMetal.bundle"
+	cp -R "$ANNIBALE_DIR/AnnibaleMetal.bundle"/. "$TREE/lib/AnnibaleMetal.bundle/"
+	echo "   metal-k90 AnnibaleMetal.bundle + libannibaleair.dylib"
+elif [ "$METAL_MODE" -eq 2 ]; then
+	echo "pack-darwin26-boot.sh: --metal 2 (AnnibaleMetal) requires --annibale-dir <dir containing AnnibaleMetal.bundle + libannibaleair.dylib>" >&2
+	exit 2
 fi
 if [ -n "$GPU2_DIR" ]; then
 	[ -d "$GPU2_DIR/HakiosMetal.bundle" ] || { echo "pack-darwin26-boot.sh: missing $GPU2_DIR/HakiosMetal.bundle" >&2; exit 2; }
@@ -786,6 +804,7 @@ for cur, dirs, files in os.walk(tree):
             or rel.endswith(".dylib")
             or rel == "lib/HakiosAudio.driver/HakiosAudio"
             or rel == "lib/HakiosMetal.bundle/HakiosMetal"
+            or rel == "lib/AnnibaleMetal.bundle/AnnibaleMetal"
         )
         mode = "0100755" if is_exec else "0100644"
         lines.append(f"{mode}\t0\t0\t{rel}")
@@ -834,7 +853,7 @@ if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	esac
 fi
 if [ -z "$DPU_FLIP" ]; then
-	if [ "$METAL_MODE" -eq 1 ]; then
+	if [ "$METAL_MODE" -ne 0 ]; then
 		DPU_FLIP="1"
 	else
 		DPU_FLIP="0"
@@ -865,12 +884,14 @@ case "$DPU_SCALE" in
 		;;
 	*) echo "pack-darwin26-boot.sh: invalid --dpu-scale value '$DPU_SCALE' (use 0|1)" >&2; exit 2 ;;
 esac
-# Solidify verified haotian flagship tuning for --metal 1 (prevent regressions like BO-spam or thermal lag).
+# Solidify verified haotian flagship tuning for hardware Metal (--metal 1 / --metal 2).
 if [ "$METAL_MODE" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" pandora_tu_debug="*) ;;
 		*) CMDLINE="$CMDLINE pandora_tu_debug=nocb" ;;
 	esac
+fi
+if [ "$METAL_MODE" -ne 0 ]; then
 	case " $EXTRA_ARGS " in
 		*" th_trip="*) ;;
 		*) CMDLINE="$CMDLINE th_trip=850" ;;
@@ -1092,6 +1113,8 @@ if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 fi
 if [ -n "$GPU2_DIR" ] && [ -d "$GPU2_DIR" ]; then
 	PACK_RECORD_ARGS+=(--gpu2-dir "$GPU2_DIR")
+elif [ -n "$ANNIBALE_DIR" ] && [ -d "$ANNIBALE_DIR" ]; then
+	PACK_RECORD_ARGS+=(--gpu2-dir "$ANNIBALE_DIR")
 fi
 if [ -f "$ARTIFACT_MANIFEST" ]; then
 	PACK_RECORD_ARGS+=(--manifest "$ARTIFACT_MANIFEST")

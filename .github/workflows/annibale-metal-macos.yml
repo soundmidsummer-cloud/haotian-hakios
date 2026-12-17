@@ -1,0 +1,55 @@
+# Build K90's SM8750 / Adreno 830 arm64e AnnibaleMetal stack (AnnibaleMetal.bundle + libannibaleair.dylib)
+# on macOS 15: Mesa 26.2.5 Gallium Freedreno + K90 AIR->NIR->ir3 frontend + AnnibaleMetalDevice Obj-C bundle.
+name: annibale-metal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, haotian-dev, 'haotian/**']
+    paths:
+      - 'scripts/build-annibale-metal.sh'
+      - '.github/workflows/annibale-metal-macos.yml'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  annibale-metal:
+    name: K90 AnnibaleMetal + Mesa 26.2.5 Freedreno AIR (arm64e)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Xcode and iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          echo "selected: $(xcode-select -p)"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools (gpatch, ninja, bison, flex, Python venv with meson 1.12.1)
+        run: |
+          set -euo pipefail
+          brew install gpatch ninja bison flex
+          python3 -m venv "$HOME/air-venv"
+          "$HOME/air-venv/bin/pip" install --upgrade pip "meson==1.12.1" mako pyyaml packaging
+          echo "$HOME/air-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build AnnibaleMetal.bundle and libannibaleair.dylib
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-annibale-metal.sh
+          ANNIBALE_OUT="$PWD/out-annibale" ./scripts/build-annibale-metal.sh
+          ls -lh "$PWD/out-annibale" "$PWD/out-annibale/AnnibaleMetal.bundle"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-annibale-metal-arm64e-${{ github.sha }}
+          path: out-annibale
+          retention-days: 30

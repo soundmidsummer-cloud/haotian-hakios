@@ -275,13 +275,16 @@ def cmd_write(args):
             "HakiosMetal.bundle/HakiosMetal",
             "HakiosMetal.bundle/libvulkan_freedreno.dylib",
             "HakiosMetal.bundle/Info.plist",
+            "AnnibaleMetal.bundle/AnnibaleMetal",
+            "AnnibaleMetal.bundle/Info.plist",
+            "libannibaleair.dylib",
         ):
             p = g2d / rel
             if p.is_file():
                 digest, size = hash_file(p)
                 g2_files[rel] = {"path": str(p.resolve()), "sha256": digest, "bytes": size}
         if not g2_files:
-            _fail(f"--gpu2-dir {g2d}: HakiosMetal.bundle files not found")
+            _fail(f"--gpu2-dir {g2d}: Metal bundle files not found")
         gpu2 = {"dir": str(g2d.resolve()), "files": g2_files}
 
     img_sha, img_bytes = hash_file(img)
