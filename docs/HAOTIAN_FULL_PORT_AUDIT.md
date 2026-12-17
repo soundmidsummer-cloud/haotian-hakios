@@ -56,7 +56,7 @@
 |---|---|---|---|
 | RAM 启动 | `fastboot boot boot.img`；`scripts/boot-now.sh`（倒计时） | 已通过设备测试 | H-93 起；`DECISIONS.md` D-01（零闪存写入红线） |
 | ABL → OpenDuet | `opencore-0001..0007`；四色条纹、`PLATFORM HAOTIAN`、`GOP 1440x3200@0xFC800000`、`PAYLOAD_BASE=0xB9000000` | 已通过设备测试 | H-35, H-47, H-79, H-81 |
-| loader.efi | `Aff2=1` 8 核 MPIDR、`XNU_ARCH=arm64e` PAC 密钥交接、`identity`/`product` 节点、`acoustic-id=8023`、`haptics` 节点 | 已通过设备测试（`kernel-0070` acoustic-id 属新增，仅代码审阅+视频 boot-args 间接可见；`product/audio` 行未在视频抓到） | H-81, H-142；`run.c:634-650`；A-01 |
+| loader.efi | `Aff2=1` 8 核 MPIDR、`XNU_ARCH=arm64e` PAC 密钥交接、`identity`/`product` 节点、`acoustic-id=8023`、`haptics` 节点 | 已通过设备测试（`kernel-0070` acoustic-id 属新增，仅代码审阅+视频 boot-args 间接可见；`product/audio` 行未在视频抓到） | H-81, H-142；`run.c:206-207,242-248,641-646`；A-01 |
 | XNU 早期 | VM/调度/PAC/GICv3/`cpus=8` | 已通过设备测试 | H-93, H-94, H-142 |
 | XNU → PID1 | `OpenLaunchd` / `mkxpc` → `launchd.ios`（`init.c`, `tools/mkxpc.c`） | 已通过设备测试（QEMU + 真机日志） | H-90, H-93；A-01（`process 1, started as /sbin/launchd`） |
 | Darwin 26 用户态 | `darwin26-arm64e/` 注入库与 `HakiosAudio.driver`；`sda35` 系统卷 | 部分：QEMU 冒烟通过；真机 SpringBoard/backboardd 存活、swap 持续到达 `show()`（180 s `swap 4001 (#4000)`、195 s `swap 4901 (#4900)`），但 `fb_console_keep=1` 使 `show()` 跳过绘制/翻转、屏上只有内核控制台；SpringBoard 被采样（判定不响应） | A-01；`PORT_STATUS.md` §3；`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md` |

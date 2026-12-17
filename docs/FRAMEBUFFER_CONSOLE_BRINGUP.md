@@ -134,7 +134,7 @@
 
 ## 3. A/B 复测协议（安全、可重复、零闪存写入）
 
-前提：沿用既有 RAM 启动方式（`fastboot boot`，不写闪存；`DECISIONS.md` D-01），同一枚 kernel/loader/ramdisk 产物（建议用含 `kernel-0073/0074` 的新 CI artifact，便于触觉日志；避免旧包 `libhakios-mad` 注入造成的 `mobileactivationd signal 5`），A、B 两次只差 `fb_console_keep` 一个参数（`metal`、`dpu_flip`、`dpu_scale`、`bt`、`cs35l43` 等完全相同）。不涉及任何寄存器/闪存写；如发生内核 panic 属既有风险，不在本节测试范围。
+前提：沿用既有 RAM 启动方式（`fastboot boot`，不写闪存；`DECISIONS.md` D-01），同一枚 kernel/loader/ramdisk 产物（建议用含 `kernel-0073..0076` 与 `haptic_check` 的新 CI artifact，如 run `49776335958` / artifact `16987868158`；避免旧包 `libhakios-mad` 注入造成的 `mobileactivationd signal 5`），A、B 两次只差 `fb_console_keep` 一个参数（`metal`、`dpu_flip`、`dpu_scale`、`bt`、`cs35l43` 等完全相同）。不涉及任何寄存器/闪存写；如发生内核 panic 属既有风险，不在本节测试范围。
 
 | | **A 组（现状复现 / 对照）** | **B 组（默认）** |
 |---|---|---|

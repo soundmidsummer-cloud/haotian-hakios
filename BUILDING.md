@@ -87,7 +87,7 @@ bash scripts/fetch-ci-and-pack.sh
 
 信任检查：下载的 CI 产物必须带 `build-manifest.json`，其 `git.head` 必须等于 workflow run 的 `headSha`、`build.ci_run_id` 必须等于 run id；`OpenDuet.bin`/`launchd`/`root.img` 缺失直接报错（不再保留旧的本地 EFI 文件）。`git.head` 与 repo HEAD 不同时仍可打包取产物，但记录会标 `head_matches_repo=false`、`allow_different_head=true` 并打印说明。脚本可单独复查：`bash scripts/verify-build-gates.sh --pack upstream/bootloader/out/haotian`（校验 `.sha256`/`.build.json`/输入/manifest/repo HEAD 新鲜度，全部 `ok` 才 PASS）。
 
-直接由本机 `scripts/pack-darwin26-boot.sh` 打包（`--artifact-dir` 或 `--run-id`）时同样先做 artifact 信任检查（`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 必须等于 manifest `build.artifact_file_sha256`，`git.head != repo HEAD` 默认中止、`--allow-different-head` 才放行并记录），打包前删除旧镜像与旧 sidecar，打包后写同样的 `.sha256`/`.build.json`。新增选项 `--fb-console-keep 1`：在 `--extra-args` 未设置 `fb_console_keep=` 时追加 `fb_console_keep=1`（诊断用：让内核帧缓冲控制台保留在 Metal UI 之上；默认 0 不改变原 boot-args）。Darwin 26 载荷新增必需文件 `darwin26-arm64e/haptic_check`（复制到 `/hakios/bin/haptic_check`），缺少它的旧 CI 产物会在预检阶段明确失败。
+直接由本机 `scripts/pack-darwin26-boot.sh` 打包（`--artifact-dir` 或 `--run-id`）时同样先做 artifact 信任检查（`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 必须等于 manifest `build.artifact_file_sha256`，`git.head != repo HEAD` 默认中止、`--allow-different-head` 才放行并记录），打包前删除旧镜像与旧 sidecar，打包后写同样的 `.sha256`/`.build.json`。新增选项 `--fb-console-keep 1`：在 `--extra-args` 未设置 `fb_console_keep=` 时追加 `fb_console_keep=1`（诊断用：保持内核控制台留在屏上——`keep=1` 时 `show()` 跳过用户态帧的绘制/翻转，用户态画面不被呈现，并非盖在 UI 之上；默认 0 不改变原 boot-args）。Darwin 26 载荷新增必需文件 `darwin26-arm64e/haptic_check`（复制到 `/hakios/bin/haptic_check`），缺少它的旧 CI 产物会在预检阶段明确失败。
 
 ## 6. 上机（纯 RAM 运行，不写手机闪存）
 

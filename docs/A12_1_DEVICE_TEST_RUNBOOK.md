@@ -37,7 +37,7 @@
 | `darwin26-arm64e/haptic_check` | `f36c325a4c69e0898f53668e8869854bcc6908c2cf7e4c7b4d8b938be6bc0881` | 52,080 | Mach-O 64 arm64e（arm64e 用户态；`pack-darwin26-boot.sh` 把它装入 Darwin 树 `bin/haptic_check`） |
 | `haptic_check`（顶层） | `7cd2384cf9a1014c9f9d0f1167646e6316b2ee9618a0321eff355d0b71bbe865` | 33,144 | Mach-O 64 arm64e（另一份构建；`fetch-ci-and-pack.sh` 优先用它回填 `/sbin/haptic_check`） |
 
-- 两者 `haptic_check` 均含 `/dev/hakios-haptic`、`haptic_check: PASS`、`haptic_check: FAIL open /dev/hakios-haptic`、`usage: haptic_check [tap | hold [MS] | seq [N]]`、`haptic_check: open /dev/hakios-haptic fd=`、`haptic_check: tap 130 Hz sine, frames=1536 bytes=3072 peak=`、`haptic_check: hold summary: chunks_ok=`、`haptic_check: seq summary: taps_ok=`；均**不是** fat 包，`cpusubtype 0x80000002`（arm64e）。zip 里的权限位是 0666（Windows 打包所致，无意义）：可执行位由 `pack-darwin26-boot.sh:430`（`chmod 755 $TREE/bin/haptic_check`）与 `fetch-ci-and-pack.sh:258`（`haptic_dst.chmod(0o755)`）在打包时赋予。
+- 两者 `haptic_check` 均含 `/dev/hakios-haptic`、`haptic_check: PASS`、`haptic_check: FAIL open /dev/hakios-haptic`、`usage: haptic_check [tap | hold [MS] | seq [N]]`、`haptic_check: open /dev/hakios-haptic fd=`、`haptic_check: tap 130 Hz sine, frames=1536 bytes=3072 peak=`、`haptic_check: hold summary: chunks_ok=`、`haptic_check: seq summary: taps_ok=`；均**不是** fat 包，`cpusubtype 0x80000002`（arm64e）。本机 Windows 解压副本的权限位是 0666（无意义；artifact zip 内条目外部属性实测为 0755）：可执行位由 `pack-darwin26-boot.sh:430`（`chmod 755 $TREE/bin/haptic_check`）与 `fetch-ci-and-pack.sh:258`（`haptic_dst.chmod(0o755)`）在打包时赋予。
 - 内核字符串实测命中：`cs40l26: LIVE Darwin haptics active`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`cs40l26: tap write failed`、`cs40l26: vibration write failed`、`cs40l26: actuator waveform below threshold`、`AHSFirmwareReadyNotifier registered`、`HakiosHaptics`、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`fb_console_keep`、`dpu_flip=`、`metal=`（`dpu_scale=`/`cs35l43=` 是 boot-arg 解析而非字面量，内核里不需要出现）。
 - 本地门禁：`bash scripts/verify-build-gates.sh --built <art5>` → 全部 8 段 PASS（含内核/插件/loader/`haptic_check` 断言、manifest/SHA256SUMS 一致性）。第 8 段打印的 "manifest source state differs" 仅因本复核 worktree 的分支名是 `a121/device`（manifest 记的是 `haotian/phase1-shell-bringup`），`upstream_lock`/`patch_series` 一致；在 `haotian/phase1-shell-bringup` 检出上应无此提示。
 - 与上一份全量核对过的 artifact（run `49772375219` / `0953915`，id `16987053813`，记为 art4）对比：`0953915..6c47f39` 只改文档/README（15 个文件，无内核/脚本/补丁改动）；art5 中 **kernel 不同**（art4 `71aa5e6f000d6681…` → art5 `1cae9a4f7eb0a6ca…`，字节数同为 22,195,296），`build-manifest.json` 不同（head/run id），而 `loader.efi`、`OpenDuet.bin`、`launchd`、`root.img`、`darwin26-arm64e/` 全部 21 个文件（含 `HakiosAudio`、`haptic_check`）、顶层 `haptic_check`/`pac_check`/`gpu_check`/`gpu_render` **逐字节相同**。结论：内核两次 CI 重编非位一致（未追查差异段）；**记录指纹时以实际手中镜像/记录为准**，不要假定 kernel 哈希固定。
@@ -205,7 +205,7 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 ### C.3 步骤 3 —— SpringBoard 无堆 OOM、桌面可交互
 
 - 动作：在步骤 1 的桌面上依次：点/滑一下通知栏或主屏、按电源键亮/灭屏（若可用）、点设置图标（若存在）、返回主屏；观察 2–3 分钟。
-- 看什么：屏幕对触控有可见响应（图标高亮/页面切换/下拉）；与 `gpu2-metal` 堆日志（`docs/GPU_HEAP_BRINGUP.md`）相关的期望文本——注意 `patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch` **尚未经 macOS 编译**（gpu2 run 被 runner 容量取消），所以本次镜像**预期看不到** `heap created #N`/`optimized=`/`heap fallback ok` 新字段；能看到的是既有行如 `native-metal: heap texture refused: heap texture: OutOfMemory(Heap)`、`native-metal: heap texture made apart (…)`。若已拿到含 0003 的 gpu2 bundle（需另行构建/注入），才按 `docs/GPU_HEAP_BRINGUP.md` §9 判读表：`native-metal: heap created #N: size 131072 (heap 131072) …`、`native-metal: heap texture refused: 122x122 pf 80 usage 5 mips 1 (size 69632 align 4096) in a heap of 131072, 69632 used, 131072 allocated, 61440 available …; optimized=1 …`、`native-metal: heap fallback ok (N so far)` / `native-metal: heap fallback standalone failed (N so far)`。
+- 看什么：屏幕对触控有可见响应（图标高亮/页面切换/下拉）；与 `gpu2-metal` 堆日志（`docs/GPU_HEAP_BRINGUP.md`）相关的期望文本——`patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch` 已由 gpu2-metal 工作流 run `49941828204`（macOS arm64）编译进 `HakiosMetal`（artifact id `17066535929`，`HakiosMetal` sha256 `5c9c2c14…`），但**尚未上机**；本次镜像是否出现 `heap created #N`/`optimized=`/`heap fallback ok` 新字段取决于打包时 `--gpu2-dir` 是否传入含 0003 的 gpu2 bundle（未传入时只能看到既有行如 `native-metal: heap texture refused: heap texture: OutOfMemory(Heap)`、`native-metal: heap texture made apart (…)`）。传入含 0003 的 bundle 后按 `docs/GPU_HEAP_BRINGUP.md` §9 判读表：`native-metal: heap created #N: size 131072 (heap 131072) …`、`native-metal: heap texture refused: 122x122 pf 80 usage 5 mips 1 (size 69632 align 4096) in a heap of 131072, 69632 used, 131072 allocated, 61440 available …; optimized=1 …`、`native-metal: heap fallback ok (N so far)` / `native-metal: heap fallback standalone failed (N so far)`。
 - 判据：PASS = 触控有可见响应且前台应用可切换（≥3 次不同操作均响应），未出现白屏/灰屏/卡死；FAIL = 触控无任何响应/白屏死机/SpringBoard 重启；INCONCLUSIVE = 画面可见但只验证了 1 种操作，或无法区分卡顿与静止。
 - 注：本步与 C.1 是触觉级别 C 的**前置**——若桌面不可交互，"系统触觉不工作"不能归因于触觉链路。
 
@@ -215,7 +215,7 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 - 逻辑（`docs/HAPTICS_BRINGUP.md` §1/§4）：iOS 侧 `com.apple.audio.hapticd`/`CoreHaptics` 产生事件 → VirtualAudio（AID8023）路由到 `HakiosAudio` 的 `Actuator` 对象 → `audio_plugin.c` 写 `/dev/hakios-haptic`。软件日志上"事件已生成并被 HAL 接住"的最早直接证据是 HAL 的 Actuator 打开行：
   - 期望（成功）：`hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver`（仅日志；`patches/kernel-0073`，字符串已确认编入 `HakiosAudio ce2973f4…`）
   - 失败分支：`hakios: audio: actuator opened without /dev/hakios-haptic (errno N): haptics will not be felt`
-  - 写入：每帧写成功/失败路径——`hakios: audio: the actuator plays: N frames, peak P of 32768`（首次非零峰值见 `docs/HAPTICS_BRINGUP.md` §7.4 L2）；写失败（新）：`hakios: audio: actuator write failed (errno %d)`（`kernel-0076`，已确认编入 `HakiosAudio`）。
+  - 写入：每帧写成功/失败路径——`hakios: audio: the actuator plays: N frames, peak P of 32768`（首次非零峰值见 `docs/HAPTICS_BRINGUP.md` §7.6.2 L2）；写失败（新）：`hakios: audio: actuator write failed (errno %d)`（`kernel-0076`，已确认编入 `HakiosAudio`）。
 - 捕获难点：这些是 `HakiosAudio` 用户态日志（平台 stdout/stderr，去向取决于 OpenLaunchd/init 把用户态日志导到哪里——仓库未记载在 keep=0 真机上如何取回；`--console-log "SpringBoard backboardd"` 只注入指定进程，`HakiosAudio` 在音频服务进程里，能否同样注入未验证）。所以本步在 keep=0 下大概率只能"未观察到（INCONCLUSIVE）"，需要在诊断启动（keep=1 或 `--console-log` 可用时）或 loader 日志取回后补判。
 - 判据：PASS = 上述 `actuator opened …` 或 `the actuator plays:` 行被拍到/取回；FAIL = 出现 `actuator opened without /dev/hakios-haptic (errno …)`（说明 HAL 起 io 时节点不可用，转 C.6/C.7）；INCONCLUSIVE = 日志无法观察（**不得**据此判触觉失败；转 C.8 级别 B 独立验证内核侧）。
 
@@ -223,8 +223,8 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 
 - 动作：同 C.4（持续操作 30 s 以上，覆盖多种动作）。
 - 看什么：`hakios: audio: the actuator plays: …`（有帧数/峰值）；以及内核侧对应行（若日志可拍）`cs40l26: first non-zero actuator waveform (peak=%u, frames=%llu)`（`kernel-0069`）、`cs40l26: /dev/hakios-haptic opened by userland`（用户态首次成功打开）。
-- 判据：PASS = 出现 `the actuator plays:` 且出现内核 `first non-zero actuator waveform`（或至少其一 + 物理振动证据）；FAIL = 有 `the actuator plays:` 但内核完全无 `first non-zero …`（写入未到达驱动实例，按 HAPTICS §7.4 L2 处理）；INCONCLUSIVE = 日志不可观察。
-- 若 `first non-zero` 后紧跟 `cs40l26: actuator waveform below threshold (peak=%u), not played`（`kernel-0076`，仅打印一次）→ 说明系统输出峰值 1..64 被门限（`CS40_SILENT_BELOW=64`）丢弃，判 FAIL（软件层有事件但驱动按设计不发声），按 HAPTICS §7.4 L3 记录。
+- 判据：PASS = 出现 `the actuator plays:` 且出现内核 `first non-zero actuator waveform`（或至少其一 + 物理振动证据）；FAIL = 有 `the actuator plays:` 但内核完全无 `first non-zero …`（写入未到达驱动实例，按 HAPTICS §7.6.2 L2 处理）；INCONCLUSIVE = 日志不可观察。
+- 若 `first non-zero` 后紧跟 `cs40l26: actuator waveform below threshold (peak=%u), not played`（`kernel-0076`，仅打印一次）→ 说明系统输出峰值 1..64 被门限（`CS40_SILENT_BELOW=64`）丢弃，判 FAIL（软件层有事件但驱动按设计不发声），按 HAPTICS §7.6.2 L3 记录。
 
 ### C.6 步骤 6 —— `/dev/hakios-haptic` 被打开（节点 + open）
 
@@ -235,7 +235,7 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 ### C.7 步骤 7 —— CS40L26A 写入成功（`tap N` / `vibration N`，无失败行）+ 物理振动
 
 - 动作：继续在桌面/键盘/开关/长按上操作；人眼/手感受机身振动，摄像头拍机身或至少录下声音。
-- 看什么（内核，`docs/HAPTICS_BRINGUP.md` §7.4 L4/L5）：
+- 看什么（内核，`docs/HAPTICS_BRINGUP.md` §7.6.2 L4/L5）：
   - 成功路径：`cs40l26: tap %u (peak %u)`（短 32 ms tap，`kernel-0068:727`）、`cs40l26: vibration %u (peak %u, max %u ms)`（持续 LOOP，`:741`）；硬件发声时人耳可听到 130 Hz 蜂鸣（短促"嗒/嗡"）。
   - 失败路径：`cs40l26: tap write failed (dur=%u mbox=%u)`（`kernel-0074`）、`cs40l26: vibration write failed (dur=%u mbox=%u)`（`kernel-0076`）、`cs40l26: mbox %s (%#x): I2C NACK`、`cs40l26: mbox %s (%#x) did not clear (rb=%#x)`、`cs40l26: %s: holding CS40L26A in reset`、`cs40l26: stopped (%u taps, %u vibrations, %u capped)`。
 - 判据：PASS = 出现 `tap N`/`vibration M` 且无任何失败行，**且**视频/人眼确认机身实际振动（+ 麦克风 130 Hz 声为旁证）；FAIL = 出现失败行，或出现 `tap/vibration` 但物理上完全无振动（法/硬件层，按 L5）；INCONCLUSIVE = 只有日志无物理观察，或只有物理感觉而日志不可见（后者可暂记 INCONCLUSIVE，待 C.8 级别 B 交叉验证）。
@@ -251,7 +251,7 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
   - `hold 300`：`hold 130 Hz sine, ms=300 chunks=30 chunk_frames=480 chunk_bytes=960 peak=8000 pace_ms=10` → 30 行 `hold chunk i: wrote 960/960 bytes (480 frames)` + `hold silence chunk 31: wrote 960/960 bytes (480 frames)` → `hold summary: chunks_ok=31 bytes_ok=29760 failed=0` → `close /dev/hakios-haptic`；
   - 失败：`FAIL <what> write failed: errno=N`（如 `FAIL tap sine write write failed: errno=6`）或 `FAIL <what> short write: N of M bytes`（exit 3）、`FAIL sine table peak is N, not 8000`（exit 3）、`FAIL timeout: elapsed N` / `FAIL timeout: sleep failed, errno=N`（exit 5）、`FAIL usage`（exit 4）；
   - 末行：成功 `haptic_check: PASS`（exit 0）；失败分支无 PASS 行、直接以非零码退出。
-- **推荐路径（仓库文档记载，未真机验证）**：用**原始 CI artifact 的 `root.img`**（`a77c94d6…`）经 `fetch-ci-and-pack.sh`（A.3 流程 2）打出的 OpenLaunchd 镜像启动到 `#` Shell（`docs/HAPTICS_BRINGUP.md` §7.2(1)、§7.5(2)），然后：
+- **推荐路径（仓库文档记载，未真机验证）**：用**原始 CI artifact 的 `root.img`**（`a77c94d6…`）经 `fetch-ci-and-pack.sh`（A.3 流程 2）打出的 OpenLaunchd 镜像启动到 `#` Shell（`docs/HAPTICS_BRINGUP.md` §7.2、§7.6.4 P2），然后：
   ```
   run /sbin/haptic_check tap
   run /sbin/haptic_check seq 3
@@ -259,8 +259,8 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
   ```
   （`run` 把后面的词作为 argv 传给程序；与 QEMU 冒烟 `run /sbin/pac_check` 同机制。也可把同样几行写进 OpenLaunchd 镜像的 `/etc/opencore/startup`，对应 `EFI/OC/Tools/startup.sh`，实现开机自动逐条执行。）
   **前置必须确认**：该 OpenLaunchd 镜像启动后，屏幕/日志出现 `cs40l26: LIVE Darwin haptics active`（即 boot-args 含 `cs35l43=5`）且能打开 `/dev/hakios-haptic`；该流程下 boot-args 是否含 `cs35l43=5` 仓库无记载，**未验证**；若 `open failed: errno=2`，先核对 boot-args/驱动启动日志，不要直接判工具失败。
-- **备选路径**：`scripts/pack-darwin26-boot.sh` 把 `darwin26-arm64e/haptic_check` 装进 Darwin 26 启动树 `/hakios/bin/haptic_check`（`:429-430`）；但 Darwin 26 桌面启动后如何取得交互 shell/如何经 `--launchdaemons DIR` 的 LaunchDaemon 作业调用，仓库只在 `HAPTICS_BRINGUP.md` §7.2(2)/§7.5(4) 记为"已安装、整条路径未验证"。没有可信入口时不要把它当作可执行路径。
-- 看什么（内核，按 `docs/HAPTICS_BRINGUP.md` §7.4 L1→L6）：
+- **备选路径**：`scripts/pack-darwin26-boot.sh` 把 `darwin26-arm64e/haptic_check` 装进 Darwin 26 启动树 `/hakios/bin/haptic_check`（`:429-430`）；但 Darwin 26 桌面启动后如何取得交互 shell/如何经 `--launchdaemons DIR` 的 LaunchDaemon 作业调用，仓库只在 `HAPTICS_BRINGUP.md` §7.2/§7.6.4 第 9 步 记为"已安装、整条路径未验证"。没有可信入口时不要把它当作可执行路径。
+- 看什么（内核，按 `docs/HAPTICS_BRINGUP.md` §7.6.2 L1→L6）：
   - `tap`（1536 帧 3072 B 正弦 peak 8000 + 960 帧 1920 B 静音）：`cs40l26: first non-zero actuator waveform (peak=8000, frames=…)` → `cs40l26: tap N (peak 8000)`；**不应**出现 `below threshold`（8000 > 64）或 `vibration`；
   - `seq 3`：`tap` 逐个递增（`tap 1..3` 视基线计数）；
   - `hold 300`：应有 `tap N` 及 `cs40l26: vibration M (peak 8000, max 1000 ms)`（进入 LOOP），末了可有 `stopped (…)`（若 `K capped>0` 是 1000 ms 上限截断，属预期）；
@@ -378,7 +378,7 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 - 脚本 bug：**无**（未修改 `scripts/boot-now.sh` / `scripts/pack_record.py` / 其他脚本）。以下为使用注意/文档层面发现：
   1. **默认路径不一致**：`boot-now.sh:20` 默认 `upstream/bootloader/out/haotian/boot.img`，`pack-darwin26-boot.sh:191,965` 默认 `work/darwin26/boot-darwin26-metal${METAL_MODE}.img` → 永远显式 `--img`/`--out`。
   2. `pack_record.py write` 的 `--cmdline` 可省略且写空也 PASS（本轮误操作实测）；`verify` 中缺失的输入文件、缺失的 manifest 只打印 note 不失败（`pack_record.py:378-379,397-398`，设计如此）→ 必须保留 artifact 目录并人工核对 `cmdline`。
-  3. `docs/HAPTICS_BRINGUP.md` 内部口径陈旧：`:114`（§7.1 "当前状态：**从未运行**（本机不能编译、无设备）"）、`:141`（"未编译（需 CI）"）与 `:169`（§7.5 "`haptic_check` 与 `kernel-0076` **未编译**（本机无 macOS/Xcode，等 CI）"）已被同文件 `:171`（§7.5(1)）与 `PORT_STATUS.md`/`FINAL_HAOTIAN_PORT_REPORT.md` §7 的 "run `49772375219` 已编译、artifact `f36c325a…`" 取代；建议协调者统一为"已由 CI 编译进 artifact（`49772375219`/`49776335958`），未真机运行"。
+  3. （已由 A-12.1 haptics 分支修复）`docs/HAPTICS_BRINGUP.md` 旧口径（kernel-0076/haptic_check 未编译等）已统一为"已由 CI 编译进 artifact（`49772375219` / `49776335958`），未真机运行"（见该文件 §7.7）。
   4. `boot_log=1`/`boot_log_dump=1` 的跨重启前提存疑：`pack-darwin26-boot.sh:532` 注释称 `/private/var` 每次启动是全新内存文件系统，而 `FRAMEBUFFER_CONSOLE_BRINGUP.md` §1.6 把它当作可跨启动 dump 的日志通道 → 本手册标"未验证、不可依赖"。
   5. 级别 B 的 OpenLaunchd 流程（原始 artifact `root.img`）下 boot-args 是否含 `cs35l43=5` 仓库无记载；需以启动日志 `cs40l26: LIVE Darwin haptics active` 为准。
-  6. 内核在整个 `work/` 中**没有**任何真实 macOS 打包产物（仅 `work/tmp/` 下合成夹具）；`gpu2` 0003 仍未编译，任何 `heap created`/`optimized=`/`heap fallback` 新日志本次都不应预期出现。
+  6. 内核在整个 `work/` 中**没有**任何真实 macOS 打包产物（仅 `work/tmp/` 下合成夹具）；`gpu2` 0003 已由 macOS CI 编译（run `49941828204`，artifact `17066535929`），但未上机；若本次打包未通过 `--gpu2-dir` 传入含 0003 的 bundle，`heap created`/`optimized=`/`heap fallback` 新日志仍不会出现。

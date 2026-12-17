@@ -106,7 +106,7 @@
 - 形态与 `tools/gpu_check.c` 相同：无 libc/无 dyld 的静态 arm64e（`-arch "${XNU_ARCH}"`）Mach-O，`_start` 从栈上取 `argc/argv`，直接 `svc #0x80` 系统调用（`write=4`、`open=5`、`close=6`、`select=93`、`gettimeofday=116`），输出 `write(1, ...)`，`/dev/console` 可打开时切到它（`haptic_check.c:348-351`）。睡眠沿用 `tools/qemu-init/text.c` 的 `SYS_select(0,0,0,0,&timeval,0)` + `gettimeofday`。
 - 只做一件事：以 `O_WRONLY|O_NONBLOCK` 打开 `/dev/hakios-haptic`，按 HAL（`audio_plugin.c: actuator_write()`）的方式写 **S16LE 单声道、48 kHz 标称、每次 `frames*2` 字节**的原始 PCM。**不** `ioctl`、**不** `read`、不碰任何寄存器/`sysctl`/重启；只写测试节点（以及可选的 `/dev/console` 输出）。
 - 波形：内部生成 4800 帧（100 ms，130 Hz 在 48 kHz 下正好 13 个整周期）的正弦块并归一到**峰值恰为 8000**（两遍旋转振荡器 + 缩放，无 libm），与 960 帧（20 ms）全零块一起使用；工具在 open 之前自检正弦峰值（`peak_of(g_wave, TAP_FRAMES)` 与整块都必须等于 8000），不等于 8000 直接 `FAIL`（退出码 3）。驱动按 ≤512 B（256 帧）分块，**测试波的每个 512 B 分块峰值都是 8000**（`tap` 的 6 个分块、`hold` 每次 960 B 写的 256+224 帧两个分块）。
-- 用法：`haptic_check [tap | hold [MS] | seq [N]]`，默认 `tap`；`tap` 不能带参数；`hold` 的 MS 夹到 100..500（默认 300，按 10 ms 向下取整，打印 `ms=` 为取整后的值）；`seq` 的 N 夹到 1..5（默认 2）。输出每行带 `haptic_check:`，最后一行是 `haptic_check: PASS`（仅退出码 0）或 `haptic_check: FAIL ...`。**精确输出行与退出码见 §7.6.3**。
+- 用法：`haptic_check [tap | hold [MS] | seq [N]]`，默认 `tap`；`tap` 不能带参数；`hold` 的 MS 夹到 100..500（默认 300，按 10 ms 向下取整，打印 `ms=` 为取整后的值）；`seq` 的 N 夹到 1..5（默认 2）。输出（除 usage 的 4 行外）每行带 `haptic_check:`，最后一行是 `haptic_check: PASS`（仅退出码 0）或 `haptic_check: FAIL ...`。**精确输出行与退出码见 §7.6.3**。
 - 注意：内核的 `first non-zero actuator waveform`、`opened by userland`、`actuator waveform below threshold` 每次启动只打印一次；`tap N` / `vibration M` 的编号是本次启动的累计计数（不随工具调用清零，`N+M ≤ CS40_TOLD_EVENTS=64` 之后不再打印日志）。
 
 | 模式 | 写入序列 | 时长（含睡眠） | 驱动的预期反应（`cs35l43.c`） |

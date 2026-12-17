@@ -39,10 +39,10 @@
 
 | 项 | A-12 变更/证据 | 当前判读 | 上机复核动作 |
 |---|---|---|---|
-| GPU gpu2-metal 堆 | `patches/gpu2/0003` 纯诊断（`docs/GPU_HEAP_BRINGUP.md`）；根因更正为客户端 131,072 B 堆 vs 69,632 B/纹理（查询==分配 69,632@4096），拒绝后有独立纹理兜底 | **已定位；是否影响桌面未证**（gpu2 workflow 因 runner 容量被取消，0003 未编译） | 用含 0003 的 gpu2 bundle 打包；查 `optimized=`、`heap created`、`heap fallback ok/failed`；确认 SpringBoard 是否拿到纹理 |
+| GPU gpu2-metal 堆 | `patches/gpu2/0003` 纯诊断（`docs/GPU_HEAP_BRINGUP.md`）；根因更正为客户端 131,072 B 堆 vs 69,632 B/纹理（查询==分配 69,632@4096），拒绝后有独立纹理兜底；**0003 已由 gpu2 run `49941828204` 编译进 `HakiosMetal` `5c9c2c14…`（artifact `17066535929`）** | **已定位且诊断已编译；是否影响桌面未证（未上机）** | 用含 0003 的 gpu2 bundle（`--gpu2-dir`）打包；查 `optimized=`、`heap created`、`heap fallback ok/failed`；确认 SpringBoard 是否拿到纹理 |
 | SpringBoard / 桌面 | 视频的 `fb_console_keep=1` 使 `show()` 不呈现用户态帧；swap 持续（#1200@120 s、#4000@180 s、#4900@195 s）；默认 `keep=0`（`docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`） | **部分证据；桌面可交互未证**（本轮无设备） | 默认（keep=0）重打包（可 `--metal 1`），录屏判读 ①②③④；若仍不可用先查 DPU 呈现 vs 用户态卡死 |
 | 显示 1440×3200 / 控制台 | `--fb-console-keep 0|1` 已实装（默认 0；`--extra-args` 已含 `fb_console_keep=` 时不重复）；控制台释放发生在首帧绘制/翻转之前，不覆盖 SpringBoard | **已实现（CLI/semantics 经 verifier harness 验证）；真机未测** | 按 A/B 协议各录一次屏；确认 B 组首帧后出现用户态画面 |
-| CS40L26 系统触觉 | `tools/haptic_check.c` + `kernel-0076`（buzz 失败日志、ENXIO、阈值日志、HAL 写失败日志）已随 CI run `49772375219` 编译/打包（`docs/HAPTICS_BRINGUP.md` §7） | **系统级未验收**；底层 PCM→马达路径有工具可独立验证（级别 B） | 原始 artifact `root.img` 启动 OpenLaunchd → `run /sbin/haptic_check tap` / `seq 3` / `hold 300`；再查桌面 `actuator opened` / `the plays` / `tap N` / `vibration N` |
+| CS40L26 系统触觉 | `tools/haptic_check.c` + `kernel-0076`（buzz 失败日志、ENXIO、阈值日志、HAL 写失败日志）已随 CI run `49772375219`（0953915）与 `49776335958`（6c47f39）编译/打包（`docs/HAPTICS_BRINGUP.md` §7；A-12.1 判读表 §7.6/§7.7） | **系统级未验收**；底层 PCM→马达路径有工具可独立验证（级别 B） | 原始 artifact `root.img` 启动 OpenLaunchd → `run /sbin/haptic_check tap` / `seq 3` / `hold 300`；再查桌面 `actuator opened` / `the plays` / `tap N` / `vibration N` |
 | 构建可追溯 | `pack_record.py` + `pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `boot-now.sh` + `verify-build-gates.sh --pack`；`check.yml` selftest | **已实现并在本地夹具验证；真实 macOS 打包未跑** | 下次打包记录 `boot.img.sha256` / `boot.img.build.json`，`sha256sum -c` 并写入上机台账 |
 | 既有功能回归（桌面/显示/触控/蓝牙） | 本轮无真机测试；CI QEMU 冒烟通过（75 补丁、loader、`--built` 通过）；蓝牙本轮未改未测（默认参数风险仍在，见上表） | **未确认（无真机证据）** | 上机后按上表各做 1 项冒烟并记录 H-147+ |
-| 补丁栈 / 门禁 | 75 内核 + 7 opencore；`--static` PASS；`--built art4` PASS；`gpu2-metal` runner 取消属基础设施 | **已实现并 CI 验证** | 后续每次补丁/脚本改动仍需 `--static` + `--built` + 新 artifact 复核 |
+| 补丁栈 / 门禁 | 75 内核 + 7 opencore；`--static` PASS；`--built art4/art5` PASS；`gpu2-metal` run `49941828204` success（0003 编译入 bundle）；早期两次取消属 runner 容量 | **已实现并 CI 验证** | 后续每次补丁/脚本改动仍需 `--static` + `--built` + 新 artifact 复核 |

@@ -173,5 +173,5 @@
 - CI：run `49694649749`（`6ee9ace`，macos-15，14 步 success）是视频对应的最后一次 kernel 构建；HEAD `2990efb` 未触发 kernel（paths 缺 pack 脚本，已修）。
 - 视频 `IMG_3299.MOV`：`metal=1`、`cs35l43=5`、`fb_console_keep=1`；`cs40l26` 服务与 `AHSFirmwareReadyNotifier` 已启动；gpu2-metal heap 131072 B（已用 69632）拒绝 69632 B 的 122×122 纹理（客户端自选堆；查询==分配 69,632@4096；拒绝后有独立纹理兜底；A-12 `docs/GPU_HEAP_BRINGUP.md`）；同录屏 SpringBoard 被反复采样（swap 仍持续到 195 s `swap 4901 (#4900)`，但 `fb_console_keep=1` 未呈现用户态帧；因果未证）；无 haptic 用户态 I/O 日志；音轨无 130 Hz 谱。
 - 结论：触觉断点在用户态/音频路由侧，非内核驱动；gpu2-metal 堆不足为桌面可用性首要缺陷。
-- 新增 `kernel-0073`（HAL Actuator `start_io` 打开 `/dev/hakios-haptic` 结果日志）仅诊断；未编译。
+- 新增 `kernel-0073`（HAL Actuator `start_io` 打开 `/dev/hakios-haptic` 结果日志）仅诊断；未编译（历史快照；后由 CI run `49750434097` 编译，见 A-10；0076 与 haptic_check 由 `49772375219` 编译，见 A-12）。
 - `build_manifest.py` 的 `ALLOWED_GAPS` 记录 `('kernel', 5)`（0005 已并入上游 0bec4f51/f6255b62，编号永不复用）。

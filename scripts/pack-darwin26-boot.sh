@@ -96,7 +96,8 @@ Options:
                          brhbtfw20.tlv and brhbtnv20.bin at its top level)
   --extra-args "ARGS"    Extra kernel boot-args appended to cmdline
   --fb-console-keep 0|1  Append fb_console_keep=1 to boot-args (default: 0; keeps the kernel
-                         framebuffer console on screen above the Metal UI; skipped when
+                         framebuffer console on screen: show() skips userland draw/flip so no
+                         userland frame is presented; not an overlay; skipped when
                          --extra-args already sets fb_console_keep=)
   --allow-different-head Acknowledge that the CI artifact's build-manifest.json git.head differs
                          from the repo HEAD (default: abort; the acknowledgement is recorded in
@@ -873,7 +874,7 @@ if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 		*) CMDLINE="$CMDLINE cs35l43=5" ;;
 	esac
 fi
-# Optional diagnostic: keep the kernel framebuffer console visible above the Metal UI
+# Optional diagnostic: keep the kernel framebuffer console on screen (show() then skips userland draw/flip; not an overlay)
 if [ "$FB_CONSOLE_KEEP" = "1" ]; then
 	case " $EXTRA_ARGS " in
 		*" fb_console_keep="*) ;;
