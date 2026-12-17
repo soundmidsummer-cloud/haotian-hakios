@@ -466,7 +466,14 @@ fi
 MKAPFS_PLAIN=()
 if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 	mkdir -p "$TREE/fw" "$TREE/fw-gpu"
-	cp -R "$FW_DIR"/. "$TREE/fw/"
+	for fwf in "$FW_DIR"/*; do
+		[ -f "$fwf" ] || continue
+		base=$(basename "$fwf")
+		case "$base" in
+			SHA256SUMS|SHA256SUMS.*|*.json) continue ;;
+		esac
+		cp "$fwf" "$TREE/fw/$base"
+	done
 	for gfw in "$FW_DIR"/gen80000_*; do
 		[ -f "$gfw" ] && cp "$gfw" "$TREE/fw-gpu/"
 	done
@@ -1066,6 +1073,12 @@ PACK_RECORD_ARGS=(write --img "$OUT_IMG" --producer pack-darwin26-boot.sh --arti
 	--cmdline "$CMDLINE" --repo "$ROOT")
 if [ -n "$IDENTITY_BIN" ]; then
 	PACK_RECORD_ARGS+=(--identity "$IDENTITY_BIN")
+fi
+if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
+	PACK_RECORD_ARGS+=(--fw-dir "$FW_DIR")
+fi
+if [ -n "$GPU2_DIR" ] && [ -d "$GPU2_DIR" ]; then
+	PACK_RECORD_ARGS+=(--gpu2-dir "$GPU2_DIR")
 fi
 if [ -f "$ARTIFACT_MANIFEST" ]; then
 	PACK_RECORD_ARGS+=(--manifest "$ARTIFACT_MANIFEST")

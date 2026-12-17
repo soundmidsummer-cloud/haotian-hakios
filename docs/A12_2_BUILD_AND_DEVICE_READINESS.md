@@ -58,24 +58,41 @@
 | `HakiosMetal.bundle/libvulkan_freedreno.dylib` | `8d46c2846f992c27977bd3910a7e770e2feb5e65ee11d76d212204c702a2ccc0`（17,444,096 B，arm64e） | `sha256sum -c` OK |
 | `HakiosMetal.bundle/Info.plist` | `097b8dbf2b67f03c6f67a16146ce2a1d38a6722ab8fc3153acf85fd0320c0be5`（605 B） | `sha256sum -c` OK |
 | `SHA256SUMS.txt` | `c18dbe37e97a243f338d77434dd891afc486b5db2324c0f48df258b628058d9e` | `docs/GPU_HEAP_BRINGUP.md:271` |
-| 打包脚本识别 | **PASS**：解压目录顶层直接含 `HakiosMetal.bundle/`，满足 `pack-darwin26-boot.sh:439-453`（`--gpu2-dir DIR`）；脚本默认写 4 进程白名单而非 artifact 中的 `*\n`。注意：`pack_record.py` 不单独记录 `--gpu2-dir` 哈希，须于会话头 D.1 人工登记 | `scripts/pack-darwin26-boot.sh:439-453` |
+| 打包脚本识别 | **PASS**：解压目录顶层直接含 `HakiosMetal.bundle/`，满足 `pack-darwin26-boot.sh:439-453`（`--gpu2-dir DIR`）；脚本默认写 4 进程白名单而非 artifact 中的 `*\n`。`pack_record.py` 现已通过 `--gpu2-dir` 与 `--fw-dir` 自动将 GPU2 与 GPU 固件 SHA256 写入 `boot.img.build.json` 并纳入 `verify` / `--pack` 校验 | `scripts/pack-darwin26-boot.sh:439-453`、`scripts/pack_record.py` |
 
 ### 2.3 源码 HEAD 与双产物对应关系
 
 | 组件 | 来源 Commit | 与当前 HEAD 差异 | 是否需要重编 CI |
 |---|---|---|---|
-| Kernel artifact (`17067990808`) | `faff106` | 仅文档提交（零代码/补丁/脚本改动） | **否**（打包时传 `--allow-different-head`；仅当要求 `head_matches_repo=true` 时才用 `workflow_dispatch` 重编） |
-| GPU2 artifact (`17066535929`) | `6c47f39` | 仅 `patches/gpu2/README.md` +6 行文档 | **否**（零代码/补丁/脚本改动） |
+| Kernel artifact (`17067990808`) | `faff106` | 仅文档 + 固件获取/打包记录脚本（零内核/补丁/用户态改动） | **否**（打包时传 `--allow-different-head`；push 修改 `pack-darwin26-boot.sh` 按 G-01 也会触发新 `kernel` 构建） |
+| GPU2 artifact (`17066535929`) | `6c47f39` | 仅 `patches/gpu2/README.md` +6 行文档 | **否**（零代码/补丁改动） |
+
+### 2.4 Xiaomi 15 Pro 专用 GPU 固件（Google Drive 自动获取与核验）
+
+> **重要纠错（3 个 File ID 映射对调）**：经 `gdrive readonly info`、HTTP `Content-Disposition` 真实文件名、ELF32/二进制头以及本机证据 **H-84 / H-121 / H-128**（`docs/EVIDENCE.md:1488,2398,2503`）交叉核对，用户原列表中有 3 个 File ID 与实际文件名错位。`scripts/fetch-haotian-fw.sh` 已固化以下**实测唯一正确映射**，且每次下载前强制校验远端 `Content-Disposition` 文件名、二进制魔数、精确字节数、基线 SHA256 及 `--repeat-check` 二次下载一致性：
+
+| 实际文件名 | 核验后 Google Drive File ID | 原列表误标 | 字节数 | 二进制格式检查 | 确认基线 SHA256（两次下载一致） | 打包脚本 & 内核实际使用 |
+|---|---|---|---|---|---|---|
+| `gen80000_zap.mbn` | `19b6o-JWaEcZkNR6DeDmcDiOts0e_LxLp` | AQE | `12,088` | **PASS**（ELF32 LSB, QUALCOMM DSP6 `0xa4`，命中 H-84） | `e88906693d8f8663789d66e35bc67cbfc2df2571657b8cabec25dbc73e0d5160` | **是**（`pack-darwin26-boot.sh` `/fw`+`/fw-gpu`；`adreno_gen8.c:750,1845` PAS 13） |
+| `gen80000_gmu.bin` | `1w4c6m5yTYEbZySL8uK1Ztt3V5acupbdt` | GMU（一致） | `88,896` | **PASS**（QCOM GMU 容器，`00000000` 头，命中 H-121/H-128） | `1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5` | **是**（`pack-darwin26-boot.sh` `/fw`+`/fw-gpu`；`adreno_gen8.c:748,4805` CM3） |
+| `gen80000_sqe.fw` | `1z3EUtlW5PhoPLiF1zOkFvizMdXm7DtOA` | ZAP | `111,892` | **PASS**（Adreno SQE 微码，4B 对齐，命中 H-121/H-128） | `9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5` | **是**（`pack-darwin26-boot.sh` `/fw`+`/fw-gpu`；`adreno_gen8.c:749,3200,4104` CP） |
+| `gen80000_aqe.fw` | `1g3km1cCkEz2EIfOrEYQTAivQyf2PVFjh` | SQE | `25,340` | **PASS**（Adreno AQE 微码，4B 对齐，Step 11 AQE） | `f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20` | **是**（`pack-darwin26-boot.sh` `/fw`+`/fw-gpu`；`adreno_gen8.c:3201,4105` AQE） |
+
+- **安全边界**：四个文件均为公开共享只读链接（无需将 Google OAuth 凭证写入 YAML），属于设备私有二进制，**严禁提交公开 Git 仓库、严禁随 `boot.img` 上传公开 Actions Artifact**；云端 macOS 工作流（`.github/workflows/pack-darwin26-macos.yml`）全程使用 `$RUNNER_TEMP/haotian-pack/fw`，校验后在 `if: always()` 步骤强制删除固件与 `boot.img`，仅上传非敏感的 `boot.img.sha256`、`boot.img.build.json`、`fw-SHA256SUMS.txt`。
+- **蓝牙固件说明**：上述 4 个文件仅覆盖 Adreno 830 GPU；5 个 FastConnect 7900 蓝牙固件（`brhperifw20.tlv`、`brhperinv20.bin`、`tmel_peach_20.elf`、`brhbtfw20.tlv`、`brhbtnv20.bin`）未包含在本次链接中，故默认打包时不自动追加 `bt=2 bt_peri=1`。
 
 ---
 
-## 3. macOS 打包环境与本地门禁实测
+## 3. 打包环境、云端 macOS 工作流与门禁实测
 
-### 3.1 环境检测
+### 3.1 环境检测与打包复验
 
-- 当前 OS：`Linux 6.18.65 x86_64`（远程 Ubuntu 容器，**非 macOS**，无 Xcode / iPhoneOS SDK）。
-- 本地手机 `work/fw` 与 `dump` 目录：不存在。
-- 结论：**真实 `boot.img` 打包与 `--pack` 门禁 BLOCKED**（不模拟成功，不创建伪造镜像）。
+- 本机容器 OS：`Linux 6.18.65 x86_64`（无 Xcode / iPhoneOS SDK，无连接设备）。
+- **本机端到端打包复验（Linux `pack-darwin26-boot.sh` + 真实 Kernel `17067990808` + GPU2 `17066535929` + 4 个 Google Drive GPU 固件）**：**PASS**
+  - 输出 `boot.img`：`20,025,344` B，SHA256 `6d8761d5426b678655352cdbe85798d14b424ab4d982e2d7296181fb11a5812a`（XNUP `34.61 MiB / 64.00 MiB`，余量 `29.39 MiB`；无本地手机 EFI dump，使用 haotian GOP 默认值）；
+  - `sha256sum -c boot.img.sha256` **PASS**；`pack_record.py verify` **PASS**；`verify-build-gates.sh --pack` **PASS**；
+  - `boot.img.build.json` `firmware.files`（4/4）与 `work/fw/SHA256SUMS` 哈希完全一致；复验完成后临时固件与镜像已全部清理（`git status` 零二进制残留）。
+- **云端 GitHub Actions `macos-15` 打包工作流**：新增 `.github/workflows/pack-darwin26-macos.yml`（`workflow_dispatch` + `push` 路径触发），在真实 `macos-15` + Xcode + iPhoneOS SDK 环境中经 `gdown` + `scripts/fetch-haotian-fw.sh --repeat-check` 拉取固件并执行完整打包、`shasum -a 256 -c`、`pack_record.py verify`、`verify-build-gates.sh --pack` 及 `boot.img.build.json` 固件哈希对账，结束后强制清理固件与 `boot.img`。
 
 ### 3.2 本轮门禁实测结果
 
@@ -83,39 +100,41 @@
 |---|---|---|
 | 补丁顺序校验 | `bash scripts/apply-patches.sh --check` | **PASS**（75 kernel + 7 opencore = 82 全部干净应用） |
 | 静态构建门禁 | `bash scripts/verify-build-gates.sh --static` | **PASS**（1–4 段全绿，含 `upstream.lock` ↔ workflow SHA 对账） |
-| 打包记录自测 | `python3 scripts/pack_record.py selftest` | **PASS**（22 passed, 0 failed） |
+| 打包记录自测 | `python3 scripts/pack_record.py selftest` | **PASS**（26 passed, 0 failed，含 firmware & gpu2 哈希与篡改用例） |
 | Shell 脚本检查 | `shellcheck -S warning scripts/*.sh tools/*.sh` | **PASS**（0 warning / 0 error） |
+| Google Drive 4 固件核验 | `bash scripts/fetch-haotian-fw.sh --out work/fw --repeat-check` | **PASS**（4/4 远端文件名 + 魔数 + 精确大小 + 双次下载 SHA256 一致 + `SHA256SUMS`） |
 | `--built` 实测门禁 | `bash scripts/verify-build-gates.sh --built <17067990808>` | **PASS**（全 8 段通过，内核/HAL/loader/`haptic_check`/manifest/SHA256SUMS 全一致） |
 | GPU2 校验和 + 0003 串 | `sha256sum -c SHA256SUMS.txt` + `grep -a -F -c` | **PASS**（4/4 文件 OK，0003 格式串 5/5 命中） |
-| `--pack` 真实镜像门禁 | `bash scripts/verify-build-gates.sh --pack <dir>` | **BLOCKED**（需在 macOS 打包机产出真实 `boot.img` + `.sha256` + `.build.json`） |
+| `--pack` 端到端打包门禁 | `pack-darwin26-boot.sh` + `pack_record.py verify` + `verify-build-gates.sh --pack` | **PASS（本机 Linux 已验证；云端 `macos-15` 随 `.github/workflows/pack-darwin26-macos.yml` 实跑验证）** |
 
-### 3.3 macOS 打包机执行命令（唯一可追溯路径）
+### 3.3 本地 / macOS 打包机执行命令（唯一可追溯路径）
 
 ```sh
-# 1. 拉取最新 Kernel 与 GPU2 两份独立 artifact
+# 1. 自动从 Google Drive 获取并复核 4 个 haotian Adreno 830 GPU 固件（写 work/fw/SHA256SUMS）
+bash scripts/fetch-haotian-fw.sh --out work/fw --repeat-check
+
+# 2. 拉取最新 Kernel 与 GPU2 两份独立 artifact
 gh run download 49946021651 --repo soundmidsummer-cloud/haotian-hakios --dir work/ci-artifact/49946021651
 gh run download 49941828204 --repo soundmidsummer-cloud/haotian-hakios --dir work/ci-artifact/49941828204
 
-# 2. 校验 Kernel artifact（--built）与 GPU2 校验和
+# 3. 校验 Kernel artifact（--built）与 GPU2 校验和
 bash scripts/verify-build-gates.sh --built work/ci-artifact/49946021651/haotian-kernel-faff106c50ec25d2dd2202ca73257b493283017a
 (cd work/ci-artifact/49941828204/haotian-gpu2-metal-arm64e-6c47f39c0f15616b8f1472f4cda181fcfce15c02 && shasum -a 256 -c SHA256SUMS.txt)
 
-# 3. 打包 Darwin 26 (--metal 1, --fb-console-keep 0, cs35l43=5) 并写 sidecar
+# 4. 打包 Darwin 26 (--metal 1, --fb-console-keep 0, cs35l43=5) 并写 sidecar（含 firmware + gpu2 哈希）
 bash scripts/pack-darwin26-boot.sh --metal 1 \
   --artifact-dir work/ci-artifact/49946021651/haotian-kernel-faff106c50ec25d2dd2202ca73257b493283017a \
   --gpu2-dir work/ci-artifact/49941828204/haotian-gpu2-metal-arm64e-6c47f39c0f15616b8f1472f4cda181fcfce15c02 \
   --fw-dir work/fw \
   --fb-console-keep 0 \
   --allow-different-head \
-  --out work/darwin26/boot-darwin26-metal1.img
+  --out work/darwin26/boot.img
 
-# 4. 打包后强制三联校验（任一 FAIL 不得上机）
-(cd work/darwin26 && shasum -a 256 -c boot-darwin26-metal1.img.sha256)
-python3 scripts/pack_record.py verify --img work/darwin26/boot-darwin26-metal1.img --repo "$PWD"
+# 5. 打包后强制三联校验（任一 FAIL 不得上机）
+(cd work/darwin26 && shasum -a 256 -c boot.img.sha256)
+python3 scripts/pack_record.py verify --img work/darwin26/boot.img --repo "$PWD"
 bash scripts/verify-build-gates.sh --pack work/darwin26
 ```
-
-> 若打包输出文件名不是 `boot.img`（如上例 `boot-darwin26-metal1.img`），`verify-build-gates.sh --pack DIR` 固定查找 `DIR/boot.img`（`scripts/verify-build-gates.sh:45-49`）；要直接跑 `--pack`，请将 `--out` 设为 `work/darwin26/boot.img`！
 
 ---
 

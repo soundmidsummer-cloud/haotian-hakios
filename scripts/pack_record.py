@@ -246,6 +246,44 @@ def cmd_write(args):
         digest, size = hash_file(p)
         inputs[key] = {"path": str(p.resolve()), "sha256": digest, "bytes": size}
 
+    firmware = None
+    fw_dir_arg = getattr(args, "fw_dir", None)
+    if fw_dir_arg is not None:
+        fwd = pathlib.Path(fw_dir_arg)
+        if not fwd.is_dir():
+            _fail(f"--fw-dir not found: {fwd}")
+        fw_files = {}
+        for p in sorted(fwd.iterdir(), key=lambda x: x.name):
+            if not p.is_file():
+                continue
+            if p.name.startswith(".") or p.name == "SHA256SUMS" or p.name.startswith("SHA256SUMS.") or p.name.endswith(".json"):
+                continue
+            digest, size = hash_file(p)
+            fw_files[p.name] = {"path": str(p.resolve()), "sha256": digest, "bytes": size}
+        if not fw_files:
+            _fail(f"--fw-dir {fwd}: no firmware files found")
+        firmware = {"dir": str(fwd.resolve()), "files": fw_files}
+
+    gpu2 = None
+    gpu2_dir_arg = getattr(args, "gpu2_dir", None)
+    if gpu2_dir_arg is not None:
+        g2d = pathlib.Path(gpu2_dir_arg)
+        if not g2d.is_dir():
+            _fail(f"--gpu2-dir not found: {g2d}")
+        g2_files = {}
+        for rel in (
+            "HakiosMetal.bundle/HakiosMetal",
+            "HakiosMetal.bundle/libvulkan_freedreno.dylib",
+            "HakiosMetal.bundle/Info.plist",
+        ):
+            p = g2d / rel
+            if p.is_file():
+                digest, size = hash_file(p)
+                g2_files[rel] = {"path": str(p.resolve()), "sha256": digest, "bytes": size}
+        if not g2_files:
+            _fail(f"--gpu2-dir {g2d}: HakiosMetal.bundle files not found")
+        gpu2 = {"dir": str(g2d.resolve()), "files": g2_files}
+
     img_sha, img_bytes = hash_file(img)
     record = {
         "schema": SCHEMA,
@@ -264,6 +302,10 @@ def cmd_write(args):
         "cmdline": args.cmdline,
         "pack_args": pack_args,
     }
+    if firmware is not None:
+        record["firmware"] = firmware
+    if gpu2 is not None:
+        record["gpu2"] = gpu2
     sha_path = pathlib.Path(str(img) + ".sha256")
     rec_path = pathlib.Path(str(img) + ".build.json")
     body = (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
@@ -283,6 +325,10 @@ def cmd_write(args):
         )
     elif artifact_dir is not None:
         print("manifest head  : n/a (no build-manifest.json in artifact dir)")
+    if firmware is not None:
+        print(f"firmware files : {len(firmware['files'])} ({', '.join(sorted(firmware['files']))})")
+    if gpu2 is not None:
+        print(f"gpu2 files     : {len(gpu2['files'])} ({', '.join(sorted(gpu2['files']))})")
     return 0
 
 
@@ -380,6 +426,28 @@ def verify_record(img_path, repo=None):
             isha, inb = hash_file(ip)
             chk(isha == ent["sha256"] and inb == ent["bytes"],
                 f"inputs.{key} matches recorded sha256 ({ip.name})")
+
+        for section in ("firmware", "gpu2"):
+            if section not in rec or rec[section] is None:
+                continue
+            sec = rec[section]
+            files_map = sec.get("files") if isinstance(sec, dict) else None
+            if not isinstance(sec, dict) or not isinstance(files_map, dict) or not files_map:
+                chk(False, f"build.json {section}: malformed or empty section")
+                continue
+            for name, ent in sorted(files_map.items()):
+                if (not isinstance(ent, dict) or not isinstance(ent.get("path"), str)
+                        or not HEX64.match(str(ent.get("sha256", "")))
+                        or not isinstance(ent.get("bytes"), int)):
+                    chk(False, f"{section}.{name}: malformed record entry")
+                    continue
+                fp = pathlib.Path(ent["path"])
+                if not fp.is_file():
+                    notes.append(f"{section}.{name}: {fp} not present (skipped)")
+                    continue
+                fsha, fnb = hash_file(fp)
+                chk(fsha == ent["sha256"] and fnb == ent["bytes"],
+                    f"{section}.{name} matches recorded sha256 ({fp.name})")
 
         # ---- artifact manifest cross-checks ---------------------------------
         art = rec.get("artifact") if isinstance(rec.get("artifact"), dict) else {}
@@ -715,6 +783,32 @@ def cmd_selftest():
         else:
             print("  SKIP repo-head negative cases (no git)")
 
+        # 12. firmware & gpu2 provenance recording and verification
+        fw_dir = root / "fw"
+        fw_dir.mkdir()
+        (fw_dir / "gen80000_zap.mbn").write_bytes(b"\x7fELF\x01\x01" + b"\x00" * 4096)
+        (fw_dir / "gen80000_gmu.bin").write_bytes(b"\x00\x00\x00\x00" + b"G" * 4096)
+        (fw_dir / "SHA256SUMS").write_text("# ignored metadata\n", encoding="utf-8")
+        g2_dir = root / "gpu2"
+        (g2_dir / "HakiosMetal.bundle").mkdir(parents=True)
+        (g2_dir / "HakiosMetal.bundle" / "HakiosMetal").write_bytes(b"\xcf\xfa\xed\xfe" + b"M" * 64)
+        img3 = root / "out" / "boot3.img"
+        img3.write_bytes(b"THIRDIMG" * 256)
+        rc3 = cmd_write(write_args(img=str(img3), allow_different_head=True, fw_dir=str(fw_dir), gpu2_dir=str(g2_dir)))
+        r3 = json.loads((root / "out" / "boot3.img.build.json").read_text(encoding="utf-8")) if rc3 == 0 else {}
+        expect("firmware & gpu2 recorded (excluding SHA256SUMS)",
+               rc3 == 0 and sorted((r3.get("firmware") or {}).get("files", {}).keys()) == ["gen80000_gmu.bin", "gen80000_zap.mbn"]
+               and "HakiosMetal.bundle/HakiosMetal" in (r3.get("gpu2") or {}).get("files", {}))
+        checks, _ = verify_record(str(img3), str(repo) if have_git else None)
+        expect("verify passes with firmware & gpu2 present", all_ok(checks))
+        (fw_dir / "gen80000_zap.mbn").write_bytes(b"TAMPERED")
+        checks, _ = verify_record(str(img3), str(repo) if have_git else None)
+        expect("verify fails on tampered firmware file", not all_ok(checks) and "firmware.gen80000_zap.mbn" in fail_msg(checks))
+        (fw_dir / "gen80000_zap.mbn").unlink()
+        checks, notes = verify_record(str(img3), str(repo) if have_git else None)
+        expect("cleaned temp firmware is a note, not a failure",
+               all_ok(checks) and any("firmware.gen80000_zap.mbn" in n for n in notes))
+
     print(f"== pack_record.py selftest: {passed} passed, {failed} failed ==")
     return 0 if failed == 0 else 1
 
@@ -737,6 +831,8 @@ def main(argv=None):
     w.add_argument("--launchd", default=None, help="OpenLaunchd launchd binary")
     w.add_argument("--root", default=None, help="ramdisk image (root.img or the generated darwin26 ramdisk)")
     w.add_argument("--identity", default=None, help="V57AP IDNT identity blob")
+    w.add_argument("--fw-dir", default=None, help="firmware directory staged into /fw and /fw-gpu (records file hashes)")
+    w.add_argument("--gpu2-dir", default=None, help="GPU2 bundle directory staged via --gpu2-dir (records bundle hashes)")
     w.add_argument("--cmdline", default=None, help="kernel cmdline baked into the image")
     w.add_argument("--repo", default=None, help="git worktree the pack was made from")
     w.add_argument("--pack-args", default=None, help="JSON object of packer options")

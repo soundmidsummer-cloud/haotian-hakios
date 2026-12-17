@@ -1,0 +1,255 @@
+# Cloud macOS 15 packaging verification for Xiaomi 15 Pro (haotian / SM8750 / Adreno 830):
+#   1. Fetches the 4 verified haotian Adreno 830 GPU firmware files from Google Drive into runner temp.
+#   2. Downloads verified Kernel + GPU2 CI artifacts and verifies --built + GPU2 SHA256 + 0003 strings.
+#   3. Runs scripts/pack-darwin26-boot.sh (--metal 1 --fb-console-keep 0) and full pack_record/--pack gates.
+#   4. SECURITY: NEVER uploads private firmware or boot.img to public Actions Artifacts; uploads ONLY
+#      non-sensitive provenance text files (boot.img.sha256, boot.img.build.json, fw-SHA256SUMS.txt)
+#      and unconditionally deletes temporary firmware and boot.img at job end.
+name: pack-darwin26-macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'Successful kernel-macos.yml workflow run ID'
+        required: true
+        default: '49946021651'
+        type: string
+      gpu2_run_id:
+        description: 'Successful gpu2-metal-macos.yml workflow run ID'
+        required: true
+        default: '49941828204'
+        type: string
+      metal_mode:
+        description: 'Metal mode passed to pack-darwin26-boot.sh (1 = HakiosMetal)'
+        required: false
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '0'
+      fb_console_keep:
+        description: 'Framebuffer console mode (0 = release on first UI frame, 1 = diagnostic text only)'
+        required: false
+        default: '0'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      allow_different_head:
+        description: 'Allow kernel artifact manifest head != current repo HEAD (for non-kernel commits)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  push:
+    branches: [main, haotian-dev, 'haotian/**']
+    paths:
+      - 'scripts/fetch-haotian-fw.sh'
+      - 'scripts/pack-darwin26-boot.sh'
+      - 'scripts/pack_record.py'
+      - '.github/workflows/pack-darwin26-macos.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
+  KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
+  BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
+  BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  pack:
+    name: Pack & verify haotian Darwin 26 boot.img (macOS 15, private fw sanitized)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - name: Check macOS environment, Xcode, iPhoneOS SDK, and disk space
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -a
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+
+      - name: Apply patches and run static build gates
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+          bash scripts/verify-build-gates.sh --static
+          python3 scripts/pack_record.py selftest
+
+      - name: Fetch and verify Xiaomi 15 Pro GPU firmware from Google Drive (runner temp)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fw-venv"
+          "$RUNNER_TEMP/fw-venv/bin/pip" install --quiet --upgrade pip gdown
+          export PATH="$RUNNER_TEMP/fw-venv/bin:$PATH"
+          FW_TMP="$RUNNER_TEMP/haotian-pack/fw"
+          rm -rf "$FW_TMP"
+          bash scripts/fetch-haotian-fw.sh --out "$FW_TMP" --method gdown --repeat-check
+          mkdir -p "$PWD/work"
+          ln -sfn "$FW_TMP" "$PWD/work/fw"
+          cat "$FW_TMP/SHA256SUMS"
+
+      - name: Download and verify Kernel and GPU2 CI artifacts
+        working-directory: phone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id || '49946021651' }}
+          GPU2_RUN_ID: ${{ inputs.gpu2_run_id || '49941828204' }}
+        run: |
+          set -euo pipefail
+          ART_TMP="$RUNNER_TEMP/haotian-pack/artifacts"
+          rm -rf "$ART_TMP"
+          mkdir -p "$ART_TMP/kernel" "$ART_TMP/gpu2"
+          gh run download "$KERNEL_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$ART_TMP/kernel"
+          gh run download "$GPU2_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$ART_TMP/gpu2"
+
+          KDIR=$(find "$ART_TMP/kernel" -name "build-manifest.json" -exec dirname {} \; | head -n 1)
+          GDIR=$(find "$ART_TMP/gpu2" -name "SHA256SUMS.txt" -exec dirname {} \; | head -n 1)
+          test -d "$KDIR"
+          test -d "$GDIR"
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "GDIR=$GDIR" >> "$GITHUB_ENV"
+
+          echo "== Verify Kernel artifact (--built) =="
+          bash scripts/verify-build-gates.sh --built "$KDIR"
+
+          echo "== Verify GPU2 artifact (SHA256SUMS + 0003 strings) =="
+          (cd "$GDIR" && shasum -a 256 -c SHA256SUMS.txt)
+          for pat in \
+            'heap fallback ok (%llu so far)' \
+            'heap fallback standalone failed (%llu so far)' \
+            'heap created #%d: size %llu (heap %llu)' \
+            'optimized=%d textureType=%lu samples=%lu storageMode=%lu' \
+            'cpuCacheMode=%lu hazardTrackingMode=%lu arrayLength=%lu depth=%lu'; do
+            cnt=$(LC_ALL=C grep -a -F -c -- "$pat" "$GDIR/HakiosMetal.bundle/HakiosMetal" || true)
+            test "$cnt" -ge 1 || { echo "FAIL: missing 0003 string: $pat" >&2; exit 1; }
+            echo "  ok   0003 string ($cnt): $pat"
+          done
+
+      - name: Pack Darwin 26 boot.img and verify sidecars, gates, and firmware hashes
+        working-directory: phone
+        env:
+          METAL_MODE: ${{ inputs.metal_mode || '1' }}
+          FB_CONSOLE_KEEP: ${{ inputs.fb_console_keep || '0' }}
+          ALLOW_DIFF: ${{ inputs.allow_different_head || 'true' }}
+        run: |
+          set -euo pipefail
+          PACK_OUT="$RUNNER_TEMP/haotian-pack/out"
+          rm -rf "$PACK_OUT"
+          mkdir -p "$PACK_OUT"
+          echo "PACK_OUT=$PACK_OUT" >> "$GITHUB_ENV"
+
+          EXTRA_PACK_FLAGS=()
+          if [ "$ALLOW_DIFF" = "true" ]; then
+            EXTRA_PACK_FLAGS+=(--allow-different-head)
+          fi
+
+          bash scripts/pack-darwin26-boot.sh \
+            --no-sync \
+            --metal "$METAL_MODE" \
+            --fb-console-keep "$FB_CONSOLE_KEEP" \
+            --artifact-dir "$KDIR" \
+            --gpu2-dir "$GDIR" \
+            --fw-dir work/fw \
+            "${EXTRA_PACK_FLAGS[@]}" \
+            --out "$PACK_OUT/boot.img"
+
+          echo "== Verify boot.img.sha256 =="
+          (cd "$PACK_OUT" && shasum -a 256 -c boot.img.sha256)
+
+          echo "== Verify pack_record.py verify =="
+          python3 scripts/pack_record.py verify --img "$PACK_OUT/boot.img" --repo "$PWD"
+
+          echo "== Verify verify-build-gates.sh --pack =="
+          bash scripts/verify-build-gates.sh --pack "$PACK_OUT"
+
+          echo "== Cross-verify boot.img.build.json firmware hashes vs work/fw/SHA256SUMS =="
+          python3 - "$PACK_OUT/boot.img.build.json" "$RUNNER_TEMP/haotian-pack/fw/SHA256SUMS" <<'PY'
+          import json, pathlib, sys
+          rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          fw_rec = (rec.get("firmware") or {}).get("files") or {}
+          want = {}
+          for line in pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              h, _, name = line.partition("  ")
+              want[name] = h
+          assert want, "SHA256SUMS had no entries"
+          for name, h in sorted(want.items()):
+              got = (fw_rec.get(name) or {}).get("sha256")
+              assert got == h, f"firmware {name} hash mismatch: build.json={got} vs SHA256SUMS={h}"
+              print(f"  ok   build.json firmware.{name} == {h}")
+          assert sorted(fw_rec.keys()) == sorted(want.keys()), f"firmware keys differ: {sorted(fw_rec)} vs {sorted(want)}"
+          print("FIRMWARE MANIFEST CROSS-CHECK: PASS")
+          PY
+
+          # Stage ONLY non-sensitive metadata for provenance upload (NEVER boot.img or firmware binaries!)
+          PROV="$RUNNER_TEMP/haotian-pack/provenance"
+          rm -rf "$PROV"
+          mkdir -p "$PROV"
+          cp "$PACK_OUT/boot.img.sha256" "$PROV/boot.img.sha256"
+          cp "$PACK_OUT/boot.img.build.json" "$PROV/boot.img.build.json"
+          cp "$RUNNER_TEMP/haotian-pack/fw/SHA256SUMS" "$PROV/fw-SHA256SUMS.txt"
+          echo "PROV_DIR=$PROV" >> "$GITHUB_ENV"
+
+          {
+            echo "### haotian Darwin 26 macOS 15 Pack Verification PASSED"
+            echo
+            echo '```'
+            cat "$PROV/boot.img.sha256"
+            echo
+            cat "$PROV/fw-SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary private firmware and boot.img (always)
+        if: always()
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/haotian-pack/fw" "$RUNNER_TEMP/haotian-pack/out" "$RUNNER_TEMP/haotian-pack/artifacts" "$PWD/work/fw" "$PWD/work/darwin26"
+          test ! -e "$RUNNER_TEMP/haotian-pack/fw"
+          test ! -e "$RUNNER_TEMP/haotian-pack/out/boot.img"
+          echo "Temporary private firmware and boot.img cleaned."
+
+      - name: Upload non-sensitive provenance only (no boot.img, no firmware)
+        uses: actions/upload-artifact@v4
+        with:
+          name: haotian-pack-provenance-${{ github.sha }}
+          path: |
+            ${{ env.PROV_DIR }}/boot.img.sha256
+            ${{ env.PROV_DIR }}/boot.img.build.json
+            ${{ env.PROV_DIR }}/fw-SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
