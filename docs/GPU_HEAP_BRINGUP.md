@@ -1,7 +1,7 @@
 # GPU_HEAP_BRINGUP — gpu2-metal 堆纹理拒绝（122×122 BGRA8，69,632 B 放进 131,072 B 堆）
 
 > 证据：**A-01 视频**（`docs/DIAGNOSTIC_VIDEO_ANALYSIS.md`、截图 `docs/assets/video-2026-12-16/04_gpu2_heap_oom_90s.jpg`）+ 对 `refs/nativemetal`（UniXNU/AdrenoMetal `c6d29caa`）、`refs/m2v`（steelbrain/metal2vulkan `720ef1ce`）、`refs/dada/gpu2/patches/` 的只读代码审计 + 本轮新增补丁 `patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch`。
-> **本轮没有编译任何代码（C++/ObjC++/Rust 均未编译），没有上机、没有运行任何测试。** 所有运行期数字来自视频日志；由代码推导的数字均标“推导”。
+> **本轮（A-12 诊断设计阶段）本地没有编译任何代码（C++/ObjC++/Rust 均未编译），没有上机、没有运行任何测试。** 所有运行期数字来自视频日志；由代码推导的数字均标“推导”。**A-12.1 补充**：0003 已由 `gpu2-metal` 工作流 run `49941828204` 在 GitHub `macos-15`（arm64）runner 上真实编译进 `HakiosMetal` 产物，并在产物二进制中核对到 0003 的诊断格式串（§11“A-12 CI 状态”）；**仍无上机运行**。
 
 ## 0. 结论摘要
 
@@ -199,7 +199,7 @@ native-metal: heap fallback standalone failed (%llu so far)
 - `newTextureWithDescriptor:offset:` → `nmb_heap_new_texture` → `Device::new_heap_texture` → 同一 `heap_plan(...).size_and_align` → `heap_offset` → `heap.allocate(size, align)`（`texture/heap.rs:1656,1684,967-977`）。
 - 视频日志自己就打印了查询返回值 `(size 69632 align 4096)`，与分配器要求同值。
 
-因此**不发明 Rust 修复**；`0004-metal2vulkan-heap-size-align-consistency.patch` 不存在，构建脚本也不引用它。Rust 侧未做任何改动、未编译（本机虽有 `~/.cargo/bin/{cargo,rustc}`，但无 Rust diff，未运行编译）。
+因此**不发明 Rust 修复**；`0004-metal2vulkan-heap-size-align-consistency.patch` 不存在，构建脚本也不引用它。Rust 侧未做任何改动、本地未编译（本机虽有 `~/.cargo/bin/{cargo,rustc}`，但无 Rust diff，未运行编译；A-12.1 的 gpu2-metal CI run `49941828204` 已在 macOS 上把 metal2vulkan Rust 桥随整包编译通过，见 §11）。
 
 ## 8. 本轮本地验证（精确命令与结果）
 
@@ -223,7 +223,7 @@ python yaml.safe_load(.github/workflows/gpu2-metal-macos.yml)   # OK; push.paths
 git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalFrontend.mm | 22 ++++++++++++++++++++--
 ```
 
-0003 的 diff 用 `diff -u --label a/NativeBridgeMetalFrontend.mm --label b/NativeBridgeMetalFrontend.mm` 对“打补丁前拷贝 → 改后拷贝”生成（LF 行尾，6,280 B，无 CRLF）。**未做**：任何编译（ObjC++/Rust/Mesa）、任何真机运行。
+0003 的 diff 用 `diff -u --label a/NativeBridgeMetalFrontend.mm --label b/NativeBridgeMetalFrontend.mm` 对“打补丁前拷贝 → 改后拷贝”生成（LF 行尾，6,280 B，无 CRLF）。本地当时**未做**：任何编译（ObjC++/Rust/Mesa）、任何真机运行。**A-12.1 已补上真实编译**：CI run `49941828204` 在 macOS arm64 上实际编译了 Mesa/Turnip、metal2vulkan Rust 桥、nativemetal ObjC++（含 0003）并生成 arm64e 产物，详见 §11；真机运行仍未做。
 
 ## 9. 下次上机验证计划
 
@@ -255,7 +255,7 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 
 ## 11. 风险与未知
 
-- 0003 未经编译：新增代码只用到该文件已用过的属性/常量（`d.allowGPUOptimizedContents`、`d.textureType`、`d.sampleCount`、`d.storageMode`、`d.resourceOptions`、`d.cpuCacheMode`、`d.hazardTrackingMode`、`d.arrayLength`、`d.depth`；`MTLResource*Mask/Shift`；`nmb_heap_size`；`consoleLine`；`std::atomic`），但**没有编译器验证**。格式串 `%lu/%llu/%d` 与参数个数（拒绝行 23 个、建堆行 8 个、兜底行 1 个）已逐项人工核对；`sa[0]/sa[1]` 等 `uint64_t` 沿用 dada 原行的 `%llu` 写法（LP64 下与 `unsigned long long` 同宽同 ABI 习惯）。
+- 0003 编译器验证（A-12.1 已完成）：设计阶段曾标注“未经编译”；现已由 `gpu2-metal` run `49941828204` 在 macOS arm64 上与 dada `nativemetal-dada.patch`、0002 一起应用并编译进 `HakiosMetal`（arm64e），作业日志中无来自 `NativeBridgeMetalFrontend.mm` 的 warning/error，产物二进制中核对到 0003 的全部格式串（见下“A-12 CI 状态”）。其新增代码只用到该文件已用过的属性/常量（`d.allowGPUOptimizedContents`、`d.textureType`、`d.sampleCount`、`d.storageMode`、`d.resourceOptions`、`d.cpuCacheMode`、`d.hazardTrackingMode`、`d.arrayLength`、`d.depth`；`MTLResource*Mask/Shift`；`nmb_heap_size`；`consoleLine`；`std::atomic`）。格式串 `%lu/%llu/%d` 与参数个数（拒绝行 23 个、建堆行 8 个、兜底行 1 个）此前已逐项人工核对；`sa[0]/sa[1]` 等 `uint64_t` 沿用 dada 原行的 `%llu` 写法（LP64 下与 `unsigned long long` 同宽同 ABI 习惯）。
 - 拒绝行变长（追加约 110 字符）后，控制台一行可能折行（截图里已有折行）；按关键字 `optimized=` 检索即可。前 40 次限制未变，若日志早期被 40 次拒绝占满，后续拒绝只走 `NBLOG`（`os_log`，不落内核控制台）。
 - `native-metal: heap created #N` 是全进程共享的静态计数：一个进程先建的 8 个堆会占满名额（可能大多是无关的小堆），若 SpringBoard 的 131,072 堆排在第 9 个之后就不会被打印——这是“前 8 次”限流的已知取舍；若下次没看到 131,072 的 `heap created`，可考虑把限额提到更多或按大小过滤（本轮严格按任务要求取 8）。
 - 兜底成功时 `own.resourceOptions` 只是把堆的 storage/cpuCache 位赋给独立纹理（dada 原逻辑）；`own` 的 `hazardTrackingMode` 等仍为描述符原值——诊断只打印不修改。
@@ -264,5 +264,15 @@ git apply --stat patches/gpu2/0003-…patch                 # NativeBridgeMetalF
 
 ### A-12 CI 状态（补充）
 
-- `gpu2-metal` 工作流 run `49772375184`（HEAD `0953915`）因 macOS runner 容量被 GitHub 系统取消（annotation：`The job was not acquired by Runner of type hosted even after multiple attempts`），**非代码失败**；`patches/gpu2/0003` 尚未经 macOS 编译。协调者已重新 `workflow_dispatch`，需等 runner 容量恢复后确认 0003 编译通过并生成新 bundle。
-- 0003 的 ObjC++ 格式串参数数（拒绝行 23、建堆行 8、兜底行 1/1）已由 verifier 逐项核对，但未经真实编译器验证；首次 macOS 构建时须确认无 warning/error。
+- 早期两次 `gpu2-metal` 运行均因 macOS runner 容量被 GitHub 系统取消，**非代码失败**，未执行任何构建步骤、无 artifact：
+  - run `49772375184`（push，HEAD `0953915`）：job `153334135769`，2026-12-16T10:13:05Z–10:28:07Z，`cancelled`；annotation：`The job was not acquired by Runner of type hosted even after multiple attempts`。
+  - run `49776048019`（workflow_dispatch，HEAD `0953915`）：job `153346822769`，2026-12-16T10:33:00Z–10:48:02Z，`cancelled`；同一 annotation。
+- **A-12.1 成功构建**：workflow_dispatch run `49941828204`（`haotian/phase1-shell-bringup`，HEAD `6c47f39c0f15616b8f1472f4cda181fcfce15c02`，2026-12-17T00:29:49Z 创建、00:38:32Z 完成，`status=completed, conclusion=success`）。job `153931596503` 于 00:29:59Z 在 `macos-15`（macOS 15.8.3，Xcode 16.4，iPhoneOS SDK 18.5，rustc 1.102.0-nightly 2026-12-15）启动；checkout、Xcode、工具安装、Rust nightly、`Build HakiosMetal.bundle and libvulkan_freedreno.dylib`、upload-artifact 各步骤全部 success。日志显示 `build-gpu2-metal.sh` 完成 `== 2. Applying … patches ==`（`:76` dada `nativemetal-dada.patch`、`:102` 0002、`:104` 0003，脚本 `set -euo pipefail`），随后 Mesa/Turnip、metal2vulkan Rust 桥、`HakiosMetal.bundle` 构建并进入 `== 6. Verification ==`（`HakiosMetal` 与 `libvulkan_freedreno.dylib` 均为 non-fat `arm64e`）。日志中的 warning 只有 Mesa `timespec.h` 的 `NSEC_PER_SEC` 重定义、Rust manifest `package.homepage` 冗余、linker `-undefined dynamic_lookup is deprecated on iOS` / `ignoring duplicate libraries`，**无来自 `NativeBridgeMetalFrontend.mm`（0003）的 warning 或 error**。
+- Artifact `haotian-gpu2-metal-arm64e-6c47f39c0f15616b8f1472f4cda181fcfce15c02`（artifact id `17066535929`，zip 11,823,933 B，sha256 `b5407cfd4734e6909605c9ee29897bda85b79fc47f311dbd2cce6f1ed573c1ab`，与作业日志 “SHA256 digest of uploaded artifact zip” 一致；保留 30 天）。zip 内 6 个文件，解压后哈希与 `SHA256SUMS.txt`（sha256 `c18dbe37e97a243f338d77434dd891afc486b5db2324c0f48df258b628058d9e`）逐一相符：
+  - `HakiosMetal.bundle/HakiosMetal` 19,437,968 B，sha256 `5c9c2c143e2fe054648f3e62598ecb721187b4ab799ee8c5cb8d78413b99a6b0`，Mach-O arm64e；
+  - `HakiosMetal.bundle/libvulkan_freedreno.dylib` 17,444,096 B，sha256 `8d46c2846f992c27977bd3910a7e770e2feb5e65ee11d76d212204c702a2ccc0`，Mach-O arm64e；
+  - `HakiosMetal.bundle/Info.plist` 605 B，sha256 `097b8dbf2b67f03c6f67a16146ce2a1d38a6722ab8fc3153acf85fd0320c0be5`；
+  - `HakiosMetal.bundle/_CodeSignature/CodeResources` 2,042 B，sha256 `db50631ad71535b6ee18c5e3e3f0b9294568de65082cf9c0e0d0d91ddcef4680`；
+  - `NativeAdrenoMetal.clients` 2 B（内容 `*\n`），sha256 `cdbcae15105d6b781e620813c79c7e868740d4e9cc53ce6f5fcbbc12387adf4b`（客户端通配列表，非代码）。
+- **0003 已编译进产物（实测）**：对解压后的 `HakiosMetal.bundle/HakiosMetal` 用 `grep -a -F -c` 逐一命中 0003 的全部格式串（各 1 次）：`heap fallback ok (%llu so far)`、`heap fallback standalone failed (%llu so far)`、`heap created #%d: size %llu (heap %llu)`、`optimized=%d textureType=%lu samples=%lu storageMode=%lu`、`cpuCacheMode=%lu hazardTrackingMode=%lu arrayLength=%lu depth=%lu`（dada 原有 `heap texture made apart (%llu so far)` 亦在）。`NativeAdrenoMetal.clients` 中无这些串。由此确认 0003 与 0001/0002 一起在真实 macOS arm64 编译器上编译、链接进最终 bundle；**仍无上机运行**，诊断输出与兜底行为待下次真机日志确认。
+- 证据存档（本机）：`work/tmp/a121-gpu/`（`artifact.zip`、解压目录 `artifact/`、作业日志 `log/job.log` 195,366 B sha256 `a56f17966986e58ddbd283f1810f735460a07ca402d0be274f47c0a1548f6089`、API 元数据 `run_49941828204.txt`、汇总 `EVIDENCE.md`）。
