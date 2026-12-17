@@ -1,7 +1,7 @@
 # A12_1_DEVICE_TEST_RUNBOOK — RAM 启动与触觉级别 B/C 真机测试执行手册（含 boot.img 指纹链与记录模板）
 
-> 性质：**可执行手册 + 记录模板**，不是测试结果。本轮（A-12.1）**没有真机**（`adb devices` 为空，未运行 `fastboot boot`，未写/擦任何分区）、**没有在 macOS 上真实打包**（本机 Windows；仓库中此前也不存在任何真实 `boot.img.sha256` / `boot.img.build.json`，`work/tmp/` 下只有合成夹具）。
-> 文中所有脚本选项、行号、日志字符串均已从 `6c47f39` 的源码/补丁/最新 CI artifact 实测核对；**未在真机上执行过的步骤均标"未验证"**。
+> 性质：**可执行手册 + 记录模板**，不是测试结果。截至 **A-12.2** 仍**没有真机**（`adb devices` / `fastboot devices` 为空，未运行 `fastboot boot`，未写/擦任何分区）、**没有在 macOS 上真实打包**（无真实 `boot.img` / `boot.img.sha256` / `boot.img.build.json`）。
+> 本文最初撰写于 A-12.1（`6c47f39`），已于 A-12.2 同步至最新目标分支基线（`3947d63` 及之后的纯文档提交；完整产物收敛见 [`docs/A12_2_BUILD_AND_DEVICE_READINESS.md`](A12_2_BUILD_AND_DEVICE_READINESS.md)）；**未在真机上执行过的步骤均标"未验证"**。
 > 状态口径沿用 `PORT_STATUS.md`：触觉**系统级（级别 C）未验收**，`haptic_check`（级别 B）从未运行；下一条真机证据编号为 **H-147**（仅真实设备运行才可占用，本轮不得预填）。
 
 ---
@@ -15,32 +15,45 @@
 | `boot.img` | 待发送镜像（`fastboot boot` 目标） | 尚无真实产物（需 macOS 打包，见 A.3） |
 | `boot.img.sha256` | 单行 `<64hex>  boot.img\n`，由 `pack_record.py write` 在镜像写完后生成（`scripts/pack_record.py:9-13,270`） | 同上 |
 | `boot.img.build.json` | schema 1 构建记录：镜像 sha256/bytes、kernel/loader/OpenDuet/launchd/root(/identity) 输入哈希、artifact manifest sha256/head/ci_run_id/补丁数、repo head/clean、cmdline、pack_args（`scripts/pack_record.py:250-266`） | 同上 |
-| artifact 目录（含 `build-manifest.json` 与 `mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin`、`root.img`、`darwin26-arm64e/`） | `pack_record.py verify` 用它交叉核对 manifest 哈希（`scripts/pack_record.py:384-451`）；**artifact 被删/移走则这些交叉项只打印 note、不失败**，所以测试期间保留原目录 | 最新 run `49776335958` 的 artifact 已下载核对（A.5） |
+| **Kernel artifact 目录**（含 `build-manifest.json`、`mach.development.bcm2837`、`loader.efi`、`OpenDuet.bin`、`root.img`、`darwin26-arm64e/`） | `pack_record.py verify` 用它交叉核对 manifest 哈希（`scripts/pack_record.py:384-451`）；**artifact 被删/移走则这些交叉项只打印 note、不失败**，所以测试期间保留原目录 | 最新 run **`49946021651`**（`faff106`，artifact **`17067990808`**）已于 CI/A-12.1.6 核对（A.2.1） |
+| **GPU2 artifact 目录**（含 `HakiosMetal.bundle/`、`NativeAdrenoMetal.clients`、`SHA256SUMS.txt`） | **独立于 Kernel artifact**；`--metal 1` 需经 `--gpu2-dir DIR` 传入含 `0003` 诊断的 `HakiosMetal.bundle`（`pack-darwin26-boot.sh:439-453`）；`pack_record.py` 不单独记录该目录哈希，须在会话头 D.1 人工登账 | 最新 run **`49941828204`**（`6c47f39`，artifact **`17066535929`**）已于 A-12.1.2 核对（A.2.2） |
 
-> 记录模板（D 节）要求填 `boot.img` 路径 + sha256 + `build.json` 的 `artifact.manifest_head`/`ci_run_id`——来自上面三个文件，**不能只抄 CI run 号**。
+> 记录模板（D 节）要求填 `boot.img` 路径 + sha256 + `build.json` 的 `artifact.manifest_head`/`ci_run_id` + GPU2 artifact id/`HakiosMetal` sha256——来自上面两份产物与 sidecar，**不能只抄 CI run 号，也不能把 GPU2 误认为包含在 Kernel artifact 内**。
 
-### A.2 最新 CI 产物基线（run `49776335958`，本轮实测）
+### A.2 最新 CI 产物基线（Kernel 与 GPU2 独立记录）
 
-- 工作流：`kernel-macos.yml`，`push`，分支 `haotian/phase1-shell-bringup`，`head_sha = 6c47f39c0f15616b8f1472f4cda181fcfce15c02`（= 当前 HEAD `6c47f39`），2026-12-16T10:34:32Z–10:43:04Z，conclusion **success**。
-- Artifact：id `16987868158`，名 `haotian-kernel-6c47f39c0f15616b8f1472f4cda181fcfce15c02`，zip 8,460,528 B，API digest `sha256:e46dea9c4776624006b92812552f8df6e1503f81bb28b47dc211cfe393b6fc48`（下载后本地 zip sha256 与之相同），创建于 2026-12-16T10:42:57Z，过期 2026-12-30T10:42:54Z。
-- `build-manifest.json`：sha256 `c1e7b5bf4b925c8faf4a53e583d2a7a39c51208ec35ef88e4c4a219ad9771614`（32,504 B）；`git.head = 6c47f39…`、`branch = haotian/phase1-shell-bringup`、`worktree_clean = true`；`build.ok = true`、`build.ci_run_id = "49776335958"`、`ci_workflow = kernel`；`xnu_arch = arm64e`、`xnu_version = xnu-12377`、`config = bcm2837 development`、`sdk = iPhoneOS 18.5`、`compiler = Homebrew clang version 23.1.7`、`command = bash kernel/build.sh -j$(sysctl -n hw.logicalcpu); bash arch/arm64/boot/build.sh`；`upstream_lock.sha256 = 2f34c0c3…`（kernel `f6255b62…`、bootloader `4a434f86…`）；补丁 **kernel 75 + opencore 7 = 82**，`problems = []`。
-- 关键产物（均在 artifact 顶层或 `darwin26-arm64e/` 下实测）：
+#### A.2.1 Kernel 产物（最新 run `49946021651`，`faff106`）
+
+- 工作流：`kernel-macos.yml`，`push`，分支 `haotian/phase1-shell-bringup`，`head_sha = faff106c50ec25d2dd2202ca73257b493283017a`（`faff106`），2026-12-17T00:56:26Z–01:03:49Z，job `153945819770`，conclusion **success**。`faff106` 之后至 `3947d63` 及 A-12.2 均为纯文档提交（未改动内核/补丁/工具/脚本，不触发 `kernel-macos.yml`）。
+- Artifact：id **`17067990808`**，名 `haotian-kernel-faff106c50ec25d2dd2202ca73257b493283017a`，zip `8,460,524 B`，API digest `sha256:4ad2e3e89ca8d7499487a86470a928ee01f4f8947196aade1e94c7a89863dd71`，创建于 `2026-12-17T01:03:44Z`，`expired: false`。
+- `build-manifest.json`（A-12.1.6 `work/tmp/art6/x` 实测，`EVIDENCE_LEDGER.md:172`）：sha256 `e972796b04d6a3f7156244dc8747af3e8b34959b973f43d3530045e80371319d`；`git.head = faff106c50ec25d2dd2202ca73257b493283017a`、`branch = haotian/phase1-shell-bringup`、`worktree_clean = true`；`build.ok = true`、`build.ci_run_id = "49946021651"`、`xnu_arch = arm64e`；`upstream_lock.sha256 = 2f34c0c3…`（kernel `f6255b62…`、bootloader `4a434f86…`）；补丁 **kernel 75 + opencore 7 = 82**，`problems = []`。
+- 关键产物（均在 artifact 顶层或 `darwin26-arm64e/` 下，以 A-12.1.6 实测为准）：
 
 | 文件 | sha256 | bytes | 形态 |
 |---|---|---|---|
-| `mach.development.bcm2837` | `1cae9a4f7eb0a6cab79a430ce7b939ca77daf3221aa3242260277354e78b49ea` | 22,195,296 | Mach-O 64（`cffaedfe`，arm64e） |
+| `mach.development.bcm2837` | `1adb5b415ddf9d8fb004e85dfbbcdf1300b5842f3004bbb4a956bc4b8d2deb5a` | 22,195,296 | Mach-O 64（`cffaedfe`，arm64e） |
 | `loader.efi` | `fa2806767e8ba2855913503a6aaa2052f1e14943b99fc1453352ad63b86afb54` | 92,672 | PE（`MZ`），含 `product/audio: acoustic-id` |
 | `OpenDuet.bin` | `f7c1d1f42bb726dffdb22d4817ca46373b702f1df83c41e21e71f6b47a69934a` | 1,462,272 | 扁平 arm64（magic `40000014`，偏移 56 为 `ARMd`，4,096 倍数） |
 | `launchd` | `7a98ad7d69e1589c410381dfa1cfb37c7c06a9d403dbf10bd85248fdfbd3ce2f` | 172,248 | Mach-O 64 |
-| `root.img` | `a77c94d60ecff73e61f7dd36aa64d2c64e41bbc913d1902e486282c3d1e8d0f1` | 4,194,304 | APFS（OpenLaunchd 根） |
+| `root.img` | `a77c94d60ecff73e61f7dd36aa64d2c64e41bbc913d1902e486282c3d1e8d0f1` | 4,194,304 | APFS（OpenLaunchd 根，含 `/sbin/haptic_check`） |
 | `darwin26-arm64e/HakiosAudio` | `ce2973f4eaf469060a694a354586b6693fb37b39e512bdd98aab89c7de41924e` | 88,272 | Mach-O 64 arm64e（含 `actuator opened /dev/hakios-haptic`、`the actuator plays:`、`actuator write failed`） |
-| `darwin26-arm64e/haptic_check` | `f36c325a4c69e0898f53668e8869854bcc6908c2cf7e4c7b4d8b938be6bc0881` | 52,080 | Mach-O 64 arm64e（arm64e 用户态；`pack-darwin26-boot.sh` 把它装入 Darwin 树 `bin/haptic_check`） |
-| `haptic_check`（顶层） | `7cd2384cf9a1014c9f9d0f1167646e6316b2ee9618a0321eff355d0b71bbe865` | 33,144 | Mach-O 64 arm64e（另一份构建；`fetch-ci-and-pack.sh` 优先用它回填 `/sbin/haptic_check`） |
+| `darwin26-arm64e/haptic_check` | `f36c325a4c69e0898f53668e8869854bcc6908c2cf7e4c7b4d8b938be6bc0881` | 52,080 | Mach-O 64 arm64e（ad-hoc 签名；`pack-darwin26-boot.sh` 装入 Darwin 树 `bin/haptic_check`） |
+| `haptic_check`（顶层） | `7cd2384cf9a1014c9f9d0f1167646e6316b2ee9618a0321eff355d0b71bbe865` | 33,144 | Mach-O 64 arm64e（未签名；`fetch-ci-and-pack.sh` 优先回填 `/sbin/haptic_check`） |
 
-- 两者 `haptic_check` 均含 `/dev/hakios-haptic`、`haptic_check: PASS`、`haptic_check: FAIL open /dev/hakios-haptic`、`usage: haptic_check [tap | hold [MS] | seq [N]]`、`haptic_check: open /dev/hakios-haptic fd=`、`haptic_check: tap 130 Hz sine, frames=1536 bytes=3072 peak=`、`haptic_check: hold summary: chunks_ok=`、`haptic_check: seq summary: taps_ok=`；均**不是** fat 包，`cpusubtype 0x80000002`（arm64e）。本机 Windows 解压副本的权限位是 0666（无意义；artifact zip 内条目外部属性实测为 0755）：可执行位由 `pack-darwin26-boot.sh:430`（`chmod 755 $TREE/bin/haptic_check`）与 `fetch-ci-and-pack.sh:258`（`haptic_dst.chmod(0o755)`）在打包时赋予。
-- 内核字符串实测命中：`cs40l26: LIVE Darwin haptics active`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`cs40l26: tap write failed`、`cs40l26: vibration write failed`、`cs40l26: actuator waveform below threshold`、`AHSFirmwareReadyNotifier registered`、`HakiosHaptics`、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`fb_console_keep`、`dpu_flip=`、`metal=`（`dpu_scale=`/`cs35l43=` 是 boot-arg 解析而非字面量，内核里不需要出现）。
-- 本地门禁：`bash scripts/verify-build-gates.sh --built <art5>` → 全部 8 段 PASS（含内核/插件/loader/`haptic_check` 断言、manifest/SHA256SUMS 一致性）。第 8 段打印的 "manifest source state differs" 仅因本复核 worktree 的分支名是 `a121/device`（manifest 记的是 `haotian/phase1-shell-bringup`），`upstream_lock`/`patch_series` 一致；在 `haotian/phase1-shell-bringup` 检出上应无此提示。
-- 与上一份全量核对过的 artifact（run `49772375219` / `0953915`，id `16987053813`，记为 art4）对比：`0953915..6c47f39` 只改文档/README（15 个文件，无内核/脚本/补丁改动）；art5 中 **kernel 不同**（art4 `71aa5e6f000d6681…` → art5 `1cae9a4f7eb0a6ca…`，字节数同为 22,195,296），`build-manifest.json` 不同（head/run id），而 `loader.efi`、`OpenDuet.bin`、`launchd`、`root.img`、`darwin26-arm64e/` 全部 21 个文件（含 `HakiosAudio`、`haptic_check`）、顶层 `haptic_check`/`pac_check`/`gpu_check`/`gpu_render` **逐字节相同**。结论：内核两次 CI 重编非位一致（未追查差异段）；**记录指纹时以实际手中镜像/记录为准**，不要假定 kernel 哈希固定。
+- 两者 `haptic_check` 均含 `/dev/hakios-haptic`、`haptic_check: PASS`、`haptic_check: FAIL open /dev/hakios-haptic`、`usage: haptic_check [tap | hold [MS] | seq [N]]`、`haptic_check: open /dev/hakios-haptic fd=`、`haptic_check: tap 130 Hz sine, frames=1536 bytes=3072 peak=`、`haptic_check: hold summary: chunks_ok=`、`haptic_check: seq summary: taps_ok=`；均**不是** fat 包，`cpusubtype 0x80000002`（arm64e）。可执行位由 `pack-darwin26-boot.sh:430` 与 `fetch-ci-and-pack.sh:258` 在打包时赋予 `0755`。
+- 内核字符串实测命中：`cs40l26: LIVE Darwin haptics active`、`cs40l26: /dev/hakios-haptic opened by userland`、`first non-zero actuator waveform`、`cs40l26: tap write failed`、`cs40l26: vibration write failed`、`cs40l26: actuator waveform below threshold`、`AHSFirmwareReadyNotifier registered`、`HakiosHaptics`、`HakiosGPU`、`AnnibaleGPU`、`HakiosMetal`、`fb_console_keep`、`dpu_flip=`、`metal=`。
+- 门禁：`kernel-macos.yml` run `49946021651` 及 A-12.1.6/A-12.1.8 本地 `verify-build-gates.sh --built` 均 PASS。内核连续 CI 重编非位一致（`0953915` `71aa5e6f…` → `6c47f39` `1cae9a4f…` → `faff106` `1adb5b41…`，字节数同为 `22,195,296`），**记录指纹时以实际打包所用 artifact 的 `build-manifest.json` 64 位值为准**。
+
+#### A.2.2 GPU2 产物（最新 run `49941828204`，`6c47f39`，独立工作流）
+
+- 工作流：`gpu2-metal-macos.yml`，`workflow_dispatch`，分支 `haotian/phase1-shell-bringup`，`head_sha = 6c47f39c0f15616b8f1472f4cda181fcfce15c02`（`6c47f39`），2026-12-17T00:29:49Z–00:38:32Z，job `153931596503`，conclusion **success**。`6c47f39` 之后对 GPU2 构建输入（`patches/gpu2/`、`scripts/build-gpu2-metal.sh`、`gpu2-metal-macos.yml`）仅修改了 `patches/gpu2/README.md`（纯文档），3 个 GPU2 补丁（`0001`–`0003`）与脚本无代码变更。
+- Artifact：id **`17066535929`**，名 `haotian-gpu2-metal-arm64e-6c47f39c0f15616b8f1472f4cda181fcfce15c02`，zip `11,823,933 B`，API digest `sha256:b5407cfd4734e6909605c9ee29897bda85b79fc47f311dbd2cce6f1ed573c1ab`，创建于 `2026-12-17T00:38:22Z`，`expired: false`。
+- 关键文件（A-12.1.2 实测，`docs/GPU_HEAP_BRINGUP.md:271-277`）：
+  - `HakiosMetal.bundle/HakiosMetal`：`5c9c2c143e2fe054648f3e62598ecb721187b4ab799ee8c5cb8d78413b99a6b0`（19,437,968 B，arm64e，已核对含 `0003` 全部格式串）
+  - `HakiosMetal.bundle/libvulkan_freedreno.dylib`：`8d46c2846f992c27977bd3910a7e770e2feb5e65ee11d76d212204c702a2ccc0`（17,444,096 B，arm64e）
+  - `HakiosMetal.bundle/Info.plist`：`097b8dbf2b67f03c6f67a16146ce2a1d38a6722ab8fc3153acf85fd0320c0be5`（605 B）
+  - `SHA256SUMS.txt`：`c18dbe37e97a243f338d77434dd891afc486b5db2324c0f48df258b628058d9e`
+- 与 `pack-darwin26-boot.sh` 兼容：解压目录顶层直接包含 `HakiosMetal.bundle/`，传 `--gpu2-dir <解压目录>` 即可被 `:439-453` 识别；默认写入 4 进程白名单（`backboardd,SpringBoard,PosterBoard,CollectionsPoster`），不用 artifact 里的 `*\n`。
 
 ### A.3 在 macOS 上打出镜像（两种既有流程，均**未在真实 macOS 上由本轮执行**）
 
@@ -49,24 +62,30 @@
 **流程 1（推荐：Darwin 26 桌面/触觉镜像）** —— `scripts/pack-darwin26-boot.sh`，选项名以 `--help`（`:49-108`）为准：
 
 ```sh
-# 需要：gh 已登录；upstream/ 已暂存（脚本默认会先跑 sync-upstream.sh + apply-patches.sh，加 --no-sync 可跳过）；
-#       产物目录（--artifact-dir 指向已解压的 CI artifact；或 --run-id 49776335958 让脚本 gh run download）；
-#       --metal 1 需要 --fw-dir（含 gen80000_zap.mbn/gen80000_gmu.bin/sqe/aqe，H-84 硬门禁：
-#       pack-darwin26-boot.sh:339-369，也可自动探测 work/fw 等，:325-337，找不到即 exit 1）。
+# 1. 下载两份独立 CI artifact（需 gh 已登录）：
+gh run download 49946021651 --repo soundmidsummer-cloud/haotian-hakios --dir work/ci-artifact/49946021651
+gh run download 49941828204 --repo soundmidsummer-cloud/haotian-hakios --dir work/ci-artifact/49941828204
+
+# 2. 先校验 Kernel artifact 门禁（--built）：
+bash scripts/verify-build-gates.sh --built work/ci-artifact/49946021651/haotian-kernel-faff106c50ec25d2dd2202ca73257b493283017a
+
+# 3. 打包（--metal 1 需 --fw-dir 含 gen80000_zap.mbn/gmu/sqe/aqe，H-84 硬门禁；
+#    若当前分支 HEAD 在 faff106 之后的纯文档提交上，须显式 --allow-different-head，或先 workflow_dispatch 重编 kernel-macos.yml）：
 bash scripts/pack-darwin26-boot.sh --metal 1 \
-  --artifact-dir work/ci-artifact/49776335958 \
+  --artifact-dir work/ci-artifact/49946021651/haotian-kernel-faff106c50ec25d2dd2202ca73257b493283017a \
+  --gpu2-dir work/ci-artifact/49941828204/haotian-gpu2-metal-arm64e-6c47f39c0f15616b8f1472f4cda181fcfce15c02 \
   --fw-dir work/fw \
-  [--gpu2-dir <含 HakiosMetal.bundle 的目录>] \
   --fb-console-keep 0 \
+  --allow-different-head \
   --out work/darwin26/boot-darwin26-metal1.img
 # 成功结尾打印：READY: <OUT_IMG> / boot-args: <CMDLINE> / fastboot boot "<OUT_IMG>"
 # 同时在 <OUT_IMG> 旁写 <OUT_IMG>.sha256 与 <OUT_IMG>.build.json
 ```
 
 - 默认 `--metal 0`（`:34,167-172`）；`--fb-console-keep` 默认 `0`（`:44,98-100,184-187,877-882`）；haptics 默认开启（`ENABLE_HAPTICS=1`，`:122,870-875`，追加 `cs35l43=5`；`--no-haptics` 关）；`--metal 1` 自动追加 `dpu_flip=1`（`:815-826`）与 `dpu_scale=1`（`:827-846`）及 `pandora_tu_debug=nocb th_trip=850 th_clear=780 th_critical=1020 th_period_ms=500`（`:848-869`）。
-- 信任检查（`:252-305`）：artifact 有 `build-manifest.json` 时要求 `build.ok==true`、`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 的 sha256+bytes 等于 manifest `build.artifact_file_sha256`；manifest `git.head != repo HEAD` 默认中止（exit 1），`--allow-different-head` 才放行并记入 `artifact.allow_different_head=true`。**本轮 HEAD = manifest head = `6c47f39`，不需要 `--allow-different-head`。**
+- 信任检查（`:252-305`）：artifact 有 `build-manifest.json` 时要求 `build.ok==true`、`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 的 sha256+bytes 等于 manifest `build.artifact_file_sha256`；manifest `git.head != repo HEAD` 默认中止（exit 1），`--allow-different-head` 才放行并记入 `artifact.allow_different_head=true`。
 - **默认输出路径**：省略 `--out` 时为 `work/darwin26/boot-darwin26-metal${METAL_MODE}.img`（`:191,965`）——与 `boot-now.sh` 的默认路径**不同**（见 B.1），务必显式 `--out` 且之后始终显式 `--img`。
-- **HEAD 前进后的注意**：`kernel-macos.yml` 的 `push.paths` 不含 `docs/`（`.github/workflows/kernel-macos.yml:18-35`），所以只要此后合并了任何文档/手册提交，分支 HEAD 就会离开 `6c47f39` 而 CI 不会自动重编。此时若仍用 run `49776335958` 的 artifact：在 `6c47f39`（manifest head）的检出上打包可保持 `head_matches_repo=true`；在更新的 HEAD 上则 `pack-darwin26-boot.sh` 的 `manifest head != repo HEAD` 检查会**默认拒绝**，需要显式 `--allow-different-head`（记录会写 `allow_different_head=true`、`head_matches_repo=false`；`fetch-ci-and-pack.sh:312-315` 亦会在同样情形自动加该标志），或对当前 HEAD 用 `workflow_dispatch` 重跑 `kernel-macos.yml` 换用新 artifact。任何情况下 `record.repo.head` 必须等于**打包时**仓库 HEAD，`boot-now.sh`/`--pack` 的 `verify` 才通过。
+- **HEAD 前进后的处理（当前即为此情形）**：`kernel-macos.yml` 的 `push.paths` 不含 `docs/`（`.github/workflows/kernel-macos.yml:18-35`），`faff106` 之后的 `6de88bb`..`3947d63` 及 A-12.2 均为文档提交，未触发新内核构建。因此用 run `49946021651`（`manifest.head = faff106`）在当前分支 HEAD 上打包时，有两种合规方式：① 显式传 `--allow-different-head`（`build.json` 记录 `head_matches_repo=false, allow_different_head=true`，且 `record.repo.head` 绑定当前 HEAD）；② 若需要 `head_matches_repo=true`，先在当前 HEAD 上通过 `workflow_dispatch` 重跑 `kernel-macos.yml` 并改用新 run ID/artifact。任何情况下 `record.repo.head` 必须等于**打包时**仓库 HEAD，`boot-now.sh`/`--pack` 的 `verify` 才通过。
 - 该脚本要求 artifact 的 `darwin26-arm64e/haptic_check`（`REQ_D26`，`:311-323`），并把它装到 Darwin 启动树 `bin/haptic_check`（`:429-430`，即启动后 `/hakios/bin/haptic_check`）。
 - `--console-log "NAMES"`（`:82,148,526-528`）把 `/hakios/lib/libhakios-console.dylib <NAMES>` 追加进 `/etc/inject.conf`（诊断用，未真机验证）。
 
@@ -75,19 +94,19 @@ bash scripts/pack-darwin26-boot.sh --metal 1 \
 ```sh
 # 前置：gh 已登录；upstream/bootloader/out/haotian/dump（或 out/mivendor/dump）已从手机采集过一次
 #       （没有 dump 时脚本在完成下载/校验后打印 NOTE 并 exit 0，不打包：fetch-ci-and-pack.sh:166-176）
-bash scripts/fetch-ci-and-pack.sh --run-id 49776335958
+bash scripts/fetch-ci-and-pack.sh --run-id 49946021651
 # 产物：upstream/bootloader/out/haotian/boot.img (+ .sha256 + .build.json)，结尾打印
-#   READY / boot.img sha256 / manifest head (workflow run 49776335958) / build record / boot-now 提示（:319-325）
+#   READY / boot.img sha256 / manifest head (workflow run 49946021651) / build record / boot-now 提示（:319-325）
 ```
 
 - 选项仅 `--run-id ID`、`--branch BRANCH`、`--keep-config`（`:8,21-28`）。信任检查：artifact 必须带 `build-manifest.json`，`git.head == gh run view <id> headSha`、`build.ok==true`、`build.ci_run_id == RUN_ID`（`:59-95`）；`OpenDuet.bin`/`launchd`/`root.img` 必需（`:116-122`）；SHA-256 逐项核对（`:124-160`）；重建 `root.img` 时把 artifact 顶层 `haptic_check` 回填为 `/sbin/haptic_check`（0755；`:249-261`）。
 - 该流程会用 `Platform.OpenCore pack` 重打 OpenCore EFI 镜像，**不经过** `pack-darwin26-boot.sh` 的 boot-args 组装；该镜像的 boot-args 是否含 `cs35l43=5` 在仓库中无记载 → 级别 B 启动后必须先看到内核 `cs40l26: LIVE Darwin haptics active` 才算前置成立（见 C.8，未验证）。
 
-**本机合成夹具验证（非真实打包）**：用 art5 的 manifest 与四个输入（kernel/loader/OpenDuet/root.img）+ 4,104 B 合成 `boot.img`（sha256 `903e29ab…`）在 `work/tmp/a121-device/fixture/` 走完整链：`pack_record.py write` rc=0 → `verify` PASS（25 项 `ok`）→ `verify-build-gates.sh --pack` PASS → `sha256sum -c boot.img.sha256` OK；`pack_record.py selftest` 22 passed / 0 failed；`--static` PASS。反向：镜像改 1 字节 → 2 项 FAIL（`boot.img.sha256` 与 `build.json boot_img.sha256` 各一），`--pack` 2 FAILED、`sha256sum -c` FAILED；`.sha256` 写错哈希 → 1 项 FAIL（CRLF 行尾也会被拒：`names 'boot.img\r'`）；篡改 manifest 内 kernel 哈希 → 2 项 FAIL（`artifact manifest sha256 matches record`、`inputs.kernel matches artifact manifest`）；`repo.head` 过期 → 1 项 FAIL。**这些只证明工具链正确，不证明任何真实镜像。**
+**合成夹具验证（非真实打包）**：A-12.1 在 `work/tmp/a121-device/fixture/` 走完整链（`pack_record.py write` → `verify` PASS → `--pack` PASS → `sha256sum -c` OK；破坏字节/错 sha/改 manifest/过期 HEAD 均 FAIL）；A-12.2 复跑 `pack_record.py selftest`（22 passed / 0 failed）与 `--static` PASS。**这些只证明工具链正确，不证明任何真实镜像。**
 
 ### A.4 发送（`boot-now.sh` / `fastboot boot`）前必须在打包机上逐项通过的验收检查
 
-设 `IMG=<实际 boot.img 绝对路径>`，`ART=<该镜像的 artifact 目录>`，`REPO=<haotian/phase1-shell-bringup 的 6c47f39 检出>`：
+设 `IMG=<实际 boot.img 绝对路径>`，`ART=<该镜像的 Kernel artifact 目录>`，`REPO=<当前 haotian/phase1-shell-bringup 检出>`：
 
 1. 镜像校验和（与记录一致；`boot.img.sha256` 格式是 `<64hex>  boot.img\n`，与 `sha256sum -c` / `shasum -a 256 -c` 兼容）：
    ```sh
@@ -99,12 +118,14 @@ bash scripts/fetch-ci-and-pack.sh --run-id 49776335958
    bash scripts/verify-build-gates.sh --pack "$(dirname "$IMG")"         # 期望末行: == build gates (pack): PASS ==
    ```
    手上没有 `verify` 整段输出时，`--pack` 是最低要求（它就是 `pack_record.py verify --img DIR/boot.img --repo <repo> --gates` 的包装，`scripts/verify-build-gates.sh:41-65`）。**任一 FAIL 不得发送。**
-3. 打开 `$IMG.build.json` 人工核对以下字段（值来自 A.2，除非你实测不同）：
+3. 打开 `$IMG.build.json` 人工核对以下字段（使用 run `49946021651` 时，除非你用新 dispatch 重编了更新的 kernel run）：
    - `schema == 1`、`tool == "pack_record.py"`、`producer == "pack-darwin26-boot.sh"`（或 `"fetch-ci-and-pack.sh"`）、`recorded_at` 为 UTC；
    - `boot_img.sha256`/`bytes`/`name` 与实际文件一致；
-   - `artifact.manifest_head == "6c47f39c0f15616b8f1472f4cda181fcfce15c02"`、`artifact.ci_run_id == "49776335958"`、`artifact.patch_count == {"kernel":75,"opencore":7}`、`artifact.head_matches_repo == true`、`artifact.allow_different_head == false`；
-   - `inputs.kernel.sha256 == 1cae9a4f7eb0a6ca…`（仅当镜像由 run `49776335958` 的 artifact 打造；若用了 run `49772375219` 则应为 `71aa5e6f…`）、`inputs.loader.sha256 == fa280676…`、`inputs.open_det.sha256 == f7c1d1f4…`；
-   - `repo.head == "6c47f39c0f15616b8f1472f4cda181fcfce15c02"`。
+   - `artifact.manifest_head == "faff106c50ec25d2dd2202ca73257b493283017a"`、`artifact.ci_run_id == "49946021651"`、`artifact.manifest_sha256 == "e972796b04d6a3f7156244dc8747af3e8b34959b973f43d3530045e80371319d"`、`artifact.patch_count == {"kernel":75,"opencore":7}`；
+   - 在 `faff106` 之后的纯文档 HEAD 上打包时：`artifact.head_matches_repo == false`、`artifact.allow_different_head == true`（若重新 dispatch 编了当前 HEAD 的 kernel，则应为 `true` / `false`）；
+   - `inputs.kernel.sha256 == 1adb5b41…`（以 `build-manifest.json` 64 位值为准）、`inputs.loader.sha256 == fa280676…`、`inputs.open_det.sha256 == f7c1d1f4…`；
+   - `repo.head` 等于打包时当前分支 `git rev-parse HEAD`；
+   - **独立核对 GPU2**：若打包传入 `--gpu2-dir`，另核对 `SHA256SUMS.txt` 与 artifact `17066535929`（`HakiosMetal` `5c9c2c14…`、`libvulkan_freedreno.dylib` `8d46c284…`），并填入 D.1 会话头。
 4. boot-args（`$IMG.build.json` 的 `cmdline` 或 pack 脚本结尾 `boot-args:` 行）：
    - **必须包含** `metal=1`、`cs35l43=5`、`dpu_flip=1`、`dpu_scale=1`、`ufs_probe=4 root_apfs=ufs_darwin`、`cpus=8`、`touchscreen=1 buttons=1 backlight=2 thermal=2 scmi_perf=2 scmi_perf_doorbell=2`；
    - **必须不含** `fb_console_keep=1`（默认即不出现；等价写法一个也没有）；含 `fb_console_keep=0` 也可接受，但脚本默认不会写它；
@@ -114,12 +135,13 @@ bash scripts/fetch-ci-and-pack.sh --run-id 49776335958
      -v console_screen=1 console_scale=2 crash_console=1 launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 exec_env=backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1 cpus=8 rd=md0 ufs_probe=4 root_apfs=ufs_darwin scmi_perf=2 scmi_perf_doorbell=2 backlight=2 thermal=2 buttons=1 touchscreen=1 metal=1 adreno8=14 adreno8_preempt=1 dpu_flip=1 dpu_scale=1 pandora_tu_debug=nocb th_trip=850 th_clear=780 th_critical=1020 th_period_ms=500 cs35l43=5
      ```
    - 若本行与你的 `cmdline` 不同，以实际记录为准并查明原因（例如是否误传 `--extra-args`/`--no-haptics`/`--fb-console-keep 1`/`--fw-dir`）。
-   - 注意 `pack_record.py write` 的 `--cmdline` 是可选参数：不传/传空也会写成功并通过 `verify`（本轮误操作实测：空 cmdline 记录仍 PASS）。所以 **cmdline 必须人工看**，不能只看 `verify` PASS。
-5. 来源身份：`build-manifest.json` 的 `git.branch/head/branch` 与 `build-artifact` 名称 `haotian-kernel-6c47f39c…` 对应当前 HEAD `6c47f39`（提交主题 `docs(a-12): record A-12 round …`）。`boot.img` 本身不入库（`.gitignore` 排除 `work/`、`*.img`），指纹只靠 `*.sha256`/`*.build.json` 与 D 节模板在测试时落账。
+   - 注意 `pack_record.py write` 的 `--cmdline` 是可选参数：不传/传空也会写成功并通过 `verify`。所以 **cmdline 必须人工看**，不能只看 `verify` PASS。
+5. 来源身份：`build-manifest.json` 的 `git.branch/head` 与 artifact 名称 `haotian-kernel-faff106c…` 对应 `faff106`（A-12.1 最终代码/脚本修正提交），GPU2 artifact `haotian-gpu2-metal-arm64e-6c47f39c…` 对应 `6c47f39`。`boot.img` 本身不入库（`.gitignore` 排除 `work/`、`*.img`），指纹只靠 `*.sha256`/`*.build.json` 与 D 节模板在测试时落账。
 
-### A.5 最近一次已核对的 artifact（供离线/断网机参考）
+### A.5 已替代的历史 artifact（仅留作溯源对照，不再用于新打包）
 
-同 A.2。若使用 run `49772375219`（`0953915`，art4）打镜像：`artifact.head_matches_repo` 会是 `false`、需要 `--allow-different-head`（或在 `0953915` 检出上打包），kernel 应为 `71aa5e6f…`；不推荐，优先用 `49776335958`。
+- Kernel run `49776335958`（HEAD `6c47f39`，artifact `16987868158`，manifest `c1e7b5bf…`，kernel `1cae9a4f…`）：已被 `faff106` 的 run `49946021651`（artifact `17067990808`）替代。
+- Kernel run `49772375219`（HEAD `0953915`，artifact `16987053813`，manifest `30bde134…`，kernel `71aa5e6f…`）：更早历史版本，不再推荐使用。
 
 ---
 
@@ -301,9 +323,10 @@ fastboot reboot                   # 回 Android（若已进入 HakiOS 桌面且�
 | 镜像路径 | 待填 |
 | `boot.img` sha256 / bytes（取自 `.sha256`，并填 `sha256sum -c` 结果） | 待填 |
 | `boot.img.build.json`：`producer` / `recorded_at` | 待填 |
-| `artifact.manifest_head` / `artifact.manifest_sha256` / `artifact.ci_run_id` / `artifact.patch_count` | 待填（预期 `6c47f39…` / `c1e7b5bf…` / `49776335958` / 75+7，以实测为准） |
-| `inputs.kernel.sha256` / `inputs.loader.sha256` / `inputs.opendet.sha256` | 待填（预期 `1cae9a4f…` / `fa280676…` / `f7c1d1f4…`） |
-| `repo.head` / `worktree_clean` | 待填（预期 `6c47f39…` / `true`） |
+| `artifact.manifest_head` / `artifact.manifest_sha256` / `artifact.ci_run_id` / `artifact.patch_count` | 待填（预期 `faff106…` / `e972796b…` / `49946021651` / 75+7，以实测为准） |
+| `inputs.kernel.sha256` / `inputs.loader.sha256` / `inputs.open_det.sha256` | 待填（预期 `1adb5b41…` / `fa280676…` / `f7c1d1f4…`，64 位全值取自 `build.json`） |
+| GPU2 artifact id / run id / `HakiosMetal` sha256（独立于 Kernel，`--gpu2-dir` 传入时必填） | 待填（预期 `17066535929` / `49941828204` / `5c9c2c14…`） |
+| `repo.head` / `worktree_clean` / `allow_different_head` | 待填（打包时当前分支 HEAD / `true` / `true` 或重编后 `false`） |
 | `cmdline` 全文（含是否出现 `fb_console_keep`） | 待填 |
 | `--pack` 门禁结果（PASS/FAIL）与时间 | 待填 |
 | `adb devices` / `fastboot devices` 输出 | 待填 |
