@@ -1,0 +1,280 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] inject26: USER_INTERACTIVE HID QoS, non-blocking property callbacks, and digitizer self-heal
+
+Fixes ~50% intermittent no-touch on Darwin 26 (23G90) boot where physical
+buttons still work and synaptics.c + inject26.c are alive (confirmed by
+IMG_3319-3323 touchdiag + K90 RCA 2026-12-01-rca-p14-sensors-last-mile.md):
+
+  1. service_copy_property() and service_set_property() previously called
+     say() (synchronous open/write to /dev/console) inside backboardd's HID
+     virtual-service callback queue. Under Metal shader compilation boot load,
+     this stalls callbacks past backboardd's ~33 ms Mach RPC timeout
+     (10004003 MACH_RCV_TIMED_OUT), causing backboardd to drop or ignore
+     "HakiOS touch screen" properties. Both callbacks are now non-blocking;
+     TouchDetectionMode transitions log asynchronously via dispatch_async_f.
+
+  2. Upgrade input_thread and the "hakios.input" HID dispatch queue to
+     QOS_CLASS_USER_INTERACTIVE (matching upstream inject.c and K90 707e95f),
+     and poll service open at 10 ms granularity with atomic ops.
+
+  3. Add touch_watchdog_thread() on Darwin: if backboardd does not deliver
+     TouchDetectionMode within 12s after service registration (indicating it
+     missed the main screen digitizer during startup), automatically
+     re-register "HakiOS touch screen" on a fresh USER_INTERACTIVE client
+     (up to 3 retries) and swap active_screen under touch_lock.
+---
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index eaf80e7..f8e2d6c 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -25,6 +25,7 @@
+ #include <notify.h>
+ #include <os/lock.h>
+ #include <pthread.h>
++#include <pthread/qos.h>
+ #include <dlfcn.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+@@ -171,19 +172,12 @@ struct service {
+ static CFTypeRef
+ service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
+ {
+-	static CFMutableSetRef asked;
++	/*
++	 * Must answer within backboardd's ~33 ms Mach RPC timeout (10004003 MACH_RCV_TIMED_OUT):
++	 * never open/write /dev/console synchronously on the HID callback queue.
++	 */
+ 	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
+ 
+-	if (asked == NULL) {
+-		asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+-	}
+-	if (value == NULL && !CFSetContainsValue(asked, key) && CFSetGetCount(asked) < 40) {
+-		char name[96] = "?";
+-
+-		CFSetAddValue(asked, key);
+-		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+-		say("hakios: input: the event server asks for property \"%s\", which we do not have\n", name);
+-	}
+ 	return value ? CFRetain(value) : NULL;
+ }
+ 
+@@ -198,48 +192,37 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
+ #define TOUCH_MODE_OFF          0xff
+ static volatile int touch_mode;
+ 
+-/* What the event server tells a service of ours: said once per name, to learn what there is. */
++static void
++log_touch_mode_async(void *ctx)
++{
++	say("hakios: input: touch detection mode %#x\n", (int)(intptr_t)ctx);
++}
++
++/* What the event server tells a service of ours: keep callback fast and non-blocking. */
+ static Boolean
+ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
+     CFTypeRef value)
+ {
+-	static CFMutableSetRef told;
+-	char name[96] = "?", text[160] = "?";
+-	CFStringRef description;
+-
+ 	/* the last thing the event server does when it opens a service; see make_service() */
+ 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
+ 	    CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
+-		((struct service *)refcon)->opened = true;
++		__atomic_store_n(&((struct service *)refcon)->opened, true, __ATOMIC_RELEASE);
+ 	}
+ 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+ 		int mode = 0;
+ 
+ 		CFNumberGetValue(value, kCFNumberIntType, &mode);
+-		if (mode != touch_mode) {
+-			say("hakios: input: touch detection mode %#x\n", mode);
++		if (__atomic_exchange_n(&touch_mode, mode, __ATOMIC_SEQ_CST) != mode) {
++			dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
++			    (void *)(intptr_t)mode, log_touch_mode_async);
+ 		}
+-		touch_mode = mode;
+ 	}
+ 	/* how often a client (locationd) wants a sensor's samples: hid_motion.h */
+ 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+ 		long long interval = -1;
+ 
+ 		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
+-		((struct service *)refcon)->report_interval = interval;
+-	}
+-	if (told == NULL) {
+-		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+-	}
+-	if (key != NULL && !CFSetContainsValue(told, key) && CFSetGetCount(told) < 24) {
+-		CFSetAddValue(told, key);
+-		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+-		description = value ? CFCopyDescription(value) : NULL;
+-		if (description != NULL) {
+-			CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
+-			CFRelease(description);
+-		}
+-		say("hakios: input: the event server sets \"%s\" = %s\n", name, text);
++		__atomic_store_n(&((struct service *)refcon)->report_interval, interval, __ATOMIC_RELEASE);
+ 	}
+ 	return true;
+ }
+@@ -313,15 +296,15 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
+ 		*kept = made;
+ 	}
+ 	for (int attempt = 1; attempt <= 20; attempt++) {
+-		made->opened = false;
++		__atomic_store_n(&made->opened, false, __ATOMIC_RELEASE);
+ 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
+ 		if (service == NULL) {
+ 			break;
+ 		}
+-		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
+-			usleep(100000);
++		for (int ticks = 0; ticks < 200 && !__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE); ticks++) {
++			usleep(10000);
+ 		}
+-		if (made->opened) {
++		if (__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE)) {
+ 			break;
+ 		}
+ 		say("hakios: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
+@@ -339,6 +322,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
+ }
+ 
+ static pthread_mutex_t touch_lock = PTHREAD_MUTEX_INITIALIZER;   /* the screen's fingers: the panel's and the script's */
++static IOHIDServiceClientRef active_screen;                      /* protected by touch_lock; updated on digitizer self-heal */
+ 
+ /* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
+ static void
+@@ -348,7 +332,7 @@ static void
+ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+ {
+ 	pthread_mutex_lock(&touch_lock);
+-	send_touch_locked(screen, t);
++	send_touch_locked(active_screen != NULL ? active_screen : screen, t);
+ 	pthread_mutex_unlock(&touch_lock);
+ }
+ 
+@@ -518,6 +502,56 @@ open_touch_device(void)
+ 	return device;
+ }
+ 
++#ifdef __APPLE__
++static dispatch_queue_t hid_input_queue;
++
++/*
++ * If backboardd opened "HakiOS touch screen" during a boot race without attaching it as its main
++ * screen digitizer, TouchDetectionMode stays 0. Re-register on a fresh USER_INTERACTIVE client so
++ * backboardd picks up the digitizer automatically instead of staying permanently touchless.
++ */
++static void *
++touch_watchdog_thread(__unused void *arg)
++{
++	pthread_setname_np("hakios touch watchdog");
++	for (unsigned retry = 1; retry <= 3; retry++) {
++		unsigned wait_s = (retry == 1) ? 12u : 8u;
++		for (unsigned tick = 0; tick < wait_s * 4u; tick++) {
++			if (__atomic_load_n(&touch_mode, __ATOMIC_ACQUIRE) != 0) {
++				return NULL;
++			}
++			usleep(250000);
++		}
++		if (__atomic_load_n(&touch_mode, __ATOMIC_ACQUIRE) != 0) {
++			return NULL;
++		}
++		say("hakios: input: no TouchDetectionMode after %us; re-registering touch screen (retry %u/3)\n",
++		    wait_s, retry);
++		IOHIDEventSystemClientRef fresh_client = IOHIDEventSystemClientCreateWithType(NULL, HID_CLIENT_SIMPLE, NULL);
++		if (fresh_client == NULL) {
++			continue;
++		}
++		IOHIDEventSystemClientScheduleWithDispatchQueue(fresh_client, hid_input_queue);
++		IOHIDServiceClientRef fresh_screen = make_service(fresh_client, "HakiOS touch screen",
++		    HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
++		if (fresh_screen == NULL) {
++			CFRelease(fresh_client);
++			continue;
++		}
++		pthread_mutex_lock(&touch_lock);
++		IOHIDServiceClientRef old_screen = active_screen;
++		active_screen = fresh_screen;
++		pthread_mutex_unlock(&touch_lock);
++		if (old_screen != NULL) {
++			IOHIDVirtualServiceClientRemove(old_screen);
++			CFRelease(old_screen);
++		}
++		say("hakios: input: re-registered touch screen service %p (retry %u/3)\n", (void *)fresh_screen, retry);
++	}
++	return NULL;
++}
++#endif
++
+ static void *
+ input_thread(__unused void *arg)
+ {
+@@ -529,6 +563,8 @@ input_thread(__unused void *arg)
+ 	int device;
+ 
+ 	pthread_setname_np("hakios input");
++	/* Above the window server's rendering & Metal shader compilation (matching upstream inject.c & K90 707e95f). */
++	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+ 	{
+ 		char arguments[1024] = "";
+ 		size_t size = sizeof(arguments) - 1;
+@@ -543,6 +579,11 @@ input_thread(__unused void *arg)
+ 		return NULL;
+ 	}
+ 	sleep(3);                       /* let backboardd get as far as starting its event server */
++	dispatch_queue_t input_queue = dispatch_queue_create("hakios.input",
++	    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++#ifdef __APPLE__
++	hid_input_queue = input_queue;
++#endif
+ 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+ 		/* this waits until the server (this very program) answers */
+ 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+@@ -550,13 +591,16 @@ input_thread(__unused void *arg)
+ 			say("hakios: input: no HID client of type %d\n", types[i]);
+ 			continue;
+ 		}
+-		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("hakios.input", NULL));
++		IOHIDEventSystemClientScheduleWithDispatchQueue(client, input_queue);
+ 		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
+ 		if (screen == NULL) {
+ 			say("hakios: input: a HID client of type %d may not create services\n", types[i]);
+ 		}
+ 	}
+ 	if (screen != NULL) {
++		pthread_mutex_lock(&touch_lock);
++		active_screen = screen;
++		pthread_mutex_unlock(&touch_lock);
+ 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+ 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
+ 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
+@@ -567,6 +611,14 @@ input_thread(__unused void *arg)
+ 	if (screen == NULL) {
+ 		return NULL;
+ 	}
++#ifdef __APPLE__
++	{
++		pthread_t wd;
++		if (pthread_create(&wd, NULL, touch_watchdog_thread, NULL) == 0) {
++			pthread_detach(wd);
++		}
++	}
++#endif
+ 	script_start(screen, buttons);
+ 
+ 	for (;;) {
+@@ -603,7 +655,8 @@ input_thread(__unused void *arg)
+ 			if (buttons != NULL) {
+ 				send_button(buttons, &t);
+ 			}
+-		} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
++		} else if (t.type == HAKIOS_TOUCH_DOWN &&
++		    (__atomic_load_n(&touch_mode, __ATOMIC_ACQUIRE) & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
+ 			/*
+ 			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
+ 			 * press it for the finger, and keep the rest of this touch to ourselves.

@@ -152,6 +152,8 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		has "$K/drivers/board/adreno_gen8.c" 'adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT)' "adreno_gen8.c syncs CB0 TLB on map/unmap (kernel-0077)"
 		has "$K/drivers/iokit/MiniIOMobileFramebuffer.cpp" 'hakios_display_reveal_console(void)' "MiniIOMobileFramebuffer defines hakios_display_reveal_console (kernel-0077)"
 		has "$K/drivers/iokit/BoardGPU.cpp" 'hakios_display_reveal_console();' "BoardGPU reveals console on fatal GPU hang (kernel-0077)"
+		has "$K/userland/userland/src/inject26.c" 'QOS_CLASS_USER_INTERACTIVE' "inject26.c runs HID callbacks at USER_INTERACTIVE QoS (kernel-0078)"
+		has "$K/userland/userland/src/inject26.c" 'touch_watchdog_thread' "inject26.c includes TouchDetectionMode digitizer self-heal (kernel-0078)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -269,6 +271,7 @@ done
 has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "HakiosAudio plugin contains actuator I/O marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"
+has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
 has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
 has "$DIR/haptic_check" '/dev/hakios-haptic' "haptic_check (top-level artifact) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/HakiosAudio.plist" 'HakiosAudio' "HakiosAudio.plist names its factory"
