@@ -154,6 +154,8 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		has "$K/drivers/iokit/BoardGPU.cpp" 'hakios_display_reveal_console();' "BoardGPU reveals console on fatal GPU hang (kernel-0077)"
 		has "$K/userland/userland/src/inject26.c" 'QOS_CLASS_USER_INTERACTIVE' "inject26.c runs HID callbacks at USER_INTERACTIVE QoS (kernel-0078)"
 		has "$K/userland/userland/src/inject26.c" 'touch_watchdog_thread' "inject26.c includes TouchDetectionMode digitizer self-heal (kernel-0078)"
+		has "$K/drivers/board/scmi_perf.c" 'scmi_gov_thread' "scmi_perf.c includes dynamic SCMI CPU governor (kernel-0079)"
+		has "$K/drivers/board/adreno_gen8.c" 'GPU OOB released for IFPC inter-frame GX collapse' "adreno_gen8.c releases OOB_GPU for IFPC (kernel-0079)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -182,6 +184,7 @@ if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROO
 else
 	ok "build-gpu2-metal.sh does not apply retired gpu2/0002 patch"
 fi
+has "$ROOT/scripts/build-gpu2-metal.sh" '0004-nativemetal-automatic-heap-headroom-and-quiet-fallback.patch' 'build-gpu2-metal.sh applies gpu2/0004 automatic heap headroom'
 if LC_ALL=C grep -q -l -F 'fb_console_keep=1' "$ROOT"/patches/kernel-*.patch 2>/dev/null; then ok "kernel patch provides fb_console_keep diagnostic tunable"; else fail "fb_console_keep diagnostic patch missing"; fi
 if LC_ALL=C grep -q -F 'metal=$METAL_MODE' "$PK"; then ok "metal mode passed through to boot-args"; else fail "metal mode not in boot-args"; fi
 if LC_ALL=C grep -q -F 'out-artifacts' "$WF"; then ok "kernel workflow uses out-artifacts"; else fail "kernel workflow missing out-artifacts"; fi
@@ -264,6 +267,8 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            'first non-zero actuator waveform' 'cs40l26: tap write failed' \
            'cs40l26: vibration write failed' 'cs40l26: actuator waveform below threshold' \
            '=== HakiOS: GPU fault - text console revealed ===' \
+           'scmi-gov: dynamic CPU governor active' \
+           'GPU OOB released for IFPC inter-frame GX collapse' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"

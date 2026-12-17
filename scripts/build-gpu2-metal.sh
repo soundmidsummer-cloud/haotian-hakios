@@ -104,6 +104,8 @@ PY
 git -C "$SRC/metal2vulkan" apply "$ROOT/patches/gpu2/0001-metal2vulkan-answer-gpuCoreCount-amplification-and-threadgroup-memory.patch"
 # 0003: diagnostics only (heap refusal fields, first heaps, fallback ok/failed); applies independently of 0002.
 git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0003-nativemetal-heap-refusal-diagnostics.patch"
+# 0004: 2x backing headroom for MTLHeapTypeAutomatic (<= 64 MiB) + rate-limited NBLOG on successful fallback.
+git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0004-nativemetal-automatic-heap-headroom-and-quiet-fallback.patch"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
