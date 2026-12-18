@@ -13,7 +13,7 @@ on:
       kernel_run_id:
         description: 'Successful kernel-macos.yml workflow run ID'
         required: true
-        default: '50218838966'
+        default: '50230612340'
         type: string
       gpu2_run_id:
         description: 'Successful gpu2-metal-macos.yml workflow run ID'
@@ -123,7 +123,7 @@ jobs:
         working-directory: phone
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KERNEL_RUN_ID: ${{ inputs.kernel_run_id || '50218838966' }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id || '50230612340' }}
           GPU2_RUN_ID: ${{ inputs.gpu2_run_id || '49941828204' }}
         run: |
           set -euo pipefail
