@@ -225,4 +225,5 @@
 
 - 真机 `c6968f99`（`haotian`/`2410DPN6CC`，Android 17，`6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`，root `u:r:ksu:s0`）adb 在线；`fastboot devices` 为空。只读 `/sys/firmware/devicetree/base`、`/proc/iomem`、`/sys/bus/spmi/devices`、`getprop`，快照 `work/tmp/h147/device-evidence.txt`。
 - 核对结论：`opencore-0008` 的 SPMI 基址/`ppid=0x7fd`/slave 7/`0xfd00`/`dwc3`/`hsphy`/TCSR/GCC 位与 `(value, register)` 顺序全部与真机一致；`qcom,param-override-seq` 真机 96 B/24 u32/12 对，`overrides[16]` 截断 → A-15 修复 + 硬件层主机自测（负例验证）。详见 `EVIDENCE_LEDGER.md` H-147 / A-15、`docs/USB_DEVICE_STACK.md` §2.1、`DECISIONS.md` D-27。
+- CI（HEAD `d34a06d`）：`check` `50244533314` success（step 11 新硬件层自测、shellcheck、`-Werror`）；`kernel` `50244533124` success（artifact `17203576552`，manifest `4b325d73…`，`OpenDuet.bin` `77f424d0…`），本地 `--built` PASS。
 - 边界：未写寄存器/未 flash/未重启/未启动 HakiOS；USB 枚举与缓存取回仍未验收，真机从 H-148 起记。

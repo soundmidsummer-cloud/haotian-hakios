@@ -81,7 +81,7 @@
 | `bash scripts/test-duet-usb-hw.sh`（本机 wasm32 + node；CI 原生 clang） | **PASS**：稀疏 SPMI v7 模型下 `usb_repeater_init()` 写全 12 对 `0x50..0x5b`，`EN_CTL1=0x80`、`RPTR_STATUS=0x80`、设备模式清 `0xe8/0xed`；负例把容量截回 16 u32 时精确 FAIL 4 项 + 「no override pair was dropped」 |
 | 真机只读取证（H-147） | **完成**：见 §2.1；确认全部硬件常量与 DTB 解析假设，发现并修复 override 容量缺陷 |
 | `scripts/apply-patches.sh --check` | PASS（80 kernel + 8 opencore，`opencore-0008` 在 0007 之后顺序应用且与工作树逐文件一致） |
-| QEMU 启动链（CI `kernel` 工作流） | 本轮改动不触碰 QEMU DTB 下的启动路径；由 CI 冒烟确认（见 EVIDENCE_LEDGER A-14） |
+| QEMU 启动链（CI `kernel` 工作流） | `kernel` run `50244533124`（`d34a06d`）**success**：macOS 重建 `OpenDuet.bin` `77f424d0…`（1,490,944 B）+ QEMU 冒烟 + `--built` 门禁；artifact `17203576552`，本地 `--built work/tmp/h147/art` PASS（见 `EVIDENCE_LEDGER.md` A-15.2） |
 | **未做** | **未做 HakiOS 真机启动/USB 枚举**：`fastboot devices` 为空（设备处于 Android adb 模式），未运行 `fastboot boot`/resident loader/`export-haotian-cache.sh`，未取回任何缓存。H-147 仅覆盖只读取证，不构成 USB 枚举或缓存导出验收 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
