@@ -1,6 +1,6 @@
 # OpenDuet USB 设备栈（A-14 / `opencore-0008`）
 
-> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 已完成真机只读取证（DTB / iomem / sysfs）并据此修正 `qcom,param-override-seq` 容量；HakiOS RAM 启动、USB 枚举与缓存取回仍未验收（下一条真机证据从 H-148 起）。**
+> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 已完成真机只读取证（DTB / iomem / sysfs）并据此修正 `qcom,param-override-seq` 容量；H-148 首次真机 RAM 启动已执行但 `xnuloader` 主机枚举 FAIL（`start_ex` 未报错、设备停在 loader 屏幕、用户手动重启回 Android）；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-149 起）。**
 > 背景：A-13.8 的 haotian 缓存取回卡在「OpenDuet 没有 USB 栈」（H-48/H-62/H-64、D-02）；用户明确要求「把 USB 修复了」，
 > 本轮按主线 Linux 驱动与 K90 裸机 SPMI 先例，在 `upstream/bootloader/Platform/OpenDuet` 实现了 USB2 设备模式全链路，
 > 替代 D-02 的「停研」决定（见 `DECISIONS.md` D-26）。
@@ -82,7 +82,7 @@
 | 真机只读取证（H-147） | **完成**：见 §2.1；确认全部硬件常量与 DTB 解析假设，发现并修复 override 容量缺陷 |
 | `scripts/apply-patches.sh --check` | PASS（80 kernel + 8 opencore，`opencore-0008` 在 0007 之后顺序应用且与工作树逐文件一致） |
 | QEMU 启动链（CI `kernel` 工作流） | `kernel` run `50244533124`（`d34a06d`）**success**：macOS 重建 `OpenDuet.bin` `77f424d0…`（1,490,944 B）+ QEMU 冒烟 + `--built` 门禁；artifact `17203576552`，本地 `--built work/tmp/h147/art` PASS（见 `EVIDENCE_LEDGER.md` A-15.2） |
-| **真机 RAM 启动（H-148，2026-12-18）** | **设备端 PASS / 主机枚举 FAIL**：`fastboot boot resident.img`（A-15 `OpenDuet.bin 77f424d0…`）后 loader 屏幕实拍显示 `USB: STARTED`，即 `HAKIOS_USB_DEVICE_GUID.start_ex` 成功、§4 stage 1..7 全过；但 `fastboot devices` 连续 60 s 为空，Windows PnP 无 `VID_18D1&PID_D00D`/`xnuloader` 接口。详见 `EVIDENCE_LEDGER.md` H-148 与下方 §6 注记 |
+| **真机 RAM 启动（H-148，2026-12-18）** | **§6 步骤 2 FAIL（主机枚举）**：`fastboot boot resident.img`（A-15 `OpenDuet.bin 77f424d0…`）后 loader 屏幕实拍显示 `USB: STARTED`，其含义仅为 `HAKIOS_USB_DEVICE_GUID.start_ex` 未返回 `EFI_ERROR`（控制器内部初始化未走到 §4 失败分支），**不检查** `UsbDeviceStateConnected`；`fastboot devices` 连续 60 s 为空，Windows PnP 无 `VID_18D1&PID_D00D`/`xnuloader`，设备停在 loader 屏幕由用户手动重启回 Android。**不记为设备端 PASS**（更正见 `EVIDENCE_LEDGER.md` H-148.7） |
 | **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148 仅一次 RAM 启动；真机后续日志自 **H-149** 起 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
@@ -108,16 +108,19 @@ PLATFORM HAOTIAN
 USB: STARTED
 ```
 
-- `USB: STARTED` = `src/usb.c:96`（`USB->start_ex(&set)` 成功）→ **§4 的 stage 1..7 全部通过**：
-  DTB 解析、SPMI v7 通道、PMIC eUSB2 repeater 的 12 对 override、M31 PHY、TCSR/GCC、DWC3 软复位、
-  EP0 命令、`RUN_STOP`/软连接。这是 A-14/A-15 USB 设备栈在真机上的首次实证，也反证 DTB/平台移植已生效。
+- `USB: STARTED` = `src/usb.c:96`，打印条件仅为 `USB->start_ex(&set)` 非 `EFI_ERROR` 且两个 transfer
+  buffer 分配成功（`:86-96`）。这意味着 §4 的 stage 1..7 初始化**没有返回错误码**——DTB 解析、SPMI v7、
+  PMIC eUSB2 repeater 12 对 override、M31 PHY、TCSR/GCC、DWC3 软复位、EP0、`RUN_STOP` 的代码路径走完，
+  但 `usb.c:121-123` 的 `usb_connected` 需 `UsbDeviceEventDeviceStateChange` 事件才置位，本轮**无该事件证据**。
+  因此这**不是**「链路已通」或「USB 设备栈跑通」的实证；DTB/平台移植的核心证据仍是 H-147 与 `PLATFORM HAOTIAN`。
 - 屏幕上的 `OPEN XNU BOOT ENVIRONMENT / POCO X5 PRO` 是 `src/console.c:40` `console_banner()` 的
   **硬编码显示文案**（上游 POCO X5 Pro 5G 首次 bring-up 遗留），与设备树无关；平台实参由
   `loader.c:100` 的 `PLAT->name` 给出，此处为 `HAOTIAN`。该文案应修，但不是 DTB 未移植的证据。
-- **未通过的是主机枚举**：无 `xnuloader`/`VID_18D1&PID_D00D` 设备，`getvar board` 一直 `< waiting for any
+- **§6 步骤 2 判 FAIL**：无 `xnuloader`/`VID_18D1&PID_D00D` 设备，`getvar board` 一直 `< waiting for any
   device >`。`DuetUsbGadget.c:765-777` 的 disconnect→200 ms→reconnect 已执行仍无效。下一步排查方向：
   eUSB2 repeater 电源轨与 `RPTR_STATUS` 上机值（§7）、DWC3 连接/链路状态事件、主机侧重新插拔/驱动匹配。
-- 边界：仅 `adb reboot bootloader` + `fastboot boot`，零闪存写入；设备已自动回 Android。
+- 边界：仅 `adb reboot bootloader` + `fastboot boot`，零闪存写入；**设备未自动回 Android**，停在 loader
+  屏幕，由用户手动重启恢复（与 `docs/EVIDENCE.md`「挂住、USB 无枚举、需长按电源恢复」那次一致）。
 
 ## 7. 已知限制
 
