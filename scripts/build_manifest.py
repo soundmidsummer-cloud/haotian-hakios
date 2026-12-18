@@ -23,7 +23,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PATCH_NUMBER_RE = re.compile(r'^(kernel|opencore)-(\d{4})-.*\.patch$')
 SERIES_DIRS = ('kernel', 'opencore')          # only top-level patches/<group>-NNNN-*.patch are in the series
-OUT_OF_SERIES_PREFIXES = ('gpu2/', 'archived-experiments/', 'legacy-haotian/')
+OUT_OF_SERIES_PREFIXES = ('gpu2/', 'annibale/', 'archived-experiments/', 'legacy-haotian/')
 # kernel-0005 (recount_track_cpu_kind UAF, H-91) was merged into upstream hakios-xnu-kernel@0bec4f51 /
 # f6255b62 and deliberately removed from the series (DECISIONS.md D-14).  Its number is never reused.
 ALLOWED_GAPS = {('kernel', 5)}

@@ -42,7 +42,10 @@ OUT_IMG=""
 RAMDISK_ONLY=0
 NO_SYNC=0
 FB_CONSOLE_KEEP=0
+FB_CONSOLE_KEEP_SET=0
 ALLOW_DIFFERENT_HEAD=0
+SHADER_CACHE_DIR=""
+DIAG=0
 
 usage() {
 	cat <<'EOF'
@@ -103,6 +106,18 @@ Options:
   --allow-different-head Acknowledge that the CI artifact's build-manifest.json git.head differs
                          from the repo HEAD (default: abort; the acknowledgement is recorded in
                          boot.img.build.json as artifact.allow_different_head=true)
+  --shader-cache-dir DIR Stage AnnibaleMetal shader caches from DIR into the image
+                         (/etc/hakios-varcache/<name>/...) and append var.skel d/f lines so init
+                         copies them into /private/var/db/{annibale-pipeharvest,annibale-aircache,
+                         annibale-ir3cache,annibale-nircache} at every boot (the RAM data volume is
+                         empty otherwise). DIR holds one or more of those four subdirectories, as
+                         written by scripts/collect-annibale-cache.sh. Default: work/haotian-shader-cache
+                         when that directory exists.
+  --diag                 Diagnostic image: append "diag=1 diag_sec=300 diag_period_ms=5000
+                         tl_console=1" (kernel a12.8 sampler: a diag: line every 5 s for 5 minutes and a
+                         final swap summary) and default fb_console_keep=1 so the kernel console stays
+                         on screen for a video recording (--fb-console-keep 0 overrides). Keys already
+                         set in --extra-args are not duplicated.
   --out FILE             Output boot.img (or .apfs when --ramdisk-only)
   --ramdisk-only         Build and validate the APFS RAM boot image + 64 MiB check only
   --no-sync              Skip scripts/sync-upstream.sh and scripts/apply-patches.sh
@@ -158,8 +173,10 @@ while [ $# -gt 0 ]; do
 		--bt) ENABLE_BT=1; shift ;;
 		--no-bt) ENABLE_BT=0; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
-		--fb-console-keep) need_val "$1" $#; FB_CONSOLE_KEEP="$2"; shift 2 ;;
+		--fb-console-keep) need_val "$1" $#; FB_CONSOLE_KEEP="$2"; FB_CONSOLE_KEEP_SET=1; shift 2 ;;
 		--allow-different-head) ALLOW_DIFFERENT_HEAD=1; shift ;;
+		--shader-cache-dir) need_val "$1" $#; SHADER_CACHE_DIR="$2"; shift 2 ;;
+		--diag) DIAG=1; shift ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
 		--no-sync) NO_SYNC=1; shift ;;
@@ -178,6 +195,17 @@ esac
 if [ -n "$ANNIBALE_DIR" ] && [ -z "$AIR_DYLIB" ] && [ -f "$ANNIBALE_DIR/libannibaleair.dylib" ]; then
 	AIR_DYLIB="$ANNIBALE_DIR/libannibaleair.dylib"
 fi
+
+# --diag: console visible by default unless the caller chose --fb-console-keep explicitly
+if [ "$DIAG" -eq 1 ] && [ "$FB_CONSOLE_KEEP_SET" -eq 0 ]; then
+	FB_CONSOLE_KEEP=1
+fi
+# shader cache: explicit --shader-cache-dir, else work/haotian-shader-cache when present
+if [ -z "$SHADER_CACHE_DIR" ] && [ -d "$ROOT/work/haotian-shader-cache" ]; then
+	SHADER_CACHE_DIR="$ROOT/work/haotian-shader-cache"
+	echo "   shader-cache: using $SHADER_CACHE_DIR (default; work/haotian-shader-cache)"
+fi
+[ -z "$SHADER_CACHE_DIR" ] || [ -d "$SHADER_CACHE_DIR" ] || { echo "pack-darwin26-boot.sh: --shader-cache-dir directory not found: $SHADER_CACHE_DIR" >&2; exit 2; }
 
 if [ "$VAR_APFS" -eq 1 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
 	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write, but haotian ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS) and mount_var_apfs will fail at step 1." >&2
@@ -720,11 +748,63 @@ SKEL
 	echo "pack-darwin26-boot.sh: note: using built-in 86-directory iOS 26 var.skel (pass --ios-listing for an IPSW-exact template)" >&2
 fi
 
+# --- optional AnnibaleMetal shader cache: stage it in the image and let var.skel materialize it ----------
+if [ -n "$SHADER_CACHE_DIR" ]; then
+	"$PY" - "$SHADER_CACHE_DIR" "$TREE" "$STAGE_WORK/varcache.skel" <<'PY'
+import os, pathlib, shutil, sys
+src = pathlib.Path(sys.argv[1]); tree = pathlib.Path(sys.argv[2]); out = pathlib.Path(sys.argv[3])
+NAMES = ("annibale-pipeharvest", "annibale-aircache", "annibale-ir3cache", "annibale-nircache")
+MAX_TOTAL = 32 << 20
+if not any((src / n).is_dir() for n in NAMES):
+    sys.exit("shader-cache: %s has none of %s" % (src, ", ".join(NAMES)))
+dirs, files, total, counts = [], [], 0, {}
+for name in NAMES:
+    sd = src / name
+    if not sd.is_dir():
+        continue
+    for cur, dnames, fnames in os.walk(sd):
+        dnames.sort(); fnames.sort()
+        rel_cur = pathlib.Path(cur).relative_to(sd)
+        for d in dnames:
+            rel = (rel_cur / d).as_posix() if str(rel_cur) != "." else d
+            dirs.append("/private/var/db/%s/%s" % (name, rel))
+        for f in fnames:
+            if f.startswith("."):
+                continue
+            p = pathlib.Path(cur) / f
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = (rel_cur / f).as_posix() if str(rel_cur) != "." else f
+            head = p.open("rb").read(8)
+            if f.endswith(".harvest") and not head.startswith(b"ANNHARV"):
+                sys.exit("shader-cache: %s is not a harvest file (magic %r)" % (p, head))
+            if f.endswith(".air") and p.stat().st_size == 0:
+                sys.exit("shader-cache: empty AIR cache file %s" % p)
+            dst = tree / "etc/hakios-varcache" / name / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dst)
+            files.append(("/private/var/db/%s/%s" % (name, rel), "/etc/hakios-varcache/%s/%s" % (name, rel)))
+            total += p.stat().st_size
+            counts[name] = counts.get(name, 0) + 1
+if total > MAX_TOTAL:
+    sys.exit("shader-cache: %d bytes staged exceeds the %d byte cap" % (total, MAX_TOTAL))
+for tgt, srcp in files:
+    if len(tgt) >= 200 or len(srcp) >= 200:
+        sys.exit("shader-cache: path too long for init.c in_image()/var.skel: %s" % tgt)
+lines = ["d\t777\t0\t0\t%s" % d for d in dirs]
+lines += ["f\t666\t0\t0\t%s\t%s" % (t, sp) for t, sp in files]
+out.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+print("   shader-cache: %d files, %d bytes staged (%s)" % (len(files), total,
+    ", ".join("%s=%d" % (k, counts[k]) for k in NAMES if k in counts)))
+PY
+fi
+
 # Assemble etc/var.skel cleanly: persona.kb first, all parent dirs guaranteed before appended files,
 # and verify size < 32768 bytes (init/init.c mount_writable() skeleton[32768] buffer).
-"$PY" - "$TREE/etc/var.skel" <<'PY'
+"$PY" - "$TREE/etc/var.skel" "$STAGE_WORK/varcache.skel" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
+varcache = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
 orig_lines = [ln for ln in p.read_text(encoding="utf-8").replace("\r\n", "\n").splitlines() if ln.strip()]
 seen_dirs = set()
 for ln in orig_lines:
@@ -750,6 +830,11 @@ required_dirs = [
     ("755", "0", "0", "/private/var/preferences"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
+    # K90 var.skel.extra's four AnnibaleMetal cache directories (0777 so root/mobile/_iconservices share them)
+    ("777", "0", "0", "/private/var/db/annibale-aircache"),
+    ("777", "0", "0", "/private/var/db/annibale-ir3cache"),
+    ("777", "0", "0", "/private/var/db/annibale-nircache"),
+    ("777", "0", "0", "/private/var/db/annibale-pipeharvest"),
 ]
 tail = []
 for mode, uid, gid, d in required_dirs:
@@ -770,9 +855,20 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
 ])
+if varcache is not None and varcache.is_file():
+    for line in varcache.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 5 and parts[0] == "d":
+            if parts[4] in seen_dirs:
+                continue
+            seen_dirs.add(parts[4])
+        tail.append(line)
 out = ("\n".join(head + orig_lines + tail) + "\n").encode("utf-8")
 if len(out) >= 32768:
     sys.exit(f"pack-darwin26-boot.sh: etc/var.skel is {len(out)} bytes (>= 32768 byte init.c buffer limit)")
+print(f"   var.skel   {len(out)} bytes, {len(head + orig_lines + tail)} lines")
 p.write_bytes(out)
 PY
 
@@ -921,6 +1017,18 @@ if [ "$FB_CONSOLE_KEEP" = "1" ]; then
 		*" fb_console_keep="*) ;;
 		*) CMDLINE="$CMDLINE fb_console_keep=1" ;;
 	esac
+fi
+# --diag a12.8: kernel 5-minute diag sampler (diag=1) and the thermal/latency lines on the console
+if [ "$DIAG" -eq 1 ]; then
+	case " $EXTRA_ARGS " in
+		*" diag="*) ;;
+		*) CMDLINE="$CMDLINE diag=1 diag_sec=300 diag_period_ms=5000" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" tl_console="*) ;;
+		*) CMDLINE="$CMDLINE tl_console=1" ;;
+	esac
+	echo "   diag      diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1; fb_console_keep=$FB_CONSOLE_KEEP"
 fi
 # WCN7861 Bluetooth (H-141: verified with explicit bt=2 bt_peri=1). Auto mode only enables it when
 # the 5 firmware files are staged at the top level of FW_DIR (they are copied to /fw, where bt_uart.c looks).
@@ -1085,7 +1193,7 @@ print(f"   packed    : {out_img} ({len(image)} B, header v{header_ver}, payload_
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -1099,6 +1207,8 @@ print(json.dumps({
     "dpu_scale": a[7],
     "var_apfs": int(a[8]),
     "run_id": a[9],
+    "diag": int(a[10]),
+    "shader_cache_dir": a[11],
 }, sort_keys=True))
 PY
 )
@@ -1115,6 +1225,9 @@ if [ -n "$GPU2_DIR" ] && [ -d "$GPU2_DIR" ]; then
 	PACK_RECORD_ARGS+=(--gpu2-dir "$GPU2_DIR")
 elif [ -n "$ANNIBALE_DIR" ] && [ -d "$ANNIBALE_DIR" ]; then
 	PACK_RECORD_ARGS+=(--gpu2-dir "$ANNIBALE_DIR")
+fi
+if [ -n "$SHADER_CACHE_DIR" ]; then
+	PACK_RECORD_ARGS+=(--shader-cache-dir "$SHADER_CACHE_DIR")
 fi
 if [ -f "$ARTIFACT_MANIFEST" ]; then
 	PACK_RECORD_ARGS+=(--manifest "$ARTIFACT_MANIFEST")

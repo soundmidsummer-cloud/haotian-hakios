@@ -82,6 +82,28 @@ if [ -n "$REJECTS" ] || [ "$DROPPED" != 0 ]; then
 	exit 1
 fi
 
+echo "== 2b. Applying haotian AnnibaleMetal boot-QoS patches (patches/annibale, --fuzz=0) =="
+for p in "$ROOT"/patches/annibale/*.patch; do
+	case "$(basename "$p")" in
+		0001-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
+		0002-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" ;;
+		*) echo "FAIL: unknown annibale patch $p" >&2; exit 1 ;;
+	esac
+done
+grep -q 'QOS_CLASS_BACKGROUND' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_prewarm.inc" || {
+	echo "FAIL: annibale/0001 prewarm QoS patch did not apply" >&2
+	exit 1
+}
+grep -q 'QOS_CLASS_BACKGROUND' "$MESA_SRC/src/gallium/drivers/freedreno/ir3/ir3_gallium.c" || {
+	echo "FAIL: annibale/0002 ir3 compile-queue QoS patch did not apply" >&2
+	exit 1
+}
+REJECTS="$(find "$SRC/k90-kernel" "$MESA_SRC" -name '*.rej' 2>/dev/null | LC_ALL=C sort || true)"
+if [ -n "$REJECTS" ]; then
+	echo "FAIL: annibale patch rejects: $REJECTS" >&2
+	exit 1
+fi
+
 rm -rf "$MESA_SRC/src/annibale-drm" "$MESA_SRC/src/compiler/air"
 cp -R "$SRC/k90-userland/tools/mesa/annibale-drm" "$MESA_SRC/src/annibale-drm"
 cp -R "$SRC/k90-userland/tools/mesa/air" "$MESA_SRC/src/compiler/air"
@@ -226,7 +248,7 @@ MESON_OPTS=(
 	--buildtype=release
 	-Db_ndebug=true
 	-Dplatforms=
-	-Dgallium-drivers=softpipe,freedreno
+	"-Dgallium-drivers=softpipe,freedreno"
 	-Dfreedreno-kmds=msm
 	-Dvulkan-drivers=
 	-Dglx=disabled

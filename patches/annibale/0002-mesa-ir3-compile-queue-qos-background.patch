@@ -1,0 +1,23 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] Mesa Freedreno/ir3: run the compile-queue threads at background QoS (haotian a12.8)
+
+K90's ir3-compile-steal.patch sets the ir3 compile queue threads to
+QOS_CLASS_USER_INITIATED. During haotian's cold-cache boot the compile queue competes
+with SpringBoard and system daemons for CPU; background QoS lets foreground threads run
+first, and ir3_get_shader() still steals and runs an initial-variant job at the asking
+thread's own QoS when a draw needs it. Applied to Mesa 26.2.5 after the K90 patch series.
+---
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -5,7 +5,10 @@
+    static __thread bool set;
+ 
+    if (thread_index >= 0 && !set) {
+-      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++      /* haotian a12.8: compile-queue threads yield to the render and system-service threads
++       * during the boot shader storm; a draw that needs a variant first steals the job and
++       * runs it itself at its own QoS (ir3_get_shader). */
++      pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+       set = true;
+    }
+ #else

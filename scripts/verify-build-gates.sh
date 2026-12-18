@@ -73,8 +73,10 @@ fi
 need_file "$ROOT/board.dts"; need_file "$ROOT/soc.dtsi"; need_file "$ROOT/upstream.lock"
 for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci-and-pack.sh \
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
-         scripts/pack_record.py tools/mkxpc.c tools/haptic_check.c \
-         .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml; do
+         scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
+         tools/mkxpc.c tools/haptic_check.c \
+         .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
+         .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
 done
 
@@ -96,6 +98,15 @@ G2WF="$ROOT/.github/workflows/gpu2-metal-macos.yml"
 for pat in "'patches/gpu2/*.patch'" "'scripts/build-gpu2-metal.sh'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$G2WF"; then ok "gpu2-metal-macos.yml path trigger $pat"; else fail "gpu2-metal-macos.yml path trigger missing $pat"; fi
 done
+AWF="$ROOT/.github/workflows/annibale-metal-macos.yml"
+for pat in "'patches/annibale/*.patch'" "'scripts/build-annibale-metal.sh'"; do
+	if LC_ALL=C grep -q -F -- "$pat" "$AWF"; then ok "annibale-metal-macos.yml path trigger $pat"; else fail "annibale-metal-macos.yml path trigger missing $pat"; fi
+done
+if LC_ALL=C grep -q -F 'shellcheck -S warning scripts/*.sh tools/*.sh' "$ROOT/.github/workflows/check.yml"; then
+	ok "check.yml lints scripts with shellcheck -S warning"
+else
+	fail "check.yml missing shellcheck lint step"
+fi
 if LC_ALL=C grep -q -F 'bash scripts/apply-patches.sh --check' "$WF"; then ok "CI runs apply-patches --check"; else fail "CI does not run apply-patches --check"; fi
 if LC_ALL=C grep -q -F 'verify-build-gates.sh' "$ROOT/.github/workflows/check.yml"; then ok "check.yml runs static gates"; else fail "check.yml does not run verify-build-gates.sh"; fi
 
@@ -160,6 +171,12 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 		has "$K/drivers/board/adreno_gen8.c" 'adreno8_smmu_cb_sync_range(' "adreno_gen8.c uses per-range TLBIVA unmap sync (kernel-0080)"
 		has "$K/drivers/board/adreno_gen8.c" 'uint32_t ifpc = 0u;' "adreno_gen8.c defaults adreno8_ifpc to 0 (kernel-0080)"
 		has "$K/drivers/iokit/BoardGPU.cpp" '#define GPU_KEPT                512' "BoardGPU expands GPU_KEPT pool to 512 (kernel-0080)"
+		has "$K/drivers/board/thermal.c" 'th_boot_grace' "thermal.c has boot thermal grace (kernel-0081)"
+		has "$K/drivers/board/thermal.c" 'diag: t=' "thermal.c has the diag=1 sampler line (kernel-0081)"
+		has "$K/drivers/board/thermal_core.h" 'th_boot_policy' "thermal_core.h defines th_boot_policy (kernel-0081)"
+		has "$K/drivers/board/scmi_perf.c" 'hakios_scmi_perf_status' "scmi_perf.c exports governor status for diag (kernel-0081)"
+		has "$K/drivers/iokit/MiniIOMobileFramebuffer.cpp" 'hakios_fb_swaps_shown' "MiniIOMobileFramebuffer exports the swap counter (kernel-0081)"
+		has "$K/init/init.c" '/private/var/db/annibale-pipeharvest' "init.c creates the Annibale harvest/nir cache dirs (kernel-0081)"
 	else
 		fail "upstream kernel not patched: $K/drivers/board/cs35l43.c missing"
 	fi
@@ -212,6 +229,16 @@ has "$ROOT/scripts/pack_record.py" '.sha256' 'pack_record.py writes the <img>.sh
 has "$ROOT/scripts/pack_record.py" 'selftest' 'pack_record.py has a selftest command'
 has "$ROOT/tools/haptic_check.c" '/dev/hakios-haptic' 'haptic_check targets /dev/hakios-haptic'
 has "$ROOT/tools/haptic_check.c" 'haptic_check: PASS' 'haptic_check prints its PASS marker'
+has "$PK" '--shader-cache-dir' 'pack script supports --shader-cache-dir (a12.8)'
+has "$PK" 'varcache.skel' 'pack script materializes the shader cache through var.skel f lines (a12.8)'
+has "$PK" 'annibale-pipeharvest' 'pack script stages the Annibale cache directories (a12.8)'
+has "$PK" 'diag=1 diag_sec=300 diag_period_ms=5000' 'pack script --diag emits the 5-minute sampler boot-args (a12.8)'
+has "$PK" 'tl_console=1' 'pack script --diag enables tl_console lines (a12.8)'
+has "$ROOT/scripts/pack_record.py" 'shader_cache' 'pack_record.py records/verifies the shader cache (a12.8)'
+has "$ROOT/scripts/collect-annibale-cache.sh" 'ANNHARV' 'collect-annibale-cache.sh validates harvest magic (a12.8)'
+has "$ROOT/scripts/build-annibale-metal.sh" 'patches/annibale' 'build-annibale-metal.sh applies patches/annibale (a12.8)'
+has "$ROOT/scripts/build-annibale-metal.sh" 'QOS_CLASS_BACKGROUND' 'build-annibale-metal.sh verifies the background-QoS patches (a12.8)'
+has "$ROOT/scripts/build-annibale-metal.sh" '"-Dgallium-drivers=softpipe,freedreno"' 'build-annibale-metal.sh quotes the comma array element (shellcheck SC2054)'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
@@ -275,6 +302,8 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            '=== HakiOS: GPU fault - text console revealed ===' \
            'scmi-gov: dynamic CPU governor active' \
            'GPU OOB released for IFPC inter-frame GX collapse' \
+           'thermal: boot grace' \
+           'diag: t=' \
            'TLB range sync timed out' \
            'BV hw_fault=' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
@@ -283,6 +312,7 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
 done
 if [ -f "$DIR/darwin26-arm64e/init" ]; then
 	has "$DIR/darwin26-arm64e/init" 'AnnibaleMetal.bundle on sda35 /System/Library/Extensions' 'darwin26 init contains kernel-0080 AnnibaleMetal.bundle mount'
+	has "$DIR/darwin26-arm64e/init" '/private/var/db/annibale-pipeharvest' 'darwin26 init creates annibale-pipeharvest/nircache dirs (kernel-0081)'
 fi
 has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "HakiosAudio plugin contains actuator I/O marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"

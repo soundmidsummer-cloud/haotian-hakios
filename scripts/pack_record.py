@@ -287,6 +287,27 @@ def cmd_write(args):
             _fail(f"--gpu2-dir {g2d}: Metal bundle files not found")
         gpu2 = {"dir": str(g2d.resolve()), "files": g2_files}
 
+    shader_cache = None
+    sc_dir_arg = getattr(args, "shader_cache_dir", None)
+    if sc_dir_arg is not None:
+        scd = pathlib.Path(sc_dir_arg)
+        if not scd.is_dir():
+            _fail(f"--shader-cache-dir not found: {scd}")
+        sc_files = {}
+        sc_total = 0
+        for p in sorted(scd.rglob("*"), key=lambda x: x.relative_to(scd).as_posix()):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(scd).as_posix()
+            if any(part.startswith(".") for part in p.relative_to(scd).parts):
+                continue
+            digest, size = hash_file(p)
+            sc_files[rel] = {"path": str(p.resolve()), "sha256": digest, "bytes": size}
+            sc_total += size
+        if not sc_files:
+            _fail(f"--shader-cache-dir {scd}: no cache files found")
+        shader_cache = {"dir": str(scd.resolve()), "files": sc_files, "total_bytes": sc_total}
+
     img_sha, img_bytes = hash_file(img)
     record = {
         "schema": SCHEMA,
@@ -309,6 +330,8 @@ def cmd_write(args):
         record["firmware"] = firmware
     if gpu2 is not None:
         record["gpu2"] = gpu2
+    if shader_cache is not None:
+        record["shader_cache"] = shader_cache
     sha_path = pathlib.Path(str(img) + ".sha256")
     rec_path = pathlib.Path(str(img) + ".build.json")
     body = (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
@@ -332,6 +355,8 @@ def cmd_write(args):
         print(f"firmware files : {len(firmware['files'])} ({', '.join(sorted(firmware['files']))})")
     if gpu2 is not None:
         print(f"gpu2 files     : {len(gpu2['files'])} ({', '.join(sorted(gpu2['files']))})")
+    if shader_cache is not None:
+        print(f"shader cache   : {len(shader_cache['files'])} files, {shader_cache['total_bytes']} bytes")
     return 0
 
 
@@ -430,7 +455,7 @@ def verify_record(img_path, repo=None):
             chk(isha == ent["sha256"] and inb == ent["bytes"],
                 f"inputs.{key} matches recorded sha256 ({ip.name})")
 
-        for section in ("firmware", "gpu2"):
+        for section in ("firmware", "gpu2", "shader_cache"):
             if section not in rec or rec[section] is None:
                 continue
             sec = rec[section]
@@ -451,6 +476,9 @@ def verify_record(img_path, repo=None):
                 fsha, fnb = hash_file(fp)
                 chk(fsha == ent["sha256"] and fnb == ent["bytes"],
                     f"{section}.{name} matches recorded sha256 ({fp.name})")
+            if section == "shader_cache" and isinstance(sec.get("total_bytes"), int):
+                want_total = sum(e.get("bytes", 0) for e in files_map.values() if isinstance(e, dict))
+                chk(sec["total_bytes"] == want_total, "shader_cache.total_bytes matches file bytes")
 
         # ---- artifact manifest cross-checks ---------------------------------
         art = rec.get("artifact") if isinstance(rec.get("artifact"), dict) else {}
@@ -812,6 +840,33 @@ def cmd_selftest():
         expect("cleaned temp firmware is a note, not a failure",
                all_ok(checks) and any("firmware.gen80000_zap.mbn" in n for n in notes))
 
+        # 13. AnnibaleMetal shader cache provenance (nested dirs, total_bytes, tamper)
+        sc_dir = root / "shader-cache"
+        (sc_dir / "annibale-pipeharvest").mkdir(parents=True)
+        harvest = sc_dir / "annibale-pipeharvest" / "backboardd.harvest"
+        harvest.write_bytes(b"ANNHARV1" + b"\x00" * 64)
+        (sc_dir / "annibale-ir3cache" / "UUID").mkdir(parents=True)
+        (sc_dir / "annibale-ir3cache" / "UUID" / "index").write_bytes(b"INDEX")
+        img4 = root / "out" / "boot4.img"
+        img4.write_bytes(b"FOURTHIMG" * 256)
+        rc4 = cmd_write(write_args(img=str(img4), allow_different_head=True, shader_cache_dir=str(sc_dir)))
+        r4 = json.loads((root / "out" / "boot4.img.build.json").read_text(encoding="utf-8")) if rc4 == 0 else {}
+        expect("shader cache recorded (nested files, total_bytes)",
+               rc4 == 0
+               and sorted((r4.get("shader_cache") or {}).get("files", {}).keys())
+               == ["annibale-ir3cache/UUID/index", "annibale-pipeharvest/backboardd.harvest"]
+               and (r4.get("shader_cache") or {}).get("total_bytes") == 77)
+        checks, _ = verify_record(str(img4), str(repo) if have_git else None)
+        expect("verify passes with shader cache present", all_ok(checks))
+        harvest.write_bytes(b"TAMPERED")
+        checks, _ = verify_record(str(img4), str(repo) if have_git else None)
+        expect("verify fails on tampered shader cache file",
+               not all_ok(checks) and "shader_cache.annibale-pipeharvest/backboardd.harvest" in fail_msg(checks))
+        harvest.unlink()
+        checks, notes = verify_record(str(img4), str(repo) if have_git else None)
+        expect("missing shader cache file is a note, not a failure",
+               all_ok(checks) and any("shader_cache.annibale-pipeharvest/backboardd.harvest" in n for n in notes))
+
     print(f"== pack_record.py selftest: {passed} passed, {failed} failed ==")
     return 0 if failed == 0 else 1
 
@@ -836,6 +891,8 @@ def main(argv=None):
     w.add_argument("--identity", default=None, help="V57AP IDNT identity blob")
     w.add_argument("--fw-dir", default=None, help="firmware directory staged into /fw and /fw-gpu (records file hashes)")
     w.add_argument("--gpu2-dir", default=None, help="GPU2 bundle directory staged via --gpu2-dir (records bundle hashes)")
+    w.add_argument("--shader-cache-dir", default=None,
+                   help="AnnibaleMetal shader cache directory staged into the image (records file hashes)")
     w.add_argument("--cmdline", default=None, help="kernel cmdline baked into the image")
     w.add_argument("--repo", default=None, help="git worktree the pack was made from")
     w.add_argument("--pack-args", default=None, help="JSON object of packer options")
