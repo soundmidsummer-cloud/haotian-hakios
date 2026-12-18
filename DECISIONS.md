@@ -125,3 +125,22 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 - `upstream commits vs upstream.lock`：`sync-upstream.sh --check` 报 `kernel pinned d07af09f92 → e0a081abc5`、`sm8750-k90 pinned aca2995634 → c8102945b3`；`main` 分支 env 的 `KERNEL_SHA=d07af09f92`（ref main），与本分支 `[kernel] ref=common / sha=f6255b62` 是**不同 pin 集**。
 - `patches, device package, OpenDuet & scripts`：`apply-patches.sh --check` 在 `main` 的 `d07af09` 上于 `kernel-0067-sm8750-scmi-fastchannel-and-adreno8-1100mhz.patch` 失败（`drivers/board/adreno.c`、`adreno_gen8.c`、`drivers/iokit/BoardGPU.cpp`、`include/board/input.h` 均 `patch does not apply`），属 `main` 分支补丁栈与上游漂移的独立问题。
 判定目标分支健康度只看该分支 push/dispatch 触发的 `check`/`kernel`/`gpu2-metal` runs 与本地 `--static`/`--built`/`--pack`，不得把 `main` 的 schedule 失败记为目标分支回归。
+
+
+## 2026-12-18 新增决策（a12.8 / A-13）
+
+### D-20 着色器缓存以 var.skel `f` 行进 RAM `/private/var`，不启用 var_apfs/var_store
+- **背景**：K90 的缓存跨开机是因为 `/private/var` 持久（APFS 或 var_store）；haotian 的 `ufs_probe=4` 严格只读，`--var-apfs` 被脚本阻断、`var_store` 也写 flash 分区。`init.c` 每次开机把 `/private/var` 挂成新 RAM fs，再按 `etc/var.skel` 建目录、按 `f` 行从镜像复制文件。
+- **决策**：不改存储路径、不写闪存；把 AnnibaleMetal 缓存（`annibale-{pipeharvest,aircache,ir3cache,nircache}`）以只读镜像文件形式放在 `/etc/hakios-varcache/...`，在 `var.skel` 写 `d 777 0 0` 与 `f 666 0 0 <target> <image source>`，由 `init.c` 每次启动复制到 `/private/var/db/...`（`kernel-0081` 另在 `init.c` 补建 nircache/pipeharvest 两目录）。打包入口 `--shader-cache-dir`（默认 `work/haotian-shader-cache`），收集入口 `scripts/collect-annibale-cache.sh`；缓存文件总大小 ≤32 MiB、路径 <200 B、var.skel <32768 B。
+
+### D-21 开机宽限只抬 trip/clear，critical 与稳态策略不变
+- **决策**：`th_boot_grace=SEC`（默认 180）内使用 `th_boot_policy()`：trip+15 °C（850→1000）、clear=trip−3 °C（970），trip 不超过 critical−2 °C、不低于原值，critical 不变（1020）；窗口结束恢复 `th_trip/th_clear/th_critical`。不做"取消温控"，不提高 critical 上限（TH_THRESHOLD_MOST=1250 不动）。稳态行为不变，`th_boot_grace=0` 可关。
+
+### D-22 编译线程降为后台 QoS（draw 侧 steal 保留）
+- **决策**：`patches/annibale/0001` 把 K90 prewarm 回放线程从 `UTILITY` 降为 `BACKGROUND`；`0002` 把 K90 `ir3-compile-steal` 设置的 ir3 compile-queue 线程从 `USER_INITIATED` 降为 `BACKGROUND`。`ir3_get_shader()` 的 steal 机制不变：等 shader 的 draw 线程仍以自身 QoS 直接运行该 job，前台不因后台队列排队。补丁由 `build-annibale-metal.sh` 在 K90 序列后 `--fuzz=0` 套用并 grep 校验，`annibale-metal-macos.yml` 触发路径含 `patches/annibale/*.patch`。
+
+### D-23 5 分钟 diag 版用内核采样线程 + `--diag` 打包预设，不新增用户态工具
+- **决策**：`diag=1`（`diag_sec=300`、`diag_period_ms=5000`）在 `thermal.c` 起内核线程，打印 `diag:` 行（temp/step/gpu/swap/grace/scmi busy）+ 结束总结；`swap` 来自 `MiniIOMobileFramebuffer.cpp` 的 `gSwapsShownTotal`（keep=1 时也计数）。`pack-darwin26-boot.sh --diag` 追加 `diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1` 并默认 `fb_console_keep=1`（可用 `--fb-console-keep 0` 覆盖）；`--diag` 不用于判 UI（keep=1 不呈现用户态帧），只判 slow（swap 增长/CPU 忙）vs stuck（swap 冻结+stuck 日志）。
+
+### D-24 证据编号 A-13（a12.8），避免与 A-12.8 verifier 冲突
+- **决策**：任务称 a12.8；因 `EVIDENCE_LEDGER.md` 的 `A-12.8` 已是 A-12 独立复核行，本轮工程证据编为 **A-13.1–A-13.6**，文档标题同时保留 a12.8。仍遵守 H-* 只记真机：本轮无 H-147。

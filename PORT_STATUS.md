@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-17（A-12.1 轮次，见文末"2026-12-17 A-12.1 轮次"）｜ 基线：`hakios-xnu-kernel@f6255b62` + 75 补丁（`kernel-0001..0004, 0006..0076`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-18（A-13 / a12.8 轮次，见文末）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
 
 ---
 
@@ -175,3 +175,20 @@
 - **收尾复核（A-12.1.8，2026-12-17）**：HEAD `89f4c2e` 干净、75+7+3 补丁、`--static` / `--built work/tmp/art6/x` PASS、最新 `check` run `49947511419` success，无新 CI 漂移；设备仍未连接，**无 H-147**。已执行 D-18 要求的上游 diff 人工审阅：`common` `f6255b62→e0a081ab`、`k90-port` `aca29956→c8102945`（其余 same）；上游 3 提交为 mescal Weather 签名、Arcturus `CAMetalLayer` drawable 解卡与客户端 gating、BoardGPU `GPU_BUFFER_MAX` 4 GiB / hang blame / spare buffers，其中内核 GEM 上限**不同于** A-12 的 nativemetal Metal heap 根因。实测 75 个内核补丁在 `e0a081ab` 树上 **62 通过 / 13 拒绝**（首个 `kernel-0041`，H-146 真机验收项），故**维持 `upstream.lock` 与 workflow SHA 不变、不吸收上游**；另查明 schedule `check` run `49818071333`（`main` 分支 `4a961ba`）的两处失败属 `main` 独立问题，非本分支回归。详见 `DECISIONS.md` D-18 补充 / D-19、`docs/BUILD_INTEGRITY.md` §9、`EVIDENCE_LEDGER.md` A-12.1.8。落账提交 `a0c1419`（纯文档）的 `check` run `49948586214` success；文档-only 不触发 `kernel`，现行 kernel 产物仍为 `faff106` run `49946021651` / artifact `17067990808`。
 - **A-12.2 产物收敛与真机准备（2026-12-17）**：在 `3947d63`（`check` `49948796852` success）上下载并实测核验独立双产物（Kernel `49946021651` / `17067990808` @ `faff106`，`--built` 全 8 段 PASS，kernel `1adb5b415ddf9d8f…`；GPU2 `49941828204` / `17066535929` @ `6c47f39`，`SHA256SUMS.txt` 4/4 OK + 0003 字符串 5/5 命中），确认两产物至当前 HEAD 均无代码变更；修正 `docs/A12_1_DEVICE_TEST_RUNBOOK.md` 陈旧基线引用并新增 `docs/A12_2_BUILD_AND_DEVICE_READINESS.md`；门禁（`apply-patches --check`、`--static`、`--built`、`pack_record.py selftest`、`shellcheck`）全 PASS；当前环境非 macOS 且无设备连接，`boot.img` 打包 / `--pack` / 真机测试均 BLOCKED / NOT TESTED，**无 H-147**。
 - **A-12.2b Google Drive 4 个 GPU 固件自动获取与云端 macOS 打包接入（2026-12-17）**：核验 4 个 Xiaomi 15 Pro Adreno 830 GPU 固件并纠偏原列表中 3 个对调的 File ID（`gen80000_zap.mbn` `e8890669…` 12,088 B 命中 H-84、`gen80000_gmu.bin` `1ad8175e…` 88,896 B、`gen80000_sqe.fw` `9c8f009b…` 111,892 B、`gen80000_aqe.fw` `f04cb97e…` 25,340 B）；新增 `scripts/fetch-haotian-fw.sh`、扩展 `scripts/pack_record.py`（自动记录/校验 `--fw-dir` 与 `--gpu2-dir` 哈希，`selftest` 26/26 PASS）、新增 `.github/workflows/pack-darwin26-macos.yml`（`macos-15` 临时目录自动拉取固件、执行 `pack-darwin26-boot.sh` + `--pack` 门禁并在 `if: always()` 清理私有固件与 `boot.img`，仅上传非敏感 `.sha256`/`.build.json`/`fw-SHA256SUMS.txt`）。本机已完成端到端打包校验（`boot.img` `6d8761d5…`、`--pack` PASS、4/4 固件哈希一致，临时文件已清理）；仍无连接设备，**无 H-147**。
+
+---
+
+## 2026-12-18 A-13（a12.8）轮次：着色器缓存进镜像、开机温控宽限、编译线程后台 QoS 与 5 分钟 diag 版
+
+- 提交 `f3d4447`（基线 `ef369d07`）。补丁栈 **80 内核（1..81，0005 空位）+ 7 opencore = 87**，另 `patches/annibale/0001,0002` 与 `patches/gpu2/0003,0004` 为 out-of-series。**无真机测试、无 H-147。** 详见 [`docs/A12_8_SHADER_CACHE_BOOT_DIAG.md`](docs/A12_8_SHADER_CACHE_BOOT_DIAG.md)。
+
+- 背景（用户复核视频 100–115 s，非新 H-*）：按电源键/点屏无反应 → 系统卡住而非熄屏；`memorystatus ... stuck process`（appstored/networkserviceproxy/eligibilityd/frauddefensed/localizationswitcherd/aonsensed）、SpringBoard 等 `xpc_connection_send_message_with_reply_sync`、`scmi-gov` dom1 busy 95%、93–95 °C `held back 2~3 of 13`、GPU 正常换帧。推断为冷缓存全量编译着色器 + 过热压频导致服务饥饿（未真机验证）。
+
+- **a12.8 改动（四项）**：
+  1. 着色器缓存进镜像：`collect-annibale-cache.sh`（校验 `.harvest` magic `ANNHARV1`、`.air` 非空）+ `pack-darwin26-boot.sh --shader-cache-dir DIR`（stage 到 `etc/hakios-varcache/...`，在 `etc/var.skel` 追加 `d 777` 与 `f 666` 行，由 `init.c` 每次开机复制到 `/private/var/db/annibale-*`；默认自动用 `work/haotian-shader-cache`；上限 32 MiB/路径<200 B）；`pack_record.py` 记录 `shader_cache`（selftest 30/30）；`kernel-0081` 在 `init.c` 补建 `annibale-nircache`/`annibale-pipeharvest`。**仓库尚无真实缓存文件**，不传参数时行为不变。
+  2. 开机温控宽限：`kernel-0081` `th_boot_grace` 默认 180 s，窗口内 `th_boot_policy` 把 trip/clear 提到 100.0/97.0 °C（打包默认 850/780），critical 102.0 °C 不变；到期恢复稳态。编译线程后台 QoS：`patches/annibale/0001`（prewarm `QOS_CLASS_BACKGROUND`）、`0002`（Mesa ir3 compile queue `QOS_CLASS_BACKGROUND`，draw 仍可 steal）；`build-annibale-metal.sh` 套用并 grep 验证。
+  3. diag 版：`kernel-0081` `diag=1` 采样线程每 5 s 打印 `diag: t=… temp=… step=… gpu=… swap=… grace=… scmi0=…`，300 s 后 `diag: window 300 s complete: swaps X -> Y`；新增导出 `hakios_thermal_status`/`hakios_scmi_perf_status`/`hakios_fb_swaps_shown`；`pack-darwin26-boot.sh --diag` 追加 `diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1` 并默认 `fb_console_keep=1`；`pack_args.diag` 记录。
+  4. shellcheck：`build-annibale-metal.sh` `-Dgallium-drivers=softpipe,freedreno` 加引号（SC2054）；静态门禁防回归。
+
+- **CI（HEAD `f3d4447`）**：`check` `50218839009` success（含 shellcheck）；`kernel` `50218838966` success，artifact `17191658702`（8,466,388 B，manifest `f6c02ea4…`，head `f3d4447` clean，87 补丁，kernel `3af7b5da…`，init `3035c60f…`），本地 `--built work/tmp/art7` **PASS**；`annibale-metal` `50218839072` success，artifact `17192457215`（`AnnibaleMetal` `75b833f3…` 含 `annibale-pipeharvest` 串、`libannibaleair.dylib` `6d6e103f…`）；`pack-darwin26-macos` `50218838989` 因默认 `kernel_run_id` 仍指旧 run `49946021651` 在新 `--built` 门禁失败（已更新默认到 `50218838966`，重跑注记见 `EVIDENCE_LEDGER.md` A-13）。本地夹具：`--shader-cache-dir`+`--diag` 打包 + `pack_record verify` + `--pack` **PASS**；`collect` 正/反向通过。
+- **仍无真机**：无 H-147；真实缓存文件待从 K90/haotian 采集；a12.8 镜像上机判读按 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §5 执行。

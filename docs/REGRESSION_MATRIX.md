@@ -46,3 +46,17 @@
 | 构建可追溯 | `pack_record.py` + `pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `boot-now.sh` + `verify-build-gates.sh --pack`；`check.yml` selftest | **已实现并在本地夹具验证；真实 macOS 打包未跑** | 下次打包记录 `boot.img.sha256` / `boot.img.build.json`，`sha256sum -c` 并写入上机台账 |
 | 既有功能回归（桌面/显示/触控/蓝牙） | 本轮无真机测试；CI QEMU 冒烟通过（75 补丁、loader、`--built` 通过）；蓝牙本轮未改未测（默认参数风险仍在，见上表） | **未确认（无真机证据）** | 上机后按上表各做 1 项冒烟并记录 H-147+ |
 | 补丁栈 / 门禁 | 75 内核 + 7 opencore；`--static` PASS；`--built art4/art5` PASS；`gpu2-metal` run `49941828204` success（0003 编译入 bundle）；早期两次取消属 runner 容量 | **已实现并 CI 验证** | 后续每次补丁/脚本改动仍需 `--static` + `--built` + 新 artifact 复核 |
+
+
+---
+
+## A-13（a12.8）增量（2026-12-18；均未真机复测，无 H-* 新增）
+
+| 项 | A-13 变更/证据 | 当前判读 | 上机复核动作 |
+|---|---|---|---|
+| 冷启动 CPU 饥饿 / 系统卡住 | 视频 100–115 s 复核：多服务 stuck、SpringBoard 等 XPC、dom1 busy 95%、93–95 °C held back 2~3/13、GPU 正常；`kernel-0081` 开机 180 s 温控宽限（trip/clear 1000/970，critical 1020 不变）+ `patches/annibale/0001,0002` 后台 QoS（prewarm / ir3 compile queue） | **已实现并编译（kernel `3af7b5da…`、`AnnibaleMetal` `75b833f3…`）；真机未测** | a12.8 镜像 RAM 启动录 5+ 分钟：看 `thermal: boot grace 180 s`、grace 内 `held back` 回落、`diag` 行；按 slow vs stuck 判读表 |
+| 着色器缓存跨开机 | `pack-darwin26-boot.sh --shader-cache-dir` + `var.skel f` 行 + `collect-annibale-cache.sh` + `pack_record.shader_cache`；`kernel-0081` init 补两目录 | **机制/夹具已验证（3 文件 126 B、var.skel 7099 B/119 行、`--pack` PASS）；无真实缓存文件、未上机** | 采集 K90/haotian 的 `/private/var/db/annibale-*` → `collect` → 打包；上机看 `diag` swap/`stuck` 是否改善与 `annibale-pipeharvest` 是否被读取 |
+| 5 分钟 diag 版 | `diag=1`（300 s / 5 s）内核采样 `diag: t=… temp=… step=… gpu=… swap=… grace=… scmi0=…` + 结束 `swaps X -> Y`；`--diag` 预设 `fb_console_keep=1` | **已实现并编译（kernel `3af7b5da…`）；未上机** | `--diag` 打包 RAM 启动录像 5 分 30 秒；读 `diag` 行判 slow/stuck（不用于判 UI） |
+| CI shellcheck | `build-annibale-metal.sh` 逗号数组元素加引号；`--static` 防回归 | **已修复（`check` `50218839009` success）** | 保持 `shellcheck -S warning` 绿 |
+| 既有功能回归（桌面/显示/触控/蓝牙/触觉） | 本轮未改 UI/触控/蓝牙/触觉路径；`kernel-0081` 增 `diag`/thermal grace/init 目录；`AnnibaleMetal` 重新编译（QoS 补丁） | **未确认（无真机证据）** | 上机按既有矩阵冒烟；确认 87 补丁 QEMU 冒烟与 `--built` 新产物 PASS（已 PASS） |
+| 补丁栈 / 门禁 | 80 内核 + 7 opencore；`--static` PASS；`--built art7` PASS；`check`/`kernel`/`annibale-metal` success | **已实现并 CI 验证** | `pack-darwin26-macos` 默认 run id 已更新为 `50218838966`，重跑结果记录于 EVIDENCE_LEDGER |

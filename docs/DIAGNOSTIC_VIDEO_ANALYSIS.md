@@ -101,3 +101,19 @@
 - 不能据此判断触控、自动亮度、电池显示、充电、外放、Wi-Fi、蓝牙、蜂窝/基带当前状态。
 - 不能据此认定震动驱动失效：内核服务与通知器有日志，但用户态没有任何一次写入 `Actuator` 或打开 `/dev/hakios-haptic` 的记录。
 - 视频对应 `6ee9ace` 构建，不是分支 HEAD `2990efb`（后者未触发 kernel 构建）。
+
+
+## 8. 用户复核：100–115 s 是系统卡住（不是锁屏熄屏）与 a12.8 响应
+
+- 现象：按电源键与点屏都无反应 → **不是锁屏自动熄屏，是整个系统卡住了**。
+- 100–115 s 日志：内核接连报 `memorystatus_perform_idle_demotion() timed out stuck process`，涉及
+  `appstored`、`networkserviceproxy`、`eligibilityd`、`frauddefensed`、`localizationswitcherd`、`aonsensed`；
+  SpringBoard 等在 `xpc_connection_send_message_with_reply_sync`；`scmi-gov` 显示 dom1 `busy=95%`，
+  93–95 °C 反复 `held back 2~3 of 13`；GPU 正常（backboardd 0 错误、持续换帧、SpringBoard 继续建管线）。
+- 推断（未真机验证）：K90 的 Metal 需在 CPU 上翻译/编译着色器；每次开机 `/private/var` 是空的
+  没有缓存 → 全量重编 → CPU 满载 + 过热压频 → 后台服务抢不到 CPU 卡住 → SpringBoard 等不到回话 →
+  桌面画不出、按键无人处理。
+- 对应改动（a12.8 / 证据 A-13，见 [`docs/A12_8_SHADER_CACHE_BOOT_DIAG.md`](A12_8_SHADER_CACHE_BOOT_DIAG.md)）：
+  着色器缓存经 `var.skel f` 行进镜像并在每次开机物化到 `/private/var/db/annibale-*`；
+  `th_boot_grace` 开机 180 s 抬高温控 trip/clear；AnnibaleMetal prewarm 与 Mesa ir3 compile-queue
+  线程降 `QOS_CLASS_BACKGROUND`；`--diag` 5 分钟内核采样（`diag: t=... swap=...`）区分"慢但在推进"与"真卡死"。

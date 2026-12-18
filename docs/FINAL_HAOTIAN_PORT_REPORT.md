@@ -103,3 +103,15 @@
 - **A12_1_DEVICE_TEST_RUNBOOK.md**（新，384 行）：基于 run `49776335958` artifact `16987868158`（manifest `c1e7b5bf…`、kernel `1cae9a4f…`）与 `--pack` 夹具验证；含镜像/源码/artifact 绑定验收、仅 RAM `fastboot boot` 安全流程、10 步真机清单、触觉级别 B/C 记录模板（H-147/H-148 留空）、清理回滚。真实 macOS 打包的 `boot.img*` 仍不存在。
 - **CI（HEAD `faff106`）**：`check` `49946021676` success；`kernel` `49946021651` success；artifact `17067990808`（8,460,524 B，digest `sha256:4ad2e3e8…`，manifest `e972796b…`，head `faff106` clean，82 补丁，kernel `1adb5b41…`）；本地 `--built work/tmp/art6/x` **PASS**。
 - **仍未做**：任何真机测试（无 adb 设备）、H-147、级别 B/C 验收、真实 macOS 打包记录、0003 上机日志、默认 keep=0 桌面 A/B、蓝牙回归。下一次上机按 `docs/A12_1_DEVICE_TEST_RUNBOOK.md` 执行并记录。
+
+
+## 9. a12.8 轮次（2026-12-18，证据 A-13）—— 冷启动着色器缓存、开机温控宽限、后台编译 QoS、5 分钟 diag
+
+- 背景：用户复核视频 100–115 s 判定系统卡住（非熄屏）：多服务 `memorystatus ... stuck process`、SpringBoard 等 XPC、`scmi-gov` dom1 busy 95%、93–95 °C `held back 2~3 of 13`、GPU 正常；推断为冷缓存全量编译 + 过热压频（未真机验证）。
+- 改动（提交 `f3d4447`，80 kernel + 7 opencore = 87 补丁；另 `patches/annibale/0001,0002`、`patches/gpu2/0003,0004`）：
+  - `kernel-0081`：`th_boot_grace`（默认 180 s，trip/clear 850/780→1000/970，critical 1020 不变）+ `diag=1` 5 分钟采样（temp/step/gpu/swap/grace/scmi busy，结束 `swaps X -> Y`）+ `init.c` 补 `annibale-nircache`/`annibale-pipeharvest`；导出 `hakios_thermal_status`/`hakios_scmi_perf_status`/`hakios_fb_swaps_shown`。
+  - `patches/annibale/0001,0002`：prewarm 线程与 Mesa ir3 compile-queue 线程 `QOS_CLASS_BACKGROUND`（draw steal 保留），`build-annibale-metal.sh` 套用并 grep 验证。
+  - `pack-darwin26-boot.sh --shader-cache-dir`（stage `etc/hakios-varcache` + var.skel `d`/`f` 行，默认 `work/haotian-shader-cache`，上限 32 MiB）与 `--diag`（`diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1`，默认 `fb_console_keep=1`）；`collect-annibale-cache.sh`；`pack_record.py` `shader_cache` 记录（selftest 30/30）；新门禁见 `docs/BUILD_INTEGRITY.md` §10。
+  - shellcheck：`build-annibale-metal.sh` `-Dgallium-drivers=softpipe,freedreno` 加引号（SC2054，修复 `check` run `50068430802` 的失败）。
+- CI（`f3d4447`）：`check` `50218839009` success；`kernel` `50218838966` success（artifact `17191658702`，8,466,388 B，manifest `f6c02ea4…`，head clean，kernel `3af7b5da…`，init `3035c60f…`），本地 `--built work/tmp/art7` **PASS**；`annibale-metal` `50218839072` success（artifact `17192457215`，`AnnibaleMetal` `75b833f3…` 含 `annibale-pipeharvest`）；`pack-darwin26-macos` `50218838989` 因默认 kernel_run_id 指旧产物被新门禁拒绝（默认已更新为 `50218838966`，重跑见 EVIDENCE_LEDGER 注记）。本地夹具打包 + `pack_record verify` + `--pack` **PASS**。
+- 仍未做：**无真实缓存文件样本**、**无真机测试**、无 H-147；K90 harvest 跨设备复用、温控宽限/后台 QoS/diag 的实际效果、a12.8 镜像的桌面/触控/蓝牙回归均待下一次 RAM 启动真机验证（步骤见 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §5）。
