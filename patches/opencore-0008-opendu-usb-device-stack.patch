@@ -1039,7 +1039,7 @@ new file mode 100644
 index 0000000..55a0950
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbHw.c
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,480 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the phone's USB device path.
 + *
 + * SM8750 does not wire USB2 straight into the SoC: the DWC3 controller talks UTMI to the M31 eUSB2 PHY
@@ -1061,6 +1061,12 @@ index 0000000..55a0950
 + */
 +
 +/* --- what the device tree fills in (defaults are haotian's own, H-64 / H-88) -------------------------------- */
++/* haotian's own DTB (H-147) has qcom,param-override-seq = 96 bytes = 24 u32 = 12 (value, register) pairs,
++ * covering the repeater's tuning registers 0x50..0x5b. The old 16-u32 buffer silently dropped the last
++ * four pairs (0x58..0x5b), so leave headroom and make the capacity a compile-time requirement. */
++#define USB_OVERRIDE_MAX 32
++typedef char usb_override_capacity_check[(USB_OVERRIDE_MAX >= 24) ? 1 : -1];
++
 +struct usb_hw_cfg {
 +	uint64_t dwc3_base;             /* snps,dwc3 reg */
 +	uint64_t dwc3_size;
@@ -1071,7 +1077,7 @@ index 0000000..55a0950
 +	uint8_t tune_preem_set, tune_amp_set, tune_res_set, tune_disc_set;
 +	int32_t squelch_bp;
 +	uint8_t squelch_set;
-+	uint32_t overrides[16];         /* qcom,param-override-seq: (value, register) pairs, vendor order */
++	uint32_t overrides[USB_OVERRIDE_MAX]; /* qcom,param-override-seq: (value, register) pairs, vendor order */
 +	uint8_t override_count;
 +};
 +
@@ -1105,6 +1111,7 @@ index 0000000..55a0950
 +}
 +
 +/* --- registers and time --------------------------------------------------------------------------------------- */
++#ifndef DUET_USB_HW_TEST
 +static inline uint32_t usb_rd32(uint64_t address)
 +{
 +	return *(volatile uint32_t *)(uintptr_t)address;
@@ -1153,6 +1160,7 @@ index 0000000..55a0950
 +	}
 +	__asm__ volatile ("dsb sy" : : : "memory");
 +}
++#endif /* DUET_USB_HW_TEST */
 +
 +/* --- the SPMI arbiter, version 7 (two buses behind one arbiter) ---------------------------------------------- */
 +#define USB_SPMI_CORE       0x0c400000ULL
@@ -1276,7 +1284,7 @@ index 0000000..55a0950
 +		return -2;
 +	}
 +	/* the vendor's qcom,param-override-seq, if the phone's own tree has one: write value to register */
-+	for (uint8_t i = 0; i + 1 < usb_hw.override_count && i < 16; i += 2) {
++	for (uint8_t i = 0; i + 1 < usb_hw.override_count && i < USB_OVERRIDE_MAX; i += 2) {
 +		uint8_t value = (uint8_t)usb_hw.overrides[i], reg = (uint8_t)usb_hw.overrides[i + 1];
 +
 +		if (usb_spmi_write8(apid, reg, value) != 0) {
@@ -1583,7 +1591,7 @@ index ce946e3..a11b8d1 100644
  				}
  				int is_memory = depth == 1 && starts(names[1], "memory");
  				int is_reserved = depth == 2 && starts(names[1], "reserved-memory");
-@@ -485,9 +512,39 @@ static void read_tree(const uint8_t *dtb)
+@@ -485,9 +512,40 @@ static void read_tree(const uint8_t *dtb)
  				}
  			} else if (bytes_same(prop, "compatible", 11) && depth >= 1) {
  				for (uint32_t at = 0; at < len; at += (uint32_t)cstrlen((const char *)value + at) + 1) {
@@ -1617,8 +1625,9 @@ index ce946e3..a11b8d1 100644
 +			} else if (usb_name_is(prop, "qcom,squelch-detector-bp") && len >= 4) {
 +				usb_hw.squelch_bp = (int32_t)be32(value);
 +				usb_hw.squelch_set = 1;
-+			} else if (usb_name_is(prop, "qcom,param-override-seq")) {
-+				for (uint32_t at = 0; at + 4 <= len && usb_hw.override_count + 2 <= 16; at += 4) {
++			} else if (usb_name_is(prop, "qcom,param-override-seq") && depth >= 1) {
++				/* haotian's DTB carries 24 u32 = 12 (value, register) pairs (H-147): do not truncate them */
++				for (uint32_t at = 0; at + 4 <= len && usb_hw.override_count < USB_OVERRIDE_MAX; at += 4) {
 +					usb_hw.overrides[usb_hw.override_count++] = be32(value + at);
  				}
  			} else if (bytes_same(prop, "method", 7) && depth == 1 && starts(names[1], "psci")) {

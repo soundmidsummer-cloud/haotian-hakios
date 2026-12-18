@@ -65,6 +65,10 @@ jobs:
         working-directory: phone
         run: bash scripts/test-duet-usb.sh
 
+      - name: OpenDuet USB hardware/repeater host selftest (opencore-0008, H-147)
+        working-directory: phone
+        run: bash scripts/test-duet-usb-hw.sh
+
       - name: Lint port scripts
         working-directory: phone
         run: shellcheck -S warning scripts/*.sh tools/*.sh

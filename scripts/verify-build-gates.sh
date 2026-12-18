@@ -75,8 +75,9 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
          scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
          scripts/export-k90-cache.sh scripts/cache_archive.py scripts/export-haotian-cache.sh \
-         scripts/test-duet-usb.sh \
+         scripts/test-duet-usb.sh scripts/test-duet-usb-hw.sh \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
+         tools/duet_usb_hw_selftest.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
@@ -265,6 +266,10 @@ if [ -f "$OD/DuetUsbHw.c" ] && [ -f "$OD/DuetUsbGadget.c" ]; then
 	has "$OD/DuetUsbHw.c" 'USB_SPMI_CHNLS' 'DuetUsbHw.c uses the SPMI v7 write channels (opencore-0008)'
 	has "$OD/DuetUsbHw.c" 'M31_XCFGI_71_64' 'DuetUsbHw.c programs the M31 eUSB2 PHY (opencore-0008)'
 	has "$OD/DuetUsbHw.c" 'DWC3_GEVNTADRLO' 'DuetUsbHw.c resets DWC3 in device mode and sets up the event ring (opencore-0008)'
+	has "$OD/DuetUsbHw.c" '#define USB_OVERRIDE_MAX 32' 'DuetUsbHw.c holds haotian 24-u32 param-override-seq (H-147)'
+	has "$OD/DuetUsbHw.c" 'usb_override_capacity_check' 'DuetUsbHw.c asserts the override capacity at compile time (H-147)'
+	has "$OD/DuetUsbHw.c" 'i < USB_OVERRIDE_MAX' 'DuetUsbHw.c writes every override pair (H-147)'
+	has "$OD/DuetUsbHw.c" 'DUET_USB_HW_TEST' 'DuetUsbHw.c can be hosted by the hardware selftest (H-147)'
 	has "$OD/DuetUsbGadget.c" 'usb_duet_start_ex' 'DuetUsbGadget.c implements the HakiOS USB device protocol (opencore-0008)'
 	has "$OD/DuetUsbGadget.c" '0x0ebd8a1f' 'DuetUsbGadget.c publishes HAKIOS_USB_DEVICE_GUID (opencore-0008)'
 	has "$OD/DuetUsbGadget.c" 'usb_ep0_inspect_setup' 'DuetUsbGadget.c answers control requests from the loader descriptors (opencore-0008)'
@@ -278,7 +283,14 @@ if LC_ALL=C grep -q -F 'scripts/test-duet-usb.sh' "$ROOT/.github/workflows/check
 else
 	fail "check.yml missing the OpenDuet USB gadget host selftest step"
 fi
+if LC_ALL=C grep -q -F 'scripts/test-duet-usb-hw.sh' "$ROOT/.github/workflows/check.yml"; then
+	ok "check.yml runs the OpenDuet USB hardware/repeater host selftest"
+else
+	fail "check.yml missing the OpenDuet USB hardware/repeater host selftest step"
+fi
 has "$ROOT/tools/duet_usb_selftest.c" 'getvar:board' 'duet_usb_selftest.c drives a fastboot-style bulk transfer'
+has "$ROOT/tools/duet_usb_hw_selftest.c" 'haotian_override' 'duet_usb_hw_selftest.c checks haotian 12-pair override seq (H-147)'
+has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'USB_OVERRIDE_MAX' 'opencore-0008 carries the H-147 override fix in the patch itself'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="

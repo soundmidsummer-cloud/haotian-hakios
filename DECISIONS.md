@@ -171,3 +171,14 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
   4. **安全边界**：仅写 USB 链路寄存器（SPMI 中继器外设、M31 PHY、DWC3）与上述 2 个 clk/reset 位；不写其它 PMIC 寄存器/GPIO/闪存/分区，不启用 `ufs_write`，不改 `var_store`；继续只支持 RAM `fastboot boot`。
   5. **验证**：本机 clang `-Werror` 编译 OpenDuet + 本地链接；主机自测 `tools/duet_usb_selftest.c`（模拟 DWC3，包含真实 `DuetUsbGadget.c`）覆盖枚举/控制/批量/STALL/HALT/reset/disconnect，经 `scripts/test-duet-usb.sh` 在本机 wasm32+node 实跑 PASS；`--static` §4b、`apply-patches --check`（88 补丁）PASS；CI 结果记入 `EVIDENCE_LEDGER.md` A-14。**无设备，未上机、无 H-147**；失败阶段码 stage 1..7 与真机步骤见 `docs/USB_DEVICE_STACK.md`。
 - **后果**：D-02 的「路径 A（本地 Mu-Silicium/原厂 USB DXE）」与「路径 B（持久 var，需授权）」继续保留为备选；A-13.8 的 `export-haotian-cache.sh` 取回步骤在 OpenDuet 下不再缺 USB 栈，待真机验证。
+
+
+## 2026-12-18 A-15 / H-147 新增决策
+
+### D-27 真机 DTB 优先：`qcom,param-override-seq` 以真机长度为准，容量做编译期断言并加硬件层主机自测
+- **背景**：H-147 首次在本轮拿到真机（`c6968f99`，Android 侧 root adb），只读核对 `opencore-0008` 的全部硬件假设。全部一致，唯独真机 `eusb2-repeater@fd00` 的 `qcom,param-override-seq` 是 **96 B = 24 u32 = 12 对**（覆盖 `0x50..0x5b`），而 A-14 按「K90/主线常见长度」写了 `overrides[16]`，`read_tree`（`override_count+2<=16`）与 `usb_repeater_init`（`i<16`）双重截断到 7 对，漏写 `0x58..0x5b`。厂商 `repeater-qti-pmic-eusb2.c` 的 `eusb2_repeater_update_seq()` 不设上限（动态分配，仅要求偶数），故 16 不是任何上游约束。
+- **决策**：
+  1. `DuetUsbHw.c` 用 `#define USB_OVERRIDE_MAX 32` + `typedef char usb_override_capacity_check[(USB_OVERRIDE_MAX >= 24) ? 1 : -1]`，把「至少容纳真机 24 u32」变成 OpenDuet `-Werror` 编译期要求；`read_tree`/`usb_repeater_init` 上限统一用该宏，`read_tree` 另加 `depth >= 1` 保护。
+  2. 不引入动态分配、不改 DTB 解析的 `(value, register)` 语义、不改设备模式只用 `qcom,param-override-seq`（不用 host 序列）的既有决定；无调参属性时的 haotian 回退值保留但真机 DT 有 override 序列，不会触发。
+  3. 新增 `DUET_USB_HW_TEST` 守卫（仅排除 5 个 MMIO/时延/cache 维护函数），让 `tools/duet_usb_hw_selftest.c` 以稀疏 SPMI v7 模型 include **真实** `DuetUsbHw.c`，断言 12 对全部写入；`scripts/test-duet-usb-hw.sh` 进 `check.yml` 与 `--static` §4b。**不得**用「模拟等价解析逻辑」替代真代码测试。
+  4. H-147 只记真机只读取证（DTB/iomem/sysfs），**不**据此宣称 USB 枚举、HakiOS RAM 启动或缓存取回验收；`/dev/mem` 不存在，未直接读 SPMI 通道表/中继器寄存器当前值。真机证据下一次从 **H-148** 起，仍只做 RAM `fastboot boot`，零闪存写入。

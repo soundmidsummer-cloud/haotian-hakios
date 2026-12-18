@@ -219,3 +219,10 @@
 - 关键纠正（相对归档实验）：`DEVTEN` 位定义按 U-Boot/Linux（disconnect bit0/reset bit1/connectdone bit2/link bit3 = 0x0F，归档为偏移一位的 0x0E）；`DCFG` 强制 HS（清速度位与 `LPMCap`）；SPMI 总线 `#address-cells=2` 需取 reg 首格作 slave。
 - 验证：本机 clang `-Werror` 编译 OpenDuet + ld.lld/objcopy 链接（`ARMd`/`ODCF`）；`tools/duet_usb_selftest.c` 模拟 DWC3 驱动真实 `DuetUsbGadget.c`，`scripts/test-duet-usb.sh`（wasm32+node）PASS；`--static` §4b PASS；`apply-patches --check` 88 补丁 PASS。
 - 未做：无真机（adb/fastboot 空），未运行 resident loader/导出；无 H-147；stage 1..7 与上机步骤见 `docs/USB_DEVICE_STACK.md`。
+
+
+## 2026-12-18 A-15 / H-147：真机只读取证核对 USB 设备树
+
+- 真机 `c6968f99`（`haotian`/`2410DPN6CC`，Android 17，`6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`，root `u:r:ksu:s0`）adb 在线；`fastboot devices` 为空。只读 `/sys/firmware/devicetree/base`、`/proc/iomem`、`/sys/bus/spmi/devices`、`getprop`，快照 `work/tmp/h147/device-evidence.txt`。
+- 核对结论：`opencore-0008` 的 SPMI 基址/`ppid=0x7fd`/slave 7/`0xfd00`/`dwc3`/`hsphy`/TCSR/GCC 位与 `(value, register)` 顺序全部与真机一致；`qcom,param-override-seq` 真机 96 B/24 u32/12 对，`overrides[16]` 截断 → A-15 修复 + 硬件层主机自测（负例验证）。详见 `EVIDENCE_LEDGER.md` H-147 / A-15、`docs/USB_DEVICE_STACK.md` §2.1、`DECISIONS.md` D-27。
+- 边界：未写寄存器/未 flash/未重启/未启动 HakiOS；USB 枚举与缓存取回仍未验收，真机从 H-148 起记。
