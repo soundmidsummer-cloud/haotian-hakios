@@ -226,3 +226,10 @@
 - **新产物与镜像**：`kernel` run `50255365680` success / artifact `17208908005`，`OpenDuet.bin 0f8136e0…`（A-17 connect 顺序修复，与 A-15 差 4,088 B）；CI pack `50258075522` success（provenance `17209545691`）；本机 `resident.img 0b89c0bc…` 解包实证携带该 OpenDuet；`verify`/`--pack`/`sha256sum -c` 全 PASS。
 - **真机（仅 RAM）**：`fastboot boot` OKAY 后 60 s `fastboot devices` 全空、`getvar board` 超时、设备管理器无枚举（用户确认），屏幕仍 `USB: STARTED` + `PLATFORM HAOTIAN`；§6 步骤 2 第二次 **FAIL**，**不记为 USB 枚举通过**。零 flash/erase/分区写入；`fastboot reboot` 无设备可用，需用户长按电源 10 s+ 手动恢复。
 - **证据更正**：H-149.1 把 `VID_0000&PID_0002(设备描述符请求失败)` 当作本次 EP0 超时的证据不成立（两条为 `CM_PROB_PHANTOM` 幻影设备，上次到达 2026-11 月）；本次 Windows 事件日志无新设备到达/枚举事件，「失败点在 EP0」退回未证实。A-17 修复保留但真机证明不足以解决枚举，下一步回到「主机侧是否检测到连接/D+ 上拉」。详见 `EVIDENCE_LEDGER.md` H-150 与 `docs/USB_DEVICE_STACK.md` §6.2/§6.3。
+
+## 2026-12-18 H-151 / A-19：主机侧排查定位 soft-connect 边沿缺失并修复（未上机）
+
+- **根因**：对照 Linux/U-Boot，`dwc3_core_soft_reset()` 应在置 `CSftRst` 时同时清 `RUN_STOP`；旧 `usb_dwc3_core_init()` 保留 ABL 的 `RUN_STOP=1`，A-17 又移除 EP0 后的 stop，使 `usb_dwc3_run()` 的 `|= RUN_STOP` 成为空操作 → 无 0→1 soft-connect 边沿 → 解释 H-150 主机侧零新设备到达事件。
+- **修复**（`opencore-0008`）：CSftRst 同写清 `RUN_STOP`/`ULSTCHNGREQ`、1.90a+ 轮询 20 ms×10；`run()` 清 `KEEP_CONNECT`。H-149 修复保留。
+- **验证**：双 wasm 自测 PASS、2 组负例精确 FAIL、`--static`（新增 5 断言）/`apply-patches --check` 88/`numbering` 88/`pack_record selftest` 30/30/`OcDuetLib.build` 1,490,944 B·0 warning 全 PASS。
+- **边界**：未上机/未重启/未 flash，不记为枚举验收。下一步：新 kernel artifact → 重打 `resident.img` → 按 B.2 上机，判读 `fastboot devices` 的 `xnuloader` 与 Windows **本次新设备到达事件**。详见 `EVIDENCE_LEDGER.md` H-151、`docs/USB_DEVICE_STACK.md` §6.4。

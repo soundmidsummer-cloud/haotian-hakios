@@ -179,6 +179,9 @@ static efi_status bs_install_protocol_interface(void *h, const efi_guid *g, int 
 
 static int usb_hw_start(void)
 {
+	/* H-151: usb_dwc3_core_init() has cleared RUN_STOP during CSftRst. ABL leaves
+	 * KEEP_CONNECT set; dwc3_gadget_run_stop(is_on=true) must clear it and raise RUN_STOP. */
+	usb_wr(DWC3_DCTL, (1u << 19));
 	return 0;
 }
 
@@ -207,6 +210,7 @@ static uint32_t r_depcmd[4];
 static uint32_t ev_tail, ev_pending;
 static int setup_armed, host_setup_pending;
 static int ep0_started, runstop_cleared_after_ep0;
+static int runstop_connect_edge, keep_connect_after_run;
 static uint8_t host_setup[8];
 static uint8_t *setup_buf;
 static struct usb_trb *setup_trb;
@@ -377,6 +381,13 @@ static void usb_wr(uint32_t offset, uint32_t value)
 		if (ep0_started && (value & (1u << 31)) == 0) {
 			runstop_cleared_after_ep0 = 1;
 		}
+		/* H-151: the gadget start must raise RUN_STOP (soft-connect edge) and clear KEEP_CONNECT */
+		if ((r_dctl & (1u << 31)) == 0 && (value & (1u << 31)) != 0) {
+			runstop_connect_edge = 1;
+			if ((value & (1u << 19)) != 0) {
+				keep_connect_after_run = 1;
+			}
+		}
 		r_dctl = value;
 		return;
 	}
@@ -426,6 +437,8 @@ static void reset_model(void)
 	host_setup_pending = 0;
 	ep0_started = 0;
 	runstop_cleared_after_ep0 = 0;
+	runstop_connect_edge = 0;
+	keep_connect_after_run = 0;
 	bulk_out_armed = 0;
 	host_in_len = 0;
 	host_setup_log_len = 0;
@@ -579,6 +592,8 @@ static int test_main_body(void)
 	CHECK(usb_duet_start_ex(&set) == EFI_SUCCESS, "start_ex");
 	CHECK(setup_armed == 1, "setup TRB armed after start");
 	CHECK(runstop_cleared_after_ep0 == 0, "RUN_STOP not cleared after EP0 setup TRB (H-149)");
+	CHECK(runstop_connect_edge == 1, "RUN_STOP 0->1 soft-connect edge after EP0 (H-151)");
+	CHECK(keep_connect_after_run == 0, "KEEP_CONNECT cleared on gadget start (H-151)");
 	CHECK(depstartcfg_param == 0, "DEPSTARTCFG param 0 for ep0");
 	CHECK(epcfg[0].set && epcfg[0].epnum == 0 && epcfg[0].type == 0 && epcfg[0].maxpacket == 64, "ep0 out cfg");
 	CHECK(epcfg[1].set && epcfg[1].epnum == 1 && epcfg[1].type == 0 && epcfg[1].maxpacket == 64, "ep0 in cfg");

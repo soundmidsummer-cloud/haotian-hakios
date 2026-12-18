@@ -1,9 +1,9 @@
 diff --git a/Platform/OpenDuet/DuetUsbGadget.c b/Platform/OpenDuet/DuetUsbGadget.c
 new file mode 100644
-index 0000000..4999695
+index 0000000..af9d4db
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbGadget.c
-@@ -0,0 +1,1023 @@
+@@ -0,0 +1,1026 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 gadget and the UEFI device protocol
 + * HakiOS's loader speaks fastboot through.
 + *
@@ -771,9 +771,12 @@ index 0000000..4999695
 +	/* The disconnect/200 ms quiet-bus interval is in usb_dwc3_core_init() (after CSftRst, before any
 +	 * endpoint command), matching dwc3_gadget_soft_connect(). usb_dwc3_ep0_init() has already armed the
 +	 * EP0 setup TRB: clearing RUN_STOP here would strand that active transfer and the host's
-+	 * GET_DESCRIPTOR would time out (H-149). Only enable events and start the controller. */
++	 * GET_DESCRIPTOR would time out (H-149). Only enable events and start the controller.
++	 * dwc3_gadget_run_stop(is_on=true) also clears KEEP_CONNECT on 1.94a+ cores and writes DCTL through
++	 * dctl_write_safe (ULSTCHNGREQ clear); RUN_STOP must transition 0->1 here, which
++	 * usb_dwc3_core_init() guarantees by clearing it during CSftRst (H-151). */
 +	usb_wr(DWC3_DEVTEN, 0x0fu);             /* disconnect, reset, connect done, link status change */
-+	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) | (1u << 31)) & ~(0xfu << 5));
++	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) | (1u << 31)) & ~((0xfu << 5) | (1u << 19)));
 +	for (int i = 0; i < 200; i++) {
 +		if ((usb_rd(DWC3_DSTS) & (1u << 22)) == 0) {
 +			return 0;
@@ -1029,10 +1032,10 @@ index 0000000..4999695
 +}
 diff --git a/Platform/OpenDuet/DuetUsbHw.c b/Platform/OpenDuet/DuetUsbHw.c
 new file mode 100644
-index 0000000..d7ada30
+index 0000000..8edcb19
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbHw.c
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,494 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the phone's USB device path.
 + *
 + * SM8750 does not wire USB2 straight into the SoC: the DWC3 controller talks UTMI to the M31 eUSB2 PHY
@@ -1437,11 +1440,19 @@ index 0000000..d7ada30
 +	}
 +	usb_reg = (volatile uint32_t *)(uintptr_t)usb_hw.dwc3_base;
 +
-+	/* 1. device soft reset; it takes milliseconds, not a counted loop (H-54) */
-+	usb_wr(DWC3_DCTL, usb_rd(DWC3_DCTL) | (1u << 30));
++	/* 1. device soft reset. Linux/U-Boot dwc3_core_soft_reset() sets CSftRst *and* clears RUN_STOP in
++	 * the same DCTL write (through dctl_write_safe, which also clears ULSTCHNGREQ). ABL leaves RUN_STOP=1
++	 * while its fastboot gadget is enumerated; keeping it set during CSftRst is out of databook spec, and
++	 * after A-17 removed the EP0-later stop it also makes usb_dwc3_run()'s |= RUN_STOP a no-op: the core
++	 * never sees the 0->1 soft-connect edge, so the host never sees a connection (H-151). */
++	uint32_t dctl = usb_rd(DWC3_DCTL);
++
++	usb_wr(DWC3_DCTL, (dctl | (1u << 30)) & ~((1u << 31) | (0xfu << 5)));
++	/* DWC_usb31 1.90a+ needs >50 ms for clock synchronization before CSftRst self-clears (mainline
++	 * dwc3_core_soft_reset polls 20 ms x 10); the old 100 us x 200 loop only covered 20 ms total. */
 +	int done = 0;
-+	for (int i = 0; i < 200; i++) {
-+		usb_udelay(100);
++	for (int i = 0; i < 10; i++) {
++		usb_udelay(20000);
 +		if ((usb_rd(DWC3_DCTL) & (1u << 30)) == 0) {
 +			done = 1;
 +			break;

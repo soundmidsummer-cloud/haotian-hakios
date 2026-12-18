@@ -295,6 +295,11 @@ has "$OD/DuetUsbGadget.c" 'Only enable events and start the controller' 'usb_dwc
 has "$OD/DuetUsbHw.c" 'Keep the bus quiet after CSftRst' 'usb_dwc3_core_init() keeps the bus quiet before EP0 is armed (H-149)'
 has "$ROOT/tools/duet_usb_selftest.c" 'RUN_STOP not cleared after EP0 setup TRB' 'gadget selftest asserts the H-149 connect ordering'
 has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'Only enable events and start the controller' 'opencore-0008 carries the H-149 connect-order fix in the patch itself'
+has "$OD/DuetUsbHw.c" 'CSftRst *and* clears RUN_STOP' 'usb_dwc3_core_init() clears RUN_STOP during CSftRst (H-151)'
+has "$OD/DuetUsbGadget.c" 'KEEP_CONNECT on 1.94a+' 'usb_dwc3_run() clears KEEP_CONNECT on connect (H-151)'
+has "$ROOT/tools/duet_usb_selftest.c" 'RUN_STOP 0->1 soft-connect edge' 'gadget selftest asserts the H-151 soft-connect edge'
+has "$ROOT/tools/duet_usb_hw_selftest.c" 'CSftRst clears RUN_STOP left set by ABL' 'hardware selftest asserts CSftRst clears RUN_STOP (H-151)'
+has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'CSftRst *and* clears RUN_STOP' 'opencore-0008 carries the H-151 connect-edge fix in the patch itself'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="

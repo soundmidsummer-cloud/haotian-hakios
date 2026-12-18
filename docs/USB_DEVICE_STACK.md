@@ -1,6 +1,6 @@
 # OpenDuet USB 设备栈（A-14 / `opencore-0008`）
 
-> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次真机 RAM 启动、H-150 第二次（A-17 修复后）真机 RAM 启动，两次主机枚举均 FAIL；H-149 的 Windows PnP 证据经 H-150.4 复核后已更正（幻影设备，不能推出 EP0 超时）；A-17 connect 顺序修复仍保留但真机证明不足以解决枚举；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-151 起）。**
+> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次、H-150 第二次（A-17 修复后）真机 RAM 启动，两次主机枚举均 FAIL；H-149 的 PnP 证据经 H-150.4 更正（幻影设备）；H-151 主机侧对照主线定位并修复 `CSftRst` 未清 `RUN_STOP` 导致的 soft-connect 边沿缺失（A-19，仅主机/CI 验证）；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-152 起）。**
 > 背景：A-13.8 的 haotian 缓存取回卡在「OpenDuet 没有 USB 栈」（H-48/H-62/H-64、D-02）；用户明确要求「把 USB 修复了」，
 > 本轮按主线 Linux 驱动与 K90 裸机 SPMI 先例，在 `upstream/bootloader/Platform/OpenDuet` 实现了 USB2 设备模式全链路，
 > 替代 D-02 的「停研」决定（见 `DECISIONS.md` D-26）。
@@ -85,7 +85,8 @@
 | **真机 RAM 启动（H-148，2026-12-18）** | **§6 步骤 2 FAIL（主机枚举）**：`fastboot boot resident.img`（A-15 `OpenDuet.bin 77f424d0…`）后 loader 屏幕实拍显示 `USB: STARTED`，其含义仅为 `HAKIOS_USB_DEVICE_GUID.start_ex` 未返回 `EFI_ERROR`（控制器内部初始化未走到 §4 失败分支），**不检查** `UsbDeviceStateConnected`；`fastboot devices` 连续 60 s 为空，Windows PnP 无 `VID_18D1&PID_D00D`/`xnuloader`，设备停在 loader 屏幕由用户手动重启回 Android。**不记为设备端 PASS**（更正见 `EVIDENCE_LEDGER.md` H-148.7） |
 | **A-17 / H-149（2026-12-18，已更正）** | 主机侧 Windows PnP：`fastboot boot` 后 1 s `VID_18D1&PID_D00D` 被意外删除；定位并修复 `usb_dwc3_run()` 在 EP0 setup TRB 之后清 `RUN_STOP` 的缺陷（见 §6.2）。**更正（H-150.4）**：当时把 `VID_0000&PID_0002(设备描述符请求失败)` 当作「本次 D+ 拉起 + GET_DESCRIPTOR 超时」的证据不成立——两条均为 `CM_PROB_PHANTOM` 幻影设备，上次到达为 2026-11 月；本次事件日志无任何新设备到达/枚举事件，「失败点收敛到 EP0」退回未证实 |
 | **真机 RAM 启动（H-150，2026-12-18）** | **§6 步骤 2 再次 FAIL（主机枚举）**：A-17 修复后的 `OpenDuet.bin 0f8136e0…` 经新 kernel artifact `17208908005` 重打成 `resident.img 0b89c0bc…`（解包实证见 §6.3）后 `fastboot boot`，60 s `fastboot devices` 全空、`getvar board` 超时、设备管理器无枚举；用户实拍仍为 `USB: STARTED` + `PLATFORM HAOTIAN`（无 `usb: start failed`）。**不记为 USB 通过**，A-17 修复不足以解决枚举 |
-| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148/H-150 共两次 RAM 启动均枚举 FAIL；真机后续日志自 **H-151** 起 |
+| **A-19 / H-151（2026-12-18，未上机）** | 对照主线定位 `CSftRst` 未清 `RUN_STOP` + A-17 移除 EP0 后 stop → `RUN_STOP` 全程为 1、无 0→1 soft-connect 边沿，可解释 H-150 的零主机连接事件；修复 connect 路径并加 2 组负例精确 FAIL（见 §6.4），`--static`/双自测/编译全 PASS |
+| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148/H-150 共两次 RAM 启动均枚举 FAIL；真机后续日志自 **H-152** 起 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
 
@@ -176,6 +177,31 @@ eUSB2 repeater 的 D+ 上拉与 `RPTR_STATUS` 上机值、ABL 交出 PHY/repeate
 
 **边界/恢复**：仅 RAM `fastboot boot`，零闪存写入；`timeout 5 fastboot reboot` 因无枚举设备未生效，
 需用户长按电源 10 s+ 手动重启回 Android。
+
+### 6.4 H-151 / A-19（2026-12-18，主机侧排查：找回 soft-connect 边沿，未上机）
+
+H-150 把判据回退到「主机侧是否检测到总线连接/D+ 上拉」后，逐项对照 Linux `drivers/usb/dwc3` 与 U-Boot 副本，
+找到能解释「零新设备到达事件」的确定性缺陷：
+
+- 主线 `dwc3_core_soft_reset()`：同一笔 DCTL 写里 `CSftRst=1` **且** `RUN_STOP=0`（并经
+  `dwc3_gadget_dctl_write_safe()` 清 `ULSTCHNGREQ_MASK`）；`dwc3_gadget_run_stop(is_on=true)` 随后置 `RUN_STOP`
+  （1.94a+ 先清 `KEEP_CONNECT`），产生 **0→1 soft-connect 边沿**。
+- 旧 `usb_dwc3_core_init()` 只置 `CSftRst`、**保留 ABL fastboot 的 `RUN_STOP=1`**；A-17 又移除了 EP0 之后的
+  stop/静默/重新 run，于是 `usb_dwc3_run()` 的 `|= RUN_STOP` 是空操作，`DSTS.DEVCTRLHLT` 本就为 0、循环立刻成功
+  → 屏幕 `USB: STARTED`，但控制器从未 soft-connect、D+ 上拉从未拉起。**与 H-150.4 的主机侧零事件吻合**。
+
+**修复**（`opencore-0008`）：CSftRst 写同时清 `RUN_STOP`/`ULSTCHNGREQ`，轮询按 1.90a+ 改 20 ms × 10；
+`usb_dwc3_run()` 追加清 `KEEP_CONNECT`。H-149 的 EP0 顺序修复保留。
+
+**验证**：gadget/硬件两个 wasm 自测 PASS（硬件自测首次真正驱动 `usb_hw_start()` 并建模 DWC3 寄存器文件）；
+负例把旧代码塞回精确 FAIL `CSftRst clears RUN_STOP left set by ABL (H-151)` 与
+`KEEP_CONNECT cleared on gadget start (H-151)`；`--static`（§4b 新增 5 条）、`apply-patches --check` 88、
+`numbering` 88、`pack_record.py selftest` 30/30、`OcDuetLib.build` 1,490,944 B / 0 warning 全 PASS。
+
+**边界/下一步**：本轮未上机、未改设备状态、未 flash，`OpenDuet.bin` 已变但**不记为枚举验收**。
+下一次需新 kernel artifact → 重打 `resident.img` → 按 B.2 上机；判读 `fastboot devices` 是否出现 `xnuloader`
+、Windows 是否出现**本次新设备到达事件**（禁用幻影设备当证据）；仍无到达事件则查 `DCTL`/`DSTS` 实机值与
+eUSB2 repeater 的 `RPTR_STATUS`/D+ 上拉。
 
 ## 7. 已知限制
 

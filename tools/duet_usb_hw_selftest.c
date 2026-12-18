@@ -66,9 +66,14 @@ static struct {
 static int spmi_write_count;
 static uint32_t pending_data;
 static int pending_done;
+/* Generic MMIO read-back model for the clock/PHY registers (usb_phy_rmw verifies its writes).
+ * dwc3_model is the DWC3 register file usb_dwc3_core_init() maps through usb_hw.dwc3_base (H-151). */
+static uint32_t mmio[4096];
+static uint32_t dwc3_model[0x4000];   /* covers DWC3 offsets through DEPCMD(n) at 0xc84c */
 
 static void model_write(uint64_t addr, uint32_t value)
 {
+	mmio[(addr >> 2) & 4095u] = value;
 	if (addr == MODEL_CHN + 0x10u) {
 		pending_data = value;
 	}
@@ -107,12 +112,13 @@ static uint32_t model_read(uint64_t addr)
 	if (addr == MODEL_OBS + 0x18u) {
 		return 0x80u;                        /* RPTR_STATUS: repeater up */
 	}
-	return 0u;
+	return mmio[(addr >> 2) & 4095u];
 }
 
 static uint32_t usb_rd32(uint64_t address) { return model_read(address); }
 static void usb_wr32(uint64_t address, uint32_t value) { model_write(address, value); }
-static void usb_udelay(uint32_t us) { (void)us; }
+/* CSftRst (DWC3_DCTL bit 30) self-clears once the clocks synchronize; model that on the first delay. */
+static void usb_udelay(uint32_t us) { (void)us; dwc3_model[0xc704u / 4u] &= ~(1u << 30); }
 static void usb_dc_clean(const void *p, size_t n) { (void)p; (void)n; }
 static void usb_dc_inv(void *p, size_t n) { (void)p; (void)n; }
 
@@ -198,6 +204,20 @@ static void test_main_body(void)
 		      "all 12 tuning registers 0x50..0x5b carry the DTB values");
 	}
 	CHECK(spmi_write_count >= 12 + 6, "no override pair was dropped");
+
+	/* H-151: ABL leaves its fastboot gadget running (RUN_STOP=1) and KEEP_CONNECT set. The whole chain
+	 * must assert CSftRst with RUN_STOP clear, so usb_dwc3_run() later produces the 0->1 soft-connect
+	 * edge; otherwise the host never sees a connection (no PnP arrival event on H-150). */
+	memset(dwc3_model, 0, sizeof(dwc3_model));
+	dwc3_model[0xc704u / 4u] = (1u << 31) | (1u << 19);
+	usb_hw.dwc3_base = (uint64_t)(uintptr_t)dwc3_model;
+	usb_hw.hsphy_base = 0;
+	rc = usb_hw_start();
+	CHECK(rc == 0, "usb_hw_start succeeds with a modelled DWC3 register file (H-151)");
+	CHECK((dwc3_model[0xc704u / 4u] & (1u << 31)) == 0,
+	      "CSftRst clears RUN_STOP left set by ABL (H-151)");
+	CHECK((dwc3_model[0xc704u / 4u] & (0xfu << 5)) == 0,
+	      "CSftRst write clears ULSTCHNGREQ (dctl_write_safe, H-151)");
 }
 
 int test_main(void)
