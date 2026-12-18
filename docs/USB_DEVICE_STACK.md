@@ -1,6 +1,6 @@
 # OpenDuet USB 设备栈（A-14 / `opencore-0008`）
 
-> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次真机 RAM 启动但主机枚举 FAIL；H-149 用 Windows PnP 事件日志把失败收敛到 EP0，并据此修复 connect 顺序（A-17，仅主机/CI 验证）；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-150 起）。**
+> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次真机 RAM 启动、H-150 第二次（A-17 修复后）真机 RAM 启动，两次主机枚举均 FAIL；H-149 的 Windows PnP 证据经 H-150.4 复核后已更正（幻影设备，不能推出 EP0 超时）；A-17 connect 顺序修复仍保留但真机证明不足以解决枚举；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-151 起）。**
 > 背景：A-13.8 的 haotian 缓存取回卡在「OpenDuet 没有 USB 栈」（H-48/H-62/H-64、D-02）；用户明确要求「把 USB 修复了」，
 > 本轮按主线 Linux 驱动与 K90 裸机 SPMI 先例，在 `upstream/bootloader/Platform/OpenDuet` 实现了 USB2 设备模式全链路，
 > 替代 D-02 的「停研」决定（见 `DECISIONS.md` D-26）。
@@ -83,8 +83,9 @@
 | `scripts/apply-patches.sh --check` | PASS（80 kernel + 8 opencore，`opencore-0008` 在 0007 之后顺序应用且与工作树逐文件一致） |
 | QEMU 启动链（CI `kernel` 工作流） | `kernel` run `50244533124`（`d34a06d`）**success**：macOS 重建 `OpenDuet.bin` `77f424d0…`（1,490,944 B）+ QEMU 冒烟 + `--built` 门禁；artifact `17203576552`，本地 `--built work/tmp/h147/art` PASS（见 `EVIDENCE_LEDGER.md` A-15.2） |
 | **真机 RAM 启动（H-148，2026-12-18）** | **§6 步骤 2 FAIL（主机枚举）**：`fastboot boot resident.img`（A-15 `OpenDuet.bin 77f424d0…`）后 loader 屏幕实拍显示 `USB: STARTED`，其含义仅为 `HAKIOS_USB_DEVICE_GUID.start_ex` 未返回 `EFI_ERROR`（控制器内部初始化未走到 §4 失败分支），**不检查** `UsbDeviceStateConnected`；`fastboot devices` 连续 60 s 为空，Windows PnP 无 `VID_18D1&PID_D00D`/`xnuloader`，设备停在 loader 屏幕由用户手动重启回 Android。**不记为设备端 PASS**（更正见 `EVIDENCE_LEDGER.md` H-148.7） |
-| **A-17 / H-149（2026-12-18）** | 主机侧 Windows PnP：`fastboot boot` 后 1 s `VID_18D1&PID_D00D` 被意外删除，端口出现 `VID_0000&PID_0002(设备描述符请求失败)` → D+ 拉起、主机发起枚举、**GET_DESCRIPTOR 超时**；定位并修复 `usb_dwc3_run()` 在 EP0 setup TRB 之后清 `RUN_STOP` 的缺陷（见 §6.2），仅主机自测/CI 验证，未上机 |
-| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148 仅一次 RAM 启动；真机后续日志自 **H-149** 起 |
+| **A-17 / H-149（2026-12-18，已更正）** | 主机侧 Windows PnP：`fastboot boot` 后 1 s `VID_18D1&PID_D00D` 被意外删除；定位并修复 `usb_dwc3_run()` 在 EP0 setup TRB 之后清 `RUN_STOP` 的缺陷（见 §6.2）。**更正（H-150.4）**：当时把 `VID_0000&PID_0002(设备描述符请求失败)` 当作「本次 D+ 拉起 + GET_DESCRIPTOR 超时」的证据不成立——两条均为 `CM_PROB_PHANTOM` 幻影设备，上次到达为 2026-11 月；本次事件日志无任何新设备到达/枚举事件，「失败点收敛到 EP0」退回未证实 |
+| **真机 RAM 启动（H-150，2026-12-18）** | **§6 步骤 2 再次 FAIL（主机枚举）**：A-17 修复后的 `OpenDuet.bin 0f8136e0…` 经新 kernel artifact `17208908005` 重打成 `resident.img 0b89c0bc…`（解包实证见 §6.3）后 `fastboot boot`，60 s `fastboot devices` 全空、`getvar board` 超时、设备管理器无枚举；用户实拍仍为 `USB: STARTED` + `PLATFORM HAOTIAN`（无 `usb: start failed`）。**不记为 USB 通过**，A-17 修复不足以解决枚举 |
+| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148/H-150 共两次 RAM 启动均枚举 FAIL；真机后续日志自 **H-151** 起 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
 
@@ -130,7 +131,7 @@ USB: STARTED
 `未知 USB 设备(设备描述符请求失败)` = `USB\VID_0000&PID_0002\...&8` / `&9`。
 `VID_0000&PID_0002` 是 Windows 在**检测到 D+ 上拉但 GET_DESCRIPTOR 超时**时给的占位符，因此：
 
-- 排除「D+ 未拉起 / repeater 电源轨 / 物理链路断开」；失败点在 **EP0 控制传输**。
+- ~~排除「D+ 未拉起 / repeater 电源轨 / 物理链路断开」；失败点在 **EP0 控制传输**。~~ **已由 H-150.4 更正**：两条 `VID_0000&PID_0002` 均为 `CM_PROB_PHANTOM` 幻影设备（`LastArrivalDate` 2026/11/19 与 2026/11/18），不是本次上机产生；本次 Windows 事件日志只有 2 条 1010 意外删除（ABL ADB 接口与 fastboot 接口正常消失），**没有任何新设备到达/枚举事件**，故「主机看到连接」与「失败点在 EP0」均退回未证实。本节其余代码审计（H-149.3/4）与 A-17 修复仍成立为真实代码缺陷，但 H-150 真机证明该修复不足以解决枚举。
 - 真机 DTB 实证五条 USB supply 全是 **RPMH regulator**（`rsc@16500000/drv@2/rpmh-regulator-*`：
   `vdd18→pm_humu_l15`、`vdd3→pm_humu_l5`、`vdd→pm_v8d_l2`、`vdd_refgen→pm_v8f_l1`、`vdda12→pm_v8g_l3`），
   OpenDuet 无 RPMh 驱动，只能依赖 ABL 保持投票；`gcc_usb30_prim_gdsc`/`gcc_usb3_phy_gdsc` 为 `enabled`。
@@ -144,8 +145,37 @@ CSftRst → event buffers → gadget start → `run_stop(true)`，从不中途 s
 `usb_dwc3_core_init()` 的 CSftRst 之后，`usb_dwc3_run()` 只使能事件并起控制器。
 `duet_usb_selftest.c` 新增 `RUN_STOP not cleared after EP0 setup TRB (H-149)` 断言，负例精确 FAIL。
 
-**未验收**：本轮未上机。`OpenDuet.bin` 已变，需新 kernel artifact 重新打包 `resident.img` 再按 B.2 上机；
-判读 `fastboot devices` 是否出现 `xnuloader`、Windows 是否不再出现 `VID_0000&PID_0002`。
+**未验收（本轮）**：A-17 修复仅主机/CI 验证。**已于 H-150 上机，结果 FAIL**（见 §6.3）。
+
+### 6.3 H-150 实测（2026-12-18，A-17 修复后第二次真机 RAM 启动）
+
+新 `kernel` run `50255365680` / artifact `17208908005` 给出 `OpenDuet.bin 0f8136e0…`（与 A-15 `77f424d0…` 差 4,088 B）。
+本机重打 `resident.img 0b89c0bc…`（81,920 B）：v4 `kernel_size=71,481`，gzip 解压 1,583,712 B =
+`configure(OpenDuet.bin)` 1,490,944 B + `usb=True` XNUP payload 92,768 B，配置块仅 19 字节差异、后缀逐字节等于重建值，
+**实证携带 A-17 修复后的 OpenDuet**。CI pack `50258075522` success（provenance `17209545691`）；
+本机 `boot.img bb8b3a51…` 的 `verify`/`--pack`/`sha256sum -c` 全 PASS。
+
+`adb reboot bootloader` → 6 s 后 `fastboot boot`：`Sending OKAY [0.004s]` / `Booting OKAY [0.157s]`；
+**60 s 轮询 `fastboot devices` 全空**、`getvar board` 超时、`adb devices` 空、设备管理器无枚举（用户确认）。
+用户屏幕实拍（`work/tmp/a17/device/usb-started-no-enum.jpg`，sha256 `a6a5da72…`）仍显示
+`USB: STARTED` / `PLATFORM HAOTIAN` / `WATCHDOG: ...`，无 `usb: start failed 800000000000010N`；
+该打印只说明 `start_ex` 未返回 `EFI_ERROR`，**不产生主机枚举证据**。
+
+**主机侧新证据（推翻 H-149.1 的收敛）**：`VID_0000&PID_0002\...&8/&9` 是 `CM_PROB_PHANTOM` 幻影设备，
+上次到达分别为 2026/11/19、2026/11/18；`VID_18D1&PID_D00D\...&9` 的 `LastArrival=16:36:50`/
+`LastRemoval=16:36:51` 只是 ABL fastboot 接口在 `fastboot boot` 后正常消失。本次
+`Kernel-PnP/Device Management` 仅 2 条 1010 意外删除、`Configuration`/`DeviceInstall` 均 0 事件、
+`Status=OK` 的 USB 设备中无 `xnuloader`/`VID_18D1&PID_D00D`。**没有任何新设备到达/枚举事件** →
+「D+ 已拉起、GET_DESCRIPTOR 超时、失败点在 EP0」退回未证实。
+
+**判读结论**：§6 步骤 2 第二次 **FAIL**；A-17 修复保留（对照主线的真实缺陷）但**不足以**解决枚举。
+下一步回到「主机侧是否检测到总线连接/D+ 上拉」：核对 `DCTL.RUN_STOP` 置位后是否真正 soft-connect
+（主线 `__dwc3_gadget_start` 的 `DCTL`/`DCFG`/`DALEPENA`/`DEPSTARTCFG` 与 `Connected` 事件）、
+eUSB2 repeater 的 D+ 上拉与 `RPTR_STATUS` 上机值、ABL 交出 PHY/repeater 时的状态保留，
+并在 Windows 开 `Kernel-PnP/Configuration` 与 USB 端口连接事件日志取证。**本轮未定位根因、未改任何代码/补丁**。
+
+**边界/恢复**：仅 RAM `fastboot boot`，零闪存写入；`timeout 5 fastboot reboot` 因无枚举设备未生效，
+需用户长按电源 10 s+ 手动重启回 Android。
 
 ## 7. 已知限制
 

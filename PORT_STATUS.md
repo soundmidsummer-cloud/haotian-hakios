@@ -220,3 +220,9 @@
 - **A-15 修复与回归（无真机写入）**：`DuetUsbHw.c` 增 `USB_OVERRIDE_MAX 32` + 编译期容量断言并放大缓冲；`OpenDuet.c` 的 `read_tree` 与 `usb_repeater_init` 循环上限同步；新增 `DUET_USB_HW_TEST` 守卫，使真实 `DuetUsbHw.c` 可被主机模型 include。`patches/opencore-0008-...patch` 同步（干净树顺序 `git apply --cached` 8 补丁 PASS，`apply-patches.sh --check` 88 补丁 PASS）。新增 `tools/duet_usb_hw_selftest.c` + `scripts/test-duet-usb-hw.sh` 与 `check.yml` 步骤：本机 wasm32+node 与 gadget 自测均 PASS，`--static` PASS，`OcDuetLib.build`（`-Werror`）本地产出 `OpenDuet.bin` 1,490,944 B / 0 warning；负例截回 16 u32 精确 FAIL 4 项，证明自测覆盖该缺陷。
 - **CI（HEAD `d34a06d`）**：`check` **`50244533314`** success（step 11 新增硬件层自测、shellcheck、OpenDuet `-Werror` 全过）；`kernel` **`50244533124`** success（artifact `17203576552`，8,483,973 B，manifest `4b325d73…`，`OpenDuet.bin` `77f424d0…` 1,490,944 B），本地 `--built work/tmp/h147/art` **PASS**。
 - **仍未完成**：`fastboot boot` / resident loader / `export-haotian-cache.sh` 未运行；USB 枚举、`fastboot devices` 出现 `xnuloader`、stage 1..7 判读、`cache_dump` 真机运行、缓存取回与 a12.8 镜像桌面回归均**未验收**。真机日志从 **H-148** 起记。
+
+## 2026-12-18 H-150 / A-18：A-17 修复后第二次真机 RAM 启动（枚举仍 FAIL）
+
+- **新产物与镜像**：`kernel` run `50255365680` success / artifact `17208908005`，`OpenDuet.bin 0f8136e0…`（A-17 connect 顺序修复，与 A-15 差 4,088 B）；CI pack `50258075522` success（provenance `17209545691`）；本机 `resident.img 0b89c0bc…` 解包实证携带该 OpenDuet；`verify`/`--pack`/`sha256sum -c` 全 PASS。
+- **真机（仅 RAM）**：`fastboot boot` OKAY 后 60 s `fastboot devices` 全空、`getvar board` 超时、设备管理器无枚举（用户确认），屏幕仍 `USB: STARTED` + `PLATFORM HAOTIAN`；§6 步骤 2 第二次 **FAIL**，**不记为 USB 枚举通过**。零 flash/erase/分区写入；`fastboot reboot` 无设备可用，需用户长按电源 10 s+ 手动恢复。
+- **证据更正**：H-149.1 把 `VID_0000&PID_0002(设备描述符请求失败)` 当作本次 EP0 超时的证据不成立（两条为 `CM_PROB_PHANTOM` 幻影设备，上次到达 2026-11 月）；本次 Windows 事件日志无新设备到达/枚举事件，「失败点在 EP0」退回未证实。A-17 修复保留但真机证明不足以解决枚举，下一步回到「主机侧是否检测到连接/D+ 上拉」。详见 `EVIDENCE_LEDGER.md` H-150 与 `docs/USB_DEVICE_STACK.md` §6.2/§6.3。
