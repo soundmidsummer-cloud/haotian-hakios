@@ -82,7 +82,8 @@
 | 真机只读取证（H-147） | **完成**：见 §2.1；确认全部硬件常量与 DTB 解析假设，发现并修复 override 容量缺陷 |
 | `scripts/apply-patches.sh --check` | PASS（80 kernel + 8 opencore，`opencore-0008` 在 0007 之后顺序应用且与工作树逐文件一致） |
 | QEMU 启动链（CI `kernel` 工作流） | `kernel` run `50244533124`（`d34a06d`）**success**：macOS 重建 `OpenDuet.bin` `77f424d0…`（1,490,944 B）+ QEMU 冒烟 + `--built` 门禁；artifact `17203576552`，本地 `--built work/tmp/h147/art` PASS（见 `EVIDENCE_LEDGER.md` A-15.2） |
-| **未做** | **未做 HakiOS 真机启动/USB 枚举**：`fastboot devices` 为空（设备处于 Android adb 模式），未运行 `fastboot boot`/resident loader/`export-haotian-cache.sh`，未取回任何缓存。H-147 仅覆盖只读取证，不构成 USB 枚举或缓存导出验收 |
+| **真机 RAM 启动（H-148，2026-12-18）** | **设备端 PASS / 主机枚举 FAIL**：`fastboot boot resident.img`（A-15 `OpenDuet.bin 77f424d0…`）后 loader 屏幕实拍显示 `USB: STARTED`，即 `HAKIOS_USB_DEVICE_GUID.start_ex` 成功、§4 stage 1..7 全过；但 `fastboot devices` 连续 60 s 为空，Windows PnP 无 `VID_18D1&PID_D00D`/`xnuloader` 接口。详见 `EVIDENCE_LEDGER.md` H-148 与下方 §6 注记 |
+| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148 仅一次 RAM 启动；真机后续日志自 **H-149** 起 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
 
@@ -90,7 +91,33 @@
    - 先确认既有能力不回归：能进桌面/触控/蓝牙行为同前（本轮未改内核/loader 代码，只改 OpenDuet + 新增协议发布）。
 2. 用 `export-haotian-cache.sh` 或 `--emit-run-files` 生成 `resident.img`：`fastboot boot resident.img` 后 `fastboot devices` 应出现设备（描述符 `xnuloader`）；若失败，拍下 loader 屏幕上的 `usb: start failed 800000000000010N`，按 §4 定位。
 3. 成功后 `fastboot getvar board`、`fastboot stage run.payload`、`fastboot oem run`、`fastboot getvar result`、`fastboot oem sound`、`fastboot get_staged cache.outbox` 走完整导出（`docs/A13_HAOTIAN_CACHE_EXPORT.md` §3）。
-4. 真机日志/视频从 **H-148** 起记入 `EVIDENCE_LEDGER.md`（H-147 已用于只读取证）；在此之前本链路仅算「已实现/已编译/主机自测通过 + DT 实证」。
+4. 真机日志/视频从 **H-148** 起记入 `EVIDENCE_LEDGER.md`（H-147 已用于只读取证）。
+
+### 6.1 H-148 实测（2026-12-18，首次上机）
+
+`fastboot boot work/tmp/h147/run/resident.img`（81,920 B，sha256 `df1e25c8…`，内核段解包实证携带 A-15 的
+`OpenDuet.bin 77f424d0…` 与 `usb=True` XNUP payload）：`Sending OKAY [0.004s]` / `Booting OKAY [0.159s]`，
+随后 60 s 内 `fastboot devices` 始终为空。用户提供的 loader 屏幕实拍
+（`work/tmp/h148/usb-started-poco-banner.jpg`，sha256 `77a777fe…`）显示：
+
+```
+XNULOADER V3  |  UEFI RECOVERY
+CURRENTEL=1 MIDR=514F0014 ... CNTFRQ=19200000
+DISPLAY 1440 X 3200 AT FC800000
+PLATFORM HAOTIAN
+USB: STARTED
+```
+
+- `USB: STARTED` = `src/usb.c:96`（`USB->start_ex(&set)` 成功）→ **§4 的 stage 1..7 全部通过**：
+  DTB 解析、SPMI v7 通道、PMIC eUSB2 repeater 的 12 对 override、M31 PHY、TCSR/GCC、DWC3 软复位、
+  EP0 命令、`RUN_STOP`/软连接。这是 A-14/A-15 USB 设备栈在真机上的首次实证，也反证 DTB/平台移植已生效。
+- 屏幕上的 `OPEN XNU BOOT ENVIRONMENT / POCO X5 PRO` 是 `src/console.c:40` `console_banner()` 的
+  **硬编码显示文案**（上游 POCO X5 Pro 5G 首次 bring-up 遗留），与设备树无关；平台实参由
+  `loader.c:100` 的 `PLAT->name` 给出，此处为 `HAOTIAN`。该文案应修，但不是 DTB 未移植的证据。
+- **未通过的是主机枚举**：无 `xnuloader`/`VID_18D1&PID_D00D` 设备，`getvar board` 一直 `< waiting for any
+  device >`。`DuetUsbGadget.c:765-777` 的 disconnect→200 ms→reconnect 已执行仍无效。下一步排查方向：
+  eUSB2 repeater 电源轨与 `RPTR_STATUS` 上机值（§7）、DWC3 连接/链路状态事件、主机侧重新插拔/驱动匹配。
+- 边界：仅 `adb reboot bootloader` + `fastboot boot`，零闪存写入；设备已自动回 Android。
 
 ## 7. 已知限制
 
