@@ -71,12 +71,46 @@ K90 的 `userland/var.skel.extra` 另外把四个目录声明为 `d 777 0 0 /pri
    与 K90 `var.skel.extra` 的四目录一致。
 4. **缓存文件来源（现状）**：本仓库**尚无真实** `*.harvest` / `*.air` / ir3 缓存文件（无 K90/haotian
    设备可取）。不传 `--shader-cache-dir` 时打包行为与之前完全一致（只是多了四个空目录）。
-   从 K90 真机 `adb pull /private/var/db/annibale-*`（或未来 haotian 可导出时）用
-   `collect-annibale-cache.sh` 放进 `work/haotian-shader-cache` 后，下一次打包自动进镜像。
+   导出用 `scripts/export-k90-cache.sh`（见 §3.1.1），再 `collect-annibale-cache.sh` 放进
+   `work/haotian-shader-cache`，下一次打包自动进镜像。
    `.harvest` 是输入侧记录，prewarm 重建仍要一次 ir3 编译（已在后台 QoS，见 3.2）；`ir3cache`
    是编译产物，两者都带上收益最大。
    跨设备复用（K90 的 harvest 喂给 haotian 同一版 AnnibaleMetal + 同一 iOS 26 系统）**未真机验证**；
    格式按 `struct rwa_render_shape` 大小自我版本化，不匹配会截断重收（`prewarm.inc` 注释）。
+
+#### 3.1.1 从 K90 导出（`scripts/export-k90-cache.sh`）
+
+K90 的 HakiOS **没有 adbd**（`hackios-xnu-userland` 只带 `annsh`，主机经 fastboot loader 的
+`oem sh`/`oem push` 通道操作）；K90 的 `/private/var` 是 `darwin_var` 上的持久 APFS 卷。
+因此导出有两条路：
+
+```bash
+# 1) K90 的 k90auto 通道（真实 K90 HakiOS 用这条）：REPO 是 hackios-redmi-k90-annibale 的本地克隆，
+#    ROUND_DIR 是 run-auto.py 的轮次目录（或 "-" 表示已留机/直接启动、没有 run-auto 的 HakiOS）。
+scripts/export-k90-cache.sh --k90auto <K90_REPO> --round <ROUND_DIR> --out work/tmp/k90-cache-export
+
+# 2) 设备有可读的 adb shell（Android root 挂到该卷、或带 adbd 的构建）时：
+scripts/export-k90-cache.sh --adb [SERIAL] --out work/tmp/k90-cache-export
+
+# 归一化并放入默认打包目录：
+scripts/collect-annibale-cache.sh --from work/tmp/k90-cache-export --out work/haotian-shader-cache
+```
+
+- `--k90auto` 用 K90 仓库的 `tools/k90auto/rsh.py`（`ls <dir>`，按 `annsh` 的
+  `d/f/l <size> <name>` 行解析，跳过 `.`/`..` 与符号链接）与 `tools/k90auto/fetch.py`
+  （`outbox` 或 `annsh cat` 分块，逐文件校验）递归取四个目录；单文件失败即非零退出。
+  前提是设备处于 K90 的测试环境（带 `annsh` 的 HakiOS 在跑，或 loader 可 `oem sh`），
+  具体见 K90 仓库 `tools/k90auto/README.md`（`fetch.py`/`rsh.py`/`push-tree.py` 章节）。
+- `--adb` 先确认设备、打印 `ro.product.model`/`ro.product.device`，检查
+  `/private/var/db/annibale-*` 是否存在；有 `tar` 用 `adb exec-out tar` 一次取回，否则逐目录
+  `adb pull`。看不到目录时直接报错并提示改用 `--k90auto`（不会盲拉）。
+- 输出目录与设备布局一致（`annibale-pipeharvest/…` 等），可直接交给
+  `collect-annibale-cache.sh --from`。
+- **现状**：当前环境 `adb devices`/`fastboot devices` 均为空，且 K90 仓库/Release、GitHub 代码搜索、
+  网页搜索均无公开的 K90 缓存样本；`export-k90-cache.sh` 的两条传输路径仅用 mock K90 仓库
+  （假的 `rsh.py`/`fetch.py`）与 mock `adb` 做了端到端演练（导出 5 个文件 → collect 5 文件/327 B →
+  `--shader-cache-dir` 打进镜像 `shader-cache: 5 files, 327 bytes staged`、`var.skel 7462 bytes, 121 lines`），
+  **未对真实 K90 运行**。
 
 ### 3.2 开机温控宽限 + 编译线程后台 QoS
 
@@ -152,8 +186,9 @@ K90 的 `userland/var.skel.extra` 另外把四个目录声明为 `d 777 0 0 /pri
 ## 5. 下一次上机（a12.8 版）
 
 1. 等新 `kernel`/`annibale-metal`/`gpu2-metal` CI 产物（含 kernel-0081、后台 QoS 的 `AnnibaleMetal.bundle`）。
-2. （可选，有缓存文件时）`bash scripts/collect-annibale-cache.sh --from <pulled /private/var/db>`；
-   无缓存时省略 `--shader-cache-dir`（或空目录会报错——不要传空目录）。
+2. 导出/收集缓存（有 K90 时）：`bash scripts/export-k90-cache.sh --k90auto <K90_REPO> --round <ROUND>`
+   → `bash scripts/collect-annibale-cache.sh --from work/tmp/k90-cache-export --out work/haotian-shader-cache`；
+   没有 K90 时直接跳过此步（或省略 `--shader-cache-dir`；空目录会报错——不要传空目录）。
 3. 打包（仅 RAM 启动）：
    ```bash
    bash scripts/pack-darwin26-boot.sh --no-sync \
@@ -171,8 +206,10 @@ K90 的 `userland/var.skel.extra` 另外把四个目录声明为 `d 777 0 0 /pri
 
 ## 6. 边界与未完成
 
-- **无真实缓存文件**：仓库没有 `*.harvest` / `*.air` / ir3 缓存样本；`--shader-cache-dir` 的端到端
-  只用合成夹具（magic/路径/上限/记录/门禁）验证过。"K90 的 harvest 在 haotian 上跨设备复用"未真机验证。
+- **无真实缓存文件**：仓库没有 `*.harvest` / `*.air` / ir3 缓存样本；`export-k90-cache.sh` 只用
+  mock K90 仓库 / mock adb 做了端到端演练，未对真实 K90 运行（当前无任何 adb/fastboot 设备连接）；
+  `--shader-cache-dir` 的端到端只用合成夹具（magic/路径/上限/记录/门禁）验证过。
+  "K90 的 harvest 在 haotian 上跨设备复用"未真机验证。
 - **温控宽限**只在开机窗口（默认 180 s，可 `th_boot_grace=0` 关）放宽 trip/clear，`critical` 不变；
   窗口后恢复 `th_trip/th_clear/th_critical`；未改 scmi_gov 稳态算法。
 - **后台 QoS** 只改 prewarm 线程与 ir3 compile-queue 线程；真实 SpringBoard draw 的 QoS 不动。

@@ -74,6 +74,7 @@ need_file "$ROOT/board.dts"; need_file "$ROOT/soc.dtsi"; need_file "$ROOT/upstre
 for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci-and-pack.sh \
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
          scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
+         scripts/export-k90-cache.sh \
          tools/mkxpc.c tools/haptic_check.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
@@ -236,6 +237,10 @@ has "$PK" 'diag=1 diag_sec=300 diag_period_ms=5000' 'pack script --diag emits th
 has "$PK" 'tl_console=1' 'pack script --diag enables tl_console lines (a12.8)'
 has "$ROOT/scripts/pack_record.py" 'shader_cache' 'pack_record.py records/verifies the shader cache (a12.8)'
 has "$ROOT/scripts/collect-annibale-cache.sh" 'ANNHARV' 'collect-annibale-cache.sh validates harvest magic (a12.8)'
+has "$ROOT/scripts/export-k90-cache.sh" '--k90auto' 'export-k90-cache.sh supports the K90 k90auto harness (a12.8)'
+has "$ROOT/scripts/export-k90-cache.sh" 'rsh.py' 'export-k90-cache.sh enumerates caches with K90 rsh.py'
+has "$ROOT/scripts/export-k90-cache.sh" 'fetch.py' 'export-k90-cache.sh fetches cache files with K90 fetch.py'
+has "$ROOT/scripts/export-k90-cache.sh" '--adb' 'export-k90-cache.sh supports an adb-readable device'
 has "$ROOT/scripts/build-annibale-metal.sh" 'patches/annibale' 'build-annibale-metal.sh applies patches/annibale (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" 'QOS_CLASS_BACKGROUND' 'build-annibale-metal.sh verifies the background-QoS patches (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" '"-Dgallium-drivers=softpipe,freedreno"' 'build-annibale-metal.sh quotes the comma array element (shellcheck SC2054)'

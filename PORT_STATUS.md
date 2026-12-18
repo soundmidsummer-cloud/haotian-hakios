@@ -194,3 +194,5 @@
 - **仍无真机**：无 H-147；真实缓存文件待从 K90/haotian 采集；a12.8 镜像上机判读按 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §5 执行。
 
 - **A-13 补充（`6835d6e`）**：`pack-darwin26-macos` `50220196971` **success**（provenance `17193043368`：`boot.img` 20,029,440 B sha256 `587ae590…`，kernel `3af7b5da…`，4 固件哈希一致，`--metal 1` 默认路径，`diag=0`/`shader_cache_dir=""`）；`check` `50220197056` success；`kernel` `50220197159` success。说明默认打包路径在 macOS 上真实通过且新 kernel 产物（含 0081）可直接打包；`--diag`/`--shader-cache-dir` 的 macOS 真机打包仍需按 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §5 执行（本轮只做了本地夹具验证）。仍无真机、无 H-147。
+
+- **A-13.7 K90 缓存导出工具（无设备）**：`adb devices`/`fastboot devices` 为空，K90 仓库/Release/公开搜索无缓存样本，故真实导出未执行。新增 `scripts/export-k90-cache.sh`（`--k90auto REPO --round ROUND_DIR` 走 K90 `rsh.py ls` + `fetch.py`；`--adb [SERIAL]` 走可读 adb shell）。mock 演练：mock K90 树 5 文件/327 B → export → collect → 打进镜像（`shader-cache: 5 files, 327 bytes staged`、`var.skel 7462 bytes, 121 lines`）；`--adb` 无设备退出 1。待连接 K90 后按 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §3.1.1 执行真实导出 → collect → 用 `--shader-cache-dir` 打包 → haotian RAM 启动验证（§5，仍无 H-147）。
