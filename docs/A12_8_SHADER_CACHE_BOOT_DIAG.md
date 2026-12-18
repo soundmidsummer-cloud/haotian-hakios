@@ -216,3 +216,14 @@ scripts/collect-annibale-cache.sh --from work/tmp/k90-cache-export --out work/ha
 - **diag** 依赖 `thermal != 0`（默认 `thermal=2`；`hakios_thermal_init` 在 `mode==0` 提前返回，
   diag 线程在其之前创建所以也支持 `thermal=0`，但此时 `temp=na`）。`--diag` 默认 keep=1 不显示 UI。
 - **未上机**；无 `H-147`；不改任何 flash 写入/分区路径，不触碰 EFS/NV/IMEI/校准。
+
+
+## 7. 续作 A-13.8（无 K90）：haotian 自举导出缓存（cache_dump → /dev/hakios-out → oem sound）
+
+> 完整说明见 [`docs/A13_HAOTIAN_CACHE_EXPORT.md`](A13_HAOTIAN_CACHE_EXPORT.md)。要点：
+> - K90 仓库不含缓存文件，缓存由设备运行期产生且靠 K90 持久 `/private/var`（`darwin_var`）留存；haotian 的 `/private/var` 是 RAM fs。无 K90 设备时改为**haotian 自己跑一次 `--metal 2` 后导出**：
+>   `tools/cache_dump.c`（/etc/rc 后台）→ `/dev/hakios-out`（`out_mb=N`，写 `loader_sound`）→ loader 收尾 `oem sound`/`get_staged` → `scripts/cache_archive.py unpack` → `collect-annibale-cache.sh` → 下次 `--shader-cache-dir` 回填镜像。
+> - `pack-darwin26-boot.sh` 新增 `--cache-export SECS`、`--outbox-mb MB`、`--emit-run-files DIR`、`--run-secs N`（写 `resident.img` + `run.payload`）；`scripts/export-haotian-cache.sh` 编排整条链路。
+> - **已实现并验证**：`cache_dump` macOS CI 编译（artifact `17197253809`，`5dc7537d…`，53,824 B）、`--built`、`--pack`、mock/夹具端到端（5 文件/253 B）与 CI `kernel` `50230612340` / `pack-darwin26-macos` `50231711937` success。
+> - **仍阻塞**：驻留 loader 在 USB 上应答 fastboot 需要带 USB 的 UEFI；当前 OpenDuet（`4a434f86`）没有 USB 栈（H-48/H-62/H-64、D-02），故真机取回步骤未打通。两条路径见新文档 §4（A：K90 体系带 USB DXE 的 UEFI；B：经明确授权的持久 var/分区写）。未上机、无 H-147。
+> - **注意**：`annibale-*` 缓存只属于 `--metal 2`（AnnibaleMetal + libannibaleair）；视频里的 `--metal 1`（HakiosMetal/gpu2）不使用这些缓存。

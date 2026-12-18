@@ -198,3 +198,14 @@
 - 验证：`apply-patches --check` 87 补丁 PASS；`--static` PASS；本地夹具打包（3 文件 126 B、var.skel 7099 B/119 行、boot-args 含 diag 串）`pack_record verify` + `--pack` PASS；CI：`check` `50218839009` success，`kernel` `50218838966` success（artifact `17191658702`，manifest `f6c02ea4…`，80 kernel + 7 opencore，`--built art7` PASS），`annibale-metal` `50218839072` success（artifact `17192457215`，`AnnibaleMetal` `75b833f3…` 含 `annibale-pipeharvest`）；`pack-darwin26-macos` `50218838989` 因默认 kernel_run_id 指向旧产物在新门禁失败（已更新默认至 `50218838966`）。**无真实缓存样本、无真机、无 H-147。**
 
 - 2026-12-18 K90 缓存导出准备：K90 HakiOS 无 adbd，只能走 K90 `k90auto` 的 `rsh.py`/`fetch.py`（fastboot `oem sh` + annsh），或 `--adb`（仅当设备 shell 可读 `/private/var/db/annibale-*`）。K90 repo/release/GitHub code search/web 均无公开缓存样本。新增 `scripts/export-k90-cache.sh`，用 mock K90 仓库与 mock adb 端到端演练导出 5 文件 → collect → 打进 haotian 镜像（`var.skel 7462 B/121 行`）；当前无任何连接设备（adb/fastboot 空），真实导出与 haotian 上机验证被设备阻塞，未新增 H-*。
+
+
+---
+
+## 2026-12-18 A-13.8（无 K90）：haotian 自举缓存 outbox 导出链路
+
+- K90 仓库核对：`hackios-xnu-kernel@c8102945`（`k90-port` 头）与 `hackios-xnu-userland@3b33f37` 之后仅 2 个 media 提交；K90 repo/Release 无缓存样本；K90 缓存跨开机靠 `/private/var` 挂在持久 `darwin_var` APFS（`init_mount.inc` `/dev/disk1s2` + `annibale_ufs.c` 原生写），并经自带 USB 的 UEFI/loader `oem recording`/`get_staged` 取回。
+- haotian 现状：`/private/var` 每次为 RAM fs；UFS 只读（D-13/D-20）；OpenDuet 无 USB（H-48/H-62/H-64、D-02）；但内核已有 `/dev/hakios-out`（`out_mb=N` → `loader_sound`）与 loader `oem sound`/`get_staged`/resident-run 协议（`arch/arm64/boot/src/{commands.c,run.c,othercore_start.c}`）。
+- 移植实现：`tools/cache_dump.c`（libmini 静态 arm64；等待 SECS → 遍历四目录 → `HTCACHE1` 流 → `/dev/hakios-out`；`main(argc, argv, envp)` 匹配 libmini）；`scripts/cache_archive.py`（verify/unpack/selftest 22/22）；`scripts/pack-darwin26-boot.sh`（`--cache-export/--outbox-mb/--emit-run-files/--run-secs`；`/etc/rc` 首行 `/hakios/bin/cache_dump SECS &`；`out_mb=`；`resident.img` loader+usb=1；`run.payload` + `loader_return_after=N`）；`scripts/export-haotian-cache.sh`（`boot resident.img`→`getvar board`→`stage run.payload`→`oem run`→`getvar result`→`oem sound`→`get_staged`→`oem log`→`reboot`→unpack→collect）；CI 编 `cache_dump`、selftest、static/`--built` 断言、pack workflow 默认 run。
+- 验证：CI `kernel` 首跑 `50229892695` 失败于 `cache_dump.c:247` `conflicting types for 'main'`，修正 `18e0af5` 后 `50230612340` success（artifact `17197253809`，`cache_dump` `5dc7537d…` 53,824 B，manifest `2a397ec2…`，kernel `65f1e9d0…`，`--built art8` PASS）；`check` `50231712027` success；`pack-darwin26-macos` `50231711937` success（`boot.img` 20,037,632 B `57fc8a83…`）；本地 mock/真实 artifact 端到端 5 文件/253 B → 回填 `--pack` PASS。
+- 未做：真机（无设备，无 H-147）；`cache_dump` 真机运行；OpenDuet 下取回不可用（需路径 A 带 USB DXE 的 UEFI，或路径 B 经授权的持久 var/自有分区写）；缓存仅对 `--metal 2`（AnnibaleMetal）有效，`--metal 1`（HakiosMetal/gpu2）不适用。

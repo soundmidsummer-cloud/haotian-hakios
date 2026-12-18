@@ -144,3 +144,16 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 
 ### D-24 证据编号 A-13（a12.8），避免与 A-12.8 verifier 冲突
 - **决策**：任务称 a12.8；因 `EVIDENCE_LEDGER.md` 的 `A-12.8` 已是 A-12 独立复核行，本轮工程证据编为 **A-13.1–A-13.6**，文档标题同时保留 a12.8。仍遵守 H-* 只记真机：本轮无 H-147。
+
+
+## 2026-12-18 A-13.8 新增决策
+
+### D-25 haotian 出站复用 `/dev/hakios-out` + loader `oem sound`，不新增内核 sysctl，不改闪存只读策略
+- **背景**：K90 的缓存跨开机靠持久 `/private/var`（`darwin_var` APFS）+ 自带 USB 的 loader；haotian 的 `/private/var` 是 RAM fs，UFS 只读（D-13/D-20），OpenDuet 无 USB（H-48/H-62/H-64、D-02）。按 K90 仓库把 outbox 机制移植到 haotian 时，**不新增 `kern.annibale.outbox` 之类内核驱动**，直接复用上游已有 `/dev/hakios-out`（boot-arg `out_mb=N`，写 `loader_sound`，上限 256 MB，与 `rec_sound` 互斥）。
+- **决策**：
+  1. 新增 freestanding libmini 工具 `tools/cache_dump.c`（CI 编入 `darwin26-arm64e/cache_dump`，53,824 B），等待 `SECS` 后把 `/private/var/db/annibale-{pipeharvest,aircache,ir3cache,nircache}` 以 `HTCACHE1` 自描述流（`{u16 path_len; u32 data_len; path; data}` + 0/0 终止符，设备前缀 `RWOUT001`）写入 `/dev/hakios-out`。
+  2. `pack-darwin26-boot.sh` 增 `--cache-export SECS`（`/etc/rc` 首行 `/hakios/bin/cache_dump SECS &`，与 `--rc-cmd` 互斥；cmdline 追加 `out_mb=N`，1..256 MB）、`--emit-run-files DIR` + `--run-secs N`（`resident.img`=loader+`usb=1`；`run.payload`=kernel+ramdisk(+identity)+cmdline+`loader_return_after=N`）。`pack_args` 记录 `cache_export_secs`/`outbox_mb`/`run_secs`。
+  3. `scripts/export-haotian-cache.sh` 按 OpenCore `run_resident` 的顺序编排：`boot resident.img` → 等 `getvar board` → `stage run.payload` → `oem run` → 轮询 `getvar result` → `oem sound` → `get_staged cache.outbox` → `oem log`/`get_staged run.log` → `reboot`；`cache_archive.py` 严格解包（路径不得越界/重复/截断）→ `collect-annibale-cache.sh`。
+  4. **边界不变**：不启用 `ufs_write=1`/`var_store`/`var_apfs`，不改 `board.dts storage { }`，不写任何分区；缓存回填仍走 a12.8 的 `--shader-cache-dir` → `var.skel f` 行（RAM `/private/var`）。
+  5. **已知阻塞与后续**：取回步骤需要带 USB 的 UEFI/loader；当前 OpenDuet 无 USB，故本轮只验证编译/门禁/夹具/mock，**真机取回未打通、无 H-147**。路径 A：按 D-02 本地评估 K90 体系带 USB DXE 的 UEFI（Mu-Silicium/原厂 DXE）；路径 B：经用户明确授权且拿到分区表后开放 haotian 自有数据分区写（上游 `ufs_write` + `storage { }`）。两条路都不得擅自启用。
+  6. 这些缓存只对 `--metal 2`（AnnibaleMetal + libannibaleair）有效；`--metal 1`（HakiosMetal/gpu2）不产生也不读取 `annibale-*` 目录。

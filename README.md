@@ -82,13 +82,15 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
 | [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-146 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
-| [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-14）与已证伪/中止方案记录 |
+| [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-25）与已证伪/中止方案记录 |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |
 | [`patches/`](patches/) | 针对锁定上游的最小顺序补丁栈（`kernel-0001..0004, 0006..0081`、`opencore-0001..0007`；`0071` 重号已改为 `0072`；`0073` 触觉/音频打开日志、`0074` CS40L26 tap 诊断、`0075` Actuator/Speaker 设备重试、`0076` 触觉驱动错误可见性/阈值日志、`0077..0080` GPU/触控/SCMI governor/AnnibaleMetal init、`0081` 开机温控宽限 + 5 分钟 diag 采样 + Annibale 缓存目录）；out-of-series：`patches/gpu2/`（gpu2/0003,0004）与 `patches/annibale/`（prewarm/ir3 编译线程后台 QoS，见 `patches/annibale/README.md`） |
 | [`tools/pac_check.c`](tools/pac_check.c) / [`tools/gpu_check.c`](tools/gpu_check.c) / [`tools/gpu_render.c`](tools/gpu_render.c) / [`tools/mkxpc.c`](tools/mkxpc.c) | 独立 `CPU_SUBTYPE_ARM64E` 硬件 PAC、Adreno 830 `HakiosGPU` 与原生 `1440×3200` OLED 硬件渲染 / GMU DCVS / HWSCHED RB0+RB1 抢占实测程序，及 Darwin 26 PID 1 `mkxpc` 辅助器 |
+| [`tools/cache_dump.c`](tools/cache_dump.c) / [`scripts/cache_archive.py`](scripts/cache_archive.py) | A-13.8 无 K90 缓存自举：libmini 静态 arm64 把 `/private/var/db/annibale-*` 以 `HTCACHE1` 流写 `/dev/hakios-out`；归档严格校验/解包/selftest（[`docs/A13_HAOTIAN_CACHE_EXPORT.md`](docs/A13_HAOTIAN_CACHE_EXPORT.md)） |
 | [`scripts/fetch-ci-and-pack.sh`](scripts/fetch-ci-and-pack.sh) | 笔记本一键拉取 macOS CI 产物、严格校验 `SHA256SUMS` 并打包 `OpenLaunchd` `boot.img` |
 | [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh) | Phase 8 Darwin 26 (`23G90`) `sda35` 打包脚本（H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线与 `--metal 0/1/2`） |
 | [`scripts/boot-now.sh`](scripts/boot-now.sh) | 纯 RAM `fastboot boot` 倒计时上机脚本（零闪存写入） |
+| [`scripts/export-haotian-cache.sh`](scripts/export-haotian-cache.sh) | A-13.8 无 K90 缓存导出：打包导出启动（`--cache-export`/`--emit-run-files`）→ resident loader（`boot/stage/oem run/oem sound/get_staged`）→ unpack → `collect-annibale-cache.sh`；取回步骤需带 USB 的 UEFI（当前 OpenDuet 无 USB） |
 | [`scripts/capture-device.sh`](scripts/capture-device.sh) | 从手机只读重采全部硬件与设备树证据 |
 
 ## 快速上机（CI 构建 + 笔记本 `fastboot boot`）
