@@ -1,6 +1,6 @@
 # OpenDuet USB 设备栈（A-14 / `opencore-0008`）
 
-> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次、H-150 第二次（A-17 修复后）真机 RAM 启动，两次主机枚举均 FAIL；H-149 的 PnP 证据经 H-150.4 更正（幻影设备）；H-151 主机侧对照主线定位并修复 `CSftRst` 未清 `RUN_STOP` 导致的 soft-connect 边沿缺失（A-19，仅主机/CI 验证）；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-152 起）。**
+> 状态：**已实现、已编译、主机自测与 CI 通过；H-147 真机只读取证修正 `qcom,param-override-seq` 容量；H-148 首次、H-150 第二次（A-17 修复后）、H-152 第三次（A-19 修复后）真机 RAM 启动，三次主机枚举均 FAIL（屏幕 `USB: STARTED` 但主机侧零新设备到达事件）；H-149 的 PnP 证据经 H-150.4 更正（幻影设备）；H-151 主机侧对照主线定位并修复 `CSftRst` 未清 `RUN_STOP` 导致的 soft-connect 边沿缺失（A-19），H-152 真机证明该修复仍不足以解决枚举；USB 枚举与缓存取回仍未验收（下一条真机证据从 H-153 起）。**
 > 背景：A-13.8 的 haotian 缓存取回卡在「OpenDuet 没有 USB 栈」（H-48/H-62/H-64、D-02）；用户明确要求「把 USB 修复了」，
 > 本轮按主线 Linux 驱动与 K90 裸机 SPMI 先例，在 `upstream/bootloader/Platform/OpenDuet` 实现了 USB2 设备模式全链路，
 > 替代 D-02 的「停研」决定（见 `DECISIONS.md` D-26）。
@@ -86,7 +86,8 @@
 | **A-17 / H-149（2026-12-18，已更正）** | 主机侧 Windows PnP：`fastboot boot` 后 1 s `VID_18D1&PID_D00D` 被意外删除；定位并修复 `usb_dwc3_run()` 在 EP0 setup TRB 之后清 `RUN_STOP` 的缺陷（见 §6.2）。**更正（H-150.4）**：当时把 `VID_0000&PID_0002(设备描述符请求失败)` 当作「本次 D+ 拉起 + GET_DESCRIPTOR 超时」的证据不成立——两条均为 `CM_PROB_PHANTOM` 幻影设备，上次到达为 2026-11 月；本次事件日志无任何新设备到达/枚举事件，「失败点收敛到 EP0」退回未证实 |
 | **真机 RAM 启动（H-150，2026-12-18）** | **§6 步骤 2 再次 FAIL（主机枚举）**：A-17 修复后的 `OpenDuet.bin 0f8136e0…` 经新 kernel artifact `17208908005` 重打成 `resident.img 0b89c0bc…`（解包实证见 §6.3）后 `fastboot boot`，60 s `fastboot devices` 全空、`getvar board` 超时、设备管理器无枚举；用户实拍仍为 `USB: STARTED` + `PLATFORM HAOTIAN`（无 `usb: start failed`）。**不记为 USB 通过**，A-17 修复不足以解决枚举 |
 | **A-19 / H-151（2026-12-18，未上机）** | 对照主线定位 `CSftRst` 未清 `RUN_STOP` + A-17 移除 EP0 后 stop → `RUN_STOP` 全程为 1、无 0→1 soft-connect 边沿，可解释 H-150 的零主机连接事件；修复 connect 路径并加 2 组负例精确 FAIL（见 §6.4），`--static`/双自测/编译全 PASS |
-| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148/H-150 共两次 RAM 启动均枚举 FAIL；真机后续日志自 **H-152** 起 |
+| **真机 RAM 启动（H-152，2026-12-18）** | **§6 步骤 2 第三次 FAIL（主机枚举）**：A-19 修复后的 `OpenDuet.bin 8f26101e…` 经新 kernel artifact `17212418344` 重打成 `resident.img 9cf8e2b5…`（解包实证见 §6.5）后 `fastboot boot`，60 s `fastboot devices` 全空、`getvar board` 超时；Windows PnP 基线后仅 2 条 ABL 接口意外删除（1010）、`Configuration` 0 事件、**无本次新设备到达事件**；用户实拍仍 `USB: STARTED` / `XNULOADER V3 | UEFI RECOVERY` / `PLATFORM HAOTIAN`。**不记为 USB 通过**，A-19 修复仍不足以解决枚举，未改任何代码/补丁 |
+| **未做** | **USB 枚举/主机取回仍未验收**：`stage`/`oem run`/`oem sound`/`get_staged`、`export-haotian-cache.sh`、`cache_dump` 真机运行、真实缓存取回、`--metal 2` 真机均未做。H-147 仅只读取证，H-148/H-150/H-152 共三次 RAM 启动均枚举 FAIL；真机后续日志自 **H-153** 起 |
 
 ## 6. 下一次真机验证（仅 RAM，零闪存写入）
 
@@ -202,6 +203,40 @@ H-150 把判据回退到「主机侧是否检测到总线连接/D+ 上拉」后�
 下一次需新 kernel artifact → 重打 `resident.img` → 按 B.2 上机；判读 `fastboot devices` 是否出现 `xnuloader`
 、Windows 是否出现**本次新设备到达事件**（禁用幻影设备当证据）；仍无到达事件则查 `DCTL`/`DSTS` 实机值与
 eUSB2 repeater 的 `RPTR_STATUS`/D+ 上拉。
+
+### 6.5 H-152 实测（2026-12-18，A-19 修复后第三次真机 RAM 启动）
+
+新 `kernel` run `50265933096` / artifact `17212418344` 给出 `OpenDuet.bin 8f26101e…`
+（与上一轮上机的 A-17 `0f8136e0…` 差 4,012 B，即 A-19 修复）。CI pack `50267605069` success。
+本机重打 `resident.img 9cf8e2b5…`（81,920 B）：v4 `kernel_size=71,503`，gzip 解压 1,583,712 B =
+`configure(OpenDuet.bin)` 1,490,944 B + `usb=True` XNUP payload 92,768 B，配置块仅 19 字节差异、
+后缀逐字节等于重建值，**实证携带 A-19 修复后的 OpenDuet 且不同于 H-150 的镜像**；
+本机 `boot.img d2977845…` 的 `verify`/`--pack`/`sha256sum -c` 全 PASS。
+
+`adb reboot bootloader` → 6 s 后 `fastboot boot`：`Sending OKAY [0.004s]` / `Booting OKAY [0.156s]`
+（09:37:15Z）；**60 s 轮询 `fastboot devices` 全空**、`getvar board` 超时、`adb devices` 空。
+用户屏幕实拍（`work/tmp/a20/device/usb-started-no-enum.jpg`，sha256 `b88b85bf…`，143,984 B）仍显示
+`USB: STARTED` / `XNULOADER V3 | UEFI RECOVERY` / `PLATFORM HAOTIAN` / `POCO X5 PRO` / `WATCHDOG: ... SINCE_PET=1221`，
+无 `usb: start failed 800000000000010N`。**`XNULOADER V3 | UEFI RECOVERY` 只是 loader 的标语文本，
+不是设备管理器里的 `xnuloader` USB 设备**（H-148.7 的口径不变）。
+
+**主机侧判读点（H-150.4 方法复用）**：上机前基线 17:29:53 local，`Kernel-PnP/Device Management`
+与 `Configuration` 近 5 分钟均 0 事件；基线后 `Device Management` 仅 2 条 1010 意外删除
+（`17:37:08 VID_18D1&PID_4E11` ADB 接口、`17:37:16 VID_18D1&PID_D00D` ABL fastboot 接口），
+`Configuration` 0 事件；`VID_0000&PID_0002` 两条幻影设备 `LastArrivalDate` 仍为 2026/11/19 与
+2026/11/18（未变），`VID_18D1&PID_D00D\...&9` 的 `LastArrival=17:37:15`/`LastRemoval=17:37:16`
+恰为 `fastboot boot` 瞬间 ABL 接口消失。`Status=OK` 的 USB 设备中无 `xnuloader`。
+**仍无任何本次新设备到达/枚举事件** → A-19 找回的 0→1 soft-connect 边沿**未**换来主机可见的连接。
+
+**判读结论**：§6 步骤 2 第三次 **FAIL**；A-19 修复保留（对照主线的真实缺陷）但真机证明
+**仍不足以**解决枚举。三次不同 `OpenDuet.bin` 下均「屏幕 `USB: STARTED` + 主机零到达事件」，
+把疑点从 gadget 层顺序缺陷推向**设备侧连接态本身**，但 `RUN_STOP` 之后的 `DCTL`/`DSTS` 实机值、
+eUSB2 repeater `RPTR_STATUS` 与 D+ 上拉、ABL 交出 PHY/repeater 时的状态保留均无实机取值，
+**本轮不新增收敛型结论、未改任何代码/补丁**。下一步应取得这些实机值（例如 OpenDuet 屏幕可见的
+诊断打印，不写闪存）或更底层的 USB 端口连接事件，再动代码。
+
+**边界/恢复**：仅 RAM `fastboot boot`，零闪存写入；`timeout 5 fastboot reboot` 因无枚举设备未生效，
+需用户长按电源 10 s+ 手动重启回 Android。
 
 ## 7. 已知限制
 

@@ -233,3 +233,10 @@
 - **修复**（`opencore-0008`）：CSftRst 同写清 `RUN_STOP`/`ULSTCHNGREQ`、1.90a+ 轮询 20 ms×10；`run()` 清 `KEEP_CONNECT`。H-149 修复保留。
 - **验证**：双 wasm 自测 PASS、2 组负例精确 FAIL、`--static`（新增 5 断言）/`apply-patches --check` 88/`numbering` 88/`pack_record selftest` 30/30/`OcDuetLib.build` 1,490,944 B·0 warning 全 PASS。
 - **边界**：未上机/未重启/未 flash，不记为枚举验收。下一步：新 kernel artifact → 重打 `resident.img` → 按 B.2 上机，判读 `fastboot devices` 的 `xnuloader` 与 Windows **本次新设备到达事件**。详见 `EVIDENCE_LEDGER.md` H-151、`docs/USB_DEVICE_STACK.md` §6.4。
+
+## 2026-12-18 H-152 / A-20：A-19 修复后第三次真机 RAM 启动（枚举仍 FAIL）
+
+- **新产物与镜像**：`kernel` run `50265933096` success / artifact `17212418344`，`OpenDuet.bin 8f26101e…`（A-19 修复版，与上一轮上机的 A-17 `0f8136e0…` 差 4,012 B）；CI pack `50267605069` success；本机 `resident.img 9cf8e2b5…` 解包实证携带该 OpenDuet 且不同于 H-150 镜像；`verify`/`--pack`/`sha256sum -c` 全 PASS。
+- **真机（仅 RAM）**：`fastboot boot` OKAY 后 60 s `fastboot devices` 全空、`getvar board` 超时、用户截图仍 `USB: STARTED` / `XNULOADER V3 | UEFI RECOVERY` / `PLATFORM HAOTIAN`；§6 步骤 2 第三次 **FAIL**，**不记为 USB 枚举通过**。零 flash/erase/分区写入；`fastboot reboot` 无设备可用，需用户长按电源 10 s+ 手动恢复。
+- **主机侧判读**：Windows PnP 基线（17:29:53）后仅 2 条 ABL 接口意外删除（1010），`Configuration` 0 事件、幻影设备 `LastArrival` 仍为 2026-11 月，`Status=OK` 的 USB 设备中无 `xnuloader` —— **无任何本次新设备到达/枚举事件**，与 H-150.4 一致。A-19 找回 0→1 soft-connect 边沿的真实缺陷修复**仍不足以**解决枚举；「`XNULOADER V3 | UEFI RECOVERY` 是屏幕标语、非设备管理器里的 xnuloader 设备」。
+- **边界**：本轮未定位新根因、未改任何代码/补丁。三次真机均「屏幕 `USB: STARTED` + 主机零到达事件」，下一步需取得 `DCTL`/`DSTS`、eUSB2 repeater `RPTR_STATUS`/D+ 上拉、ABL 交出 PHY 状态等实机值再动代码。详见 `EVIDENCE_LEDGER.md` H-152 与 `docs/USB_DEVICE_STACK.md` §6.5。
