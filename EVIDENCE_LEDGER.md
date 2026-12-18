@@ -218,3 +218,18 @@
 | A-13.8.4 | **未做/阻塞（明确）**：**无真机**（`adb`/`fastboot` 空，未占用 H-147）；`cache_dump` 未在真机运行；真实 haotian 缓存未采集；**主机取回在 OpenDuet 下无法完成**（`upstream/bootloader@4a434f86` 无 USB 栈；H-48/H-62/H-64、D-02），需路径 A（带 USB DXE 的 UEFI，如 D-02 的本地 Mu-Silicium/原厂 DXE）或路径 B（经明确授权的持久 var/自有分区写，上游 `ufs_write=1`+`board.dts storage{}`，当前未启用且缺分区表数据）；`--metal 2` 真机未测；注意 `annibale-*` 缓存仅适用于 `--metal 2`（AnnibaleMetal），`--metal 1` HakiosMetal/gpu2 不产生/不读取这些目录 | `docs/A13_HAOTIAN_CACHE_EXPORT.md` §4/§6 |
 
 > A-13.8 收尾（文档提交 `10a5a33`）：`check` run **`50232212888`** success；README 路径触发的 `kernel` run **`50232212806`**（`10a5a33`，2026-12-18T05:26:17Z–05:34:04Z）**success**（新 `cache_dump` 门禁与 `--built` 在新一次构建上再次通过）。
+
+---
+
+## 2026-12-18 A-14：OpenDuet USB2 设备栈（`opencore-0008`，用户「把 USB 修复了」；无真机）
+
+> 代码提交见 git log（`opencore-0008-opendu-usb-device-stack.patch`）；**本环境 `adb devices`/`fastboot devices` 为空，未上机，未新增任何 `H-*`，H-147 保留。** 详见 [`docs/USB_DEVICE_STACK.md`](docs/USB_DEVICE_STACK.md)。
+
+| 编号 | 内容 | 证据位置 |
+|---|---|---|
+| A-14.1 | **实现（替代 D-02）**：`Platform/OpenDuet/DuetUsbHw.c`（SPMI v7 通道查找与读写；PMIH010x `0xfd00` eUSB2 中继器：`EN_CTL1=0x80`、默认表/`qcom,param-override-seq`/主线 `qcom,tune-*`/`qcom,squelch-detector-bp`、设备模式清 `0xe8/0xed`、轮询 `RPTR_STATUS` bit7；M31 eUSB2 PHY `0x88e3000` 的 setup/override/reset 序列 + `tcsrcc` `0x0f206008` bit0 与 `gcc` `0x00112000` bit0；DWC3 `0x0a600000` 20 ms 软复位、`GCTL` device、`DCFG` HS/地址 0/清 LPMCap、`GUSB2PHYCFG0` 清 SUSPHY/ENBLSLPM、4 KiB 事件环、`DEVTEN=0x0f`）与 `DuetUsbGadget.c`（DWC3 gadget：EP0 控制状态机 + bulk 物理 2/3 = 地址 0x01/0x81 + `HAKIOS_USB_DEVICE_GUID` `usb_device_protocol` 实现 + 4 GiB 以下 DMA 缓冲分配 + 每传输 `dc cvac`/`dc ivac`）；`OpenDuet.c` 增 DTB 解析（`snps,dwc3`/`*-m31-eusb2-phy`/`*-eusb2-repeater` 与调参属性）与 UEFI 协议注册表（`publish_protocol`/`bs_install_protocol_interface`/`bs_locate_protocol`），启动 loader 前 `usb_duet_register()` | `patches/opencore-0008-opendu-usb-device-stack.patch`；`docs/USB_DEVICE_STACK.md`；`DECISIONS.md` D-26 |
+| A-14.2 | **本地验证（无硬件）**：本机 clang 按 `OcDuetLib.FLAGS`+`-Werror` 编译 `OpenDuet.c` 0 warning，并以 `ld.lld`/`llvm-objcopy` 链接出扁平镜像（`ARMd` 头、`ODCF` 配置块、大小按 4K padding）；`tools/duet_usb_selftest.c`（模拟 DWC3 寄存器/命令/事件，`#include` 真实 `DuetUsbGadget.c`）经 `scripts/test-duet-usb.sh`（本机 `DUET_USB_WASM=1` + clang wasm32 + node）**PASS**，覆盖 `DEVTEN=0xF`、EP0/EP1 配置、GET_DESCRIPTOR(Device/Config/String/Qualifier)、SET_ADDRESS、SET_CONFIGURATION（DEPSTARTCFG param2、bulk phys2/3 type=2 maxp=512 epnum=2/3 fifo=0/1、DALEPENA bits2/3、Connected）、fastboot 风格 bulk OUT（含 pending XferNotReady 两路径）、bulk IN、未知请求 STALL+重装 setup、endpoint HALT/GET_STATUS/CLEAR_FEATURE、reset→Disconnected→重枚举→Connected、disconnect→Disconnected、stop；`--static` §4b 与 `apply-patches --check`（80 kernel + 8 opencore）**PASS**；`build_manifest --numbering` 88 | `work/tmp/duet-build/OpenDuet.o`、`work/tmp/duet-build/OpenDuet.bin`、`work/tmp/duet-build/selftest.wasm`；`scripts/test-duet-usb.sh`；`scripts/verify-build-gates.sh --static` |
+| A-14.3 | **CI**：`check` run（含新步骤 `OpenDuet USB gadget & protocol host selftest (opencore-0008)`、`shellcheck`、`-Werror` OpenDuet 构建）与 `kernel` run（macOS 重新构建 `OpenDuet.bin` + QEMU 冒烟）结果见下方注记 | 下方注记 |
+| A-14.4 | **未做/阻塞（明确）**：**无真机**（`adb`/`fastboot` 为空，未运行 `fastboot boot`/resident loader/`export-haotian-cache.sh`）；**无 H-147**。真机首步：含 `opencore-0008` 镜像确认启动链无回归 → `fastboot boot resident.img` 看 `fastboot devices`；失败读 loader 屏幕 `usb: start failed 800000000000010<stage>`（stage 1..7 见 `docs/USB_DEVICE_STACK.md` §4）；成功再跑缓存导出并自 H-147 起记账 | `docs/USB_DEVICE_STACK.md` §4/§6 |
+
+> A-14 CI 注记：（待填：`check` / `kernel` run id、时间、结论；是否触发 `pack-darwin26-macos` / `annibale-metal` 等）

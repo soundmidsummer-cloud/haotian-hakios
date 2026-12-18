@@ -9,6 +9,8 @@
 
 ## D-02 · 叫停 `OpenDuet` 裸机 DWC3 USB 设备栈研发（归档 H-50..H-64）
 
+> **2026-12-18 更新（见 D-26）**：用户要求修复 USB；`opencore-0008` 已在 OpenDuet 内实现 SPMI v7 + PMIH010x eUSB2 中继器 + M31 eUSB2 PHY + DWC3 设备模式（USB2 High-Speed）+ UEFI 设备协议。下方「停研」保留为历史背景，当前以 D-26 为准。
+
 - **背景**：H-50..H-64 曾尝试在 `OpenDuet` 中手写 DWC3 设备驱动以支持 `fastboot get_staged` 取日志；真机实证 DWC3 控制器存活（H-55），但 USB2 信号经 PMIC `pmih010x@7/eusb2-repeater@fd00`（SPMI 总线）中继，ABL 跳转前已关闭中继器（H-64）。
 - **决策**：立即停止在 `OpenDuet` 内重写 SPMI + PMIC eUSB2 repeater + M31 PHY + QMP Combo PHY + DWC3 全栈，原实验补丁归档至 `patches/archived-experiments/opencore-0004-opendu-usb-driver.patch`。
 - **替代路径**：短期采用 `OpenDuet` 全 ASCII 屏幕输出 + XNU `console_scale=2`（16×32 大字体）+ `OpenLaunchd` `startup.sh` 自动诊断脚本；中后期若需高频驻留 USB 通道，评估在本地（不入公开库）使用 `iola1999/hackios-mu-silicium` (`PakalaPkg`) 加载手机自身 `uefi.img` 的原厂 USB DXE。
@@ -157,3 +159,15 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
   4. **边界不变**：不启用 `ufs_write=1`/`var_store`/`var_apfs`，不改 `board.dts storage { }`，不写任何分区；缓存回填仍走 a12.8 的 `--shader-cache-dir` → `var.skel f` 行（RAM `/private/var`）。
   5. **已知阻塞与后续**：取回步骤需要带 USB 的 UEFI/loader；当前 OpenDuet 无 USB，故本轮只验证编译/门禁/夹具/mock，**真机取回未打通、无 H-147**。路径 A：按 D-02 本地评估 K90 体系带 USB DXE 的 UEFI（Mu-Silicium/原厂 DXE）；路径 B：经用户明确授权且拿到分区表后开放 haotian 自有数据分区写（上游 `ufs_write` + `storage { }`）。两条路都不得擅自启用。
   6. 这些缓存只对 `--metal 2`（AnnibaleMetal + libannibaleair）有效；`--metal 1`（HakiosMetal/gpu2）不产生也不读取 `annibale-*` 目录。
+
+## 2026-12-18 A-14 新增决策
+
+### D-26 OpenDuet 自带 USB2 设备栈（`opencore-0008`），替代 D-02 的停研决定
+- **背景**：A-13.8 的 haotian 缓存导出依赖 resident loader 的 USB fastboot 取回，而 `upstream/bootloader@4a434f86` 的 OpenDuet 没有任何 USB 代码（H-48/H-62/H-64；D-02 曾因「SPMI + PMIC eUSB2 中继器 + M31 PHY + QMP SS PHY + DWC3 全栈」风险停研）。用户明确要求「把 USB 修复了」，并要求按 K90 仓库移植。
+- **决策**：
+  1. 在 `Platform/OpenDuet/` 新增 `DuetUsbHw.c` + `DuetUsbGadget.c` 并修改 `OpenDuet.c`（`patches/opencore-0008-opendu-usb-device-stack.patch`）：SPMI v7（`0x0c400000/0x0c42d000/0x0c440000/0x0c500000`，EE 0，通道 `ppid=0x7fd`）→ PMIH010x eUSB2 中继器（`0xfd00`，`EN_CTL1=0x80`、主线/厂商调参、`RPTR_STATUS` bit7）→ M31 eUSB2 PHY（`hsphy@88e3000`，主线 `phy-qcom-m31-eusb2.c` 的 setup/override/reset 序列；`tcsrcc` USB2 clkref `0x0f206008` bit0、`gcc` `QUSB2PHY_PRIM_BCR` `0x00112000` bit0）→ DWC3（`0x0a600000` 软复位、device 模式、`DCFG` HS/地址 0/清 LPMCap、4 KiB 事件环、`DEVTEN=0x0f`、先停 200 ms 再 `RUN_STOP`）；gadget EP0 + bulk OUT 0x01 / IN 0x81，发布 `HAKIOS_USB_DEVICE_GUID` 协议（`start_ex/send/handle_event/...`）。
+  2. **只做 USB2 High-Speed 设备模式**：不启用 QMP/combo SS PHY，不做 SuperSpeed/BOS/LPM。
+  3. **DTB 驱动**：`read_tree` 从 ABL 提供的 DTB 解析 `snps,dwc3`、`*-m31-eusb2-phy`、`*-eusb2-repeater`（SPMI 总线 `#address-cells=2` 取首格为 slave，PMIC 节点 `#address-cells=1` 取首格为外设基址）与调参属性（`qcom,tune-usb2-preem/amplitude/disc-thres`、`qcom,tune-res-fsdif`、`qcom,squelch-detector-bp`、`qcom,param-override-seq`）；缺省回退 haotian 实测值 `preem=3/amplitude=0xa/squelch=-2000`；SPMI 基址按 haotian 固定值。
+  4. **安全边界**：仅写 USB 链路寄存器（SPMI 中继器外设、M31 PHY、DWC3）与上述 2 个 clk/reset 位；不写其它 PMIC 寄存器/GPIO/闪存/分区，不启用 `ufs_write`，不改 `var_store`；继续只支持 RAM `fastboot boot`。
+  5. **验证**：本机 clang `-Werror` 编译 OpenDuet + 本地链接；主机自测 `tools/duet_usb_selftest.c`（模拟 DWC3，包含真实 `DuetUsbGadget.c`）覆盖枚举/控制/批量/STALL/HALT/reset/disconnect，经 `scripts/test-duet-usb.sh` 在本机 wasm32+node 实跑 PASS；`--static` §4b、`apply-patches --check`（88 补丁）PASS；CI 结果记入 `EVIDENCE_LEDGER.md` A-14。**无设备，未上机、无 H-147**；失败阶段码 stage 1..7 与真机步骤见 `docs/USB_DEVICE_STACK.md`。
+- **后果**：D-02 的「路径 A（本地 Mu-Silicium/原厂 USB DXE）」与「路径 B（持久 var，需授权）」继续保留为备选；A-13.8 的 `export-haotian-cache.sh` 取回步骤在 OpenDuet 下不再缺 USB 栈，待真机验证。

@@ -115,3 +115,10 @@
   - shellcheck：`build-annibale-metal.sh` `-Dgallium-drivers=softpipe,freedreno` 加引号（SC2054，修复 `check` run `50068430802` 的失败）。
 - CI（`f3d4447`）：`check` `50218839009` success；`kernel` `50218838966` success（artifact `17191658702`，8,466,388 B，manifest `f6c02ea4…`，head clean，kernel `3af7b5da…`，init `3035c60f…`），本地 `--built work/tmp/art7` **PASS**；`annibale-metal` `50218839072` success（artifact `17192457215`，`AnnibaleMetal` `75b833f3…` 含 `annibale-pipeharvest`）；`pack-darwin26-macos` `50218838989` 因默认 kernel_run_id 指旧产物被新门禁拒绝（默认已更新为 `50218838966`，重跑见 EVIDENCE_LEDGER 注记）。本地夹具打包 + `pack_record verify` + `--pack` **PASS**。
 - 仍未做：**无真实缓存文件样本**、**无真机测试**、无 H-147；K90 harvest 跨设备复用、温控宽限/后台 QoS/diag 的实际效果、a12.8 镜像的桌面/触控/蓝牙回归均待下一次 RAM 启动真机验证（步骤见 `docs/A12_8_SHADER_CACHE_BOOT_DIAG.md` §5）。
+
+## 10. A-14 轮次：OpenDuet USB2 设备栈（2026-12-18，`opencore-0008`）
+
+- 触发：用户「把 USB 修复了」，解除 A-13.8 缓存取回的 OpenDuet 无 USB 阻塞（H-48/H-62/H-64、D-02 → D-26）。
+- 实现：`Platform/OpenDuet/DuetUsbHw.c`（SPMI v7 → PMIH010x eUSB2 中继器 → M31 eUSB2 PHY → DWC3 HS 核心/事件环）+ `DuetUsbGadget.c`（EP0 控制 + bulk 0x01/0x81 + `HAKIOS_USB_DEVICE_GUID` 协议）+ `OpenDuet.c`（DTB 解析、UEFI 协议注册表、启动 loader 前发布协议）；`patches/opencore-0008-opendu-usb-device-stack.patch`（80 kernel + 8 opencore = 88 补丁）。
+- 验证：本机 clang（CI flags + `-Werror`）编译 OpenDuet 通过并本地链接扁平镜像；`tools/duet_usb_selftest.c` + `scripts/test-duet-usb.sh` 主机自测（本机 wasm32+node 实跑）PASS，覆盖枚举/控制/批量/STALL/HALT/reset/disconnect；`--static` §4b PASS；`apply-patches --check` 88 补丁 PASS；CI 见 `EVIDENCE_LEDGER.md` A-14。
+- 仍无真机：未运行 `fastboot boot` / resident loader / `export-haotian-cache.sh`；无 H-147。下一次仅 RAM 上机按 `docs/USB_DEVICE_STACK.md` §6，失败读 loader 屏幕 `usb: start failed 800000000000010<stage>`（阶段表 §4）。

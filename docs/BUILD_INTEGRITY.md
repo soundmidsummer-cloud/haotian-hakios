@@ -204,3 +204,11 @@ DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以
 - **`--built` 新断言**：`darwin26-arm64e/cache_dump` 必须存在且为 64 位 Mach-O（`macho` 魔数），并含 `/dev/hakios-out`、`HTCACHE1`、`annibale-ir3cache` 字符串；`build_manifest.py` 的 `darwin26_arm64e_sha256` 自动包含该文件。旧 artifact（无 `cache_dump`）会 FAIL（预期）；新 artifact `17197253809`（`18e0af5`）本地 `--built work/tmp/art8` 全 8 段 PASS。
 - **CI 证据**：`check` `50229892631`/`50230612349`/`50231712027` success；`kernel` 首跑 `50229892695` 失败于 `cache_dump.c:247` `conflicting types for 'main'`（libmini 原型 `main(argc, argv, envp)`），修正后 `50230612340` success；`pack-darwin26-macos` 默认 `kernel_run_id` 改 `50230612340`（`65e2c9e`）后 `50231711937` success（provenance `17197693923`，`boot.img` 20,037,632 B `57fc8a83…`）。
 - **未上机**：`cache_dump` 未在真机运行、真实缓存未采集；取回步骤依赖 loader USB fastboot，当前 OpenDuet 无 USB（H-48/H-62/H-64、D-02）；未启用任何闪存写（D-13/D-20）；无 H-147。详见 `docs/A13_HAOTIAN_CACHE_EXPORT.md`。
+
+## 12. A-14（OpenDuet USB 设备栈，opencore-0008）新增门禁与验证（2026-12-18）
+
+- **补丁栈**：新增 `patches/opencore-0008-opendu-usb-device-stack.patch`（新 `Platform/OpenDuet/DuetUsbHw.c`、`DuetUsbGadget.c`，改 `OpenDuet.c`）；`opencore-0001..0008` 共 8 个，总 80+8=88。
+- **`--static` 新断言（§4b）**：补丁文件存在；`DuetUsbHw.c` 含 `usb_repeater_init`/`USB_SPMI_CHNLS`/`M31_XCFGI_71_64`/`DWC3_GEVNTADRLO`；`DuetUsbGadget.c` 含 `usb_duet_start_ex`/`0x0ebd8a1f`/`usb_ep0_inspect_setup`；`OpenDuet.c` 含 `usb_duet_register();`/`publish_protocol`；`check.yml` 含 `scripts/test-duet-usb.sh`；`tools/duet_usb_selftest.c` 含 `getvar:board`。
+- **主机自测**：`scripts/test-duet-usb.sh`（`tools/duet_usb_selftest.c` 包含真实 `DuetUsbGadget.c`，在模拟 DWC3 寄存器/命令/事件上跑）在 `check.yml` 执行；覆盖枚举、控制传输、bulk 0x01/0x81、STALL、HALT、reset/disconnect；**不依赖设备**。
+- **CI**：见 `EVIDENCE_LEDGER.md` A-14（`check` run 含主机自测 + OpenDuet `-Werror` 构建；`kernel` run 在 macOS 重建 `OpenDuet.bin` 并跑 QEMU 启动链冒烟）。
+- **未上机**：无真机、无 H-147；真机步骤与失败阶段码见 `docs/USB_DEVICE_STACK.md` §4/§6。

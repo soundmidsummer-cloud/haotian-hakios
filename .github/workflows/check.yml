@@ -61,6 +61,10 @@ jobs:
         working-directory: phone
         run: python3 scripts/cache_archive.py selftest
 
+      - name: OpenDuet USB gadget & protocol host selftest (opencore-0008)
+        working-directory: phone
+        run: bash scripts/test-duet-usb.sh
+
       - name: Lint port scripts
         working-directory: phone
         run: shellcheck -S warning scripts/*.sh tools/*.sh

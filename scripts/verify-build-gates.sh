@@ -75,7 +75,8 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
          scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
          scripts/export-k90-cache.sh scripts/cache_archive.py scripts/export-haotian-cache.sh \
-         tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c \
+         scripts/test-duet-usb.sh \
+         tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
@@ -255,6 +256,29 @@ has "$ROOT/scripts/cache_archive.py" 'HTCACHE1' 'cache_archive.py parses HTCACHE
 has "$ROOT/scripts/build-annibale-metal.sh" 'patches/annibale' 'build-annibale-metal.sh applies patches/annibale (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" 'QOS_CLASS_BACKGROUND' 'build-annibale-metal.sh verifies the background-QoS patches (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" '"-Dgallium-drivers=softpipe,freedreno"' 'build-annibale-metal.sh quotes the comma array element (shellcheck SC2054)'
+
+echo "== 4b. OpenDuet USB device stack (opencore-0008) =="
+OD="$ROOT/upstream/bootloader/Platform/OpenDuet"
+need_file "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch"
+if [ -f "$OD/DuetUsbHw.c" ] && [ -f "$OD/DuetUsbGadget.c" ]; then
+	has "$OD/DuetUsbHw.c" 'usb_repeater_init' 'DuetUsbHw.c brings the PMIC eUSB2 repeater up over SPMI (opencore-0008)'
+	has "$OD/DuetUsbHw.c" 'USB_SPMI_CHNLS' 'DuetUsbHw.c uses the SPMI v7 write channels (opencore-0008)'
+	has "$OD/DuetUsbHw.c" 'M31_XCFGI_71_64' 'DuetUsbHw.c programs the M31 eUSB2 PHY (opencore-0008)'
+	has "$OD/DuetUsbHw.c" 'DWC3_GEVNTADRLO' 'DuetUsbHw.c resets DWC3 in device mode and sets up the event ring (opencore-0008)'
+	has "$OD/DuetUsbGadget.c" 'usb_duet_start_ex' 'DuetUsbGadget.c implements the HakiOS USB device protocol (opencore-0008)'
+	has "$OD/DuetUsbGadget.c" '0x0ebd8a1f' 'DuetUsbGadget.c publishes HAKIOS_USB_DEVICE_GUID (opencore-0008)'
+	has "$OD/DuetUsbGadget.c" 'usb_ep0_inspect_setup' 'DuetUsbGadget.c answers control requests from the loader descriptors (opencore-0008)'
+	has "$OD/OpenDuet.c" 'usb_duet_register();' 'OpenDuet publishes the USB protocol before starting the loader (opencore-0008)'
+	has "$OD/OpenDuet.c" 'publish_protocol' 'OpenDuet has a UEFI protocol registry (opencore-0008)'
+else
+	fail "upstream bootloader not patched: $OD/DuetUsbHw.c or DuetUsbGadget.c missing (run scripts/apply-patches.sh)"
+fi
+if LC_ALL=C grep -q -F 'scripts/test-duet-usb.sh' "$ROOT/.github/workflows/check.yml"; then
+	ok "check.yml runs the OpenDuet USB gadget host selftest"
+else
+	fail "check.yml missing the OpenDuet USB gadget host selftest step"
+fi
+has "$ROOT/tools/duet_usb_selftest.c" 'getvar:board' 'duet_usb_selftest.c drives a fastboot-style bulk transfer'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="

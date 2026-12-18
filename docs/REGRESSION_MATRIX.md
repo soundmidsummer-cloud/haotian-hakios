@@ -60,3 +60,14 @@
 | CI shellcheck | `build-annibale-metal.sh` 逗号数组元素加引号；`--static` 防回归 | **已修复（`check` `50218839009` success）** | 保持 `shellcheck -S warning` 绿 |
 | 既有功能回归（桌面/显示/触控/蓝牙/触觉） | 本轮未改 UI/触控/蓝牙/触觉路径；`kernel-0081` 增 `diag`/thermal grace/init 目录；`AnnibaleMetal` 重新编译（QoS 补丁） | **未确认（无真机证据）** | 上机按既有矩阵冒烟；确认 87 补丁 QEMU 冒烟与 `--built` 新产物 PASS（已 PASS） |
 | 补丁栈 / 门禁 | 80 内核 + 7 opencore；`--static` PASS；`--built art7` PASS；`check`/`kernel`/`annibale-metal` success | **已实现并 CI 验证** | `pack-darwin26-macos` 默认 run id 已更新为 `50218838966`，重跑结果记录于 EVIDENCE_LEDGER |
+
+---
+
+## A-14（OpenDuet USB2 设备栈，`opencore-0008`）增量（2026-12-18；未上机，无 H-* 新增）
+
+| 项 | A-14 变更/证据 | 当前判读 | 上机复核动作 |
+|---|---|---|---|
+| OpenDuet USB 设备栈 | 新增 `DuetUsbHw.c` + `DuetUsbGadget.c`、`OpenDuet.c` DTB 解析 + 协议注册表 + `usb_duet_register()`；`patches/opencore-0008` | **已实现/已编译/主机自测 + CI 通过（`docs/USB_DEVICE_STACK.md`）；真机未测** | 含 `opencore-0008` 镜像 RAM `fastboot boot`：先看启动链/桌面/触控/蓝牙无回归，再看 resident loader `fastboot devices`；失败读 `usb: start failed 800000000000010<stage>`（§4 表） |
+| A-13.8 缓存导出链路 | 取回步骤（resident loader USB fastboot）不再缺 OpenDuet USB 栈 | **前序步骤 mock/夹具通过；真机整链未测（无 H-147）** | 成功后按 `docs/A13_HAOTIAN_CACHE_EXPORT.md` §3 跑 `export-haotian-cache.sh` → collect → `--shader-cache-dir` |
+| 启动链回归（QEMU/真机） | OpenDuet 新增协议注册表与 DTB 属性匹配；QEMU（无 dwc3 节点）不走 USB 初始化 | **QEMU 冒烟由 CI `kernel` 每 push 执行（结果见 EVIDENCE_LEDGER A-14）；真机启动链未确认** | 真机首次启动对比 `loader.efi` 屏幕/桌面流程与既有证据 |
+| 补丁栈 / 门禁 | 80 内核 + 8 opencore = 88；`--static` 增 §4b；`check.yml` 增 `scripts/test-duet-usb.sh` 主机自测 | **已实现并本地/CI 验证** | 保持 `apply-patches --check`、`--static`、`--built` 全绿 |

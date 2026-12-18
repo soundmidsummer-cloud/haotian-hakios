@@ -1,0 +1,79 @@
+# OpenDuet USB 设备栈（A-14 / `opencore-0008`）
+
+> 状态：**已实现、已编译、主机自测与 CI 通过；未上机，无新 H-*（H-147 保留）。**
+> 背景：A-13.8 的 haotian 缓存取回卡在「OpenDuet 没有 USB 栈」（H-48/H-62/H-64、D-02）；用户明确要求「把 USB 修复了」，
+> 本轮按主线 Linux 驱动与 K90 裸机 SPMI 先例，在 `upstream/bootloader/Platform/OpenDuet` 实现了 USB2 设备模式全链路，
+> 替代 D-02 的「停研」决定（见 `DECISIONS.md` D-26）。
+
+## 1. 改动文件
+
+| 文件 | 作用 |
+|---|---|
+| `Platform/OpenDuet/DuetUsbHw.c`（新，`#include` 入 `OpenDuet.c`） | 硬件链路：SPMI v7 读写 → PMIC eUSB2 中继器 → M31 eUSB2 PHY → DWC3 核心复位/设备模式/事件环；DTB 配置结构 `usb_hw` 与属性名匹配辅助 |
+| `Platform/OpenDuet/DuetUsbGadget.c`（新） | DWC3 设备模式 gadget（EP0 控制传输状态机 + bulk OUT 0x01 / IN 0x81）与 HakiOS `usb_device_protocol` 实现（`start_ex/send/handle_event/allocate_transfer_buffer/...`）及协议发布 |
+| `Platform/OpenDuet/OpenDuet.c` | `read_tree` 解析 `snps,dwc3`、`*-m31-eusb2-phy`、`*-eusb2-repeater` 节点与 `qcom,tune-*`/`qcom,squelch-detector-bp`/`qcom,param-override-seq`；新增 UEFI 协议注册表（`publish_protocol`、`bs_install_protocol_interface`、`bs_locate_protocol`）；启动 loader 前 `usb_duet_register()` |
+| `patches/opencore-0008-opendu-usb-device-stack.patch` | 上述改动的顺序补丁（`opencore-0001..0008`，共 8 个 OpenCore 补丁） |
+| `tools/duet_usb_selftest.c` + `scripts/test-duet-usb.sh` | 无硬件主机自测：模拟 DWC3 控制器，驱动真实 `DuetUsbGadget.c` 完成枚举、控制传输、bulk 收发、STALL、reset/disconnect |
+| `scripts/verify-build-gates.sh` / `.github/workflows/check.yml` | 新源码/补丁/自测步骤的静态门禁与 CI 执行 |
+
+**安全边界**：除 USB 链路自身外只写两个时钟/复位位（主线上电必需）：`tcsrcc` 的 `TCSR_USB2_CLKREF_EN`（`0x0f204008+0x2000` bit0）与 `gcc` 的 `GCC_QUSB2PHY_PRIM_BCR`（`0x00100000+0x12000` bit0，读改写）；PMIC 只写 `PMIH010x` 的 eUSB2 中继器外设（外设 `0xfd00`，寄存器 `0x46/0x50..0x5b/0xe8/0xed/0x08`）。不触碰其它 PMIC 寄存器、GPIO、闪存/分区，不启用 `ufs_write`；仍只支持 RAM `fastboot boot`。
+
+## 2. 硬件链路与寄存器依据
+
+| 环节 | 地址 / 资源 | 依据 | 实现 |
+|---|---|---|---|
+| SPMI v7 仲裁器 | `core=0x0c400000`、`cnfg=0x0c42d000`、`obsrvr=0x0c440000`、`chnls=0x0c500000`，EE=0 | 真机 H-88/H-95（v7，896 通道）；内核 `drivers/board/spmi.h`；K90 loader `spmi_obsrv_read` / `loader_spmi_reboot_private.h` 写通道 `0x0c500000+0x1000*n` | 按 `core+0x2000+4n` 的 `ppid=(map>>8)&0xfff` 找 `0x7fd`（slave 7，外设 `0xfd`）且 `cnfg+4n & 7 == 0` 的通道；读：`obsrvr+0x20n`，`cmd=(13<<27)|(reg<<4)`，状态 `+0x08` DONE bit0 / 错误 bit1..3，数据 `+0x18`；写：`chnls+0x1000n`，数据 `+0x10`，`cmd=(reg<<4)`（extended write long），状态 `+0x08` |
+| PMIC eUSB2 中继器 | `pmih010x@7/eusb2-repeater@fd00`（`qcom,pmic-eusb2-repeater`），外设 `0xfd00` | H-64；主线 `drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c`；厂商 `drivers/usb/repeater/repeater-qti-pmic-eusb2.c`；haotian 主线化 DTS `sm8750-xiaomi-haotian.dts` | 写 `EN_CTL1(0x46)=0x80`；默认表 `IUSB2(0x51)=8, SQUELCH_U(0x54)=3, PREEM(0x57)=5`；若 DT 有 `qcom,param-override-seq` 按 `(value, reg)` 对写入；主线 DT 属性 `qcom,tune-usb2-preem/amplitude/disc-thres`、`qcom,tune-res-fsdif`、`qcom,squelch-detector-bp`（`-6000..1000` 映射 0..7）覆盖；无任何调参时用 haotian 实测值 `preem=3, amplitude=0xa, squelch=-2000(idx 4)`；设备模式清 `FORCE_EN_5(0xe8)=0`、`FORCE_VAL_5(0xed)=0`；轮询 `RPTR_STATUS(0x08)` bit7 `RPTR_OK`（5 × 20 ms） |
+| M31 eUSB2 PHY | `hsphy@88e3000`（`qcom,usb-m31-eusb2-phy` / `qcom,sm8750-m31-eusb2-phy`）；`tcsr_clkref=0x0f206008`；`gcc_bcr=0x00112000` | H-64；主线 `drivers/phy/qualcomm/phy-qcom-m31-eusb2.c`；`tcsrcc-sm8750.c`（enable_reg `0x2000` bit0，tcsrcc reg `0x0f204008`）；`gcc-sm8750.c`（`GCC_QUSB2PHY_PRIM_BCR=0x12000`） | 使能 clkref；PHY 复位 assert 5 µs → 释放；按主线顺序 setup（`0x94 bit1`、`0x50 bit1`、`0x54 bit0`、`0x154 bit0=0`、`0xb8 bit0`、`0x54 FSEL=6(38.4 MHz)`）→ override（`0x16c bits3:2=0`、`0x17c bits3:0=7`、`0x168 bits2:0=0`、`0x15c bits1:0=0`）→ reset 序（`0x64 bit3=1,bit2=1`、`0x3c bit0=1`、`0x54 bit1=1,bit2=0`、`0x50 bit1=0`、`0x64 bit3=0`、`0x94 bit1=0`）；每次读改写并回读校验 |
+| DWC3 控制器 | `dwc3@a600000`（`snps,dwc3`，`0x0A600000+0xD93C`） | H-51/H-55（寄存器存活、软复位/事件环/EP0 配置可行）；U-Boot/Linux `drivers/usb/dwc3/{core,gadget,ep0}.c` 与 `core.h`；归档 `patches/archived-experiments/opencore-0004-...patch` 的寄存器偏移 | 20 ms 软复位超时；`GCTL` 置 `PRTCAPDIR=device(2)` + `DSBLCLKGTNG`；`DCFG` 速度=HS(0)、地址 0、清 `LPMCap(bit22)`；`GUSB2PHYCFG0` 清 `SUSPHY(6)/ENBLSLPM(8)`（若软复位清掉 `USBTRDTIM` 则恢复 8-bit 值 9）；`GUSB3PIPECTL0` 清 `SUSPHY(17)`；4 KiB 事件环（对齐 4K，清零并 `dc cvac`）；`DEVTEN=0x0f`（disconnect bit0 / USB reset bit1 / connect done bit2 / link status bit3，按 U-Boot/Linux 位定义，**纠正归档实验里偏移一位的 0x0E**）；EP0 OUT(物理 0)/IN(物理 1) 配置 64 B；`RUN_STOP` 先停 200 ms 再启（H-57 重枚举需要）；不启用 QMP/combo SS PHY，仅 USB2 High-Speed |
+
+## 3. 协议与设备状态机
+
+- 发布 GUID `HAKIOS_USB_DEVICE_GUID`（`{0x0ebd8a1f,0x88b5,0x4b1e,{0xa6,0x59,0x8d,0x79,0xf2,0x94,0x2b,0x31}}`），供 loader `src/usb.c` 的 `locate_protocol` 找到；结构布局与 `arch/arm64/boot/efi.h` 一致（`revision/start/send/handle_event/allocate/free/stop/abort_xfer/set_endpoint_stall_state/start_ex`）。
+- **端点**：物理 0 = EP0 OUT、1 = EP0 IN、2 = bulk OUT（地址 0x01）、3 = bulk IN（地址 0x81）；每个端点 1 个 TRB（无链），所有传输前 `dc cvac`、控制器写回后 `dc ivac`（H-59）。
+- **控制请求**：`GET_DESCRIPTOR`（Device：改写 `bcdUSB=0x0200`、`bMaxPacketSize0=64`；Configuration/Other-speed、String、Device Qualifier）、`SET_ADDRESS`（写 `DCFG`）、`SET/GET_CONFIGURATION`（1=使能 bulk 端点并投递 `Connected`；0=关闭并投递 `Disconnected`）、`SET/GET_INTERFACE`、`GET_STATUS`（device/interface/endpoint halt）、`SET/CLEAR_FEATURE`（endpoint HALT → `SETSTALL/CLEARSTALL`；device remote wakeup 接受）；不支持的标准/厂商请求 `SETSTALL(ep0)` 并重装 setup TRB。
+- **控制阶段**：setup TRB（`CONTROL_SETUP`）→ 3 阶段 IN 数据即时启动（`CONTROL_DATA`）→ 数据完成后等 `XferNotReady(CONTROL_STATUS)` 启动 `STATUS3`；无数据请求直接等 `XferNotReady(CONTROL_STATUS)` 启动 `STATUS2`；状态完成重装 setup TRB。
+- **批量端点**：`send()` 排队（OUT 自动向上取整到 512 字节整包，完成事件回报 `min(实际, 请求)` 字节并拷回用户缓冲；IN 原样长度）；`XferNotReady` 触发 `STARTTRANSFER`，若 `XferNotReady` 先到则 `pending_nrdy` 让下一次 `send()` 立即启动；完成投递 `TransferNotification`（端点地址 0x01/0x81、状态、字节数、缓冲指针）。
+- **总线事件**：Disconnect → 已配置则 `bulk_disable` + `Disconnected`；USB Reset → 清地址、关 bulk、若 EP0 在数据/状态阶段则 `ENDTRANSFER` 并重装 setup TRB、否则保持已装备的 setup TRB；Connect Done → 按 64 字节重发 EP0 `SETEPCONFIG`。
+- **缓冲**：`allocate_transfer_buffer` 用 `bs_allocate_pages` 优先 `AllocateMaxAddress < 4 GiB`（失败再 Any），`room = roundup(size,4K)+4K`（loader 的 2×1 MiB rx/tx）；`free_transfer_buffer` 释放。
+- **DTB 配置与回退**：`read_tree` 按 `compatible` 捕获 `snps,dwc3`（base/size）、`*-m31-eusb2-phy`（base）、`*-eusb2-repeater`（`reg` 首格=外设基址，父节点 `reg` 首格=SPMI slave；SPMI 总线 `#address-cells=2`、PMIC 节点 `#address-cells=1` 均按首格处理）。SPMI 四组基址为 haotian 固定值（H-88）；无 `snps,dwc3` 节点（QEMU）时 `usb_hw_start` 返回 stage 1，不影响正常有 payload 的启动链。
+
+## 4. 失败阶段码（真机上 loader 屏幕直接可见）
+
+`start_ex` 失败时返回 `EFI_ERR(0x100 + stage)`；loader 打印 `usb: start failed 800000000000010<stage>` 然后驻留（`USB recovery unavailable; holding in loader`）：
+
+| stage | 含义 |
+|---|---|
+| 1 | 设备树没有 `snps,dwc3` 节点（或 DWC3 核心初始化未知错误） |
+| 2 | SPMI：仲裁器不是 v7，或找不到 `0x7fd` 且属 EE0 的通道 |
+| 3 | 中继器：SPMI 写失败，或 `RPTR_STATUS` bit7 未在 5×20 ms 内置位（可能 PMIC 供电/ABL 状态不同） |
+| 4 | M31 PHY 寄存器读回校验失败（时钟/复位或供电未就绪） |
+| 5 | DWC3 软复位 20 ms 超时 |
+| 6 | EP0 `DEPSTARTCFG/SETEPCONFIG/SETTRANSFRESOURCE` 命令失败 |
+| 7 | `RUN_STOP` 后 `DSTS.DEVCTRLHLT` 未清（控制器未进入运行） |
+
+## 5. 已完成的验证（无硬件）
+
+| 项 | 结果 |
+|---|---|
+| 本机 clang 按 `OcDuetLib.FLAGS` + `-Werror` 编译 `OpenDuet.c` | 通过（0 warning）；本地以 `ld.lld` + `llvm-objcopy` 生成扁平镜像 `ARMd`/`ODCF` 头正确 |
+| `bash scripts/test-duet-usb.sh`（本机用 `DUET_USB_WASM=1` + clang wasm32 + node 实跑） | **PASS**：`DEVTEN=0xF`、EP0/EP1 配置参数、GET_DESCRIPTOR(Device/Config/Qualifier/String)、SET_ADDRESS、SET_CONFIGURATION（DEPSTARTCFG param 2、bulk phys2/phys3 type=2 maxp=512 epnum=2/3 fifo=0/1、DALEPENA bits 2/3、Connected 事件）、fastboot 风格 OUT 接收（含 pending XferNotReady 两条路径）、IN 发送、未知请求 STALL+重装 setup、endpoint HALT/GET_STATUS/CLEAR_FEATURE、reset→Disconnected→重枚举→Connected、disconnect→Disconnected、`stop` |
+| `scripts/verify-build-gates.sh --static` | PASS（新增 §4b：`opencore-0008` 补丁、`DuetUsbHw.c`/`DuetUsbGadget.c`/`OpenDuet.c` 关键断言、`check.yml` 自测步骤、`tools/duet_usb_selftest.c`） |
+| `scripts/apply-patches.sh --check` | PASS（80 kernel + 8 opencore，`opencore-0008` 在 0007 之后顺序应用且与工作树逐文件一致） |
+| QEMU 启动链（CI `kernel` 工作流） | 本轮改动不触碰 QEMU DTB 下的启动路径；由 CI 冒烟确认（见 EVIDENCE_LEDGER A-14） |
+| **未做** | **未接真机**（`adb`/`fastboot` 为空）：未运行 `fastboot boot`、未运行 `export-haotian-cache.sh`、未取回任何缓存；**无 H-147 / 未新增任何 H-*** |
+
+## 6. 下一次真机验证（仅 RAM，零闪存写入）
+
+1. `fastboot boot` 一个含 `opencore-0008` 的镜像（CI `kernel` 产物 `OpenDuet.bin` 或 `pack-darwin26-boot.sh` 打出的镜像）：
+   - 先确认既有能力不回归：能进桌面/触控/蓝牙行为同前（本轮未改内核/loader 代码，只改 OpenDuet + 新增协议发布）。
+2. 用 `export-haotian-cache.sh` 或 `--emit-run-files` 生成 `resident.img`：`fastboot boot resident.img` 后 `fastboot devices` 应出现设备（描述符 `xnuloader`）；若失败，拍下 loader 屏幕上的 `usb: start failed 800000000000010N`，按 §4 定位。
+3. 成功后 `fastboot getvar board`、`fastboot stage run.payload`、`fastboot oem run`、`fastboot getvar result`、`fastboot oem sound`、`fastboot get_staged cache.outbox` 走完整导出（`docs/A13_HAOTIAN_CACHE_EXPORT.md` §3）。
+4. 真机日志/视频从 **H-147** 起记入 `EVIDENCE_LEDGER.md`；在此之前本链路仅算「已实现/已编译/主机自测通过」。
+
+## 7. 已知限制
+
+- 仅 USB2 High-Speed（480 Mbps）：未上电 QMP/combo SS PHY、`X` 不支持 SuperSpeed/BOS；fastboot 不需要。
+- 未做 USB 低功耗（LPM/U1/U2），`DCFG.LPMCap` 清零、`bcdUSB=0x0200`，避免主机侧 L1 休眠导致掉线（参考 U-Boot 胶水注释）。
+- 中继器的 `vdd18`/`vdd3`、PHY 的 `vdd`/`vdda12` 按规定为 always-on/ABL 留存，不在 OpenDuet 里通过 RPMh/SPMI 调 LDO；若真机 stage 3/4 报错，先确认 ABL 是否把这些电源轨或 repeater 复位保留下来。
+- 未实现 adb、存储/分区栈；OpenDuet 仍只有内存/GOP/文本/时钟/变量 + 本次新增的 USB 设备协议。

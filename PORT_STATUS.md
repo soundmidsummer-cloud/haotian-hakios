@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-18（A-13 / a12.8 轮次，见文末）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 7 补丁
+最后更新：2026-12-18（A-14 / USB 设备栈轮次，见文末）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）
 
 ---
 
@@ -91,7 +91,7 @@
 | CPU 调频 (`cpufreq-scmi`) | **已通过设备测试（H-100/H-101）** | `scmi_perf_doorbell=2` 双字门铃；协议 4.0、2 域；`scmi_perf=2` 抬档后启动 35 s → 5.44–7.3 s |
 | 触摸屏 (**Synaptics S3910P**, `synaptics,tcm-spi`) | **已完成验收（H-115..H-117）** | `qup1_se0` (`0xa80000`, `gpio32..35` + `TLMM BIT 12 EGPIO_APPS`) Mode-0 GPIO SPI 实测 `S3910VA0A0-15.20` (`build 4432581`), HBP→LBP (`1439x3199`, 10 指), 3 指并发坐标 559 帧 0 错、`54.9 °C`；`"touch-synaptics"` 已写入 `board.dts` |
 | **UFS 4.0 存储（只读唤醒 + `/dev/ufs_darwin` 原生块设备）** | **只读唤醒与 GPT 已完成验收（H-129..H-132）；Phase 8A `ufs_probe=4` 块设备与 `0xBD000000` DMA 已实现（主机 52 项单测全绿，待真机验证）** | `patches/kernel-0017..0027, 0042, 0044`：从 ABL `UFS-PowerDown` 唤醒读通三星 `KLUFG4NHHB-F0G1` 490 GiB + 64 分区 GPT；Phase 8A 活体 DMA 迁至 `0xBD000000` 避开 64 MiB 载荷窗、4 KiB 整块直读免 bounce `memcpy`、`ufs_serve` 补 `buf_map` 回退、`!FAKEKERNEL_H` 隔离裸机探测 |
-| USB (DWC3 + PMIC eUSB2 repeater) | 存在阻塞 | 裸机 `OpenDuet` 缺 SPMI+eUSB2 栈（D-02）；中后期评估本地 `Mu-Silicium` 原厂 DXE 调试底座 |
+| USB (DWC3 + PMIC eUSB2 repeater) | **已编译 / 主机自测通过（未上机，无 H-147）** | `opencore-0008` 在 OpenDuet 实现 SPMI v7 → PMIH010x eUSB2 中继器 → M31 eUSB2 PHY → DWC3 设备模式 (USB2 HS) → `HAKIOS_USB_DEVICE_GUID` 协议；`docs/USB_DEVICE_STACK.md`；**无真机证据**（H-147 保留） |
 | **GPU (`Adreno 830` / Gen8 + `HakiosGPU` / `AnnibaleGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占)** | **Steps 1–14 + OLED 渲染 + GMU DCVS + HWSCHED 双环抢占已完成验收（H-119..H-128, H-143..H-146）；Phase 8C `AnnibaleGPU`/`metal=2` 兼容层已实现待真机验证** | `patches/kernel-0009..0016, 0038, 0040..0041, 0045`：`HakiosGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占真机全通；`kernel-0045` 补齐 `GPU_ID=830`、`GMEM_BASE=0x04000000`、`AnnibaleGPU` (`IOGPU`) 别名、24B `annibale_gem_new` (`handle+iova`) 与 `type==1` RunningBoard 客户端 |
 | 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / **蓝牙 6.0 (`FastConnect 7900 / WCN7861`)** | **蓝牙 6.0 (`BoardBluetooth`) 与线性马达 (`CS40L26A-A1`) 均已完成真机验收（H-134..H-141）；双功放探测已通过（H-133）** | `patches/kernel-0028..0036`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音共振振动验收；**WCN7861 蓝牙 6.0 8 Mbps 全套固件加载并正式注册 Darwin `BoardBluetooth`（`"bluetooth"`、`/dev/btwake`、Skywalk `com.apple.uart.sk.bluetooth`）** |
 | Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) | 未实现（Phase 6） | `pcie@1c00000` (`0000:01:00.0`, PCI ID `0x110e`, `wlan_en=gpio16`)，后续推进 PCIe RC + MHI + `ath12k` |
@@ -199,3 +199,12 @@
 
 
 - **A-13.8 无 K90 自举导出链路（无真机）**：按 K90 仓库机制把 haotian 自己的 Annibale 缓存导出/回填链路做齐：`tools/cache_dump.c`（libmini arm64，写 `/dev/hakios-out`，`HTCACHE1` 流）+ `scripts/cache_archive.py`（严格解包/selftest 22/22）+ `scripts/pack-darwin26-boot.sh --cache-export/--outbox-mb/--emit-run-files/--run-secs` + `scripts/export-haotian-cache.sh`（resident loader）→ `collect-annibale-cache.sh` → `--shader-cache-dir`。CI：`kernel` `50230612340` success，artifact `17197253809`（kernel `65f1e9d0…`，`darwin26-arm64e/cache_dump` `5dc7537d…` 53,824 B），`--built work/tmp/art8` PASS；`pack-darwin26-macos` `50231711937` success（`boot.img` 20,037,632 B sha256 `57fc8a83…`，kernel `65f1e9d0…`）；`check` `50231712027` success。mock/夹具端到端 5 文件/253 B → 回填 `var.skel 7484 B/121 行` + `--pack` PASS。**阻塞**：真机取回需带 USB 的 UEFI/loader，当前 OpenDuet 无 USB（H-48/H-62/H-64、D-02）；未启用任何 flash 写（D-13/D-20）；未上机、无 H-147。详见 [`docs/A13_HAOTIAN_CACHE_EXPORT.md`](docs/A13_HAOTIAN_CACHE_EXPORT.md)。
+
+---
+
+## 2026-12-18 A-14（USB 设备栈）轮次：OpenDuet USB2 设备模式 + 复用 resident loader 导出链路
+
+- 触发：用户「把 USB 修复了」——解决 A-13.8 的取回阻塞（OpenDuet 无 USB，H-48/H-62/H-64、D-02）。补丁栈 **80 内核 + 8 opencore = 88**（新 `opencore-0008-opendu-usb-device-stack.patch`）；**无真机、无新 H-***。详见 [`docs/USB_DEVICE_STACK.md`](docs/USB_DEVICE_STACK.md)。
+- 实现：`Platform/OpenDuet/DuetUsbHw.c`（SPMI v7 通道查找/读写 → PMIH010x `0xfd00` eUSB2 中继器使能与调参 → M31 eUSB2 PHY 复位/时序 + `tcsrcc` USB2 clkref / `gcc` QUSB2PHY reset 两个位 → DWC3 软复位/设备模式/4 KiB 事件环/高速 DCFG）与 `DuetUsbGadget.c`（EP0 控制状态机 + bulk 0x01/0x81 + `HAKIOS_USB_DEVICE_GUID` 协议）；`OpenDuet.c` 增 DTB 解析（`snps,dwc3`/`*-m31-eusb2-phy`/`*-eusb2-repeater` + 调参属性）与 UEFI 协议注册表，启动 loader 前发布协议。硬件寄存器序列取自主线 `phy-qcom-eusb2-repeater`、`phy-qcom-m31-eusb2`、`gcc/tcsrcc-sm8750`、`dwc3` 与 K90 裸机 SPMI 先例；**仅写 USB 链路寄存器**，不动闪存/分区/其它 PMIC/GPIO。
+- 验证（无硬件）：本机 clang 按 CI 参数 `-Werror` 编译 OpenDuet 通过并本地链接扁平镜像（`ARMd`/`ODCF` 正确）；`tools/duet_usb_selftest.c`（模拟 DWC3 + 真实 `DuetUsbGadget.c`）经 `scripts/test-duet-usb.sh`（本机 wasm32+node 路径）**PASS**；`--static` §4b 断言 PASS；`apply-patches --check` 88 补丁 PASS；CI `check`/`kernel` 结果见 `EVIDENCE_LEDGER.md` A-14。
+- 真机待做（仅 RAM）：用含 `opencore-0008` 的镜像确认启动链无回归；`fastboot boot resident.img` 看 `fastboot devices` 是否出现 `xnuloader`，失败时读 loader 屏幕 `usb: start failed 800000000000010<stage>` 表定位（stage 1..7 见 `docs/USB_DEVICE_STACK.md` §4）；成功则跑 `scripts/export-haotian-cache.sh` 取回 outbox；结果从 H-147 起记。

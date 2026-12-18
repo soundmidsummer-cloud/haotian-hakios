@@ -82,6 +82,8 @@ bash scripts/verify-build-gates.sh --pack work/darwin26
 
 ## 4. **当前真正卡住的环节（必须明确）**
 
+> **A-14 更新（2026-12-18）**：本节记录的阻塞已由 `patches/opencore-0008-opendu-usb-device-stack.patch` 解决——OpenDuet 现自带 USB2 设备模式栈（SPMI v7 → PMIH010x eUSB2 中继器 → M31 eUSB2 PHY → DWC3 High-Speed → `HAKIOS_USB_DEVICE_GUID` 协议），已编译、主机自测与 CI 通过，**未上机**（详见 [`docs/USB_DEVICE_STACK.md`](USB_DEVICE_STACK.md)）。下方文字保留为 A-13.8 的原始记录；路径 A/B 继续作为备选。
+
 `export-haotian-cache.sh` 的第 2 步（`fastboot boot resident.img` 后等 `fastboot getvar board`）依赖 **驻留 loader 在 USB 上应答 fastboot 协议**。haotian 当前 boot 链是 `OpenDuet`（`upstream/bootloader@4a434f86`）：OpenDuet 只实现内存/GOP/文本/时钟/变量等极简 UEFI 服务，**没有 USB 设备栈**（README 与 `OpenDuet.c`；H-48、H-62、H-64 真机实测 loader 的 `locate_protocol` 拿不到 USB；D-02 已停掉 OpenDuet 内重写 DWC3+PMIC eUSB2 中继器+PHY 的方案）。K90 的 outbox 取回能工作，是因为 K90 的 loader 运行在自带 USB DXE 的 UEFI（U-Boot/原厂）上。
 
 所以在当前 haotian OpenDuet 栈上：
@@ -107,7 +109,8 @@ bash scripts/verify-build-gates.sh --pack work/darwin26
 | `pack-darwin26-macos` CI | 首次 push run `50229892819`（`9a78a98`）因默认 `kernel_run_id` 仍指旧 run 失败（预期）；默认改为 `50230612340` 后 run **`50231711937`**（`65e2c9e`）**success**，provenance artifact `17197693923`：`boot.img` 20,037,632 B sha256 `57fc8a835f805755fb2a20f92624a52b306321c5011cbea84163cadcdb48d9ff`，kernel `65f1e9d0…`，4 固件哈希一致，`pack_args.cache_export_secs=0`、`outbox_mb=64`、`run_secs=180`（默认打包不受影响） |
 | 本地真实 artifact 夹具打包+导出 mock | 用 `work/tmp/art8` + mock fastboot（`work/tmp/mock-fb/fastboot`）跑完整 `export-haotian-cache.sh`：产出 `resident.img` 73,728 B（XNUP `loader.efi`+`usb`）、`run.payload` 26,391,912 B（`kernel`+`ramdisk`+`cmdline`，含 `out_mb=16 loader_return_after=8`）；mock 取回 540 B outbox → 解包 5 文件/253 B（四目录 2/1/1/1）→ `collect-annibale-cache.sh` 5 文件 + SHA256SUMS；再用 `--shader-cache-dir` 回填：`shader-cache: 5 files, 253 bytes staged`、`var.skel 7484 bytes, 121 lines`，`verify-build-gates.sh --pack` **PASS** |
 | 参数负例 | `--run-secs ≤ --cache-export`、`--cache-export` 与 `--rc-cmd` 同用、`--outbox-mb 300`、`--cache-export 3601`、`--run-secs 0` 均 exit 2；`--extra-args "out_mb=32"` 时不再重复注入；`--prepare-only` 正常；无设备时导出脚本 exit 1 |
-| **未做** | 真机 `fastboot boot/stage/oem run/oem sound/get_staged`（无设备；且当前 OpenDuet 无 USB，见 §4）；真实 haotian 缓存采集；`cache_dump` 真机运行；`--metal 2` 真机验证；**无 H-147** |
+| A-14 OpenDuet USB 栈（`opencore-0008`） | 本机 clang `-Werror` 编译 + 扁平镜像链接；`scripts/test-duet-usb.sh`（`tools/duet_usb_selftest.c` 模拟 DWC3，wasm32+node 本地实跑）**PASS**；`--static` §4b、`apply-patches --check` 88 补丁 PASS；**未上机、无 H-147**（见 [`docs/USB_DEVICE_STACK.md`](USB_DEVICE_STACK.md)） |
+| **未做** | 真机 `fastboot boot/stage/oem run/oem sound/get_staged`（无设备；OpenDuet USB 栈由 A-14 `opencore-0008` 实现但未真机验证，见 §4 与 `docs/USB_DEVICE_STACK.md`）；真实 haotian 缓存采集；`cache_dump` 真机运行；`--metal 2` 真机验证；**无 H-147** |
 
 ## 6. 对 a12.8 原计划的修正
 

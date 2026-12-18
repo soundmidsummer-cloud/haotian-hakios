@@ -209,3 +209,13 @@
 - 移植实现：`tools/cache_dump.c`（libmini 静态 arm64；等待 SECS → 遍历四目录 → `HTCACHE1` 流 → `/dev/hakios-out`；`main(argc, argv, envp)` 匹配 libmini）；`scripts/cache_archive.py`（verify/unpack/selftest 22/22）；`scripts/pack-darwin26-boot.sh`（`--cache-export/--outbox-mb/--emit-run-files/--run-secs`；`/etc/rc` 首行 `/hakios/bin/cache_dump SECS &`；`out_mb=`；`resident.img` loader+usb=1；`run.payload` + `loader_return_after=N`）；`scripts/export-haotian-cache.sh`（`boot resident.img`→`getvar board`→`stage run.payload`→`oem run`→`getvar result`→`oem sound`→`get_staged`→`oem log`→`reboot`→unpack→collect）；CI 编 `cache_dump`、selftest、static/`--built` 断言、pack workflow 默认 run。
 - 验证：CI `kernel` 首跑 `50229892695` 失败于 `cache_dump.c:247` `conflicting types for 'main'`，修正 `18e0af5` 后 `50230612340` success（artifact `17197253809`，`cache_dump` `5dc7537d…` 53,824 B，manifest `2a397ec2…`，kernel `65f1e9d0…`，`--built art8` PASS）；`check` `50231712027` success；`pack-darwin26-macos` `50231711937` success（`boot.img` 20,037,632 B `57fc8a83…`）；本地 mock/真实 artifact 端到端 5 文件/253 B → 回填 `--pack` PASS。
 - 未做：真机（无设备，无 H-147）；`cache_dump` 真机运行；OpenDuet 下取回不可用（需路径 A 带 USB DXE 的 UEFI，或路径 B 经授权的持久 var/自有分区写）；缓存仅对 `--metal 2`（AnnibaleMetal）有效，`--metal 1`（HakiosMetal/gpu2）不适用。
+
+---
+
+## 2026-12-18 A-14：OpenDuet USB2 设备栈（`opencore-0008`，按 K90/主线移植，未上机）
+
+- 来源核对：MPHY/USB 链路由主线 `drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c`、`phy-qcom-m31-eusb2.c`、`drivers/clk/qcom/{gcc,tcsrcc}-sm8750.c`、`drivers/usb/dwc3/{core,gadget,ep0}.c`（U-Boot 同名实现），haotian 主线化 DTS（`sm8750-xiaomi-haotian.dts`：`maximum-speed="high-speed"`、`preem=3/amplitude=0xa/squelch=-2000`、`pmih0108_eusb2_repeater`），厂商 `repeater-qti-pmic-eusb2.c`/`phy-msm-m31-eusb2.c` 与 K90 裸机 SPMI（`loader_06a_screen_ui.inc` 的 `spmi_obsrv_read`、`loader_spmi_reboot_private.h` 写窗口 `0c500000+1000*n`、`annibale_haptic.c` v7 通道查找）核对；SPMI 基址/EE 与 H-88 真机记录一致。
+- 实现：`DuetUsbHw.c`（SPMI v7 读写、PMIH010x `0xfd00` 中继器 init/tuning、M31 PHY setup/override/reset + tcsrcc/gcc 两个位、DWC3 软复位/设备模式/高速 DCFG/4 KiB 事件环）、`DuetUsbGadget.c`（EP0 状态机、物理 EP2/3 bulk 0x01/0x81、`HAKIOS_USB_DEVICE_GUID` 协议、DMA 缓冲 <4 GiB + `dc cvac/ivac`）、`OpenDuet.c`（DTB 解析 + 协议注册表 + `usb_duet_register()`）；`patches/opencore-0008`（1702 行 diff，三文件）。
+- 关键纠正（相对归档实验）：`DEVTEN` 位定义按 U-Boot/Linux（disconnect bit0/reset bit1/connectdone bit2/link bit3 = 0x0F，归档为偏移一位的 0x0E）；`DCFG` 强制 HS（清速度位与 `LPMCap`）；SPMI 总线 `#address-cells=2` 需取 reg 首格作 slave。
+- 验证：本机 clang `-Werror` 编译 OpenDuet + ld.lld/objcopy 链接（`ARMd`/`ODCF`）；`tools/duet_usb_selftest.c` 模拟 DWC3 驱动真实 `DuetUsbGadget.c`，`scripts/test-duet-usb.sh`（wasm32+node）PASS；`--static` §4b PASS；`apply-patches --check` 88 补丁 PASS。
+- 未做：无真机（adb/fastboot 空），未运行 resident loader/导出；无 H-147；stage 1..7 与上机步骤见 `docs/USB_DEVICE_STACK.md`。
