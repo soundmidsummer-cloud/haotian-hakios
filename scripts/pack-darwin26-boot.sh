@@ -45,6 +45,10 @@ FB_CONSOLE_KEEP=0
 FB_CONSOLE_KEEP_SET=0
 ALLOW_DIFFERENT_HEAD=0
 SHADER_CACHE_DIR=""
+CACHE_EXPORT_SECS=0
+OUTBOX_MB=64
+EMIT_RUN_FILES=""
+RUN_SECS=180
 DIAG=0
 
 usage() {
@@ -113,6 +117,18 @@ Options:
                          empty otherwise). DIR holds one or more of those four subdirectories, as
                          written by scripts/collect-annibale-cache.sh. Default: work/haotian-shader-cache
                          when that directory exists.
+  --cache-export SECS    Prepend "/hakios/bin/cache_dump SECS &" to /etc/rc (background, before
+                         launchd) so the boot streams the four AnnibaleMetal caches to
+                         /dev/hakios-out, and append "out_mb=OUTBOX_MB" to boot-args unless
+                         --extra-args already sets out_mb= (A-13.8; used by
+                         scripts/export-haotian-cache.sh, not for normal boots).
+  --outbox-mb MB         With --cache-export: size of the /dev/hakios-out buffer (out_mb=), 1..256
+                         MB (default 64); the loader hands it to the host after the run ("oem sound").
+  --emit-run-files DIR   Also write DIR/resident.img (loader-only boot image, XNUP usb=1) and
+                         DIR/run.payload (XNUP payload without the loader) for the resident-loader
+                         cache export flow (scripts/export-haotian-cache.sh).
+  --run-secs N           loader_return_after=N written into the emitted run.payload's cmdline only
+                         (default 180; needs --emit-run-files; must exceed --cache-export SECS).
   --diag                 Diagnostic image: append "diag=1 diag_sec=300 diag_period_ms=5000
                          tl_console=1" (kernel a12.8 sampler: a diag: line every 5 s for 5 minutes and a
                          final swap summary) and default fb_console_keep=1 so the kernel console stays
@@ -176,6 +192,10 @@ while [ $# -gt 0 ]; do
 		--fb-console-keep) need_val "$1" $#; FB_CONSOLE_KEEP="$2"; FB_CONSOLE_KEEP_SET=1; shift 2 ;;
 		--allow-different-head) ALLOW_DIFFERENT_HEAD=1; shift ;;
 		--shader-cache-dir) need_val "$1" $#; SHADER_CACHE_DIR="$2"; shift 2 ;;
+		--cache-export) need_val "$1" $#; CACHE_EXPORT_SECS="$2"; shift 2 ;;
+		--outbox-mb) need_val "$1" $#; OUTBOX_MB="$2"; shift 2 ;;
+		--emit-run-files) need_val "$1" $#; EMIT_RUN_FILES="$2"; shift 2 ;;
+		--run-secs) need_val "$1" $#; RUN_SECS="$2"; shift 2 ;;
 		--diag) DIAG=1; shift ;;
 		--out) need_val "$1" $#; OUT_IMG="$2"; shift 2 ;;
 		--ramdisk-only) RAMDISK_ONLY=1; shift ;;
@@ -206,6 +226,28 @@ if [ -z "$SHADER_CACHE_DIR" ] && [ -d "$ROOT/work/haotian-shader-cache" ]; then
 	echo "   shader-cache: using $SHADER_CACHE_DIR (default; work/haotian-shader-cache)"
 fi
 [ -z "$SHADER_CACHE_DIR" ] || [ -d "$SHADER_CACHE_DIR" ] || { echo "pack-darwin26-boot.sh: --shader-cache-dir directory not found: $SHADER_CACHE_DIR" >&2; exit 2; }
+
+case "$CACHE_EXPORT_SECS" in ''|*[!0-9]*) echo "pack-darwin26-boot.sh: invalid --cache-export value '$CACHE_EXPORT_SECS' (seconds 1..3600)" >&2; exit 2 ;; esac
+if [ "$CACHE_EXPORT_SECS" -gt 3600 ]; then
+	echo "pack-darwin26-boot.sh: --cache-export $CACHE_EXPORT_SECS exceeds 3600 s" >&2; exit 2
+fi
+if [ "$CACHE_EXPORT_SECS" -gt 0 ] && [ -n "$RC_CMD" ]; then
+	echo "pack-darwin26-boot.sh: --cache-export cannot be combined with --rc-cmd (rc-cmd replaces launchd; no shaders compile)" >&2; exit 2
+fi
+case "$OUTBOX_MB" in ''|*[!0-9]*) echo "pack-darwin26-boot.sh: invalid --outbox-mb value '$OUTBOX_MB' (1..256)" >&2; exit 2 ;; esac
+if [ "$OUTBOX_MB" -lt 1 ] || [ "$OUTBOX_MB" -gt 256 ]; then
+	echo "pack-darwin26-boot.sh: --outbox-mb $OUTBOX_MB is outside 1..256 (drivers/board/audio.c out_init caps out_mb at 256)" >&2; exit 2
+fi
+case "$RUN_SECS" in ''|*[!0-9]*) echo "pack-darwin26-boot.sh: invalid --run-secs value '$RUN_SECS' (1..3600)" >&2; exit 2 ;; esac
+if [ "$RUN_SECS" -lt 1 ] || [ "$RUN_SECS" -gt 3600 ]; then
+	echo "pack-darwin26-boot.sh: --run-secs $RUN_SECS is outside 1..3600" >&2; exit 2
+fi
+if [ "$CACHE_EXPORT_SECS" -gt 0 ] && [ "$RUN_SECS" -le "$CACHE_EXPORT_SECS" ]; then
+	echo "pack-darwin26-boot.sh: --run-secs $RUN_SECS must be greater than --cache-export $CACHE_EXPORT_SECS (the dump runs before the kernel returns)" >&2; exit 2
+fi
+if [ -n "$EMIT_RUN_FILES" ] && [ "$RAMDISK_ONLY" -eq 1 ]; then
+	echo "pack-darwin26-boot.sh: --emit-run-files cannot be combined with --ramdisk-only" >&2; exit 2
+fi
 
 if [ "$VAR_APFS" -eq 1 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
 	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write, but haotian ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS) and mount_var_apfs will fail at step 1." >&2
@@ -345,7 +387,7 @@ echo "   metal mode: $METAL_LABEL"
 echo "   artifacts : $D26_DIR"
 
 REQ_D26=(
-	init child var_store rwtouch haptic_check HakiosAudio HakiosAudio.plist
+	init child var_store rwtouch haptic_check cache_dump HakiosAudio HakiosAudio.plist
 	libhakios.dylib libhakios-sb.dylib libhakios-statusbar.dylib
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
@@ -464,6 +506,8 @@ cp "$D26_DIR/var_store" "$TREE/bin/var_store"
 cp "$D26_DIR/rwtouch" "$TREE/bin/rwtouch"
 cp "$D26_DIR/haptic_check" "$TREE/bin/haptic_check"
 chmod 755 "$TREE/bin/haptic_check"
+cp "$D26_DIR/cache_dump" "$TREE/bin/cache_dump"
+chmod 755 "$TREE/bin/cache_dump"
 
 for dylib in "$D26_DIR"/*.dylib; do
 	cp "$dylib" "$TREE/lib/"
@@ -528,14 +572,23 @@ fi
 
 printf 'Darwin with iOS %s (%s) user space, haotian HakiOS\n' "$IOS_VERSION" "$IOS_BUILD" > "$TREE/etc/motd"
 # init.c flash_root_mode=2 automatically maps /sbin/launchd.darwin -> /sbin/launchd.ios on sda35
+# A-13.8 --cache-export: a background cache_dump runs before the launchd exec line (one dump per boot)
 if [ -n "$RC_CMD" ]; then
 	printf 'exec %s\n' "$RC_CMD" > "$TREE/etc/rc"
-elif [ -f "$D26_DIR/mkxpc" ]; then
-	# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
-	cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"
-	printf 'exec /hakios/bin/mkxpc\n' > "$TREE/etc/rc"
 else
-	printf 'exec /sbin/launchd.darwin\n' > "$TREE/etc/rc"
+	if [ "$CACHE_EXPORT_SECS" -gt 0 ]; then
+		printf '/hakios/bin/cache_dump %s &\n' "$CACHE_EXPORT_SECS" > "$TREE/etc/rc"
+		echo "   cache-export /hakios/bin/cache_dump $CACHE_EXPORT_SECS & before launchd (out_mb=$OUTBOX_MB)"
+	else
+		: > "$TREE/etc/rc"
+	fi
+	if [ -f "$D26_DIR/mkxpc" ]; then
+		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
+		cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"
+		printf 'exec /hakios/bin/mkxpc\n' >> "$TREE/etc/rc"
+	else
+		printf 'exec /sbin/launchd.darwin\n' >> "$TREE/etc/rc"
+	fi
 fi
 if [ "$NO_BB_INJECT" -eq 1 ]; then
 	echo "WARNING: --no-bb-inject skips libhakios26.dylib (will break CASecureIndicatorLayer and touch on Darwin 26 23G90!)" >&2
@@ -1030,6 +1083,13 @@ if [ "$DIAG" -eq 1 ]; then
 	esac
 	echo "   diag      diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1; fb_console_keep=$FB_CONSOLE_KEEP"
 fi
+# A-13.8 --cache-export: out_mb=N creates /dev/hakios-out (drivers/board/audio.c out_init; max 256 MB)
+if [ "$CACHE_EXPORT_SECS" -gt 0 ]; then
+	case " $EXTRA_ARGS " in
+		*" out_mb="*) echo "   cache-export extra-args already sets out_mb=; leaving it as given" ;;
+		*) CMDLINE="$CMDLINE out_mb=$OUTBOX_MB" ;;
+	esac
+fi
 # WCN7861 Bluetooth (H-141: verified with explicit bt=2 bt_peri=1). Auto mode only enables it when
 # the 5 firmware files are staged at the top level of FW_DIR (they are copied to /fw, where bt_uart.c looks).
 if [ "$ENABLE_BT" != "0" ]; then
@@ -1116,7 +1176,7 @@ OUT_IMG=${OUT_IMG:-$ROOT/work/darwin26/boot-darwin26-metal${METAL_MODE}.img}
 mkdir -p "$(dirname "$OUT_IMG")"
 
 EFI_DIR="$OC_DIR/out/haotian/EFI"
-"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" <<'PY'
+"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" "$EMIT_RUN_FILES" "$RUN_SECS" <<'PY'
 import os, pathlib, sys
 oc_dir = pathlib.Path(sys.argv[1])
 efi_dir = pathlib.Path(sys.argv[2])
@@ -1127,6 +1187,8 @@ ramdisk_bin = pathlib.Path(sys.argv[6])
 cmdline = sys.argv[7]
 out_img = pathlib.Path(sys.argv[8])
 identity = pathlib.Path(sys.argv[9]) if sys.argv[9] else None
+run_dir = sys.argv[10] if len(sys.argv) > 10 else ""
+run_secs = sys.argv[11] if len(sys.argv) > 11 else "180"
 
 sys.path.insert(0, str(oc_dir))
 from Library import OcAvbLib, OcBootImageLib, OcConfigurationLib as C, OcDuetLib
@@ -1190,10 +1252,31 @@ tmp_img = out_img.with_name(out_img.name + ".tmp")
 tmp_img.write_bytes(image)
 os.replace(tmp_img, out_img)
 print(f"   packed    : {out_img} ({len(image)} B, header v{header_ver}, payload_base={payload_base:#x})")
+
+# A-13.8: resident-loader cache-export files (loader-only image + kernel/ramdisk payload without loader)
+if run_dir:
+    rdir = pathlib.Path(run_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    run_cmd = cmdline if "loader_return_after=" in cmdline else (cmdline + f" loader_return_after={run_secs}").strip()
+    entries = [("kernel", kernel_bin.read_bytes()), ("ramdisk", ramdisk_bin.read_bytes())]
+    if identity:
+        entries.append(("identity", identity.read_bytes()))
+    run_pay = OcBootImageLib.payload(entries, run_cmd)
+    (rdir / "run.payload").write_bytes(run_pay)
+    res_pay = OcBootImageLib.payload([("loader.efi", loader_bin.read_bytes())], usb=True)
+    res_img = OcDuetLib.boot_image(duet_bin.read_bytes(), res_pay, dtb_bytes, fb, header_ver, payload_base,
+                                   os_version, android_cmdline, page_size)
+    if avb_cfg and avb_cfg.get("Footer"):
+        res_img = OcAvbLib.hash_footer(res_img, avb_cfg["PartitionSize"], avb_cfg["Properties"],
+                                       avb_cfg["KernelCmdline"])
+    (rdir / "resident.img").write_bytes(res_img)
+    (rdir / "run.cmdline").write_text(run_cmd + "\n", encoding="utf-8")
+    print(f"   run files  : {rdir}/resident.img ({len(res_img)} B), run.payload ({len(run_pay)} B), "
+          f"loader_return_after={run_secs}")
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -1209,6 +1292,9 @@ print(json.dumps({
     "run_id": a[9],
     "diag": int(a[10]),
     "shader_cache_dir": a[11],
+    "cache_export_secs": int(a[12]),
+    "outbox_mb": int(a[13]),
+    "run_secs": int(a[14]),
 }, sort_keys=True))
 PY
 )

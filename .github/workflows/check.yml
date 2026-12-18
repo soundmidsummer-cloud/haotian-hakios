@@ -57,6 +57,10 @@ jobs:
         working-directory: phone
         run: python3 scripts/pack_record.py selftest
 
+      - name: cache_archive.py selftest (HTCACHE1 cache-dump archive)
+        working-directory: phone
+        run: python3 scripts/cache_archive.py selftest
+
       - name: Lint port scripts
         working-directory: phone
         run: shellcheck -S warning scripts/*.sh tools/*.sh

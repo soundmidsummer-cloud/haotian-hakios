@@ -74,8 +74,8 @@ need_file "$ROOT/board.dts"; need_file "$ROOT/soc.dtsi"; need_file "$ROOT/upstre
 for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci-and-pack.sh \
          scripts/build-manifest.sh scripts/build_manifest.py scripts/verify-build-gates.sh \
          scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
-         scripts/export-k90-cache.sh \
-         tools/mkxpc.c tools/haptic_check.c \
+         scripts/export-k90-cache.sh scripts/cache_archive.py scripts/export-haotian-cache.sh \
+         tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
@@ -241,6 +241,17 @@ has "$ROOT/scripts/export-k90-cache.sh" '--k90auto' 'export-k90-cache.sh support
 has "$ROOT/scripts/export-k90-cache.sh" 'rsh.py' 'export-k90-cache.sh enumerates caches with K90 rsh.py'
 has "$ROOT/scripts/export-k90-cache.sh" 'fetch.py' 'export-k90-cache.sh fetches cache files with K90 fetch.py'
 has "$ROOT/scripts/export-k90-cache.sh" '--adb' 'export-k90-cache.sh supports an adb-readable device'
+has "$ROOT/tools/cache_dump.c" '/dev/hakios-out' 'cache_dump streams to /dev/hakios-out (A-13.8)'
+has "$ROOT/tools/cache_dump.c" 'HTCACHE1' 'cache_dump writes the HTCACHE1 stream (A-13.8)'
+has "$ROOT/tools/cache_dump.c" 'annibale-pipeharvest' 'cache_dump walks the Annibale cache directories (A-13.8)'
+has "$PK" '--cache-export' 'pack script supports --cache-export (A-13.8)'
+has "$PK" '--emit-run-files' 'pack script emits resident-loader run files (A-13.8)'
+has "$PK" '/hakios/bin/cache_dump' 'pack script runs cache_dump from /etc/rc (A-13.8)'
+has "$PK" 'out_mb=$OUTBOX_MB' 'pack script emits out_mb= for /dev/hakios-out (A-13.8)'
+has "$ROOT/scripts/export-haotian-cache.sh" '--cache-export' 'export-haotian-cache.sh drives pack --cache-export (A-13.8)'
+has "$ROOT/scripts/export-haotian-cache.sh" 'oem sound' 'export-haotian-cache.sh fetches the outbox with oem sound (A-13.8)'
+has "$ROOT/scripts/export-haotian-cache.sh" 'get_staged' 'export-haotian-cache.sh fetches staged bytes with get_staged (A-13.8)'
+has "$ROOT/scripts/cache_archive.py" 'HTCACHE1' 'cache_archive.py parses HTCACHE1 archives (A-13.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" 'patches/annibale' 'build-annibale-metal.sh applies patches/annibale (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" 'QOS_CLASS_BACKGROUND' 'build-annibale-metal.sh verifies the background-QoS patches (a12.8)'
 has "$ROOT/scripts/build-annibale-metal.sh" '"-Dgallium-drivers=softpipe,freedreno"' 'build-annibale-metal.sh quotes the comma array element (shellcheck SC2054)'
@@ -263,7 +274,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
          darwin26-arm64e/child darwin26-arm64e/var_store darwin26-arm64e/haptic_check \
-         darwin26-arm64e/SHA256SUMS; do
+         darwin26-arm64e/cache_dump darwin26-arm64e/SHA256SUMS; do
 	need_file "$DIR/$a"
 done
 [ -f "$DIR/pac_check" ] && ok "pac_check present" || fail "pac_check missing"
@@ -278,7 +289,7 @@ def err(msg):
     print(msg); ci and print('::error title=build-gate::' + msg.strip())
 want = {'mach.development.bcm2837': 'macho', 'loader.efi': 'pe', 'OpenDuet.bin': 'armd',
         'launchd': 'macho', 'root.img': 'any', 'pac_check': 'macho', 'gpu_check': 'macho', 'gpu_render': 'macho',
-        'haptic_check': 'macho'}
+        'haptic_check': 'macho', 'darwin26-arm64e/cache_dump': 'macho'}
 bad = 0
 for name, kind in want.items():
     p = d / name
@@ -324,6 +335,9 @@ has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "Hak
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"
 has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
 has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
+has "$DIR/darwin26-arm64e/cache_dump" '/dev/hakios-out' "cache_dump (darwin26-arm64e) targets /dev/hakios-out"
+has "$DIR/darwin26-arm64e/cache_dump" 'HTCACHE1' "cache_dump contains the HTCACHE1 archive magic"
+has "$DIR/darwin26-arm64e/cache_dump" 'annibale-ir3cache' "cache_dump lists the Annibale cache directories"
 has "$DIR/haptic_check" '/dev/hakios-haptic' "haptic_check (top-level artifact) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/HakiosAudio.plist" 'HakiosAudio' "HakiosAudio.plist names its factory"
 has "$DIR/loader.efi" 'product/audio: acoustic-id' "loader contains product/audio acoustic-id print"
