@@ -206,6 +206,7 @@ static uint32_t r_par[4][3];            /* [physical ep][PAR0, PAR1, PAR2] */
 static uint32_t r_depcmd[4];
 static uint32_t ev_tail, ev_pending;
 static int setup_armed, host_setup_pending;
+static int ep0_started, runstop_cleared_after_ep0;
 static uint8_t host_setup[8];
 static uint8_t *setup_buf;
 static struct usb_trb *setup_trb;
@@ -323,6 +324,9 @@ static void emulate_cmd(uint32_t phys, uint32_t cmd, uint32_t raw)
 	case USB_DEPCMD_STARTTRANSFER: {
 		uint64_t addr = ((uint64_t)p0 << 32) | p1;
 
+		if (phys <= 1) {
+			ep0_started = 1;
+		}
 		emulate_start(phys, (struct usb_trb *)(uintptr_t)addr);
 		break;
 	}
@@ -369,6 +373,10 @@ static void usb_wr(uint32_t offset, uint32_t value)
 		return;
 	}
 	if (offset == DWC3_DCTL) {
+		/* H-149: clearing RUN_STOP after EP0's setup TRB is armed strands that transfer */
+		if (ep0_started && (value & (1u << 31)) == 0) {
+			runstop_cleared_after_ep0 = 1;
+		}
 		r_dctl = value;
 		return;
 	}
@@ -416,6 +424,8 @@ static void reset_model(void)
 	ev_tail = ev_pending = 0;
 	setup_armed = 0;
 	host_setup_pending = 0;
+	ep0_started = 0;
+	runstop_cleared_after_ep0 = 0;
 	bulk_out_armed = 0;
 	host_in_len = 0;
 	host_setup_log_len = 0;
@@ -568,6 +578,7 @@ static int test_main_body(void)
 	set.strings = strings;
 	CHECK(usb_duet_start_ex(&set) == EFI_SUCCESS, "start_ex");
 	CHECK(setup_armed == 1, "setup TRB armed after start");
+	CHECK(runstop_cleared_after_ep0 == 0, "RUN_STOP not cleared after EP0 setup TRB (H-149)");
 	CHECK(depstartcfg_param == 0, "DEPSTARTCFG param 0 for ep0");
 	CHECK(epcfg[0].set && epcfg[0].epnum == 0 && epcfg[0].type == 0 && epcfg[0].maxpacket == 64, "ep0 out cfg");
 	CHECK(epcfg[1].set && epcfg[1].epnum == 1 && epcfg[1].type == 0 && epcfg[1].maxpacket == 64, "ep0 in cfg");

@@ -1,9 +1,9 @@
 diff --git a/Platform/OpenDuet/DuetUsbGadget.c b/Platform/OpenDuet/DuetUsbGadget.c
 new file mode 100644
-index 0000000..010d2bf
+index 0000000..4999695
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbGadget.c
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1023 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 gadget and the UEFI device protocol
 + * HakiOS's loader speaks fastboot through.
 + *
@@ -768,17 +768,10 @@ index 0000000..010d2bf
 +
 +static int usb_dwc3_run(void)
 +{
-+	/* stop, wait for the core to halt, leave the bus quiet for 200 ms, then connect: the host was talking
-+	 * fastboot to ABL when we took over and only a fresh connect makes it enumerate us again (H-57) */
-+	usb_wr(DWC3_DEVTEN, 0);
-+	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) & ~((1u << 31) | (0xfu << 5))));
-+	for (int i = 0; i < 100; i++) {
-+		if ((usb_rd(DWC3_DSTS) & (1u << 22)) != 0) {
-+			break;
-+		}
-+		usb_udelay(1000);
-+	}
-+	usb_udelay(200000);
++	/* The disconnect/200 ms quiet-bus interval is in usb_dwc3_core_init() (after CSftRst, before any
++	 * endpoint command), matching dwc3_gadget_soft_connect(). usb_dwc3_ep0_init() has already armed the
++	 * EP0 setup TRB: clearing RUN_STOP here would strand that active transfer and the host's
++	 * GET_DESCRIPTOR would time out (H-149). Only enable events and start the controller. */
 +	usb_wr(DWC3_DEVTEN, 0x0fu);             /* disconnect, reset, connect done, link status change */
 +	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) | (1u << 31)) & ~(0xfu << 5));
 +	for (int i = 0; i < 200; i++) {
@@ -1036,10 +1029,10 @@ index 0000000..010d2bf
 +}
 diff --git a/Platform/OpenDuet/DuetUsbHw.c b/Platform/OpenDuet/DuetUsbHw.c
 new file mode 100644
-index 0000000..55a0950
+index 0000000..d7ada30
 --- /dev/null
 +++ b/Platform/OpenDuet/DuetUsbHw.c
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,486 @@
 +/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the phone's USB device path.
 + *
 + * SM8750 does not wire USB2 straight into the SoC: the DWC3 controller talks UTMI to the M31 eUSB2 PHY
@@ -1485,6 +1478,12 @@ index 0000000..55a0950
 +	usb_wr(DWC3_GEVNTSIZ, (uint32_t)sizeof(usb_events) & 0xffffu);
 +	usb_wr(DWC3_GEVNTCOUNT, 0);
 +	usb_wr(DWC3_DEVTEN, 0);
++	/* Keep the bus quiet after CSftRst, before usb_dwc3_ep0_init() arms the EP0 setup TRB. The host was
++	 * enumerating ABL's fastboot when we took over, so it must see a full disconnect before we reconnect
++	 * (H-57). This is Linux dwc3_gadget_soft_connect()'s core soft reset -> __dwc3_gadget_start ->
++	 * run_stop(true) order; stopping the controller later would strand the armed EP0 transfer (databook
++	 * requires DEPENDXFER before clearing RunStop) and the host's GET_DESCRIPTOR would time out. */
++	usb_udelay(200000);
 +	return 0;
 +}
 +

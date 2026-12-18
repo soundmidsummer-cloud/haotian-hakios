@@ -291,6 +291,10 @@ fi
 has "$ROOT/tools/duet_usb_selftest.c" 'getvar:board' 'duet_usb_selftest.c drives a fastboot-style bulk transfer'
 has "$ROOT/tools/duet_usb_hw_selftest.c" 'haotian_override' 'duet_usb_hw_selftest.c checks haotian 12-pair override seq (H-147)'
 has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'USB_OVERRIDE_MAX' 'opencore-0008 carries the H-147 override fix in the patch itself'
+has "$OD/DuetUsbGadget.c" 'Only enable events and start the controller' 'usb_dwc3_run() never clears RUN_STOP after EP0 setup TRB is armed (H-149)'
+has "$OD/DuetUsbHw.c" 'Keep the bus quiet after CSftRst' 'usb_dwc3_core_init() keeps the bus quiet before EP0 is armed (H-149)'
+has "$ROOT/tools/duet_usb_selftest.c" 'RUN_STOP not cleared after EP0 setup TRB' 'gadget selftest asserts the H-149 connect ordering'
+has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'Only enable events and start the controller' 'opencore-0008 carries the H-149 connect-order fix in the patch itself'
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
