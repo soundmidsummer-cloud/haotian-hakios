@@ -244,10 +244,11 @@ walk(const char *base_rel, const char *full_dir, int depth)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char **argv, char **envp)
 {
 	unsigned secs = 90, i;
 
+	(void)envp;
 	if (argc > 2) {
 		printf("usage: cache_dump [SECS]\n");
 		return 4;
