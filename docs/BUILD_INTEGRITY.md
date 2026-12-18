@@ -210,5 +210,5 @@ DIR 必须含 `boot.img` + `boot.img.sha256` + `boot.img.build.json`。逐项以
 - **补丁栈**：新增 `patches/opencore-0008-opendu-usb-device-stack.patch`（新 `Platform/OpenDuet/DuetUsbHw.c`、`DuetUsbGadget.c`，改 `OpenDuet.c`）；`opencore-0001..0008` 共 8 个，总 80+8=88。
 - **`--static` 新断言（§4b）**：补丁文件存在；`DuetUsbHw.c` 含 `usb_repeater_init`/`USB_SPMI_CHNLS`/`M31_XCFGI_71_64`/`DWC3_GEVNTADRLO`；`DuetUsbGadget.c` 含 `usb_duet_start_ex`/`0x0ebd8a1f`/`usb_ep0_inspect_setup`；`OpenDuet.c` 含 `usb_duet_register();`/`publish_protocol`；`check.yml` 含 `scripts/test-duet-usb.sh`；`tools/duet_usb_selftest.c` 含 `getvar:board`。
 - **主机自测**：`scripts/test-duet-usb.sh`（`tools/duet_usb_selftest.c` 包含真实 `DuetUsbGadget.c`，在模拟 DWC3 寄存器/命令/事件上跑）在 `check.yml` 执行；覆盖枚举、控制传输、bulk 0x01/0x81、STALL、HALT、reset/disconnect；**不依赖设备**。
-- **CI**：见 `EVIDENCE_LEDGER.md` A-14（`check` run 含主机自测 + OpenDuet `-Werror` 构建；`kernel` run 在 macOS 重建 `OpenDuet.bin` 并跑 QEMU 启动链冒烟）。
+- **CI**：见 `EVIDENCE_LEDGER.md` A-14——`check` `50238596411` success（含 step 10 主机自测 + step 14 OpenDuet `-Werror`）；`kernel` `50238596382` success（macOS 重建 `OpenDuet.bin` + QEMU 启动链冒烟 + `--built`，artifact `17201141707`，`OpenDuet.bin` `50af560d…` 1,490,944 B，manifest `2c34cea7…`）。
 - **未上机**：无真机、无 H-147；真机步骤与失败阶段码见 `docs/USB_DEVICE_STACK.md` §4/§6。
