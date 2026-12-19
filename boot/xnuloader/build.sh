@@ -110,6 +110,8 @@ fi
 
 echo "xnuloader: building from $KERNEL/arch/arm64/boot (pin ${kernel_pin:0:10})"
 LOADER_OUT="$OUT" bash "$KERNEL/arch/arm64/boot/build.sh"
+LOADER_LINK=${LOADER_LINK:-}
+export LOADER_LINK
 
 python3 - "$ROOT" "$KERNEL" "$OUT" "$kernel_pin" "$LOADER_CFLAGS" "$LOADER_LINK" <<'PY'
 import hashlib, json, pathlib, re, struct, subprocess, sys
