@@ -1,0 +1,35 @@
+# uefi/ — 提供的 OpenDuet UEFI 模块（保留原件 + 可复现构建）
+
+本目录是 2026-12-19 已真机验证的 OpenDuet UEFI 工作区（`oosexgang/xnu-uefi` `v0.8.0` + 本地 SM8750
+USB/SPMI/RPMh/OpenPick 补丁），按主仓要求**保留原样、不重写 UEFI**。主仓只增加了版本追踪与构建/校验适配：
+
+| 路径 | 说明 |
+| --- | --- |
+| `repo/` | 提供的 xnu-uefi v0.8.0 源码快照（17 个文件改动：`Sm8750Usb.h`、`Usb.h`、`OpenDuet.c`、`OpenPick.S`、`OcUsbLib.py`、`OcRecoveryLib.py`、测试等）。原 `.git` 元数据本地保留为 `repo/.git-upstream-provided/`（不入库），上游 pin 由 `upstream.lock [uefi]` 记录。 |
+| `patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch` | 对 `xnu-uefi@34f62f9b` 的完整本地补丁（17 文件，sha256 `0d756f54…`）。`logs/sm8750_usb.patch` 为交付时的同一补丁原件。 |
+| `build.sh` | 构建适配器：`bash uefi/build.sh [--upstream DIR] [--out DIR] [--tests]`。调用源码自带 `Library.OcDuetLib.build`，校验 `ARMd/ODCF/SM8750/SPMI/RPMh/loader.efi` 指纹并写 `uefi.sha256`/`uefi.build.json`；不改 UEFI 源码。CI 用 `--upstream` 对锁定 pin 应用补丁后构建。 |
+| `module.json` | 模块清单：上游 pin、许可证、补丁哈希、保留编译/验证产物及哈希、与主仓稳定路径的关系。 |
+| `build/` | 已提供的 TWRP install 套件 `Darwin-OpenCore-TWRP-sm8750-install-{boot,diag}.zip`（待真机安装，见 `DEVICE_VERIFICATION.md` §12）。 |
+| `logs/` | 真机/构建/只读取证日志、`OpenDuet.fd`（SPMI 版）、`OpenDuet_rpmh.fd`（RPMh 版，真机 cold/warm recovery 验证）、`OpenPick.new`、`real_dtb_recipe.txt` 等。 |
+| `BUILD_RECORD.md`、`DEVICE_VERIFICATION.md`、`PORT_STATUS.md`、`EVIDENCE_LEDGER.md`、`HARDWARE_EVIDENCE.md`、`SM8750_M31_EUSB2_DESIGN.md`、`USB_DRIVER_AUDIT.md`、`README.md` | 交付时的构建/验证文档，保持原样。 |
+| `tools/` | 交付时的构建/取证/生成工具脚本，保持原样。 |
+
+## 仅本地保留（未入库，`.gitignore` 已排除）
+
+- `repo/.git-upstream-provided/`：提供的上游 git 元数据（pin 已记录在 `upstream.lock`）。
+- `reference/`：Linux/U-Boot/haotian DTS 参考提取物（7.4 MB，第三方参考资料，不参与 UEFI 构建）。
+- `logs/install_run/dump/`、`logs/install_run/*.img`：真机分区/属性 dump 与大镜像（约 500 MB，含私有备份，**不发布到公共仓库**）。
+
+## 验证命令
+
+```sh
+bash uefi/build.sh --check
+bash uefi/build.sh --out out-uefi              # 从提供的 uefi/repo 快照构建 OpenDuet.fd
+bash uefi/build.sh --upstream upstream/uefi --out out-uefi --tests   # 锁定 pin + 补丁 + 模块测试
+python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi
+```
+
+真机结论边界以 `PORT_STATUS.md` 为准：USB 2 HS + ADB 已在 `fastboot boot` 与 `boot_a` 双启动 recovery 路径
+DEVICE_VERIFIED；USB3/Type-C/RPMh CX/互连投票、repeater 写/初始化分支等未真机触发，不扩大结论。
+新 UEFI 模块在 `kernel-macos.yml` 中构建为 `OpenDuet.fd` 并进入统一载荷/QEMU 接口测试；稳定真机启动路径继续使用
+`upstream/bootloader`（xnu-opencore + `patches/opencore-*.patch`）构建的 `OpenDuet.bin`，未获新授权前不刷写手机。

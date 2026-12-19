@@ -34,3 +34,19 @@ identity.bin
 # project memory / agent state (not part of the port)
 /.workbuddy/
 work/backup/*.img
+
+# Provided UEFI module (uefi/): source (uefi/repo) is tracked; what stays local only is listed here.
+# - upstream git metadata kept beside the provided source snapshot (the pin is in upstream.lock)
+# - the third-party Linux/U-Boot/vendor reference extracts (7 MB, not part of the built UEFI)
+# - phone dumps / partition backups from the device run (private, hundreds of MB); fetch your own
+# - Python bytecode
+/uefi/repo/.git-upstream-provided/
+/uefi/reference/
+/uefi/logs/install_run/dump/
+/uefi/logs/install_run/*.img
+/uefi/.workbuddy/
+/uefi/repo/**/__pycache__/
+__pycache__/
+*.pyc
+# uefi/build/*.zip holds the built TWRP kits (0.8.0 + SM8750 USB): kept as compiled output, unlike out-*/
+!/uefi/build/*.zip

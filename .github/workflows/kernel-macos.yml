@@ -1,5 +1,13 @@
-# Build XNU kernel, loader.efi, OpenDuet.bin, and OpenLaunchd (launchd + root.img) on macOS 15,
-# then smoke-test the full OpenDuet -> loader.efi -> XNU -> OpenLaunchd boot chain in QEMU!
+# Unified boot-chain CI on macOS 15:
+#   uefi         - builds the provided UEFI module (xnu-uefi v0.8.0 + uefi/patches -> OpenDuet.fd) and the
+#                  unchanged stable OpenDuet.bin (xnu-opencore + patches/opencore-*.patch)
+#   xnuloader    - builds XNULoader (arch/arm64/boot of the pinned hakios-xnu-kernel; haotian 0xB9000000 flags)
+#   xnu          - builds XNU 12377 arm64e + Darwin 26 userland + OpenLaunchd root.img (stable path unchanged)
+#   boot-payload - collects the three component artifacts, runs the boot interface tests, packs the unified
+#                  payload with SHA256 manifest, runs QEMU feasibility tests (stable OpenDuet and provided UEFI
+#                  module with XNULoader), runs post-build gates and uploads haotian-kernel-<sha>.
+# The stable device path (fetch-ci-and-pack.sh / pack-darwin26-boot.sh / boot-now.sh) keeps the same artifact
+# files and the same OpenDuet.bin; no step here flashes or modifies a phone.
 name: kernel
 
 on:
@@ -31,6 +39,14 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/test-boot-interface.py'
+      - 'scripts/qemu_boot_test.py'
+      - 'scripts/pack_boot_payload.py'
+      - 'scripts/make_qemu_chain_image.py'
+      - 'boot/**'
+      - 'uefi/build.sh'
+      - 'uefi/module.json'
+      - 'uefi/patches/**'
       - 'README.md'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
@@ -50,6 +66,14 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/test-boot-interface.py'
+      - 'scripts/qemu_boot_test.py'
+      - 'scripts/pack_boot_payload.py'
+      - 'scripts/make_qemu_chain_image.py'
+      - 'boot/**'
+      - 'uefi/build.sh'
+      - 'uefi/module.json'
+      - 'uefi/patches/**'
       - 'README.md'
       - '.github/workflows/kernel-macos.yml'
 
@@ -61,14 +85,216 @@ env:
   KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+  UEFI_REPOSITORY: oosexgang/xnu-uefi
+  UEFI_SHA: 34f62f9b00028eab92c50f7224890354f31160e0
   XNU_ARCH: ${{ inputs.xnu_arch || 'arm64e' }}
   LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
-  kernel:
-    name: kernel (${{ inputs.xnu_arch || 'arm64e' }}) + loader + OpenDuet + OpenLaunchd (macOS 15)
+  uefi:
+    name: uefi (${{ inputs.xnu_arch || 'arm64e' }}) - provided xnu-uefi OpenDuet + stable OpenDuet (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UEFI_REPOSITORY }}
+          ref: ${{ env.UEFI_SHA }}
+          path: phone/upstream/uefi
+
+      - name: Host tools (LLVM, LLD, Python 3.12)
+        run: |
+          set -euo pipefail
+          brew install llvm lld python@3.12
+          llvm_bin="$(brew --prefix llvm)/bin"
+          lld_bin="$(brew --prefix lld)/bin"
+          py_bin="$(brew --prefix python@3.12)/libexec/bin"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+          echo "$lld_bin" >> "$GITHUB_PATH"
+          echo "$py_bin" >> "$GITHUB_PATH"
+          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
+          for tool in clang ld.lld lld-link llvm-objcopy llvm-objdump python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v "$tool")"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
+        working-directory: phone
+        run: bash scripts/verify-build-gates.sh --static
+
+      - name: Build stable OpenDuet.bin (xnu-opencore + patches/opencore-0001..0008, unchanged path)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          python3 - "$PWD/upstream/bootloader" "$OUT" <<'PY'
+          import pathlib, sys
+          oc, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          sys.path.insert(0, str(oc))
+          from Library import OcDuetLib
+          p = OcDuetLib.build(out / "OpenDuet.bin")
+          assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
+          d = p.read_bytes()
+          assert len(d) > 0 and len(d) % 4096 == 0 and d[56:60] == b"ARMd" and d[64:68] == b"ODCF"
+          print(f"stable OpenDuet.bin {len(d)} bytes")
+          PY
+          (cd "$OUT" && shasum -a 256 OpenDuet.bin > uefi-stable.sha256)
+
+      - name: Build provided UEFI module (xnu-uefi v0.8.0 + uefi/patches -> OpenDuet.fd) + module tests
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          bash uefi/build.sh --upstream "$PWD/upstream/uefi" --out "$OUT" --tests
+
+      - name: Boot interface contract tests (source + provided UEFI snapshot vs pinned upstream)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --uefi-upstream "$PWD/upstream/uefi" \
+            --artifacts "$OUT" --json "$OUT/boot-interface-uefi.json"
+
+      - name: Summary (UEFI)
+        run: |
+          {
+            echo "### haotian UEFI build: provided xnu-uefi OpenDuet.fd + stable OpenDuet.bin"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/uefi-stable.sha256"
+            cat "$GITHUB_WORKSPACE/out-artifacts/uefi.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-uefi-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  xnuloader:
+    name: xnuloader (${{ inputs.xnu_arch || 'arm64e' }}) - XNULoader arch/arm64/boot (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - name: Host tools (LLVM, LLD, Python 3.12)
+        run: |
+          set -euo pipefail
+          brew install llvm lld python@3.12
+          llvm_bin="$(brew --prefix llvm)/bin"
+          lld_bin="$(brew --prefix lld)/bin"
+          py_bin="$(brew --prefix python@3.12)/libexec/bin"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
+          echo "$lld_bin" >> "$GITHUB_PATH"
+          echo "$py_bin" >> "$GITHUB_PATH"
+          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
+          for tool in clang lld-link llvm-objdump python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v $tool)"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Stage haotian device package and check board tables
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          mkdir -p work/pkg/haotian
+          cp board.dts soc.dtsi README.md work/pkg/haotian/
+          cd upstream/kernel
+          python3 tools/device.py add --from "$GITHUB_WORKSPACE/phone/work/pkg"
+          python3 tools/boards.py check
+          python3 tools/boards.py status haotian || true
+
+      - name: Build XNULoader (haotian PAYLOAD_BASE=0xB9000000, PAYLOAD_MAX_SIZE=0x04000000)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          bash boot/xnuloader/build.sh --kernel "$PWD/upstream/kernel" --out "$OUT"
+
+      - name: Boot interface contract tests (XNULoader module + loader.efi artifact)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --artifacts "$OUT" \
+            --json "$OUT/boot-interface-xnuloader.json"
+
+      - name: Summary (XNULoader)
+        run: |
+          {
+            echo "### haotian XNULoader build (arch/arm64/boot of pinned hakios-xnu-kernel)"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/loader.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-xnuloader-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  xnu:
+    name: xnu (${{ inputs.xnu_arch || 'arm64e' }}) - XNU 12377 + Darwin 26 userland + OpenLaunchd (macOS 15)
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -102,10 +328,10 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (LLVM, LLD, autotools, Python 3.12, QEMU)
+      - name: Host tools (LLVM, LLD, autotools, Python 3.12)
         run: |
           set -euo pipefail
-          brew install gawk llvm lld autoconf automake python@3.12 xz qemu
+          brew install gawk llvm lld autoconf automake python@3.12 xz
           llvm_bin="$(brew --prefix llvm)/bin"
           lld_bin="$(brew --prefix lld)/bin"
           py_bin="$(brew --prefix python@3.12)/libexec/bin"
@@ -113,7 +339,7 @@ jobs:
           echo "$lld_bin" >> "$GITHUB_PATH"
           echo "$py_bin" >> "$GITHUB_PATH"
           export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
-          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake qemu-system-aarch64; do
+          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
               exit 1
@@ -162,29 +388,16 @@ jobs:
           fi
           shasum -a 256 "$K" | tee kernel.sha256
 
-      - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR, direct-boot PAC handoff)
-        working-directory: phone/upstream/kernel
-        run: |
-          set -euo pipefail
-          bash arch/arm64/boot/build.sh
-          test -f arch/arm64/boot/loader.efi
-          llvm-objdump -d arch/arm64/boot/loader.efi > "${RUNNER_TEMP}/loader.dis" 2>/dev/null || true
-          grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"
-          shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
-
-      - name: Build OpenDuet.bin, OpenLaunchd, arm64e pac_check & smoke-test in QEMU
+      - name: Build XNU 12377 userland, PAC/GPU/haptics test tools and OpenLaunchd root.img (stable path)
         working-directory: phone
         run: |
           set -euo pipefail
           OUT="$GITHUB_WORKSPACE/out-artifacts"
           mkdir -p "$OUT"
           K="$PWD/upstream/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
-          L="$PWD/upstream/kernel/arch/arm64/boot/loader.efi"
+          test -f "$K"
           cp "$K" "$OUT/mach.development.bcm2837"
-          cp "$L" "$OUT/loader.efi"
           cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
-          cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
-
           # Build freestanding hardware PAC (arm64e) & Adreno 830 BoardGPU (${XNU_ARCH}) test binaries
           xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
@@ -407,14 +620,12 @@ jobs:
           ls -lh "$D26/"
           (cd "$D26" && shasum -a 256 * | tee SHA256SUMS)
 
-          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
+          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" <<'PY'
           import pathlib, shutil, subprocess, sys, tempfile
-          hakios, oc, out, xnu_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
+          hakios, oc, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
           sys.path.insert(0, str(oc))
-          from Library import OcBootImageLib, OcDuetLib, OcRamDiskLib
+          from Library import OcRamDiskLib
 
-          duet = OcDuetLib.build(out / "OpenDuet.bin")
-          assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
           launchd = OcRamDiskLib.build_launchd(hakios, out / "launchd")
           mkapfs = hakios / "tools/apfs/mkapfs.py"
 
@@ -446,91 +657,191 @@ jobs:
 
           # 1440x3200 at console_scale=2 (16x32 font) -> 90 columns x 100 rows
           make_root(out / "root.img", (90, 100), OcRamDiskLib.STARTUP, (True, 5, False))
-          if xnu_arch == "arm64e":
-              qemu_startup = (
-                  "sysctl hw.board.name hw.ncpu hw.optional.arm.FEAT_PAuth hw.optional.arm.FEAT_FPAC\n"
-                  "run /sbin/pac_check\n"
-                  "run /sbin/pac_check\n"
-                  "uptime\n"
-                  "ps\n"
-              )
-              qemu_cmdline = "cpus=2 serial=3 rtc=0 rd=md0"
-          else:
-              qemu_startup = "sysctl hw.board\nuptime\nps\n"
-              qemu_cmdline = "cpus=1 serial=3 rtc=0 rd=md0"
-
-          qemu_root = make_root(pathlib.Path("/tmp/qemu_root.img"), (80, 25), qemu_startup, (False, 0, False))
-          pay = OcBootImageLib.payload(
-              [("loader.efi", (out / "loader.efi").read_bytes()),
-               ("kernel", (out / "mach.development.bcm2837").read_bytes()),
-               ("ramdisk", qemu_root.read_bytes())],
-              qemu_cmdline
-          )
-          cfg = OcDuetLib.configure(duet.read_bytes(), None, len(pay), payload_base=0xB9000000)
-          pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render haptic_check root.img | tee SHA256SUMS)
+      - name: Summary (XNU)
+        run: |
+          {
+            echo "### haotian XNU 12377 build (${{ env.XNU_ARCH }}) + Darwin 26 userland + OpenLaunchd root.img"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/kernel.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
-          python3 - "$XNU_ARCH" <<'PY'
-          import subprocess, sys
-          xnu_arch = sys.argv[1]
-          qemu_cpu = "cortex-a710" if xnu_arch == "arm64e" else "cortex-a76"
-          qemu_smp = "2" if xnu_arch == "arm64e" else "1"
-          proc = subprocess.Popen(
-              ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", qemu_cpu, "-smp", qemu_smp, "-m", "6G",
-               "-accel", "tcg,tb-size=384", "-kernel", "/tmp/qemu_duet.img", "-display", "none",
-               "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nic", "none"],
-              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-          )
-          try:
-              out, _ = proc.communicate(input="\n", timeout=180)
-          except subprocess.TimeoutExpired:
-              proc.kill()
-              out, _ = proc.communicate()
-          print("\n".join(out.splitlines()[-80:]))
-          assert "OC: Handing over to the shell" in out, "QEMU smoke test did not reach OpenLaunchd shell!"
-          assert "errno 13" not in out and "PANIC:" not in out, "QEMU smoke test panicked!"
-          if xnu_arch == "arm64e":
-              assert "ROUNDTRIP-OK" in out, "loader.efi PAC SELFTEST IA did not pass!"
-              assert "KEYMEM mism=0" in out, "loader.efi PAC KEYMEM mismatch!"
-              assert out.count("pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!") >= 2, "arm64e pac_check did not pass twice!"
-          print(f"QEMU end-to-end smoke test PASSED ({xnu_arch}, cpu={qemu_cpu}, smp={qemu_smp})!")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-xnu-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  boot-payload:
+    name: boot-payload (${{ inputs.xnu_arch || 'arm64e' }}) - interface tests, unified payload, QEMU gate (macOS 15)
+    needs: [uefi, xnuloader, xnu]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - name: Host tools (QEMU, Python 3.12)
+        run: |
+          set -euo pipefail
+          brew install qemu python@3.12
+          py_bin="$(brew --prefix python@3.12)/libexec/bin"
+          echo "$py_bin" >> "$GITHUB_PATH"
+          export PATH="$py_bin:$PATH"
+          for tool in python3 qemu-system-aarch64; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v "$tool")"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-uefi-${{ github.sha }}
+          path: dl/uefi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-xnuloader-${{ github.sha }}
+          path: dl/xnuloader
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-xnu-${{ github.sha }}
+          path: dl/xnu
+
+      - name: Merge component artifacts into out-artifacts
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          for d in uefi xnuloader xnu; do
+            src="$GITHUB_WORKSPACE/dl/$d"
+            if [ -d "$src/out-artifacts" ]; then src="$src/out-artifacts"; fi
+            cp -R "$src/." "$OUT/"
+            echo "merged $d from $src"
+          done
+          ls -la "$OUT"
+
+      - name: Pack unified boot payload + SHA256 verification
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          CMDLINE=$(python3 - "$PWD/upstream/bootloader" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, sys.argv[1])
+          from Library import OcConfigurationLib as C
+          p = json.loads((pathlib.Path(sys.argv[1]) / "Include/Devices.json").read_text(encoding="utf-8"))["haotian"]
+          print(" ".join(C.arguments(C.DEFAULT_ARGS + p["first_bootargs"])))
           PY
+          )
+          python3 scripts/pack_boot_payload.py --artifacts "$OUT" --arch "$XNU_ARCH" \
+            --ci-run-id "$GITHUB_RUN_ID" --ci-workflow "$GITHUB_WORKFLOW" --out "$OUT" --cmdline "$CMDLINE"
+          python3 scripts/pack_boot_payload.py --verify "$OUT/boot-payload"
+          (cd "$OUT" && shasum -a 256 -c "haotian-boot-payload-${{ env.XNU_ARCH }}.tar.gz.sha256")
 
-      - name: Build manifest + post-build gates (linked symbols, artifacts, SHA256)
+      - name: Boot interface contract tests (strict - source + all artifacts + unified payload)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --artifacts "$OUT" --strict \
+            --json "$OUT/boot-interface.json"
+
+      - name: Build QEMU chain images (stable OpenDuet + provided UEFI module)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          QDIR="$RUNNER_TEMP/qemu-chain"
+          rm -rf "$QDIR"
+          mkdir -p "$QDIR"
+          python3 scripts/make_qemu_chain_image.py --kind stable --artifacts "$OUT" \
+            --libs "$PWD/upstream/bootloader" --kernel "$PWD/upstream/kernel" --arch "$XNU_ARCH" --out "$QDIR"
+          python3 scripts/make_qemu_chain_image.py --kind uefi --artifacts "$OUT" \
+            --libs "$PWD/uefi/repo/boot/opencore" --kernel "$PWD/upstream/kernel" --arch "$XNU_ARCH" --out "$QDIR" \
+            --root-img "$QDIR/qemu_root.img"
+
+      - name: QEMU feasibility - stable OpenDuet -> XNULoader -> XNU -> Darwin shell
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/qemu_boot_test.py --image "$RUNNER_TEMP/qemu-chain/qemu-duet-stable.img" \
+            --arch "$XNU_ARCH" --label stable-opendu \
+            --log "$OUT/qemu-boot-stable.log" --json "$OUT/qemu-boot-stable.json"
+
+      - name: QEMU feasibility - provided UEFI module -> XNULoader -> XNU -> Darwin shell
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/qemu_boot_test.py --image "$RUNNER_TEMP/qemu-chain/qemu-duet-uefi.img" \
+            --arch "$XNU_ARCH" --label uefi-module \
+            --log "$OUT/qemu-boot-uefi.log" --json "$OUT/qemu-boot-uefi.json"
+
+      - name: Build manifest + SHA256SUMS + post-build gates (stable artifact layout kept)
         working-directory: phone
         run: |
           set -euo pipefail
           trap 'echo "::error title=manifest-step::failed at line $LINENO: $BASH_COMMAND"' ERR
           OUT="$GITHUB_WORKSPACE/out-artifacts"
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render haptic_check root.img | tee SHA256SUMS)
           XNU_V=$(strings "$OUT/mach.development.bcm2837" | grep -oE 'xnu-12377[0-9.]*' | head -1 || true)
           COMPILER=$(clang --version | sed -n '1p' || true)
           echo "manifest: xnu=${XNU_V:-12377} arch=$XNU_ARCH compiler=$COMPILER sdk=${SDK_VERSION:-unknown}"
           python3 scripts/build_manifest.py --repo "$PWD" --out "$OUT/build-manifest.json" \
             --xnu-version "${XNU_V:-12377}" --xnu-arch "$XNU_ARCH" \
             --compiler "$COMPILER" --sdk "iPhoneOS ${SDK_VERSION:-unknown}" --config "bcm2837 development" \
-            --command "bash kernel/build.sh -j\$(sysctl -n hw.logicalcpu); bash arch/arm64/boot/build.sh" \
+            --command "bash kernel/build.sh; bash boot/xnuloader/build.sh; bash uefi/build.sh; pack_boot_payload.py" \
             --build-ok 1 --ci-run-id "${GITHUB_RUN_ID}" --ci-workflow "${GITHUB_WORKFLOW}" \
             --artifacts-dir "$OUT" \
             --artifact "kernel=$OUT/mach.development.bcm2837" --artifact "loader=$OUT/loader.efi" \
-            --artifact "opencore=$OUT/OpenDuet.bin" --artifact "launchd=$OUT/launchd" \
-            --artifact "root=$OUT/root.img"
+            --artifact "opencore=$OUT/OpenDuet.bin" --artifact "uefi_module=$OUT/OpenDuet.fd" \
+            --artifact "launchd=$OUT/launchd" --artifact "root=$OUT/root.img" \
+            --artifact "unified_payload=$OUT/haotian-boot-payload-${XNU_ARCH}.tar.gz"
           cp "$OUT/build-manifest.json" build-manifest.json
           bash scripts/verify-build-gates.sh --built "$OUT"
 
       - name: Summary
         run: |
           {
-            echo "### haotian build (${XNU_ARCH}) + QEMU PID-1 smoke test PASSED"
+            echo "### haotian unified boot build (${{ env.XNU_ARCH }}) + QEMU feasibility PASSED"
             echo
             echo '```'
             cat "$GITHUB_WORKSPACE/out-artifacts/SHA256SUMS"
-            echo "arch     ${XNU_ARCH}"
-            echo "xcode    ${XCODE_VERSION}"
-            echo "sdk      iPhoneOS ${SDK_VERSION}"
+            cat "$GITHUB_WORKSPACE/out-artifacts/haotian-boot-payload-${{ env.XNU_ARCH }}.tar.gz.sha256"
+            echo "arch     ${{ env.XNU_ARCH }}"
             echo '```'
+            echo
+            echo '- QEMU stable OpenDuet gate: qemu-boot-stable.json'
+            echo '- QEMU provided UEFI module gate: qemu-boot-uefi.json'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -540,6 +851,7 @@ jobs:
             out-artifacts/mach.development.bcm2837
             out-artifacts/loader.efi
             out-artifacts/OpenDuet.bin
+            out-artifacts/OpenDuet.fd
             out-artifacts/launchd
             out-artifacts/pac_check
             out-artifacts/gpu_check
@@ -549,7 +861,17 @@ jobs:
             out-artifacts/darwin26-arm64e/
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
+            out-artifacts/loader.build.json
+            out-artifacts/uefi.sha256
+            out-artifacts/uefi.build.json
+            out-artifacts/uefi-stable.sha256
+            out-artifacts/boot-interface*.json
+            out-artifacts/qemu-boot-*.log
+            out-artifacts/qemu-boot-*.json
             out-artifacts/SHA256SUMS
             out-artifacts/build-manifest.json
+            out-artifacts/boot-payload/
+            out-artifacts/haotian-boot-payload-*.tar.gz
+            out-artifacts/haotian-boot-payload-*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14

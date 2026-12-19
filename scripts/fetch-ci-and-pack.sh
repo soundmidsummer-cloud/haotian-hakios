@@ -56,11 +56,14 @@ rm -rf "$ART_DIR"
 mkdir -p "$ART_DIR"
 gh run download "$RUN_ID" --repo "$REPO" --dir "$ART_DIR"
 
-ART_MANIFEST="$ART_DIR/build-manifest.json"
-if [ ! -f "$ART_MANIFEST" ]; then
+# kernel-macos.yml also archives per-component artifacts (uefi / xnuloader / xnu); the unified one
+# carries build-manifest.json, so locate it instead of assuming the artifact was extracted at ART_DIR root.
+ART_MANIFEST=$(find "$ART_DIR" -name build-manifest.json -type f | head -n 1 || true)
+if [ -z "$ART_MANIFEST" ] || [ ! -f "$ART_MANIFEST" ]; then
 	echo "artifact for run $RUN_ID has no build-manifest.json; refusing an unverifiable CI artifact" >&2
 	exit 1
 fi
+ART_DIR=$(dirname "$ART_MANIFEST")
 echo "== 2b. Trusting artifact: build-manifest.json vs workflow run head =="
 RUN_HEAD=$(gh run view "$RUN_ID" --repo "$REPO" --json headSha --jq .headSha)
 if [ -z "$RUN_HEAD" ] || [ "$RUN_HEAD" = "null" ]; then

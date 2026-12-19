@@ -76,6 +76,10 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          scripts/pack_record.py scripts/build-annibale-metal.sh scripts/collect-annibale-cache.sh \
          scripts/export-k90-cache.sh scripts/cache_archive.py scripts/export-haotian-cache.sh \
          scripts/test-duet-usb.sh scripts/test-duet-usb-hw.sh \
+         scripts/test-boot-interface.py scripts/qemu_boot_test.py scripts/pack_boot_payload.py \
+         scripts/make_qemu_chain_image.py \
+         boot/xnuloader/build.sh boot/xnuloader/module.json uefi/build.sh uefi/module.json \
+         uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
          tools/duet_usb_hw_selftest.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
@@ -89,13 +93,19 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'tools/**'" "'scripts/pack-darwin26-boot.sh'" "'scripts/fetch-ci-and-pack.sh'" \
            "'scripts/build-gpu2-metal.sh'" "'scripts/build-manifest.sh'" \
            "'scripts/build_manifest.py'" "'scripts/verify-build-gates.sh'" "'scripts/apply-patches.sh'" \
-           "'README.md'" "'patches/gpu2/*.patch'"; do
+           "'scripts/test-boot-interface.py'" "'scripts/qemu_boot_test.py'" "'scripts/pack_boot_payload.py'" \
+           "'scripts/make_qemu_chain_image.py'" "'boot/**'" "'uefi/build.sh'" "'uefi/module.json'" \
+           "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
 for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
-           'tools/haptic_check.c' 'haptic_check'; do
+           'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
+           'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
 	if LC_ALL=C grep -q -F -- "$lit" "$WF"; then ok "kernel-macos.yml builds/checks $lit"; else fail "kernel-macos.yml missing $lit"; fi
+done
+for j in '  uefi:' '  xnuloader:' '  xnu:' '  boot-payload:' 'needs: [uefi, xnuloader, xnu]'; do
+	if LC_ALL=C grep -q -F -- "$j" "$WF"; then ok "kernel-macos.yml job $j"; else fail "kernel-macos.yml job missing: $j"; fi
 done
 G2WF="$ROOT/.github/workflows/gpu2-metal-macos.yml"
 for pat in "'patches/gpu2/*.patch'" "'scripts/build-gpu2-metal.sh'"; do
@@ -127,8 +137,8 @@ env_get() { # env_get <KEY> <workflow>
 			sub("^[ \t]+" key ":[ \t]*", ""); gsub(/["\r]/, ""); gsub(/[ \t]+$/, ""); print; exit
 		}' "$2"
 }
-for key in KERNEL_SHA BOOTLOADER_SHA; do
-	if [ "$key" = "KERNEL_SHA" ]; then sec=kernel; else sec=bootloader; fi
+for pair in KERNEL_SHA:kernel BOOTLOADER_SHA:bootloader UEFI_SHA:uefi; do
+	key=${pair%%:*}; sec=${pair#*:}
 	want=$(lock_get "$sec" sha "$ROOT/upstream.lock")
 	for wf in "$ROOT/.github/workflows/kernel-macos.yml" "$ROOT/.github/workflows/check.yml"; do
 		got=$(env_get "$key" "$wf")
@@ -139,6 +149,12 @@ for key in KERNEL_SHA BOOTLOADER_SHA; do
 		fi
 	done
 done
+if [ "$(lock_get xnuloader sha "$ROOT/upstream.lock")" = "$(lock_get kernel sha "$ROOT/upstream.lock")" ] && \
+   [ "$(lock_get xnuloader path "$ROOT/upstream.lock")" = "arch/arm64/boot" ]; then
+	ok "upstream.lock [xnuloader] aliases [kernel] at arch/arm64/boot"
+else
+	fail "upstream.lock [xnuloader] does not alias [kernel] at arch/arm64/boot"
+fi
 
 echo "== 3. kernel build list and driver sources (after patches) =="
 if [ -f "$K/kernel/patches/0001-build.patch" ]; then
@@ -300,6 +316,33 @@ has "$OD/DuetUsbGadget.c" 'KEEP_CONNECT on 1.94a+' 'usb_dwc3_run() clears KEEP_C
 has "$ROOT/tools/duet_usb_selftest.c" 'RUN_STOP 0->1 soft-connect edge' 'gadget selftest asserts the H-151 soft-connect edge'
 has "$ROOT/tools/duet_usb_hw_selftest.c" 'CSftRst clears RUN_STOP left set by ABL' 'hardware selftest asserts CSftRst clears RUN_STOP (H-151)'
 has "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch" 'CSftRst *and* clears RUN_STOP' 'opencore-0008 carries the H-151 connect-edge fix in the patch itself'
+
+echo "== 4c. unified boot chain modules (uefi + xnuloader + payload) =="
+has "$ROOT/boot/xnuloader/build.sh" '-DPAYLOAD_BASE=0xB9000000ULL' 'XNULoader adapter enforces haotian PAYLOAD_BASE=0xB9000000'
+has "$ROOT/boot/xnuloader/build.sh" '-DPAYLOAD_MAX_SIZE=0x04000000ULL' 'XNULoader adapter enforces haotian PAYLOAD_MAX_SIZE=0x04000000'
+has "$ROOT/boot/xnuloader/build.sh" 'platform_haotian' 'XNULoader adapter verifies generated platform_haotian'
+has "$ROOT/boot/xnuloader/build.sh" 'annibale' 'XNULoader adapter rejects K90/annibale table'
+has "$ROOT/boot/xnuloader/module.json" 'arch/arm64/boot' 'XNULoader module tracks upstream arch/arm64/boot'
+has "$ROOT/boot/xnuloader/module.json" 'APSL-2.0' 'XNULoader module records APSL-2.0'
+has "$ROOT/uefi/build.sh" 'OcDuetLib.build' 'UEFI adapter invokes provided xnu-uefi OcDuetLib.build (no rewrite)'
+has "$ROOT/uefi/build.sh" '--upstream' 'UEFI adapter supports pinned upstream + uefi/patches build'
+has "$ROOT/uefi/module.json" '34f62f9b00028eab92c50f7224890354f31160e0' 'UEFI module records xnu-uefi v0.8.0 pin'
+has "$ROOT/uefi/module.json" 'e034f7da19079c54bdbea2a6c5887e229cd00d1fa463268c8b03e6172ababbf2' 'UEFI module records device-verified OpenDuet_rpmh.fd hash'
+has "$ROOT/scripts/test-boot-interface.py" 'ExitBootServices' 'interface tests assert the ExitBootServices contract'
+has "$ROOT/scripts/test-boot-interface.py" 'platform_haotian' 'interface tests assert haotian platform values'
+has "$ROOT/scripts/qemu_boot_test.py" 'OC: Handing over to the shell' 'QEMU feasibility test asserts OpenLaunchd shell'
+has "$ROOT/scripts/pack_boot_payload.py" 'haotian-unified.xnup' 'unified payload packer writes haotian-unified.xnup + SHA256SUMS'
+has "$ROOT/scripts/make_qemu_chain_image.py" 'PAYLOAD_BASE = 0xB9000000' 'QEMU chain image assembler uses haotian payload base'
+if LC_ALL=C grep -q -F 'test-boot-interface.py' "$ROOT/.github/workflows/check.yml"; then
+	ok "check.yml runs the boot interface contract tests"
+else
+	fail "check.yml missing the boot interface contract tests"
+fi
+if LC_ALL=C grep -q -F 'pack_boot_payload.py --selftest' "$ROOT/.github/workflows/check.yml"; then
+	ok "check.yml runs the unified payload packer selftest"
+else
+	fail "check.yml missing pack_boot_payload.py selftest"
+fi
 
 if [ "$MODE" = "static" ]; then
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="

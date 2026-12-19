@@ -1,0 +1,16 @@
+== date ==
+Sat Dec 19 11:22:03 UTC 2026
+== python tests ==
+----------------------------------------------------------------------
+Ran 75 tests in 1.706s
+
+OK (skipped=7)
+== host harness normal ==
+sm8750 host test: all checks passed
+== host harness diag (-DSM8750_USB_DIAG=1) ==
+sm8750 host test: all checks passed
+== kits ==
+e26f61c7daafc970861718728ee00f6da7113142a8572d9b6dbdf5431ed07a12  Darwin-OpenCore-TWRP-sm8750-install-boot.zip
+358c782df386891f6997bcb965badb1dc2bb1d9d0e8befe8524e4b5721606bd1  Darwin-OpenCore-TWRP-sm8750-install-diag.zip
+26771347 Darwin-OpenCore-TWRP-sm8750-install-boot.zip
+26771642 Darwin-OpenCore-TWRP-sm8750-install-diag.zip

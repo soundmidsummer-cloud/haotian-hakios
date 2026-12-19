@@ -1,5 +1,6 @@
 # Every push: apply kernel and bootloader patches cleanly, validate the phone's device package
-# against the kernel's board/SoC schema, verify xnu-opencore + OpenDuet, and lint scripts.
+# against the kernel's board/SoC schema, verify xnu-opencore + OpenDuet, check the boot-chain interface
+# (OpenDuet UEFI -> XNULoader -> XNU), and lint scripts.
 name: check
 
 on:
@@ -17,6 +18,8 @@ env:
   KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+  UEFI_REPOSITORY: oosexgang/xnu-uefi
+  UEFI_SHA: 34f62f9b00028eab92c50f7224890354f31160e0
 
 jobs:
   package-and-patches:
@@ -40,6 +43,12 @@ jobs:
           ref: ${{ env.BOOTLOADER_SHA }}
           path: phone/upstream/bootloader
 
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UEFI_REPOSITORY }}
+          ref: ${{ env.UEFI_SHA }}
+          path: phone/upstream/uefi
+
       - name: Install host check tools (clang, lld, shellcheck)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm shellcheck
 
@@ -52,6 +61,14 @@ jobs:
       - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
         working-directory: phone
         run: bash scripts/verify-build-gates.sh --static
+
+      - name: Boot-chain interface contract tests (OpenDuet UEFI -> XNULoader -> XNU -> Darwin)
+        working-directory: phone
+        run: python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi
+
+      - name: pack_boot_payload.py selftest (unified payload + SHA256 + tamper negative)
+        working-directory: phone
+        run: python3 scripts/pack_boot_payload.py --selftest
 
       - name: pack_record.py selftest (boot.img build record + verifier)
         working-directory: phone
@@ -83,12 +100,14 @@ jobs:
           python3 upstream/kernel/tools/boards.py status haotian
           python3 upstream/kernel/tools/boards.py gen --out build/boards && ls -l build/boards
 
-      - name: Build loader.efi and verify PAYLOAD_BASE=0xB9000000
-        working-directory: phone/upstream/kernel
+      - name: Build loader.efi via boot/xnuloader and verify PAYLOAD_BASE=0xB9000000
+        working-directory: phone
         run: |
-          LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL' bash arch/arm64/boot/build.sh
-          llvm-objdump -d arch/arm64/boot/loader.efi > /tmp/loader.dis
+          bash boot/xnuloader/build.sh --kernel "$PWD/upstream/kernel" --out "$RUNNER_TEMP/xnuloader-out"
+          llvm-objdump -d "$RUNNER_TEMP/xnuloader-out/loader.efi" > /tmp/loader.dis
           grep -q 'movk.*0xb900' /tmp/loader.dis
+          python3 scripts/test-boot-interface.py --repo . --artifacts "$RUNNER_TEMP/xnuloader-out" \
+            --json "$RUNNER_TEMP/xnuloader-out/boot-interface.json"
 
       - name: Verify patched xnu-opencore and OpenDuet (-Werror)
         working-directory: phone/upstream/bootloader

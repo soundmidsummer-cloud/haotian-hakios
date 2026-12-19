@@ -1,0 +1,57 @@
+/dts-v1/;
+
+// Xiaomi Xiaomi 15 Pro. Started by tools/boards.py new from android.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "mivendor";                      // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Xiaomi 15 Pro";
+	soc = "sm8750";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = <>;
+
+	// The panel: qcom,mdss_dsi_o2_42_02_0a_dsc_cmd ("xiaomi o2 42 02 0a cmd mode dsc dsi panel")
+	backlight {
+		type = "soft";                 // Darwin OpenCore: "dcs" once soc.dtsi has gcc-disp-ahb-cbcr, dispcc-mdss-gdscr, dispcc-mdss-ahb-cbcr
+		// what the panel's node says, for then:
+		// type = "dcs";
+		// panel-mode = "command";
+		// min = <15>;
+		// max = <0x3fff>;
+		// restore = <614>;
+		// bytes = <2>;
+		// byte-order = "msb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8550's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM8550";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8550's RTC";
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <101>;
+	};
+
+	loader {
+		fb-base = <0xFC800000>;       // the device tree's splash region
+	};
+
+	boot {
+		fastboot-product = "mivendor";
+		cpus = <1>;
+		bootargs = "console_scale=2", "launchd_unsecure_cache=1", "bootcpu=6", "thermal=0";
+	};
+};

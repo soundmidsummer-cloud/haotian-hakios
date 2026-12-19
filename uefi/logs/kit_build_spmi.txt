@@ -1,0 +1,3 @@
+/usr/bin/llvm-strip: warning: can't process non-object and non-archive file: /tmp/tmpw2fw58r5/python/install/bin/python3.12
+opencore-kit: no kernel (kernel/build.sh, or --kernel FILE): this ZIP makes the UEFI alone
+/mnt/e/uefi/build/Darwin-OpenCore-TWRP-sm8750-spmi.zip: 25 MiB, 297 files and the built loader, OpenDuet, launchd

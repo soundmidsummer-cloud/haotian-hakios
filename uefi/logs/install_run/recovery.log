@@ -1,0 +1,30 @@
+
+== 1. Reading the phone
+  508 properties (6 private ones left out)
+  146 partitions
+  device tree from /sys/firmware/fdt (1 private values left out)
+  reading boot_a (96 MiB) with root, read only
+  reading vendor_boot_a (96 MiB) with root, read only
+  AVB footer: 3 properties, partition 96 MiB
+  stock device trees: 4016 KiB, from the boot image
+  Xiaomi Xiaomi 15 Pro (mivendor), Snapdragon 8 Elite
+  the recovery has a partition of its own, recovery_a, and is started with boot's kernel
+
+== 2. Building its EFI folder
+
+== 3. Making the UEFI (OpenDuet and the loader, no kernel)
+  this kit has no kernel in it
+  USB: SM8750 at 0xa600000, configured now (OpenDuet's SM8750 module)
+    M31 eUSB2 PHY 0x88e3000, GCC 0x100000, TCSRCC 0xf204008: clocks, resets and PHY are brought up and read back by OpenDuet
+    eUSB2 repeater on SPMI slave 7 at 0xfd00 (arbiter core 0xc400000, EE 0): OpenDuet reads its status and enables it only when it is not already up
+  the loader for 0xd0000000: the phone's RAM is not free at 0xf0000000
+
+== 4. Putting it in the recovery's place
+  copying recovery_a to /data/media/0/Download/Darwin-backup/haotian-recovery_a-457af179cdd0.img
+  writing recovery_a: 102400 KiB
+
+  The UEFI is in the recovery's place. Android starts as before.
+  The UEFI again: the phone off, then volume up + power.
+  What was in recovery_a: /data/media/0/Download/Darwin-backup/haotian-recovery_a-457af179cdd0.img
+  To have the recovery back: fastboot flash recovery_a, and that file
+RESULT /sdcard/Darwin-OpenCore/mivendor/UEFI-mivendor.img

@@ -1,0 +1,3329 @@
+diff --git a/README.md b/README.md
+index 3d5e24a..6e8f47c 100644
+--- a/README.md
++++ b/README.md
+@@ -39,12 +39,24 @@ before you flash it.
+ | | |
+ | --- | --- |
+ | Phones the UEFI has come up on | POCO X5 Pro (Snapdragon 778G) and a phone with MediaTek's MT6762 |
+-| adb in the UEFI | works on the POCO X5 Pro. The driver for MediaTek's USB is written, but no phone has confirmed it yet |
++| adb in the UEFI | works on the POCO X5 Pro, and with `fastboot boot` on a Xiaomi 15 Pro (SM8750; USB 2, left as the bootloader's eUSB2 repeater set it). The driver for MediaTek's USB is written, but no phone has confirmed it yet |
+ | iOS 27.2 from memory, through this UEFI | POCO X5 Pro: the home screen, touch, the GPU. Wi-Fi sees networks, nobody has joined one yet |
+ | Processors iOS can run on | Snapdragon 845 and newer. The UEFI itself starts on older ones and on MediaTek |
+ 
+ There is no iOS in the ZIPs and there will not be: you make the image from your own IPSW, see [iOS.md](boot/opencore/Docs/iOS.md).
+ 
++Xiaomi 15 Pro (SM8750) has its USB 2 driver written and **confirmed on a phone with `fastboot boot` and from `recovery`
++boot** (2026-12-19: `adb` works, the host sees `18d1:d001`). `OcUsbLib.py` and OpenDuet's `Sm8750Usb.h` bring up the GCC
++USB30 clocks, TCSRCC's USB2 reference clock, the M31 eUSB2 PHY and the DWC3 wrapper for USB 2 device mode, and `opencore`
++says so when it reads the phone. The board's eUSB2 repeater (PMIH010x over SPMI) is read through the SPMI PMIC arbiter and
++enabled and tuned by OpenDuet only when it is not already up (a recipe without the SPMI block leaves it to the bootloader).
++Its five USB PMIC LDOs are voted up over RPMh (cmd-db -> `drv@2` TCS) before the PHY and the repeater. On a Xiaomi 15 Pro
++the SPMI read path and the RPMh LDO votes are confirmed (the repeater is found already up and nothing is written); the
++enable-and-tune branch is host-tested only. Its `recovery` has no kernel of its own (GKI: started with `boot`'s kernel), so
++the install ZIP puts the UEFI into `boot` beside Android (OpenPick reads `bootmonitor.bootmode=normal|recovery`) rather
++than into recovery; that is confirmed on the phone for both Android normal boot and VolUp+Power recovery into the UEFI.
++USB 3, RPMh CX/interconnect votes, Type-C role switching and the failure rollback on a phone are not verified.
++
+ ## adb, with no Android
+ 
+ Plug the cable in while the UEFI is on the screen:
+diff --git a/boot/opencore/Docs/Configuration.md b/boot/opencore/Docs/Configuration.md
+index 7c9097a..329bd1f 100644
+--- a/boot/opencore/Docs/Configuration.md
++++ b/boot/opencore/Docs/Configuration.md
+@@ -657,7 +657,12 @@ QEMU, its log on the serial port.
+    tree. `Controller`: `MUSB` (MediaTek's) or `DWC3` (Qualcomm's). `Base`: its registers. `Iommu`, `Stream` (a DWC3's, may be
+    missing): the registers of the IOMMU its DMA goes through, and its number there. `Steps`: an array of lines that switch its
+    power, its clocks and its PHY on, each `write ADDRESS VALUE`, `change ADDRESS MASK VALUE`, `until ADDRESS MASK VALUE` (32-bit
+-   registers; the last waits for the bits, and without them the port is not started) or `wait MICROSECONDS`, at most 128. Used for an image without a kernel. Missing: the UEFI does not answer adb.
++   registers; the last waits for the bits, and without them the port is not started) or `wait MICROSECONDS`, at most 128. Used for an image without a kernel. `SM8750` (OpenDuet's `Sm8750Usb.h`, an SM8750 with the M31 eUSB2 PHY): no
++   `Steps`; `Gcc`, `Tcsr`, `Phy` with `GccSize`, `TcsrSize`, `PhySize`, `Dwc3Size` are the phone's GCC, TCSRCC, M31 PHY and
++   DWC3 blocks, and `Repeater` is true when the tree wires an eUSB2 repeater to the PHY. `Spmi` (may be missing) is that
++   repeater's SPMI path: `Core`, `Chnls`, `Obsrvr`, `Cnfg` with their `...Size`, `Sid` (the PMIC's slave id), `Ee`,
++   `Channel`, `RegBase` (the repeater's 256-byte window) and `Params` (its device tuning pairs). Missing `Spmi`: the
++   repeater is left as the bootloader set it.
+ 
+ ## 11. Troubleshooting
+ 
+diff --git a/boot/opencore/Docs/TWRP.md b/boot/opencore/Docs/TWRP.md
+index de93514..ceabd52 100644
+--- a/boot/opencore/Docs/TWRP.md
++++ b/boot/opencore/Docs/TWRP.md
+@@ -32,14 +32,16 @@ puts the UEFI there and restarts into it. Android starts as before.
+ 
+ | The phone | Where the recovery is | What is written |
+ | --- | --- | --- |
+-| one slot, or two with a recovery partition | `recovery`, with a kernel or (header 3 and 4) started with `boot`'s | `recovery`: the UEFI instead of the recovery |
++| one slot, or two with a recovery partition that has a kernel | `recovery` | `recovery`: the UEFI instead of the recovery |
++| two slots, recovery partition without a kernel (header 3/4, started with `boot`'s; GKI) | `recovery` (its RAM disk) with `boot`'s kernel | `boot`: the UEFI beside Android (a UEFI put in recovery there is never run) |
+ | two slots, Android 9 to 12 as a rule | in `boot`'s RAM disk | `boot`: the UEFI beside Android |
+ | two slots, header 4 | in `vendor_boot`'s RAM disk, started with `boot`'s kernel | `boot`: the UEFI beside Android |
+ 
+ In `boot` Android's kernel and RAM disk stay byte for byte. A small program in front of them
+ ([OpenPick](../Platform/OpenPick/OpenPick.S)) looks at what the bootloader says about the start: an ordinary start is marked
+-(`androidboot.force_normal_boot=1`, or `skip_initramfs` before Android 10; in the command line or in bootconfig), and goes to
+-Android. One without the mark is the recovery's, and goes to the UEFI. Anything unclear goes to Android.
++(`androidboot.force_normal_boot=1`, or `skip_initramfs` before Android 10; in the command line or in bootconfig; or
++`bootmonitor.bootmode=normal` as on a Xiaomi 15 Pro, with `bootmonitor.bootmode=recovery` for its recovery start), and goes
++to Android. One without the mark is the recovery's, and goes to the UEFI. Anything unclear goes to Android.
+ 
+ | To start | Do |
+ | --- | --- |
+diff --git a/boot/opencore/Library/OcConfigurationLib.py b/boot/opencore/Library/OcConfigurationLib.py
+index f236c2a..1e0fd1c 100644
+--- a/boot/opencore/Library/OcConfigurationLib.py
++++ b/boot/opencore/Library/OcConfigurationLib.py
+@@ -102,7 +102,16 @@ SCHEMA = {
+              # (Layers: where MediaTek's display says which picture is on the screen; Usb: OcUsbLib)
+              'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0), 'Layers?': [(int, 0)]},
+              'Usb?': {'Controller': (str, ''), 'Base': (int, 0), 'Steps': [(str, '')],
+-                      'Iommu?': (int, 0), 'Stream?': (int, 0)}},
++                      'Iommu?': (int, 0), 'Stream?': (int, 0),
++                      # (SM8750: the blocks its module brings up, and whether the tree wires an eUSB2 repeater)
++                      'Gcc?': (int, 0), 'Tcsr?': (int, 0), 'Phy?': (int, 0),
++                      'GccSize?': (int, 0), 'TcsrSize?': (int, 0), 'PhySize?': (int, 0), 'Dwc3Size?': (int, 0),
++                      'Repeater?': (bool, False),
++                      # (SM8750: the SPMI PMIC arbiter and the eUSB2 repeater wired to the PHY)
++                      'Spmi?': {'Core': (int, 0), 'CoreSize': (int, 0), 'Chnls': (int, 0), 'ChnlsSize': (int, 0),
++                                'Obsrvr': (int, 0), 'ObsrvrSize': (int, 0), 'Cnfg': (int, 0), 'CnfgSize': (int, 0),
++                                'Sid': (int, 0), 'Ee': (int, 0), 'Channel': (int, 0), 'RegBase': (int, 0),
++                                'Params': [(int, 0)]}}},
+ }
+ 
+ 
+diff --git a/boot/opencore/Library/OcRecoveryLib.py b/boot/opencore/Library/OcRecoveryLib.py
+index a9c85c6..30b7a18 100644
+--- a/boot/opencore/Library/OcRecoveryLib.py
++++ b/boot/opencore/Library/OcRecoveryLib.py
+@@ -134,13 +134,17 @@ def place_of(device: LocalDevice, props: dict[str, str], say=print) -> Place:
+     """Where this phone keeps its recovery and how its bootloader starts it; a DeviceError where the UEFI cannot take its
+     place. Nothing is written."""
+     block = OcInstallLib.partition(device, 'recovery')
++    split = ''
+     if block is not None:
+         name, head = Path(block).name, device.su_bytes(f'head -c 4096 {block}')
+         if head[:8] != b'ANDROID!':
+             raise DeviceError(f'{name} holds no Android boot image: how this phone starts its recovery is not known here')
+         own = struct.unpack_from('<I', head, 8)[0]
+-        return Place('recovery', block, f'the recovery has a partition of its own, {name}'
+-                     + ('' if own else ', and is started with boot\'s kernel'))
++        if own:
++            return Place('recovery', block, f'the recovery has a partition of its own, {name}')
++        # (no kernel in it: the bootloader starts it with boot's kernel (BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE), so a
++        # UEFI put in recovery there is not run; it goes into boot beside Android where OpenPick picks it for recovery)
++        split = name
+     block = OcInstallLib.partition(device, 'boot')
+     slot = props.get('ro.boot.slot_suffix', '')
+     if block is None:
+@@ -159,10 +163,14 @@ def place_of(device: LocalDevice, props: dict[str, str], say=print) -> Place:
+     if not told:
+         raise DeviceError('the bootloader says nothing about the start (no androidboot. argument): Android and the recovery '
+                           'could not be told apart')
+-    if not where:
++    if not split and not where:
+         raise DeviceError(f'no recovery was found in {Path(block).name}' + (f' or {Path(vendor).name}' if vendor else ''))
+     if OcInstallLib.by_name(device, ('misc',)) is None:
+         raise DeviceError('this phone has no misc partition')
++    if split:
++        return Place('boot', block, f'the recovery has a partition of its own, {split}, and is started with boot\'s kernel; '
++                     f'the UEFI goes into {Path(block).name} beside Android (OpenPick); which start it is, stands in '
++                     f'{" and ".join(told)}')
+     return Place('boot', block, f'the recovery is in {where}, started with {Path(block).name}\'s kernel; which start it is, '
+                  f'stands in {" and ".join(told)}')
+ 
+diff --git a/boot/opencore/Library/OcUsbLib.py b/boot/opencore/Library/OcUsbLib.py
+index fb7e80e..eb297bc 100644
+--- a/boot/opencore/Library/OcUsbLib.py
++++ b/boot/opencore/Library/OcUsbLib.py
+@@ -23,10 +23,22 @@ from Library import OcDeviceTreeLib as fdt
+ 
+ ENTRY = 'usb-driver'            # the payload's entry (15 characters at most)
+ MAGIC, VERSION = b'ODUS', 2
+-MUSB, DWC3 = 'MUSB', 'DWC3'
+-KINDS = {MUSB: 1, DWC3: 2}      # struct usb_recipe's kind (OpenDuet, Usb.h)
++MUSB, DWC3, SM8750 = 'MUSB', 'DWC3', 'SM8750'
++KINDS = {MUSB: 1, DWC3: 2, SM8750: 3}      # struct usb_recipe's kind (OpenDuet, Usb.h)
+ HEAD = struct.Struct('<4sIIIQQII')      # magic, version, kind, steps, the controller's registers, its IOMMU's (or 0), its
+                                         # stream there, 0
++# SM8750: version 3 of the entry, after HEAD (struct sm8750_usb in Usb.h): its flags, 0, then GCC, TCSRCC and M31 eUSB2 PHY
++# bases and the four blocks' sizes as its own tree gives them. No raw steps: OpenDuet's SM8750 module (Sm8750Usb.h) runs
++# them in order, checks what it wrote and puts back what it changed when a step fails.
++SM8750_VERSION = 3
++SM8750_BODY = struct.Struct('<II7Q')     # flags, 0, gcc, tcsr, phy, gcc size, tcsr size, phy size, DWC3 size
++SM8750_REPEATER = 1                      # flags: the phone's tree wires an eUSB2 repeater to the PHY
++SM8750_SPMI = 2                          # flags: the SPMI body (SM8750_SPMI_BODY) follows struct sm8750_usb
++SM8750_SPMI_BODY = struct.Struct('<II8Q6I32s')  # present, pairs, 4 x (base,size), sid, ee, channel, reg_base, 0, 0, 16 x (offset,value)
++SM8750_SPMI_MINIMUM = {'core': 0x3000, 'chnls': 0x400000, 'obsrvr': 0x8000, 'cnfg': 0x1000}
++SM8750_MINIMUM = {'gcc': 0x39094, 'tcsr': 0x2004, 'phy': 0x180, 'dwc3': 0xfc100}  # (highest register + 4)
++M31 = 'M31'
++M31_COMPATIBLE = ('qcom,usb-m31-eusb2-phy', 'qcom,sm8750-m31-eusb2-phy')
+ STEP = struct.Struct('<IIQII')          # what, mask, address, value, 0
+ WRITE, CHANGE, WAIT, UNTIL = 1, 2, 3, 4
+ STEPS_MOST = 128
+@@ -252,7 +264,7 @@ def musb(root: fdt.Node, regs, path: str) -> dict:
+ def dwc3(root: fdt.Node, regs, path: str) -> dict:
+     """Qualcomm's: the node with its clocks and power ("ssusb") and, in it, Synopsys's, which names the PHYs."""
+     outer = path
+-    while outer and not any(c.startswith('qcom,dwc-usb3') for c in root.find(outer).compatible()):
++    while outer and not any(c.startswith(('qcom,dwc-usb3', 'qcom,snps-dwc3', 'qcom,sm8750-dwc3')) for c in root.find(outer).compatible()):
+         outer = outer.rpartition('/')[0]
+     if not outer or not regs.get(outer):
+         raise UsbError('a DWC3, but not in Qualcomm\'s block: its clocks and its PHY are others')
+@@ -262,14 +274,17 @@ def dwc3(root: fdt.Node, regs, path: str) -> dict:
+         return [paths[cell] for cell in cells if cell in paths]
+     # the PHY of USB 2
+     inner = [child for child in node.children if child.cells('usb-phy')] + [node]
+-    kinds, phy = [], None
++    kinds, phy, phy_reg = [], None, (0, 0)
+     for each in named(inner[0].cells('usb-phy')):
+-        kind = next((k for k in (SNPS, QUSB_V2, QUSB) if k in root.find(each).compatible()), None)
+-        kinds += root.find(each).compatible()
++        found = root.find(each)
++        kind = next((k for k in (SNPS, QUSB_V2, QUSB) if k in found.compatible()), None)
++        if kind is None and any(c in M31_COMPATIBLE for c in found.compatible()):
++            kind = M31
++        kinds += found.compatible()
+         if kind and regs.get(each) and phy is None:
+-            names, phy = root.find(each).strings('reg-names'), each
+-            which = next((i for i, n in enumerate(names) if n in ('hsusb_phy_base', 'qusb_phy_base')), 0)
+-            phy_base, phy_kind = regs[each][min(which, len(regs[each]) - 1)][0], kind
++            names, phy = found.strings('reg-names'), each
++            which = next((i for i, n in enumerate(names) if n in ('hsusb_phy_base', 'qusb_phy_base', 'eusb2_phy_base')), 0)
++            phy_reg, phy_kind = regs[each][min(which, len(regs[each]) - 1)], kind
+     if phy is None:
+         raise UsbError(f'its USB 2 PHY is none known here ({", ".join(kinds) or "the tree names none"})')
+     # its power, and the clock controller
+@@ -277,6 +292,11 @@ def dwc3(root: fdt.Node, regs, path: str) -> dict:
+     gcc = next((regs[each][0][0] for each in named(node.cells('resets')[:1] + node.cells('clocks')[:1]) if regs.get(each)), 0)
+     words = ' '.join([*root.compatible(), *(c for each in named(node.cells('resets')[:1]) for c in root.find(each).compatible())])
+     chip = next((c for c in QCOM_CLOCKS if re.search(rf'(?<![a-z0-9]){c}(?![0-9])', words.lower())), '')
++    streams = node.cells('iommus') or inner[0].cells('iommus')
++    iommu = [each for each in named(streams[:1]) if regs.get(each)]
++    extra = {'iommu': regs[iommu[0]][0][0], 'stream': streams[1]} if iommu and len(streams) > 1 else {}
++    if phy_kind == M31:
++        return m31_usb(root, regs, outer, base, phy, phy_reg, paths, extra)
+     row = QCOM_CLOCKS.get(chip)
+     gdsc = regs[supply[0]][0][0] if supply else gcc + row[0] if gcc and row else 0
+     known = bool(row and gcc and gdsc == gcc + row[0])          # (the phone's main port, not its second one)
+@@ -284,17 +304,113 @@ def dwc3(root: fdt.Node, regs, path: str) -> dict:
+     if known:
+         steps += [f'change {gcc + row[5]:#x} 0x1 0x1', 'wait 150', f'change {gcc + row[5]:#x} 0x1 0x0', 'wait 100']
+     if phy_kind == SNPS:
+-        steps += snps_steps(phy_base, root.find(phy))
++        steps += snps_steps(phy_reg[0], root.find(phy))
+     else:
+         scheme = root.find(phy).string('qcom,phy-clk-scheme')
+-        steps += qusb_steps(phy_base, root.find(phy), phy_kind == QUSB_V2,
++        steps += qusb_steps(phy_reg[0], root.find(phy), phy_kind == QUSB_V2,
+                             scheme == 'cml' if scheme else chip in ('sdm660', 'sdm636', 'sdm630'))
+-    streams = node.cells('iommus') or inner[0].cells('iommus')
+-    iommu = [each for each in named(streams[:1]) if regs.get(each)]
+     if not chip:
+         chip = next((c.split(',', 1)[1] for c in root.compatible() if c.startswith('qcom,')), 'this chip')
+-    return {'base': base, 'node': outer, 'chip': chip, 'clocks': known, 'steps': steps + around_steps(base),
+-            **({'iommu': regs[iommu[0]][0][0], 'stream': streams[1]} if iommu and len(streams) > 1 else {})}
++    return {'base': base, 'node': outer, 'chip': chip, 'clocks': known, 'steps': steps + around_steps(base), **extra}
++
++
++def sm8750_spmi(root: fdt.Node, regs, paths: dict[int, str], phy_node: fdt.Node) -> dict | None:
++    """The SPMI PMIC arbiter and the eUSB2 repeater wired to the PHY, as the phone's tree has them: None when any of it is
++    missing or not SM8750's shape (then the recipe leaves the repeater to the bootloader)."""
++    node = phy_node.cell('usb-repeater')
++    found = root.find(paths.get(node, '')) if node else None
++    if found is None or not any('eusb2-repeater' in c for c in found.compatible()):
++        return None
++    reg_base = found.cell('reg')
++    if reg_base is None or not 0x100 <= reg_base <= 0xff00 or reg_base & 0xff:
++        return None
++    parent = root.find(paths[node].rpartition('/')[0])
++    cells = parent.cells('reg') if parent else []
++    if not cells or not 0 <= cells[0] <= 15:
++        return None
++    raw = found.cells('qcom,param-override-seq')
++    if len(raw) % 2 or len(raw) > 32:
++        return None
++    params = []
++    for i in range(0, len(raw), 2):                     # (value, offset) as the tree has them
++        value, offset = raw[i], raw[i + 1]
++        if value > 0xff or offset > 0xff:
++            return None
++        params += [offset, value]
++    for path, cell in root.walk():
++        if not (cell.enabled() and 'qcom,spmi-pmic-arb' in cell.compatible() and regs.get(path)):
++            continue
++        names = cell.strings('reg-names')
++        if len(names) != len(regs[path]) or not {'core', 'chnls', 'obsrvr', 'cnfg'} <= set(names):
++            continue
++        if cell.cell('qcom,bus-id', 0) != 0 or cell.cell('qcom,channel', 0) > 5 or cell.cell('qcom,ee', 0) > 5:
++            continue
++        region = {name: regs[path][i] for i, name in enumerate(names)}
++        if any(region[name][1] < least for name, least in SM8750_SPMI_MINIMUM.items()):
++            continue
++        if any(region[name][0] < 0x1000 or region[name][0] > 0xffffffff for name in SM8750_SPMI_MINIMUM):
++            continue
++        return {'core': region['core'][0], 'core_size': region['core'][1],
++                'chnls': region['chnls'][0], 'chnls_size': region['chnls'][1],
++                'obsrvr': region['obsrvr'][0], 'obsrvr_size': region['obsrvr'][1],
++                'cnfg': region['cnfg'][0], 'cnfg_size': region['cnfg'][1],
++                'sid': cells[0], 'ee': cell.cell('qcom,ee', 0), 'channel': cell.cell('qcom,channel', 0),
++                'reg_base': reg_base, 'params': params}
++    return None
++
++
++def m31_usb(root: fdt.Node, regs, outer: str, base: int, phy: str, phy_reg: tuple[int, int], paths: dict[int, str],
++            extra: dict) -> dict:
++    """SM8750's M31 eUSB2 HS PHY and what it needs: GCC's USB30 GDSC, clocks and resets, TCSRCC's USB2 reference clock,
++    and the PHY's own registers. Every address is the phone's, every offset within a block is SM8750's (Linux's
++    gcc-sm8750.c, tcsrcc-sm8750.c and phy-qcom-m31-eusb2.c); OpenDuet's SM8750 module runs them. The PHY's eUSB2 repeater
++    (PMIH010x over SPMI on this phone) is noted, not driven: OpenDuet has no SPMI driver."""
++    def fail(why: str):
++        raise UsbError(why)
++
++    words = [c.lower() for c in (*root.compatible(), *root.find(phy).compatible())]
++    if not any(re.match(r'qcom,(sm8750|sun)([-@,]|$)', c) for c in words):
++        fail(f'its USB 2 PHY is an M31 eUSB2 PHY ({phy}), which is only driven on SM8750; this chip is not one')
++    gcc_path, tcsr_path, gcc_node, tcsr_node = '', '', None, None
++    for path, cell in root.walk():
++        compat = cell.compatible()
++        if not (cell.enabled() and regs.get(path)):
++            continue
++        if not gcc_path and any(c in ('qcom,sm8750-gcc', 'qcom,sun-gcc') for c in compat):
++            gcc_path, gcc_node = path, cell
++        if not tcsr_path and any(c in ('qcom,sm8750-tcsrcc', 'qcom,sun-tcsrcc') for c in compat):
++            tcsr_path, tcsr_node = path, cell
++    if gcc_node is None:
++        fail('its clock controller (GCC of SM8750) is not in the phone\'s tree')
++    if tcsr_node is None:
++        fail('its TCSR clock controller (TCSRCC of SM8750) is not in the phone\'s tree')
++    # (the PHY takes clock 2 of the TCSRCC (TCSR_USB2_CLKREF_EN) and its reset is GCC's (GCC_QUSB2PHY_PRIM_BCR))
++    phy_node = root.find(phy)
++    cells_ = phy_node.cells('clocks')
++    pairs_ = list(zip(cells_[::2], cells_[1::2]))
++    if not tcsr_node.cell('phandle') or (tcsr_node.cell('phandle'), 2) not in pairs_:
++        fail('the M31 PHY is not clocked from TCSR_USB2_CLKREF_EN (clock 2 of TCSRCC)')
++    if not gcc_node.cell('phandle') or not phy_node.cells('resets') or phy_node.cells('resets')[0] != gcc_node.cell('phandle'):
++        fail('the M31 PHY reset is not one of GCC\'s')
++    gcc_base, gcc_size = regs[gcc_path][0]
++    tcsr_base, tcsr_size = regs[tcsr_path][0]
++    phy_base, phy_size = phy_reg
++    dwc3_size = regs[outer][0][1]
++    for name, size, least in (('gcc', gcc_size, SM8750_MINIMUM['gcc']), ('tcsr', tcsr_size, SM8750_MINIMUM['tcsr']),
++                              ('phy', phy_size, SM8750_MINIMUM['phy']), ('dwc3', dwc3_size, SM8750_MINIMUM['dwc3'])):
++        if size < least:
++            fail(f'{name} is {size:#x} bytes in the tree; SM8750\'s registers need {least:#x}')
++    # (the eUSB2 repeater the board wires to the PHY: an SPMI device on this phone; noted for OpenDuet's log)
++    repeater = False
++    node = phy_node.cell('usb-repeater')
++    path = paths.get(node) if node else None
++    found = root.find(path) if path else None
++    if found is not None and any('eusb2-repeater' in c for c in found.compatible()):
++        repeater = True
++    spmi = sm8750_spmi(root, regs, paths, phy_node) if repeater else None
++    return {'controller': SM8750, 'base': base, 'node': outer, 'chip': 'sm8750', 'clocks': True, 'steps': [],
++            'gcc': gcc_base, 'gcc_size': gcc_size, 'tcsr': tcsr_base, 'tcsr_size': tcsr_size,
++            'phy': phy_base, 'phy_size': phy_size, 'dwc3_size': dwc3_size, 'repeater': repeater, 'spmi': spmi, **extra}
+ 
+ 
+ # --- the screen's layers ----------------------------------------------------------------------------------------------
+@@ -338,12 +454,73 @@ def step_of(line: str) -> tuple[int, int, int, int]:
+     return what, mask, address, value
+ 
+ 
++def sm8750_entry(usb: dict) -> bytes:
++    """SM8750's entry: HEAD (version 3, kind 3, no steps) and the body of struct sm8750_usb (Usb.h). UsbError for what
++    is not the phone's SM8750 blocks."""
++    if usb.get('Steps'):
++        raise UsbError('Steps: the SM8750 driver has none; its registers are the SM8750 module\'s (Sm8750Usb.h)')
++    base, iommu, stream = usb.get('Base', 0), usb.get('Iommu', 0), usb.get('Stream', 0)
++    if not 0x1000 <= base < 1 << 40 or base % 0x1000:
++        raise UsbError(f'Base: {base:#x} is not a controller\'s address')
++    if iommu and not 0x1000 <= iommu < 1 << 40 or iommu % 0x1000 or not 0 <= stream < 1 << 16:
++        raise UsbError(f'Iommu, Stream: {iommu:#x}, {stream:#x} are not an IOMMU\'s address and a stream of 16 bits')
++    blocks = []
++    for key, name in (('Gcc', 'gcc'), ('Tcsr', 'tcsr'), ('Phy', 'phy')):
++        at = usb.get(key, 0)
++        if not 0x1000 <= at < 1 << 40 or at % 4:
++            raise UsbError(f'{key}: {at:#x} is not the address of an SM8750 register block')
++        blocks.append(at)
++    sizes = []
++    for key, name in (('GccSize', 'gcc'), ('TcsrSize', 'tcsr'), ('PhySize', 'phy'), ('Dwc3Size', 'dwc3')):
++        size = usb.get(key, 0)
++        if not SM8750_MINIMUM[name] <= size <= 0x400000:
++            raise UsbError(f'{key}: {size:#x}; SM8750\'s {name} block needs {SM8750_MINIMUM[name]:#x} to {0x400000:#x} bytes')
++        sizes.append(size)
++    gcc, tcsr, phy = blocks
++    gcc_size, tcsr_size, phy_size, dwc3_size = sizes
++    probes = ((gcc, gcc_size, 'gcc'), (tcsr, tcsr_size, 'tcsr'), (phy, phy_size, 'phy'), (base, dwc3_size, 'dwc3'))
++    for i, (a, a_size, a_name) in enumerate(probes):
++        for b, b_size, b_name in probes[i + 1:]:
++            if a < b + b_size and b < a + a_size:
++                raise UsbError(f'{a_name} and {b_name} overlap: {a:#x} ({a_size:#x}) and {b:#x} ({b_size:#x})')
++    flags = SM8750_REPEATER if usb.get('Repeater') else 0
++    spmi_body = b''
++    spmi = usb.get('Spmi')
++    if spmi:
++        if not (usb.get('Repeater') and isinstance(spmi, dict)):
++            raise UsbError('Spmi: given without Repeater or not a dictionary')
++        regions = []
++        for key, name in (('Core', 'core'), ('Chnls', 'chnls'), ('Obsrvr', 'obsrvr'), ('Cnfg', 'cnfg')):
++            at, size = spmi.get(key, 0), spmi.get(key + 'Size', 0)
++            if not 0x1000 <= at < 1 << 40 or at % 4:
++                raise UsbError(f'Spmi > {key}: {at:#x} is not a register block address')
++            least = SM8750_SPMI_MINIMUM[name]
++            if not least <= size <= 0x1000000:
++                raise UsbError(f'Spmi > {key}Size: {size:#x}; SM8750\'s {name} block needs {least:#x} to {0x1000000:#x} bytes')
++            regions += [at, size]
++        sid, ee, channel, reg_base = spmi.get('Sid', -1), spmi.get('Ee', 0), spmi.get('Channel', 0), spmi.get('RegBase', 0)
++        if not 0 <= sid <= 15 or not 0 <= ee <= 5 or not 0 <= channel <= 5:
++            raise UsbError(f'Spmi > Sid, Ee, Channel: {sid}, {ee}, {channel} are not an SPMI slave (0-15), EE (0-5) and channel (0-5)')
++        if not 0x100 <= reg_base <= 0xff00 or reg_base & 0xff:
++            raise UsbError(f'Spmi > RegBase: {reg_base:#x} is not the 256-byte window of an SPMI peripheral')
++        params = spmi.get('Params', [])
++        if len(params) % 2 or len(params) > 32 or any(not isinstance(v, int) or not 0 <= v <= 0xff for v in params):
++            raise UsbError('Spmi > Params: up to 16 pairs of (offset, value), each 0 to 0xff')
++        flags |= SM8750_SPMI
++        spmi_body = SM8750_SPMI_BODY.pack(1, len(params) // 2, *regions, sid, ee, channel, reg_base, 0, 0,
++                                          bytes(params) + bytes(32 - len(params)))
++    return HEAD.pack(MAGIC, SM8750_VERSION, KINDS[SM8750], 0, base, iommu, stream, 0) + SM8750_BODY.pack(
++        flags, 0, gcc, tcsr, phy, gcc_size, tcsr_size, phy_size, dwc3_size) + spmi_body
++
++
+ def entry(usb: dict) -> bytes:
+     """config.plist's UEFI > Usb as the payload's entry; b'' where there is no driver. UsbError for what it cannot be."""
+     if not usb or not usb.get('Controller'):
+         return b''
+     if usb['Controller'] not in KINDS:
+         raise UsbError(f'Controller: {usb["Controller"]}; there is {", ".join(KINDS)}')
++    if usb['Controller'] == SM8750:
++        return sm8750_entry(usb)
+     base, steps = usb.get('Base', 0), usb.get('Steps', [])
+     if not 0x1000 <= base < 1 << 40 or base % 0x1000:
+         raise UsbError(f'Base: {base:#x} is not a controller\'s address')
+diff --git a/boot/opencore/Platform/OpenCore/OpenCore.py b/boot/opencore/Platform/OpenCore/OpenCore.py
+index 51fa25c..90da891 100644
+--- a/boot/opencore/Platform/OpenCore/OpenCore.py
++++ b/boot/opencore/Platform/OpenCore/OpenCore.py
+@@ -73,7 +73,7 @@ from Library import OcConfigurationLib as C
+ from Library.OcAdbLib import HELP, Device, DeviceError, find_tool
+ from Library.OcDumpLib import Dump
+ from Library.OcLocalLib import NEEDS_ROOT, LocalDevice
+-from Library import OcDeviceTreeLib, OcRecoveryLib
++from Library import OcDeviceTreeLib, OcRecoveryLib, OcUsbLib
+ from Library.OcDarwinLib import find, newer_bash, python312
+ 
+ from . import OpenCoreBoot, OpenCoreSetup, OpenCoreShell
+@@ -446,6 +446,20 @@ def usb_lines(p: dict) -> list[str]:
+     usb = p.get('usb') or {'why': 'the device tree could not be read'}
+     if usb.get('why'):
+         return [f'USB: no driver: {usb["why"]}.', '  The UEFI starts, but does not answer adb']
++    if usb['controller'] == OcUsbLib.SM8750:
++        spmi = usb.get('spmi')
++        if spmi:
++            repeater = (f'  eUSB2 repeater on SPMI slave {spmi["sid"]} at {spmi["reg_base"]:#x} (arbiter core {spmi["core"]:#x}, '
++                        f'EE {spmi["ee"]}): OpenDuet reads its status and enables it only when it is not already up')
++        elif usb.get('repeater'):
++            repeater = ('  its eUSB2 repeater is in the phone\'s tree, but no SM8750 SPMI arbiter the module knows: left as the '
++                        'bootloader set it')
++        else:
++            repeater = '  no eUSB2 repeater is wired in the tree: USB 2 may not reach the connector'
++        return [f'USB: {usb["controller"]} at {usb["base"]:#x}' + (f', {usb["state"]} now' if usb.get('state') else '') +
++                ' (OpenDuet\'s SM8750 module)',
++                f'  M31 eUSB2 PHY {usb["phy"]:#x}, GCC {usb["gcc"]:#x}, TCSRCC {usb["tcsr"]:#x}: clocks, resets and PHY are '
++                'brought up and read back by OpenDuet', repeater]
+     return [f'USB: {usb["controller"]} at {usb["base"]:#x}' + (f', {usb["state"]} now' if usb.get('state') else ''),
+             f'  Its driver was put together from the phone ({len(usb["steps"])} steps): the UEFI answers adb',
+             *([] if usb.get('clocks') else [f'  (which clock bits are the port\'s on {usb["chip"]} is not known here: they stay as '
+@@ -528,7 +542,7 @@ def recovery(a, device) -> int:
+         raise Stop(f'The UEFI was made, but cannot take the recovery\'s place: {cannot}.\nNothing was written. From a computer: '
+                    f'fastboot boot, with {image}')
+     if place:
+-        step('4. Putting it in the recovery\'s place')
++        step('4. Putting it in boot beside Android' if place.target == 'boot' else '4. Putting it in the recovery\'s place')
+         folder, name = OcRecoveryLib.copies(out), Path(place.block).name
+         record, stock = OcRecoveryLib.stock_of(device, place, folder, say)
+         boot = OcInstallLib.partition(device, 'boot') if place.target == 'recovery' else None
+@@ -540,10 +554,16 @@ def recovery(a, device) -> int:
+         OcRecoveryLib.hand_over(Path(folder))
+         OcRecoveryLib.hand_over(root)
+         say()
+-        say('  The UEFI is in the recovery\'s place. Android starts as before.')
+-        say('  The UEFI again: the phone off, then volume up + power.')
+-        say(f'  What was in {name}: {record["file"]}')
+-        say(f'  To have the recovery back: fastboot flash {name}, and that file')
++        if place.target == 'boot':
++            say('  The UEFI is in boot beside Android. Android starts as before.')
++            say('  The UEFI: the phone off, then volume up + power (or a restart to recovery).')
++            say(f'  What was in {name}: {record["file"]}')
++            say(f'  To have boot as it was: fastboot flash {name}, and that file')
++        else:
++            say('  The UEFI is in the recovery\'s place. Android starts as before.')
++            say('  The UEFI again: the phone off, then volume up + power.')
++            say(f'  What was in {name}: {record["file"]}')
++            say(f'  To have the recovery back: fastboot flash {name}, and that file')
+         say(f'RESULT {image}')
+         return 0
+     OcRecoveryLib.hand_over(root)
+diff --git a/boot/opencore/Platform/OpenCore/OpenCoreBuild.py b/boot/opencore/Platform/OpenCore/OpenCoreBuild.py
+index ffa200d..47c9dac 100644
+--- a/boot/opencore/Platform/OpenCore/OpenCoreBuild.py
++++ b/boot/opencore/Platform/OpenCore/OpenCoreBuild.py
+@@ -23,7 +23,7 @@ import subprocess
+ from pathlib import Path
+ 
+ from Library import __version__
+-from Library import OcBoardLib, OcDuetLib, OcLkLib, OcProfileLib, OcRamDiskLib, OcSmbiosLib, OcSocLib
++from Library import OcBoardLib, OcDuetLib, OcLkLib, OcProfileLib, OcRamDiskLib, OcSmbiosLib, OcSocLib, OcUsbLib
+ from Library import OcBootImageLib as OcBootImage
+ from Library import OcConfigurationLib as C
+ from Library.OcDarwinLib import find, first, parts, python312
+@@ -154,7 +154,18 @@ def usb_of(p: dict) -> dict:
+     if not usb.get('controller'):
+         return {}
+     behind = {'Iommu': usb['iommu'], 'Stream': usb['stream']} if usb.get('iommu') else {}
+-    return {'Usb': {'Controller': usb['controller'], 'Base': usb['base'], **behind, 'Steps': usb['steps']}}
++    out = {'Controller': usb['controller'], 'Base': usb['base'], **behind, 'Steps': usb['steps']}
++    if usb['controller'] == OcUsbLib.SM8750:
++        out.update({'Gcc': usb['gcc'], 'Tcsr': usb['tcsr'], 'Phy': usb['phy'], 'GccSize': usb['gcc_size'],
++                    'TcsrSize': usb['tcsr_size'], 'PhySize': usb['phy_size'], 'Dwc3Size': usb['dwc3_size'],
++                    'Repeater': bool(usb.get('repeater'))})
++        spmi = usb.get('spmi')
++        if spmi:
++            out['Spmi'] = {'Core': spmi['core'], 'CoreSize': spmi['core_size'], 'Chnls': spmi['chnls'],
++                           'ChnlsSize': spmi['chnls_size'], 'Obsrvr': spmi['obsrvr'], 'ObsrvrSize': spmi['obsrvr_size'],
++                           'Cnfg': spmi['cnfg'], 'CnfgSize': spmi['cnfg_size'], 'Sid': spmi['sid'], 'Ee': spmi['ee'],
++                           'Channel': spmi['channel'], 'RegBase': spmi['reg_base'], 'Params': list(spmi['params'])}
++    return {'Usb': out}
+ 
+ 
+ def made_config_of(made: dict) -> dict:
+diff --git a/boot/opencore/Platform/OpenDuet/OpenDuet.c b/boot/opencore/Platform/OpenDuet/OpenDuet.c
+index 40af1b2..0baea1f 100644
+--- a/boot/opencore/Platform/OpenDuet/OpenDuet.c
++++ b/boot/opencore/Platform/OpenDuet/OpenDuet.c
+@@ -2823,6 +2823,19 @@ static int usb_off_already(const uint8_t *entry, uint32_t size)
+ 	if (!usb_recipe_good(entry, size)) {
+ 		return 0;
+ 	}
++	if (((const struct usb_recipe *)entry)->version == 3) {
++		/* (SM8750: no clock or no power means its DWC3 registers may never answer; the USB30 GDSC and the master
++		 * gate say whether the bootloader left the controller running) */
++		const struct sm8750_usb *cfg = (const struct sm8750_usb *)(entry + sizeof(struct usb_recipe));
++
++		if (!duet_probe(cfg->gcc + SM8750_GCC_USB30_PRIM_CFG_GDSCR, &now) || !(now & SM8750_GDSC_CFG_POWER_UP)) {
++			return 1;
++		}
++		if (!duet_probe(cfg->gcc + SM8750_GCC_USB30_PRIM_MASTER_CLK, &now) || !(now & SM8750_BRANCH_ENABLE)) {
++			return 1;
++		}
++		return 0;
++	}
+ 	for (uint32_t i = 0; i < ((const struct usb_recipe *)entry)->count; i++, s++) {
+ 		if (s->what == 4 && s->mask == 1u << 31 && (!duet_probe(s->address, &now) || (now & s->mask) != s->value)) {
+ 			return 1;
+diff --git a/boot/opencore/Platform/OpenDuet/README.md b/boot/opencore/Platform/OpenDuet/README.md
+index 2147846..83b4294 100644
+--- a/boot/opencore/Platform/OpenDuet/README.md
++++ b/boot/opencore/Platform/OpenDuet/README.md
+@@ -103,6 +103,16 @@ offered to the loader as the same protocol U-Boot has; the loader speaks adb or
+ - `Dwc3.h`, Qualcomm's DWC3, at USB 2's speeds. It works from memory, only ever from a buffer of OpenDuet's own, and it is halted
+   before that memory is anybody else's. Its DMA goes through the phone's IOMMU: a stream that passes there is left alone, any
+   other is pointed at a context bank whose translation is off, and put back when the port is stopped.
++- `Sm8750Usb.h`, SM8750's half of that: GCC's USB30 power domain, clocks and resets, TCSRCC's USB2 reference clock gate,
++  the M31 eUSB2 PHY's reset and registers, and the DWC3 wrapper's QSCRATCH registers. Its entry in the payload (version 3)
++  carries the phone's GCC, TCSRCC and PHY blocks instead of steps; every write is read back, a step that fails puts back
++  what the module changed, and calling it again once up touches nothing. When the tree also gives the SPMI PMIC arbiter and
++  the PMIH010x eUSB2 repeater wired to the PHY, the module reads the repeater's status over SPMI (arbiter v7) and enables
++  and tunes it through its own 256-byte window only when it is not already up; if SPMI cannot be read it is left as the
++  bootloader set it. Before the PHY and the repeater it votes up the five USB PMIC LDOs over RPMh (cmd-db lookup of the
++  resource addresses, TCS0 on `drv@2` with voltage / HPM mode / enable). (Confirmed on a Xiaomi 15 Pro under `fastboot boot`
++  and from `recovery` boot: the read path found the repeater already enabled and wrote nothing, and the five LDO votes were
++  logged; the enable-and-tune branch is host-tested only.) RPMh's CX/interconnect votes, Type-C and the QMP USB3 PHY are not driven.
+ 
+ What differs from phone to phone (the controller's address, the power's, the clock's and the PHY's registers) is in none of
+ them: OpenCore puts these together from the phone's tree and packs them as the payload's `usb-driver`, a list of register
+diff --git a/boot/opencore/Platform/OpenDuet/Sm8750Usb.h b/boot/opencore/Platform/OpenDuet/Sm8750Usb.h
+new file mode 100644
+index 0000000..5f2fdf4
+--- /dev/null
++++ b/boot/opencore/Platform/OpenDuet/Sm8750Usb.h
+@@ -0,0 +1,1493 @@
++/* SM8750's USB bring-up for USB 2 device mode: the GCC USB30 power domain, clock and resets, TCSRCC's USB2 reference
++ * clock gate, the M31 eUSB2 HS PHY and the DWC3 wrapper's QSCRATCH registers.
++ *
++ * An independent implementation for this project (BSD-2-Clause, as OcUsbLib.py and Usb.h): the register offsets, bits and
++ * order are facts from the public Linux drivers (gcc-sm8750.c, tcsrcc-sm8750.c, phy-qcom-m31-eusb2.c, dwc3-qcom.c, gdsc.c,
++ * clk-rcg2.c); no code of theirs is copied (see SM8750_M31_EUSB2_DESIGN.md, "Licence"). Every address of a block is the
++ * phone's, from its own device tree; every offset inside a block is SM8750's, fixed here. Nothing is touched before the
++ * loader asks for the port, every access is bounds-checked, every write is read back, and a step that fails puts back what
++ * this module changed.
++ *
++ * Not here: the eUSB2 repeater (PMIH010x over SPMI on Xiaomi 15 Pro), RPMh regulator and interconnect votes, the QMP USB3
++ * PHY, and USB Type-C role detection. Those are left as the bootloader set them; the log says so.
++ */
++
++/* Test-only build (diagnostic kit): before the normal bring-up, force the USB30 GDSC off and the eUSB2 repeater
++ * unenabled, so the GDSC power-on and the repeater write/tune/poll branches are exercised on silicon. Off in the
++ * normal build; a diagnostic one compiles this file with SM8750_USB_DIAG=1. */
++#ifndef SM8750_USB_DIAG
++#define SM8750_USB_DIAG 0
++#endif
++
++enum sm8750_usb_status {
++	SM8750_OK = 0,
++	SM8750_ERR_ARG = 1,              /* no configuration, or an address/size that is not SM8750's */
++	SM8750_ERR_BOUNDS = 2,           /* a register outside its block */
++	SM8750_ERR_NO_ANSWER = 3,        /* a block's first read did not come back (bus abort) */
++	SM8750_ERR_TCSR = 4,             /* TCSRCC USB2 reference clock gate did not read back as set */
++	SM8750_ERR_GDSC_TIMEOUT = 5,     /* USB30 primary GDSC did not report power up */
++	SM8750_ERR_GDSC_READBACK = 6,    /* a GDSCR field did not read back as written */
++	SM8750_ERR_RCG_TIMEOUT = 7,      /* an RCG update did not complete */
++	SM8750_ERR_RCG_READBACK = 8,     /* an RCG configuration did not read back as written */
++	SM8750_ERR_CLK_TIMEOUT = 9,      /* a branch's gate status stayed halted */
++	SM8750_ERR_CLK_READBACK = 10,    /* a branch's enable bit did not read back */
++	SM8750_ERR_RESET = 11,           /* a reset bit did not read back */
++	SM8750_ERR_PHY_READBACK = 12,    /* an M31 PHY register did not read back as written */
++	SM8750_ERR_WRAPPER = 13,         /* a QSCRATCH register did not read back as written */
++	SM8750_ERR_STATE = 14,           /* a call in a state that does not allow it */
++	SM8750_ERR_READBACK = 15,        /* internal: sm8750_update's readback did not match (callers map it) */
++	SM8750_ERR_SPMI_VERSION = 16,    /* the SPMI arbiter is not a v7 one this module knows */
++	SM8750_ERR_SPMI_APID = 17,       /* no APID of our EE maps the repeater's PPID */
++	SM8750_ERR_SPMI_TIMEOUT = 18,    /* the SPMI channel did not report DONE */
++	SM8750_ERR_SPMI_FAIL = 19,       /* the SPMI channel reported the transaction failed, was denied or dropped */
++	SM8750_ERR_SPMI_READBACK = 20,   /* a repeater register did not read back as written */
++	SM8750_ERR_REPEATER = 21,        /* the eUSB2 repeater did not report RPTR_OK */
++	SM8750_ERR_RPMH_CDB = 22,        /* cmd-db unreadable or a USB LDO missing from it */
++	SM8750_ERR_RPMH_TIMEOUT = 23,    /* an RPMh TCS did not complete */
++	SM8750_ERR_RPMH = 24,            /* RPMh RSC layout or a register did not answer */
++};
++
++/* What OpenCore packed after the entry's HEAD (struct sm8750_usb, version 3, kind 3): flags, reserved, then GCC, TCSRCC and
++ * PHY bases, and the four blocks' sizes from the phone's tree. */
++struct sm8750_usb {
++	uint32_t flags;                  /* 1: the phone's tree wires an eUSB2 repeater to the PHY */
++	uint32_t reserved;
++	uint64_t gcc;
++	uint64_t tcsr;
++	uint64_t phy;
++	uint64_t gcc_size;
++	uint64_t tcsr_size;
++	uint64_t phy_size;
++	uint64_t dwc3_size;
++};
++#define SM8750_FLAG_REPEATER 1u
++#define SM8750_FLAG_SPMI     2u          /* struct sm8750_spmi follows struct sm8750_usb in the recipe */
++
++/* The SPMI PMIC arbiter (v7, as SM8750 has it) and the eUSB2 repeater wired to the M31 PHY: 128 bytes after
++ * struct sm8750_usb when SM8750_FLAG_SPMI is set, all from the phone's tree. PARAMS are the repeater's
++ * qcom,param-override-seq pairs (offset, value) for device mode. */
++struct sm8750_spmi {
++	uint32_t present;                /* 1 */
++	uint32_t param_count;            /* pairs used in PARAMS, at most 16 */
++	uint64_t core, core_size;        /* SPMI arbiter core */
++	uint64_t chnls, chnls_size;      /* read/write channels */
++	uint64_t obsrvr, obsrvr_size;    /* observer channels (reads) */
++	uint64_t cnfg, cnfg_size;        /* configuration, the APID owner table at +4*apid */
++	uint32_t sid;                    /* the PMIC's SPMI slave id (USID) */
++	uint32_t ee;                     /* execution environment that owns the repeater's APID (qcom,ee) */
++	uint32_t channel;                /* qcom,channel */
++	uint32_t reg_base;               /* the repeater's 256-byte window (its reg, 0xfd00) */
++	uint32_t reserved0, reserved1;
++	uint8_t params[16][2];           /* (register offset, value) */
++};
++/* SPMI PMIC arbiter v7 (Linux drivers/spmi/spmi-pmic-arb.c; read from the phone: core VERSION 0x70020000, FEATURES
++ * 0x80060380, repeater PPID 0x7fd at APID 651 owned by EE 0). */
++#define SM8750_SPMI_V7_MIN                    0x70000000u
++#define SM8750_SPMI_V7_MAX                    0x80000000u
++#define SM8750_SPMI_CORE_VERSION              0x0000u
++#define SM8750_SPMI_CORE_FEATURES             0x0004u
++#define SM8750_SPMI_FEATURES_APIDS_MASK       0x7ffu
++#define SM8750_SPMI_CORE_APID_MAP             0x2000u  /* +4*apid: PPID in bits [19:8], IRQ owner in bit 24 */
++#define SM8750_SPMI_APID_MAP_PPID_SHIFT       8
++#define SM8750_SPMI_APID_MAP_PPID_MASK        0xfffu
++#define SM8750_SPMI_CHAN_CMD                  0x00u
++#define SM8750_SPMI_CHAN_STATUS               0x08u
++#define SM8750_SPMI_CHAN_WDATA0               0x10u
++#define SM8750_SPMI_CHAN_RDATA0               0x18u
++#define SM8750_SPMI_CHAN_RW_STRIDE            0x1000u  /* read/write channel of an APID */
++#define SM8750_SPMI_CHAN_OBS_STRIDE           0x20u    /* observer channel of an APID */
++#define SM8750_SPMI_STATUS_DONE               (1u << 0)
++#define SM8750_SPMI_STATUS_FAILED             (1u << 1)
++#define SM8750_SPMI_STATUS_DENIED             (1u << 2)
++#define SM8750_SPMI_STATUS_DROPPED            (1u << 3)
++/* arbiter command opcodes (enum pmic_arb_cmd_op_code) */
++#define SM8750_SPMI_OP_EXT_WRITEL             0u
++#define SM8750_SPMI_OP_EXT_READL              1u
++/* repeater registers (Linux phy-qcom-eusb2-repeater.c, offsets inside the SPMI peripheral's 256-byte window) */
++#define SM8750_RPTR_STATUS                    0x08u
++#define SM8750_RPTR_STATUS_OK                 (1u << 7)
++#define SM8750_RPTR_EN_CTL1                   0x46u
++#define SM8750_RPTR_EN                        (1u << 7)
++#define SM8750_RPTR_FORCE_EN_5                0xe8u
++#define SM8750_RPTR_FORCE_VAL_5               0xedu
++/* GCC: offsets from gcc-sm8750.c (qcom,sm8750-gcc / qcom,sun-gcc). */
++#define SM8750_GCC_USB30_PRIM_BCR             0x39000u
++#define SM8750_GCC_USB30_PRIM_GDSCR           0x39004u
++#define SM8750_GCC_USB30_PRIM_CFG_GDSCR       0x39008u
++#define SM8750_GCC_USB30_PRIM_MASTER_CLK      0x39018u
++#define SM8750_GCC_USB30_PRIM_SLEEP_CLK       0x39028u
++#define SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK   0x3902cu
++#define SM8750_GCC_USB30_PRIM_MASTER_CLK_SRC  0x39030u
++#define SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC 0x39048u
++#define SM8750_GCC_CFG_NOC_USB3_PRIM_AXI_CLK  0x3908cu
++#define SM8750_GCC_AGGRE_USB3_PRIM_AXI_CLK    0x39090u
++#define SM8750_GCC_QUSB2PHY_PRIM_BCR          0x12000u
++#define SM8750_GCC_LEAST                       0x39094u   /* bytes a GCC block must cover */
++/* GDSC (gdsc.c): SW_COLLAPSE 0 = on, CFG_GDSCR.POWER_UP_COMPLETE says it finished; RETAIN_FF keeps its state. */
++#define SM8750_GDSC_SW_COLLAPSE               (1u << 0)
++#define SM8750_GDSC_RETAIN_FF                 (1u << 11)
++#define SM8750_GDSC_WAIT_MASK                 0x00fff000u
++#define SM8750_GDSC_WAIT_VALUE                0x0022f000u  /* en_rest 2, en_few 2, clk_dis 0xf (gcc-sm8750.c) */
++#define SM8750_GDSC_CFG_POWER_DOWN            (1u << 15)
++#define SM8750_GDSC_CFG_POWER_UP              (1u << 16)
++/* Reset control (reset.h): bit 0 asserts, cleared deasserts. */
++#define SM8750_BCR_ASSERT                     1u
++/* RCG2 (clk-rcg2.c): CMD at +0 (bit 0 update, self-clearing), CFG at +4; M/N/D at +8/+0xc/+0x10. */
++#define SM8750_RCG_CMD_UPDATE                 (1u << 0)
++#define SM8750_RCG_CMD_ROOT_EN                (1u << 1)
++#define SM8750_RCG_CMD_ROOT_OFF               (1u << 31)
++#define SM8750_RCG_CMD_OFF                    0x0u
++#define SM8750_RCG_CFG_OFF                    0x4u
++#define SM8750_RCG_CFG_MASK                   0x0010371fu  /* div[4:0] | src[10:8] | mode[13:12] | hw ctrl[20] */
++#define SM8750_RCG_MASTER_CFG                 0x00000105u  /* GPLL0 main / 3 = 200 MHz, no dual edge */
++#define SM8750_RCG_UTMI_CFG                   0x00000001u  /* BI_TCXO 19.2 MHz / 1 */
++/* Branch (clk-branch.c): bit 0 enables; BRANCH_HALT's bit 31 reads 0 once the clock runs. */
++#define SM8750_BRANCH_ENABLE                  (1u << 0)
++#define SM8750_BRANCH_HALTED                  (1u << 31)
++
++/* TCSRCC (tcsrcc-sm8750.c): TCSR_USB2_CLKREF_EN is bit 0 at +0x2000 from its reg base; no status bit (DELAY check). */
++#define SM8750_TCSR_USB2_CLKREF_EN            0x2000u
++#define SM8750_TCSR_LEAST                     0x2004u
++#define SM8750_TCSR_ENABLE                    (1u << 0)
++
++/* M31 eUSB2 HS PHY, offsets from its base (phy-qcom-m31-eusb2.c). */
++#define SM8750_M31_UTMI_CTRL0                 0x03cu
++#define SM8750_M31_SLEEPM                     (1u << 0)
++#define SM8750_M31_UTMI_CTRL5                 0x050u
++#define SM8750_M31_POR                        (1u << 1)
++#define SM8750_M31_HS_PHY_CTRL_COMMON0        0x054u
++#define SM8750_M31_PHY_ENABLE                 (1u << 0)
++#define SM8750_M31_SIDDQ_SEL                  (1u << 1)
++#define SM8750_M31_SIDDQ                      (1u << 2)
++#define SM8750_M31_FSEL_MASK                  0x70u
++#define SM8750_M31_FSEL_38_4_MHZ              0x60u
++#define SM8750_M31_HS_PHY_CTRL2               0x064u
++#define SM8750_M31_USB2_SUSPEND_N             (1u << 2)
++#define SM8750_M31_USB2_SUSPEND_N_SEL         (1u << 3)
++#define SM8750_M31_CFG0                       0x094u
++#define SM8750_M31_UTMI_PHY_CMN_CTRL_OVERRIDE (1u << 1)
++#define SM8750_M31_FSEL_SEL                   0x0b8u
++#define SM8750_M31_FSEL_SEL_BIT               (1u << 0)
++#define SM8750_M31_CFG1                       0x154u
++#define SM8750_M31_PLL_EN                     (1u << 0)
++#define SM8750_M31_XCFGI_7_0                  0x15cu
++#define SM8750_M31_PLL_LOCK_TIME_MASK         0x3u
++#define SM8750_M31_XCFGI_31_24                0x168u
++#define SM8750_M31_HSTX_SLEW_MASK             0x7u
++#define SM8750_M31_XCFGI_39_32                0x16cu
++#define SM8750_M31_HSTX_PE_MASK               0xcu
++#define SM8750_M31_XCFGI_71_64                0x17cu
++#define SM8750_M31_HSTX_SWING_MASK            0xfu
++#define SM8750_M31_LEAST                      0x180u
++
++/* DWC3 wrapper around the controller (dwc3-qcom.c: QSCRATCH at +0xf8800 inside the controller's block). */
++#define SM8750_DWC3_QSCRATCH                  0xf8800u
++#define SM8750_QSCRATCH_GENERAL_CFG           0x08u
++#define SM8750_QSCRATCH_HS_PHY_CTRL           0x10u
++#define SM8750_QSCRATCH_SS_PHY_CTRL           0x30u
++#define SM8750_QSCRATCH_PIPE_UTMI_CLK_SEL     (1u << 0)
++#define SM8750_QSCRATCH_PIPE3_PHYSTATUS_SW    (1u << 3)
++#define SM8750_QSCRATCH_PIPE_UTMI_CLK_DIS     (1u << 8)
++#define SM8750_QSCRATCH_UTMI_OTG_VBUS_VALID   (1u << 20)
++#define SM8750_QSCRATCH_SW_SESSVLD_SEL        (1u << 28)
++#define SM8750_QSCRATCH_LANE0_PWR_PRESENT     (1u << 24)
++#define SM8750_DWC3_LEAST                     0xfc100u
++
++/* --- the machine's edges: OpenDuet on the phone, the test harness on a computer ---------------------------------- */
++#ifdef SM8750_USB_HOST_TEST
++uint32_t sm8750_host_read32(uint64_t at);
++void sm8750_host_write32(uint64_t at, uint32_t value);
++int sm8750_host_probe(uint64_t at, uint32_t *value);
++void sm8750_host_wait_us(uint32_t us);
++void sm8750_host_log(const char *what, uint64_t value);
++#define SM8750_READ32(at)        sm8750_host_read32(at)
++#define SM8750_WRITE32(at, v)    sm8750_host_write32((at), (v))
++#define SM8750_PROBE(at, v)      sm8750_host_probe((at), (v))
++#define SM8750_WAIT_US(us)       sm8750_host_wait_us(us)
++#define SM8750_LOG(what, value)  sm8750_host_log((what), (value))
++#define SM8750_BARRIER()         ((void)0)
++#else
++static int sm8750_target_probe(uint64_t at, uint32_t *value) { return duet_probe(at, value); }
++static void sm8750_target_wait(uint32_t us) { (void)bs_stall(us); }
++static void sm8750_target_log(const char *what, uint64_t value) { say(what, value); }
++#define SM8750_READ32(at)        (*(volatile uint32_t *)(uintptr_t)(at))
++#define SM8750_WRITE32(at, v)    (*(volatile uint32_t *)(uintptr_t)(at) = (v))
++#define SM8750_PROBE(at, v)      sm8750_target_probe((at), (v))
++#define SM8750_WAIT_US(us)       sm8750_target_wait(us)
++#define SM8750_LOG(what, value)  sm8750_target_log((what), (value))
++#define SM8750_BARRIER()         __asm__ volatile ("dsb sy" ::: "memory")
++#endif
++
++/* --- what this module remembers between calls ---------------------------------------------------------------- */
++static struct {
++	int ready;                       /* PHY, clocks and wrapper up; repeated bring-ups do nothing */
++	int gdsc_owned;                  /* this module powered the GDSC up (so it may power it down) */
++	int tcsr_owned;                  /* this module turned the reference gate on */
++	int phy_reset_asserted;
++	int phy_owned;                   /* the PHY was taken through reset by this module */
++	uint32_t gcc, tcsr, phy, dwc3;
++	uint64_t gcc_size, tcsr_size, phy_size, dwc3_size;
++	uint32_t flags;
++	uint32_t branch_owned;           /* bit i: sm8750_branches[i] was enabled by this module */
++	uint32_t master_saved, utmi_saved;
++	int master_changed, utmi_changed;
++	struct sm8750_spmi spmi;         /* the SPMI arbiter and repeater of the recipe, when it has them */
++	int has_spmi;
++} sm8750;
++
++const char *sm8750_usb_error_name(int error)
++{
++	switch (error) {
++	case SM8750_OK: return "ok";
++	case SM8750_ERR_ARG: return "bad argument";
++	case SM8750_ERR_BOUNDS: return "register outside its block";
++	case SM8750_ERR_NO_ANSWER: return "block did not answer";
++	case SM8750_ERR_TCSR: return "TCSRCC USB2 reference clock gate readback";
++	case SM8750_ERR_GDSC_TIMEOUT: return "USB30 GDSC power-up timeout";
++	case SM8750_ERR_GDSC_READBACK: return "USB30 GDSC readback";
++	case SM8750_ERR_RCG_TIMEOUT: return "RCG update timeout";
++	case SM8750_ERR_RCG_READBACK: return "RCG readback";
++	case SM8750_ERR_CLK_TIMEOUT: return "clock gate stayed halted";
++	case SM8750_ERR_CLK_READBACK: return "clock gate readback";
++	case SM8750_ERR_RESET: return "reset readback";
++	case SM8750_ERR_PHY_READBACK: return "M31 PHY readback";
++	case SM8750_ERR_WRAPPER: return "DWC3 wrapper readback";
++	case SM8750_ERR_STATE: return "wrong state";
++	case SM8750_ERR_READBACK: return "register readback";
++	case SM8750_ERR_SPMI_VERSION: return "SPMI arbiter is not v7";
++	case SM8750_ERR_SPMI_APID: return "no APID for the eUSB2 repeater";
++	case SM8750_ERR_SPMI_TIMEOUT: return "SPMI channel timeout";
++	case SM8750_ERR_SPMI_FAIL: return "SPMI transaction failed";
++	case SM8750_ERR_SPMI_READBACK: return "eUSB2 repeater readback";
++	case SM8750_ERR_REPEATER: return "eUSB2 repeater did not report OK";
++	case SM8750_ERR_RPMH_CDB: return "RPMh cmd-db has no USB LDO";
++	case SM8750_ERR_RPMH_TIMEOUT: return "RPMh TCS timeout";
++	case SM8750_ERR_RPMH: return "RPMh RSC error";
++	default: return "unknown";
++	}
++}
++
++/* --- bounds and register access -------------------------------------------------------------------------------- */
++static int sm8750_bounds(uint32_t base, uint64_t size, uint32_t offset, uint32_t width)
++{
++	if (base < 0x1000u || (base & 3u) || size > (1ULL << 24) || (uint64_t)offset + width > size) {
++		return SM8750_ERR_BOUNDS;
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_read(uint32_t base, uint64_t size, uint32_t offset, uint32_t *value)
++{
++	int error = sm8750_bounds(base, size, offset, 4);
++	if (error) {
++		return error;
++	}
++	*value = SM8750_READ32((uint64_t)base + offset);
++	SM8750_BARRIER();
++	return SM8750_OK;
++}
++
++static int sm8750_write(uint32_t base, uint64_t size, uint32_t offset, uint32_t value)
++{
++	int error = sm8750_bounds(base, size, offset, 4);
++
++	if (error) {
++		return error;
++	}
++	SM8750_WRITE32((uint64_t)base + offset, value);
++	SM8750_BARRIER();
++	return SM8750_OK;
++}
++
++/* writes VALUE's SET bits and clears its CLEAR bits; reads the register back and wants those bits as written. */
++static int sm8750_update(uint32_t base, uint64_t size, uint32_t offset, uint32_t clear, uint32_t set, uint32_t *was,
++                         uint32_t *got)
++{
++	uint32_t old, now, back, mask = clear | set;
++	int error = sm8750_bounds(base, size, offset, 4);
++
++	if (error) {
++		return error;
++	}
++	old = SM8750_READ32((uint64_t)base + offset);
++	now = (old & ~clear) | set;
++	if (now != old) {
++		SM8750_WRITE32((uint64_t)base + offset, now);
++		SM8750_BARRIER();
++	}
++	back = SM8750_READ32((uint64_t)base + offset);
++	SM8750_BARRIER();
++	if (was) {
++		*was = old;
++	}
++	if (got) {
++		*got = back;
++	}
++	return (back & mask) == (set & mask) ? SM8750_OK : SM8750_ERR_READBACK;
++}
++
++/* 1: the bits became VALUE within LIMIT_US; 0: they did not; <0: a bounds error. */
++static int sm8750_poll(uint32_t base, uint64_t size, uint32_t offset, uint32_t mask, uint32_t value, uint32_t limit_us,
++                       uint32_t *last)
++{
++	uint32_t waited = 0, now = 0;
++	int error;
++
++	for (;;) {
++		error = sm8750_read(base, size, offset, &now);
++		if (error) {
++			return -error;
++		}
++		if ((now & mask) == value) {
++			if (last) {
++				*last = now;
++			}
++			return 1;
++		}
++		if (waited >= limit_us) {
++			if (last) {
++				*last = now;
++			}
++			return 0;
++		}
++		SM8750_WAIT_US(10);
++		waited += 10;
++	}
++}
++
++/* first read of a block: through duet_probe, so a bus that refuses it ends the attempt instead of the UEFI. */
++static int sm8750_touch(uint32_t base, uint64_t size, uint32_t offset, const char *what, uint32_t *value)
++{
++	uint32_t probe = 0;
++	int error = sm8750_bounds(base, size, offset, 4);
++
++	if (error) {
++		return error;
++	}
++	if (!SM8750_PROBE((uint64_t)base + offset, &probe)) {
++		SM8750_LOG(what, (uint64_t)base + offset);
++		return SM8750_ERR_NO_ANSWER;
++	}
++	if (value) {
++		*value = probe;
++	}
++	return SM8750_OK;
++}
++
++/* --- the pieces ----------------------------------------------------------------------------------------------- */
++static int sm8750_clkref_on(void)
++{
++	uint32_t was = 0, bad = 0;
++	int error = sm8750_touch(sm8750.tcsr, sm8750.tcsr_size, SM8750_TCSR_USB2_CLKREF_EN,
++	                         "SM8750 USB: no answer from TCSRCC at", NULL);
++
++	if (error) {
++		return error;
++	}
++	error = sm8750_update(sm8750.tcsr, sm8750.tcsr_size, SM8750_TCSR_USB2_CLKREF_EN, 0, SM8750_TCSR_ENABLE, &was, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: TCSR_USB2_CLKREF_EN did not read back 1, read", bad);
++		return SM8750_ERR_TCSR;
++	}
++	if (!(was & SM8750_TCSR_ENABLE)) {
++		sm8750.tcsr_owned = 1;
++	}
++	SM8750_LOG("SM8750 USB: TCSRCC USB2 reference clock gate on at", (uint64_t)sm8750.tcsr + SM8750_TCSR_USB2_CLKREF_EN);
++	SM8750_WAIT_US(10);                      /* (the gate has no status bit; its reference settles) */
++	return SM8750_OK;
++}
++
++static int sm8750_gdsc_on(void)
++{
++	uint32_t gdscr = 0, cfg = 0, bad = 0, last = 0;
++	int error;
++
++	error = sm8750_touch(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR,
++	                     "SM8750 USB: no answer from GCC at", &gdscr);
++	if (error) {
++		return error;
++	}
++	error = sm8750_read(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, &cfg);
++	if (error) {
++		return error;
++	}
++#if SM8750_USB_DIAG
++	if (cfg & SM8750_GDSC_CFG_POWER_UP) {
++		SM8750_LOG("SM8750 USB: DIAG forcing USB30 primary GDSC off, CFG_GDSCR", cfg);
++		error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, SM8750_GDSC_RETAIN_FF,
++		                      SM8750_GDSC_SW_COLLAPSE, NULL, &bad);
++		if (error) {
++			SM8750_LOG("SM8750 USB: DIAG GDSC collapse did not read back, read", bad);
++			return SM8750_ERR_GDSC_READBACK;
++		}
++		if (sm8750_poll(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, SM8750_GDSC_CFG_POWER_DOWN,
++		                SM8750_GDSC_CFG_POWER_DOWN, 5000, &last) != 1) {
++			SM8750_LOG("SM8750 USB: DIAG GDSC did not power down, CFG_GDSCR", last);
++			return SM8750_ERR_GDSC_TIMEOUT;
++		}
++		SM8750_LOG("SM8750 USB: DIAG USB30 primary GDSC forced off, CFG_GDSCR", last);
++		error = sm8750_read(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, &cfg);
++		if (error) {
++			return error;
++		}
++	}
++#endif
++	if (cfg & SM8750_GDSC_CFG_POWER_UP) {
++		SM8750_LOG("SM8750 USB: USB30 primary GDSC was already on, CFG_GDSCR", cfg);
++		error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, 0, SM8750_GDSC_RETAIN_FF, NULL, &bad);
++		if (error) {
++			SM8750_LOG("SM8750 USB: GDSC RETAIN_FF did not read back, read", bad);
++			return SM8750_ERR_GDSC_READBACK;
++		}
++		return SM8750_OK;
++	}
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, SM8750_GDSC_WAIT_MASK,
++	                      SM8750_GDSC_WAIT_VALUE, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: GDSC wait fields did not read back, read", bad);
++		return SM8750_ERR_GDSC_READBACK;
++	}
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, SM8750_GDSC_SW_COLLAPSE, 0, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: GDSC SW_COLLAPSE clear did not read back, read", bad);
++		return SM8750_ERR_GDSC_READBACK;
++	}
++	sm8750.gdsc_owned = 1;                   /* (from here on a failure powers it down again) */
++	SM8750_WAIT_US(1);
++	switch (sm8750_poll(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, SM8750_GDSC_CFG_POWER_UP,
++	                    SM8750_GDSC_CFG_POWER_UP, 5000, &last)) {
++	case 1:
++		break;
++	case 0:
++		SM8750_LOG("SM8750 USB: USB30 primary GDSC did not power up, CFG_GDSCR", last);
++		return SM8750_ERR_GDSC_TIMEOUT;
++	default:
++		return SM8750_ERR_BOUNDS;
++	}
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, 0, SM8750_GDSC_RETAIN_FF, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: GDSC RETAIN_FF did not read back, read", bad);
++		return SM8750_ERR_GDSC_READBACK;
++	}
++	SM8750_LOG("SM8750 USB: USB30 primary GDSC on, CFG_GDSCR", last);
++	return SM8750_OK;
++}
++
++static int sm8750_core_reset(void)
++{
++	uint32_t was = 0, bad = 0;
++	int error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_BCR, 0, SM8750_BCR_ASSERT, &was, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: USB30 reset assert did not read back, read", bad);
++		return SM8750_ERR_RESET;
++	}
++	SM8750_WAIT_US(200);
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_BCR, SM8750_BCR_ASSERT, 0, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: USB30 reset deassert did not read back, read", bad);
++		return SM8750_ERR_RESET;
++	}
++	SM8750_WAIT_US(200);
++	SM8750_LOG("SM8750 USB: USB30 core reset asserted 200 us and released, GCC BCR", (uint64_t)sm8750.gcc + SM8750_GCC_USB30_PRIM_BCR);
++	return SM8750_OK;
++}
++
++static int sm8750_rcg_force(int offset, int on)
++{
++	uint32_t cmd = 0;
++	int error = sm8750_read(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CMD_OFF, &cmd);
++
++	if (error) {
++		return error;
++	}
++	SM8750_WRITE32((uint64_t)sm8750.gcc + offset + SM8750_RCG_CMD_OFF,
++	               on ? (cmd | SM8750_RCG_CMD_ROOT_EN) : (cmd & ~SM8750_RCG_CMD_ROOT_EN));
++	SM8750_BARRIER();
++	return SM8750_OK;
++}
++
++/* The master and mock UTMI source are shared RCGs: like Linux's clk_rcg2_shared_ops, force the root on while CFG is
++ * written and the update pulsed, then let the branches own it again. */
++static int sm8750_rcg_set(uint32_t offset, uint32_t want, uint32_t *saved, int *changed, const char *what)
++{
++	uint32_t cmd = 0, cfg = 0, bad = 0, back = 0, last = 0;
++	int error, forced = 0, polled;
++
++	error = sm8750_read(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CMD_OFF, &cmd);
++	if (!error) {
++		error = sm8750_read(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CFG_OFF, &cfg);
++	}
++	if (error) {
++		return error;
++	}
++	if ((cfg & SM8750_RCG_CFG_MASK) == want) {
++		SM8750_LOG(what, cfg);
++		return SM8750_OK;
++	}
++	*saved = cfg;
++	if (!(cmd & SM8750_RCG_CMD_ROOT_EN)) {
++		error = sm8750_rcg_force(offset, 1);
++		if (error) {
++			return error;
++		}
++		forced = 1;
++		polled = sm8750_poll(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CMD_OFF, SM8750_RCG_CMD_ROOT_OFF, 0,
++		                     10000, &last);
++		if (polled != 1) {
++			SM8750_LOG("SM8750 USB: RCG did not turn on, CMD", last);
++			sm8750_rcg_force(offset, 0);
++			return SM8750_ERR_RCG_TIMEOUT;
++		}
++	}
++	*changed = 1;                              /* (from here on a failure puts the old CFG back) */
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CFG_OFF, SM8750_RCG_CFG_MASK, want, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: RCG CFG did not read back, wanted, read", ((uint64_t)want << 32) | bad);
++		if (forced)
++			sm8750_rcg_force(offset, 0);
++		return SM8750_ERR_RCG_READBACK;
++	}
++	SM8750_WRITE32((uint64_t)sm8750.gcc + offset + SM8750_RCG_CMD_OFF,
++	               SM8750_READ32((uint64_t)sm8750.gcc + offset + SM8750_RCG_CMD_OFF) | SM8750_RCG_CMD_UPDATE);
++	SM8750_BARRIER();
++	polled = sm8750_poll(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CMD_OFF, SM8750_RCG_CMD_UPDATE, 0, 20000, &last);
++	if (polled != 1) {
++		if (polled == 0)
++			SM8750_LOG("SM8750 USB: RCG update did not finish, CMD", last);
++		if (forced)
++			sm8750_rcg_force(offset, 0);
++		return polled == 0 ? SM8750_ERR_RCG_TIMEOUT : SM8750_ERR_BOUNDS;
++	}
++	error = sm8750_read(sm8750.gcc, sm8750.gcc_size, offset + SM8750_RCG_CFG_OFF, &back);
++	if (error || (back & SM8750_RCG_CFG_MASK) != want) {
++		SM8750_LOG("SM8750 USB: RCG CFG after update, wanted, read", ((uint64_t)want << 32) | back);
++		if (forced)
++			sm8750_rcg_force(offset, 0);
++		return SM8750_ERR_RCG_READBACK;
++	}
++	if (forced)
++		sm8750_rcg_force(offset, 0);
++	SM8750_LOG(what, back);
++	return SM8750_OK;
++}
++
++struct sm8750_branch {
++	uint32_t offset;
++	int wait_halt;
++};
++
++/* cfg_noc, aggre, master, sleep, mock UTMI: the order the older Qualcomm recipes use (bus, master, sleep, utmi). */
++static const struct sm8750_branch sm8750_branches[] = {
++	{ SM8750_GCC_CFG_NOC_USB3_PRIM_AXI_CLK, 0 },      /* (BRANCH_HALT_VOTED: no halt bit) */
++	{ SM8750_GCC_AGGRE_USB3_PRIM_AXI_CLK, 0 },        /* (BRANCH_HALT_VOTED) */
++	{ SM8750_GCC_USB30_PRIM_MASTER_CLK, 1 },
++	{ SM8750_GCC_USB30_PRIM_SLEEP_CLK, 1 },
++	{ SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK, 1 },
++};
++
++static int sm8750_branches_on(void)
++{
++	uint32_t i, was = 0, bad = 0, last = 0;
++	int error;
++
++	for (i = 0; i < sizeof(sm8750_branches) / sizeof(sm8750_branches[0]); i++) {
++		const struct sm8750_branch *branch = &sm8750_branches[i];
++		uint64_t at = (uint64_t)sm8750.gcc + branch->offset;
++
++		error = sm8750_read(sm8750.gcc, sm8750.gcc_size, branch->offset, &was);
++		if (error) {
++			return error;
++		}
++		if (!(was & SM8750_BRANCH_ENABLE)) {
++			error = sm8750_update(sm8750.gcc, sm8750.gcc_size, branch->offset, 0, SM8750_BRANCH_ENABLE, &was, &bad);
++			if (error) {
++				SM8750_LOG("SM8750 USB: clock gate did not read back on, gate", at);
++				SM8750_LOG("  read", bad);
++				return SM8750_ERR_CLK_READBACK;
++			}
++			sm8750.branch_owned |= 1u << i;
++		}
++		if (branch->wait_halt) {
++			switch (sm8750_poll(sm8750.gcc, sm8750.gcc_size, branch->offset, SM8750_BRANCH_HALTED, 0, 10000, &last)) {
++			case 1:
++				break;
++			case 0:
++				SM8750_LOG("SM8750 USB: clock gate stayed halted, gate", at);
++				SM8750_LOG("  read", last);
++				return SM8750_ERR_CLK_TIMEOUT;
++			default:
++				return SM8750_ERR_BOUNDS;
++			}
++		}
++		SM8750_LOG("SM8750 USB: clock gate on, gate", at);
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_phy_reset(void)
++{
++	uint32_t was = 0, bad = 0;
++	int error = sm8750_touch(sm8750.phy, sm8750.phy_size, SM8750_M31_HS_PHY_CTRL_COMMON0,
++	                         "SM8750 USB: no answer from the M31 eUSB2 PHY at", NULL);
++
++	if (error) {
++		return error;
++	}
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_QUSB2PHY_PRIM_BCR, 0, SM8750_BCR_ASSERT, &was, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: M31 PHY reset assert did not read back, read", bad);
++		return SM8750_ERR_RESET;
++	}
++	sm8750.phy_reset_asserted = 1;
++	SM8750_WAIT_US(5);                        /* (the driver's udelay(5) between assert and deassert) */
++	error = sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_QUSB2PHY_PRIM_BCR, SM8750_BCR_ASSERT, 0, NULL, &bad);
++	if (error) {
++		SM8750_LOG("SM8750 USB: M31 PHY reset deassert did not read back, read", bad);
++		return SM8750_ERR_RESET;
++	}
++	sm8750.phy_reset_asserted = 0;
++	sm8750.phy_owned = 1;
++	SM8750_LOG("SM8750 USB: M31 eUSB2 PHY reset pulsed 5 us, GCC BCR", (uint64_t)sm8750.gcc + SM8750_GCC_QUSB2PHY_PRIM_BCR);
++	return SM8750_OK;
++}
++
++/* SETUP, FSEL, OVERRIDE and RESET tables of the M31 driver, in its order; one read-modify-write and readback each. */
++struct sm8750_phy_op {
++	uint32_t offset, clear, set;
++};
++
++static const struct sm8750_phy_op sm8750_m31_init[] = {
++	/* setup */
++	{ SM8750_M31_CFG0, 0, SM8750_M31_UTMI_PHY_CMN_CTRL_OVERRIDE },
++	{ SM8750_M31_UTMI_CTRL5, 0, SM8750_M31_POR },
++	{ SM8750_M31_HS_PHY_CTRL_COMMON0, 0, SM8750_M31_PHY_ENABLE },
++	{ SM8750_M31_CFG1, SM8750_M31_PLL_EN, 0 },
++	{ SM8750_M31_FSEL_SEL, 0, SM8750_M31_FSEL_SEL_BIT },
++	/* frequency select 38.4 MHz */
++	{ SM8750_M31_HS_PHY_CTRL_COMMON0, SM8750_M31_FSEL_MASK, SM8750_M31_FSEL_38_4_MHZ },
++	/* override */
++	{ SM8750_M31_XCFGI_39_32, SM8750_M31_HSTX_PE_MASK, 0 },
++	{ SM8750_M31_XCFGI_71_64, SM8750_M31_HSTX_SWING_MASK, 7u << 0 },
++	{ SM8750_M31_XCFGI_31_24, SM8750_M31_HSTX_SLEW_MASK, 0 },
++	{ SM8750_M31_XCFGI_7_0, SM8750_M31_PLL_LOCK_TIME_MASK, 0 },
++	/* reset (the driver's reset sequence: these are the values that leave it running) */
++	{ SM8750_M31_HS_PHY_CTRL2, 0, SM8750_M31_USB2_SUSPEND_N_SEL },
++	{ SM8750_M31_HS_PHY_CTRL2, 0, SM8750_M31_USB2_SUSPEND_N },
++	{ SM8750_M31_UTMI_CTRL0, 0, SM8750_M31_SLEEPM },
++	{ SM8750_M31_HS_PHY_CTRL_COMMON0, 0, SM8750_M31_SIDDQ_SEL },
++	{ SM8750_M31_HS_PHY_CTRL_COMMON0, SM8750_M31_SIDDQ, 0 },
++	{ SM8750_M31_UTMI_CTRL5, SM8750_M31_POR, 0 },
++	{ SM8750_M31_HS_PHY_CTRL2, SM8750_M31_USB2_SUSPEND_N_SEL, 0 },
++	{ SM8750_M31_CFG0, SM8750_M31_UTMI_PHY_CMN_CTRL_OVERRIDE, 0 },
++};
++
++static int sm8750_phy_program(void)
++{
++	uint32_t i, bad = 0, back = 0;
++	int error;
++
++	for (i = 0; i < sizeof(sm8750_m31_init) / sizeof(sm8750_m31_init[0]); i++) {
++		const struct sm8750_phy_op *op = &sm8750_m31_init[i];
++
++		error = sm8750_update(sm8750.phy, sm8750.phy_size, op->offset, op->clear, op->set, NULL, &bad);
++		if (error) {
++			SM8750_LOG("SM8750 USB: M31 PHY readback failed, offset", op->offset);
++			SM8750_LOG("  write: clear bits, set bits", ((uint64_t)op->clear << 32) | op->set);
++			SM8750_LOG("  read back", bad);
++			return SM8750_ERR_PHY_READBACK;
++		}
++	}
++	/* final state: PHY enabled, SIDDQ_SEL, FSEL 38.4 MHz, no SIDDQ */
++	error = sm8750_read(sm8750.phy, sm8750.phy_size, SM8750_M31_HS_PHY_CTRL_COMMON0, &back);
++	if (error) {
++		return error;
++	}
++	if ((back & 0x77u) != 0x63u) {
++		SM8750_LOG("SM8750 USB: M31 PHY COMMON0 final value, wanted 0x63, read", back);
++		return SM8750_ERR_PHY_READBACK;
++	}
++	SM8750_LOG("SM8750 USB: M31 eUSB2 PHY initialized, COMMON0", back);
++	return SM8750_OK;
++}
++
++static int sm8750_wrapper_config(void)
++{
++	const uint32_t q = SM8750_DWC3_QSCRATCH;
++	uint32_t bad = 0;
++	int error = sm8750_touch(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_GENERAL_CFG,
++	                         "SM8750 USB: no answer from the DWC3 wrapper at", NULL);
++	if (error) {
++		return error;
++	}
++	/* PIPE clock off, select UTMI as PIPE clock, then let it run (dwc3-qcom.c, dwc3_qcom_select_utmi_clk) */
++	error = sm8750_update(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_GENERAL_CFG, 0,
++	                      SM8750_QSCRATCH_PIPE_UTMI_CLK_DIS, NULL, &bad);
++	if (!error) {
++		SM8750_WAIT_US(200);
++		error = sm8750_update(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_GENERAL_CFG, 0,
++		                      SM8750_QSCRATCH_PIPE_UTMI_CLK_SEL | SM8750_QSCRATCH_PIPE3_PHYSTATUS_SW, NULL, &bad);
++	}
++	if (!error) {
++		SM8750_WAIT_US(200);
++		error = sm8750_update(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_GENERAL_CFG,
++		                      SM8750_QSCRATCH_PIPE_UTMI_CLK_DIS, 0, NULL, &bad);
++	}
++	if (error) {
++		SM8750_LOG("SM8750 USB: QSCRATCH GENERAL_CFG readback failed, read", bad);
++		return SM8750_ERR_WRAPPER;
++	}
++	/* session valid forced: the USB2 PHY and the cable are there, and no Type-C stack tells the controller */
++	error = sm8750_update(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_SS_PHY_CTRL, 0,
++	                      SM8750_QSCRATCH_LANE0_PWR_PRESENT, NULL, &bad);
++	if (!error) {
++		error = sm8750_update(sm8750.dwc3, sm8750.dwc3_size, q + SM8750_QSCRATCH_HS_PHY_CTRL, 0,
++		                      SM8750_QSCRATCH_UTMI_OTG_VBUS_VALID | SM8750_QSCRATCH_SW_SESSVLD_SEL, NULL, &bad);
++	}
++	if (error) {
++		SM8750_LOG("SM8750 USB: QSCRATCH PHY control readback failed, read", bad);
++		return SM8750_ERR_WRAPPER;
++	}
++	SM8750_LOG("SM8750 USB: DWC3 wrapper on UTMI PIPE clock, session forced valid", (uint64_t)sm8750.dwc3 + q);
++	return SM8750_OK;
++}
++
++/* --- SPMI: the PMIC arbiter and the eUSB2 repeater wired to the M31 PHY ------------------------------------------- */
++/* Everything here follows Linux drivers/spmi/spmi-pmic-arb.c (v7: core VERSION 0x70020000, APID map at core+0x2000,
++ * owner table at cnfg+4*apid, read/write channel at chnls+0x1000*apid, observer channel at obsrvr+0x20*apid, command
++ * (opcode << 27) | (low address byte << 4) | byte count) and phy-qcom-eusb2-repeater.c. Only the repeater's own
++ * 256-byte window is touched. When the repeater is already on and OK nothing is written. If SPMI cannot be read at all,
++ * the repeater is left as the bootloader set it and the port still comes up (a boot where the bootloader did not use USB
++ * then has no repeater, and the log says why); once read as not up, a failed initialisation is an error of the port. */
++/* --- RPMh: the USB LDOs the M31 PHY and the eUSB2 repeater are supplied from ------------------------------------
++ * haotian DTB: /soc/rsc@16500000 (qcom,rpmh-rsc), drv@2 at 0x16520000, qcom,tcs-offset 0xd00, active TCS count 3 first
++ * (qcom,tcs-config = <2 3 ...>), stride 0x2a0, RSC 3.8. cmd-db in /reserved-memory/aop_cmd_db_region@81c60000 (0x20000
++ * bytes). Five RPMh VRM pmic5-ldo resources: repeater vdd18/vdd3 = ldob15 (1.8 V) / ldob5 (3.104 V); M31 vdd/vdda12/
++ * vdd_refgen = ldod2 (0.88 V) / ldog3 (1.2 V) / ldof1 (0.88 V) (Linux qcom-rpmh-regulator.c: voltage in mV at +0,
++ * enable at +4, mode at +8; PMIC5 LDO HPM mode 7; rpmh-rsc.c TCS write commands). */
++#define SM8750_CMDDb_BASE                     0x81c60000u
++#define SM8750_CMDDb_SIZE                     0x00020000u
++#define SM8750_CMDDb_DATA                     0x00000090u  /* header: version(4) magic(4) 8*rsc_hdr(16) csum(4) rsvd(4) */
++#define SM8750_RPMH_DRV2_BASE                 0x16520000u
++#define SM8750_RPMH_DRV2_SIZE                 0x00010000u
++#define SM8750_RPMH_TCS_OFFSET                0x00000d00u
++#define SM8750_RPMH_IRQ_ENABLE                0x00u
++#define SM8750_RPMH_IRQ_STATUS                0x04u
++#define SM8750_RPMH_IRQ_CLEAR                 0x08u
++#define SM8750_RPMH_CONTROL_V3                0x24u
++#define SM8750_RPMH_CMD_ENABLE_V3             0x2cu
++#define SM8750_RPMH_CMD_MSGID_V3              0x34u
++#define SM8750_RPMH_CMD_ADDR_V3               0x38u
++#define SM8750_RPMH_CMD_DATA_V3               0x3cu
++#define SM8750_RPMH_CMD_STRIDE_V3             0x18u
++#define SM8750_RPMH_CONTROL_V2                0x14u
++#define SM8750_RPMH_CMD_ENABLE_V2             0x1cu
++#define SM8750_RPMH_CMD_MSGID_V2              0x30u
++#define SM8750_RPMH_CMD_ADDR_V2               0x34u
++#define SM8750_RPMH_CMD_DATA_V2               0x38u
++#define SM8750_RPMH_CMD_STRIDE_V2             0x14u
++#define SM8750_RPMH_CMD_MSGID                 0x00010108u /* 8 bytes, write, response required */
++#define SM8750_RPMH_CONTROL_ENABLE            (1u << 16)
++#define SM8750_RPMH_CONTROL_TRIGGER           (1u << 24)
++#define SM8750_RPMH_REG_VOLTAGE               0x0u
++#define SM8750_RPMH_REG_ENABLE                0x4u
++#define SM8750_RPMH_REG_MODE                  0x8u
++#define SM8750_RPMH_LDO_MODE_HPM              7u
++
++struct sm8750_rpmh_ldo {
++	const char *id;
++	uint32_t millivolts;
++};
++
++static const struct sm8750_rpmh_ldo sm8750_usb_ldos[] = {
++	{ "ldob15", 1800 },       /* repeater vdd18 */
++	{ "ldob5", 3104 },        /* repeater vdd3 */
++	{ "ldod2", 880 },         /* M31 vdd */
++	{ "ldog3", 1200 },        /* M31 vdda12 */
++	{ "ldof1", 880 },         /* M31 vdd_refgen */
++};
++
++static int sm8750_cmddb_find(const char *name, uint32_t *addr)
++{
++	uint32_t magic = 0, version = 0, v = 0, w = 0, i, j, off, slv, hoff, cnt, base, lo, hi, found;
++	uint32_t n = 0;
++	int error;
++
++	while (name[n] && n < 8u) {
++		n++;
++	}
++	error = sm8750_touch(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, 0x4u, "SM8750 USB: no answer from cmd-db at", &magic);
++	if (error) {
++		return error;
++	}
++	if (magic != 0x0c0330dbu) {
++		SM8750_LOG("SM8750 USB: cmd-db magic is not the phone's", magic);
++		return SM8750_ERR_RPMH_CDB;
++	}
++	error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, 0x0u, &version);
++	if (!error && version != 1u) {
++		SM8750_LOG("SM8750 USB: cmd-db version is not 1", version);
++		return SM8750_ERR_RPMH_CDB;
++	}
++	if (error) {
++		return error;
++	}
++	for (i = 0; i < 8u; i++) {
++		off = 8u + i * 16u;
++		error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, off, &v);
++		if (error) {
++			return error;
++		}
++		slv = v & 0xffffu;
++		hoff = v >> 16;
++		if (!slv) {
++			break;
++		}
++		error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, off + 4u, &w);
++		if (error) {
++			return error;
++		}
++		cnt = w >> 16;
++		base = SM8750_CMDDb_DATA + hoff;
++		if (cnt == 0u || cnt > 512u || (uint64_t)base + (uint64_t)cnt * 24u > SM8750_CMDDb_SIZE) {
++			continue;
++		}
++		for (j = 0; j < cnt; j++) {
++			found = base + j * 24u;
++			error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, found, &lo);
++			if (!error) {
++				error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, found + 4u, &hi);
++			}
++			if (error) {
++				return error;
++			}
++			for (uint32_t k = 0; k < 8u; k++) {
++				uint8_t c = (uint8_t)(((k < 4u ? lo : hi) >> ((k & 3u) * 8u)) & 0xffu);
++				uint8_t want = k < n ? (uint8_t)name[k] : 0u;
++
++				if (c != want) {
++					break;
++				}
++				if (k == 7u) {
++					error = sm8750_read(SM8750_CMDDb_BASE, SM8750_CMDDb_SIZE, found + 16u, addr);
++					return error;
++				}
++			}
++		}
++	}
++	return SM8750_ERR_RPMH_CDB;
++}
++
++static int sm8750_rpmh_read(uint32_t offset, uint32_t *value)
++{
++	return sm8750_read(SM8750_RPMH_DRV2_BASE, SM8750_RPMH_DRV2_SIZE, offset, value);
++}
++
++static int sm8750_rpmh_write(uint32_t offset, uint32_t value)
++{
++	return sm8750_write(SM8750_RPMH_DRV2_BASE, SM8750_RPMH_DRV2_SIZE, offset, value);
++}
++
++/* One active-only (AMC) RSC request on TCS 0: A few registers of one VRM resource, then the trigger; waits for the
++ * DRV IRQ_STATUS bit and clears the TCS. Bounded: an RSC that does not answer times out instead of hanging. */
++static int sm8750_rpmh_send(const uint32_t *addrs, const uint32_t *datas, uint32_t count)
++{
++	uint32_t ver = 0, ctrl_off, enable_off, msgid_off, addr_off, data_off, stride, tcs, ctrl = 0, en = 0, i, waited = 0;
++	uint32_t last = 0, irq_en = 0;
++	int error;
++
++	if (count == 0u || count > 8u) {
++		return SM8750_ERR_ARG;
++	}
++	error = sm8750_touch(SM8750_RPMH_DRV2_BASE, SM8750_RPMH_DRV2_SIZE, 0x0u, "SM8750 USB: no answer from RPMh drv at", &ver);
++	if (error) {
++		return error;
++	}
++	if (((ver >> 16) & 0xffu) >= 3u) {
++		ctrl_off = SM8750_RPMH_CONTROL_V3;
++		enable_off = SM8750_RPMH_CMD_ENABLE_V3;
++		msgid_off = SM8750_RPMH_CMD_MSGID_V3;
++		addr_off = SM8750_RPMH_CMD_ADDR_V3;
++		data_off = SM8750_RPMH_CMD_DATA_V3;
++		stride = SM8750_RPMH_CMD_STRIDE_V3;
++	} else {
++		ctrl_off = SM8750_RPMH_CONTROL_V2;
++		enable_off = SM8750_RPMH_CMD_ENABLE_V2;
++		msgid_off = SM8750_RPMH_CMD_MSGID_V2;
++		addr_off = SM8750_RPMH_CMD_ADDR_V2;
++		data_off = SM8750_RPMH_CMD_DATA_V2;
++		stride = SM8750_RPMH_CMD_STRIDE_V2;
++	}
++	tcs = SM8750_RPMH_TCS_OFFSET;
++	error = sm8750_rpmh_read(tcs + SM8750_RPMH_IRQ_ENABLE, &irq_en);
++	if (!error && !(irq_en & 1u)) {
++		error = sm8750_rpmh_write(tcs + SM8750_RPMH_IRQ_ENABLE, irq_en | 1u);
++	}
++	if (!error) {
++		error = sm8750_rpmh_write(tcs + SM8750_RPMH_IRQ_CLEAR, 1u);
++	}
++	if (error) {
++		return error;
++	}
++	/* The previous user (bootloader) may have left a command in flight: wait for TCS 0 to be free. */
++	for (i = 0; i < 100u; i++) {
++		error = sm8750_rpmh_read(tcs + enable_off, &en);
++		if (error) {
++			return error;
++		}
++		if (!en) {
++			break;
++		}
++		SM8750_WAIT_US(100);
++	}
++	if (en) {
++		SM8750_LOG("SM8750 USB: RPMh TCS 0 is busy, CMD_ENABLE", en);
++		return SM8750_ERR_RPMH_TIMEOUT;
++	}
++	for (i = 0; i < count; i++) {
++		uint32_t slot = tcs + msgid_off + stride * i;
++
++		error = sm8750_rpmh_write(slot, SM8750_RPMH_CMD_MSGID);
++		if (!error) {
++			error = sm8750_rpmh_write(slot + (addr_off - msgid_off), addrs[i]);
++		}
++		if (!error) {
++			error = sm8750_rpmh_write(slot + (data_off - msgid_off), datas[i]);
++		}
++		if (error) {
++			return error;
++		}
++	}
++	error = sm8750_rpmh_write(tcs + enable_off, (1u << count) - 1u);
++	if (!error) {
++		error = sm8750_rpmh_read(tcs + ctrl_off, &ctrl);
++	}
++	if (!error) {
++		error = sm8750_rpmh_write(tcs + ctrl_off, ctrl & ~SM8750_RPMH_CONTROL_TRIGGER);
++	}
++	if (!error) {
++		error = sm8750_rpmh_write(tcs + ctrl_off, ctrl & ~(SM8750_RPMH_CONTROL_TRIGGER | SM8750_RPMH_CONTROL_ENABLE));
++	}
++	if (!error) {
++		error = sm8750_rpmh_write(tcs + ctrl_off, SM8750_RPMH_CONTROL_ENABLE);
++	}
++	if (!error) {
++		error = sm8750_rpmh_write(tcs + ctrl_off, SM8750_RPMH_CONTROL_ENABLE | SM8750_RPMH_CONTROL_TRIGGER);
++	}
++	if (!error) {
++		for (waited = 0; waited <= 100000u; waited += 10u) {
++			error = sm8750_rpmh_read(tcs + SM8750_RPMH_IRQ_STATUS, &last);
++			if (error) {
++				break;
++			}
++			if (last & 1u) {
++				break;
++			}
++			if (waited == 100000u) {
++				error = SM8750_ERR_RPMH_TIMEOUT;
++				break;
++			}
++			SM8750_WAIT_US(10);
++		}
++	}
++	/* Always leave TCS 0 idle and its interrupt status cleared. */
++	if (ctrl || error) {
++		(void)sm8750_rpmh_write(tcs + ctrl_off, ctrl & ~SM8750_RPMH_CONTROL_TRIGGER);
++		(void)sm8750_rpmh_write(tcs + ctrl_off, ctrl & ~(SM8750_RPMH_CONTROL_TRIGGER | SM8750_RPMH_CONTROL_ENABLE));
++	}
++	(void)sm8750_rpmh_write(tcs + enable_off, 0u);
++	(void)sm8750_rpmh_write(tcs + SM8750_RPMH_IRQ_CLEAR, 1u);
++	if (error) {
++		SM8750_LOG("SM8750 USB: RPMh request failed, IRQ_STATUS / error", ((uint64_t)last << 32) | (uint32_t)error);
++		return error;
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_rpmh_usb_power(void)
++{
++	uint32_t i, addr = 0, addrs[3], datas[3];
++	int error;
++
++	SM8750_LOG("SM8750 USB: powering the USB LDOs over RPMh, drv", SM8750_RPMH_DRV2_BASE);
++	for (i = 0; i < sizeof(sm8750_usb_ldos) / sizeof(sm8750_usb_ldos[0]); i++) {
++		error = sm8750_cmddb_find(sm8750_usb_ldos[i].id, &addr);
++		if (error) {
++			SM8750_LOG("SM8750 USB: USB LDO missing from RPMh cmd-db, index", i);
++			return error;
++		}
++		addrs[0] = addr + SM8750_RPMH_REG_VOLTAGE;
++		datas[0] = sm8750_usb_ldos[i].millivolts;
++		addrs[1] = addr + SM8750_RPMH_REG_MODE;
++		datas[1] = SM8750_RPMH_LDO_MODE_HPM;
++		addrs[2] = addr + SM8750_RPMH_REG_ENABLE;
++		datas[2] = 1u;
++		error = sm8750_rpmh_send(addrs, datas, 3u);
++		if (error) {
++			SM8750_LOG("SM8750 USB: RPMh LDO vote failed, resource address", addr);
++			return error;
++		}
++		SM8750_LOG("SM8750 USB: RPMh LDO on, resource address", addr);
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_spmi_apid(const struct sm8750_spmi *s, uint32_t ppid, uint32_t *apid)
++{
++	uint32_t version = 0, features = 0, count = 0, i, found = 0xffffffffu, map = 0, owner = 0;
++	int error;
++
++	error = sm8750_touch((uint32_t)s->core, s->core_size, SM8750_SPMI_CORE_VERSION,
++	                     "SM8750 USB: no answer from SPMI arbiter core at", &version);
++	if (error) {
++		return error;
++	}
++	if (version < SM8750_SPMI_V7_MIN || version >= SM8750_SPMI_V7_MAX) {
++		SM8750_LOG("SM8750 USB: SPMI arbiter is not the v7 this module knows, core VERSION", version);
++		return SM8750_ERR_SPMI_VERSION;
++	}
++	error = sm8750_read((uint32_t)s->core, s->core_size, SM8750_SPMI_CORE_FEATURES, &features);
++	if (error) {
++		return error;
++	}
++	count = features & SM8750_SPMI_FEATURES_APIDS_MASK;
++	if (count == 0 || count > 1024u || (uint64_t)count * 4u > s->cnfg_size ||
++	    SM8750_SPMI_CORE_APID_MAP + (uint64_t)count * 4u > s->core_size) {
++		SM8750_LOG("SM8750 USB: SPMI arbiter FEATURES, APID count unusable", ((uint64_t)count << 32) | features);
++		return SM8750_ERR_SPMI_VERSION;
++	}
++	for (i = 0; i < count; i++) {
++		error = sm8750_read((uint32_t)s->core, s->core_size, SM8750_SPMI_CORE_APID_MAP + 4u * i, &map);
++		if (error) {
++			return error;
++		}
++		if (((map >> SM8750_SPMI_APID_MAP_PPID_SHIFT) & SM8750_SPMI_APID_MAP_PPID_MASK) != ppid) {
++			continue;
++		}
++		error = sm8750_read((uint32_t)s->cnfg, s->cnfg_size, 4u * i, &owner);
++		if (error) {
++			return error;
++		}
++		if ((owner & 7u) == s->ee) {
++			found = i;                /* (Linux keeps the last APID of our EE for the PPID) */
++		}
++	}
++	if (found == 0xffffffffu) {
++		SM8750_LOG("SM8750 USB: no SPMI APID of this EE holds the repeater PPID, EE|PPID", ((uint64_t)s->ee << 32) | ppid);
++		return SM8750_ERR_SPMI_APID;
++	}
++	*apid = found;
++	SM8750_LOG("SM8750 USB: SPMI repeater PPID, APID", ((uint64_t)ppid << 32) | found);
++	SM8750_LOG("  SPMI arbiter core VERSION, FEATURES", ((uint64_t)features << 32) | version);
++	return SM8750_OK;
++}
++
++static int sm8750_spmi_wait(uint32_t base, uint64_t size, uint64_t channel, const char *what)
++{
++	uint32_t status = 0, waited = 0;
++	int error;
++
++	for (;;) {
++		error = sm8750_read(base, size, (uint32_t)(channel + SM8750_SPMI_CHAN_STATUS), &status);
++		if (error) {
++			return error;
++		}
++		if (status & SM8750_SPMI_STATUS_DONE) {
++			break;
++		}
++		if (waited >= 2000u) {
++			SM8750_LOG(what, status);
++			return SM8750_ERR_SPMI_TIMEOUT;
++		}
++		SM8750_WAIT_US(10);
++		waited += 10;
++	}
++	if (status & (SM8750_SPMI_STATUS_FAILED | SM8750_SPMI_STATUS_DENIED | SM8750_SPMI_STATUS_DROPPED)) {
++		SM8750_LOG(what, status);
++		return SM8750_ERR_SPMI_FAIL;
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_spmi_read_reg(const struct sm8750_spmi *s, uint32_t apid, uint8_t offset, uint8_t *value)
++{
++	uint64_t channel = (uint64_t)SM8750_SPMI_CHAN_OBS_STRIDE * apid;
++	uint32_t low = (s->reg_base + offset) & 0xffu, data = 0;
++	int error;
++
++	if (channel + 0x20u > s->obsrvr_size) {
++		return SM8750_ERR_BOUNDS;
++	}
++	error = sm8750_touch((uint32_t)s->obsrvr, s->obsrvr_size, (uint32_t)(channel + SM8750_SPMI_CHAN_STATUS),
++	                     "SM8750 USB: no answer from the SPMI observer channel at", NULL);
++	if (error) {
++		return error;
++	}
++	error = sm8750_write((uint32_t)s->obsrvr, s->obsrvr_size, (uint32_t)(channel + SM8750_SPMI_CHAN_CMD),
++	                     (SM8750_SPMI_OP_EXT_READL << 27) | (low << 4));
++	if (error) {
++		return error;
++	}
++	error = sm8750_spmi_wait((uint32_t)s->obsrvr, s->obsrvr_size, channel,
++	                         "SM8750 USB: SPMI read did not finish, STATUS");
++	if (error) {
++		return error;
++	}
++	error = sm8750_read((uint32_t)s->obsrvr, s->obsrvr_size, (uint32_t)(channel + SM8750_SPMI_CHAN_RDATA0), &data);
++	if (error) {
++		return error;
++	}
++	*value = (uint8_t)(data & 0xffu);
++	return SM8750_OK;
++}
++
++static int sm8750_spmi_write_reg(const struct sm8750_spmi *s, uint32_t apid, uint8_t offset, uint8_t value)
++{
++	uint64_t channel = (uint64_t)SM8750_SPMI_CHAN_RW_STRIDE * apid;
++	uint32_t low = (s->reg_base + offset) & 0xffu;
++	int error;
++
++	if (channel + 0x20u > s->chnls_size) {
++		return SM8750_ERR_BOUNDS;
++	}
++	error = sm8750_touch((uint32_t)s->chnls, s->chnls_size, (uint32_t)(channel + SM8750_SPMI_CHAN_STATUS),
++	                     "SM8750 USB: no answer from the SPMI read/write channel at", NULL);
++	if (error) {
++		return error;
++	}
++	error = sm8750_write((uint32_t)s->chnls, s->chnls_size, (uint32_t)(channel + SM8750_SPMI_CHAN_WDATA0), value);
++	if (error) {
++		return error;
++	}
++	error = sm8750_write((uint32_t)s->chnls, s->chnls_size, (uint32_t)(channel + SM8750_SPMI_CHAN_CMD),
++	                     (SM8750_SPMI_OP_EXT_WRITEL << 27) | (low << 4));
++	if (error) {
++		return error;
++	}
++	return sm8750_spmi_wait((uint32_t)s->chnls, s->chnls_size, channel, "SM8750 USB: SPMI write did not finish, STATUS");
++}
++
++static int sm8750_repeater_write(const struct sm8750_spmi *s, uint32_t apid, uint8_t offset, uint8_t value)
++{
++	uint8_t back = 0;
++	int error = sm8750_spmi_write_reg(s, apid, offset, value);
++
++	if (error) {
++		return error;
++	}
++	error = sm8750_spmi_read_reg(s, apid, offset, &back);
++	if (error) {
++		return error;
++	}
++	if (back != value) {
++		SM8750_LOG("SM8750 USB: eUSB2 repeater readback failed, offset", offset);
++		SM8750_LOG("  wrote, read", ((uint64_t)value << 8) | back);
++		return SM8750_ERR_SPMI_READBACK;
++	}
++	return SM8750_OK;
++}
++
++static int sm8750_repeater_ensure(const struct sm8750_spmi *s)
++{
++	uint32_t ppid = ((s->sid & 0xfu) << 8) | ((s->reg_base >> 8) & 0xffu), apid = 0, i, waited;
++	uint8_t status = 0, ctl = 0, back = 0;
++	int error;
++
++	error = sm8750_spmi_apid(s, ppid, &apid);
++	if (error) {
++		SM8750_LOG("SM8750 USB: eUSB2 repeater could not be read (SPMI APID), left as the bootloader set it; error code",
++		           (uint32_t)error);
++		return SM8750_OK;
++	}
++	error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_STATUS, &status);
++	if (!error) {
++		error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_EN_CTL1, &ctl);
++	}
++	if (error) {
++		SM8750_LOG("SM8750 USB: eUSB2 repeater status could not be read over SPMI, left as the bootloader set it; error code",
++		           (uint32_t)error);
++		return SM8750_OK;
++	}
++#if SM8750_USB_DIAG
++	/* test-only: put the repeater back to unenabled so the write / tune / clear / poll branch runs here */
++	SM8750_LOG("SM8750 USB: DIAG forcing eUSB2 repeater off, EN_CTL1|STATUS", ((uint64_t)ctl << 8) | status);
++	error = sm8750_repeater_write(s, apid, SM8750_RPTR_EN_CTL1, 0);
++	if (!error) {
++		error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_EN_CTL1, &ctl);
++	}
++	if (!error) {
++		error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_STATUS, &status);
++	}
++	if (error) {
++		SM8750_LOG("SM8750 USB: DIAG forcing the eUSB2 repeater off failed, error code", (uint32_t)error);
++		return error;
++	}
++	SM8750_LOG("SM8750 USB: DIAG eUSB2 repeater forced off, EN_CTL1|STATUS", ((uint64_t)ctl << 8) | status);
++#endif
++	if ((status & SM8750_RPTR_STATUS_OK) && (ctl & SM8750_RPTR_EN)) {
++		SM8750_LOG("SM8750 USB: eUSB2 repeater already enabled and OK, left as the bootloader set it, EN_CTL1|STATUS",
++		           ((uint64_t)ctl << 8) | status);
++		return SM8750_OK;
++	}
++	SM8750_LOG("SM8750 USB: eUSB2 repeater is not up, initializing it; EN_CTL1|STATUS", ((uint64_t)ctl << 8) | status);
++	error = sm8750_repeater_write(s, apid, SM8750_RPTR_EN_CTL1, SM8750_RPTR_EN);
++	if (error) {
++		return error;
++	}
++	for (i = 0; i < s->param_count && i < 16; i++) {
++		uint8_t off = s->params[i][0];
++
++		error = sm8750_repeater_write(s, apid, off, s->params[i][1]);
++		if (error) {
++			SM8750_LOG("SM8750 USB: eUSB2 repeater tune write failed, offset", off);
++			return error;
++		}
++	}
++	/* device mode: the host's 19.2 MHz workaround in the force registers is cleared (driver's set_mode) */
++	error = sm8750_repeater_write(s, apid, SM8750_RPTR_FORCE_EN_5, 0);
++	if (!error) {
++		error = sm8750_repeater_write(s, apid, SM8750_RPTR_FORCE_VAL_5, 0);
++	}
++	if (error) {
++		return error;
++	}
++	for (waited = 0; waited <= 10000u; waited += 100u) {
++		error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_STATUS, &status);
++		if (error) {
++			return error;
++		}
++		if (status & SM8750_RPTR_STATUS_OK) {
++			break;
++		}
++		if (waited == 10000u) {
++			SM8750_LOG("SM8750 USB: eUSB2 repeater did not report RPTR_OK, STATUS", status);
++			return SM8750_ERR_REPEATER;
++		}
++		SM8750_WAIT_US(100);
++	}
++	error = sm8750_spmi_read_reg(s, apid, SM8750_RPTR_EN_CTL1, &back);
++	if (error) {
++		return error;
++	}
++	if (!(back & SM8750_RPTR_EN)) {
++		SM8750_LOG("SM8750 USB: eUSB2 repeater EN_CTL1 readback is not enabled", back);
++		return SM8750_ERR_SPMI_READBACK;
++	}
++	SM8750_LOG("SM8750 USB: eUSB2 repeater initialized and OK, EN_CTL1|STATUS", ((uint64_t)back << 8) | status);
++	return SM8750_OK;
++}
++
++static int sm8750_spmi_validate(const struct sm8750_spmi *s)
++{
++	if (s == NULL || s->present != 1u || s->param_count > 16u || s->sid > 15u || s->ee > 5u || s->channel > 5u ||
++	    s->reg_base < 0x100u || s->reg_base > 0xff00u || (s->reg_base & 0xffu) != 0 ||
++	    s->core < 0x1000u || s->core > 0xffffffffULL || s->chnls < 0x1000u || s->chnls > 0xffffffffULL ||
++	    s->obsrvr < 0x1000u || s->obsrvr > 0xffffffffULL || s->cnfg < 0x1000u || s->cnfg > 0xffffffffULL ||
++	    (s->core & 3u) || (s->chnls & 3u) || (s->obsrvr & 3u) || (s->cnfg & 3u) ||
++	    s->core_size < 0x3000u || s->core_size > 0x1000000u || s->chnls_size < 0x400000u || s->chnls_size > 0x1000000u ||
++	    s->obsrvr_size < 0x8000u || s->obsrvr_size > 0x1000000u || s->cnfg_size < 0x1000u || s->cnfg_size > 0x1000000u) {
++		SM8750_LOG("SM8750 USB: SPMI configuration is not SM8750's (bad region, EE or repeater window)", 0);
++		return SM8750_ERR_ARG;
++	}
++	return SM8750_OK;
++}
++
++static void sm8750_rcg_restore(uint32_t offset, uint32_t saved)
++{
++	uint32_t now = SM8750_READ32((uint64_t)sm8750.gcc + offset + SM8750_RCG_CFG_OFF);
++
++	SM8750_WRITE32((uint64_t)sm8750.gcc + offset + SM8750_RCG_CFG_OFF,
++	               (now & ~SM8750_RCG_CFG_MASK) | (saved & SM8750_RCG_CFG_MASK));
++	SM8750_BARRIER();
++	SM8750_WRITE32((uint64_t)sm8750.gcc + offset, SM8750_READ32((uint64_t)sm8750.gcc + offset) | SM8750_RCG_CMD_UPDATE);
++	SM8750_BARRIER();
++}
++
++/* --- what goes back when a step fails ------------------------------------------------------------------------- */
++static void sm8750_rollback(int error)
++{
++	uint32_t was = 0, bad = 0, last = 0, i;
++
++	SM8750_LOG("SM8750 USB: rolling back, error code", (uint32_t)error);
++	if (sm8750.phy_owned || sm8750.phy_reset_asserted) {
++		if (sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_QUSB2PHY_PRIM_BCR, 0, SM8750_BCR_ASSERT, NULL, &bad))
++			SM8750_LOG("SM8750 USB: rollback could not hold the M31 PHY in reset, read", bad);
++		else
++			SM8750_LOG("SM8750 USB: rollback held the M31 PHY in reset, GCC BCR", (uint64_t)sm8750.gcc + SM8750_GCC_QUSB2PHY_PRIM_BCR);
++		sm8750.phy_reset_asserted = 1;
++		sm8750.phy_owned = 0;
++	}
++	for (i = 0; i < sizeof(sm8750_branches) / sizeof(sm8750_branches[0]); i++) {
++		if (!(sm8750.branch_owned & (1u << i)))
++			continue;
++		if (sm8750_update(sm8750.gcc, sm8750.gcc_size, sm8750_branches[i].offset, SM8750_BRANCH_ENABLE, 0, NULL, &bad))
++			SM8750_LOG("SM8750 USB: rollback could not gate a clock, read", bad);
++		else
++			SM8750_LOG("SM8750 USB: rollback gated clock, gate", (uint64_t)sm8750.gcc + sm8750_branches[i].offset);
++	}
++	sm8750.branch_owned = 0;
++	if (sm8750.master_changed) {
++		sm8750_rcg_restore(SM8750_GCC_USB30_PRIM_MASTER_CLK_SRC, sm8750.master_saved);
++		SM8750_LOG("SM8750 USB: rollback restored master RCG CFG", sm8750.master_saved & SM8750_RCG_CFG_MASK);
++		sm8750.master_changed = 0;
++	}
++	if (sm8750.utmi_changed) {
++		sm8750_rcg_restore(SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC, sm8750.utmi_saved);
++		SM8750_LOG("SM8750 USB: rollback restored UTMI RCG CFG", sm8750.utmi_saved & SM8750_RCG_CFG_MASK);
++		sm8750.utmi_changed = 0;
++	}
++	if (sm8750.gdsc_owned) {
++		sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, 0, SM8750_GDSC_SW_COLLAPSE, &was, &bad);
++		if (sm8750_poll(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, SM8750_GDSC_CFG_POWER_DOWN,
++		                SM8750_GDSC_CFG_POWER_DOWN, 5000, &last) == 1)
++			SM8750_LOG("SM8750 USB: rollback powered the USB30 GDSC down, CFG_GDSCR", last);
++		else
++			SM8750_LOG("SM8750 USB: rollback could not power the USB30 GDSC down, CFG_GDSCR", last);
++		sm8750.gdsc_owned = 0;
++	}
++	if (sm8750.tcsr_owned) {
++		sm8750_update(sm8750.tcsr, sm8750.tcsr_size, SM8750_TCSR_USB2_CLKREF_EN, SM8750_TCSR_ENABLE, 0, NULL, &bad);
++		SM8750_LOG("SM8750 USB: rollback gated the TCSRCC USB2 reference clock at",
++		           (uint64_t)sm8750.tcsr + SM8750_TCSR_USB2_CLKREF_EN);
++		sm8750.tcsr_owned = 0;
++	}
++	sm8750.ready = 0;
++}
++
++/* --- what the rest of OpenDuet calls -------------------------------------------------------------------------- */
++/* Brings the PHY, its clocks and the wrapper up, or fails with a code (enum sm8750_usb_status) after putting back what
++ * it changed. Calling it again once up returns SM8750_OK and touches nothing. */
++static int sm8750_usb_bringup(const struct sm8750_usb *cfg, const struct sm8750_spmi *spmi, uint64_t dwc3,
++                             uint64_t dwc3_size)
++{
++	int error;
++
++	if (sm8750.ready) {
++		return SM8750_OK;
++	}
++	if (!cfg || !dwc3 || (cfg->flags & ~(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI))) {
++		return SM8750_ERR_ARG;
++	}
++	sm8750.has_spmi = 0;
++	if (cfg->flags & SM8750_FLAG_SPMI) {
++		error = sm8750_spmi_validate(spmi);
++		if (error) {
++			return error;
++		}
++		sm8750.spmi = *spmi;
++		sm8750.has_spmi = 1;
++	}
++	sm8750.gcc = (uint32_t)cfg->gcc;
++	sm8750.tcsr = (uint32_t)cfg->tcsr;
++	sm8750.phy = (uint32_t)cfg->phy;
++	sm8750.dwc3 = (uint32_t)dwc3;
++	sm8750.gcc_size = cfg->gcc_size;
++	sm8750.tcsr_size = cfg->tcsr_size;
++	sm8750.phy_size = cfg->phy_size;
++	sm8750.dwc3_size = dwc3_size;
++	sm8750.flags = cfg->flags;
++	sm8750.gdsc_owned = sm8750.tcsr_owned = sm8750.phy_reset_asserted = sm8750.phy_owned = 0;
++	sm8750.branch_owned = 0;
++	sm8750.master_changed = sm8750.utmi_changed = 0;
++	if (cfg->gcc > 0xffffffffULL || cfg->tcsr > 0xffffffffULL || cfg->phy > 0xffffffffULL || dwc3 > 0xffffffffULL ||
++	    cfg->gcc < 0x1000u || cfg->tcsr < 0x1000u || cfg->phy < 0x1000u || dwc3 < 0x1000u ||
++	    ((cfg->gcc | cfg->tcsr | cfg->phy | (uint32_t)dwc3) & 3u) ||
++	    cfg->gcc_size < SM8750_GCC_LEAST || cfg->tcsr_size < SM8750_TCSR_LEAST || cfg->phy_size < SM8750_M31_LEAST ||
++	    dwc3_size < SM8750_DWC3_LEAST) {
++		SM8750_LOG("SM8750 USB: configuration is not SM8750's (bad address or size)", 0);
++		return SM8750_ERR_ARG;
++	}
++	SM8750_LOG("SM8750 USB: GCC", sm8750.gcc);
++	SM8750_LOG("SM8750 USB: TCSRCC", sm8750.tcsr);
++	SM8750_LOG("SM8750 USB: M31 eUSB2 PHY", sm8750.phy);
++	SM8750_LOG("SM8750 USB: DWC3", sm8750.dwc3);
++	if (sm8750.flags & SM8750_FLAG_REPEATER) {
++		if (sm8750.has_spmi) {
++			SM8750_LOG("SM8750 USB: eUSB2 repeater on SPMI is in the recipe; its status is read and it is enabled only if "
++			           "not already up", 1);
++		} else {
++			SM8750_LOG("SM8750 USB: eUSB2 repeater is in the phone's tree; this recipe has no SPMI block, it stays as "
++			           "the bootloader set it", 1);
++		}
++	} else {
++		SM8750_LOG("SM8750 USB: no eUSB2 repeater in the phone's tree; USB 2 may not reach the connector", 0);
++	}
++	error = sm8750_clkref_on();
++	if (!error)
++		error = sm8750_gdsc_on();
++	if (!error)
++		error = sm8750_core_reset();
++	if (!error)
++		error = sm8750_rcg_set(SM8750_GCC_USB30_PRIM_MASTER_CLK_SRC, SM8750_RCG_MASTER_CFG, &sm8750.master_saved,
++		                       &sm8750.master_changed, "SM8750 USB: USB30 master clock source CFG (200 MHz)");
++	if (!error)
++		error = sm8750_rcg_set(SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC, SM8750_RCG_UTMI_CFG, &sm8750.utmi_saved,
++		                       &sm8750.utmi_changed, "SM8750 USB: mock UTMI clock source CFG (19.2 MHz)");
++	if (!error)
++		error = sm8750_branches_on();
++	if (!error)
++		error = sm8750_rpmh_usb_power();
++	if (!error && sm8750.has_spmi)
++		error = sm8750_repeater_ensure(&sm8750.spmi);
++	if (!error)
++		error = sm8750_phy_reset();
++	if (!error)
++		error = sm8750_phy_program();
++	if (!error)
++		error = sm8750_wrapper_config();
++	if (error) {
++		SM8750_LOG("SM8750 USB: bring-up failed, error code", (uint32_t)error);
++		sm8750_rollback(error);
++		return error;
++	}
++	sm8750.ready = 1;
++	SM8750_LOG("SM8750 USB: PHY, clocks and wrapper up: device mode may start", sm8750.phy);
++	return SM8750_OK;
++}
++
++/* Takes the port back down after bring-up: PHY in reset, the gates and GDSC this module turned on off again. What the
++ * bootloader had on before this module touched it is left as it was. Not called when OpenDuet merely stops the
++ * controller for the kernel: the PHY then stays up for the next usb_start_ex. */
++#ifndef SM8750_USB_HOST_TEST
++__attribute__((unused))           /* (the port keeps the PHY up between starts; tests and a power policy call this) */
++#endif
++static void sm8750_usb_shutdown(void)
++{
++	uint32_t was = 0, bad = 0, last = 0, i;
++
++	if (!sm8750.ready) {
++		return;
++	}
++	SM8750_LOG("SM8750 USB: taking the port down", sm8750.phy);
++	if (sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_QUSB2PHY_PRIM_BCR, 0, SM8750_BCR_ASSERT, NULL, &bad))
++		SM8750_LOG("SM8750 USB: shutdown could not reset the M31 PHY, read", bad);
++	else
++		sm8750.phy_reset_asserted = 1;
++	for (i = 0; i < sizeof(sm8750_branches) / sizeof(sm8750_branches[0]); i++) {
++		if (!(sm8750.branch_owned & (1u << i)))
++			continue;
++		if (!sm8750_update(sm8750.gcc, sm8750.gcc_size, sm8750_branches[i].offset, SM8750_BRANCH_ENABLE, 0, NULL, &bad))
++			SM8750_LOG("SM8750 USB: shutdown gated clock, gate", (uint64_t)sm8750.gcc + sm8750_branches[i].offset);
++	}
++	sm8750.branch_owned = 0;
++	if (sm8750.gdsc_owned) {
++		sm8750_update(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_GDSCR, 0, SM8750_GDSC_SW_COLLAPSE, &was, &bad);
++		if (sm8750_poll(sm8750.gcc, sm8750.gcc_size, SM8750_GCC_USB30_PRIM_CFG_GDSCR, SM8750_GDSC_CFG_POWER_DOWN,
++		                SM8750_GDSC_CFG_POWER_DOWN, 5000, &last) == 1)
++			SM8750_LOG("SM8750 USB: shutdown powered the USB30 GDSC down, CFG_GDSCR", last);
++		sm8750.gdsc_owned = 0;
++	}
++	if (sm8750.tcsr_owned) {
++		sm8750_update(sm8750.tcsr, sm8750.tcsr_size, SM8750_TCSR_USB2_CLKREF_EN, SM8750_TCSR_ENABLE, 0, NULL, &bad);
++		sm8750.tcsr_owned = 0;
++	}
++	if (sm8750.master_changed) {
++		sm8750_rcg_restore(SM8750_GCC_USB30_PRIM_MASTER_CLK_SRC, sm8750.master_saved);
++		sm8750.master_changed = 0;
++	}
++	if (sm8750.utmi_changed) {
++		sm8750_rcg_restore(SM8750_GCC_USB30_PRIM_MOCK_UTMI_CLK_SRC, sm8750.utmi_saved);
++		sm8750.utmi_changed = 0;
++	}
++	sm8750.phy_owned = 0;
++	sm8750.ready = 0;
++}
+diff --git a/boot/opencore/Platform/OpenDuet/Usb.h b/boot/opencore/Platform/OpenDuet/Usb.h
+index e1eba56..0cedcea 100644
+--- a/boot/opencore/Platform/OpenDuet/Usb.h
++++ b/boot/opencore/Platform/OpenDuet/Usb.h
+@@ -8,6 +8,8 @@
+  * with the payload ("usb-driver"). Nothing of the controller is touched before the loader asks for it, and no wait is without
+  * an end: a port that does not work does not keep the UEFI from starting. */
+ 
++#include "Sm8750Usb.h"
++
+ /* --- what OpenCore packed ------------------------------------------------------------------------------------------ */
+ struct usb_recipe {
+ 	char magic[4];                  /* "ODUS" */
+@@ -286,6 +288,31 @@ static void usb_setup(const uint8_t *s)
+ #include "Musb.h"
+ #include "Dwc3.h"
+ 
++/* SM8750: the version 3 entry has no steps; OpenDuet's SM8750 module brings the PHY, its clocks and the wrapper up,
++ * reading every register back, and then the DWC3 driver runs the port as it does for any other phone. */
++static const struct sm8750_usb *sm8750_cfg;
++static const struct sm8750_spmi *sm8750_spmi;
++
++static efi_status sm8750_port_start(void)
++{
++	int error;
++
++	if (sm8750_cfg == NULL) {
++		return EFI_DEVICE_ERROR;
++	}
++	error = sm8750_usb_bringup(sm8750_cfg, sm8750_spmi, usb_recipe->base, sm8750_cfg->dwc3_size);
++	if (error != SM8750_OK) {
++		say("USB: SM8750: the port was not started, error code", (uint32_t)error);
++		return EFI_DEVICE_ERROR;
++	}
++	return dwc3_start();
++}
++
++static const struct usb_port sm8750_port = {
++	sm8750_port_start, dwc3_off, dwc3_poll, dwc3_high, dwc3_answer, dwc3_accept, dwc3_refuse, dwc3_address, dwc3_bulk_on,
++	dwc3_hold, dwc3_held, dwc3_end,
++};
++
+ /* --- the protocol's functions ------------------------------------------------------------------------------------------- */
+ static efi_status usb_handle_event(uint32_t *event, uint64_t *size, usb_event_data *data)
+ {
+@@ -424,7 +451,9 @@ static efi_status usb_start_ex(usb_descriptors *set)
+ 	usb_set = set;
+ 	usb_configured = 0;
+ 	usb_told = 1;                                   /* (no computer: known) */
+-	if (!usb_steps_run()) {
++	if (usb_recipe->version == 3) {
++		say("USB: SM8750: the OpenDuet module brings up its clocks, reset and M31 eUSB2 PHY, blocks", 4);
++	} else if (!usb_steps_run()) {
+ 		return EFI_DEVICE_ERROR;
+ 	}
+ 	efi_status s = usb_port->start();
+@@ -446,9 +475,26 @@ static int usb_recipe_good(const uint8_t *entry, uint32_t size)
+ {
+ 	const struct usb_recipe *r = (const struct usb_recipe *)entry;
+ 
+-	return entry != NULL && size >= sizeof(*r) && bytes_same(r->magic, "ODUS", 4) && r->version == 2 &&
+-	    (r->kind == 1 || r->kind == 2) && r->count <= 128 && size >= sizeof(*r) + r->count * sizeof(struct usb_step) &&
+-	    r->base != 0;
++	if (entry == NULL || size < sizeof(*r) || !bytes_same(r->magic, "ODUS", 4) || r->base == 0) {
++		return 0;
++	}
++	if (r->version == 2) {
++		return (r->kind == 1 || r->kind == 2) && r->count <= 128 &&
++		       size >= sizeof(*r) + r->count * sizeof(struct usb_step);
++	}
++	if (r->version == 3) {
++		const struct sm8750_usb *body = (const struct sm8750_usb *)(r + 1);
++		uint32_t need = (uint32_t)(sizeof(*r) + sizeof(*body));
++
++		if (r->kind != 3 || r->count != 0 || size < need) {
++			return 0;
++		}
++		if ((body->flags & SM8750_FLAG_SPMI) && size < need + sizeof(struct sm8750_spmi)) {
++			return 0;
++		}
++		return 1;
++	}
++	return 0;
+ }
+ 
+ /* the payload's "usb-driver", looked at only: whether the loader is offered a port */
+@@ -465,10 +511,23 @@ static void usb_find(const uint8_t *entry, uint32_t size)
+ 		return;
+ 	}
+ 	/* (kept: the payload it is in is written over by the one the loader is sent, and the port may be started again after) */
+-	static uint64_t kept[(sizeof(struct usb_recipe) + 128 * sizeof(struct usb_step)) / 8];
+-	memcpy(kept, r, sizeof(*r) + r->count * sizeof(struct usb_step));
++	static uint64_t kept[(sizeof(struct usb_recipe) + sizeof(struct sm8750_usb) + sizeof(struct sm8750_spmi) +
++	                      128 * sizeof(struct usb_step)) / 8];
++	const struct sm8750_usb *body = r->version == 3 ? (const struct sm8750_usb *)(r + 1) : NULL;
++	uint32_t copy = r->version == 3 ? (uint32_t)(sizeof(*r) + sizeof(*body) +
++	              ((body->flags & SM8750_FLAG_SPMI) ? sizeof(struct sm8750_spmi) : 0)) :
++	                (uint32_t)(sizeof(*r) + r->count * sizeof(struct usb_step));
++
++	memcpy(kept, r, copy);
+ 	usb_recipe = (const struct usb_recipe *)kept;
+ 	usb_base = r->base;
+-	usb_port = r->kind == 1 ? &musb_port : &dwc3_port;
+-	say(r->kind == 1 ? "USB: a MUSB controller at" : "USB: a DWC3 controller at", usb_base);
++	if (r->version == 3) {
++		sm8750_cfg = (const struct sm8750_usb *)(usb_recipe + 1);
++		sm8750_spmi = (body->flags & SM8750_FLAG_SPMI) ? (const struct sm8750_spmi *)(sm8750_cfg + 1) : NULL;
++		usb_port = &sm8750_port;
++		say("USB: an SM8750 DWC3 controller at", usb_base);
++	} else {
++		usb_port = r->kind == 1 ? &musb_port : &dwc3_port;
++		say(r->kind == 1 ? "USB: a MUSB controller at" : "USB: a DWC3 controller at", usb_base);
++	}
+ }
+diff --git a/boot/opencore/Platform/OpenPick/OpenPick.S b/boot/opencore/Platform/OpenPick/OpenPick.S
+index 667f82b..39fa5a1 100644
+--- a/boot/opencore/Platform/OpenPick/OpenPick.S
++++ b/boot/opencore/Platform/OpenPick/OpenPick.S
+@@ -85,6 +85,8 @@ look:
+ 	b.eq	at_d
+ 	cmp	w4, #'s'
+ 	b.eq	at_s
++	cmp	w4, #'b'
++	b.eq	at_b
+ on:
+ 	add	x25, x25, #1
+ 	b	look
+@@ -107,6 +109,23 @@ normal:
+ 	orr	x26, x26, #2
+ 	b	on
+ 
++at_b:
++	mov	x11, x25
++	adr	x10, s_bootmode
++	bl	match
++	cbz	w12, on
++	cmp	x11, x24
++	b.hs	on
++	ldrb	w4, [x11]
++	cmp	w4, #'n'
++	b.eq	normal
++	cmp	w4, #'r'
++	b.eq	at_recovery
++	b	on
++at_recovery:
++	orr	x26, x26, #1                 /* Android's own "this is recovery": clear it for Darwin */
++	b	on
++
+ at_s:
+ 	mov	x11, x25
+ 	adr	x10, s_skip
+@@ -178,6 +197,8 @@ s_skip:
+ 	.asciz	"skip_initramfs"
+ s_charger:
+ 	.asciz	"mode=charger"
++s_bootmode:
++	.asciz	"bootmonitor.bootmode="
+ s_pick:
+ 	.asciz	"darwin.pick="
+ 	.balign	16
+diff --git a/boot/opencore/Platform/OpenRecovery/update-binary b/boot/opencore/Platform/OpenRecovery/update-binary
+index 6760339..f271531 100644
+--- a/boot/opencore/Platform/OpenRecovery/update-binary
++++ b/boot/opencore/Platform/OpenRecovery/update-binary
+@@ -3,8 +3,9 @@
+ #   update-binary API FD ZIP
+ # It unpacks the kit into RAM, and the kit's own Python runs "opencore recovery" on the phone: the phone is read, its EFI
+ # folder and its UEFI are made, and both are put on its storage. Android's partitions are mounted read only, and none is
+-# written -- but by the ZIP made with --install: it keeps a copy of the recovery, puts the UEFI in its place and restarts
+-# the phone into it. For the recovery's sh, whichever it is (mksh, busybox, toybox): nothing but POSIX here.
++# written -- but by the ZIP made with --install: it keeps a copy of the partition, puts the UEFI in place for recovery starts
++# (its own recovery partition where that has a kernel, boot beside Android where recovery is started with boot's kernel) and
++# restarts the phone into it. For the recovery's sh, whichever it is (mksh, busybox, toybox): nothing but POSIX here.
+ fd=$2
+ zip=$3
+ work=/tmp/opencore-twrp
+@@ -43,7 +44,7 @@ stop() {
+ show "============================"
+ show " Darwin OpenCore for phones"
+ show "============================"
+-[ -z "$install" ] || show "The UEFI will take the place of this recovery."
++[ -z "$install" ] || show "The UEFI will be installed for recovery starts."
+ progress 0.05
+ clean
+ mkdir -p "$work/android" "$work/tmp" || stop "/tmp cannot be written"
+diff --git a/boot/opencore/Utilities/tests/sm8750/test_sm8750_usb.c b/boot/opencore/Utilities/tests/sm8750/test_sm8750_usb.c
+new file mode 100644
+index 0000000..b1d157f
+--- /dev/null
++++ b/boot/opencore/Utilities/tests/sm8750/test_sm8750_usb.c
+@@ -0,0 +1,813 @@
++/* Host test for Platform/OpenDuet/Sm8750Usb.h: a simulated SM8750 register space (the addresses of Xiaomi 15 Pro's
++ * haotian DTB, and its SPMI PMIC arbiter v7 + PMIH010x eUSB2 repeater) drives the module through bring-up, repeater
++ * status/initialisation, a PHY read-back failure, timeouts, missing blocks, retry and shutdown.
++ *
++ *   cc -std=c11 -Wall -Wextra -I../../.. test_sm8750_usb.c -o test_sm8750_usb && ./test_sm8750_usb
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define SM8750_USB_HOST_TEST
++#include "../../../Platform/OpenDuet/Sm8750Usb.h"
++
++_Static_assert(sizeof(struct sm8750_usb) == 64, "struct sm8750_usb must match OcUsbLib.SM8750_BODY (64 bytes)");
++_Static_assert(sizeof(struct sm8750_spmi) == 128, "struct sm8750_spmi must match OcUsbLib.SM8750_SPMI_BODY (128 bytes)");
++
++#define GCC     0x00100000u
++#define TCSR    0x0f204008u
++#define PHY     0x088e3000u
++#define DWC3    0x0a600000u
++#define GCC_SZ  0x1f4200u
++#define TCSR_SZ 0x3004u
++#define PHY_SZ  0x29cu
++#define DWC3_SZ 0x100000u
++
++#define SPMI_CORE   0x0c400000u
++#define SPMI_CHNLS  0x0c500000u
++#define SPMI_OBSRVR 0x0c440000u
++#define SPMI_CNFG   0x0c42d000u
++#define SPMI_APID   651u
++#define SPMI_APID_RW_BASE   (SPMI_CHNLS + 0x1000u * SPMI_APID)
++#define SPMI_APID_OBS_BASE  (SPMI_OBSRVR + 0x20u * SPMI_APID)
++#define RPTR_BASE   0xfd00u
++
++#define CMDDB_BASE  0x81c60000u
++#define RPMH_BASE   0x16520000u
++#define RPMH_TCS    0x00000d00u
++#define MAX_RPMH_CMDS 64
++
++enum { MODE_OK = 0, MODE_NO_APID = 1, MODE_TIMEOUT = 2, MODE_FAIL = 3, MODE_NEVER_OK = 4, MODE_READBACK_BAD = 5 };
++
++#define A_GDSCR (GCC + 0x39004u)
++#define A_CFG   (GCC + 0x39008u)
++#define A_MCMD  (GCC + 0x39030u)
++#define A_UCMD  (GCC + 0x39048u)
++
++#define MAX_REG 512
++#define MAX_LOG 256
++#define LOG_LEN 220
++
++static struct { uint64_t addr; uint32_t val; } regs[MAX_REG];
++static int reg_count;
++static int write_count, log_count, failures, spmi_rw_writes;
++static char logs[MAX_LOG][LOG_LEN];
++static int probe_fail_addr_valid;
++static uint64_t probe_fail_addr;
++static int corrupt_phy_valid;
++static uint32_t corrupt_phy_offset, corrupt_phy_xor;
++static int gdsc_stuck, rcg_stuck, halt_stuck;
++static int spmi_mode;
++static uint8_t repeater[256];
++static uint8_t cmddb[0x400];
++static int rpmh_stuck, cmddb_bad, rpmh_cmd_count;
++static uint32_t rpmh_addr[MAX_RPMH_CMDS], rpmh_data[MAX_RPMH_CMDS];
++
++static void check(int ok, const char *what)
++{
++	if (!ok) {
++		failures++;
++		printf("FAIL: %s\n", what);
++	}
++}
++
++static uint32_t raw(uint64_t addr)
++{
++	int i;
++
++	for (i = 0; i < reg_count; i++)
++		if (regs[i].addr == addr)
++			return regs[i].val;
++	return 0;
++}
++
++static void put(uint64_t addr, uint32_t val)
++{
++	int i;
++
++	for (i = 0; i < reg_count; i++) {
++		if (regs[i].addr == addr) {
++			regs[i].val = val;
++			return;
++		}
++	}
++	if (reg_count < MAX_REG) {
++		regs[reg_count].addr = addr;
++		regs[reg_count].val = val;
++		reg_count++;
++	} else {
++		printf("FAIL: simulated register space full\n");
++		failures++;
++	}
++}
++
++static int is_branch(uint64_t addr)
++{
++	return addr == GCC + 0x3908c || addr == GCC + 0x39090 || addr == GCC + 0x39018 || addr == GCC + 0x39028 || addr == GCC + 0x3902c;
++}
++
++static void sim_repeater(int up)
++{
++	memset(repeater, 0, sizeof(repeater));
++	if (up) {
++		repeater[SM8750_RPTR_EN_CTL1] = SM8750_RPTR_EN;
++		repeater[SM8750_RPTR_STATUS] = SM8750_RPTR_STATUS_OK;
++	}
++}
++
++static void cmddb_put32(uint32_t off, uint32_t v)
++{
++	memcpy(cmddb + off, &v, 4);
++}
++
++/* cmd-db as the phone has it: version 1, magic 0x0c0330db, one RSC header (slave 4, count 5) and the five USB LDOs. */
++static void cmddb_init(void)
++{
++	static const struct { const char *id; uint32_t addr; } ldos[] = {
++		{ "ldob15", 0x40c00u }, { "ldob5", 0x41300u }, { "ldod2", 0x43000u }, { "ldog3", 0x44000u },
++		{ "ldof1", 0x43200u },
++	};
++	uint32_t i, off;
++
++	memset(cmddb, 0, sizeof(cmddb));
++	cmddb_put32(0, 1u);
++	cmddb_put32(4, 0x0c0330dbu);
++	cmddb_put32(8, 4u | (0x10u << 16));        /* slave 4, header offset 0x10 (entries at 0x90 + 0x10) */
++	cmddb_put32(12, 5u << 16);                  /* five entries */
++	for (i = 0; i < 5; i++) {
++		off = 0xa0u + i * 24u;
++		memcpy(cmddb + off, ldos[i].id, strlen(ldos[i].id));
++		cmddb_put32(off + 16u, ldos[i].addr);
++		cmddb[off + 20u] = 4u;                  /* length */
++	}
++}
++
++static int ldo_voted(uint32_t base, uint32_t millivolts)
++{
++	int i, v = 0, m = 0, e = 0;
++
++	for (i = 0; i < rpmh_cmd_count; i++) {
++		if (rpmh_addr[i] == base + 0u && rpmh_data[i] == millivolts)
++			v = 1;
++		if (rpmh_addr[i] == base + 4u && rpmh_data[i] == 1u)
++			e = 1;
++		if (rpmh_addr[i] == base + 8u && rpmh_data[i] == 7u)
++			m = 1;
++	}
++	return v && m && e;
++}
++
++static void sim_reset(void)
++{
++	static const uint64_t branches[] = { GCC + 0x3908c, GCC + 0x39090, GCC + 0x39018, GCC + 0x39028, GCC + 0x3902c };
++	unsigned i;
++
++	reg_count = write_count = log_count = spmi_rw_writes = 0;
++	probe_fail_addr_valid = corrupt_phy_valid = gdsc_stuck = rcg_stuck = halt_stuck = 0;
++	rpmh_stuck = cmddb_bad = rpmh_cmd_count = 0;
++	memset(rpmh_addr, 0, sizeof(rpmh_addr));
++	memset(rpmh_data, 0, sizeof(rpmh_data));
++	cmddb_init();
++	spmi_mode = MODE_OK;
++	/* the state just before bring-up on a phone: GDSC off (collapsed), RCGs at other settings, gates halted */
++	put(A_GDSCR, 1u);
++	put(A_CFG, 0x8000u);
++	put(GCC + 0x39000u, 0);
++	put(GCC + 0x12000u, 0);
++	put(A_MCMD, 0);
++	put(A_MCMD + 4, 0x600u);
++	put(A_UCMD, 0);
++	put(A_UCMD + 4, 0x000u);
++	for (i = 0; i < 5; i++)
++		put(branches[i], 1u << 31);
++	put(TCSR + 0x2000u, 0);
++	put(PHY + 0x50u, 0);
++	put(PHY + 0x54u, 0);
++	/* SPMI arbiter v7 as the phone reports it: core VERSION 0x70020000, FEATURES 0x80060380 (896 APIDs) */
++	put(SPMI_CORE, 0x70020000u);
++	put(SPMI_CORE + 4u, 0x80060380u);
++	put(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE);
++	put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE);
++	sim_repeater(1);
++	/* RPMh RSC 3.8 (drv@2): version major 3, TCS 0 idle */
++	put(RPMH_BASE, 0x00030000u);
++	put(RPMH_BASE + RPMH_TCS + 0x2cu, 0);
++	put(RPMH_BASE + RPMH_TCS + 0x04u, 0);
++}
++
++/* --- the module's host hooks ----------------------------------------------------------------------------------- */
++int sm8750_host_probe(uint64_t at, uint32_t *value)
++{
++	if (probe_fail_addr_valid && at == probe_fail_addr)
++		return 0;
++	if ((at >= CMDDB_BASE && at < CMDDB_BASE + sizeof(cmddb)) || (at >= RPMH_BASE && at < RPMH_BASE + 0x10000u)) {
++		*value = sm8750_host_read32(at);
++		return 1;
++	}
++	*value = raw(at);
++	return 1;
++}
++
++static uint32_t spmi_map_read(uint64_t at)
++{
++	if (at >= SPMI_CORE + SM8750_SPMI_CORE_APID_MAP && at < SPMI_CORE + SM8750_SPMI_CORE_APID_MAP + 4u * 1024u) {
++		uint32_t i = (uint32_t)((at - (SPMI_CORE + SM8750_SPMI_CORE_APID_MAP)) / 4u);
++
++		if (spmi_mode == MODE_NO_APID)
++			return 0;
++		if (i == 579u)
++			return 0x0007fd00u;            /* PPID 0x7fd, IRQ owner clear, owned by EE 3 */
++		if (i == SPMI_APID)
++			return 0x0107fd00u;            /* PPID 0x7fd, IRQ owner, owned by EE 0 */
++		return 0;
++	}
++	if (at >= SPMI_CNFG && at < SPMI_CNFG + 4u * 1024u) {
++		uint32_t i = (uint32_t)((at - SPMI_CNFG) / 4u);
++
++		if (i == 579u)
++			return 3u;                     /* EE 3 owns that APID */
++		if (i == SPMI_APID)
++			return 0u;                     /* EE 0 (APSS) owns the repeater's */
++		return 7u;
++	}
++	return raw(at);
++}
++
++static uint32_t repeater_read(uint32_t low)
++{
++	uint32_t v;
++
++	if (low == SM8750_RPTR_STATUS) {
++		if (!(repeater[SM8750_RPTR_EN_CTL1] & SM8750_RPTR_EN) || spmi_mode == MODE_NEVER_OK)
++			return 0;
++		return SM8750_RPTR_STATUS_OK;
++	}
++	v = repeater[low];
++	if (spmi_mode == MODE_READBACK_BAD && low == 0x52u)
++		v ^= 0x40u;
++	return v;
++}
++
++uint32_t sm8750_host_read32(uint64_t at)
++{
++	uint32_t v;
++
++	if (at >= CMDDB_BASE && at < CMDDB_BASE + sizeof(cmddb)) {
++		uint32_t off = (uint32_t)(at - CMDDB_BASE);
++
++		if (cmddb_bad && off == 4u)
++			return 0;
++		memcpy(&v, cmddb + off, 4);
++		return v;
++	}
++	if (at >= SPMI_CORE && at < SPMI_CORE + 0x3000u)
++		return spmi_map_read(at);
++	if (at >= SPMI_CNFG && at < SPMI_CNFG + 4u * 1024u)
++		return spmi_map_read(at);
++	v = raw(at);
++	if (corrupt_phy_valid && at >= PHY && at < (uint64_t)PHY + PHY_SZ && (uint32_t)(at - PHY) == corrupt_phy_offset)
++		v ^= corrupt_phy_xor;
++	return v;
++}
++
++void sm8750_host_write32(uint64_t at, uint32_t v)
++{
++	write_count++;
++	if (at == A_GDSCR) {
++		put(at, v);
++		if (v & 1u) {
++			if (!gdsc_stuck)
++				put(A_CFG, (raw(A_CFG) & ~0x10000u) | 0x8000u);
++		} else if (!gdsc_stuck) {
++			put(A_CFG, (raw(A_CFG) & ~0x8000u) | 0x10000u);
++		}
++		return;
++	}
++	if (at == A_MCMD || at == A_UCMD) {
++		if ((v & 1u) && !rcg_stuck)
++			v &= ~1u;
++		put(at, v);
++		return;
++	}
++	if (is_branch(at)) {
++		if (v & 1u) {
++			if (!halt_stuck)
++				v &= ~(1u << 31);
++		} else {
++			v |= 1u << 31;
++		}
++		put(at, v);
++		return;
++	}
++	if (at == SPMI_APID_OBS_BASE) {             /* observer channel command: EXT_READL */
++		uint32_t op = v >> 27, low = (v >> 4) & 0xffu;
++
++		if (op != SM8750_SPMI_OP_EXT_READL) {
++			put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE | SM8750_SPMI_STATUS_FAILED);
++			return;
++		}
++		if (spmi_mode == MODE_TIMEOUT) {
++			put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_STATUS, 0);
++			return;
++		}
++		if (spmi_mode == MODE_FAIL) {
++			put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE | SM8750_SPMI_STATUS_FAILED);
++			return;
++		}
++		put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_RDATA0, repeater_read(low));
++		put(SPMI_APID_OBS_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE);
++		return;
++	}
++	if (at == SPMI_APID_RW_BASE) {              /* read/write channel command: EXT_WRITEL */
++		uint32_t op = v >> 27, low = (v >> 4) & 0xffu, data = raw(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_WDATA0) & 0xffu;
++
++		spmi_rw_writes++;
++		if (op != SM8750_SPMI_OP_EXT_WRITEL) {
++			put(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE | SM8750_SPMI_STATUS_FAILED);
++			return;
++		}
++		if (spmi_mode == MODE_TIMEOUT) {
++			put(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_STATUS, 0);
++			return;
++		}
++		if (spmi_mode == MODE_FAIL) {
++			put(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE | SM8750_SPMI_STATUS_FAILED);
++			return;
++		}
++		if (low != SM8750_RPTR_STATUS)
++			repeater[low] = (uint8_t)data;
++		else if (spmi_mode != MODE_NEVER_OK)
++			repeater[SM8750_RPTR_STATUS] = (uint8_t)data;
++		put(SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_STATUS, SM8750_SPMI_STATUS_DONE);
++		return;
++	}
++	if (at == SPMI_APID_RW_BASE + SM8750_SPMI_CHAN_WDATA0) {
++		spmi_rw_writes++;
++		put(at, v);
++		return;
++	}
++	if (at >= RPMH_BASE && at < RPMH_BASE + 0x10000u) {
++		uint32_t off = (uint32_t)(at - RPMH_BASE);
++
++		if (off == RPMH_TCS + 0x24u && (v & 0x01010000u) == 0x01010000u) {
++			uint32_t en = raw(RPMH_BASE + RPMH_TCS + 0x2cu), i;
++
++			put(at, v);
++			for (i = 0; i < 8u; i++) {
++				uint32_t slot = RPMH_BASE + RPMH_TCS + 0x34u + 0x18u * i;
++
++				if (!(en & (1u << i)))
++					continue;
++				if (raw(slot) == 0x00010108u && rpmh_cmd_count < MAX_RPMH_CMDS) {
++					rpmh_addr[rpmh_cmd_count] = raw(slot + 4u);
++					rpmh_data[rpmh_cmd_count] = raw(slot + 8u);
++					rpmh_cmd_count++;
++				}
++			}
++			put(RPMH_BASE + RPMH_TCS + 0x2cu, 0);
++			if (!rpmh_stuck)
++				put(RPMH_BASE + RPMH_TCS + 0x04u, 1);
++			return;
++		}
++		if (off == RPMH_TCS + 0x08u) {
++			put(at, v);
++			put(RPMH_BASE + RPMH_TCS + 0x04u, 0);
++			return;
++		}
++		put(at, v);
++		return;
++	}
++	put(at, v);
++}
++
++void sm8750_host_wait_us(uint32_t us)
++{
++	(void)us;
++}
++
++void sm8750_host_log(const char *what, uint64_t value)
++{
++	if (log_count < MAX_LOG) {
++		snprintf(logs[log_count], LOG_LEN, "%s | %llu 0x%llx", what, (unsigned long long)value, (unsigned long long)value);
++		log_count++;
++	}
++}
++
++static int logged(const char *part)
++{
++	int i;
++
++	for (i = 0; i < log_count; i++)
++		if (strstr(logs[i], part))
++			return 1;
++	return 0;
++}
++
++static struct sm8750_usb sm8750_params(uint32_t flags)
++{
++	struct sm8750_usb cfg;
++
++	memset(&cfg, 0, sizeof(cfg));
++	cfg.flags = flags;
++	cfg.gcc = GCC;
++	cfg.tcsr = TCSR;
++	cfg.phy = PHY;
++	cfg.gcc_size = GCC_SZ;
++	cfg.tcsr_size = TCSR_SZ;
++	cfg.phy_size = PHY_SZ;
++	cfg.dwc3_size = DWC3_SZ;
++	return cfg;
++}
++
++static struct sm8750_spmi spmi_params(void)
++{
++	static const uint8_t tune[12][2] = {
++		{ 0x50, 0x00 }, { 0x51, 0x0e }, { 0x52, 0x01 }, { 0x53, 0x07 }, { 0x54, 0x03 }, { 0x55, 0x03 },
++		{ 0x56, 0x00 }, { 0x57, 0x06 }, { 0x58, 0x02 }, { 0x59, 0x03 }, { 0x5a, 0x01 }, { 0x5b, 0x02 },
++	};
++	struct sm8750_spmi s;
++
++	memset(&s, 0, sizeof(s));
++	s.present = 1;
++	s.param_count = 12;
++	s.core = SPMI_CORE;
++	s.core_size = 0x3000;
++	s.chnls = SPMI_CHNLS;
++	s.chnls_size = 0x400000;
++	s.obsrvr = SPMI_OBSRVR;
++	s.obsrvr_size = 0x80000;
++	s.cnfg = SPMI_CNFG;
++	s.cnfg_size = 0x4000;
++	s.sid = 7;
++	s.ee = 0;
++	s.channel = 0;
++	s.reg_base = RPTR_BASE;
++	memcpy(s.params, tune, sizeof(tune));
++	return s;
++}
++
++static int bringup_with_spmi(struct sm8750_usb *cfg, struct sm8750_spmi *spmi)
++{
++	return sm8750_usb_bringup(cfg, spmi, DWC3, DWC3_SZ);
++}
++
++/* --- the scenarios --------------------------------------------------------------------------------------------- */
++static void test_success_and_repeat(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI);
++	struct sm8750_spmi spmi = spmi_params();
++	int error, before;
++
++	sim_reset();
++#if SM8750_USB_DIAG
++	/* the phone's state after ABL: GDSC already powered up (the diagnostic build forces it off first) */
++	put(A_GDSCR, 0x800u);
++	put(A_CFG, 0x10000u);
++#endif
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "success: bring-up returns SM8750_OK");
++	if (error)
++		printf("  error %d (%s)\n", error, sm8750_usb_error_name(error));
++	check((raw(TCSR + 0x2000u) & 1u) == 1u, "success: TCSR_USB2_CLKREF_EN set");
++	check((raw(A_GDSCR) & 1u) == 0u, "success: GDSC SW_COLLAPSE cleared (on)");
++	check((raw(A_GDSCR) & (1u << 11)) != 0u, "success: GDSC RETAIN_FF set");
++	check((raw(A_GDSCR) & SM8750_GDSC_WAIT_MASK) == SM8750_GDSC_WAIT_VALUE, "success: GDSC wait fields written");
++	check((raw(A_CFG) & SM8750_GDSC_CFG_POWER_UP) != 0u, "success: GDSC reports power up");
++	check((raw(GCC + 0x39000u) & 1u) == 0u, "success: USB30 core reset released");
++	check((raw(GCC + 0x12000u) & 1u) == 0u, "success: M31 PHY reset released");
++	check((raw(A_MCMD + 4) & SM8750_RCG_CFG_MASK) == SM8750_RCG_MASTER_CFG, "success: master RCG at 200 MHz");
++	check((raw(A_UCMD + 4) & SM8750_RCG_CFG_MASK) == SM8750_RCG_UTMI_CFG, "success: UTMI RCG at 19.2 MHz");
++	check((raw(A_MCMD) & 1u) == 0u && (raw(A_UCMD) & 1u) == 0u, "success: RCG updates completed");
++	check((raw(GCC + 0x3908c) & 1u) && (raw(GCC + 0x39090) & 1u) && (raw(GCC + 0x39018) & 1u) && (raw(GCC + 0x39028) & 1u) &&
++	      (raw(GCC + 0x3902c) & 1u), "success: all five GCC USB branches enabled");
++	check(!(raw(GCC + 0x39018) & (1u << 31)) && !(raw(GCC + 0x39028) & (1u << 31)) && !(raw(GCC + 0x3902c) & (1u << 31)),
++	      "success: master, sleep and UTMI branches report running");
++	check((raw(PHY + 0x54u) & 0x77u) == 0x63u, "success: M31 COMMON0 = PHY_ENABLE | SIDDQ_SEL | FSEL 38.4 MHz");
++	check((raw(PHY + 0x64u) & 0xcu) == 0x4u, "success: M31 HS_PHY_CTRL2 = SUSPEND_N, SUSPEND_N_SEL cleared");
++	check((raw(PHY + 0x3cu) & 1u) == 1u, "success: M31 SLEEPM set");
++	check((raw(PHY + 0x154u) & 1u) == 0u, "success: M31 PLL_EN cleared");
++	check((raw(PHY + 0xb8u) & 1u) == 1u, "success: M31 FSEL_SEL set");
++	check((raw(PHY + 0x17cu) & 0xfu) == 7u, "success: M31 HSTX_SWING = 7");
++	check((raw(PHY + 0x16cu) & 0xcu) == 0u && (raw(PHY + 0x168u) & 7u) == 0u && (raw(PHY + 0x15cu) & 3u) == 0u,
++	      "success: M31 overrides cleared");
++	check((raw(PHY + 0x50u) & 2u) == 0u && (raw(PHY + 0x94u) & 2u) == 0u, "success: POR and override released");
++	check((raw(DWC3 + 0xf8808u) & 0x8u) != 0u && (raw(DWC3 + 0xf8808u) & 0x1u) != 0u && (raw(DWC3 + 0xf8808u) & 0x100u) == 0u,
++	      "success: QSCRATCH UTMI clock selected as PIPE clock and let run");
++	check((raw(DWC3 + 0xf8830u) & (1u << 24)) != 0u, "success: QSCRATCH LANE0_PWR_PRESENT");
++	check((raw(DWC3 + 0xf8810u) & ((1u << 20) | (1u << 28))) == ((1u << 20) | (1u << 28)),
++	      "success: QSCRATCH VBUS/session valid forced");
++	check(logged("eUSB2 repeater on SPMI is in the recipe"), "success: log names the SPMI repeater path");
++	check(logged("SPMI repeater PPID, APID"), "success: SPMI PPID/APID found");
++#if SM8750_USB_DIAG
++	check(logged("DIAG forcing USB30 primary GDSC off"), "diag: GDSC was forced off before the power-on branch");
++	check(logged("DIAG USB30 primary GDSC forced off"), "diag: GDSC reported power down");
++	check(logged("DIAG forcing eUSB2 repeater off"), "diag: repeater was forced off before initialisation");
++	check(logged("DIAG eUSB2 repeater forced off"), "diag: repeater reported unenabled");
++	check(logged("eUSB2 repeater is not up, initializing it"), "diag: the repeater initialisation branch ran");
++	check(logged("eUSB2 repeater initialized and OK"), "diag: the repeater was initialized and is OK");
++	check(spmi_rw_writes > 0, "diag: SPMI writes were used to force and re-initialise the repeater");
++#else
++	check(logged("eUSB2 repeater already enabled and OK"), "success: an already-up repeater is left alone");
++	check(spmi_rw_writes == 0, "success: no SPMI write when the repeater is already enabled and OK");
++#endif
++	check(logged("M31 eUSB2 PHY initialized"), "success: log says the PHY is initialized");
++	check(logged("PHY, clocks and wrapper up"), "success: log says the port may start");
++	check(logged("powering the USB LDOs over RPMh, drv"), "success: log names the RPMh drv");
++	check(rpmh_cmd_count == 15, "success: five RPMh LDO votes (voltage, mode, enable) were sent");
++	check(ldo_voted(0x40c00u, 1800u), "success: repeater vdd18 ldob15 1.8 V, HPM, enabled");
++	check(ldo_voted(0x41300u, 3104u), "success: repeater vdd3 ldob5 3.104 V, HPM, enabled");
++	check(ldo_voted(0x43000u, 880u), "success: M31 vdd ldod2 0.88 V, HPM, enabled");
++	check(ldo_voted(0x44000u, 1200u), "success: M31 vdda12 ldog3 1.2 V, HPM, enabled");
++	check(ldo_voted(0x43200u, 880u), "success: M31 refgen ldof1 0.88 V, HPM, enabled");
++	check(logged("RPMh LDO on, resource address"), "success: log says each LDO is on");
++
++	before = write_count;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK && write_count == before, "repeat: second bring-up is a no-op");
++
++	sm8750_usb_shutdown();
++	check((raw(TCSR + 0x2000u) & 1u) == 0u, "shutdown: TCSR gate off");
++	check((raw(A_GDSCR) & 1u) != 0u && (raw(A_CFG) & SM8750_GDSC_CFG_POWER_DOWN) != 0u, "shutdown: GDSC powered down");
++	check((raw(GCC + 0x39018u) & 1u) == 0u && (raw(GCC + 0x3902cu) & 1u) == 0u, "shutdown: gates off");
++	check((raw(GCC + 0x12000u) & 1u) != 0u, "shutdown: M31 PHY held in reset");
++	check((raw(A_MCMD + 4) & SM8750_RCG_CFG_MASK) == 0x600u, "shutdown: master RCG restored");
++	check((raw(A_UCMD + 4) & SM8750_RCG_CFG_MASK) == 0u, "shutdown: UTMI RCG restored");
++	sm8750_usb_shutdown();
++
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "retry: bring-up works again after shutdown");
++	sm8750_usb_shutdown();
++}
++
++static void test_recipe_without_spmi(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER);
++	int error;
++
++	sim_reset();
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_OK, "no spmi: old 104-byte recipe still brings the port up");
++	check(logged("this recipe has no SPMI block"), "no spmi: log says the repeater is left to the bootloader");
++	check(logged("M31 eUSB2 PHY initialized"), "no spmi: PHY still initialized");
++	sm8750_usb_shutdown();
++}
++
++static void test_repeater_initialisation(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI);
++	struct sm8750_spmi spmi = spmi_params();
++	int error;
++
++	sim_reset();
++	sim_repeater(0);
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "repeater init: bring-up succeeds");
++	check((repeater[SM8750_RPTR_EN_CTL1] & SM8750_RPTR_EN) != 0u, "repeater init: EN_CTL1.RPTR_EN set");
++	check((repeater_read(SM8750_RPTR_STATUS) & SM8750_RPTR_STATUS_OK) != 0u, "repeater init: RPTR_STATUS.RPTR_OK set");
++	check(repeater[0x50] == 0x00 && repeater[0x51] == 0x0e && repeater[0x52] == 0x01 && repeater[0x53] == 0x07 &&
++	      repeater[0x57] == 0x06 && repeater[0x5b] == 0x02, "repeater init: device tune sequence written");
++	check(repeater[SM8750_RPTR_FORCE_EN_5] == 0 && repeater[SM8750_RPTR_FORCE_VAL_5] == 0,
++	      "repeater init: host-force registers cleared for device mode");
++	check(spmi_rw_writes > 0, "repeater init: SPMI read/write channel (APID 651) was used");
++	check(logged("eUSB2 repeater is not up, initializing it"), "repeater init: log says it initialised the repeater");
++	check(logged("eUSB2 repeater initialized and OK"), "repeater init: log says it is OK");
++	check(logged("SPMI repeater PPID, APID"), "repeater init: log names PPID and APID");
++	sm8750_usb_shutdown();
++}
++
++static void test_spmi_failures(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI);
++	struct sm8750_spmi spmi = spmi_params();
++	int error;
++
++	sim_reset();
++	put(SPMI_CORE, 0x60000000u);              /* not v7 */
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "spmi version: a non-v7 arbiter leaves the repeater to the bootloader, port still comes up");
++	check(logged("SPMI arbiter is not the v7"), "spmi version: logged");
++	check(logged("eUSB2 repeater could not be read (SPMI APID)"), "spmi version: logged as left as the bootloader set it");
++	check((raw(TCSR + 0x2000u) & 1u) == 1u && (raw(GCC + 0x39018u) & 1u) == 1u && (raw(PHY + 0x54u) & 0x77u) == 0x63u,
++	      "spmi version: PHY and clocks still brought up");
++	sm8750_usb_shutdown();
++
++	sim_reset();
++	sim_repeater(0);
++	spmi_mode = MODE_NO_APID;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "spmi apid: no APID of our EE leaves the repeater to the bootloader");
++	check(logged("no SPMI APID of this EE"), "spmi apid: logged");
++	sm8750_usb_shutdown();
++
++	sim_reset();
++	sim_repeater(0);
++	spmi_mode = MODE_TIMEOUT;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "spmi timeout: a read that times out leaves the repeater to the bootloader");
++	check(logged("eUSB2 repeater status could not be read over SPMI"), "spmi timeout: logged");
++	sm8750_usb_shutdown();
++
++	sim_reset();
++	sim_repeater(0);
++	spmi_mode = MODE_FAIL;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "spmi fail: a failed read leaves the repeater to the bootloader");
++	check(logged("eUSB2 repeater status could not be read over SPMI"), "spmi fail: logged");
++	sm8750_usb_shutdown();
++
++	sim_reset();
++	sim_repeater(0);
++	spmi_mode = MODE_READBACK_BAD;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_SPMI_READBACK, "spmi readback: a repeater register that does not read back is an error");
++	check(logged("eUSB2 repeater readback failed, offset"), "spmi readback: logged with the offset");
++
++	sim_reset();
++	sim_repeater(0);
++	spmi_mode = MODE_NEVER_OK;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_REPEATER, "repeater: RPTR_OK never set is an error");
++	check(logged("did not report RPTR_OK"), "repeater: logged");
++
++	/* bad SPMI arguments never touch MMIO */
++	sim_reset();
++	spmi = spmi_params();
++	spmi.present = 2;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_ARG && write_count == 0, "spmi args: present must be 1, no MMIO written");
++	spmi = spmi_params();
++	spmi.chnls_size = 0x1000;                 /* too small for 1024 APIDs x 0x1000 */
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_ARG && write_count == 0, "spmi args: channel region too small refused");
++	cfg = sm8750_params(SM8750_FLAG_SPMI);    /* SPMI flag without a body */
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_ARG && write_count == 0, "spmi args: flag without body refused");
++}
++
++static void test_phy_readback_failure(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI);
++	struct sm8750_spmi spmi = spmi_params();
++	int error;
++
++	sim_reset();
++	corrupt_phy_valid = 1;
++	corrupt_phy_offset = SM8750_M31_XCFGI_71_64;
++	corrupt_phy_xor = 8u;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_PHY_READBACK, "readback: PHY write that does not read back is reported");
++	check(logged("M31 PHY readback failed, offset"), "readback: log names the failing PHY offset");
++	check(logged("rolling back, error code"), "readback: log says it rolled back");
++	check((raw(GCC + 0x12000u) & 1u) == 1u, "readback: rollback holds the M31 PHY in reset");
++	check((raw(GCC + 0x39018u) & 1u) == 0u && (raw(GCC + 0x3902cu) & 1u) == 0u, "readback: rollback gates the clocks");
++	check((raw(A_GDSCR) & 1u) != 0u && (raw(A_CFG) & SM8750_GDSC_CFG_POWER_DOWN) != 0u, "readback: rollback powers the GDSC down");
++	check((raw(TCSR + 0x2000u) & 1u) == 0u, "readback: rollback gates the TCSR reference clock");
++	check((raw(A_MCMD + 4) & SM8750_RCG_CFG_MASK) == 0x600u, "readback: rollback restores the master RCG");
++	check((raw(A_UCMD + 4) & SM8750_RCG_CFG_MASK) == 0u, "readback: rollback restores the UTMI RCG");
++	corrupt_phy_valid = 0;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_OK, "readback: retry after rollback succeeds");
++	sm8750_usb_shutdown();
++}
++
++static void test_gdsc_timeout(void)
++{
++	struct sm8750_usb cfg = sm8750_params(0);
++	int error;
++
++	sim_reset();
++	gdsc_stuck = 1;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_GDSC_TIMEOUT, "gdsc timeout: reported");
++	check(logged("GDSC did not power up"), "gdsc timeout: logged");
++	check((raw(TCSR + 0x2000u) & 1u) == 0u, "gdsc timeout: rollback gates the reference clock it turned on");
++	check((raw(GCC + 0x12000u) & 1u) == 0u, "gdsc timeout: PHY was never touched");
++	gdsc_stuck = 0;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_OK, "gdsc timeout: retry succeeds");
++	sm8750_usb_shutdown();
++}
++
++static void test_no_answer(void)
++{
++	struct sm8750_usb cfg = sm8750_params(0);
++	int error;
++
++	sim_reset();
++	probe_fail_addr_valid = 1;
++	probe_fail_addr = TCSR + 0x2000u;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_NO_ANSWER, "no answer: TCSRCC abort is a clean error");
++	check(write_count == 0, "no answer: nothing was written before the abort");
++	check(logged("no answer from TCSRCC"), "no answer: logged with the block");
++
++	sim_reset();
++	probe_fail_addr_valid = 1;
++	probe_fail_addr = PHY + 0x54u;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_NO_ANSWER, "no answer: M31 PHY abort is a clean error");
++	check(logged("no answer from the M31 eUSB2 PHY"), "no answer: PHY logged");
++	check((raw(TCSR + 0x2000u) & 1u) == 0u && (raw(A_GDSCR) & 1u) != 0u, "no answer: rollback undoes clocks and GDSC");
++	probe_fail_addr_valid = 0;
++}
++
++static void test_stuck_clock_paths(void)
++{
++	struct sm8750_usb cfg = sm8750_params(0);
++	int error;
++
++	sim_reset();
++	rcg_stuck = 1;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_RCG_TIMEOUT, "rcg stuck: timeout reported");
++	check(logged("RCG update did not finish"), "rcg stuck: logged");
++	rcg_stuck = 0;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_OK, "rcg stuck: retry succeeds");
++	sm8750_usb_shutdown();
++
++	sim_reset();
++	halt_stuck = 1;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_CLK_TIMEOUT, "halt stuck: timeout reported");
++	check(logged("clock gate stayed halted"), "halt stuck: logged");
++	halt_stuck = 0;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_OK, "halt stuck: retry succeeds");
++	sm8750_usb_shutdown();
++}
++
++static void test_bad_arguments(void)
++{
++	struct sm8750_usb cfg = sm8750_params(0);
++	int error;
++
++	sim_reset();
++	error = sm8750_usb_bringup(NULL, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_ARG, "args: NULL rejected");
++	cfg = sm8750_params(0);
++	cfg.phy = PHY + 1;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_ARG, "args: misaligned PHY base rejected");
++	cfg = sm8750_params(0);
++	cfg.gcc_size = 0x39090;
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_ARG, "args: GCC block too small rejected");
++	cfg = sm8750_params(0);
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, 0xd93c);
++	check(error == SM8750_ERR_ARG, "args: DWC3 block without QSCRATCH rejected");
++	cfg = sm8750_params(0);
++	error = sm8750_usb_bringup(&cfg, NULL, 0, DWC3_SZ);
++	check(error == SM8750_ERR_ARG, "args: no DWC3 base rejected");
++	cfg = sm8750_params(0x80);
++	error = sm8750_usb_bringup(&cfg, NULL, DWC3, DWC3_SZ);
++	check(error == SM8750_ERR_ARG, "args: unknown flags rejected");
++	check(write_count == 0, "args: no MMIO write on rejected arguments");
++	check(strcmp(sm8750_usb_error_name(SM8750_ERR_PHY_READBACK), "M31 PHY readback") == 0, "args: error names");
++	check(strcmp(sm8750_usb_error_name(SM8750_ERR_SPMI_APID), "no APID for the eUSB2 repeater") == 0, "args: SPMI error names");
++}
++
++static void test_rpmh_failure(void)
++{
++	struct sm8750_usb cfg = sm8750_params(SM8750_FLAG_REPEATER | SM8750_FLAG_SPMI);
++	struct sm8750_spmi spmi = spmi_params();
++	int error;
++
++	sim_reset();
++	cmddb_bad = 1;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_RPMH_CDB, "rpmh: bad cmd-db magic is reported");
++	check(logged("cmd-db magic is not the phone's"), "rpmh: cmd-db magic failure logged");
++	check((raw(TCSR + 0x2000u) & 1u) == 0u && (raw(GCC + 0x12000u) & 1u) == 0u, "rpmh: cmd-db failure rolled back");
++	check((raw(PHY + 0x54u) & 0x77u) != 0x63u, "rpmh: M31 was not initialized without LDOs");
++	cmddb_bad = 0;
++
++	sim_reset();
++	rpmh_stuck = 1;
++	error = bringup_with_spmi(&cfg, &spmi);
++	check(error == SM8750_ERR_RPMH_TIMEOUT, "rpmh: a TCS that never completes times out");
++	check(logged("RPMh request failed"), "rpmh: timeout logged");
++	check((raw(RPMH_BASE + RPMH_TCS + 0x2cu) & 0x7u) == 0u, "rpmh: TCS left idle after timeout");
++	check((raw(TCSR + 0x2000u) & 1u) == 0u && (raw(GCC + 0x39018u) & 1u) == 0u, "rpmh: timeout rolled clocks back");
++	rpmh_stuck = 0;
++}
++
++int main(void)
++{
++	test_success_and_repeat();
++	test_recipe_without_spmi();
++	test_repeater_initialisation();
++	test_spmi_failures();
++	test_phy_readback_failure();
++	test_gdsc_timeout();
++	test_no_answer();
++	test_stuck_clock_paths();
++	test_bad_arguments();
++	test_rpmh_failure();
++	if (failures) {
++		printf("sm8750 host test: %d check(s) failed\n", failures);
++		return 1;
++	}
++	printf("sm8750 host test: all checks passed\n");
++	return 0;
++}
+diff --git a/boot/opencore/Utilities/tests/test_recovery.py b/boot/opencore/Utilities/tests/test_recovery.py
+index 2cebc88..c43ed8c 100644
+--- a/boot/opencore/Utilities/tests/test_recovery.py
++++ b/boot/opencore/Utilities/tests/test_recovery.py
+@@ -251,7 +251,10 @@ class WhereItLives(unittest.TestCase):
+         self.assertEqual(self.found({'boot_a': self.boot(NORMAL), 'recovery_a': self.boot(TWRP)})[:2],
+                          ('recovery', 'recovery_a'))
+         none = bootimg.android_image(b'', 4, b'', 0, '', 4096, TWRP)
+-        self.assertIn('boot\'s kernel', self.found({'boot_a': self.boot(NORMAL, 4), 'recovery_a': none})[2])
++        target, block, said = self.found({'boot_a': self.boot(NORMAL, 4), 'recovery_a': none, 'misc': b''})
++        self.assertEqual((target, block), ('boot', 'boot_a'))
++        self.assertIn('boot\'s kernel', said)
++        self.assertIn('beside Android', said)
+ 
+     def test_inside_boot(self):
+         target, block, said = self.found({'boot_a': self.boot(TWRP), 'boot_b': self.boot(NORMAL), 'misc': b''})
+diff --git a/boot/opencore/Utilities/tests/test_sm8750.py b/boot/opencore/Utilities/tests/test_sm8750.py
+new file mode 100644
+index 0000000..ee16519
+--- /dev/null
++++ b/boot/opencore/Utilities/tests/test_sm8750.py
+@@ -0,0 +1,260 @@
++"""Xiaomi 15 Pro (haotian, SM8750): the M31 eUSB2 PHY, SPMI repeater and DWC3 recipe OpenCore puts into config.plist,
++and the host harness of OpenDuet's SM8750 module (Sm8750Usb.h). The tree here is written after the phone's own haotian.dtb.
++
++  python3 -m unittest discover -s Utilities/tests          from boot/opencore
++"""
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE.parents[1]))
++
++from Library import OcConfigurationLib as C  # noqa: E402
++from Library import OcDeviceTreeLib as fdt  # noqa: E402
++from Library import OcProfileLib, OcUsbLib  # noqa: E402
++from Platform.OpenCore import OpenCore, OpenCoreBuild  # noqa: E402
++
++SIZE = OcUsbLib.HEAD.size + OcUsbLib.SM8750_BODY.size + OcUsbLib.SM8750_SPMI_BODY.size  # 40 + 64 + 128 = 232
++TUNE = [0x50, 0x00, 0x51, 0x0E, 0x52, 0x01, 0x53, 0x07, 0x54, 0x03, 0x55, 0x03,
++        0x56, 0x00, 0x57, 0x06, 0x58, 0x02, 0x59, 0x03, 0x5A, 0x01, 0x5B, 0x02]       # (offset, value)
++TUNE_TREE = [0x00, 0x50, 0x0E, 0x51, 0x01, 0x52, 0x07, 0x53, 0x03, 0x54, 0x03, 0x55,
++             0x00, 0x56, 0x06, 0x57, 0x02, 0x58, 0x03, 0x59, 0x01, 0x5A, 0x02, 0x5B]  # (value, offset) as DTS
++
++
++def cells(*values: int) -> bytes:
++    return struct.pack(f'>{len(values)}I', *values)
++
++
++def wide(*values: int) -> bytes:
++    return struct.pack(f'>{len(values)}Q', *values)
++
++
++def haotian() -> fdt.Node:
++    """The USB/SPMI part of Xiaomi 15 Pro's tree: GCC at 0x100000, TCSRCC at 0xf204008, M31 eUSB2 PHY at 0x88e3000,
++    DWC3 at 0xa600000 through apps-smmu stream 0x40, the PMIH010x eUSB2 repeater (SPMI slave 7, 0xfd00) on the SPMI PMIC
++    arbiter (core 0xc400000, chnls 0xc500000, obsrvr 0xc440000, cnfg 0xc42d000; EE 0, channel 0)."""
++    root = fdt.Node()
++    root.props = {'#address-cells': cells(2), '#size-cells': cells(2),
++                  'model': b'Qualcomm Technologies, Inc. Haotian based on SM8750\0',
++                  'compatible': b'qcom,sun-mtp\0qcom,sun\0qcom,mtp\0'}
++    soc = root.child('soc', create=True)
++    soc.props = {'#address-cells': cells(2), '#size-cells': cells(2), 'ranges': b''}
++
++    names = {'reg_names': 'reg-names', 'USB3_GDSC_supply': 'USB3_GDSC-supply', 'usb_phy': 'usb-phy',
++             'usb_repeater': 'usb-repeater', 'qcom_channel': 'qcom,channel', 'qcom_ee': 'qcom,ee',
++             'qcom_bus_id': 'qcom,bus-id', 'qcom_param_override_seq': 'qcom,param-override-seq',
++             'qcom_host_param_override_seq': 'qcom,host-param-override-seq'}
++
++    def node(parent: fdt.Node, name: str, **props) -> fdt.Node:
++        child = parent.child(name, create=True)
++        child.props = {names.get(key, key): value for key, value in props.items()}
++        return child
++    node(soc, 'clock-controller@100000', compatible=b'qcom,sun-gcc\0syscon\0', reg=wide(0x100000, 0x1F4200), phandle=cells(53))
++    node(soc, 'clock-controller@f204008', compatible=b'qcom,sun-tcsrcc\0syscon\0', reg=wide(0xF204008, 0x3004),
++         phandle=cells(93))
++    node(soc, 'rpmhcc', phandle=cells(54))
++    node(soc, 'apps-smmu@15000000', compatible=b'qcom,qsmmu-v500\0', reg=wide(0x15000000, 0x100000), phandle=cells(124))
++    usb = node(soc, 'ssusb@a600000', compatible=b'qcom,dwc-usb3-msm\0', reg=wide(0xA600000, 0x100000, 0x1FC6000, 4),
++               phandle=cells(1345), clocks=cells(53, 156, 53, 11, 53, 3, 53, 158, 53, 161), resets=cells(53, 24),
++               USB3_GDSC_supply=cells(101))
++    node(usb, 'dwc3@a600000', compatible=b'snps,dwc3\0', reg=wide(0xA600000, 0xD93C), iommus=cells(124, 0x40, 0),
++         usb_phy=cells(838, 839))
++    node(soc, 'hsphy@88e3000', compatible=b'qcom,usb-m31-eusb2-phy\0',
++         reg=wide(0x88E3000, 0x29C, 0x88E2000, 4, 0xC278000, 4),
++         reg_names=b'eusb2_phy_base\0eud_enable_reg\0eud_detect_reg\0', clocks=cells(54, 27, 93, 2), resets=cells(53, 19),
++         usb_repeater=cells(1679), phandle=cells(838))
++    node(soc, 'ssphy@88e8000', compatible=b'qcom,usb-ssphy-qmp-dp-combo\0', reg=wide(0x88E8000, 0x3000), phandle=cells(839))
++    spmi = node(soc, 'qcom,spmi@c42d000', compatible=b'qcom,spmi-pmic-arb\0',
++                reg=wide(0xC42D000, 0x4000, 0xC400000, 0x3000, 0xC500000, 0x400000, 0xC440000, 0x80000, 0xC4C0000, 0x10000),
++                reg_names=b'cnfg\0core\0chnls\0obsrvr\0intr\0', qcom_channel=cells(0), qcom_ee=cells(0),
++                qcom_bus_id=cells(0), phandle=cells(135))
++    spmi.props['#address-cells'] = cells(2)
++    spmi.props['#size-cells'] = cells(0)
++    pmic = node(spmi, 'qcom,pmih010x@7', compatible=b'qcom,spmi-pmic\0', reg=cells(7, 0))
++    pmic.props['#address-cells'] = cells(1)
++    pmic.props['#size-cells'] = cells(0)
++    node(pmic, 'eusb2-repeater@fd00', compatible=b'qcom,pmic-eusb2-repeater\0', reg=cells(0xFD00), phandle=cells(1679),
++         qcom_param_override_seq=cells(*TUNE_TREE),
++         qcom_host_param_override_seq=cells(0x00, 0x50, 0x0E, 0x51, 0x05, 0x52, 0x07, 0x53, 0x02, 0x54, 0x03, 0x55,
++                                           0x03, 0x56, 0x05, 0x57, 0x02, 0x58, 0x03, 0x59, 0x03, 0x5A, 0x02, 0x5B))
++    return root
++
++
++def usb_of(root: fdt.Node, held: list[dict] | None = None) -> dict:
++    regs = OcProfileLib.regs_by_path(root)
++    if held is None:
++        held = [{'name': 'a600000.dwc3', 'state': 'configured', 'node': '/soc/ssusb@a600000/dwc3@a600000'}]
++    return OcUsbLib.driver(root, regs, held)
++
++
++def dump(folder: Path, root: fdt.Node) -> dict:
++    (folder / 'dtb').mkdir()
++    (folder / 'dtb' / 'android.dtb').write_bytes(fdt.to_dtb(root))
++    (folder / 'display.json').write_text(json.dumps({'width': 1440, 'height': 3200}))
++    (folder / 'usb.json').write_text(json.dumps([{'name': 'a600000.dwc3', 'state': 'configured',
++                                                  'node': '/sys/firmware/devicetree/base/soc/ssusb@a600000/dwc3@a600000'}]))
++    (folder / 'partitions.json').write_text(json.dumps({'lk': {}, 'boot': {}, 'recovery': {}}))
++    (folder / 'props.json').write_text(json.dumps({
++        'ro.product.device': 'haotian', 'ro.product.manufacturer': 'Xiaomi', 'ro.soc.manufacturer': 'Qualcomm',
++        'ro.soc.model': 'SM8750', 'ro.board.platform': 'sun', 'ro.hardware': 'qcom'}))
++    return OcProfileLib.profile(folder)
++
++
++def good_entry() -> dict:
++    return {'Controller': 'SM8750', 'Base': 0xA600000, 'Iommu': 0x15000000, 'Stream': 0x40, 'Gcc': 0x100000,
++            'Tcsr': 0xF204008, 'Phy': 0x88E3000, 'GccSize': 0x1F4200, 'TcsrSize': 0x3004, 'PhySize': 0x29C,
++            'Dwc3Size': 0x100000, 'Repeater': True, 'Steps': [],
++            'Spmi': {'Core': 0xC400000, 'CoreSize': 0x3000, 'Chnls': 0xC500000, 'ChnlsSize': 0x400000,
++                     'Obsrvr': 0xC440000, 'ObsrvrSize': 0x80000, 'Cnfg': 0xC42D000, 'CnfgSize': 0x4000,
++                     'Sid': 7, 'Ee': 0, 'Channel': 0, 'RegBase': 0xFD00, 'Params': TUNE}}
++
++
++class Sm8750(unittest.TestCase):
++    def test_the_phone_gets_its_own_recipe(self):
++        usb = usb_of(haotian())
++        self.assertEqual(usb['controller'], 'SM8750')
++        self.assertEqual((usb['base'], usb['iommu'], usb['stream']), (0xA600000, 0x15000000, 0x40))
++        self.assertEqual((usb['gcc'], usb['gcc_size']), (0x100000, 0x1F4200))
++        self.assertEqual((usb['tcsr'], usb['tcsr_size']), (0xF204008, 0x3004))
++        self.assertEqual((usb['phy'], usb['phy_size']), (0x88E3000, 0x29C))
++        self.assertEqual(usb['dwc3_size'], 0x100000)
++        self.assertTrue(usb['repeater'])
++        self.assertEqual(usb['steps'], [])
++        self.assertEqual(usb['node'], '/soc/ssusb@a600000')
++        self.assertEqual(usb['spmi'], {
++            'core': 0xC400000, 'core_size': 0x3000, 'chnls': 0xC500000, 'chnls_size': 0x400000,
++            'obsrvr': 0xC440000, 'obsrvr_size': 0x80000, 'cnfg': 0xC42D000, 'cnfg_size': 0x4000,
++            'sid': 7, 'ee': 0, 'channel': 0, 'reg_base': 0xFD00, 'params': TUNE})
++
++    def test_the_entry_is_version_3_with_spmi_body(self):
++        entry = OcUsbLib.entry(good_entry())
++        self.assertEqual(len(entry), SIZE)
++        self.assertEqual(len(entry), 232)
++        magic, version, kind, count, base, iommu, stream, pad = OcUsbLib.HEAD.unpack_from(entry)
++        self.assertEqual((magic, version, kind, count, base, iommu, stream, pad), (b'ODUS', 3, 3, 0, 0xA600000, 0x15000000, 0x40, 0))
++        body = OcUsbLib.SM8750_BODY.unpack_from(entry, OcUsbLib.HEAD.size)
++        self.assertEqual(body, (3, 0, 0x100000, 0xF204008, 0x88E3000, 0x1F4200, 0x3004, 0x29C, 0x100000))  # flags 1|2
++        spmi = OcUsbLib.SM8750_SPMI_BODY.unpack_from(entry, OcUsbLib.HEAD.size + OcUsbLib.SM8750_BODY.size)
++        self.assertEqual(spmi[:2], (1, 12))
++        self.assertEqual(spmi[2:10], (0xC400000, 0x3000, 0xC500000, 0x400000, 0xC440000, 0x80000, 0xC42D000, 0x4000))
++        self.assertEqual(spmi[10:14], (7, 0, 0, 0xFD00))
++        self.assertEqual(spmi[16], bytes(TUNE) + bytes(8))
++
++    def test_without_spmi_the_old_104_byte_entry_is_kept(self):
++        entry = {k: v for k, v in good_entry().items() if k not in ('Spmi',)}
++        blob = OcUsbLib.entry(entry)
++        self.assertEqual(len(blob), 104)
++        self.assertEqual(OcUsbLib.SM8750_BODY.unpack_from(blob, OcUsbLib.HEAD.size)[0], 1)
++
++    def test_profile_to_config_and_payload(self):
++        with tempfile.TemporaryDirectory() as work:
++            p = dump(Path(work), haotian())
++        self.assertEqual((p['soc'], p['usb']['controller']), ('sm8750', 'SM8750'))
++        config = OpenCoreBuild.make_config(p, [], 'the live tree', [])
++        usb = config['UEFI']['Usb']
++        self.assertEqual((usb['Controller'], usb['Gcc'], usb['Tcsr'], usb['Phy'], usb['Repeater']),
++                         ('SM8750', 0x100000, 0xF204008, 0x88E3000, True))
++        self.assertEqual(usb['Spmi'], {'Core': 0xC400000, 'CoreSize': 0x3000, 'Chnls': 0xC500000, 'ChnlsSize': 0x400000,
++                                       'Obsrvr': 0xC440000, 'ObsrvrSize': 0x80000, 'Cnfg': 0xC42D000, 'CnfgSize': 0x4000,
++                                       'Sid': 7, 'Ee': 0, 'Channel': 0, 'RegBase': 0xFD00, 'Params': TUNE})
++        errors, _ = C.check_config(config, kernel=False)
++        self.assertEqual([error for error in errors if 'Usb' in error], [])
++        entry = OcUsbLib.entry(usb)
++        self.assertEqual(len(entry), SIZE)
++        self.assertEqual(OcUsbLib.HEAD.unpack_from(entry)[1:4], (3, 3, 0))
++        lines = ' '.join(OpenCore.usb_lines(p))
++        self.assertIn("OpenDuet's SM8750 module", lines)
++        self.assertIn('M31 eUSB2 PHY 0x88e3000', lines)
++        self.assertIn('eUSB2 repeater on SPMI slave 7 at 0xfd00', lines)
++        self.assertIn('enables it only when it is not already up', lines)
++
++    def test_only_sm8750_and_only_with_its_links(self):
++        root = haotian()
++        root.props['compatible'] = b'qcom,kona-mtp\0qcom,kona\0'
++        self.assertIn('only driven on SM8750', usb_of(root)['why'])
++
++        root = haotian()
++        root.find('/soc/hsphy@88e3000').props['clocks'] = cells(54, 27)
++        self.assertIn('TCSR_USB2_CLKREF_EN', usb_of(root)['why'])
++
++        root = haotian()
++        root.find('/soc/hsphy@88e3000').props['resets'] = cells(54, 19)
++        self.assertIn('reset is not one of GCC', usb_of(root)['why'])
++
++        root = haotian()
++        soc = root.find('/soc')
++        soc.children.remove(root.find('/soc/clock-controller@100000'))
++        self.assertIn('GCC of SM8750', usb_of(root)['why'])
++
++        root = haotian()
++        root.find('/soc/hsphy@88e3000').props['reg'] = wide(0x88E3000, 0x100)
++        self.assertIn('bytes in the tree', usb_of(root)['why'])
++
++    def test_spmi_missing_or_unusable_is_left_to_the_bootloader(self):
++        root = haotian()
++        root.find('/soc/qcom,spmi@c42d000').props['status'] = b'disabled\0'
++        usb = usb_of(root)
++        self.assertEqual(usb['controller'], 'SM8750')
++        self.assertTrue(usb['repeater'])
++        self.assertIsNone(usb['spmi'])
++        lines = ' '.join(OpenCore.usb_lines({'usb': usb}))
++        self.assertIn('no SM8750 SPMI arbiter', lines)
++        blob = OcUsbLib.entry({'Controller': 'SM8750', 'Base': usb['base'], 'Gcc': usb['gcc'], 'Tcsr': usb['tcsr'],
++                               'Phy': usb['phy'], 'GccSize': usb['gcc_size'], 'TcsrSize': usb['tcsr_size'],
++                               'PhySize': usb['phy_size'], 'Dwc3Size': usb['dwc3_size'], 'Repeater': True,
++                               'Iommu': usb['iommu'], 'Stream': usb['stream'], 'Steps': []})
++        self.assertEqual(len(blob), 104)
++
++        root = haotian()
++        root.find('/soc/qcom,spmi@c42d000').props['qcom,ee'] = cells(6)       # (not an EE of SM8750's arbiter)
++        self.assertIsNone(usb_of(root)['spmi'])
++
++        root = haotian()
++        root.find('/soc/hsphy@88e3000').props.pop('usb-repeater')
++        usb = usb_of(root)
++        self.assertFalse(usb['repeater'])
++        self.assertIsNone(usb['spmi'])
++        self.assertIn('no eUSB2 repeater', ' '.join(OpenCore.usb_lines({'usb': usb})))
++
++    def test_a_bad_entry_is_refused(self):
++        good = good_entry()
++        spmi = good['Spmi']
++        cases = (({'Gcc': 0}, 'Gcc'), ({'Phy': 0x88E3002}, 'Phy'), ({'GccSize': 0x39090}, 'GccSize'),
++                 ({'TcsrSize': 0x2003}, 'TcsrSize'), ({'Dwc3Size': 0xD93C}, 'Dwc3Size'),
++                 ({'Iommu': 0x15000000, 'Stream': 0x10000}, 'Stream'), ({'Gcc': 0xA600000}, 'overlap'),
++                 ({'Steps': ['wait 10']}, 'Steps'),
++                 ({'Repeater': False}, 'Spmi'), ({'Spmi': {**spmi, 'Ee': 6}}, 'Ee'), ({'Spmi': {**spmi, 'Sid': 16}}, 'Sid'),
++                 ({'Spmi': {**spmi, 'ChnlsSize': 0x200000}}, 'ChnlsSize'), ({'Spmi': {**spmi, 'RegBase': 0xFD08}}, 'RegBase'),
++                 ({'Spmi': {**spmi, 'Params': [1, 2, 3]}}, 'Params'), ({'Spmi': {**spmi, 'Params': [1, 256]}}, 'Params'))
++        for change, why in cases:
++            with self.subTest(change):
++                with self.assertRaises(OcUsbLib.UsbError) as caught:
++                    OcUsbLib.entry({**good, **change})
++                self.assertIn(why, str(caught.exception))
++
++    @unittest.skipUnless(shutil.which('gcc') or shutil.which('cc'), 'no host C compiler for the SM8750 harness')
++    def test_the_module_passes_its_host_harness(self):
++        compiler = shutil.which('gcc') or shutil.which('cc')
++        source = HERE / 'sm8750' / 'test_sm8750_usb.c'
++        with tempfile.TemporaryDirectory() as work:
++            exe = Path(work) / ('test_sm8750_usb' + ('.exe' if os.name == 'nt' else ''))
++            build = subprocess.run([compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
++                                    f'-I{HERE.parents[1] / "Platform/OpenDuet"}', str(source), '-o', str(exe)],
++                                   capture_output=True, text=True)
++            self.assertEqual(build.returncode, 0, build.stderr)
++            run = subprocess.run([str(exe)], capture_output=True, text=True)
++            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++            self.assertIn('all checks passed', run.stdout)
++
++
++if __name__ == '__main__':
++    unittest.main()

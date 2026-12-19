@@ -1,0 +1,53 @@
+{
+  "schema": "hakios.boot-module/1",
+  "name": "xnuloader",
+  "version": "XNULOADER v3",
+  "description": "XNU loader: UEFI application that plays iBoot's role (XNUP payload, memory window, Apple device tree, boot_args, PAC, jump to XNU).",
+  "upstream": {
+    "lock_section": "kernel",
+    "alias_section": "xnuloader",
+    "repo": "https://github.com/oosexgang/hakios-xnu-kernel.git",
+    "ref": "common",
+    "sha": "f6255b626910bede2f147b91f763af359119fd9f",
+    "subdir": "arch/arm64/boot",
+    "historical_paths": ["base/xnuloader"],
+    "provenance_note": "CHANGELOG.md 'Repository layout' maps base/xnuloader/ to arch/arm64/boot/; NOTICE.md keeps it under HakiOS's APSL-2.0."
+  },
+  "license": {
+    "spdx": "APSL-2.0",
+    "license_file": "upstream/kernel/LICENSES/other/APSL-2.0",
+    "notice": "upstream/kernel/NOTICE.md"
+  },
+  "board": {
+    "name": "haotian",
+    "device": "Xiaomi 15 Pro",
+    "soc": "sm8750",
+    "package": ["board.dts", "soc.dtsi"],
+    "fb_base": "0xFC800000",
+    "fb_size": "1440x3200",
+    "payload_base": "0xB9000000",
+    "payload_max": "0x04000000",
+    "not_copied_from": {
+      "reference": "K90 / annibale (upstream/sm8750-k90)",
+      "k90_payload_base": "0xF0000000",
+      "k90_payload_cap": "0x03700000",
+      "k90_fb_base": "0x00000000"
+    }
+  },
+  "build": {
+    "adapter": "boot/xnuloader/build.sh",
+    "upstream_script": "arch/arm64/boot/build.sh",
+    "linker_script_config": "build.config.loader",
+    "default_cflags": "-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL",
+    "toolchain": ["clang", "lld-link (aarch64-unknown-windows)", "python3 >= 3.12"],
+    "outputs": ["loader.efi", "loader.sha256", "loader.build.json"]
+  },
+  "interface": {
+    "entry": "efi_main(efi_handle image, efi_system_table *st)",
+    "payload_magic": "XNUP (0x50554E58)",
+    "payload_fixed_address": "PAYLOAD_BASE (0xB9000000 on haotian)",
+    "exit_boot_services": "not called by design; UEFI stays resident for kernel return, log and USB recovery",
+    "handoff": "jump_to_kernel(entry, boot_args_pa): MMU/dcache off, x0 = boot_args_pa, br entry",
+    "contract_test": "scripts/test-boot-interface.py"
+  }
+}

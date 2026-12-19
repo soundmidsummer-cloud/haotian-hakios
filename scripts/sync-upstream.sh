@@ -50,7 +50,15 @@ for sec in $(grep -oE '^\[[^]]+\]' "$LOCK" | tr -d '[]'); do
 	dir="$DEST/$name"
 
 	if [ "$CHECK" = 1 ]; then
+		# A ref is a branch head (refs/heads/REF) or an annotated/lightweight tag (refs/tags/REF,
+		# peeled to its commit when annotated, as xnu-uefi's v0.8.0 is).
 		have=$(git ls-remote "$repo" "refs/heads/$ref" 2>/dev/null | awk 'NR==1 {print $1}')
+		if [ -z "$have" ]; then
+			have=$(git ls-remote "$repo" "refs/tags/$ref^{}" 2>/dev/null | awk 'NR==1 {print $1}')
+		fi
+		if [ -z "$have" ]; then
+			have=$(git ls-remote "$repo" "refs/tags/$ref" 2>/dev/null | awk 'NR==1 {print $1}')
+		fi
 		if [ "$have" = "$sha" ]; then
 			printf '%-22s %-6s %s (%s)\n' "$name" "same" "${sha:0:10}" "$role"
 		else
