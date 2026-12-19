@@ -90,3 +90,21 @@
   `launchd`、`root.img`、`darwin26-arm64e/`、`SHA256SUMS`、`build-manifest.json`）；`fetch-ci-and-pack.sh` 仅新增在多个归档 artifact 中定位
   `build-manifest.json` 的兼容逻辑（旧的单 artifact 布局同样匹配）。
 - 提供的新 UEFI 模块作为 `OpenDuet.fd` 进入统一载荷与 QEMU 测试，不替换真机 `boot.img` 打包所用的 `OpenDuet.bin`；未获新授权前不把它刷入/推到手机。
+
+## 6. 真机 RAM 启动验证（2026-12-19 H-153 / A-22）
+
+> 用户授权后执行的一次 `fastboot boot`（**仅 RAM 引导，未 flash/erase/set-active、未写任何分区**）；设备 `c6968f99`
+> （haotian / 2410DPN6CC，slot a，已解锁）。证据照片 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`，
+> 台账 `EVIDENCE_LEDGER.md` H-153。
+
+- 真机镜像 `work/realdevice/boot-xnuuefi-unified.img`（100,663,296 B，sha256 `b72a56b8…`）：提供 UEFI `OpenDuet.fd 856f10dd…`
+  + 统一 `haotian-unified.xnup 8007e204…`（`loader.efi fa280676…` + `kernel fedc1444…` + `ramdisk a77c94d6…` + cmdline），
+  由提供 UEFI 的 `OcDuetLib.boot_image`（v4、`payload_base=0xB9000000`、fb `0xFC800000/1440×3200`）生成并按原厂 `boot_a` AVB footer 封装。
+- 结果：`fastboot boot` 成功发送（`OKAY [ 2.068s]` / `OKAY [ 0.157s]`）；屏幕实拍显示
+  `OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026` → `board haotian` / `processors 8` /
+  `memory 7935 MB` / `machine arm64` → `hw.board.name: haotian`、`hw.ncpu: 8` → `PID 1 launchd` → `OC: Handing over to the shell` → `#`，
+  并有 `thermal`、`buttons`（1256 读 0 错）、`scmi-gov`（dom0=0/15、dom1=0/13）输出。
+- 边界：本次仅验证「提供 UEFI + 主仓 XNULoader + 新编 XNU + OpenLaunchd root.img」可经 RAM 启动到 `#` Shell；
+  未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙；未改稳定 `OpenDuet.bin` 打包与 `boot-now.sh`/`pack-darwin26-boot.sh` 路径；
+  设备重启即回 Android，无持久改动。
+

@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-19（A-21 启动链工程整合：OpenDuet UEFI / XNULoader / XNU 统一工程与 macOS CI；无新增真机测试）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
+最后更新：2026-12-19（A-22：提供 `OpenDuet.fd` + 统一载荷真机 `fastboot boot` 首次进入 Darwin `#` Shell；A-21 启动链工程整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
 
 ---
 
@@ -256,3 +256,12 @@
 | QEMU 可行性门禁（两条链） | **QEMU PASS（非真机）** | `kernel-macos.yml` run `50490142876`：`stable-opendu`（`OpenDuet.bin 8f26101e…`，与 A-20 一致）与 `uefi-module`（`OpenDuet.fd 856f10dd…`）均跑通 OpenDuet → XNULoader → XNU (`fedc1444…`) → OpenLaunchd shell，3.24 s / 3.26 s，7 个阶段标记 + `ROUNDTRIP-OK`/`KEYMEM mism=0`/`pac_check` 两轮全过；本机 WSL QEMU 8.2 另验证提供 UEFI 加载主仓 XNULoader 时串口阶段与 `payload at 0xb9000000` 正常。 |
 | CI 工作流与 Artifact 归档 | **已实现 / CI success** | `check` run `50490142855` success；`kernel` run `50490142876` success（`uefi`/`xnuloader`/`xnu`/`boot-payload`）；归档 `haotian-kernel-8c2bd48…`（41,377,641 B，id `17311005824`）+ 组件 `haotian-uefi`/`haotian-xnuloader`/`haotian-xnu`；严格门禁与 `--built` PASS。 |
 | 真机稳定路径 / XNU / GPU 功能 | **保持不变** | 未改 `patches/kernel-*.patch`、`patches/opencore-*.patch`、GPU/Metal/触控/音频/蓝牙/触觉驱动与稳定 `OpenDuet.bin` 构建；提供的新 UEFI 仅作为 `OpenDuet.fd` 进入统一载荷与 QEMU 验证，未替换 `boot.img` 打包所使用的 `OpenDuet.bin`，未上机。 |
+
+
+## 2026-12-19 H-153 / A-22：提供 OpenDuet.fd + 统一载荷真机 RAM 启动成功（首次）
+
+- **授权**：用户在本轮末尾指示「真机启动」；只做 `fastboot boot`（RAM 引导），未 `flash`/`erase`/`set-active`/写任何分区；设备 `c6968f99`（`haotian`/`2410DPN6CC`，slot `a`，已解锁，4271 mV）。
+- **镜像**：`work/realdevice/boot-xnuuefi-unified.img`（100,663,296 B，sha256 `b72a56b8…`；v4 + AVB footer 同原厂 `boot_a`）= 提供 UEFI `OpenDuet.fd 856f10dd…`（1,708,032 B）+ 统一 `haotian-unified.xnup 8007e204…`（`loader.efi fa280676…`/`kernel fedc1444…`/`ramdisk a77c94d6…`/cmdline 173 B）；`payload_base=0xB9000000`、fb `0xFC800000/1440×3200`，解包自检通过。
+- **结果**：`fastboot boot` → `Sending … OKAY [ 2.068s]` / `Booting OKAY [ 0.157s]`；用户 21:14 实拍显示 `OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026` → `board haotian (Xiaomi 15 Pro)` / `processors 8` / `memory 7935 MB` / `machine arm64` → `hw.board.name: haotian`、`hw.ncpu: 8` → `PID 1 launchd`、`kernel_task` → `OC: Handing over to the shell`，`#` 提示符与 `thermal 33.0/32.6 °C`、`buttons 1256 reads 0 failed`、`scmi-gov dom0=0/15 dom1=0/13` 可见。
+- **证据**：照片 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`（sha256 `8a4dd322…`）；`EVIDENCE_LEDGER.md` H-153.1–H-153.4；`work/realdevice/{build_ram_boot.py,boot-xnuuefi-unified.img,fastboot_boot.txt}`。
+- **边界**：仅一次 RAM 启动；`UEFI000001` ADB 未出现（统一载荷直接跳 XNU，符合预期）；未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙功能；未改稳定 `OpenDuet.bin` 打包路径。重启回 Android 后无持久改动。

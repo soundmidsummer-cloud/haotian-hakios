@@ -2855,3 +2855,62 @@ dmesg 逐字：
 - **A-04..A-08** 音频 / ALS / 电池充电 / Wi-Fi / 基带审计 → `docs/{AUDIO,ALS,BATTERY_CHARGING,WIFI,MODEM}_BRINGUP.md`
 - **A-09** 回归矩阵 → `docs/REGRESSION_MATRIX.md`
 - 下一条真机实测证据编号从 **H-147** 开始。
+
+---
+
+## H-153 真机首次：提供 OpenDuet.fd + 统一载荷经 `fastboot boot` 启动到 Darwin `#` Shell（2026-12-19，A-22）
+
+> 仅 RAM 引导，未 flash/erase/改分区。设备 `c6968f99`（haotian/2410DPN6CC，slot a，已解锁，4271 mV）。
+> 详细分项见 `EVIDENCE_LEDGER.md` H-153.1–H-153.4；照片 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`
+> （2,422,791 B，sha256 `8a4dd322a5dd203647d9c3663669018a06076fc33c0ff1c429b179ff637258eb`，用户 21:14 提供）。
+
+发送镜像 `work/realdevice/boot-xnuuefi-unified.img`（100,663,296 B，sha256
+`b72a56b8873a50b8568b5046b5945ff9c9026ed67a289009dd5a84de8cfa7772`）= 提供 UEFI `OpenDuet.fd 856f10dd…`
++ `haotian-unified.xnup 8007e204…`（`loader.efi fa280676…`、`kernel fedc1444…`、`ramdisk a77c94d6…`），
+`header v4` / `payload_base=0xB9000000` / fb `0xFC800000×1440×3200` / 原厂 AVB footer。命令输出：
+
+```
+Sending 'boot.img' (98304 KB)                      OKAY [  2.068s]
+Booting                                            OKAY [  0.157s]
+Finished. Total time: 2.274s
+```
+
+屏幕实拍转写（节选）：
+
+```
+OC: OpenCore HakiOS 0.7.5
+OC: Booting HakiOS (RAM disk)
+Board: Xiaomi 15 Pro
+OC: Date 2026-12-19 13:12:52
+Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026; runner:XNU-12377
+/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+release 12377.121.6
+board haotian (Xiaomi 15 Pro)
+processors 8
+memory 7935 MB
+machine arm64
+OC: Running OC/Tools/startup.sh
+--- opencore: begin ---
+hw.board.name: haotian
+hw.board.soc: sm8750
+hw.board.description: Xiaomi 15 Pro
+hw.board.features: buttons-pmic cpufreq-scal bluetooth-wcn-uart touch-synaptics
+hw.ncpu: 8
+up 0 min 5 s
+...
+PID PPID UID NAME
+1   0    0   launchd
+0   0    0   kernel_task
+--- opencore: end ---
+OC: Handing over to the shell
+a shell on the console; help lists what it can do
+thermal: hottest sensor 33.0 C
+buttons: so far 0 presses of power, 0 of volume up, 0 of volume down: now none held: 1256 reads of the bus, 10 us each (the longest 18), 0 failed
+thermal: hottest sensor 33.0 C
+scmi-gov: dom0=0/15(cap=15 busy=0%) dom1=0/13(cap=13 busy=0%) changes=23
+thermal: hottest sensor 32.6 C
+#
+```
+
+结论：提供 UEFI → 主仓 XNULoader → XNU 12377 arm64e → OpenLaunchd 在真机首次端到端成立（RAM 启动）；
+边界：未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙，未刷写/未改分区，重启回 Android。

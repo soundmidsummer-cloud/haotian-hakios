@@ -225,3 +225,40 @@ python3 scripts/qemu_boot_test.py --image /tmp/qemu-chain/qemu-duet-<kind>.img -
 CI 验证（commit `8c2bd48`）：`check` run `50490142855` **success**；`kernel` run `50490142876` **success**（`uefi`/`xnuloader`/`xnu`/
 `boot-payload` 全过；两条 QEMU 门禁 PASS；最终 artifact `17311005824` 41,377,641 B，上传 sha256 `11c4eab5…`）。详见
 `EVIDENCE_LEDGER.md` A-21。全程未连接/刷写手机，未改任何原厂分区。
+
+## 2026-12-19 H-153 / A-22：真机 RAM 启动验证（提供的 OpenDuet.fd + 统一载荷）
+
+本轮经用户授权做了一次真机 `fastboot boot`（**仅 RAM 引导，未 flash/erase/写任何分区**；设备 `c6968f99`，haotian，slot a，已解锁）。
+被测对象是 A-21 的统一链：提供 UEFI `OpenDuet.fd 856f10dd…` + 统一 `payload/haotian-unified.xnup 8007e204…`
+（`loader.efi fa280676…` + `kernel fedc1444…` + `ramdisk a77c94d6…`）。
+
+真机 RAM 镜像的构造（本机，可复现；脚本在 `work/realdevice/build_ram_boot.py`，`work/` 不入库）：
+
+```python
+import sys, pathlib
+sys.path.insert(0, 'uefi/repo/boot/opencore')
+from Library import OcDuetLib, OcAvbLib
+duet  = pathlib.Path('work/tmp/ci_final/x/OpenDuet.fd').read_bytes()                   # 提供 UEFI（CI 产物）
+pay   = pathlib.Path('work/tmp/ci_final/x/boot-payload/payload/haotian-unified.xnup').read_bytes()
+stock = pathlib.Path('uefi/logs/install_run/boot_a_twrp_backup.img').read_bytes()      # 原厂 boot_a（取 AVB footer 参数）
+fw    = OcAvbLib.read_footer(stock)
+raw   = OcDuetLib.boot_image(duet, pay, b'', (0xFC800000, 1440, 3200, 1440),
+                             header_version=4, payload_base=0xB9000000, os_version=0, cmdline='', page=4096)
+img   = OcAvbLib.hash_footer(raw, fw['partition_size'], fw['properties'], fw['kernel_cmdline'])
+pathlib.Path('work/realdevice/boot-xnuuefi-unified.img').write_bytes(img)
+```
+
+- 产出 `boot-xnuuefi-unified.img` 100,663,296 B，sha256 `b72a56b8873a50b8568b5046b5945ff9c9026ed67a289009dd5a84de8cfa7772`
+  （v4 头、`kernel_size=7,967,267`、gzip 解压 28,192,432 B = 配置后 `OpenDuet.fd` 1,708,032 B + XNUP 26,484,400 B；
+  `ODCF` 配置 `payload_base=0xb9000000`/`payload_max=0x04000000`/fb `0xFC800000×1440×3200`；AVB footer 同 `boot_a` 原厂属性）。
+- 发送：`fastboot boot work/realdevice/boot-xnuuefi-unified.img` → `Sending 'boot.img' (98304 KB) OKAY [ 2.068s]`、
+  `Booting OKAY [ 0.157s]`。发送后设备离开 fastboot；进入 Darwin 后无 ADB（与既有 runbook 一致）。
+- 用户屏幕实拍（21:14）：`OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026` →
+  `board haotian (Xiaomi 15 Pro)` / `processors 8` / `memory 7935 MB` / `machine arm64` → `hw.board.name: haotian`、`hw.ncpu: 8`、
+  `PID 1 launchd` → `OC: Handing over to the shell`，`#` 提示符；同时 `thermal: hottest sensor 33.0 C`、`buttons: … 1256 reads … 0 failed`、
+  `scmi-gov: dom0=0/15 … dom1=0/13`。照片归档 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`
+  （sha256 `8a4dd322a5dd203647d9c3663669018a06076fc33c0ff1c429b179ff637258eb`）。
+- 退出：长按电源键强制重启（或等电量耗尽自动关机）即回 Android；`boot_a` 未被改写（原双启动镜像保持），无持久状态。
+- 证据与边界见 `EVIDENCE_LEDGER.md` H-153、`PORT_STATUS.md` A-22、`docs/BOOT_CHAIN_INTERFACE.md` §6。**仅 RAM 启动，不是刷机**；
+  未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙功能；`pack-darwin26-boot.sh`/`boot-now.sh` 的稳定 `OpenDuet.bin` 打包路径未改。
+

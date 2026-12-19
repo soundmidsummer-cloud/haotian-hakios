@@ -32,4 +32,7 @@ python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi
 真机结论边界以 `PORT_STATUS.md` 为准：USB 2 HS + ADB 已在 `fastboot boot` 与 `boot_a` 双启动 recovery 路径
 DEVICE_VERIFIED；USB3/Type-C/RPMh CX/互连投票、repeater 写/初始化分支等未真机触发，不扩大结论。
 新 UEFI 模块在 `kernel-macos.yml` 中构建为 `OpenDuet.fd` 并进入统一载荷/QEMU 接口测试；稳定真机启动路径继续使用
-`upstream/bootloader`（xnu-opencore + `patches/opencore-*.patch`）构建的 `OpenDuet.bin`，未获新授权前不刷写手机。
+`upstream/bootloader`（xnu-opencore + `patches/opencore-*.patch`）构建的 `OpenDuet.bin`。
+2026-12-19 H-153 / A-22（用户授权「真机启动」）：以 `OpenDuet.fd`（`856f10dd…`）+ 统一 `haotian-unified.xnup`（`8007e204…`）
+构造的 v4 RAM 镜像经 `fastboot boot` 在 Xiaomi 15 Pro 真机一次启动到 XNU 12377 arm64e → OpenLaunchd `#` Shell
+（`board haotian`、8 核、7935 MB、`PID 1 launchd`）；**仅 RAM 引导，未刷写任何分区/未改 `boot_a`**。
