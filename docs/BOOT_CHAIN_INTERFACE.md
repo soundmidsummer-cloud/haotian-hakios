@@ -43,7 +43,7 @@
 ## 2. 接口契约与核对结果
 
 自动化覆盖：`python3 scripts/test-boot-interface.py --repo . [--artifacts DIR --strict] [--uefi-upstream DIR]`。
-当前源码态 180/180 通过（含 UEFI 上游快照比对）；artifacts 模式覆盖本文第 3 节的二进制断言。
+当前源码态：CI `check` job 171/171、`uefi` job 178/178（含 UEFI 上游快照 = pin + 补丁 17 文件比对）、最终严格 artifacts 模式 207/207 全过（run 50490142855 / 50490142876）；artifacts 模式覆盖本文第 3 节的二进制断言。
 
 | 接口 | OpenDuet 侧 | XNULoader 侧 | 结论 |
 | --- | --- | --- | --- |
@@ -81,7 +81,7 @@
   `out-artifacts/qemu-boot-{stable,uefi}.{json,log}` 并随 artifact 归档。
 - 本机（2026-12-19，WSL QEMU 8.2 + 本机构建产物）已做只到 UEFI→loader 的可行性探针：串口依次出现 `OpenDuet: started at`、`MMU on, page tables`、
   `payload at 0x00000000b9000000`、`loader.efi at 0x…`、`XNULOADER v3`、`platform qemu-virt`、payload 条目解析（`loader.efi`/`kernel`/`ramdisk`/`cmdline`），
-  证明提供的 UEFI 能以 0xB9000000 载荷基址加载并启动主仓 XNULoader；完整含 XNU 的 QEMU 门禁以 macOS CI 结果为准。
+  证明提供的 UEFI 能以 0xB9000000 载荷基址加载并启动主仓 XNULoader。macOS CI（run 50490142876）随后两条完整链均 PASS：`stable-opendu` 3.24 s、`uefi-module` 3.26 s，7 阶段 + PAC 断言全过，详见 `EVIDENCE_LEDGER.md` A-21.6。
 
 ## 5. 明确不变更的稳定路径
 

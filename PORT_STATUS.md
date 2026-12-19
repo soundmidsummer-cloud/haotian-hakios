@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-18（A-15 / H-147 真机只读取证与 USB override 修复轮次，见文末）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）
+最后更新：2026-12-19（A-21 启动链工程整合：OpenDuet UEFI / XNULoader / XNU 统一工程与 macOS CI；无新增真机测试）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
 
 ---
 
@@ -240,3 +240,19 @@
 - **真机（仅 RAM）**：`fastboot boot` OKAY 后 60 s `fastboot devices` 全空、`getvar board` 超时、用户截图仍 `USB: STARTED` / `XNULOADER V3 | UEFI RECOVERY` / `PLATFORM HAOTIAN`；§6 步骤 2 第三次 **FAIL**，**不记为 USB 枚举通过**。零 flash/erase/分区写入；`fastboot reboot` 无设备可用，需用户长按电源 10 s+ 手动恢复。
 - **主机侧判读**：Windows PnP 基线（17:29:53）后仅 2 条 ABL 接口意外删除（1010），`Configuration` 0 事件、幻影设备 `LastArrival` 仍为 2026-11 月，`Status=OK` 的 USB 设备中无 `xnuloader` —— **无任何本次新设备到达/枚举事件**，与 H-150.4 一致。A-19 找回 0→1 soft-connect 边沿的真实缺陷修复**仍不足以**解决枚举；「`XNULOADER V3 | UEFI RECOVERY` 是屏幕标语、非设备管理器里的 xnuloader 设备」。
 - **边界**：本轮未定位新根因、未改任何代码/补丁。三次真机均「屏幕 `USB: STARTED` + 主机零到达事件」，下一步需取得 `DCTL`/`DSTS`、eUSB2 repeater `RPTR_STATUS`/D+ 上拉、ABL 交出 PHY 状态等实机值再动代码。详见 `EVIDENCE_LEDGER.md` H-152 与 `docs/USB_DEVICE_STACK.md` §6.5。
+
+
+## 2026-12-19 A-21：启动链工程整合（OpenDuet UEFI → XNULoader → XNU → Darwin；无真机操作）
+
+> **本轮仅源码核对、构建、CI 与 QEMU 验证；未连接/刷写手机，未改任何原厂分区，未改变真机稳定启动路径。**
+> 细节契约见 `docs/BOOT_CHAIN_INTERFACE.md`；证据编号见 `EVIDENCE_LEDGER.md` A-21。
+
+| 项 | 状态 | 说明 / 证据 |
+| --- | --- | --- |
+| 提供的 OpenDuet UEFI 保留与模块化（`uefi/`） | **已编译 / 已归档 / 真机结论沿用交付文档** | 源码快照 `uefi/repo`（xnu-uefi `v0.8.0`/`34f62f9b`）+ `uefi/patches/0001`（17 文件，实测可干净应用且与快照一致）；`uefi/build.sh` 不改写 UEFI，只调用其 `OcDuetLib.build`；CI `OpenDuet.fd` 1,708,032 B `856f10dd…`，保留实测件 `uefi/logs/OpenDuet_rpmh.fd e034f7da…`；75 项 Python 测试 + SM8750 主机 C harness 在 CI 通过。USB2+ADB 真机结论仍以 `uefi/PORT_STATUS.md` 为准，不扩大。 |
+| XNULoader 独立模块（`boot/xnuloader/`） | **已编译 / 已归档** | 位于锁定 `hakios-xnu-kernel@f6255b62` 的 `arch/arm64/boot/`（`upstream.lock [xnuloader]` 别名，APSL-2.0）；`XNULOADER v3`；适配器强制 haotian `PAYLOAD_BASE=0xB9000000` / `MAX=0x04000000`；本机与 CI 均复现 `loader.efi 92,672 B fa280676…`（与 A-20 真机件一致）；`platform_haotian` 由本仓 `board.dts`/`soc.dtsi` 生成，无 `annibale`/K90 参数。 |
+| 启动链接口核对（EFI/GOP/内存映射/FDT/boot_args/Mach-O/ExitBootServices） | **已实现 / 已验证（源码+产物+QEMU）** | `scripts/test-boot-interface.py`：check 171/171、uefi job 178/178、最终严格 207/207 全过；提供 UEFI 实现 XNULoader 实际使用的 14 BS + 2 RT + ConOut/配置表/RNG；**XNULoader 有意不调用 ExitBootServices**（UEFI 常驻，`loader_save_ctx`/`loader_return_stub`，`jump_to_kernel` 关 MMU/Cache、`x0=boot_args_pa`），已为显式断言。 |
+| 统一载荷打包与 SHA256（`boot-payload/`） | **已编译 / 已校验** | `pack_boot_payload.py`：37 文件、`MANIFEST.json`（`hakios.boot-payload/1`）+ `SHA256SUMS` 全量校验；`haotian-unified.xnup` 26,484,400 B `8007e204…`（loader/kernel/ramdisk + haotian `first_bootargs` cmdline）；`haotian-boot-payload-arm64e.tar.gz` 16,197,705 B `8d5917f7…`，`verify PASS` + `shasum -c OK`。 |
+| QEMU 可行性门禁（两条链） | **QEMU PASS（非真机）** | `kernel-macos.yml` run `50490142876`：`stable-opendu`（`OpenDuet.bin 8f26101e…`，与 A-20 一致）与 `uefi-module`（`OpenDuet.fd 856f10dd…`）均跑通 OpenDuet → XNULoader → XNU (`fedc1444…`) → OpenLaunchd shell，3.24 s / 3.26 s，7 个阶段标记 + `ROUNDTRIP-OK`/`KEYMEM mism=0`/`pac_check` 两轮全过；本机 WSL QEMU 8.2 另验证提供 UEFI 加载主仓 XNULoader 时串口阶段与 `payload at 0xb9000000` 正常。 |
+| CI 工作流与 Artifact 归档 | **已实现 / CI success** | `check` run `50490142855` success；`kernel` run `50490142876` success（`uefi`/`xnuloader`/`xnu`/`boot-payload`）；归档 `haotian-kernel-8c2bd48…`（41,377,641 B，id `17311005824`）+ 组件 `haotian-uefi`/`haotian-xnuloader`/`haotian-xnu`；严格门禁与 `--built` PASS。 |
+| 真机稳定路径 / XNU / GPU 功能 | **保持不变** | 未改 `patches/kernel-*.patch`、`patches/opencore-*.patch`、GPU/Metal/触控/音频/蓝牙/触觉驱动与稳定 `OpenDuet.bin` 构建；提供的新 UEFI 仅作为 `OpenDuet.fd` 进入统一载荷与 QEMU 验证，未替换 `boot.img` 打包所使用的 `OpenDuet.bin`，未上机。 |

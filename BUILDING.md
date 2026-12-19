@@ -155,3 +155,73 @@ otool -D  libannibaleair.dylib            # 期望: /annibale/lib/libannibaleair
 - `fetch-ci-and-pack.sh` 校验 manifest `git.head == gh run view headSha`、`ci_run_id == RUN_ID`，`OpenDuet.bin`/`launchd`/`root.img`/（新产物）`haptic_check` 必须存在；`boot-now.sh` 拒绝无构建记录的镜像（`--allow-unrecorded` 仅供调试）。
 - `--static` / `--built` 新增字面量：`tools/haptic_check.c`（`/dev/hakios-haptic`、`haptic_check: PASS`）、内核 `cs40l26: tap write failed`（0074）/`cs40l26: vibration write failed`/`cs40l26: actuator waveform below threshold`/`cs40l26: ...` 源码 `ENXIO`（0076）、`audio_plugin.c` `sink_open(void)`（0075）与 `hakios: audio: actuator write failed (errno %d)`（0076）、`HakiosAudio` `actuator write failed`、`kernel-macos.yml` 含 `tools/haptic_check.c` 与 `haptic_check`、`gpu2-metal-macos.yml` paths 含 `patches/gpu2/*.patch`。合并 `kernel-0076` 与 haptics/GPU 代理改动后整树通过。
 - 完整字段/流程/同步清单：见 [`docs/BUILD_INTEGRITY.md`](docs/BUILD_INTEGRITY.md) §7、§8。
+
+
+---
+
+## 2026-12-19 A-21 补充：统一启动链工程（OpenDuet UEFI → XNULoader → XNU → Darwin）
+
+接口契约与核对表见 [`docs/BOOT_CHAIN_INTERFACE.md`](docs/BOOT_CHAIN_INTERFACE.md)。本轮不重写 UEFI/XNULoader、不改
+`patches/kernel-*.patch`（80 个）与 `patches/opencore-*.patch`（8 个），也不更换真机稳定路径的 `OpenDuet.bin` 构建。
+
+### 两个 UEFI 入口（稳定路径 vs 提供的 UEFI 模块）
+
+| 用途 | 源 / pin | 构建 | 产物 |
+| --- | --- | --- | --- |
+| 稳定真机路径（未改） | `upstream/bootloader` = `oosexgang/xnu-opencore@4a434f86` + `patches/opencore-0001..0008` | `OcDuetLib.build`（CI job `uefi` 第一步） | `OpenDuet.bin`（本机/CI 复现 `8f26101e…`，与 A-20 实机件一致） |
+| 提供的 UEFI 模块（`uefi/`，保留原件） | `uefi/repo` = `oosexgang/xnu-uefi` `v0.8.0`（`34f62f9b`）+ `uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch`（17 文件） | `bash uefi/build.sh --upstream upstream/uefi --out out-uefi --tests` | `OpenDuet.fd`（1,708,032 B；CI macOS `856f10dd…`；交付实测件 `uefi/logs/OpenDuet_rpmh.fd e034f7da…`） |
+
+`uefi/` 保留交付时的源码快照、配置、TWRP install 套件（`uefi/build/*.zip`）、实测 OpenDuet/OpenPick 文件与日志；
+`uefi/repo/.git-upstream-provided/`、`uefi/reference/`、`uefi/logs/install_run/{dump,*.img}` 仅本地保留（`.gitignore` 已排除，
+含私有分区 dump/大镜像）。模块说明见 [`uefi/INTEGRATION.md`](uefi/INTEGRATION.md)。
+
+### XNULoader 模块（`boot/xnuloader/`）
+
+- 源：`upstream/kernel/arch/arm64/boot/`（`upstream.lock [xnuloader]` 与 `[kernel]` 同 SHA `f6255b62…`；CHANGELOG 记录
+  前身 `base/xnuloader/`；NOTICE/`LICENSES/other/APSL-2.0`）。版本串 `XNULOADER v3`；上游构建 `arch/arm64/boot/build.sh`。
+- 适配器：`boot/xnuloader/build.sh [--kernel DIR] [--out DIR] [--check]`（清单 `boot/xnuloader/module.json`）：
+  校验 pin 与 `[xnuloader]` 别名 → 强制 haotian 载荷参数 `-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL`
+  （非 QEMU 默认 `0xF0000000`，也非 K90 的 `0xF0000000/0x03700000`）→ 将本仓 `board.dts`/`soc.dtsi` 落到
+  `arch/arm64/boot/dts/haotian/` → 调上游 `build.sh` → 校验生成的 `platforms.h`（`platform_haotian` 的 `fb_base=0xfc800000`、
+  `io_base=0x00100000`、`cores=8`、`core_shift=8`、`small_cores=0x3f`，且无 `annibale`）与 PE32+ AArch64/DIR64 重定位/指纹串，
+  写 `loader.efi`、`loader.sha256`、`loader.build.json`。不复制、不重写 loader 源码。
+- `scripts/build-loader.sh` 改为 Windows Git Bash 的薄启动器（定位 LLVM for Windows 后转调 `boot/xnuloader/build.sh`）；
+  本机复现 `loader.efi 92,672 B sha256 fa280676…`，与 CI/真机件 A-20 完全一致。
+
+### 启动链接口测试 / QEMU / 统一载荷
+
+```sh
+python3 scripts/test-boot-interface.py --repo .                                  # 源码契约（含 haotian 板级/许可证/接口）
+python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi    # + 校对 UEFI 快照 = pin + 补丁
+python3 scripts/test-boot-interface.py --repo . --artifacts out-artifacts --strict --json out-artifacts/boot-interface.json
+python3 scripts/pack_boot_payload.py --selftest
+python3 scripts/pack_boot_payload.py --artifacts out-artifacts --arch arm64e --out out-artifacts
+python3 scripts/pack_boot_payload.py --verify out-artifacts/boot-payload
+python3 scripts/make_qemu_chain_image.py --kind stable|uefi --artifacts out-artifacts --libs <boot/opencore> --kernel upstream/kernel --out /tmp/qemu-chain
+python3 scripts/qemu_boot_test.py --image /tmp/qemu-chain/qemu-duet-<kind>.img --arch arm64e --label <kind>
+```
+
+- 接口测试覆盖：EFI 入口/PE 加载、XNULoader 实际调用的 14 个 Boot Service + 2 个 Runtime Service 逐项存在、XNUP 载荷格式、
+  内存映射/载荷预留、FDT（`darwin-board` 等）/GOP framebuffer（`fb_base=0xFC800000`）、Mach-O/`boot_args`（`BOOT_LINE_LENGTH=1024`）、
+  **ExitBootServices 契约（XNULoader 有意不调用，UEFI 常驻以支持内核回跳）**、未复制 K90 参数、UEFI 快照可复现。
+- 统一载荷 `out-artifacts/boot-payload/`：`MANIFEST.json`（`hakios.boot-payload/1`）+ `SHA256SUMS` + `uefi/OpenDuet.fd`、
+  `uefi/OpenDuet-stable.bin`、`xnuloader/loader.efi`、`xnu/mach.development.bcm2837`、`darwin/{launchd,root.img,darwin26-arm64e,…}`、
+  `payload/haotian-unified.xnup`（loader+kernel+ramdisk+haotian boot-args，cmdline 取补丁后 `Devices.json` 的 `haotian`
+  `DEFAULT_ARGS + first_bootargs`）；并生成确定性 `haotian-boot-payload-<arch>.tar.gz` + `.sha256`。
+- `scripts/qemu_boot_test.py` 在 QEMU `virt` 上分别对 **stable OpenDuet.bin** 与 **提供的 OpenDuet.fd** 跑完整
+  OpenDuet → XNULoader → XNU → OpenLaunchd 链，断言各阶段串口标记、无 `PANIC:`/`errno 13`、arm64e loader PAC 自测
+  （`ROUNDTRIP-OK`/`KEYMEM mism=0`）与两次 `pac_check` 全过；结果写 `qemu-boot-{stable,uefi}.{json,log}`。
+
+### 工作流与稳定路径
+
+`.github/workflows/kernel-macos.yml` 现为 4 个 `macos-15` job：`uefi`（稳定 `OpenDuet.bin` + 提供模块 `OpenDuet.fd` + 模块测试）、
+`xnuloader`（XNULoader）、`xnu`（XNU 12377 arm64e + Darwin 26 用户态 + OpenLaunchd root.img，步骤主体沿用原工作流）、
+`boot-payload`（下载三组件 artifact → 打包统一载荷/SHA256 → 严格接口测试 → 两条 QEMU 门禁 → manifest/`--built` 门禁 →
+上传最终 `haotian-kernel-<sha>`；组件 artifact 分别归档）。最终 artifact 仍含顶层同名文件与 `SHA256SUMS`/`build-manifest.json`，
+`fetch-ci-and-pack.sh` / `pack-darwin26-boot.sh` / `boot-now.sh` 稳定路径不变（`fetch-ci-and-pack.sh` 仅增加在多 artifact 运行中定位
+`build-manifest.json` 的查找，兼容旧布局）。`check.yml` 增加接口契约测试与统一载荷打包自测，并检出/校验 `xnu-uefi` 固定 tag。
+`upstream.lock` 新增 `[xnuloader]`（kernel 别名）与 `[uefi]`（`xnu-uefi` `v0.8.0`）；`scripts/sync-upstream.sh --check` 支持 tag ref。
+
+CI 验证（commit `8c2bd48`）：`check` run `50490142855` **success**；`kernel` run `50490142876` **success**（`uefi`/`xnuloader`/`xnu`/
+`boot-payload` 全过；两条 QEMU 门禁 PASS；最终 artifact `17311005824` 41,377,641 B，上传 sha256 `11c4eab5…`）。详见
+`EVIDENCE_LEDGER.md` A-21。全程未连接/刷写手机，未改任何原厂分区。
