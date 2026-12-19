@@ -261,6 +261,9 @@ has "$ROOT/scripts/build-annibale-metal.sh" '"-Dgallium-drivers=softpipe,freedre
 echo "== 4b. OpenDuet USB device stack (opencore-0008) =="
 OD="$ROOT/upstream/bootloader/Platform/OpenDuet"
 need_file "$ROOT/patches/opencore-0008-opendu-usb-device-stack.patch"
+need_file "$ROOT/patches/opencore-0009-opendu-usb-enumeration-diagnostics.patch"
+need_file "$ROOT/patches/kernel-0082-adreno8-hwsched-lifetime-and-fences.patch"
+has "$ROOT/scripts/pack-darwin26-boot.sh" 'if uefi["PayloadBase"] != payload_base:' 'reject incompatible EFI payload base'
 if [ -f "$OD/DuetUsbHw.c" ] && [ -f "$OD/DuetUsbGadget.c" ]; then
 	has "$OD/DuetUsbHw.c" 'usb_repeater_init' 'DuetUsbHw.c brings the PMIC eUSB2 repeater up over SPMI (opencore-0008)'
 	has "$OD/DuetUsbHw.c" 'USB_SPMI_CHNLS' 'DuetUsbHw.c uses the SPMI v7 write channels (opencore-0008)'

@@ -32,6 +32,15 @@ ADRENOPM4_SHA="282606b528b2595bc4274ea7490b62b323f35a5f"
 GOPFB_REPO="https://github.com/UniXNU/GopFramebuffer.git"
 GOPFB_SHA="f39d82b40cab5a77c9f54c78585e58a6b46dc28e"
 
+# Refuse stale outputs (also ignored or untracked files). Never force a checkout
+# over an earlier build. Use *_WORK and *_OUT to choose a fresh pair.
+for path in "$WORK" "$OUT"; do
+	if [ -e "$path" ] && [ -n "$(ls -A "$path")" ]; then
+		echo "refusing nonempty build directory: $path" >&2
+		exit 1
+	fi
+done
+export PYTHONHASHSEED=0
 mkdir -p "$SRC" "$BUILD" "$OUT"
 
 clone_pin() {
@@ -45,8 +54,8 @@ clone_pin() {
 			git -C "$dir" fetch --filter=blob:none origin
 		}
 	fi
-	git -C "$dir" checkout -qf "$sha"
-	git -C "$dir" clean -fdx
+	git -C "$dir" checkout -q --detach "$sha"
+	test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
 }
 
 echo "== 1. Fetching pinned upstream sources =="
@@ -109,8 +118,8 @@ git -C "$SRC/nativemetal" apply "$ROOT/patches/gpu2/0004-nativemetal-automatic-h
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
-# Clamp deployment target to what the installed Xcode iPhoneOS SDK supports (e.g. 18.x or 26.0)
-IOS_VER="$SDK_VER"
+# Keep the arm64e ABI and minimum OS of the reviewed toolchain.
+IOS_VER="18.5"  # as built in run 50050409016, independent of newer SDK defaults
 CC="$(xcrun --sdk iphoneos --find clang)"
 CXX="$(xcrun --sdk iphoneos --find clang++)"
 AR="$(xcrun --sdk iphoneos --find ar)"
@@ -181,7 +190,7 @@ MESON_OPTS=(
 env CC="$CC" CXX="$CXX" CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS= \
 	meson setup "$B_TU/tu" "$SRC/mesa" --cross-file "$B_TU/ios.cross" --wrap-mode=nodownload "${MESON_OPTS[@]}"
 
-BUILD_ID="$( (cd "$SRC/mesa" && git rev-parse HEAD && git diff) | shasum -a 256 | cut -c1-40 )"
+BUILD_ID="$( (cd "$SRC/mesa" && git rev-parse HEAD && git -c core.abbrev=9 diff --no-color) | shasum -a 256 | cut -c1-40 )"
 meson configure "$B_TU/tu" -Dtu-build-id="$BUILD_ID" >/dev/null
 echo "   turnip build id: $BUILD_ID"
 ninja -C "$B_TU/tu" src/freedreno/vulkan/libvulkan_freedreno.dylib
@@ -221,7 +230,7 @@ debug = 0
 lto = "thin"
 EOF
 
-RID="$( (git -C "$SRC/metal2vulkan" rev-parse HEAD; git -C "$SRC/metal2vulkan" diff HEAD) | shasum -a 256 | cut -c1-32 )"
+RID="$( (git -C "$SRC/metal2vulkan" rev-parse HEAD; git -C "$SRC/metal2vulkan" -c core.abbrev=9 diff --no-color HEAD) | shasum -a 256 | cut -c1-32 )"
 export NMB_RUNTIME_ID="$RID"
 export NMB_FIXTURE_AIR="$B_BR/runtime_examples.air"
 export NMB_FC_AIR="$B_BR/function_constant.air"
@@ -230,7 +239,7 @@ export MACOSX_DEPLOYMENT_TARGET="14.0"
 
 RUST_TARGET_RAW="$B_BR/arm64e-apple-ios.raw.json"
 RUST_TARGET="$B_BR/arm64e-apple-ios-pauth.json"
-rustc +nightly -Z unstable-options --print target-spec-json --target arm64e-apple-ios > "$RUST_TARGET_RAW"
+rustc +nightly-2026-12-17 -Z unstable-options --print target-spec-json --target arm64e-apple-ios > "$RUST_TARGET_RAW"
 python3 - "$RUST_TARGET_RAW" "$RUST_TARGET" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -244,7 +253,7 @@ PAUTHTEST_SYSROOT="$SDK" \
 CC_arm64e_apple_ios_pauth="$CC" \
 CFLAGS_arm64e_apple_ios_pauth="-target arm64e-apple-ios${IOS_VER} -isysroot $SDK" \
 RUSTFLAGS="-Zpointer-authentication=+calls,+return-addresses,+auth-traps,+intrinsics" \
-cargo +nightly build --release \
+cargo +nightly-2026-12-17 build --release \
 	--manifest-path "$B_BR/Cargo.toml" \
 	--target "$RUST_TARGET" \
 	-Zjson-target-spec \
@@ -274,7 +283,7 @@ print("};")' "$B_PL/$n.spv" "$n"
 } > "$B_PL/gen/NativeTurnipShaders.h"
 
 BUNDLE="$OUT/HakiosMetal.bundle"
-rm -rf "$BUNDLE"
+test ! -e "$BUNDLE"
 mkdir -p "$BUNDLE"
 
 BASE=(-target "arm64e-apple-ios${IOS_VER}" -isysroot "$SDK" -O2 -fstack-protector-strong)

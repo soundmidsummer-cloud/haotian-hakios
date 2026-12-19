@@ -10,11 +10,13 @@ on:
       - 'scripts/build-gpu2-metal.sh'
       - '.github/workflows/gpu2-metal-macos.yml'
       - 'patches/gpu2/*.patch'
+      - 'tools/phase8/**'
 
 permissions:
   contents: read
 
 env:
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
@@ -24,7 +26,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Xcode and iPhoneOS SDK
         run: |
@@ -32,26 +34,26 @@ jobs:
           echo "selected: $(xcode-select -p)"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 18.5
 
       - name: Install build tools (meson, ninja, bison, flex, glslang, spirv-tools, llvm, Python venv)
         run: |
           set -euo pipefail
           brew install ninja bison flex glslang spirv-tools llvm
           python3 -m venv "$HOME/gpu2-venv"
-          "$HOME/gpu2-venv/bin/pip" install --upgrade pip meson mako pyyaml packaging
+          "$HOME/gpu2-venv/bin/pip" install meson==1.12.1 mako==1.4.3 pyyaml==6.0.5 packaging==26.4 MarkupSafe==3.0.4
           echo "$HOME/gpu2-venv/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust nightly with rust-src (arm64e PAC -Zpointer-authentication)
         run: |
           set -euo pipefail
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly --profile minimal
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup toolchain install nightly --profile minimal --component rust-src
-          rustc +nightly --version
-          cargo +nightly --version
+          rustup toolchain install nightly-2026-12-17 --profile minimal --component rust-src
+          rustc +nightly-2026-12-17 --version
+          cargo +nightly-2026-12-17 --version
 
       - name: Build HakiosMetal.bundle and libvulkan_freedreno.dylib
         run: |
@@ -63,8 +65,9 @@ jobs:
           cp "$PWD/out-gpu2/NativeAdrenoMetal.clients" "$PWD/out-gpu2-stage/"
           (cd "$PWD/out-gpu2-stage" && shasum -a 256 HakiosMetal.bundle/HakiosMetal HakiosMetal.bundle/libvulkan_freedreno.dylib HakiosMetal.bundle/Info.plist NativeAdrenoMetal.clients > SHA256SUMS.txt)
           cat "$PWD/out-gpu2-stage/SHA256SUMS.txt"
+          python3 -B tools/phase8/audit.py --gpu2 out-gpu2-stage | tee out-gpu2-stage/abi.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: haotian-gpu2-metal-arm64e-${{ github.sha }}
           path: out-gpu2-stage

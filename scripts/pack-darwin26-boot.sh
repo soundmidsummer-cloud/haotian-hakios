@@ -1233,7 +1233,8 @@ if (efi_dir / "OC/config.plist").is_file():
         fb = (fb_base, out_cfg["Width"], out_cfg["Height"], out_cfg["Stride"] or out_cfg["Width"])
     fb_fast = cfg["Booter"]["Fastboot"]
     header_ver = fb_fast["HeaderVersion"]
-    payload_base = uefi["PayloadBase"]
+    if uefi["PayloadBase"] != payload_base:
+        raise SystemExit(f"EFI PayloadBase={uefi['PayloadBase']:#x} incompatible with haotian loader.efi ({payload_base:#x})")
     os_version = fb_fast["OsVersion"]
     android_cmdline = fb_fast["Cmdline"]
     page_size = fb_fast["PageSize"]

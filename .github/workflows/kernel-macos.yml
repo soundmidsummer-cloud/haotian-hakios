@@ -31,6 +31,13 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/ci-*'
+      - 'scripts/*artifact*.py'
+      - 'scripts/test-hwsched.py'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/annibale-metal-macos.yml'
+      - '.github/workflows/gpu2-metal-macos.yml'
+      - '.github/workflows/pack-darwin26-macos.yml'
       - 'README.md'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
@@ -50,6 +57,13 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/ci-*'
+      - 'scripts/*artifact*.py'
+      - 'scripts/test-hwsched.py'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/annibale-metal-macos.yml'
+      - '.github/workflows/gpu2-metal-macos.yml'
+      - '.github/workflows/pack-darwin26-macos.yml'
       - 'README.md'
       - '.github/workflows/kernel-macos.yml'
 
@@ -65,6 +79,8 @@ env:
   LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+  LOGS: ${{ github.workspace }}/out-artifacts/logs
 
 jobs:
   kernel:
@@ -72,21 +88,48 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           path: phone
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           repository: ${{ env.KERNEL_REPOSITORY }}
           ref: ${{ env.KERNEL_SHA }}
           path: phone/upstream/kernel
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           repository: ${{ env.BOOTLOADER_REPOSITORY }}
           ref: ${{ env.BOOTLOADER_SHA }}
           path: phone/upstream/bootloader
+
+      - name: Check repository pins and runner capacity
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          python3 scripts/ci-verify.py sources 2>&1 | tee "$LOGS/sources.log"
+          {
+            echo "runner image ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            sw_vers
+            df -h "$GITHUB_WORKSPACE"
+            sysctl hw.logicalcpu hw.memsize
+          } | tee "$LOGS/runner.log"
+          jobs=$(sysctl -n hw.logicalcpu)
+          gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+          free_kib=$(df -k "$GITHUB_WORKSPACE" | awk 'END {print $4}')
+          if (( gib < 6 || free_kib < 8 * 1024 * 1024 )); then
+            echo "::error::Need 6 GiB RAM and 8 GiB free for XNU + QEMU"
+            exit 1
+          fi
+          # 3-core macos-15 ARM hosts have 7 GB RAM. QEMU runs after compilation.
+          if (( jobs > (gib - 2) / 2 )); then jobs=$(( (gib - 2) / 2 )); fi
+          echo "XNU_JOBS=$jobs" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Xcode and the iPhoneOS SDK
         run: |
@@ -102,9 +145,19 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
+      # Separate from runner-managed caches. Never cache SDKs, firmware or patched trees.
+      - name: Cache Homebrew package downloads
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/brew/downloads
+          key: brew-macos15-${{ runner.arch }}-${{ hashFiles('phone/scripts/ci-verify.py', 'phone/.github/workflows/kernel-macos.yml') }}
+
       - name: Host tools (LLVM, LLD, autotools, Python 3.12, QEMU)
+        env:
+          HOMEBREW_CACHE: ${{ runner.temp }}/brew
         run: |
           set -euo pipefail
+          exec > >(tee "$LOGS/tools.log") 2>&1
           brew install gawk llvm lld autoconf automake python@3.12 xz qemu
           llvm_bin="$(brew --prefix llvm)/bin"
           lld_bin="$(brew --prefix lld)/bin"
@@ -120,17 +173,30 @@ jobs:
             fi
             echo "$tool -> $(command -v "$tool")"
           done
+          brew list --versions gawk llvm lld autoconf automake python@3.12 xz qemu
+          python3 phone/scripts/ci-verify.py tools
 
       - name: Apply kernel and bootloader patches
         working-directory: phone
         run: |
           set -euo pipefail
-          bash scripts/apply-patches.sh --check
-          bash scripts/apply-patches.sh
+          bash scripts/apply-patches.sh --check 2>&1 | tee "$LOGS/check.log"
+          bash scripts/apply-patches.sh 2>&1 | tee "$LOGS/apply.log"
+
+      - name: Adreno 830 adreno8=13 and adreno8=14 regressions, Phase 8 offline tests
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          python3 scripts/test-hwsched.py 2>&1 | tee "$LOGS/hwsched.log"
+          python3 -B scripts/ci-test-artifact.py -v 2>&1 | tee "$LOGS/artifact-test.log"
+          python3 -B -m unittest discover -s tools/phase8 -p 'test_*.py' -v 2>&1 | tee "$LOGS/phase8.log"
+          grep -E '^Ran [1-9][0-9]* tests? ' "$LOGS/phase8.log"
 
       - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
         working-directory: phone
-        run: bash scripts/verify-build-gates.sh --static
+        run: |
+          set -euo pipefail
+          bash scripts/verify-build-gates.sh --static 2>&1 | tee "$LOGS/static.log"
 
       - name: Stage haotian device package and check board tables
         working-directory: phone
@@ -151,22 +217,28 @@ jobs:
         working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
-          bash kernel/build.sh -j"$(sysctl -n hw.logicalcpu)"
+          bash kernel/build.sh -j"$XNU_JOBS" 2>&1 | tee "$LOGS/kernel.log"
           K="$PWD/../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
           test -f "$K"
           file "$K"
           file "$K" | grep -q 'Mach-O 64-bit'
           if [ "$XNU_ARCH" = "arm64e" ]; then
             file "$K" | grep -q 'arm64e'
-            otool -l "$K" | grep -q '__pac_keys'
+            otool -l "$K" | grep '__pac_keys' >/dev/null
           fi
+          # Both launchers must survive the final link. QEMU virt cannot exercise a GMU.
+          for marker in 'step 13: starting HakiosGPU' 'step 14: HWSCHED START ACKed!' \
+                        'HWSCHED fault: submissions closed until cold boot'; do
+            LC_ALL=C grep -aFq "$marker" "$K" || { echo "::error::Missing $marker"; exit 1; }
+            echo "linked: $marker" | tee -a "$LOGS/hwsched.log"
+          done
           shasum -a 256 "$K" | tee kernel.sha256
 
       - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR, direct-boot PAC handoff)
         working-directory: phone/upstream/kernel
         run: |
           set -euo pipefail
-          bash arch/arm64/boot/build.sh
+          bash arch/arm64/boot/build.sh 2>&1 | tee "$LOGS/loader.log"
           test -f arch/arm64/boot/loader.efi
           llvm-objdump -d arch/arm64/boot/loader.efi > "${RUNNER_TEMP}/loader.dis" 2>/dev/null || true
           grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"
@@ -178,6 +250,7 @@ jobs:
           set -euo pipefail
           OUT="$GITHUB_WORKSPACE/out-artifacts"
           mkdir -p "$OUT"
+          exec > >(tee "$LOGS/userland.log") 2>&1
           K="$PWD/upstream/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
           L="$PWD/upstream/kernel/arch/arm64/boot/loader.efi"
           cp "$K" "$OUT/mach.development.bcm2837"
@@ -470,11 +543,12 @@ jobs:
           pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
+          python3 -B tools/phase8/audit.py --apfs "$OUT/root.img" 2>&1 | tee "$LOGS/apfs.log"
           (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render haptic_check root.img | tee SHA256SUMS)
 
           # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
           python3 - "$XNU_ARCH" <<'PY'
-          import subprocess, sys
+          import os, pathlib, subprocess, sys
           xnu_arch = sys.argv[1]
           qemu_cpu = "cortex-a710" if xnu_arch == "arm64e" else "cortex-a76"
           qemu_smp = "2" if xnu_arch == "arm64e" else "1"
@@ -489,6 +563,7 @@ jobs:
           except subprocess.TimeoutExpired:
               proc.kill()
               out, _ = proc.communicate()
+          (pathlib.Path(os.environ["LOGS"]) / "qemu.log").write_text(out, encoding="utf-8")
           print("\n".join(out.splitlines()[-80:]))
           assert "OC: Handing over to the shell" in out, "QEMU smoke test did not reach OpenLaunchd shell!"
           assert "errno 13" not in out and "PANIC:" not in out, "QEMU smoke test panicked!"
@@ -511,7 +586,7 @@ jobs:
           python3 scripts/build_manifest.py --repo "$PWD" --out "$OUT/build-manifest.json" \
             --xnu-version "${XNU_V:-12377}" --xnu-arch "$XNU_ARCH" \
             --compiler "$COMPILER" --sdk "iPhoneOS ${SDK_VERSION:-unknown}" --config "bcm2837 development" \
-            --command "bash kernel/build.sh -j\$(sysctl -n hw.logicalcpu); bash arch/arm64/boot/build.sh" \
+            --command "bash kernel/build.sh -j$XNU_JOBS; bash arch/arm64/boot/build.sh" \
             --build-ok 1 --ci-run-id "${GITHUB_RUN_ID}" --ci-workflow "${GITHUB_WORKFLOW}" \
             --artifacts-dir "$OUT" \
             --artifact "kernel=$OUT/mach.development.bcm2837" --artifact "loader=$OUT/loader.efi" \
@@ -533,10 +608,11 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: haotian-kernel-${{ github.sha }}
+          name: haotian-kernel-${{ env.XNU_ARCH }}-${{ github.sha }}
           path: |
+            out-artifacts/logs/
             out-artifacts/mach.development.bcm2837
             out-artifacts/loader.efi
             out-artifacts/OpenDuet.bin
@@ -553,3 +629,12 @@ jobs:
             out-artifacts/build-manifest.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Preserve diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: haotian-logs-${{ env.XNU_ARCH }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: out-artifacts/logs/
+          if-no-files-found: warn
+          retention-days: 7

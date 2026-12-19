@@ -24,17 +24,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: phone
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ env.KERNEL_REPOSITORY }}
           ref: ${{ env.KERNEL_SHA }}
           path: phone/upstream/kernel
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ env.BOOTLOADER_REPOSITORY }}
           ref: ${{ env.BOOTLOADER_SHA }}
@@ -48,6 +48,12 @@ jobs:
         run: |
           bash scripts/apply-patches.sh --check
           bash scripts/apply-patches.sh
+
+      - name: GPU fence and Phase 8 host regressions
+        working-directory: phone
+        run: |
+          python3 scripts/test-hwsched.py
+          python3 -B -m unittest discover -s tools/phase8 -p 'test_*.py' -v
 
       - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
         working-directory: phone
@@ -104,6 +110,6 @@ jobs:
     timeout-minutes: 5
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Compare upstream.lock against remotes
         run: bash scripts/sync-upstream.sh --check

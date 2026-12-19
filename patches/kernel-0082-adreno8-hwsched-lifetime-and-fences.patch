@@ -1,0 +1,579 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -1999,7 +1999,7 @@
+ void adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+-uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published);
+ void adreno8_gpu_ib(uint64_t ib[2]);
+ void adreno8_gpu_report(const char *why);
+ bool adreno8_gpu_recover(void);
+@@ -2049,13 +2049,17 @@
+ 	uint32_t last;
+ 	uint32_t seq;
+ 	uint64_t checked;
++	bool wrapped;
+ 	bool registered;
++	bool blocked;
+ };
+ 
+ static struct {
+ 	bool ready;
+ 	bool hwsched;
+ 	bool preempt;
++	bool close_on_stop;
++	bool hfi_failed;
+ 	bool ifpc;
+ 	uint32_t hwctx_count;
+ 	struct adreno8_hwctx hwctx[ADRENO8_HWCTX_SLOTS];
+@@ -2339,6 +2343,18 @@
+ 	adreno8_ring_put(0u);
+ }
+ 
++/* Keep the translation and all outstanding BOs pinned on a fatal HFI fault.
++ * Clearing ready here would let BoardGPU free active DMA pages. */
++static bool
++adreno8_hwctx_poll(void)
++{
++	if (!g_a8.hfi_failed && !adreno8_hfi_poll(&g_a8.hfi)) {
++		g_a8.hfi_failed = true;
++		printf("adreno8: HWSCHED fault: submissions closed until cold boot\n");
++	}
++	return !g_a8.hfi_failed;
++}
++
+ static void
+ adreno8_gpu_times_add(void)
+ {
+@@ -2346,7 +2362,7 @@
+ 		return;
+ 	}
+ 	if (g_a8.hwsched) {
+-		(void)adreno8_hfi_poll(&g_a8.hfi);
++		(void)adreno8_hwctx_poll();
+ 		return;
+ 	}
+ 	volatile uint64_t *times = (volatile uint64_t *)(g_a8.scratch_va + ADRENO8_TIMES_AT);
+@@ -2393,7 +2409,7 @@
+ 	bool touch_active = false;
+ 	bool fast_boost = false;
+ 
+-	if (!g_a8.ready || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_MAX_COUNT) {
++	if (!g_a8.ready || g_a8.hfi_failed || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_MAX_COUNT) {
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
+@@ -2549,6 +2565,10 @@
+ 
+ 	const uint32_t msg[3] = { 1u, want, adreno8_opp_bus[want] };
+ 	if (!adreno8_hfi_send(&g_a8.hfi, 30u, msg, 3u, "dynamic DCVS")) {
++		if (g_a8.hwsched) {
++			/* The ACK pump may have consumed a fatal event. */
++			g_a8.hfi_failed = true;
++		}
+ 		printf("adreno8: dcvs: vote %u -> %u MHz not ACKed; locking at %u MHz\n",
+ 		    adreno8_opp_hz[g_a8.dcvs_now] / 1000000u, adreno8_opp_hz[want] / 1000000u,
+ 		    adreno8_opp_hz[g_a8.dcvs_now] / 1000000u);
+@@ -2813,7 +2833,8 @@
+ 	if (slot >= g_a8.hwctx_count || ts == 0 || !g_a8.hwctx[slot].registered) {
+ 		return false;
+ 	}
+-	return g_a8.hwctx[slot].last != 0 && !adreno8_hwctx_ts_before(g_a8.hwctx[slot].last, ts);
++	const struct adreno8_hwctx *s = &g_a8.hwctx[slot];
++	return !s->blocked && !g_a8.hfi_failed && s->last != 0 && (s->wrapped || ts <= s->last) && !adreno8_hwctx_ts_before(s->last, ts);
+ }
+ 
+ bool
+@@ -2832,7 +2853,7 @@
+ 			return false;
+ 		}
+ 		struct adreno8_hwctx *s = &g_a8.hwctx[slot];
+-		if (s->last == 0 || adreno8_hwctx_ts_before(s->last, ts)) {
++		if (g_a8.hfi_failed || !adreno8_gpu_fence_valid(fence)) {
+ 			return false;
+ 		}
+ 		uint64_t now = mach_absolute_time(), since = 0;
+@@ -2840,11 +2861,22 @@
+ 			absolutetime_to_nanoseconds(now - s->checked, &since);
+ 		}
+ 		if (s->checked == 0 || since >= 1000000ULL) {
+-			(void)adreno8_hfi_poll(&g_a8.hfi);
++			if (!adreno8_hwctx_poll()) {
++				return false;
++			}
+ 			s->checked = now;
+ 		}
+ 		__asm__ volatile ("dsb sy" : : : "memory");
+ 		uint32_t eop = rd(s->ts_view + ADRENO8_HWCTX_EOP_OFF);
++		if (eop == 0) {
++			return false;
++		}
++		if ((g_a8.preempt && eop > ADRENO8_FENCE_TS_MASK) ||
++		    (!s->wrapped && eop > s->last) || adreno8_hwctx_ts_before(s->last, eop)) {
++			s->blocked = true;
++			printf("adreno8: ctx %u isolated: invalid EOP %u last=%u\n", s->id, eop, s->last);
++			return false;
++		}
+ 		return !adreno8_hwctx_ts_before(eop, ts);
+ 	}
+ 	adreno8_inv_mem(g_a8.scratch_va + ADRENO8_FENCE_AT, 64u);
+@@ -2874,11 +2906,34 @@
+ 	g_a8.timed_count = 0;
+ }
+ 
++/* Zero is reserved. Count back across MAX -> 1 without opening a second
++ * depth window after rollover. Both queue and timestamp are slot-local. */
++static uint32_t
++adreno8_hwctx_oldest(const struct adreno8_hwctx *s)
++{
++	if (s->last >= ADRENO8_HWCTX_DEPTH) {
++		return s->last - ADRENO8_HWCTX_DEPTH + 1u;
++	}
++	if (!s->wrapped) {
++		return 0;
++	}
++	uint32_t max_ts = g_a8.preempt ? ADRENO8_FENCE_TS_MASK : 0xffffffffu;
++	return max_ts - (ADRENO8_HWCTX_DEPTH - 1u - s->last);
++}
++
++static uint32_t
++adreno8_hwctx_block(struct adreno8_hwctx *s, const char *reason)
++{
++	s->blocked = true;
++	printf("adreno8: ctx %u isolated: %s last=%u (pages retained)\n", s->id, reason, s->last);
++	return 0u;
++}
++
+ static uint32_t
+ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+ 	uint32_t msg[8u + ADRENO8_HWCTX_MAX_IBS * 3u];
+-	if (slot >= g_a8.hwctx_count || !g_a8.hwctx[slot].registered ||
++	if (slot >= g_a8.hwctx_count || !g_a8.hwctx[slot].registered || g_a8.hwctx[slot].blocked ||
+ 	    addresses == NULL || words == NULL || count == 0 || count > ADRENO8_HWCTX_MAX_IBS) {
+ 		return 0u;
+ 	}
+@@ -2890,6 +2945,9 @@
+ 	}
+ 	struct adreno8_hwctx *s = &g_a8.hwctx[slot];
+ 	adreno8_gpu_times_add();
++	if (g_a8.hfi_failed) {
++		return 0u;
++	}
+ 	bool other_busy = false;
+ 	if (g_a8.dcvs_drain && slot == 0u) {
+ 		for (uint32_t i = 1u; i < g_a8.hwctx_count; i++) {
+@@ -2905,8 +2963,9 @@
+ 	}
+ 
+ 	/* Bound outstanding submissions per slot to ADRENO8_HWCTX_DEPTH (K90 g1a: fail only after 30 s with no EOP progress). */
+-	if (s->last >= ADRENO8_HWCTX_DEPTH) {
+-		uint32_t wait_fence = adreno8_hwctx_encode(slot, s->last - ADRENO8_HWCTX_DEPTH + 1u);
++	uint32_t oldest = adreno8_hwctx_oldest(s);
++	if (oldest != 0u) {
++		uint32_t wait_fence = adreno8_hwctx_encode(slot, oldest);
+ 		uint32_t last_eop = rd(s->ts_view + ADRENO8_HWCTX_EOP_OFF);
+ 		uint64_t t0 = mach_absolute_time(), ns = 0;
+ 		while (!adreno8_gpu_done(wait_fence)) {
+@@ -2916,8 +2975,8 @@
+ 				t0 = mach_absolute_time();
+ 			}
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-			if (ns >= 30000000000ULL) {
+-				return 0u;
++			if (s->blocked || g_a8.hfi_failed || ns >= 30000000000ULL) {
++				return adreno8_hwctx_block(s, "EOP stall");
+ 			}
+ 			delay_for_interval(100, NSEC_PER_USEC);
+ 		}
+@@ -2935,7 +2994,7 @@
+ 		    rd(s->queue_view + 8u) != ADRENO8_HWCTX_Q_WORDS ||
+ 		    qread >= ADRENO8_HWCTX_Q_WORDS || qwrite >= ADRENO8_HWCTX_Q_WORDS || ((qread | qwrite) & 3u) != 0) {
+ 			printf("adreno8: hwctx %u queue header/idx corrupt (r=%u w=%u)\n", s->id, qread, qwrite);
+-			return 0u;
++			return adreno8_hwctx_block(s, "queue corrupt");
+ 		}
+ 		uint32_t empty = (qwrite >= qread) ? (ADRENO8_HWCTX_Q_WORDS - (qwrite - qread)) : (qread - qwrite);
+ 		if (empty > aligned) {
+@@ -2943,13 +3002,17 @@
+ 		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		if (ns >= 2000000000ULL) {
+-			return 0u;
++			return adreno8_hwctx_block(s, "queue full");
+ 		}
+ 		delay_for_interval(100, NSEC_PER_USEC);
+ 	}
+ 
++	if (g_a8.hfi_failed) {
++		return 0u;
++	}
+ 	uint32_t ts = s->last + 1u;
+ 	if (ts == 0 || (g_a8.preempt && ts > ADRENO8_FENCE_TS_MASK)) {
++		s->wrapped = true;
+ 		ts = 1u;
+ 	}
+ 	s->seq = (s->seq + 1u) & 0xfffu;
+@@ -2977,7 +3040,7 @@
+ }
+ 
+ uint32_t
+-adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count)
++adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published)
+ {
+ 	if (!g_a8.ready) {
+ 		return 0u;
+@@ -2995,6 +3058,9 @@
+ 				chunk = ADRENO8_HWCTX_MAX_IBS;
+ 			}
+ 			last_fence = adreno8_hwctx_submit_slot(slot, addresses + off, words + off, chunk);
++			if (last_fence != 0u) {
++				*published = last_fence;
++			}
+ 			if (last_fence == 0u) {
+ 				return 0u;
+ 			}
+@@ -3201,7 +3267,40 @@
+ bool
+ adreno8_gpu_recover(void)
+ {
++	/* true asks BoardGPU to replay the whole submission, which is unsafe
++	 * when an earlier IB has reached the queue. Recovery is a cold boot. */
+ 	return false;
++}
++
++static bool adreno8_hwsched_wait_idle(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
++    uint32_t cb0_off, uint32_t cb3_off, const char *what);
++
++/* K90 aca29956 context_unregister_slot: ID and raw timestamp, never the
++ * userspace fence. Only with GPU OOB still held, after draining BOTH slots. */
++static bool
++adreno8_hwctx_close(void)
++{
++	if (!g_a8.close_on_stop || g_a8.ifpc || g_a8.hfi_failed || !adreno8_gx_is_on()) {
++		return false;
++	}
++	for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
++		struct adreno8_hwctx *s = &g_a8.hwctx[i];
++		if (!s->registered || s->blocked ||
++		    (s->last && !adreno8_gpu_done(adreno8_hwctx_encode(i, s->last)))) {
++			return false;
++		}
++	}
++	for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
++		struct adreno8_hwctx *s = &g_a8.hwctx[i];
++		const uint32_t payload[2] = { s->id, s->last };
++		if (!adreno8_hwsched_wait_idle(g_a8.gpu, g_a8.gmu, g_a8.smmu, g_a8.cb0_off, g_a8.cb3_off, "close idle") ||
++		    !adreno8_hfi_send(&g_a8.hfi, 129u, payload, 2u, "unregister hwctx") ||
++		    !adreno8_hwsched_wait_idle(g_a8.gpu, g_a8.gmu, g_a8.smmu, g_a8.cb0_off, g_a8.cb3_off, "close ack")) {
++			return false;
++		}
++		s->registered = false;
++	}
++	return true;
+ }
+ 
+ void
+@@ -3231,6 +3330,10 @@
+ 			delay_for_interval(100, NSEC_PER_USEC);
+ 			waited++;
+ 		}
++	}
++	if (g_a8.hwsched && g_a8.close_on_stop) {
++		bool closed = waited < 5000u && adreno8_hwctx_close();
++		printf("adreno8: ctx unregister %s, retaining pages until cold boot\n", closed ? "ACK" : "incomplete");
+ 	}
+ 	adreno8_hfi_irq_detach();
+ 	g_a8.ready = false;
+@@ -3978,7 +4081,11 @@
+ 	uint32_t flags = msg[4], kind = msg[5], handle = msg[7], req_size = msg[9];
+ 	uint32_t align = (words == 11u) ? msg[10] : 0u;
+ 	bool secure = (kind == 5u && flags == 0x1007u);
+-	if (req_size == 0 || kind >= 27u || (align & 0xffff0000u) != 0 ||
++	/* K90 aca29956 adreno8_hwsched_mem_request: [2,3,6,8] are host outputs.
++	 * A secure preemption record must never fall through to the normal pool. */
++	if (msg[2] || msg[3] || msg[6] || msg[8] || (kind == 5u && !secure) ||
++	    kind == 11u || kind == 12u || kind == 13u || kind == 19u || kind == 20u || kind == 23u ||
++	    req_size == 0 || kind >= 27u || (align & 0xffff0000u) != 0 ||
+ 	    (!secure && (flags & ~0x3ffu) != 0)) {
+ 		printf("adreno8: step 14: unsupported MEM_ALLOC kind=%u flags=%#x size=%#x\n", kind, flags, req_size);
+ 		return false;
+@@ -3986,6 +4093,12 @@
+ 	uint32_t gpu_iova = 0, gmu_iova = 0;
+ 	for (unsigned i = 0; i < mc->rec_count; i++) {
+ 		if (mc->recs[i].kind == kind && mc->recs[i].handle == handle) {
++			/* Idempotent replay only. Never acknowledge a different extent or
++			 * ownership using the previous handle's translation. */
++			if (mc->recs[i].flags != flags || mc->recs[i].req_size != req_size ||
++			    mc->recs[i].align != align) {
++				return false;
++			}
+ 			gpu_iova = mc->recs[i].gpu_iova;
+ 			gmu_iova = mc->recs[i].gmu_iova;
+ 			goto reply_out;
+@@ -4004,6 +4117,9 @@
+ 	}
+ 	uint32_t va_align = 1u << va_bits;
+ 	uint32_t sz_align = 1u << sz_bits;
++	if (req_size > 0xffffffffu - (sz_align - 1u)) {
++		return false;
++	}
+ 	uint32_t mapped_sz = (req_size + sz_align - 1u) & ~(sz_align - 1u);
+ 
+ 	uint32_t gpu_prot = 0, gmu_prot = 0;
+@@ -4438,6 +4554,9 @@
+ 	memset(&g_a8, 0, sizeof(g_a8));
+ 	g_a8.hwsched = true;
+ 	g_a8.preempt = (preempt != 0);
++	uint32_t close_on_stop = 0;
++	(void)PE_parse_boot_argn("adreno8_close", &close_on_stop, sizeof(close_on_stop));
++	g_a8.close_on_stop = close_on_stop == 1u;
+ 	g_a8.hwctx_count = nslots;
+ 	g_a8.gpu = gpu;
+ 	g_a8.gmu = gmu;
+@@ -4552,6 +4671,10 @@
+ 				return;
+ 			}
+ 		}
++	} else {
++		printf("adreno8: step 14: no smoke IB, refusing service\n");
++		g_a8.ready = false;
++		return;
+ 	}
+ 
+ 	if (ifpc != 0u) {
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -3476,7 +3476,7 @@
+ extern void adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us);
+ extern void adreno8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ extern uint32_t adreno8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+-extern uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count);
++extern uint32_t adreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published);
+ extern void adreno8_gpu_ib(uint64_t ib[2]);
+ extern void adreno8_gpu_report(const char *why);
+ extern bool adreno8_gpu_recover(void);
+@@ -4023,14 +4023,15 @@
+ }
+ 
+ uint32_t
+-hakios_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count)
++hakios_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published)
+ {
+ #if !defined(FAKEKERNEL_H)
+ 	if (adreno8_gpu_owned()) {
+-		return adreno8_gpu_submit_prio(prio, addresses, words, count);
++		return adreno8_gpu_submit_prio(prio, addresses, words, count, published);
+ 	}
+ #endif
+ 	(void)prio;
++	(void)published;
+ 	return hakios_gpu_submit(addresses, words, count);
+ }
+ 
+diff --git a/include/board/input.h b/include/board/input.h
+--- a/include/board/input.h
++++ b/include/board/input.h
+@@ -162,7 +162,7 @@
+ bool hakios_gpu_unmap(uint64_t address, uint64_t size);
+ void hakios_gpu_to_memory(void *start, uint64_t size);
+ uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+-uint32_t hakios_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count);
++uint32_t hakios_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published);
+ bool hakios_gpu_done(uint32_t fence);
+ bool hakios_gpu_fence_valid(uint32_t fence);
+ uint32_t hakios_gpu_last(void);
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -64,7 +64,7 @@
+ bool hakios_gpu_unmap(uint64_t address, uint64_t size);
+ void hakios_gpu_to_memory(void * start, uint64_t size);
+ uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+-uint32_t hakios_gpu_submit_prio(uint32_t prio, const uint64_t * addresses, const uint32_t * words, uint32_t count);
++uint32_t hakios_gpu_submit_prio(uint32_t prio, const uint64_t * addresses, const uint32_t * words, uint32_t count, uint32_t *published);
+ extern uint32_t gpu_log;
+ bool hakios_gpu_done(uint32_t fence);
+ bool hakios_gpu_fence_valid(uint32_t fence);
+@@ -312,6 +312,11 @@
+ 			}
+ 			return true;
+ 		}
++		/* A quarantined slot cannot make progress. Do not charge its
++		 * wait to the other ring's global stall timer. */
++		if (!hakios_gpu_fence_valid(fence)) {
++			return false;
++		}
+ 		uint64_t elapsed = mach_absolute_time() - began;
+ 		if (elapsed >= patience || gGPUReported) {
+ 			break;                  /* (a GPU that has stopped answering is not waited for again) */
+@@ -632,7 +637,7 @@
+ 	uint32_t                        seed;           /* the surface's when it was last pushed out of the cache, */
+ 	uint64_t                        pushed;         /* ... and when that was */
+ 	bool                            seen;           /* by the program: mapped, and from then on written by it */
+-	uint32_t                        fence;          /* the last submission that names it (0: none has) */
++	uint32_t                        fence[2];       /* one outstanding dependency per hardware ring */
+ 	uint64_t                        flushSize;      /* what of it is pushed out of the cache, when not all (0: all) */
+ 	IOMemoryMap *                   map;            /* a kHakiosHost buffer's pages in the kernel (for the cache pushes) */
+ 	uint32_t                        flushed;        /* the submission (fFlushes) that last looked at it for the cache: once a submission */
+@@ -651,7 +656,7 @@
+ 	MiniIOSurface *                 surface;
+ 	bool                            client;
+ 	uint64_t                        address, size;
+-	uint32_t                        fence, flags;
++	uint32_t                        fence[2], flags;
+ };
+ #define GPU_LEFT                64
+ /*
+@@ -1021,6 +1026,15 @@
+  * not -- it has stopped answering -- the buffer's memory stays the GPU's for good: it may yet be
+  * written, and must not be somebody else's by then.
+  */
++/* RB0 may preempt RB1. A more recent fence on one FIFO does not retire
++ * the other FIFO's DMA. The one-ring backend only ever fills element 0. */
++static bool
++gpuBufferBusy(const uint32_t fences[2])
++{
++	return (fences[0] && !hakios_gpu_done(fences[0])) ||
++	       (fences[1] && !hakios_gpu_done(fences[1]));
++}
++
+ void
+ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+ {
+@@ -1038,7 +1052,7 @@
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
+ 
+-	bool busy = hakios_gpu_ready() && b->fence != 0 && !hakios_gpu_done(b->fence);
++	bool busy = hakios_gpu_ready() && gpuBufferBusy(b->fence);
+ 
+ 	if (busy && fLeftCount == fLeftRoom) {
+ 		reap();                                 /* (those the GPU is done with by now make room first) */
+@@ -1058,7 +1072,7 @@
+ 		}
+ 	}
+ 	if (busy && fLeftCount == fLeftRoom) {
+-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it: this one is waited for) */
++		busy = !gpuWaitList(b->fence, 2, 1000);        /* (nowhere to keep it: this one is waited for) */
+ 	}
+ 	if (busy && fLeftCount < fLeftRoom) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -1069,7 +1083,7 @@
+ 		left->client = b->client;
+ 		left->address = b->address;
+ 		left->size = b->size;
+-		left->fence = b->fence;
++		memcpy(left->fence, b->fence, sizeof(left->fence));
+ 		left->flags = b->flags;
+ 	} else {
+ 		if (busy) {
+@@ -1117,7 +1131,7 @@
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
+ 
+-		if (hakios_gpu_ready() && !hakios_gpu_done(left->fence)) {
++		if (hakios_gpu_ready() && gpuBufferBusy(left->fence)) {
+ 			i++;
+ 			continue;
+ 		}
+@@ -1325,7 +1339,7 @@
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
+-	b->fence = 0;
++	b->fence[0] = b->fence[1] = 0;
+ 	b->flushSize = 0;
+ 	b->flushed = 0;
+ 	b->surface = NULL;
+@@ -1885,7 +1899,7 @@
+ 	struct msm_gem_submit_bo * bos = NULL;
+ 	struct msm_gem_submit_cmd * cmds = NULL;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+-	uint32_t words[GPU_SUBMIT_CMDS], count = 0, submitPrio = 0;
++	uint32_t words[GPU_SUBMIT_CMDS], count = 0, submitPrio = 0, published = 0;
+ 	uint64_t began, nanos, again, prioCount = 1;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+@@ -2047,26 +2061,32 @@
+ 		IOLockUnlock(gGPULock);
+ 		goto out;
+ 	}
+-	request->fence = hakios_gpu_submit_prio(submitPrio, addresses, words, count);
++	request->fence = hakios_gpu_submit_prio(submitPrio, addresses, words, count, &published);
+ 	/*
+ 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
+ 	 * reset and given this submission again -- after a reset the ring is empty, so there is
+ 	 * room for it. (A wait of a second or more notices a stopped core first, as a rule; this is
+ 	 * for a program that submits without waiting.)
+ 	 */
+-	if (request->fence == 0 && !gGPUReported) {
++	if (request->fence == 0 && !published && prioCount < 2 && !gGPUReported) {
+ 		hakios_display_reveal_console();
+ 		hakios_gpu_report("the ring is full");
+ 		gpuSayWhose();
+ 		gGPUReported = !hakios_gpu_recover();
+ 		if (!gGPUReported) {
+-			request->fence = hakios_gpu_submit_prio(submitPrio, addresses, words, count);
++			request->fence = hakios_gpu_submit_prio(submitPrio, addresses, words, count, &published);
+ 		}
+ 	}
+ 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
++	/* A split submission may fail after its first chunk has reached HFI.
++	 * Pin every named BO until that prefix retires, but return failure and
++	 * never signal the surface as drawn for an incomplete batch. */
+ 	if (request->fence != 0) {
+-		fLastFence = request->fence;
+-		fLastFenceByPrio[submitPrio == 0 ? 0 : 1] = request->fence;
++		published = request->fence;
++	}
++	if (published != 0) {
++		fLastFence = published;
++		fLastFenceByPrio[submitPrio == 0 ? 0 : 1] = published;
+ 	}
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
+@@ -2098,13 +2118,13 @@
+ 	 * back for one frame. freedreno names every buffer for reading and writing alike, and a buffer
+ 	 * with neither flag is taken as written, as before.
+ 	 */
+-	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
++	for (uint32_t i = 0; published != 0 && i < request->nr_bos; i++) {
+ 		struct gpu_buffer * b = buffer(bos[i].handle);
+ 		uint32_t flags = bos[i].flags;
+ 
+ 		if (b != NULL) {
+-			b->fence = request->fence;
+-			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
++			b->fence[prioCount >= 2 && submitPrio != 0 ? 1 : 0] = published;
++			if (request->fence && b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
+ 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+ 				b->surface->drawn = request->fence;
+ 			}
+@@ -2420,18 +2440,19 @@
+ 		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
+ 		{
+ 			struct gpu_buffer * b = buffer(r.cpuPrep.handle);
+-			uint32_t fences[2] = { b != NULL ? b->fence : hakios_gpu_last(), 0 };
+-			unsigned nfence = 1;
++			uint32_t fences[3] = { b != NULL ? b->fence[0] : hakios_gpu_last(),
++			                       b != NULL ? b->fence[1] : 0, 0 };
++			unsigned nfence = 2;
+ 			bool done;
+ 
+-			if (b != NULL && b->surface != NULL && b->surface->drawn != 0 && b->surface->drawn != fences[0]) {
++			if (b != NULL && b->surface != NULL && b->surface->drawn != 0 && b->surface->drawn != fences[0] && b->surface->drawn != fences[1]) {
+ 				fences[nfence++] = b->surface->drawn;
+ 			}
+ 			done = gpuWaitList(fences, nfence, patience);
+ 			if (!done) {
+ 				ret = kIOReturnBusy;
+ 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+-					waitOver(&r.cpuPrep.timeout, fences[0]);
++					waitOver(&r.cpuPrep.timeout, fences[0] ? fences[0] : fences[1]);
+ 				}
+ 			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && b->kernel != NULL) {
+ 				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);

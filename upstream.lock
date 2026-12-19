@@ -34,3 +34,10 @@ repo = https://github.com/iola1999/hackios-xnu-kernel.git
 ref  = k90-port
 sha  = aca2995634d41e904a43d13a478317468e32c2a4
 role = reference
+
+[reference.ios-hyper]
+# Build orchestration and stable Turnip identities only. No board data.
+repo = https://github.com/melvincarroz/ios-hyper.git
+ref  = main
+sha  = 430835ca06ce63ed6086f1711a0b765ec960a405
+role = reference

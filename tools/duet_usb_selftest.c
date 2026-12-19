@@ -62,6 +62,22 @@ static void *memset(void *to, int value, size_t n);
 
 static uint8_t usb_events[4096] __attribute__((aligned(4096)));
 
+static uint64_t mock_ticks;
+#define CNTVCT_EL0 mock_ticks
+#define CNTFRQ_EL0 19200000ULL
+#define READ_SYSREG(name) (name)
+static uint32_t usb_start_rptr_status = 0x83u;
+static char diag_text[512];
+static size_t diag_len;
+static unsigned reg_writes;
+
+static void con_fb_putc(char ch)
+{
+	if (diag_len < sizeof(diag_text)) {
+		diag_text[diag_len++] = ch;
+	}
+}
+
 #include "DuetUsbGadget.c"
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -368,6 +384,7 @@ static uint32_t usb_rd(uint32_t offset)
 
 static void usb_wr(uint32_t offset, uint32_t value)
 {
+	reg_writes++;
 	if (offset == DWC3_GEVNTCOUNT) {
 		ev_pending = ev_pending >= value ? ev_pending - value : 0;
 		return;
@@ -576,7 +593,12 @@ static int test_main_body(void)
 	usb_dev_desc_set set;
 	static uint8_t rxbuf[2048];
 	static uint8_t txbuf[2048];
+	static const char no_host[] =
+	    "\nRUN DCTL 80000000 DSTS 00820001\nNOW DCTL 80000000 DSTS 008E0001"
+	    "\nRPTR 00000083 EVT 00000000\nRST 00000000 CONN 00000000\nSETUP 00000000 LAST 00000000\n";
 
+	mock_ticks = 123;
+	diag_len = 0;
 	reset_model();
 	usb_duet_register();
 	CHECK(protocol_installed == 1, "protocol registered");
@@ -589,6 +611,21 @@ static int test_main_body(void)
 	set.bos = NULL;
 	set.string_count = 5;
 	set.strings = strings;
+	r_dsts = 0x820001;
+	CHECK(usb_duet_start_ex(&set) == EFI_SUCCESS, "start for no-host case");
+	unsigned before = reg_writes;
+	r_dsts = 0x8e0001;
+	mock_ticks += 5 * CNTFRQ_EL0 - 1;
+	pump(1);
+	CHECK(!diag_len, "no early framebuffer write");
+	mock_ticks++;
+	pump(8);
+	CHECK(diag_len == sizeof(no_host) - 1 && !memcmp(diag_text, no_host, diag_len),
+	      "one H-152 screen snapshot, raw DCTL/DSTS, repeater and zero events");
+	CHECK(reg_writes == before && setup_armed && !got_count, "snapshot preserves registers, EP0 and queue");
+	CHECK(usb_duet_stop() == EFI_SUCCESS, "stop after diagnostic");
+	diag_len = 0;
+	reset_model();
 	CHECK(usb_duet_start_ex(&set) == EFI_SUCCESS, "start_ex");
 	CHECK(setup_armed == 1, "setup TRB armed after start");
 	CHECK(runstop_cleared_after_ep0 == 0, "RUN_STOP not cleared after EP0 setup TRB (H-149)");
@@ -605,6 +642,8 @@ static int test_main_body(void)
 	host_device_event(2);
 	host_device_event(1);
 	pump(8);
+	CHECK(usb_diag.events == 2 && usb_diag.connects == 1 && usb_diag.resets == 1 && usb_diag.last == 0x101,
+	      "new session counts connect/reset events before acknowledging them");
 	CHECK(ep0_setcfg_count >= 2, "connect-done re-programs endpoint 0");
 	CHECK((r_dcfg & (0x7fu << 3)) == 0, "address zero after reset");
 	CHECK(setup_armed == 1, "setup TRB still armed after reset");
@@ -612,6 +651,7 @@ static int test_main_body(void)
 	/* GET_DESCRIPTOR(DEVICE, 64) */
 	host_in_len = 0;
 	do_setup(0x80, 6, 0x0100, 0, 64);
+	CHECK(usb_diag.setups == 1, "one setup packet counted");
 	CHECK(host_in_len == 18, "device descriptor length");
 	CHECK(host_in[0] == 18 && host_in[1] == 1, "device descriptor header");
 	CHECK(host_in[2] == 0x00 && host_in[3] == 0x02, "bcdUSB 2.00");
@@ -755,8 +795,10 @@ static int test_main_body(void)
 
 	/* disconnect event while configured */
 	got_count = 0;
+	mock_ticks += 6 * CNTFRQ_EL0;
 	host_device_event(0);
 	pump(8);
+	CHECK(!diag_len, "no diagnostic after first configuration even after disconnect");
 	CHECK(count_msg(USB_EVT_DEVICE_STATE_CHANGE, 0) == 1 && got[0].status == USB_STATE_DISCONNECTED,
 	      "Disconnected event on cable disconnect");
 	CHECK(usb_duet_stop() == EFI_SUCCESS, "stop");

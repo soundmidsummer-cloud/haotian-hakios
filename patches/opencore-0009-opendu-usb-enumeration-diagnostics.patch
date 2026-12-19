@@ -1,0 +1,138 @@
+diff --git a/Platform/OpenDuet/DuetUsbGadget.c b/Platform/OpenDuet/DuetUsbGadget.c
+--- a/Platform/OpenDuet/DuetUsbGadget.c
++++ b/Platform/OpenDuet/DuetUsbGadget.c
+@@ -134,6 +134,46 @@
+ /* the controller's event ring (in DuetUsbHw.c) */
+ static uint32_t usb_ev_pos;
+ 
++/* H-152: a loader waiting for the first host configuration has no USB log path.
++ * Take two read-only snapshots. Draw once, from HandleEvent, only if still waiting
++ * after five seconds. No new waits, extra event-ring acknowledgements or SPMI reads. */
++static struct {
++	uint64_t start, timeout;
++	uint32_t dctl, dsts, events, resets, connects, setups, last;
++} usb_diag;
++
++static void usb_diag_field(const char *label, uint32_t value)
++{
++	while (*label) {
++		con_fb_putc(*label++);
++	}
++	for (int shift = 28; shift >= 0; shift -= 4) {
++		con_fb_putc("0123456789ABCDEF"[(value >> shift) & 15u]);
++	}
++}
++
++static void usb_diag_poll(void)
++{
++	if (!usb_diag.timeout || READ_SYSREG(CNTVCT_EL0) - usb_diag.start < usb_diag.timeout) {
++		return;
++	}
++	usb_diag.timeout = 0;
++	uint32_t dctl = usb_rd(DWC3_DCTL);
++	uint32_t dsts = usb_rd(DWC3_DSTS);
++
++	usb_diag_field("\nRUN DCTL ", usb_diag.dctl);
++	usb_diag_field(" DSTS ", usb_diag.dsts);
++	usb_diag_field("\nNOW DCTL ", dctl);
++	usb_diag_field(" DSTS ", dsts);
++	usb_diag_field("\nRPTR ", usb_start_rptr_status);
++	usb_diag_field(" EVT ", usb_diag.events);
++	usb_diag_field("\nRST ", usb_diag.resets);
++	usb_diag_field(" CONN ", usb_diag.connects);
++	usb_diag_field("\nSETUP ", usb_diag.setups);
++	usb_diag_field(" LAST ", usb_diag.last);
++	con_fb_putc('\n');
++}
++
+ /* forward declarations (the control state machine calls each other) */
+ static void usb_ep0_out_start(void);
+ static void usb_ep0_stall(void);
+@@ -370,6 +410,7 @@
+ 				return -1;
+ 			}
+ 			usb_configured = 1;
++			usb_diag.timeout = 0; /* Never draw over a later kernel, even after disconnect. */
+ 			usb_post_state(USB_STATE_CONNECTED);
+ 		}
+ 		return 0;
+@@ -459,6 +500,9 @@
+ 	int rc;
+ 
+ 	usb_dc_inv(usb_ctrl_req, sizeof(usb_ctrl_req));
++	if (usb_diag.timeout) {
++		usb_diag.setups++;
++	}
+ 	bm = usb_ctrl_req[0];
+ 	req = usb_ctrl_req[1];
+ 	wval = (uint16_t)(usb_ctrl_req[2] | (usb_ctrl_req[3] << 8));
+@@ -687,9 +731,15 @@
+ 		}
+ 		break;
+ 	case 1:                          /* USB reset */
++		if (usb_diag.timeout) {
++			usb_diag.resets++;
++		}
+ 		usb_dev_reset();
+ 		break;
+ 	case 2:                          /* connect done */
++		if (usb_diag.timeout) {
++			usb_diag.connects++;
++		}
+ 		usb_dev_conndone();
+ 		break;
+ 	default:
+@@ -712,6 +762,10 @@
+ 	while (left >= 4) {
+ 		uint32_t raw = *(volatile uint32_t *)(usb_events + usb_ev_pos);
+ 
++		if (usb_diag.timeout) {
++			usb_diag.events++;
++			usb_diag.last = raw;
++		}
+ 		usb_ev_pos = (usb_ev_pos + 4) % (uint32_t)sizeof(usb_events);
+ 		left -= 4;
+ 		if ((raw & 1u) == 0) {                   /* endpoint event */
+@@ -885,6 +939,7 @@
+ 		return EFI_NOT_READY;
+ 	}
+ 	usb_poll_events();
++	usb_diag_poll();
+ 	if (usb_evq_head == usb_evq_tail) {
+ 		*event = USB_EVT_NO_EVENT;
+ 		*size = 0;
+@@ -999,6 +1054,11 @@
+ 	if (usb_dwc3_run() != 0) {
+ 		return EFI_ERR(0x100 + 7);
+ 	}
++	memset(&usb_diag, 0, sizeof(usb_diag));
++	usb_diag.dctl = usb_rd(DWC3_DCTL);
++	usb_diag.dsts = usb_rd(DWC3_DSTS);
++	usb_diag.start = READ_SYSREG(CNTVCT_EL0);
++	usb_diag.timeout = 5ULL * READ_SYSREG(CNTFRQ_EL0);
+ 	usb_started = 1;
+ 	return EFI_SUCCESS;
+ }
+diff --git a/Platform/OpenDuet/DuetUsbHw.c b/Platform/OpenDuet/DuetUsbHw.c
+--- a/Platform/OpenDuet/DuetUsbHw.c
++++ b/Platform/OpenDuet/DuetUsbHw.c
+@@ -465,15 +465,17 @@
+  *   1 no DWC3 node in the device tree   2 SPMI channel for the repeater not found
+  *   3 repeater not up                   4 M31 PHY readback failed
+  *   5 DWC3 core reset timed out         6..7 see DuetUsbGadget.c */
++/* Keep the status byte already sampled by usb_repeater_init; no diagnostic SPMI transactions. */
++static uint32_t usb_start_rptr_status;
++
+ static int usb_hw_start(void)
+ {
+-	uint32_t rptr_status = 0;
+ 	int rc;
+ 
+ 	if (usb_hw.dwc3_base == 0) {
+ 		return 1;
+ 	}
+-	rc = usb_repeater_init(&rptr_status);
++	rc = usb_repeater_init(&usb_start_rptr_status);
+ 	if (rc == -1) {
+ 		return 2;
+ 	}

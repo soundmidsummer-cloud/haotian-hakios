@@ -66,6 +66,7 @@ static struct {
 static int spmi_write_count;
 static uint32_t pending_data;
 static int pending_done;
+static uint32_t model_status = 0x80u, status_reads;
 /* Generic MMIO read-back model for the clock/PHY registers (usb_phy_rmw verifies its writes).
  * dwc3_model is the DWC3 register file usb_dwc3_core_init() maps through usb_hw.dwc3_base (H-151). */
 static uint32_t mmio[4096];
@@ -110,7 +111,8 @@ static uint32_t model_read(uint64_t addr)
 		return 0u;                           /* idle */
 	}
 	if (addr == MODEL_OBS + 0x18u) {
-		return 0x80u;                        /* RPTR_STATUS: repeater up */
+		status_reads++;
+		return model_status;                 /* RPTR_STATUS: repeater up */
 	}
 	return mmio[(addr >> 2) & 4095u];
 }
@@ -212,8 +214,12 @@ static void test_main_body(void)
 	dwc3_model[0xc704u / 4u] = (1u << 31) | (1u << 19);
 	usb_hw.dwc3_base = (uint64_t)(uintptr_t)dwc3_model;
 	usb_hw.hsphy_base = 0;
+	model_status = 0x83u;
+	status_reads = 0;
 	rc = usb_hw_start();
 	CHECK(rc == 0, "usb_hw_start succeeds with a modelled DWC3 register file (H-151)");
+	CHECK(usb_start_rptr_status == model_status && status_reads == 1,
+	      "H-152 diagnostic preserves raw RPTR_STATUS without extra reads");
 	CHECK((dwc3_model[0xc704u / 4u] & (1u << 31)) == 0,
 	      "CSftRst clears RUN_STOP left set by ABL (H-151)");
 	CHECK((dwc3_model[0xc704u / 4u] & (0xfu << 5)) == 0,

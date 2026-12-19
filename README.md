@@ -1,5 +1,7 @@
 # haotian-hakios — HakiOS 移植：Xiaomi 15 Pro
 
+> **2026-12-19 · 从 H-152 接续**　研发基线 [a852109](https://github.com/soundmidsummer-cloud/haotian-hakios/commit/a852109)。双环 HWSCHED 已有 H-146 真机记录。当前驻留 loader 的 USB 枚举仍失败，iOS 26 桌面可见与交互未验收。新补丁 `kernel-0082` 保护跨环缓冲区、时间戳和故障状态，`opencore-0009` 增加屏显取证。切换参数、测试与回退见 [HWSCHED](docs/HWSCHED.md)，另见 [UEFI](docs/UEFI_HANDOFF.md)、[云端构建](docs/CI.md)、[Phase 8](docs/PHASE8.md)。下文的阶段报告按各自日期理解。
+
 小米 15 Pro（`haotian` / `2410DPN6CC`）的 HakiOS 设备移植仓。本仓是**设备包 + 证据 + 工具**，
 内核、loader 与驱动不在这里——它们在 [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)，
 按 `upstream.lock` 锁定到具体提交。

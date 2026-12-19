@@ -29,6 +29,15 @@ MESA_VERSION="26.2.5"
 MESA_URL="https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz"
 MESA_SHA256="794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5"
 
+# Refuse stale outputs (also ignored or untracked files). Never force a checkout
+# over an earlier build. Use *_WORK and *_OUT to choose a fresh pair.
+for path in "$WORK" "$OUT"; do
+	if [ -e "$path" ] && [ -n "$(ls -A "$path")" ]; then
+		echo "refusing nonempty build directory: $path" >&2
+		exit 1
+	fi
+done
+export PYTHONHASHSEED=0
 mkdir -p "$SRC" "$BUILD" "$OUT"
 
 clone_pin() {
@@ -42,8 +51,8 @@ clone_pin() {
 			git -C "$dir" fetch --filter=blob:none origin
 		}
 	fi
-	git -C "$dir" checkout -qf "$sha"
-	git -C "$dir" clean -fdx
+	git -C "$dir" checkout -q --detach "$sha"
+	test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
 }
 
 echo "== 1. Fetching pinned K90 kernel/userland sources and Mesa ${MESA_VERSION} =="
@@ -299,7 +308,7 @@ nm -gU "$AIR_OUT" | grep -q ' _rwa_compute_get_reflection$' || {
 
 echo "== 5. Building AnnibaleMetal.bundle (AnnibaleMetalDevice, arm64e) =="
 BUNDLE="$OUT/AnnibaleMetal.bundle"
-rm -rf "$BUNDLE"
+test ! -e "$BUNDLE"
 mkdir -p "$BUNDLE"
 
 xcrun --sdk iphoneos clang \
