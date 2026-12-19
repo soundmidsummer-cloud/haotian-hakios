@@ -15,7 +15,7 @@ Produces (under --out):
     xnuloader/loader.efi             XNULoader (arch/arm64/boot of pinned kernel)
     xnu/mach.development.bcm2837     XNU 12377 arm64e kernel
     darwin/...                       OpenLaunchd launchd, root.img, darwin26-arm64e/ and test tools
-    payload/haotian-unified.xnup     XNUP container: loader.efi + kernel + ramdisk (+ optional cmdline)
+    payload/haotian-unified.xnup     XNUP container: loader.efi + kernel + ramdisk + usb-driver (+ optional cmdline)
   haotian-boot-payload-<arch>.tar.gz      deterministic archive of boot-payload/
   haotian-boot-payload-<arch>.tar.gz.sha256
 """
@@ -39,6 +39,30 @@ XNUP_MAGIC = 0x50554E58
 MACHO_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 REQUIRED = ("OpenDuet.bin", "OpenDuet.fd", "loader.efi", "mach.development.bcm2837", "launchd", "root.img")
 TOOLS = ("pac_check", "gpu_check", "gpu_render", "haptic_check")
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+# SM8750 USB recipe (232 B) the provided OpenDuet looks up as the XNUP entry `usb-driver`
+# (uefi/repo/boot/opencore/Library/OcUsbLib.py ENTRY). Generated from haotian's real UEFI config;
+# equals uefi/logs/real_dtb_recipe.txt. Without it provided OpenDuet says "no USB driver for this phone".
+USB_RECIPE_BYTES = 232
+USB_RECIPE_SHA256 = "667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5"
+
+
+def haotian_usb_recipe() -> bytes:
+    cfg_path = REPO_ROOT / "uefi/logs/install_run/EFI/OC/config.plist"
+    oc_dir = REPO_ROOT / "uefi/repo/boot/opencore"
+    if not cfg_path.is_file() or not (oc_dir / "Library/OcUsbLib.py").is_file():
+        raise SystemExit(f"pack_boot_payload: missing haotian USB recipe sources ({cfg_path}, {oc_dir})")
+    import plistlib
+    sys.path.insert(0, str(oc_dir))
+    from Library import OcUsbLib
+    usb = plistlib.loads(cfg_path.read_bytes()).get("UEFI", {}).get("Usb")
+    try:
+        entry = OcUsbLib.entry(usb)
+    except Exception as exc:
+        raise SystemExit(f"pack_boot_payload: OcUsbLib rejected the haotian USB config: {exc}")
+    if len(entry) != USB_RECIPE_BYTES or sha256_bytes(entry) != USB_RECIPE_SHA256:
+        raise SystemExit(f"pack_boot_payload: usb-driver recipe mismatch len={len(entry)} sha256={sha256_bytes(entry)}")
+    return entry
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -189,7 +213,9 @@ def pack(art: pathlib.Path, out: pathlib.Path, arch: str, ci_run_id: str, ci_wor
     loader = (art / "loader.efi").read_bytes()
     kernel = (art / "mach.development.bcm2837").read_bytes()
     ramdisk = (art / "root.img").read_bytes()
-    xnup = xnup_pack([("loader.efi", loader), ("kernel", kernel), ("ramdisk", ramdisk)], cmdline)
+    usb_recipe = haotian_usb_recipe()
+    xnup = xnup_pack([("loader.efi", loader), ("kernel", kernel), ("ramdisk", ramdisk),
+                      ("usb-driver", usb_recipe)], cmdline)
     (stage / "payload/haotian-unified.xnup").write_bytes(xnup)
     entries = [{"name": n, "bytes": len(d), "sha256": sha256_bytes(d)} for n, d in xnup_parse(xnup)]
 
@@ -348,6 +374,10 @@ def verify(base: pathlib.Path) -> None:
             if e["name"] not in names or sha256_bytes(names[e["name"]]) != e["sha256"]:
                 print(f"FAIL unified payload entry mismatch: {e['name']}")
                 bad += 1
+        if "usb-driver" not in names or len(names["usb-driver"]) != USB_RECIPE_BYTES \
+                or sha256_bytes(names["usb-driver"]) != USB_RECIPE_SHA256:
+            print("FAIL unified payload lacks the haotian SM8750 usb-driver recipe (provided OpenDuet would report no USB driver)")
+            bad += 1
     if bad:
         raise SystemExit(f"verify: FAILED ({bad} problem{'s' if bad != 1 else ''})")
     print(f"verify: PASS ({len(listed)} files, {len(files)} manifest entries, stages uefi/xnuloader/xnu/darwin/unified_payload)")

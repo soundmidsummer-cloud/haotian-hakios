@@ -35,4 +35,9 @@ DEVICE_VERIFIED；USB3/Type-C/RPMh CX/互连投票、repeater 写/初始化分�
 `upstream/bootloader`（xnu-opencore + `patches/opencore-*.patch`）构建的 `OpenDuet.bin`。
 2026-12-19 H-153 / A-22（用户授权「真机启动」）：以 `OpenDuet.fd`（`856f10dd…`）+ 统一 `haotian-unified.xnup`（`8007e204…`）
 构造的 v4 RAM 镜像经 `fastboot boot` 在 Xiaomi 15 Pro 真机一次启动到 XNU 12377 arm64e → OpenLaunchd `#` Shell
-（`board haotian`、8 核、7935 MB、`PID 1 launchd`）；**仅 RAM 引导，未刷写任何分区/未改 `boot_a`**。
+`（`board haotian`、8 核、7935 MB、`PID 1 launchd`）；**仅 RAM 引导，未刷写任何分区/未改 `boot_a`**。
+2026-12-19 H-154 / A-23（用户反馈 `no USB driver for this phone`）：统一载荷原先漏掉 OpenDuet 所需的 232 B
+`usb-driver` 配方条目（驱动代码在 `OpenDuet.fd` 内）；`pack_boot_payload.py` 已补回该条目（sha256 `667461ae…`）。
+提供的 loader（ADB 模式，无 kernel 条目的 `boot-xnuuefi-adb.img`：`OpenDuet.fd` + `cccfe6fa…` 257,536 B + `usb-driver`）
+已真机 `fastboot boot` 验证 `adb devices` → `UEFI000001 device`，SM8750 USB 全套上电，ADB `info/log` 正常；主仓
+XNULoader 自动启动镜像不启用 USB/ADB（其 `usb.c` 为 fastboot 协议且带 kernel 时不调用）。详见 `EVIDENCE_LEDGER.md` H-154。

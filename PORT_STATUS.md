@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-19（A-22：提供 `OpenDuet.fd` + 统一载荷真机 `fastboot boot` 首次进入 Darwin `#` Shell；A-21 启动链工程整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
+最后更新：2026-12-19（A-23：补回统一载荷 `usb-driver` 配方，恢复提供 UEFI 的 USB 枚举/ADB（真机 `UEFI000001`）；A-22：统一载荷首次进 Darwin `#` Shell；A-21：启动链工程整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
 
 ---
 
@@ -265,3 +265,12 @@
 - **结果**：`fastboot boot` → `Sending … OKAY [ 2.068s]` / `Booting OKAY [ 0.157s]`；用户 21:14 实拍显示 `OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026` → `board haotian (Xiaomi 15 Pro)` / `processors 8` / `memory 7935 MB` / `machine arm64` → `hw.board.name: haotian`、`hw.ncpu: 8` → `PID 1 launchd`、`kernel_task` → `OC: Handing over to the shell`，`#` 提示符与 `thermal 33.0/32.6 °C`、`buttons 1256 reads 0 failed`、`scmi-gov dom0=0/15 dom1=0/13` 可见。
 - **证据**：照片 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`（sha256 `8a4dd322…`）；`EVIDENCE_LEDGER.md` H-153.1–H-153.4；`work/realdevice/{build_ram_boot.py,boot-xnuuefi-unified.img,fastboot_boot.txt}`。
 - **边界**：仅一次 RAM 启动；`UEFI000001` ADB 未出现（统一载荷直接跳 XNU，符合预期）；未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙功能；未改稳定 `OpenDuet.bin` 打包路径。重启回 Android 后无持久改动。
+
+
+## 2026-12-19 H-154 / A-23：补回 `usb-driver` 配方，恢复 USB 枚举与 ADB（真机）
+
+- **用户反馈**：`no USB driver for this phone`、USB 枚举/ADB 丢失。**根因**：提供 OpenDuet 的 SM8750 USB 驱动代码仍在 `OpenDuet.fd`，但 232 B 的 `usb-driver` 机型配方由 XNUP 载荷条目传入；A-21 统一载荷打包漏了该条目（`usb_find(NULL,0)`）。主仓 XNULoader 在带 `kernel` 载荷时不调用 USB，且其 USB 服务为 fastboot 协议不含 ADB；ADB 在提供的 xnu-uefi loader 中。**不是手机驱动被改动或删除。**
+- **修复（已入库）**：`scripts/pack_boot_payload.py` 从 `uefi/logs/install_run/EFI/OC/config.plist` 的 `UEFI > Usb` 经提供 `OcUsbLib.entry()` 生成 232 B 配方（sha256 `667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5`，与 `uefi/logs/real_dtb_recipe.txt` 一致）写入 `haotian-unified.xnup` 的 `usb-driver` 条目并在 `verify` 强校验；`test-boot-interface.py` 增加对应断言（源码 `181/181`、重打严格 `222/222` PASS）。
+- **真机验证（21:29，仅 `fastboot boot` RAM，未刷写）**：`work/realdevice/boot-xnuuefi-adb.img`（100,663,296 B，sha256 `7b676005945912a72c617e49ded9c22ddc4bb6464ff47ea68791aa177e4c4c61`；提供 `OpenDuet.fd 856f10dd…` + 提供的 ADB loader `cccfe6fa…`（257,536 B）+ `usb-driver 667461ae…`）→ `adb devices -l` 枚举 **`UEFI000001 device`**；`adb shell info` 正常；`adb shell log` 60 行含完整 SM8750 USB 上电（GCC/TCSRCC/M31 PHY/5 个 RPMh LDO/SPMI repeater `already enabled and OK 0x8080`/DWC3 wrapper/`USB: on the bus. DSTS 0x820001`/`adb: a computer, version 1000001`）。
+- **附加**：经 ADB 推送统一 XNUP + `adb shell start`：默认 `bootcpu=7` 因 haotian Aff2 大核（0x10100）在提供 loader v0.8.0 中无探测报 `PSCI error 6`；`start bootcpu=0` 后内核运行但 nested panic，未继续；直接启动 Darwin 仍用 `boot-xnuuefi-unified.img`（H-153）。结束时已 `adb shell reboot` 回 Android（`c6968f99`）。
+- **证据**：`EVIDENCE_LEDGER.md` H-154.1–H-154.5 / A-23.1–A-23.2；`work/realdevice/{build_adb_boot.py,boot-xnuuefi-adb.img,adb/,adb_boot2_fastboot.txt}`（原始日志含设备标识，不入库）。

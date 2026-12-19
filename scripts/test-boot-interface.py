@@ -411,6 +411,8 @@ def check_uefi_interface(root: pathlib.Path, gates: Gates) -> None:
                 "provided OpenDuet reads XNUP payload entries")
     gates.contains(provided_c, "PAYLOAD_MAGIC", "provided OpenDuet XNUP magic")
     gates.contains(provided_c, '"loader.efi"', "provided OpenDuet extracts loader.efi from the payload")
+    gates.contains(provided_c, '"usb-driver"', "provided OpenDuet reads the usb-driver recipe from the payload")
+    gates.contains(provided_c, "usb_find(usb, usb_size)", "provided OpenDuet installs the SM8750 USB driver recipe")
     gates.contains(provided_c, "0xaa64", "provided OpenDuet PE loader requires AArch64")
     gates.contains(provided_c, "0x20b", "provided OpenDuet PE loader requires PE32+")
     gates.contains(provided_c, "load_options", "provided OpenDuet sets LoadOptions (UTF-16 cmdline)")
@@ -498,6 +500,12 @@ def check_payload_format(root: pathlib.Path, gates: Gates) -> None:
     for rel, label in adapters:
         gates.check((root / rel).is_file(), f"{label} {rel} present")
     gates.contains(root / "uefi/build.sh", "OcDuetLib.build", "UEFI adapter invokes upstream OcDuetLib.build (no rewrite)")
+    gates.contains(root / "scripts/pack_boot_payload.py", '("usb-driver", usb_recipe)',
+                   "pack_boot_payload adds the usb-driver recipe to the unified XNUP")
+    gates.contains(root / "scripts/pack_boot_payload.py", "OcUsbLib.entry",
+                   "pack_boot_payload derives usb-driver via the provided OcUsbLib")
+    gates.contains(root / "scripts/pack_boot_payload.py", "667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5",
+                   "pack_boot_payload pins the haotian SM8750 usb-driver recipe sha256")
     gates.contains(root / "uefi/build.sh", "ARMd", "UEFI adapter validates ARMd header")
     gates.contains(root / "uefi/build.sh", "ODCF", "UEFI adapter validates ODCF config block")
     for lit in ("SM8750", "SPMI", "RPMh", "loader.efi"):
@@ -634,7 +642,12 @@ def check_artifacts(root: pathlib.Path, art: pathlib.Path, gates: Gates, strict:
         try:
             entries = parse_xnup(xnup.read_bytes())
             names = dict(entries)
-            gates.check({"loader.efi", "kernel", "ramdisk"} <= set(names), "haotian-unified.xnup has loader.efi/kernel/ramdisk")
+            gates.check({"loader.efi", "kernel", "ramdisk", "usb-driver"} <= set(names),
+                        "haotian-unified.xnup has loader.efi/kernel/ramdisk/usb-driver")
+            if "usb-driver" in names:
+                gates.check(len(names["usb-driver"]) == 232 and sha256_bytes(names["usb-driver"]) ==
+                            "667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5",
+                            "haotian-unified.xnup usb-driver is the haotian SM8750 recipe (232 B, sha256 667461ae...)")
             if present["loader.efi"] and "loader.efi" in names:
                 gates.check(sha256_bytes(names["loader.efi"]) == sha256_file(art / "loader.efi"),
                             "haotian-unified.xnup loader.efi matches artifact loader.efi")

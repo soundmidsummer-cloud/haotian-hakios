@@ -262,3 +262,23 @@ pathlib.Path('work/realdevice/boot-xnuuefi-unified.img').write_bytes(img)
 - 证据与边界见 `EVIDENCE_LEDGER.md` H-153、`PORT_STATUS.md` A-22、`docs/BOOT_CHAIN_INTERFACE.md` §6。**仅 RAM 启动，不是刷机**；
   未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙功能；`pack-darwin26-boot.sh`/`boot-now.sh` 的稳定 `OpenDuet.bin` 打包路径未改。
 
+
+## 2026-12-19 H-154 / A-23：`usb-driver` 配方（USB 枚举 + ADB 恢复）
+
+提供的 OpenDuet 的 SM8750 USB 驱动代码在 `OpenDuet.fd` 内，但 232 B 的机型配方必须作为 XNUP 载荷条目 `usb-driver` 随镜像传入
+（`OcUsbLib.entry()`；缺失时屏幕显示 `no USB driver for this phone`）。`scripts/pack_boot_payload.py` 现已从
+`uefi/logs/install_run/EFI/OC/config.plist` 的 `UEFI > Usb` 生成并写入该条目（sha256 `667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5`，
+与 `uefi/logs/real_dtb_recipe.txt` 逐字节一致）；`scripts/test-boot-interface.py` 断言其存在与哈希。**统一载荷 `haotian-unified.xnup` 现在为
+`loader.efi + kernel + ramdisk + usb-driver (+ cmdline)`**。
+
+真机验证（仅 RAM `fastboot boot`，未 flash）：`work/realdevice/boot-xnuuefi-adb.img`（提供 `OpenDuet.fd 856f10dd…` +
+提供的 xnu-uefi loader `cccfe6fa…`（由 `uefi/repo/arch/arm64/boot/build.sh` 在临时副本构建：加入 haotian 设备包、
+`LOADER_CFLAGS='-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'`）+ `usb-driver 667461ae…`）
+→ `adb devices -l` = `UEFI000001 device`，`adb shell info`/`log` 正常（SM8750 GCC/TCSRCC/M31/RPMh 5 LDO/SPMI/DWC3/`adb: a computer`）。
+镜像 sha256 `7b676005945912a72c617e49ded9c22ddc4bb6464ff47ea68791aa177e4c4c61`（100,663,296 B）。
+
+边界：主仓 XNULoader 的自动启动镜像（`work/realdevice/boot-xnuuefi-unified.img`）仍不启用 USB（其 `usb.c` 只在无载荷或
+载荷带 `usb` 条目时启动，且为 fastboot 协议、无 ADB）；ADB/USB 枚举使用提供 UEFI 自带的 loader（ADB 模式，无 kernel 条目）。
+提供的 loader `adb shell start` 默认 `bootcpu=7` 在 haotian Aff2 大核上报 `PSCI error 6`，`start bootcpu=0` 后内核 nested panic（未继续），
+因此经 ADB 运行 Darwin 尚未打通，自动启动继续用主仓 XNULoader 镜像。详见 `EVIDENCE_LEDGER.md` H-154。
+

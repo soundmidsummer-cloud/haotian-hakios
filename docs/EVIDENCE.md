@@ -2914,3 +2914,41 @@ thermal: hottest sensor 32.6 C
 
 结论：提供 UEFI → 主仓 XNULoader → XNU 12377 arm64e → OpenLaunchd 在真机首次端到端成立（RAM 启动）；
 边界：未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙，未刷写/未改分区，重启回 Android。
+
+---
+
+## H-154 / A-23：补回 `usb-driver` 配方，恢复提供 UEFI 的 USB 枚举与 ADB（2026-12-19，真机 RAM）
+
+> 仅 `fastboot boot`，未 flash/erase/写分区；设备 `c6968f99`。详细见 `EVIDENCE_LEDGER.md` H-154、A-23。
+
+- **现象**：21:24 引导首版 `boot-xnuuefi-adb.img`（统一载荷缺 `usb-driver` 条目）屏幕显示 `no USB driver for this phone`、`adb devices` 空。
+- **根因**：提供 OpenDuet 的 SM8750 USB 驱动代码在 `OpenDuet.fd` 内，但 232 B 机型配方必须作为载荷条目 `usb-driver` 传入
+  （`OpenDuet.c payload_entry(payload,"usb-driver")` → `usb_find`；`OcUsbLib.ENTRY='usb-driver'`）。A-21 统一载荷打包遗漏该条目。
+- **修复**：`scripts/pack_boot_payload.py` 新增由 `OcUsbLib.entry(config.plist UEFI>Usb)` 生成的 232 B 配方
+  （sha256 `667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5`，与 `uefi/logs/real_dtb_recipe.txt` 一致）写入
+  `haotian-unified.xnup` 的 `usb-driver` 条目；`test-boot-interface.py` 断言其存在/哈希。
+- **真机验证（21:29）**：`work/realdevice/boot-xnuuefi-adb.img`（100,663,296 B，sha256
+  `7b676005945912a72c617e49ded9c22ddc4bb6464ff47ea68791aa177e4c4c61`；提供 `OpenDuet.fd 856f10dd…` + 提供 loader
+  `cccfe6fa…` 257,536 B + `usb-driver 667461ae…`）`fastboot boot` →
+
+```
+Sending 'boot.img' (98304 KB)                      OKAY [  2.069s]
+Booting                                            OKAY [  0.157s]
+```
+
+  `adb devices -l`：`UEFI000001             device product:UEFI model:UEFI device:UEFI transport_id:5`
+
+  `adb -s UEFI000001 shell info`：`OpenDuet (Darwin OpenCore), a UEFI with no kernel in its image` / `processor  MIDR 514f0014, EL1` /
+  `screen     1440 x 3200 at fc800000, 5760 bytes a line`。
+
+  `adb -s UEFI000001 shell log`（60 行，节选）：`USB: an SM8750 DWC3 controller at 0x000000000a600000` →
+  `SM8750 USB: GCC 0x0000000000100000` / `TCSRCC 0x000000000f204008` / `M31 eUSB2 PHY 0x00000000088e3000` / `DWC3 0x000000000a600000` →
+  `powering the USB LDOs over RPMh, drv 0x0000000016520000` + 5×`RPMh LDO on` → `SPMI repeater PPID, APID 0x000007fd0000028b` →
+  `eUSB2 repeater already enabled and OK … EN_CTL1|STATUS 0x0000000000008080` → `DWC3 wrapper on UTMI PIPE clock, session forced valid 0xa6f8800` →
+  `USB: on the bus. DSTS 0x0000000000820001` → `USB: a computer has chosen it, bytes a packet 0x0000000000000200` →
+  `adb: a computer, version 1000001`。
+
+- **附加（未作为验收）**：`adb push haotian-unified.xnup /ram/` 成功（Windows 需 `MSYS_NO_PATHCONV=1`）；`adb shell start`
+  默认 `bootcpu=7` 在 haotian Aff2 大核（MPIDR 0x10100）上报 `PSCI error 6`（提供 loader v0.8.0 无 Aff2 探测）；`start bootcpu=0`
+  内核运行但出现 `Panicked thread … Nested panic detected`，未继续。自动启动 Darwin 仍用 `boot-xnuuefi-unified.img`（H-153）。
+  随后 `adb -s UEFI000001 shell reboot` 正常回 Android（`c6968f99`）。
