@@ -324,10 +324,10 @@ index 4e790db..73af7c7 100644
  		}
 diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
 new file mode 100644
-index 0000000..73afefd
+index 0000000..5871ae5
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750.c
-@@ -0,0 +1,1285 @@
+@@ -0,0 +1,1296 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) Wi-Fi: Qualcomm WCN7861 / Peach v2 (FastConnect 7900, PCI 17cb:110e)
 + * on PCIe Root Complex 0 (pcie@1c00000) + QMP PHY (0x1c06000) + Linux v7.0.14 ath12k/MHI/QMI (ath12k.o).
@@ -763,9 +763,12 @@ index 0000000..73afefd
 +	}
 +}
 +
++static bool w_link_ok;
++
 +static void
 +w_link_up(void)
 +{
++	w_link_ok = false;
 +	w_rails();
 +	w_sleep_clock();
 +
@@ -815,6 +818,10 @@ index 0000000..73afefd
 +		w_look("GDSCs failed");
 +		return;
 +	}
++	/* Release BCR reset (held by haotian_wifi_cycle across WLAN_EN cut) before checking branch halts */
++	w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) & ~1u);
++	w_wr(w_gcc + GCC_PCIE0_PHY_BCR, w_rd(w_gcc + GCC_PCIE0_PHY_BCR) & ~1u);
++	sleep_us(1000);
 +	/* Clocks: aux 19.2 MHz, rchng 100 MHz, pipe mux TCXO during PHY init, branch votes */
 +	w_wr(w_gcc + GCC_AUX_RCG + 4, 0);
 +	w_wr(w_gcc + GCC_AUX_RCG, w_rd(w_gcc + GCC_AUX_RCG) | 1u);
@@ -975,6 +982,7 @@ index 0000000..73afefd
 +		    w_rd(w_mhi + bhi), w_rd(w_mhi + bhi + 4), w_rd(w_mhi + bhi + 0x28u),
 +		    w_rd(w_mhi + bhi + 0x2cu), w_rd(w_mhi + bhi + 0x30u));
 +	}
++	w_link_ok = true;
 +}
 +
 +/* ---- Apps SMMU bypass for streams 0x1400 & 0x1401 (shares last CB cleanly with audio) ---- */
@@ -1449,7 +1457,10 @@ index 0000000..73afefd
 +	}
 +	say("power-cycling WCN7861 (PCIe0 BCR held, WLAN_EN cycle) and retraining link\n");
 +	w_link_up();
-+	if (w_mhi == 0 || w_conf == 0) return;
++	if (!w_link_ok || w_mhi == 0 || w_conf == 0) {
++		say("cycle FAILED: PCIe0 link did not come back\n");
++		return;
++	}
 +	if (w_cfg_read((int)0x80000008u, 2, &ctl) == 0) {
 +		(void)w_cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
 +	}
