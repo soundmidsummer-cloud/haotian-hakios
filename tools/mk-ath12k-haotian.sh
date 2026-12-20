@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# Build arm64e ath12k.o for Xiaomi 15 Pro (haotian / SM8750 / WCN7861 Peach v2 17cb:110e)
+# from pinned Linux v7.0.14 (ath12k BSD-3-Clause-Clear + MHI host + QMI) and pinned
+# UniXNU/Ath12kWifi runtime. Links cleanly into XNU 12377 via HAKIOS_OBJECTS.
+#
+# Usage: tools/mk-ath12k-haotian.sh [--build-dir DIR] [--out FILE] [--arch arm64e|arm64]
+set -euo pipefail
+
+LINUX=v7.0.14
+ATH12KWIFI=f6bf561f92cc42761bdd417fce1d53fe1db9477c
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+B="$ROOT/work/ath12k-build"
+OUT=""
+ARCH="arm64e"
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--build-dir) B="$2"; shift 2 ;;
+		--out) OUT="$2"; shift 2 ;;
+		--arch) ARCH="$2"; shift 2 ;;
+		*) echo "Unknown arg: $1" >&2; exit 2 ;;
+	esac
+done
+
+mkdir -p "$B"
+B=$(cd "$B" && pwd)
+[ -n "$OUT" ] || OUT="$B/out/ath12k.o"
+mkdir -p "$(dirname "$OUT")"
+cd "$B"
+
+# --- Fetch pinned sources ---
+if [ ! -f deps/linux/drivers/net/wireless/ath/ath12k/core.c ]; then
+	rm -rf deps/linux
+	mkdir -p deps
+	git clone -q --depth 1 --branch "$LINUX" --filter=blob:none --sparse \
+		https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git deps/linux
+	git -C deps/linux sparse-checkout set --no-cone /drivers/net/wireless/ath/ /drivers/bus/mhi/ /include/ \
+		/drivers/soc/qcom/qmi_interface.c /drivers/soc/qcom/qmi_encdec.c
+fi
+if [ "$(git -C ath12kwifi rev-parse HEAD 2>/dev/null || true)" != "$ATH12KWIFI" ]; then
+	rm -rf ath12kwifi
+	git clone -q https://github.com/UniXNU/Ath12kWifi.git ath12kwifi
+	git -C ath12kwifi checkout -q "$ATH12KWIFI"
+fi
+
+L="$B/deps/linux"
+A="$L/drivers/net/wireless/ath/ath12k"
+W="$B/ath12kwifi"
+
+rm -rf gen
+mkdir -p gen/pinned/linux/soc/qcom gen/pinned/net gen/pinned/uapi/linux gen/ath12k-src/wifi7 gen/mhi-src gen/src gen/shim/src
+for h in linux/mhi.h linux/ieee80211.h linux/soc/qcom/qmi.h net/cfg80211.h net/regulatory.h net/codel.h \
+	net/ieee80211_radiotap.h; do
+	ln -s "$L/include/$h" "gen/pinned/$h"
+done
+for f in "$L"/include/linux/ieee80211-*.h; do ln -s "$f" gen/pinned/linux/; done
+ln -s "$L/include/uapi/linux/nl80211.h" gen/pinned/linux/nl80211.h
+ln -s "$L/include/uapi/linux/rfkill.h" gen/pinned/linux/rfkill.h
+ln -s "$L/include/uapi/linux/rfkill.h" gen/pinned/uapi/linux/rfkill.h
+ln -s "$L/include/net/mac80211.h" gen/pinned/net/mac80211.real.h
+for f in "$A"/*.c "$A"/*.h; do ln -s "$f" gen/ath12k-src/; done
+for f in "$A"/wifi7/*.c "$A"/wifi7/*.h; do ln -s "$f" gen/ath12k-src/wifi7/; done
+rm gen/ath12k-src/trace.h
+{
+	echo '#ifndef LX_ATH12K_TRACE_H'
+	echo '#define LX_ATH12K_TRACE_H'
+	grep -ohE "trace_ath12k_[a-z_0-9]+" "$A"/*.c "$A"/*.h "$A"/wifi7/*.c | sort -u | sed 's/.*/#define &(...) ((void)0)/'
+	echo '#endif'
+} > gen/ath12k-src/trace.h
+H="$L/drivers/bus/mhi/host"
+for f in "$H"/*.c "$H/internal.h"; do ln -s "$f" gen/mhi-src/; done
+cp "$W/shim/mhi/trace.h" gen/mhi-src/trace.h
+ln -s "$L/drivers/bus/mhi/common.h" gen/common.h
+
+edit() {
+	local f="gen/$1"
+	local src
+	src=$(readlink "$f" || true)
+	[ -n "$src" ] && { rm "$f"; cp "$src" "$f"; }
+	python3 -I -c "$2" "$f"
+}
+PY_HEAD='import sys
+p = sys.argv[1]; s = open(p).read()
+def sub(old, new, n=1):
+    global s
+    assert s.count(old) == n, "%s: mark not found %d times: %r" % (p, n, old[:60])
+    s = s.replace(old, new)
+'
+PY_TAIL='
+open(p, "w").write(s)'
+
+# 1. Smaller RX rings for lowdma window
+edit ath12k-src/dp.h "$PY_HEAD
+sub('#define DP_RXDMA_BUF_RING_SIZE\t\t4096', '#define DP_RXDMA_BUF_RING_SIZE\t\t512')
+sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\t\t128')$PY_TAIL"
+
+# 2. WMI cmd send wait_event_timeout_once + dump unknown events
+edit ath12k-src/wmi.c "$PY_HEAD
+i = s.index('int ath12k_wmi_cmd_send('); j = s.index('\n}\n', i)
+assert s[i:j].count('wait_event_timeout(') == 1
+s = s[:i] + s[i:j].replace('wait_event_timeout(', 'wait_event_timeout_once(') + s[j:]
+sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
+    '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
+    '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')$PY_TAIL"
+
+# 3. hw.c: Peach v2 (driven as QCC2072) uses external PMIC 32 kHz sleep clock & AUX_UC feature bit only
+edit ath12k-src/wifi7/hw.c "$PY_HEAD
+sub('\t\t.rfkill_pin = 48,', '\t\t.rfkill_pin = 0,')
+i = s.index('.name = \"qcc2072 hw1.0\"')
+j = s.index('.internal_sleep_clock = true,', i)
+s = s[:j] + '.internal_sleep_clock = false,\t/* peach: haotian runs PMK8550 32 kHz sleep clock */' + s[j + len('.internal_sleep_clock = true,'):]
+old = ('.qmi_cnss_feature_bitmap = BIT(CNSS_QDSS_CFG_MISS_V01) |\n\t\t\t\t\t   BIT(CNSS_PCIE_PERST_NO_PULL_V01) |\n'
+       '\t\t\t\t\t   BIT(CNSS_AUX_UC_SUPPORT_V01),')
+j = s.index(old, i)
+s = s[:j] + '.qmi_cnss_feature_bitmap = BIT(CNSS_AUX_UC_SUPPORT_V01),\t/* as cnss2 for peach */' + s[j + len(old):]$PY_TAIL"
+
+# 4. qmi.c / qmi.h: MLO cap always sent, AUX non-fatal, QDSS, OL CPR, CBC, configurable feature/nm_modem/nocbc
+edit ath12k-src/qmi.c "$PY_HEAD
+sub('\tif (!ag->mlo_capable) {\n\t\tath12k_dbg(ab, ATH12K_DBG_QMI,\n\t\t\t   \"MLO is disabled hence skip QMI MLO cap\");\n\t\treturn 0;\n\t}\n\n', '')
+sub('\t\t\tath12k_warn(ab, \"qmi failed to send aux_uc info req: %d\\\\n\", ret);\n\t\t\treturn ret;\n',
+    '\t\t\tath12k_warn(ab, \"qmi failed to send aux_uc info req: %d (continuing)\\\\n\", ret);\n\t\t\tret = 0;\n')
+sub('\tif (ab->hw_params->internal_sleep_clock) {\n\t\treq.nm_modem_valid = 1;\n',
+    '\tif (ab->hw_params->internal_sleep_clock || ({ extern int haotian_wifi_nm_modem(void); haotian_wifi_nm_modem(); })) {\n\t\treq.nm_modem_valid = 1;\n')
+sub('\t\treq.feature_list = ab->hw_params->qmi_cnss_feature_bitmap;\n',
+    '\t\treq.feature_list = ({ extern uint64_t haotian_wifi_features(uint64_t); haotian_wifi_features(ab->hw_params->qmi_cnss_feature_bitmap); });\n')$PY_TAIL"
+
+for f in qmi.h qmi.c; do
+	src=$(readlink "gen/ath12k-src/$f" || true)
+	[ -n "$src" ] && { rm "gen/ath12k-src/$f"; cp "$src" "gen/ath12k-src/$f"; }
+done
+python3 -I "$ROOT/tools/ath12k-qdss.py" gen/ath12k-src/qmi.c
+python3 -I "$ROOT/tools/ath12k-olcpr.py" gen/ath12k-src/qmi.h gen/ath12k-src/qmi.c
+python3 -I "$ROOT/tools/ath12k-cbc.py" gen/ath12k-src/qmi.c
+
+edit ath12k-src/qmi.c "$PY_HEAD
+sub('if (!nw_cbc_tried && !ab->qmi.cal_done && nw_cbc(ab))',
+    'if (!nw_cbc_tried && !ab->qmi.cal_done && !({ extern int haotian_wifi_no_cbc(void); haotian_wifi_no_cbc(); }) && nw_cbc(ab))')$PY_TAIL"
+
+# 5. mac.c: always use board en0 MAC, scan link guard, settle/nonss/noidleps/sar/passive/vcmode/coex hooks
+edit ath12k-src/mac.c "$PY_HEAD
+old = '\t\t\tar->mac_addr[4] += ar->pdev_idx;\n\t\t}\n'
+sub(old, old + '\t\t{\n\t\t\tnw_board_mac(ar->mac_addr);\n\t\t\tar->mac_addr[4] += ar->pdev_idx;\n\t\t}\n')
+sub('#include \"mac.h\"\n', '#include \"mac.h\"\nvoid nw_board_mac(u8 *a);\n')
+old = '\tscan_links_map = ~ahvif->links_map & ATH12K_SCAN_LINKS_MASK;\n'
+sub(old, '\tif (!ahvif->links_map)\n\t\treturn 0;\n' + old)
+old = '\tath12k_dbg(ab, ATH12K_DBG_MAC, \"vdev %pM created, vdev_id %d\\\\n\",\n\t\t   vif->addr, arvif->vdev_id);\n'
+sub(old, old + '\t{ extern void haotian_wifi_settle(void); haotian_wifi_settle(); }\n'
+    '\t{ extern int haotian_wifi_coex(void); extern int ath12k_wmi_coex_config(struct ath12k *, u32, u32, const u32 *);\n'
+    '\t  static const u32 coex[7][7] = { { 12, 0x0a0a }, { 19, (u32)-80 }, { 24, 0 }, { 25, 25 }, { 26, (u32)-65 },\n'
+    '\t\t{ 27, (u32)-25, (u32)-21, (u32)-20, (u32)-16, (u32)-15, (u32)-11 }, { 42, 1 } };\n'
+    '\t  if (haotian_wifi_coex())\n'
+    '\t\tfor (int i = 0; i < 7; i++)\n'
+    '\t\t\tif (ath12k_wmi_coex_config(ar, arvif->vdev_id, coex[i][0], &coex[i][1]))\n'
+    '\t\t\t\tath12k_warn(ab, \"coex config %u not sent\\\\n\", coex[i][0]); }\n')
+old = '\tnss = hweight32(ar->cfg_tx_chainmask) ? : 1;\n\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t    WMI_VDEV_PARAM_NSS, nss);\n'
+sub(old, '\tnss = hweight32(ar->cfg_tx_chainmask) ? : 1;\n\t{ extern int haotian_wifi_skip_nss(void); if (haotian_wifi_skip_nss()) goto nss_done_16; }\n\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t    WMI_VDEV_PARAM_NSS, nss);\n')
+sub('\t\t\t    arvif->vdev_id, ar->cfg_tx_chainmask, nss, ret);\n\t\tgoto err_vdev_del;\n\t}\n',
+    '\t\t\t    arvif->vdev_id, ar->cfg_tx_chainmask, nss, ret);\n\t\tgoto err_vdev_del;\n\t}\nnss_done_16:\t;\n')
+sub('\t/* allow device to enter IMPS */\n\tif (ab->hw_params->idle_ps) {\n',
+    '\t/* allow device to enter IMPS */\n\tif (ab->hw_params->idle_ps && ({ extern int haotian_wifi_idle_ps(void); haotian_wifi_idle_ps(); })) {\n')
+sub('\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[ar->pdev_idx]);\n',
+    '\t{ extern int haotian_wifi_sar(void); int sar = haotian_wifi_sar();\n'
+    '\t  if (sar > 0) {\n'
+    '\t\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT2G, (1u << 8) | (u32)sar, pdev->pdev_id);\n'
+    '\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (1u << 8) | (u32)sar, pdev->pdev_id);\n'
+    '\t\tar->txpower_limit_2g = ar->txpower_limit_5g = (1u << 8) | (u32)sar;\n'
+    '\t  } }\n'
+    '\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[ar->pdev_idx]);\n')
+sub('\tif (req->n_ssids) {\n\t\targ->num_ssids = req->n_ssids;\n',
+    '\tif (req->n_ssids && !({ extern int haotian_wifi_passive(void); haotian_wifi_passive(); })) {\n\t\targ->num_ssids = req->n_ssids;\n')
+sub('\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n',
+    '\t{ extern uint32_t haotian_wifi_vcmode(void); uint32_t vc = haotian_wifi_vcmode();\n'
+    '\t  if (vc != 0 && ath12k_wmi_pdev_set_param(ar, 0x9a, vc, pdev->pdev_id) != 0) ath12k_warn(ab, \"vc mode %u refused\\\\n\", vc); }\n'
+    '\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n')$PY_TAIL"
+
+# 6. wmi.c: coex config command
+edit ath12k-src/wmi.c "$PY_HEAD
+sub('int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n',
+    'int ath12k_wmi_coex_config(struct ath12k *ar, u32 vdev_id, u32 type, const u32 *args)\n'
+    '{\n'
+    '\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n'
+    '\tstruct sk_buff *skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, 9 * sizeof(__le32));\n'
+    '\t__le32 *cmd;\n\tint ret;\n\n'
+    '\tif (!skb) return -ENOMEM;\n'
+    '\tcmd = (__le32 *)skb->data;\n'
+    '\tcmd[0] = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_COEX_CONFIG_CMD, 9 * sizeof(__le32));\n'
+    '\tcmd[1] = cpu_to_le32(vdev_id);\n'
+    '\tcmd[2] = cpu_to_le32(type);\n'
+    '\tfor (int i = 0; i < 6; i++) cmd[3 + i] = cpu_to_le32(args[i]);\n'
+    '\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_COEX_CONFIG_CMDID);\n'
+    '\tif (ret) dev_kfree_skb(skb);\n'
+    '\treturn ret;\n}\n\n'
+    'int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n')$PY_TAIL"
+
+# 7. RX reorder queue descriptors in DMA memory & RX refill fix
+edit ath12k-src/wifi7/dp_rx.c "$PY_HEAD
+sub('vaddr = kzalloc(hw_desc_sz + HAL_LINK_DESC_ALIGN - 1, GFP_ATOMIC);', 'vaddr = lx_dma_zalloc(hw_desc_sz + HAL_LINK_DESC_ALIGN - 1);')
+old = ('\tif (!total_msdu_reaped)\n\t\tgoto exit;\n\n\tfor (device_id = 0; device_id < ATH12K_MAX_DEVICES; device_id++) {\n'
+       '\t\tif (!num_buffs_reaped[device_id])\n\t\t\tcontinue;\n\n\t\tpartner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);\n'
+       '\t\trx_ring = &partner_dp->rx_refill_buf_ring;\n\n\t\tath12k_dp_rx_bufs_replenish(partner_dp,')
+sub(old, old.replace('\tif (!total_msdu_reaped)\n\t\tgoto exit;\n\n', ''))
+sub('exit:\n\treturn total_msdu_reaped;', '\treturn total_msdu_reaped;')$PY_TAIL"
+edit ath12k-src/dp_rx.c "$PY_HEAD
+sub('\t\tkfree(tid_qbuf->vaddr);', '\t\tlx_dma_kfree(tid_qbuf->vaddr);')$PY_TAIL"
+
+# 8. HTT stats + MHI pre-load + MHI pm flush_work & post-cycle reset skip
+edit ath12k-src/dp_htt.c "$PY_HEAD
+sub('\t\tath12k_debugfs_htt_ext_stats_handler(ab, skb);',
+    '\t\t{ extern void nw_htt_ext_stats(struct ath12k_base *, struct sk_buff *); nw_htt_ext_stats(ab, skb); }')$PY_TAIL"
+edit mhi-src/boot.c "$PY_HEAD
+old = '\tret = request_firmware(&firmware, fw_name, dev);'
+sub(old, '\t{ extern void nw_mhi_pre_load(struct mhi_controller *); nw_mhi_pre_load(mhi_cntrl); }\n' + old)$PY_TAIL"
+edit mhi-src/pm.c "$PY_HEAD
+sub('\t/* Wait for shutdown to complete */\n\tflush_work(&mhi_cntrl->st_worker);\n',
+    '\tif (cancel_work_sync(&mhi_cntrl->st_worker))\n\t\tmhi_cntrl->st_worker.func(&mhi_cntrl->st_worker);\n')
+sub('\t/* Trigger MHI RESET so that the device will not access host memory */\n\tif (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state)) {\n\t\t/* Skip MHI RESET if in RDDM state */\n',
+    '\t/* Trigger MHI RESET so that the device will not access host memory */\n\tif (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state) && !({ extern int haotian_wifi_just_cycled(void); haotian_wifi_just_cycled(); })) {\n\t\t/* Skip MHI RESET if in RDDM state */\n')$PY_TAIL"
+
+# 9. Peach v2 (17cb:110e) as QCC2072 UMAC + WCN7850 GCC (0x1e40304) + board data lookup + hwmode + HTC credits
+edit ath12k-src/wifi7/pci.c "$PY_HEAD
+sub('#define QCC2072_DEVICE_ID\t\t0x1112\n', '#define QCC2072_DEVICE_ID\t\t0x1112\n#define PEACH_DEVICE_ID\t\t\t0x110e\n')
+sub('\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n', '\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n\t{ PCI_VDEVICE(QCOM, PEACH_DEVICE_ID) },\n')
+sub('\tcase QCC2072_DEVICE_ID:\n\t\tab->id.bdf_search', '\tcase QCC2072_DEVICE_ID:\n\tcase PEACH_DEVICE_ID:\n\t\tab->id.bdf_search')$PY_TAIL"
+edit ath12k-src/wifi7/hal_qcc2072.c "$PY_HEAD
+sub('.gcc_gcc_pcie_hot_rst = 0x1e65304,', '.gcc_gcc_pcie_hot_rst = 0x1e40304,\t/* peach GCC at 0x1e40000 */')$PY_TAIL"
+edit ath12k-src/core.c "$PY_HEAD
+old = '\tbd_api = 1;\n\tret = ath12k_core_fetch_board_data_api_1(ab, bd, ATH12K_DEFAULT_BOARD_FILE);\n'
+sub(old, '\tbd_api = 1;\n\t{\n\t\tchar peach[24];\n\t\tu32 id = ab->qmi.target.board_id;\n\n'
+    '\t\tif (id < 0xff)\n\t\t\tsnprintf(peach, sizeof(peach), \"bdwlan.e%02x\", id);\n'
+    '\t\telse if (id == 0xff)\n\t\t\tsnprintf(peach, sizeof(peach), \"bdwlan.elf\");\n'
+    '\t\telse\n\t\t\tsnprintf(peach, sizeof(peach), \"bdwlan%02x.e%02x\", (id >> 8) & 0xff, id & 0xff);\n'
+    '\t\tath12k_info(ab, \"board data: board id 0x%x, %s\\\\n\", id, peach);\n'
+    '\t\tif (!ath12k_core_fetch_board_data_api_1(ab, bd, peach) ||\n'
+    '\t\t    !ath12k_core_fetch_board_data_api_1(ab, bd, \"bdwlan.elf\"))\n\t\t\tgoto success;\n\t}\n'
+    + old.replace('\tbd_api = 1;\n', ''))
+sub('\t\tret = ath12k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);\n',
+    '\t\t{ extern int haotian_wifi_hw_mode(void); int m = haotian_wifi_hw_mode();\n'
+    '\t\tret = m < 0 ? 0 : ath12k_wmi_set_hw_mode(ab, (enum wmi_host_hw_mode_config_type)m); }\n')$PY_TAIL"
+edit ath12k-src/htc.c "$PY_HEAD
+sub('\thtc->total_transmit_credits = credit_count;\n',
+    '\thtc->total_transmit_credits = ({ extern uint32_t haotian_wifi_credits(uint32_t); haotian_wifi_credits(credit_count); });\n')$PY_TAIL"
+
+# 10. Ath12kWifi runtime recovery, QRTR logging, dispatcher trace/quiet
+cp "$W/src/nw_wifi.c" "$W/src/nw_mac80211.c" "$W/src/nw_sta.c" "$W/src/nw_qrtr.c" gen/src/
+cp "$W/shim/src/lx_rt.c" gen/shim/src/lx_rt.c
+
+edit src/nw_wifi.c "$PY_HEAD
+sub('static void wmi_stuck(void) {\n',
+    '#define NW_RESTARTS_MOST 6\nstatic int g_restarts;\n'
+    'void haotian_wifi_cycle(void);\n'
+    'void nw_wifi_restarted(void) { g_wmi_stuck = 0; }\n'
+    'static void wmi_stuck(void) {\n')
+sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
+    '  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n'
+    '  { extern int haotian_wifi_sol_crash(void); if (haotian_wifi_sol_crash()) { g_wmi_stuck = 3; return; } }\n')
+sub('  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n',
+    '  if (g_restarts < NW_RESTARTS_MOST) {\n'
+    '    g_restarts++; g_wmi_stuck = 3;\n'
+    '    haotian_wifi_cycle();\n'
+    '    lx_log(3, \"stuck: firmware restarted (%d of %d)\", g_restarts, NW_RESTARTS_MOST);\n'
+    '    queue_work(ab->workqueue_aux, &ab->reset_work);\n'
+    '    return;\n'
+    '  }\n'
+    '  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n')$PY_TAIL"
+
+edit src/nw_mac80211.c "$PY_HEAD
+sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"wifi: firmware restart requested\"); }',
+    'static struct work_struct g_restart_work;\n'
+    'static void restart_run(struct work_struct *w) { extern void nw_sta_restart(struct ieee80211_hw *); (void)w; if (g_hw) nw_sta_restart(g_hw); }\n'
+    'void ieee80211_restart_hw(struct ieee80211_hw *hw) {\n'
+    '  (void)hw; lx_log(4, \"wifi: firmware restarted: re-initializing station\");\n'
+    '  INIT_WORK(&g_restart_work, restart_run); lx_queue_work(&g_restart_work); }')$PY_TAIL"
+
+edit src/nw_sta.c "$PY_HEAD
+s += ('\nvoid nw_wifi_restarted(void);\n'
+      'void nw_sta_restart(struct ieee80211_hw *hw) {\n'
+      '  int r, was = C.state;\n'
+      '  lx_cancel_delayed(&g_timer);\n'
+      '  g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;\n'
+      '  nw_wifi_bss_set(0, 0, 0, 0); nw_wifi_sta_set(0); nw_wifi_chanctx_set(0);\n'
+      '  if (!g_vif || !g_ops) return;\n'
+      '  r = g_ops->start(hw); if (r) { nw_wifi_stats.last_err = r; return; }\n'
+      '  r = g_ops->add_interface(hw, g_vif); if (r) { nw_wifi_stats.last_err = r; return; }\n'
+      '  if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'
+      '  C.state = NW_STA_IDLE; nw_wifi_stats.stage = 4; nw_wifi_stats.last_err = 0;\n'
+      '  g_req.kind = REQ_SCAN; g_scan_directed = 0;\n'
+      '  lx_log(6, \"wifi: firmware restarted: interface up, scanning\");\n'
+      '  if (was >= NW_STA_AUTH && g_ev.link_lost) g_ev.link_lost(0);\n'
+      '  nw_wifi_restarted(); }\n')$PY_TAIL"
+
+edit src/nw_qrtr.c "$PY_HEAD
+sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',
+    '  if (le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_LOOKUP || le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_SERVER)\n'
+    '    pr_info(\"qrtr: node %u port %u: %s service %u instance %u\\\\n\", src_node, src_port,\n'
+    '            le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_LOOKUP ? \"LOOKUP\" : \"SERVER\", le32_to_cpu(p->server.service), le32_to_cpu(p->server.instance));\n'
+    '  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:')$PY_TAIL"
+
+edit shim/src/lx_rt.c "$PY_HEAD
+sub('volatile uint64_t nw_wifi_where[4];\n',
+    'volatile uint64_t nw_wifi_where[4];\nvolatile int nw_trace;\nvolatile int nw_quiet;\n')
+sub('  { static u64 last_raise; u64 t = lx_now_ms(); if (t != last_raise) { last_raise = t; lx_irq_raise_all(); } }\n',
+    '  { static u64 last_raise; u64 t = lx_now_ms(); if (t != last_raise && !nw_quiet) { last_raise = t; lx_irq_raise_all(); } }\n')
+sub('  nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms(); }\n',
+    '  nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms();\n'
+    '  if (nw_trace && (kind == 2 || kind == 3)) lx_log(6, \"trace %llu ms: %s +%#llx depth %d\", (unsigned long long)lx_now_ms(), kind == 2 ? \"timer\" : \"work\", (unsigned long long)nw_wifi_where[1], g_depth); }\n')$PY_TAIL"
+
+# --- Compile ---
+SOURCES=(
+	src/nw_crypto src/nw_debug src/nw_mac80211 src/nw_mhi src/nw_net src/nw_pci
+	src/nw_qrtr src/nw_qrtr_mhi src/nw_sta src/nw_wifi shim/src/lx_rt shim/src/mhi_hook
+)
+MHI=(init main pm boot)
+QMI=(qmi_interface qmi_encdec)
+DRIVER=(
+	ce core dbring dp dp_htt dp_mon dp_peer dp_rx dp_tx fw hal htc mac mhi p2p pci peer qmi reg wmi
+	wifi7/ce wifi7/core wifi7/dp wifi7/dp_mon wifi7/dp_rx wifi7/dp_tx wifi7/hal wifi7/hal_qcc2072
+	wifi7/hal_qcn9274 wifi7/hal_rx wifi7/hal_tx wifi7/hal_wcn7850 wifi7/hw wifi7/mhi wifi7/pci wifi7/wmi
+)
+
+if [ "$(uname -s)" = Darwin ]; then
+	CLANG_BIN=$(xcrun --sdk iphoneos --find clang)
+	LD_BIN=$(xcrun --sdk iphoneos --find ld)
+else
+	CLANG_BIN=${CLANG_BIN:-clang}
+	LD_BIN=${LD_BIN:-ld64}
+fi
+CINC=$("$CLANG_BIN" -print-resource-dir)/include
+CC_ARGS=(
+	"$CLANG_BIN" -target "${ARCH}-apple-ios16.5"
+	-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fno-strict-aliasing -nostdinc
+	-isystem "$W/shim/libc" -isystem "$CINC" -std=gnu11 -O2 -g0 -w -DCONFIG_ATH12K_DEBUG -include lx_pci.h
+	"-I$W/shim/include" "-I$W/include" "-I$B/gen/pinned" "-I$W/src"
+	"-I$B/gen/ath12k-src" "-I$B/gen/ath12k-src/wifi7"
+)
+
+rm -rf obj out
+mkdir -p obj out
+compile() {
+	local src="$1" obj="$2"
+	shift 2
+	"${CC_ARGS[@]}" "$@" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
+}
+for f in "${SOURCES[@]}"; do
+	src="$W/$f.c"
+	[ -f "gen/$f.c" ] && src="gen/$f.c"
+	compile "$src" "obj/$(basename "$f").o" "-I$B/gen/mhi-src" &
+done
+for f in "${MHI[@]}"; do compile "gen/mhi-src/$f.c" "obj/mhi_$f.o" "-I$B/gen/mhi-src" & done
+for f in "${QMI[@]}"; do compile "$L/drivers/soc/qcom/$f.c" "obj/$f.o" & done
+wait
+for f in "${DRIVER[@]}"; do compile "gen/ath12k-src/$f.c" "obj/ath12k_${f//\//_}.o" & done
+wait
+
+bad=
+for f in obj/*.err; do
+	[ -s "$f" ] && [ ! -f "${f%.err}" ] && { echo "--- $(basename "$f" .o.err)"; grep -m6 -A3 "error:" "$f"; bad=1; }
+done
+[ -z "$bad" ] || exit 1
+
+"$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
+KERNEL="haotian_wifi_note haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
+missing=
+while IFS= read -r s; do
+	[ -n "$s" ] || continue
+	case " $KERNEL " in *" $s "*) continue ;; esac
+	echo "mk-ath12k-haotian.sh: nothing defines $s" >&2
+	missing=1
+done < out/undefined.txt
+[ -z "$missing" ] || exit 1
+printf '_nw_wifi_*\n_lx_stack_peak\n_lx_depth_peak\n' > out/exported.txt
+"$LD_BIN" -r -arch "$ARCH" -exported_symbols_list out/exported.txt out/all.o -o "$OUT" 2> out/ld.err || { cat out/ld.err; exit 1; }
+rm -f out/all.o
+echo "mk-ath12k-haotian.sh: built $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes, arch=$ARCH)"

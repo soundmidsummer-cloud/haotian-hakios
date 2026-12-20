@@ -373,6 +373,27 @@ jobs:
         working-directory: phone/upstream/kernel
         run: bash scripts/setup-macos.sh --check
 
+      - name: Cache ath12k pinned sources (Linux v7.0.14 + UniXNU/Ath12kWifi)
+        uses: actions/cache@v4
+        with:
+          path: |
+            phone/work/ath12k-build/deps
+            phone/work/ath12k-build/ath12kwifi
+          key: ath12k-v7.0.14-f6bf561f
+
+      - name: Build ath12k.o Wi-Fi driver (${{ env.XNU_ARCH }}, WCN7861 Peach v2 17cb:110e)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          ATH_OUT="$PWD/upstream/xnu-12377-hakios-deps/build/ath11k/out/ath11k.o"
+          bash tools/mk-ath12k-haotian.sh \
+            --arch "${XNU_ARCH}" \
+            --build-dir "$PWD/work/ath12k-build" \
+            --out "$ATH_OUT"
+          test -s "$ATH_OUT"
+          file "$ATH_OUT"
+          nm -g "$ATH_OUT" | grep -q '_nw_wifi_start'
+
       - name: Build XNU kernel (${{ env.XNU_ARCH }})
         working-directory: phone/upstream/kernel
         run: |
@@ -386,6 +407,7 @@ jobs:
             file "$K" | grep -q 'arm64e'
             otool -l "$K" | grep -q '__pac_keys'
           fi
+          nm "$K" | grep -q '_nw_wifi_start'
           shasum -a 256 "$K" | tee kernel.sha256
 
       - name: Build XNU 12377 userland, PAC/GPU/haptics test tools and OpenLaunchd root.img (stable path)
