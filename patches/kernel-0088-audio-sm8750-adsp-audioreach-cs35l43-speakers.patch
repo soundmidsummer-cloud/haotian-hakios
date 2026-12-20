@@ -2332,10 +2332,59 @@ index 3b0f550..957a787 100644
  		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
  	}
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 0041fd3..a39e095 100644
+index 0041fd3..2b3a941 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -617,6 +617,407 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -2117,8 +2117,8 @@ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
+ }
+ 
+ static int
+-ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
+-    uint64_t ucd_pa, uint64_t data_pa,
++ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
++    uint64_t ucd_pa, uint64_t data_pa, uint8_t lun,
+     const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
+     uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
+ {
+@@ -2137,7 +2137,10 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	bzero(cmd_upiu, sizeof(cmd_upiu));
+ 	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
+ 	cmd_upiu[1] = flags;
+-	cmd_upiu[2] = 0x00u; /* LUN 0 strictly */
++	if (lun != 0u && lun != 4u) {
++		return -3;
++	}
++	cmd_upiu[2] = lun; /* LUN 0 (userdata/darwin) or LUN 4 (modem RO firmware) strictly */
+ 	cmd_upiu[3] = 0x00u; /* task tag 0 */
+ 	cmd_upiu[12] = (uint8_t)(data_len >> 24);
+ 	cmd_upiu[13] = (uint8_t)(data_len >> 16);
+@@ -2146,7 +2149,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	memcpy(cmd_upiu + 16, cdb, 16);
+ 
+ 	/* Final belt-and-suspenders read-only invariant check */
+-	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || cmd_upiu[2] != 0u) {
++	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || (cmd_upiu[2] != 0u && cmd_upiu[2] != 4u)) {
+ 		return -3;
+ 	}
+ 
+@@ -2223,6 +2226,16 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	return (ocs == 0u && status == 0u) ? 0 : -6;
+ }
+ 
++static int
++ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
++    uint64_t ucd_pa, uint64_t data_pa,
++    const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
++    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
++{
++	return ufs_probe_exec_ro_lun(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa,
++	    0u, cdb, data_len, out_data, out_ocs, out_status, out_us);
++}
++
+ static int
+ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
+@@ -2295,6 +2308,456 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  	return error;
  }
  
@@ -2354,19 +2403,45 @@ index 0041fd3..a39e095 100644
 +static struct ufs_modem_part ufs_modem_parts[4];
 +static unsigned ufs_modem_part_count;
 +
++extern void hakios_say(const char *fmt, ...) __printflike(1, 2);
 +bool hakios_ufs_sm8750_ready(void);
 +bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
 +    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
 +bool hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap);
-+static int ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
-+    uint64_t ucd_pa, uint64_t data_pa, uint8_t lun,
-+    const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
-+    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us);
 +
 +bool
 +hakios_ufs_sm8750_ready(void)
 +{
 +	return ufs_sm8750_active;
++}
++
++static void
++ufs_sm8750_lun4_clear_ua_locked(void)
++{
++	uint8_t cdb[16], sense[20];
++	uint32_t ocs = 0, us = 0;
++	uint8_t st = 0;
++	int rc = -1;
++	for (unsigned t = 0; t < 5u; t++) {
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x00u; /* TEST UNIT READY */
++		rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++		    4u, cdb, 0u, NULL, &ocs, &st, &us);
++		if (rc == 0) {
++			break;
++		}
++		if (ocs == 0u && st == 0x02u) {
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x03u; /* REQUEST SENSE (20B) */
++			cdb[4] = 20u;
++			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, cdb, 20u, sense, NULL, NULL, NULL);
++		}
++		delay(1000);
++	}
++	hakios_say("ufs_sm8750: LUN4 TUR rc=%d ocs=%#x st=%#x (%u us)\n", rc, ocs, st, us);
 +}
 +
 +static int
@@ -2414,7 +2489,21 @@ index 0041fd3..a39e095 100644
 +		int rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
 +		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
 +		    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++		if (rc == -6 && ocs == 0u && st == 0x02u) {
++			uint8_t scdb[16], sense[20];
++			bzero(scdb, sizeof(scdb));
++			scdb[0] = 0x03u;
++			scdb[4] = 20u;
++			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, scdb, 20u, sense, NULL, NULL, NULL);
++			rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++		}
 +		if (rc != 0) {
++			hakios_say("ufs_sm8750: LUN4 READ(10) lba=%llu failed rc=%d ocs=%#x st=%#x\n",
++			    (unsigned long long)abs_lba, rc, ocs, st);
 +			error = EIO;
 +			break;
 +		}
@@ -2437,12 +2526,15 @@ index 0041fd3..a39e095 100644
 +		return;
 +	}
 +	ufs_lun4_scanned = true;
++	lck_mtx_lock(&ufs_lock);
++	ufs_sm8750_lun4_clear_ua_locked();
++	lck_mtx_unlock(&ufs_lock);
 +	uint8_t *blk = (uint8_t *)kalloc_data(4096, Z_WAITOK);
 +	if (blk == NULL) {
 +		return;
 +	}
 +	if (ufs_sm8750_lun4_read_raw(1ULL, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
-+		printf("ufs_sm8750: LUN4 GPT LBA1 read failed\n");
++		hakios_say("ufs_sm8750: LUN4 GPT LBA1 read failed\n");
 +		kfree_data(blk, 4096);
 +		return;
 +	}
@@ -2453,7 +2545,7 @@ index 0041fd3..a39e095 100644
 +	memcpy(&num_parts, blk + 80, 4);
 +	memcpy(&ent_sz, blk + 84, 4);
 +	if (sig != 0x5452415020494645ULL || ent_sz != 128u || part_lba < 2u || part_lba >= 64u) {
-+		printf("ufs_sm8750: LUN4 invalid GPT sig=%#llx ent=%u lba=%llu\n",
++		hakios_say("ufs_sm8750: LUN4 invalid GPT sig=%#llx ent=%u lba=%llu\n",
 +		    (unsigned long long)sig, ent_sz, (unsigned long long)part_lba);
 +		kfree_data(blk, 4096);
 +		return;
@@ -2501,10 +2593,13 @@ index 0041fd3..a39e095 100644
 +	for (unsigned w = 0; w < 4u; w++) {
 +		if (have[w]) {
 +			ufs_modem_parts[ufs_modem_part_count++] = found[w];
-+			printf("ufs_sm8750: LUN4 RO firmware part %s lba=%llu (%llu MiB)\n",
++			hakios_say("ufs_sm8750: LUN4 RO firmware part %s lba=%llu (%llu MiB)\n",
 +			    found[w].name, (unsigned long long)found[w].start_lba,
 +			    (unsigned long long)((found[w].blocks * 4096ULL) >> 20));
 +		}
++	}
++	if (ufs_modem_part_count == 0) {
++		hakios_say("ufs_sm8750: LUN4 GPT had 0 modem parts (num_parts=%u)\n", num_parts);
 +	}
 +	kfree_data(blk, 4096);
 +}
@@ -2672,11 +2767,14 @@ index 0041fd3..a39e095 100644
 +		uint32_t dir_c = fat32 ? root_clus : 0u, dir_sz = 0;
 +		if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
 +		    fat_sec, dir_c, "image", true, &dir_c, &dir_sz)) {
++			hakios_say("ufs_sm8750: %s no /image dir (bps=%u spc=%u fat32=%u root=%u)\n",
++			    mp->name, bps, spc, fat32 ? 1u : 0u, root_ents);
 +			continue;
 +		}
 +		uint32_t f_clus = 0, f_size = 0;
 +		if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
 +		    fat_sec, dir_c, name, false, &f_clus, &f_size)) {
++			hakios_say("ufs_sm8750: %s /image/%s not found (dir_c=%u)\n", mp->name, name, dir_c);
 +			continue;
 +		}
 +		if (size_out != NULL) *size_out = f_size;
@@ -2740,58 +2838,9 @@ index 0041fd3..a39e095 100644
 +	return hakios_ufs_modem_fw_stream(name, size_out, cap, ufs_buf_sink, &c);
 +}
 +
- /* The same, through this kernel's own driver: the partition's unit, from where it begins there */
- static int
- ufs_read_native(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
-@@ -2117,8 +2518,8 @@ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
- }
  
- static int
--ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
--    uint64_t ucd_pa, uint64_t data_pa,
-+ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
-+    uint64_t ucd_pa, uint64_t data_pa, uint8_t lun,
-     const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
-     uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
- {
-@@ -2137,7 +2538,10 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
- 	bzero(cmd_upiu, sizeof(cmd_upiu));
- 	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
- 	cmd_upiu[1] = flags;
--	cmd_upiu[2] = 0x00u; /* LUN 0 strictly */
-+	if (lun != 0u && lun != 4u) {
-+		return -3;
-+	}
-+	cmd_upiu[2] = lun; /* LUN 0 (userdata/darwin) or LUN 4 (modem RO firmware) strictly */
- 	cmd_upiu[3] = 0x00u; /* task tag 0 */
- 	cmd_upiu[12] = (uint8_t)(data_len >> 24);
- 	cmd_upiu[13] = (uint8_t)(data_len >> 16);
-@@ -2146,7 +2550,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
- 	memcpy(cmd_upiu + 16, cdb, 16);
  
- 	/* Final belt-and-suspenders read-only invariant check */
--	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || cmd_upiu[2] != 0u) {
-+	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || (cmd_upiu[2] != 0u && cmd_upiu[2] != 4u)) {
- 		return -3;
- 	}
- 
-@@ -2223,6 +2627,16 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
- 	return (ocs == 0u && status == 0u) ? 0 : -6;
- }
- 
-+static int
-+ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
-+    uint64_t ucd_pa, uint64_t data_pa,
-+    const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
-+    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
-+{
-+	return ufs_probe_exec_ro_lun(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa,
-+	    0u, cdb, data_len, out_data, out_ocs, out_status, out_us);
-+}
-+
- static int
- ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
- {
+ static uint32_t __attribute__((unused))
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
 index fea6aeb..fa97d79 100644
 --- a/kernel/patches/0001-build.patch
