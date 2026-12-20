@@ -139,3 +139,12 @@
   OpenLaunchd `#` Shell，ADB `UEFI000001` 运行期间保持在线（`adb shell log` 实时 283→297 行）。
 - 两种真机 RAM 形态互补：自动启动 `boot-xnuuefi-unified.img` = 提供 OpenDuet.fd + 主仓 XNULoader + 统一载荷（8 核、无 ADB）；
   ADB 常驻 `boot-xnuuefi-adb.img` = 提供 OpenDuet.fd + 提供 loader（ADB 模式）+ 同一统一载荷推送/启动（7 核、ADB 在线）。
+
+## 8. Phase 8 之后的 ADB（H-156 / A-25）
+
+- 默认 Phase 8 路径（稳定 `OpenDuet.bin` + 主仓 XNULoader + `darwin26-root.apfs`）**没有 ADB**：主仓 XNULoader 的 USB 栈是 fastboot 协议（`loader.c` 仅在无 kernel 载荷或 `pi.usb_mode` 时进 `usb_command_loop()`），进入内核后不提供 USB 服务；Darwin 用户态也没有 `adbd`。可用观测：屏幕、`boot_log=1` → `/private/var/log/hakios-boot.log`、`boot_log_dump=1`、`--console-log` 注入、`--diag`/`--rc-cmd`。
+- **ADB 常驻调试路径**：用提供的 `OpenDuet.fd` + 修好的 ADB loader（`boot/uefi-loader/build.sh`，`8504f428…`；ADB 在 `uefi/repo/arch/arm64/boot/src/adb.c`）的 ADB 模式跑 Phase 8 载荷：
+  - `boot-p8-adb.img`（`OpenDuet.fd` + ADB loader + `usb-driver`）→ `UEFI000001` 枚举；
+  - `adb push p8-adb.xnup /ram/`（loader + kernel + `darwin26-root.apfs` + `usb-driver` + Phase 8 cmdline，`ufs_probe=4 root_apfs=ufs_darwin2 …`）→ `adb shell start`；
+  - loader 留 1 核应答 ADB（`cores … 7 个`、`running_live` 日志）；运行中可用 `adb shell log`（loader+内核实时日志）、`stop`、`reboot`、`poweroff`；内核停机后 ADB 仍在线。
+- **当前阻塞（H-156.4）**：提供的 OpenDuet 启动时已初始化 UFS（`OpenDuet's list at 0xff7f0000`、`a command not done in 10 s, LUN 0`），内核 `ufs_probe=4` 的 stage2 见到 `controller not ready/idle (hce=0x1 hcs=0x10f dbr=0x1 is=0x400)` 拒绝 → `/dev/ufs_darwin2` 未注册 → `init` 报 `mount /dev/ufs_darwin2: No such file or directory`、36 checks 1 failed → `/hakios` 未挂 → `exec /hakios/bin/mkxpc: No such file or directory` → 内核 PowerOff。修复方向：提供 OpenDuet 退出前停回 UFS，或内核 `ufs_sm8750` 探测时强制 HCE 复位接管。

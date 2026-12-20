@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-20（A-24：修复提供 loader 的 haotian Aff2/PAC 兼容，`adb shell start` 打通 → ADB 常驻 + Darwin `#` Shell（真机）；此前 A-23 USB/ADB 枚举恢复、A-22 统一链真机、A-21 启动链整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
+最后更新：2026-12-20（A-25：Phase 8 载荷放进提供 UEFI 的 ADB 常驻模式真机验证 —— ADB 全程在线、UFS 交接阻塞桌面（H-156）；A-24：修复提供 loader 的 haotian Aff2/PAC 兼容，`adb shell start` 打通 → ADB 常驻 + Darwin `#` Shell（真机）；此前 A-23 USB/ADB 枚举恢复、A-22 统一链真机、A-21 启动链整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
 
 ---
 
@@ -282,3 +282,10 @@
 - **修复（入库）**：`boot/uefi-loader/haotian-multicore.patch`（sha256 `9d2a2986…`）+ `boot/uefi-loader/build.sh`：移植主仓 loader 的 bootcpu `/cpus` Aff2 探测与分类、`hakios,secondary-entry` 属性名、`secondary_cpu_entry` clean 0x200；`loader.efi` 258,048 B sha256 `8504f428…`（`/Brepro`）。`uefi/repo` 未改。
 - **真机（08:51，仅 RAM `fastboot boot`，未写分区）**：`boot-xnuuefi-adb.img`（100,663,296 B，sha256 `78af295c…` = `OpenDuet.fd 856f10dd…` + 本 loader `8504f428…` + `usb-driver 667461ae…`）→ `UEFI000001` 枚举 → `adb push haotian-unified.xnup /ram/` → `adb shell start` → `cores … 10100 10000 500 400 300 200 100`、`secondary-entry found … 0xbfeff1240`、CPU_ON cpu1..6 经 loader stub、`GenericARMPE: all 7 processors are running (RRRRRRR)` → Boot Menu → `OC: OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6` → `startup.sh` → PID 1 `launchd` → `#`；期间 `UEFI000001` 保持在线、`adb shell log` 实时可读（283→297 行）。
 - **边界**：ADB 模式保留 loader core 0 → 7 核；自动启动镜像 `boot-xnuuefi-unified.img`（主仓 XNULoader）仍 8 核无 ADB；早期 `hakios: user exception … ia key set` 数条非致命（系统继续到 `#`），未深究。证据 `EVIDENCE_LEDGER.md` H-155 / A-24；原始日志 `work/realdevice/adb/`。
+
+## 2026-12-20 H-156 / A-25：Phase 8 后的 ADB 可用性（真机 RAM 验证）
+
+- **默认 Phase 8 打包无 ADB**：`pack-darwin26-boot.sh` 用稳定 `OpenDuet.bin` + 主仓 XNULoader（USB 仅 fastboot 协议；Darwin 用户态无 adbd），调试靠屏幕/`boot_log`/`--console-log`。
+- **Phase 8 + 提供的 UEFI ADB 模式**：用 `boot/uefi-loader/build.sh` 的 ADB loader（`8504f428…`）+ 提供 `OpenDuet.fd` + Phase 8 ramdisk/kernel/配方（`p8-adb.xnup` 26,650,216 B `05891541…`；`boot-p8-adb.img` 100,663,296 B `dcaa5d90…`）上机：ADB `UEFI000001` 全程在线（`adb shell log` 实时 902 行；内核停机后仍在线），内核 7 核、Darwin/init/驱动/触控/触觉均跑起。
+- **阻塞（非 ADB）**：提供 OpenDuet 启动时自己驱动 UFS（`list at 0xff7f0000`、10 s 超时），内核 `ufs_probe=4` stage2 见控制器非 idle（`hce=0x1 hcs=0x10f dbr=0x1 is=0x400`）拒绝 → `/dev/ufs_darwin2` 未注册 → `mount /dev/ufs_darwin2: No such file or directory`（36 checks, 1 failed）→ `/hakios` 未挂 → `exec /hakios/bin/mkxpc: No such file or directory` → 约 39.9 s PowerOff。需让提供 OpenDuet 退出前停 UFS 或内核探测时复位接管（HCE reset）。仅 RAM，未写分区；结束已回 Android。
+- 证据：`EVIDENCE_LEDGER.md` H-156 / A-25、`docs/BOOT_CHAIN_INTERFACE.md` §8、`work/realdevice/p8-adb/`。

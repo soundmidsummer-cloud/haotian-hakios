@@ -2988,3 +2988,14 @@ OC: Running OC/Tools/startup.sh
 ```
 
 - 期间 `UEFI000001 device` 保持在线；`adb shell log` 从 283 行增长到 297 行（实时 `tl: h … hottest … °C` 输出）。内核在 core 10100（大核 Aff2=1），loader 留 core 0，故 7 个处理器；自动启动 8 核镜像不变。早期 `hakios: user exception … ia key set` 若干条非致命，系统继续到 `#`。
+
+## H-156 — Phase 8 载荷 + 提供 UEFI ADB 模式（2026-12-20，真机 RAM；ADB 全程在线，UFS 交接阻塞桌面）
+
+- 文件：`work/realdevice/p8-adb/boot-p8-adb.img` 100,663,296 B `dcaa5d90f7e18f24c8108856e12db4e97c0f339dab9ca2e9076eed4e6532b5e9`；`work/realdevice/p8-adb/p8-adb.xnup` 26,650,216 B `058915412f9fc220076c0e4990d7fdc06dae1541969936d15cc4c58fe00a6b73`（构造脚本 `work/realdevice/build_p8_adb.py`，ramdisk 由 `scripts/pack-darwin26-boot.sh --metal 0 --fb-console-keep 0 --ramdisk-only` 本地生成，4,194,304 B `01795e173a0f0de6…`）。
+- 真机流程（09:09–09:11，仅 RAM，未写分区）：`fastboot boot boot-p8-adb.img` → `UEFI000001` → `adb push p8-adb.xnup /ram/` → `adb shell start`（`starting: bootcpu=7`）→ 内核 7 核、`Darwin 12377.121.6`、`init: process 1, started as /sbin/launchd`、驱动/触控/触觉/热控/SCMI 正常 → 约 39.9 s PowerOff；**ADB 全程在线**（`adb shell log` 实时 902 行，内核停机后 `info/images/stop` 仍应答）→ `adb shell reboot` 回 Android。
+- 关键日志：`work/realdevice/p8-adb/log_t20.txt`
+  - `cores for the kernel, in the order it takes them: 10100 10000 500 400 300 200 100`
+  - `init: mount /dev/ufs_darwin2: No such file or directory` / `[FAIL] mount the Darwin volume read only` / `=== 36 checks, 1 failed ===`
+  - `[35.665466]: ufs_probe: stage2: controller not ready/idle (hce=0x1 hcs=0x10f dbr=0x1 is=0x400)`（`UTRLA=0:ff7f0000` 为提供 OpenDuet 的 UFS 列表）
+  - `$ exec /hakios/bin/mkxpc` / `/hakios/bin/mkxpc: No such file or directory`（切根失败后 `/hakios` 未挂）
+- 结论：默认 Phase 8（稳定 `OpenDuet.bin` + 主仓 XNULoader）无 ADB；ADB 调试需走提供的 UEFI + ADB loader 模式（7 核），并先解决 UFS 控制器交接。完整记录见 `EVIDENCE_LEDGER.md` H-156 / A-25。
