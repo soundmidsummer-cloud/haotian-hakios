@@ -298,3 +298,14 @@
 - **边界**：7 核、`metal=0` 软件渲染（未带 GPU 固件/HakiosMetal）、`mobileactivationd signal 5` 仍在、重复 `start` 需冷启动复位 UFS。证据 `EVIDENCE_LEDGER.md` H-157 / A-26、`work/realdevice/p8-adb2/`。
 
 - **CI（commit `845e2b5`）**：`check` run `50564966325` success；`kernel` run `50564966337` success（`uefi`/`xnuloader`/`xnu`/`boot-payload` 4 job 全绿）；`uefi` job 顺序应用 `0001`+`0002`、75 tests OK、接口 `190/190`，CI 构建 `OpenDuet.fd` 1,708,032 B sha256 `a706606243ad4c5ec3cfa1ca909aee8d54b43e98a55b9a9cd0edc36a93647be3`（本地 LLVM 构建 `b99abba0…`）。
+
+## 2026-12-20 H-159 – H-162 / A-28：`metal=2` 60.0 FPS 全彩桌面与原生 Level C 桌面震动双双 PASS
+
+- **`metal=2`（`AnnibaleMetal` / Mesa 26.2.5 Freedreno）全彩 60.0 FPS 无黑屏（commits `4dd06af` / `0e06d52` / `b517b0d`）**：
+  - `tools/mkxpc.c` 保留原生 `/System/Library/xpc/launchd.plist` 全部 5 个非 `LaunchDaemons` 顶层键（`SystemLibraryTreeState`、`AppExtensions` 等）→ 恢复 `MTLCompilerService`，消除黑屏与 shader 特化失败。
+  - `patches/kernel-0086-metal2-gpu-coherent-memorybuffer-and-vmgo-kdata.patch` 合入 `VMGO_MAX_KDATA_SIZE = MiB(1)` + `MiniIOSurface` OOM 回收（彻底消除 78 MB OOM 黑屏），并实现零拷贝 `0x7c` `memoryBuffer` + `gpu_coherent=1`（`backboardd` `refresh` 218.6 ms → 0 µs、`encode` 223.1 ms → 0.83 ms）。
+  - 真机（`a719cb7`，仅 RAM，零分区写入）：300 s **7,602 次硬件 DPU 翻转**，实测稳态 **60.0 FPS**（`298/301 < 18 ms`，最长 `18 ms`，0 OOM / 0 GPU fault / 0 SIGSEGV），用户确认桌面渲染正常、流畅度显著提升且不再黑屏。
+- **桌面原生 Level C 震动 PASS（commits `4dd06af` / `a719cb7`）**：
+  - `kernel-0085` 补齐 `HakiosAudio` `Actuator` 2ch Aspen + 11 项 VirtualAudio 属性；`tools/mkxpc.c` 合并 `AID8016 + D93` 至 `/Library/Audio/Tunings/{V57,AID8023}`，补齐缺失的 `V57/Haptics/hapticengineconfig.plist`（24,252 B）。
+  - 真机完整打通 `CoreHaptics → AudioToolbox → VirtualAudio → HakiosAudio → /dev/hakios-haptic → CS40L26A-A1`（`10 taps`、`658,432 frames`，0 错误），**用户实机确认“振动正常了”**。
+- **残余项与下一步**：活跃交互与持续 60 Hz 合成期机身仍偏烫（`0x47`/`0x7e`/`0x9` 内核 CPU 占用 + `scmi0 floor=8` + 未进 IFPC）；外放音频（`CS35L43-A1`）与 Wi-Fi（`WCN7861`）待推进。证据详见 `EVIDENCE_LEDGER.md` H-159–H-162 / A-28。

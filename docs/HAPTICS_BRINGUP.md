@@ -342,3 +342,17 @@ run: pid <P> exited with 0
   - 修复了 ADB 驻留 UEFI loader（`boot/uefi-loader/haotian-multicore.patch`）漏掉 `kernel-0070` 的 `/product/audio/acoustic-id = 8023` 缺陷，重编 `loader.efi` 后真机日志已出现 `product/audio: acoustic-id 8023`，且 `audiomxd` 首次在 `AID8023` 下向 `object 7 (Actuator)` 发起路由属性查询（`aerE`/`cfsz`/`evAd`/`evAS`/`dsHS`/`dsOr`/`srnd`），同时已收到 `hakios: audio: the volume is 1.000`。
   - `tools/mkxpc.c` 实机扫描确认 iOS 26.6.2 (`23G90`) 系统卷不存在单独的 `hapticd.plist`，音频与触觉由已放行的核心服务 `com.apple.audiomxd.plist (core=1)` 统一托管；内核亦已实证打印 `HakiosHaptics: AHSFirmwareReadyNotifier registered`。
   - 但桌面上滑/长按/开关操作仍未触发 `HakiosAudio` `start_io()` 打开 `/dev/hakios-haptic`（零 `actuator opened` / `the actuator plays:` 行）。下一步需重点排查 `audiomxd` / `VirtualAudio.plugin` 在 `object 7 (Actuator)` 上拒绝启动 I/O 的原因（对照 `audio_plugin.c` 缺失属性 `aerE`/`cfsz`/`evAd`/`evAS`/`dsHS`/`dsOr`/`srnd` 及 `AID8023` 调音配置）。
+
+### 7.9 H-162 真机实测更新（2026-12-20：级别 C 桌面原生触觉全链路 PASS）
+
+- **根因闭环**：
+  1. `patches/kernel-0085-haptics-actuator-aspen-2ch-properties.patch`（commit `4dd06af`）将 `HakiosAudio.driver` `OBJECT_ACTUATOR` 升级为 2 声道 Aspen 并补齐全部 11 项 VirtualAudio HAL 属性，消除所有 `object 7 (Actuator)` 缺失属性。
+  2. `tools/mkxpc.c`（commit `a719cb7`）修复 `/Library/Audio/Tunings/` 镜像策略：在 `D93`（iPhone 16 Pro）系统卷上，`VAD/` 条带在 `AID8016/` 而 `Haptics/hapticengineconfig.plist` 在 `D93/`；改为合并 `AID8016 + D93`（682 个文件）并同时挂至 `/Library/Audio/Tunings/AID8023` 与 `/Library/Audio/Tunings/V57`。
+- **真机实证（`p8c-metal2-a719cb7.xnup`，纯 RAM 启动，设备 `$SERIAL`）**：
+  - `mkxpc: V57/Haptics/hapticengineconfig.plist READY (24252 B)`
+  - `cs40l26: /dev/hakios-haptic opened by userland`
+  - `hakios: audio: actuator opened /dev/hakios-haptic: haptics go to the motor driver`
+  - `cs40l26: first non-zero actuator waveform (peak=21890, frames=408576)`
+  - `hakios: audio: the actuator plays: 256 frames, peaks 21890 and 21890 of 32768 (ch 0)`
+  - `cs40l26: tap 1..10 (peak 4344..22163)` → `cs40l26: quiesced back to reset (10 taps, 0 vibrations, 0 capped, 658432 frames)`
+- **用户独立物理确认**：“振动正常了”。至此 **Level A / Level B / Level C 三级触觉验收全部 PASS**。
