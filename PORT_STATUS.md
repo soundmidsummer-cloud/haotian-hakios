@@ -95,14 +95,15 @@
 | **GPU (`Adreno 830` / Gen8 + `HakiosGPU` / `AnnibaleGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占)** | **Steps 1–14 + OLED 渲染 + GMU DCVS + HWSCHED 双环抢占已完成验收（H-119..H-128, H-143..H-146）；Phase 8C `AnnibaleGPU`/`metal=2` 兼容层已实现待真机验证** | `patches/kernel-0009..0016, 0038, 0040..0041, 0045`：`HakiosGPU` + OLED 渲染 + GMU DCVS + HWSCHED RB0/RB1 抢占真机全通；`kernel-0045` 补齐 `GPU_ID=830`、`GMEM_BASE=0x04000000`、`AnnibaleGPU` (`IOGPU`) 别名、24B `annibale_gem_new` (`handle+iova`) 与 `type==1` RunningBoard 客户端 |
 | 扬声器 (`CS35L43`×2) / 马达 (`CS40L26A`) / **蓝牙 6.0 (`FastConnect 7900 / WCN7861`)** | **蓝牙 6.0 (`BoardBluetooth`) 与线性马达 (`CS40L26A-A1`) 均已完成真机验收（H-134..H-141）；双功放探测已通过（H-133）** | `patches/kernel-0028..0036`：双 `CS35L43-A1` `@0x40/@0x42`；`CS40L26A-A1` 130 Hz/200 ms 无破音共振振动验收；**WCN7861 蓝牙 6.0 8 Mbps 全套固件加载并正式注册 Darwin `BoardBluetooth`（`"bluetooth"`、`/dev/btwake`、Skywalk `com.apple.uart.sk.bluetooth`）** |
 | Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) | 未实现（Phase 6） | `pcie@1c00000` (`0000:01:00.0`, PCI ID `0x110e`, `wlan_en=gpio16`)，后续推进 PCIe RC + MHI + `ath12k` |
-| **iOS 26 (`23G90`) `arm64e` 桌面用户态 (`sda35` + `darwin26-arm64e/`)** | **已实现（本地单测通过，待 CI 产出并上机验证）** | `patches/kernel-0042..0045` + `.github/workflows/kernel-macos.yml` (`darwin26-arm64e/` 完整 dylib/工具链) + `scripts/pack-darwin26-boot.sh`（支持 `--metal 0/1/2`、H-84/H-85 硬校验与 64 MiB 载荷检查） |
+| **iOS 26 (`23G90`) `arm64e` 桌面用户态 (`sda35` + `darwin26-arm64e/`)** | **已通过真机测试（H-157：`metal=0` 桌面用户态运行；GPU 加速桌面待测）** | `patches/kernel-0042..0045` + `uefi/patches/0002`（UFS 交接）+ XNUP `identity` + `.github/workflows/kernel-macos.yml` (`darwin26-arm64e/` 完整 dylib/工具链) + `scripts/pack-darwin26-boot.sh`；真机 RAM：sda35 APFS 只读挂载、`init 40 checks 0 failed`、`backboardd`/`PosterBoard`/`SpringBoard`、`fps 137.9`、触控上报、ADB `UEFI000001` 在线 |
 
 ---
 
 ## 4. 下一步操作清单（立即可执行）
 
 1. **Phase 8 真机实测（`sda35` iOS 26.6.2 `23G90` → SpringBoard 桌面）**：
-   - 待 `kernel-macos.yml` 产出最新 `arm64e` 内核与 `darwin26-arm64e/` 后，先用 `scripts/pack-darwin26-boot.sh --metal 0` 验证 `ufs_probe=4 root_apfs=ufs_darwin` 挂载 `sda35` 并拉起 `/sbin/launchd.ios` 软件桌面；再以 `--metal 2 --fw-dir ... --air-dylib ...` 验证 `AnnibaleGPU` + `AnnibaleMetal` 硬件加速 SpringBoard 桌面。
+   - **已完成（H-157 / A-26，仅 RAM）**：`uefi/patches/0002` 让提供 OpenDuet 带载荷不初始化 UFS；Phase 8 载荷 + XNUP `identity`（本地 IPSW DeviceTree 生成）经 `boot-p8-adb.img` → `adb push` → `adb shell start` 启动 `metal=0` 软件桌面（SpringBoard/backboardd/PosterBoard 运行、`fps 30–60`、触控上报、ADB `UEFI000001` 在线）。
+   - **待续**：以 `scripts/pack-darwin26-boot.sh --metal 1/2 --fw-dir ... --gpu2-dir ... [--air-dylib ...]` 验证 `HakiosMetal`/`AnnibaleGPU` 硬件加速 SpringBoard 桌面（需先取 `gpu2-metal`/`annibale-metal` CI artifact 与固件）。
 2. **可选外设补完（按需并行）**：
    - Wi-Fi (`FastConnect 7900 / WCN7861` PCIe `0x110e`) PCIe RC + MHI + `ath12k`；双 `CS35L43-A1` ADSP/LPAIF 出声。
 
@@ -295,3 +296,5 @@
 - **修复（入库）**：提供的 OpenDuet `duet_main` 仅在 `payload == NULL` 时调用 `ufs_start()`（带载荷时保留 ABL 的 UFS-PowerDown 交接态给内核）。`uefi/patches/0002-opendu-hand-ufs-to-the-os.patch`（`8701cf23…`）；`uefi/module.json` 补丁系列 0001+0002（17 文件）；本地新 `OpenDuet.fd` 1,708,032 B `b99abba0…`（CI macOS 另算）。
 - **真机（09:17/09:22，仅 RAM，无分区写入）**：`/dev/ufs_darwin READY`（39 分区、SAMSUNG KLUFG4NHHB 490 GiB GPT 64 项、139 µs 级读）、`init 40 checks 0 failed`、sda35 APFS「Root」244,629 文件只读挂载、`vfs_switch_root`、`/hakios` bind、mkxpc 534 daemons+31 angels；补 XNUP `identity`（IDNT 7,192 B `52b8a19b…`，IPSW `DeviceTree.d93ap.im4p` 经 `mkidentity.py --blob` 本地生成，不入库）后 `identity: from the payload (t8140, 1206x2622)`、`libignition: hardware target d93ap`、ignition complete → real iOS `launchd`（FIPSPOST 全过）→ `backboardd[39]` 3× `1206x2622 BGRA` 表面 → `PosterBoard` 锁屏海报 → `SpringBoard[30]`（`metal=0`、`fps: 137.937 … 42.2/s`）→ 触控 `input: DOWN/UP finger 0` 47+ 次；ADB `UEFI000001` 全程在线（日志 760→2772 行）。
 - **边界**：7 核、`metal=0` 软件渲染（未带 GPU 固件/HakiosMetal）、`mobileactivationd signal 5` 仍在、重复 `start` 需冷启动复位 UFS。证据 `EVIDENCE_LEDGER.md` H-157 / A-26、`work/realdevice/p8-adb2/`。
+
+- **CI（commit `845e2b5`）**：`check` run `50564966325` success；`kernel` run `50564966337` success（`uefi`/`xnuloader`/`xnu`/`boot-payload` 4 job 全绿）；`uefi` job 顺序应用 `0001`+`0002`、75 tests OK、接口 `190/190`，CI 构建 `OpenDuet.fd` 1,708,032 B sha256 `a706606243ad4c5ec3cfa1ca909aee8d54b43e98a55b9a9cd0edc36a93647be3`（本地 LLVM 构建 `b99abba0…`）。

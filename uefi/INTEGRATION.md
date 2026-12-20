@@ -49,3 +49,6 @@ XNULoader 自动启动镜像不启用 USB/ADB（其 `usb.c` 为 fastboot 协议�
 （`uefi/repo` 快照与 `v0.8.0 + 0001 + 0002` 逐字节一致；CI 以 macOS 工具链重建为准）。真机验证：Phase 8 载荷在提供 UEFI
 ADB 模式下挂上 sda35（40 checks 0 failed）并经 `backboardd`/`PosterBoard`/`SpringBoard` 运行 iOS 26 桌面（`metal=0`），
 ADB `UEFI000001` 全程在线；详见 `EVIDENCE_LEDGER.md` H-157 / A-26。
+CI（commit `845e2b5`）：`uefi` job（`uefi/build.sh --upstream ... --tests`）顺序应用 0001+0002、75 tests OK、接口 `190/190`，
+macOS 工具链重建 `OpenDuet.fd` 1,708,032 B sha256 `a706606243ad4c5ec3cfa1ca909aee8d54b43e98a55b9a9cd0edc36a93647be3`；
+`check` run `50564966325` 与 `kernel` run `50564966337` 均 success。

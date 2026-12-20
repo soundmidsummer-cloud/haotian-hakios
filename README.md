@@ -16,6 +16,8 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 
 **Phase 1（PID 1 `OpenLaunchd` `#` Shell，H-93）、Phase 2（8 核 SMP、SPMI v7 按键、PMK8550 硬件 RTC、`cpucp-v2` SCMI 调频、TSENS 6 级温控降档、MIPI DCS 硬件背光，H-94..H-118）、Phase 3（Synaptics S3910P 多指触控，559 帧 0 错，H-115..H-117）、Phase 4（SM8750 UFS 4.0 `SAMSUNG KLUFG4NHHB-F0G1` 512GB 唤醒与 LUN 0 64 分区只读 GPT 识别，零闪存写入，H-129..H-132）与 Phase 5 Adreno 830 (Gen8) GPU 内核全 12 步闭环（CX GDSC → SMMU CB2/CB0 → GMU CM3 → HFI v2.7.1 → `OOB_GPU` GX 唤醒 → SQE/AQE `CP_INIT` → TrustZone PAS 13 本机 `gen80000_zap.mbn` 认证 → 退出安全态与非安全态 PM4 写入，H-119..H-128）已全部在 Xiaomi 15 Pro 真机完成验收！**
 
+**最新（2026-12-20，A-21..A-26 / H-153..H-157）**：启动链已整合为 `OpenDuet UEFI → XNULoader/ADB loader → XNU 12377 arm64e → Darwin`。提供的 OpenDuet（`uefi/repo` = xnu-uefi v0.8.0 + `uefi/patches/0001`+`0002`）**带载荷启动时不再初始化 UFS**，把 ABL 留下的 UFS-PowerDown 交接态交给内核 `ufs_sm8750`；Phase 8 载荷（`darwin26-root.apfs` + `kernel` + `usb-driver` + `identity` IDNT）经 `boot-p8-adb.img` + `adb push` + `adb shell start` 在真机 RAM 启动：sda35 APFS「Root」只读挂载 → real iOS `launchd` → `backboardd`/`PosterBoard`/`SpringBoard` 运行（`metal=0` 软件渲染，`fps` 30–60，触控上报正常），UEFI 层 ADB `UEFI000001` 全程在线（内核 7 核）。**真机仅 RAM，未写任何分区**；详见 [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) H-157 / A-26 与 [`docs/BOOT_CHAIN_INTERFACE.md`](docs/BOOT_CHAIN_INTERFACE.md) §7–§9。
+
 | 已做到 | 怎么证明 |
 |---|---|
 | 真机硬件矩阵与实时 FDT 1:1 复核 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md)、[`docs/HARDWARE_PROFILE.md`](docs/HARDWARE_PROFILE.md)（H-01..H-17, H-88, H-112） |
@@ -34,7 +36,8 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 | **Phase 7A ARM64e 原生硬件 PAC 真机一次验收**：8 核 Oryon `HAS_STD_PAC` + `ISAR2.APA3` + `/sbin/pac_check` | `patches/kernel-0037, 0039` + [`tools/pac_check.c`](tools/pac_check.c)：真机实拍 `arm64e` XNU 拉起全 8 核 Oryon（`8 processors running`），两轮 `/sbin/pac_check` 全部通过含 `bent_return` 触发 **`SIGBUS (sig=10)`** 硬件击杀，并发全栈稳态 **`32.3 °C`** 进 `#`（H-142, H-145） |
 | **Phase 7B Adreno 830 `BoardGPU` (`HakiosGPU`) IOKit 服务真机一次验收**：用户态 `arm64e` `/sbin/gpu_check` 5 项全通 | `patches/kernel-0038` + [`tools/gpu_check.c`](tools/gpu_check.c)：`adreno8=13` 注册常驻 IOKit `HakiosGPU`（`chip=0x44050001`, `12 MiB GMEM`, `832 MHz`, `va=0x20000000+0xe0000000`），用户态 `/sbin/gpu_check` 一次通过 5 项测试（**`subs=17 total=117us`**, 平均 ~6.9 µs/次）并发全栈稳态 **`33.0 °C`**（H-143） |
 | **Phase 7C Step 1 & 2A/2B Adreno 830 原生 `1440×3200` OLED 硬件渲染 + 活体 GMU 动态 DCVS + GMU HWSCHED / CB3 / 双环 `RB0`/`RB1` 硬件抢占真机验收** | `patches/kernel-0040..0041` + [`tools/gpu_render.c`](tools/gpu_render.c)：原生 `1440×3200` `18 MiB` 硬件渲染直出 OLED（`DRAM VERIFY: PASS 11/11`）；活体 GMU HFI 动态 DCVS **`160->342 MHz`** 带来 **`4080->1912 US`（`523 FPS`, `2.13×`）**；`adreno8=14` HWSCHED + `SCM_MP_ASSIGN` 安全 CB3（`23 pt`, `0xf0000000+0x20e0000`）+ 双环 `RB0`/`RB1` 真机实拍 **`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`（`5.25×` 硬件抢占胜出）**（H-144..H-146） |
-| **Phase 8A/8B/8C + 上游 `f6255b62` 同步与全仓审计修复（主机单测全绿，待真机验证）** | `patches/kernel-0042..0056` + [`tools/mkxpc.c`](tools/mkxpc.c) + [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)：同步 `hakios-xnu-kernel@f6255b62`（保留 `buf_map_range`/`ArcturusDevice`/`inj26.sh`），修复 `var.skel` 顺序截断、`init.c` 悬垂指针、`mkxpc.c` 日志/边界、`adreno_gen8`/`ufs`/`bt_uart`/`synaptics`/`cs35l43` 驱动与打包脚本缺陷 |
+| **Phase 8A/8B/8C + 上游 `f6255b62` 同步与全仓审计修复（H-157 真机运行 iOS 26 桌面用户态，metal=0 软件渲染；GPU 加速桌面待测）** | `patches/kernel-0042..0056` + [`tools/mkxpc.c`](tools/mkxpc.c) + [`scripts/pack-darwin26-boot.sh`](scripts/pack-darwin26-boot.sh)：同步 `hakios-xnu-kernel@f6255b62`（保留 `buf_map_range`/`ArcturusDevice`/`inj26.sh`），修复 `var.skel` 顺序截断、`init.c` 悬垂指针、`mkxpc.c` 日志/边界、`adreno_gen8`/`ufs`/`bt_uart`/`synaptics`/`cs35l43` 驱动与打包脚本缺陷 |
+| **启动链工程整合与真机桌面用户态（A-21..A-26 / H-153..H-157）** | 4 个 `macos-15` job（uefi/xnuloader/xnu/boot-payload）+ [`docs/BOOT_CHAIN_INTERFACE.md`](docs/BOOT_CHAIN_INTERFACE.md)；真机 RAM：提供 `OpenDuet.fd`（CI `a7066062…` / 本地 `b99abba0…`）+ ADB loader（`8504f428…`）+ Phase 8 载荷 → `ufs_sm8750` `/dev/ufs_darwin*`、`init 40 checks 0 failed`、sda35 APFS 挂载、`backboardd`/`PosterBoard`/`SpringBoard`（`metal=0`、`fps 137.9`、触控 `input: DOWN/UP`）、ADB `UEFI000001` 全程在线 |
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
@@ -80,7 +83,7 @@ SM8750 核 0 为 Oryon-L 小核（`RCT_CPU_EFFICIENCY = 1`），`recount_startup
 | [`PORT_STATUS.md`](PORT_STATUS.md) | 六态全局进度表、当前任务与分阶段验收判据 |
 | [`DRIVER_AUDIT.md`](DRIVER_AUDIT.md) | 全部驱动的来源、SM8750 板级差异、风险等级与验证状态 |
 | [`HARDWARE_MATRIX.md`](HARDWARE_MATRIX.md) | Xiaomi 15 Pro 芯片、寄存器、IRQ、时钟、电源域、内存映射与固件矩阵 |
-| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-146 原始实证台账 |
+| [`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) & [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | 技术结论索引与 H-01..H-157 原始实证台账 |
 | [`RESEARCH_LOG.md`](RESEARCH_LOG.md) | 社区 SM8750 / Linux 主线 / Freedreno / XNU 调研日志 |
 | [`DECISIONS.md`](DECISIONS.md) | 架构决策（D-01..D-26）与已证伪/中止方案记录 |
 | [`board.dts`](board.dts) / [`soc.dtsi`](soc.dtsi) | 板级与 SM8750 SoC 硬件描述（通过 `boards.py check` 与实时 FDT `compare`） |

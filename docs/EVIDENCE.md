@@ -3013,3 +3013,5 @@ OC: Running OC/Tools/startup.sh
   - `hakios26: PosterBoard: the hero poster as the default lock screen: yes` / `hakios26: SpringBoard: metal=0 plain vibrancy enabled (white lock screen clock)` / `fps: 137.937: 39 frames, 42.2 a second while moving`
   - `hakios26: input: DOWN finger 0 at …` / `UP finger 0 at …`（47+ 次，真机触控）
 - **边界**：仅 RAM；7 核（loader 留 1 核）；`metal=0` 软件渲染；`mobileactivationd signal 5` 仍在；重复 `start` 不冷启动会因 UFS 残留状态被 stage2 拒绝（需重启）。完整记录见 `EVIDENCE_LEDGER.md` H-157 / A-26。
+
+- **CI（commit `845e2b5`）**：`check` `50564966325` success；`kernel` `50564966337` success（4 job）；`uefi` job 应用 `0001`+`0002`、75 tests、接口 `190/190`，CI `OpenDuet.fd` 1,708,032 B `a7066062…`。
