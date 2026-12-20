@@ -2332,10 +2332,18 @@ index 3b0f550..957a787 100644
  		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
  	}
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 0041fd3..2b3a941 100644
+index 0041fd3..4e790db 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -2117,8 +2117,8 @@ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
+@@ -55,6 +55,7 @@
+ #if !defined(FAKEKERNEL_H)
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
++#include "log.h"
+ #endif
+ #include <vm/memory_types.h>
+ #include "kernel.h"
+@@ -2117,8 +2118,8 @@ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
  }
  
  static int
@@ -2346,7 +2354,7 @@ index 0041fd3..2b3a941 100644
      const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
      uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
  {
-@@ -2137,7 +2137,10 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2137,7 +2138,10 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  	bzero(cmd_upiu, sizeof(cmd_upiu));
  	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
  	cmd_upiu[1] = flags;
@@ -2358,7 +2366,7 @@ index 0041fd3..2b3a941 100644
  	cmd_upiu[3] = 0x00u; /* task tag 0 */
  	cmd_upiu[12] = (uint8_t)(data_len >> 24);
  	cmd_upiu[13] = (uint8_t)(data_len >> 16);
-@@ -2146,7 +2149,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2146,7 +2150,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  	memcpy(cmd_upiu + 16, cdb, 16);
  
  	/* Final belt-and-suspenders read-only invariant check */
@@ -2367,7 +2375,7 @@ index 0041fd3..2b3a941 100644
  		return -3;
  	}
  
-@@ -2223,6 +2226,16 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+@@ -2223,6 +2227,16 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
  	return (ocs == 0u && status == 0u) ? 0 : -6;
  }
  
@@ -2384,7 +2392,7 @@ index 0041fd3..2b3a941 100644
  static int
  ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  {
-@@ -2295,6 +2308,456 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+@@ -2295,6 +2309,455 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  	return error;
  }
  
@@ -2403,7 +2411,6 @@ index 0041fd3..2b3a941 100644
 +static struct ufs_modem_part ufs_modem_parts[4];
 +static unsigned ufs_modem_part_count;
 +
-+extern void hakios_say(const char *fmt, ...) __printflike(1, 2);
 +bool hakios_ufs_sm8750_ready(void);
 +bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
 +    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
