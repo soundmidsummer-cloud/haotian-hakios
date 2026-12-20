@@ -320,7 +320,6 @@ is_core_job(const char *filename)
 		"com.apple.coreaudiod.plist",
 		"com.apple.mediaserverd.plist",
 		"com.apple.audio.AudioComponentRegistrar.plist",
-		"com.apple.bluetoothd.plist",
 		"com.apple.securityd.plist",
 		"com.apple.trustd.plist",
 		"com.apple.configd.plist",
