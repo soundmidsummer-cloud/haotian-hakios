@@ -283,6 +283,9 @@ sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"
     '  INIT_WORK(&g_restart_work, restart_run); lx_queue_work(&g_restart_work); }')$PY_TAIL"
 
 edit src/nw_sta.c "$PY_HEAD
+sub('  lx_log(6, \"wifi: scan starts on %d channels\", k);\n',
+    '  if (nw_wifi_stats.scans == 0) lx_delay_ms(500);\n'
+    '  lx_log(6, \"wifi: scan starts on %d channels\", k);\n')
 s += ('\nvoid nw_wifi_restarted(void);\n'
       'void nw_sta_restart(struct ieee80211_hw *hw) {\n'
       '  int r, was = C.state;\n'
@@ -290,14 +293,24 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
       '  g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;\n'
       '  nw_wifi_bss_set(0, 0, 0, 0); nw_wifi_sta_set(0); nw_wifi_chanctx_set(0);\n'
       '  if (!g_vif || !g_ops) return;\n'
-      '  r = g_ops->start(hw); if (r) { nw_wifi_stats.last_err = r; return; }\n'
-      '  r = g_ops->add_interface(hw, g_vif); if (r) { nw_wifi_stats.last_err = r; return; }\n'
+      '  nw_wifi_restarted();\n'
+      '  lx_delay_ms(500);\n'
+      '  r = g_ops->start(hw);\n'
+      '  if (r) {\n'
+      '    if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'
+      '    nw_wifi_stats.last_err = r; return;\n'
+      '  }\n'
+      '  r = g_ops->add_interface(hw, g_vif);\n'
+      '  if (r) {\n'
+      '    if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'
+      '    nw_wifi_stats.last_err = r; return;\n'
+      '  }\n'
       '  if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'
       '  C.state = NW_STA_IDLE; nw_wifi_stats.stage = 4; nw_wifi_stats.last_err = 0;\n'
       '  g_req.kind = REQ_SCAN; g_scan_directed = 0;\n'
       '  lx_log(6, \"wifi: firmware restarted: interface up, scanning\");\n'
       '  if (was >= NW_STA_AUTH && g_ev.link_lost) g_ev.link_lost(0);\n'
-      '  nw_wifi_restarted(); }\n')$PY_TAIL"
+      '}\n')$PY_TAIL"
 
 edit src/nw_qrtr.c "$PY_HEAD
 sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',
