@@ -324,10 +324,10 @@ index 4e790db..73af7c7 100644
  		}
 diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
 new file mode 100644
-index 0000000..c5e4a9a
+index 0000000..73afefd
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750.c
-@@ -0,0 +1,1266 @@
+@@ -0,0 +1,1285 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) Wi-Fi: Qualcomm WCN7861 / Peach v2 (FastConnect 7900, PCI 17cb:110e)
 + * on PCIe Root Complex 0 (pcie@1c00000) + QMP PHY (0x1c06000) + Linux v7.0.14 ath12k/MHI/QMI (ath12k.o).
@@ -649,6 +649,8 @@ index 0000000..c5e4a9a
 +static void
 +w_sleep_clock(void)
 +{
++	static bool clk_done;
++	if (clk_done) return;
 +	int apid = w_spmi_apid(0x0bau); /* PMK8550 GPIO3 = 32.768 kHz sleep_clk */
 +	if (apid < 0) {
 +		say("sleep_clk: no SPMI APID for PMK8550 GPIO3 (0x0ba)\n");
@@ -656,11 +658,11 @@ index 0000000..c5e4a9a
 +	}
 +	int rc = w_spmi_write8(apid, 0x42, 5);
 +	rc = rc ? rc : w_spmi_write8(apid, 0x41, 0);
-+	rc = rc ? rc : w_spmi_write8(apid, 0x45, 1);
 +	rc = rc ? rc : w_spmi_write8(apid, 0x44, 2);
 +	rc = rc ? rc : w_spmi_write8(apid, 0x40, 1);
 +	rc = rc ? rc : w_spmi_write8(apid, 0x46, 0x80);
 +	say("sleep_clk: PMK8550 GPIO3 (APID %d) 32 kHz enabled: rc=%d\n", apid, rc);
++	clk_done = true;
 +	uint32_t bten = 0;
 +	(void)PE_parse_boot_argn("wifi_bten", &bten, sizeof(bten));
 +	if (bten != 0) {
@@ -767,7 +769,7 @@ index 0000000..c5e4a9a
 +	w_rails();
 +	w_sleep_clock();
 +
-+	uint32_t cx_lvl = 256, phyvreg = 1, icc = 0x1000u;
++	uint32_t cx_lvl = 0, phyvreg = 0, icc = 0x1000u;
 +	(void)PE_parse_boot_argn("wifi_cx", &cx_lvl, sizeof(cx_lvl));
 +	(void)PE_parse_boot_argn("wifi_phyvreg", &phyvreg, sizeof(phyvreg));
 +	(void)PE_parse_boot_argn("wifi_icc", &icc, sizeof(icc));
@@ -1432,15 +1434,26 @@ index 0000000..c5e4a9a
 +	uint32_t cmd = 0, ctl = 0;
 +	w_just_cycled = 1;
 +	if (w_conf != 0 && w_cfg_read(0x04, 2, &cmd) == 0) {
-+		(void)w_cfg_write(0x04, 2, cmd & ~4u);
-+		sleep_ms(10);
++		(void)w_cfg_write(0x04, 2, cmd & ~6u);
++		sleep_ms(20);
 +	}
-+	say("power-cycling WCN7861 (WLAN_EN) and retraining PCIe0 link\n");
++	/* Isolate PCIe0 RC & PHY in BCR reset BEFORE cutting PERST#/WLAN_EN so Surprise Down never faults AXI/NoC */
++	if (w_parf != 0) {
++		w_wr(w_parf + PARF_LTSSM, w_rd(w_parf + PARF_LTSSM) & ~(1u << 8));
++		sleep_ms(5);
++	}
++	if (w_gcc != 0) {
++		w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) | 1u);
++		w_wr(w_gcc + GCC_PCIE0_PHY_BCR, w_rd(w_gcc + GCC_PCIE0_PHY_BCR) | 1u);
++		sleep_ms(5);
++	}
++	say("power-cycling WCN7861 (PCIe0 BCR held, WLAN_EN cycle) and retraining link\n");
 +	w_link_up();
 +	if (w_mhi == 0 || w_conf == 0) return;
 +	if (w_cfg_read((int)0x80000008u, 2, &ctl) == 0) {
 +		(void)w_cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
 +	}
++	say("cycle complete: MHI status=%#x devctl=%#x\n", w_rd(w_mhi + 0x48u), ctl & ~0x7000u);
 +}
 +
 +static void
@@ -1585,18 +1598,24 @@ index 0000000..c5e4a9a
 +	if (w_conf != 0) {
 +		uint32_t cmd = 0;
 +		if (w_cfg_read(0x04, 2, &cmd) == 0) {
-+			(void)w_cfg_write(0x04, 2, cmd & ~4u);
++			(void)w_cfg_write(0x04, 2, cmd & ~6u);
 +		}
++	}
++	if (w_parf != 0) {
++		w_wr(w_parf + PARF_LTSSM, w_rd(w_parf + PARF_LTSSM) & ~(1u << 8));
++	}
++	if (w_gcc != 0 && w_mhi != 0) {
++		w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) | 1u);
 +	}
 +	if (w_tlmm != 0 && w_mhi != 0) {
 +		w_pin(PIN_PERST, 1u | (1u << 9), 0);
 +		w_pin(PIN_WLAN_EN, 1u | (7u << 6) | (1u << 9), 0);
-+		say("quiesced (bus master off, PERST#/WLAN_EN low)\n");
++		say("quiesced (bus master off, PCIe0 BCR held, PERST#/WLAN_EN low)\n");
 +	}
 +}
 diff --git a/drivers/board/wifi_sm8750_wlan.c b/drivers/board/wifi_sm8750_wlan.c
 new file mode 100644
-index 0000000..5964962
+index 0000000..e23f05c
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750_wlan.c
 @@ -0,0 +1,357 @@
@@ -1942,7 +1961,7 @@ index 0000000..5964962
 +hakios_wifi_sm8750_wlan_poll(void)
 +{
 +	static uint64_t said_us, last_tx, last_rx;
-+	if (!g_sta_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4u) {
++	if (!g_sta_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4u && nw_wifi_stats.last_err == 0) {
 +		g_sta_up = true;
 +		(void)hakios_wifi_sm8750_wlan_address(g_wlan_ops.address);
 +		hakios_sta_attach(&g_wlan_ops);
