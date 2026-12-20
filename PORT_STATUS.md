@@ -309,3 +309,15 @@
   - `kernel-0085` 补齐 `HakiosAudio` `Actuator` 2ch Aspen + 11 项 VirtualAudio 属性；`tools/mkxpc.c` 合并 `AID8016 + D93` 至 `/Library/Audio/Tunings/{V57,AID8023}`，补齐缺失的 `V57/Haptics/hapticengineconfig.plist`（24,252 B）。
   - 真机完整打通 `CoreHaptics → AudioToolbox → VirtualAudio → HakiosAudio → /dev/hakios-haptic → CS40L26A-A1`（`10 taps`、`658,432 frames`，0 错误），**用户实机确认“振动正常了”**。
 - **残余项与下一步**：活跃交互与持续 60 Hz 合成期机身仍偏烫（`0x47`/`0x7e`/`0x9` 内核 CPU 占用 + `scmi0 floor=8` + 未进 IFPC）；外放音频（`CS35L43-A1`）与 Wi-Fi（`WCN7861`）待推进。证据详见 `EVIDENCE_LEDGER.md` H-159–H-162 / A-28。
+
+## 2026-12-20 H-163 / A-29：`metal=2` 低温 60.0 FPS 优化真机验收 PASS（`kernel-0087`）
+
+- **根因定位与修复（commit `9605132`，`patches/kernel-0087-metal2-cool-60fps-power-and-smmu-opt.patch` + `scripts/pack-darwin26-boot.sh`）**：
+  1. **7 核 ADB 模式 SCMI 大小核簇映射反转**：此前 `scmi_perf.c` 硬编码 `c >= 6 -> dom1`，在 7 核 ADB 驻留模式下将实际大核（逻辑 CPU 0..1）错算到小核簇、小核（逻辑 CPU 2..6）错算到大核簇，导致大核锁死 1.017 GHz 满载且 5 颗小核长期顶在 3.53 GHz，同时温控下限被卡在 `floor=8`（~2.2 GHz）。改为基于 `topology->cpus[c].l2_access_penalty == 0` 准确映射（`dom0=0x7c` / `dom1=0x3`）、放宽温控下限至 `floors 0 0`（384/1017 MHz），并收敛调频目标（75% 负载、150 ms 回落、300 ms 触控提频）。
+  2. **SMMU 页表 O(1) 缓存与移除 120 Hz 冗余 `TLBIASID`**：`adreno_gen8.c` 为 `adreno8_pt_pool` 增加 L1/L2 索引缓存并移除 `adreno8_gpu_mapped()` 冗余整表 `TLBIASID`（保留 `unmap` 区间刷新），`--metal 2` 默认 `gpu_coherent=1 adreno8_dcvs_drain=0 th_trip=720 th_clear=640 th_critical=950`。
+- **真机实测（仅 RAM，零分区写入，`$SERIAL`）**：
+  - 开机亮桌面由 ~150 s 缩短至 **~85 s**；5 颗小核簇 `scmi0` 稳态由 `12–15/15 (84–94%)` 降至 **`2–4/15 (10–19%)`**；
+  - `annibaledrm[39]` `0x7e` + `0x9` 内核 CPU 耗时由 `1,022.9 ms / 4 s`（25.6% 单核）降至 **`55.1 ms / 4 s`**（**1.38% 单核，提速 18.6×**）；
+  - 全程 **`9,564` 次硬件 DPU 翻转（`0 slow waits`）**、稳态锁定 **60.0 FPS**（`301/301 < 18 ms`，最长 `17 ms`，驱动 `0.69 ms/帧`）、`0` OOM / `0` GPU fault / `0` SIGSEGV；
+  - Level C 原生震动保持正常（`7 taps`、`699,648 frames`）；**用户实机确认“滑动流畅度和震动反馈都正常，发烫明显降低了”**，已安全重启回 Android。
+- **下一步可选方向**：① 攻克外放音频（双 `CS35L43-A1` ADSP/LPAIF 出声）；② 攻克 Wi-Fi（`WCN7861` PCIe RC + MHI + `ath12k`）；③ 120 Hz 面板 DCS 切频 + `psci_idle` C4 进一步压低待机温度。证据详见 `EVIDENCE_LEDGER.md` H-163 / A-29。
