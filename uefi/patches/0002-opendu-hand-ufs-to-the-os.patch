@@ -1,0 +1,21 @@
+diff --git a/boot/opencore/Platform/OpenDuet/OpenDuet.c b/boot/opencore/Platform/OpenDuet/OpenDuet.c
+index 0baea1f..d04b8a9 100644
+--- a/boot/opencore/Platform/OpenDuet/OpenDuet.c
++++ b/boot/opencore/Platform/OpenDuet/OpenDuet.c
+@@ -3009,7 +3009,15 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
+ 	random_find();
+ 	say("random numbers (0 none, 1 the processor's, 2 the firmware's)", random_from);
+ 	tables_build(dtb);
+-	ufs_start();
++	/* UFS handoff: with a payload (the loader and the OS, which carries its own storage driver) OpenDuet
++	 * leaves the controller exactly as ABL left it, in its UFS-PowerDown state.  Its read-only UFS map
++	 * replaces ABL's transfer list and, without the PMIC rails up, the first READ CAPACITY times out
++	 * (haotian: "a command not done in 10 s, LUN 0") and leaves the controller busy (HCS 0x10f, IS 0x400,
++	 * UTRLBA 0xff7f0000), so the OS's ufs_sm8750 probe sees "controller not ready/idle" and registers no
++	 * /dev/ufs_darwin*.  A bare OpenDuet (no payload) still maps the storage. */
++	if (payload == NULL) {
++		ufs_start();
++	}
+ 	step();                                 /* 6: the UEFI's tables, the storage */
+ 	if (payload) {
+ 		uint32_t cmdline_size = 0;

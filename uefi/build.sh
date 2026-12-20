@@ -63,8 +63,10 @@ if u.get('sha') != sys.argv[2]:
     sys.exit(f"uefi/module.json upstream.sha {u.get('sha')} != upstream.lock [uefi].sha {sys.argv[2]}")
 if u.get('ref') != sys.argv[3]:
     sys.exit(f"uefi/module.json upstream.ref {u.get('ref')} != upstream.lock [uefi].ref {sys.argv[3]}")
-if not m.get('upstream', {}).get('patch_series', {}).get('file'):
-    sys.exit('uefi/module.json has no patch_series.file')
+ps = m.get('upstream', {}).get('patch_series', {})
+series = ps.get('files') if isinstance(ps.get('files'), list) else ([ps] if ps.get('file') else [])
+if not series or not all(isinstance(r, dict) and r.get('file') for r in series):
+    sys.exit('uefi/module.json has no patch_series.files')
 print(f"uefi: module manifest matches upstream.lock [uefi] {sys.argv[3]} {sys.argv[2][:10]}")
 PY
 

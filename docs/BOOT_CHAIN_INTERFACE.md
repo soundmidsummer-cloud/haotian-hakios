@@ -148,3 +148,10 @@
   - `adb push p8-adb.xnup /ram/`（loader + kernel + `darwin26-root.apfs` + `usb-driver` + Phase 8 cmdline，`ufs_probe=4 root_apfs=ufs_darwin2 …`）→ `adb shell start`；
   - loader 留 1 核应答 ADB（`cores … 7 个`、`running_live` 日志）；运行中可用 `adb shell log`（loader+内核实时日志）、`stop`、`reboot`、`poweroff`；内核停机后 ADB 仍在线。
 - **当前阻塞（H-156.4）**：提供的 OpenDuet 启动时已初始化 UFS（`OpenDuet's list at 0xff7f0000`、`a command not done in 10 s, LUN 0`），内核 `ufs_probe=4` 的 stage2 见到 `controller not ready/idle (hce=0x1 hcs=0x10f dbr=0x1 is=0x400)` 拒绝 → `/dev/ufs_darwin2` 未注册 → `init` 报 `mount /dev/ufs_darwin2: No such file or directory`、36 checks 1 failed → `/hakios` 未挂 → `exec /hakios/bin/mkxpc: No such file or directory` → 内核 PowerOff。修复方向：提供 OpenDuet 退出前停回 UFS，或内核 `ufs_sm8750` 探测时强制 HCE 复位接管。
+
+## 9. Phase 8 桌面路径打通（H-157 / A-26）
+
+- **修复 H-156.4**：提供的 OpenDuet 在 `duet_main` 中改为 `if (payload == NULL) ufs_start();`（`uefi/patches/0002-opendu-hand-ufs-to-the-os.patch`，`8701cf23…`）：带 loader/OS 载荷时 UFS 控制器保持 ABL 留下的 UFS-PowerDown 状态，内核 `ufs_probe=4` 的 `ufs_sm8750` 正常唤醒、读通 `SAMSUNG KLUFG4NHHB-F0G1` 并注册 `/dev/ufs_darwin*`（`init` `40 checks, 0 failed`，sda35 APFS 只读挂载、切根、`/hakios` bind、`mkxpc`）。
+- **XNUP `identity`**：Darwin 26 的 real iOS `launchd` 里 `libignition` 需要 `identity` 条目（IDNT blob，来自 IPSW 的 DeviceTree，`mkidentity.py --blob` 生成，7,192 B `52b8a19b…`，Apple 数据只留本地）。加上后 `identity: from the payload (t8140, 1206x2622)` → `hardware target d93ap` → ignition complete → `backboardd`/`PosterBoard`/`SpringBoard` 运行，`fps` 30–60、触控 `input: DOWN/UP` 正常上报。
+- **ADB 调试形态**：`boot-p8-adb.img`（提供 `OpenDuet.fd` + ADB loader + `usb-driver`）+ `p8-adb.xnup`（loader + kernel + `darwin26-root.apfs` + `usb-driver` + `identity` + Phase 8 cmdline）：`fastboot boot` → `UEFI000001` → `adb push p8-adb.xnup /ram/` → `adb shell start`；运行中 `adb shell log` 实时读内核/用户态日志；内核 7 核。
+- 注意：`adb shell start` 后若不冷启动再 `start`，上一轮内核留下的 UFS 状态（`UTRLA=0:bd000000`/`IS=0x404`）会被 stage2 拒绝（`controller not ready/idle`）；需 `adb shell reboot` 重新走 ABL 复位。

@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-20（A-25：Phase 8 载荷放进提供 UEFI 的 ADB 常驻模式真机验证 —— ADB 全程在线、UFS 交接阻塞桌面（H-156）；A-24：修复提供 loader 的 haotian Aff2/PAC 兼容，`adb shell start` 打通 → ADB 常驻 + Darwin `#` Shell（真机）；此前 A-23 USB/ADB 枚举恢复、A-22 统一链真机、A-21 启动链整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
+最后更新：2026-12-20（A-26：OpenDuet 带载荷不初始化 UFS（0002 补丁）+ XNUP identity → Phase 8 iOS 26 桌面用户态真机运行（H-157）；A-25：Phase 8 载荷放进提供 UEFI 的 ADB 常驻模式真机验证 —— ADB 全程在线、UFS 交接阻塞桌面（H-156）；A-24：修复提供 loader 的 haotian Aff2/PAC 兼容，`adb shell start` 打通 → ADB 常驻 + Darwin `#` Shell（真机）；此前 A-23 USB/ADB 枚举恢复、A-22 统一链真机、A-21 启动链整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
 
 ---
 
@@ -289,3 +289,9 @@
 - **Phase 8 + 提供的 UEFI ADB 模式**：用 `boot/uefi-loader/build.sh` 的 ADB loader（`8504f428…`）+ 提供 `OpenDuet.fd` + Phase 8 ramdisk/kernel/配方（`p8-adb.xnup` 26,650,216 B `05891541…`；`boot-p8-adb.img` 100,663,296 B `dcaa5d90…`）上机：ADB `UEFI000001` 全程在线（`adb shell log` 实时 902 行；内核停机后仍在线），内核 7 核、Darwin/init/驱动/触控/触觉均跑起。
 - **阻塞（非 ADB）**：提供 OpenDuet 启动时自己驱动 UFS（`list at 0xff7f0000`、10 s 超时），内核 `ufs_probe=4` stage2 见控制器非 idle（`hce=0x1 hcs=0x10f dbr=0x1 is=0x400`）拒绝 → `/dev/ufs_darwin2` 未注册 → `mount /dev/ufs_darwin2: No such file or directory`（36 checks, 1 failed）→ `/hakios` 未挂 → `exec /hakios/bin/mkxpc: No such file or directory` → 约 39.9 s PowerOff。需让提供 OpenDuet 退出前停 UFS 或内核探测时复位接管（HCE reset）。仅 RAM，未写分区；结束已回 Android。
 - 证据：`EVIDENCE_LEDGER.md` H-156 / A-25、`docs/BOOT_CHAIN_INTERFACE.md` §8、`work/realdevice/p8-adb/`。
+
+## 2026-12-20 H-157 / A-26：OpenDuet UFS 交接修复 → Phase 8 桌面用户态真机运行
+
+- **修复（入库）**：提供的 OpenDuet `duet_main` 仅在 `payload == NULL` 时调用 `ufs_start()`（带载荷时保留 ABL 的 UFS-PowerDown 交接态给内核）。`uefi/patches/0002-opendu-hand-ufs-to-the-os.patch`（`8701cf23…`）；`uefi/module.json` 补丁系列 0001+0002（17 文件）；本地新 `OpenDuet.fd` 1,708,032 B `b99abba0…`（CI macOS 另算）。
+- **真机（09:17/09:22，仅 RAM，无分区写入）**：`/dev/ufs_darwin READY`（39 分区、SAMSUNG KLUFG4NHHB 490 GiB GPT 64 项、139 µs 级读）、`init 40 checks 0 failed`、sda35 APFS「Root」244,629 文件只读挂载、`vfs_switch_root`、`/hakios` bind、mkxpc 534 daemons+31 angels；补 XNUP `identity`（IDNT 7,192 B `52b8a19b…`，IPSW `DeviceTree.d93ap.im4p` 经 `mkidentity.py --blob` 本地生成，不入库）后 `identity: from the payload (t8140, 1206x2622)`、`libignition: hardware target d93ap`、ignition complete → real iOS `launchd`（FIPSPOST 全过）→ `backboardd[39]` 3× `1206x2622 BGRA` 表面 → `PosterBoard` 锁屏海报 → `SpringBoard[30]`（`metal=0`、`fps: 137.937 … 42.2/s`）→ 触控 `input: DOWN/UP finger 0` 47+ 次；ADB `UEFI000001` 全程在线（日志 760→2772 行）。
+- **边界**：7 核、`metal=0` 软件渲染（未带 GPU 固件/HakiosMetal）、`mobileactivationd signal 5` 仍在、重复 `start` 需冷启动复位 UFS。证据 `EVIDENCE_LEDGER.md` H-157 / A-26、`work/realdevice/p8-adb2/`。

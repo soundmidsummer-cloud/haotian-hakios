@@ -274,10 +274,15 @@ def check_provenance(root: pathlib.Path, gates: Gates) -> None:
         gates.check(uup.get("sha") == uefi.get("sha") and uup.get("ref") == "v0.8.0" and
                     uup.get("subdir") == "boot/opencore", "uefi/module.json tracks upstream.lock [uefi] at boot/opencore")
         ps = uup.get("patch_series", {})
-        patch_file = root / ps.get("file", "")
-        gates.check(patch_file.is_file(), "uefi patch series file present")
-        if patch_file.is_file():
-            gates.check(sha256_file(patch_file) == ps.get("sha256"), "uefi patch series sha256 matches module.json")
+        series = ps.get("files") if isinstance(ps.get("files"), list) else (
+            [{"file": ps.get("file", ""), "sha256": ps.get("sha256")}] if ps.get("file") else [])
+        gates.check(bool(series), "uefi patch series lists its files")
+        for frec in series:
+            pf = root / str(frec.get("file", ""))
+            gates.check(pf.is_file(), f"uefi patch file present: {frec.get('file')}")
+            if pf.is_file():
+                gates.check(sha256_file(pf) == frec.get("sha256"),
+                            f"uefi patch sha256 matches module.json: {pf.name}")
         gates.check((root / "uefi/repo/boot/opencore/Platform/OpenDuet/OpenDuet.c").is_file(),
                     "provided UEFI source snapshot uefi/repo/boot/opencore present")
         gates.check((root / "uefi/repo/NOTICE.md").is_file() and
@@ -520,7 +525,18 @@ def check_payload_format(root: pathlib.Path, gates: Gates) -> None:
         pt = patch.read_text(encoding="utf-8", errors="replace")
         gates.check("Platform/OpenDuet/Sm8750Usb.h" in pt and "Platform/OpenPick/OpenPick.S" in pt,
                     "UEFI patch series carries SM8750 USB + OpenPick changes")
-        gates.check(len(re.findall(r"^diff --git ", pt, re.M)) == 17, "UEFI patch series touches 17 files")
+        gates.check(len(re.findall(r"^diff --git ", pt, re.M)) == 17, "UEFI patch 0001 touches 17 files")
+    patch2 = root / "uefi/patches/0002-opendu-hand-ufs-to-the-os.patch"
+    if patch2.is_file():
+        pt2 = patch2.read_text(encoding="utf-8", errors="replace")
+        gates.check("Platform/OpenDuet/OpenDuet.c" in pt2 and "if (payload == NULL)" in pt2 and "ufs_start();" in pt2,
+                    "UEFI patch 0002 leaves UFS to the OS when a payload is present")
+        gates.check(len(re.findall(r"^diff --git ", pt2, re.M)) == 1, "UEFI patch 0002 touches OpenDuet.c only")
+    odc = root / "uefi/repo/boot/opencore/Platform/OpenDuet/OpenDuet.c"
+    if odc.is_file():
+        ot = odc.read_text(encoding="utf-8", errors="replace")
+        gates.check(re.search(r"if \(payload == NULL\)\s*\{\s*ufs_start\(\);", ot) is not None,
+                    "provided OpenDuet snapshot skips ufs_start() when a payload is present")
 
 
 def check_uefi_upstream_snapshot(root: pathlib.Path, upstream: pathlib.Path, gates: Gates) -> None:
@@ -560,7 +576,8 @@ def check_uefi_upstream_snapshot(root: pathlib.Path, upstream: pathlib.Path, gat
                     continue
                 if a.read_bytes().replace(b"\r\n", b"\n") != b.read_bytes().replace(b"\r\n", b"\n"):
                     bad.append(rel)
-            gates.check(not bad and len(files) == 17,
+            gates.check(not bad and len(files) == 17 and
+                        "boot/opencore/Platform/OpenDuet/OpenDuet.c" in files,
                         f"uefi/repo snapshot equals pinned upstream + patches for all {len(files)} files",
                         f"differs: {bad[:4]}")
         finally:

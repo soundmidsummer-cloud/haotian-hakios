@@ -2999,3 +2999,17 @@ OC: Running OC/Tools/startup.sh
   - `[35.665466]: ufs_probe: stage2: controller not ready/idle (hce=0x1 hcs=0x10f dbr=0x1 is=0x400)`（`UTRLA=0:ff7f0000` 为提供 OpenDuet 的 UFS 列表）
   - `$ exec /hakios/bin/mkxpc` / `/hakios/bin/mkxpc: No such file or directory`（切根失败后 `/hakios` 未挂）
 - 结论：默认 Phase 8（稳定 `OpenDuet.bin` + 主仓 XNULoader）无 ADB；ADB 调试需走提供的 UEFI + ADB loader 模式（7 核），并先解决 UFS 控制器交接。完整记录见 `EVIDENCE_LEDGER.md` H-156 / A-25。
+
+## H-157 — OpenDuet 带载荷不初始化 UFS + XNUP identity → Phase 8 iOS 26 桌面用户态真机运行（2026-12-20，仅 RAM，ADB 在线）
+
+- **修复**：`uefi/repo/.../OpenDuet.c` `duet_main`: `if (payload == NULL) { ufs_start(); }`；`uefi/patches/0002-opendu-hand-ufs-to-the-os.patch` sha256 `8701cf23…`；本地 `OpenDuet.fd` 1,708,032 B `b99abba0ae7ee4dea551a88fc41da3a6f9278668dcc9ad9174dc6d0d7e33cb73`（旧 `856f10dd…`）。
+- **测试文件**：`work/realdevice/p8-adb2/boot-p8-adb.img` 100,663,296 B `cc34fa9f…`（提供 OpenDuet 新构建 + ADB loader `8504f428…` + `usb-driver`）；`p8-adb.xnup` 26,657,440 B `9a6456d4…`（+ `identity` 7,192 B `52b8a19b…`，来自 IPSW `DeviceTree.d93ap.im4p` 经 `mkidentity.py --blob`）。
+- **日志要点**（`work/realdevice/p8-adb2/log_identity_cold4.txt`、`log_desktop_stable.txt` 2042 行）：
+  - `ufs_probe: UFSHC UTRLBA=0:d7534000 RSR=0x1 DBR=0` / `ufs_probe: stage3: abl_upiu=02d00001 00000000 00000000 00000000 0000001b 00000030`
+  - `ufs_sm8750: REGISTERED 39 LUN0 parts -> /dev/ufs_darwin READY (16384 MiB, lba=97178624, magic=NXSB, 128 KiB RO DMA @ 0xbd000000)`
+  - `=== 40 checks, 0 failed ===` / `[ ok ] mount the Darwin volume read only` / `apfs: volume 0 "Root" of container 0 (at 0 MB): 244629 files, 232670 directories`
+  - `identity: from the payload (t8140, 1206x2622)` / `libignition: 1:   hardware target     : d93ap` / `libignition: 1:      goodbye: ignition sequence complete`
+  - `com.apple.xpc.launchd|... <Notice>: hello, launchd UUID: 162D1085-1171-34C7-A7AC-F2805371BFAB` … `FIPSPOST_USER ... all tests PASSED (984 ms)`
+  - `hakios26: PosterBoard: the hero poster as the default lock screen: yes` / `hakios26: SpringBoard: metal=0 plain vibrancy enabled (white lock screen clock)` / `fps: 137.937: 39 frames, 42.2 a second while moving`
+  - `hakios26: input: DOWN finger 0 at …` / `UP finger 0 at …`（47+ 次，真机触控）
+- **边界**：仅 RAM；7 核（loader 留 1 核）；`metal=0` 软件渲染；`mobileactivationd signal 5` 仍在；重复 `start` 不冷启动会因 UFS 残留状态被 stage2 拒绝（需重启）。完整记录见 `EVIDENCE_LEDGER.md` H-157 / A-26。

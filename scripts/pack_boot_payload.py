@@ -233,7 +233,7 @@ def pack(art: pathlib.Path, out: pathlib.Path, arch: str, ci_run_id: str, ci_wor
             "uefi": {
                 **rec("uefi/OpenDuet.fd"),
                 "module": "uefi-opendu",
-                "source": "uefi/repo (oosexgang/xnu-uefi v0.8.0 + uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch)",
+                "source": "uefi/repo (oosexgang/xnu-uefi v0.8.0 + uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch + 0002-opendu-hand-ufs-to-the-os.patch)",
                 "upstream": {"repo": "https://github.com/oosexgang/xnu-uefi.git", "ref": "v0.8.0",
                              "sha": "34f62f9b00028eab92c50f7224890354f31160e0"},
                 "stable_reference": {**rec("uefi/OpenDuet-stable.bin"),

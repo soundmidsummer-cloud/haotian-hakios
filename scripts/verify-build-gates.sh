@@ -80,6 +80,7 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          scripts/make_qemu_chain_image.py \
          boot/xnuloader/build.sh boot/xnuloader/module.json uefi/build.sh uefi/module.json \
          uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch \
+         uefi/patches/0002-opendu-hand-ufs-to-the-os.patch \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
          tools/duet_usb_hw_selftest.c \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
@@ -327,6 +328,8 @@ has "$ROOT/boot/xnuloader/module.json" 'APSL-2.0' 'XNULoader module records APSL
 has "$ROOT/uefi/build.sh" 'OcDuetLib.build' 'UEFI adapter invokes provided xnu-uefi OcDuetLib.build (no rewrite)'
 has "$ROOT/uefi/build.sh" '--upstream' 'UEFI adapter supports pinned upstream + uefi/patches build'
 has "$ROOT/uefi/module.json" '34f62f9b00028eab92c50f7224890354f31160e0' 'UEFI module records xnu-uefi v0.8.0 pin'
+has "$ROOT/uefi/patches/0002-opendu-hand-ufs-to-the-os.patch" 'if (payload == NULL)' 'UFS handoff patch skips OpenDuet ufs_start with a payload'
+has "$ROOT/uefi/module.json" '0002-opendu-hand-ufs-to-the-os.patch' 'UEFI module records the UFS handoff patch'
 has "$ROOT/uefi/module.json" 'e034f7da19079c54bdbea2a6c5887e229cd00d1fa463268c8b03e6172ababbf2' 'UEFI module records device-verified OpenDuet_rpmh.fd hash'
 has "$ROOT/scripts/test-boot-interface.py" 'ExitBootServices' 'interface tests assert the ExitBootServices contract'
 has "$ROOT/scripts/test-boot-interface.py" 'platform_haotian' 'interface tests assert haotian platform values'

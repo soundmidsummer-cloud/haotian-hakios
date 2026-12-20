@@ -42,3 +42,10 @@ DEVICE_VERIFIED；USB3/Type-C/RPMh CX/互连投票、repeater 写/初始化分�
 已真机 `fastboot boot` 验证 `adb devices` → `UEFI000001 device`，SM8750 USB 全套上电，ADB `info/log` 正常；主仓
 XNULoader 自动启动镜像不启用 USB/ADB（其 `usb.c` 为 fastboot 协议且带 kernel 时不调用）。详见 `EVIDENCE_LEDGER.md` H-154。
 2026-12-20 H-155 / A-24：H-154.4 的未打通项已解决——`boot/uefi-loader/haotian-multicore.patch` + `build.sh`（提供 loader 258,048 B `8504f428…`：`hakios,secondary-entry` 属性名 + SM8750 Aff2=1 大核探测）；ADB 镜像 `78af295c…` 真机 `adb shell start` → 7 核 Darwin `#` Shell 且 `UEFI000001` ADB 常驻（`adb shell log` 实时可读）。
+
+2026-12-20 H-157 / A-26：新增 `uefi/patches/0002-opendu-hand-ufs-to-the-os.patch`（sha256 `8701cf23…`）——`duet_main` 仅在
+`payload == NULL` 时调用 `ufs_start()`，让带载荷启动的 OpenDuet 把 UFS 控制器按 ABL 留下的 UFS-PowerDown 状态交给内核
+`ufs_sm8750`（修复 H-156.4 的 `stage2: controller not ready/idle`）。本地 LLVM 新 `OpenDuet.fd` 1,708,032 B `b99abba0…`
+（`uefi/repo` 快照与 `v0.8.0 + 0001 + 0002` 逐字节一致；CI 以 macOS 工具链重建为准）。真机验证：Phase 8 载荷在提供 UEFI
+ADB 模式下挂上 sda35（40 checks 0 failed）并经 `backboardd`/`PosterBoard`/`SpringBoard` 运行 iOS 26 桌面（`metal=0`），
+ADB `UEFI000001` 全程在线；详见 `EVIDENCE_LEDGER.md` H-157 / A-26。
