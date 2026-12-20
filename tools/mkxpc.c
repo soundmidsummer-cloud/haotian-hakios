@@ -5,11 +5,12 @@
  *    -> /System/Cryptexes/OS/System/Library/Caches/com.apple.dyld.
  * 2. Copies existing /System/Library/xpc/ files to /private/var/xpc/.
  * 3. If /System/Cryptexes/OS/System/Library/xpc/launchd.plist exists, copies it;
- *    otherwise builds /private/var/xpc/launchd.plist (XML1) directly from sda35's
- *    /System/Library/LaunchDaemons/ plists and /System/Library/LaunchAngels/ plists
- *    (supporting both bplist00 and XML1 inputs), applying Darwin 26 mkjobs rules
- *    (stripping _Conclave/_LimitLoadToDeviceTree, making non-core jobs on-demand,
- *    injecting CA_DISABLE_SECURE_INDICATOR=1 for backboardd & SpringBoard).
+ *    otherwise builds /private/var/xpc/launchd.plist (XML1) by replacing ONLY
+ *    LaunchDaemons with our filtered /System/Library/LaunchDaemons/ and
+ *    /System/Library/LaunchAngels/ jobs while preserving all other top-level keys
+ *    from Apple's native /System/Library/xpc/launchd.plist (SystemLibraryTreeState,
+ *    AppExtensions, Symlinks, XPCServices, etc. — required by launchd to locate
+ *    framework XPC services such as MTLCompilerService.xpc and widget .appex).
  * 4. Bind-mounts /private/var/xpc onto /System/Library/xpc (permitted as PID 1).
  * 5. execve("/sbin/launchd.ios", ...).
  */
@@ -178,6 +179,68 @@ ob_real(struct obuf *o, double d)
 		end--;
 	}
 	ob_put(o, buf, (size_t)end);
+}
+
+static void
+ob_dec_pad(struct obuf *o, uint64_t v, int width)
+{
+	char buf[16];
+	for (int i = width - 1; i >= 0; i--) {
+		buf[i] = (char)('0' + (v % 10));
+		v /= 10;
+	}
+	ob_put(o, buf, (size_t)width);
+}
+
+static void
+ob_cf_date(struct obuf *o, double cf_sec)
+{
+	/* Convert Core Foundation epoch (2001-01-01T00:00:00Z) to ISO-8601 UTC. */
+	union { double d; uint64_t u; } u;
+	u.d = cf_sec;
+	if (((u.u >> 52) & 0x7ff) == 0x7ff || cf_sec < -6.3e10 || cf_sec > 2.5e11) {
+		ob_str(o, "2001-01-01T00:00:00Z");
+		return;
+	}
+	int64_t unix_sec = (int64_t)cf_sec + 978307200LL;
+	int64_t days = unix_sec / 86400LL;
+	int64_t rem = unix_sec % 86400LL;
+	if (rem < 0) {
+		rem += 86400LL;
+		days -= 1LL;
+	}
+	/* Howard Hinnant civil-from-days algorithm (Gregorian proleptic calendar). */
+	int64_t z = days + 719468LL;
+	int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+	uint64_t doe = (uint64_t)(z - era * 146097LL);
+	uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+	int64_t y = (int64_t)yoe + era * 400LL;
+	uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+	uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+	uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+	uint64_t m = (mp < 10ULL) ? (mp + 3ULL) : (mp - 9ULL);
+	if (m <= 2ULL) {
+		y += 1LL;
+	}
+	if (y < 1 || y > 9999) {
+		ob_str(o, "2001-01-01T00:00:00Z");
+		return;
+	}
+	uint64_t hh = (uint64_t)(rem / 3600LL);
+	uint64_t mm = (uint64_t)((rem % 3600LL) / 60LL);
+	uint64_t ss = (uint64_t)(rem % 60LL);
+	ob_dec_pad(o, (uint64_t)y, 4);
+	ob_ch(o, '-');
+	ob_dec_pad(o, m, 2);
+	ob_ch(o, '-');
+	ob_dec_pad(o, d, 2);
+	ob_ch(o, 'T');
+	ob_dec_pad(o, hh, 2);
+	ob_ch(o, ':');
+	ob_dec_pad(o, mm, 2);
+	ob_ch(o, ':');
+	ob_dec_pad(o, ss, 2);
+	ob_ch(o, 'Z');
 }
 
 /* -------- string helpers -------- */
@@ -418,7 +481,7 @@ bp_get_ascii_str(const struct bp *bp, uint64_t idx, const char **sp, size_t *sle
 		return 0;
 	}
 	uint8_t m = bp->buf[off++];
-	if ((m & 0xf0) != 0x50) {
+	if ((m & 0xf0) != 0x50 && (m & 0xf0) != 0x70) {
 		return 0;
 	}
 	uint64_t n;
@@ -471,7 +534,7 @@ static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
     int is_top, int core, int disable_sil, int fairplay)
 {
-	if (depth > 32 || o->err) {
+	if (depth > 64 || o->err) {
 		return 0;
 	}
 	size_t off;
@@ -537,7 +600,11 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		if (8 > bp->off_tbl - off) {
 			return 0;
 		}
-		ob_str(o, "<date>2001-01-01T00:00:00Z</date>");
+		union { uint64_t u; double d; } u;
+		u.u = be_u(bp->buf + off, 8);
+		ob_str(o, "<date>");
+		ob_cf_date(o, u.d);
+		ob_str(o, "</date>");
 		return 1;
 	}
 	if (hi == 0x40) {
@@ -550,7 +617,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		ob_str(o, "</data>");
 		return 1;
 	}
-	if (hi == 0x50) {
+	if (hi == 0x50 || hi == 0x70) {
 		uint64_t n;
 		if (!bp_read_len(bp, &off, lo, &n) || n > bp->off_tbl - off) {
 			return 0;
@@ -804,6 +871,85 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 	return 1;
 }
 
+/*
+ * Emit all top-level keys from Apple's native bplist00 launchd.plist EXCEPT
+ * "LaunchDaemons" (matching K90 mkcache.py: preserve AppExtensions, Symlinks,
+ * SystemLibraryTreeState, LaunchAgents, etc. verbatim so launchd discovers
+ * framework XPCServices like MTLCompilerService.xpc and widget .appex).
+ * Returns the number of preserved keys (>= 0), or -1 on parse/emit failure.
+ */
+static int
+emit_native_other_keys(const uint8_t *buf, size_t len, struct obuf *o,
+    int *saw_launch_agents_out, char *keys_log, size_t keys_log_cap)
+{
+	if (saw_launch_agents_out) {
+		*saw_launch_agents_out = 0;
+	}
+	if (keys_log && keys_log_cap > 0) {
+		keys_log[0] = '\0';
+	}
+	struct bp bp;
+	if (!bp_init(&bp, buf, len)) {
+		return -1;
+	}
+	size_t off;
+	if (!bp_obj_off(&bp, bp.top_obj, &off)) {
+		return -1;
+	}
+	uint8_t m = bp.buf[off++];
+	if ((m & 0xf0) != 0xd0) {
+		return -1;
+	}
+	uint64_t n;
+	if (!bp_read_len(&bp, &off, m & 0x0f, &n) || n > (bp.off_tbl - off) / (2 * bp.ref_sz)) {
+		return -1;
+	}
+	size_t mark = o->len;
+	size_t log_pos = 0;
+	int preserved = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		uint64_t kr = be_u(bp.buf + off + i * bp.ref_sz, bp.ref_sz);
+		uint64_t vr = be_u(bp.buf + off + (n + i) * bp.ref_sz, bp.ref_sz);
+		const char *ks = NULL;
+		size_t klen = 0;
+		if (!bp_get_ascii_str(&bp, kr, &ks, &klen)) {
+			o->len = mark;
+			return -1;
+		}
+		if (key_eq(ks, klen, "LaunchDaemons")) {
+			continue;
+		}
+		if (saw_launch_agents_out && key_eq(ks, klen, "LaunchAgents")) {
+			*saw_launch_agents_out = 1;
+		}
+		ob_str(o, "<key>");
+		ob_xml_esc(o, ks, klen);
+		ob_str(o, "</key>\n");
+		if (!bp_emit(&bp, vr, o, 1, 0, 0, 0, 0) || o->err) {
+			o->len = mark;
+			return -1;
+		}
+		ob_ch(o, '\n');
+		if (o->err) {
+			o->len = mark;
+			return -1;
+		}
+		preserved++;
+		if (keys_log && keys_log_cap > 0) {
+			size_t need = (log_pos > 0 ? 1 : 0) + klen;
+			if (log_pos + need < keys_log_cap - 1) {
+				if (log_pos > 0) {
+					keys_log[log_pos++] = ' ';
+				}
+				memcpy(keys_log + log_pos, ks, klen);
+				log_pos += klen;
+				keys_log[log_pos] = '\0';
+			}
+		}
+	}
+	return preserved;
+}
+
 #ifdef HOST_TEST
 int
 main(int argc, char **argv)
@@ -811,12 +957,18 @@ main(int argc, char **argv)
 	if (argc < 2) {
 		return 2;
 	}
-	static char outbuf[4 * 1024 * 1024];
+	const char *native_path = NULL;
+	int first_job = 1;
+	if (argc >= 3 && strcmp(argv[1], "--native") == 0) {
+		native_path = argv[2];
+		first_job = 3;
+	}
+	static char outbuf[16 * 1024 * 1024];
 	struct obuf o = { outbuf, 0, sizeof(outbuf), 0 };
 	ob_str(&o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 	           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 	           "<plist version=\"1.0\">\n<dict>\n<key>LaunchDaemons</key>\n<dict>\n");
-	for (int i = 1; i < argc; i++) {
+	for (int i = first_job; i < argc; i++) {
 		int fd = open(argv[i], O_RDONLY);
 		if (fd < 0) continue;
 		static uint8_t ibuf[1024 * 1024];
@@ -828,7 +980,38 @@ main(int argc, char **argv)
 		if (is_denied(base)) continue;
 		emit_job_plist(ibuf, (size_t)n, base, "/System/Library/LaunchDaemons/", &o);
 	}
-	ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
+	ob_str(&o, "</dict>\n");
+	int saw_agents = 0;
+	if (native_path) {
+		struct stat nst;
+		int nfd = open(native_path, O_RDONLY);
+		if (nfd < 0 || fstat(nfd, &nst) != 0 || nst.st_size <= 0) {
+			if (nfd >= 0) close(nfd);
+			return 3;
+		}
+		uint8_t *nbuf = malloc((size_t)nst.st_size);
+		if (!nbuf) {
+			close(nfd);
+			return 4;
+		}
+		size_t got = 0;
+		while (got < (size_t)nst.st_size) {
+			ssize_t r = read(nfd, nbuf + got, (size_t)nst.st_size - got);
+			if (r <= 0) break;
+			got += (size_t)r;
+		}
+		close(nfd);
+		char klog[512];
+		int np = (got == (size_t)nst.st_size)
+		    ? emit_native_other_keys(nbuf, got, &o, &saw_agents, klog, sizeof(klog))
+		    : -1;
+		free(nbuf);
+		if (np < 0) return 5;
+	}
+	if (!saw_agents) {
+		ob_str(&o, "<key>LaunchAgents</key>\n<dict/>\n");
+	}
+	ob_str(&o, "</dict>\n</plist>\n");
 	if (o.err) return 1;
 	if (write(1, o.data, o.len) < 0) return 1;
 	return 0;
@@ -1418,8 +1601,8 @@ main(int argc, char **argv, char **envp)
 		    n_lib, n_fw, n_pfw, errno, pkd_ok ? "READY" : "MISSING");
 	}
 
-	/* 2. Allocate scratch buffers */
-	size_t out_cap = 16 * 1024 * 1024;
+	/* 2. Allocate scratch buffers (64 MiB demand-paged output for merged native launchd.plist) */
+	size_t out_cap = 64 * 1024 * 1024;
 	size_t in_cap = 1024 * 1024;
 	char *out_mem = mmap(NULL, out_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	uint8_t *in_mem = mmap(NULL, in_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1477,9 +1660,63 @@ main(int argc, char **argv, char **envp)
 				n_daemons += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
 				int n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
 				n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
-				ob_str(&o, "</dict>\n<key>LaunchAgents</key>\n<dict/>\n</dict>\n</plist>\n");
-				printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels (%zu bytes, err=%d)\n",
-				    seen, denied, n_daemons, n_angels, o.len, o.err);
+				ob_str(&o, "</dict>\n");
+
+				/*
+				 * Preserve all non-LaunchDaemons top-level keys from Apple's pristine
+				 * /System/Library/xpc/launchd.plist (SystemLibraryTreeState, AppExtensions,
+				 * Symlinks, XPCServices, etc.) just like K90's mkcache.py. Without these,
+				 * launchd cannot resolve framework XPC services such as MTLCompilerService.xpc
+				 * (breaking AnnibaleMetal CoreAnimation shader specialization) or widget .appex.
+				 */
+				int saw_agents = 0;
+				int preserved_keys = 0;
+				char preserved_names[512];
+				preserved_names[0] = '\0';
+				struct stat orig_st;
+				if (stat("/System/Library/xpc/launchd.plist", &orig_st) == 0 &&
+				    orig_st.st_size > 40 && orig_st.st_size <= 32 * 1024 * 1024) {
+					size_t nsz = (size_t)orig_st.st_size;
+					uint8_t *nmem = mmap(NULL, nsz, PROT_READ | PROT_WRITE,
+					    MAP_PRIVATE | MAP_ANON, -1, 0);
+					if (nmem != MAP_FAILED) {
+						int nfd = open("/System/Library/xpc/launchd.plist", O_RDONLY, 0);
+						size_t ngot = 0;
+						if (nfd >= 0) {
+							ssize_t nr;
+							while (ngot < nsz && (nr = read(nfd, nmem + ngot, nsz - ngot)) > 0) {
+								ngot += (size_t)nr;
+							}
+							close(nfd);
+						}
+						if (ngot == nsz) {
+							size_t before = o.len;
+							int np = emit_native_other_keys(nmem, ngot, &o,
+							    &saw_agents, preserved_names, sizeof(preserved_names));
+							if (np >= 0) {
+								preserved_keys = np;
+								printf("mkxpc: preserved %d native keys [%s] (+%zu bytes)\n",
+								    np, preserved_names, o.len - before);
+							} else {
+								printf("mkxpc: WARNING: failed to merge native launchd.plist (%zu bytes, err=%d)\n",
+								    nsz, o.err);
+							}
+						} else {
+							printf("mkxpc: WARNING: short read native launchd.plist (%zu/%zu)\n",
+							    ngot, nsz);
+						}
+						munmap(nmem, nsz);
+					} else {
+						printf("mkxpc: WARNING: mmap native launchd.plist (%zu B) failed errno=%d\n",
+						    nsz, errno);
+					}
+				}
+				if (!saw_agents) {
+					ob_str(&o, "<key>LaunchAgents</key>\n<dict/>\n");
+				}
+				ob_str(&o, "</dict>\n</plist>\n");
+				printf("mkxpc: scanned %d plists (denied %d) -> emitted %d daemons + %d angels + %d native keys (%zu bytes, err=%d)\n",
+				    seen, denied, n_daemons, n_angels, preserved_keys, o.len, o.err);
 
 				if (had_native && (n_daemons + n_angels == 0 || o.err)) {
 					printf("mkxpc: no valid generated table, keeping the volume's own launchd.plist\n");

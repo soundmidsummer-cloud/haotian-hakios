@@ -435,10 +435,10 @@ jobs:
           otool -hv "$OUT/haptic_check"
           file "$OUT/haptic_check" | grep -q "${XNU_ARCH}"
 
-          # Host-side unit test for tools/mkxpc.c (bplist00 + XML1 + deny/fairplayd dedup)
+          # Host-side unit test for tools/mkxpc.c (bplist00 + XML1 + deny/fairplayd dedup + native launchd.plist key preservation)
           cc -DHOST_TEST -O2 -Wall -Wextra -Werror tools/mkxpc.c -o "${RUNNER_TEMP}/mkxpc_host_test"
           python3 - "${RUNNER_TEMP}/mkxpc_host_test" <<'PY'
-          import pathlib, plistlib, subprocess, sys, tempfile
+          import datetime, pathlib, plistlib, subprocess, sys, tempfile
           bin_path = sys.argv[1]
           with tempfile.TemporaryDirectory() as td:
               root = pathlib.Path(td)
@@ -452,10 +452,32 @@ jobs:
                   plistlib.dump({"Label": "com.apple.notifyd", "Program": "/usr/sbin/notifyd"}, f, fmt=plistlib.FMT_XML)
               with (ld / "com.apple.softwareupdated.plist").open("wb") as f:
                   plistlib.dump({"Label": "com.apple.softwareupdated", "Program": "/bin/false", "MachServices": {"com.apple.su": True}}, f, fmt=plistlib.FMT_BINARY)
-              res = subprocess.run(
-                  [bin_path, str(ld / "com.apple.fairplayd.H2.plist"), str(ld / "com.apple.SpringBoard.plist"), str(ld / "com.apple.notifyd.plist"), str(ld / "com.apple.softwareupdated.plist")],
-                  check=True, capture_output=True,
-              )
+              native = root / "native-launchd.plist"
+              ts = datetime.datetime(2026, 7, 30, 21, 35, 16)
+              with native.open("wb") as f:
+                  plistlib.dump({
+                      "LaunchDaemons": {
+                          "/System/Library/LaunchDaemons/com.apple.stale.plist": {"Label": "com.apple.stale"},
+                      },
+                      "AppExtensions": {
+                          "/System/Library/AppExtensions/WeatherWidget.appex": {"CFBundleIdentifier": "com.apple.weather.widget", "Enabled": True},
+                      },
+                      "SystemLibraryTreeState": {
+                          "/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc": {
+                              "CFBundleIdentifier": "com.apple.MTLCompilerService",
+                              "Modified": ts,
+                              "Blob": b"\x01\x02\x03\x04",
+                          },
+                      },
+                      "Symlinks": {"/System/Library/Foo": "/System/Library/Bar"},
+                  }, f, fmt=plistlib.FMT_BINARY)
+              jobs = [
+                  str(ld / "com.apple.fairplayd.H2.plist"),
+                  str(ld / "com.apple.SpringBoard.plist"),
+                  str(ld / "com.apple.notifyd.plist"),
+                  str(ld / "com.apple.softwareupdated.plist"),
+              ]
+              res = subprocess.run([bin_path, *jobs], check=True, capture_output=True)
               parsed = plistlib.loads(res.stdout)
               daemons = parsed["LaunchDaemons"]
               assert "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist" in daemons
@@ -464,7 +486,18 @@ jobs:
               assert "/System/Library/LaunchDaemons/com.apple.softwareupdated.plist" not in daemons
               assert daemons["/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"]["ThrottleInterval"] == 600
               assert daemons["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"]["EnvironmentVariables"]["CA_DISABLE_SECURE_INDICATOR"] == "1"
-              print("mkxpc HOST_TEST PASSED:", len(daemons), "jobs")
+
+              res2 = subprocess.run([bin_path, "--native", str(native), *jobs], check=True, capture_output=True)
+              merged = plistlib.loads(res2.stdout)
+              assert "/System/Library/LaunchDaemons/com.apple.stale.plist" not in merged["LaunchDaemons"]
+              assert "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist" in merged["LaunchDaemons"]
+              assert merged["AppExtensions"]["/System/Library/AppExtensions/WeatherWidget.appex"]["Enabled"] is True
+              mtl = merged["SystemLibraryTreeState"]["/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc"]
+              assert mtl["CFBundleIdentifier"] == "com.apple.MTLCompilerService"
+              assert mtl["Modified"] == ts
+              assert mtl["Blob"] == b"\x01\x02\x03\x04"
+              assert merged["Symlinks"]["/System/Library/Foo"] == "/System/Library/Bar"
+              print("mkxpc HOST_TEST PASSED:", len(daemons), "jobs + native merge verified")
           PY
 
           # Build authentic Apple Xcode arm64e (CPU_SUBTYPE_ARM64E + real hardware PAC) Stage 8B Darwin 26 (23G90) userland
