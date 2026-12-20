@@ -95,6 +95,9 @@ Options:
   --dpu-scale MODE       SM8750 DPU 12.0 QSEED3LITE hardware scaling + 3-buffer ring: 0=off, 1=on
                          (default: 1 when --dpu-flip 1)
   --no-haptics           Disable CS40L26A live Darwin haptics (cs35l43=5)
+  --no-speaker           Disable SM8750 LPASS ADSP + dual CS35L43-A1 stereo speakers
+                         (default: enabled on --metal 2 as adsp_sm8750=1 audio_sm8750=1)
+  --speaker-test-tone    Enable 0.5 s -26 dBFS 1 kHz stereo boot test tone (audio_sm8750=2)
   --bt                   Force WCN7861 Bluetooth on: appends "bt=2 bt_peri=1" unless
                          --extra-args already sets bt=. Warns (but still appends) when the
                          5 WCN7861 firmware files are not found in --fw-dir.
@@ -154,6 +157,8 @@ METAL_CLIENTS=""
 DPU_FLIP=""
 DPU_SCALE=""
 ENABLE_HAPTICS=1
+ENABLE_SPEAKER=1
+SPEAKER_TEST_TONE=0
 ENABLE_BT=auto
 # WCN7861 (FastConnect 7900 / Peach v2) Bluetooth firmware staged into /fw: bt_uart.c loads all five at bt=2 bt_peri=1
 BT_FW_FILES=(brhperifw20.tlv brhperinv20.bin tmel_peach_20.elf brhbtfw20.tlv brhbtnv20.bin)
@@ -186,6 +191,8 @@ while [ $# -gt 0 ]; do
 		--dpu-flip) need_val "$1" $#; DPU_FLIP="$2"; shift 2 ;;
 		--dpu-scale) need_val "$1" $#; DPU_SCALE="$2"; shift 2 ;;
 		--no-haptics) ENABLE_HAPTICS=0; shift ;;
+		--no-speaker) ENABLE_SPEAKER=0; shift ;;
+		--speaker-test-tone) SPEAKER_TEST_TONE=1; shift ;;
 		--bt) ENABLE_BT=1; shift ;;
 		--no-bt) ENABLE_BT=0; shift ;;
 		--extra-args) need_val "$1" $#; EXTRA_ARGS="$2"; shift 2 ;;
@@ -1092,6 +1099,22 @@ if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" cs35l43="*) ;;
 		*) CMDLINE="$CMDLINE cs35l43=5" ;;
+	esac
+fi
+if [ "$ENABLE_SPEAKER" -eq 1 ] && [ "$METAL_MODE" -eq 2 ]; then
+	case " $EXTRA_ARGS " in
+		*" adsp_sm8750="*) ;;
+		*) CMDLINE="$CMDLINE adsp_sm8750=1" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" audio_sm8750="*) ;;
+		*)
+			if [ "$SPEAKER_TEST_TONE" -eq 1 ]; then
+				CMDLINE="$CMDLINE audio_sm8750=2"
+			else
+				CMDLINE="$CMDLINE audio_sm8750=1"
+			fi
+			;;
 	esac
 fi
 # Optional diagnostic: keep the kernel framebuffer console on screen (show() then skips userland draw/flip; not an overlay)
