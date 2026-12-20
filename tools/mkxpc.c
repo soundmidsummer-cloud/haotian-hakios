@@ -269,9 +269,15 @@ ends_with(const char *s, const char *suf)
 #endif
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
+static int is_core_job(const char *filename);
+
 static int
 is_denied(const char *filename)
 {
+	/* Core jobs (such as com.apple.wifid.plist) are always admitted, matching mkjobs.py. */
+	if (is_core_job(filename)) {
+		return 0;
+	}
 	static const char *const deny[] = {
 		"watchdog", "CommCenter", "BTServer", "bluetoothd", "softwareupdate", "backupd",
 		"nfcd", "biometrickitd", "pearld", "obliterat", "storage_mounter",
@@ -324,6 +330,7 @@ is_core_job(const char *filename)
 		"com.apple.trustd.plist",
 		"com.apple.configd.plist",
 		"com.apple.mDNSResponder.plist",
+		"com.apple.wifid.plist",
 		"com.apple.tccd.plist",
 		"com.apple.mobile.installd.plist",
 		"com.apple.mobile.lockdown.plist",
@@ -351,7 +358,8 @@ static int
 needs_console_io(const char *filename)
 {
 	return needs_disable_sil(filename) ||
-	       strcmp(filename, "com.apple.audiomxd.plist") == 0;
+	       strcmp(filename, "com.apple.audiomxd.plist") == 0 ||
+	       strcmp(filename, "com.apple.wifid.plist") == 0;
 }
 
 static int
@@ -1431,8 +1439,8 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 			if (r == 0 && got > 0 && got < ibuf_sz) {
 				if (emit_job_plist(ibuf, got, de->d_name, dir_slash, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
-					    has_substr(de->d_name, "audio")) {
-						printf("mkxpc: audio/haptic job %s%s (core=%d)\n",
+					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0) {
+						printf("mkxpc: daemon job %s%s (core=%d)\n",
 						    dir_slash, de->d_name, is_core_job(de->d_name));
 					}
 					added++;
