@@ -218,8 +218,12 @@ sub('\t/* Trigger MHI RESET so that the device will not access host memory */\n\
 
 # 9. Peach v2 (17cb:110e) as QCC2072 UMAC + WCN7850 GCC (0x1e40304) + board data lookup + hwmode + HTC credits
 edit ath12k-src/pci.c "$PY_HEAD
+sub('static void ath12k_pci_soc_global_reset(struct ath12k_base *ab)\n',
+    'void nw_pci_restore_window(struct ath12k_base *ab) { ath12k_pci_restore_window(ab); }\n\n'
+    'static void ath12k_pci_soc_global_reset(struct ath12k_base *ab)\n')
 sub('\tif (power_on) {\n\t\tath12k_pci_enable_ltssm(ab);\n\t\tath12k_pci_clear_all_intrs(ab);\n',
-    '\t/* Always arm LTSSM + PCIE_HOT_RST before SOC_GLOBAL_RESET (cold WLAN_EN cycle clears HOT_RST!) */\n'
+    '\t/* Always restore PCIe window + arm LTSSM/PCIE_HOT_RST before SOC_GLOBAL_RESET (cold WLAN_EN clears both!) */\n'
+    '\tath12k_pci_restore_window(ab);\n'
     '\tath12k_pci_enable_ltssm(ab);\n'
     '\tif (power_on) {\n\t\tath12k_pci_clear_all_intrs(ab);\n')$PY_TAIL"
 edit ath12k-src/wifi7/pci.c "$PY_HEAD
@@ -253,6 +257,7 @@ edit src/nw_wifi.c "$PY_HEAD
 sub('static void wmi_stuck(void) {\n',
     '#define NW_RESTARTS_MOST 12\nstatic int g_restarts;\n'
     'void haotian_wifi_cycle(void);\n'
+    'void nw_pci_restore_window(struct ath12k_base *ab);\n'
     'void nw_wifi_restarted(void) { g_wmi_stuck = 0; }\n'
     'static void wmi_stuck(void) {\n')
 sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
@@ -262,6 +267,7 @@ sub('  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath
     '  if (g_restarts < NW_RESTARTS_MOST) {\n'
     '    g_restarts++; g_wmi_stuck = 3;\n'
     '    haotian_wifi_cycle();\n'
+    '    nw_pci_restore_window(ab);\n'
     '    lx_log(3, \"stuck: firmware restarted (%d of %d)\", g_restarts, NW_RESTARTS_MOST);\n'
     '    queue_work(ab->workqueue_aux, &ab->reset_work);\n'
     '    return;\n'

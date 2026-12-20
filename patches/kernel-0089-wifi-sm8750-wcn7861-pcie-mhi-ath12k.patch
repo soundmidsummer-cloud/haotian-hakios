@@ -324,10 +324,10 @@ index 4e790db..73af7c7 100644
  		}
 diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
 new file mode 100644
-index 0000000..5871ae5
+index 0000000..991c59c
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750.c
-@@ -0,0 +1,1296 @@
+@@ -0,0 +1,1310 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) Wi-Fi: Qualcomm WCN7861 / Peach v2 (FastConnect 7900, PCI 17cb:110e)
 + * on PCIe Root Complex 0 (pcie@1c00000) + QMP PHY (0x1c06000) + Linux v7.0.14 ath12k/MHI/QMI (ath12k.o).
@@ -511,7 +511,7 @@ index 0000000..5871ae5
 +
 +static vm_offset_t w_gcc, w_tlmm, w_parf, w_phy, w_dbi, w_atu, w_conf, w_clkref, w_mhi;
 +static uint64_t w_bar_size, w_msi_sink_pa;
-+static uint16_t w_cfg_pcie;
++static uint16_t w_cfg_pcie, w_msi_cap;
 +static uint32_t w_fw_rev = 2;
 +static volatile bool w_leaving;
 +static volatile int w_just_cycled;
@@ -1439,8 +1439,15 @@ index 0000000..5871ae5
 +void
 +haotian_wifi_cycle(void)
 +{
-+	uint32_t cmd = 0, ctl = 0;
++	uint32_t cmd = 0, ctl = 0, msi[4] = { 0 };
++	bool have_msi = false;
 +	w_just_cycled = 1;
++	if (w_conf != 0 && w_msi_cap != 0) {
++		have_msi = (w_cfg_read(w_msi_cap + 0, 4, &msi[0]) == 0 &&
++		    w_cfg_read(w_msi_cap + 4, 4, &msi[1]) == 0 &&
++		    w_cfg_read(w_msi_cap + 8, 4, &msi[2]) == 0 &&
++		    w_cfg_read(w_msi_cap + 12, 4, &msi[3]) == 0);
++	}
 +	if (w_conf != 0 && w_cfg_read(0x04, 2, &cmd) == 0) {
 +		(void)w_cfg_write(0x04, 2, cmd & ~6u);
 +		sleep_ms(20);
@@ -1464,7 +1471,14 @@ index 0000000..5871ae5
 +	if (w_cfg_read((int)0x80000008u, 2, &ctl) == 0) {
 +		(void)w_cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
 +	}
-+	say("cycle complete: MHI status=%#x devctl=%#x\n", w_rd(w_mhi + 0x48u), ctl & ~0x7000u);
++	if (have_msi && w_msi_cap != 0) {
++		(void)w_cfg_write(w_msi_cap + 4, 4, msi[1]);
++		(void)w_cfg_write(w_msi_cap + 8, 4, msi[2]);
++		(void)w_cfg_write(w_msi_cap + 12, 4, msi[3]);
++		(void)w_cfg_write(w_msi_cap + 0, 4, msi[0]);
++	}
++	say("cycle complete: MHI status=%#x devctl=%#x msi=%s(%#x@%#x)\n",
++	    w_rd(w_mhi + 0x48u), ctl & ~0x7000u, have_msi ? "restored" : "none", msi[0], msi[1]);
 +}
 +
 +static void
@@ -1506,7 +1520,7 @@ index 0000000..5871ae5
 +	uint32_t cap = w_rd(w_conf + 0x34u) & 0xffu;
 +	for (unsigned g = 0; cap >= 0x40u && cap + 4u <= 0x1000u && g < 48u; g++) {
 +		uint32_t w = w_rd(w_conf + cap);
-+		if ((w & 0xffu) == 0x05u) board.msi_cap = (uint16_t)cap;
++		if ((w & 0xffu) == 0x05u) { board.msi_cap = (uint16_t)cap; w_msi_cap = (uint16_t)cap; }
 +		else if ((w & 0xffu) == 0x10u) w_cfg_pcie = (uint16_t)cap;
 +		cap = (w >> 8) & 0xffu;
 +	}
