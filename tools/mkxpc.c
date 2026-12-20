@@ -252,6 +252,11 @@ is_core_job(const char *filename)
 		"com.apple.pluginkit.pkd.plist",
 		"com.apple.SpringBoard.plist",
 		"com.apple.audiomxd.plist",
+		"com.apple.audio.hapticd.plist",
+		"com.apple.hapticsd.plist",
+		"com.apple.coreaudiod.plist",
+		"com.apple.mediaserverd.plist",
+		"com.apple.audio.AudioComponentRegistrar.plist",
 		"com.apple.bluetoothd.plist",
 		"com.apple.securityd.plist",
 		"com.apple.trustd.plist",
@@ -266,6 +271,9 @@ is_core_job(const char *filename)
 		if (strcmp(filename, core[i]) == 0) {
 			return 1;
 		}
+	}
+	if (has_substr(filename, "haptic") || has_substr(filename, "Haptic")) {
+		return 1;
 	}
 	return 0;
 }
@@ -1232,6 +1240,11 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 			close(fd);
 			if (r == 0 && got > 0 && got < ibuf_sz) {
 				if (emit_job_plist(ibuf, got, de->d_name, dir_slash, o)) {
+					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
+					    has_substr(de->d_name, "audio")) {
+						printf("mkxpc: audio/haptic job %s%s (core=%d)\n",
+						    dir_slash, de->d_name, is_core_job(de->d_name));
+					}
 					added++;
 				}
 			}

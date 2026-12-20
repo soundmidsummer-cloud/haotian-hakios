@@ -148,7 +148,7 @@ if d[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", d, pe + 4)[0] != 0xAA64
 sysname = struct.unpack_from("<H", d, pe + 24 + 68)[0]
 if sysname != 10:
     sys.exit(f"uefi-loader: loader.efi subsystem {sysname} is not an EFI application")
-for lit in (b"XNULOADER v3", b"adb: connected", b"hakios,secondary-entry"):
+for lit in (b"XNULOADER v3", b"adb: connected", b"hakios,secondary-entry", b"product/audio: acoustic-id"):
     if lit not in d:
         sys.exit(f"uefi-loader: loader.efi does not contain {lit!r}")
 if b"darwin,secondary-entry" in d:

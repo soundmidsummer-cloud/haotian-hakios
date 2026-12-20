@@ -47,15 +47,17 @@ index 6e6885c..2c5356b 100644
    return nil;
   }
   NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
-@@ -2208,7 +2211,12 @@ struct NBWatermark {uint64_t value[2];};
+@@ -2208,7 +2211,13 @@ struct NBWatermark {uint64_t value[2];};
  }
  - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
   if(!d)return nil;
 - NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
-+ // haotian (0004): uncompressed Turnip heap textures need ~2x Apple Silicon lossless-compressed heap budgets
-+ // (IMG_3320: backboardd 25 MiB heap refused 1206x2622 pf115 25.8 MB + 1350x852 pf63 5.1 MB; SpringBoard 128 KiB refused 2x 69.6 KB).
++ // haotian (0004): tiered automatic heap headroom for uncompressed Turnip targets:
++ // <= 4 MiB gets 2x (SpringBoard 128 KiB -> 256 KiB); > 4 MiB gets +8 MiB (backboardd 25 MiB -> 33 MiB
++ // instead of 50 MiB, fitting 1206x2622 pf115 + 1350x852 pf63 without 50 MiB zero-fill/jetsam thrash).
 + uint64_t heapSize=(uint64_t)d.size;
-+ if(d.type==MTLHeapTypeAutomatic && heapSize>0 && heapSize<=(64ull<<20))heapSize*=2ull;
++ if(d.type==MTLHeapTypeAutomatic && heapSize>0 && heapSize<=(4ull<<20))heapSize*=2ull;
++ else if(d.type==MTLHeapTypeAutomatic && heapSize>(4ull<<20) && heapSize<=(64ull<<20))heapSize+=(8ull<<20);
 + NmbHeap *handle=nmb_heap_new(gDevice,d.type,heapSize,(uint64_t)d.resourceOptions);
 + if(!handle && heapSize!=(uint64_t)d.size)handle=nmb_heap_new(gDevice,d.type,(uint64_t)d.size,(uint64_t)d.resourceOptions);
   if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
