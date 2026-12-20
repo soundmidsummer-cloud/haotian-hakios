@@ -217,6 +217,11 @@ sub('\t/* Trigger MHI RESET so that the device will not access host memory */\n\
     '\t/* Trigger MHI RESET so that the device will not access host memory */\n\tif (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state) && !({ extern int haotian_wifi_just_cycled(void); haotian_wifi_just_cycled(); })) {\n\t\t/* Skip MHI RESET if in RDDM state */\n')$PY_TAIL"
 
 # 9. Peach v2 (17cb:110e) as QCC2072 UMAC + WCN7850 GCC (0x1e40304) + board data lookup + hwmode + HTC credits
+edit ath12k-src/pci.c "$PY_HEAD
+sub('\tif (power_on) {\n\t\tath12k_pci_enable_ltssm(ab);\n\t\tath12k_pci_clear_all_intrs(ab);\n',
+    '\t/* Always arm LTSSM + PCIE_HOT_RST before SOC_GLOBAL_RESET (cold WLAN_EN cycle clears HOT_RST!) */\n'
+    '\tath12k_pci_enable_ltssm(ab);\n'
+    '\tif (power_on) {\n\t\tath12k_pci_clear_all_intrs(ab);\n')$PY_TAIL"
 edit ath12k-src/wifi7/pci.c "$PY_HEAD
 sub('#define QCC2072_DEVICE_ID\t\t0x1112\n', '#define QCC2072_DEVICE_ID\t\t0x1112\n#define PEACH_DEVICE_ID\t\t\t0x110e\n')
 sub('\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n', '\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n\t{ PCI_VDEVICE(QCOM, PEACH_DEVICE_ID) },\n')
@@ -246,7 +251,7 @@ cp "$W/shim/src/lx_rt.c" gen/shim/src/lx_rt.c
 
 edit src/nw_wifi.c "$PY_HEAD
 sub('static void wmi_stuck(void) {\n',
-    '#define NW_RESTARTS_MOST 6\nstatic int g_restarts;\n'
+    '#define NW_RESTARTS_MOST 12\nstatic int g_restarts;\n'
     'void haotian_wifi_cycle(void);\n'
     'void nw_wifi_restarted(void) { g_wmi_stuck = 0; }\n'
     'static void wmi_stuck(void) {\n')
