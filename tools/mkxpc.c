@@ -273,7 +273,7 @@ static int
 is_denied(const char *filename)
 {
 	static const char *const deny[] = {
-		"watchdog", "CommCenter", "BTServer", "softwareupdate", "backupd",
+		"watchdog", "CommCenter", "BTServer", "bluetoothd", "softwareupdate", "backupd",
 		"nfcd", "biometrickitd", "pearld", "obliterat", "storage_mounter",
 		"com.apple.fud", "sepd", "seputil", "camerad", "cameraispd",
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
@@ -345,6 +345,13 @@ needs_disable_sil(const char *filename)
 {
 	return strcmp(filename, "com.apple.backboardd.plist") == 0 ||
 	       strcmp(filename, "com.apple.SpringBoard.plist") == 0;
+}
+
+static int
+needs_console_io(const char *filename)
+{
+	return needs_disable_sil(filename) ||
+	       strcmp(filename, "com.apple.audiomxd.plist") == 0;
 }
 
 static int
@@ -531,7 +538,7 @@ ob_utf16be_xml(struct obuf *o, const uint8_t *p, size_t nchars)
 
 static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
-    int is_top, int core, int disable_sil, int fairplay)
+    int is_top, int core, int disable_sil, int fairplay, int console_io)
 {
 	if (depth > 64 || o->err) {
 		return 0;
@@ -654,7 +661,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		ob_str(o, "<array>");
 		for (uint64_t i = 0; i < n; i++) {
 			uint64_t r = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
-			if (!bp_emit(bp, r, o, depth + 1, 0, 0, 0, 0)) {
+			if (!bp_emit(bp, r, o, depth + 1, 0, 0, 0, 0, 0)) {
 				return 0;
 			}
 		}
@@ -704,7 +711,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 									ob_str(o, "<key>");
 									ob_xml_esc(o, eks, eklen);
 									ob_str(o, "</key>");
-									if (!bp_emit(bp, evr, o, depth + 2, 0, 0, 0, 0)) {
+									if (!bp_emit(bp, evr, o, depth + 2, 0, 0, 0, 0, 0)) {
 										return 0;
 									}
 								}
@@ -735,7 +742,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 				ob_utf16be_xml(o, bp->buf + koff, (size_t)kn);
 				ob_str(o, "</key>");
 			}
-			if (!bp_emit(bp, vr, o, depth + 1, 0, 0, 0, 0)) {
+			if (!bp_emit(bp, vr, o, depth + 1, 0, 0, 0, 0, 0)) {
 				return 0;
 			}
 		}
@@ -745,7 +752,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		if (is_top && fairplay) {
 			ob_str(o, "<key>KeepAlive</key><false/><key>ThrottleInterval</key><integer>600</integer>");
 		}
-		if (is_top && disable_sil) {
+		if (is_top && console_io) {
 			if (!saw_stdout) {
 				ob_str(o, "<key>StandardOutPath</key><string>/dev/console</string>");
 			}
@@ -793,6 +800,7 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 {
 	int core = is_core_job(filename);
 	int dis_sil = needs_disable_sil(filename);
+	int con_io = needs_console_io(filename);
 	int fp = is_fairplayd(filename);
 
 	if (in_len >= 40 && memcmp(in, "bplist00", 8) == 0) {
@@ -808,7 +816,7 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_xml_esc(o, dir_prefix, strlen(dir_prefix));
 		ob_xml_esc(o, filename, strlen(filename));
 		ob_str(o, "</key>\n");
-		if (!bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp) || o->err) {
+		if (!bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io) || o->err) {
 			o->len = mark;
 			return 0;
 		}
@@ -924,7 +932,7 @@ emit_native_other_keys(const uint8_t *buf, size_t len, struct obuf *o,
 		ob_str(o, "<key>");
 		ob_xml_esc(o, ks, klen);
 		ob_str(o, "</key>\n");
-		if (!bp_emit(&bp, vr, o, 1, 0, 0, 0, 0) || o->err) {
+		if (!bp_emit(&bp, vr, o, 1, 0, 0, 0, 0, 0) || o->err) {
 			o->len = mark;
 			return -1;
 		}
@@ -1920,10 +1928,17 @@ main(int argc, char **argv, char **envp)
 		}
 	}
 
-	/* 5d-2. Ensure BOTH /Library/Audio/Tunings/AID8023 (AcousticID=8023) AND V57 exist with mirrored strips */
+	/*
+	 * 5d-2. Ensure BOTH /Library/Audio/Tunings/AID8023 (AcousticID=8023) AND V57 exist with
+	 * BOTH AcousticID strips (e.g. AID8016/VAD/*) AND BoardConfig Haptics (e.g. D93/Haptics/
+	 * hapticengineconfig.plist). On stock iOS 26 IPSW, VAD strips live under AID* while
+	 * Haptics/hapticengineconfig.plist lives under the board folder (D93), so merging both
+	 * ensures VirtualAudio AND AudioToolbox's HapticServerManager find every tuning file.
+	 */
 	{
-		char src_tune[64];
-		src_tune[0] = '\0';
+		char src_aid[64], src_board[64];
+		src_aid[0] = '\0';
+		src_board[0] = '\0';
 		int tfd = open("/Library/Audio/Tunings", O_RDONLY | O_DIRECTORY, 0);
 		if (tfd >= 0) {
 			char dbuf[4096];
@@ -1942,24 +1957,25 @@ main(int argc, char **argv, char **envp)
 					}
 					printf(" %s", de->d_name);
 					if (strcmp(de->d_name, "AID8023") == 0) {
-						memcpy(src_tune, "AID8023", 8);
-					} else if (src_tune[0] == '\0' && strncmp(de->d_name, "AID", 3) == 0) {
+						memcpy(src_aid, "AID8023", 8);
+					} else if (src_aid[0] == '\0' && strncmp(de->d_name, "AID", 3) == 0) {
 						size_t nl = strlen(de->d_name);
-						if (nl < sizeof(src_tune)) {
-							memcpy(src_tune, de->d_name, nl + 1);
+						if (nl < sizeof(src_aid)) {
+							memcpy(src_aid, de->d_name, nl + 1);
 						}
-					} else if (src_tune[0] == '\0' && strcmp(de->d_name, "Generic") != 0 &&
-					    strcmp(de->d_name, "VirtualAudio") != 0 && strcmp(de->d_name, "V57") != 0) {
+					} else if (src_board[0] == '\0' && strcmp(de->d_name, "Generic") != 0 &&
+					    strcmp(de->d_name, "VirtualAudio") != 0 && strcmp(de->d_name, "V57") != 0 &&
+					    strncmp(de->d_name, "AID", 3) != 0) {
 						char probe_dir[512], probe_sub[512];
 						struct stat pst;
 						if (path_join(probe_dir, sizeof(probe_dir), "/Library/Audio/Tunings/", de->d_name) &&
-						    ((path_join(probe_sub, sizeof(probe_sub), probe_dir, "/VAD") &&
+						    ((path_join(probe_sub, sizeof(probe_sub), probe_dir, "/Haptics") &&
 						      stat(probe_sub, &pst) == 0) ||
-						     (path_join(probe_sub, sizeof(probe_sub), probe_dir, "/Haptics") &&
+						     (path_join(probe_sub, sizeof(probe_sub), probe_dir, "/VAD") &&
 						      stat(probe_sub, &pst) == 0))) {
 							size_t nl = strlen(de->d_name);
-							if (nl < sizeof(src_tune)) {
-								memcpy(src_tune, de->d_name, nl + 1);
+							if (nl < sizeof(src_board)) {
+								memcpy(src_board, de->d_name, nl + 1);
 							}
 						}
 					}
@@ -1970,42 +1986,55 @@ main(int argc, char **argv, char **envp)
 		}
 		int need_aid = (stat("/Library/Audio/Tunings/AID8023", &st) != 0);
 		int need_v57 = (stat("/Library/Audio/Tunings/V57", &st) != 0);
-		if (src_tune[0] != '\0' && (need_aid || need_v57)) {
-			char src_root[256], src_sl[260], blo[64], bhi[64];
-			size_t bl = strlen(src_tune);
-			for (size_t i = 0; i < bl; i++) {
-				char c = src_tune[i];
-				blo[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
-				bhi[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
-			}
-			blo[bl] = '\0';
-			bhi[bl] = '\0';
+		if ((src_aid[0] != '\0' || src_board[0] != '\0') && (need_aid || need_v57)) {
 			mkdir("/private/var/AudioTunings", 0755);
 			mkdir("/private/var/AudioTunings/V57", 0755);
-			if (path_join(src_root, sizeof(src_root), "/Library/Audio/Tunings/", src_tune) &&
-			    path_join(src_sl, sizeof(src_sl), src_root, "/")) {
-				int ncopy = copy_tunings_tree(src_sl, "/private/var/AudioTunings/V57/",
-				    blo, bhi, in_mem, in_cap, 0);
-				if (need_aid) {
-					static const char aid_dir[] = "/Library/Audio/Tunings/AID8023";
-					(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, aid_dir, sizeof(aid_dir) - 1);
-					if (mount("bindfs", aid_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
-						printf("mkxpc: /Library/Audio/Tunings/AID8023 READY from %s (%d files)\n",
-						    src_tune, ncopy);
-					} else {
-						printf("mkxpc: /Library/Audio/Tunings/AID8023 bindfs FAILED errno=%d\n", errno);
-					}
+			int ncopy = 0;
+			const char *srcs[2] = { src_aid, src_board };
+			for (int si = 0; si < 2; si++) {
+				if (srcs[si][0] == '\0') {
+					continue;
 				}
-				if (need_v57) {
-					static const char v57_dir[] = "/Library/Audio/Tunings/V57";
-					(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, v57_dir, sizeof(v57_dir) - 1);
-					if (mount("bindfs", v57_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
-						printf("mkxpc: /Library/Audio/Tunings/V57 READY from %s (%d files)\n",
-						    src_tune, ncopy);
-					} else {
-						printf("mkxpc: /Library/Audio/Tunings/V57 bindfs FAILED errno=%d\n", errno);
-					}
+				char src_root[256], src_sl[260], blo[64], bhi[64];
+				size_t bl = strlen(srcs[si]);
+				for (size_t i = 0; i < bl; i++) {
+					char c = srcs[si][i];
+					blo[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+					bhi[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
 				}
+				blo[bl] = '\0';
+				bhi[bl] = '\0';
+				if (path_join(src_root, sizeof(src_root), "/Library/Audio/Tunings/", srcs[si]) &&
+				    path_join(src_sl, sizeof(src_sl), src_root, "/")) {
+					ncopy += copy_tunings_tree(src_sl, "/private/var/AudioTunings/V57/",
+					    blo, bhi, in_mem, in_cap, 0);
+				}
+			}
+			if (need_aid) {
+				static const char aid_dir[] = "/Library/Audio/Tunings/AID8023";
+				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, aid_dir, sizeof(aid_dir) - 1);
+				if (mount("bindfs", aid_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
+					printf("mkxpc: /Library/Audio/Tunings/AID8023 READY from %s+%s (%d files)\n",
+					    src_aid[0] ? src_aid : "-", src_board[0] ? src_board : "-", ncopy);
+				} else {
+					printf("mkxpc: /Library/Audio/Tunings/AID8023 bindfs FAILED errno=%d\n", errno);
+				}
+			}
+			if (need_v57) {
+				static const char v57_dir[] = "/Library/Audio/Tunings/V57";
+				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, v57_dir, sizeof(v57_dir) - 1);
+				if (mount("bindfs", v57_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
+					printf("mkxpc: /Library/Audio/Tunings/V57 READY from %s+%s (%d files)\n",
+					    src_aid[0] ? src_aid : "-", src_board[0] ? src_board : "-", ncopy);
+				} else {
+					printf("mkxpc: /Library/Audio/Tunings/V57 bindfs FAILED errno=%d\n", errno);
+				}
+			}
+			if (stat("/Library/Audio/Tunings/V57/Haptics/hapticengineconfig.plist", &st) == 0) {
+				printf("mkxpc: V57/Haptics/hapticengineconfig.plist READY (%lld B)\n",
+				    (long long)st.st_size);
+			} else {
+				printf("mkxpc: WARNING: V57/Haptics/hapticengineconfig.plist MISSING (errno=%d)\n", errno);
 			}
 		}
 	}
