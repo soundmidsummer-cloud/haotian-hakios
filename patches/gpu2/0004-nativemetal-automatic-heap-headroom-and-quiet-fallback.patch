@@ -47,7 +47,7 @@ index 6e6885c..2c5356b 100644
    return nil;
   }
   NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
-@@ -2208,7 +2211,13 @@ struct NBWatermark {uint64_t value[2];};
+@@ -2208,7 +2211,14 @@ struct NBWatermark {uint64_t value[2];};
  }
  - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
   if(!d)return nil;
