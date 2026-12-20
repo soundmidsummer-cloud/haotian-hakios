@@ -11,7 +11,7 @@
 | 已完成验收 | 设备测试通过且功能符合验收标准，有日志+截图 |
 | 存在阻塞 | 缺少本机无法获得的前置条件，已写明是什么 |
 
-最后更新：2026-12-20（A-26：OpenDuet 带载荷不初始化 UFS（0002 补丁）+ XNUP identity → Phase 8 iOS 26 桌面用户态真机运行（H-157）；A-25：Phase 8 载荷放进提供 UEFI 的 ADB 常驻模式真机验证 —— ADB 全程在线、UFS 交接阻塞桌面（H-156）；A-24：修复提供 loader 的 haotian Aff2/PAC 兼容，`adb shell start` 打通 → ADB 常驻 + Darwin `#` Shell（真机）；此前 A-23 USB/ADB 枚举恢复、A-22 统一链真机、A-21 启动链整合；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 80 补丁（`kernel-0001..0004, 0006..0081`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001`
+最后更新：2026-12-20（H-158/A-27：`7b4ac9a` Phase 8C 硬件 `metal=1` iOS 26.6.2 桌面真机实拍与防卡死修复 6,580 帧 0 故障、`haptic_check seq 3` Level B 物理震动 3 下 PASS、`uefi-loader` 补齐 `acoustic-id=8023`、`metal=2` 60 FPS 黑屏定位与 `949 KB` FDT 导出；此前 H-157/A-26 UFS 交接与软件桌面、H-156/A-25、H-155/A-24；真机仅 RAM，未刷写）｜ 基线：`hakios-xnu-kernel@f6255b62` + 82 补丁（`kernel-0001..0004, 0006..0083`，`0005` 已并入上游）、`xnu-opencore@4a434f8` + 8 补丁（`opencore-0001..0008`）、提供的 `xnu-uefi@v0.8.0 (34f62f9b)` + `uefi/patches/0001..0002` + `boot/uefi-loader/haotian-multicore.patch`
 
 ---
 

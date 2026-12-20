@@ -331,3 +331,14 @@ run: pid <P> exited with 0
      - 若 `haptic_check` 在 L3/L4/L5/L6 失败 → 先按对应层修内核/驱动/硬件，再谈桌面。
   4. 若要在 Darwin 系统内直接跑 `haptic_check`：`pack-darwin26-boot.sh` 已把它（签名版 `f36c325a…`）装入 Darwin 启动树 `bin/haptic_check`（挂载后 `/hakios/bin/haptic_check`），`fetch-ci-and-pack.sh` 重建的 `root.img` 也已回填 `/sbin/haptic_check`；再经 `--launchdaemons DIR` 的 LaunchDaemon 作业或交互 shell 调用；**该路径未在真机验证**。
   5. 真机结果（无论成败）按 `H-147` 编号记入 `EVIDENCE_LEDGER.md`（由协调者执行），并回填本节状态；在拿到真机结果前，本文件不宣称任何触觉验收。
+
+### 7.8 H-158 真机实测更新（2026-12-20：级别 B 已通过；级别 C 断点收敛至 L1）
+
+- **级别 B（`/dev/hakios-haptic` → `cs40l26` → 线性马达物理振动）：已通过真机实测（H-158.3）**：
+  - 使用 `--rc-cmd '/hakios/bin/haptic_check seq 3'` 纯 RAM 启动并在实时 ADB 日志（`work/p8c-logs/haptic-check/log_t25.txt`）记录完整链路：
+    `cs40l26: /dev/hakios-haptic opened by userland` → `first non-zero actuator waveform (peak=8000, frames=256)` → `cs40l26: tap 1/2/3 (peak 8000)` → `haptic_check: seq summary: taps_ok=3 failed=0` → `haptic_check: PASS` → `quiesced back to reset (3 taps, 0 vibrations, 0 capped, 7488 frames)`，零 I2C 写失败与零硬件故障。
+  - **独立物理确认**：用户实机确认手机连续物理震动 3 下。由此彻底排除 L3–L6（驱动节点、阈值、状态机、I2C/ROM 与马达本体均正常）。
+- **级别 C（iOS 桌面真实触觉事件）：仍未通过（断点收敛至 L1 `Actuator` `start_io` 未触发）**：
+  - 修复了 ADB 驻留 UEFI loader（`boot/uefi-loader/haotian-multicore.patch`）漏掉 `kernel-0070` 的 `/product/audio/acoustic-id = 8023` 缺陷，重编 `loader.efi` 后真机日志已出现 `product/audio: acoustic-id 8023`，且 `audiomxd` 首次在 `AID8023` 下向 `object 7 (Actuator)` 发起路由属性查询（`aerE`/`cfsz`/`evAd`/`evAS`/`dsHS`/`dsOr`/`srnd`），同时已收到 `hakios: audio: the volume is 1.000`。
+  - `tools/mkxpc.c` 实机扫描确认 iOS 26.6.2 (`23G90`) 系统卷不存在单独的 `hapticd.plist`，音频与触觉由已放行的核心服务 `com.apple.audiomxd.plist (core=1)` 统一托管；内核亦已实证打印 `HakiosHaptics: AHSFirmwareReadyNotifier registered`。
+  - 但桌面上滑/长按/开关操作仍未触发 `HakiosAudio` `start_io()` 打开 `/dev/hakios-haptic`（零 `actuator opened` / `the actuator plays:` 行）。下一步需重点排查 `audiomxd` / `VirtualAudio.plugin` 在 `object 7 (Actuator)` 上拒绝启动 I/O 的原因（对照 `audio_plugin.c` 缺失属性 `aerE`/`cfsz`/`evAd`/`evAS`/`dsHS`/`dsOr`/`srnd` 及 `AID8023` 调音配置）。
