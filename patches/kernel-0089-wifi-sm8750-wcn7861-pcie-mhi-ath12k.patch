@@ -26,7 +26,7 @@ boot-arg wifi_sm8750=1/2/4 (default 0: off, zero regression when disabled):
        (hakios_sta_attach) connecting WCN7861 ath12k.o to iOS 26 wifid, Settings Wi-Fi UI, and DHCP.
 ---
 diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
-index f0806b7..da7e3af 100644
+index f0806b7..9eb1dd0 100644
 --- a/drivers/board/adsp_sm8750.c
 +++ b/drivers/board/adsp_sm8750.c
 @@ -53,6 +53,10 @@ bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms
@@ -40,7 +40,100 @@ index f0806b7..da7e3af 100644
  
  #define say(...) hakios_say("adsp8750: " __VA_ARGS__)
  
-@@ -497,6 +501,114 @@ aoss_qmp_send(const char *msg)
+@@ -76,15 +80,18 @@ void hakios_adsp_sm8750_set_active(bool active);
+ #define AOSS_SIZE                 0x00000400UL
+ #define QMP_MAGIC_VALUE           0x4d41494cu
+ #define QMP_UP                    0x0000ffffu
+-#define QMP_OUR_LINK              0x14u
+-#define QMP_OUR_LINK_ACK          0x1cu
+-#define QMP_OUR_CHANNEL           0x24u
+-#define QMP_OUR_CHANNEL_ACK       0x2cu
+-#define QMP_THEIR_CHANNEL         0x28u
+-#define QMP_THEIR_CHANNEL_ACK     0x30u
++#define QMP_VERSION               0x04u
++#define QMP_THEIR_LINK            0x0cu
++#define QMP_THEIR_LINK_ACK        0x10u
++#define QMP_THEIR_CHANNEL         0x14u
++#define QMP_THEIR_CHANNEL_ACK     0x18u
++#define QMP_OUR_LINK              0x24u
++#define QMP_OUR_LINK_ACK          0x28u
++#define QMP_OUR_CHANNEL           0x2cu
++#define QMP_OUR_CHANNEL_ACK       0x30u
++#define QMP_OUR_BOX_SIZE          0x34u
+ #define QMP_OUR_BOX               0x38u
+-#define QMP_OUR_BOX_SIZE          0x3cu
+-#define QMP_MESSAGE               96u
++#define QMP_MESSAGE               64u
+ 
+ #define IPCC_PHYS                 0x00406000UL
+ #define IPCC_SIZE                 0x00001000UL
+@@ -451,29 +458,48 @@ aoss_qmp_send(const char *msg)
+ 		}
+ 	}
+ 	if (aoss_our_box == 0) {
+-		if (m_rd(aoss_base) != QMP_MAGIC_VALUE) {
++		uint32_t magic = m_rd(aoss_base);
++		uint32_t ver = m_rd(aoss_base + QMP_VERSION);
++		uint32_t box = m_rd(aoss_base + QMP_OUR_BOX);
++		uint32_t bsz = m_rd(aoss_base + QMP_OUR_BOX_SIZE);
++		if (magic != QMP_MAGIC_VALUE || ver != 1u || bsz < QMP_MESSAGE + 4u ||
++		    box < 0x3cu || box + bsz > AOSS_SIZE || (box & 3u)) {
++			say("AOSS QMP invalid: magic=%#x ver=%u box=%#x bsz=%u\n", magic, ver, box, bsz);
+ 			lck_mtx_unlock(&a8750_qmp_mtx);
+ 			return false;
+ 		}
+-		m_wr(aoss_base + QMP_OUR_LINK, QMP_UP);
+-		ipcc_ring(IPCC_CLIENT_AOP, 0);
+-		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_LINK_ACK) != QMP_UP; i++) {
+-			sleep_ms(1);
+-		}
+-		m_wr(aoss_base + QMP_OUR_CHANNEL, QMP_UP);
+-		if (m_rd(aoss_base + QMP_THEIR_CHANNEL) == QMP_UP) {
++		if (!(m_rd(aoss_base + QMP_OUR_LINK) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_LINK_ACK) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_CHANNEL) == QMP_UP &&
++		    m_rd(aoss_base + QMP_THEIR_CHANNEL) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) == QMP_UP)) {
++			m_wr(aoss_base + QMP_THEIR_LINK_ACK, m_rd(aoss_base + QMP_THEIR_LINK));
++			m_wr(aoss_base + QMP_OUR_LINK, QMP_UP);
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_OUR_LINK_ACK) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
++			m_wr(aoss_base + QMP_OUR_CHANNEL, QMP_UP);
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_THEIR_CHANNEL) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
+ 			m_wr(aoss_base + QMP_THEIR_CHANNEL_ACK, QMP_UP);
+-		}
+-		ipcc_ring(IPCC_CLIENT_AOP, 0);
+-		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP; i++) {
+-			sleep_ms(1);
+-		}
+-		uint32_t box = m_rd(aoss_base + QMP_OUR_BOX), bsz = m_rd(aoss_base + QMP_OUR_BOX_SIZE);
+-		if (box >= AOSS_SIZE || bsz < QMP_MESSAGE) {
+-			lck_mtx_unlock(&a8750_qmp_mtx);
+-			return false;
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
++			if (m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP) {
++				say("AOSS QMP open failed: links=%#x/%#x ch=%#x/%#x ack=%#x\n",
++				    m_rd(aoss_base + QMP_OUR_LINK), m_rd(aoss_base + QMP_THEIR_LINK),
++				    m_rd(aoss_base + QMP_OUR_CHANNEL), m_rd(aoss_base + QMP_THEIR_CHANNEL),
++				    m_rd(aoss_base + QMP_OUR_CHANNEL_ACK));
++				lck_mtx_unlock(&a8750_qmp_mtx);
++				return false;
++			}
+ 		}
+ 		aoss_our_box = box;
++		say("AOSS QMP mailbox open (box=%#x bsz=%u)\n", box, bsz);
+ 	}
+ 	if (m_rd(aoss_base + aoss_our_box) == 0) {
+ 		strlcpy((char *)words, msg, sizeof(words));
+@@ -497,6 +523,114 @@ aoss_qmp_send(const char *msg)
  	return ok;
  }
  
@@ -231,10 +324,10 @@ index 4e790db..73af7c7 100644
  		}
 diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
 new file mode 100644
-index 0000000..2a7f4f4
+index 0000000..e48bd8b
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750.c
-@@ -0,0 +1,1232 @@
+@@ -0,0 +1,1265 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) Wi-Fi: Qualcomm WCN7861 / Peach v2 (FastConnect 7900, PCI 17cb:110e)
 + * on PCIe Root Complex 0 (pcie@1c00000) + QMP PHY (0x1c06000) + Linux v7.0.14 ath12k/MHI/QMI (ath12k.o).
@@ -567,6 +660,20 @@ index 0000000..2a7f4f4
 +	rc = rc ? rc : w_spmi_write8(apid, 0x40, 1);
 +	rc = rc ? rc : w_spmi_write8(apid, 0x46, 0x80);
 +	say("sleep_clk: PMK8550 GPIO3 (APID %d) 32 kHz enabled: rc=%d\n", apid, rc);
++	uint32_t bten = 0;
++	(void)PE_parse_boot_argn("wifi_bten", &bten, sizeof(bten));
++	if (bten != 0) {
++		int bapid = w_spmi_apid(0x58au); /* PM8550VE_F GPIO3 = BT_EN */
++		if (bapid >= 0) {
++			int brc = w_spmi_write8(bapid, 0x41, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x42, 5);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x45, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x40, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x44, 0x80);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x46, 0x80);
++			say("BT_EN: PM8550VE_F GPIO3 (APID %d) HIGH: rc=%d\n", bapid, brc);
++		}
++	}
 +}
 +
 +static void
@@ -1014,12 +1121,16 @@ index 0000000..2a7f4f4
 +static void
 +w_rddm_scan(void)
 +{
-+	static const char *const keys[] = { "ssert", ".c:", "FATAL", "atal ", "rror", "xception", "PANIC", "panic" };
++	static const char *const keys[] = {
++		"err_fatal", "Err_Fatal", "ASSERT", "Assert", "ssert", ".c:", "FATAL", "PANIC", "panic", "Exception"
++	};
 +	const char *mem = (const char *)hp.base_va;
 +	uint64_t start = 0;
-+	unsigned shown = 0, run = 0;
-+	say("rddm: scanning %llu MiB DMA heap\n", (unsigned long long)(hp.used >> 20));
-+	for (uint64_t at = 0; at < hp.used && shown < 24u; at++) {
++	unsigned shown = 0, run = 0, skipped_fmt = 0;
++	say("rddm: scanning %llu..%llu MiB DMA heap (skipping low 16 MiB fw .rodata & %% fmt)\n",
++	    (unsigned long long)(hp.used > 0x1000000ULL ? 16ULL : 0ULL), (unsigned long long)(hp.used >> 20));
++	uint64_t begin = hp.used > 0x1000000ULL ? 0x1000000ULL : 0ULL;
++	for (uint64_t at = begin; at < hp.used && shown < 48u; at++) {
 +		char c = mem[at];
 +		if (c >= 0x20 && c < 0x7f) {
 +			if (run++ == 0) start = at;
@@ -1030,16 +1141,21 @@ index 0000000..2a7f4f4
 +			size_t n = MIN((size_t)run, sizeof(line) - 1u);
 +			memcpy(line, mem + start, n);
 +			line[n] = 0;
-+			for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
-+				if (w_has(line, keys[k])) {
-+					say("rddm +%#llx: %s\n", (unsigned long long)start, line);
-+					shown++;
-+					break;
++			if (strchr(line, '%') != NULL) {
++				skipped_fmt++;
++			} else {
++				for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++					if (w_has(line, keys[k])) {
++						say("rddm +%#llx: %s\n", (unsigned long long)start, line);
++						shown++;
++						break;
++					}
 +				}
 +			}
 +		}
 +		run = 0;
 +	}
++	say("rddm: %u non-format hits (skipped %u format strings)\n", shown, skipped_fmt);
 +}
 +
 +static void
@@ -1292,8 +1408,18 @@ index 0000000..2a7f4f4
 +{
 +	uint32_t on = 0;
 +	if (!PE_parse_boot_argn("wifi_solrddm", &on, sizeof(on)) || on == 0 || w_tlmm == 0) return 0;
++	say("stuck pins: EN=%#x SW=%#x WL_CX=%#x HOST_SOL=%#x DEV_SOL=%#x\n",
++	    w_pin_state(16u), w_pin_state(18u), w_pin_state(19u), w_pin_state(202u), w_pin_state(203u));
 +	w_pin(202u, 1u | (1u << 6) | (1u << 9), 1);
-+	sleep_ms(3000);
++	for (unsigned i = 0; i < 30u; i++) {
++		sleep_ms(100);
++		if (w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u) {
++			say("stuck: DEV_SOL (gpio203) HIGH after %u ms!\n", (i + 1u) * 100u);
++			break;
++		}
++	}
++	say("stuck: after HOST_SOL: DEV_SOL=%u\n", w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u);
++	sleep_ms(4000);
 +	w_rddm_scan();
 +	while (!w_leaving) sleep_ms(1000);
 +	return 1;
