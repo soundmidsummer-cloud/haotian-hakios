@@ -281,7 +281,7 @@ index 2c882e7..f3885d4 100644
  		if (memory != NULL) {
  			surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
 diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
-index b6734d2..3c93d79 100644
+index b6734d2..908c42c 100644
 --- a/kernel/patches/0005-vm.patch
 +++ b/kernel/patches/0005-vm.patch
 @@ -208,3 +208,21 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
@@ -292,7 +292,7 @@ index b6734d2..3c93d79 100644
 +index a55d833..1135a42 100644
 +--- a/osfmk/vm/vm_map_store.c
 ++++ b/osfmk/vm/vm_map_store.c
-+@@ -63,7 +63,13 @@
++@@ -63,7 +63,12 @@
 +  */
 + #define VMGO_SMALL_CONFIG       1
 + 
