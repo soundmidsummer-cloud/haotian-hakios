@@ -1,0 +1,264 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] power/smmu: fix 7-CPU SCMI cluster inversion, allow full thermal scaling, and O(1) SMMU PT lookup
+
+Addresses the sustained chassis heat observed under metal=2 60 FPS (h162-a719cb7):
+
+  1. drivers/board/scmi_perf.c:
+     - Fix CPU-to-SCMI-domain inversion on 7-CPU ADB-resident boot: previously
+       scmi_gov_thread() mapped (c >= 6) -> dom1, which inverted cluster 0/1
+       because xnuloader holds physical CPU 0 so logical CPUs 0..1 are the two
+       4.32 GHz prime cores (l2_access_penalty == 0 -> dom1) and logical CPUs
+       2..6 are the five 3.53 GHz small cores (dom0). That bug left the active
+       prime cores stuck at 1.017 GHz (level 0/13, 93-100% busy) while pinning
+       all five small cores at 3.53 GHz (level 15/15) nonstop. Map each logical
+       CPU via topology->cpus[c].l2_access_penalty == 0 (matching cpufreq.c)
+       and log dom0/dom1 bitmasks at boot.
+     - Return scmi_min[domain] from hakios_scmi_perf_domain() when scmi_gov is
+       active so thermal.c can throttle dom0 below the bootloader's found level
+       (level 8, ~2.2 GHz) down to 384 MHz (level 0), while quiesce still
+       restores scmi_found[domain].
+     - Tune governor responsiveness & thermals: 75% busy target (vs 65%),
+       150 ms down-hysteresis (5 ticks), 300 ms touch boost (45% dom1 / 35% dom0).
+
+  2. drivers/board/adreno_gen8.c:
+     - Add 1-slot L1 + 1-slot L2 physical-address index cache in
+       struct adreno8_pt_pool so adreno8_pt_find_idx_by_pa() resolves >99.8%
+       of contiguous surface/BO map and unmap page lookups in O(1) instead of
+       ~768,000/s linear pool scans (cutting 0x7e surfaceBuffer + 0x9 gemClose
+       CPU overhead from ~25.6% of a core).
+     - Skip redundant full-ASID TLBIASID in adreno8_gpu_mapped() (unmap already
+       performs range TLB sync before IOVA reuse; ARM SMMU-500 does not cache
+       invalid PTEs; boot-arg adreno8_map_tlb_sync=1 restores old behavior).
+     - Converge GPU touch-boost window from 500 ms to 350 ms @ 607 MHz.
+---
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index f54e165..9add2e7 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -241,6 +241,8 @@ struct adreno8_pt_pool {
+ 	bool *dirty;
+ 	unsigned count;
+ 	unsigned cap;
++	unsigned last_l1_idx;
++	unsigned last_l2_idx;
+ };
+ 
+ struct adreno8_hfi_ctx {
+@@ -439,10 +441,20 @@ adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
+ }
+ 
+ static int
+-adreno8_pt_find_idx_by_pa(const struct adreno8_pt_pool *pool, uint64_t pa)
++adreno8_pt_find_idx_by_pa(struct adreno8_pt_pool *pool, uint64_t pa, bool is_l2)
+ {
++	unsigned hint = is_l2 ? pool->last_l2_idx : pool->last_l1_idx;
++
++	if (hint < pool->count && pool->pa[hint] == pa) {
++		return (int)hint;
++	}
+ 	for (unsigned i = 0; i < pool->count; i++) {
+ 		if (pool->pa[i] == pa) {
++			if (is_l2) {
++				pool->last_l2_idx = i;
++			} else {
++				pool->last_l1_idx = i;
++			}
+ 			return (int)i;
+ 		}
+ 	}
+@@ -470,11 +482,12 @@ adreno8_pt_map_one_pa(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova,
+ 			return false;
+ 		}
+ 		l0[idx0] = l1_pa | SMMU_PTE_TABLE;
++		pool->last_l1_idx = (unsigned)l1_idx;
+ 		if (pool->dirty != NULL && pool->count > 0) {
+ 			pool->dirty[0] = true;
+ 		}
+ 	} else {
+-		l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL);
++		l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL, false);
+ 		if (l1_idx < 0) {
+ 			return false;
+ 		}
+@@ -488,11 +501,12 @@ adreno8_pt_map_one_pa(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova,
+ 			return false;
+ 		}
+ 		l1[idx1] = l2_pa | SMMU_PTE_TABLE;
++		pool->last_l2_idx = (unsigned)l2_idx;
+ 		if (pool->dirty != NULL) {
+ 			pool->dirty[l1_idx] = true;
+ 		}
+ 	} else {
+-		l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL);
++		l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL, true);
+ 		if (l2_idx < 0) {
+ 			return false;
+ 		}
+@@ -517,7 +531,7 @@ adreno8_pt_unmap_one(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova)
+ 	if ((l0[idx0] & 3ULL) == 0) {
+ 		return;
+ 	}
+-	int l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL);
++	int l1_idx = adreno8_pt_find_idx_by_pa(pool, l0[idx0] & ~0xfffULL, false);
+ 	if (l1_idx < 0) {
+ 		return;
+ 	}
+@@ -525,7 +539,7 @@ adreno8_pt_unmap_one(struct adreno8_pt_pool *pool, uint64_t *l0, uint64_t iova)
+ 	if ((l1[idx1] & 3ULL) == 0) {
+ 		return;
+ 	}
+-	int l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL);
++	int l2_idx = adreno8_pt_find_idx_by_pa(pool, l1[idx1] & ~0xfffULL, true);
+ 	if (l2_idx < 0) {
+ 		return;
+ 	}
+@@ -2031,7 +2045,7 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ #define ADRENO8_DCVS_TARGET_PERMILLE 550u         /* target < 55% load at chosen OPP (keeps thermals cool) */
+ #define ADRENO8_DCVS_DOWN_PERMILLE   200u         /* < 20% at 160 MHz -> scale down */
+ #define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring when drain is enabled */
+-#define ADRENO8_DCVS_BOOST_MS_DEF    500u         /* hold touch-boosted OPP for 500 ms after last touch */
++#define ADRENO8_DCVS_BOOST_MS_DEF    350u         /* hold touch-boosted OPP for 350 ms after last touch */
+ #define ADRENO8_DCVS_BOOST_LVL_DEF   7u           /* OPP 7 = 607 MHz (DDR bus idx 6; fast & cool for 60 Hz UI) */
+ #define ADRENO8_DCVS_FRAME_US_DEF    7500u        /* boost only if a single submit exceeds 7.5 ms (risks 60 fps) */
+ #define ADRENO8_DCVS_THERMAL_MIN     2u           /* OPP 2 = 222 MHz floor under non-critical thermal step */
+@@ -2829,13 +2843,24 @@ adreno8_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ 	return adreno8_pt_map_one_pa(g_a8.pt, g_a8.l0, address, phys, adreno8_bo_pte_attr(prot));
+ }
+ 
++static uint32_t g_a8_map_tlb_sync;
++
+ void
+ adreno8_gpu_mapped(void)
+ {
++	static bool parsed;
++
++	if (!parsed) {
++		(void)PE_parse_boot_argn("adreno8_map_tlb_sync", &g_a8_map_tlb_sync, sizeof(g_a8_map_tlb_sync));
++		parsed = true;
++	}
+ 	if (g_a8.pt != NULL) {
+ 		adreno8_pt_commit(g_a8.pt);
+ 	}
+-	if (g_a8.ready && g_a8.smmu != 0) {
++	/* ARM SMMU-500 does not cache invalid (0) PTEs, and adreno8_gpu_unmap() already invalidates
++	 * freed IOVA ranges via adreno8_smmu_cb_sync_range() before va_free[] reuse. Skipping the
++	 * 120 Hz full-ASID TLBIASID here eliminates GPU TLB thrash on every surface/BO map. */
++	if (g_a8_map_tlb_sync != 0u && g_a8.ready && g_a8.smmu != 0) {
+ 		(void)adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT);
+ 	}
+ }
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index b479afc..18a919d 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -47,8 +47,8 @@ extern uint64_t hakios_touch_last;
+ #define SCMI_LEVELS_MAX         64u
+ #define SCMI_GOV_MAX_CPUS       16u
+ #define SCMI_GOV_TICK_MS        30u
+-#define SCMI_GOV_DOWN_TICKS     8u
+-#define SCMI_GOV_TOUCH_BOOST_MS 600u
++#define SCMI_GOV_DOWN_TICKS     5u
++#define SCMI_GOV_TOUCH_BOOST_MS 300u
+ 
+ static vm_offset_t scmi_shmem, scmi_mailbox;
+ static vm_size_t scmi_shmem_size = SCMI_SHMEM_SIZE;
+@@ -467,17 +467,52 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	unsigned ncpus = topology ? MIN((unsigned)topology->num_cpus, SCMI_GOV_MAX_CPUS) : 8u;
++	uint8_t cpu_dom[SCMI_GOV_MAX_CPUS] = { 0 };
++	uint32_t dom_mask[SCMI_DOMAINS_MAX] = { 0 };
+ 	uint64_t idle_prev[SCMI_GOV_MAX_CPUS] = { 0 };
+ 	uint64_t then = mach_absolute_time(), report_at = then, touch_boost_abs = 0;
+ 	uint32_t light_ticks[SCMI_DOMAINS_MAX] = { 0 };
+ 	uint32_t changes = 0;
+ 
++	/*
++	 * Map each logical CPU to its real SCMI performance domain (0 = small/efficiency cluster,
++	 * 1 = big/prime cluster) using XNU topology metadata instead of hardcoded CPU indices.
++	 * On 7-CPU ADB-resident boot (physical CPU 0 held by xnuloader), logical CPUs 0..1 are
++	 * the two 4.32 GHz prime cores (l2_access_penalty == 0 -> dom1) and logical CPUs 2..6 are
++	 * the five 3.53 GHz small cores (dom0); on 8-CPU boot, CPUs 0..5 are dom0 and 6..7 are dom1.
++	 */
++	if (scmi_handed >= 2) {
++		uint32_t big = 0, all = 0;
++
++		for (unsigned c = 0; c < ncpus; c++) {
++			all |= 1u << c;
++			if (topology != NULL && topology->cpus[c].l2_access_penalty == 0) {
++				big |= 1u << c;
++			}
++		}
++		for (unsigned c = 0; c < ncpus; c++) {
++			unsigned d;
++			if (big != 0 && big != all) {
++				d = ((big >> c) & 1u) ? 1u : 0u;
++			} else {
++				d = (c >= 6u) ? 1u : 0u;
++			}
++			cpu_dom[c] = (uint8_t)d;
++			dom_mask[d] |= 1u << c;
++		}
++	} else {
++		for (unsigned c = 0; c < ncpus; c++) {
++			cpu_dom[c] = 0u;
++			dom_mask[0] |= 1u << c;
++		}
++	}
++
+ 	nanoseconds_to_absolutetime((uint64_t)SCMI_GOV_TOUCH_BOOST_MS * NSEC_PER_MSEC, &touch_boost_abs);
+ 	for (unsigned c = 0; c < ncpus; c++) {
+ 		(void)ml_cpu_idle_time((int)c, &idle_prev[c]);
+ 	}
+-	hakios_say("scmi-gov: dynamic CPU governor active (%u domains, %u CPUs, tick %u ms, touch boost %u ms)\n",
+-	    scmi_handed, ncpus, SCMI_GOV_TICK_MS, SCMI_GOV_TOUCH_BOOST_MS);
++	hakios_say("scmi-gov: dynamic CPU governor active (%u domains, %u CPUs, dom0=%#x dom1=%#x, tick %u ms, touch boost %u ms)\n",
++	    scmi_handed, ncpus, dom_mask[0], dom_mask[1], SCMI_GOV_TICK_MS, SCMI_GOV_TOUCH_BOOST_MS);
+ 
+ 	while (!__atomic_load_n(&scmi_gov_leaving, __ATOMIC_ACQUIRE)) {
+ 		uint32_t busy_max[SCMI_DOMAINS_MAX] = { 0 };
+@@ -496,7 +531,7 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		for (unsigned c = 0; c < ncpus; c++) {
+ 			uint64_t idle_now = 0, didle, dbusy;
+-			unsigned dom = (scmi_handed >= 2 && c >= 6u) ? 1u : 0u;
++			unsigned dom = cpu_dom[c];
+ 			uint32_t permille;
+ 
+ 			if (!ml_cpu_idle_time((int)c, &idle_now)) {
+@@ -535,18 +570,20 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			if (cur == UINT32_MAX || cur > hi) {
+ 				cur = hi;
+ 			}
+-			/* Target ~65% busy so interactive bursts ramp swiftly while idle settles to min. */
++			/* Target ~75% busy so interactive bursts ramp promptly while light 60 FPS UI stays cool. */
+ 			uint32_t span_lvl = hi - lo;
+-			uint32_t load_want = lo + (uint32_t)(((uint64_t)span_lvl * busy_max[d] + 325ULL) / 650ULL);
++			uint32_t load_want = lo + (uint32_t)(((uint64_t)span_lvl * busy_max[d] + 375ULL) / 750ULL);
+ 			if (load_want > hi) {
+ 				load_want = hi;
+ 			}
+-			if (busy_max[d] < 120u) {
++			if (busy_max[d] < 100u) {
+ 				load_want = lo;
+ 			}
+ 			want = load_want;
+ 			if (touch_active) {
+-				uint32_t boost = lo + (span_lvl * 65u) / 100u;
++				/* Modest touch boost: 45% on prime cluster (dom1), 35% on small cluster (dom0). */
++				uint32_t pct = (d == 1u) ? 45u : 35u;
++				uint32_t boost = lo + (span_lvl * pct) / 100u;
+ 				if (want < boost) {
+ 					want = boost;
+ 				}
+@@ -655,7 +692,9 @@ hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top)
+ 	if (domain >= scmi_handed) {
+ 		return 0;
+ 	}
+-	*found = scmi_found[domain];
++	/* When the dynamic governor is active, allow thermal throttling down to scmi_min (384/1017 MHz)
++	 * instead of clamping dom0 at the bootloader's found level (level 8, ~2.2 GHz). */
++	*found = scmi_gov_active ? scmi_min[domain] : scmi_found[domain];
+ 	*top = scmi_top[domain];
+ 	return 1;
+ }

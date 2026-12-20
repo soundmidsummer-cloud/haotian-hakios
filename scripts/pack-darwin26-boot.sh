@@ -998,7 +998,13 @@ if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	esac
 	case " $EXTRA_ARGS " in
 		*" adreno8_dcvs_drain="*) ;;
-		*) CMDLINE="$CMDLINE adreno8_dcvs_drain=1" ;;
+		*)
+			if [ "$METAL_MODE" -eq 2 ]; then
+				CMDLINE="$CMDLINE adreno8_dcvs_drain=0"
+			else
+				CMDLINE="$CMDLINE adreno8_dcvs_drain=1"
+			fi
+			;;
 	esac
 fi
 if [ -z "$DPU_FLIP" ]; then
@@ -1040,18 +1046,42 @@ if [ "$METAL_MODE" -eq 1 ]; then
 		*) CMDLINE="$CMDLINE pandora_tu_debug=nocb" ;;
 	esac
 fi
+if [ "$METAL_MODE" -eq 2 ]; then
+	case " $EXTRA_ARGS " in
+		*" gpu_coherent="*) ;;
+		*) CMDLINE="$CMDLINE gpu_coherent=1" ;;
+	esac
+fi
 if [ "$METAL_MODE" -ne 0 ]; then
 	case " $EXTRA_ARGS " in
 		*" th_trip="*) ;;
-		*) CMDLINE="$CMDLINE th_trip=850" ;;
+		*)
+			if [ "$METAL_MODE" -eq 2 ]; then
+				CMDLINE="$CMDLINE th_trip=720"
+			else
+				CMDLINE="$CMDLINE th_trip=850"
+			fi
+			;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" th_clear="*) ;;
-		*) CMDLINE="$CMDLINE th_clear=780" ;;
+		*)
+			if [ "$METAL_MODE" -eq 2 ]; then
+				CMDLINE="$CMDLINE th_clear=640"
+			else
+				CMDLINE="$CMDLINE th_clear=780"
+			fi
+			;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" th_critical="*) ;;
-		*) CMDLINE="$CMDLINE th_critical=1020" ;;
+		*)
+			if [ "$METAL_MODE" -eq 2 ]; then
+				CMDLINE="$CMDLINE th_critical=950"
+			else
+				CMDLINE="$CMDLINE th_critical=1020"
+			fi
+			;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" th_period_ms="*) ;;
