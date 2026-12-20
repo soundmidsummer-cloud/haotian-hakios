@@ -19,6 +19,7 @@ the board package (`board.dts`, `soc.dtsi`, adapted to `haotian`/SM8750 — neve
 | Module | Source of truth | Build adapter | Output |
 | --- | --- | --- | --- |
 | XNULoader | `upstream/kernel/arch/arm64/boot/` (pin `[kernel]`; alias `[xnuloader]` in `upstream.lock`) | [`xnuloader/build.sh`](xnuloader/build.sh) | `loader.efi`, `loader.sha256`, `loader.build.json` |
+| UEFI loader (provided, ADB mode) | `uefi/repo/arch/arm64/boot/` (`xnu-uefi@v0.8.0` pin `[uefi]`) + [`uefi-loader/haotian-multicore.patch`](uefi-loader/haotian-multicore.patch) | [`uefi-loader/build.sh`](uefi-loader/build.sh) | `loader.efi` (ADB/resident, 258,048 B `8504f428…`), `loader.sha256`, `loader.build.json` |
 | UEFI (provided) | `uefi/repo/boot/opencore/` = `oosexgang/xnu-uefi@v0.8.0` + `uefi/patches/` | [`../uefi/build.sh`](../uefi/build.sh) | `OpenDuet.fd`, `uefi.sha256`, `uefi.build.json` |
 | UEFI (stable path) | `upstream/bootloader/` = `oosexgang/xnu-opencore@4a434f86` + `patches/opencore-*.patch` | existing `OcDuetLib.build` step in `kernel-macos.yml` | `OpenDuet.bin` (unchanged; packed by `fetch-ci-and-pack.sh` / `pack-darwin26-boot.sh`) |
 | XNU | `upstream/kernel/` + `patches/kernel-*.patch` | existing `kernel/build.sh` step | `mach.development.bcm2837` |

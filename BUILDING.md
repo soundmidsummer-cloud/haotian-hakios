@@ -282,3 +282,25 @@ pathlib.Path('work/realdevice/boot-xnuuefi-unified.img').write_bytes(img)
 提供的 loader `adb shell start` 默认 `bootcpu=7` 在 haotian Aff2 大核上报 `PSCI error 6`，`start bootcpu=0` 后内核 nested panic（未继续），
 因此经 ADB 运行 Darwin 尚未打通，自动启动继续用主仓 XNULoader 镜像。详见 `EVIDENCE_LEDGER.md` H-154。
 
+
+## 2026-12-20 H-155 / A-24：ADB 常驻路径打通（`adb shell start` → Darwin `#` Shell）
+
+H-154.4 的两处未打通已解决：提供的 xnu-uefi loader v0.8.0 写旧 `/chosen` 属性 `darwin,secondary-entry`（内核只认 `hakios,secondary-entry`）
+且 `bootcpu=`/`/cpus` 缺 SM8750 大核 Aff2=1 探测。`boot/uefi-loader/haotian-multicore.patch` 移植主仓 loader 的对应逻辑，
+`bash boot/uefi-loader/build.sh` 在临时副本构建（`uefi/repo` 不改）：`loader.efi` 258,048 B sha256 `8504f4285b83fd388bad7e2810d6a53fec7a5ad69fa764bc72afa03ae2f2e3a7`。
+
+真机流程（RAM only；手机可停在 `#` Shell 且 `UEFI000001` 在线，`adb -s UEFI000001 shell reboot` 回 Android）：
+
+```sh
+adb reboot bootloader
+fastboot boot work/realdevice/boot-xnuuefi-adb.img     # 78af295c… = OpenDuet.fd 856f10dd… + loader 8504f428… + usb-driver 667461ae…
+# 等 adb devices -l 出现 UEFI000001（ADB 模式，loader 留 core 0）
+MSYS_NO_PATHCONV=1 adb -s UEFI000001 push work/tmp/repack2/boot-payload/payload/haotian-unified.xnup /ram/
+adb -s UEFI000001 shell start        # 默认 bootcpu=7 → Aff2 MPIDR 0x10100；7 processors（all but loader core）
+adb -s UEFI000001 shell log          # 运行期间实时日志（可与屏幕 # 同时）
+```
+
+实测：`secondary-entry found, size 8, 0xbfeff1240` → `CPU_ON cpu1..6` 经 loader `secondary_cpu_entry` → `GenericARMPE: all 7 processors are running (RRRRRRR)`
+→ `OpenCore Boot Menu` → `OC: OpenCore HakiOS 0.7.5` → `Darwin Kernel Version 12377.121.6` → `OC/Tools/startup.sh` → PID 1 `launchd` → `#`；
+`UEFI000001` 全程在线，`adb shell log` 283→297 行。证据 `EVIDENCE_LEDGER.md` H-155 / A-24、`docs/EVIDENCE.md` H-155。
+

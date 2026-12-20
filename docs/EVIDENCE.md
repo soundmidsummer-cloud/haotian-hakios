@@ -2952,3 +2952,39 @@ Booting                                            OKAY [  0.157s]
   默认 `bootcpu=7` 在 haotian Aff2 大核（MPIDR 0x10100）上报 `PSCI error 6`（提供 loader v0.8.0 无 Aff2 探测）；`start bootcpu=0`
   内核运行但出现 `Panicked thread … Nested panic detected`，未继续。自动启动 Darwin 仍用 `boot-xnuuefi-unified.img`（H-153）。
   随后 `adb -s UEFI000001 shell reboot` 正常回 Android（`c6968f99`）。
+
+---
+
+## H-155 / A-24：提供 loader 的 haotian Aff2/PAC 兼容修复，`adb shell start` 打通（2026-12-20，真机 RAM）
+
+> 仅 `fastboot boot`，未 flash/erase/写分区；设备 `c6968f99`。原始终端日志在 `work/realdevice/adb/`（含随机 identity/ECID，不入库）。
+
+- 复现（旧 loader）：`bootcpu=0` → `hakios: psci_smp_init: secondary-entry not found, size 0, 0x0` → `panic(cpu 1 …): PAC failure from kernel with IB key while returning at pc 0xfffffff007546a7c, lr 0x23e604b00755a138`；默认 `start` → `core 700 did not start: PSCI error 6`。
+- 修复：`boot/uefi-loader/haotian-multicore.patch`（109 行，`9d2a2986…`）+ `boot/uefi-loader/build.sh` → `loader.efi` 258,048 B `8504f428…`；
+  新 ADB 镜像 `work/realdevice/boot-xnuuefi-adb.img` 100,663,296 B `78af295c…`（`OpenDuet.fd 856f10dd…` + 本 loader + `usb-driver 667461ae…`）。
+- 真机（08:51）：`UEFI000001 device` → `adb push haotian-unified.xnup /ram/`（26,484,664 B）→ `adb -s UEFI000001 shell start` → `starting: bootcpu=7. adb shell log says how it goes`。
+  `adb shell log`（运行中可读）节选：
+
+```
+cores for the kernel, in the order it takes them: 10100 10000 500 400 300 200 100
+the kernel will run on core 10100 (this is core 0)
+core 10100: the firmware answers 0 to the request to start it
+secondary probe: pacib fffffff007004000 ib d606a277c544925 cpacr 300000 | after fp: cpacr 300000 pacib fffffff007004000 ib d606a277c544925 | rewritten: pacib fffffff007004000
+hakios: psci_smp_init: secondary-entry found, size 8, 0xbfeff1240
+hakios: psci CPU_ON cpu 1 (MPIDR 0x10000) at 0xbfeff1240, kernel entry 0x8c3565000
+hakios: psci CPU_ON cpu 2 (MPIDR 0x500) at 0xbfeff1240, kernel entry 0x8c3565000
+... cpu 3..6 (0x400/0x300/0x200/0x100)
+GenericARMPE: all 7 processors are running (RRRRRRR): the scheduler is told
+board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi bluetooth-wcn-uart touch-synaptics
+...
+OpenCore Boot Menu (HakiOS OpenCore 0.7.5)* 1. HakiOS (RAM disk)
+...
+OC: OpenCore HakiOS 0.7.5
+kernel     Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026; runner:xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+OC: Running OC/Tools/startup.sh
+...
+    1     0     0  launchd
+# ...
+```
+
+- 期间 `UEFI000001 device` 保持在线；`adb shell log` 从 283 行增长到 297 行（实时 `tl: h … hottest … °C` 输出）。内核在 core 10100（大核 Aff2=1），loader 留 core 0，故 7 个处理器；自动启动 8 核镜像不变。早期 `hakios: user exception … ia key set` 若干条非致命，系统继续到 `#`。

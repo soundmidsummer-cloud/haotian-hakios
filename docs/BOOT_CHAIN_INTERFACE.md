@@ -126,3 +126,16 @@
   USB/ADB 能力由提供 loader 的 ADB 模式提供；`adb shell start` 在 haotian Aff2 大核上仍受提供 loader v0.8.0 的 `bootcpu=7` 限制
   （`PSCI error 6`；`bootcpu=0` 后 nested panic），未继续。
 
+
+## 7. ADB 常驻路径（H-154 / H-155 / A-23、A-24）
+
+- 提供的 xnu-uefi loader v0.8.0（`uefi/repo/arch/arm64/boot`，适配 `boot/uefi-loader/build.sh`）在 payload 无 kernel 时进入 ADB 模式：
+  `usb_start(1)` + `adb.c`；`adb push <XNUP> /ram/` 写入 `PAYLOAD_BASE`，`adb shell start` 以 `bootcpu=cores-1` 把内核放到另一个核，
+  UEFI/loader 留在 core 0 维持 USB/ADB（`running_live` 日志）。
+- H-154.4 的未打通项已在 H-155 修复：`boot/uefi-loader/haotian-multicore.patch`（sha256 `9d2a2986…`）把 `/chosen`
+  属性名改为内核读取的 `hakios,secondary-entry`，并在 `bootcpu=`/`/cpus` 加 SM8750 Aff2=1 大核探测；loader 258,048 B `8504f428…`；
+  ADB 镜像 `boot-xnuuefi-adb.img` 100,663,296 B `78af295c…`。
+- 真机结果：`adb shell start` 默认成功 → core 10100 起核、次核经 loader `secondary_cpu_entry` 设 PAC keys、`GenericARMPE: all 7 processors are running (RRRRRRR)`、
+  OpenLaunchd `#` Shell，ADB `UEFI000001` 运行期间保持在线（`adb shell log` 实时 283→297 行）。
+- 两种真机 RAM 形态互补：自动启动 `boot-xnuuefi-unified.img` = 提供 OpenDuet.fd + 主仓 XNULoader + 统一载荷（8 核、无 ADB）；
+  ADB 常驻 `boot-xnuuefi-adb.img` = 提供 OpenDuet.fd + 提供 loader（ADB 模式）+ 同一统一载荷推送/启动（7 核、ADB 在线）。
