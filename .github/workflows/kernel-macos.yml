@@ -392,7 +392,8 @@ jobs:
             --out "$ATH_OUT"
           test -s "$ATH_OUT"
           file "$ATH_OUT"
-          nm -g "$ATH_OUT" | grep -q '_nw_wifi_start'
+          nm -g "$ATH_OUT" > "$RUNNER_TEMP/ath12k.nm"
+          grep -q '_nw_wifi_start' "$RUNNER_TEMP/ath12k.nm"
 
       - name: Build XNU kernel (${{ env.XNU_ARCH }})
         working-directory: phone/upstream/kernel
@@ -407,7 +408,8 @@ jobs:
             file "$K" | grep -q 'arm64e'
             otool -l "$K" | grep -q '__pac_keys'
           fi
-          nm "$K" | grep -q '_nw_wifi_start'
+          nm "$K" > "$RUNNER_TEMP/kernel.nm"
+          grep -q '_nw_wifi_start' "$RUNNER_TEMP/kernel.nm"
           shasum -a 256 "$K" | tee kernel.sha256
 
       - name: Build XNU 12377 userland, PAC/GPU/haptics test tools and OpenLaunchd root.img (stable path)
