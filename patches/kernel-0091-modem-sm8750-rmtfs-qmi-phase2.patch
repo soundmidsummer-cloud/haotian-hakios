@@ -207,7 +207,7 @@ index a14ead6..1ab4384 100644
  		if (was_up && session.up && changed) {
  			/*
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..f9378b7 100644
+index 6da8468..088ad20 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -806,7 +806,7 @@ index 6da8468..f9378b7 100644
  	if (length >= 0 && (size_t)length < size) {
  		if (locked && ready) {
  			snprintf(to + length, size - (size_t)length, "; channels %u/%u/%u/%u", channel_state(&command),
-@@ -829,6 +1099,109 @@ hakios_ipa_status(char *to, size_t size)
+@@ -829,6 +1099,124 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -874,6 +874,21 @@ index 6da8468..f9378b7 100644
 +			ipa5_rsrc_pair(0x600u + 0x20u * t + 4u * p, ipa5_dst_limits[t], 7, p);
 +		}
 +	}
++	/*
++	 * The hashed filter/route lookups' cache tuples: zeroed as Linux's ipa_table_config() does for IPA v5.0+
++	 * (ENDP_FILTER_CACHE_CFG 0x105c, ENDP_ROUTER_CACHE_CFG 0x1060, 0x80 apart per endpoint / route id): left at
++	 * their power-on values the hashed lookups could use fields a rule does not carry.
++	 */
++	{
++		static const uint8_t filtered[] = { 1, 2, 5, 6, 7, 10, 12, 15 };
++
++		for (unsigned i = 0; i < sizeof(filtered) / sizeof(filtered[0]); i++) {
++			ipa_wr(0x105cu + 0x80u * filtered[i], 0);
++		}
++		for (unsigned r = 0; r < 19; r++) {
++			ipa_wr(0x1060u + 0x80u * r, 0);
++		}
++	}
 +}
 +
 +static bool
@@ -916,7 +931,7 @@ index 6da8468..f9378b7 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1228,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1243,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -966,7 +981,7 @@ index 6da8468..f9378b7 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1306,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1321,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -977,7 +992,7 @@ index 6da8468..f9378b7 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1320,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1335,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
