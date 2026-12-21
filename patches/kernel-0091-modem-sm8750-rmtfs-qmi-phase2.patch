@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..a575887 100644
+index 6da8468..e5a1dbc 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -29,12 +29,17 @@ index 6da8468..a575887 100644
  static LCK_GRP_DECLARE(ipa_lock_group, "hakios-ipa");
  static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
  
-@@ -67,8 +80,17 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
+@@ -67,8 +80,22 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
  #define GSI_FROM                0xc000          /* what is used of the GSI's registers: from the inter-EE masks (0xc020) to the scratch (0x12400) */
  #define GSI_SIZE                0x7000
  
-+/* haotian (SM8750): IPA v5.5 at 0x3e00000, GSI v5.0 at 0x3e04000 (dt: reg/reg-names of qcom,ipa@3e00000) */
-+#define IPA5_REGS_PHYS          0x03e00000ull
++/*
++ * haotian (SM8750): IPA v5.5 and GSI v5.0. The DT's ipa-base is 0x3e00000 (the whole 2 MB IPA block) and
++ * gsi-base 0x3e04000, but the IPA's own registers begin at ipa-cfg-offset (0x140000) into that block --
++ * 0x3f40000, mainline SM8550's address too -- and its local memory ("ipa-shared") lies at 0x3f50000.
++ * (Reading 0x3e0005c, as though the registers began at ipa-base, is a synchronous external abort.)
++ */
++#define IPA5_REGS_PHYS          0x03f40000ull
 +#define IPA5_GSI_PHYS           0x03e04000ull
 +#define IPA5_REGS_SIZE          0x4000
 +#define IPA5_GSI_FROM           0x0000
@@ -48,7 +53,7 @@ index 6da8468..a575887 100644
  
  static inline uint32_t
  ipa_rd(uint32_t offset)
-@@ -80,54 +102,72 @@ static inline void
+@@ -80,54 +107,72 @@ static inline void
  ipa_wr(uint32_t offset, uint32_t value)
  {
  	*(volatile uint32_t *)(ipa_regs + offset) = value;
@@ -159,7 +164,7 @@ index 6da8468..a575887 100644
  
  #define GSI_CH_ALLOCATE         0x0     /* channel commands (CH_CMD bits 31:24; the channel in 7:0) */
  #define GSI_CH_START            0x1
-@@ -146,21 +186,29 @@ gsi_wr(uint32_t offset, uint32_t value)
+@@ -146,21 +191,29 @@ gsi_wr(uint32_t offset, uint32_t value)
  #define GSI_CHANNEL_TYPE_GPI    2
  #define ELEMENT_SIZE            16
  
@@ -204,7 +209,7 @@ index 6da8468..a575887 100644
  
  /* ---- memory the hardware reads and writes ------------------------------------------------------ */
  
-@@ -191,7 +239,7 @@ dma_sync(vm_offset_t virt, size_t size)
+@@ -191,7 +244,7 @@ dma_sync(vm_offset_t virt, size_t size)
  	vm_offset_t from = virt & ~63ul;
  
  	FlushPoC_DcacheRegion(from, ((virt + size + 63) & ~63ul) - from);
@@ -213,7 +218,7 @@ index 6da8468..a575887 100644
  }
  
  /* ---- the channels ------------------------------------------------------------------------------ */
-@@ -368,7 +416,8 @@ channel_setup(struct channel *ch)
+@@ -368,7 +421,8 @@ channel_setup(struct channel *ch)
  	if (!gsi_command(ch, true, GSI_EVT_ALLOCATE, EV_STATE_ALLOCATED)) {
  		return false;
  	}
@@ -223,7 +228,7 @@ index 6da8468..a575887 100644
  	gsi_wr(EV_CNTXT(e, 1), ch->slots * ELEMENT_SIZE);
  	gsi_wr(EV_CNTXT(e, 2), (uint32_t)ch->event_ring.phys);
  	gsi_wr(EV_CNTXT(e, 3), (uint32_t)(ch->event_ring.phys >> 32));
-@@ -382,18 +431,34 @@ channel_setup(struct channel *ch)
+@@ -382,18 +436,34 @@ channel_setup(struct channel *ch)
  	if (!gsi_command(ch, false, GSI_CH_ALLOCATE, CH_STATE_ALLOCATED)) {
  		return false;
  	}
@@ -265,7 +270,7 @@ index 6da8468..a575887 100644
  	return true;
  }
  
-@@ -421,6 +486,10 @@ endpoint_program(const struct channel *ch)
+@@ -421,6 +491,10 @@ endpoint_program(const struct channel *ch)
  			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
  		}
  	}
@@ -276,7 +281,7 @@ index 6da8468..a575887 100644
  	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
  	if (!ch->to_ipa) {
  		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
-@@ -442,7 +511,8 @@ endpoint_program(const struct channel *ch)
+@@ -442,7 +516,8 @@ endpoint_program(const struct channel *ch)
  	} else {
  		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
  	}
@@ -286,7 +291,7 @@ index 6da8468..a575887 100644
  	if (ch->to_ipa) {
  		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
  	}
-@@ -576,13 +646,17 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+@@ -576,13 +651,17 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
  #define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
  #define ROUTE_ENTRIES           15
  
@@ -305,7 +310,7 @@ index 6da8468..a575887 100644
  	uint64_t source = table.phys + (filter ? 8 : 16);
  
  	payload.hash_rules_addr = source;
-@@ -592,6 +666,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
+@@ -592,6 +671,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
  	return ipa_command(what, opcode, &payload, sizeof(payload));
  }
  
@@ -324,7 +329,7 @@ index 6da8468..a575887 100644
  static bool
  tables_setup(void)
  {
-@@ -600,26 +686,44 @@ tables_setup(void)
+@@ -600,26 +691,44 @@ tables_setup(void)
  		uint64_t hdr_table_addr;
  		uint32_t flags, reserved;
  	} headers;
@@ -375,7 +380,7 @@ index 6da8468..a575887 100644
  	return true;
  }
  
-@@ -829,6 +933,106 @@ hakios_ipa_status(char *to, size_t size)
+@@ -829,6 +938,106 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -482,7 +487,7 @@ index 6da8468..a575887 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1059,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1064,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -532,7 +537,7 @@ index 6da8468..a575887 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1137,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1142,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -543,7 +548,7 @@ index 6da8468..a575887 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1151,315 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1156,315 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
