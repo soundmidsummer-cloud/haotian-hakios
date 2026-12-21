@@ -1643,7 +1643,7 @@ new file mode 100644
 index 0000000..e23f05c
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750_wlan.c
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,368 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) en0 & Apple80211 station bridge on top of Ath12kWifi (nw_wifi_*).
 + * Connects WCN7861 ath12k.o directly to hakios_net (en0 / BoardWLAN.cpp / apple80211.c / wifid).
@@ -1833,6 +1833,17 @@ index 0000000..e23f05c
 +static int
 +sta_scan(const struct hakios_sta_scan *what)
 +{
++	struct nw_wifi_status s;
++	if (nw_wifi_status_get != NULL) {
++		nw_wifi_status_get(&s);
++		if (s.state >= NW_STA_AUTH) {
++			/* Off-channel 41-ch hw_scan on active vdev 0 wedges Peach v2 WMI and kills DHCP;
++			 * return cached BSSes immediately while joining/connected. */
++			say("sta_scan skipped while state=%u (cached bss=%d)\n",
++			    (unsigned)s.state, nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
++			return 0;
++		}
++	}
 +	g_ev_scan = 0;
 +	say("sta_scan(ssid_len=%u)\n", what != NULL ? (unsigned)what->ssid_length : 0u);
 +	if (nw_wifi_scan != NULL) {
