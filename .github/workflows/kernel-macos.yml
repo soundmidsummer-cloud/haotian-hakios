@@ -635,6 +635,9 @@ jobs:
             -framework CoreFoundation -lobjc -o "$D26/libhakios-backlight.dylib" "$KROOT/components/brightness/inject_backlight.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib \
             -framework CoreFoundation -lobjc -o "$D26/libhakios-brightness.dylib" "$KROOT/components/brightness/inject_brightness.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
+            -framework Foundation -framework CoreFoundation -lobjc \
+            -o "$D26/libhakios-cellular.dylib" "$PWD/tools/inject_cellular.m"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \

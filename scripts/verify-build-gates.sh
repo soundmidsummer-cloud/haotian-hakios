@@ -99,7 +99,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -262,6 +262,12 @@ if LC_ALL=C grep -q -F 'libhakios-brightness.dylib SpringBoard backboardd' "$PK"
 else
 	ok "pack script does not inject libhakios-brightness.dylib into backboardd"
 fi
+has "$ROOT/tools/inject_cellular.m" 'PSCapabilityManager' 'cellular UI library hooks PSCapabilityManager'
+has "$ROOT/tools/inject_cellular.m" 'cellular-data' 'cellular UI library answers the cellular-data capability'
+has "$ROOT/tools/inject_cellular.m" 'kern.hakios.cellular_sim' 'cellular UI library reads the kernel cellular state'
+has "$PK" 'libhakios-cellular.dylib' 'pack script requires/stages libhakios-cellular.dylib'
+has "$PK" '/hakios/lib/libhakios-cellular.dylib Preferences' 'pack script injects libhakios-cellular into Preferences'
+has "$WF" 'tools/inject_cellular.m' 'kernel-macos.yml builds tools/inject_cellular.m'
 if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
    LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
 	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
@@ -402,6 +408,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios.dylib darwin26-arm64e/libhakios-statusbar.dylib darwin26-arm64e/libhakios-poster.dylib \
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
+         darwin26-arm64e/libhakios-cellular.dylib \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
@@ -467,6 +474,8 @@ has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "Hak
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"
 has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
+has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'PSCapabilityManager' "libhakios-cellular.dylib hooks Settings capabilities"
+has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'hakios-cell:' "libhakios-cellular.dylib carries its console log prefix"
 has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/cache_dump" '/dev/hakios-out' "cache_dump (darwin26-arm64e) targets /dev/hakios-out"
 has "$DIR/darwin26-arm64e/cache_dump" 'HTCACHE1' "cache_dump contains the HTCACHE1 archive magic"
