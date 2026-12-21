@@ -1,5 +1,5 @@
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..f6c5a45 100644
+index 7688327..6beaf3b 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -52,7 +52,43 @@ index 7688327..f6c5a45 100644
  
  		if (head >= gl.theirs_size || tail >= gl.theirs_size || head == tail) {
  			return;
-@@ -1636,6 +1647,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
+@@ -1518,6 +1529,35 @@ glink_process_rx(void)
+ 					gl.their_intents[place].id = id;
+ 				}
+ 			}
++			{
++				static bool intent_sizes_said;
++
++				if (!intent_sizes_said) {
++					uint32_t smallest = 0xffffffffu, largest = 0;
++
++					for (uint32_t i = 0; i < num; i++) {
++						uint32_t sz, id;
++
++						glink_peek(pairs, 8 + 8 * i, 8);
++						memcpy(&sz, pairs + 0, 4);
++						memcpy(&id, pairs + 4, 4);
++						if (id == 0 || sz == 0) {
++							continue;
++						}
++						if (sz < smallest) {
++							smallest = sz;
++						}
++						if (sz > largest) {
++							largest = sz;
++						}
++					}
++					if (largest != 0) {
++						intent_sizes_said = true;
++						say("GLINK: the modem's RX intents: %u in this offer, smallest %u, largest %u bytes\n",
++						    num, smallest, largest);
++					}
++				}
++			}
+ 			break;
+ 		}
+ 		case GLINK_DONE:
+@@ -1636,6 +1676,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
  #define QRTR_US                 1u
  #define QRTR_CONTROL            0xfffffffeu
  #define QRTR_MAX_PACKET         2048u
@@ -60,7 +96,7 @@ index 7688327..f6c5a45 100644
  
  enum {
  	QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6,
-@@ -1656,6 +1668,7 @@ static struct {
+@@ -1656,13 +1697,36 @@ static struct {
  	bool there;
  } qrtr_services[QRTR_MAX_SERVICES];
  static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_hello_answered;
@@ -68,8 +104,9 @@ index 7688327..f6c5a45 100644
  
  static struct {
  	uint8_t *data;
-@@ -1663,6 +1676,28 @@ static struct {
- } tx_queue[8];
+ 	uint32_t len;
+-} tx_queue[8];
++} tx_queue[32];
  static uint32_t tx_count;
  
 +/* our own services, told to the modem on its hello and in answer to its lookups */
@@ -97,7 +134,7 @@ index 7688327..f6c5a45 100644
  /* Queue one QRTR datagram of any type for the GLINK sender (keeps order, never re-enters send). */
  static bool
  qrtr_queue(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
-@@ -1706,14 +1741,82 @@ qrtr_flush_tx(void)
+@@ -1706,14 +1770,82 @@ qrtr_flush_tx(void)
  	}
  }
  
@@ -185,7 +222,7 @@ index 7688327..f6c5a45 100644
  }
  
  static void
-@@ -1735,6 +1838,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1735,6 +1867,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		bzero(&hello, sizeof(hello));
  		hello.command = QRTR_HELLO;
  		(void)qrtr_queue(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
@@ -193,7 +230,7 @@ index 7688327..f6c5a45 100644
  		break;
  	}
  	case QRTR_NEW_SERVER: {
-@@ -1746,7 +1850,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1746,7 +1879,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				break;
  			}
  			if (!qrtr_services[i].there && found < 0) {
@@ -202,7 +239,7 @@ index 7688327..f6c5a45 100644
  			}
  		}
  		if (found >= 0) {
-@@ -1758,6 +1862,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1758,6 +1891,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		}
  		say("QRTR: service %u (%#x), version %u instance %u, at node %u port %u\n", control->words[0], control->words[0],
  		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
@@ -210,7 +247,7 @@ index 7688327..f6c5a45 100644
  		break;
  	}
  	case QRTR_DEL_SERVER:
-@@ -1770,17 +1875,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1770,17 +1904,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				say("QRTR: service %u at node %u port %u has gone\n", qrtr_services[i].service, qrtr_services[i].node,
  				    qrtr_services[i].port);
  				qrtr_services[i].there = false;
@@ -244,7 +281,7 @@ index 7688327..f6c5a45 100644
  	default:
  		break;
  	}
-@@ -1816,8 +1932,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1816,8 +1961,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		return;
  	}
  	qrtr_in++;
@@ -255,7 +292,7 @@ index 7688327..f6c5a45 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,13 +1955,1068 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,128 +1984,1919 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -277,8 +314,13 @@ index 7688327..f6c5a45 100644
  	}
  }
  
+-/* ---- the bring-up thread ------------------------------------------------------------------------- */
 +/* ---- our ports and the transport the QMI helpers take (sys/board/qrtr.h) -------------------------- */
-+
+ 
+-static volatile bool modem_leaving;
+-static bool modem_dtb_authed, modem_fw_authed;
+-static uint32_t max_step;
+-static uint32_t listen_seconds = 4;
 +static struct qrtr_local_port *
 +port_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
 +{
@@ -294,19 +336,27 @@ index 7688327..f6c5a45 100644
 +	}
 +	return NULL;
 +}
-+
+ 
+-static bool
+-stop_after(unsigned step)
 +static int
 +port_send(struct qrtr_local_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
-+{
+ {
+-	return max_step != 0 && step >= max_step;
 +	if (port == NULL || port->number == 0 || length == 0 || length > QRTR_MAX_PACKET - sizeof(struct qrtr_header)) {
 +		return EINVAL;
 +	}
 +	return qrtr_queue(QRTR_DATA, port->number, node, to_port, data, (uint32_t)length) ? 0 : ENOBUFS;
-+}
-+
+ }
+ 
+-static unsigned
+-qrtr_service_count(void)
 +static int
 +port_lookup(struct qrtr_local_port *port, uint32_t service, uint32_t version, uint32_t instance)
-+{
+ {
+-	unsigned n = 0;
+-	for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
+-		n += qrtr_services[i].there ? 1 : 0;
 +	if (port == NULL || port->number == 0) {
 +		return EINVAL;
 +	}
@@ -318,19 +368,32 @@ index 7688327..f6c5a45 100644
 +			port->lookups[l].fresh = true;
 +			return 0;
 +		}
-+	}
+ 	}
+-	return n;
 +	return ENOSPC;
-+}
-+
-+static void
+ }
+ 
+ static void
+-modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
 +port_close(struct qrtr_local_port *port)
-+{
+ {
+-	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
+-	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
+-	bool nodsm = false;
+-	const char *failed = NULL;
+-
+-	PE_parse_boot_argn("modem_sm8750_step", &max_step, sizeof(max_step));
+-	PE_parse_boot_argn("modem_sm8750_listen", &listen_seconds, sizeof(listen_seconds));
+-	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
+-		nodsm = true;
 +	if (port != NULL) {
 +		port->number = 0;
 +		port->receive = NULL;
 +		port->server = NULL;
 +		port->context = NULL;
-+	}
+ 	}
+-	if (listen_seconds > 60) {
+-		listen_seconds = 60;
 +}
 +
 +static struct hakios_qrtr_port *
@@ -440,26 +503,39 @@ index 7688327..f6c5a45 100644
 +		say("rmtfs: the partition %s (%s): %llu bytes read into memory of ours\n", rmtfs_files[f].partition,
 +		    rmtfs_files[f].path, (unsigned long long)size);
 +		loaded++;
-+	}
+ 	}
+-	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d)\n", max_step, listen_seconds,
+-	    nodsm ? 1 : 0);
 +	return loaded;
 +}
-+
+ 
+-	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
+-		sleep_ms(100);
 +static bool
 +rmtfs_buffer_make(void)
 +{
 +	if (rmtfs_window != NULL) {
 +		return true;
-+	}
+ 	}
+-	if (!hakios_ufs_sm8750_ready()) {
+-		failed = "UFS (SM8750) not ready";
+-		goto summary;
 +	rmtfs_buffer_pa = RMTFS_BUFFER_PA;
 +	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));
 +	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
 +	if (rmtfs_window == NULL) {
 +		say("rmtfs: the buffer at %#llx cannot be mapped\n", (unsigned long long)rmtfs_buffer_pa);
 +		return false;
-+	}
+ 	}
+-	ipcc_base = ml_io_map(IPCC_PHYS, IPCC_SIZE);
+-	if (ipcc_base == 0) {
+-		failed = "cannot map IPCC";
+-		goto summary;
 +	for (uint32_t i = 0; i < RMTFS_BUFFER_SIZE; i += 8) {
 +		*(volatile uint64_t *)(rmtfs_window + i) = 0;
-+	}
+ 	}
+-	if (smem == NULL) {
+-		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
 +	hakios_barrier();
 +	say("rmtfs: the modem's buffer: %u bytes at %#llx (reserved cdsp region, not started here)\n", RMTFS_BUFFER_SIZE,
 +	    (unsigned long long)rmtfs_buffer_pa);
@@ -475,7 +551,10 @@ index 7688327..f6c5a45 100644
 +
 +	if (rmtfs_window == NULL || rmtfs_shared == in) {
 +		return rmtfs_window != NULL;
-+	}
+ 	}
+-	if (smem == NULL) {
+-		failed = "cannot map SMEM";
+-		goto summary;
 +	if (in) {
 +		if (!tz_assign_mem(rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VMID_MSS_MSA, true)) {
 +			return false;
@@ -483,14 +562,27 @@ index 7688327..f6c5a45 100644
 +		rmtfs_shared = true;
 +		say("rmtfs: the modem may use the buffer at %#llx\n", (unsigned long long)rmtfs_buffer_pa);
 +		return true;
-+	}
+ 	}
+-
+-	step = 1;
+-	say("step 1: shared memory survey at %#x\n", SMEM_PHYS);
+-	if (smem_partition_find(SMEM_US, SMEM_MPSS, NULL, NULL) == 0) {
+-		failed = "no SMEM partition for hosts 0/1";
+-		goto summary;
 +	if (!low4g_ensure()) {
 +		return false;
-+	}
+ 	}
+-	smem_dump_items();
 +	tz_assign_va = low4g_va + LOW4G_ASSIGN;
 +	tz_assign_pa = LOW4G_WIN_PA + LOW4G_ASSIGN;
 +	bzero((void *)tz_assign_va, TZ_ASSIGN_PAGE_SIZE);
-+	{
+ 	{
+-		uint32_t sz = 0;
+-		say("step 1: items present: 428=%s 435=%s 478=%s 479=%s 480=%s 421=%s; IPCC received %#x\n",
+-		    smem_item(ITEM_SMP2P_OURS, &sz) ? "yes" : "no", smem_item(ITEM_SMP2P_THEIRS, &sz) ? "yes" : "no",
+-		    smem_item(ITEM_GLINK_DESCRIPTOR, &sz) ? "yes" : "no", smem_item(ITEM_GLINK_OUR_QUEUE, &sz) ? "yes" : "no",
+-		    smem_item(ITEM_GLINK_THEIR_QUEUE, &sz) ? "yes" : "no", smem_item(ITEM_CRASH_REASON, &sz) ? "yes" : "no",
+-		    rd(ipcc_base + 0x10));
 +		uint64_t size = RMTFS_BUFFER_SIZE;
 +		uint32_t *sources = (uint32_t *)(tz_assign_va + 64);
 +		struct tz_dest *dst = (struct tz_dest *)(tz_assign_va + 128);
@@ -509,7 +601,9 @@ index 7688327..f6c5a45 100644
 +		more[4] = 0;
 +		more[5] = 0;
 +		more[6] = 0;
-+	}
+ 	}
+-	if (stop_after(1)) {
+-		goto summary;
 +	hakios_cache_flush((uintptr_t)tz_assign_va, (uintptr_t)tz_assign_va + TZ_ASSIGN_PAGE_SIZE);
 +	hakios_barrier();
 +	rc = scm_call("to take the RMTFS buffer back from the modem", SCM_MP_ASSIGN, SCM_ASSIGN_ARGINFO, tz_assign_pa, 16,
@@ -517,11 +611,20 @@ index 7688327..f6c5a45 100644
 +	if (rc != 0 || answer != 0) {
 +		say("rmtfs: HYP_ASSIGN take-back failed: rc %d answer %#llx\n", rc, (unsigned long long)answer);
 +		return false;
-+	}
+ 	}
 +	rmtfs_shared = false;
 +	return true;
 +}
-+
+ 
+-	step = 2;
+-	say("step 2: TrustZone HYP_ASSIGN of the modem's DSM1/DSM2 (VMID %u, exclusive%s)\n", VMID_MSS_MSA,
+-	    nodsm ? ", skipped)" : ")");
+-	if (!nodsm) {
+-		if (!tz_assign_mem(DSM1_PHYS, DSM1_SIZE, VMID_MSS_MSA, false) ||
+-		    !tz_assign_mem(DSM2_PHYS, DSM2_SIZE, VMID_MSS_MSA, false)) {
+-			dsm_ok = false;
+-			failed = "DSM HYP_ASSIGN failed";
+-			goto summary;
 +static const uint8_t *
 +qmi_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
 +{
@@ -530,16 +633,24 @@ index 7688327..f6c5a45 100644
 +
 +		if (at + 3 + n > length) {
 +			return NULL;
-+		}
+ 		}
 +		if (m[at] == type) {
 +			*size = n;
 +			return m + at + 3;
 +		}
 +		at += 3 + n;
-+	}
+ 	}
+-	if (stop_after(2)) {
+-		goto summary;
+-	}
 +	return NULL;
 +}
-+
+ 
+-	step = 3;
+-	say("step 3: SMP2P item and GLINK queues\n");
+-	if (!smp2p_prepare()) {
+-		failed = "SMP2P item 428 not prepared";
+-		goto summary;
 +static uint32_t
 +le32_at(const uint8_t *p)
 +{
@@ -557,7 +668,10 @@ index 7688327..f6c5a45 100644
 +
 +	if (length < 7 || m[0] != RMTFS_QMI_REQUEST) {
 +		return;
-+	}
+ 	}
+-	if (!glink_prepare()) {
+-		failed = "GLINK descriptor/queue not prepared";
+-		goto summary;
 +	message = (uint16_t)(m[3] | m[4] << 8);
 +	rmtfs_requests++;
 +	bzero(answer, sizeof(answer));
@@ -676,7 +790,9 @@ index 7688327..f6c5a45 100644
 +			    rmtfs_files[file].partition, write ? " (kept in memory, not on the storage)" : "");
 +		}
 +		break;
-+	}
+ 	}
+-	if (stop_after(3)) {
+-		goto summary;
 +	case RMTFS_GET_DEV_ERROR:
 +		tlv[0] = 0x10;                  /* the device's error status: none */
 +		tlv[1] = 1;
@@ -689,7 +805,7 @@ index 7688327..f6c5a45 100644
 +		result = RMTFS_QMI_FAILURE;
 +		error = RMTFS_QMI_ERR_MALFORMED;
 +		break;
-+	}
+ 	}
 +	answer[5] = (uint8_t)(7 + extra);
 +	answer[6] = (uint8_t)((7 + extra) >> 8);
 +	answer[7] = 2;                          /* the result TLV */
@@ -707,7 +823,12 @@ index 7688327..f6c5a45 100644
 +		}
 +	}
 +}
-+
+ 
+-	step = 4;
+-	say("step 4: AOSS QMP \"modem on\" and RPMh votes\n");
+-	aoss_ok = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}");
+-	say("step 4: AOSS QMP modem on: %s\n", aoss_ok ? "sent" : "FAILED");
+-	rails_ok = hakios_rpmh_arc_vote("cx.lvl", MPSS_RAIL_CX_LEVEL);
 +static bool
 +rmtfs_prepare(void)
 +{
@@ -759,6 +880,737 @@ index 7688327..f6c5a45 100644
 +		rmtfs_port = NULL;
 +	}
 +	our_servers[0].port = 0;
++}
++
++/* ---- the modem's other file service: TFTP over QRTR (service 0x1000) ------------------------------ */
++
++/*
++ * Besides RMTFS, the modem fetches files through a TFTP server on the application processor
++ * (QRTR service 0x1000, version 1, instance 0), as Linux's tqftpserv does. Its startup asks here
++ * for its configuration under /readonly/firmware/image/... (modem_pr/mcfg/..., the RF files) and
++ * keeps scratch files under /readwrite/ (mcfg.tmp and the like). Those configuration files are the
++ * "modem_pr" tree of the FAT16 modemfirmware volume of UFS LUN 4, read through
++ * hakios_ufs_modem_fw_read(); the writable files live in memory only and last no longer than this
++ * boot. Without this service the modem never leaves the QMI DMS "offline" operating mode (a modem
++ * in offline only accepts "reset", so every "online" is refused with QMI error 60).
++ *
++ * RFC 1350 with the options of RFC 2347/2348/2349/7440 as Qualcomm's TFTP client sends them:
++ * blksize, timeoutms, tsize, wsize, rsize and seek. A block is at most TFTP_BLOCK_MAX bytes so
++ * that 4 + block still fits one QRTR datagram (QRTR_MAX_PACKET) and one GLINK intent of the
++ * modem; the window is at most TFTP_WINDOW_MAX blocks so the answers fit the QRTR send queue.
++ */
++#define TFTP_SERVICE            0x1000u
++#define TFTP_VERSION            1u
++#define TFTP_INSTANCE           0u
++#define TFTP_RRQ                1u
++#define TFTP_WRQ                2u
++#define TFTP_DATA               3u
++#define TFTP_ACK                4u
++#define TFTP_ERROR              5u
++#define TFTP_OACK               6u
++#define TFTP_ERR_UNDEF          0u
++#define TFTP_ERR_NOT_FOUND      1u
++#define TFTP_ERR_ACCESS         2u
++#define TFTP_ERR_SPACE          3u
++#define TFTP_ERR_BADOP          4u
++#define TFTP_ERR_OPTNEG         8u
++#define TFTP_BLOCK_MAX          512u
++#define TFTP_WINDOW_MAX         16u
++#define TFTP_MEM_FILES          8u
++#define TFTP_MEM_FILE_MAX       (1024u * 1024u)
++#define TFTP_FW_SLOTS           4u
++#define TFTP_FW_FILE_MAX        (8u * 1024u * 1024u)
++#define TFTP_SESSIONS           8u
++#define TFTP_PATH_MAX           192u
++#define TFTP_LOGGED             200u
++#define TFTP_RO_PREFIX          "/readonly/firmware/"
++#define TFTP_RO_PREFIX_LEN      19u
++#define TFTP_RW_PREFIX          "/readwrite/"
++#define TFTP_RW_PREFIX_LEN      11u
++
++struct tftp_memfile {
++	char     name[TFTP_PATH_MAX];
++	uint8_t *data;
++	uint32_t size, room;
++	bool     named;
++};
++
++struct tftp_fwfile {
++	char     name[TFTP_PATH_MAX];
++	uint8_t *data;
++	uint32_t size;
++};
++
++struct tftp_session {
++	bool     active, writing, sent_last;
++	uint32_t node, port;
++	char     name[TFTP_PATH_MAX];
++	const uint8_t *data;            /* RRQ: the file's bytes; WRQ: the memory file's current bytes */
++	struct tftp_memfile *mem;       /* the /readwrite/ file (WRQ target, or RRQ source) */
++	struct tftp_fwfile *fw;         /* the /readonly/ file in the firmware cache */
++	uint32_t blksize, wsize;
++	uint32_t start, limit;          /* RRQ: the bytes to send, from seek to seek + rsize */
++	uint32_t next, window_end;      /* RRQ: the next block to send and the last of its window */
++	uint32_t expected, block;       /* WRQ: the block expected next and the last one stored */
++};
++
++struct tftp_options {
++	bool     present, has_blksize, has_timeout, has_tsize, has_wsize, has_rsize, has_seek;
++	uint32_t blksize, timeout, tsize, wsize, rsize, seek;
++};
++
++static struct qrtr_local_port *tftp_port;
++static struct tftp_memfile tftp_memfiles[TFTP_MEM_FILES];
++static struct tftp_fwfile tftp_fws[TFTP_FW_SLOTS];
++static struct tftp_session tftp_sessions[TFTP_SESSIONS];
++static uint32_t tftp_fw_next, tftp_requests, tftp_reads, tftp_writes, tftp_bytes_out, tftp_bytes_in, tftp_logged;
++static uint8_t tftp_block[4u + TFTP_BLOCK_MAX];
++
++static bool
++tftp_ieq(const char *a, const char *b)
++{
++	while (*a != '\0' && *b != '\0') {
++		char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
++		char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
++
++		if (ca != cb) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return *a == '\0' && *b == '\0';
++}
++
++/* A decimal option value: digits only, at most ten, no overflow. */
++static bool
++tftp_number(const uint8_t *s, size_t len, uint32_t *out)
++{
++	uint64_t v = 0;
++
++	if (len == 0 || len > 10u) {
++		return false;
++	}
++	for (size_t i = 0; i < len; i++) {
++		if (s[i] < '0' || s[i] > '9') {
++			return false;
++		}
++		v = v * 10u + (uint64_t)(s[i] - '0');
++		if (v > 0xffffffffULL) {
++			return false;
++		}
++	}
++	*out = (uint32_t)v;
++	return true;
++}
++
++/* "name\0value\0" pairs to the end; a known option with a bad number fails the negotiation. */
++static bool
++tftp_parse_options(const uint8_t *at, const uint8_t *end, struct tftp_options *o)
++{
++	while (at < end) {
++		const char *key = (const char *)at, *val;
++		size_t klen = strnlen(key, (size_t)(end - at)), vlen;
++		uint32_t v = 0;
++		bool numeric;
++
++		if (klen == 0 || at + klen >= end) {
++			return false;
++		}
++		at += klen + 1u;
++		val = (const char *)at;
++		vlen = strnlen(val, (size_t)(end - at));
++		if (vlen == 0 || at + vlen >= end) {
++			return false;
++		}
++		at += vlen + 1u;
++		numeric = tftp_number((const uint8_t *)val, vlen, &v);
++		if (strcmp(key, "blksize") == 0) {
++			if (!numeric || v < 8u || v > 65464u) {
++				return false;
++			}
++			o->blksize = v;
++			o->has_blksize = true;
++		} else if (strcmp(key, "timeoutms") == 0) {
++			if (!numeric || v < 1u || v > 255000u) {
++				return false;
++			}
++			o->timeout = v;
++			o->has_timeout = true;
++		} else if (strcmp(key, "tsize") == 0) {
++			if (!numeric) {
++				return false;
++			}
++			o->tsize = v;
++			o->has_tsize = true;
++		} else if (strcmp(key, "wsize") == 0) {
++			if (!numeric || v < 1u || v > 65535u) {
++				return false;
++			}
++			o->wsize = v;
++			o->has_wsize = true;
++		} else if (strcmp(key, "rsize") == 0) {
++			if (!numeric) {
++				return false;
++			}
++			o->rsize = v;
++			o->has_rsize = true;
++		} else if (strcmp(key, "seek") == 0) {
++			if (!numeric) {
++				return false;
++			}
++			o->seek = v;
++			o->has_seek = true;
++		}
++		/* an option not known here is left out of the OACK, as RFC 2347 asks */
++	}
++	return true;
++}
++
++static void
++tftp_send_error(uint32_t node, uint32_t port, uint16_t code, const char *text)
++{
++	uint8_t pkt[64];
++	size_t n = 4;
++
++	pkt[0] = 0;
++	pkt[1] = TFTP_ERROR;
++	pkt[2] = (uint8_t)(code >> 8);
++	pkt[3] = (uint8_t)code;
++	strlcpy((char *)pkt + 4, text, sizeof(pkt) - 4);
++	n = 4u + strlen((char *)pkt + 4) + 1u;
++	if (tftp_port != NULL) {
++		(void)port_send(tftp_port, node, port, pkt, n);
++	}
++}
++
++static void
++tftp_send_ack(uint32_t node, uint32_t port, uint16_t block)
++{
++	uint8_t pkt[4];
++
++	pkt[0] = 0;
++	pkt[1] = TFTP_ACK;
++	pkt[2] = (uint8_t)(block >> 8);
++	pkt[3] = (uint8_t)block;
++	if (tftp_port != NULL) {
++		(void)port_send(tftp_port, node, port, pkt, sizeof(pkt));
++	}
++}
++
++static void
++tftp_oack_add(uint8_t *pkt, size_t *at, size_t cap, const char *key, uint32_t value)
++{
++	int n = snprintf((char *)pkt + *at, cap - *at, "%s", key);
++
++	if (n < 0 || *at + (size_t)n + 1u >= cap) {
++		return;
++	}
++	*at += (size_t)n + 1u;
++	n = snprintf((char *)pkt + *at, cap - *at, "%u", value);
++	if (n < 0 || *at + (size_t)n + 1u >= cap) {
++		return;
++	}
++	*at += (size_t)n + 1u;
++}
++
++/* The options we agree to, in Qualcomm's order: blksize, timeoutms, tsize, wsize, rsize, seek. */
++static void
++tftp_send_oack(const struct tftp_session *s, const struct tftp_options *o, uint32_t size)
++{
++	uint8_t pkt[128];
++	size_t n = 2;
++
++	pkt[0] = 0;
++	pkt[1] = TFTP_OACK;
++	if (o->has_blksize) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "blksize", s->blksize);
++	}
++	if (o->has_timeout) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "timeoutms", o->timeout);
++	}
++	if (o->has_tsize) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "tsize", size);
++	}
++	if (o->has_wsize) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "wsize", s->wsize);
++	}
++	if (o->has_rsize) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "rsize", o->rsize);
++	}
++	if (o->has_seek) {
++		tftp_oack_add(pkt, &n, sizeof(pkt), "seek", o->seek);
++	}
++	if (tftp_port != NULL) {
++		(void)port_send(tftp_port, s->node, s->port, pkt, n);
++	}
++}
++
++/* One block of an RRQ within the window the last ACK opened; stops when the send queue is full. */
++static void
++tftp_pump(struct tftp_session *s)
++{
++	while (s->active && !s->writing && !s->sent_last && s->next <= s->window_end && tftp_port != NULL) {
++		uint64_t at = (uint64_t)s->start + (uint64_t)(s->next - 1u) * s->blksize;
++		uint32_t n = at >= s->limit ? 0u : (uint32_t)(s->limit - at);
++		int sent;
++
++		if (n > s->blksize) {
++			n = s->blksize;
++		}
++		tftp_block[0] = 0;
++		tftp_block[1] = TFTP_DATA;
++		tftp_block[2] = (uint8_t)(s->next >> 8);
++		tftp_block[3] = (uint8_t)s->next;
++		if (n != 0 && s->data != NULL) {
++			memcpy(tftp_block + 4, s->data + at, n);
++		}
++		sent = port_send(tftp_port, s->node, s->port, tftp_block, 4u + n);
++		if (sent != 0) {
++			break;
++		}
++		s->next++;
++		if (n < s->blksize) {
++			s->sent_last = true;
++		}
++		tftp_bytes_out += n;
++	}
++}
++
++static bool
++tftp_writable(const char *name)
++{
++	return strncmp(name, TFTP_RW_PREFIX, TFTP_RW_PREFIX_LEN) == 0;
++}
++
++static bool
++tftp_readonly(const char *name)
++{
++	return strncmp(name, TFTP_RO_PREFIX, TFTP_RO_PREFIX_LEN) == 0;
++}
++
++static struct tftp_memfile *
++tftp_mem_named(const char *name, bool create)
++{
++	struct tftp_memfile *spare = NULL;
++
++	for (unsigned i = 0; i < TFTP_MEM_FILES; i++) {
++		if (tftp_memfiles[i].named && strcmp(tftp_memfiles[i].name, name) == 0) {
++			return &tftp_memfiles[i];
++		}
++		if (!tftp_memfiles[i].named && spare == NULL) {
++			spare = &tftp_memfiles[i];
++		}
++	}
++	if (create && spare != NULL) {
++		bzero(spare, sizeof(*spare));
++		strlcpy(spare->name, name, sizeof(spare->name));
++		spare->named = true;
++		return spare;
++	}
++	return NULL;
++}
++
++static bool
++tftp_mem_room(struct tftp_memfile *f, uint32_t size)
++{
++	uint32_t room;
++	uint8_t *data;
++
++	if (size <= f->room) {
++		return true;
++	}
++	if (size > TFTP_MEM_FILE_MAX) {
++		return false;
++	}
++	room = f->room != 0 ? f->room : 4096u;
++	while (room < size) {
++		room *= 2u;
++	}
++	data = kalloc_data(room, Z_WAITOK | Z_ZERO);
++	if (data == NULL) {
++		return false;
++	}
++	if (f->data != NULL) {
++		memcpy(data, f->data, f->size);
++		kfree_data(f->data, f->room);
++	}
++	f->data = data;
++	f->room = room;
++	return true;
++}
++
++/* A file of the modemfirmware volume (/readonly/firmware/image/...), kept in a small cache. */
++static struct tftp_fwfile *
++tftp_fw_file(const char *name)
++{
++	const char *rel;
++	uint64_t size = 0;
++	struct tftp_fwfile *slot;
++	uint8_t *data;
++
++	for (unsigned i = 0; i < TFTP_FW_SLOTS; i++) {
++		if (tftp_fws[i].data != NULL && strcmp(tftp_fws[i].name, name) == 0) {
++			return &tftp_fws[i];
++		}
++	}
++	if (!tftp_readonly(name)) {
++		return NULL;
++	}
++	rel = name + TFTP_RO_PREFIX_LEN;
++	if (strncmp(rel, "image/", 6) == 0) {
++		rel += 6;
++	}
++	if (rel[0] == '\0' || strlen(rel) >= TFTP_PATH_MAX - 8u) {
++		return NULL;
++	}
++	if (!hakios_ufs_modem_fw_read(rel, &size, NULL, 0)) {
++		say("tftp: %s: not on the modemfirmware volume\n", name);
++		return NULL;
++	}
++	if (size == 0 || size > TFTP_FW_FILE_MAX) {
++		say("tftp: %s: %llu bytes, not served (empty or over %u)\n", name, (unsigned long long)size, TFTP_FW_FILE_MAX);
++		return NULL;
++	}
++	data = kalloc_data((vm_size_t)size, Z_WAITOK | Z_ZERO);
++	if (data == NULL) {
++		say("tftp: %s: no memory for %llu bytes\n", name, (unsigned long long)size);
++		return NULL;
++	}
++	if (!hakios_ufs_modem_fw_read(rel, &size, data, size)) {
++		kfree_data(data, (vm_size_t)size);
++		say("tftp: %s: read failed\n", name);
++		return NULL;
++	}
++	slot = &tftp_fws[tftp_fw_next];
++	tftp_fw_next = (tftp_fw_next + 1u) % TFTP_FW_SLOTS;
++	if (slot->data != NULL) {
++		for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
++			if (tftp_sessions[i].active && tftp_sessions[i].fw == slot) {
++				tftp_sessions[i].active = false;
++			}
++		}
++		kfree_data(slot->data, slot->size);
++		slot->data = NULL;
++	}
++	strlcpy(slot->name, name, sizeof(slot->name));
++	slot->data = data;
++	slot->size = (uint32_t)size;
++	return slot;
++}
++
++static struct tftp_session *
++tftp_session_of(uint32_t node, uint32_t port, bool make)
++{
++	struct tftp_session *spare = NULL;
++
++	for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
++		if (tftp_sessions[i].active && tftp_sessions[i].node == node && tftp_sessions[i].port == port) {
++			return &tftp_sessions[i];
++		}
++		if (!tftp_sessions[i].active && spare == NULL) {
++			spare = &tftp_sessions[i];
++		}
++	}
++	if (!make) {
++		return NULL;
++	}
++	if (spare == NULL) {
++		spare = &tftp_sessions[0];
++	}
++	bzero(spare, sizeof(*spare));
++	spare->active = true;
++	spare->node = node;
++	spare->port = port;
++	return spare;
++}
++
++static void
++tftp_request(uint8_t opcode, uint32_t node, uint32_t port, const uint8_t *buf, size_t length)
++{
++	const uint8_t *end = buf + length, *at = buf + 2;
++	const char *name = (const char *)at, *mode;
++	size_t nlen = strnlen(name, length - 2u), mlen;
++	struct tftp_options o;
++	struct tftp_session *s;
++	struct tftp_memfile *mem = NULL;
++	struct tftp_fwfile *fw = NULL;
++	const uint8_t *bytes = NULL;
++	uint32_t size = 0, blksize, wsize, start, limit;
++	uint64_t span;
++
++	bzero(&o, sizeof(o));
++	if (nlen == 0 || 2u + nlen >= length || nlen >= TFTP_PATH_MAX) {
++		tftp_send_error(node, port, TFTP_ERR_BADOP, "bad request");
++		return;
++	}
++	at += nlen + 1u;
++	mode = (const char *)at;
++	mlen = strnlen(mode, (size_t)(end - at));
++	if (mlen == 0 || at + mlen >= end) {
++		tftp_send_error(node, port, TFTP_ERR_BADOP, "bad request");
++		return;
++	}
++	at += mlen + 1u;
++	if (!tftp_ieq(mode, "octet")) {
++		tftp_send_error(node, port, TFTP_ERR_BADOP, "Only octet mode supported");
++		return;
++	}
++	if (at < end) {
++		o.present = true;
++		if (!tftp_parse_options(at, end, &o)) {
++			tftp_send_error(node, port, TFTP_ERR_OPTNEG, "Option negotiation failed");
++			return;
++		}
++	}
++
++	if (opcode == TFTP_RRQ) {
++		if (tftp_writable(name)) {
++			mem = tftp_mem_named(name, false);
++			if (mem == NULL) {
++				if (tftp_logged++ < TFTP_LOGGED) {
++					say("tftp: RRQ %s: no such file\n", name);
++				}
++				tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
++				return;
++			}
++			bytes = mem->data;
++			size = mem->size;
++		} else if (tftp_readonly(name)) {
++			fw = tftp_fw_file(name);
++			if (fw == NULL) {
++				if (tftp_logged++ < TFTP_LOGGED) {
++					say("tftp: RRQ %s: not served\n", name);
++				}
++				tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
++				return;
++			}
++			bytes = fw->data;
++			size = fw->size;
++		} else {
++			if (tftp_logged++ < TFTP_LOGGED) {
++				say("tftp: RRQ %s: outside the served trees\n", name);
++			}
++			tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
++			return;
++		}
++	} else {
++		if (!tftp_writable(name)) {
++			if (tftp_logged++ < TFTP_LOGGED) {
++				say("tftp: WRQ %s: refused (read-only)\n", name);
++			}
++			tftp_send_error(node, port, TFTP_ERR_ACCESS, "Access violation");
++			return;
++		}
++		mem = tftp_mem_named(name, true);
++		if (mem == NULL) {
++			tftp_send_error(node, port, TFTP_ERR_SPACE, "no room for this file");
++			return;
++		}
++		mem->size = 0;
++		bytes = mem->data;
++		size = 0;
++	}
++
++	blksize = o.has_blksize ? (o.blksize < 8u ? 8u : (o.blksize > TFTP_BLOCK_MAX ? TFTP_BLOCK_MAX : o.blksize)) : 512u;
++	wsize = o.has_wsize ? (o.wsize == 0 ? 1u : (o.wsize > TFTP_WINDOW_MAX ? TFTP_WINDOW_MAX : o.wsize)) : 1u;
++	start = o.has_seek ? (o.seek < size ? o.seek : size) : 0u;
++	span = o.has_rsize ? (uint64_t)start + o.rsize : (uint64_t)size;
++	limit = span < size ? (uint32_t)span : size;
++
++	s = tftp_session_of(node, port, false);
++	if (s != NULL) {
++		s->active = false;
++	}
++	s = tftp_session_of(node, port, true);
++	s->writing = opcode == TFTP_WRQ;
++	s->data = bytes;
++	s->mem = mem;
++	s->fw = fw;
++	s->blksize = blksize;
++	s->wsize = wsize;
++	s->start = start;
++	s->limit = limit;
++	s->next = 1;
++	s->expected = 1;
++	strlcpy(s->name, name, sizeof(s->name));
++	tftp_requests++;
++	if (opcode == TFTP_RRQ) {
++		tftp_reads++;
++	} else {
++		tftp_writes++;
++	}
++	if (tftp_logged++ < TFTP_LOGGED) {
++		say("tftp: %s %s (%u bytes) blksize %u wsize %u rsize %u seek %u%s\n", opcode == TFTP_WRQ ? "WRQ" : "RRQ",
++		    name, size, s->blksize, s->wsize, o.has_rsize ? o.rsize : size, start,
++		    o.present ? " -> OACK" : "");
++	}
++	if (opcode == TFTP_WRQ) {
++		if (o.present) {
++			tftp_send_oack(s, &o, o.has_tsize ? o.tsize : 0u);
++		} else {
++			tftp_send_ack(node, port, 0);
++		}
++		return;
++	}
++	if (o.present) {
++		tftp_send_oack(s, &o, size);
++	} else {
++		s->window_end = 1;
++		tftp_pump(s);
++	}
++}
++
++static void
++tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *buf = data;
++	uint8_t opcode;
++	struct tftp_session *s;
++	uint32_t block, n;
++
++	if (length < 2) {
++		return;
++	}
++	opcode = buf[1];
++	if (opcode == TFTP_RRQ || opcode == TFTP_WRQ) {
++		tftp_request(opcode, node, port, buf, length);
++		return;
++	}
++	if (length < 4) {
++		return;
++	}
++	block = ((uint32_t)buf[2] << 8) | buf[3];
++	s = tftp_session_of(node, port, false);
++	if (s == NULL) {
++		return;
++	}
++	if (opcode == TFTP_ERROR) {
++		if (tftp_logged++ < TFTP_LOGGED) {
++			say("tftp: %s: the client ended it with error %u%s\n", s->name, block,
++			    block == 9u ? " (End of Transfer, a stat answered)" : "");
++		}
++		s->active = false;
++		return;
++	}
++	if (opcode == TFTP_DATA && s->writing) {
++		n = (uint32_t)length - 4u;
++		if (block != s->expected) {
++			if (block + 1u == s->expected && (block % s->wsize == 0 || n < s->blksize)) {
++				tftp_send_ack(s->node, s->port, (uint16_t)block);
++			}
++			return;
++		}
++		{
++			uint64_t offset = (uint64_t)(block - 1u) * s->blksize;
++
++			if (offset + n > TFTP_MEM_FILE_MAX || (s->mem != NULL && !tftp_mem_room(s->mem, (uint32_t)(offset + n)))) {
++				tftp_send_error(s->node, s->port, TFTP_ERR_SPACE, "no room for this file");
++				s->active = false;
++				return;
++			}
++			if (s->mem != NULL) {
++				if (n != 0 && s->mem->data != NULL) {
++					memcpy(s->mem->data + offset, buf + 4, n);
++				}
++				if ((uint32_t)(offset + n) > s->mem->size) {
++					s->mem->size = (uint32_t)(offset + n);
++				}
++				s->data = s->mem->data;
++			}
++		}
++		s->block = block;
++		s->expected = block + 1u;
++		tftp_bytes_in += n;
++		if (block % s->wsize == 0 || n < s->blksize) {
++			tftp_send_ack(s->node, s->port, (uint16_t)block);
++		}
++		if (n < s->blksize) {
++			if (tftp_logged++ < TFTP_LOGGED) {
++				say("tftp: %s: WRQ done, %u bytes in memory\n", s->name, s->mem != NULL ? s->mem->size : 0);
++			}
++			s->active = false;
++		}
++		return;
++	}
++	if (opcode == TFTP_ACK && !s->writing) {
++		if (s->sent_last && block + 1u == s->next) {
++			if (tftp_logged++ < TFTP_LOGGED) {
++				say("tftp: %s: RRQ done, %u bytes sent\n", s->name, s->limit - s->start);
++			}
++			s->active = false;
++		} else {
++			s->next = block + 1u;
++			s->sent_last = false;
++			s->window_end = block + s->wsize;
++			tftp_pump(s);
++		}
++	}
++}
++
++/* Blocks left from a window whose send queue was full: tried again on every pass of the loop. */
++static void
++tftp_tick(void)
++{
++	if (tftp_port == NULL) {
++		return;
++	}
++	for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
++		struct tftp_session *s = &tftp_sessions[i];
++
++		if (s->active && !s->writing && !s->sent_last && s->next <= s->window_end) {
++			tftp_pump(s);
++		}
++	}
++}
++
++static bool
++tftp_prepare(void)
++{
++	if (tftp_port != NULL) {
++		return true;
++	}
++	tftp_port = port_open(tftp_receive, NULL, NULL);
++	if (tftp_port == NULL) {
++		say("tftp: no port\n");
++		return false;
++	}
++	our_servers[1].service = TFTP_SERVICE;
++	our_servers[1].instance = TFTP_VERSION | (TFTP_INSTANCE << 8);
++	our_servers[1].port = tftp_port->number;
++	say("tftp: service %u (version %u, instance %u) is offered on port %u; /readonly/firmware/image from UFS, "
++	    "/readwrite in memory\n", TFTP_SERVICE, TFTP_VERSION, TFTP_INSTANCE, our_servers[1].port);
++	/* As with RMTFS: the modem's HELLO came in step 8, before this service existed. */
++	if (qrtr_peer_known) {
++		qrtr_announce(qrtr_peer, 1, false);
++	}
++	return true;
++}
++
++static void
++tftp_stop(void)
++{
++	if (tftp_port != NULL) {
++		port_close(tftp_port);
++		tftp_port = NULL;
++	}
++	our_servers[1].port = 0;
++	for (unsigned i = 0; i < TFTP_SESSIONS; i++) {
++		tftp_sessions[i].active = false;
++	}
++	for (unsigned i = 0; i < TFTP_FW_SLOTS; i++) {
++		if (tftp_fws[i].data != NULL) {
++			kfree_data(tftp_fws[i].data, tftp_fws[i].size);
++			tftp_fws[i].data = NULL;
++		}
++		tftp_fws[i].name[0] = '\0';
++	}
++	for (unsigned i = 0; i < TFTP_MEM_FILES; i++) {
++		if (tftp_memfiles[i].data != NULL) {
++			kfree_data(tftp_memfiles[i].data, tftp_memfiles[i].room);
++		}
++		bzero(&tftp_memfiles[i], sizeof(tftp_memfiles[i]));
++	}
 +}
 +
 +/* ---- the modem's QMI services: DMS (2), NAS (3), UIM (0x0b) -------------------------------------- */
@@ -1318,41 +2170,136 @@ index 7688327..f6c5a45 100644
 +qrtr_service(void)
 +{
 +	glink_process_rx();
++	tftp_tick();
 +	qrtr_flush_tx();
 +	glink_say_pending();
 +	qrtr_fresh();
 +	qmi_tick();
 +}
 +
- /* ---- the bring-up thread ------------------------------------------------------------------------- */
- 
- static volatile bool modem_leaving;
-@@ -1872,6 +3044,7 @@ static void
- modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
- {
- 	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
-+	bool rmtfs_ok = false, qmi_ok = false, normtfs = false;
- 	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
- 	bool nodsm = false;
- 	const char *failed = NULL;
-@@ -1881,11 +3054,14 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
- 	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
- 		nodsm = true;
- 	}
++/* ---- the bring-up thread ------------------------------------------------------------------------- */
++
++static volatile bool modem_leaving;
++static bool modem_dtb_authed, modem_fw_authed;
++static uint32_t max_step;
++static uint32_t listen_seconds = 4;
++
++static bool
++stop_after(unsigned step)
++{
++	return max_step != 0 && step >= max_step;
++}
++
++static unsigned
++qrtr_service_count(void)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++		n += qrtr_services[i].there ? 1 : 0;
++	}
++	return n;
++}
++
++static void
++modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
++	bool rmtfs_ok = false, qmi_ok = false, tftp_ok = false, normtfs = false;
++	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
++	bool nodsm = false;
++	const char *failed = NULL;
++
++	PE_parse_boot_argn("modem_sm8750_step", &max_step, sizeof(max_step));
++	PE_parse_boot_argn("modem_sm8750_listen", &listen_seconds, sizeof(listen_seconds));
++	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
++		nodsm = true;
++	}
 +	if (PE_parse_boot_argn("modem_sm8750_normtfs", &host_arg, sizeof(host_arg)) && host_arg != 0) {
 +		normtfs = true;
 +	}
- 	if (listen_seconds > 60) {
- 		listen_seconds = 60;
- 	}
--	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d)\n", max_step, listen_seconds,
--	    nodsm ? 1 : 0);
++	if (listen_seconds > 60) {
++		listen_seconds = 60;
++	}
 +	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d, normtfs %d)\n", max_step,
 +	    listen_seconds, nodsm ? 1 : 0, normtfs ? 1 : 0);
- 
- 	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
- 		sleep_ms(100);
-@@ -2059,15 +3235,23 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++
++	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
++		sleep_ms(100);
++	}
++	if (!hakios_ufs_sm8750_ready()) {
++		failed = "UFS (SM8750) not ready";
++		goto summary;
++	}
++	ipcc_base = ml_io_map(IPCC_PHYS, IPCC_SIZE);
++	if (ipcc_base == 0) {
++		failed = "cannot map IPCC";
++		goto summary;
++	}
++	if (smem == NULL) {
++		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
++	}
++	if (smem == NULL) {
++		failed = "cannot map SMEM";
++		goto summary;
++	}
++
++	step = 1;
++	say("step 1: shared memory survey at %#x\n", SMEM_PHYS);
++	if (smem_partition_find(SMEM_US, SMEM_MPSS, NULL, NULL) == 0) {
++		failed = "no SMEM partition for hosts 0/1";
++		goto summary;
++	}
++	smem_dump_items();
++	{
++		uint32_t sz = 0;
++		say("step 1: items present: 428=%s 435=%s 478=%s 479=%s 480=%s 421=%s; IPCC received %#x\n",
++		    smem_item(ITEM_SMP2P_OURS, &sz) ? "yes" : "no", smem_item(ITEM_SMP2P_THEIRS, &sz) ? "yes" : "no",
++		    smem_item(ITEM_GLINK_DESCRIPTOR, &sz) ? "yes" : "no", smem_item(ITEM_GLINK_OUR_QUEUE, &sz) ? "yes" : "no",
++		    smem_item(ITEM_GLINK_THEIR_QUEUE, &sz) ? "yes" : "no", smem_item(ITEM_CRASH_REASON, &sz) ? "yes" : "no",
++		    rd(ipcc_base + 0x10));
++	}
++	if (stop_after(1)) {
++		goto summary;
++	}
++
++	step = 2;
++	say("step 2: TrustZone HYP_ASSIGN of the modem's DSM1/DSM2 (VMID %u, exclusive%s)\n", VMID_MSS_MSA,
++	    nodsm ? ", skipped)" : ")");
++	if (!nodsm) {
++		if (!tz_assign_mem(DSM1_PHYS, DSM1_SIZE, VMID_MSS_MSA, false) ||
++		    !tz_assign_mem(DSM2_PHYS, DSM2_SIZE, VMID_MSS_MSA, false)) {
++			dsm_ok = false;
++			failed = "DSM HYP_ASSIGN failed";
++			goto summary;
++		}
++	}
++	if (stop_after(2)) {
++		goto summary;
++	}
++
++	step = 3;
++	say("step 3: SMP2P item and GLINK queues\n");
++	if (!smp2p_prepare()) {
++		failed = "SMP2P item 428 not prepared";
++		goto summary;
++	}
++	if (!glink_prepare()) {
++		failed = "GLINK descriptor/queue not prepared";
++		goto summary;
++	}
++	if (stop_after(3)) {
++		goto summary;
++	}
++
++	step = 4;
++	say("step 4: AOSS QMP \"modem on\" and RPMh votes\n");
++	aoss_ok = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}");
++	say("step 4: AOSS QMP modem on: %s\n", aoss_ok ? "sent" : "FAILED");
++	rails_ok = hakios_rpmh_arc_vote("cx.lvl", MPSS_RAIL_CX_LEVEL);
+ 	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
+ 	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
+ 		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
+@@ -2059,15 +3996,24 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -1362,6 +2309,7 @@ index 7688327..f6c5a45 100644
 +		rmtfs_ok = rmtfs_prepare();
 +	}
 +	qmi_ok = qmi_prepare();
++	tftp_ok = tftp_prepare();
 +	if (stop_after(9)) {
 +		goto summary;
 +	}
@@ -1380,26 +2328,27 @@ index 7688327..f6c5a45 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +3261,16 @@ summary:
+@@ -2077,10 +4023,17 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
 -		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u%s%s\n",
-+		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d qmi=%d dms_online=%d "
-+		    "sim=%u nas=%s registered=%d bars=%u%s%s\n",
++		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d tftp=%d qmi=%d "
++		    "dms_online=%d sim=%u nas=%s registered=%d bars=%u%s%s\n",
  		    failed == NULL ? "BRING-UP OK" : "BRING-UP STOPPED", step, dsm_ok ? 1 : 0, aoss_ok ? 1 : 0, rails_ok ? 1 : 0,
  		    dtb_ok ? 1 : 0, fw_ok ? 1 : 0, smp2p_state, gl.agreed ? 1 : 0, gl.open ? 1 : 0, qrtr_peer, qrtr_hellos,
 -		    services, qrtr_lookups, qrtr_in, qrtr_out, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
-+		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, qmi_ok ? 1 : 0, dms_online ? 1 : 0, sim_state,
-+		    nas_client.connected ? "there" : "none", nas_client.state.registered ? 1 : 0, nas_client.state.bars,
-+		    failed != NULL ? " -- " : "", failed != NULL ? failed : "");
-+		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; NAS polls %u changes %u\n",
++		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, tftp_ok ? 1 : 0, qmi_ok ? 1 : 0,
++		    dms_online ? 1 : 0, sim_state, nas_client.connected ? "there" : "none", nas_client.state.registered ? 1 : 0,
++		    nas_client.state.bars, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
++		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; tftp: %u requests "
++		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
 +		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
-+		    nas_polls, nas_changes);
++		    tftp_requests, tftp_reads, tftp_writes, tftp_bytes_out, tftp_bytes_in, nas_polls, nas_changes);
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +3285,18 @@ summary:
+@@ -2095,14 +4048,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -1418,16 +2367,18 @@ index 7688327..f6c5a45 100644
 +		if (!normtfs) {
 +			rmtfs_stop();
 +		}
++		tftp_stop();
 +	}
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +3331,8 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +4095,9 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
 +	qmi_stop();
 +	rmtfs_stop();
++	tftp_stop();
  	if (modem_fw_authed) {
  		(void)pas_shutdown(PAS_MODEM, "modem");
  		modem_fw_authed = false;
@@ -1757,7 +2708,7 @@ index f846003..961e39c 100644
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..f67dc81 100644
+index b84cd2b..4432e1e 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -1801,7 +2752,13 @@ index b84cd2b..f67dc81 100644
  }
  void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
  uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
-@@ -71,6 +91,69 @@ bool hakios_aoss_qmp_send(const char *msg) { (void)msg; return true; }
+@@ -65,12 +85,73 @@ bool hakios_ufs_sm8750_ready(void) { return false; }
+ bool hakios_ufs_modem_fw_stream(const char *n, uint64_t *s, uint64_t c,
+     bool (*sink)(void *, uint64_t, const uint8_t *, uint32_t), void *ctx)
+ { (void)n; (void)s; (void)c; (void)sink; (void)ctx; return false; }
+-bool hakios_ufs_modem_fw_read(const char *n, uint64_t *s, void *d, uint64_t c)
+-{ (void)n; (void)d; (void)c; if (s) *s = 0; return false; }
+ bool hakios_aoss_qmp_send(const char *msg) { (void)msg; return true; }
  bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level) { (void)name; (void)min_level; return true; }
  const struct hakios_board *hakios_board(void) { return NULL; }
  
@@ -1871,7 +2828,7 @@ index b84cd2b..f67dc81 100644
  #pragma GCC diagnostic ignored "-Wformat"
  #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
  #pragma GCC diagnostic ignored "-Wsign-compare"
-@@ -236,7 +319,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
+@@ -236,7 +317,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
  }
  
  static void
@@ -1880,7 +2837,7 @@ index b84cd2b..f67dc81 100644
  {
  	uint32_t words[2] = { n, 0 };
  	uint8_t more[128];
-@@ -311,7 +394,7 @@ glink_qrtr_scenario(void)
+@@ -311,7 +392,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -1889,7 +2846,7 @@ index b84cd2b..f67dc81 100644
  	qrtr_flush_tx();
  	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
  		if (cmd == GLINK_DONE_REUSE) done_found++;
-@@ -344,7 +427,7 @@ glink_qrtr_scenario(void)
+@@ -344,7 +425,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -1898,7 +2855,7 @@ index b84cd2b..f67dc81 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +435,442 @@ glink_qrtr_scenario(void)
+@@ -352,12 +433,754 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -2330,6 +3287,317 @@ index b84cd2b..f67dc81 100644
 +	}
 +}
 +
++/* ---- phase 2: TFTP over QRTR (the modem's configuration files) ----------------------------------- */
++
++static uint8_t fake_fw[5000];
++static int fake_fw_made;
++
++static void
++fake_fw_prepare(void)
++{
++	if (!fake_fw_made) {
++		for (unsigned i = 0; i < sizeof(fake_fw); i++) {
++			fake_fw[i] = (uint8_t)(i * 13u + 7u);
++		}
++		fake_fw_made = 1;
++	}
++}
++
++bool
++hakios_ufs_modem_fw_read(const char *n, uint64_t *s, void *d, uint64_t c)
++{
++	static const char *const names[] = {
++		"modem_pr/mcfg/configs/mcfg_sw/generic/test/mcfg_sw.mbn",
++	};
++
++	fake_fw_prepare();
++	if (n != NULL && strcmp(n, names[0]) == 0) {
++		if (s != NULL) {
++			*s = sizeof(fake_fw);
++		}
++		if (d == NULL) {
++			return true;
++		}
++		if (c < sizeof(fake_fw)) {
++			return false;
++		}
++		memcpy(d, fake_fw, sizeof(fake_fw));
++		return true;
++	}
++	return false;
++}
++
++static uint32_t
++tftp_req_build(uint8_t *b, uint16_t op, const char *path)
++{
++	uint32_t n = 0;
++	size_t l = strlen(path);
++
++	b[n++] = (uint8_t)(op >> 8);
++	b[n++] = (uint8_t)op;
++	memcpy(b + n, path, l + 1u);
++	n += (uint32_t)l + 1u;
++	memcpy(b + n, "octet", 6);
++	n += 6u;
++	return n;
++}
++
++static void
++tftp_opt_add(uint8_t *b, uint32_t *n, const char *key, const char *value)
++{
++	size_t k = strlen(key), v = strlen(value);
++
++	memcpy(b + *n, key, k + 1u);
++	*n += (uint32_t)k + 1u;
++	memcpy(b + *n, value, v + 1u);
++	*n += (uint32_t)v + 1u;
++}
++
++static const char *
++tftp_oack_value(const uint8_t *pkt, uint32_t len, const char *key)
++{
++	uint32_t at = 2;
++
++	while (at < len) {
++		const char *k = (const char *)pkt + at;
++		size_t kl = strlen(k);
++		const char *v;
++		size_t vl;
++
++		at += (uint32_t)kl + 1u;
++		if (at >= len) {
++			break;
++		}
++		v = (const char *)pkt + at;
++		vl = strlen(v);
++		at += (uint32_t)vl + 1u;
++		if (strcmp(k, key) == 0) {
++			return v;
++		}
++	}
++	return NULL;
++}
++
++static void
++tftp_from(uint8_t *packet, uint32_t port, const uint8_t *pl, uint32_t len)
++{
++	uint32_t n = qrtr_packet(packet, QRTR_DATA, 0, port, QRTR_US, tftp_port->number, pl, len);
++
++	qrtr_input(packet, n);
++}
++
++static void
++tftp_scenario(void)
++{
++	uint8_t packet[1400], payload[1200];
++	uint32_t plen, n;
++	const char *fwp = "/readonly/firmware/image/modem_pr/mcfg/configs/mcfg_sw/generic/test/mcfg_sw.mbn";
++
++	shared_memory();
++	gl.openings = 1;
++	qrtr_peer_known = false;
++	CHECK(tftp_prepare(), "tftp_prepare");
++	CHECK(tftp_port != NULL, "a TFTP port");
++	CHECK(our_servers[1].service == 0x1000 && our_servers[1].instance == 1 && our_servers[1].port == tftp_port->number,
++	    "service 0x1000 version 1 instance 0 on the port");
++
++	/* HELLO: answered, and our TFTP service advertised (the empty end is only for lookups) */
++	tx_clear();
++	{
++		struct qrtr_control hello = { .command = QRTR_HELLO };
++
++		n = qrtr_packet(packet, QRTR_HELLO, 0, QRTR_CONTROL, QRTR_US, QRTR_CONTROL, &hello, sizeof(hello));
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 2, "HELLO answer + NEW_SERVER (TFTP) queued (%u)", tx_count);
++	if (tx_count == 2) {
++		struct qrtr_control *c = (struct qrtr_control *)queued_payload(1);
++
++		CHECK(queued(0)->type == QRTR_HELLO && queued(1)->type == QRTR_NEW_SERVER, "HELLO answered then NEW_SERVER");
++		CHECK(c->words[0] == 0x1000 && c->words[1] == 1 && c->words[2] == QRTR_US && c->words[3] == tftp_port->number,
++		    "TFTP advertised (%u %u %u %u)", c->words[0], c->words[1], c->words[2], c->words[3]);
++	}
++	tx_clear();
++
++	/* RRQ stat with the options Qualcomm's TFTP client sends: blksize 7680, timeoutms 1000, tsize 0, wsize 10, rsize 0, seek 0 */
++	plen = tftp_req_build(payload, 1, fwp);
++	tftp_opt_add(payload, &plen, "blksize", "7680");
++	tftp_opt_add(payload, &plen, "timeoutms", "1000");
++	tftp_opt_add(payload, &plen, "tsize", "0");
++	tftp_opt_add(payload, &plen, "wsize", "10");
++	tftp_opt_add(payload, &plen, "rsize", "0");
++	tftp_opt_add(payload, &plen, "seek", "0");
++	tftp_from(packet, 0x200, payload, plen);
++	CHECK(tx_count == 1, "stat answered (%u)", tx_count);
++	if (tx_count == 1) {
++		const uint8_t *pl = queued_payload(0);
++		uint32_t len = queued(0)->size;
++		const char *v;
++
++		CHECK(pl[0] == 0 && pl[1] == 6, "OACK (op %u)", pl[1]);
++		v = tftp_oack_value(pl, len, "blksize");
++		CHECK(v != NULL && strcmp(v, "512") == 0, "blksize cut to 512 (%s)", v ? v : "-");
++		v = tftp_oack_value(pl, len, "timeoutms");
++		CHECK(v != NULL && strcmp(v, "1000") == 0, "timeoutms 1000 (%s)", v ? v : "-");
++		v = tftp_oack_value(pl, len, "tsize");
++		CHECK(v != NULL && strcmp(v, "5000") == 0, "tsize 5000 (%s)", v ? v : "-");
++		v = tftp_oack_value(pl, len, "wsize");
++		CHECK(v != NULL && strcmp(v, "10") == 0, "wsize 10 kept (%s)", v ? v : "-");
++		v = tftp_oack_value(pl, len, "rsize");
++		CHECK(v != NULL && strcmp(v, "0") == 0, "rsize 0 (%s)", v ? v : "-");
++		v = tftp_oack_value(pl, len, "seek");
++		CHECK(v != NULL && strcmp(v, "0") == 0, "seek 0 (%s)", v ? v : "-");
++	}
++	tx_clear();
++	/* the client ends the stat with ERROR 9 (End of Transfer) */
++	payload[0] = 0; payload[1] = 5; payload[2] = 0; payload[3] = 9;
++	memcpy(payload + 4, "End of Transfer", 16);
++	tftp_from(packet, 0x200, payload, 20);
++	CHECK(tftp_session_of(0, 0x200, false) == NULL || !tftp_session_of(0, 0x200, false)->active, "stat session closed");
++	CHECK(tftp_reads == 1 && tftp_requests == 1, "one RRQ counted (%u/%u)", tftp_reads, tftp_requests);
++
++	/* RRQ read: blksize 1024 cut to 512, wsize 2; ACK 0 brings blocks 1 and 2, then a window per ACK */
++	plen = tftp_req_build(payload, 1, fwp);
++	tftp_opt_add(payload, &plen, "blksize", "1024");
++	tftp_opt_add(payload, &plen, "tsize", "0");
++	tftp_opt_add(payload, &plen, "wsize", "2");
++	tftp_from(packet, 0x201, payload, plen);
++	CHECK(tx_count == 1, "read OACK queued (%u)", tx_count);
++	if (tx_count == 1) {
++		const uint8_t *pl = queued_payload(0);
++		const char *v = tftp_oack_value(pl, queued(0)->size, "blksize");
++		const char *w = tftp_oack_value(pl, queued(0)->size, "wsize");
++
++		CHECK(v != NULL && strcmp(v, "512") == 0 && w != NULL && strcmp(w, "2") == 0, "OACK 512/2 (%s/%s)",
++		    v ? v : "-", w ? w : "-");
++	}
++	tx_clear();
++	{
++		uint32_t acked = 0, final = 10;
++
++		while (acked < final) {
++			uint32_t want = acked + 2 > final ? final : acked + 2;
++			uint32_t count = want - acked, seen = 0;
++
++			payload[0] = 0; payload[1] = 4; payload[2] = (uint8_t)(acked >> 8); payload[3] = (uint8_t)acked;
++			tftp_from(packet, 0x201, payload, 4);
++			for (uint32_t i = 0; i < tx_count; i++) {
++				const uint8_t *pl = queued_payload(i);
++				uint32_t len = queued(i)->size, blk = (uint32_t)pl[2] << 8 | pl[3];
++				uint32_t off = (blk - 1u) * 512u, expect = 5000u - off > 512u ? 512u : 5000u - off;
++
++				CHECK(blk == acked + 1u + i, "block order %u at %u (after ACK %u)", blk, i, acked);
++				CHECK(pl[0] == 0 && pl[1] == 3 && len == 4u + expect, "block %u: DATA, %u bytes (want %u)",
++				    blk, len, 4u + expect);
++				if (len == 4u + expect && blk >= 1u && off + expect <= sizeof(fake_fw)) {
++					CHECK(memcmp(pl + 4, fake_fw + off, expect) == 0, "block %u carries the file's bytes", blk);
++				}
++				seen++;
++			}
++			CHECK(seen == count, "ACK %u brought blocks %u..%u (%u sent)", acked, acked + 1u, want, seen);
++			acked = want;
++			tx_clear();
++		}
++		/* the last block was short: its ACK closes the transfer */
++		payload[0] = 0; payload[1] = 4; payload[2] = 0; payload[3] = 10;
++		tftp_from(packet, 0x201, payload, 4);
++		CHECK(tftp_session_of(0, 0x201, false) == NULL || !tftp_session_of(0, 0x201, false)->active, "read closed");
++		CHECK(tftp_bytes_out == 5000, "5000 bytes sent (%u)", tftp_bytes_out);
++	}
++	tx_clear();
++
++	/* WRQ /readwrite/mcfg.tmp: blksize 512, wsize 2; two blocks then ACK 2, a short third then ACK 3 */
++	plen = tftp_req_build(payload, 2, "/readwrite/mcfg.tmp");
++	tftp_opt_add(payload, &plen, "blksize", "512");
++	tftp_opt_add(payload, &plen, "wsize", "2");
++	tftp_opt_add(payload, &plen, "tsize", "0");
++	tftp_from(packet, 0x202, payload, plen);
++	CHECK(tx_count == 1, "WRQ OACK queued (%u)", tx_count);
++	if (tx_count == 1) {
++		const uint8_t *pl = queued_payload(0);
++		const char *w = tftp_oack_value(pl, queued(0)->size, "wsize");
++
++		CHECK(pl[1] == 6 && w != NULL && strcmp(w, "2") == 0, "WRQ OACK wsize 2 (%s)", w ? w : "-");
++	}
++	tx_clear();
++	{
++		uint8_t chunk[4 + 512];
++
++		chunk[0] = 0; chunk[1] = 3; chunk[2] = 0; chunk[3] = 1;
++		for (unsigned i = 0; i < 512; i++) {
++			chunk[4 + i] = (uint8_t)(i ^ 0x5a);
++		}
++		tftp_from(packet, 0x202, chunk, 4 + 512);
++		CHECK(tx_count == 0, "no ACK inside the window yet (%u)", tx_count);
++		chunk[2] = 0; chunk[3] = 2;
++		for (unsigned i = 0; i < 512; i++) {
++			chunk[4 + i] = (uint8_t)(i ^ 0xa5);
++		}
++		tftp_from(packet, 0x202, chunk, 4 + 512);
++		CHECK(tx_count == 1, "ACK 2 at the window end (%u)", tx_count);
++		if (tx_count == 1) {
++			const uint8_t *pl = queued_payload(0);
++
++			CHECK(pl[1] == 4 && pl[2] == 0 && pl[3] == 2, "ACK block 2 (%u %u)", pl[2], pl[3]);
++		}
++		tx_clear();
++		chunk[2] = 0; chunk[3] = 3;
++		for (unsigned i = 0; i < 100; i++) {
++			chunk[4 + i] = (uint8_t)(i + 1);
++		}
++		tftp_from(packet, 0x202, chunk, 4 + 100);
++		CHECK(tx_count == 1, "ACK 3 for the short last block (%u)", tx_count);
++		if (tx_count == 1) {
++			const uint8_t *pl = queued_payload(0);
++
++			CHECK(pl[1] == 4 && pl[3] == 3, "ACK block 3 (%u)", pl[3]);
++		}
++		tx_clear();
++		{
++			struct tftp_memfile *m = tftp_mem_named("/readwrite/mcfg.tmp", false);
++
++			CHECK(m != NULL && m->size == 1124 && m->data != NULL, "memory file holds 1124 bytes (%u)", m ? m->size : 0);
++			if (m != NULL && m->size == 1124) {
++				CHECK(m->data[0] == (uint8_t)(0 ^ 0x5a) && m->data[511] == (uint8_t)(511 ^ 0x5a) &&
++				    m->data[512] == (uint8_t)(0 ^ 0xa5) && m->data[1023] == (uint8_t)(511 ^ 0xa5) &&
++				    m->data[1024] == 1 && m->data[1123] == 100, "the bytes are what the modem wrote");
++			}
++		}
++		CHECK(tftp_bytes_in == 1124, "1124 bytes in (%u)", tftp_bytes_in);
++	}
++
++	/* RRQ stat of the memory file: tsize 1124 */
++	plen = tftp_req_build(payload, 1, "/readwrite/mcfg.tmp");
++	tftp_opt_add(payload, &plen, "tsize", "0");
++	tftp_opt_add(payload, &plen, "rsize", "0");
++	tftp_opt_add(payload, &plen, "seek", "0");
++	tftp_from(packet, 0x203, payload, plen);
++	CHECK(tx_count == 1, "memory stat answered (%u)", tx_count);
++	if (tx_count == 1) {
++		const uint8_t *pl = queued_payload(0);
++		const char *v = tftp_oack_value(pl, queued(0)->size, "tsize");
++
++		CHECK(pl[1] == 6 && v != NULL && strcmp(v, "1124") == 0, "tsize 1124 (%s)", v ? v : "-");
++	}
++	tx_clear();
++
++	/* errors: a missing firmware file is error 1, a WRQ to the read-only tree error 2 */
++	plen = tftp_req_build(payload, 1, "/readonly/firmware/image/modem_pr/so/not_there.mbn");
++	tftp_from(packet, 0x204, payload, plen);
++	CHECK(tx_count == 1 && queued_payload(0)[1] == 5 && queued_payload(0)[3] == 1, "missing file: TFTP error 1");
++	tx_clear();
++	plen = tftp_req_build(payload, 2, "/readonly/firmware/image/x.bin");
++	tftp_from(packet, 0x205, payload, plen);
++	CHECK(tx_count == 1 && queued_payload(0)[1] == 5 && queued_payload(0)[3] == 2, "read-only WRQ: TFTP error 2");
++	tx_clear();
++
++	tftp_stop();
++	CHECK(tftp_port == NULL && our_servers[1].port == 0, "tftp_stop clears the service");
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
  static const struct {
  	const char *name;
  	void (*run)(void);
@@ -2338,6 +3606,7 @@ index b84cd2b..f67dc81 100644
  	{ "glink_qrtr", glink_qrtr_scenario },
 +	{ "rmtfs", rmtfs_scenario },
 +	{ "qmi", qmi_scenario },
++	{ "tftp", tftp_scenario },
  };
  
  int
