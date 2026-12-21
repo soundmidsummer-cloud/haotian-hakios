@@ -333,3 +333,16 @@
   - 实时 iOS 26 桌面连续播放 10 段系统铃声/音效（累计 **44.24 s**，含 17.47 s 连续铃声，**0 丢帧**），同总线 `CS40L26A` Level C 震动同步触发 **`114 taps, 18 vibrations, 1,908,736 frames`** 零冲突；
   - 60 FPS 硬件翻转 `4,102` 帧、机身稳态 `65.7–70.3 °C`，干净退场（`adsp8750: quiesced (PAS_SHUTDOWN sent)`、`cs40l26: quiesced back to reset`）并安全重启回 Android。**用户真机确认双扬声器外放、震动与流畅度均无问题。**
 - **默认配置与下一步**：`scripts/pack-darwin26-boot.sh` 已对 `--metal 2` 默认开启 `adsp_sm8750=1 audio_sm8750=1`（支持 `--no-speaker` / `--speaker-test-tone`）。后续可选方向：① Wi-Fi（`WCN7861` PCIe RC + MHI + `ath12k`）；② 120 Hz + 准 LTPO 功耗进一步优化。证据详见 `EVIDENCE_LEDGER.md` H-164 / A-30。
+
+## 2026-12-21 H-158 / A-27：SM8750（haotian）基带 Phase 1 真机通过（仅 RAM）
+
+- **实现**：`patches/kernel-0090-modem-sm8750-mpss-bringup.patch`（commit `5178bf9`，接 `kernel-0089`）新增 `drivers/board/modem_sm8750.c`（`modem_sm8750=1`，默认关闭，仅 `haotian`）；`drivers.c` 接线；`kernel/patches/0001-build.patch` 构建清单（`+108,70`）；`workbench/modem_sm8750_test.c` + `run.sh`；`verify-build-gates.sh` §3b 与 `--built` 内核字符串门禁。未改动 `mpss.c`/`ipa.c`/`nas.c`/`cell.c` 的 SM7325 稳定路径与默认打包参数。
+- **真机结果（`c6968f99`，`fastboot boot` + `adb push` 仅 RAM，无 flash/dd）**：内核 `73686414…`；`p1-modem-v2.xnup` `1c04e660…`；ADB 镜像 `cc34fa9f…`。
+  - SMEM 分区 `0x81de7000`；`HYP_ASSIGN` DSM1/2 → VMID 15 均 `0/0`；AOSS modem-on 送达；RPMh `cx.lvl≥384`/`mss.lvl≥320` voted；
+  - `modem_dtb` PAS 38 `0x9b000000/0x80000`（1 段 113,976 B）`INIT/MEM_SETUP/AUTH` 全 `0/0`；
+  - `modem` PAS 4 `0x8ba00000/0xf600000`（41 段 74,162,892 B）全 `0/0`；
+  - SMP2P READY `0x6` +745 ms；GLINK 版本同意、`IPCRTR` 双向 OPEN、10 intents；
+  - QRTR node 0 HELLO 应答，服务表 2 项：`66(0x42) v1 i180`、`43(0x2b) v2 i18`；`SUMMARY: BRING-UP OK at step 9; ... services=2`；
+  - 首轮 `ef4dbfbb…` 因头页在 4 GiB 以上被 TZ 拒（`x0=-3145797`）；改用 `cdsp_region@9d200000` 低 4G 窗口后通过。
+- **CI（`5178bf9`）**：`check` `50706134939` success；`kernel` `50706135006` success（uefi/xnuloader/xnu/boot-payload）。
+- **边界**：无分区写入、无 SIM/数据/VoLTE/VoNR；modem 仅公布 SSCTL+注册表（缺 RMTFS），下一步 Phase 2：RMTFS + QMI UIM/DMS/NAS；证据 `EVIDENCE_LEDGER.md` H-158 / `docs/EVIDENCE.md` H-158、`docs/MODEM_BRINGUP.md`。

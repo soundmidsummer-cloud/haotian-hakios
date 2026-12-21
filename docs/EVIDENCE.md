@@ -3015,3 +3015,29 @@ OC: Running OC/Tools/startup.sh
 - **边界**：仅 RAM；7 核（loader 留 1 核）；`metal=0` 软件渲染；`mobileactivationd signal 5` 仍在；重复 `start` 不冷启动会因 UFS 残留状态被 stage2 拒绝（需重启）。完整记录见 `EVIDENCE_LEDGER.md` H-157 / A-26。
 
 - **CI（commit `845e2b5`）**：`check` `50564966325` success；`kernel` `50564966337` success（4 job）；`uefi` job 应用 `0001`+`0002`、75 tests、接口 `190/190`，CI `OpenDuet.fd` 1,708,032 B `a7066062…`。
+
+
+## H-158 / A-27 — SM8750（haotian）基带 Phase 1：TrustZone PAS 38/4 + SMP2P/GLINK/QRTR 真机 RAM 通过（2026-12-21）
+
+- **提交**：`5178bf9`（`patches/kernel-0090-modem-sm8750-mpss-bringup.patch`，5 文件：`drivers/board/modem_sm8750.c` 新文件 2,150 行、`drivers/board/drivers.c`、`kernel/patches/0001-build.patch`、`workbench/modem_sm8750_test.c`、`workbench/run.sh`）；`check` `50706134939` success、`kernel` `50706135006` success（uefi/xnuloader/xnu/boot-payload）。
+- **本机输入**：内核 `mach.development.bcm2837` `73686414a038c9e0b90bb962891ca1b429b357be9d71a27c18c2d3bf3fedad82`（22,989,176 B，含 `modem8750: SUMMARY`、`SM8750 MPSS bring-up`）；载荷 `p1-modem-v2.xnup` `1c04e660a70d0dfa4be785fbd993553b09413e3218b2bb11508fcc7449403a21`（27,449,536 B，Phase 8 cmdline + `modem_sm8750=1 modem_sm8750_listen=8`）；ADB 镜像 `work/realdevice/p8-adb2/boot-p8-adb.img` `cc34fa9fa773e04039bd6eba88857331542f5beef1891a6d1ab56b9483c7144e`（OpenDuet `b99abba0…` + ADB loader `8504f428…` + `usb-driver 667461ae…`）。
+- **命令（只 RAM，无 flash/dd）**：`adb -s c6968f99 reboot bootloader` → `fastboot boot boot-p8-adb.img`（09:17:5x，`Booting OKAY [0.158s]`）→ `adb -s UEFI000001 push p1-modem-v2.xnup /ram/` → `adb -s UEFI000001 shell start` → `adb shell log` → `adb shell reboot` 回 Android `c6968f99`（09:19:01）。
+- **首轮（内核 `ef4dbfbb…`，载荷 `905e6cbc…`）的失败**：
+  - step 1–4 已通过（`HYP_ASSIGN 0x84a00000/0x4900000 to vmid 15 (exclusive) ok`、`0x89300000/0xa80000 ... ok`、`step 4: AOSS QMP modem on: sent`、`RPMh cx.lvl >= 384: voted`、`mss.lvl >= 320: voted`）。
+  - step 5：`TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x26 0x8c7804000 ... returned -3145797`；alt `arginfo 0x22` `returned -10`；`SUMMARY: BRING-UP STOPPED at step 5 ... dtb=0`。原因：`kmem_alloc_contig` 头页落在 4 GiB 以上，SM8750 TZ 拒收。
+- **修正（`5178bf9`）**：`low4g_ensure()` 映射 FDT 保留且未启用的 `cdsp_region@9d200000`（25 MiB）`VM_WIMG_DEFAULT` 窗口：dtb 头 `0x9d200000`、modem 头 `0x9d210000`、`HYP_ASSIGN` 页 `0x9d220000`。
+- **第二轮真机日志（`work/realdevice/mod-p1/log2_t25.txt` 815 行、`log2_final.txt` 972 行，`sha256 351d9248…`）关键行**：
+  - `modem8750: step 1: partition at 0x81de7000 size 0x7c000 ... 2 items` / `items present: 428=no 435=no 478=yes 479=yes 480=no 421=no`；
+  - `modem8750: HYP_ASSIGN 0x84a00000/0x4900000 to vmid 15 (exclusive) ok` / `0x89300000/0xa80000 ... ok`；
+  - `modem8750: TrustZone to give memory to the modem: smc 0x42000c16 args 0x9d220000 0x10 0x9d220040 0x9d2200f0 ... returned 0, answer 0`；
+  - `modem8750: smp2p: item 428 made at 0xeb070 (340 bytes)`；`GLINK: descriptor item 478 at 0xe7030, our queue item 479 at 0xe7060 (16384 bytes)`；
+  - `modem8750: step 4: AOSS QMP modem on: sent`、`RPMh cx.lvl >= 384: voted`、`RPMh mss.lvl >= 320: voted`；
+  - `modem8750: modem_dtb.mdt: 5396 bytes, 1 segments (113976 bytes of files), span 0x1c000, base relocatable, 0x9b000000`；
+  - `TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x26 0x9d200000 ... returned 0, answer 0`；`PAS_MEM_SETUP: smc 0x42000202 args 0x26 0x9b000000 0x80000 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET: smc 0x42000205 args 0x26 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET(modem_dtb, pas 38) ok`；
+  - `modem8750: modem.mdt: 9016 bytes, 41 segments (74162892 bytes of files), span 0xe400000, base relocatable, 0x8ba00000`；`TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x4 0x9d210000 ... returned 0, answer 0`；`PAS_MEM_SETUP: args 0x4 0x8ba00000 0xf600000 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET: args 0x4 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET(modem, pas 4) ok`；
+  - `modem8750: SMP2P slave-kernel: value 0x4 flags 0 (+734 ms)`；`value 0x6 flags 0 (+745 ms)`；`SMP2P: THE MODEM SAYS IT IS UP (slave-kernel value 0x6) after 745 ms`；
+  - `modem8750: GLINK: the modem's queue item 480 at 0xeb208, 16384 bytes`；`versions agreed (1, features 0x1)`；`the modem opens "IPCRTR" as its channel 1`；`the modem acknowledged our open of "IPCRTR"`；`"IPCRTR" is OPEN both ways (ours 1, the modem's 1)`；`offered 10 intents (5x 2048, 3x 8192, 2x 17408 bytes)`；
+  - `modem8750: QRTR: HELLO from node 0 (opening 1, answered 0)`；`QRTR: service 66 (0x42), version 1 instance 180, at node 0 port 1`；`QRTR: service 43 (0x2b), version 2 instance 18, at node 0 port 4`；`GLINK: the modem opens "SSM_RTR_MODEM_APPS" as its channel 2`；
+  - `modem8750: SUMMARY: BRING-UP OK at step 9; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=2 lookups=0 rx=3 tx=1`。
+- **主机测试**：`workbench/modem_sm8750_test.c` 场景 `smem`（TOC/分区/项/分配幂等）与 `glink_qrtr`（VERSION/OPEN/INTENT/TX_DATA/HELLO 应答/NEW_SERVER 登记）在 WSL gcc + fakekernel 均 ok；已加入 `workbench/run.sh`。
+- **边界**：仅 RAM；无存储写入/SIM/数据/VoLTE/VoNR；modem 仅有 SSCTL(66)+注册表(43)服务，下一步 Phase 2 RMTFS + QMI UIM/DMS/NAS；随后 IPA 数据、VoLTE/VoNR。
