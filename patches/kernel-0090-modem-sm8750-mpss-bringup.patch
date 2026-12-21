@@ -1,62 +1,19 @@
 diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
-index 742dbe4..7124d93 100644
+index c252a0d..7124d93 100644
 --- a/drivers/board/drivers.c
 +++ b/drivers/board/drivers.c
-@@ -32,7 +32,13 @@ extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
- extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
- extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
- extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
--extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
-+extern void hakios_rtc_init(void);
-+extern void hakios_adreno8_init(void);
-+extern void hakios_cs35l43_init(void);
-+extern void hakios_adsp_sm8750_init(void);
-+extern void hakios_audio_sm8750_init(void);
-+extern void hakios_wifi_sm8750_init(void);
+@@ -38,6 +38,7 @@ extern void hakios_cs35l43_init(void);
+ extern void hakios_adsp_sm8750_init(void);
+ extern void hakios_audio_sm8750_init(void);
+ extern void hakios_wifi_sm8750_init(void);
 +extern void hakios_modem_sm8750_init(void);
  
  /* The touch screen: the driver of the controller this board has, if it lists one. */
  static void
-@@ -58,6 +64,12 @@ touch_controller_init(void)
- 		} else {
- 			hakios_say("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
- 		}
-+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_SYNAPTICS)) {
-+		if (CONFIG_TOUCH_SYNAPTICS) {
-+			hakios_synaptics_init();
-+		} else {
-+			hakios_say("touch: this board's Synaptics touch screen has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS)\n");
-+		}
- 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
- 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
- 		hakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\"touch-...\")\n", asked);
-@@ -90,7 +102,6 @@ hakios_drivers_init(void)
- 	if (CONFIG_VIRTIO_INPUT) {
- 		hakios_virtio_input_init();  /* boot-arg virtio_input=1: QEMU's pointer and keyboard */
- 	}
--	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
- 	if (CONFIG_PROFILER) {
- 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */
- 	}
-@@ -110,6 +121,11 @@ hakios_drivers_init(void)
- 	if (CONFIG_ADRENO_A6XX) {
- 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
- 	}
-+	if (CONFIG_ADRENO_A8XX) {
-+		hakios_adreno8_init(); /* boot-arg adreno8=N: Adreno 8xx GPU */
-+	}
-+	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
-+	hakios_cs35l43_init(); /* boot-arg cs35l43=N: Cirrus CS35L43/CS40L26 I2C probe */
- 	if (CONFIG_BACKLIGHT) {
- 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
- 	}
-@@ -130,6 +146,10 @@ hakios_drivers_init(void)
- 
- 	/* sound, and the parts that are looked at or switched by hand */
- 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
-+	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
-+	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
-+	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
+@@ -148,6 +149,7 @@ hakios_drivers_init(void)
+ 	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
+ 	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
+ 	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
 +	hakios_modem_sm8750_init();    /* boot-arg modem_sm8750=1: SM8750 MPSS PAS/SMP2P/GLINK/QRTR (phase 1) */
  	if (CONFIG_VIRTIO_SOUND) {
  		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
@@ -2203,58 +2160,14 @@ index 0000000..86e5fe4
 +	(void)hakios_rpmh_arc_vote("mss.lvl", 0);
 +}
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index 5309a3c..0e3ff1a 100644
+index a28bdc7..0e3ff1a 100644
 --- a/kernel/patches/0001-build.patch
 +++ b/kernel/patches/0001-build.patch
-@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
- diff --git a/bsd/conf/files b/bsd/conf/files
- --- a/bsd/conf/files
- +++ b/bsd/conf/files
--@@ -108,6 +108,61 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
-+@@ -108,6 +108,69 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
-  bsd/dev/unix_startup.c			standard
-  
-  bsd/dev/monotonic.c         optional config_cpu_counters
-@@ -100,6 +100,15 @@ diff --git a/bsd/conf/files b/bsd/conf/files
- +bsd/dev/board/fastrpc.c	standard
- +bsd/dev/board/fts.c	standard
- +bsd/dev/board/ft5x06.c	standard
-++bsd/dev/board/synaptics.c	standard
-++bsd/dev/board/adreno_gen8.c	standard
-++bsd/dev/board/dpu_sm8750.c	standard
-++bsd/dev/board/cs35l43.c	standard
-++bsd/dev/board/adsp_sm8750.c	standard
-++bsd/dev/board/audio_sm8750.c	standard
-++bsd/dev/board/wifi_sm8750.c	standard
-++bsd/dev/board/wifi_sm8750_wlan.c	standard
+@@ -108,6 +108,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/audio_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750_wlan.c	standard
 ++bsd/dev/board/modem_sm8750.c	standard
  +bsd/dev/board/cputop.c	standard
  +bsd/dev/board/buttons.c	standard
  +bsd/dev/board/rtc.c	standard
-@@ -144,7 +153,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  
-  bsd/libkern/crc32.c			standard
-  bsd/libkern/random.c			standard
--@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-+@@ -155,6 +214,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
-  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
-  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
-@@ -164,7 +173,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  
-  bsd/miscfs/routefs/routefs_ops.c	optional routefs
-  
--@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
-+@@ -380,6 +452,7 @@ bsd/security/audit/audit_syscalls.c		standard
-  bsd/security/audit/audit_worker.c		optional config_audit
-  
-  bsd/pthread/pthread_shims.c		standard
-@@ -172,7 +181,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  bsd/pthread/pthread_priority.c		standard
-  bsd/pthread/pthread_workqueue.c		standard
-  
--@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
-+@@ -403,6 +476,7 @@ bsd/kern/kern_debug.c			standard
-  bsd/kern/kern_symfile.c			standard
-  bsd/kern/kern_descrip.c			standard
-  bsd/kern/kern_guarded.c			standard
