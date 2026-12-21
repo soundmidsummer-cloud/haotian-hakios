@@ -207,7 +207,7 @@ index a14ead6..1ab4384 100644
  		if (was_up && session.up && changed) {
  			/*
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..9ba39b3 100644
+index 6da8468..f9378b7 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -638,7 +638,40 @@ index 6da8468..9ba39b3 100644
  	return true;
  }
  
-@@ -784,6 +925,105 @@ hakios_ipa_data_ready(void)
+@@ -672,11 +813,21 @@ receive_event(struct channel *ch, const struct event *e, void *context)
+ 		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7]);
+ 	}
+ 	if (ch->qmap) {
++		if (ch == &modem_rx && ch->events + 1 <= 8) {
++			printf("ipa: %s: event %u: %u bytes (event code %u), starts %02x %02x %02x %02x %02x %02x %02x %02x\n", ch->name,
++			    e->code, length, e->code, length > 0 ? buffer[0] : 0, length > 1 ? buffer[1] : 0, length > 2 ? buffer[2] : 0,
++			    length > 3 ? buffer[3] : 0, length > 4 ? buffer[4] : 0, length > 5 ? buffer[5] : 0,
++			    length > 6 ? buffer[6] : 0, length > 7 ? buffer[7] : 0);
++		}
+ 		for (uint32_t at = 0; at + 4 <= length;) {
+ 			uint32_t pad = buffer[at] & 0x3f, cmd = buffer[at] & 0x80, mux = buffer[at + 1];
+ 			uint32_t packet = (uint32_t)buffer[at + 2] << 8 | buffer[at + 3];
+ 
+ 			if (packet == 0 || at + 4 + packet > length || pad > packet) {
++				if (ch->errors++ < 8) {
++					printf("ipa: %s: QMAP frame at %u of %u bytes does not fit: %02x %02x %02x %02x (packet %u, pad %u)\n",
++					    ch->name, at, length, buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3], packet, pad);
++				}
+ 				break;
+ 			}
+ 			if (cmd == 0) {
+@@ -708,6 +859,10 @@ transmit_event(struct channel *ch, const struct event *e, __unused void *context
+ 		printf("ipa: %s: slot %u finished while slot %u was expected (code %u)\n", ch->name, slot, ch->done % ch->slots, e->code);
+ 	}
+ 	ch->done++;
++	if ((ch == &modem_tx && ch->done <= 8) || (e->code != 0 && ch->errors < 8)) {
++		printf("ipa: %s: slot %u finished: %u bytes, event code %u (type %u, chid %u); done %u of %u\n", ch->name, slot, e->len,
++		    e->code, e->type, e->chid, ch->done, ch->next);
++	}
+ }
+ 
+ bool
+@@ -784,6 +939,120 @@ hakios_ipa_data_ready(void)
  	return ready;
  }
  
@@ -727,6 +760,21 @@ index 6da8468..9ba39b3 100644
 +		    sram[(IPA5_MEM_V4_ROUTE + 8 * i) / 4]);
 +	}
 +	printf("%s\n", line);
++	n = snprintf(line, sizeof(line), "ipa55: %s: v4 route hashed @0x608:", when);
++	for (unsigned i = 0; i < 19 && n < (int)sizeof(line) - 24; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x%08x", sram[(IPA5_MEM_V4_ROUTE_HASHED + 8 * i) / 4 + 1],
++		    sram[(IPA5_MEM_V4_ROUTE_HASHED + 8 * i) / 4]);
++	}
++	printf("%s\n", line);
++	n = snprintf(line, sizeof(line), "ipa55: %s: drop stats @0x2e50:", when);
++	for (unsigned i = 0; i < 8; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x", sram[0x2e50 / 4 + i]);
++	}
++	n += snprintf(line + n, sizeof(line) - n, "; uC @0x300:");
++	for (unsigned i = 0; i < 8 && n < (int)sizeof(line) - 12; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x", sram[0x300 / 4 + i]);
++	}
++	printf("%s\n", line);
 +}
 +
 +uint32_t
@@ -744,7 +792,21 @@ index 6da8468..9ba39b3 100644
  void
  hakios_ipa_data_stop(bool leaving)
  {
-@@ -829,6 +1069,109 @@ hakios_ipa_status(char *to, size_t size)
+@@ -813,9 +1082,10 @@ hakios_ipa_status(char *to, size_t size)
+ 	if (locked) {
+ 		lck_mtx_lock(&ipa_lock);
+ 	}
+-	length = snprintf(to, size, "to the modem %llu packets (%llu bytes, %llu dropped), from it %llu (%llu bytes), %llu to the LAN "
+-	    "endpoint; errors %llu/%llu/%llu", modem_tx.packets, modem_tx.bytes, modem_tx.dropped, modem_rx.packets, modem_rx.bytes,
+-	    lan_rx.packets, modem_tx.errors, modem_rx.errors, lan_rx.errors);
++	length = snprintf(to, size, "to the modem %llu packets (%llu bytes, %llu dropped; posted %u, finished %u, events %u), from it "
++	    "%llu (%llu bytes; finished %u, events %u), %llu to the LAN endpoint; errors %llu/%llu/%llu", modem_tx.packets,
++	    modem_tx.bytes, modem_tx.dropped, modem_tx.next, modem_tx.done, modem_tx.events, modem_rx.packets, modem_rx.bytes,
++	    modem_rx.done, modem_rx.events, lan_rx.packets, modem_tx.errors, modem_rx.errors, lan_rx.errors);
+ 	if (length >= 0 && (size_t)length < size) {
+ 		if (locked && ready) {
+ 			snprintf(to + length, size - (size_t)length, "; channels %u/%u/%u/%u", channel_state(&command),
+@@ -829,6 +1099,109 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -854,7 +916,7 @@ index 6da8468..9ba39b3 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1198,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1228,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -904,7 +966,7 @@ index 6da8468..9ba39b3 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1276,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1306,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -915,7 +977,7 @@ index 6da8468..9ba39b3 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1290,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1320,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
