@@ -2421,6 +2421,76 @@ index 715cb01..f18edd2 100644
  
  static const char *
  radio_name(uint8_t radio)
+diff --git a/drivers/board/nas.c b/drivers/board/nas.c
+index 623a829..5426f85 100644
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -29,9 +29,10 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 	struct hakios_nas_state next;
+ 	uint16_t message, payload_size;
+ 	size_t at;
+-	bool serving = false, signal = false, success = false, result_seen = false;
++	bool serving = false, signal = false, success = false, result_seen = false, plmn_tlv = false;
++	bool was_registered = state != NULL && state->registered;
+ 	int16_t level = 0;
+-	uint8_t radio = 0;
++	uint8_t reg_raw = 0xff, radio = 0;
+ 
+ 	if (state == NULL || data == NULL || length < 7) return -1;
+ 	if (data[0] != 2 && data[0] != 4) return 0;
+@@ -60,6 +61,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 			static unsigned shown;
+ 
+ 			if (size < 5 || size < (size_t)5 + value[4]) return -1;
++			reg_raw = value[0];
+ 			if (shown++ < 4) {
+ 				printf("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
+ 				    "CS %u, PS %u, network %u, %u radios%s%u\n", value[0], value[1], value[2], value[3], value[4],
+@@ -75,20 +77,26 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 			next.registered = value[0] == 1;
+ 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
+ 			serving = true;
+-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
++		} else if (message == 0x24 && type == 0x12 && size >= 5 && size >= (size_t)5 + value[4]) {
+ 			/*
+-			 * the current PLMN: MCC, MNC (16 bits each), the description's length and bytes. The name is the
+-			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
+-			 * ASCII a '?' (an escape would act on the console that shows it)
++			 * the current PLMN (TLV 0x12 of Serving System; 0x10 there is only the roaming indicator):
++			 * MCC, MNC (16 bits each), the description's length and bytes. The name is the network's, and
++			 * goes to the log and to a sysctl: up to a zero, UTF-8 bytes kept, control bytes a '?' (an
++			 * escape would act on the console that shows it)
+ 			 */
+ 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
+ 
++			plmn_tlv = true;
+ 			next.mcc = le16(value);
+ 			next.mnc = le16(value + 2);
+ 			for (i = 0; i < n && value[5 + i] != 0; i++) {
+-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
++				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] != 0x7f ? (char)value[5 + i] : '?';
+ 			}
+ 			next.operator_name[i] = 0;
++			if (next.mcc != state->mcc || next.mnc != state->mnc || strcmp(next.operator_name, state->operator_name) != 0) {
++				printf("nas: current PLMN %u-%u \"%s\" (TLV 0x12, %u bytes)\n", next.mcc, next.mnc, next.operator_name,
++				    size);
++			}
+ 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
+ 			level = (int16_t)le16(value); radio = 12; signal = true;
+ 		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
+@@ -99,6 +107,12 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 			level = (int8_t)value[0]; radio = 4; signal = true;
+ 		}
+ 	}
++	if (serving && was_registered != next.registered) {
++		printf("nas: registration %s -> %s: serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
++		    "4 unknown), PLMN TLV 0x12 %s (mcc %u mnc %u \"%s\")\n", was_registered ? "yes" : "no",
++		    next.registered ? "yes" : "no", reg_raw, plmn_tlv ? "present" : "absent", next.mcc, next.mnc,
++		    next.operator_name);
++	}
+ 	if (data[0] == 2 && (!result_seen || !success)) return 0;
+ 	if (signal && level >= -150 && level <= -30) {
+ 		next.has_signal = true;
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
 index 73af7c7..9908a16 100644
 --- a/drivers/board/ufs.c
