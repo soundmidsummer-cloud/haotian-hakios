@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..61c9caa 100644
+index 6da8468..2f3bc27 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -530,7 +530,7 @@ index 6da8468..61c9caa 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1138,267 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1138,314 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -567,15 +567,15 @@ index 6da8468..61c9caa 100644
 +extern lck_mtx_t hakios_smmu_lock;
 +
 +#define IPA5_APPS_SMMU_PHYS     0x15000000ull
-+#define IPA5_APPS_SMMU_SIZE     0x2000
++#define IPA5_APPS_SMMU_SIZE     0x100000
 +#define IPA5_SMMU_SCR0          0x000
 +#define IPA5_SMMU_IDR0          0x020
 +#define IPA5_SMMU_IDR1          0x024
 +#define IPA5_SMMU_SMR(n)        (0x800 + 4 * (n))
 +#define IPA5_SMMU_S2CR(n)       (0xc00 + 4 * (n))
-+#define IPA5_SMMU_CBAR(n)       (4 * (n))
++#define IPA5_SMMU_CBAR(n)       (0x1000 + 4 * (n))
 +#define IPA5_SMMU_CBAR_STAGE_1  (1u << 16 | 3u << 8 | 0xfu << 12)
-+#define IPA5_SMMU_CBA2R(n)      (0x800 + 4 * (n))
++#define IPA5_SMMU_CBA2R(n)      (0x1800 + 4 * (n))
 +#define IPA5_SMMU_CB_SCTLR      0x00
 +#define IPA5_SMMU_CB_TCR2       0x10
 +#define IPA5_SMMU_CB_TTBR0      0x20
@@ -604,8 +604,9 @@ index 6da8468..61c9caa 100644
 +
 +static struct {
 +	bool on;
-+	vm_offset_t base;                       /* apps_smmu's registers */
-+	uint32_t page, pages, match, match_uc, context, old_smr, old_s2cr, old_smr_uc, old_s2cr_uc, old_sctlr;
++	vm_offset_t base;                       /* apps_smmu's registers (0x15000000, 1 MB: globals, CB attributes, the banks) */
++	uint32_t pages, slot, slot_uc, context;
++	uint32_t old_smr, old_s2cr, old_smr_uc, old_s2cr_uc, old_sctlr, old_cbar, old_cba2r;
 +	vm_offset_t tables;                     /* root, the DDR blocks, the SoC's blocks */
 +} ipa5_space;
 +
@@ -622,13 +623,23 @@ index 6da8468..61c9caa 100644
 +	DSB();
 +}
 +
++/*
++ * The IPA's own translation context: a free match register per stream (mask 0: 0x4a0 and 0x4a2), the
++ * lowest context no other stream uses whose bank is switched off, a 1 GB-block table of the DDR from
++ * 0x80000000 as it is (uncached, shared) and the SoC's internal memory (0x14600000, a device). The
++ * context bank's registers are 0x1000 apart from the CB attribute register (0x1000) and 0x1800, and
++ * from (pages + context) * 0x1000 within the 1 MB the SMMU's registers are mapped as (the layout of
++ * apps-smmu@15000000 in the device tree, as audio_sm8750.c and wifi_sm8750.c use it).
++ */
 +bool
 +hakios_ipa_v55_smmu_on(void)
 +{
-+	bool used[256] = { false };
-+	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | IPA5_STREAM_AP, sees_uc = 1u << 31 | IPA5_STREAM_UC;
++	bool used[128] = { false };
++	uint32_t scr0, idr0, idr1, matches, contexts, pages, slot = ~0u, slot_uc = ~0u, context, ctx_off;
++	uint32_t sees = 1u << 31 | IPA5_STREAM_AP, sees_uc = 1u << 31 | IPA5_STREAM_UC, old_sctlr, old_cbar, old_cba2r;
 +	uint64_t *root, *ddr, *soc, ttbr;
-+	vm_offset_t second, context;
++	vm_offset_t cb;
++
 +	if (ipa5_space.on) {
 +		return true;
 +	}
@@ -644,46 +655,61 @@ index 6da8468..61c9caa 100644
 +	scr0 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SCR0);
 +	idr0 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_IDR0);
 +	idr1 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_IDR1);
-+	matches = idr0 & 0xff;
-+	contexts = idr1 & 0xff;
-+	ipa5_space.page = idr1 >> 31 ? 0x10000 : 0x1000;
-+	ipa5_space.pages = 2u << (idr1 >> 28 & 7);
-+	if ((scr0 & 1u << 3) || 2 * ipa5_space.pages * ipa5_space.page != 0x100000) {
++	matches = idr0 & 0xffu;
++	contexts = idr1 & 0xffu;
++	pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	printf("ipa: apps_smmu: scr0 %#x idr0 %#x idr1 %#x (%u match registers, %u contexts, %u pages)\n", scr0, idr0, idr1,
++	    matches, contexts, pages);
++	if ((scr0 & 1u << 3) || (idr1 >> 31) || matches <= 2 || contexts < 2 || pages > 128) {
 +		lck_mtx_unlock(&hakios_smmu_lock);
-+		printf("ipa: apps_smmu is not of the shape this knows (scr0 %#x, idr1 %#x)\n", scr0, idr1);
++		printf("ipa: apps_smmu is not of the shape this knows\n");
 +		return false;
 +	}
-+	ipa5_space.match = ipa5_space.match_uc = ~0u;
-+	for (uint32_t n = 0; n < matches && IPA5_SMMU_SMR(n) < 0xc00; n++) {
-+		uint32_t smr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(n)), s2cr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(n));
++	for (uint32_t n = 0; n < matches && n < 128; n++) {
++		uint32_t smr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(n));
++		uint32_t s2cr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(n));
++		uint32_t mask = (smr >> 16) & 0x7fffu;
 +
-+		if (smr >> 31) {
-+			used[s2cr & 0xff] = true;
-+		} else if (ipa5_space.match == ~0u) {
-+			ipa5_space.match = n;
-+			ipa5_space.old_smr = smr;
-+			ipa5_space.old_s2cr = s2cr;
-+		} else if (ipa5_space.match_uc == ~0u) {
-+			ipa5_space.match_uc = n;
-+			ipa5_space.old_smr_uc = smr;
-+			ipa5_space.old_s2cr_uc = s2cr;
++		if (!(smr & 1u << 31)) {
++			if (slot == ~0u) {
++				slot = n;
++			} else if (slot_uc == ~0u) {
++				slot_uc = n;
++			}
++			continue;
++		}
++		if ((s2cr & 0xffu) < 128) {
++			used[s2cr & 0xffu] = true;
++		}
++		if (((smr ^ IPA5_STREAM_AP) & 0xffffu & ~mask) == 0 ||
++		    ((smr ^ IPA5_STREAM_UC) & 0xffffu & ~mask) == 0) {
++			lck_mtx_unlock(&hakios_smmu_lock);
++			printf("ipa: apps_smmu already matches a stream of the IPA's (SMR %u: %#x)\n", n, smr);
++			return false;
 +		}
 +	}
-+	for (ipa5_space.context = 0; ipa5_space.context < contexts && used[ipa5_space.context]; ipa5_space.context++) {
-+	}
-+	if (ipa5_space.match == ~0u || ipa5_space.match_uc == ~0u || ipa5_space.context >= contexts) {
++	if (slot == ~0u || slot_uc == ~0u) {
 +		lck_mtx_unlock(&hakios_smmu_lock);
-+		printf("ipa: apps_smmu has not two match registers or no context left\n");
++		printf("ipa: apps_smmu has no two free match registers\n");
 +		return false;
 +	}
-+	second = ipa5_space.base + ipa5_space.page;
-+	context = ipa5_space.base + (ipa5_space.pages + ipa5_space.context) * ipa5_space.page;
-+	ipa5_space.old_sctlr = ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR);
-+	if (ipa5_space.old_sctlr & 1) {
++	for (context = 0; context < contexts; context++) {
++		ctx_off = (pages + context) * 0x1000u;
++		if (!used[context] &&
++		    (ipa5_smmu_rd(ipa5_space.base + ctx_off + IPA5_SMMU_CB_SCTLR) & 1u) == 0) {
++			break;
++		}
++	}
++	if (context >= contexts) {
 +		lck_mtx_unlock(&hakios_smmu_lock);
-+		printf("ipa: context %u of apps_smmu is switched on although no stream goes through it: left alone\n", ipa5_space.context);
++		printf("ipa: apps_smmu has no free unused context\n");
 +		return false;
 +	}
++	ctx_off = (pages + context) * 0x1000u;
++	cb = ipa5_space.base + ctx_off;
++	old_sctlr = ipa5_smmu_rd(cb + IPA5_SMMU_CB_SCTLR);
++	old_cbar = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_CBAR(context));
++	old_cba2r = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_CBA2R(context));
 +	if (ipa5_space.tables == 0 &&
 +	    kmem_alloc(kernel_map, &ipa5_space.tables, 3 * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		lck_mtx_unlock(&hakios_smmu_lock);
@@ -703,86 +729,107 @@ index 6da8468..61c9caa 100644
 +	}
 +	root[IPA5_IMEM_BLOCK >> 30] = kvtophys((vm_offset_t)soc) | IPA5_TABLE;
 +	FlushPoC_DcacheRegion(ipa5_space.tables, 3 * 4096);
-+	ttbr = kvtophys(ipa5_space.tables) | (uint64_t)ipa5_space.context << 48;
-+	printf("ipa: the SMMU is about to be written: context %u gets our tables (root %#llx: DDR from %#llx as it is, and the SoC's "
-+	    "memory at %#x) and match registers %u and %u send streams %#x and %#x through it\n", ipa5_space.context,
-+	    (unsigned long long)(ttbr & 0x0000fffffffff000ull), (unsigned long long)IPA5_DDR, IPA5_IMEM_BLOCK, ipa5_space.match,
-+	    ipa5_space.match_uc, IPA5_STREAM_AP, IPA5_STREAM_UC);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, 0);
-+	ipa5_smmu_wr(second + IPA5_SMMU_CBA2R(ipa5_space.context), 1);
-+	ipa5_smmu_wr(second + IPA5_SMMU_CBAR(ipa5_space.context), IPA5_SMMU_CBAR_STAGE_1);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TCR2, IPA5_SMMU_TCR2);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TCR, IPA5_SMMU_TCR_39_BITS);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR0, (uint32_t)ttbr);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR0 + 4, (uint32_t)(ttbr >> 32));
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR1, 0);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR1 + 4, 0);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_MAIR0, IPA5_SMMU_MAIR0);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_MAIR1, 0);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TLBIASID, ipa5_space.context);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_TLBSYNC, 1);
-+	for (unsigned ms = 0; ipa5_smmu_rd(context + IPA5_SMMU_CB_TLBSTATUS) & 1; ms++) {
++	ttbr = kvtophys(ipa5_space.tables) | (uint64_t)context << 48;
++	printf("ipa: apps_smmu: context %u (bank at %#x) gets our tables (root %#llx: DDR from %#llx as it is, the SoC's "
++	    "memory at %#x); match registers %u and %u will send streams %#x and %#x through it\n", context, ctx_off,
++	    (unsigned long long)(ttbr & 0x0000fffffffff000ull), (unsigned long long)IPA5_DDR, IPA5_IMEM_BLOCK, slot,
++	    slot_uc, IPA5_STREAM_AP, IPA5_STREAM_UC);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_SCTLR, 0);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBA2R(context), 1);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBAR(context), IPA5_SMMU_CBAR_STAGE_1);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TCR2, IPA5_SMMU_TCR2);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TCR, IPA5_SMMU_TCR_39_BITS);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TTBR0, (uint32_t)ttbr);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TTBR0 + 4, (uint32_t)(ttbr >> 32));
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TTBR1, 0);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TTBR1 + 4, 0);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_MAIR0, IPA5_SMMU_MAIR0);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_MAIR1, 0);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TLBIASID, context);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_TLBSYNC, 1);
++	for (unsigned ms = 0; ipa5_smmu_rd(cb + IPA5_SMMU_CB_TLBSTATUS) & 1; ms++) {
 +		if (ms == 100) {
++			ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBAR(context), old_cbar);
++			ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBA2R(context), old_cba2r);
++			ipa5_smmu_wr(cb + IPA5_SMMU_CB_SCTLR, old_sctlr);
 +			lck_mtx_unlock(&hakios_smmu_lock);
 +			printf("ipa: apps_smmu does not finish forgetting old translations\n");
 +			return false;
 +		}
 +		delay_for_interval(1, NSEC_PER_MSEC);
 +	}
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, IPA5_SMMU_SCTLR_ON);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match), ipa5_space.context);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match), sees);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc), ipa5_space.context);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc), sees_uc);
-+	if (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match)) != sees ||
-+	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match)) & 0x300ff) != ipa5_space.context ||
-+	    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc)) != sees_uc ||
-+	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc)) & 0x300ff) != ipa5_space.context ||
-+	    !(ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR) & 1) || ipa5_smmu_rd(context + IPA5_SMMU_CB_TTBR0) != (uint32_t)ttbr) {
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_SCTLR, IPA5_SMMU_SCTLR_ON);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(slot), context);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(slot), sees);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(slot_uc), context);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(slot_uc), sees_uc);
++	if (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(slot)) != sees ||
++	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(slot)) & 0x300ff) != context ||
++	    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(slot_uc)) != sees_uc ||
++	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(slot_uc)) & 0x300ff) != context ||
++	    !(ipa5_smmu_rd(cb + IPA5_SMMU_CB_SCTLR) & 1) || ipa5_smmu_rd(cb + IPA5_SMMU_CB_TTBR0) != (uint32_t)ttbr) {
++		/* put the match registers and the bank back as they were */
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(slot), 0);
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(slot), 0);
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(slot_uc), 0);
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(slot_uc), 0);
++		ipa5_smmu_wr(cb + IPA5_SMMU_CB_SCTLR, old_sctlr);
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBAR(context), old_cbar);
++		ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBA2R(context), old_cba2r);
 +		lck_mtx_unlock(&hakios_smmu_lock);
 +		printf("ipa: apps_smmu DID NOT TAKE WHAT WAS WRITTEN: streams %#x and %#x are not both going through context %u "
-+		    "(smr %#x s2cr %#x, smr %#x s2cr %#x, sctlr %#x)\n", IPA5_STREAM_AP, IPA5_STREAM_UC, ipa5_space.context,
-+		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match)),
-+		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match)),
-+		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc)),
-+		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc)),
-+		    ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR));
++		    "(smr %#x s2cr %#x, smr %#x s2cr %#x, sctlr %#x, ttbr0 %#x)\n", IPA5_STREAM_AP, IPA5_STREAM_UC, context,
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(slot)), ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(slot)),
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(slot_uc)), ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(slot_uc)),
++		    ipa5_smmu_rd(cb + IPA5_SMMU_CB_SCTLR), ipa5_smmu_rd(cb + IPA5_SMMU_CB_TTBR0));
 +		return false;
 +	}
 +	ipa5_space.on = true;
++	ipa5_space.pages = pages;
++	ipa5_space.slot = slot;
++	ipa5_space.slot_uc = slot_uc;
++	ipa5_space.context = context;
++	ipa5_space.old_smr = ipa5_space.old_s2cr = 0;     /* the match registers were free */
++	ipa5_space.old_smr_uc = ipa5_space.old_s2cr_uc = 0;
++	ipa5_space.old_sctlr = old_sctlr;
++	ipa5_space.old_cbar = old_cbar;
++	ipa5_space.old_cba2r = old_cba2r;
 +	lck_mtx_unlock(&hakios_smmu_lock);
-+	printf("ipa: THE IPA'S STREAMS GO THROUGH CONTEXT %u OF THE SMMU, with our tables (match registers %u and %u)\n",
-+	    ipa5_space.context, ipa5_space.match, ipa5_space.match_uc);
++	printf("ipa: THE IPA'S STREAMS GO THROUGH CONTEXT %u OF apps_smmu, with our tables (match registers %u and %u)\n",
++	    context, slot, slot_uc);
 +	return true;
 +}
 +
 +void
 +hakios_ipa_v55_smmu_off(void)
 +{
-+	vm_offset_t context;
++	uint32_t ctx_off;
++	vm_offset_t cb;
++	uint32_t fsr, far_lo, far_hi, syn;
 +
 +	if (!ipa5_space.on) {
 +		return;
 +	}
-+	context = ipa5_space.base + (ipa5_space.pages + ipa5_space.context) * ipa5_space.page;
++	ctx_off = (ipa5_space.pages + ipa5_space.context) * 0x1000u;
++	cb = ipa5_space.base + ctx_off;
 +	lck_mtx_lock(&hakios_smmu_lock);
-+	{
-+		uint32_t fsr = ipa5_smmu_rd(context + IPA5_SMMU_CB_FSR);
-+
-+		if (fsr & IPA5_SMMU_FSR_ALL) {
-+			printf("ipa: the SMMU refused the IPA a request: context %u status %#x address %#llx syndrome %#x\n",
-+			    ipa5_space.context, fsr,
-+			    (unsigned long long)ipa5_smmu_rd(context + IPA5_SMMU_CB_FAR + 4) << 32 | ipa5_smmu_rd(context + IPA5_SMMU_CB_FAR),
-+			    ipa5_smmu_rd(context + IPA5_SMMU_CB_FSYNR0));
-+			ipa5_smmu_wr(context + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
-+		}
++	fsr = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FSR);
++	if (fsr & IPA5_SMMU_FSR_ALL) {
++		far_lo = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FAR);
++		far_hi = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FAR + 4);
++		syn = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FSYNR0);
++		printf("ipa: apps_smmu refused the IPA a request: context %u status %#x address %#llx syndrome %#x\n",
++		    ipa5_space.context, fsr, (unsigned long long)far_hi << 32 | far_lo, syn);
++		ipa5_smmu_wr(cb + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
 +	}
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match), ipa5_space.old_smr);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match), ipa5_space.old_s2cr);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc), ipa5_space.old_smr_uc);
-+	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc), ipa5_space.old_s2cr_uc);
-+	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, ipa5_space.old_sctlr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.slot), ipa5_space.old_smr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.slot), ipa5_space.old_s2cr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.slot_uc), ipa5_space.old_smr_uc);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.slot_uc), ipa5_space.old_s2cr_uc);
++	ipa5_smmu_wr(cb + IPA5_SMMU_CB_SCTLR, ipa5_space.old_sctlr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBAR(ipa5_space.context), ipa5_space.old_cbar);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_CBA2R(ipa5_space.context), ipa5_space.old_cba2r);
 +	lck_mtx_unlock(&hakios_smmu_lock);
 +	ipa5_space.on = false;
 +	printf("ipa: the IPA's streams and context %u of apps_smmu are put back as they were found\n", ipa5_space.context);
