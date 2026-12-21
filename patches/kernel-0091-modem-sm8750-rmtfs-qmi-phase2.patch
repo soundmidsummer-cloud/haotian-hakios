@@ -860,7 +860,7 @@ index 6da8468..a575887 100644
 +	return hakios_ipa_data_setup();
 +}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..cd7b415 100644
+index 7688327..c53da90 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -1185,7 +1185,7 @@ index 7688327..cd7b415 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,128 +1991,2415 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,128 +1991,2422 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -2526,33 +2526,40 @@ index 7688327..cd7b415 100644
 +
 +static bool ipa_prepared, ipa_fw_ok, ipa_data_ok;
 +
-+/* What the command database offers as bus clock managers (for the IPA's clock and ways to memory). */
++/* What the command database holds (for the IPA's clock and ways to memory): every slave's entries. */
 +static void
 +ipa_bcm_list(void)
 +{
 +	const struct hakios_board *b = hakios_board();
 +	const struct cmd_db_header *db;
-+	unsigned count = 0;
++	unsigned printed = 0;
 +
 +	if (b == NULL || b->rpmh.cmd_db == 0 || b->rpmh.cmd_db_size == 0) {
 +		return;
 +	}
 +	db = (const struct cmd_db_header *)ml_io_map_wcomb((vm_offset_t)b->rpmh.cmd_db, (vm_size_t)b->rpmh.cmd_db_size);
 +	if (db == NULL || !hakios_cmd_db_valid(db)) {
++		say("ipa: no command database at %#x/%#x\n", b->rpmh.cmd_db, b->rpmh.cmd_db_size);
 +		return;
 +	}
-+	say("ipa: the BCMs of the command database:");
-+	for (unsigned i = 0; i < 256; i++) {
-+		const struct cmd_db_entry *e = hakios_cmd_db_entry(db, b->rpmh.cmd_db_size, CMD_DB_BCM, i);
++	say("ipa: command database at %#x/%#x (version %u)\n", b->rpmh.cmd_db, b->rpmh.cmd_db_size, db->version);
++	for (unsigned sl = 0; sl < CMD_DB_SLAVES; sl++) {
++		unsigned count = db->slave[sl].count;
 +
-+		if (e == NULL) {
-+			break;
++		if (db->slave[sl].id == 0 && count == 0) {
++			continue;
 +		}
-+		if (count++ < 24) {
-+			say(" %.8s(%#x)", e->id, e->address);
++		say("ipa:  slave %u: kind %u, %u entries\n", sl, db->slave[sl].id, count);
++		for (unsigned i = 0; i < count && printed < 96; i++) {
++			const struct cmd_db_entry *e = hakios_cmd_db_entry(db, b->rpmh.cmd_db_size, sl, i);
++
++			if (e == NULL) {
++				break;
++			}
++			say("ipa:    %.8s addr %#x len %u\n", e->id, e->address, e->length);
++			printed++;
 +		}
 +	}
-+	say(" (%u in all)\n", count);
 +}
 +
 +static bool
@@ -3688,7 +3695,7 @@ index 7688327..cd7b415 100644
  	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
  	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
  		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
-@@ -2059,15 +4499,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -2059,15 +4506,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -3718,7 +3725,7 @@ index 7688327..cd7b415 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +4527,21 @@ summary:
+@@ -2077,10 +4534,21 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
@@ -3742,7 +3749,7 @@ index 7688327..cd7b415 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +4556,19 @@ summary:
+@@ -2095,14 +4563,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -3766,7 +3773,7 @@ index 7688327..cd7b415 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +4603,21 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +4610,21 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
