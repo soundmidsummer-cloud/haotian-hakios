@@ -1,5 +1,805 @@
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+index 6da8468..61c9caa 100644
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -31,6 +31,13 @@
+  * written back and dropped from the cache (dc civac) before the hardware looks at it and before
+  * we look at what the hardware wrote.
+  *
++ * The haotian phone (SM8750) has the next IPA, v5.5 with GSI v5.0: the same shape (command, LAN
++ * receive, modem transmit and receive channels/endpoints, QMAP), with the registers, the channel and
++ * endpoint numbers, the tables' memory layout and a few field positions of its own (Linux:
++ * ipa_data-v5.5.c, ipa_reg-v5.5.c, gsi_reg-v5.0.c, gsi.c). Its memory layout has the IPv4/IPv6
++ * filter and route tables at 0x1288.., the modem/AP headers at 0x1708/0x1948 and the filter bitmap
++ * without the old bit-0 global filter; it is selected by hakios_ipa_data_setup_v55().
++ *
+  * modem_ipa_data_off=1: none of this. modem_ipa_data_trace=1: a line per packet.
+  */
+ #include <kern/clock.h>
+@@ -49,6 +56,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
++#if defined(__aarch64__) || defined(__arm64__)
++#define DSB()           __asm__ volatile ("dsb sy" ::: "memory")
++#else
++#define DSB()           do { } while (0)
++#endif
++
+ static LCK_GRP_DECLARE(ipa_lock_group, "hakios-ipa");
+ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
+ 
+@@ -67,8 +80,17 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
+ #define GSI_FROM                0xc000          /* what is used of the GSI's registers: from the inter-EE masks (0xc020) to the scratch (0x12400) */
+ #define GSI_SIZE                0x7000
+ 
++/* haotian (SM8750): IPA v5.5 at 0x3e00000, GSI v5.0 at 0x3e04000 (dt: reg/reg-names of qcom,ipa@3e00000) */
++#define IPA5_REGS_PHYS          0x03e00000ull
++#define IPA5_GSI_PHYS           0x03e04000ull
++#define IPA5_REGS_SIZE          0x4000
++#define IPA5_GSI_FROM           0x0000
++#define IPA5_GSI_SIZE           0x26000         /* GSI v5.0 registers: 0xc01c .. 0x25400 */
++
+ static uint64_t ipa_regs_phys = IPA_REGS_PHYS_DEFAULT, gsi_phys = GSI_PHYS_DEFAULT;
+-static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + GSI_FROM */
++static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + gsi_from */
++static bool sm8750;                            /* the haotian phone: IPA v5.5 (GSI v5.0), not SM7325's IPA 4.11 */
++static uint32_t gsi_from = GSI_FROM;
+ 
+ static inline uint32_t
+ ipa_rd(uint32_t offset)
+@@ -80,54 +102,72 @@ static inline void
+ ipa_wr(uint32_t offset, uint32_t value)
+ {
+ 	*(volatile uint32_t *)(ipa_regs + offset) = value;
+-	__asm__ volatile ("dsb sy" ::: "memory");
++	DSB();
+ }
+ 
+ static inline uint32_t
+ gsi_rd(uint32_t offset)
+ {
+-	return *(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM));
++	return *(volatile uint32_t *)(gsi_regs + (offset - gsi_from));
+ }
+ 
+ static inline void
+ gsi_wr(uint32_t offset, uint32_t value)
+ {
+-	*(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM)) = value;
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-}
+-
+-/* The GSI's registers for our execution environment (EE 0; another EE's are 0x4000 further) */
+-#define CH_CNTXT(c, n)          (0xf000 + 0x80 * (c) + 4 * (n))        /* n 0..3: type/dir/event ring/state, length, address */
+-#define CH_QOS(c)               (0xf05c + 0x80 * (c))
+-#define CH_SCRATCH(c, n)        (0xf060 + 0x80 * (c) + 4 * (n))
+-#define EV_CNTXT(e, n)          (0x10000 + 0x80 * (e) + 4 * (n))       /* n 0..13: type/state, length, address, read/write pointers, moderation, MSI */
+-#define CH_DOORBELL(c)          (0x11000 + 8 * (c))
+-#define EV_DOORBELL(e)          (0x11100 + 8 * (e))
+-#define GSI_STATUS              0x12000
+-#define CH_CMD                  0x12008
+-#define EV_CH_CMD               0x12010
+-#define CNTXT_TYPE_IRQ          0x12080
+-#define CNTXT_TYPE_IRQ_MSK      0x12088
+-#define CNTXT_SRC_CH_IRQ        0x12090
+-#define CNTXT_SRC_EV_CH_IRQ     0x12094
+-#define CNTXT_SRC_CH_IRQ_MSK    0x12098
+-#define CNTXT_SRC_EV_CH_IRQ_MSK 0x1209c
+-#define CNTXT_SRC_CH_IRQ_CLR    0x120a0
+-#define CNTXT_SRC_EV_CH_IRQ_CLR 0x120a4
+-#define CNTXT_SRC_IEOB_IRQ      0x120b0
+-#define CNTXT_SRC_IEOB_IRQ_MSK  0x120b8
+-#define CNTXT_SRC_IEOB_IRQ_CLR  0x120c0
+-#define CNTXT_GLOB_IRQ_STTS     0x12100
+-#define CNTXT_GLOB_IRQ_EN       0x12108
+-#define CNTXT_GLOB_IRQ_CLR      0x12110
+-#define CNTXT_GSI_IRQ_STTS      0x12118
+-#define CNTXT_GSI_IRQ_EN        0x12120
+-#define CNTXT_GSI_IRQ_CLR       0x12128
+-#define CNTXT_INTSET            0x12180
+-#define ERROR_LOG               0x12200
+-#define ERROR_LOG_CLR           0x12210
+-#define INTER_EE_SRC_CH_IRQ_MSK 0xc020
+-#define INTER_EE_SRC_EV_CH_IRQ_MSK 0xc024
++	*(volatile uint32_t *)(gsi_regs + (offset - gsi_from)) = value;
++	DSB();
++}
++
++/*
++ * The GSI's registers for our execution environment. SM7325's GSI 2.11 has the channel contexts at
++ * 0xf000 and event contexts at 0x10000; GSI 5.0 (IPA v5.5) moved them to 0x14000 and 0x1c000, the
++ * doorbells to 0x24000, the status/command registers to 0x25000, and the channel's event-ring index
++ * out of context 0 into context 1 (Linux: gsi_reg-v4.11.c, gsi_reg-v5.0.c).
++ */
++static inline uint32_t
++gsi_ch_cntxt(uint32_t c, unsigned n)
++{
++	return (sm8750 ? 0x14000u : 0xf000u) + 0x80u * c + 4u * n;
++}
++
++static inline uint32_t
++gsi_ev_cntxt(uint32_t e, unsigned n)
++{
++	return (sm8750 ? 0x1c000u : 0x10000u) + 0x80u * e + 4u * n;
++}
++
++#define CH_CNTXT(c, n)          gsi_ch_cntxt((c), (n))         /* n 0..3: type/dir/state, length, address */
++#define CH_QOS(c)               ((sm8750 ? 0x14048u : 0xf05cu) + 0x80u * (c))
++#define CH_SCRATCH(c, n)        ((sm8750 ? 0x1404cu : 0xf060u) + 0x80u * (c) + 4u * (n))
++#define EV_CNTXT(e, n)          gsi_ev_cntxt((e), (n))         /* n 0..13: type/state, length, address, pointers, moderation, MSI */
++#define CH_DOORBELL(c)          ((sm8750 ? 0x24000u : 0x11000u) + 8u * (c))
++#define EV_DOORBELL(e)          ((sm8750 ? 0x24800u : 0x11100u) + 8u * (e))
++#define GSI_AT(v4, v5)          (sm8750 ? (v5) : (v4))
++#define GSI_STATUS              GSI_AT(0x12000u, 0x25000u)
++#define CH_CMD                  GSI_AT(0x12008u, 0x25008u)
++#define EV_CH_CMD               GSI_AT(0x12010u, 0x25010u)
++#define CNTXT_TYPE_IRQ          GSI_AT(0x12080u, 0x25080u)
++#define CNTXT_TYPE_IRQ_MSK      GSI_AT(0x12088u, 0x25088u)
++#define CNTXT_SRC_CH_IRQ        GSI_AT(0x12090u, 0x25090u)
++#define CNTXT_SRC_EV_CH_IRQ     GSI_AT(0x12094u, 0x2509cu)
++#define CNTXT_SRC_CH_IRQ_MSK    GSI_AT(0x12098u, 0x25094u)
++#define CNTXT_SRC_EV_CH_IRQ_MSK GSI_AT(0x1209cu, 0x250a0u)
++#define CNTXT_SRC_CH_IRQ_CLR    GSI_AT(0x120a0u, 0x25098u)
++#define CNTXT_SRC_EV_CH_IRQ_CLR GSI_AT(0x120a4u, 0x250a4u)
++#define CNTXT_SRC_IEOB_IRQ      GSI_AT(0x120b0u, 0x250a8u)
++#define CNTXT_SRC_IEOB_IRQ_MSK  GSI_AT(0x120b8u, 0x250acu)
++#define CNTXT_SRC_IEOB_IRQ_CLR  GSI_AT(0x120c0u, 0x250b0u)
++#define CNTXT_GLOB_IRQ_STTS     GSI_AT(0x12100u, 0x25200u)
++#define CNTXT_GLOB_IRQ_EN       GSI_AT(0x12108u, 0x25204u)
++#define CNTXT_GLOB_IRQ_CLR      GSI_AT(0x12110u, 0x25208u)
++#define CNTXT_GSI_IRQ_STTS      GSI_AT(0x12118u, 0x2520cu)
++#define CNTXT_GSI_IRQ_EN        GSI_AT(0x12120u, 0x25210u)
++#define CNTXT_GSI_IRQ_CLR       GSI_AT(0x12128u, 0x25214u)
++#define CNTXT_INTSET            GSI_AT(0x12180u, 0x25220u)
++#define ERROR_LOG               GSI_AT(0x12200u, 0x25240u)
++#define ERROR_LOG_CLR           GSI_AT(0x12210u, 0x25244u)
++#define INTER_EE_SRC_CH_IRQ_MSK GSI_AT(0xc020u, 0xc01cu)
++#define INTER_EE_SRC_EV_CH_IRQ_MSK GSI_AT(0xc024u, 0xc028u)
+ 
+ #define GSI_CH_ALLOCATE         0x0     /* channel commands (CH_CMD bits 31:24; the channel in 7:0) */
+ #define GSI_CH_START            0x1
+@@ -146,21 +186,29 @@ gsi_wr(uint32_t offset, uint32_t value)
+ #define GSI_CHANNEL_TYPE_GPI    2
+ #define ELEMENT_SIZE            16
+ 
+-/* The IPA's endpoint registers (0x70 apart) */
+-#define ENDP_INIT_CFG(ep)       (0x808 + 0x70 * (ep))
+-#define ENDP_INIT_NAT(ep)       (0x80c + 0x70 * (ep))
+-#define ENDP_INIT_HDR(ep)       (0x810 + 0x70 * (ep))
+-#define ENDP_INIT_HDR_EXT(ep)   (0x814 + 0x70 * (ep))
+-#define ENDP_INIT_HDR_METADATA_MASK(ep) (0x818 + 0x70 * (ep))
+-#define ENDP_INIT_MODE(ep)      (0x820 + 0x70 * (ep))
+-#define ENDP_INIT_AGGR(ep)      (0x824 + 0x70 * (ep))
+-#define ENDP_INIT_HOL_BLOCK_EN(ep) (0x82c + 0x70 * (ep))
+-#define ENDP_INIT_DEAGGR(ep)    (0x834 + 0x70 * (ep))
+-#define ENDP_INIT_RSRC_GRP(ep)  (0x838 + 0x70 * (ep))
+-#define ENDP_INIT_SEQ(ep)       (0x83c + 0x70 * (ep))
+-#define ENDP_STATUS(ep)         (0x840 + 0x70 * (ep))
+-#define IPA_SHARED_MEM_SIZE     0x54            /* bits 31:16: the local memory's offset in 8-byte units */
+-#define IPA_FILT_ROUT_HASH_FLUSH 0x14c
++/*
++ * The IPA's endpoint registers: 0x70 apart from 0x808 in IPA 4.11; 0x80 apart from 0x1008 in IPA
++ * v5.5 (Linux: gsi/ipa_reg-v5.5.c). The fields sit at the same offsets within each endpoint's block.
++ */
++static inline uint32_t
++ep_reg(uint32_t ep, uint32_t at)
++{
++	return (sm8750 ? 0x1008u : 0x808u) + (sm8750 ? 0x80u : 0x70u) * ep + at;
++}
++#define ENDP_INIT_CFG(ep)       ep_reg((ep), 0x00u)
++#define ENDP_INIT_NAT(ep)       ep_reg((ep), 0x04u)
++#define ENDP_INIT_HDR(ep)       ep_reg((ep), 0x08u)
++#define ENDP_INIT_HDR_EXT(ep)   ep_reg((ep), 0x0cu)
++#define ENDP_INIT_HDR_METADATA_MASK(ep) ep_reg((ep), 0x10u)
++#define ENDP_INIT_MODE(ep)      ep_reg((ep), 0x18u)
++#define ENDP_INIT_AGGR(ep)      ep_reg((ep), 0x1cu)
++#define ENDP_INIT_HOL_BLOCK_EN(ep) ep_reg((ep), 0x24u)
++#define ENDP_INIT_DEAGGR(ep)    ep_reg((ep), 0x2cu)
++#define ENDP_INIT_RSRC_GRP(ep)  ep_reg((ep), 0x30u)
++#define ENDP_INIT_SEQ(ep)       ep_reg((ep), 0x34u)
++#define ENDP_STATUS(ep)         ep_reg((ep), 0x38u)
++#define IPA_SHARED_MEM_SIZE     (sm8750 ? 0x5cu : 0x54u)     /* bits 31:16: the local memory's offset in 8-byte units */
++#define IPA_FILT_ROUT_HASH_FLUSH (sm8750 ? 0x404u : 0x14cu)
+ 
+ /* ---- memory the hardware reads and writes ------------------------------------------------------ */
+ 
+@@ -191,7 +239,7 @@ dma_sync(vm_offset_t virt, size_t size)
+ 	vm_offset_t from = virt & ~63ul;
+ 
+ 	FlushPoC_DcacheRegion(from, ((virt + size + 63) & ~63ul) - from);
+-	__asm__ volatile ("dsb sy" ::: "memory");
++	DSB();
+ }
+ 
+ /* ---- the channels ------------------------------------------------------------------------------ */
+@@ -368,7 +416,8 @@ channel_setup(struct channel *ch)
+ 	if (!gsi_command(ch, true, GSI_EVT_ALLOCATE, EV_STATE_ALLOCATED)) {
+ 		return false;
+ 	}
+-	gsi_wr(EV_CNTXT(e, 0), GSI_CHANNEL_TYPE_GPI | 1u << 16 /* INTYPE: interrupt, not MSI */ | ELEMENT_SIZE << 24);
++	/* (EV_INTYPE: interrupt, not MSI: bit 16 in GSI 2.11, bit 7 in GSI 5.0) */
++	gsi_wr(EV_CNTXT(e, 0), GSI_CHANNEL_TYPE_GPI | (sm8750 ? 1u << 7 : 1u << 16) | ELEMENT_SIZE << 24);
+ 	gsi_wr(EV_CNTXT(e, 1), ch->slots * ELEMENT_SIZE);
+ 	gsi_wr(EV_CNTXT(e, 2), (uint32_t)ch->event_ring.phys);
+ 	gsi_wr(EV_CNTXT(e, 3), (uint32_t)(ch->event_ring.phys >> 32));
+@@ -382,18 +431,34 @@ channel_setup(struct channel *ch)
+ 	if (!gsi_command(ch, false, GSI_CH_ALLOCATE, CH_STATE_ALLOCATED)) {
+ 		return false;
+ 	}
+-	gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 3 : 0) | e << 14 | ELEMENT_SIZE << 24);
+-	gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
++	if (sm8750) {
++		/* GSI 5.0: the direction is bit 7 of context 0; the event ring index is context 1 bits 31:24 */
++		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 7 : 0) | ELEMENT_SIZE << 24);
++		gsi_wr(CH_CNTXT(c, 1), (ch->slots * ELEMENT_SIZE) | (uint32_t)e << 24);
++	} else {
++		gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 3 : 0) | e << 14 | ELEMENT_SIZE << 24);
++		gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
++	}
+ 	gsi_wr(CH_CNTXT(c, 2), (uint32_t)ch->tre_ring.phys);
+ 	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
+ 	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
+ 	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */) | 1u << 24;
+ 	gsi_wr(CH_QOS(c), value);
+-	/* the GPI scratch: the most outstanding TREs (in bytes), the threshold 2 TREs */
+-	gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
+-	gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
+-	gsi_wr(CH_SCRATCH(c, 2), 0);
+-	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
++	/*
++	 * the GPI scratch: the most outstanding TREs (in bytes) and the threshold 2 TREs. GSI 5.0's layout
++	 * (Linux's gsi_channel_program()): the two values in the upper halves of scratch 2 and 3.
++	 */
++	if (sm8750) {
++		gsi_wr(CH_SCRATCH(c, 0), 0);
++		gsi_wr(CH_SCRATCH(c, 1), 0);
++		gsi_wr(CH_SCRATCH(c, 2), (ch->tlv * ELEMENT_SIZE) << 16);
++		gsi_wr(CH_SCRATCH(c, 3), (gsi_rd(CH_SCRATCH(c, 3)) & 0xffff) | (2 * ELEMENT_SIZE) << 16);
++	} else {
++		gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
++		gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
++		gsi_wr(CH_SCRATCH(c, 2), 0);
++		gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
++	}
+ 	return true;
+ }
+ 
+@@ -421,6 +486,10 @@ endpoint_program(const struct channel *ch)
+ 			value |= 1u << 1 /* HDR_TOTAL_LEN_OR_PAD_VALID (pad) */ | 1u << 3 /* HDR_PAYLOAD_LEN_INC_PADDING */;
+ 		}
+ 	}
++	if (sm8750 && !ch->to_ipa) {
++		/* the LAN endpoint's buffer is padded to 4 bytes (Linux's ipa_data-v5.5.c: pad_align 2); the modem's QMAP is not */
++		value |= (ch == &lan_rx ? 2u : 0u) << 10;      /* HDR_PAD_TO_ALIGNMENT */
++	}
+ 	ipa_wr(ENDP_INIT_HDR_EXT(ep), value);
+ 	if (!ch->to_ipa) {
+ 		ipa_wr(ENDP_INIT_HDR_METADATA_MASK(ep), ch->qmap ? 0xff000000 : 0);   /* the metadata's low byte, big-endian */
+@@ -442,7 +511,8 @@ endpoint_program(const struct channel *ch)
+ 	} else {
+ 		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
+ 	}
+-	ipa_wr(ENDP_INIT_RSRC_GRP(ep), 0);              /* resource group 0: UL/DL (the only one with limits) */
++	/* resource group: source UL for what goes to the IPA, destination UL except the modem receive (destination DL) */
++	ipa_wr(ENDP_INIT_RSRC_GRP(ep), sm8750 && ch == &modem_rx ? 1u : 0u);
+ 	if (ch->to_ipa) {
+ 		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
+ 	}
+@@ -576,13 +646,17 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+ #define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
+ #define ROUTE_ENTRIES           15
+ 
++/* IPA v5.5: the filtering endpoints are 2 (AP to modem), 12 and 15 (the modem's own); bit = endpoint id */
++#define FILTERED_ENDPOINTS_V55  ((1ull << 2) | (1ull << 12) | (1ull << 15))
++#define ROUTE_ENTRIES_V55       19              /* 0x98 bytes of route table (Linux's ipa_data-v5.5.c) */
++
+ static bool
+ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset, uint32_t offset)
+ {
+ 	struct {
+ 		uint64_t hash_rules_addr, flags, nhash_rules_addr;
+ 	} payload;
+-	uint32_t entries = filter ? FILTER_ENTRIES : ROUTE_ENTRIES, size = entries * 8;
++	uint32_t entries = filter ? FILTER_ENTRIES : (sm8750 ? ROUTE_ENTRIES_V55 : ROUTE_ENTRIES), size = entries * 8;
+ 	uint64_t source = table.phys + (filter ? 8 : 16);
+ 
+ 	payload.hash_rules_addr = source;
+@@ -592,6 +666,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
+ 	return ipa_command(what, opcode, &payload, sizeof(payload));
+ }
+ 
++/* Zero a range of the IPA's local memory (Linux's IPA_CMD_DMA_SHARED_MEM toward the IPA, from our zero page). */
++static bool
++ipa_local_zero(uint32_t offset, uint32_t size)
++{
++	struct {
++		uint16_t clear_after_read, size, local, flags;
++		uint64_t system;
++	} payload = { 0, (uint16_t)size, (uint16_t)(mem_offset + offset), 0, zero.phys };
++
++	return ipa_command("zeroing IPA local memory", IPA_CMD_DMA_SHARED_MEM, &payload, sizeof(payload));
++}
++
+ static bool
+ tables_setup(void)
+ {
+@@ -600,26 +686,44 @@ tables_setup(void)
+ 		uint64_t hdr_table_addr;
+ 		uint32_t flags, reserved;
+ 	} headers;
++	unsigned routes = sm8750 ? ROUTE_ENTRIES_V55 : ROUTE_ENTRIES;
+ 
+ 	t[0] = 0;                                       /* the zero rule */
+-	t[1] = FILTERED_ENDPOINTS << 1;                 /* the filter bitmap */
+-	for (unsigned n = 0; n < ROUTE_ENTRIES; n++) {
++	t[1] = sm8750 ? FILTERED_ENDPOINTS_V55 : FILTERED_ENDPOINTS << 1;       /* the filter bitmap */
++	for (unsigned n = 0; n < routes; n++) {
+ 		t[2 + n] = table.phys;
+ 	}
+-	dma_sync(table.virt, (2 + ROUTE_ENTRIES) * 8);
+-	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
++	dma_sync(table.virt, (2 + routes) * 8);
++	if (sm8750) {
++		/* IPA v5.5: 0x1288/0x1308 IPv4 filter, 0x1388/0x1408 IPv6 filter, 0x1488/0x1528 IPv4 route, 0x15c8/0x1668 IPv6 route */
++		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x1488, 0x1528) ||
++		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x15c8, 0x1668) ||
++		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x1288, 0x1308) ||
++		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x1388, 0x1408)) {
++			return false;
++		}
++	} else if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
+ 	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x588, 0x608) ||
+ 	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
+ 	    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x388, 0x408)) {
+ 		return false;
+ 	}
+ 	headers.hdr_table_addr = zero.phys;
+-	headers.flags = 0x440 | (mem_offset + 0x688) << 12;
++	headers.flags = sm8750 ? 0x420 | (mem_offset + 0x1708) << 12 : 0x440 | (mem_offset + 0x688) << 12;
+ 	headers.reserved = 0;
+ 	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
+ 		return false;
+ 	}
+-	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);      /* the hashed tables' caches, flushed */
++	if (sm8750) {
++		/* the filter tables' unused space (each 0x78 bytes, 0x20 used by the bitmap and the three endpoints) is zeroed */
++		uint32_t unused = 0x78 - FILTER_ENTRIES * 8;
++
++		if (!ipa_local_zero(0x1308 + FILTER_ENTRIES * 8, unused) || !ipa_local_zero(0x1288 + FILTER_ENTRIES * 8, unused) ||
++		    !ipa_local_zero(0x1408 + FILTER_ENTRIES * 8, unused) || !ipa_local_zero(0x1388 + FILTER_ENTRIES * 8, unused)) {
++			return false;
++		}
++	}
++	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, sm8750 ? 0x11 : 0x1111);      /* the tables' caches, flushed */
+ 	return true;
+ }
+ 
+@@ -829,6 +933,106 @@ hakios_ipa_status(char *to, size_t size)
+ 	}
+ }
+ 
++/* ---- IPA v5.5 (SM8750): the fixed configuration before the endpoints are used ---------------------- */
++
++/*
++ * What Linux's driver gives the IPA v5.5 hardware before any endpoint or table (ipa_hardware_config(),
++ * ipa_resource_config(), ipa_mem_setup(), ipa_endpoint_default_route_set()): the bus and Qtime
++ * configuration, the resource limits of the endpoint groups, the zeroed processing contexts and
++ * modem memory, where the processing context area is, and the default route (the LAN receive
++ * endpoint). The limits are ipa_resource_data[] of Linux's ipa_data-v5.5.c: five source resource
++ * types for six source groups, three destination types for seven destination groups.
++ */
++static const uint8_t ipa5_src_limits[5][6][2] = {
++	/* pkt contexts */ { { 3, 9 }, { 4, 10 }, { 0, 0 }, { 0, 0 }, { 1, 63 }, { 0, 63 } },
++	/* desc lists */ { { 9, 9 }, { 12, 12 }, { 0, 0 }, { 0, 0 }, { 10, 10 }, { 0, 0 } },
++	/* desc buff */ { { 9, 9 }, { 24, 24 }, { 0, 0 }, { 0, 0 }, { 20, 20 }, { 0, 0 } },
++	/* HPS DMARs */ { { 0, 63 }, { 0, 63 }, { 0, 0 }, { 0, 0 }, { 1, 63 }, { 0, 63 } },
++	/* ACK entries */ { { 22, 22 }, { 16, 16 }, { 0, 0 }, { 0, 0 }, { 16, 16 }, { 0, 0 } },
++};
++static const uint8_t ipa5_dst_limits[3][7][2] = {
++	/* data sectors */ { { 6, 6 }, { 5, 5 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 39, 39 } },
++	/* DPS DMARs */ { { 0, 3 }, { 0, 3 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } },
++	/* ULSO segments */ { { 0, 63 }, { 0, 63 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } },
++};
++
++static void
++ipa5_rsrc_pair(uint32_t reg, const uint8_t (*limits)[2], unsigned groups, unsigned pair)
++{
++	unsigned a = 2 * pair, b = 2 * pair + 1;
++	uint32_t val = 0;
++
++	if (a < groups) {
++		val |= (uint32_t)limits[a][0] | (uint32_t)limits[a][1] << 8;                 /* X: min, max */
++	}
++	if (b < groups) {
++		val |= (uint32_t)limits[b][0] << 16 | (uint32_t)limits[b][1] << 24;           /* Y: min, max */
++	}
++	ipa_wr(reg, val);
++}
++
++static void
++ipa5_hardware_config(void)
++{
++	uint32_t v;
++
++	v = ipa_rd(0x48);                                        /* COMP_CFG */
++	ipa_wr(0x48, v | 1u << 7 | 1u << 8);                     /* GSI_MULTI_INORDER_RD_DIS, WR_DIS */
++	ipa_wr(0x70, 0);                                         /* QSB max writes: DDR 0, PCIe 0 (unlimited) */
++	ipa_wr(0x74, 12u | 8u << 4);                             /* QSB max reads: DDR 12, PCIe 8; no read beats */
++	ipa_wr(0x4b0, 0);                                        /* the timer clock's divider off while changed */
++	ipa_wr(0x4ac, 14u << 8 | 24u << 16);                     /* Qtime timestamp shifts: tag 14, NAT 24 */
++	ipa_wr(0x4b4, 3u | 4u << 3 | 5u << 6 | 5u << 9);         /* pulse generators: 100 us, 1 ms, 10 ms, 10 ms */
++	ipa_wr(0x4b0, 191u | 1u << 31);                          /* the 19.2 MHz XO / 192: 100 kHz, on */
++	ipa_wr(0x4a8, 256u);                                     /* idle indication debounce 256 */
++	/* the default route (what no rule matches): the LAN receive endpoint, headers retained */
++	ipa_wr(0x54, (uint32_t)lan_rx.endpoint | (uint32_t)lan_rx.endpoint << 8 | 1u << 26 | 1u << 27);
++	for (unsigned t = 0; t < 5; t++) {
++		for (unsigned p = 0; p < 3; p++) {               /* source groups 0..5: pairs 01, 23, 45 */
++			ipa5_rsrc_pair(0x500u + 0x20u * t + 4u * p, ipa5_src_limits[t], 6, p);
++		}
++	}
++	for (unsigned t = 0; t < 3; t++) {
++		for (unsigned p = 0; p < 4; p++) {               /* destination groups 0..6: pairs 01, 23, 45, 67 */
++			ipa5_rsrc_pair(0x600u + 0x20u * t + 4u * p, ipa5_dst_limits[t], 7, p);
++		}
++	}
++}
++
++static bool
++ipa5_mem_setup(void)
++{
++	/* zero the modem's and our processing contexts and the modem's own memory (Linux's ipa_mem_setup()) */
++	if (!ipa_local_zero(0x1b40, 0xb20) || !ipa_local_zero(0x2660, 0x200) || !ipa_local_zero(0x3898, 0xd48)) {
++		return false;
++	}
++	/* where the processing context area begins (LOCAL_PKT_PROC_CNTXT: IPA_BASE_ADDR) */
++	ipa_wr(0x478, (mem_offset + 0x1b40) & 0x3ffffu);
++	return true;
++}
++
++/*
++ * The channel and endpoint numbers of IPA v5.5 (Linux's ipa_data-v5.5.c): the command endpoint 14 on
++ * channel 12, the LAN receive 16 on channel 13, the modem transmit 2 on channel 11 and receive 23 on
++ * channel 1; the modem transmit endpoint's TLV FIFO is 25 deep. The rings and buffers stay as they are.
++ */
++static void
++variant_channels(void)
++{
++	if (!sm8750) {
++		return;
++	}
++	command.id = 12;
++	command.endpoint = 14;
++	lan_rx.id = 13;
++	lan_rx.endpoint = 16;
++	modem_tx.id = 11;
++	modem_tx.endpoint = 2;
++	modem_tx.tlv = 25;
++	modem_rx.id = 1;
++	modem_rx.endpoint = 23;
++}
++
+ /* ---- setting up ---------------------------------------------------------------------------------- */
+ 
+ bool
+@@ -855,15 +1059,22 @@ hakios_ipa_data_setup(void)
+ 		return false;
+ 	}
+ 	if (ipa_regs == 0) {
+-		PE_parse_boot_argn("soc_ipa_base", &ipa_regs_phys, sizeof(ipa_regs_phys));
+-		PE_parse_boot_argn("soc_gsi_base", &gsi_phys, sizeof(gsi_phys));
+-		ipa_regs = ml_io_map(ipa_regs_phys, IPA_REGS_SIZE);
+-		gsi_regs = ml_io_map(gsi_phys + GSI_FROM, GSI_SIZE);
++		if (sm8750) {
++			ipa_regs = ml_io_map(ipa_regs_phys, IPA5_REGS_SIZE);
++			gsi_from = IPA5_GSI_FROM;
++			gsi_regs = ml_io_map(gsi_phys, IPA5_GSI_SIZE);
++		} else {
++			PE_parse_boot_argn("soc_ipa_base", &ipa_regs_phys, sizeof(ipa_regs_phys));
++			PE_parse_boot_argn("soc_gsi_base", &gsi_phys, sizeof(gsi_phys));
++			ipa_regs = ml_io_map(ipa_regs_phys, IPA_REGS_SIZE);
++			gsi_regs = ml_io_map(gsi_phys + GSI_FROM, GSI_SIZE);
++		}
+ 	}
+ 	if (ipa_regs == 0 || gsi_regs == 0) {
+ 		printf("ipa: the registers cannot be mapped: no data path\n");
+ 		return false;
+ 	}
++	variant_channels();
+ 	status = gsi_rd(GSI_STATUS);
+ 	shared = ipa_rd(IPA_SHARED_MEM_SIZE);
+ 	mem_offset = 8 * (shared >> 16);
+@@ -871,6 +1082,9 @@ hakios_ipa_data_setup(void)
+ 		printf("ipa: the GSI is not enabled (status %#x): no data path\n", status);
+ 		return false;
+ 	}
++	if (sm8750) {
++		ipa5_hardware_config();
++	}
+ 	if (!dma_page(&table) || !dma_page(&zero)) {
+ 		printf("ipa: no memory for the tables: no data path\n");
+ 		return false;
+@@ -910,6 +1124,10 @@ hakios_ipa_data_setup(void)
+ 			channel_doorbell(ch);
+ 		}
+ 	}
++	if (sm8750 && !ipa5_mem_setup()) {
++		printf("ipa: the IPA's local memory is not set up: no data path (the channels stay)\n");
++		return false;
++	}
+ 	if (!tables_setup()) {
+ 		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
+ 		return false;
+@@ -920,3 +1138,267 @@ hakios_ipa_data_setup(void)
+ 	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
+ 	return true;
+ }
++
++
++/*
++ * ---- IPA v5.5 bring-up for the haotian phone (SM8750): its clock and the SMMU context -------------
++ */
++
++/*
++ * The IPA's clock is the RPMh BCM "IP0" (dt: clocks = <&rpmhcc RPMH_IPA_CLK>; Linux's clk-rpmh.c):
++ * a word of commit (bit 30), valid (bit 29) and a vote of 14 bits, as board/mpss.c votes it.
++ */
++bool
++hakios_ipa_v55_clock(bool on)
++{
++	extern bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
++	uint32_t vote = 1u << 30 | (uint32_t)on << 29 | (on ? 0x3fffu : 0u);
++	bool ok = hakios_rpmh_bcm_write("IP0", vote);
++
++	printf("ipa: the IPA's clock (RPMh BCM IP0, vote %#x): %s\n", vote, ok ? "voted" : "NOT VOTED");
++	return ok;
++}
++
++/*
++ * The IPA reaches memory through the application processors' SMMU (apps-smmu@15000000 here; its
++ * "iommus" in the device tree: stream 0x4a0 for ipa_smmu_ap, 0x4a2 for ipa_smmu_uc), where a stream
++ * nobody matches faults. As mpss.c's ipa_space_on() does for SM7325: a translation context of our
++ * own (first free match register and lowest free context), and tables of ours that show memory as
++ * it is -- 1 GB blocks of the DDR from 0x80000000 as it is, uncached, and the SoC's internal
++ * memory at 0x14600000 (the v5.5 data's imem base 0x14688000 lies in it) as a device. The hypervisor
++ * checks a match register against the streams the device tree gives this master (stream and mask 0).
++ */
++extern lck_mtx_t hakios_smmu_lock;
++
++#define IPA5_APPS_SMMU_PHYS     0x15000000ull
++#define IPA5_APPS_SMMU_SIZE     0x2000
++#define IPA5_SMMU_SCR0          0x000
++#define IPA5_SMMU_IDR0          0x020
++#define IPA5_SMMU_IDR1          0x024
++#define IPA5_SMMU_SMR(n)        (0x800 + 4 * (n))
++#define IPA5_SMMU_S2CR(n)       (0xc00 + 4 * (n))
++#define IPA5_SMMU_CBAR(n)       (4 * (n))
++#define IPA5_SMMU_CBAR_STAGE_1  (1u << 16 | 3u << 8 | 0xfu << 12)
++#define IPA5_SMMU_CBA2R(n)      (0x800 + 4 * (n))
++#define IPA5_SMMU_CB_SCTLR      0x00
++#define IPA5_SMMU_CB_TCR2       0x10
++#define IPA5_SMMU_CB_TTBR0      0x20
++#define IPA5_SMMU_CB_TTBR1      0x28
++#define IPA5_SMMU_CB_TCR        0x30
++#define IPA5_SMMU_CB_MAIR0      0x38
++#define IPA5_SMMU_CB_MAIR1      0x3c
++#define IPA5_SMMU_CB_FSR        0x58
++#define IPA5_SMMU_CB_FAR        0x60
++#define IPA5_SMMU_CB_FSYNR0     0x68
++#define IPA5_SMMU_CB_TLBIASID   0x610
++#define IPA5_SMMU_CB_TLBSYNC    0x7f0
++#define IPA5_SMMU_CB_TLBSTATUS  0x7f4
++#define IPA5_SMMU_SCTLR_ON      (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
++#define IPA5_SMMU_TCR_39_BITS   (25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23)
++#define IPA5_SMMU_TCR2          (1u | 1u << 4 | 7u << 15)
++#define IPA5_SMMU_MAIR0         0xf404ff44      /* 0 uncached, 1 cached, 2 device */
++#define IPA5_SMMU_FSR_ALL       0xc00001fe
++#define IPA5_BLOCK              (1ull | 0ull << 2 | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)     /* 2 MB block, uncached, RW, shared */
++#define IPA5_BLOCK_DEVICE       (1ull | 2ull << 2 | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)
++#define IPA5_TABLE              3ull            /* a table entry of the root */
++#define IPA5_DDR                0x80000000ull   /* dt: memory: DDR starts here; a gigabyte of it, and more */
++#define IPA5_IMEM_BLOCK         0x14600000u     /* the 2 MB block of SoC internal memory that holds imem */
++#define IPA5_STREAM_AP          0x4a0u          /* dt: iommus of ipa_smmu_ap and ipa_smmu_uc (the microcontroller) */
++#define IPA5_STREAM_UC          0x4a2u
++
++static struct {
++	bool on;
++	vm_offset_t base;                       /* apps_smmu's registers */
++	uint32_t page, pages, match, match_uc, context, old_smr, old_s2cr, old_smr_uc, old_s2cr_uc, old_sctlr;
++	vm_offset_t tables;                     /* root, the DDR blocks, the SoC's blocks */
++} ipa5_space;
++
++static inline uint32_t
++ipa5_smmu_rd(vm_offset_t at)
++{
++	return *(volatile uint32_t *)at;
++}
++
++static inline void
++ipa5_smmu_wr(vm_offset_t at, uint32_t value)
++{
++	*(volatile uint32_t *)at = value;
++	DSB();
++}
++
++bool
++hakios_ipa_v55_smmu_on(void)
++{
++	bool used[256] = { false };
++	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | IPA5_STREAM_AP, sees_uc = 1u << 31 | IPA5_STREAM_UC;
++	uint64_t *root, *ddr, *soc, ttbr;
++	vm_offset_t second, context;
++	if (ipa5_space.on) {
++		return true;
++	}
++	lck_mtx_lock(&hakios_smmu_lock);
++	if (ipa5_space.base == 0) {
++		ipa5_space.base = ml_io_map((vm_offset_t)IPA5_APPS_SMMU_PHYS, IPA5_APPS_SMMU_SIZE);
++	}
++	if (ipa5_space.base == 0) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		printf("ipa: apps_smmu cannot be mapped\n");
++		return false;
++	}
++	scr0 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SCR0);
++	idr0 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_IDR0);
++	idr1 = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_IDR1);
++	matches = idr0 & 0xff;
++	contexts = idr1 & 0xff;
++	ipa5_space.page = idr1 >> 31 ? 0x10000 : 0x1000;
++	ipa5_space.pages = 2u << (idr1 >> 28 & 7);
++	if ((scr0 & 1u << 3) || 2 * ipa5_space.pages * ipa5_space.page != 0x100000) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		printf("ipa: apps_smmu is not of the shape this knows (scr0 %#x, idr1 %#x)\n", scr0, idr1);
++		return false;
++	}
++	ipa5_space.match = ipa5_space.match_uc = ~0u;
++	for (uint32_t n = 0; n < matches && IPA5_SMMU_SMR(n) < 0xc00; n++) {
++		uint32_t smr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(n)), s2cr = ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(n));
++
++		if (smr >> 31) {
++			used[s2cr & 0xff] = true;
++		} else if (ipa5_space.match == ~0u) {
++			ipa5_space.match = n;
++			ipa5_space.old_smr = smr;
++			ipa5_space.old_s2cr = s2cr;
++		} else if (ipa5_space.match_uc == ~0u) {
++			ipa5_space.match_uc = n;
++			ipa5_space.old_smr_uc = smr;
++			ipa5_space.old_s2cr_uc = s2cr;
++		}
++	}
++	for (ipa5_space.context = 0; ipa5_space.context < contexts && used[ipa5_space.context]; ipa5_space.context++) {
++	}
++	if (ipa5_space.match == ~0u || ipa5_space.match_uc == ~0u || ipa5_space.context >= contexts) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		printf("ipa: apps_smmu has not two match registers or no context left\n");
++		return false;
++	}
++	second = ipa5_space.base + ipa5_space.page;
++	context = ipa5_space.base + (ipa5_space.pages + ipa5_space.context) * ipa5_space.page;
++	ipa5_space.old_sctlr = ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR);
++	if (ipa5_space.old_sctlr & 1) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		printf("ipa: context %u of apps_smmu is switched on although no stream goes through it: left alone\n", ipa5_space.context);
++		return false;
++	}
++	if (ipa5_space.tables == 0 &&
++	    kmem_alloc(kernel_map, &ipa5_space.tables, 3 * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		return false;
++	}
++	root = (uint64_t *)ipa5_space.tables;
++	ddr = (uint64_t *)(ipa5_space.tables + 4096);
++	soc = (uint64_t *)(ipa5_space.tables + 8192);
++	bzero(root, 3 * 4096);
++	for (unsigned i = 0; i < 512; i++) {
++		ddr[i] = (IPA5_DDR + (uint64_t)i * 0x200000) | IPA5_BLOCK;
++	}
++	soc[(IPA5_IMEM_BLOCK >> 21) & 0x1ff] = IPA5_IMEM_BLOCK | IPA5_BLOCK_DEVICE;
++	root[IPA5_DDR >> 30] = kvtophys((vm_offset_t)ddr) | IPA5_TABLE;
++	for (unsigned g = (unsigned)(IPA5_DDR >> 30) + 1; g < (unsigned)(IPA5_DDR >> 30) + 8; g++) {
++		root[g] = ((uint64_t)g << 30) | IPA5_BLOCK;
++	}
++	root[IPA5_IMEM_BLOCK >> 30] = kvtophys((vm_offset_t)soc) | IPA5_TABLE;
++	FlushPoC_DcacheRegion(ipa5_space.tables, 3 * 4096);
++	ttbr = kvtophys(ipa5_space.tables) | (uint64_t)ipa5_space.context << 48;
++	printf("ipa: the SMMU is about to be written: context %u gets our tables (root %#llx: DDR from %#llx as it is, and the SoC's "
++	    "memory at %#x) and match registers %u and %u send streams %#x and %#x through it\n", ipa5_space.context,
++	    (unsigned long long)(ttbr & 0x0000fffffffff000ull), (unsigned long long)IPA5_DDR, IPA5_IMEM_BLOCK, ipa5_space.match,
++	    ipa5_space.match_uc, IPA5_STREAM_AP, IPA5_STREAM_UC);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, 0);
++	ipa5_smmu_wr(second + IPA5_SMMU_CBA2R(ipa5_space.context), 1);
++	ipa5_smmu_wr(second + IPA5_SMMU_CBAR(ipa5_space.context), IPA5_SMMU_CBAR_STAGE_1);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TCR2, IPA5_SMMU_TCR2);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TCR, IPA5_SMMU_TCR_39_BITS);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR0, (uint32_t)ttbr);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR0 + 4, (uint32_t)(ttbr >> 32));
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR1, 0);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TTBR1 + 4, 0);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_MAIR0, IPA5_SMMU_MAIR0);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_MAIR1, 0);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TLBIASID, ipa5_space.context);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_TLBSYNC, 1);
++	for (unsigned ms = 0; ipa5_smmu_rd(context + IPA5_SMMU_CB_TLBSTATUS) & 1; ms++) {
++		if (ms == 100) {
++			lck_mtx_unlock(&hakios_smmu_lock);
++			printf("ipa: apps_smmu does not finish forgetting old translations\n");
++			return false;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, IPA5_SMMU_SCTLR_ON);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match), ipa5_space.context);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match), sees);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc), ipa5_space.context);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc), sees_uc);
++	if (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match)) != sees ||
++	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match)) & 0x300ff) != ipa5_space.context ||
++	    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc)) != sees_uc ||
++	    (ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc)) & 0x300ff) != ipa5_space.context ||
++	    !(ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR) & 1) || ipa5_smmu_rd(context + IPA5_SMMU_CB_TTBR0) != (uint32_t)ttbr) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		printf("ipa: apps_smmu DID NOT TAKE WHAT WAS WRITTEN: streams %#x and %#x are not both going through context %u "
++		    "(smr %#x s2cr %#x, smr %#x s2cr %#x, sctlr %#x)\n", IPA5_STREAM_AP, IPA5_STREAM_UC, ipa5_space.context,
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match)),
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match)),
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc)),
++		    ipa5_smmu_rd(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc)),
++		    ipa5_smmu_rd(context + IPA5_SMMU_CB_SCTLR));
++		return false;
++	}
++	ipa5_space.on = true;
++	lck_mtx_unlock(&hakios_smmu_lock);
++	printf("ipa: THE IPA'S STREAMS GO THROUGH CONTEXT %u OF THE SMMU, with our tables (match registers %u and %u)\n",
++	    ipa5_space.context, ipa5_space.match, ipa5_space.match_uc);
++	return true;
++}
++
++void
++hakios_ipa_v55_smmu_off(void)
++{
++	vm_offset_t context;
++
++	if (!ipa5_space.on) {
++		return;
++	}
++	context = ipa5_space.base + (ipa5_space.pages + ipa5_space.context) * ipa5_space.page;
++	lck_mtx_lock(&hakios_smmu_lock);
++	{
++		uint32_t fsr = ipa5_smmu_rd(context + IPA5_SMMU_CB_FSR);
++
++		if (fsr & IPA5_SMMU_FSR_ALL) {
++			printf("ipa: the SMMU refused the IPA a request: context %u status %#x address %#llx syndrome %#x\n",
++			    ipa5_space.context, fsr,
++			    (unsigned long long)ipa5_smmu_rd(context + IPA5_SMMU_CB_FAR + 4) << 32 | ipa5_smmu_rd(context + IPA5_SMMU_CB_FAR),
++			    ipa5_smmu_rd(context + IPA5_SMMU_CB_FSYNR0));
++			ipa5_smmu_wr(context + IPA5_SMMU_CB_FSR, IPA5_SMMU_FSR_ALL);
++		}
++	}
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match), ipa5_space.old_smr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match), ipa5_space.old_s2cr);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_SMR(ipa5_space.match_uc), ipa5_space.old_smr_uc);
++	ipa5_smmu_wr(ipa5_space.base + IPA5_SMMU_S2CR(ipa5_space.match_uc), ipa5_space.old_s2cr_uc);
++	ipa5_smmu_wr(context + IPA5_SMMU_CB_SCTLR, ipa5_space.old_sctlr);
++	lck_mtx_unlock(&hakios_smmu_lock);
++	ipa5_space.on = false;
++	printf("ipa: the IPA's streams and context %u of apps_smmu are put back as they were found\n", ipa5_space.context);
++}
++
++bool
++hakios_ipa_data_setup_v55(void)
++{
++	if (!sm8750) {
++		sm8750 = true;
++		ipa_regs_phys = IPA5_REGS_PHYS;
++		gsi_phys = IPA5_GSI_PHYS;
++	}
++	return hakios_ipa_data_setup();
++}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..9a002eb 100644
+index 7688327..1674500 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -20,7 +820,7 @@ index 7688327..9a002eb 100644
   */
  #include <kern/clock.h>
  #include <kern/kalloc.h>
-@@ -30,7 +35,11 @@
+@@ -30,7 +35,12 @@
  #include <mach/mach_types.h>
  #include <mach/vm_param.h>
  #include <pexpert/pexpert.h>
@@ -28,11 +828,12 @@ index 7688327..9a002eb 100644
  #include <sys/systm.h>
 +#include <sys/board/input.h>
 +#include <sys/board/nas.h>
++#include <sys/board/ipa.h>
 +#include <sys/board/qrtr.h>
  #include <vm/memory_types.h>
  #include <vm/vm_kern.h>
  #include <vm/vm_kern_xnu.h>
-@@ -490,6 +499,8 @@ scm_call(const char *what, uint64_t function, uint64_t arguments, uint64_t a0, u
+@@ -490,6 +500,8 @@ scm_call(const char *what, uint64_t function, uint64_t arguments, uint64_t a0, u
  		}
  	}
  #else
@@ -41,7 +842,31 @@ index 7688327..9a002eb 100644
  #endif
  	if (answer != NULL) {
  		*answer = res1;
-@@ -1406,8 +1417,8 @@ glink_process_rx(void)
+@@ -744,8 +756,13 @@ mdt_parse(struct fw_mdt *fw, const char *stem, uint64_t region_base, uint64_t re
+ 		say("%s: no loadable segments\n", name);
+ 		return false;
+ 	}
++	/*
++	 * Where the image is placed: a relocatable image's addresses count from its lowest segment, which
++	 * goes at the region's start (the ipa_fws ELF's segments have paddr 0, 0x8100, 0x8180); a fixed
++	 * image's addresses are those of the region itself.
++	 */
+ 	uint32_t base = reloc ? lowest : (uint32_t)region_base;
+-	fw->base = base;
++	fw->base = (uint32_t)region_base;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t type, paddr, filesz, memsz, flags, rel;
+ 
+@@ -771,7 +788,7 @@ mdt_parse(struct fw_mdt *fw, const char *stem, uint64_t region_base, uint64_t re
+ 		if (rel + memsz > highest) highest = rel + memsz;
+ 	}
+ 	fw->span = (highest + 0xfffu) & ~0xfffu;
+-	if ((uint64_t)base < region_base || (uint64_t)base + fw->span > region_base + region_size) {
++	if (fw->span > region_size) {
+ 		say("%s: segments span %#x from %#x, outside %#llx/%#llx\n", name, fw->span, base,
+ 		    (unsigned long long)region_base, (unsigned long long)region_size);
+ 		return false;
+@@ -1406,8 +1423,8 @@ glink_process_rx(void)
  	for (;;) {
  		uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_HEAD);
  		uint32_t tail = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
@@ -52,7 +877,7 @@ index 7688327..9a002eb 100644
  
  		if (head >= gl.theirs_size || tail >= gl.theirs_size || head == tail) {
  			return;
-@@ -1518,6 +1529,35 @@ glink_process_rx(void)
+@@ -1518,6 +1535,35 @@ glink_process_rx(void)
  					gl.their_intents[place].id = id;
  				}
  			}
@@ -88,7 +913,7 @@ index 7688327..9a002eb 100644
  			break;
  		}
  		case GLINK_DONE:
-@@ -1636,6 +1676,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
+@@ -1636,6 +1682,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
  #define QRTR_US                 1u
  #define QRTR_CONTROL            0xfffffffeu
  #define QRTR_MAX_PACKET         2048u
@@ -96,7 +921,7 @@ index 7688327..9a002eb 100644
  
  enum {
  	QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6,
-@@ -1656,13 +1697,36 @@ static struct {
+@@ -1656,13 +1703,36 @@ static struct {
  	bool there;
  } qrtr_services[QRTR_MAX_SERVICES];
  static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_hello_answered;
@@ -134,7 +959,7 @@ index 7688327..9a002eb 100644
  /* Queue one QRTR datagram of any type for the GLINK sender (keeps order, never re-enters send). */
  static bool
  qrtr_queue(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
-@@ -1706,14 +1770,82 @@ qrtr_flush_tx(void)
+@@ -1706,14 +1776,82 @@ qrtr_flush_tx(void)
  	}
  }
  
@@ -222,7 +1047,7 @@ index 7688327..9a002eb 100644
  }
  
  static void
-@@ -1735,6 +1867,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1735,6 +1873,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		bzero(&hello, sizeof(hello));
  		hello.command = QRTR_HELLO;
  		(void)qrtr_queue(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
@@ -230,7 +1055,7 @@ index 7688327..9a002eb 100644
  		break;
  	}
  	case QRTR_NEW_SERVER: {
-@@ -1746,7 +1879,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1746,7 +1885,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				break;
  			}
  			if (!qrtr_services[i].there && found < 0) {
@@ -239,7 +1064,7 @@ index 7688327..9a002eb 100644
  			}
  		}
  		if (found >= 0) {
-@@ -1758,6 +1891,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1758,6 +1897,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		}
  		say("QRTR: service %u (%#x), version %u instance %u, at node %u port %u\n", control->words[0], control->words[0],
  		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
@@ -247,7 +1072,7 @@ index 7688327..9a002eb 100644
  		break;
  	}
  	case QRTR_DEL_SERVER:
-@@ -1770,17 +1904,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1770,17 +1910,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				say("QRTR: service %u at node %u port %u has gone\n", qrtr_services[i].service, qrtr_services[i].node,
  				    qrtr_services[i].port);
  				qrtr_services[i].there = false;
@@ -281,7 +1106,7 @@ index 7688327..9a002eb 100644
  	default:
  		break;
  	}
-@@ -1816,8 +1961,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1816,8 +1967,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		return;
  	}
  	qrtr_in++;
@@ -292,7 +1117,7 @@ index 7688327..9a002eb 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,128 +1984,1920 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,128 +1990,2385 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -1613,6 +2438,61 @@ index 7688327..9a002eb 100644
 +	}
 +}
 +
++/* ---- the haotian IPA v5.5: clock, SMMU, firmware (PAS 15) and the data path ---------------------- */
++
++/*
++ * The application processor's side of the packets: the IPA (v5.5, GSI v5.0) at 0x3e00000, its
++ * firmware "ipa_fws" (PAS 15) in the reserved memory at 0x9b08000 (0x10000; dt: ipa_fw_region and
++ * memory-regions/firmware-names/pas-ids of qcom,ipa@3e00000). As Linux's driver does: the IPA's
++ * clock is voted on through RPMh (BCM IP0), the SMMU gives the IPA's streams (0x4a0, 0x4a2) a
++ * context of ours that shows memory as it is (ipa.c, hakios_ipa_v55_smmu_on()), the firmware is
++ * loaded from UFS LUN 4 /image (ipa_fws.mdt with b01..b03) into its reserved region and
++ * authenticated, and then this processor's GSI channels/endpoints and the IPA's tables are set
++ * up (hakios_ipa_data_setup_v55()). board/ipa.h's data path is then the one board/cell.c's en1
++ * stands on.
++ */
++#define IPA_FW_MEM_PHYS         0x9b080000ULL
++#define IPA_FW_MEM_SIZE         0x00010000ULL
++#define IPA_PAS_ID              15u
++#define IPA_FW_HDR_SLOT         3u              /* low-4G window + 0x30000: pas_boot()'s header page (slots 0,1 modem, 2 assign) */
++
++static bool ipa_prepared, ipa_fw_ok, ipa_data_ok;
++
++static bool
++ipa_prepare(void)
++{
++	uint32_t off = 0;
++
++	if (PE_parse_boot_argn("modem_sm8750_noipa", &off, sizeof(off)) && off != 0) {
++		say("ipa: left down (modem_sm8750_noipa)\n");
++		return false;
++	}
++	say("ipa: bringing up IPA v5.5: clock, SMMU, firmware (PAS %u at %#llx/%#llx), data path\n", IPA_PAS_ID,
++	    (unsigned long long)IPA_FW_MEM_PHYS, (unsigned long long)IPA_FW_MEM_SIZE);
++	if (!hakios_ipa_v55_clock(true)) {
++		say("ipa: the IPA's clock is not voted (RPMh BCM IP0); no data path\n");
++		return false;
++	}
++	if (!hakios_ipa_v55_smmu_on()) {
++		say("ipa: apps_smmu did not give the IPA's streams a context; no data path\n");
++		return false;
++	}
++	if (!pas_boot("ipa_fws", IPA_PAS_ID, IPA_FW_MEM_PHYS, IPA_FW_MEM_SIZE, IPA_FW_HDR_SLOT)) {
++		say("ipa: the firmware (ipa_fws, PAS %u) is not loaded/authenticated; no data path\n", IPA_PAS_ID);
++		return false;
++	}
++	ipa_fw_ok = true;
++	if (!hakios_ipa_data_setup_v55()) {
++		say("ipa: the data path is not set up\n");
++		return false;
++	}
++	ipa_data_ok = true;
++	ipa_prepared = true;
++	hakios_cell_attach();
++	say("ipa: the IPA v5.5 data path is up; en1 attached\n");
++	return true;
++}
++
 +/* ---- the modem's QMI services: DMS (2), NAS (3), UIM (0x0b) -------------------------------------- */
 +
 +#define QMI_SVC_DMS                     2u
@@ -2045,6 +2925,371 @@ index 7688327..9a002eb 100644
 +	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, request, sizeof(request));
 +}
 +
++/* ---- the data session: DPM 0x2f, WDA 0x1a and WDS 0x01 over QRTR -------------------------------- */
++
++/*
++ * Once the IPA's data path is up, the data session is brought up in the order Android's IPA
++ * driver and ModemManager use for an embedded data port (as board/mpss.c does for SM7325):
++ *   1. DPM Open Port (0x2f, 0x20): hardware data port: embedded endpoint 4, interface 1, and the
++ *      IPA endpoints of this session (the modem receives on our transmit endpoint, sends on our
++ *      receive endpoint: IPA v5.5 endpoints 2 and 23);
++ *   2. WDA Set Data Format (0x1a, 0x20): raw IP (link layer 2) in QMAP both ways (5), downlink at
++ *      most 16 datagrams / 14336 bytes, on the embedded port;
++ *   3. WDS Bind Mux Data Port (0x01, 0xa2): the embedded endpoint and mux 1 (the QMAP mux id
++ *      board/cell.c carries); Set IP Family (0x4d) IPv4; Start Network Interface (0x20) IPv4
++ *      (TLV 0x19, libqmi's QMI_WDS_IP_FAMILY_IPV4 = 4);
++ *   4. WDS Get Current Settings (0x2d; requested settings mask 0x2310: DNS, IPv4 address, gateway,
++ *      MTU) gives the address, gateway, netmask, DNS and MTU to board/cell.c (en1) and
++ *      kern.hakios.cellular_*; packets then go through the IPA.
++ * The start is retried every 6 s while refused (not registered / packet domain not attached).
++ */
++#define QMI_WDS_SVC                     0x01u
++#define QMI_WDA_SVC                     0x1au
++#define QMI_DPM_SVC                     0x2fu
++#define WDS_START_NETWORK_INTERFACE     0x0020u
++#define WDS_BIND_MUX_DATA_PORT          0x00a2u
++#define WDS_SET_IP_FAMILY               0x004du
++#define WDS_GET_CURRENT_SETTINGS        0x002du
++#define WDA_SET_DATA_FORMAT             0x0020u
++#define DPM_OPEN_PORT                   0x0020u
++#define DATA_ENDPOINT_EMBEDDED          4u
++#define DATA_ENDPOINT_INTERFACE         1u
++#define DATA_MUX                        1u
++#define WDS_IP_FAMILY_IPV4              4u      /* libqmi's QmiWdsIpFamily: 4 IPv4, 6 IPv6 */
++
++static struct qrtr_local_port *wds_port, *wda_port, *dpm_port;
++static uint32_t wds_node, wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
++static uint16_t wds_transaction;
++static bool wds_dpm_asked, wds_dpm_done, wds_dpm_open;
++static uint64_t wds_dpm_at;
++static bool wds_wda_asked, wds_wda_done, wds_wda_set;
++static uint64_t wds_wda_at;
++static bool wds_bind_asked, wds_bound;
++static uint64_t wds_bind_at;
++static bool wds_family_asked;
++static bool wds_start_asked, wds_up;
++static uint64_t wds_start_at;
++static uint32_t wds_handle;
++
++static void
++put32le(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++/* One QMI request on a client port: the header (response, transaction, message, TLV length) and TLVs. */
++static bool
++qmi_ask(struct qrtr_local_port *port, uint32_t node, uint32_t port_number, uint16_t message, const void *tlv,
++    uint16_t tlv_len)
++{
++	uint8_t request[128];
++	uint16_t txn = ++wds_transaction;
++
++	if (port == NULL || port_number == 0 || 7u + tlv_len > sizeof(request)) {
++		return false;
++	}
++	if (txn == 0) {
++		txn = wds_transaction = 1;
++	}
++	bzero(request, sizeof(request));
++	request[1] = (uint8_t)txn;
++	request[2] = (uint8_t)(txn >> 8);
++	request[3] = (uint8_t)(message & 0xffu);
++	request[4] = (uint8_t)(message >> 8);
++	request[5] = (uint8_t)tlv_len;
++	request[6] = (uint8_t)(tlv_len >> 8);
++	if (tlv_len != 0) {
++		memcpy(request + 7, tlv, tlv_len);
++	}
++	return port_send(port, node, port_number, request, 7u + tlv_len) == 0;
++}
++
++/* The result and error of a QMI response (TLV 2), or ~0 when absent. */
++static void
++qmi_result(const uint8_t *m, size_t length, uint32_t *result, uint32_t *error)
++{
++	uint16_t size = 0;
++	const uint8_t *v;
++
++	*result = *error = ~0u;
++	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
++		*result = (uint32_t)(v[0] | v[1] << 8);
++		*error = (uint32_t)(v[2] | v[3] << 8);
++	}
++}
++
++static void
++dpm_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint32_t result, error;
++
++	if (length < 7 || m[0] != 2 || (uint16_t)(m[3] | m[4] << 8) != DPM_OPEN_PORT) {
++		return;
++	}
++	qmi_result(m, length, &result, &error);
++	wds_dpm_done = true;
++	wds_dpm_open = result == 0;
++	say("wds: dpm: the embedded data port (endpoint %u, interface %u) %s: result %u error %u\n", DATA_ENDPOINT_EMBEDDED,
++	    DATA_ENDPOINT_INTERFACE, wds_dpm_open ? "IS OPEN" : "IS NOT OPENED", result, error);
++}
++
++static void
++dpm_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_DPM_SVC) {
++		return;
++	}
++	if (arrived) {
++		dpm_node = node;
++		dpm_port_number = port;
++		say("QMI DPM is at node %u port %u\n", node, port);
++	} else if (node == dpm_node && port == dpm_port_number) {
++		dpm_node = dpm_port_number = 0;
++	}
++}
++
++static bool
++wds_dpm_send(void)
++{
++	uint32_t to_modem = 2, from_modem = 16;
++	uint8_t tlv[3 + 17];
++	unsigned at = 0;
++
++	hakios_ipa_modem_endpoints(&to_modem, &from_modem);
++	tlv[at++] = 0x11;                               /* hardware data ports: one */
++	tlv[at++] = 17;
++	tlv[at++] = 0;
++	tlv[at++] = 1;
++	put32le(tlv + at, DATA_ENDPOINT_EMBEDDED); at += 4;
++	put32le(tlv + at, DATA_ENDPOINT_INTERFACE); at += 4;
++	put32le(tlv + at, to_modem); at += 4;
++	put32le(tlv + at, from_modem); at += 4;
++	say("wds: about to open the embedded data port (endpoint %u, interface %u; the modem receives on IPA endpoint %u, "
++	    "sends on %u)\n", DATA_ENDPOINT_EMBEDDED, DATA_ENDPOINT_INTERFACE, to_modem, from_modem);
++	return qmi_ask(dpm_port, dpm_node, dpm_port_number, DPM_OPEN_PORT, tlv, (uint16_t)at);
++}
++
++static void
++wda_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t size = 0;
++	uint32_t result, error, link = ~0u, ul = ~0u, dl = ~0u;
++
++	if (length < 7 || m[0] != 2 || (uint16_t)(m[3] | m[4] << 8) != WDA_SET_DATA_FORMAT) {
++		return;
++	}
++	qmi_result(m, length, &result, &error);
++	if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
++		link = le32_at(v);
++	}
++	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 4) {
++		ul = le32_at(v);
++	}
++	if ((v = qmi_tlv(m, length, 0x13, &size)) != NULL && size >= 4) {
++		dl = le32_at(v);
++	}
++	wds_wda_done = true;
++	wds_wda_set = result == 0;
++	say("wds: wda: the data format %s: result %u error %u; link layer %u (2: raw IP), aggregation up %u down %u "
++	    "(5: QMAP)\n", wds_wda_set ? "IS SET" : "IS REFUSED", result, error, link, ul, dl);
++}
++
++static void
++wda_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_WDA_SVC) {
++		return;
++	}
++	if (arrived) {
++		wda_node = node;
++		wda_port_number = port;
++		say("QMI WDA is at node %u port %u\n", node, port);
++	} else if (node == wda_node && port == wda_port_number) {
++		wda_node = wda_port_number = 0;
++	}
++}
++
++static bool
++wds_wda_send(void)
++{
++	static const uint8_t tlv[] = {
++		0x11, 4, 0, 2, 0, 0, 0,                     /* link layer: raw IP */
++		0x12, 4, 0, 5, 0, 0, 0,                     /* uplink aggregation: QMAP */
++		0x13, 4, 0, 5, 0, 0, 0,                     /* downlink aggregation: QMAP */
++		0x15, 4, 0, 16, 0, 0, 0,                    /* downlink max datagrams: 16 */
++		0x16, 4, 0, 0x00, 0x38, 0, 0,               /* downlink max size: 14336 bytes */
++		0x17, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0,
++	};
++
++	say("wds: about to set the embedded port's data format: raw IP in QMAP, no checksum offload\n");
++	return qmi_ask(wda_port, wda_node, wda_port_number, WDA_SET_DATA_FORMAT, tlv, sizeof(tlv));
++}
++
++static void
++wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t message, size = 0;
++	uint32_t result, error;
++
++	if (length < 7 || m[0] != 2) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	qmi_result(m, length, &result, &error);
++	if (message == WDS_BIND_MUX_DATA_PORT) {
++		wds_bind_asked = false;
++		wds_bound = result == 0;
++		wds_bind_at = now_us();
++		say("wds: the client %s to mux %u of the embedded port (result %u error %u)\n",
++		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error);
++	} else if (message == WDS_SET_IP_FAMILY) {
++		say("wds: the IP family (IPv4) %s (result %u error %u)\n", result == 0 ? "is set" : "is not set", result, error);
++	} else if (message == WDS_START_NETWORK_INTERFACE) {
++		uint32_t reason = ~0u;
++
++		wds_start_asked = false;
++		wds_start_at = now_us();
++		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
++			reason = (uint32_t)(v[0] | v[1] << 8);
++		}
++		if (result == 0) {
++			if ((v = qmi_tlv(m, length, 1, &size)) != NULL && size >= 4) {
++				wds_handle = le32_at(v);
++			}
++			say("wds: THE DATA SESSION IS STARTED (handle %#x, call end reason %u); its settings asked for\n", wds_handle,
++			    reason);
++			{
++				/* Get Current Settings: requested settings 0x2310: DNS, IPv4 address, gateway, MTU */
++				uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
++
++				if (!qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask))) {
++					say("wds: the session's settings cannot be asked for\n");
++				}
++			}
++		} else {
++			say("wds: the data session is refused for now: result %u, error %u, call end reason %u (will retry)\n",
++			    result, error, reason);
++		}
++	} else if (message == WDS_GET_CURRENT_SETTINGS) {
++		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
++
++		if ((v = qmi_tlv(m, length, 0x1e, &size)) != NULL && size >= 4) ip = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x20, &size)) != NULL && size >= 4) gw = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x21, &size)) != NULL && size >= 4) mask = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x15, &size)) != NULL && size >= 4) dns1 = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x16, &size)) != NULL && size >= 4) dns2 = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x29, &size)) != NULL && size >= 4) mtu = le32_at(v);
++		say("wds: THE DATA SESSION'S SETTINGS: address %u.%u.%u.%u, gateway %u.%u.%u.%u, netmask %u.%u.%u.%u, "
++		    "DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u (result %u error %u)\n", ip >> 24, (ip >> 16) & 0xff,
++		    (ip >> 8) & 0xff, ip & 0xff, gw >> 24, (gw >> 16) & 0xff, (gw >> 8) & 0xff, gw & 0xff, mask >> 24,
++		    (mask >> 16) & 0xff, (mask >> 8) & 0xff, mask & 0xff, dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff,
++		    dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff, mtu, result, error);
++		if (ip != 0) {
++			wds_up = true;
++			hakios_cellular_publish_data(true, ip, gw, dns1, dns2, mtu);
++			hakios_cell_session(true, ip, mask, gw, dns1, dns2, mtu);
++		}
++	}
++}
++
++static void
++wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_WDS_SVC) {
++		return;
++	}
++	if (arrived) {
++		wds_node = node;
++		wds_port_number = port;
++		say("QMI WDS is at node %u port %u\n", node, port);
++	} else if (node == wds_node && port == wds_port_number) {
++		wds_node = wds_port_number = 0;
++		wds_up = false;
++		say("QMI WDS has gone\n");
++	}
++}
++
++/* The chain's next step, on every pass of the service loop: idempotent, waiting for each answer. */
++static void
++wds_advance(void)
++{
++	uint64_t now = now_us();
++	static const uint8_t bind_tlv[] = {
++		0x10, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0,
++		0x11, 1, 0, DATA_MUX,
++	};
++	static const uint8_t family_tlv[] = { 0x01, 1, 0, WDS_IP_FAMILY_IPV4 };
++	static const uint8_t start_tlv[] = { 0x19, 1, 0, WDS_IP_FAMILY_IPV4 };
++
++	if (!ipa_data_ok || !hakios_ipa_data_ready()) {
++		return;
++	}
++	/* 1. the embedded port is opened first */
++	if (dpm_port_number != 0 && !wds_dpm_done && (!wds_dpm_asked || now - wds_dpm_at >= 20000000ULL)) {
++		wds_dpm_at = now;
++		wds_dpm_asked = wds_dpm_send();
++	}
++	if (wds_dpm_asked && !wds_dpm_done && now - wds_dpm_at < 20000000ULL) {
++		return;
++	}
++	/* 2. then its data format */
++	if (wda_port_number != 0 && !wds_wda_done && (!wds_wda_asked || now - wds_wda_at >= 20000000ULL)) {
++		wds_wda_at = now;
++		wds_wda_asked = wds_wda_send();
++	}
++	if (wds_wda_asked && !wds_wda_done && now - wds_wda_at < 20000000ULL) {
++		return;
++	}
++	if (wda_port_number != 0 && wds_wda_done && !wds_wda_set) {
++		if (now - wds_wda_at < 20000000ULL) {
++			return;
++		}
++		wds_wda_done = false;                   /* refused: asked again */
++		return;
++	}
++	/* 3. the WDS client: bound to mux 1 of the embedded port, then IPv4 */
++	if (wds_port_number == 0) {
++		return;
++	}
++	if (!wds_bound) {
++		if (!wds_bind_asked && (wds_bind_at == 0 || now - wds_bind_at >= 3000000ULL)) {
++			wds_bind_at = now;
++			wds_bind_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_BIND_MUX_DATA_PORT, bind_tlv,
++			    sizeof(bind_tlv));
++			if (wds_bind_asked) {
++				say("wds: asked to bind the client to mux %u of the embedded port\n", DATA_MUX);
++			}
++		}
++		return;
++	}
++	if (!wds_family_asked) {
++		wds_family_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_SET_IP_FAMILY, family_tlv, sizeof(family_tlv));
++		return;
++	}
++	/* 4. the session: once the modem is registered, and again every 6 s while refused */
++	if (!nas_client.state.registered || wds_up || wds_start_asked) {
++		return;
++	}
++	if (wds_start_at != 0 && now - wds_start_at < 6000000ULL) {
++		return;
++	}
++	wds_start_at = now;
++	wds_start_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_START_NETWORK_INTERFACE, start_tlv,
++	    sizeof(start_tlv));
++	if (wds_start_asked) {
++		say("wds: asked to start the data session (IPv4)\n");
++	}
++}
++
 +static bool
 +qmi_prepare(void)
 +{
@@ -2073,9 +3318,30 @@ index 7688327..9a002eb 100644
 +			say("QMI NAS report client could not be opened (no port)\n");
 +		}
 +	}
-+	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s\n", dms_port != NULL ? "yes" : "no",
-+	    uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no", nas_opened ? "yes" : "no");
-+	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened;
++	if (wds_port == NULL) {
++		wds_port = port_open(wds_receive, wds_server, NULL);
++		if (wds_port != NULL) {
++			(void)port_lookup(wds_port, QMI_WDS_SVC, 0, 0);
++		}
++	}
++	if (wda_port == NULL) {
++		wda_port = port_open(wda_receive, wda_server, NULL);
++		if (wda_port != NULL) {
++			(void)port_lookup(wda_port, QMI_WDA_SVC, 0, 0);
++		}
++	}
++	if (dpm_port == NULL) {
++		dpm_port = port_open(dpm_receive, dpm_server, NULL);
++		if (dpm_port != NULL) {
++			(void)port_lookup(dpm_port, QMI_DPM_SVC, 0, 0);
++		}
++	}
++	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s\n",
++	    dms_port != NULL ? "yes" : "no", uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no",
++	    nas_opened ? "yes" : "no", wds_port != NULL ? "yes" : "no", wda_port != NULL ? "yes" : "no",
++	    dpm_port != NULL ? "yes" : "no");
++	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened && wds_port != NULL &&
++	    wda_port != NULL && dpm_port != NULL;
 +}
 +
 +/* Each pass of the service loop: the questions that are due and the answers' consequences. */
@@ -2136,6 +3402,7 @@ index 7688327..9a002eb 100644
 +			    nas_client.state.operator_name, nas_client.state.mcc, nas_client.state.mnc);
 +		}
 +	}
++	wds_advance();
 +}
 +
 +static void
@@ -2157,7 +3424,30 @@ index 7688327..9a002eb 100644
 +		port_close(nas_ctl_port);
 +		nas_ctl_port = NULL;
 +	}
++	if (wds_port != NULL) {
++		port_close(wds_port);
++		wds_port = NULL;
++	}
++	if (wda_port != NULL) {
++		port_close(wda_port);
++		wda_port = NULL;
++	}
++	if (dpm_port != NULL) {
++		port_close(dpm_port);
++		dpm_port = NULL;
++	}
 +	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
++	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
++	if (wds_up) {
++		wds_up = false;
++		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
++		hakios_cellular_publish_data(false, 0, 0, 0, 0, 0);
++	}
++	wds_dpm_asked = wds_dpm_done = wds_dpm_open = false;
++	wds_wda_asked = wds_wda_done = wds_wda_set = false;
++	wds_bind_asked = wds_bound = wds_family_asked = false;
++	wds_start_asked = false;
++	wds_start_at = 0;
 +	{
 +		struct hakios_nas_state zero;
 +
@@ -2205,7 +3495,7 @@ index 7688327..9a002eb 100644
 +modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
-+	bool rmtfs_ok = false, qmi_ok = false, tftp_ok = false, normtfs = false;
++	bool rmtfs_ok = false, qmi_ok = false, tftp_ok = false, ipa_ok = false, normtfs = false;
 +	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
 +	bool nodsm = false;
 +	const char *failed = NULL;
@@ -2300,15 +3590,16 @@ index 7688327..9a002eb 100644
  	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
  	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
  		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
-@@ -2059,15 +3997,24 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -2059,15 +4468,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
 -	say("step 9: listening to QRTR for %u s\n", listen_seconds);
-+	say("step 9: RMTFS (the modem's file systems) and the QMI clients\n");
++	say("step 9: RMTFS (the modem's file systems), the IPA's data path and the QMI clients\n");
 +	if (!normtfs) {
 +		rmtfs_ok = rmtfs_prepare();
 +	}
++	ipa_ok = ipa_prepare();
 +	qmi_ok = qmi_prepare();
 +	tftp_ok = tftp_prepare();
 +	if (stop_after(9)) {
@@ -2329,19 +3620,23 @@ index 7688327..9a002eb 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +4024,17 @@ summary:
+@@ -2077,10 +4496,21 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
 -		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u%s%s\n",
-+		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d tftp=%d qmi=%d "
-+		    "dms_online=%d sim=%u nas=%s registered=%d bars=%u%s%s\n",
++		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d tftp=%d ipa=%d "
++		    "qmi=%d dms_online=%d sim=%u nas=%s registered=%d bars=%u data=%d%s%s\n",
  		    failed == NULL ? "BRING-UP OK" : "BRING-UP STOPPED", step, dsm_ok ? 1 : 0, aoss_ok ? 1 : 0, rails_ok ? 1 : 0,
  		    dtb_ok ? 1 : 0, fw_ok ? 1 : 0, smp2p_state, gl.agreed ? 1 : 0, gl.open ? 1 : 0, qrtr_peer, qrtr_hellos,
 -		    services, qrtr_lookups, qrtr_in, qrtr_out, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
-+		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, tftp_ok ? 1 : 0, qmi_ok ? 1 : 0,
-+		    dms_online ? 1 : 0, sim_state, nas_client.connected ? "there" : "none", nas_client.state.registered ? 1 : 0,
-+		    nas_client.state.bars, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
++		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, tftp_ok ? 1 : 0, ipa_ok ? 1 : 0,
++		    qmi_ok ? 1 : 0, dms_online ? 1 : 0, sim_state, nas_client.connected ? "there" : "none",
++		    nas_client.state.registered ? 1 : 0, nas_client.state.bars, wds_up ? 1 : 0, failed != NULL ? " -- " : "",
++		    failed != NULL ? failed : "");
++		say("modem8750: wds: bound=%d up=%d handle=%#x; dpm asked=%d done=%d open=%d; wda asked=%d done=%d set=%d\n",
++		    wds_bound ? 1 : 0, wds_up ? 1 : 0, wds_handle, wds_dpm_asked ? 1 : 0, wds_dpm_done ? 1 : 0,
++		    wds_dpm_open ? 1 : 0, wds_wda_asked ? 1 : 0, wds_wda_done ? 1 : 0, wds_wda_set ? 1 : 0);
 +		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; tftp: %u requests "
 +		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
 +		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
@@ -2349,7 +3644,7 @@ index 7688327..9a002eb 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +4049,19 @@ summary:
+@@ -2095,14 +4525,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -2373,18 +3668,30 @@ index 7688327..9a002eb 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +4096,9 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +4572,21 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
 +	qmi_stop();
 +	rmtfs_stop();
 +	tftp_stop();
++	if (ipa_prepared) {
++		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
++		hakios_ipa_data_stop(true);
++		hakios_ipa_v55_smmu_off();
++		if (ipa_fw_ok) {
++			(void)pas_shutdown(IPA_PAS_ID, "ipa_fws");
++			ipa_fw_ok = false;
++		}
++		ipa_data_ok = false;
++		ipa_prepared = false;
++		(void)hakios_ipa_v55_clock(false);
++	}
  	if (modem_fw_authed) {
  		(void)pas_shutdown(PAS_MODEM, "modem");
  		modem_fw_authed = false;
 diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
-index 715cb01..f18edd2 100644
+index 715cb01..9486ecd 100644
 --- a/drivers/board/mpss.c
 +++ b/drivers/board/mpss.c
 @@ -5476,6 +5476,7 @@ static char cellular_operator[40];               /* "MCC MNC name" of the servin
@@ -2395,7 +3702,7 @@ index 715cb01..f18edd2 100644
  
  SYSCTL_DECL(_kern_hakios);
  SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
-@@ -5493,6 +5494,25 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -5493,6 +5494,53 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
  SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
  SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
      "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
@@ -2417,6 +3724,34 @@ index 715cb01..f18edd2 100644
 +hakios_cellular_publish_sim(int state)
 +{
 +	cellular_sim = state;
++}
++
++void
++hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)
++{
++	cellular_data = up ? 1 : 0;
++	cellular_mtu = up ? (int)mtu : 0;
++	if (up) {
++		snprintf(cellular_ip, sizeof(cellular_ip), "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff);
++		snprintf(cellular_gateway, sizeof(cellular_gateway), "%u.%u.%u.%u", gateway >> 24, (gateway >> 16) & 0xff,
++		    (gateway >> 8) & 0xff, gateway & 0xff);
++		cellular_dns[0] = 0;
++		if (dns1 != 0) {
++			snprintf(cellular_dns, sizeof(cellular_dns), "%u.%u.%u.%u", dns1 >> 24, (dns1 >> 16) & 0xff,
++			    (dns1 >> 8) & 0xff, dns1 & 0xff);
++		}
++		if (dns2 != 0) {
++			char d2[16];
++
++			snprintf(d2, sizeof(d2), "%u.%u.%u.%u", dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff);
++			if (dns1 != 0) {
++				strlcat(cellular_dns, " ", sizeof(cellular_dns));
++			}
++			strlcat(cellular_dns, d2, sizeof(cellular_dns));
++		}
++	} else {
++		cellular_ip[0] = cellular_gateway[0] = cellular_dns[0] = 0;
++	}
 +}
  
  static const char *
@@ -2857,11 +4192,28 @@ index 73af7c7..9908a16 100644
  				    !sink(ctx, done, buf, chunk)) {
  					stream_ok = false;
  					break;
+diff --git a/include/board/ipa.h b/include/board/ipa.h
+index d637e17..f9f9195 100644
+--- a/include/board/ipa.h
++++ b/include/board/ipa.h
+@@ -27,7 +27,12 @@
+  * path (the log says why); everything else goes on without it.
+  */
+ bool hakios_ipa_data_setup(void);
++bool hakios_ipa_data_setup_v55(void);   /* the haotian phone's IPA v5.5 (GSI v5.0) rather than SM7325's IPA 4.11 */
+ bool hakios_ipa_data_ready(void);
++/* IPA v5.5 bring-up before hakios_ipa_data_setup_v55(): the clock (RPMh BCM IP0) and the SMMU context */
++bool hakios_ipa_v55_clock(bool on);
++bool hakios_ipa_v55_smmu_on(void);
++void hakios_ipa_v55_smmu_off(void);
+ /*
+  * The data path no more (the modem driver's, before it votes the IPA's clock off): nothing is sent or polled after this,
+  * so that nobody reads the GSI's registers with its clock off. leaving: on the way out, no lock taken.
 diff --git a/include/board/nas.h b/include/board/nas.h
-index f846003..961e39c 100644
+index f846003..51f1364 100644
 --- a/include/board/nas.h
 +++ b/include/board/nas.h
-@@ -42,4 +42,9 @@ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios
+@@ -42,4 +42,11 @@ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios
  int hakios_nas_client_poll(struct hakios_nas_client *client);
  void hakios_nas_client_close(struct hakios_nas_client *client);
  
@@ -2869,10 +4221,12 @@ index f846003..961e39c 100644
 + * board/mpss.c; both the SM7325 bring-up and the SM8750 driver write through these). */
 +void hakios_cellular_publish(bool up, const struct hakios_nas_state *state);
 +void hakios_cellular_publish_sim(int state);
++/* The data session (QMI WDS): its IPv4 address, gateway, DNS servers and MTU, or down. */
++void hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..f698dfd 100644
+index b84cd2b..345c600 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -2916,7 +4270,7 @@ index b84cd2b..f698dfd 100644
  }
  void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
  uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
-@@ -65,12 +85,73 @@ bool hakios_ufs_sm8750_ready(void) { return false; }
+@@ -65,12 +85,105 @@ bool hakios_ufs_sm8750_ready(void) { return false; }
  bool hakios_ufs_modem_fw_stream(const char *n, uint64_t *s, uint64_t c,
      bool (*sink)(void *, uint64_t, const uint8_t *, uint32_t), void *ctx)
  { (void)n; (void)s; (void)c; (void)sink; (void)ctx; return false; }
@@ -2989,10 +4343,42 @@ index b84cd2b..f698dfd 100644
 +	published_sim = state;
 +}
 +
++/* phase 3: the IPA data path and board/cell.c's en1, as stubs the WDS scenario can inspect */
++static bool stub_ipa_ready;
++static uint32_t stub_ipa_to_modem = 2, stub_ipa_from_modem = 23;
++static bool stub_cell_attached, stub_cell_up;
++static uint32_t stub_cell_ip, stub_cell_mask, stub_cell_gw, stub_cell_dns1, stub_cell_dns2, stub_cell_mtu;
++static bool stub_data_up;
++static uint32_t stub_data_ip, stub_data_gw, stub_data_dns1, stub_data_dns2, stub_data_mtu;
++
++bool hakios_ipa_v55_clock(bool on) { (void)on; return true; }
++bool hakios_ipa_v55_smmu_on(void) { return true; }
++void hakios_ipa_v55_smmu_off(void) {}
++bool hakios_ipa_data_setup_v55(void) { return true; }
++bool hakios_ipa_data_ready(void) { return stub_ipa_ready; }
++void hakios_ipa_data_stop(bool leaving) { (void)leaving; stub_ipa_ready = false; }
++bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length)
++{ (void)mux; (void)packet; (void)length; return false; }
++unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length)) { (void)receive; return 0; }
++void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "stub"); }
++void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
++{ *to_modem = stub_ipa_to_modem; *from_modem = stub_ipa_from_modem; }
++void hakios_cell_attach(void) { stub_cell_attached = true; }
++void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)
++{
++	stub_cell_up = up; stub_cell_ip = address; stub_cell_mask = mask; stub_cell_gw = gateway;
++	stub_cell_dns1 = dns1; stub_cell_dns2 = dns2; stub_cell_mtu = mtu;
++}
++void hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)
++{
++	stub_data_up = up; stub_data_ip = ip; stub_data_gw = gateway; stub_data_dns1 = dns1; stub_data_dns2 = dns2;
++	stub_data_mtu = mtu;
++}
++
  #pragma GCC diagnostic ignored "-Wformat"
  #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
  #pragma GCC diagnostic ignored "-Wsign-compare"
-@@ -236,7 +317,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
+@@ -236,7 +349,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
  }
  
  static void
@@ -3001,7 +4387,7 @@ index b84cd2b..f698dfd 100644
  {
  	uint32_t words[2] = { n, 0 };
  	uint8_t more[128];
-@@ -311,7 +392,7 @@ glink_qrtr_scenario(void)
+@@ -311,7 +424,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -3010,7 +4396,7 @@ index b84cd2b..f698dfd 100644
  	qrtr_flush_tx();
  	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
  		if (cmd == GLINK_DONE_REUSE) done_found++;
-@@ -344,7 +425,7 @@ glink_qrtr_scenario(void)
+@@ -344,7 +457,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -3019,7 +4405,7 @@ index b84cd2b..f698dfd 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +433,770 @@ glink_qrtr_scenario(void)
+@@ -352,12 +465,992 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -3778,6 +5164,227 @@ index b84cd2b..f698dfd 100644
 +	}
 +}
 +
++/* ---- phase 3: the data session chain (DPM -> WDA -> WDS -> en1 / cellular_data) -------------------- */
++
++/* a TLV appended to a plain TLV buffer (qmi_append() keeps a QMI header's length at m[5..6]) */
++static uint32_t
++tlv_add(uint8_t *m, uint32_t at, uint8_t type, const void *value, uint16_t len)
++{
++	m[at++] = type;
++	m[at++] = (uint8_t)len;
++	m[at++] = (uint8_t)(len >> 8);
++	if (len != 0) {
++		memcpy(m + at, value, len);
++	}
++	return at + len;
++}
++
++static int
++tx_find(uint32_t to_port, uint16_t msg, uint8_t *out, uint32_t cap)
++{
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl;
++
++		if (h->type != QRTR_DATA || h->to_port != to_port) {
++			continue;
++		}
++		pl = queued_payload(i);
++		if ((uint16_t)(pl[3] | pl[4] << 8) != msg) {
++			continue;
++		}
++		if (out != NULL && cap > 0) {
++			uint32_t n = h->size < cap ? h->size : cap;
++
++			memcpy(out, pl, n);
++			return (int)n;
++		}
++		return 1;
++	}
++	return 0;
++}
++
++static void
++wds_reply(uint8_t *packet, uint32_t from_port, uint32_t our_port, uint16_t msg, uint16_t result, uint16_t error,
++    const uint8_t *tlvs, uint16_t tlv_len, uint16_t txn)
++{
++	uint8_t m[160];
++	uint32_t at = qmi_result_begin(m, 2, txn, msg, result, error);
++
++	if (tlv_len != 0) {
++		memcpy(m + at, tlvs, tlv_len);
++	}
++	at += tlv_len;
++	m[5] = (uint8_t)((at - 7) & 0xff);
++	m[6] = (uint8_t)((at - 7) >> 8);
++	to_our_port(packet, from_port, our_port, m, at);
++}
++
++static void
++wds_scenario(void)
++{
++	uint8_t packet[512], v[96], t[64];
++	uint32_t at;
++	int got;
++
++	stub_ipa_ready = true;
++	stub_ipa_to_modem = 2;
++	stub_ipa_from_modem = 23;
++	stub_cell_attached = stub_cell_up = false;
++	stub_cell_ip = stub_cell_mask = stub_cell_gw = 0;
++	stub_cell_dns1 = stub_cell_dns2 = stub_cell_mtu = 0;
++	stub_data_up = false;
++	stub_data_ip = stub_data_gw = stub_data_dns1 = stub_data_dns2 = stub_data_mtu = 0;
++	shared_memory();
++	gl.openings = 1;
++	CHECK(qmi_prepare(), "qmi_prepare opens DMS/UIM/NAS and WDS/WDA/DPM");
++	CHECK(wds_port != NULL && wda_port != NULL && dpm_port != NULL, "three data ports");
++
++	/* the modem announces WDS 1 at 0x70, WDA 0x1a at 0x78 and DPM 0x2f at 0x80 */
++	new_server_to(packet, 1, 1, 0, 0x70);
++	new_server_to(packet, 0x1a, 1, 0, 0x78);
++	new_server_to(packet, 0x2f, 1, 0, 0x80);
++	CHECK(wds_port_number == 0x70 && wda_port_number == 0x78 && dpm_port_number == 0x80, "data services recorded");
++
++	/* no data question before the IPA data path is up */
++	ipa_data_ok = false;
++	tx_clear();
++	qmi_tick();
++	CHECK(tx_find(0x80, DPM_OPEN_PORT, NULL, 0) == 0 && tx_find(0x78, WDA_SET_DATA_FORMAT, NULL, 0) == 0 &&
++	    tx_find(0x70, WDS_BIND_MUX_DATA_PORT, NULL, 0) == 0, "nothing asked while the data path is down");
++
++	/* the IPA is up: DPM Open Port, the embedded port with IPA v5.5's endpoints 2 and 23 */
++	ipa_data_ok = true;
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x80, DPM_OPEN_PORT, v, sizeof(v));
++	CHECK(got > 0 && wds_dpm_asked, "DPM Open Port asked (%d)", got);
++	if (got >= 7 + 3 + 17) {
++		CHECK(v[7] == 0x11 && v[8] == 17 && v[9] == 0 && v[10] == 1, "TLV 0x11: one hardware data port");
++		CHECK(v[11] == DATA_ENDPOINT_EMBEDDED && v[15] == DATA_ENDPOINT_INTERFACE, "embedded endpoint 4, interface 1");
++		CHECK(v[19] == 2 && v[23] == 23, "RX endpoint 2 (ours that sends), TX endpoint 23 (%u, %u)", v[19], v[23]);
++	}
++	CHECK(!wds_dpm_done, "not done before the answer");
++	wds_reply(packet, 0x80, dpm_port->number, DPM_OPEN_PORT, 0, 0, NULL, 0, 1);
++	CHECK(wds_dpm_done && wds_dpm_open, "DPM port open");
++
++	/* next: WDA Set Data Format, raw IP in QMAP on the embedded port */
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x78, WDA_SET_DATA_FORMAT, v, sizeof(v));
++	CHECK(got > 0 && wds_wda_asked, "WDA Set Data Format asked (%d)", got);
++	if (got >= 7 + 53) {
++		CHECK(v[7] == 0x11 && v[10] == 2, "link layer 2: raw IP (%u)", v[10]);
++		CHECK(v[17] == 5 && v[24] == 5, "QMAP aggregation up/down (%u/%u)", v[17], v[24]);
++		CHECK(v[42] == 0x17 && v[45] == DATA_ENDPOINT_EMBEDDED && v[49] == DATA_ENDPOINT_INTERFACE,
++		    "endpoint info embedded/interface 1");
++	}
++	{
++		static const uint8_t fmt[] = {
++			0x11, 4, 0, 2, 0, 0, 0, 0x12, 4, 0, 5, 0, 0, 0, 0x13, 4, 0, 5, 0, 0, 0,
++		};
++
++		wds_reply(packet, 0x78, wda_port->number, WDA_SET_DATA_FORMAT, 0, 0, fmt, sizeof(fmt), 1);
++	}
++	CHECK(wds_wda_done && wds_wda_set, "WDA format set");
++
++	/* next: WDS Bind Mux Data Port (mux 1 of the embedded port) */
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x70, WDS_BIND_MUX_DATA_PORT, v, sizeof(v));
++	CHECK(got > 0 && wds_bind_asked, "WDS Bind Mux Data Port asked (%d)", got);
++	if (got >= 7 + 18) {
++		CHECK(v[7] == 0x10 && v[8] == 8 && v[10] == DATA_ENDPOINT_EMBEDDED && v[14] == DATA_ENDPOINT_INTERFACE,
++		    "endpoint info 4/1");
++		CHECK(v[18] == 0x11 && v[19] == 1 && v[21] == DATA_MUX, "mux 1");
++	}
++	wds_reply(packet, 0x70, wds_port->number, WDS_BIND_MUX_DATA_PORT, 0, 0, NULL, 0, 1);
++	CHECK(wds_bound && !wds_bind_asked, "bound to mux 1");
++
++	/* then Set IP Family (IPv4 = 4) */
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x70, WDS_SET_IP_FAMILY, v, sizeof(v));
++	CHECK(got > 0 && wds_family_asked, "WDS Set IP Family asked (%d)", got);
++	if (got >= 7 + 4) {
++		CHECK(v[7] == 0x01 && v[8] == 1 && v[10] == WDS_IP_FAMILY_IPV4, "IPv4 (%u)", v[10]);
++	}
++	wds_reply(packet, 0x70, wds_port->number, WDS_SET_IP_FAMILY, 0, 0, NULL, 0, 1);
++
++	/* not registered yet: no Start Network Interface */
++	tx_clear();
++	qmi_tick();
++	CHECK(tx_find(0x70, WDS_START_NETWORK_INTERFACE, NULL, 0) == 0 && !wds_start_asked, "no session before registration");
++
++	/* registered: Start Network Interface (IPv4, TLV 0x19), refused once (error 70), then retried */
++	nas_client.state.registered = true;
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x70, WDS_START_NETWORK_INTERFACE, v, sizeof(v));
++	CHECK(got > 0 && wds_start_asked, "Start Network Interface asked (%d)", got);
++	if (got >= 7 + 4) {
++		CHECK(v[7] == 0x19 && v[8] == 1 && v[10] == WDS_IP_FAMILY_IPV4, "IP family IPv4 (%u)", v[10]);
++	}
++	{
++		static const uint8_t refuse[] = { 0x10, 2, 0, 70, 0 };
++
++		wds_reply(packet, 0x70, wds_port->number, WDS_START_NETWORK_INTERFACE, 1, 70, refuse, sizeof(refuse), 1);
++	}
++	CHECK(!wds_start_asked && !wds_up, "refused: not started");
++	tx_clear();
++	wds_start_at = 0;                               /* (the 6 s retry delay, elapsed) */
++	qmi_tick();
++	CHECK(tx_find(0x70, WDS_START_NETWORK_INTERFACE, NULL, 0) > 0, "refused session asked again");
++
++	/* accepted: handle in TLV 1, call end reason in TLV 0x10; Get Current Settings asked at once */
++	{
++		static const uint8_t ok[] = { 0x01, 4, 0, 0x34, 0x12, 0, 0, 0x10, 2, 0, 0, 0 };
++
++		tx_clear();
++		wds_reply(packet, 0x70, wds_port->number, WDS_START_NETWORK_INTERFACE, 0, 0, ok, sizeof(ok), 1);
++	}
++	CHECK(wds_handle == 0x1234 && !wds_start_asked && !wds_up, "session started, handle %#x", wds_handle);
++	got = tx_find(0x70, WDS_GET_CURRENT_SETTINGS, v, sizeof(v));
++	CHECK(got > 0, "Get Current Settings asked (%d)", got);
++	if (got >= 7 + 7) {
++		CHECK(v[7] == 0x10 && v[10] == 0x10 && v[11] == 0x23, "requested settings 0x2310 (%02x %02x)", v[10], v[11]);
++	}
++
++	/* the settings: 10.0.0.5 / 255.255.255.0, gateway 10.0.0.1, DNS 8.8.8.8, 1.1.1.1, MTU 1500 */
++	{
++		static const uint8_t ip[] = { 0x05, 0x00, 0x00, 0x0a };
++		static const uint8_t gw[] = { 0x01, 0x00, 0x00, 0x0a };
++		static const uint8_t mask[] = { 0x00, 0xff, 0xff, 0xff };
++		static const uint8_t d1[] = { 0x08, 0x08, 0x08, 0x08 };
++		static const uint8_t d2[] = { 0x01, 0x01, 0x01, 0x01 };
++		static const uint8_t mtu[] = { 0xdc, 0x05, 0x00, 0x00 };
++
++		at = 0;
++		at = tlv_add(t, at, 0x1e, ip, 4);
++		at = tlv_add(t, at, 0x20, gw, 4);
++		at = tlv_add(t, at, 0x21, mask, 4);
++		at = tlv_add(t, at, 0x15, d1, 4);
++		at = tlv_add(t, at, 0x16, d2, 4);
++		at = tlv_add(t, at, 0x29, mtu, 4);
++		wds_reply(packet, 0x70, wds_port->number, WDS_GET_CURRENT_SETTINGS, 0, 0, t, at, 1);
++	}
++	CHECK(wds_up, "the data session is up");
++	CHECK(stub_cell_up && stub_cell_ip == 0x0a000005 && stub_cell_mask == 0xffffff00 && stub_cell_gw == 0x0a000001 &&
++	    stub_cell_dns1 == 0x08080808 && stub_cell_dns2 == 0x01010101 && stub_cell_mtu == 1500,
++	    "en1 session 10.0.0.5/%08x gw %08x dns %08x %08x mtu %u", stub_cell_mask, stub_cell_gw, stub_cell_dns1,
++	    stub_cell_dns2, stub_cell_mtu);
++	CHECK(stub_data_up && stub_data_ip == 0x0a000005 && stub_data_gw == 0x0a000001 && stub_data_dns1 == 0x08080808 &&
++	    stub_data_dns2 == 0x01010101 && stub_data_mtu == 1500, "cellular_data/ip/gateway/dns/mtu published");
++
++	/* qmi_stop takes the session down again and forgets the data ports */
++	qmi_stop();
++	CHECK(!wds_up && !stub_cell_up && !stub_data_up, "the session is down after qmi_stop");
++	CHECK(wds_port == NULL && wda_port == NULL && dpm_port == NULL && wds_port_number == 0, "data ports closed");
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
  static const struct {
  	const char *name;
  	void (*run)(void);
@@ -3787,6 +5394,7 @@ index b84cd2b..f698dfd 100644
 +	{ "rmtfs", rmtfs_scenario },
 +	{ "qmi", qmi_scenario },
 +	{ "tftp", tftp_scenario },
++	{ "wds", wds_scenario },
  };
  
  int
