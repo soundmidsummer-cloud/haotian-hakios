@@ -163,7 +163,8 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 	for src in 'bsd/dev/board/cs35l43.c' 'bsd/dev/board/dpu_sm8750.c' 'bsd/dev/board/ufs.c' 'bsd/dev/board/ufshc.c' \
 	           'bsd/dev/board/synaptics.c' 'bsd/dev/board/bt_uart.c' 'bsd/dev/board/adreno_gen8.c' \
 	           'bsd/dev/board/backlight.c' 'bsd/dev/board/buttons.c' 'bsd/dev/board/scmi_perf.c' \
-	           'bsd/dev/board/thermal.c' 'bsd/dev/board/haptic.c' 'iokit/Kernel/BoardHaptics.cpp'; do
+	           'bsd/dev/board/thermal.c' 'bsd/dev/board/haptic.c' 'bsd/dev/board/modem_sm8750.c' \
+	           'iokit/Kernel/BoardHaptics.cpp'; do
 		if LC_ALL=C grep -q -F -- "+$src" "$BL"; then ok "build list has $src"; else fail "build list misses $src"; fi
 	done
 	if [ -f "$K/drivers/board/cs35l43.c" ]; then
@@ -205,6 +206,32 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 	fi
 else
 	skip "upstream/kernel not staged (run scripts/sync-upstream.sh and scripts/apply-patches.sh); kernel source gates skipped"
+fi
+
+echo "== 3b. SM8750 modem bring-up, phase 1 (kernel-0090) =="
+MP="$K/drivers/board/modem_sm8750.c"
+if [ -f "$MP" ]; then
+	has "$MP" 'SMEM_PHYS                 0x81d00000u' 'modem_sm8750 uses haotian SMEM 0x81d00000'
+	has "$MP" 'IPCC_PHYS                 0x00406000u' 'modem_sm8750 uses haotian IPCC 0x406000'
+	has "$MP" 'PAS_MODEM_DTB             38u' 'modem_sm8750 loads modem_dtb with PAS 38'
+	has "$MP" 'PAS_MODEM                 4u' 'modem_sm8750 loads modem with PAS 4'
+	has "$MP" 'DSM1_PHYS                 0x84a00000ULL' 'modem_sm8750 assigns haotian DSM1 0x84a00000'
+	has "$MP" 'DSM2_PHYS                 0x89300000ULL' 'modem_sm8750 assigns haotian DSM2 0x89300000'
+	has "$MP" 'hakios_ufs_modem_fw_stream' 'modem_sm8750 streams firmware read-only from UFS LUN4'
+	has "$MP" 'ITEM_SMP2P_OURS           428u' 'modem_sm8750 uses MPSS SMP2P items 428/435'
+	has "$MP" 'GLINK_CHANNEL_NAME      "IPCRTR"' 'modem_sm8750 opens GLINK channel IPCRTR'
+	has "$MP" 'modem_sm8750=' 'modem_sm8750 documents its boot-arg'
+	has "$K/drivers/board/drivers.c" 'hakios_modem_sm8750_init();' 'drivers.c starts the SM8750 modem driver'
+	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'modem_sm8750.c' 'kernel-0090 carries modem_sm8750.c'
+	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'hakios_modem_sm8750_init();' 'kernel-0090 wires drivers.c'
+	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'bsd/dev/board/modem_sm8750.c' 'kernel-0090 adds the driver to the build list'
+	if LC_ALL=C grep -q -F 'modem_sm8750=' "$ROOT/scripts/pack-darwin26-boot.sh"; then
+		fail "pack-darwin26-boot.sh enables modem_sm8750 by default"
+	else
+		ok "modem_sm8750 stays opt-in (no default boot-arg in pack-darwin26-boot.sh)"
+	fi
+else
+	fail "upstream kernel not patched: $MP missing"
 fi
 
 echo "== 4. pack script defaults and boot-args =="
@@ -414,7 +441,7 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            'TLB range sync timed out' \
            'BV hw_fault=' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
-           'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics'; do
+           'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
 if [ -f "$DIR/darwin26-arm64e/init" ]; then
