@@ -280,6 +280,7 @@ if LC_ALL=C grep -q -F 'metal=$METAL_MODE' "$PK"; then ok "metal mode passed thr
 if LC_ALL=C grep -q -F 'out-artifacts' "$WF"; then ok "kernel workflow uses out-artifacts"; else fail "kernel workflow missing out-artifacts"; fi
 has "$PK" 'pack_record.py' 'pack script records boot.img build record via pack_record.py'
 has "$PK" '--fb-console-keep' 'pack script documents --fb-console-keep'
+has "$PK" '--rc-pre-cmd' 'pack script documents --rc-pre-cmd (background rc command for on-device tests)'
 has "$PK" 'fb_console_keep=1' 'pack script emits fb_console_keep=1 when enabled'
 has "$PK" 'haptic_check' 'pack script stages darwin26 haptic_check'
 has "$PK" '--allow-different-head' 'pack script documents --allow-different-head'
@@ -463,7 +464,7 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            'BV hw_fault=' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
            'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up' \
-           'rmtfs: service 14' 'QMI DMS: THE MODEM IS ONLINE' 'QMI UIM: SIM STATE' 'rmtfs: service %u'; do
+           'rmtfs: the modem opens' 'QMI DMS: THE MODEM IS ONLINE' 'QMI UIM: SIM STATE' 'rmtfs: service %u'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
 if [ -f "$DIR/darwin26-arm64e/init" ]; then

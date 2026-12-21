@@ -18,6 +18,7 @@
  * Everything it does is logged, once per key, to /dev/console as "hakios-cell: ...".
  */
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>

@@ -29,6 +29,7 @@ IOS_BUILD="${IOS_BUILD:-23G90}"
 VAR_APFS=0
 ALLOW_RO_VAR_APFS=0
 RC_CMD=""
+RC_PRE_CMD=""
 LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
 METAL_ARG="0"
@@ -78,6 +79,8 @@ Options:
   --rc-cmd "CMD"         DEBUG: write "exec CMD" into /etc/rc instead of launchd. With
                          "CMD=/hakios/bin/rwtouch read" the boot stops there and its log stays on
                          the screen (rwtouch prints nothing until something touches).
+  --rc-pre-cmd "CMD"     Put "CMD &" at the top of /etc/rc: a background command that runs before
+                         the launchd exec (e.g. "/hakios/bin/rwtouch wait 25 open com.apple.Preferences").
   --var-apfs             Use the phone's own data volume (sda36 / darwin_var) as /private/var
                          instead of a memory filesystem (init.c mount_var_apfs, "var_apfs=1").
                          NOTE: ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS), so this
@@ -181,6 +184,7 @@ while [ $# -gt 0 ]; do
 		--var-apfs) VAR_APFS=1; shift ;;
 		--allow-readonly-var-apfs) ALLOW_RO_VAR_APFS=1; shift ;;
 		--rc-cmd) need_val "$1" $#; RC_CMD="$2"; shift 2 ;;
+		--rc-pre-cmd) need_val "$1" $#; RC_PRE_CMD="$2"; shift 2 ;;
 		--identity) need_val "$1" $#; IDENTITY_BIN="$2"; shift 2 ;;
 		--launchdaemons) need_val "$1" $#; LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
 		--xpc) need_val "$1" $#; XPC_DIR="$2"; shift 2 ;;
@@ -584,11 +588,18 @@ printf 'Darwin with iOS %s (%s) user space, haotian HakiOS\n' "$IOS_VERSION" "$I
 if [ -n "$RC_CMD" ]; then
 	printf 'exec %s\n' "$RC_CMD" > "$TREE/etc/rc"
 else
-	if [ "$CACHE_EXPORT_SECS" -gt 0 ]; then
+	if [ -n "$RC_PRE_CMD" ]; then
+		printf '%s &\n' "$RC_PRE_CMD" > "$TREE/etc/rc"
+		echo "   rc-pre-cmd background command before launchd"
+	elif [ "$CACHE_EXPORT_SECS" -gt 0 ]; then
 		printf '/hakios/bin/cache_dump %s &\n' "$CACHE_EXPORT_SECS" > "$TREE/etc/rc"
 		echo "   cache-export /hakios/bin/cache_dump $CACHE_EXPORT_SECS & before launchd (out_mb=$OUTBOX_MB)"
 	else
 		: > "$TREE/etc/rc"
+	fi
+	if [ "$CACHE_EXPORT_SECS" -gt 0 ] && [ -n "$RC_PRE_CMD" ]; then
+		printf '/hakios/bin/cache_dump %s &\n' "$CACHE_EXPORT_SECS" >> "$TREE/etc/rc"
+		echo "   cache-export /hakios/bin/cache_dump $CACHE_EXPORT_SECS & before launchd (out_mb=$OUTBOX_MB)"
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
