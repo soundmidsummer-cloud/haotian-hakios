@@ -217,6 +217,10 @@ sub('\t/* Trigger MHI RESET so that the device will not access host memory */\n\
     '\t/* Trigger MHI RESET so that the device will not access host memory */\n\tif (!MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state) && !({ extern int haotian_wifi_just_cycled(void); haotian_wifi_just_cycled(); })) {\n\t\t/* Skip MHI RESET if in RDDM state */\n')$PY_TAIL"
 
 # 9. Peach v2 (17cb:110e) as QCC2072 UMAC + WCN7850 GCC (0x1e40304) + board data lookup + hwmode + HTC credits
+edit ath12k-src/core.h "$PY_HEAD
+sub('#define ATH12K_RESET_TIMEOUT_HZ\t\t\t(20 * HZ)', '#define ATH12K_RESET_TIMEOUT_HZ\t\t\t(2 * HZ)')
+sub('#define ATH12K_RESET_MAX_FAIL_COUNT_FIRST\t3', '#define ATH12K_RESET_MAX_FAIL_COUNT_FIRST\t12')
+sub('#define ATH12K_RESET_MAX_FAIL_COUNT_FINAL\t5', '#define ATH12K_RESET_MAX_FAIL_COUNT_FINAL\t12')$PY_TAIL"
 edit ath12k-src/pci.c "$PY_HEAD
 sub('static void ath12k_pci_soc_global_reset(struct ath12k_base *ab)\n',
     'void nw_pci_restore_window(struct ath12k_base *ab) { ath12k_pci_restore_window(ab); }\n\n'
@@ -268,6 +272,7 @@ sub('  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath
     '    g_restarts++; g_wmi_stuck = 3;\n'
     '    haotian_wifi_cycle();\n'
     '    nw_pci_restore_window(ab);\n'
+    '    atomic_set(&ab->reset_count, 0); atomic_set(&ab->fail_cont_count, 0);\n'
     '    lx_log(3, \"stuck: firmware restarted (%d of %d)\", g_restarts, NW_RESTARTS_MOST);\n'
     '    queue_work(ab->workqueue_aux, &ab->reset_work);\n'
     '    return;\n'
@@ -300,6 +305,9 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
       '    if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'
       '    nw_wifi_stats.last_err = r; return;\n'
       '  }\n'
+      '  /* Restore HW 802.11 encap/decap offload flags cleared if prior WMI vdev set param timed out */\n'
+      '  g_vif->offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED | IEEE80211_OFFLOAD_DECAP_ENABLED;\n'
+      '  g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; g_vif->bss_conf.bssid = g_no_bssid;\n'
       '  r = g_ops->add_interface(hw, g_vif);\n'
       '  if (r) {\n'
       '    if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'

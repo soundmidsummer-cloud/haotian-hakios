@@ -1643,7 +1643,7 @@ new file mode 100644
 index 0000000..e23f05c
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750_wlan.c
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,397 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) en0 & Apple80211 station bridge on top of Ath12kWifi (nw_wifi_*).
 + * Connects WCN7861 ath12k.o directly to hakios_net (en0 / BoardWLAN.cpp / apple80211.c / wifid).
@@ -1754,6 +1754,13 @@ index 0000000..e23f05c
 +		return false;
 +	}
 +	g_tx_ok++;
++	if (g_tx_ok <= 6u && length >= 14u) {
++		uint16_t et = (uint16_t)(((uint16_t)g_tx_frame[12] << 8) | g_tx_frame[13]);
++		say("tx#%llu len=%zu et=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x\n",
++		    (unsigned long long)g_tx_ok, length, (unsigned)et,
++		    g_tx_frame[0], g_tx_frame[1], g_tx_frame[2], g_tx_frame[3], g_tx_frame[4], g_tx_frame[5],
++		    g_tx_frame[6], g_tx_frame[7], g_tx_frame[8], g_tx_frame[9], g_tx_frame[10], g_tx_frame[11]);
++	}
 +	return true;
 +}
 +
@@ -1797,6 +1804,13 @@ index 0000000..e23f05c
 +ev_rx(const uint8_t *eth, size_t len)
 +{
 +	g_rx_ok++;
++	if (g_rx_ok <= 6u && len >= 14u) {
++		uint16_t et = (uint16_t)(((uint16_t)eth[12] << 8) | eth[13]);
++		say("rx#%llu len=%zu et=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x\n",
++		    (unsigned long long)g_rx_ok, len, (unsigned)et,
++		    eth[0], eth[1], eth[2], eth[3], eth[4], eth[5],
++		    eth[6], eth[7], eth[8], eth[9], eth[10], eth[11]);
++	}
 +	hakios_net_input(eth, len);
 +}
 +
@@ -1958,6 +1972,21 @@ index 0000000..e23f05c
 +	memcpy(st->bss.ssid, s.ssid, st->bss.ssid_length);
 +	st->bss.frequency = (uint16_t)s.freq_mhz;
 +	st->bss.rssi = s.signal_dbm;
++	if (s.state == NW_STA_UP && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {
++		int n = nw_wifi_bss_count();
++		for (int i = 0; i < n; i++) {
++			struct nw_bss_info b;
++			if (nw_wifi_bss_get(i, &b) != 0) continue;
++			if (memcmp(b.bssid, s.bssid, 6) != 0) continue;
++			st->bss.beacon_interval = b.beacon_int;
++			st->bss.capability = b.caps;
++			st->bss.age_ms = b.age_ms;
++			size_t max_ie = sizeof(b.ie) < sizeof(st->bss.elements) ? sizeof(b.ie) : sizeof(st->bss.elements);
++			st->bss.elements_length = b.ie_len > max_ie ? (uint16_t)max_ie : b.ie_len;
++			memcpy(st->bss.elements, b.ie, st->bss.elements_length);
++			break;
++		}
++	}
 +	st->country[0] = '0';
 +	st->country[1] = '0';
 +}
