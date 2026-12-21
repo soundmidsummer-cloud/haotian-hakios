@@ -1,18 +1,20 @@
 # MODEM_BRINGUP — 基带 / SIM / 蜂窝（Phase D）
 
-> 状态（2026-12-21）：**Phase 1（SM8750 MPSS 启动与链路）已实现、真机 RAM 验证通过并纳入补丁与 CI**（`patches/kernel-0090-modem-sm8750-mpss-bringup.patch`，commit `5178bf9`；boot-arg `modem_sm8750=1`，默认关闭）。
-> QMI/UIM/数据/VoLTE/VoNR 仍在后续阶段；本轮不改 `mpss.c`（SM7325 redwood 路径）与任何默认启动参数。
-> **红线（不变）**：未经明确授权不得写 EFS/NV/IMEI、不得改基带校准、不得刷基带固件或 UFS 分区；不采集/打印 IMEI/IMSI/ICCID；真机验证只用 `fastboot boot`（RAM），不 `flash`、不 `dd`。
-> 证据：`EVIDENCE_LEDGER.md` H-158 / A-27（实现、CI、真机日志见其后条目）。
+> 状态（2026-12-21）：**Phase 1（SM8750 MPSS 启动与链路）与 Phase 2（RMTFS + QRTR TFTP + QMI DMS/NAS/UIM + 蜂窝 sysctl/UI 注入）均已实现并经真机 RAM 验证**（`patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch`，commit `c8d0bdb`；boot-arg `modem_sm8750=1`，默认关闭，仅 `haotian`）。
+> 真机最终轮（内核 `4622acf2…`）：`QMI DMS: THE MODEM IS ONLINE`、`QMI UIM: SIM STATE 2 (READY)`、`NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`、`SUMMARY: BRING-UP OK at step 10; ... rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=4`。
+> 移动数据（IPA/WDS）、VoLTE（IMS/Voice）、VoNR 仍在 Phase 3/4/5；本轮仍不改 SM7325 `mpss.c` 路径与默认启动参数。
+> **红线（不变）**：未经明确授权不得写 EFS/NV/IMEI、不得改基带校准、不得刷基带固件或 UFS 分区；不采集/打印 IMEI/IMSI/ICCID；真机验证只用 `fastboot boot`（RAM）+ `adb push`，不 `flash`、不 `dd`。
+> 证据：`EVIDENCE_LEDGER.md` H-158 / A-27（Phase 1）、H-165 / A-31（Phase 2）；`docs/EVIDENCE.md` H-158 / H-165。
 
 ## 0. 关键结论（先看）
 
-- 上游 `drivers/board/mpss.c`（7,203 行，`board/ipa.c`、`board/nas.c`、`board/cell.c` 配套）是 **SM7325（POCO X5 Pro / redwood）专用**，仍由 `HAKIOS_HAS_MODEM_SM7325`（`board.h:60`）和 `modem=1` 门禁挡住；haotian 的 `board.dts` 不列该特性，**不启用、不改写**。
-- haotian（SM8750 / Xiaomi 15 Pro）的基带 Phase 1 走**独立驱动** `drivers/board/modem_sm8750.c`（由 `drivers/board/drivers.c` 在 `hakios_wifi_sm8750_init()` 之后调用），由 `modem_sm8750=1` 显式开启，且只接受 `hakios_board()->name == "haotian"`。
-- Phase 1 只用**本机 FDT/固件**的数值（下表），没有抄 K90 的板级参数；同代 SM8750 共享的协议常量（SMEM 项号 428/435/421、GLINK 478/479/480、IPCC client 2、PAS 38/4 的用途）在 K90 参考实现与 haotian FDT 中分别核对后采用。
-- 固件**只读流式**来自 UFS LUN 4 `modemfirmware`/`modem` 分区的 `/image`（`hakios_ufs_modem_fw_stream()`）：`modem_dtb.mdt/.b00..b02`、`modem.mdt/.b00..b40`；不向 XNUP 载荷增加任何字节，不写分区。
-- `modem_sm8750=1` 的 9 步：SMEM 勘测 → DSM1/2 `HYP_ASSIGN` → SMP2P/GLINK 项准备 → AOSS QMP `modem on` + RPMh `cx/mss` 投票 → `modem_dtb`（PAS 38）→ `modem`（PAS 4）→ 等 SMP2P READY → GLINK `IPCRTR` 双向打开 → QRTR HELLO/服务表。
-- 主机测试 `workbench/modem_sm8750_test.c`（`smem`、`glink_qrtr` 两场景，`workbench/run.sh` 自动运行）在 `fakekernel` 上验证 SMEM TOC 扫描与 GLINK/QRTR 回环（HELLO 应答、服务登记）。
+- 上游 `drivers/board/mpss.c`（`board/ipa.c`、`board/nas.c`、`board/cell.c` 配套）是 **SM7325（POCO X5 Pro / redwood）专用**，仍由 `HAKIOS_HAS_MODEM_SM7325`（`board.h:60`）和 `modem=1` 门禁挡住；haotian 的 `board.dts` 不列该特性，**不启用、不改写**其 SM7325 路径。
+- haotian（SM8750 / Xiaomi 15 Pro）的基带驱动是 `drivers/board/modem_sm8750.c`（由 `drivers/board/drivers.c` 在 `hakios_wifi_sm8750_init()` 之后调用），由 `modem_sm8750=1` 显式开启，且只接受 `hakios_board()->name == "haotian"`。
+- 固件**只读流式**来自 UFS LUN 4 `modemfirmware`/`modem` 分区的 `/image`（`hakios_ufs_modem_fw_stream` / `hakios_ufs_modem_fw_read`）：`modem_dtb.mdt/.b00..b02`、`modem.mdt/.b00..b40`；不向 XNUP 载荷增加任何字节，不写分区。
+- **Phase 2 三个关键发现**：
+  1. **QRTR TFTP（service `0x1000`，v1，i0）是 modem 上线的必要条件**：只有 RMTFS 时 modem 仍停在 QMI DMS `offline`，`SET operating mode online` 返回 QMI error 60（`InvalidTransition`；offline 只接受 `reset`）；补上 TFTP 后 modem 先读取 `modem_pr/mcfg/...` 配置（`mbn_hw.dig`/`mbn_sw.dig`、`rf_config_*.mbn`、`rffe_*.mbn` 等；v8 一轮 66 个 RRQ + 1 个 WRQ，约 1.0 MB）并与 `/readwrite/mcfg.tmp` 交互，随后 DMS `SET online` 成功（result 0）→ `THE MODEM IS ONLINE`。
+  2. **NAS `Get Serving System`（`0x24`）的 Current PLMN 是 TLV `0x12`**（TLV `0x10` 只是 roaming indicator）；本机中国联通网络的描述串是 **UTF-16LE**（TLV 原始字节 `cc 01 01 00 08 2d 4e fd 56 54 80 1a 90` = 460-1 `中国联通`），已转为 UTF-8 发布。
+  3. **UIM 双槽**：槽 1 USIM READY、槽 2 仅 detected；`SIM STATE` 取所有槽/应用的最大值（2 = READY），不被后面的槽覆盖回 1。
 
 ## 1. haotian / SM8750 硬件映射（只读 FDT 与 Android 侧证据）
 
@@ -28,8 +30,10 @@
 | PAS `modem_dtb` | id 38，`0x9B000000` / `0x80000`，`modem_dtb.mdt + .b00..b02` | `/soc/remoteproc-mss@04080000`（`firmware-name`、`qcom,pas-id` 同代） |
 | PAS `modem` | id 4，`0x8BA00000` / `0xF600000`，`modem.mdt + .b00..b40` | `mpss_region@8ba00000`、`qcom,mss` |
 | DSM1 / DSM2 | `0x84A00000`/`0x4900000`，`0x89300000`/`0xA80000`；`HYP_ASSIGN` 独占 VMID 15 (MSA) RW | `dsm_partition_1/2_region`；sun 的 `sun_mpss_resource`（`region_assign_shared=0`） |
-| 固件位置 | `/vendor/modem_firmware/image/`（UFS LUN 4：`modem_a/modemfirmware_a` GPT，`/image` 目录） | Android 只读列举（文件大小 7,192/9,016 B 的 `.mdt`，`modem.b00..b40`） |
-| QRTR/GLINK | AP 为 node 1；channel `IPCRTR`；modem 在 HELLO 中自报 node | board/wifi.c、mpss.c 同协议 |
+| 低 4G 元数据窗口 | `cdsp_region@9d200000`：dtb 头 `0x9d200000`、modem 头 `0x9d210000`、HYP_ASSIGN 页 `0x9d220000` | H-158 首轮 TZ 拒收后的修正 |
+| RMTFS 共享缓冲 | `0x9d400000` / `0x400000`，`HYP_ASSIGN` 共享给 VMID 15 | 同上（CDSP 未启动） |
+| 固件位置 | `/vendor/modem_firmware/image/`（UFS LUN 4：`modem_a/modemfirmware_a` GPT，`/image` 目录） | Android 只读列举（`modem.mdt` 9,016 B、`modem.b00..b42`、`modem_dtb.*`、`modem_pr/{mcfg,so}`） |
+| QRTR/GLINK | AP 为 node 1；channel `IPCRTR`；modem 在 HELLO 中自报 node 0 | board/wifi.c、mpss.c 同协议 |
 
 > 说明：`mpss_region` 大小 `0xF600000`（246 MiB）与 SMEM 大小均与 redwood 数值巧合相同，但地址不同；`modem_dtb` 单独 PAS 38 与 DSM 分配是 SM8750（sun）相对 SM7325 新增的必需步骤。
 
@@ -37,75 +41,94 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| **Phase 1** | SMEM/TOC 勘测、DSM `HYP_ASSIGN`、AOSS/RPMh、`modem_dtb`+`modem` PAS 认证、SMP2P、GLINK `IPCRTR`、QRTR 控制面（HELLO/服务表） | **已实现**（`kernel-0090`；boot-arg `modem_sm8750=1`，主机测试通过） |
-| **Phase 2** | RMTFS（service 14：`modemst1/2/fsc/fsg` 从 UFS 只读进 RAM，写只落 RAM 影子）、QMI `DMS 0x02` online、`UIM 0x0b` SIM 状态、`NAS 0x03` 注册/信号；`sysctl` 暴露给用户态/UI | 待做 |
-| **Phase 3** | IPA（haotian `ipa@3e00000` / GSI `3e04000`，固件 `ipa_fws.mdt` 位于 `firmware_mnt`）、`WDS 0x01` 数据会话、`rmnet` 接口（en1/数据通道） | 待做 |
+| **Phase 1** | SMEM/TOC 勘测、DSM `HYP_ASSIGN`、AOSS/RPMh、`modem_dtb`+`modem` PAS 认证、SMP2P、GLINK `IPCRTR`、QRTR 控制面（HELLO/服务表） | **已实现，真机通过**（`kernel-0090`，H-158 / A-27） |
+| **Phase 2** | RMTFS（service 14：`modemst1/2/fsc/fsg` 从 UFS LUN5 只读进 RAM，写只落 RAM 影子）、QRTR TFTP（`0x1000`：`/readonly/firmware/image/...` 从 UFS LUN4，`/readwrite/...` 内存）、QMI `DMS 0x02` online、`UIM 0x0b` SIM 状态、`NAS 0x03` 注册/信号/运营商、`kern.hakios.cellular_*` sysctl、`libhakios-cellular.dylib` 注入 | **已实现，真机通过**（`kernel-0091`，H-165 / A-31） |
+| **Phase 3** | IPA（haotian `ipa@3e00000` / GSI `3e04000`，固件 `ipa_fws.mdt` 位于 `firmware_mnt`）、`WDS 0x01` 数据会话、`rmnet` 接口（en1/数据通道） | 待做（`data=0`） |
 | **Phase 4** | IMS：`IMSA 0x21`、`IMSS 0x12`、QMI Voice `0x09`、IMS PDN + 宿主替身（参考 ios-hyper 设计，不复制代码），VoLTE 通话 | 待做 |
 | **Phase 5** | VoNR（NR voice）：在 Phase 4 基础上验证 `NR5G` 接入与 IMS voice over NR | 待做 |
 
 ## 3. Phase 1 驱动实现（`drivers/board/modem_sm8750.c`，kernel-0090）
 
 - **入口**：`hakios_modem_sm8750_init()`（`drivers.c`），仅当 `modem_sm8750=1` 且 board 为 `haotian` 时启动内核线程 `modem-sm8750`。
-- **可调 boot-arg**（全部默认关闭/保守）：
-  - `modem_sm8750=1`：执行 Phase 1 全流程并保持链路线程（应答 QRTR）。
-  - `modem_sm8750_step=N`（1..9）：执行到第 N 步后停止并打印 SUMMARY（逐机调试）。
-  - `modem_sm8750_listen=S`：QRTR 监听秒数（默认 4，最大 60）。
-  - `modem_sm8750_nodsm=1`：跳过两次 DSM `HYP_ASSIGN`（用于判别 TrustZone 是否必需）。
 - **步骤与日志串**（`adb shell log` 可读，前缀 `modem8750:`）：
   1. `step 1: shared memory survey` — 按 `$TOC`/`$PRT` 规则打印分区与项（不写）；缺分区即停。
-  2. `step 2: TrustZone HYP_ASSIGN` — DSM1/2 独占 VMID 15；输出 `HYP_ASSIGN ... ok/FAILED`。
+  2. `step 2: TrustZone HYP_ASSIGN` — DSM1/2 独占 VMID 15。
   3. `step 3: SMP2P item and GLINK queues` — 缺项时在硬件锁保护下分配 428（340 B）/478（32 B）/479（16 KiB 或沿用现有 ≥1024 B 队列）；描述符清零。
-  4. `step 4: AOSS QMP "modem on" and RPMh votes` — `hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}")`，`cx.lvl>=384`、`mss.lvl>=320`。
-  5. `step 5: modem_dtb (PAS 38)` — 元数据页放进低 4G 窗口（FDT 保留且空闲的 `cdsp_region@9d200000` 经 `VM_WIMG_DEFAULT` 映射：dtb 头 `0x9d200000`、modem 头 `0x9d210000`、`HYP_ASSIGN` 页 `0x9d220000`；高于 4 GiB 的页会被 TZ 拒绝）；`PAS_INIT_IMAGE`（先 `0x82`，再 `0x62` 备用）→ `PAS_MEM_SETUP(38, 0x9B000000, 0x80000)` → 2 MiB 滑动窗口流式写段（`.bNN`）→ `PAS_AUTH_AND_RESET(38)`。
+  4. `step 4: AOSS QMP "modem on" and RPMh votes` — `{class: image, res: load_state, name: modem, val: on}`，`cx.lvl>=384`、`mss.lvl>=320`。
+  5. `step 5: modem_dtb (PAS 38)` — 低 4G 元数据窗口；`PAS_INIT_IMAGE`（先 `0x82`，再 `0x62` 备用）→ `PAS_MEM_SETUP(38, 0x9B000000, 0x80000)` → 2 MiB 滑动窗口流式写段 → `PAS_AUTH_AND_RESET(38)`。
   6. `step 6: modem image (PAS 4)` — 同法载入 `0x8BA00000/0xF600000` 并 `PAS_AUTH_AND_RESET(4)`。
-  7. `step 7: waiting for SMP2P READY` — 轮询项 435 `slave-kernel`：bit0 FATAL / bit1 READY；同时处理 SSR `RESTART_DONE/ACK` 握手；失败时打印项 421 的 modem 最后留言。
-  8. `step 8: GLINK version and IPCRTR` — `VERSION(1, INTENT_REUSE=1)` 握手；应答 modem 的 `OPEN "IPCRTR"` 并发起我方 `OPEN`（cid 1）；双向 open 后提供 10 个 intent（5×2048、3×8192、2×17408）；每 500 ms 未开则重发 VERSION（最多 5 s）。
-  9. `step 9: listening to QRTR` — HELLO 应答（每个 channel opening 一次）、`NEW_SERVER` 登记并打印服务号（`0x02 DMS/0x03 NAS/0x0b UIM/...`）、`NEW_LOOKUP` 回空终止、`DEL_SERVER/BYE` 移除、`confirm` 回 `RESUME_TX`；数据报按 intent 重装。
-- **安全边界**：不写任何分区/`modemst`/`fsc`/`fsg`；不触碰 SIM；不发送 QMI/数据会话；不摘 `done-reuse`；`hakios_modem_sm8750_quiesce()` 仅做 SMP2P stop + `PAS_SHUTDOWN` + AOSS off + 撤回投票（未自动挂到关机路径时不影响 RAM 验证）。
-- **测试与门禁**：
-  - 主机：`workbench/modem_sm8750_test.c`（`smem`：TOC/分区/项/分配幂等；`glink_qrtr`：VERSION→OPEN→OPEN_ACK→INTENT→TX_DATA→QRTR HELLO 应答→NEW_SERVER 登记），已加入 `workbench/run.sh`。
-  - 静态：`scripts/verify-build-gates.sh` §3b 校验地址/PAS/项号/通道/接线/补丁内容，并断言 `pack-darwin26-boot.sh` 默认不输出 `modem_sm8750=`；`--built` 校验内核镜像含 `modem8750: SUMMARY` 与 `SM8750 MPSS bring-up` 字符串。
-  - 编译接入：`kernel/patches/0001-build.patch` 增加 `bsd/dev/board/modem_sm8750.c standard`（注意其 hunk 行数已同步 `+108,70`）。
-- **已知设计取舍**：
-  - 不从 `/fw` 或 XNUP 带固件（73 MiB+）；UFS LUN4 流式读取与 `adsp_sm8750` 同一路径，走 `hakios_ufs_sm8750_ready()` 等待。
-  - RMTFS 未启用：按 redwood 经验 modem 仍会先建立 GLINK/QRTR 与公布服务表；但"上线/注册/数据"需 Phase 2 的 RMTFS（读取只读、写只落 RAM），其共享缓冲区将用低 4G 保留区 + `tz_assign_mem(..., shared=1)`（Phase 2 实施，不碰 flash）。
-  - `mpss.c` 的 SM7325 路径、`board/ipa.c`、`board/nas.c`、`board/cell.c` 未改动。
+  7. `step 7: waiting for SMP2P READY` — 轮询项 435 `slave-kernel`（bit0 FATAL / bit1 READY），失败时打印项 421 的 modem 最后留言。
+  8. `step 8: GLINK version and IPCRTR` — `VERSION(1, INTENT_REUSE=1)` 握手；应答 modem 的 `OPEN "IPCRTR"` 并发起我方 `OPEN`（cid 1）；双向 open 后提供 10 个 intent（5×2048、3×8192、2×17408）；第一个 `GLINK_INTENT` 记录 modem RX intent 尺寸。
+  9. `step 9: RMTFS ... and the QMI clients` — RMTFS、TFTP、QMI 客户端端口与 `our_servers[0..1]` 注册（见 §4）。
+  10. `step 10: servicing QRTR` — 8 s 采样后转入常驻循环：`glink_process_rx → tftp_tick → qrtr_flush_tx → qmi_tick`（`QRTR` 发送队列 32 项、单包 ≤2048 B）。
+- **安全边界**：不写任何分区/`modemst`/`fsc`/`fsg`；不触碰 SIM 存储；`hakios_modem_sm8750_quiesce()` 只做 SMP2P stop + `PAS_SHUTDOWN` + AOSS off + 撤回投票。
 
-## 4. 真机验证方法（仅 RAM）
+## 4. Phase 2 实现（`kernel-0091`）
 
-1. CI（`kernel-macos.yml`）产出 `haotian-xnu-<sha>`；取 `mach.development.bcm2837`（新内核，含 `modem8750: SUMMARY`）。
-2. 用已验证的 **ADB 常驻链**（提供的 `OpenDuet.fd` + `boot/uefi-loader` 的 `haotian-multicore` loader + `usb-driver` 配方）构造 RAM 镜像，在现有 Phase 8 cmdline 追加 `modem_sm8750=1 modem_sm8750_listen=6`（可加 `modem_sm8750_step=N` 分步）。
-3. `adb reboot bootloader` → `fastboot boot <img>` → `adb devices` 见 `UEFI000001` → `adb push` 统一载荷 `/ram/` → `adb shell start`。
-4. `adb -s UEFI000001 shell log` 抓取 `modem8750:` 行：
-   - 期望：`SUMMARY: BRING-UP OK ... dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x2 glink_agreed=1 ipcrtr_open=1 ... services=N`；
-   - 失败时看所在 step 的 `TrustZone/PAS/GLINK` 行与项 421 crash reason。
-5. 结束：`adb -s UEFI000001 shell reboot` 回 Android；全程无 `fastboot flash` / `dd`。
+### 4.1 RMTFS（QRTR service 14, v1, instance 0）
+- 四个文件系统分区整读进内核内存（UFS LUN 5 GPT）：`modemst1` 8 MiB、`modemst2` 8 MiB、`fsc` 1 MiB、`fsg` 8 MiB（`hakios_ufs_read_partition`）。
+- modem 通过 QMI service 14 打开 `/boot/modem_fs1`、`/boot/modem_fs2`、`/boot/modem_fsc`、`/boot/modem_fsg`，申请 4 MiB 共享缓冲（`ALLOC_BUFF`→ `0x9d400000`，`tz_assign_mem(..., VMID 15, shared=1)` 已 `HYP_ASSIGN`），用 `RW_IOVEC` 按 512 B 扇区读写；**写只进内存影子，绝不写 UFS**。
+- 实现 OPEN/CLOSE/RW_IOVEC/ALLOC_BUFF/GET_DEV_ERROR；真机 `rmtfs: 9 requests, 3 reads (8192 sectors), 3 writes (24576 sectors), 0 refused`。
 
-## 5. 验收节点（不得混为一谈）
+### 4.2 QRTR TFTP（service `0x1000`，v1，instance 0）
+- 与 Linux `tqftpserv` 同协议：`/readonly/firmware/image/<rel>` → UFS LUN 4 FAT16 `modemfirmware` 卷的 `/image/<rel>`（`hakios_ufs_modem_fw_read`；4 槽固件缓存、单个 ≤8 MiB）；`/readwrite/<name>` → 纯内存文件（8 个、单个 ≤1 MiB，重启即失）。
+- RFC 1350 + 选项 RFC 2347/2348/2349/7440：`blksize`（OACK 截到 ≤512 B，使 4 字节头 + 块 + 32 B QRTR 头 ≤2048 B 单包）、`timeoutms`（回显）、`tsize`（真实大小）、`wsize`（≤16）、`rsize`、`seek`。stat（`rsize=0 seek=0`）回 OACK，客户端随后以 ERROR 9 `End of Transfer` 结束；缺文件回 ERROR 1、只读树 WRQ 回 ERROR 2、选项错误回 ERROR 8；发送队列满时由 `tftp_tick()` 下一轮回补。
+- 注册在 `our_servers[1]`（`instance = 1 | (0<<8)`），HELLO 或注册后 `NEW_SERVER` 通告（与 RMTFS 同样处理“HELLO 早于 step 9”）。
 
-`基带已启动`（Phase 1：SMP2P READY + GLINK/QRTR 有服务） ≠ `SIM 已识别`（Phase 2 UIM） ≠ `已注册网络`（Phase 2 NAS） ≠ `有真实信号值` ≠ `可拨打电话`（Phase 4 VoLTE） ≠ `移动数据可用`（Phase 3） ≠ `VoNR 可用`（Phase 5）。禁止伪造信号值/修改系统显示属性；SIM/网络/通话证据必须来自 modem 实际返回。
+### 4.3 QMI 客户端（DMS `0x02` / UIM `0x0b` / NAS `0x03`）
+- **DMS**：`0x2d GET_OPERATING_MODE`（打印 mode 0 online/1 low power/3 offline/5 shutting down/6 persistent LPP、offline reason、hardware restriction）、`0x2e SET_OPERATING_MODE online`（被拒时先试 low-power 一次，之后最多 12 次 online；成功打印 `THE MODEM IS ONLINE`）。
+- **UIM**：`0x2f GET_CARD_STATUS`（READY 前 2 s、READY 后 30 s 轮询），解析 primary GW/slot/application/PIN 状态；`SIM STATE` 0 none / 1 present / 2 READY（取各槽最大值）；逻辑槽 1 默认时 `0x46 SWITCH_SLOT` 指到 READY 物理槽；需要时 `0x38 CHANGE_PROVISIONING_SESSION`（AID）。
+- **NAS 报告客户端**（`board/nas.c`，经 `hakios_nas_client_*`）：每秒发 `0x24 Get Serving System` + `0x4f Get Signal Info`；解析 TLV `0x01` 注册态、TLV `0x12` Current PLMN（MCC/MNC 各 u16 LE + 1 字节长度 + 描述串；ASCII 直用，UTF-16LE 转 UTF-8，其余保留可打印字节）、信号 TLV `0x17` NR -96 偏移 / `0x14` LTE / `0x13` WCDMA / `0x12` GSM；变化时经 `nas_changed()` 发布并打印 `NAS: ...`、`nas: registration ...`、`nas: current PLMN ...`（含 TLV 原始十六进制）。
+- **NAS 控制客户端**：`0x34 Get System Selection Preference`、`0x22 INITIATE NETWORK REGISTER (automatic)`；SIM READY 后每 30 s `0x4d Get System Info`（GSM/WCDMA/LTE service status、SIM reject info）。
 
-## 6. 待取证与后续风险
+### 4.4 sysctl 与 UI 注入
+- `kern.hakios.cellular_{up,registered,bars,dbm,radio,operator,sim,data}`（`board/mpss.c` 的 `hakios_cellular_publish[_sim]`；`operator` 为 UTF-8 网络名，未注册时为空；`sim` 0/1/2）。
+- `tools/inject_cellular.m` → `libhakios-cellular.dylib`（CI 构建，`pack-darwin26-boot.sh` 注入 `etc/inject.conf`，加载到 SpringBoard/Preferences）：对 `PSCapabilityManager` 的 `-capabilityBoolAnswer:`、`-capabilityAnswer:`、`-hasCapabilities:` 三个方法挂钩，仅对 `cellular-data` 答 YES；加载时打印 `hakios-cell: <proc>[pid]: loaded (Preferences=…)` 与 `kernel state: sim= up= registered= bars= data= operator="…"`。
 
-- 真机 Phase 1 日志（SMP2P READY 时延、GLINK 打开耗时、QRTR 服务表清单、`modem_dtb`/`modem` 各段加载成功与否）待本提交 CI 完成后上机采集并写入 H-158。
-- 待确认：本机 TrustZone 对 `PAS_INIT_IMAGE` 的 arginfo 选择（`0x82`/`0x62` 已做回退）；`modem.mdt` 的段数/文件哈希标志；AOSS `"modem on"` 是否需在 DSM 分配前/后（K90 为 AOSS→投票→DSM，本轮为 DSM→AOSS→投票；如失败可调整顺序）。
-- Phase 2 需新增 RMTFS 端口与 QMI 客户端，并在 `tools/boards.py`/文档中登记新 boot-arg；仍不写 `modemst*` 分区。
-- 参考：`melvincarroz/ios-hyper`（POPSICLE/SM8750 级，iOS 27，无许可证）证明 VoLTE 需 `IMSA 0x21` + QMI `0x302` IMS 宿主 + `QMI Voice 0x09`；VoNR 其未覆盖，需 Phase 5 另做。
+### 4.5 可调 boot-arg
+- `modem_sm8750=1`：执行全流程并保持链路线程（默认关闭）。
+- `modem_sm8750_step=N`（1..10）：执行到第 N 步后停并打印 SUMMARY。
+- `modem_sm8750_listen=S`（默认 4，最大 60）：step 10 采样秒数。
+- `modem_sm8750_nodsm=1`：跳过两次 DSM `HYP_ASSIGN`。
+- `modem_sm8750_normtfs=1`：不提供 RMTFS（调试用）。
 
+### 4.6 主机测试与门禁
+- `workbench/modem_sm8750_test.c` 5 场景（`workbench/run.sh` 与 WSL `work/tmp/wsl_modem_test.sh` 全 `ok`）：`smem`、`glink_qrtr`、`rmtfs`、`qmi`（DMS/UIM 双槽/SIM READY/NAS 460-1 `TEST` + UTF-16LE `中国联通`→UTF-8 + 信号）、`tftp`（NEW_SERVER 通告、stat OACK 六选项 + ERROR 9、1024→512 截断读 5000 B 全文件/窗口 2、`/readwrite` WRQ 1124 B + 回读 stat、缺失文件 ERROR 1、只读 WRQ ERROR 2）。
+- 静态门禁：`scripts/verify-build-gates.sh --static` PASS（含 `kernel-0091` 序列、`--built` 内核字符串 `modem8750: SUMMARY`/`SM8750 MPSS bring-up` 等）。
 
-## 7. 真机 Phase 1 验证结果（2026-12-21，仅 RAM）
+## 5. 真机验证方法（仅 RAM）
 
-- **内核**：`73686414a038c9e0b90bb962891ca1b429b357be9d71a27c18c2d3bf3fedad82`（22,989,176 B，CI `kernel` run `50706135006`，commit `5178bf9`）；**载荷** `p1-modem-v2.xnup` `1c04e660…`（27,449,536 B，Phase 8 `metal=0` cmdline + `modem_sm8750=1 modem_sm8750_listen=8`）；**ADB 镜像** `boot-p8-adb.img` `cc34fa9f…`（OpenDuet `b99abba0…` + ADB loader `8504f428…` + `usb-driver 667461ae…`）。全程 `fastboot boot` + `adb push`，**无 flash/dd/分区写入**。
-- **链路**：`adb reboot bootloader` → `fastboot boot` → `UEFI000001` → `adb push /ram/` → `adb shell start`。`adb shell log` 抓取 815/972 行，`SUMMARY` 后 ADB 持续在线；结束后 `adb shell reboot` 回 Android（`c6968f99`）。
-- **逐步结果**（日志摘录见 `docs/EVIDENCE.md` H-158）：
-  - step 1：SMEM 分区 `0x81de7000`（`0x7c000`，cacheline 32）：既有 478（32 B）/479（16384 B），无 428/435/480/421；
-  - step 2：`HYP_ASSIGN` DSM1 `0x84a00000/0x4900000`、DSM2 `0x89300000/0xa80000` → VMID 15 独占，均 `returned 0, answer 0`；
-  - step 3：新建 SMP2P 项 428（`0xeb070`，340 B，"master-kernel"）并敲 IPC C2/S2；
-  - step 4：AOSS QMP `{class: image, res: load_state, name: modem, val: on}` 送出；RPMh `cx.lvl >= 384`、`mss.lvl >= 320` 均 voted；
-  - step 5：`modem_dtb.mdt` 5,396 B，1 段 113,976 B，span `0x1c000`；`PAS_INIT_IMAGE(38)` / `PAS_MEM_SETUP(38, 0x9b000000, 0x80000)` / `PAS_AUTH_AND_RESET(38)` 全部 `0/0`；
-  - step 6：`modem.mdt` 9,016 B，41 段 74,162,892 B，span `0xe400000`；`PAS_INIT_IMAGE(4)` / `PAS_MEM_SETUP(4, 0x8ba00000, 0xf600000)` / `PAS_AUTH_AND_RESET(4)` 全部 `0/0`；
-  - step 7：SMP2P `slave-kernel` `0x4`（+734 ms）→ `0x6`（bit1 READY + bit2 HANDOVER）**+745 ms**；
-  - step 8：GLINK 版本同意（features `0x1`）；modem 打开 `IPCRTR`（cid 1），我方 `OPEN` 获 `OPEN_ACK`，双向 OPEN；提供 10 intents；
-  - step 9：QRTR node 0 HELLO 应答；服务表在无 RMTFS 时仅 2 项：`66 (0x42) v1 i180 port1`、`43 (0x2b) v2 i18 port4`；modem 另开 `SSM_RTR_MODEM_APPS`（cid 2，未应答，日志已记录）；`SUMMARY: BRING-UP OK at step 9; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=2 lookups=0 rx=3 tx=1`。
-- **首轮失败的修正**：内核 `ef4dbfbb…` 在第 5 步 `PAS_INIT_IMAGE(38)` 报 `x0=-3145797`，因 `kmem_alloc_contig` 返回的头页物理地址 `0x8c7804000` > 4 GiB（SM8750 TZ 拒收）；改用低 4G 保留窗口后一次通过。该事实再次验证：本机 `cdsp_region@9d200000` 可用作元数据/（Phase 2）RMTFS 共享缓冲，未与低 `lowdma=0xb9000000` XNUP 窗口及 `0x9b…`/`0x9c…` 保留区冲突。
-- **当前边界（如实）**：`services=2` 仅为 SSCTL(66)+注册表(43)；modem 尚"等待文件系统服务"，**未出现 DMS/NAS/UIM**，因此尚未到"SIM 识别/网络注册/数据/VoLTE/VoNR"任一节点。下一步 Phase 2：实现 RMTFS（UFS LUN5 只读 + RAM 影子，TZ shared buffer）与 QMI 客户端。
+1. CI（`kernel-macos.yml`）产出 `haotian-xnu-<sha>`；取 `mach.development.bcm2837` 与 `darwin26-arm64e/` 等放入 artifact 目录。
+2. WSL 生成 ramdisk（如需自动打开设置页验证 UI 注入）：`bash scripts/pack-darwin26-boot.sh --no-sync --artifact-dir <dir> --metal 0 --fb-console-keep 0 --allow-different-head --ramdisk-only --rc-pre-cmd "/hakios/bin/rwtouch wait 105 open com.apple.Preferences" --out <apfs>`。
+3. `python work/realdevice/build_modem_payload.py <mach.development.bcm2837> <out.xnup> <apfs>`（cmdline 含 `modem_sm8750=1 modem_sm8750_listen=8`，`identity.bin` 仅本地）。
+4. `adb -s <android> reboot bootloader` → `fastboot boot work/realdevice/p8-adb2/boot-p8-adb.img` → `adb devices` 见 `UEFI000001` → `adb push <out.xnup> /ram/` → `adb shell start` → `adb shell log > log.txt`；结束 `adb shell reboot` 回 Android。全程无 `fastboot flash` / `dd`。
+
+## 6. 验收节点（不得混为一谈）
+
+`基带已启动`（Phase 1） ≠ `SIM 已识别`（Phase 2 UIM） ≠ `已注册网络`（Phase 2 NAS） ≠ `有真实信号值` ≠ `可拨打电话`（Phase 4 VoLTE） ≠ `移动数据可用`（Phase 3） ≠ `VoNR 可用`（Phase 5）。**Phase 2 已达成：基带已启动 + SIM 已识别（READY）+ 已注册网络（460-1 中国联通）+ 有真实信号值（NR -93 dBm / 4 bars）**；数据/通话/VoNR 仍未。禁止伪造信号值/修改系统显示属性；SIM/网络/通话证据必须来自 modem 实际返回。
+
+## 7. 真机验证结果（2026-12-21，仅 RAM，零分区写入）
+
+### 7.1 Phase 1（H-158，内核 `73686414…`，commit `5178bf9`）
+- `SUMMARY: BRING-UP OK at step 9; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=2 lookups=0 rx=3 tx=1`；无 RMTFS 时 modem 只公布 `66(0x42)`、`43(0x2b)`。
+- 首轮 `ef4dbfbb…` 第 5 步 `PAS_INIT_IMAGE(38)` 报 `x0=-3145797`（头页 > 4 GiB 被 TZ 拒收）；改用 `cdsp_region@9d200000` 低 4G 窗口后通过。
+
+### 7.2 Phase 2（H-165 / A-31）
+- 迭代（均为真机 RAM）：`v4` 内核 `2cbefb27…`（CI `50721615268`，commit `bbb89d5`：首次 TFTP 成功）→ `v5` `09a3c1b2…`（CI `50722727584`，`0a75974`：SIM READY、SUMMARY `dms_online=1 sim=2 registered=1`）→ `v6` `a3cc0efe…`（CI `50723828741`）→ `v7` `7d5e55f7…`（CI `50724503091`，`df1547c`：nas.c 进补丁，460-1 生效）→ `v8` `4622acf2…`（CI `50725280585`，artifact `17406725469`，commit `c8d0bdb`：UTF-16LE→UTF-8，最终轮）。
+- 最终轮（v8，载荷 `p2-adb-v8.xnup` `df7bbe07…` 27,508,192 B；ADB 镜像 `boot-p8-adb.img` `cc34fa9f…`）关键日志：
+  - `modem8750: tftp: service 4096 (version 1, instance 0) is offered on port 16389; /readonly/firmware/image from UFS, /readwrite in memory`
+  - `modem8750: tftp: WRQ /readwrite/server_check.txt (0 bytes) blksize 512 wsize 10 rsize 0 seek 0 -> OACK`
+  - `modem8750: tftp: RRQ /readonly/firmware/image/modem_pr/mcfg/configs/mcfg_ddr/rf/rf_config_1024_0_0.mbn (68008 bytes) blksize 512 wsize 10 rsize 68008 seek 0 -> OACK`
+  - `modem8750: rmtfs: 9 requests, 3 reads (8192 sectors), 3 writes (24576 sectors), 0 refused; tftp: 67 requests (66 RRQ, 1 WRQ), 1003828 bytes out, 5 bytes in; NAS polls 1 changes 3`
+  - `modem8750: QMI DMS: operating mode is 5 (...); result 0 error 0` → `QMI DMS: set operating mode: result 0, error 0 (transaction 2)` → `QMI DMS: THE MODEM IS ONLINE`
+  - `QMI UIM: SLOT 1: THE CARD IS PRESENT (1) ... application 0: type 2, state 7 (READY), PIN1 state 3, retries 3`；`SLOT 2 ... state 1 (detected)` → `QMI UIM: SIM STATE 2 (READY)`
+  - `nas: current PLMN 460-1 "中国联通" (TLV 0x12, 13 bytes: cc 01 01 00 08 2d 4e fd 56 54 80 1a 90)` → `modem8750: NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`
+  - `SUMMARY: BRING-UP OK at step 10; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=59 lookups=0 rx=527 tx=2157 rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=0`（bars 随后由 NAS 信号更新为 4）
+  - `hakios-cell: SpringBoard[31]: kernel state: sim=2 up=1 registered=1 bars=4 data=0 operator=…`（console 回显把 UTF-8 高位截 7-bit；内核日志与 sysctl 为正确 UTF-8 `中国联通`）
+- **本轮修掉的问题**：`SIM STATE` 被第二个槽（detected）覆盖回 1；Current PLMN 误读 TLV `0x10`（roaming indicator）应为 `0x12`；`board/nas.c` 改动未进入 `kernel-0091`（补丁文件清单漏项）；描述串按 ASCII 处理导致中文乱码（实为 UTF-16LE）；`nas:` 诊断用 `printf` 不进 `adb shell log`（改 `hakios_say`）。
+- **边界与遗留（如实）**：
+  1. **移动数据仍未通**（`data=0`）：IPA/GSI 与 `WDS` 属 Phase 3；VoLTE/VoNR 属 Phase 4/5。
+  2. **间歇掉注册**：v5（约 123 s）与 v7（约 130 s）出现 `NAS: not registered (460-1)` + `QMI NAS: LTE service 3 (LIMITED_REGIONAL)`（信号仍 NR -95/-98 dBm）；v6（至 160 s）与 v8（至 190 s）未复现；已在 `board/nas.c` 加 `nas: registration … serving system says %u … PLMN TLV 0x12 present/absent` 诊断，复现时据此区分 0 none / 2 searching / 3 denied。
+  3. **Settings Cellular 行可视验证未完成**：v6 中 `hakios-cell: Preferences[305]: loaded (Preferences=1)`、3 个 `PSCapabilityManager` 方法已挂钩、`kernel state: sim=2 up=1 registered=1 bars=4`，但在能力查询前 `backboardd` 在 `metal=0` 软件渲染下崩溃（`crash backboardd[41] signal 6 ... QuartzCore`）触发 runningboardd 批量杀进程；`rwtouch open com.apple.Preferences` 仍打印 `FAILED`（最小 userland 的 `notify_post` 路径不可靠，偶尔 Preferences 仍被拉起）。需在稳定桌面配置（`metal=2`）下复测可视行。
+  4. UFS 读 `/image` 时对 `modem_a` 的逐分区 `not found` 日志较吵（实际从 `modemfirmware_a` 命中）。
+  5. TFTP 吞吐：modem 请求 `blksize=7680, wsize=10`，OACK 回 `blksize=512, wsize=10`（modem 接受截断）；约 1 MB 配置在开机阶段 1–2 s 内完成。

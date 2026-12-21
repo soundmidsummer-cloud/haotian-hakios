@@ -346,3 +346,14 @@
   - 首轮 `ef4dbfbb…` 因头页在 4 GiB 以上被 TZ 拒（`x0=-3145797`）；改用 `cdsp_region@9d200000` 低 4G 窗口后通过。
 - **CI（`5178bf9`）**：`check` `50706134939` success；`kernel` `50706135006` success（uefi/xnuloader/xnu/boot-payload）。
 - **边界**：无分区写入、无 SIM/数据/VoLTE/VoNR；modem 仅公布 SSCTL+注册表（缺 RMTFS），下一步 Phase 2：RMTFS + QMI UIM/DMS/NAS；证据 `EVIDENCE_LEDGER.md` H-158 / `docs/EVIDENCE.md` H-158、`docs/MODEM_BRINGUP.md`。
+
+## 2026-12-21 H-165 / A-31：SM8750（haotian）基带 Phase 2 真机通过（RMTFS + QRTR TFTP + QMI DMS/NAS/UIM，仅 RAM）
+
+- **实现**：`patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch`（commit `c8d0bdb`，接 `kernel-0090`）在 `drivers/board/modem_sm8750.c` 增加 RMTFS（service 14：UFS LUN5 `modemst1/2/fsc/fsg` 整读进 RAM + 4 MiB 共享缓冲 `0x9d400000`，写只落 RAM 影子）、QRTR TFTP（service `0x1000` v1 i0：`/readonly/firmware/image/...` 从 UFS LUN4 FAT16、`/readwrite/...` 内存；RFC 1350+选项，块 ≤512 B、窗口 ≤16）、QMI 客户端 DMS（`0x2d`/`0x2e` online + low-power 回退）/ UIM（`0x2f` 双槽卡状态、`0x46`/`0x38`、`SIM STATE` max）/ NAS（`0x24`+`0x4f` 注册/信号/Current PLMN TLV `0x12`，UTF-16LE 名称转 UTF-8；控制 `0x34`/`0x22`/`0x4d`）；`board/nas.c` 进入补丁；`board/mpss.c` 发布 `kern.hakios.cellular_{up,registered,bars,dbm,radio,operator,sim}`；`tools/inject_cellular.m`→`libhakios-cellular.dylib`（`PSCapabilityManager` 对 `cellular-data` 答 YES）。主机测试 `workbench/modem_sm8750_test.c` 5 场景（`smem`/`glink_qrtr`/`rmtfs`/`qmi`/`tftp`）全 `ok`；静态门禁 PASS。
+- **真机结果（内核 `4622acf2…`，CI `kernel=50725280585`；载荷 `p2-adb-v8.xnup` `df7bbe07…`；ADB 镜像 `cc34fa9f…`；仅 RAM，无 flash/dd）**：
+  - 关键根因：无 TFTP 时 DMS 停在 offline、`SET online` 返回 QMI error 60 `InvalidTransition`；补 TFTP 后 modem 读取 `modem_pr/mcfg/...`（v8：`tftp: 67 requests (66 RRQ, 1 WRQ), 1003828 bytes out, 5 bytes in`）与 `/readwrite/mcfg.tmp`，`QMI DMS: set operating mode: result 0, error 0` → `QMI DMS: THE MODEM IS ONLINE`；
+  - `QMI UIM: SIM STATE 2 (READY)`（槽 1 USIM READY、槽 2 detected；`SIM STATE` 取最大）；
+  - `nas: current PLMN 460-1 "中国联通" (TLV 0x12, 13 bytes: cc 01 01 00 08 2d 4e fd 56 54 80 1a 90)` → `NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`；
+  - `SUMMARY: BRING-UP OK at step 10; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=59 lookups=0 rx=527 tx=2157 rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=0`；约 190 s 窗口保持注册；
+  - `hakios-cell: SpringBoard[31]: kernel state: sim=2 up=1 registered=1 bars=4 data=0`；v6 中 `Preferences[305]` 加载并挂钩 `PSCapabilityManager` 3 方法（可视设置行未取证，见边界）。
+- **边界**：`data=0`（IPA/WDS=Phase 3）、无 VoLTE/VoNR（Phase 4/5）；v5/v7 各见过一次 ~120–130 s `not registered (460-1)` + `LTE service 3 (LIMITED_REGIONAL)`，v6/v8 未复现，已加 `nas: registration …` 诊断；`Preferences` 可视验证受 `metal=0` 下 `backboardd` 崩溃干扰；`/dev/console` 回显把 UTF-8 高位截 7-bit（sysctl/内核日志数据正确）。证据：`EVIDENCE_LEDGER.md` H-165 / A-31、`docs/MODEM_BRINGUP.md`、`work/realdevice/p2-adb/log_v8_*.txt`（不入库）。

@@ -3041,3 +3041,29 @@ OC: Running OC/Tools/startup.sh
   - `modem8750: SUMMARY: BRING-UP OK at step 9; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=2 lookups=0 rx=3 tx=1`。
 - **主机测试**：`workbench/modem_sm8750_test.c` 场景 `smem`（TOC/分区/项/分配幂等）与 `glink_qrtr`（VERSION/OPEN/INTENT/TX_DATA/HELLO 应答/NEW_SERVER 登记）在 WSL gcc + fakekernel 均 ok；已加入 `workbench/run.sh`。
 - **边界**：仅 RAM；无存储写入/SIM/数据/VoLTE/VoNR；modem 仅有 SSCTL(66)+注册表(43)服务，下一步 Phase 2 RMTFS + QMI UIM/DMS/NAS；随后 IPA 数据、VoLTE/VoNR。
+
+## H-165 / A-31 — SM8750（haotian）基带 Phase 2：RMTFS + QRTR TFTP + QMI DMS/NAS/UIM 真机 RAM 通过（2026-12-21）
+
+> 仅 RAM：`adb reboot bootloader` → `fastboot boot work/realdevice/p8-adb2/boot-p8-adb.img`（`cc34fa9f…`）→ `adb push p2-adb-v8.xnup /ram/` → `adb shell start` → `adb shell log`；**无 `fastboot flash` / `dd` / 分区写入**（modemst1/2、fsg、fsc 只读进 RAM 影子，写只落内存；UFS LUN4/LUN5 只读）。原始日志 `work/realdevice/p2-adb/log_v*.txt`（不入库）。
+
+### 1. 最终轮（v8，commit `c8d0bdb`，内核 `4622acf223d114b5d987b7c3a8fba66aa0d422e665804ad49ef4974aedf9a032`，23,047,712 B，CI `kernel` run `50725280585` / artifact `17406725469`；载荷 `p2-adb-v8.xnup` `df7bbe079e0ce119c6c9a32b1ebf5b52ab5aaa5947bc0f836b5c33f216637862`，27,508,192 B；ramdisk `rc-pre-cmd "/hakios/bin/rwtouch wait 105 open com.apple.Preferences"`）
+
+- **TFTP 与上线**（`log_v8_t65.txt`）：
+  - `modem8750: tftp: service 4096 (version 1, instance 0) is offered on port 16389; /readonly/firmware/image from UFS, /readwrite in memory`
+  - `modem8750: tftp: WRQ /readwrite/server_check.txt (0 bytes) blksize 512 wsize 10 rsize 0 seek 0 -> OACK`
+  - `modem8750: tftp: RRQ /readonly/firmware/image/modem_pr/mcfg/configs/mcfg_ddr/rf/rf_config_1024_0_0.mbn (68008 bytes) blksize 512 wsize 10 rsize 68008 seek 0 -> OACK`
+  - `modem8750: QMI DMS: operating mode is 5 (0 online, 1 low power, 3 offline, 6 persistent low power), offline reason 0xffffffff, hardware restriction 4294967295; result 0 error 0`
+  - `modem8750: QMI UIM: SLOT 1: THE CARD IS PRESENT (1), UPIN state 0, error 0, 1 applications` / `application 0: type 2, state 7 (READY), PIN1 state 3, retries 3`；`SLOT 2 ... application 0: type 2, state 1 (detected) ...` → `QMI UIM: SIM STATE 2 (READY)`
+  - `modem8750: QMI DMS: set operating mode: result 0, error 0 (transaction 2)` → `QMI DMS: THE MODEM IS ONLINE`
+  - `nas: current PLMN 460-1 "" (TLV 0x12, 5 bytes: cc 01 01 00 00 )`（首次）→ `nas: current PLMN 460-1 "中国联通" (TLV 0x12, 13 bytes: cc 01 01 00 08 2d 4e fd 56 54 80 1a 90 )`
+  - `modem8750: NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`
+  - `modem8750: SUMMARY: BRING-UP OK at step 10; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=59 lookups=0 rx=527 tx=2157 rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=0`
+  - `modem8750: rmtfs: 9 requests, 3 reads (8192 sectors), 3 writes (24576 sectors), 0 refused; tftp: 67 requests (66 RRQ, 1 WRQ), 1003828 bytes out, 5 bytes in; NAS polls 1 changes 3`
+  - `hakios-cell: SpringBoard[31]: kernel state: sim=2 up=1 registered=1 bars=4 data=0 operator=…`（`/dev/console` 回显截 7-bit；`hakios_say` 与 sysctl 为 UTF-8 `中国联通`）
+- **根因与修复链**：
+  - 仅有 RMTFS（v2/v3）时 modem 已打开 `/boot/modem_fs1|2` 并读 8/8/1/8 MiB，但 DMS 模式为 offline，`SET online` 与 `SET low power` 均 QMI error 60 `InvalidTransition`；加 QRTR TFTP（`0x1000` v1 i0，v4 起）后 modem 先取 `modem_pr/mcfg/...` 配置（`mbn_hw.dig`/`mbn_sw.dig`、`rf_config_1024_0_0.mbn`、`rffe_pid*.mbn` 等）与 `/readwrite/mcfg.tmp`，随后 `SET online` result 0 成功。
+  - v5（`09a3c1b2…`，CI `50722727584`）：`SIM STATE` 修正为各槽最大值（槽 2 detected 不再覆盖槽 1 READY 的 2）。
+  - v7（`7d5e55f7…`，CI `50724503091`）：发现 `board/nas.c` 未在 `gen_patch_0091.py` 清单中、内核一直用旧 TLV `0x10`；补入补丁后 `(460-1)` 生效但名称乱码。
+  - v8（`4622acf2…`，CI `50725280585`）：TLV 原始字节确认为 UTF-16LE（`2d 4e fd 56 54 80 1a 90` = 中国联通），`nas_plmn_name()` 转 UTF-8；`nas:` 诊断改用 `hakios_say`。
+- **主机测试**：`workbench/modem_sm8750_test.c` 5 场景 `smem`/`glink_qrtr`/`rmtfs`/`qmi`/`tftp` 全 `ok`（新增双槽 SIM、PLMN TLV `0x12`、UTF-16LE→UTF-8、TFTP stat/读/写/错误码）；`scripts/verify-build-gates.sh --static` PASS。
+- **边界**：`data=0`（IPA/WDS 未做，Phase 3）；无 VoLTE/VoNR（Phase 4/5）；v5（~123 s）与 v7（~130 s）各见一次 `NAS: not registered (460-1)` + `LTE service 3 (LIMITED_REGIONAL)`（v6 至 160 s、v8 至 190 s 未复现），已加 `nas: registration …` 诊断待复现定位；Settings Cellular **可视**行未取证：v6 中 `Preferences[305]` 已加载并挂钩 `PSCapabilityManager` 3 方法、`kernel state: sim=2 up=1 registered=1 bars=4`，但 `metal=0` 下 `backboardd` 崩溃（`crash backboardd[41] signal 6 … QuartzCore`）使 runningboardd 批量杀进程，`rwtouch open com.apple.Preferences` 报 `FAILED`（notify_post 不可靠，Preferences 偶被拉起）。
