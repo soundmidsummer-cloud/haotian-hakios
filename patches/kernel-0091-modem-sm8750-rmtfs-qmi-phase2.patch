@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..2f3bc27 100644
+index 6da8468..ccafa1d 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -482,7 +482,7 @@ index 6da8468..2f3bc27 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,15 +1059,22 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1059,36 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -509,7 +509,11 @@ index 6da8468..2f3bc27 100644
  	status = gsi_rd(GSI_STATUS);
  	shared = ipa_rd(IPA_SHARED_MEM_SIZE);
  	mem_offset = 8 * (shared >> 16);
-@@ -871,6 +1082,9 @@ hakios_ipa_data_setup(void)
++	if (sm8750) {
++		printf("ipa: the IPA v5.5 registers read: GSI status %#x, shared memory size %#x (local memory at %#x)\n", status,
++		    shared, mem_offset);
++	}
+ 	if ((status & 1) == 0) {
  		printf("ipa: the GSI is not enabled (status %#x): no data path\n", status);
  		return false;
  	}
@@ -519,7 +523,7 @@ index 6da8468..2f3bc27 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1124,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1128,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -530,7 +534,7 @@ index 6da8468..2f3bc27 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1138,314 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1142,315 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -548,7 +552,8 @@ index 6da8468..2f3bc27 100644
 +hakios_ipa_v55_clock(bool on)
 +{
 +	extern bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
-+	uint32_t vote = 1u << 30 | (uint32_t)on << 29 | (on ? 0x3fffu : 0u);
++	/* the BCM vote as wifi_sm8750.c and ddr.c cast it on this phone: X and Y both 1 for on, COMMIT alone for off */
++	uint32_t vote = on ? (1u << 30 | 1u << 29 | 1u << 14 | 1u) : (1u << 30);
 +	bool ok = hakios_rpmh_bcm_write("IP0", vote);
 +
 +	printf("ipa: the IPA's clock (RPMh BCM IP0, vote %#x): %s\n", vote, ok ? "voted" : "NOT VOTED");
