@@ -261,8 +261,24 @@ edit src/nw_wifi.c "$PY_HEAD
 sub('static void wmi_stuck(void) {\n',
     '#define NW_RESTARTS_MOST 12\nstatic int g_restarts;\n'
     'void haotian_wifi_cycle(void);\n'
+    'void haotian_wifi_diag(void);\n'
     'void nw_pci_restore_window(struct ath12k_base *ab);\n'
     'void nw_wifi_restarted(void) { g_wmi_stuck = 0; }\n'
+    'void nw_wifi_diag_quiet(void) {\n'
+    '  if (!g_hw) return;\n'
+    '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n'
+    '  struct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
+    '  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n'
+    '  { struct hal_srng *s = &ab->hal.srng_list[dp->tx_ring[0].tcl_data_ring.ring_id];\n'
+    '    lx_log(3, \"quiet: tcl0 hp %u reap %u cached-tp %u tp %u enq %u compl %u\",\n'
+    '           s->u.src_ring.hp, s->u.src_ring.reap_hp, s->u.src_ring.cached_tp,\n'
+    '           s->u.src_ring.tp_addr ? *(volatile u32 *)s->u.src_ring.tp_addr : 0xffffffffu,\n'
+    '           dp->device_stats.tx_enqueued[0], dp->device_stats.tx_completed[0]); }\n'
+    '  lx_log(3, \"quiet: wmi credits %d, mhi ee %d state %d\", ab->htc.endpoint[ATH12K_HTC_EP_2].tx_credits,\n'
+    '         ath12k_pci_priv(ab)->mhi_ctrl->ee, ath12k_pci_priv(ab)->mhi_ctrl->dev_state);\n'
+    '  pci_state();\n'
+    '  haotian_wifi_diag();\n'
+    '}\n'
     'static void wmi_stuck(void) {\n')
 sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
     '  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n'
@@ -291,6 +307,9 @@ edit src/nw_sta.c "$PY_HEAD
 sub('  lx_log(6, \"wifi: scan starts on %d channels\", k);\n',
     '  if (nw_wifi_stats.scans == 0) lx_delay_ms(500);\n'
     '  lx_log(6, \"wifi: scan starts on %d channels\", k);\n')
+sub('  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }',
+    '  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n'
+    '  if (C.hb_quiet == 2) { extern void nw_wifi_diag_quiet(void); nw_wifi_diag_quiet(); } }')
 s += ('\nvoid nw_wifi_restarted(void);\n'
       'void nw_sta_restart(struct ieee80211_hw *hw) {\n'
       '  int r, was = C.state;\n'
@@ -390,7 +409,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do
