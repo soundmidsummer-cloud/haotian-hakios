@@ -699,9 +699,9 @@ index 0000000..991c59c
 +			say("rails: %s vote failed\n", rails[i].name);
 +		}
 +	}
-+	/* AOSS QMP WLAN PDC (haotian android.dts qcom,pdc_init_table, shared lock with ADSP) */
++	/* AOSS QMP WLAN PDC (default off with wifi_nmmodem=1; wifi_pdc=1/2 enables) */
 +	static bool pdc_sent;
-+	uint32_t pdc = 1, swctrl = 1;
++	uint32_t pdc = 0, swctrl = 0;
 +	(void)PE_parse_boot_argn("wifi_pdc", &pdc, sizeof(pdc));
 +	(void)PE_parse_boot_argn("wifi_swctrl", &swctrl, sizeof(swctrl));
 +	if ((pdc | swctrl) && !pdc_sent) {
@@ -752,7 +752,7 @@ index 0000000..991c59c
 +w_sw_ctrl(void)
 +{
 +	static const unsigned pins[2] = { PIN_SW_CTRL, PIN_WL_CX };
-+	uint32_t want = 1;
++	uint32_t want = 0;
 +	(void)PE_parse_boot_argn("wifi_swctrl", &want, sizeof(want));
 +	if (!want) return;
 +	for (unsigned i = 0; i < 2u; i++) {
@@ -1369,17 +1369,17 @@ index 0000000..991c59c
 +int haotian_wifi_coex(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_coex", &v, sizeof(v)); return v != 0; }
 +uint32_t haotian_wifi_vcmode(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_vcmode", &v, sizeof(v)); return v; }
 +int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
-+int haotian_wifi_idle_ps(void) { uint32_t no = 0; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
++int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
 +int haotian_wifi_hw_mode(void) { uint32_t m = 1; (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
-+int haotian_wifi_sar(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
++int haotian_wifi_sar(void) { uint32_t v = 30; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
 +int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
-+int haotian_wifi_nm_modem(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
-+int haotian_wifi_no_cbc(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_no_cbc(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
 +
 +uint32_t
 +haotian_wifi_credits(uint32_t offered)
 +{
-+	uint32_t most = 0; /* 0 = use firmware's offered credits (verified on haotian Peach v2) */
++	uint32_t most = 1; /* 1 = match haotian WCNSS_qcom_cfg.ini gWmiCreditCount=1 */
 +	(void)PE_parse_boot_argn("wifi_credits", &most, sizeof(most));
 +	if (most != 0 && most < offered) {
 +		say("HTC credits: offered=%u capped=%u\n", offered, most);
@@ -1391,7 +1391,7 @@ index 0000000..991c59c
 +uint64_t
 +haotian_wifi_features(uint64_t own)
 +{
-+	uint64_t want = own;
++	uint64_t want = own | (1ULL << 4); /* PERST_NO_PULL | AUX_UC (0x50, SM8750 Peach v2) */
 +	(void)PE_parse_boot_argn("wifi_features", &want, sizeof(want));
 +	return want;
 +}

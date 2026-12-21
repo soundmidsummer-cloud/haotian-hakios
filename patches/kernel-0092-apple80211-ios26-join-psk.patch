@@ -1,0 +1,47 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] apple80211: allow iOS 26 passphrase/PMK joins with auth_upper=0x1 and log non-secret join metadata
+
+On iOS 26.6.2 (WiFiManager-2005.1), joining a personal password-protected
+Wi-Fi network can send ASSOCIATE (20) with auth_upper=0x1 alongside a key.
+Upstream apple80211.c classified 0x1 in the 802.1X enterprise refusal mask
+unconditionally, rejecting personal WPA2-PSK joins before checking key_length
+and key_cipher.
+
+Real 802.1X joins carry no key in ASSOCIATE (key_length == 0). Skip the
+802.1X refusal entry when key_length > 0 (preserving SAE/PSK-SHA256/WEP and
+keyless 802.1X refusals, and keeping workbench/apple80211_test green), and
+log non-secret join header fields via hakios_say() (never SSID or key bytes).
+
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -201,12 +201,16 @@
+  * is known are refused; any other is left to the station, which says itself why a network cannot be joined.
+  */
+ static int
+-auth_refused(uint32_t upper)
++auth_refused(uint32_t upper, bool has_key)
+ {
+ 	if ((upper & AUTH_UPPER_PASSPHRASE) != 0) {
+ 		return -1;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(auth_unbuilt) / sizeof(auth_unbuilt[0]); i++) {
++		/* Real 802.1X sends no key in ASSOCIATE; iOS 26 may set bit 0x1 alongside a passphrase/PMK. */
++		if (has_key && (auth_unbuilt[i].bits & 0x1u) != 0) {
++			continue;
++		}
+ 		if (upper & auth_unbuilt[i].bits) {
+ 			return (int)i;
+ 		}
+@@ -701,7 +705,10 @@
+ 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
+ 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
+ 	 */
+-	if ((refused = auth_refused(asked->auth_upper)) >= 0) {
++	hakios_say("apple80211: join req: ver=%u mode=%u auth=%#x/%#x ssid_len=%u key_ver=%u key_len=%u key_cipher=%u req_len=%u\n",
++	    asked->version, asked->mode, asked->auth_lower, asked->auth_upper, asked->ssid_length,
++	    asked->key_version, asked->key_length, asked->key_cipher, request->req_len);
++	if ((refused = auth_refused(asked->auth_upper, asked->key_length > 0)) >= 0) {
+ 		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
+ 		    "passphrase\n", auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
+ 		error = EINVAL;
