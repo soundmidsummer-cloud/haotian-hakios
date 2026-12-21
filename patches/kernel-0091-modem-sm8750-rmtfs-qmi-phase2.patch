@@ -1,8 +1,16 @@
 diff --git a/drivers/board/cell.c b/drivers/board/cell.c
-index a14ead6..5f0272c 100644
+index a14ead6..1ab4384 100644
 --- a/drivers/board/cell.c
 +++ b/drivers/board/cell.c
-@@ -26,6 +26,8 @@
+@@ -18,6 +18,7 @@
+  * do, since every packet goes to the modem anyway. An address that would be a /24's own or its
+  * broadcast address (x.y.z.0, x.y.z.255) gets as much shorter a prefix as it takes (cell_mask()).
+  */
++#include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -26,6 +27,8 @@
  #include <sys/systm.h>
  #include <sys/board/net.h>
  #include <sys/board/ipa.h>
@@ -11,8 +19,195 @@ index a14ead6..5f0272c 100644
  
  #define CELL_UNIT               1
  #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
+@@ -80,6 +83,158 @@ checksum(const uint8_t *data, size_t length)
+ 	return (uint16_t)~sum;
+ }
+ 
++/* ---- the link's own echo test: ICMP echoes through the modem's data session ----------------------- */
++
++/*
++ * As soon as the data session is up, before Darwin's own stack has an address (DHCP), the link sends
++ * four ICMP echo requests to a public responder straight through the IPA (hakios_ipa_transmit()) and
++ * looks for the answers among the packets the modem sends back (cell_receive()). Each step is said
++ * in the log: whether the IPA took the echo, whether the filter bitmap was put back and what the
++ * tables hold, and how many answers came. This tests the modem and the IPA without the stack.
++ */
++#define CELL_PING_DST           0x72727272u     /* 114.114.114.114 */
++#define CELL_PING_COUNT         4
++#define CELL_PING_GAP_NS        1000000000ull   /* one a second */
++#define CELL_PING_DONE_NS       5000000000ull   /* five seconds after the last echo: say how it went */
++#define CELL_PING_PAYLOAD       32
++
++static struct {
++	bool            armed, dumped;
++	uint32_t        dst;
++	uint16_t        ident, seq;
++	unsigned        sent, replies;
++	uint64_t        last_ns;
++} cell_ping;
++
++static void
++cell_ping_arm(void)
++{
++	cell_ping.armed = true;
++	cell_ping.dumped = false;
++	cell_ping.dst = CELL_PING_DST;
++	cell_ping.ident = 0x4b41;               /* "KA" */
++	cell_ping.seq = 0;
++	cell_ping.sent = cell_ping.replies = 0;
++	cell_ping.last_ns = 0;
++}
++
++static uint64_t
++cell_now_ns(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++/* One ICMP echo request from the session's address to cell_ping.dst, straight to the modem. */
++static bool
++cell_ping_send(void)
++{
++	uint8_t packet[20 + 8 + CELL_PING_PAYLOAD], *icmp = packet + 20;
++	uint32_t src;
++	uint16_t seq = ++cell_ping.seq;
++	bool queued;
++
++	lck_mtx_lock(&cell_lock);
++	src = session.up ? session.address : 0;
++	lck_mtx_unlock(&cell_lock);
++	if (src == 0) {
++		return false;
++	}
++	bzero(packet, sizeof(packet));
++	packet[0] = 0x45;
++	put16(packet + 2, (uint32_t)sizeof(packet));
++	put16(packet + 4, seq);                 /* the IP id */
++	packet[8] = 64;
++	packet[9] = 1;                          /* ICMP */
++	put32(packet + 12, src);
++	put32(packet + 16, cell_ping.dst);
++	put16(packet + 10, checksum(packet, 20));
++	icmp[0] = 8;                            /* echo request */
++	put16(icmp + 4, cell_ping.ident);
++	put16(icmp + 6, seq);
++	for (unsigned i = 0; i < CELL_PING_PAYLOAD; i++) {
++		icmp[8 + i] = (uint8_t)('A' + (i % 26));
++	}
++	put16(icmp + 2, checksum(icmp, 8 + CELL_PING_PAYLOAD));
++	queued = hakios_ipa_transmit(CELL_MUX, packet, sizeof(packet));
++	if (queued) {
++		cell_ping.sent++;
++	}
++	printf("cell: echo test: sent echo %u/%u (id %#x, seq %u, %zu bytes) %u.%u.%u.%u -> %u.%u.%u.%u through the IPA: %s\n",
++	    cell_ping.sent, CELL_PING_COUNT, cell_ping.ident, seq, sizeof(packet), src >> 24, (src >> 16) & 0xff,
++	    (src >> 8) & 0xff, src & 0xff, cell_ping.dst >> 24, (cell_ping.dst >> 16) & 0xff, (cell_ping.dst >> 8) & 0xff,
++	    cell_ping.dst & 0xff, queued ? "queued" : "DROPPED");
++	return queued;
++}
++
++/* A packet from the modem: is it an ICMP echo reply to our test? */
++static void
++cell_ping_note_reply(const uint8_t *packet, size_t length)
++{
++	const uint8_t *icmp;
++	size_t ihl;
++	uint16_t id, seq;
++
++	if (!cell_ping.armed || length < 20 + 8 || (packet[0] >> 4) != 4 || packet[9] != 1 || (packet[6] & 0x3f) != 0) {
++		return;
++	}
++	ihl = 4 * (packet[0] & 0xf);
++	if (ihl < 20 || length < ihl + 8) {
++		return;
++	}
++	icmp = packet + ihl;
++	id = (uint16_t)(icmp[4] << 8 | icmp[5]);
++	seq = (uint16_t)(icmp[6] << 8 | icmp[7]);
++	if (icmp[0] != 0 || icmp[1] != 0) {
++		return;
++	}
++	if (id == cell_ping.ident && (seq == 0 || seq <= cell_ping.seq)) {
++		cell_ping.replies++;
++	}
++	printf("cell: echo test: %s from %u.%u.%u.%u (id %#x%s, seq %u, %zu bytes)\n",
++	    id == cell_ping.ident ? "REPLY" : "an ICMP echo reply of another caller", packet[12], packet[13], packet[14], packet[15],
++	    id, id == cell_ping.ident ? "" : " not ours", seq, length - ihl);
++}
++
++static void
++cell_ping_tick(void)
++{
++	uint64_t now;
++
++	if (!cell_ping.armed) {
++		return;
++	}
++	now = cell_now_ns();
++	if (cell_ping.last_ns == 0) {
++		if (!session.up) {
++			return;
++		}
++		printf("cell: echo test: the session is up; %u echoes to 114.114.114.114, one a second\n", CELL_PING_COUNT);
++		hakios_ipa55_fix_bitmap();
++		hakios_ipa55_dump_tables("before the echo test");
++		cell_ping.last_ns = now;
++		(void)cell_ping_send();
++		return;
++	}
++	if (cell_ping.sent < CELL_PING_COUNT) {
++		if (now - cell_ping.last_ns >= CELL_PING_GAP_NS) {
++			cell_ping.last_ns = now;
++			(void)cell_ping_send();
++		}
++		return;
++	}
++	if (!cell_ping.dumped && now - cell_ping.last_ns >= CELL_PING_DONE_NS) {
++		char line[256];
++
++		cell_ping.dumped = true;
++		hakios_ipa55_dump_tables("after the echo test");
++		hakios_ipa_status(line, sizeof(line));
++		printf("cell: echo test: %u echoes sent, %u replies; IPA: %s\n", cell_ping.sent, cell_ping.replies, line);
++	}
++}
++
+ /*
+  * The mask en1 is told: a /24 around the address (see the top of the file), or as much shorter as it takes for the
+  * address not to be its network's own address or its broadcast address (a carrier's x.y.z.0 or x.y.z.255); /8 at most.
+@@ -321,6 +476,9 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
+ 	if (cell_trace) {
+ 		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
+ 	}
++	if (version == 4) {
++		cell_ping_note_reply(packet, length);
++	}
+ 	memcpy(frame, cell_mac, 6);
+ 	memcpy(frame + 6, router_mac, 6);
+ 	put16(frame + 12, version == 4 ? 0x0800 : 0x86dd);
+@@ -353,6 +511,7 @@ cell_poll(void)
+ 		printf("cell: the IPA's data path is stopped: en1's link is taken down\n");
+ 		hakios_net_link_state_unit(CELL_UNIT, false);
+ 	}
++	cell_ping_tick();
+ 
+ 	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
+ 		char line[256];
+@@ -407,6 +566,9 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
+ 	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
+ 	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
+ 	    mtu, cell_attached ? "" : " (no en1: the IPA's data path is not up)");
++	if (session.up && !was_up) {
++		cell_ping_arm();
++	}
+ 	if (cell_attached) {
+ 		if (was_up && session.up && changed) {
+ 			/*
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..0f8f0cb 100644
+index 6da8468..9ba39b3 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -320,8 +515,12 @@ index 6da8468..0f8f0cb 100644
  		printf("ipa: the command %s (opcode %#x) done, code %u\n", what, opcode, waiting.code);
  	}
  	return true;
-@@ -576,13 +653,34 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
- #define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
+@@ -573,16 +650,43 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+  * headers 0x688, 0x440 bytes in all.
+  */
+ #define FILTERED_ENDPOINTS      ((1ull << 2) | (1ull << 5) | (1ull << 8))
+-#define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
++#define FILTER_ENTRIES          (sm8750 ? 9u : 4u)      /* the bitmap and one per filtering endpoint (v5.5 Android: 8) */
  #define ROUTE_ENTRIES           15
  
 +/*
@@ -341,8 +540,14 @@ index 6da8468..0f8f0cb 100644
 +#define IPA5_MEM_AP_PROC_CTX            0x17e0u
 +#define IPA5_MEM_MODEM                  0x2e78u         /* 0xd48 bytes */
 +
-+/* IPA v5.5: the filtering endpoints are 2 (AP to modem), 12 and 15 (the modem's own); bit = endpoint id */
-+#define FILTERED_ENDPOINTS_V55  ((1ull << 2) | (1ull << 12) | (1ull << 15))
++/*
++ * IPA v5.5: Android's filtering endpoints (ipa_utils.c, support_flt in [IPA_5_5]): USB 1, WAN 2,
++ * Q6 WLAN/NLO 5, WLAN2 6, WIGIG 7, LL data 10, Q6 WAN 12, Q6 DL NLO 15; bit = endpoint id, no shift.
++ * The modem's own IPA driver rewrites these tables and leaves the bitmap 0, so it is written again
++ * after the modem's IPA init (hakios_ipa55_fix_bitmap()).
++ */
++#define FILTERED_ENDPOINTS_V55  ((1ull << 1) | (1ull << 2) | (1ull << 5) | (1ull << 6) | (1ull << 7) | \
++                                 (1ull << 10) | (1ull << 12) | (1ull << 15))
 +#define ROUTE_ENTRIES_V55       19              /* 0x98 bytes of route table (Linux's ipa_data-v5.5.c) */
 +
  static bool
@@ -356,7 +561,7 @@ index 6da8468..0f8f0cb 100644
  	uint64_t source = table.phys + (filter ? 8 : 16);
  
  	payload.hash_rules_addr = source;
-@@ -592,6 +690,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
+@@ -592,6 +696,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
  	return ipa_command(what, opcode, &payload, sizeof(payload));
  }
  
@@ -375,7 +580,7 @@ index 6da8468..0f8f0cb 100644
  static bool
  tables_setup(void)
  {
-@@ -600,26 +710,51 @@ tables_setup(void)
+@@ -600,26 +716,51 @@ tables_setup(void)
  		uint64_t hdr_table_addr;
  		uint32_t flags, reserved;
  	} headers;
@@ -433,7 +638,7 @@ index 6da8468..0f8f0cb 100644
  	return true;
  }
  
-@@ -784,6 +919,38 @@ hakios_ipa_data_ready(void)
+@@ -784,6 +925,105 @@ hakios_ipa_data_ready(void)
  	return ready;
  }
  
@@ -457,6 +662,73 @@ index 6da8468..0f8f0cb 100644
 +	return ipa5_uc_map != 0 ? *(volatile uint32_t *)(ipa5_uc_map + offset) : 0;
 +}
 +
++/* The four filter tables' bitmap written again (the modem's IPA driver leaves it 0) and the caches flushed. */
++void
++hakios_ipa55_fix_bitmap(void)
++{
++	static vm_offset_t sram_map;
++	static const uint16_t tables[] = { IPA5_MEM_V4_FILTER_HASHED, IPA5_MEM_V4_FILTER, IPA5_MEM_V6_FILTER_HASHED, IPA5_MEM_V6_FILTER };
++	volatile uint32_t *sram;
++
++	if (!sm8750) {
++		return;
++	}
++	if (sram_map == 0) {
++		sram_map = ml_io_map(0x03f50000ull, 0x5000);
++	}
++	if (sram_map == 0) {
++		return;
++	}
++	sram = (volatile uint32_t *)sram_map;
++	for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
++		sram[tables[i] / 4] = (uint32_t)FILTERED_ENDPOINTS_V55;
++		sram[tables[i] / 4 + 1] = (uint32_t)(FILTERED_ENDPOINTS_V55 >> 32);
++	}
++	DSB();
++	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x11);
++	printf("ipa55: the filter tables' bitmap written again (%#llx) and the caches flushed\n",
++	    (unsigned long long)FILTERED_ENDPOINTS_V55);
++}
++
++/* What the IPA's filter and route tables hold now (for the log): who wrote rules, our zero rule or the modem's. */
++void
++hakios_ipa55_dump_tables(const char *when)
++{
++	static vm_offset_t sram_map;
++	volatile uint32_t *sram;
++	char line[400];
++	int n;
++
++	if (!sm8750) {
++		return;
++	}
++	if (sram_map == 0) {
++		sram_map = ml_io_map(0x03f50000ull, 0x5000);
++	}
++	if (sram_map == 0) {
++		return;
++	}
++	sram = (volatile uint32_t *)sram_map;
++	n = snprintf(line, sizeof(line), "ipa55: %s: v4 filter @0x488:", when);
++	for (unsigned i = 0; i < 9 && n < (int)sizeof(line) - 24; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x%08x", sram[(IPA5_MEM_V4_FILTER + 8 * i) / 4 + 1],
++		    sram[(IPA5_MEM_V4_FILTER + 8 * i) / 4]);
++	}
++	printf("%s (zero rule %llx)\n", line, (unsigned long long)table.phys);
++	n = snprintf(line, sizeof(line), "ipa55: %s: v4 filter hashed @0x408:", when);
++	for (unsigned i = 0; i < 9 && n < (int)sizeof(line) - 24; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x%08x", sram[(IPA5_MEM_V4_FILTER_HASHED + 8 * i) / 4 + 1],
++		    sram[(IPA5_MEM_V4_FILTER_HASHED + 8 * i) / 4]);
++	}
++	printf("%s\n", line);
++	n = snprintf(line, sizeof(line), "ipa55: %s: v4 route @0x6a8:", when);
++	for (unsigned i = 0; i < 19 && n < (int)sizeof(line) - 24; i++) {
++		n += snprintf(line + n, sizeof(line) - n, " %x%08x", sram[(IPA5_MEM_V4_ROUTE + 8 * i) / 4 + 1],
++		    sram[(IPA5_MEM_V4_ROUTE + 8 * i) / 4]);
++	}
++	printf("%s\n", line);
++}
++
 +uint32_t
 +hakios_ipa_endpoint(uint32_t which)
 +{
@@ -472,7 +744,7 @@ index 6da8468..0f8f0cb 100644
  void
  hakios_ipa_data_stop(bool leaving)
  {
-@@ -829,6 +996,109 @@ hakios_ipa_status(char *to, size_t size)
+@@ -829,6 +1069,109 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -582,7 +854,7 @@ index 6da8468..0f8f0cb 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1125,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1198,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -632,7 +904,7 @@ index 6da8468..0f8f0cb 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1203,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1276,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -643,7 +915,7 @@ index 6da8468..0f8f0cb 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1217,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1290,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -5065,10 +5337,10 @@ index 73af7c7..9908a16 100644
  					stream_ok = false;
  					break;
 diff --git a/include/board/ipa.h b/include/board/ipa.h
-index d637e17..caa6205 100644
+index d637e17..e4dcdb7 100644
 --- a/include/board/ipa.h
 +++ b/include/board/ipa.h
-@@ -27,7 +27,16 @@
+@@ -27,7 +27,19 @@
   * path (the log says why); everything else goes on without it.
   */
  bool hakios_ipa_data_setup(void);
@@ -5077,6 +5349,9 @@ index d637e17..caa6205 100644
 +uint32_t hakios_ipa_mem_offset(void);    /* the IPA local memory's base offset (8-byte units of SHARED_MEM_SIZE) */
 +uint32_t hakios_ipa_endpoint(uint32_t which);   /* 0 to the modem, 1 from it, 2 LAN receive, 3 commands */
 +uint32_t hakios_ipa_uc_word(uint32_t offset);    /* a word of IPA v5.5's local memory (the uC's mailbox at its start) */
++/* IPA v5.5's filter/route tables in its local memory, for the log and to put the filter bitmap back. */
++void hakios_ipa55_dump_tables(const char *when);
++void hakios_ipa55_fix_bitmap(void);
 +
 +/* IPA v5.5 bring-up before hakios_ipa_data_setup_v55(): the clock (RPMh BCM IP0) and the SMMU context */
 +bool hakios_ipa_v55_clock(bool on);
@@ -5101,6 +5376,19 @@ index f846003..51f1364 100644
 +void hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
 +
  #endif
+diff --git a/workbench/cell_driver_test.c b/workbench/cell_driver_test.c
+index 40e6d42..9e215c5 100644
+--- a/workbench/cell_driver_test.c
++++ b/workbench/cell_driver_test.c
+@@ -64,6 +64,8 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
+ }
+ 
+ void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
++void hakios_ipa55_fix_bitmap(void) { }
++void hakios_ipa55_dump_tables(const char *when) { (void)when; }
+ bool hakios_ipa_data_ready(void) { return data_ready; }
+ 
+ /* ---- the interface: the frames handed to the stack, the link's changes ---------------------------------- */
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
 index b84cd2b..7008376 100644
 --- a/workbench/modem_sm8750_test.c
