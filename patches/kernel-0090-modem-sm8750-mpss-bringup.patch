@@ -20,10 +20,10 @@ index c252a0d..7124d93 100644
  	}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
 new file mode 100644
-index 0000000..86e5fe4
+index 0000000..e9e633f
 --- /dev/null
 +++ b/drivers/board/modem_sm8750.c
-@@ -0,0 +1,2135 @@
+@@ -0,0 +1,2141 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) MPSS modem bring-up, phase 1: the modem out of reset, linked, and
 + * its QRTR service registry read.
@@ -1184,14 +1184,20 @@ index 0000000..86e5fe4
 +		return false;
 +	}
 +	gl.descriptor = at;
-+	at = smem_item_find_or_make(SMEM_US, SMEM_MPSS, ITEM_GLINK_OUR_QUEUE, GLINK_QUEUE_SIZE, "glink our queue");
-+	if (at == 0) {
-+		return false;
++	at = smem_item(ITEM_GLINK_OUR_QUEUE, &qsz);
++	if (at != 0 && qsz >= 1024 && (qsz & 7) == 0) {
++		gl.ours = at;
++		gl.ours_size = qsz;
++		say("glink our queue: existing item %u at %#x (%u bytes)\n", ITEM_GLINK_OUR_QUEUE, at, qsz);
++	} else {
++		at = smem_item_find_or_make(SMEM_US, SMEM_MPSS, ITEM_GLINK_OUR_QUEUE, GLINK_QUEUE_SIZE, "glink our queue");
++		if (at == 0) {
++			return false;
++		}
++		gl.ours = at;
++		gl.ours_size = GLINK_QUEUE_SIZE;
 +	}
-+	gl.ours = at;
-+	gl.ours_size = GLINK_QUEUE_SIZE;
 +	(void)dsz;
-+	(void)qsz;
 +	/* A fresh descriptor: our head and tail marks zero; the modem sets its own marks when it boots. */
 +	for (uint32_t off = 0; off < GLINK_DESC_SIZE; off += 4) {
 +		smem_poke(at + off, 0);
@@ -2160,9 +2166,18 @@ index 0000000..86e5fe4
 +	(void)hakios_rpmh_arc_vote("mss.lvl", 0);
 +}
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index a28bdc7..0e3ff1a 100644
+index a28bdc7..4ea1fd4 100644
 --- a/kernel/patches/0001-build.patch
 +++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,69 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,70 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
 @@ -108,6 +108,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  +bsd/dev/board/audio_sm8750.c	standard
  +bsd/dev/board/wifi_sm8750.c	standard
@@ -2171,3 +2186,406 @@ index a28bdc7..0e3ff1a 100644
  +bsd/dev/board/cputop.c	standard
  +bsd/dev/board/buttons.c	standard
  +bsd/dev/board/rtc.c	standard
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+new file mode 100644
+index 0000000..b84cd2b
+--- /dev/null
++++ b/workbench/modem_sm8750_test.c
+@@ -0,0 +1,384 @@
++/*
++ * SM8750 modem phase-1 (drivers/board/modem_sm8750.c, kernel-0090), compiled as it is into a host
++ * program: the shared-memory TOC scan, and GLINK "IPCRTR" + QRTR against a model of the modem's side
++ * of the queues. What is tested: the partition and its items are found by the SMEM TOC rules; a
++ * modem that opens "IPCRTR" and acks ours has the channel opened and our intents offered; its QRTR
++ * HELLO is answered on the channel; a NEW_SERVER it tells is kept in the service table.
++ *
++ *   modem_sm8750_test SCENARIO     one scenario a process: the driver keeps its state in statics
++ */
++#include <unistd.h>
++#include "fakekernel.h"
++
++#define SMEM_BYTES      0x200000u
++#define PART_OFF        0x10000u
++#define PART_SIZE       0x10000u
++#define QUEUE_BYTES     0x2000u
++
++static uint8_t *smem_buf;
++static uint8_t io_regs[0x10000];
++static uint32_t ipcc_rings;
++
++uint32_t
++hakios_test_rd(vm_offset_t address)
++{
++	uint32_t v = 0;
++	if (address >= (vm_offset_t)smem_buf && address + 4 <= (vm_offset_t)smem_buf + SMEM_BYTES) {
++		memcpy(&v, (const void *)address, 4);
++		return v;
++	}
++	if (address >= (vm_offset_t)io_regs && address + 4 <= (vm_offset_t)io_regs + sizeof(io_regs)) {
++		memcpy(&v, (const void *)address, 4);
++		return v;
++	}
++	return 0;
++}
++
++void
++hakios_test_wr(vm_offset_t address, uint32_t value)
++{
++	if (address >= (vm_offset_t)smem_buf && address + 4 <= (vm_offset_t)smem_buf + SMEM_BYTES) {
++		memcpy((void *)address, &value, 4);
++		return;
++	}
++	if (address >= (vm_offset_t)io_regs && address + 4 <= (vm_offset_t)io_regs + sizeof(io_regs)) {
++		memcpy((void *)address, &value, 4);
++		if (address - (vm_offset_t)io_regs == 0x0cu) {
++			ipcc_rings++;
++		}
++		return;
++	}
++}
++
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size) { (void)phys; (void)size; return (vm_offset_t)io_regs; }
++vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size) { return ml_io_map(phys, size); }
++vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int flags)
++{
++	(void)phys; (void)flags;
++	return size == SMEM_BYTES ? (vm_offset_t)smem_buf : 0;
++}
++void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
++uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
++void FlushPoC_DcacheRegion(vm_offset_t va, size_t length) { (void)va; (void)length; }
++
++bool hakios_ufs_sm8750_ready(void) { return false; }
++bool hakios_ufs_modem_fw_stream(const char *n, uint64_t *s, uint64_t c,
++    bool (*sink)(void *, uint64_t, const uint8_t *, uint32_t), void *ctx)
++{ (void)n; (void)s; (void)c; (void)sink; (void)ctx; return false; }
++bool hakios_ufs_modem_fw_read(const char *n, uint64_t *s, void *d, uint64_t c)
++{ (void)n; (void)d; (void)c; if (s) *s = 0; return false; }
++bool hakios_aoss_qmp_send(const char *msg) { (void)msg; return true; }
++bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level) { (void)name; (void)min_level; return true; }
++const struct hakios_board *hakios_board(void) { return NULL; }
++
++#pragma GCC diagnostic ignored "-Wformat"
++#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#pragma GCC diagnostic ignored "-Wformat-truncation"
++#define HAKIOS_MMIO_TEST 1
++#include "board/modem_sm8750.c"
++
++static int failures;
++extern char log_text[];
++#define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
++	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static uint32_t
++smem_u32(uint32_t off)
++{
++	uint32_t v;
++	memcpy(&v, smem_buf + off, 4);
++	return v;
++}
++
++static void
++smem_set_u32(uint32_t off, uint32_t v)
++{
++	memcpy(smem_buf + off, &v, 4);
++}
++
++static void
++shared_memory(void)
++{
++	struct smem_table table = { .magic = "$TOC", .version = 1, .count = 1 };
++	struct smem_table_entry entry = { .offset = PART_OFF, .size = PART_SIZE, .host0 = 0, .host1 = 1, .cacheline = 64 };
++	struct smem_partition header = { .magic = "$PRT", .host0 = 0, .host1 = 1, .size = PART_SIZE,
++		                         .free_uncached = sizeof(header), .free_cached = PART_SIZE };
++
++	smem_buf = aligned_alloc(4096, SMEM_BYTES);
++	memset(smem_buf, 0, SMEM_BYTES);
++	memcpy(smem_buf + SMEM_BYTES - 0x1000, &table, sizeof(table));
++	memcpy(smem_buf + SMEM_BYTES - 0x1000 + sizeof(table), &entry, sizeof(entry));
++	memcpy(smem_buf + PART_OFF, &header, sizeof(header));
++}
++
++static uint32_t
++item_made(uint32_t item, uint32_t len)
++{
++	struct smem_partition header;
++	struct smem_entry e;
++	uint32_t padded = (len + 7) & ~7u, where;
++
++	memcpy(&header, smem_buf + PART_OFF, sizeof(header));
++	memset(&e, 0, sizeof(e));
++	e.canary = SMEM_CANARY;
++	e.item = (uint16_t)item;
++	e.size = padded;
++	e.padding_data = (uint16_t)(padded - len);
++	where = PART_OFF + header.free_uncached + (uint32_t)sizeof(e);
++	memcpy(smem_buf + PART_OFF + header.free_uncached, &e, sizeof(e));
++	header.free_uncached += (uint32_t)sizeof(e) + padded;
++	memcpy(smem_buf + PART_OFF, &header, sizeof(header));
++	return where;
++}
++
++static void
++smem_scenario(void)
++{
++	struct smem_partition header;
++	uint32_t at;
++
++	shared_memory();
++	CHECK(smem_partition_find(0, 1, NULL, NULL) == PART_OFF, "partition hosts 0/1 found");
++	(void)item_made(ITEM_SMP2P_OURS, 340);
++	at = smem_item(ITEM_SMP2P_OURS, NULL);
++	CHECK(at != 0 && at > PART_OFF && at < PART_OFF + PART_SIZE, "item 428 found at %#x", at);
++	CHECK(smem_item(ITEM_GLINK_THEIR_QUEUE, NULL) == 0, "missing item 480 is 0");
++	CHECK(glink_prepare(), "glink_prepare makes descriptor and our queue");
++	CHECK(glink_prepare(), "glink_prepare is idempotent");
++	CHECK(smem_item(ITEM_GLINK_DESCRIPTOR, NULL) != 0, "descriptor 478 present after prepare");
++	CHECK(smem_item(ITEM_GLINK_OUR_QUEUE, NULL) != 0, "our queue 479 present after prepare");
++	memcpy(&header, smem_buf + PART_OFF, sizeof(header));
++	CHECK(header.free_uncached <= header.free_cached, "partition mark within bounds (%#x/%#x)", header.free_uncached,
++	    header.free_cached);
++	CHECK(smem_buf[SMEM_BYTES - 0x1000] == '$', "TOC untouched");
++}
++
++/* ---- GLINK + QRTR loopback ----------------------------------------------------------------------- */
++
++static uint32_t desc_at, ours_at, theirs_at, ours_read;
++#define DGRAM_LEN         (32u + 20u)
++
++static void
++glink_link_up(void)
++{
++	shared_memory();
++	(void)item_made(ITEM_GLINK_DESCRIPTOR, 32);
++	(void)item_made(ITEM_GLINK_OUR_QUEUE, QUEUE_BYTES);
++	(void)item_made(ITEM_GLINK_THEIR_QUEUE, QUEUE_BYTES);
++	CHECK(glink_prepare(), "prepare");
++	CHECK(glink_locate_theirs(), "locate their queue");
++	desc_at = gl.descriptor;
++	ours_at = gl.ours;
++	theirs_at = gl.theirs;
++	gl.up = true;
++	gl.features = GLINK_INTENT_REUSE;
++	gl.open = gl.asked = gl.acknowledged = gl.agreed = false;
++	gl.theirs_cid = 0;
++	gl.openings = gl.said = gl.heard = 0;
++	gl.our_intent_count = 0;
++	ours_read = 0;
++}
++
++static void
++modem_says(uint16_t cmd, uint16_t p1, uint32_t p2, const void *more, uint32_t more_len)
++{
++	uint8_t hdr[8];
++	uint32_t head = smem_u32(desc_at + GLINK_THEIR_HEAD), len = 8 + more_len, padded = (len + 7) & ~7u;
++
++	memcpy(hdr + 0, &cmd, 2);
++	memcpy(hdr + 2, &p1, 2);
++	memcpy(hdr + 4, &p2, 4);
++	for (uint32_t i = 0; i < padded; i++) {
++		uint8_t b = i < 8 ? hdr[i] : i < len ? ((const uint8_t *)more)[i - 8] : 0;
++		smem_buf[theirs_at + (head + i) % QUEUE_BYTES] = b;
++	}
++	smem_set_u32(desc_at + GLINK_THEIR_HEAD, (head + padded) % QUEUE_BYTES);
++}
++
++static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *len)
++{
++	static uint8_t payload[4096];
++	uint32_t head = smem_u32(desc_at + GLINK_OUR_HEAD), hdr_len = 8, total;
++
++	if (ours_read == head) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < 8; i++) {
++		payload[i] = smem_buf[ours_at + (ours_read + i) % QUEUE_BYTES];
++	}
++	memcpy(cmd, payload + 0, 2);
++	memcpy(p1, payload + 2, 2);
++	memcpy(p2, payload + 4, 4);
++	total = 8;
++	if (*cmd == GLINK_DATA) {
++		uint32_t words[2] = { 0, 0 };
++		for (uint32_t i = 0; i < 8; i++) {
++			((uint8_t *)words)[i] = smem_buf[ours_at + (ours_read + 8 + i) % QUEUE_BYTES];
++		}
++		hdr_len = 16;
++		total = 16 + words[0];
++		*len = words[0];
++	} else if (*cmd == GLINK_OPEN) {
++		total = 8 + *p2;
++		*len = *p2;
++	} else if (*cmd == GLINK_INTENT) {
++		total = 8 + 8 * *p2;
++		*len = 8 * *p2;
++	} else {
++		*len = 0;
++	}
++	for (uint32_t i = 0; i < *len && i < sizeof(payload) - 64; i++) {
++		payload[i] = smem_buf[ours_at + (ours_read + hdr_len + i) % QUEUE_BYTES];
++	}
++	ours_read = (ours_read + ((total + 7) & ~7u)) % QUEUE_BYTES;
++	return payload;
++}
++
++static void
++modem_qrtr_send(const uint8_t *datagram, uint32_t n)
++{
++	uint32_t words[2] = { n, 0 };
++	uint8_t more[128];
++	uint16_t cmd = GLINK_DATA, p1 = 2;
++
++	CHECK(n + 8 <= sizeof(more), "test datagram fits");
++	memcpy(more, words, 8);
++	memcpy(more + 8, datagram, n);
++	modem_says((uint16_t)cmd, p1, 1, more, 8 + n);
++	glink_process_rx();
++}
++
++static void
++glink_qrtr_scenario(void)
++{
++	uint16_t cmd, p1;
++	uint32_t p2, len;
++	uint8_t *p;
++	int open_found = 0, open_ack_found = 0, intent_count = 0, version_ack = 0, data_found = 0, done_found = 0;
++	uint8_t dgram[64];
++	uint32_t dlen;
++
++	glink_link_up();
++	/* modem: VERSION 1, features 1 */
++	modem_says(GLINK_VERSION, GLINK_VERSION_1, GLINK_INTENT_REUSE, NULL, 0);
++	glink_process_rx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_VERSION_ACK && p1 == GLINK_VERSION_1 && p2 == GLINK_INTENT_REUSE) {
++			version_ack++;
++		}
++	}
++	CHECK(version_ack == 1, "VERSION_ACK sent once (got %d)", version_ack);
++
++	/* modem opens IPCRTR as channel 2 */
++	{
++		char nm[8] = "IPCRTR";
++		modem_says(GLINK_OPEN, 2, 7, nm, 8);
++	}
++	glink_process_rx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_OPEN_ACK && p1 == 2) open_ack_found++;
++		if (cmd == GLINK_OPEN && p1 == GLINK_OURS_CID && len == 7 && strncmp((char *)p, "IPCRTR", 6) == 0) open_found++;
++	}
++	CHECK(open_ack_found == 1, "OPEN_ACK for their channel 2 (%d)", open_ack_found);
++	CHECK(open_found == 1, "our OPEN of IPCRTR sent (%d)", open_found);
++
++	/* modem acks our open and offers one intent (id 7, 512 bytes) */
++	modem_says(GLINK_OPEN_ACK, GLINK_OURS_CID, 0, NULL, 0);
++	{
++		uint32_t pair[2] = { 512, 7 };
++		modem_says(GLINK_INTENT, 2, 1, pair, sizeof(pair));
++	}
++	glink_process_rx();
++	CHECK(gl.open, "channel open both ways");
++	CHECK(gl.theirs_cid == 2, "their cid is 2");
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_INTENT && p1 == GLINK_OURS_CID && p2 == 1) intent_count++;
++	}
++	CHECK(intent_count == 10, "10 our intents offered (%d)", intent_count);
++
++	/* modem sends a QRTR HELLO from node 0 */
++	memset(dgram, 0, sizeof(dgram));
++	{
++		struct qrtr_header *h = (struct qrtr_header *)dgram;
++		struct qrtr_control c = { .command = QRTR_HELLO };
++		h->version = 1;
++		h->type = QRTR_HELLO;
++		h->from_node = 0;
++		h->from_port = QRTR_CONTROL;
++		h->size = sizeof(c);
++		h->to_node = QRTR_US;
++		h->to_port = QRTR_CONTROL;
++		memcpy(dgram + sizeof(*h), &c, sizeof(c));
++	}
++	modem_qrtr_send(dgram, DGRAM_LEN);
++	qrtr_flush_tx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_DONE_REUSE) done_found++;
++		if (cmd == GLINK_DATA) {
++			data_found++;
++			CHECK(len >= 32 + 16, "TX_DATA carries a QRTR datagram (%u)", len);
++			if (len >= 32 + 16) {
++				struct qrtr_header *h = (struct qrtr_header *)p;
++				CHECK(h->type == QRTR_HELLO && h->to_node == 0 && h->to_port == QRTR_CONTROL,
++				    "HELLO answered to node 0 control (type %u node %u port %u)", h->type, h->to_node, h->to_port);
++			}
++		}
++	}
++	CHECK(data_found >= 1, "HELLO answer went out (%d)", data_found);
++	CHECK(done_found >= 1, "RX intent returned with DONE_REUSE (%d)", done_found);
++	CHECK(qrtr_hellos == 1, "one HELLO counted (%u)", qrtr_hellos);
++
++	/* modem announces DMS (service 2) */
++	dlen = DGRAM_LEN;
++	memset(dgram, 0, sizeof(dgram));
++	{
++		struct qrtr_header *h = (struct qrtr_header *)dgram;
++		struct qrtr_control c = { .command = QRTR_NEW_SERVER, .words = { 2, 1, 0, 0x40 } };
++		h->version = 1;
++		h->type = QRTR_NEW_SERVER;
++		h->from_node = 0;
++		h->from_port = QRTR_CONTROL;
++		h->size = sizeof(c);
++		h->to_node = QRTR_US;
++		h->to_port = QRTR_CONTROL;
++		memcpy(dgram + sizeof(*h), &c, sizeof(c));
++	}
++	modem_qrtr_send(dgram, dlen);
++	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
++	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
++static const struct {
++	const char *name;
++	void (*run)(void);
++} scenarios[] = {
++	{ "smem", smem_scenario },
++	{ "glink_qrtr", glink_qrtr_scenario },
++};
++
++int
++main(int argc, char **argv)
++{
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			printf("%s\n", scenarios[i].name);
++		}
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++		if (strcmp(argv[1], scenarios[i].name) == 0) {
++			if (freopen("/dev/null", "w", stdout) == NULL) {
++				return 2;
++			}
++			scenarios[i].run();
++			fprintf(stderr, "%-24s %s\n", argv[1], failures ? "FAILED" : "ok");
++			return failures ? 1 : 0;
++		}
++	}
++	fprintf(stderr, "no scenario %s\n", argv[1]);
++	return 2;
++}
+diff --git a/workbench/run.sh b/workbench/run.sh
+index adb3c40..2ce123f 100644
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test modem_sm8750_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
