@@ -20,10 +20,10 @@ index c252a0d..7124d93 100644
  	}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
 new file mode 100644
-index 0000000..e9e633f
+index 0000000..7688327
 --- /dev/null
 +++ b/drivers/board/modem_sm8750.c
-@@ -0,0 +1,2141 @@
+@@ -0,0 +1,2151 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) MPSS modem bring-up, phase 1: the modem out of reset, linked, and
 + * its QRTR service registry read.
@@ -121,6 +121,20 @@ index 0000000..e9e633f
 +
 +#define MPSS_RAIL_CX_LEVEL        384u     /* RPMh level "TURBO" of cx.lvl while the modem boots */
 +#define MPSS_RAIL_MSS_LEVEL       320u     /* RPMh level "NOM_L1" of mss.lvl */
++
++/*
++ * TrustZone on SM8750 refuses PAS metadata (the .mdt header page and the HYP_ASSIGN argument page)
++ * above 4 GiB ("SM8750 TZ PAS rejects metadata headers >= 4 GiB", K90/annibale notes); the round
++ * of 09:29 was refused with x0 -3145797 for the 64 KiB kmem_alloc_contig header at 0x8c7804000.
++ * Reserve the low 4 GiB part of the phone's own reserved-memory cdsp_region@9d200000 (25 MiB,
++ * no-map; the CDSP is never started here) for the modems's metadata slots: dtb header, modem
++ * header, HYP_ASSIGN page.
++ */
++#define LOW4G_WIN_PA              0x9d200000ULL
++#define LOW4G_WIN_SIZE            0x00100000ULL
++#define LOW4G_HDR_DTB             0x00000u
++#define LOW4G_HDR_MODEM           0x10000u
++#define LOW4G_ASSIGN              0x20000u
 +
 +#define SMEM_POKE_LIMIT           0x200000u
 +
@@ -510,26 +524,19 @@ index 0000000..e9e633f
 +	return rc;
 +}
 +
-+/* A physical page or block below 4 GiB, physically contiguous: metadata TrustZone reads itself. */
-+static bool
-+alloc_low_contig(uint64_t size, vm_offset_t *va, uint64_t *pa)
-+{
-+	vm_offset_t p = 0;
-+	ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
-+	kern_return_t kr;
++/* The low-4GiB metadata window: mapped once, kept for the driver's life (TrustZone reads it). */
++static vm_offset_t low4g_va;
 +
-+	kr = kmem_alloc_contig(kernel_map, &p, (vm_size_t)size, PAGE_MASK, max_pnum, 0,
-+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
-+	if (kr != KERN_SUCCESS) {
-+		kr = kmem_alloc_contig(kernel_map, &p, (vm_size_t)size, PAGE_MASK, 0, 0,
-+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
++static bool
++low4g_ensure(void)
++{
++	if (low4g_va == 0) {
++		low4g_va = ml_io_map_unmappable((vm_offset_t)LOW4G_WIN_PA, LOW4G_WIN_SIZE, VM_WIMG_DEFAULT);
++		if (low4g_va == 0) {
++			say("cannot map the low4G metadata window at %#llx\n", (unsigned long long)LOW4G_WIN_PA);
++			return false;
++		}
 +	}
-+	if (kr != KERN_SUCCESS || p == 0 || kvtophys(p) == 0) {
-+		say("no %llu bytes of contiguous memory\n", (unsigned long long)size);
-+		return false;
-+	}
-+	*va = p;
-+	*pa = kvtophys(p);
 +	return true;
 +}
 +
@@ -554,9 +561,11 @@ index 0000000..e9e633f
 +	uint64_t answer = ~0ULL;
 +	int32_t rc;
 +
-+	if (tz_assign_va == 0 && !alloc_low_contig(TZ_ASSIGN_PAGE_SIZE, &tz_assign_va, &tz_assign_pa)) {
++	if (!low4g_ensure()) {
 +		return false;
 +	}
++	tz_assign_va = low4g_va + LOW4G_ASSIGN;
++	tz_assign_pa = LOW4G_WIN_PA + LOW4G_ASSIGN;
 +	bzero((void *)tz_assign_va, TZ_ASSIGN_PAGE_SIZE);
 +	/* +0: the memory; +64: who has it now; +128: who is to have it; +240: the arguments beyond the registers */
 +	memcpy((void *)(tz_assign_va + 0), &region_pa, 8);
@@ -610,6 +619,7 @@ index 0000000..e9e633f
 +struct fw_mdt {
 +	uint8_t *hdr;           /* the contiguous slot the header was read into (TrustZone reads it too) */
 +	uint32_t hdr_size, base;  /* where the image's segments begin (region_base, or lowest for a relocatable image) */
++	uint64_t hdr_pa;        /* its low4G physical address (TrustZone reads the header there) */
 +	unsigned segments;
 +	struct mdt_seg seg[MDT_MAX_SEGMENTS];
 +	uint32_t span;
@@ -707,7 +717,7 @@ index 0000000..e9e633f
 + * TrustZone region (or, for a relocatable one, relative to the lowest).
 + */
 +static bool
-+mdt_parse(struct fw_mdt *fw, const char *stem, uint64_t region_base, uint64_t region_size)
++mdt_parse(struct fw_mdt *fw, const char *stem, uint64_t region_base, uint64_t region_size, unsigned slot)
 +{
 +	char name[32];
 +	uint64_t total = 0, size = 0;
@@ -721,11 +731,11 @@ index 0000000..e9e633f
 +		say("no %s in the modem firmware volume, or it is not a plausible size (%llu bytes)\n", name, (unsigned long long)size);
 +		return false;
 +	}
-+	vm_offset_t va = 0;
-+	uint64_t pa = 0;
-+	if (!alloc_low_contig(MDT_SLOT_SIZE, &va, &pa)) {
++	if (!low4g_ensure()) {
 +		return false;
 +	}
++	vm_offset_t va = low4g_va + slot * MDT_SLOT_SIZE;
++	uint64_t pa = LOW4G_WIN_PA + (uint64_t)slot * MDT_SLOT_SIZE;
 +	hdr = (uint8_t *)va;
 +	bzero(hdr, MDT_SLOT_SIZE);
 +	if (!hakios_ufs_modem_fw_read(name, &size, hdr, MDT_SLOT_SIZE)) {
@@ -733,6 +743,7 @@ index 0000000..e9e633f
 +		return false;
 +	}
 +	fw->hdr = hdr;
++	fw->hdr_pa = pa;
 +	fw->hdr_size = (uint32_t)size;
 +	count = (uint32_t)(hdr[44] | ((uint32_t)hdr[45] << 8));
 +	if (memcmp(hdr, "\177ELF\1", 5) != 0 || count < 2 || count > MDT_MAX_SEGMENTS || 52u + 32u * count > size) {
@@ -808,11 +819,10 @@ index 0000000..e9e633f
 +
 +	hakios_cache_flush((uintptr_t)fw->hdr, (uintptr_t)fw->hdr + MDT_SLOT_SIZE);
 +	hakios_barrier();
-+	rc = scm_call("PAS_INIT_IMAGE", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_NORMAL, pas_id, kvtophys((vm_offset_t)fw->hdr), 0, 0,
-+	    &answer);
++	rc = scm_call("PAS_INIT_IMAGE", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_NORMAL, pas_id, fw->hdr_pa, 0, 0, &answer);
 +	if (rc != 0 || answer != 0) {
-+		rc = scm_call("PAS_INIT_IMAGE (alt)", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_ALT, pas_id,
-+		    kvtophys((vm_offset_t)fw->hdr), 0, 0, &answer);
++		rc = scm_call("PAS_INIT_IMAGE (alt)", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_ALT, pas_id, fw->hdr_pa, 0, 0,
++		    &answer);
 +	}
 +	if (rc != 0 || answer != 0) {
 +		say("PAS_INIT_IMAGE(pas %u) refused: rc %d answer %#llx\n", pas_id, rc, (unsigned long long)answer);
@@ -876,13 +886,13 @@ index 0000000..e9e633f
 + * the hypervisor may read the metadata until the authentication.
 + */
 +static bool
-+pas_boot(const char *stem, uint32_t pas_id, uint64_t region_base, uint64_t region_size)
++pas_boot(const char *stem, uint32_t pas_id, uint64_t region_base, uint64_t region_size, unsigned slot)
 +{
 +	struct fw_mdt fw;
 +	int32_t rc;
 +	uint64_t answer = ~0ULL;
 +
-+	if (!mdt_parse(&fw, stem, region_base, region_size)) {
++	if (!mdt_parse(&fw, stem, region_base, region_size, slot)) {
 +		return false;
 +	}
 +	if (!pas_init_header(pas_id, &fw)) {
@@ -1997,7 +2007,7 @@ index 0000000..e9e633f
 +	step = 5;
 +	say("step 5: modem_dtb (PAS %u) at %#llx/%#llx\n", PAS_MODEM_DTB, (unsigned long long)MODEM_DTB_PHYS,
 +	    (unsigned long long)MODEM_DTB_SIZE);
-+	if (!pas_boot("modem_dtb", PAS_MODEM_DTB, MODEM_DTB_PHYS, MODEM_DTB_SIZE)) {
++	if (!pas_boot("modem_dtb", PAS_MODEM_DTB, MODEM_DTB_PHYS, MODEM_DTB_SIZE, 0)) {
 +		failed = "modem_dtb PAS failed";
 +		goto summary;
 +	}
@@ -2009,7 +2019,7 @@ index 0000000..e9e633f
 +	step = 6;
 +	say("step 6: modem image (PAS %u) at %#llx/%#llx\n", PAS_MODEM, (unsigned long long)MODEM_FW_PHYS,
 +	    (unsigned long long)MODEM_FW_SIZE);
-+	if (!pas_boot("modem", PAS_MODEM, MODEM_FW_PHYS, MODEM_FW_SIZE)) {
++	if (!pas_boot("modem", PAS_MODEM, MODEM_FW_PHYS, MODEM_FW_SIZE, 1)) {
 +		failed = "modem PAS failed";
 +		goto summary;
 +	}
