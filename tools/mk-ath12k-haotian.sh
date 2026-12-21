@@ -268,7 +268,7 @@ sub('static void wmi_stuck(void) {\n',
     '  if (!g_hw) return;\n'
     '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n'
     '  struct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
-    '  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n'
+    '  for (int cp = 1; cp <= 4; cp++) ring_state(ab, cp);\n'
     '  { struct hal_srng *s = &ab->hal.srng_list[dp->tx_ring[0].tcl_data_ring.ring_id];\n'
     '    lx_log(3, \"quiet: tcl0 hp %u reap %u cached-tp %u tp %u enq %u compl %u\",\n'
     '           s->u.src_ring.hp, s->u.src_ring.reap_hp, s->u.src_ring.cached_tp,\n'
@@ -281,7 +281,7 @@ sub('static void wmi_stuck(void) {\n',
     '}\n'
     'static void wmi_stuck(void) {\n')
 sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
-    '  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n'
+    '  for (int cp = 1; cp <= 4; cp++) ring_state(ab, cp);\n'
     '  { extern int haotian_wifi_sol_crash(void); if (haotian_wifi_sol_crash()) { g_wmi_stuck = 3; return; } }\n')
 sub('  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n',
     '  if (g_restarts < NW_RESTARTS_MOST) {\n'
