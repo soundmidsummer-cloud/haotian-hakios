@@ -2422,10 +2422,96 @@ index 715cb01..f18edd2 100644
  static const char *
  radio_name(uint8_t radio)
 diff --git a/drivers/board/nas.c b/drivers/board/nas.c
-index 623a829..5426f85 100644
+index 623a829..75218ba 100644
 --- a/drivers/board/nas.c
 +++ b/drivers/board/nas.c
-@@ -29,9 +29,10 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+@@ -7,12 +7,85 @@
+ #include <sys/systm.h>
+ #include <sys/board/qrtr.h>
+ 
++#include "log.h"
++
+ static uint16_t
+ le16(const uint8_t *p)
+ {
+ 	return (uint16_t)(p[0] | p[1] << 8);
+ }
+ 
++/* A valid UTF-8 string of printable characters (no control bytes). */
++static bool
++nas_utf8_ok(const uint8_t *s, unsigned n)
++{
++	unsigned i = 0;
++
++	while (i < n) {
++		uint8_t c = s[i];
++
++		if (c < 0x80) {
++			if (c < 0x20 || c == 0x7f) return false;
++			i++;
++		} else if (c >= 0xc2 && c <= 0xdf) {
++			if (i + 1 >= n || (s[i + 1] & 0xc0) != 0x80) return false;
++			i += 2;
++		} else if (c >= 0xe0 && c <= 0xef) {
++			if (i + 2 >= n || (s[i + 1] & 0xc0) != 0x80 || (s[i + 2] & 0xc0) != 0x80) return false;
++			i += 3;
++		} else {
++			return false;
++		}
++	}
++	return true;
++}
++
++/*
++ * The network name of the current PLMN. ASCII on some networks; elsewhere UTF-16LE (this phone's
++ * China Unicom gives "中国联通" as 2d 4e fd 56 54 80 1a 90), which is turned into UTF-8 here for the
++ * sysctl and the log. Anything else keeps its printable bytes and shows the rest as '?'.
++ */
++static void
++nas_plmn_name(const uint8_t *s, unsigned n, char *out, size_t cap)
++{
++	unsigned i;
++
++	if (n > 0 && nas_utf8_ok(s, n)) {
++		if (n > cap - 1) n = (unsigned)(cap - 1);
++		for (i = 0; i < n && s[i] != 0; i++) out[i] = (char)s[i];
++		out[i] = 0;
++		return;
++	}
++	if (n >= 2 && (n % 2) == 0) {
++		size_t o = 0;
++
++		for (i = 0; i + 1 < n && o + 4 < cap; i += 2) {
++			uint32_t cp = (uint32_t)(s[i] | s[i + 1] << 8);
++
++			if (cp == 0) break;
++			if (cp < 0x80) {
++				out[o++] = (char)cp;
++			} else if (cp < 0x800) {
++				out[o++] = (char)(0xc0 | (cp >> 6));
++				out[o++] = (char)(0x80 | (cp & 0x3f));
++			} else if (cp < 0x10000) {
++				out[o++] = (char)(0xe0 | (cp >> 12));
++				out[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
++				out[o++] = (char)(0x80 | (cp & 0x3f));
++			} else {
++				out[o++] = '?';
++			}
++		}
++		out[o] = 0;
++		return;
++	}
++	if (n > cap - 1) n = (unsigned)(cap - 1);
++	for (i = 0; i < n && s[i] != 0; i++) {
++		out[i] = s[i] >= 0x20 && s[i] != 0x7f ? (char)s[i] : '?';
++	}
++	out[i] = 0;
++}
++
+ static uint8_t
+ bars_for(int16_t dbm)
+ {
+@@ -29,9 +102,10 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
  	struct hakios_nas_state next;
  	uint16_t message, payload_size;
  	size_t at;
@@ -2438,15 +2524,18 @@ index 623a829..5426f85 100644
  
  	if (state == NULL || data == NULL || length < 7) return -1;
  	if (data[0] != 2 && data[0] != 4) return 0;
-@@ -60,6 +61,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+@@ -60,8 +134,9 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
  			static unsigned shown;
  
  			if (size < 5 || size < (size_t)5 + value[4]) return -1;
 +			reg_raw = value[0];
  			if (shown++ < 4) {
- 				printf("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
+-				printf("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
++				hakios_say("nas: serving system: registration %u (0 none, 1 registered, 2 searching, 3 denied, 4 unknown), "
  				    "CS %u, PS %u, network %u, %u radios%s%u\n", value[0], value[1], value[2], value[3], value[4],
-@@ -75,20 +77,26 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 				    value[4] ? ", the first " : "", value[4] ? value[5] : 0);
+ 			}
+@@ -75,20 +150,26 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
  			next.registered = value[0] == 1;
  			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
  			serving = true;
@@ -2457,33 +2546,37 @@ index 623a829..5426f85 100644
 -			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
 -			 * ASCII a '?' (an escape would act on the console that shows it)
 +			 * the current PLMN (TLV 0x12 of Serving System; 0x10 there is only the roaming indicator):
-+			 * MCC, MNC (16 bits each), the description's length and bytes. The name is the network's, and
-+			 * goes to the log and to a sysctl: up to a zero, UTF-8 bytes kept, control bytes a '?' (an
-+			 * escape would act on the console that shows it)
++			 * MCC, MNC (16 bits each), the description's length and bytes (see nas_plmn_name).
  			 */
- 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
- 
+-			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
+-
 +			plmn_tlv = true;
  			next.mcc = le16(value);
  			next.mnc = le16(value + 2);
- 			for (i = 0; i < n && value[5 + i] != 0; i++) {
+-			for (i = 0; i < n && value[5 + i] != 0; i++) {
 -				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
-+				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] != 0x7f ? (char)value[5 + i] : '?';
- 			}
- 			next.operator_name[i] = 0;
++			nas_plmn_name(value + 5, value[4], next.operator_name, sizeof(next.operator_name));
 +			if (next.mcc != state->mcc || next.mnc != state->mnc || strcmp(next.operator_name, state->operator_name) != 0) {
-+				printf("nas: current PLMN %u-%u \"%s\" (TLV 0x12, %u bytes)\n", next.mcc, next.mnc, next.operator_name,
-+				    size);
-+			}
++				char hex[3 * 40 + 1];
++				unsigned hn = size < 40 ? size : 40, h;
++
++				for (h = 0; h < hn; h++) {
++					snprintf(hex + h * 3, 4, "%02x ", value[h]);
++				}
++				hex[hn * 3] = 0;
++				hakios_say("nas: current PLMN %u-%u \"%s\" (TLV 0x12, %u bytes: %s)\n", next.mcc, next.mnc,
++				    next.operator_name, size, hex);
+ 			}
+-			next.operator_name[i] = 0;
  		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
  			level = (int16_t)le16(value); radio = 12; signal = true;
  		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
-@@ -99,6 +107,12 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+@@ -99,6 +180,12 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
  			level = (int8_t)value[0]; radio = 4; signal = true;
  		}
  	}
 +	if (serving && was_registered != next.registered) {
-+		printf("nas: registration %s -> %s: serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
++		hakios_say("nas: registration %s -> %s: serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
 +		    "4 unknown), PLMN TLV 0x12 %s (mcc %u mnc %u \"%s\")\n", was_registered ? "yes" : "no",
 +		    next.registered ? "yes" : "no", reg_raw, plmn_tlv ? "present" : "absent", next.mcc, next.mnc,
 +		    next.operator_name);
@@ -2779,7 +2872,7 @@ index f846003..961e39c 100644
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..0c6de2d 100644
+index b84cd2b..f698dfd 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -2926,7 +3019,7 @@ index b84cd2b..0c6de2d 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +433,756 @@ glink_qrtr_scenario(void)
+@@ -352,12 +433,770 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -3345,6 +3438,20 @@ index b84cd2b..0c6de2d 100644
 +		CHECK(nas_client.state.registered && published_registered == 1, "registered published");
 +		CHECK(strcmp(nas_client.state.operator_name, "TEST") == 0 && nas_client.state.mcc == 460, "operator %s (%u)",
 +		    nas_client.state.operator_name, nas_client.state.mcc);
++
++		/* the phone's own network name comes as UTF-16LE ("中国联通" -> 2d 4e fd 56 54 80 1a 90): kept as UTF-8 */
++		{
++			uint8_t plmn_u16[13] = { 0xcc, 0x01, 0x01, 0x00, 8, 0x2d, 0x4e, 0xfd, 0x56, 0x54, 0x80, 0x1a, 0x90 };
++
++			at = qmi_result_begin(m, 2, 3, 0x24, 0, 0);
++			at = qmi_append(m, at, 0x01, serving, sizeof(serving));
++			at = qmi_append(m, at, 0x12, plmn_u16, sizeof(plmn_u16));
++			to_our_port(packet, 0x50, port_number, m, at);
++			CHECK(nas_client.state.mcc == 460 && nas_client.state.mnc == 1, "PLMN 460-1 (%u-%u)", nas_client.state.mcc,
++			    nas_client.state.mnc);
++			CHECK(strcmp(nas_client.state.operator_name, "\xe4\xb8\xad\xe5\x9b\xbd\xe8\x81\x94\xe9\x80\x9a") == 0,
++			    "UTF-16LE name to UTF-8 (%s)", nas_client.state.operator_name);
++		}
 +
 +		at = qmi_result_begin(m, 2, 2, 0x4f, 0, 0);
 +		uint8_t lte[6] = { 0, 0, 0xa1, 0xff, 0, 0 };
