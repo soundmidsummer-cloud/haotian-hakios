@@ -1,5 +1,5 @@
 diff --git a/drivers/board/cell.c b/drivers/board/cell.c
-index a14ead6..1ab4384 100644
+index a14ead6..a3af857 100644
 --- a/drivers/board/cell.c
 +++ b/drivers/board/cell.c
 @@ -18,6 +18,7 @@
@@ -19,7 +19,7 @@ index a14ead6..1ab4384 100644
  
  #define CELL_UNIT               1
  #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
-@@ -80,6 +83,158 @@ checksum(const uint8_t *data, size_t length)
+@@ -80,6 +83,236 @@ checksum(const uint8_t *data, size_t length)
  	return (uint16_t)~sum;
  }
  
@@ -33,6 +33,7 @@ index a14ead6..1ab4384 100644
 + * tables hold, and how many answers came. This tests the modem and the IPA without the stack.
 + */
 +#define CELL_PING_DST           0x72727272u     /* 114.114.114.114 */
++#define CELL_PING_DST2          0xdf050505u     /* 223.5.5.5, AliDNS */
 +#define CELL_PING_COUNT         4
 +#define CELL_PING_GAP_NS        1000000000ull   /* one a second */
 +#define CELL_PING_DONE_NS       5000000000ull   /* five seconds after the last echo: say how it went */
@@ -44,7 +45,10 @@ index a14ead6..1ab4384 100644
 +	uint16_t        ident, seq;
 +	unsigned        sent, replies;
 +	uint64_t        last_ns;
++	unsigned        dns_sent, dns_replies;
 +} cell_ping;
++
++static unsigned cell_modem_packets;     /* from the modem, for the first ones' lines in the log */
 +
 +static void
 +cell_ping_arm(void)
@@ -56,6 +60,8 @@ index a14ead6..1ab4384 100644
 +	cell_ping.seq = 0;
 +	cell_ping.sent = cell_ping.replies = 0;
 +	cell_ping.last_ns = 0;
++	cell_ping.dns_sent = cell_ping.dns_replies = 0;
++	cell_modem_packets = 0;
 +}
 +
 +static uint64_t
@@ -88,6 +94,7 @@ index a14ead6..1ab4384 100644
 +	put16(packet + 4, seq);                 /* the IP id */
 +	packet[8] = 64;
 +	packet[9] = 1;                          /* ICMP */
++	cell_ping.dst = (cell_ping.sent & 1) != 0 ? CELL_PING_DST2 : CELL_PING_DST;
 +	put32(packet + 12, src);
 +	put32(packet + 16, cell_ping.dst);
 +	put16(packet + 10, checksum(packet, 20));
@@ -109,6 +116,52 @@ index a14ead6..1ab4384 100644
 +	return queued;
 +}
 +
++/* One DNS A query for www.baidu.com from the session's address to the modem's DNS server (UDP 53000 -> 53). */
++static bool
++cell_dns_send(void)
++{
++	uint8_t packet[20 + 8 + 12 + 16 + 4], *udp = packet + 20, *dns = udp + 8, *q;
++	static const char name[] = "\3www\5baidu\3com\0";
++	static const uint8_t dns_hdr[12] = { 0x4b, 0x41, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	uint32_t src, server;
++	uint16_t dns_len = (uint16_t)(12 + sizeof(name) + 4);
++	bool queued;
++
++	lck_mtx_lock(&cell_lock);
++	src = session.up ? session.address : 0;
++	server = session.up ? session.dns1 : 0;
++	lck_mtx_unlock(&cell_lock);
++	if (src == 0 || server == 0) {
++		return false;
++	}
++	bzero(packet, sizeof(packet));
++	packet[0] = 0x45;
++	put16(packet + 2, (uint32_t)sizeof(packet));
++	put16(packet + 4, 0x4b42);
++	packet[8] = 64;
++	packet[9] = 17;
++	put32(packet + 12, src);
++	put32(packet + 16, server);
++	put16(packet + 10, checksum(packet, 20));
++	put16(udp, 53000);
++	put16(udp + 2, 53);
++	put16(udp + 4, (uint32_t)(8 + dns_len));
++	put16(udp + 6, 0);                      /* no UDP checksum (IPv4) */
++	memcpy(dns, dns_hdr, sizeof(dns_hdr));
++	q = dns + 12;
++	memcpy(q, name, sizeof(name));          /* includes its trailing zero */
++	q += sizeof(name);
++	*q++ = 0; *q++ = 1;                     /* A */
++	*q++ = 0; *q++ = 1;                     /* IN */
++	queued = hakios_ipa_transmit(CELL_MUX, packet, sizeof(packet));
++	if (queued) {
++		cell_ping.dns_sent++;
++	}
++	printf("cell: echo test: sent a DNS query for www.baidu.com to %u.%u.%u.%u through the IPA: %s\n", server >> 24,
++	    (server >> 16) & 0xff, (server >> 8) & 0xff, server & 0xff, queued ? "queued" : "DROPPED");
++	return queued;
++}
++
 +/* A packet from the modem: is it an ICMP echo reply to our test? */
 +static void
 +cell_ping_note_reply(const uint8_t *packet, size_t length)
@@ -117,7 +170,29 @@ index a14ead6..1ab4384 100644
 +	size_t ihl;
 +	uint16_t id, seq;
 +
-+	if (!cell_ping.armed || length < 20 + 8 || (packet[0] >> 4) != 4 || packet[9] != 1 || (packet[6] & 0x3f) != 0) {
++	if (!cell_ping.armed) {
++		return;
++	}
++	if (cell_modem_packets++ < 16) {
++		printf("cell: from the modem: %zu bytes, IPv%u proto %u %u.%u.%u.%u -> %u.%u.%u.%u\n", length, packet[0] >> 4,
++		    length > 9 ? packet[9] : 0, length > 15 ? packet[15] : 0, length > 16 ? packet[16] : 0, length > 17 ? packet[17] : 0,
++		    length > 18 ? packet[18] : 0, length > 19 ? packet[19] : 0, length > 20 ? packet[20] : 0, length > 21 ? packet[21] : 0,
++		    length > 22 ? packet[22] : 0);
++	}
++	if (length < 20 + 8 || (packet[0] >> 4) != 4 || (packet[6] & 0x3f) != 0 || (packet[6] & 0x40) != 0) {
++		return;
++	}
++	if (packet[9] == 17 && length >= 20 + 8) {
++		const uint8_t *udp = packet + 4 * (packet[0] & 0xf);
++		uint16_t sport = (uint16_t)(udp[0] << 8 | udp[1]), dport = (uint16_t)(udp[2] << 8 | udp[3]);
++
++		if (dport == 53000 && sport == 53) {
++			cell_ping.dns_replies++;
++			printf("cell: echo test: DNS REPLY from %u.%u.%u.%u (%zu bytes, %s)\n", packet[12], packet[13], packet[14],
++			    packet[15], length - 4 * (packet[0] & 0xf) - 8, length >= 20 + 8 + 2 + 12 + 4 && packet[20 + 8 + 7] >= 1 ? "an answer" : "no answer");
++		}
++	}
++	if (packet[9] != 1) {
 +		return;
 +	}
 +	ihl = 4 * (packet[0] & 0xf);
@@ -156,6 +231,7 @@ index a14ead6..1ab4384 100644
 +		hakios_ipa55_dump_tables("before the echo test");
 +		cell_ping.last_ns = now;
 +		(void)cell_ping_send();
++		(void)cell_dns_send();
 +		return;
 +	}
 +	if (cell_ping.sent < CELL_PING_COUNT) {
@@ -171,14 +247,16 @@ index a14ead6..1ab4384 100644
 +		cell_ping.dumped = true;
 +		hakios_ipa55_dump_tables("after the echo test");
 +		hakios_ipa_status(line, sizeof(line));
-+		printf("cell: echo test: %u echoes sent, %u replies; IPA: %s\n", cell_ping.sent, cell_ping.replies, line);
++		printf("cell: echo test: %u echoes sent, %u replies; %u DNS queries sent, %u replies; IPA: %s\n", cell_ping.sent,
++		    cell_ping.replies, cell_ping.dns_sent, cell_ping.dns_replies, line);
++		hakios_cell_data_stats();
 +	}
 +}
 +
  /*
   * The mask en1 is told: a /24 around the address (see the top of the file), or as much shorter as it takes for the
   * address not to be its network's own address or its broadcast address (a carrier's x.y.z.0 or x.y.z.255); /8 at most.
-@@ -321,6 +476,9 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
+@@ -321,6 +554,9 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
  	if (cell_trace) {
  		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
  	}
@@ -188,7 +266,7 @@ index a14ead6..1ab4384 100644
  	memcpy(frame, cell_mac, 6);
  	memcpy(frame + 6, router_mac, 6);
  	put16(frame + 12, version == 4 ? 0x0800 : 0x86dd);
-@@ -353,6 +511,7 @@ cell_poll(void)
+@@ -353,6 +589,7 @@ cell_poll(void)
  		printf("cell: the IPA's data path is stopped: en1's link is taken down\n");
  		hakios_net_link_state_unit(CELL_UNIT, false);
  	}
@@ -196,7 +274,7 @@ index a14ead6..1ab4384 100644
  
  	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
  		char line[256];
-@@ -407,6 +566,9 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
+@@ -407,6 +644,9 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
  	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
  	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
  	    mtu, cell_attached ? "" : " (no en1: the IPA's data path is not up)");
@@ -207,7 +285,7 @@ index a14ead6..1ab4384 100644
  		if (was_up && session.up && changed) {
  			/*
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..088ad20 100644
+index 6da8468..e312588 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -671,7 +749,7 @@ index 6da8468..088ad20 100644
  }
  
  bool
-@@ -784,6 +939,120 @@ hakios_ipa_data_ready(void)
+@@ -784,6 +939,132 @@ hakios_ipa_data_ready(void)
  	return ready;
  }
  
@@ -775,6 +853,18 @@ index 6da8468..088ad20 100644
 +		n += snprintf(line + n, sizeof(line) - n, " %x", sram[0x300 / 4 + i]);
 +	}
 +	printf("%s\n", line);
++	{
++		/* the modem's rule tables in the IPA's local memory, the addresses the headers above point at */
++		static const uint16_t ranges[] = { 0x27d8, 0x2a10, 0x2e70, 0x2f18, 0x3158 };
++
++		for (unsigned r = 0; r < sizeof(ranges) / sizeof(ranges[0]); r++) {
++			n = snprintf(line, sizeof(line), "ipa55: %s: local @%#x:", when, ranges[r]);
++			for (unsigned i = 0; i < 12 && n < (int)sizeof(line) - 12; i++) {
++				n += snprintf(line + n, sizeof(line) - n, " %08x", sram[ranges[r] / 4 + i]);
++			}
++			printf("%s\n", line);
++		}
++	}
 +}
 +
 +uint32_t
@@ -792,7 +882,7 @@ index 6da8468..088ad20 100644
  void
  hakios_ipa_data_stop(bool leaving)
  {
-@@ -813,9 +1082,10 @@ hakios_ipa_status(char *to, size_t size)
+@@ -813,9 +1094,10 @@ hakios_ipa_status(char *to, size_t size)
  	if (locked) {
  		lck_mtx_lock(&ipa_lock);
  	}
@@ -806,7 +896,7 @@ index 6da8468..088ad20 100644
  	if (length >= 0 && (size_t)length < size) {
  		if (locked && ready) {
  			snprintf(to + length, size - (size_t)length, "; channels %u/%u/%u/%u", channel_state(&command),
-@@ -829,6 +1099,124 @@ hakios_ipa_status(char *to, size_t size)
+@@ -829,6 +1111,124 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -931,7 +1021,7 @@ index 6da8468..088ad20 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1243,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1255,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -981,7 +1071,7 @@ index 6da8468..088ad20 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1321,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1333,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -992,7 +1082,7 @@ index 6da8468..088ad20 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1335,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1347,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -1317,7 +1407,7 @@ index 6da8468..088ad20 100644
 +	return hakios_ipa_data_setup();
 +}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..3dd71cf 100644
+index 7688327..a9ed924 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -1792,7 +1882,7 @@ index 7688327..3dd71cf 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,116 +2090,2918 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,116 +2090,2954 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -3662,6 +3752,7 @@ index 7688327..3dd71cf 100644
 +#define WDS_SET_IP_FAMILY               0x004du
 +#define WDS_GET_CURRENT_SETTINGS        0x002du
 +#define WDS_BIND_SUBSCRIPTION           0x00afu
++#define WDS_GET_PACKET_STATISTICS       0x0024u
 +#define WDS_GET_PROFILE_LIST            0x002au
 +#define WDS_GET_PROFILE_SETTINGS        0x002bu
 +#define WDA_SET_DATA_FORMAT             0x0020u
@@ -3967,6 +4058,21 @@ index 7688327..3dd71cf 100644
 +				wds_start_turn = 0;
 +			}
 +		}
++	} else if (message == WDS_GET_PACKET_STATISTICS) {
++		uint32_t tx_ok = ~0u, rx_ok = ~0u, tx_err = ~0u, rx_err = ~0u, tx_ovf = ~0u, rx_ovf = ~0u;
++		uint64_t tx_bytes = ~0ULL, rx_bytes = ~0ULL;
++
++		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 4) tx_ok = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) rx_ok = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 4) tx_err = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x13, &size)) != NULL && size >= 4) rx_err = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size >= 4) tx_ovf = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x15, &size)) != NULL && size >= 4) rx_ovf = le32_at(v);
++		if ((v = qmi_tlv(m, length, 0x19, &size)) != NULL && size >= 8) tx_bytes = (uint64_t)le32_at(v) | (uint64_t)le32_at(v + 4) << 32;
++		if ((v = qmi_tlv(m, length, 0x1a, &size)) != NULL && size >= 8) rx_bytes = (uint64_t)le32_at(v) | (uint64_t)le32_at(v + 4) << 32;
++		say("wds: THE DATA SESSION'S COUNTERS (result %u error %u): tx ok %u (%llu bytes), rx ok %u (%llu bytes); tx err %u, "
++		    "rx err %u; tx ovf %u, rx ovf %u\n", result, error, tx_ok, (unsigned long long)tx_bytes, rx_ok,
++		    (unsigned long long)rx_bytes, tx_err, rx_err, tx_ovf, rx_ovf);
 +	} else if (message == WDS_GET_CURRENT_SETTINGS) {
 +		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
 +
@@ -4068,6 +4174,18 @@ index 7688327..3dd71cf 100644
 +		}
 +	}
 +	return wds_start_asked;
++}
++
++/*
++ * Ask for the data session's packet counters (QMI WDS Get Packet Statistics, 0x24: tx/rx ok, errors, overflows,
++ * bytes). cell.c calls this from the network thread; the request itself goes out on the link's thread.
++ */
++static bool wds_stats_wanted;
++
++void
++hakios_cell_data_stats(void)
++{
++	wds_stats_wanted = true;
 +}
 +
 +/* The chain's next step, on every pass of the service loop: idempotent, waiting for each answer. */
@@ -4176,6 +4294,14 @@ index 7688327..3dd71cf 100644
 +		return;
 +	}
 +	(void)wds_start_request();
++	if (wds_stats_wanted && wds_up && wds_port_number != 0) {
++		static const uint8_t ask[] = { 0x01, 4, 0, 0x7f, 0, 0, 0 };
++
++		wds_stats_wanted = false;
++		if (qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PACKET_STATISTICS, ask, sizeof(ask))) {
++			say("wds: asked for the data session\'s packet statistics\n");
++		}
++	}
 +}
 +
 +/* ---- the IPA's QMI handshake with the modem (service 0x31; Linux's ipa_qmi.c) -------------------- */
@@ -4789,7 +4915,7 @@ index 7688327..3dd71cf 100644
  		failed = "GLINK descriptor/queue not prepared";
  		goto summary;
  	}
-@@ -2059,15 +5113,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -2059,15 +5149,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -4819,7 +4945,7 @@ index 7688327..3dd71cf 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +5141,30 @@ summary:
+@@ -2077,10 +5177,30 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
@@ -4852,7 +4978,7 @@ index 7688327..3dd71cf 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +5179,19 @@ summary:
+@@ -2095,14 +5215,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -4876,7 +5002,7 @@ index 7688327..3dd71cf 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +5226,21 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +5262,21 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
@@ -5414,7 +5540,7 @@ index 73af7c7..9908a16 100644
  					stream_ok = false;
  					break;
 diff --git a/include/board/ipa.h b/include/board/ipa.h
-index d637e17..e4dcdb7 100644
+index d637e17..fe42416 100644
 --- a/include/board/ipa.h
 +++ b/include/board/ipa.h
 @@ -27,7 +27,19 @@
@@ -5437,6 +5563,15 @@ index d637e17..e4dcdb7 100644
  /*
   * The data path no more (the modem driver's, before it votes the IPA's clock off): nothing is sent or polled after this,
   * so that nobody reads the GSI's registers with its clock off. leaving: on the way out, no lock taken.
+@@ -54,6 +66,8 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
+ void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
+ /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
+ void hakios_cell_attach(void);
++/* Ask the modem for the data session's packet statistics (QMI WDS 0x24) and put the answer in the log. */
++void hakios_cell_data_stats(void);
+ 
+ #endif /* KERNEL */
+ #endif /* _SYS_HAKIOS_IPA_H_ */
 diff --git a/include/board/nas.h b/include/board/nas.h
 index f846003..51f1364 100644
 --- a/include/board/nas.h
@@ -5454,15 +5589,16 @@ index f846003..51f1364 100644
 +
  #endif
 diff --git a/workbench/cell_driver_test.c b/workbench/cell_driver_test.c
-index 40e6d42..9e215c5 100644
+index 40e6d42..a1d3a1b 100644
 --- a/workbench/cell_driver_test.c
 +++ b/workbench/cell_driver_test.c
-@@ -64,6 +64,8 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
+@@ -64,6 +64,9 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
  }
  
  void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
 +void hakios_ipa55_fix_bitmap(void) { }
 +void hakios_ipa55_dump_tables(const char *when) { (void)when; }
++void hakios_cell_data_stats(void) { }
  bool hakios_ipa_data_ready(void) { return data_ready; }
  
  /* ---- the interface: the frames handed to the stack, the link's changes ---------------------------------- */
