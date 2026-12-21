@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..752e9f8 100644
+index 6da8468..0f8f0cb 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -459,7 +459,7 @@ index 6da8468..752e9f8 100644
  void
  hakios_ipa_data_stop(bool leaving)
  {
-@@ -829,6 +996,107 @@ hakios_ipa_status(char *to, size_t size)
+@@ -829,6 +996,109 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -543,9 +543,11 @@ index 6da8468..752e9f8 100644
 +}
 +
 +/*
-+ * The channel and endpoint numbers of IPA v5.5 (Linux's ipa_data-v5.5.c): the command endpoint 14 on
-+ * channel 12, the LAN receive 16 on channel 13, the modem transmit 2 on channel 11 and receive 23 on
-+ * channel 1; the modem transmit endpoint's TLV FIFO is 25 deep. The rings and buffers stay as they are.
++ * The channel and endpoint numbers of IPA v5.5 as Android's dataipa maps them for this phone
++ * (ipa_utils.c, IPA_5_5: APPS_WAN_PROD endpoint 2 on channel 11 with a 25-deep TLV FIFO, APPS_WAN_CONS
++ * endpoint 24 on channel 1, APPS_LAN_CONS endpoint 17 on channel 14, commands endpoint 14 on channel 12).
++ * Mainline's v5.5 table has 23/16/13 instead -- WAN_COAL_CONS and LAN_COAL_CONS, the coalescing pipes --
++ * and the modem's firmware expects the Android numbers (INIT_DRIVER's ctrl_comm_dest_end_pt is 24).
 + */
 +static void
 +variant_channels(void)
@@ -555,19 +557,19 @@ index 6da8468..752e9f8 100644
 +	}
 +	command.id = 12;
 +	command.endpoint = 14;
-+	lan_rx.id = 13;
-+	lan_rx.endpoint = 16;
++	lan_rx.id = 14;
++	lan_rx.endpoint = 17;
 +	modem_tx.id = 11;
 +	modem_tx.endpoint = 2;
 +	modem_tx.tlv = 25;
 +	modem_rx.id = 1;
-+	modem_rx.endpoint = 23;
++	modem_rx.endpoint = 24;
 +}
 +
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1123,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1125,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -617,7 +619,7 @@ index 6da8468..752e9f8 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1201,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1203,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -628,7 +630,7 @@ index 6da8468..752e9f8 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1215,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1217,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -953,7 +955,7 @@ index 6da8468..752e9f8 100644
 +	return hakios_ipa_data_setup();
 +}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..ae28e82 100644
+index 7688327..3dd71cf 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -1027,7 +1029,157 @@ index 7688327..ae28e82 100644
  		say("%s: segments span %#x from %#x, outside %#llx/%#llx\n", name, fw->span, base,
  		    (unsigned long long)region_base, (unsigned long long)region_size);
  		return false;
-@@ -1406,8 +1424,8 @@ glink_process_rx(void)
+@@ -913,6 +931,15 @@ pas_shutdown(uint32_t pas_id, const char *stem)
+ #define SMP2P_STOP_ACK          (1u << 3)
+ #define SMP2P_OUR_NAME          "master-kernel"
+ #define SMP2P_THEIR_NAME        "slave-kernel"
++/*
++ * The clock query between the modem's IPA driver and ours (Android's ipa.c: IPA_SMP2P_OUT_CLK_RSP_CMPLT_IDX 0,
++ * IPA_SMP2P_OUT_CLK_VOTE_IDX 1): the modem sets bit 0 of its "ipa" entry and interrupts us; we answer in our
++ * "ipa" entry with bit 0 (the answer is there) and bit 1 (the IPA's clock is on), then ring the doorbell.
++ */
++#define SMP2P_IPA_NAME          "ipa"
++#define SMP2P_IPA_QUERY         1u
++#define SMP2P_IPA_RSP_CMPLT     1u
++#define SMP2P_IPA_CLK_VOTE      (1u << 1)
+ 
+ struct smp2p {
+ 	uint32_t magic;
+@@ -928,6 +955,9 @@ struct smp2p {
+ static uint32_t our_smp2p_item;
+ static uint32_t smp2p_ssr_ack;          /* mirrors our RESTART_ACK bit when the modem's RESTART_DONE flips */
+ 
++static int smp2p_entry(const struct smp2p *item, const char *name);
++static void smp2p_ipa_service(void);
++
+ static void
+ ipcc_ring(uint32_t client, uint32_t signal)
+ {
+@@ -957,10 +987,12 @@ smp2p_prepare(void)
+ 		ours.local = SMEM_US;
+ 		ours.remote = SMEM_MPSS;
+ 		ours.total = 16;
+-		ours.valid = 1;
++		ours.valid = 2;
+ 		ours.flags = 0;
+ 		strlcpy(ours.entry[0].name, SMP2P_OUR_NAME, sizeof(ours.entry[0].name));
+ 		ours.entry[0].value = 0;
++		strlcpy(ours.entry[1].name, SMP2P_IPA_NAME, sizeof(ours.entry[1].name));
++		ours.entry[1].value = 0;
+ 		for (uint32_t off = 0; off < sizeof(ours); off += 4) {
+ 			uint32_t word = 0;
+ 			memcpy(&word, (const uint8_t *)&ours + off, 4);
+@@ -969,8 +1001,24 @@ smp2p_prepare(void)
+ 		hakios_barrier();
+ 		smp2p_ssr_ack = 0;
+ 		ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
+-		say("SMP2P item %u written (\"%s\", hosts %u->%u); doorbell rung\n", ITEM_SMP2P_OURS, SMP2P_OUR_NAME, SMEM_US,
+-		    SMEM_MPSS);
++		say("SMP2P item %u written (\"%s\", \"%s\", hosts %u->%u); doorbell rung\n", ITEM_SMP2P_OURS, SMP2P_OUR_NAME,
++		    SMP2P_IPA_NAME, SMEM_US, SMEM_MPSS);
++	} else if (smp2p_entry(&ours, SMP2P_IPA_NAME) < 0 && ours.valid < 16) {
++		/* an item from before this driver: give the modem's IPA driver the "ipa" entry it asks for */
++		unsigned slot = ours.valid;
++
++		strlcpy(ours.entry[slot].name, SMP2P_IPA_NAME, sizeof(ours.entry[slot].name));
++		ours.entry[slot].value = 0;
++		ours.valid = (uint16_t)(slot + 1);
++		for (uint32_t off = 0; off < sizeof(ours); off += 4) {
++			uint32_t word = 0;
++			memcpy(&word, (const uint8_t *)&ours + off, 4);
++			smem_poke(at + off, word);
++		}
++		hakios_barrier();
++		ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
++		say("SMP2P item %u already existed at %#x: the \"%s\" entry added (slot %u)\n", ITEM_SMP2P_OURS, at,
++		    SMP2P_IPA_NAME, slot);
+ 	} else {
+ 		say("SMP2P item %u already carried a valid item at %#x (version %#x, %u entries)\n", ITEM_SMP2P_OURS, at,
+ 		    ours.version, ours.valid);
+@@ -990,6 +1038,74 @@ smp2p_entry(const struct smp2p *item, const char *name)
+ 	return -1;
+ }
+ 
++/*
++ * The modem's IPA driver asks whether this processor's IPA clock is on by setting bit 0 of its "ipa" entry
++ * (SMP2P item 435) and interrupting us. Answer in our own "ipa" entry (item 428): bit 0 says the answer
++ * is there, bit 1 that the clock is voted on (hakios_ipa_v55_clock() has already done so) -- Android's
++ * ipa3_freeze_clock_vote_and_notify_modem(). Without this answer the modem's IPA driver waits before it
++ * answers INIT_DRIVER and says DRIVER_INIT_COMPLETE.
++ */
++static void
++smp2p_ipa_service(void)
++{
++	static uint64_t last;
++	static bool shown;
++	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz), ours_sz = 0, ours_at;
++	struct smp2p theirs, ours;
++	int in, out;
++	uint64_t now = now_us();
++
++	if (now - last < 2000) {
++		return;
++	}
++	last = now;
++	if (at == 0 || sz < sizeof(theirs) || !smem_peek(at, &theirs, sizeof(theirs)) || theirs.magic != SMP2P_MAGIC) {
++		return;
++	}
++	if (!shown) {
++		char line[240];
++		int n = 0;
++
++		shown = true;
++		for (unsigned i = 0; i < theirs.valid && i < 16 && n < (int)sizeof(line) - 28; i++) {
++			n += snprintf(line + n, sizeof(line) - n, " %.*s=%#x", 16, theirs.entry[i].name, theirs.entry[i].value);
++		}
++		say("smp2p: the modem's entries:%s\n", line);
++		ours_at = smem_item(ITEM_SMP2P_OURS, &ours_sz);
++		if (ours_at != 0 && ours_sz >= sizeof(ours) && smem_peek(ours_at, &ours, sizeof(ours)) && ours.magic == SMP2P_MAGIC) {
++			n = 0;
++			for (unsigned i = 0; i < ours.valid && i < 16 && n < (int)sizeof(line) - 28; i++) {
++				n += snprintf(line + n, sizeof(line) - n, " %.*s=%#x", 16, ours.entry[i].name, ours.entry[i].value);
++			}
++			say("smp2p: ours:%s\n", line);
++		}
++	}
++	in = smp2p_entry(&theirs, SMP2P_IPA_NAME);
++	if (in < 0 || (theirs.entry[in].value & SMP2P_IPA_QUERY) == 0) {
++		return;
++	}
++	ours_at = smem_item(ITEM_SMP2P_OURS, &ours_sz);
++	if (ours_at == 0 || ours_sz < sizeof(ours) || !smem_peek(ours_at, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC) {
++		return;
++	}
++	out = smp2p_entry(&ours, SMP2P_IPA_NAME);
++	if (out < 0) {
++		return;
++	}
++	if ((ours.entry[out].value & (SMP2P_IPA_RSP_CMPLT | SMP2P_IPA_CLK_VOTE)) == (SMP2P_IPA_RSP_CMPLT | SMP2P_IPA_CLK_VOTE)) {
++		return;
++	}
++	{
++		uint32_t voff = (uint32_t)__builtin_offsetof(struct smp2p, entry) + (uint32_t)out * 20u + 16u;
++
++		smem_poke(ours_at + voff, SMP2P_IPA_RSP_CMPLT | SMP2P_IPA_CLK_VOTE);
++		hakios_barrier();
++		ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
++		say("smp2p: the modem asks whether the IPA's clock is on (its \"ipa\" entry %#x): answered ON (response complete, clock voted)\n",
++		    theirs.entry[in].value);
++	}
++}
++
+ /* Read the modem's item 435; handle the restart handshake; returns true when the entry was found. */
+ static bool
+ smp2p_read_slave(uint32_t *value, uint32_t *flags)
+@@ -1071,6 +1187,7 @@ wait_smp2p_ready(uint32_t timeout_ms, uint32_t *state_out)
+ 	while (now_us() < limit) {
+ 		uint32_t v = 0, f = 0;
+ 
++		smp2p_ipa_service();
+ 		if (smp2p_read_slave(&v, &f)) {
+ 			if (!saw || v != last || f != last_flags) {
+ 				say("SMP2P slave-kernel: value %#x flags %#x (+%llu ms)\n", v, f,
+@@ -1406,8 +1523,8 @@ glink_process_rx(void)
  	for (;;) {
  		uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_HEAD);
  		uint32_t tail = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
@@ -1038,7 +1190,7 @@ index 7688327..ae28e82 100644
  
  		if (head >= gl.theirs_size || tail >= gl.theirs_size || head == tail) {
  			return;
-@@ -1518,6 +1536,35 @@ glink_process_rx(void)
+@@ -1518,6 +1635,35 @@ glink_process_rx(void)
  					gl.their_intents[place].id = id;
  				}
  			}
@@ -1074,7 +1226,7 @@ index 7688327..ae28e82 100644
  			break;
  		}
  		case GLINK_DONE:
-@@ -1636,6 +1683,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
+@@ -1636,6 +1782,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
  #define QRTR_US                 1u
  #define QRTR_CONTROL            0xfffffffeu
  #define QRTR_MAX_PACKET         2048u
@@ -1082,7 +1234,7 @@ index 7688327..ae28e82 100644
  
  enum {
  	QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6,
-@@ -1656,13 +1704,36 @@ static struct {
+@@ -1656,13 +1803,36 @@ static struct {
  	bool there;
  } qrtr_services[QRTR_MAX_SERVICES];
  static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_hello_answered;
@@ -1120,7 +1272,7 @@ index 7688327..ae28e82 100644
  /* Queue one QRTR datagram of any type for the GLINK sender (keeps order, never re-enters send). */
  static bool
  qrtr_queue(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
-@@ -1706,14 +1777,82 @@ qrtr_flush_tx(void)
+@@ -1706,14 +1876,82 @@ qrtr_flush_tx(void)
  	}
  }
  
@@ -1208,7 +1360,7 @@ index 7688327..ae28e82 100644
  }
  
  static void
-@@ -1735,6 +1874,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1735,6 +1973,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		bzero(&hello, sizeof(hello));
  		hello.command = QRTR_HELLO;
  		(void)qrtr_queue(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
@@ -1216,7 +1368,7 @@ index 7688327..ae28e82 100644
  		break;
  	}
  	case QRTR_NEW_SERVER: {
-@@ -1746,7 +1886,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1746,7 +1985,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				break;
  			}
  			if (!qrtr_services[i].there && found < 0) {
@@ -1225,7 +1377,7 @@ index 7688327..ae28e82 100644
  			}
  		}
  		if (found >= 0) {
-@@ -1758,6 +1898,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1758,6 +1997,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  		}
  		say("QRTR: service %u (%#x), version %u instance %u, at node %u port %u\n", control->words[0], control->words[0],
  		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
@@ -1233,7 +1385,7 @@ index 7688327..ae28e82 100644
  		break;
  	}
  	case QRTR_DEL_SERVER:
-@@ -1770,17 +1911,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+@@ -1770,17 +2010,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
  				say("QRTR: service %u at node %u port %u has gone\n", qrtr_services[i].service, qrtr_services[i].node,
  				    qrtr_services[i].port);
  				qrtr_services[i].there = false;
@@ -1267,7 +1419,7 @@ index 7688327..ae28e82 100644
  	default:
  		break;
  	}
-@@ -1816,8 +1968,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1816,8 +2067,9 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		return;
  	}
  	qrtr_in++;
@@ -1278,7 +1430,7 @@ index 7688327..ae28e82 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,128 +1991,2921 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,116 +2090,2918 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -1656,8 +1808,6 @@ index 7688327..ae28e82 100644
 +		return;
  	}
 -	if (!glink_prepare()) {
--		failed = "GLINK descriptor/queue not prepared";
--		goto summary;
 +	message = (uint16_t)(m[3] | m[4] << 8);
 +	rmtfs_requests++;
 +	bzero(answer, sizeof(answer));
@@ -1776,9 +1926,7 @@ index 7688327..ae28e82 100644
 +			    rmtfs_files[file].partition, write ? " (kept in memory, not on the storage)" : "");
 +		}
 +		break;
- 	}
--	if (stop_after(3)) {
--		goto summary;
++	}
 +	case RMTFS_GET_DEV_ERROR:
 +		tlv[0] = 0x10;                  /* the device's error status: none */
 +		tlv[1] = 1;
@@ -1791,7 +1939,7 @@ index 7688327..ae28e82 100644
 +		result = RMTFS_QMI_FAILURE;
 +		error = RMTFS_QMI_ERR_MALFORMED;
 +		break;
- 	}
++	}
 +	answer[5] = (uint8_t)(7 + extra);
 +	answer[6] = (uint8_t)((7 + extra) >> 8);
 +	answer[7] = 2;                          /* the result TLV */
@@ -1809,12 +1957,7 @@ index 7688327..ae28e82 100644
 +		}
 +	}
 +}
- 
--	step = 4;
--	say("step 4: AOSS QMP \"modem on\" and RPMh votes\n");
--	aoss_ok = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}");
--	say("step 4: AOSS QMP modem on: %s\n", aoss_ok ? "sent" : "FAILED");
--	rails_ok = hakios_rpmh_arc_vote("cx.lvl", MPSS_RAIL_CX_LEVEL);
++
 +static bool
 +rmtfs_prepare(void)
 +{
@@ -3919,6 +4062,14 @@ index 7688327..ae28e82 100644
 +	ipa_init_at = now_us();
 +	ipa_init_tries++;
 +	ipa_send_request(IPA_QMI_INIT_DRIVER, tlv, at, "INIT_DRIVER with IPA v5.5's Android memory layout");
++	if (ipa_init_tries == 1) {
++		/* a request with an unknown message id: a QMI service answers it with an error at once if it listens */
++		static const uint8_t probe[7] = { 0, 0x7e, 0, 0xff, 0x7f, 0, 0 };
++
++		if (port_send(ipa_client_port, ipa_modem_node, ipa_modem_port_number, probe, sizeof(probe)) == 0) {
++			say("ipa: a probe (message 0x7fff) sent too: an error back means the modem's IPA service listens\n");
++		}
++	}
 +}
 +
 +static void
@@ -4157,6 +4308,7 @@ index 7688327..ae28e82 100644
 +static void
 +qrtr_service(void)
 +{
++	smp2p_ipa_service();
 +	glink_process_rx();
 +	tftp_tick();
 +	qrtr_flush_tx();
@@ -4272,22 +4424,10 @@ index 7688327..ae28e82 100644
 +		goto summary;
 +	}
 +	if (!glink_prepare()) {
-+		failed = "GLINK descriptor/queue not prepared";
-+		goto summary;
-+	}
-+	if (stop_after(3)) {
-+		goto summary;
-+	}
-+
-+	step = 4;
-+	say("step 4: AOSS QMP \"modem on\" and RPMh votes\n");
-+	aoss_ok = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}");
-+	say("step 4: AOSS QMP modem on: %s\n", aoss_ok ? "sent" : "FAILED");
-+	rails_ok = hakios_rpmh_arc_vote("cx.lvl", MPSS_RAIL_CX_LEVEL);
- 	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
- 	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
- 		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
-@@ -2059,15 +5005,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 		failed = "GLINK descriptor/queue not prepared";
+ 		goto summary;
+ 	}
+@@ -2059,15 +5113,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -4317,7 +4457,7 @@ index 7688327..ae28e82 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +5033,30 @@ summary:
+@@ -2077,10 +5141,30 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
@@ -4339,10 +4479,10 @@ index 7688327..ae28e82 100644
 +		say("modem8750: ipa-qmi: host=%d client=%d modem service %u/%u driver_ready=%d uc_ready=%d indication_sent=%d\n",
 +		    ipa_host_port != NULL ? 1 : 0, ipa_client_port != NULL ? 1 : 0, ipa_modem_node, ipa_modem_port_number,
 +		    ipa_drv_ready ? 1 : 0, ipa_uc_ready ? 1 : 0, ipa_ind_sent ? 1 : 0);
-+		say("modem8750: ipa-uc local memory words 0x00..0x24: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
-+		    hakios_ipa_uc_word(0x00), hakios_ipa_uc_word(0x04), hakios_ipa_uc_word(0x08), hakios_ipa_uc_word(0x0c),
-+		    hakios_ipa_uc_word(0x10), hakios_ipa_uc_word(0x14), hakios_ipa_uc_word(0x18), hakios_ipa_uc_word(0x1c),
-+		    hakios_ipa_uc_word(0x20), hakios_ipa_uc_word(0x24));
++		say("modem8750: ipa-uc shared words at 0x300..0x324: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
++		    hakios_ipa_uc_word(0x300), hakios_ipa_uc_word(0x304), hakios_ipa_uc_word(0x308), hakios_ipa_uc_word(0x30c),
++		    hakios_ipa_uc_word(0x310), hakios_ipa_uc_word(0x314), hakios_ipa_uc_word(0x318), hakios_ipa_uc_word(0x31c),
++		    hakios_ipa_uc_word(0x320), hakios_ipa_uc_word(0x324));
 +		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; tftp: %u requests "
 +		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
 +		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
@@ -4350,7 +4490,7 @@ index 7688327..ae28e82 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +5071,19 @@ summary:
+@@ -2095,14 +5179,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -4374,7 +4514,7 @@ index 7688327..ae28e82 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +5118,21 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +5226,21 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
