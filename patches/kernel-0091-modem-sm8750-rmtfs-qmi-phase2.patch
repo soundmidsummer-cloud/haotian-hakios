@@ -1,5 +1,5 @@
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
-index 6da8468..4f0f154 100644
+index 6da8468..49dc97a 100644
 --- a/drivers/board/ipa.c
 +++ b/drivers/board/ipa.c
 @@ -31,6 +31,13 @@
@@ -298,10 +298,36 @@ index 6da8468..4f0f154 100644
  	if (ch->to_ipa) {
  		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
  	}
-@@ -576,13 +653,17 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+@@ -553,7 +630,7 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
+ 		gsi_error(what);
+ 		return false;
+ 	}
+-	if (trace) {
++	if (waiting.code != 0 || trace) {
+ 		printf("ipa: the command %s (opcode %#x) done, code %u\n", what, opcode, waiting.code);
+ 	}
+ 	return true;
+@@ -576,13 +653,34 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
  #define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
  #define ROUTE_ENTRIES           15
  
++/*
++ * IPA v5.5's local memory layout as Android's dataipa has it for SM8750 (ipa_5_5_mem_part): the modem's
++ * firmware is built for these offsets (mainline SM8550's ipa_data-v5.5.c puts every region elsewhere).
++ */
++#define IPA5_MEM_V4_FILTER_HASHED       0x0408u
++#define IPA5_MEM_V4_FILTER              0x0488u
++#define IPA5_MEM_V6_FILTER_HASHED       0x0508u
++#define IPA5_MEM_V6_FILTER              0x0588u
++#define IPA5_MEM_V4_ROUTE_HASHED        0x0608u
++#define IPA5_MEM_V4_ROUTE               0x06a8u
++#define IPA5_MEM_V6_ROUTE_HASHED        0x0748u
++#define IPA5_MEM_V6_ROUTE               0x07e8u
++#define IPA5_MEM_MODEM_HEADER           0x0888u         /* 0x240 bytes; the AP's header 0x1e0 follows at 0xac8 */
++#define IPA5_MEM_MODEM_PROC_CTX         0x0cc0u         /* 0xb20 bytes; the AP's processing contexts 0x200 follow at 0x17e0 */
++#define IPA5_MEM_AP_PROC_CTX            0x17e0u
++#define IPA5_MEM_MODEM                  0x2e78u         /* 0xd48 bytes */
++
 +/* IPA v5.5: the filtering endpoints are 2 (AP to modem), 12 and 15 (the modem's own); bit = endpoint id */
 +#define FILTERED_ENDPOINTS_V55  ((1ull << 2) | (1ull << 12) | (1ull << 15))
 +#define ROUTE_ENTRIES_V55       19              /* 0x98 bytes of route table (Linux's ipa_data-v5.5.c) */
@@ -317,7 +343,7 @@ index 6da8468..4f0f154 100644
  	uint64_t source = table.phys + (filter ? 8 : 16);
  
  	payload.hash_rules_addr = source;
-@@ -592,6 +673,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
+@@ -592,6 +690,18 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
  	return ipa_command(what, opcode, &payload, sizeof(payload));
  }
  
@@ -336,7 +362,7 @@ index 6da8468..4f0f154 100644
  static bool
  tables_setup(void)
  {
-@@ -600,26 +693,44 @@ tables_setup(void)
+@@ -600,26 +710,51 @@ tables_setup(void)
  		uint64_t hdr_table_addr;
  		uint32_t flags, reserved;
  	} headers;
@@ -353,11 +379,15 @@ index 6da8468..4f0f154 100644
 -	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
 +	dma_sync(table.virt, (2 + routes) * 8);
 +	if (sm8750) {
-+		/* IPA v5.5: 0x1288/0x1308 IPv4 filter, 0x1388/0x1408 IPv6 filter, 0x1488/0x1528 IPv4 route, 0x15c8/0x1668 IPv6 route */
-+		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x1488, 0x1528) ||
-+		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x15c8, 0x1668) ||
-+		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x1288, 0x1308) ||
-+		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x1388, 0x1408)) {
++		/*
++		 * IPA v5.5 as Android's dataipa lays its memory out for this phone (ipa_5_5_mem_part; the
++		 * modem's firmware is built for these places): hashed/non-hashed IPv4 filters 0x408/0x488,
++		 * IPv6 filters 0x508/0x588, IPv4 routes 0x608/0x6a8, IPv6 routes 0x748/0x7e8.
++		 */
++		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, IPA5_MEM_V4_ROUTE_HASHED, IPA5_MEM_V4_ROUTE) ||
++		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, IPA5_MEM_V6_ROUTE_HASHED, IPA5_MEM_V6_ROUTE) ||
++		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, IPA5_MEM_V4_FILTER_HASHED, IPA5_MEM_V4_FILTER) ||
++		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, IPA5_MEM_V6_FILTER_HASHED, IPA5_MEM_V6_FILTER)) {
 +			return false;
 +		}
 +	} else if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
@@ -368,7 +398,8 @@ index 6da8468..4f0f154 100644
  	}
  	headers.hdr_table_addr = zero.phys;
 -	headers.flags = 0x440 | (mem_offset + 0x688) << 12;
-+	headers.flags = sm8750 ? 0x420 | (mem_offset + 0x1708) << 12 : 0x440 | (mem_offset + 0x688) << 12;
++	/* the modem's header region (0x240) and the AP's (0x1e0), contiguous: 0x420 bytes from 0x888 (Android's layout) */
++	headers.flags = sm8750 ? 0x420 | (mem_offset + IPA5_MEM_MODEM_HEADER) << 12 : 0x440 | (mem_offset + 0x688) << 12;
  	headers.reserved = 0;
  	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
  		return false;
@@ -378,8 +409,10 @@ index 6da8468..4f0f154 100644
 +		/* the filter tables' unused space (each 0x78 bytes, 0x20 used by the bitmap and the three endpoints) is zeroed */
 +		uint32_t unused = 0x78 - FILTER_ENTRIES * 8;
 +
-+		if (!ipa_local_zero(0x1308 + FILTER_ENTRIES * 8, unused) || !ipa_local_zero(0x1288 + FILTER_ENTRIES * 8, unused) ||
-+		    !ipa_local_zero(0x1408 + FILTER_ENTRIES * 8, unused) || !ipa_local_zero(0x1388 + FILTER_ENTRIES * 8, unused)) {
++		if (!ipa_local_zero(IPA5_MEM_V4_FILTER + FILTER_ENTRIES * 8, unused) ||
++		    !ipa_local_zero(IPA5_MEM_V4_FILTER_HASHED + FILTER_ENTRIES * 8, unused) ||
++		    !ipa_local_zero(IPA5_MEM_V6_FILTER + FILTER_ENTRIES * 8, unused) ||
++		    !ipa_local_zero(IPA5_MEM_V6_FILTER_HASHED + FILTER_ENTRIES * 8, unused)) {
 +			return false;
 +		}
 +	}
@@ -387,7 +420,32 @@ index 6da8468..4f0f154 100644
  	return true;
  }
  
-@@ -829,6 +940,106 @@ hakios_ipa_status(char *to, size_t size)
+@@ -784,6 +919,24 @@ hakios_ipa_data_ready(void)
+ 	return ready;
+ }
+ 
++uint32_t
++hakios_ipa_mem_offset(void)
++{
++	return mem_offset;
++}
++
++uint32_t
++hakios_ipa_endpoint(uint32_t which)
++{
++	switch (which) {
++	case 0: return modem_tx.endpoint;       /* our transmit endpoint (to the modem) */
++	case 1: return modem_rx.endpoint;       /* our receive endpoint (from the modem) */
++	case 2: return lan_rx.endpoint;         /* default route's LAN receive endpoint */
++	case 3: return command.endpoint;        /* immediate command endpoint */
++	default: return 0;
++	}
++}
++
+ void
+ hakios_ipa_data_stop(bool leaving)
+ {
+@@ -829,6 +982,107 @@ hakios_ipa_status(char *to, size_t size)
  	}
  }
  
@@ -461,11 +519,12 @@ index 6da8468..4f0f154 100644
 +ipa5_mem_setup(void)
 +{
 +	/* zero the modem's and our processing contexts and the modem's own memory (Linux's ipa_mem_setup()) */
-+	if (!ipa_local_zero(0x1b40, 0xb20) || !ipa_local_zero(0x2660, 0x200) || !ipa_local_zero(0x3898, 0xd48)) {
++	if (!ipa_local_zero(IPA5_MEM_MODEM_PROC_CTX, 0xb20) || !ipa_local_zero(IPA5_MEM_AP_PROC_CTX, 0x200) ||
++	    !ipa_local_zero(IPA5_MEM_MODEM, 0xd48)) {
 +		return false;
 +	}
 +	/* where the processing context area begins (LOCAL_PKT_PROC_CNTXT: IPA_BASE_ADDR) */
-+	ipa_wr(0x478, (mem_offset + 0x1b40) & 0x3ffffu);
++	ipa_wr(0x478, (mem_offset + IPA5_MEM_MODEM_PROC_CTX) & 0x3ffffu);
 +	return true;
 +}
 +
@@ -494,7 +553,7 @@ index 6da8468..4f0f154 100644
  /* ---- setting up ---------------------------------------------------------------------------------- */
  
  bool
-@@ -855,22 +1066,45 @@ hakios_ipa_data_setup(void)
+@@ -855,22 +1109,45 @@ hakios_ipa_data_setup(void)
  		return false;
  	}
  	if (ipa_regs == 0) {
@@ -544,7 +603,7 @@ index 6da8468..4f0f154 100644
  	if (!dma_page(&table) || !dma_page(&zero)) {
  		printf("ipa: no memory for the tables: no data path\n");
  		return false;
-@@ -910,6 +1144,10 @@ hakios_ipa_data_setup(void)
+@@ -910,6 +1187,10 @@ hakios_ipa_data_setup(void)
  			channel_doorbell(ch);
  		}
  	}
@@ -555,7 +614,7 @@ index 6da8468..4f0f154 100644
  	if (!tables_setup()) {
  		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");
  		return false;
-@@ -920,3 +1158,323 @@ hakios_ipa_data_setup(void)
+@@ -920,3 +1201,323 @@ hakios_ipa_data_setup(void)
  	    command.endpoint, lan_rx.endpoint, modem_tx.endpoint, modem_rx.endpoint, line);
  	return true;
  }
@@ -880,7 +939,7 @@ index 6da8468..4f0f154 100644
 +	return hakios_ipa_data_setup();
 +}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..c53da90 100644
+index 7688327..ccd91e6 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -1029,7 +1088,7 @@ index 7688327..c53da90 100644
 +} our_servers[QRTR_MAX_OUR_SERVERS];
 +
 +/* our own ports: one per QMI client (DMS, NAS, UIM) and one per service we answer (RMTFS) */
-+#define QRTR_MAX_PORTS          12u
++#define QRTR_MAX_PORTS          16u
 +#define QRTR_MAX_LOOKUPS        4u
 +struct qrtr_local_port {
 +	uint32_t number;
@@ -1205,7 +1264,7 @@ index 7688327..c53da90 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,128 +1991,2422 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,128 +1991,2892 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -3075,6 +3134,9 @@ index 7688327..c53da90 100644
 +#define WDS_BIND_MUX_DATA_PORT          0x00a2u
 +#define WDS_SET_IP_FAMILY               0x004du
 +#define WDS_GET_CURRENT_SETTINGS        0x002du
++#define WDS_BIND_SUBSCRIPTION           0x00afu
++#define WDS_GET_PROFILE_LIST            0x002au
++#define WDS_GET_PROFILE_SETTINGS        0x002bu
 +#define WDA_SET_DATA_FORMAT             0x0020u
 +#define DPM_OPEN_PORT                   0x0020u
 +#define DATA_ENDPOINT_EMBEDDED          4u
@@ -3095,6 +3157,14 @@ index 7688327..c53da90 100644
 +static bool wds_start_asked, wds_up;
 +static uint64_t wds_start_at;
 +static uint32_t wds_handle;
++static bool wds_subs_sent;
++static bool wds_profiles_asked, wds_profiles_done;
++static uint32_t wds_profile_count, wds_profile_read;
++static uint8_t wds_profile_id[8];
++static char wds_profile_apn[8][40];
++static uint64_t wds_profiles_at;
++static unsigned wds_start_turn;                 /* 0..2*count-1: profile by index / by APN; 2*count: the default profile */
++static char wds_forced_apn[40];                 /* boot-arg modem_apn: a named APN without reading the modem's profiles */
 +
 +static void
 +put32le(uint8_t *p, uint32_t v)
@@ -3275,15 +3345,78 @@ index 7688327..c53da90 100644
 +		wds_bind_at = now_us();
 +		say("wds: the client %s to mux %u of the embedded port (result %u error %u)\n",
 +		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error);
++	} else if (message == WDS_BIND_SUBSCRIPTION) {
++		say("wds: binding the client to the primary subscription: result %u error %u\n", result, error);
 +	} else if (message == WDS_SET_IP_FAMILY) {
 +		say("wds: the IP family (IPv4) %s (result %u error %u)\n", result == 0 ? "is set" : "is not set", result, error);
++	} else if (message == WDS_GET_PROFILE_LIST) {
++		unsigned at = 1, count = 0;
++
++		wds_profile_count = 0;
++		wds_profile_read = 0;
++		if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
++			unsigned total = v[0];
++
++			/* {count, then for each: type, number, the length of its name, the name} */
++			for (unsigned i = 0; i < total && at + 3 <= size; i++) {
++				unsigned name_len = v[at + 2];
++
++				if (at + 3 + name_len > size) {
++					break;
++				}
++				if (v[at] == 0 && count < 8) {          /* 3GPP */
++					wds_profile_id[count++] = v[at + 1];
++				}
++				at += 3 + name_len;
++			}
++		}
++		wds_profile_count = count;
++		say("wds: the modem listed %u 3GPP profiles\n", count);
++		if (count == 0) {
++			wds_profiles_done = true;
++		} else {
++			uint8_t ask[5] = { 0x01, 2, 0, 0, wds_profile_id[0] };    /* profile type 3GPP, number */
++
++			wds_profiles_at = now_us();
++			if (!qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PROFILE_SETTINGS, ask, sizeof(ask))) {
++				wds_profiles_done = true;
++			}
++		}
++	} else if (message == WDS_GET_PROFILE_SETTINGS) {
++		if (wds_profile_read < wds_profile_count) {
++			char *apn = wds_profile_apn[wds_profile_read];
++
++			apn[0] = 0;
++			if ((v = qmi_tlv(m, length, 0x14, &size)) != NULL && size > 0) {
++				size_t n = size < sizeof(wds_profile_apn[0]) - 1 ? size : sizeof(wds_profile_apn[0]) - 1;
++
++				memcpy(apn, v, n);
++				apn[n] = 0;
++			}
++			say("wds: profile %u: APN \"%s\"\n", wds_profile_id[wds_profile_read], apn);
++			wds_profile_read++;
++		}
++		if (wds_profile_read < wds_profile_count) {
++			uint8_t ask[5] = { 0x01, 2, 0, 0, wds_profile_id[wds_profile_read] };
++
++			wds_profiles_at = now_us();
++			if (!qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PROFILE_SETTINGS, ask, sizeof(ask))) {
++				wds_profiles_done = true;
++			}
++		} else {
++			wds_profiles_done = true;
++		}
 +	} else if (message == WDS_START_NETWORK_INTERFACE) {
-+		uint32_t reason = ~0u;
++		uint32_t reason = ~0u, vtype = 0, vreason = 0;
 +
 +		wds_start_asked = false;
 +		wds_start_at = now_us();
 +		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
 +			reason = (uint32_t)(v[0] | v[1] << 8);
++		}
++		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 4) {
++			vtype = (uint32_t)(v[0] | v[1] << 8);
++			vreason = (uint32_t)(v[2] | v[3] << 8);
 +		}
 +		if (result == 0) {
 +			if ((v = qmi_tlv(m, length, 1, &size)) != NULL && size >= 4) {
@@ -3300,8 +3433,12 @@ index 7688327..c53da90 100644
 +				}
 +			}
 +		} else {
-+			say("wds: the data session is refused for now: result %u, error %u, call end reason %u (will retry)\n",
-+			    result, error, reason);
++			say("wds: the data session is refused for now: result %u, error %u, call end reason %u (verbose type %u reason %u); "
++			    "the next way is tried\n", result, error, reason, vtype, vreason);
++			wds_start_turn++;
++			if (wds_start_turn > 2 * wds_profile_count) {
++				wds_start_turn = 0;
++			}
 +		}
 +	} else if (message == WDS_GET_CURRENT_SETTINGS) {
 +		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
@@ -3343,6 +3480,69 @@ index 7688327..c53da90 100644
 +	}
 +}
 +
++/*
++ * The Start Network Interface request: the next way in turn. With a named APN the TLVs are what
++ * HyperOS's Start carries (from a diag capture on this chip): authentication none, call type
++ * embedded, and 0x39 and 0x3c = 1; without them the modem refused the session with CALL_FAILED /
++ * GENERIC_NO_SERVICE (error 14) on China Unicom, and with them it comes up at once. A profile by
++ * number (TLV 0x31) and the default profile carry nothing else.
++ */
++static bool
++wds_start_request(void)
++{
++	uint8_t tlv[128];
++	unsigned at = 0, count = wds_profile_count, turn = wds_start_turn;
++	uint32_t profile = 0;
++	const char *apn = NULL;
++	bool by_name = false;
++
++	if (wds_forced_apn[0] != 0) {
++		apn = wds_forced_apn;
++		by_name = true;
++	} else if (turn < 2 * count) {
++		unsigned p = turn / 2;
++
++		if ((turn & 1) == 0) {
++			profile = wds_profile_id[p];
++		} else if (wds_profile_apn[p][0] != 0) {
++			apn = wds_profile_apn[p];
++			by_name = true;
++		} else {
++			wds_start_turn++;               /* no APN read for this one: the next way */
++			return wds_start_request();
++		}
++	}
++	tlv[at++] = 0x19; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = WDS_IP_FAMILY_IPV4;
++	if (by_name) {
++		size_t n = strlen(apn);
++
++		if (n > 63) {
++			n = 63;
++		}
++		tlv[at++] = 0x14; tlv[at++] = (uint8_t)n; tlv[at++] = 0;
++		memcpy(tlv + at, apn, n);
++		at += (unsigned)n;
++		tlv[at++] = 0x16; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = 0;      /* authentication: none */
++		tlv[at++] = 0x35; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = 1;      /* call type: embedded */
++		tlv[at++] = 0x39; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = 1;
++		tlv[at++] = 0x3c; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = 1;
++	} else if (turn < 2 * count) {
++		tlv[at++] = 0x31; tlv[at++] = 1; tlv[at++] = 0; tlv[at++] = (uint8_t)profile;   /* profile index 3GPP */
++	}
++	wds_start_at = now_us();
++	wds_start_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_START_NETWORK_INTERFACE, tlv, (uint16_t)at);
++	if (wds_start_asked) {
++		if (by_name) {
++			say("wds: asked to start the data session (IPv4, APN \"%s\" with HyperOS's TLVs)\n", apn);
++		} else if (turn < 2 * count) {
++			say("wds: asked to start the data session (IPv4, profile %u)\n", profile);
++		} else {
++			say("wds: asked to start the data session (IPv4, the default profile)\n");
++		}
++	}
++	return wds_start_asked;
++}
++
 +/* The chain's next step, on every pass of the service loop: idempotent, waiting for each answer. */
 +static void
 +wds_advance(void)
@@ -3353,7 +3553,8 @@ index 7688327..c53da90 100644
 +		0x11, 1, 0, DATA_MUX,
 +	};
 +	static const uint8_t family_tlv[] = { 0x01, 1, 0, WDS_IP_FAMILY_IPV4 };
-+	static const uint8_t start_tlv[] = { 0x19, 1, 0, WDS_IP_FAMILY_IPV4 };
++	static const uint8_t sub_tlv[] = { 0x01, 4, 0, 1, 0, 0, 0 };     /* the primary subscription */
++	static const uint8_t list_tlv[] = { 0x10, 1, 0, 0 };            /* 3GPP profiles */
 +
 +	if (!ipa_data_ok || !hakios_ipa_data_ready()) {
 +		return;
@@ -3381,7 +3582,7 @@ index 7688327..c53da90 100644
 +		wds_wda_done = false;                   /* refused: asked again */
 +		return;
 +	}
-+	/* 3. the WDS client: bound to mux 1 of the embedded port, then IPv4 */
++	/* 3. the WDS client: bound to mux 1 of the embedded port, the primary subscription, then IPv4 */
 +	if (wds_port_number == 0) {
 +		return;
 +	}
@@ -3396,28 +3597,323 @@ index 7688327..c53da90 100644
 +		}
 +		return;
 +	}
++	/*
++	 * Right after the bind, as HyperOS sends before Set IP Family: WDS 0xaf (Bind Subscription)
++	 * { TLV 0x01 = u32 1, the primary subscription }. Missing it, the modem answers Start Network
++	 * Interface with CALL_FAILED / GENERIC_NO_SERVICE (QMI error 14, call end reason 3).
++	 */
++	if (!wds_subs_sent) {
++		wds_subs_sent = qmi_ask(wds_port, wds_node, wds_port_number, WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
++		if (wds_subs_sent) {
++			say("wds: asked to bind the client to the primary subscription (WDS 0xaf)\n");
++		}
++		return;
++	}
 +	if (!wds_family_asked) {
 +		wds_family_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_SET_IP_FAMILY, family_tlv, sizeof(family_tlv));
 +		return;
 +	}
-+	/* 4. the session: once the modem is registered, and again every 6 s while refused */
-+	if (!nas_client.state.registered || wds_up || wds_start_asked) {
++	/* the modem's profiles, read while registration happens: each one's APN is what Start can carry by name */
++	if (!wds_profiles_asked) {
++		wds_profiles_at = now;
++		wds_profiles_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PROFILE_LIST, list_tlv, sizeof(list_tlv));
++		if (!wds_profiles_asked) {
++			wds_profiles_done = true;
++		}
 +		return;
 +	}
-+	if (wds_start_at != 0 && now - wds_start_at < 6000000ULL) {
++	if (!wds_profiles_done) {
++		if (now - wds_profiles_at < 1500000ULL) {
++			return;
++		}
++		wds_profiles_done = true;               /* no answer (or it stopped midway): go on with what was read */
++	}
++	/* 4. the session: once the modem is registered; each refusal moves on to the next way, every 4 s */
++	if (!nas_client.state.registered || wds_up) {
 +		return;
 +	}
-+	wds_start_at = now;
-+	wds_start_asked = qmi_ask(wds_port, wds_node, wds_port_number, WDS_START_NETWORK_INTERFACE, start_tlv,
-+	    sizeof(start_tlv));
 +	if (wds_start_asked) {
-+		say("wds: asked to start the data session (IPv4)\n");
++		if (now - wds_start_at < 8000000ULL) {
++			return;
++		}
++		wds_start_asked = false;
++		wds_start_turn++;
++		if (wds_start_turn > 2 * wds_profile_count) {
++			wds_start_turn = 0;
++		}
++		wds_start_at = now;
++		say("wds: no answer to Start Network Interface in 8 s; the next way is tried\n");
++		return;
++	}
++	if (wds_start_at != 0 && now - wds_start_at < 4000000ULL) {
++		return;
++	}
++	(void)wds_start_request();
++}
++
++/* ---- the IPA's QMI handshake with the modem (service 0x31; Linux's ipa_qmi.c) -------------------- */
++
++/*
++ * The modem's IPA driver and ours agree on where everything lies in the IPA's local memory over QMI
++ * before any data flows through the IPA. We host service 0x31 version 1 instance 1: the modem
++ * registers there for an indication (0x20) and says when its driver is up (0x35), and we answer its
++ * filter-install requests (0x23) with their ids. We look up the modem's service 0x31 instance 2 and
++ * send it INIT_DRIVER (0x21) with the memory layout (Android's ipa_5_5_mem_part for IPA v5.5, the
++ * one its firmware is built for), then tell it all is set up (indication 0x22).
++ */
++#define QMI_IPA_SVC                     0x31u
++#define IPA_QMI_HOST_INSTANCE           0x101u          /* version 1, instance 1 */
++#define IPA_QMI_MODEM_VERSION           1u
++#define IPA_QMI_MODEM_INSTANCE         2u
++#define IPA_QMI_INDICATION_REGISTER     0x0020u
++#define IPA_QMI_INIT_DRIVER             0x0021u
++#define IPA_QMI_INIT_COMPLETE           0x0022u
++#define IPA_QMI_INSTALL_FILTER_RULE     0x0023u
++#define IPA_QMI_FILTER_INSTALLED_NOTIF  0x0024u
++#define IPA_QMI_CONFIG                  0x0027u
++#define IPA_QMI_DRIVER_INIT_COMPLETE    0x0035u
++
++static struct qrtr_local_port *ipa_host_port, *ipa_client_port;
++static uint32_t ipa_modem_node, ipa_modem_port_number;
++static uint32_t ipa_register_node, ipa_register_port;
++static bool ipa_ind_wanted, ipa_ind_sent, ipa_drv_ready, ipa_uc_ready;
++static uint16_t ipa_transaction;
++
++static unsigned
++ipa_put_u32(uint8_t *at, uint8_t type, uint32_t value)
++{
++	at[0] = type;
++	at[1] = 4;
++	at[2] = 0;
++	put32le(at + 3, value);
++	return 7;
++}
++
++static unsigned
++ipa_put_pair(uint8_t *at, uint8_t type, uint32_t first, uint32_t second)
++{
++	at[0] = type;
++	at[1] = 8;
++	at[2] = 0;
++	put32le(at + 3, first);
++	put32le(at + 7, second);
++	return 11;
++}
++
++/* A QMI message with only the result TLV: an answer (flags 2, the transaction echoed) or an indication (flags 4). */
++static void
++ipa_qmi_result(struct qrtr_local_port *from, uint32_t node, uint32_t port, uint8_t flags, uint16_t transaction, uint16_t message)
++{
++	uint8_t packet[14] = { flags, (uint8_t)transaction, (uint8_t)(transaction >> 8), (uint8_t)message, (uint8_t)(message >> 8),
++		7, 0, 2, 4, 0, 0, 0, 0, 0 };
++
++	(void)port_send(from, node, port, packet, sizeof(packet));
++}
++
++static void
++ipa_send_request(uint16_t message, const uint8_t *tlvs, size_t length, const char *what)
++{
++	uint8_t packet[256];
++	uint8_t *body = packet + 7;
++	bool sent;
++	uint16_t txn;
++
++	if (ipa_client_port == NULL || ipa_modem_port_number == 0 || length + 7 > sizeof(packet)) {
++		return;
++	}
++	txn = ++ipa_transaction;
++	if (txn == 0) {
++		txn = ipa_transaction = 1;
++	}
++	packet[0] = 0;
++	packet[1] = (uint8_t)txn;
++	packet[2] = (uint8_t)(txn >> 8);
++	packet[3] = (uint8_t)message;
++	packet[4] = (uint8_t)(message >> 8);
++	packet[5] = (uint8_t)length;
++	packet[6] = (uint8_t)(length >> 8);
++	if (length != 0) {
++		memcpy(body, tlvs, length);
++	}
++	sent = port_send(ipa_client_port, ipa_modem_node, ipa_modem_port_number, packet, 7 + length) == 0;
++	say("ipa: %s (message %#x, %u bytes): %s\n", what, message, (unsigned)length, sent ? "sent" : "NOT SENT");
++}
++
++/* INIT_COMPLETE, once the modem has registered for it and its driver is ready. */
++static void
++ipa_init_complete(void)
++{
++	if (ipa_ind_wanted && !ipa_ind_sent && ipa_drv_ready) {
++		ipa_qmi_result(ipa_host_port, ipa_register_node, ipa_register_port, 4 /* indication */, 0, IPA_QMI_INIT_COMPLETE);
++		ipa_ind_sent = true;
++		say("ipa: the modem is told that the IPA is all set up (indication %#x)\n", IPA_QMI_INIT_COMPLETE);
++	}
++}
++
++/* The modem's requests to our IPA service. From the link's thread. */
++static void
++ipa_host_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint16_t message, txn;
++
++	if (length < 7 || m[0] != 0) {
++		return;
++	}
++	txn = (uint16_t)(m[1] | m[2] << 8);
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (message == IPA_QMI_INDICATION_REGISTER) {
++		ipa_qmi_result(ipa_host_port, node, port, 2, txn, message);
++		ipa_register_node = node;
++		ipa_register_port = port;
++		ipa_ind_wanted = true;
++		say("ipa: the modem registers for the IPA's indication (node %u port %u)\n", node, port);
++		ipa_init_complete();
++	} else if (message == IPA_QMI_DRIVER_INIT_COMPLETE) {
++		ipa_qmi_result(ipa_host_port, node, port, 2, txn, message);
++		ipa_uc_ready = true;
++		say("ipa: the modem says its IPA driver is up\n");
++		ipa_init_complete();
++	} else if (message == IPA_QMI_INSTALL_FILTER_RULE) {
++		/*
++		 * The modem's uplink filter rules: the rules come in TLV 0x15 as a count and that many structures of
++		 * 173 bytes each on the wire, the id at byte 168 of each. Answered with the ids echoed (TLV 0x11: a
++		 * count and the ids); the rules themselves are not installed here.
++		 */
++		uint16_t size = 0;
++		const uint8_t *list = qmi_tlv(m, length, 0x15, &size);
++		uint8_t answer[7 + 7 + 3 + 4 * 64];
++		unsigned at = 7, count = list != NULL && size >= 1 ? list[0] : 0;
++
++		if (list == NULL || size != 1 + count * 173 || count > 64) {
++			ipa_qmi_result(ipa_host_port, node, port, 2, txn, message);
++			say("ipa: the modem's filter rules (%u, %u bytes) are not of the shape this knows: answered with success alone\n",
++			    count, size);
++			return;
++		}
++		answer[0] = 2;
++		answer[1] = (uint8_t)txn;
++		answer[2] = (uint8_t)(txn >> 8);
++		answer[3] = (uint8_t)message;
++		answer[4] = (uint8_t)(message >> 8);
++		answer[7] = 2;                          /* result: success */
++		answer[8] = 4;
++		answer[14] = 0;
++		answer[15] = 0x11;                      /* the ids */
++		answer[16] = (uint8_t)(1 + 4 * count);
++		answer[17] = (uint8_t)((1 + 4 * count) >> 8);
++		answer[18] = (uint8_t)count;
++		at = 19;
++		for (unsigned r = 0; r < count; r++) {
++			memcpy(answer + at, list + 1 + r * 173 + 168, 4);
++			at += 4;
++		}
++		answer[5] = (uint8_t)(at - 7);
++		answer[6] = (uint8_t)((at - 7) >> 8);
++		(void)port_send(ipa_host_port, node, port, answer, at);
++		say("ipa: the modem's %u filter rules taken (not installed), their ids answered\n", count);
++	} else {
++		ipa_qmi_result(ipa_host_port, node, port, 2, txn, message);
++		say("ipa: the modem's request %#x (configuration/filters/other) answered with success\n", message);
++	}
++}
++
++/* The modem's answer to our INIT_DRIVER (and to the 0x4e after it). From the link's thread. */
++static void
++ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint16_t size = 0, message;
++	const uint8_t *v;
++
++	if (length < 7 || m[0] != 2 || node != ipa_modem_node || port != ipa_modem_port_number) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	v = qmi_tlv(m, length, 2, &size);
++	if (message == 0x4e || message == 0x37) {
++		if (v != NULL && size == 4) {
++			say("ipa: the modem answers %#x: result %u, error %u\n", message, v[0] | v[1] << 8, v[2] | v[3] << 8);
++		}
++		return;
++	}
++	if (message == IPA_QMI_INIT_DRIVER && (uint16_t)(m[1] | m[2] << 8) == ipa_transaction && v != NULL && size == 4) {
++		uint16_t result = (uint16_t)(v[0] | v[1] << 8), error = (uint16_t)(v[2] | v[3] << 8);
++
++		say("ipa: the modem %s our INIT_DRIVER (result %u, error %u)\n", result == 0 ? "ACCEPTS" : "REFUSES", result, error);
++		ipa_drv_ready = result == 0;
++		ipa_init_complete();
++		if (result == 0) {
++			static const uint8_t android_4e[] = { 0x01, 1, 0, 1, 0x02, 4, 0, 6, 0, 0, 0, 0x03, 4, 0, 0x1c, 0, 0, 0,
++				0x04, 4, 0, 0x11, 0, 0, 0 };
++
++			ipa_send_request(0x4e, android_4e, sizeof(android_4e), "Android's 0x4e after INIT_DRIVER");
++		}
++	}
++}
++
++/* The modem's IPA service (0x31 instance 2) has arrived: INIT_DRIVER with the memory layout. */
++static void
++ipa_init_driver(void)
++{
++	uint8_t tlv[192];
++	unsigned at = 0;
++	uint32_t o = hakios_ipa_mem_offset();
++	uint32_t routes = 11;                   /* Linux's ipa_data-v5.5.c modem_route_count: route indices 0..10 */
++
++	at += ipa_put_u32(tlv + at, 0x10, 3);                                   /* platform: MSM Android */
++	at += ipa_put_pair(tlv + at, 0x11, o + 0x888, o + 0x888 + 0x240 - 1);   /* the modem's headers */
++	at += ipa_put_pair(tlv + at, 0x12, o + 0x6a8, routes - 1);              /* IPv4 routes */
++	at += ipa_put_pair(tlv + at, 0x13, o + 0x7e8, routes - 1);              /* IPv6 routes */
++	at += ipa_put_u32(tlv + at, 0x14, o + 0x488);                           /* IPv4 filters */
++	at += ipa_put_u32(tlv + at, 0x15, o + 0x588);                           /* IPv6 filters */
++	at += ipa_put_pair(tlv + at, 0x16, o + 0x2e78, 0xd48);                  /* the modem's own region */
++	at += ipa_put_u32(tlv + at, 0x17, hakios_ipa_endpoint(1));              /* our endpoint for its control messages */
++	at += ipa_put_pair(tlv + at, 0x19, o + 0xcc0, o + 0xcc0 + 0xb20 - 1);   /* its processing contexts */
++	at += ipa_put_pair(tlv + at, 0x1b, o + 0x608, routes - 1);              /* hashed IPv4 routes */
++	at += ipa_put_pair(tlv + at, 0x1c, o + 0x748, routes - 1);              /* hashed IPv6 routes */
++	at += ipa_put_u32(tlv + at, 0x1d, o + 0x408);                           /* hashed IPv4 filters */
++	at += ipa_put_u32(tlv + at, 0x1e, o + 0x508);                           /* hashed IPv6 filters */
++	at += ipa_put_u32(tlv + at, 0x1f, o + 0x19e8);                          /* its quota statistics */
++	at += ipa_put_u32(tlv + at, 0x20, 0x60);
++	at += ipa_put_u32(tlv + at, 0x21, o + 0x2e50);                          /* drop statistics */
++	at += ipa_put_u32(tlv + at, 0x22, 0x20);
++	/* 0x23: the filter statistics: start 0x1e50, 191 * 16 bytes, the modem's indices 64..254 */
++	tlv[at++] = 0x23; tlv[at++] = 10; tlv[at++] = 0;
++	put32le(tlv + at, o + 0x1e50); at += 4;
++	put32le(tlv + at, 191u * 16u); at += 4;
++	tlv[at++] = 64; tlv[at++] = 64 + 191 - 1;
++	/* 0x24: smem_info: start 0, the size of the IPA's SMEM item (haotian dt qcom,ipa-q6-smem-size 0xd800) */
++	at += ipa_put_pair(tlv + at, 0x24, 0, 0xd800);
++	ipa_send_request(IPA_QMI_INIT_DRIVER, tlv, at, "INIT_DRIVER with IPA v5.5's Android memory layout");
++}
++
++static void
++ipa_client_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_IPA_SVC || instance != IPA_QMI_MODEM_INSTANCE) {
++		return;
++	}
++	if (arrived) {
++		ipa_modem_node = node;
++		ipa_modem_port_number = port;
++		ipa_drv_ready = ipa_ind_sent = false;           /* a new INIT_DRIVER, and its answer, are this service's */
++		say("ipa: the modem's IPA service (0x31 instance 2) is at node %u port %u\n", node, port);
++		ipa_init_driver();
++	} else {
++		ipa_modem_node = ipa_modem_port_number = 0;
++		ipa_drv_ready = ipa_ind_sent = ipa_ind_wanted = false;
++		say("ipa: the modem's IPA service has gone\n");
 +	}
 +}
 +
 +static bool
 +qmi_prepare(void)
 +{
++	if (wds_forced_apn[0] == 0) {
++		(void)PE_parse_boot_argn("modem_apn", wds_forced_apn, sizeof(wds_forced_apn));
++	}
 +	if (dms_port == NULL) {
 +		dms_port = port_open(dms_receive, dms_server, NULL);
 +		if (dms_port != NULL) {
@@ -3461,12 +3957,29 @@ index 7688327..c53da90 100644
 +			(void)port_lookup(dpm_port, QMI_DPM_SVC, 0, 0);
 +		}
 +	}
-+	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s\n",
++	if (ipa_host_port == NULL) {
++		ipa_host_port = port_open(ipa_host_receive, NULL, NULL);
++		if (ipa_host_port != NULL) {
++			our_servers[2].service = QMI_IPA_SVC;
++			our_servers[2].instance = IPA_QMI_HOST_INSTANCE;
++			our_servers[2].port = ipa_host_port->number;
++			if (qrtr_peer_known) {
++				qrtr_announce(qrtr_peer, 2, false);
++			}
++		}
++	}
++	if (ipa_client_port == NULL) {
++		ipa_client_port = port_open(ipa_client_receive, ipa_client_server, NULL);
++		if (ipa_client_port != NULL) {
++			(void)port_lookup(ipa_client_port, QMI_IPA_SVC, IPA_QMI_MODEM_VERSION, IPA_QMI_MODEM_INSTANCE);
++		}
++	}
++	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s, IPA host %s, IPA client %s\n",
 +	    dms_port != NULL ? "yes" : "no", uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no",
 +	    nas_opened ? "yes" : "no", wds_port != NULL ? "yes" : "no", wda_port != NULL ? "yes" : "no",
-+	    dpm_port != NULL ? "yes" : "no");
++	    dpm_port != NULL ? "yes" : "no", ipa_host_port != NULL ? "yes" : "no", ipa_client_port != NULL ? "yes" : "no");
 +	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened && wds_port != NULL &&
-+	    wda_port != NULL && dpm_port != NULL;
++	    wda_port != NULL && dpm_port != NULL && ipa_host_port != NULL && ipa_client_port != NULL;
 +}
 +
 +/* Each pass of the service loop: the questions that are due and the answers' consequences. */
@@ -3561,6 +4074,17 @@ index 7688327..c53da90 100644
 +		port_close(dpm_port);
 +		dpm_port = NULL;
 +	}
++	if (ipa_host_port != NULL) {
++		port_close(ipa_host_port);
++		ipa_host_port = NULL;
++	}
++	if (ipa_client_port != NULL) {
++		port_close(ipa_client_port);
++		ipa_client_port = NULL;
++	}
++	our_servers[2].port = 0;
++	ipa_modem_node = ipa_modem_port_number = ipa_register_node = ipa_register_port = 0;
++	ipa_ind_wanted = ipa_ind_sent = ipa_drv_ready = ipa_uc_ready = false;
 +	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
 +	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
 +	if (wds_up) {
@@ -3573,6 +4097,11 @@ index 7688327..c53da90 100644
 +	wds_bind_asked = wds_bound = wds_family_asked = false;
 +	wds_start_asked = false;
 +	wds_start_at = 0;
++	wds_subs_sent = false;
++	wds_profiles_asked = wds_profiles_done = false;
++	wds_profile_count = wds_profile_read = 0;
++	wds_profiles_at = 0;
++	wds_start_turn = 0;
 +	{
 +		struct hakios_nas_state zero;
 +
@@ -3715,7 +4244,7 @@ index 7688327..c53da90 100644
  	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
  	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
  		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
-@@ -2059,15 +4506,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -2059,15 +4976,25 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -3745,7 +4274,7 @@ index 7688327..c53da90 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +4534,21 @@ summary:
+@@ -2077,10 +5004,26 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
@@ -3759,9 +4288,14 @@ index 7688327..c53da90 100644
 +		    qmi_ok ? 1 : 0, dms_online ? 1 : 0, sim_state, nas_client.connected ? "there" : "none",
 +		    nas_client.state.registered ? 1 : 0, nas_client.state.bars, wds_up ? 1 : 0, failed != NULL ? " -- " : "",
 +		    failed != NULL ? failed : "");
-+		say("modem8750: wds: bound=%d up=%d handle=%#x; dpm asked=%d done=%d open=%d; wda asked=%d done=%d set=%d\n",
++		say("modem8750: wds: bound=%d up=%d handle=%#x; dpm asked=%d done=%d open=%d; wda asked=%d done=%d set=%d; "
++		    "subs=%d profiles=%u turn=%u\n",
 +		    wds_bound ? 1 : 0, wds_up ? 1 : 0, wds_handle, wds_dpm_asked ? 1 : 0, wds_dpm_done ? 1 : 0,
-+		    wds_dpm_open ? 1 : 0, wds_wda_asked ? 1 : 0, wds_wda_done ? 1 : 0, wds_wda_set ? 1 : 0);
++		    wds_dpm_open ? 1 : 0, wds_wda_asked ? 1 : 0, wds_wda_done ? 1 : 0, wds_wda_set ? 1 : 0, wds_subs_sent ? 1 : 0,
++		    wds_profile_count, wds_start_turn);
++		say("modem8750: ipa-qmi: host=%d client=%d modem service %u/%u driver_ready=%d uc_ready=%d indication_sent=%d\n",
++		    ipa_host_port != NULL ? 1 : 0, ipa_client_port != NULL ? 1 : 0, ipa_modem_node, ipa_modem_port_number,
++		    ipa_drv_ready ? 1 : 0, ipa_uc_ready ? 1 : 0, ipa_ind_sent ? 1 : 0);
 +		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; tftp: %u requests "
 +		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
 +		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
@@ -3769,7 +4303,7 @@ index 7688327..c53da90 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +4563,19 @@ summary:
+@@ -2095,14 +5038,19 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -3793,7 +4327,7 @@ index 7688327..c53da90 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +4610,21 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +5085,21 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
@@ -4318,15 +4852,18 @@ index 73af7c7..9908a16 100644
  					stream_ok = false;
  					break;
 diff --git a/include/board/ipa.h b/include/board/ipa.h
-index d637e17..f9f9195 100644
+index d637e17..a3bcb18 100644
 --- a/include/board/ipa.h
 +++ b/include/board/ipa.h
-@@ -27,7 +27,12 @@
+@@ -27,7 +27,15 @@
   * path (the log says why); everything else goes on without it.
   */
  bool hakios_ipa_data_setup(void);
 +bool hakios_ipa_data_setup_v55(void);   /* the haotian phone's IPA v5.5 (GSI v5.0) rather than SM7325's IPA 4.11 */
  bool hakios_ipa_data_ready(void);
++uint32_t hakios_ipa_mem_offset(void);    /* the IPA local memory's base offset (8-byte units of SHARED_MEM_SIZE) */
++uint32_t hakios_ipa_endpoint(uint32_t which);   /* 0 to the modem, 1 from it, 2 LAN receive, 3 commands */
++
 +/* IPA v5.5 bring-up before hakios_ipa_data_setup_v55(): the clock (RPMh BCM IP0) and the SMMU context */
 +bool hakios_ipa_v55_clock(bool on);
 +bool hakios_ipa_v55_smmu_on(void);
@@ -4351,7 +4888,7 @@ index f846003..51f1364 100644
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..345c600 100644
+index b84cd2b..3a338f0 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -4395,7 +4932,7 @@ index b84cd2b..345c600 100644
  }
  void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
  uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
-@@ -65,12 +85,105 @@ bool hakios_ufs_sm8750_ready(void) { return false; }
+@@ -65,12 +85,110 @@ bool hakios_ufs_sm8750_ready(void) { return false; }
  bool hakios_ufs_modem_fw_stream(const char *n, uint64_t *s, uint64_t c,
      bool (*sink)(void *, uint64_t, const uint8_t *, uint32_t), void *ctx)
  { (void)n; (void)s; (void)c; (void)sink; (void)ctx; return false; }
@@ -4488,6 +5025,11 @@ index b84cd2b..345c600 100644
 +void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "stub"); }
 +void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
 +{ *to_modem = stub_ipa_to_modem; *from_modem = stub_ipa_from_modem; }
++uint32_t hakios_ipa_mem_offset(void) { return 0; }
++uint32_t hakios_ipa_endpoint(uint32_t which)
++{
++	return which == 0 ? stub_ipa_to_modem : which == 1 ? stub_ipa_from_modem : which == 2 ? 16 : 14;
++}
 +void hakios_cell_attach(void) { stub_cell_attached = true; }
 +void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)
 +{
@@ -4503,7 +5045,7 @@ index b84cd2b..345c600 100644
  #pragma GCC diagnostic ignored "-Wformat"
  #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
  #pragma GCC diagnostic ignored "-Wsign-compare"
-@@ -236,7 +349,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
+@@ -236,7 +354,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
  }
  
  static void
@@ -4512,7 +5054,7 @@ index b84cd2b..345c600 100644
  {
  	uint32_t words[2] = { n, 0 };
  	uint8_t more[128];
-@@ -311,7 +424,7 @@ glink_qrtr_scenario(void)
+@@ -311,7 +429,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -4521,7 +5063,7 @@ index b84cd2b..345c600 100644
  	qrtr_flush_tx();
  	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
  		if (cmd == GLINK_DONE_REUSE) done_found++;
-@@ -344,7 +457,7 @@ glink_qrtr_scenario(void)
+@@ -344,7 +462,7 @@ glink_qrtr_scenario(void)
  		h->to_port = QRTR_CONTROL;
  		memcpy(dgram + sizeof(*h), &c, sizeof(c));
  	}
@@ -4530,7 +5072,7 @@ index b84cd2b..345c600 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +465,992 @@ glink_qrtr_scenario(void)
+@@ -352,12 +470,1101 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -5426,6 +5968,16 @@ index b84cd2b..345c600 100644
 +	wds_reply(packet, 0x70, wds_port->number, WDS_BIND_MUX_DATA_PORT, 0, 0, NULL, 0, 1);
 +	CHECK(wds_bound && !wds_bind_asked, "bound to mux 1");
 +
++	/* then WDS Bind Subscription 0xaf (the primary subscription) before Set IP Family */
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x70, WDS_BIND_SUBSCRIPTION, v, sizeof(v));
++	CHECK(got > 0 && wds_subs_sent, "WDS Bind Subscription asked (%d)", got);
++	if (got >= 7 + 7) {
++		CHECK(v[7] == 0x01 && v[8] == 4 && v[10] == 1, "primary subscription 1 (%u)", v[10]);
++	}
++	wds_reply(packet, 0x70, wds_port->number, WDS_BIND_SUBSCRIPTION, 0, 0, NULL, 0, 1);
++
 +	/* then Set IP Family (IPv4 = 4) */
 +	tx_clear();
 +	qmi_tick();
@@ -5436,30 +5988,61 @@ index b84cd2b..345c600 100644
 +	}
 +	wds_reply(packet, 0x70, wds_port->number, WDS_SET_IP_FAMILY, 0, 0, NULL, 0, 1);
 +
++	/* then the modem's 3GPP profile list and the first profile's APN */
++	tx_clear();
++	qmi_tick();
++	got = tx_find(0x70, WDS_GET_PROFILE_LIST, v, sizeof(v));
++	CHECK(got > 0 && wds_profiles_asked && !wds_profiles_done, "profile list asked (%d)", got);
++	{
++		static const uint8_t list[] = { 0x01, 5, 0, 1, 0, 1, 1, 'x' };   /* count 1; type 3GPP, number 1, name "x" */
++
++		tx_clear();
++		wds_reply(packet, 0x70, wds_port->number, WDS_GET_PROFILE_LIST, 0, 0, list, sizeof(list), 2);
++	}
++	CHECK(wds_profile_count == 1 && wds_profile_id[0] == 1 && !wds_profiles_done, "one 3GPP profile, 1");
++	got = tx_find(0x70, WDS_GET_PROFILE_SETTINGS, v, sizeof(v));
++	CHECK(got > 0 && v[7] == 0x01 && v[8] == 2 && v[10] == 0 && v[11] == 1, "profile 1's settings asked (%d)", got);
++	{
++		static const uint8_t apn[] = { 0x14, 5, 0, '3', 'g', 'n', 'e', 't' };
++
++		wds_reply(packet, 0x70, wds_port->number, WDS_GET_PROFILE_SETTINGS, 0, 0, apn, sizeof(apn), 3);
++	}
++	CHECK(wds_profiles_done && strcmp(wds_profile_apn[0], "3gnet") == 0, "profile 1 APN \"%s\"", wds_profile_apn[0]);
++
 +	/* not registered yet: no Start Network Interface */
 +	tx_clear();
 +	qmi_tick();
 +	CHECK(tx_find(0x70, WDS_START_NETWORK_INTERFACE, NULL, 0) == 0 && !wds_start_asked, "no session before registration");
 +
-+	/* registered: Start Network Interface (IPv4, TLV 0x19), refused once (error 70), then retried */
++	/* registered: first profile 1 by index (TLV 0x31); refused (error 14), then its APN by name with HyperOS's TLVs */
 +	nas_client.state.registered = true;
 +	tx_clear();
 +	qmi_tick();
 +	got = tx_find(0x70, WDS_START_NETWORK_INTERFACE, v, sizeof(v));
 +	CHECK(got > 0 && wds_start_asked, "Start Network Interface asked (%d)", got);
-+	if (got >= 7 + 4) {
++	if (got >= 7 + 8) {
 +		CHECK(v[7] == 0x19 && v[8] == 1 && v[10] == WDS_IP_FAMILY_IPV4, "IP family IPv4 (%u)", v[10]);
++		CHECK(v[11] == 0x31 && v[12] == 1 && v[14] == 1, "profile index 1 (%02x %u)", v[11], v[14]);
 +	}
 +	{
-+		static const uint8_t refuse[] = { 0x10, 2, 0, 70, 0 };
++		static const uint8_t refuse[] = { 0x10, 2, 0, 3, 0 };
 +
-+		wds_reply(packet, 0x70, wds_port->number, WDS_START_NETWORK_INTERFACE, 1, 70, refuse, sizeof(refuse), 1);
++		wds_reply(packet, 0x70, wds_port->number, WDS_START_NETWORK_INTERFACE, 1, 14, refuse, sizeof(refuse), 1);
 +	}
-+	CHECK(!wds_start_asked && !wds_up, "refused: not started");
++	CHECK(!wds_start_asked && !wds_up && wds_start_turn == 1, "refused: not started, next way (%u)", wds_start_turn);
 +	tx_clear();
-+	wds_start_at = 0;                               /* (the 6 s retry delay, elapsed) */
++	wds_start_at = 0;                               /* (the 4 s retry delay, elapsed) */
 +	qmi_tick();
-+	CHECK(tx_find(0x70, WDS_START_NETWORK_INTERFACE, NULL, 0) > 0, "refused session asked again");
++	got = tx_find(0x70, WDS_START_NETWORK_INTERFACE, v, sizeof(v));
++	CHECK(got > 0 && wds_start_asked, "refused session asked again (%d)", got);
++	if (got >= 7 + 4 + 8 + 16) {
++		CHECK(v[7] == 0x19 && v[8] == 1 && v[10] == WDS_IP_FAMILY_IPV4, "IP family IPv4 (%u)", v[10]);
++		CHECK(v[11] == 0x14 && v[12] == 5 && v[13] == 0 && memcmp(v + 14, "3gnet", 5) == 0, "APN 3gnet");
++		CHECK(v[19] == 0x16 && v[20] == 1 && v[22] == 0 && v[23] == 0x35 && v[24] == 1 && v[26] == 1,
++		    "auth none, call type embedded (%02x %02x)", v[19], v[23]);
++		CHECK(v[27] == 0x39 && v[28] == 1 && v[30] == 1 && v[31] == 0x3c && v[32] == 1 && v[34] == 1,
++		    "TLVs 0x39 and 0x3c = 1 (%02x %02x)", v[27], v[31]);
++	}
 +
 +	/* accepted: handle in TLV 1, call end reason in TLV 0x10; Get Current Settings asked at once */
 +	{
@@ -5510,6 +6093,73 @@ index b84cd2b..345c600 100644
 +	}
 +}
 +
++static void
++ipa_qmi_scenario(void)
++{
++	uint8_t packet[512], v[256], m[32];
++	uint32_t at, got;
++
++	shared_memory();
++	gl.openings = 1;
++	CHECK(qmi_prepare(), "qmi_prepare opens the IPA host and client ports too");
++	CHECK(ipa_host_port != NULL && ipa_client_port != NULL, "IPA host and client ports");
++	CHECK(our_servers[2].service == QMI_IPA_SVC && our_servers[2].instance == IPA_QMI_HOST_INSTANCE &&
++	    our_servers[2].port == ipa_host_port->number, "service 0x31 version 1 instance 1 hosted on the host port");
++
++	/* the modem's IPA service (0x31, version 1 instance 2 = 0x201) at node 0 port 0x90: INIT_DRIVER with the layout */
++	tx_clear();
++	new_server_to(packet, 0x31, 0x201, 0, 0x90);
++	CHECK(ipa_modem_node == 0 && ipa_modem_port_number == 0x90, "modem IPA service recorded (%u/%u)", ipa_modem_node,
++	    ipa_modem_port_number);
++	got = tx_find(0x90, IPA_QMI_INIT_DRIVER, v, sizeof(v));
++	CHECK(got > 0, "INIT_DRIVER sent (%d)", got);
++	if (got >= 7 + 7 * 16) {
++		CHECK(v[7] == 0x10 && v[8] == 4 && v[10] == 3, "platform: MSM Android (%u)", v[10]);
++		CHECK(v[14] == 0x11 && v[15] == 8 && v[17] == 0x88 && v[18] == 0x08 && v[21] == 0xc7 && v[22] == 0x0a &&
++		    v[25] == 0x12 && v[28] == 0xa8 && v[29] == 0x06, "headers 0x888..0xac7, IPv4 routes 0x6a8 (%02x %02x %02x)",
++		    v[17], v[21], v[28]);
++		CHECK(v[36] == 0x13 && v[39] == 0xe8 && v[40] == 0x07 && v[61] == 0x16 && v[64] == 0x78 && v[65] == 0x2e &&
++		    v[68] == 0x48 && v[69] == 0x0d, "IPv6 routes 0x7e8, modem region 0x2e78/0xd48");
++		CHECK(v[72] == 0x17 && v[73] == 4 && v[75] == 23, "control endpoint 23 (%u)", v[75]);
++	}
++	CHECK(ipa_transaction == 1 && !ipa_drv_ready, "waiting for the answer");
++
++	/* the modem accepts: the driver is ready, and 0x4e follows */
++	at = qmi_result_begin(m, 2, 1, IPA_QMI_INIT_DRIVER, 0, 0);
++	to_our_port(packet, 0x90, ipa_client_port->number, m, at);
++	CHECK(ipa_drv_ready, "driver ready after the answer");
++	CHECK(tx_find(0x90, 0x4e, NULL, 0) > 0, "Android's 0x4e after it");
++
++	/* the modem registers for the indication (0x20) at port 0x55: answered, and INIT_COMPLETE indication sent */
++	tx_clear();
++	memset(m, 0, sizeof(m));
++	m[1] = 0x11;
++	m[3] = IPA_QMI_INDICATION_REGISTER & 0xff;
++	m[4] = IPA_QMI_INDICATION_REGISTER >> 8;
++	to_our_port(packet, 0x55, ipa_host_port->number, m, 7);
++	CHECK(ipa_ind_wanted && ipa_register_port == 0x55, "indication registered");
++	got = tx_find(0x55, IPA_QMI_INDICATION_REGISTER, v, sizeof(v));
++	CHECK(got > 0 && v[0] == 2 && v[1] == 0x11 && v[7] == 2 && v[10] == 0, "indication register answered (%d)", got);
++	got = tx_find(0x55, IPA_QMI_INIT_COMPLETE, v, sizeof(v));
++	CHECK(got > 0 && v[0] == 4 && v[7] == 2, "INIT_COMPLETE indication sent (flags %u)", got > 0 ? v[0] : 0);
++
++	/* the modem says its driver is up (0x35) */
++	tx_clear();
++	memset(m, 0, sizeof(m));
++	m[1] = 0x12;
++	m[3] = IPA_QMI_DRIVER_INIT_COMPLETE & 0xff;
++	m[4] = IPA_QMI_DRIVER_INIT_COMPLETE >> 8;
++	to_our_port(packet, 0x55, ipa_host_port->number, m, 7);
++	CHECK(ipa_uc_ready && tx_find(0x55, IPA_QMI_DRIVER_INIT_COMPLETE, NULL, 0) > 0, "driver init complete answered");
++
++	qmi_stop();
++	CHECK(ipa_host_port == NULL && ipa_client_port == NULL && our_servers[2].port == 0 && ipa_modem_port_number == 0,
++	    "IPA ports closed and forgotten");
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
  static const struct {
  	const char *name;
  	void (*run)(void);
@@ -5520,6 +6170,7 @@ index b84cd2b..345c600 100644
 +	{ "qmi", qmi_scenario },
 +	{ "tftp", tftp_scenario },
 +	{ "wds", wds_scenario },
++	{ "ipa_qmi", ipa_qmi_scenario },
  };
  
  int
