@@ -939,7 +939,7 @@ index 6da8468..49dc97a 100644
 +	return hakios_ipa_data_setup();
 +}
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..ccd91e6 100644
+index 7688327..933fdfa 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -3791,6 +3791,7 @@ index 7688327..ccd91e6 100644
 +			    count, size);
 +			return;
 +		}
++		bzero(answer, sizeof(answer));
 +		answer[0] = 2;
 +		answer[1] = (uint8_t)txn;
 +		answer[2] = (uint8_t)(txn >> 8);
@@ -3798,12 +3799,11 @@ index 7688327..ccd91e6 100644
 +		answer[4] = (uint8_t)(message >> 8);
 +		answer[7] = 2;                          /* result: success */
 +		answer[8] = 4;
-+		answer[14] = 0;
-+		answer[15] = 0x11;                      /* the ids */
-+		answer[16] = (uint8_t)(1 + 4 * count);
-+		answer[17] = (uint8_t)((1 + 4 * count) >> 8);
-+		answer[18] = (uint8_t)count;
-+		at = 19;
++		answer[14] = 0x11;                      /* the ids: a count, then four bytes each */
++		answer[15] = (uint8_t)(1 + 4 * count);
++		answer[16] = (uint8_t)((1 + 4 * count) >> 8);
++		answer[17] = (uint8_t)count;
++		at = 18;
 +		for (unsigned r = 0; r < count; r++) {
 +			memcpy(answer + at, list + 1 + r * 173 + 168, 4);
 +			at += 4;
@@ -4888,7 +4888,7 @@ index f846003..51f1364 100644
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..3a338f0 100644
+index b84cd2b..7828e68 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -5072,7 +5072,7 @@ index b84cd2b..3a338f0 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +470,1101 @@ glink_qrtr_scenario(void)
+@@ -352,12 +470,1114 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -6142,6 +6142,19 @@ index b84cd2b..3a338f0 100644
 +	CHECK(got > 0 && v[0] == 2 && v[1] == 0x11 && v[7] == 2 && v[10] == 0, "indication register answered (%d)", got);
 +	got = tx_find(0x55, IPA_QMI_INIT_COMPLETE, v, sizeof(v));
 +	CHECK(got > 0 && v[0] == 4 && v[7] == 2, "INIT_COMPLETE indication sent (flags %u)", got > 0 ? v[0] : 0);
++
++	/* the modem's filter rules (0x23, count 0): answered with success and the ids TLV 0x11 (count 0) */
++	tx_clear();
++	memset(m, 0, sizeof(m));
++	m[1] = 0x13;
++	m[3] = IPA_QMI_INSTALL_FILTER_RULE & 0xff;
++	m[4] = IPA_QMI_INSTALL_FILTER_RULE >> 8;
++	m[5] = 4; m[6] = 0;
++	m[7] = 0x15; m[8] = 1; m[9] = 0; m[10] = 0;      /* zero rules */
++	to_our_port(packet, 0x55, ipa_host_port->number, m, 11);
++	got = tx_find(0x55, IPA_QMI_INSTALL_FILTER_RULE, v, sizeof(v));
++	CHECK(got >= 18 && v[0] == 2 && v[1] == 0x13 && v[7] == 2 && v[10] == 0 && v[14] == 0x11 && v[15] == 1 &&
++	    v[16] == 0 && v[17] == 0, "filter rule install answered with ids (count %u, len %d)", got > 0 ? v[17] : 99, got);
 +
 +	/* the modem says its driver is up (0x35) */
 +	tx_clear();
