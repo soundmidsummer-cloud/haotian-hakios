@@ -1,5 +1,5 @@
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..37d5900 100644
+index 7688327..9a002eb 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -1967,7 +1967,7 @@ index 7688327..37d5900 100644
 +			reject = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
 +		}
 +		if (reject != ~0u) {
-+			say("QMI NAS: SIM reject %u (0 available, 1 not available, 2 CS invalid, 3 CS and PS invalid, 4 PS invalid)\n",
++			say("QMI NAS: SIM reject info %u (0 unavailable, 1 available, 2 CS invalid, 3 PS invalid, 4 CS and PS invalid)\n",
 +			    reject);
 +		}
 +	}
