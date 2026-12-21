@@ -103,7 +103,7 @@ sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
     '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
     '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')$PY_TAIL"
 
-# 3. hw.c: Peach v2 (driven as QCC2072) uses external PMIC 32 kHz sleep clock & AUX_UC feature bit only
+# 3. hw.c: Peach v2 (driven as QCC2072) uses external PMIC 32 kHz sleep clock, 128B PCIe MPS iova_mask (as wcn7850) & AUX_UC feature bit only
 edit ath12k-src/wifi7/hw.c "$PY_HEAD
 sub('\t\t.rfkill_pin = 48,', '\t\t.rfkill_pin = 0,')
 i = s.index('.name = \"qcc2072 hw1.0\"')
@@ -112,7 +112,21 @@ s = s[:j] + '.internal_sleep_clock = false,\t/* peach: haotian runs PMK8550 32 k
 old = ('.qmi_cnss_feature_bitmap = BIT(CNSS_QDSS_CFG_MISS_V01) |\n\t\t\t\t\t   BIT(CNSS_PCIE_PERST_NO_PULL_V01) |\n'
        '\t\t\t\t\t   BIT(CNSS_AUX_UC_SUPPORT_V01),')
 j = s.index(old, i)
-s = s[:j] + '.qmi_cnss_feature_bitmap = BIT(CNSS_AUX_UC_SUPPORT_V01),\t/* as cnss2 for peach */' + s[j + len(old):]$PY_TAIL"
+s = s[:j] + '.qmi_cnss_feature_bitmap = BIT(CNSS_AUX_UC_SUPPORT_V01),\t/* as cnss2 for peach */' + s[j + len(old):]
+j = s.index('.iova_mask = 0,', i)
+s = s[:j] + '.iova_mask = ATH12K_PCIE_MAX_PAYLOAD_SIZE - 1,\t/* 128B PCIe MPS TX alignment (as wcn7850) */' + s[j + len('.iova_mask = 0,'):]$PY_TAIL"
+
+# 3b. dp_peer.c & dp.c: peer_id==0 lookup fix and bank_profiles NULL guards on firmware restart
+edit ath12k-src/dp_peer.c "$PY_HEAD
+sub('\tif (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)\n',
+    '\tif (peer_id >= ATH12K_DP_PEER_ID_INVALID)\n')$PY_TAIL"
+edit ath12k-src/dp.c "$PY_HEAD
+sub('\tspin_lock_bh(&dp->tx_bank_lock);\n\t/* TODO: implement using idr kernel framework*/\n',
+    '\tspin_lock_bh(&dp->tx_bank_lock);\n\tif (!dp->bank_profiles) {\n\t\tspin_unlock_bh(&dp->tx_bank_lock);\n\t\treturn DP_INVALID_BANK_ID;\n\t}\n\t/* TODO: implement using idr kernel framework*/\n')
+sub('\tspin_lock_bh(&dp->tx_bank_lock);\n\tdp->bank_profiles[bank_id].num_users--;\n\tspin_unlock_bh(&dp->tx_bank_lock);\n',
+    '\tif (!dp)\n\t\treturn;\n\tspin_lock_bh(&dp->tx_bank_lock);\n\tif (dp->bank_profiles && bank_id < dp->num_bank_profiles && dp->bank_profiles[bank_id].num_users)\n\t\tdp->bank_profiles[bank_id].num_users--;\n\tspin_unlock_bh(&dp->tx_bank_lock);\n')
+sub('\tkfree(dp->bank_profiles);\n\tdp->bank_profiles = NULL;\n',
+    '\tif (!dp->bank_profiles)\n\t\treturn;\n\tspin_lock_bh(&dp->tx_bank_lock);\n\tkfree(dp->bank_profiles);\n\tdp->bank_profiles = NULL;\n\tdp->num_bank_profiles = 0;\n\tspin_unlock_bh(&dp->tx_bank_lock);\n')$PY_TAIL"
 
 # 4. qmi.c / qmi.h: MLO cap always sent, AUX non-fatal, QDSS, OL CPR, CBC, configurable feature/nm_modem/nocbc
 edit ath12k-src/qmi.c "$PY_HEAD
@@ -264,6 +278,12 @@ sub('static void wmi_stuck(void) {\n',
     'void haotian_wifi_diag(void);\n'
     'void nw_pci_restore_window(struct ath12k_base *ab);\n'
     'void nw_wifi_restarted(void) { g_wmi_stuck = 0; }\n'
+    'int nw_wifi_tx_inflight(void) {\n'
+    '  if (!g_hw) return 0;\n'
+    '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);\n'
+    '  u32 enq = dp->device_stats.tx_enqueued[0], cmp = dp->device_stats.tx_completed[0];\n'
+    '  return enq > cmp ? (int)(enq - cmp) : 0;\n'
+    '}\n'
     'void nw_wifi_diag_quiet(void) {\n'
     '  if (!g_hw) return;\n'
     '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n'
@@ -278,6 +298,12 @@ sub('static void wmi_stuck(void) {\n',
     '         ath12k_pci_priv(ab)->mhi_ctrl->ee, ath12k_pci_priv(ab)->mhi_ctrl->dev_state);\n'
     '  pci_state();\n'
     '  haotian_wifi_diag();\n'
+    '}\n'
+    'void nw_wifi_diag_quiet_rddm(void) {\n'
+    '  extern int haotian_wifi_quiet_rddm(void);\n'
+    '  if (!g_hw || !haotian_wifi_quiet_rddm()) return;\n'
+    '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n'
+    '  lx_log(3, \"quiet: forcing RDDM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n'
     '}\n'
     'static void wmi_stuck(void) {\n')
 sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
@@ -304,12 +330,30 @@ sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"
     '  INIT_WORK(&g_restart_work, restart_run); lx_queue_work(&g_restart_work); }')$PY_TAIL"
 
 edit src/nw_sta.c "$PY_HEAD
+sub('  g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;\n',
+    '  g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;\n'
+    '  if (C.state >= NW_STA_AUTH && !memcmp(b.bssid, C.ap.bssid, 6) && b.signal < 0) C.ap.signal = b.signal;\n')
+sub('  struct sk_buff *skb = alloc_skb(64 + body + 32, 0); if (!skb) return 0;\n  skb_reserve(skb, 32); return skb; }\n',
+    '  struct sk_buff *skb = alloc_skb(128 + body + 128, 0); if (!skb) return 0;\n  skb_reserve(skb, 128); return skb; }\n')
 sub('  lx_log(6, \"wifi: scan starts on %d channels\", k);\n',
     '  if (nw_wifi_stats.scans == 0) lx_delay_ms(500);\n'
     '  lx_log(6, \"wifi: scan starts on %d channels\", k);\n')
 sub('  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }',
     '  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n'
-    '  if (C.hb_quiet == 2) { extern void nw_wifi_diag_quiet(void); nw_wifi_diag_quiet(); } }')
+    '  if (C.hb_quiet == 2) { extern void nw_wifi_diag_quiet(void); nw_wifi_diag_quiet(); }\n'
+    '  if (C.hb_quiet == 4) { extern void nw_wifi_diag_quiet_rddm(void); nw_wifi_diag_quiet_rddm(); } }')
+sub('static void send_queued(void) {\n  for (;;) {\n    lock(); struct txq_item *it = g_txq_head; if (it) { g_txq_head = it->next; if (!g_txq_head) g_txq_tail = 0; g_txq_n--; } unlock();\n    if (!it) return;\n    if (C.state == NW_STA_UP && it->len >= 14) tx_eth(it->data, it->len);\n    lx_free(it); } }\nint nw_sta_tx_pending(void) { return g_txq_n != 0; }\nint nw_wifi_tx(const uint8_t *eth, size_t len) {\n  if (len < 14 || len > 2000) return -1; if (g_txq_n >= 128) return -2;',
+    'extern int nw_wifi_tx_inflight(void);\n'
+    'static void send_queued(void) {\n'
+    '  for (int sent = 0; sent < 4; sent++) {\n'
+    '    if (nw_wifi_tx_inflight() >= 8) return;\n'
+    '    lock(); struct txq_item *it = g_txq_head; if (it) { g_txq_head = it->next; if (!g_txq_head) g_txq_tail = 0; g_txq_n--; } unlock();\n'
+    '    if (!it) return;\n'
+    '    if (C.state == NW_STA_UP && it->len >= 14) tx_eth(it->data, it->len);\n'
+    '    lx_free(it); } }\n'
+    'int nw_sta_tx_pending(void) { return g_txq_n != 0 && nw_wifi_tx_inflight() < 8; }\n'
+    'int nw_wifi_tx(const uint8_t *eth, size_t len) {\n'
+    '  if (len < 14 || len > 2000) return -1; if (g_txq_n >= 256) return -2;')
 s += ('\nvoid nw_wifi_restarted(void);\n'
       'void nw_sta_restart(struct ieee80211_hw *hw) {\n'
       '  int r, was = C.state;\n'
@@ -409,7 +453,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do
