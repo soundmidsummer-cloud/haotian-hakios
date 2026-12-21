@@ -273,7 +273,7 @@ sub('\tath12k_pci_ce_irqs_enable(ab);\n\tath12k_ce_rx_post_buf(ab);\n',
     '\t\t    mhi_device_get_sync(ab_pci->mhi_ctrl->mhi_dev) == 0)\n'
     '\t\t\tg_haotian_wake_held = true;\n'
     '\t\tath12k_pci_force_wake(ab);\n'
-    '\t\tath12k_info(ab, \"haotian: MHI wake_lock=%d PCIE_SOC_WAKE=1\\n\", g_haotian_wake_held);\n'
+    '\t\tath12k_info(ab, \"haotian: MHI wake_lock=%d PCIE_SOC_WAKE=1\\\\n\", g_haotian_wake_held);\n'
     '\t  } }\n'
     '\tath12k_pci_ce_irqs_enable(ab);\n\tath12k_ce_rx_post_buf(ab);\n')$PY_TAIL"
 edit ath12k-src/wifi7/pci.c "$PY_HEAD
