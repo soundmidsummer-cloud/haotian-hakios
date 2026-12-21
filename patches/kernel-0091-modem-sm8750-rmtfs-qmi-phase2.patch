@@ -1,3 +1,16 @@
+diff --git a/drivers/board/cell.c b/drivers/board/cell.c
+index a14ead6..5f0272c 100644
+--- a/drivers/board/cell.c
++++ b/drivers/board/cell.c
+@@ -26,6 +26,8 @@
+ #include <sys/systm.h>
+ #include <sys/board/net.h>
+ #include <sys/board/ipa.h>
++#include "log.h"
++#define printf(...) hakios_say(__VA_ARGS__)     /* the loader's log, where adb shell log can read it while the phone runs */
+ 
+ #define CELL_UNIT               1
+ #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
 diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
 index 6da8468..0f8f0cb 100644
 --- a/drivers/board/ipa.c
@@ -4765,6 +4778,19 @@ index 623a829..75218ba 100644
  	if (data[0] == 2 && (!result_seen || !success)) return 0;
  	if (signal && level >= -150 && level <= -30) {
  		next.has_signal = true;
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index f3b383e..9cd4d3f 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -33,6 +33,8 @@
+ #include <sys/board/net.h>
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
++#include "log.h"
++#define printf(...) hakios_say(__VA_ARGS__)     /* the loader's log, where adb shell log can read it while the phone runs */
+ 
+ extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
+ 
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
 index 73af7c7..9908a16 100644
 --- a/drivers/board/ufs.c
