@@ -225,6 +225,20 @@ if [ -f "$MP" ]; then
 	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'modem_sm8750.c' 'kernel-0090 carries modem_sm8750.c'
 	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'hakios_modem_sm8750_init();' 'kernel-0090 wires drivers.c'
 	has "$ROOT/patches/kernel-0090-modem-sm8750-mpss-bringup.patch" 'bsd/dev/board/modem_sm8750.c' 'kernel-0090 adds the driver to the build list'
+	has "$MP" 'RMTFS_SERVICE           14u' 'modem_sm8750 offers RMTFS service 14'
+	has "$MP" 'RMTFS_BUFFER_PA         0x9d400000ULL' 'modem_sm8750 puts the RMTFS buffer in reserved cdsp_region (0x9d400000)'
+	has "$MP" 'RMTFS_BUFFER_SIZE       0x400000u' 'modem_sm8750 RMTFS buffer is 4 MiB'
+	has "$MP" 'QMI_SVC_UIM                     0x0bu' 'modem_sm8750 speaks QMI UIM (0x0b)'
+	has "$MP" 'hakios_nas_client_open(&nas_client, &modem_qrtr_ops' 'modem_sm8750 opens the transport-independent NAS client'
+	has "$MP" 'hakios_cellular_publish(nas_client.connected' 'modem_sm8750 publishes cellular state to the sysctls'
+	has "$MP" 'hakios_cellular_publish_sim' 'modem_sm8750 publishes SIM state'
+	has "$MP" 'modem_sm8750_normtfs' 'modem_sm8750 RMTFS can be turned off with modem_sm8750_normtfs=1'
+	has "$K/drivers/board/ufs.c" 'ufs_lun5_read_partition' 'ufs.c reads modemst1/2/fsg/fsc from UFS LUN 5'
+	has "$K/drivers/board/ufs.c" 'lun != 5u' 'ufs.c read-only executor admits LUN 5 (no write op)'
+	has "$K/include/board/nas.h" 'hakios_cellular_publish' 'nas.h declares the cellular publish hooks'
+	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'RMTFS_SERVICE' 'kernel-0091 carries phase 2 (RMTFS/QMI)'
+	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'ufs_lun5_read_partition' 'kernel-0091 carries LUN 5 modemst read'
+	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'hakios_cellular_publish' 'kernel-0091 publishes cellular state'
 	if LC_ALL=C grep -q -F 'modem_sm8750=' "$ROOT/scripts/pack-darwin26-boot.sh"; then
 		fail "pack-darwin26-boot.sh enables modem_sm8750 by default"
 	else
@@ -441,7 +455,8 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            'TLB range sync timed out' \
            'BV hw_fault=' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
-           'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up'; do
+           'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up' \
+           'rmtfs: service 14' 'QMI DMS: THE MODEM IS ONLINE' 'QMI UIM: SIM STATE' 'rmtfs: service %u'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done
 if [ -f "$DIR/darwin26-arm64e/init" ]; then

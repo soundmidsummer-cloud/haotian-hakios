@@ -1,0 +1,2285 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 7688327..657676f 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -17,10 +17,15 @@
+  *              modem_dtb.mdt + .b00..b02, modem.mdt + .b00..b40; nothing enters the XNUP payload
+  *   GLINK      channel "IPCRTR" (QRTR); AP is node 1, the modem announces its own node in HELLO
+  *
+- * Boot-arg: modem_sm8750=1 (default 0: off). modem_sm8750_step=N stops after step N (1..9);
++ * Phase 2: RMTFS (the modem's file systems: modemst1/modemst2/fsc/fsg read-only from UFS LUN 5
++ * into memory; a 4 MiB buffer in the reserved cdsp region shared through HYP_ASSIGN) and the QMI
++ * clients DMS (online), NAS (registration and signal, board/nas.c) and UIM (card status; slot
++ * switch / provisioning when the modem reports them). Nothing writes storage.
++ *
++ * Boot-arg: modem_sm8750=1 (default 0: off). modem_sm8750_step=N stops after step N (1..10);
+  * modem_sm8750_listen=S waits S seconds for QRTR hello/services (default 4); modem_sm8750_nodsm=1
+  * skips the two DSM HYP_ASSIGN calls (to tell whether TrustZone needs them).
+- * Nothing here writes storage, touches the SIM, opens a data session or calls QMI on its own.
++ * modem_sm8750_normtfs=1 leaves RMTFS unoffered.
+  */
+ #include <kern/clock.h>
+ #include <kern/kalloc.h>
+@@ -30,7 +35,11 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
++#include <sys/errno.h>
+ #include <sys/systm.h>
++#include <sys/board/input.h>
++#include <sys/board/nas.h>
++#include <sys/board/qrtr.h>
+ #include <vm/memory_types.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
+@@ -490,6 +499,8 @@ scm_call(const char *what, uint64_t function, uint64_t arguments, uint64_t a0, u
+ 		}
+ 	}
+ #else
++	rc = 0;                 /* the host test build: every SMC succeeds */
++	res1 = 0;
+ #endif
+ 	if (answer != NULL) {
+ 		*answer = res1;
+@@ -1406,8 +1417,8 @@ glink_process_rx(void)
+ 	for (;;) {
+ 		uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_HEAD);
+ 		uint32_t tail = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
+-		uint32_t waiting, whole, param1, param2;
+-		uint16_t cmd;
++		uint32_t waiting, whole, param2;
++		uint16_t cmd, param1;
+ 
+ 		if (head >= gl.theirs_size || tail >= gl.theirs_size || head == tail) {
+ 			return;
+@@ -1636,6 +1647,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
+ #define QRTR_US                 1u
+ #define QRTR_CONTROL            0xfffffffeu
+ #define QRTR_MAX_PACKET         2048u
++#define QRTR_FIRST_PORT         0x4000u
+ 
+ enum {
+ 	QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6,
+@@ -1663,6 +1675,28 @@ static struct {
+ } tx_queue[8];
+ static uint32_t tx_count;
+ 
++/* our own services, told to the modem on its hello and in answer to its lookups */
++#define QRTR_MAX_OUR_SERVERS    4u
++static struct {
++	uint32_t service, instance, port;
++} our_servers[QRTR_MAX_OUR_SERVERS];
++
++/* our own ports: one per QMI client (DMS, NAS, UIM) and one per service we answer (RMTFS) */
++#define QRTR_MAX_PORTS          12u
++#define QRTR_MAX_LOOKUPS        4u
++struct qrtr_local_port {
++	uint32_t number;
++	hakios_qrtr_receive_t receive;
++	hakios_qrtr_server_t server;
++	void *context;
++	struct {
++		uint32_t service, instance;
++		bool asked, fresh;
++	} lookups[QRTR_MAX_LOOKUPS];
++};
++static struct qrtr_local_port qrtr_ports[QRTR_MAX_PORTS];
++static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
++
+ /* Queue one QRTR datagram of any type for the GLINK sender (keeps order, never re-enters send). */
+ static bool
+ qrtr_queue(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
+@@ -1706,14 +1740,82 @@ qrtr_flush_tx(void)
+ 	}
+ }
+ 
++/* A "new server" of one of ours to a node's control port; `end`: the empty one that ends a lookup's answer. */
+ static void
+-qrtr_announce_end(uint32_t node)
++qrtr_announce(uint32_t node, unsigned server, bool end)
+ {
+-	struct qrtr_control end;
++	struct qrtr_control packet;
+ 
+-	bzero(&end, sizeof(end));
+-	end.command = QRTR_NEW_SERVER;
+-	(void)qrtr_queue(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &end, sizeof(end));
++	bzero(&packet, sizeof(packet));
++	packet.command = QRTR_NEW_SERVER;
++	if (!end && server < QRTR_MAX_OUR_SERVERS && our_servers[server].port != 0) {
++		packet.words[0] = our_servers[server].service;
++		packet.words[1] = our_servers[server].instance;
++		packet.words[2] = QRTR_US;
++		packet.words[3] = our_servers[server].port;
++	}
++	(void)qrtr_queue(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &packet, sizeof(packet));
++}
++
++static void
++qrtr_announce_all(uint32_t node)
++{
++	for (unsigned i = 0; i < QRTR_MAX_OUR_SERVERS; i++) {
++		if (our_servers[i].port != 0) {
++			qrtr_announce(node, i, false);
++		}
++	}
++}
++
++/* Tell the ports that look this service up: a server has arrived or has gone. */
++static void
++qrtr_port_tell(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, bool arrived)
++{
++	for (unsigned p = 0; p < QRTR_MAX_PORTS; p++) {
++		struct qrtr_local_port *lp = &qrtr_ports[p];
++
++		if (lp->number == 0 || lp->server == NULL) {
++			continue;
++		}
++		for (unsigned l = 0; l < QRTR_MAX_LOOKUPS; l++) {
++			if (!lp->lookups[l].asked || lp->lookups[l].service != service) {
++				continue;
++			}
++			if (lp->lookups[l].instance != 0 && lp->lookups[l].instance != instance) {
++				continue;
++			}
++			lp->server(lp->context, arrived, service, instance & 0xffu, instance >> 8, node, port);
++		}
++	}
++}
++
++/* The services that were there before a lookup asked are told to it now (once). */
++static void
++qrtr_fresh(void)
++{
++	for (unsigned p = 0; p < QRTR_MAX_PORTS; p++) {
++		struct qrtr_local_port *lp = &qrtr_ports[p];
++
++		if (lp->number == 0 || lp->server == NULL) {
++			continue;
++		}
++		for (unsigned l = 0; l < QRTR_MAX_LOOKUPS; l++) {
++			if (!lp->lookups[l].asked || !lp->lookups[l].fresh) {
++				continue;
++			}
++			lp->lookups[l].fresh = false;
++			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++				if (!qrtr_services[i].there || qrtr_services[i].service != lp->lookups[l].service) {
++					continue;
++				}
++				if (lp->lookups[l].instance != 0 && qrtr_services[i].instance != lp->lookups[l].instance) {
++					continue;
++				}
++				lp->server(lp->context, true, qrtr_services[i].service, qrtr_services[i].instance & 0xffu,
++				    qrtr_services[i].instance >> 8, qrtr_services[i].node, qrtr_services[i].port);
++			}
++		}
++	}
+ }
+ 
+ static void
+@@ -1735,6 +1837,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 		bzero(&hello, sizeof(hello));
+ 		hello.command = QRTR_HELLO;
+ 		(void)qrtr_queue(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
++		qrtr_announce_all(header->from_node);
+ 		break;
+ 	}
+ 	case QRTR_NEW_SERVER: {
+@@ -1746,7 +1849,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 				break;
+ 			}
+ 			if (!qrtr_services[i].there && found < 0) {
+-				found = (int)i;
++				found = i;
+ 			}
+ 		}
+ 		if (found >= 0) {
+@@ -1758,6 +1861,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 		}
+ 		say("QRTR: service %u (%#x), version %u instance %u, at node %u port %u\n", control->words[0], control->words[0],
+ 		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
++		qrtr_port_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
+ 		break;
+ 	}
+ 	case QRTR_DEL_SERVER:
+@@ -1770,17 +1874,28 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 				say("QRTR: service %u at node %u port %u has gone\n", qrtr_services[i].service, qrtr_services[i].node,
+ 				    qrtr_services[i].port);
+ 				qrtr_services[i].there = false;
++				qrtr_port_tell(qrtr_services[i].service, qrtr_services[i].instance, qrtr_services[i].node,
++				    qrtr_services[i].port, false);
+ 			}
+ 		}
+ 		break;
+-	case QRTR_NEW_LOOKUP:
+-		qrtr_lookups++;
+-		if (qrtr_lookups <= 16) {
++	case QRTR_NEW_LOOKUP: {
++		unsigned matches = 0;
++
++		for (unsigned i = 0; i < QRTR_MAX_OUR_SERVERS; i++) {
++			if (our_servers[i].port != 0 && (control->words[0] == 0 || our_servers[i].service == control->words[0]) &&
++			    (control->words[1] == 0 || our_servers[i].instance == control->words[1])) {
++				qrtr_announce(header->from_node, i, false);
++				matches++;
++			}
++		}
++		qrtr_announce(header->from_node, 0, true);
++		if (qrtr_lookups++ < 16) {
+ 			say("QRTR: the modem looks for service %u (%#x) instance %u: %u of ours\n", control->words[0],
+-			    control->words[0], control->words[1], 0u);
++			    control->words[0], control->words[1], matches);
+ 		}
+-		qrtr_announce_end(header->from_node);
+ 		break;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -1838,13 +1953,1033 @@ qrtr_input(const uint8_t *data, uint32_t length)
+ 		qrtr_control_handle(&header, &control);
+ 		return;
+ 	}
++	if (header.to_port >= QRTR_FIRST_PORT) {
++		for (unsigned p = 0; p < QRTR_MAX_PORTS; p++) {
++			if (qrtr_ports[p].number == header.to_port && qrtr_ports[p].receive != NULL) {
++				qrtr_ports[p].receive(qrtr_ports[p].context, header.from_node, header.from_port, data + at,
++				    header.size);
++				return;
++			}
++		}
++	}
+ 	if (qrtr_in <= 40) {
+-		say("QRTR: datagram type %u from node %u port %u to port %u (%u bytes)%s\n", header.type, header.from_node,
+-		    header.from_port, header.to_port, header.size,
+-		    header.type == QRTR_DATA ? ": a client's data; no client port here yet" : "");
++		say("QRTR: datagram type %u from node %u port %u to port %u (%u bytes): nobody here listens there\n", header.type,
++		    header.from_node, header.from_port, header.to_port, header.size);
++	}
++}
++
++/* ---- our ports and the transport the QMI helpers take (sys/board/qrtr.h) -------------------------- */
++
++static struct qrtr_local_port *
++port_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
++{
++	for (unsigned p = 0; p < QRTR_MAX_PORTS; p++) {
++		if (qrtr_ports[p].number == 0) {
++			bzero(&qrtr_ports[p], sizeof(qrtr_ports[p]));
++			qrtr_ports[p].number = qrtr_next_port++;
++			qrtr_ports[p].receive = receive;
++			qrtr_ports[p].server = server;
++			qrtr_ports[p].context = context;
++			return &qrtr_ports[p];
++		}
++	}
++	return NULL;
++}
++
++static int
++port_send(struct qrtr_local_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
++{
++	if (port == NULL || port->number == 0 || length == 0 || length > QRTR_MAX_PACKET - sizeof(struct qrtr_header)) {
++		return EINVAL;
++	}
++	return qrtr_queue(QRTR_DATA, port->number, node, to_port, data, (uint32_t)length) ? 0 : ENOBUFS;
++}
++
++static int
++port_lookup(struct qrtr_local_port *port, uint32_t service, uint32_t version, uint32_t instance)
++{
++	if (port == NULL || port->number == 0) {
++		return EINVAL;
++	}
++	for (unsigned l = 0; l < QRTR_MAX_LOOKUPS; l++) {
++		if (!port->lookups[l].asked) {
++			port->lookups[l].service = service;
++			port->lookups[l].instance = instance != 0 ? (version & 0xffu) | (instance << 8) : 0;
++			port->lookups[l].asked = true;
++			port->lookups[l].fresh = true;
++			return 0;
++		}
++	}
++	return ENOSPC;
++}
++
++static void
++port_close(struct qrtr_local_port *port)
++{
++	if (port != NULL) {
++		port->number = 0;
++		port->receive = NULL;
++		port->server = NULL;
++		port->context = NULL;
+ 	}
+ }
+ 
++static struct hakios_qrtr_port *
++modem_qrtr_open(hakios_qrtr_receive_t receive, hakios_qrtr_server_t server, void *context)
++{
++	return (struct hakios_qrtr_port *)port_open(receive, server, context);
++}
++
++static int
++modem_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
++{
++	return port_send((struct qrtr_local_port *)port, node, to_port, data, length);
++}
++
++static int
++modem_qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
++{
++	return port_lookup((struct qrtr_local_port *)port, service, version, instance);
++}
++
++static void
++modem_qrtr_close(struct hakios_qrtr_port *port)
++{
++	port_close((struct qrtr_local_port *)port);
++}
++
++static const struct hakios_qrtr_ops modem_qrtr_ops = {
++	.open = modem_qrtr_open, .send = modem_qrtr_send, .lookup = modem_qrtr_lookup, .close = modem_qrtr_close,
++};
++
++/* ---- RMTFS: the modem's file systems, a service of ours on QRTR (14) ------------------------------ */
++
++/*
++ * The modem keeps its own files on modemst1, modemst2, fsc and fsg, which it cannot reach itself: the
++ * application processor reads and writes them for it through QMI service 14, RMTFS (Linux:
++ * github.com/linux-msm/rmtfs, which this follows). It opens a path (/boot/modem_fs1 and so on), asks
++ * for a buffer of memory both can reach, and then reads and writes 512-byte sectors through it.
++ *
++ * Here the four partitions are read whole into memory of ours when the steps begin (hakios_ufs_read_partition,
++ * board/ufs.c: the GPT of UFS LUN 5); the modem is served out of that, and what it writes goes into
++ * that memory and no further -- the storage is never written. The buffer is 4 MiB of haotian's
++ * reserved cdsp_region@9d200000 (the compute DSP is not started here; the low-4G metadata window takes
++ * the first 1 MiB), shared with the modem's VMID through TrustZone's HYP_ASSIGN.
++ */
++#define RMTFS_SERVICE           14u
++#define RMTFS_VERSION           1u
++#define RMTFS_INSTANCE          0u
++#define RMTFS_SECTOR            512u
++#define RMTFS_BUFFER_SIZE       0x400000u
++#define RMTFS_BUFFER_PA         0x9d400000ULL
++#define RMTFS_OPEN              1u
++#define RMTFS_CLOSE             2u
++#define RMTFS_RW_IOVEC          3u
++#define RMTFS_ALLOC_BUFF        4u
++#define RMTFS_GET_DEV_ERROR     5u
++#define RMTFS_QMI_REQUEST       0u
++#define RMTFS_QMI_RESPONSE      2u
++#define RMTFS_QMI_FAILURE       1u
++#define RMTFS_QMI_ERR_INTERNAL  1u
++#define RMTFS_QMI_ERR_MALFORMED 2u
++
++static struct {
++	const char *path, *partition;
++	uint8_t *data;
++	uint64_t size;
++	bool open;
++} rmtfs_files[4] = {
++	{ "/boot/modem_fs1", "modemst1" }, { "/boot/modem_fs2", "modemst2" }, { "/boot/modem_fsc", "fsc" },
++	{ "/boot/modem_fsg", "fsg" },
++};
++static struct qrtr_local_port *rmtfs_port;
++static volatile uint8_t *rmtfs_window;
++static uint64_t rmtfs_buffer_pa;
++static bool rmtfs_shared;
++static uint32_t rmtfs_requests, rmtfs_reads, rmtfs_writes, rmtfs_sectors_read, rmtfs_sectors_written, rmtfs_refused;
++
++static unsigned
++rmtfs_load(void)
++{
++	unsigned loaded = 0;
++
++	for (unsigned f = 0; f < 4; f++) {
++		uint64_t size = 0;
++		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
++
++		if (error != 0 || size == 0 || size > (64u << 20)) {
++			say("rmtfs: the partition %s: not read (%d, %llu bytes)\n", rmtfs_files[f].partition, error,
++			    (unsigned long long)size);
++			continue;
++		}
++		if (rmtfs_files[f].data == NULL || rmtfs_files[f].size != size) {
++			if (rmtfs_files[f].data != NULL) {
++				kfree_data(rmtfs_files[f].data, rmtfs_files[f].size);
++			}
++			rmtfs_files[f].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
++			rmtfs_files[f].size = rmtfs_files[f].data == NULL ? 0 : size;
++		}
++		if (rmtfs_files[f].data == NULL) {
++			say("rmtfs: no memory for %s (%llu bytes)\n", rmtfs_files[f].partition, (unsigned long long)size);
++			continue;
++		}
++		error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, rmtfs_files[f].data, rmtfs_files[f].size, NULL);
++		if (error != 0) {
++			say("rmtfs: the partition %s: read error %d\n", rmtfs_files[f].partition, error);
++			continue;
++		}
++		say("rmtfs: the partition %s (%s): %llu bytes read into memory of ours\n", rmtfs_files[f].partition,
++		    rmtfs_files[f].path, (unsigned long long)size);
++		loaded++;
++	}
++	return loaded;
++}
++
++static bool
++rmtfs_buffer_make(void)
++{
++	if (rmtfs_window != NULL) {
++		return true;
++	}
++	rmtfs_buffer_pa = RMTFS_BUFFER_PA;
++	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));
++	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
++	if (rmtfs_window == NULL) {
++		say("rmtfs: the buffer at %#llx cannot be mapped\n", (unsigned long long)rmtfs_buffer_pa);
++		return false;
++	}
++	for (uint32_t i = 0; i < RMTFS_BUFFER_SIZE; i += 8) {
++		*(volatile uint64_t *)(rmtfs_window + i) = 0;
++	}
++	hakios_barrier();
++	say("rmtfs: the modem's buffer: %u bytes at %#llx (reserved cdsp region, not started here)\n", RMTFS_BUFFER_SIZE,
++	    (unsigned long long)rmtfs_buffer_pa);
++	return true;
++}
++
++/* TrustZone asked to let the modem into the buffer (both HLOS and MSS read/write), or to take it back. */
++static bool
++rmtfs_share(bool in)
++{
++	uint64_t answer = ~0ULL;
++	int32_t rc;
++
++	if (rmtfs_window == NULL || rmtfs_shared == in) {
++		return rmtfs_window != NULL;
++	}
++	if (in) {
++		if (!tz_assign_mem(rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VMID_MSS_MSA, true)) {
++			return false;
++		}
++		rmtfs_shared = true;
++		say("rmtfs: the modem may use the buffer at %#llx\n", (unsigned long long)rmtfs_buffer_pa);
++		return true;
++	}
++	if (!low4g_ensure()) {
++		return false;
++	}
++	tz_assign_va = low4g_va + LOW4G_ASSIGN;
++	tz_assign_pa = LOW4G_WIN_PA + LOW4G_ASSIGN;
++	bzero((void *)tz_assign_va, TZ_ASSIGN_PAGE_SIZE);
++	{
++		uint64_t size = RMTFS_BUFFER_SIZE;
++		uint32_t *sources = (uint32_t *)(tz_assign_va + 64);
++		struct tz_dest *dst = (struct tz_dest *)(tz_assign_va + 128);
++		uint64_t *more = (uint64_t *)(tz_assign_va + 240);
++
++		memcpy((void *)(tz_assign_va + 0), &rmtfs_buffer_pa, 8);
++		memcpy((void *)(tz_assign_va + 8), &size, 8);
++		sources[0] = VMID_HLOS;
++		sources[1] = VMID_MSS_MSA;
++		dst[0].vmid = VMID_HLOS;
++		dst[0].perm = VM_PERM_RW;
++		more[0] = 8ULL;                                 /* two sources */
++		more[1] = tz_assign_pa + 128;
++		more[2] = sizeof(struct tz_dest);
++		more[3] = 0;
++		more[4] = 0;
++		more[5] = 0;
++		more[6] = 0;
++	}
++	hakios_cache_flush((uintptr_t)tz_assign_va, (uintptr_t)tz_assign_va + TZ_ASSIGN_PAGE_SIZE);
++	hakios_barrier();
++	rc = scm_call("to take the RMTFS buffer back from the modem", SCM_MP_ASSIGN, SCM_ASSIGN_ARGINFO, tz_assign_pa, 16,
++	    tz_assign_pa + 64, tz_assign_pa + 240, &answer);
++	if (rc != 0 || answer != 0) {
++		say("rmtfs: HYP_ASSIGN take-back failed: rc %d answer %#llx\n", rc, (unsigned long long)answer);
++		return false;
++	}
++	rmtfs_shared = false;
++	return true;
++}
++
++static const uint8_t *
++qmi_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
++{
++	for (size_t at = 7; at + 3 <= length;) {
++		uint16_t n = (uint16_t)(m[at + 1] | m[at + 2] << 8);
++
++		if (at + 3 + n > length) {
++			return NULL;
++		}
++		if (m[at] == type) {
++			*size = n;
++			return m + at + 3;
++		}
++		at += 3 + n;
++	}
++	return NULL;
++}
++
++static uint32_t
++le32_at(const uint8_t *p)
++{
++	return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24);
++}
++
++/* One request of the modem's for its files, answered. From the link's thread (qrtr_input). */
++static void
++rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *value;
++	uint8_t answer[64], *tlv;
++	uint16_t message, size = 0, result = 0, error = 0, extra = 0;
++	unsigned file = 4;
++
++	if (length < 7 || m[0] != RMTFS_QMI_REQUEST) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	rmtfs_requests++;
++	bzero(answer, sizeof(answer));
++	answer[0] = RMTFS_QMI_RESPONSE;
++	answer[1] = m[1];
++	answer[2] = m[2];
++	answer[3] = m[3];
++	answer[4] = m[4];
++	tlv = answer + 7 + 7;                   /* (the result TLV, 7 bytes, comes first) */
++	switch (message) {
++	case RMTFS_OPEN:
++		value = qmi_tlv(m, length, 1, &size);
++		for (unsigned f = 0; value != NULL && f < 4; f++) {
++			if ((size == strlen(rmtfs_files[f].path) && memcmp(value, rmtfs_files[f].path, size) == 0) ||
++			    (size == strlen(rmtfs_files[f].partition) && memcmp(value, rmtfs_files[f].partition, size) == 0)) {
++				file = f;
++			}
++		}
++		if (file == 4 || rmtfs_files[file].data == NULL) {
++			say("rmtfs: the modem opens a path this does not serve (%u bytes): NOT HERE\n", size);
++			result = RMTFS_QMI_FAILURE;
++			error = RMTFS_QMI_ERR_INTERNAL;
++			rmtfs_refused++;
++			break;
++		}
++		rmtfs_files[file].open = true;
++		say("rmtfs: the modem opens %s (%s, %llu bytes): caller %u\n", rmtfs_files[file].path, rmtfs_files[file].partition,
++		    (unsigned long long)rmtfs_files[file].size, file + 1);
++		tlv[0] = 0x10;                  /* the caller's id: the file's number plus one */
++		tlv[1] = 4;
++		tlv[2] = 0;
++		tlv[3] = (uint8_t)(file + 1);
++		extra = 7;
++		break;
++	case RMTFS_CLOSE:
++		value = qmi_tlv(m, length, 1, &size);
++		file = value != NULL && size == 4 && le32_at(value) >= 1 && le32_at(value) <= 4 ? le32_at(value) - 1 : 4;
++		if (file < 4) {
++			rmtfs_files[file].open = false;
++			say("rmtfs: the modem closes %s\n", rmtfs_files[file].path);
++		}
++		break;
++	case RMTFS_ALLOC_BUFF:
++		value = qmi_tlv(m, length, 2, &size);
++		if (value == NULL || size != 4 || le32_at(value) > RMTFS_BUFFER_SIZE || rmtfs_window == NULL || !rmtfs_shared) {
++			say("rmtfs: the modem asks for a buffer of %u bytes: NOT GIVEN (ours is %u, %s)\n",
++			    value != NULL && size == 4 ? le32_at(value) : 0, RMTFS_BUFFER_SIZE,
++			    rmtfs_shared ? "shared" : "NOT SHARED");
++			result = RMTFS_QMI_FAILURE;
++			error = RMTFS_QMI_ERR_INTERNAL;
++			rmtfs_refused++;
++			break;
++		}
++		say("rmtfs: the modem asks for a buffer of %u bytes: given ours at %#llx\n", le32_at(value),
++		    (unsigned long long)rmtfs_buffer_pa);
++		tlv[0] = 0x10;
++		tlv[1] = 8;
++		tlv[2] = 0;
++		for (unsigned b = 0; b < 8; b++) {
++			tlv[3 + b] = (uint8_t)(rmtfs_buffer_pa >> (8 * b));
++		}
++		extra = 11;
++		break;
++	case RMTFS_RW_IOVEC: {
++		const uint8_t *direction = qmi_tlv(m, length, 2, &size), *entries;
++		uint16_t direction_size = size, entries_size = 0;
++		bool write;
++		unsigned count;
++
++		value = qmi_tlv(m, length, 1, &size);
++		entries = qmi_tlv(m, length, 3, &entries_size);
++		file = value != NULL && size == 4 && le32_at(value) >= 1 && le32_at(value) <= 4 ? le32_at(value) - 1 : 4;
++		if (file == 4 || !rmtfs_files[file].open || direction == NULL || direction_size != 1 || entries == NULL ||
++		    entries_size < 1 || entries_size != 1 + 12 * entries[0] || rmtfs_window == NULL) {
++			result = RMTFS_QMI_FAILURE;
++			error = RMTFS_QMI_ERR_MALFORMED;
++			rmtfs_refused++;
++			break;
++		}
++		write = direction[0] != 0;
++		count = entries[0];
++		for (unsigned e = 0; e < count && result == 0; e++) {
++			uint64_t sector = le32_at(entries + 1 + 12 * e), physical = le32_at(entries + 5 + 12 * e);
++			uint32_t sectors = le32_at(entries + 9 + 12 * e);
++			uint64_t bytes = (uint64_t)sectors * RMTFS_SECTOR;
++
++			if (physical < rmtfs_buffer_pa || physical - rmtfs_buffer_pa + bytes > RMTFS_BUFFER_SIZE ||
++			    sector * RMTFS_SECTOR + bytes > rmtfs_files[file].size) {
++				say("rmtfs: %s %u sectors from %llu of %s at %#llx: OUTSIDE THE FILE OR THE BUFFER\n",
++				    write ? "write" : "read", sectors, (unsigned long long)sector, rmtfs_files[file].partition,
++				    (unsigned long long)physical);
++				result = RMTFS_QMI_FAILURE;
++				error = RMTFS_QMI_ERR_MALFORMED;
++				rmtfs_refused++;
++				break;
++			}
++			if (write) {
++				for (uint64_t i = 0; i < bytes; i++) {
++					rmtfs_files[file].data[sector * RMTFS_SECTOR + i] =
++					    rmtfs_window[physical - rmtfs_buffer_pa + i];
++				}
++				rmtfs_sectors_written += sectors;
++			} else {
++				for (uint64_t i = 0; i < bytes; i++) {
++					rmtfs_window[physical - rmtfs_buffer_pa + i] =
++					    rmtfs_files[file].data[sector * RMTFS_SECTOR + i];
++				}
++				rmtfs_sectors_read += sectors;
++			}
++		}
++		hakios_barrier();
++		rmtfs_reads += !write;
++		rmtfs_writes += write;
++		if (rmtfs_reads + rmtfs_writes <= 12) {
++			say("rmtfs: the modem %s %u pieces of %s%s: served\n", write ? "writes" : "reads", count,
++			    rmtfs_files[file].partition, write ? " (kept in memory, not on the storage)" : "");
++		}
++		break;
++	}
++	case RMTFS_GET_DEV_ERROR:
++		tlv[0] = 0x10;                  /* the device's error status: none */
++		tlv[1] = 1;
++		tlv[2] = 0;
++		tlv[3] = 0;
++		extra = 4;
++		break;
++	default:
++		say("rmtfs: a request this does not know (%#x, %zu bytes)\n", message, length);
++		result = RMTFS_QMI_FAILURE;
++		error = RMTFS_QMI_ERR_MALFORMED;
++		break;
++	}
++	answer[5] = (uint8_t)(7 + extra);
++	answer[6] = (uint8_t)((7 + extra) >> 8);
++	answer[7] = 2;                          /* the result TLV */
++	answer[8] = 4;
++	answer[9] = 0;
++	answer[10] = (uint8_t)result;
++	answer[11] = (uint8_t)(result >> 8);
++	answer[12] = (uint8_t)error;
++	answer[13] = (uint8_t)(error >> 8);
++	if (rmtfs_port != NULL) {
++		int sent = port_send(rmtfs_port, node, port, answer, 7 + 7 + extra);
++
++		if (sent != 0) {
++			say("rmtfs: the answer to %#x is NOT SENT (%d)\n", message, sent);
++		}
++	}
++}
++
++static bool
++rmtfs_prepare(void)
++{
++	unsigned loaded;
++
++	if (rmtfs_port != NULL) {
++		return true;
++	}
++	loaded = rmtfs_load();
++	if (loaded == 0) {
++		say("rmtfs: no partition could be loaded; the service is not offered\n");
++		return false;
++	}
++	if (!rmtfs_buffer_make()) {
++		return false;
++	}
++	if (!rmtfs_share(true)) {
++		return false;
++	}
++	rmtfs_port = port_open(rmtfs_receive, NULL, NULL);
++	if (rmtfs_port == NULL) {
++		say("rmtfs: no port\n");
++		return false;
++	}
++	our_servers[0].service = RMTFS_SERVICE;
++	our_servers[0].instance = RMTFS_VERSION | (RMTFS_INSTANCE << 8);
++	our_servers[0].port = rmtfs_port->number;
++	say("rmtfs: service %u (version %u) is offered on port %u; %u of 4 partitions loaded, buffer %#llx shared\n",
++	    RMTFS_SERVICE, RMTFS_VERSION, our_servers[0].port, loaded, (unsigned long long)rmtfs_buffer_pa);
++	return true;
++}
++
++static void
++rmtfs_stop(void)
++{
++	if (rmtfs_shared) {
++		(void)rmtfs_share(false);
++	}
++	if (rmtfs_port != NULL) {
++		port_close(rmtfs_port);
++		rmtfs_port = NULL;
++	}
++	our_servers[0].port = 0;
++}
++
++/* ---- the modem's QMI services: DMS (2), NAS (3), UIM (0x0b) -------------------------------------- */
++
++#define QMI_SVC_DMS                     2u
++#define QMI_SVC_NAS                     3u
++#define QMI_SVC_UIM                     0x0bu
++#define DMS_GET_OPERATING_MODE          0x002du
++#define DMS_SET_OPERATING_MODE          0x002eu
++#define DMS_ONLINE                      0u
++#define DMS_LOW_POWER                   1u
++#define UIM_GET_CARD_STATUS             0x002fu
++#define UIM_SWITCH_SLOT                 0x0046u
++#define UIM_CHANGE_PROVISIONING_SESSION 0x0038u
++#define NAS_INITIATE_NETWORK_REGISTER   0x0022u
++#define NAS_GET_SYSTEM_SELECTION_PREFERENCE 0x0034u
++#define NAS_GET_SYSTEM_INFO             0x004du
++
++static struct qrtr_local_port *dms_port, *uim_port, *nas_ctl_port;
++static uint32_t dms_node, dms_port_number, uim_node, uim_port_number, nas_ctl_node, nas_ctl_port_number;
++static uint16_t dms_transaction, uim_transaction, dms_online_txn;
++static bool dms_online, dms_tried_low, nas_ctl_asked;
++static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
++static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
++static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
++static uint32_t sim_ready_slot;                 /* the physical slot whose card has a READY app; 0: none */
++static bool sim_switched, sim_provisioned;
++static struct hakios_nas_client nas_client;
++static bool nas_opened;
++static uint32_t nas_polls, nas_changes;
++
++/* The state goes to the sysctls kern.hakios.cellular_* (published from board/mpss.c). */
++static void
++nas_changed(void *context, const struct hakios_nas_state *state)
++{
++	(void)context;
++	nas_changes++;
++	hakios_cellular_publish(nas_client.connected, state);
++	say("NAS: %s%s%s (%u-%u), signal %s%d dBm (%s), %u bars\n", state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
++	    state->operator_name[0] ? ", network " : "", state->operator_name, state->mcc, state->mnc,
++	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0,
++	    state->radio_interface == 4 ? "GSM" : state->radio_interface == 5 ? "UMTS" : state->radio_interface == 8 ? "LTE" :
++	    state->radio_interface == 12 ? "NR" : "?", state->bars);
++}
++
++static bool
++dms_request(uint16_t message, uint32_t mode, uint16_t *txn_out)
++{
++	uint8_t request[11];
++	uint16_t txn = ++dms_transaction;
++	size_t len = message == DMS_SET_OPERATING_MODE ? 11u : 7u;
++
++	if (txn == 0) {
++		txn = dms_transaction = 1;
++	}
++	bzero(request, sizeof(request));
++	request[1] = (uint8_t)txn;
++	request[2] = (uint8_t)(txn >> 8);
++	request[3] = (uint8_t)(message & 0xffu);
++	request[4] = (uint8_t)(message >> 8);
++	if (message == DMS_SET_OPERATING_MODE) {
++		request[5] = 4;
++		request[6] = 0;
++		request[7] = 1;
++		request[8] = 1;
++		request[9] = 0;
++		request[10] = (uint8_t)mode;
++	}
++	if (txn_out != NULL) {
++		*txn_out = txn;
++	}
++	if (dms_port == NULL || dms_port_number == 0) {
++		return false;
++	}
++	return port_send(dms_port, dms_node, dms_port_number, request, len) == 0;
++}
++
++static void
++dms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint16_t message, size = 0, txn;
++	const uint8_t *v;
++	uint32_t result = ~0u, error = ~0u;
++
++	if (length < 7 || m[0] != 2) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	txn = (uint16_t)(m[1] | m[2] << 8);
++	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size == 4) {
++		result = (uint32_t)(v[0] | v[1] << 8);
++		error = (uint32_t)(v[2] | v[3] << 8);
++	}
++	dms_replies++;
++	if (message == DMS_GET_OPERATING_MODE) {
++		if ((v = qmi_tlv(m, length, 1, &size)) != NULL && size >= 1) {
++			dms_last_mode = v[0];
++		}
++		say("QMI DMS: operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), result %u error %u\n",
++		    dms_last_mode, result, error);
++	} else if (message == DMS_SET_OPERATING_MODE) {
++		say("QMI DMS: set operating mode: result %u, error %u (transaction %u)\n", result, error, txn);
++		if (txn == dms_online_txn) {
++			dms_result = result;
++			dms_error = error;
++			if (result == 0) {
++				dms_online = true;
++				say("QMI DMS: THE MODEM IS ONLINE\n");
++			} else if (error == 52 && !dms_tried_low) {
++				dms_tried_low = true;
++				say("QMI DMS: online refused (error 52); going through low power first\n");
++				(void)dms_request(DMS_SET_OPERATING_MODE, DMS_LOW_POWER, NULL);
++				dms_next_us = now_us() + 3000000ULL;
++			}
++		}
++	}
++}
++
++static void
++dms_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_SVC_DMS) {
++		return;
++	}
++	if (arrived) {
++		dms_node = node;
++		dms_port_number = port;
++		dms_next_us = 0;
++		say("QMI DMS is at node %u port %u\n", node, port);
++	} else if (node == dms_node && port == dms_port_number) {
++		dms_node = dms_port_number = 0;
++		dms_online = false;
++		say("QMI DMS has gone\n");
++	}
++}
++
++static bool
++uim_card_request(void)
++{
++	uint8_t request[7];
++	uint16_t txn = ++uim_transaction;
++
++	if (txn == 0) {
++		txn = uim_transaction = 1;
++	}
++	if (uim_port == NULL || uim_port_number == 0) {
++		return false;
++	}
++	bzero(request, sizeof(request));
++	request[1] = (uint8_t)txn;
++	request[2] = (uint8_t)(txn >> 8);
++	request[3] = (uint8_t)(UIM_GET_CARD_STATUS & 0xffu);
++	request[4] = (uint8_t)(UIM_GET_CARD_STATUS >> 8);
++	return port_send(uim_port, uim_node, uim_port_number, request, sizeof(request)) == 0;
++}
++
++static void
++uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t message, size = 0;
++
++	if (length < 7 || m[0] != 2) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (message == UIM_SWITCH_SLOT) {
++		say("QMI UIM: the modem answers the slot switch\n");
++		return;
++	}
++	if (message == UIM_CHANGE_PROVISIONING_SESSION) {
++		say("QMI UIM: the modem answers the provisioning change; registration is asked for again\n");
++		nas_ctl_asked = false;
++		return;
++	}
++	if (message != UIM_GET_CARD_STATUS || (v = qmi_tlv(m, length, 0x10, &size)) == NULL || size < 9) {
++		return;
++	}
++	{
++		static const char *const card_states[] = { "ABSENT", "PRESENT", "ERROR" };
++		static const char *const app_states[] = { "unknown", "detected", "PIN1 WANTED", "PUK1 wanted", "personalization",
++		    "PIN1 blocked", "illegal", "READY" };
++		unsigned at = 9, slots = v[8], first_card = ~0u, primary_gw = (unsigned)(v[0] | v[1] << 8);
++		uint8_t ready_aid[1 + 32] = { 0 };
++		uint32_t new_state = 0;
++
++		say("QMI UIM: the primary GW application is slot %u application %u (0xff: none), %u slots\n", v[1], v[0], slots);
++		for (unsigned slot = 0; slot < slots && at + 6 <= size; slot++) {
++			unsigned card = v[at], apps = v[at + 5];
++
++			say("QMI UIM: SLOT %u: THE CARD IS %s (%u), UPIN state %u, error %u, %u applications\n", slot + 1,
++			    card < 3 ? card_states[card] : "?", card, v[at + 1], v[at + 4], apps);
++			if (slot == 0) {
++				first_card = card;
++			}
++			if (card == 1) {
++				new_state = 1;
++			}
++			at += 6;
++			for (unsigned a = 0; a < apps && at + 7 <= size; a++) {
++				unsigned type = v[at], state = v[at + 1], aid = v[at + 6], pin = at + 7 + aid;
++
++				say("QMI UIM:   application %u: type %u, state %u (%s), PIN1 state %u, retries %u\n", a, type, state,
++				    state < 8 ? app_states[state] : "?", pin + 1 < size ? v[pin + 1] : 0,
++				    pin + 2 < size ? v[pin + 2] : 0);
++				if (card == 1 && state == 7) {
++					new_state = 2;
++					if (sim_ready_slot == 0) {
++						sim_ready_slot = slot + 1;
++					}
++				}
++				if (slot == 0 && card == 1 && (state == 7 || state == 1) && (type == 2 || type == 1) && aid <= 32 &&
++				    at + 7 + aid <= size) {
++					ready_aid[0] = (uint8_t)aid;
++					memcpy(ready_aid + 1, v + at + 7, aid);
++				}
++				at += 7 + aid + 7;
++			}
++		}
++		if (new_state != sim_state) {
++			sim_state = new_state;
++			hakios_cellular_publish_sim((int)sim_state);
++			say("QMI UIM: SIM STATE %u (%s)\n", sim_state, sim_state == 2 ? "READY" : sim_state == 1 ? "present" : "none");
++		}
++		/* logical slot 1 is pointed at the physical slot where the card is READY (as Android's telephony does) */
++		if (first_card != 1 && sim_ready_slot > 1 && !sim_switched && uim_port != NULL) {
++			uint8_t sw[18];
++			uint16_t txn = ++uim_transaction;
++			uint32_t msg = UIM_SWITCH_SLOT;
++
++			bzero(sw, sizeof(sw));
++			sw[1] = (uint8_t)txn;
++			sw[2] = (uint8_t)(txn >> 8);
++			sw[3] = (uint8_t)(msg & 0xffu);
++			sw[4] = (uint8_t)(msg >> 8);
++			sw[5] = 11;
++			sw[6] = 0;
++			sw[7] = 1;
++			sw[8] = 1;
++			sw[9] = 0;
++			sw[10] = 1;
++			sw[11] = 2;
++			sw[12] = 4;
++			sw[13] = 0;
++			sw[14] = (uint8_t)sim_ready_slot;
++			sim_switched = true;
++			say("QMI UIM: logical slot 1 is pointed at physical slot %u, where the card is ready\n", sim_ready_slot);
++			(void)port_send(uim_port, uim_node, uim_port_number, sw, sizeof(sw));
++			sim_reprobe_us = now_us() + 6000000ULL;
++		}
++		/* the READY USIM of logical slot 1 made the primary GW application, when the modem says there is none */
++		if (primary_gw == 0xffff && ready_aid[0] != 0 && !sim_provisioned && uim_port != NULL) {
++			uint8_t pr[7 + 5 + 3 + 2 + 32];
++			unsigned n = 0;
++			uint16_t txn = ++uim_transaction;
++			uint32_t msg = UIM_CHANGE_PROVISIONING_SESSION;
++
++			bzero(pr, sizeof(pr));
++			pr[n++] = 0;
++			pr[n++] = (uint8_t)txn;
++			pr[n++] = (uint8_t)(txn >> 8);
++			pr[n++] = (uint8_t)(msg & 0xffu);
++			pr[n++] = (uint8_t)(msg >> 8);
++			pr[n++] = 0;
++			pr[n++] = 0;
++			pr[n++] = 0x01;
++			pr[n++] = 2;
++			pr[n++] = 0;
++			pr[n++] = 0;
++			pr[n++] = 1;                    /* primary GW, activate */
++			pr[n++] = 0x10;
++			pr[n++] = (uint8_t)(2 + ready_aid[0]);
++			pr[n++] = 0;
++			pr[n++] = 1;                    /* logical slot 1 */
++			pr[n++] = ready_aid[0];
++			memcpy(pr + n, ready_aid + 1, ready_aid[0]);
++			n += ready_aid[0];
++			pr[5] = (uint8_t)(n - 7);
++			pr[6] = (uint8_t)((n - 7) >> 8);
++			sim_provisioned = true;
++			say("QMI UIM: the USIM of slot %u is made the primary GW application (%u byte AID)\n", sim_ready_slot,
++			    ready_aid[0]);
++			(void)port_send(uim_port, uim_node, uim_port_number, pr, n);
++		}
++	}
++}
++
++static void
++uim_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_SVC_UIM) {
++		return;
++	}
++	if (arrived) {
++		uim_node = node;
++		uim_port_number = port;
++		uim_next_us = 0;
++		say("QMI UIM is at node %u port %u\n", node, port);
++	} else if (node == uim_node && port == uim_port_number) {
++		uim_node = uim_port_number = 0;
++		say("QMI UIM has gone\n");
++	}
++}
++
++static void
++nas_ctl_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t message, size = 0;
++
++	if (length < 7 || m[0] != 2) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (message == NAS_GET_SYSTEM_SELECTION_PREFERENCE) {
++		uint32_t mode = ~0u, selection = ~0u, domain = ~0u;
++
++		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 2) {
++			mode = (uint32_t)(v[0] | v[1] << 8);
++		}
++		if ((v = qmi_tlv(m, length, 0x16, &size)) != NULL && size >= 1) {
++			selection = v[0];
++		}
++		if ((v = qmi_tlv(m, length, 0x1c, &size)) != NULL && size >= 4) {
++			domain = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
++		}
++		say("QMI NAS: system selection preference %#x, network selection %u (0 automatic), service domain %#x\n", mode,
++		    selection, domain);
++	} else if (message == NAS_INITIATE_NETWORK_REGISTER) {
++		say("QMI NAS: the modem answers INITIATE NETWORK REGISTER\n");
++	} else if (message == NAS_GET_SYSTEM_INFO) {
++		static const uint8_t types[] = { 0x12, 0x13, 0x14 };
++		static const char *const radios[] = { "GSM", "WCDMA", "LTE" };
++		uint32_t reject = ~0u;
++
++		for (unsigned r = 0; r < 3; r++) {
++			if ((v = qmi_tlv(m, length, types[r], &size)) != NULL && size >= 3) {
++				say("QMI NAS: %s service %u (true %u, data path %u)\n", radios[r], v[0], v[1], v[2]);
++			}
++		}
++		if ((v = qmi_tlv(m, length, 0x27, &size)) != NULL && size >= 4) {
++			reject = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
++		}
++		if (reject != ~0u) {
++			say("QMI NAS: SIM reject %u (0 available, 1 not available, 2 CS invalid, 3 CS and PS invalid, 4 PS invalid)\n",
++			    reject);
++		}
++	}
++}
++
++static void
++nas_ctl_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_SVC_NAS) {
++		return;
++	}
++	if (arrived) {
++		nas_ctl_node = node;
++		nas_ctl_port_number = port;
++		nas_ctl_asked = false;
++		say("QMI NAS control is at node %u port %u\n", node, port);
++	} else if (node == nas_ctl_node && port == nas_ctl_port_number) {
++		nas_ctl_node = nas_ctl_port_number = 0;
++		say("QMI NAS control has gone\n");
++	}
++}
++
++static void
++nas_ctl_ask(void)
++{
++	uint8_t selection[7], reg[11];
++	uint16_t txn;
++	uint32_t msg;
++
++	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
++		return;
++	}
++	nas_ctl_asked = true;
++	txn = ++dms_transaction;
++	bzero(selection, sizeof(selection));
++	msg = NAS_GET_SYSTEM_SELECTION_PREFERENCE;
++	selection[1] = (uint8_t)txn;
++	selection[2] = (uint8_t)(txn >> 8);
++	selection[3] = (uint8_t)(msg & 0xffu);
++	selection[4] = (uint8_t)(msg >> 8);
++	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, selection, sizeof(selection));
++	txn = ++dms_transaction;
++	bzero(reg, sizeof(reg));
++	msg = NAS_INITIATE_NETWORK_REGISTER;
++	reg[1] = (uint8_t)txn;
++	reg[2] = (uint8_t)(txn >> 8);
++	reg[3] = (uint8_t)(msg & 0xffu);
++	reg[4] = (uint8_t)(msg >> 8);
++	reg[5] = 4;
++	reg[6] = 0;
++	reg[7] = 1;
++	reg[8] = 1;
++	reg[9] = 0;
++	reg[10] = 1;            /* action 1: register automatically */
++	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, reg, sizeof(reg));
++	say("QMI NAS: asked for the system selection preference and for automatic registration\n");
++}
++
++static void
++nas_info_ask(void)
++{
++	uint8_t request[7];
++	uint16_t txn = ++dms_transaction;
++	uint32_t msg = NAS_GET_SYSTEM_INFO;
++
++	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
++		return;
++	}
++	bzero(request, sizeof(request));
++	request[1] = (uint8_t)txn;
++	request[2] = (uint8_t)(txn >> 8);
++	request[3] = (uint8_t)(msg & 0xffu);
++	request[4] = (uint8_t)(msg >> 8);
++	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, request, sizeof(request));
++}
++
++static bool
++qmi_prepare(void)
++{
++	if (dms_port == NULL) {
++		dms_port = port_open(dms_receive, dms_server, NULL);
++		if (dms_port != NULL) {
++			(void)port_lookup(dms_port, QMI_SVC_DMS, 0, 0);
++		}
++	}
++	if (uim_port == NULL) {
++		uim_port = port_open(uim_receive, uim_server, NULL);
++		if (uim_port != NULL) {
++			(void)port_lookup(uim_port, QMI_SVC_UIM, 0, 0);
++		}
++	}
++	if (nas_ctl_port == NULL) {
++		nas_ctl_port = port_open(nas_ctl_receive, nas_ctl_server, NULL);
++		if (nas_ctl_port != NULL) {
++			(void)port_lookup(nas_ctl_port, QMI_SVC_NAS, 0, 0);
++		}
++	}
++	if (!nas_opened) {
++		if (hakios_nas_client_open(&nas_client, &modem_qrtr_ops, nas_changed, NULL) == 0) {
++			nas_opened = true;
++		} else {
++			say("QMI NAS report client could not be opened (no port)\n");
++		}
++	}
++	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s\n", dms_port != NULL ? "yes" : "no",
++	    uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no", nas_opened ? "yes" : "no");
++	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened;
++}
++
++/* Each pass of the service loop: the questions that are due and the answers' consequences. */
++static void
++qmi_tick(void)
++{
++	uint64_t now = now_us();
++
++	if (dms_port_number != 0 && !dms_online && (dms_next_us == 0 || now >= dms_next_us) && dms_tries < 8) {
++		if (dms_request(DMS_SET_OPERATING_MODE, DMS_ONLINE, &dms_online_txn)) {
++			dms_tries++;
++			say("QMI DMS: asked for operating mode %u (attempt %u)\n", DMS_ONLINE, dms_tries);
++		}
++		dms_next_us = now + 5000000ULL;
++	}
++	if (sim_reprobe_us != 0 && now >= sim_reprobe_us) {
++		sim_reprobe_us = 0;
++		if (uim_port_number != 0) {
++			(void)uim_card_request();
++		}
++		if (nas_ctl_port_number != 0) {
++			nas_ctl_asked = false;
++		}
++	}
++	if (dms_online && uim_port_number != 0 && (uim_next_us == 0 || now >= uim_next_us)) {
++		if (uim_card_request()) {
++			uim_next_us = now + (sim_state == 2 ? 30000000ULL : 2000000ULL);
++			if (sim_state == 2 && nas_ctl_port_number != 0) {
++				nas_info_ask();
++			}
++		}
++	}
++	if (dms_online && nas_ctl_port_number != 0 && !nas_ctl_asked) {
++		nas_ctl_ask();
++	}
++	if (nas_opened && nas_client.connected && (nas_next_us == 0 || now >= nas_next_us)) {
++		if (hakios_nas_client_poll(&nas_client) == 0) {
++			nas_polls++;
++		}
++		nas_next_us = now + 1000000ULL;
++	}
++}
++
++static void
++qmi_stop(void)
++{
++	if (nas_opened) {
++		hakios_nas_client_close(&nas_client);
++		nas_opened = false;
++	}
++	if (dms_port != NULL) {
++		port_close(dms_port);
++		dms_port = NULL;
++	}
++	if (uim_port != NULL) {
++		port_close(uim_port);
++		uim_port = NULL;
++	}
++	if (nas_ctl_port != NULL) {
++		port_close(nas_ctl_port);
++		nas_ctl_port = NULL;
++	}
++	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
++	{
++		struct hakios_nas_state zero;
++
++		bzero(&zero, sizeof(zero));
++		hakios_cellular_publish(false, &zero);
++		hakios_cellular_publish_sim(0);
++	}
++}
++
++static void
++qrtr_service(void)
++{
++	glink_process_rx();
++	qrtr_flush_tx();
++	glink_say_pending();
++	qrtr_fresh();
++	qmi_tick();
++}
++
+ /* ---- the bring-up thread ------------------------------------------------------------------------- */
+ 
+ static volatile bool modem_leaving;
+@@ -1872,6 +3007,7 @@ static void
+ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
++	bool rmtfs_ok = false, qmi_ok = false, normtfs = false;
+ 	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
+ 	bool nodsm = false;
+ 	const char *failed = NULL;
+@@ -1881,11 +3017,14 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
+ 		nodsm = true;
+ 	}
++	if (PE_parse_boot_argn("modem_sm8750_normtfs", &host_arg, sizeof(host_arg)) && host_arg != 0) {
++		normtfs = true;
++	}
+ 	if (listen_seconds > 60) {
+ 		listen_seconds = 60;
+ 	}
+-	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d)\n", max_step, listen_seconds,
+-	    nodsm ? 1 : 0);
++	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d, normtfs %d)\n", max_step,
++	    listen_seconds, nodsm ? 1 : 0, normtfs ? 1 : 0);
+ 
+ 	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
+ 		sleep_ms(100);
+@@ -2059,15 +3198,23 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 
+ 	step = 9;
+-	say("step 9: listening to QRTR for %u s\n", listen_seconds);
++	say("step 9: RMTFS (the modem's file systems) and the QMI clients\n");
++	if (!normtfs) {
++		rmtfs_ok = rmtfs_prepare();
++	}
++	qmi_ok = qmi_prepare();
++	if (stop_after(9)) {
++		goto summary;
++	}
++
++	step = 10;
++	say("step 10: servicing QRTR for %u s, then while the system runs\n", listen_seconds);
+ 	{
+ 		uint64_t began = now_us();
+ 		uint32_t ms = listen_seconds * 1000u;
+ 
+ 		while (!modem_leaving && now_us() - began < (uint64_t)ms * 1000ULL) {
+-			glink_process_rx();
+-			qrtr_flush_tx();
+-			glink_say_pending();
++			qrtr_service();
+ 			sleep_ms(2);
+ 		}
+ 	}
+@@ -2077,10 +3224,16 @@ summary:
+ 	{
+ 		unsigned services = qrtr_service_count();
+ 		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
+-		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u%s%s\n",
++		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d qmi=%d dms_online=%d "
++		    "sim=%u nas=%s registered=%d bars=%u%s%s\n",
+ 		    failed == NULL ? "BRING-UP OK" : "BRING-UP STOPPED", step, dsm_ok ? 1 : 0, aoss_ok ? 1 : 0, rails_ok ? 1 : 0,
+ 		    dtb_ok ? 1 : 0, fw_ok ? 1 : 0, smp2p_state, gl.agreed ? 1 : 0, gl.open ? 1 : 0, qrtr_peer, qrtr_hellos,
+-		    services, qrtr_lookups, qrtr_in, qrtr_out, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
++		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, qmi_ok ? 1 : 0, dms_online ? 1 : 0, sim_state,
++		    nas_client.connected ? "there" : "none", nas_client.state.registered ? 1 : 0, nas_client.state.bars,
++		    failed != NULL ? " -- " : "", failed != NULL ? failed : "");
++		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; NAS polls %u changes %u\n",
++		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
++		    nas_polls, nas_changes);
+ 		if (services != 0) {
+ 			say("modem8750: services seen:");
+ 			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
+@@ -2095,14 +3248,18 @@ summary:
+ 	if (failed != NULL || stop_after(step)) {
+ 		goto out;
+ 	}
+-	/* Keep the link alive and answer the modem's QRTR messages; no QMI client yet. */
++	/* Keep the link alive: answer RMTFS, the QMI clients' questions, and the modem's QRTR traffic. */
+ 	while (!modem_leaving) {
+-		glink_process_rx();
+-		qrtr_flush_tx();
+-		glink_say_pending();
++		qrtr_service();
+ 		sleep_ms(4);
+ 	}
+ out:
++	if (!modem_leaving) {
++		qmi_stop();
++		if (!normtfs) {
++			rmtfs_stop();
++		}
++	}
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -2137,6 +3294,8 @@ hakios_modem_sm8750_quiesce(void)
+ 	}
+ 	smp2p_set_stop();
+ 	sleep_ms(50);
++	qmi_stop();
++	rmtfs_stop();
+ 	if (modem_fw_authed) {
+ 		(void)pas_shutdown(PAS_MODEM, "modem");
+ 		modem_fw_authed = false;
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 715cb01..f18edd2 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -5476,6 +5476,7 @@ static char cellular_operator[40];               /* "MCC MNC name" of the servin
+ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
+ static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+ static uint32_t nas_polls, nas_changes;
++static int cellular_sim;		/* UIM card: 0 none, 1 present, 2 an application READY */
+ 
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
+@@ -5493,6 +5494,25 @@ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
+     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim, 0,
++    "the SIM (QMI UIM): 0 no card, 1 card present, 2 an application READY");
++
++void
++hakios_cellular_publish(bool up, const struct hakios_nas_state *state)
++{
++	cellular_up = up ? 1 : 0;
++	cellular_registered = state->registered ? 1 : 0;
++	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
++	cellular_bars = state->bars;
++	cellular_dbm = state->has_signal ? state->dbm : 0;
++	cellular_radio = state->has_signal ? state->radio_interface : 0;
++}
++
++void
++hakios_cellular_publish_sim(int state)
++{
++	cellular_sim = state;
++}
+ 
+ static const char *
+ radio_name(uint8_t radio)
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 73af7c7..9908a16 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -1545,10 +1545,13 @@ ufs_entry(const char *name)
+ 	return BLOCK_MAX_PARTS;
+ }
+ 
++static int ufs_lun5_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes);
++
+ /*
+  * For the kernel's own drivers (the modem's file systems, board/mpss.c): bytes [offset, offset + len)
+  * of the partition of that name (or of its _a or _b slot), and how big it is. ENXIO without the
+- * storage, ENOENT without the partition; nothing is written.
++ * storage, ENOENT without the partition; nothing is written. Names not in the LUN 0 table are looked
++ * for in the modem's own LUN 5 (modemst1, modemst2, fsg, fsc).
+  */
+ int
+ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
+@@ -1566,7 +1569,7 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
+ 		part = ufs_entry(slotted);
+ 	}
+ 	if (part == BLOCK_MAX_PARTS) {
+-		return ENOENT;
++		return ufs_lun5_read_partition(name, offset, dst, len, bytes);
+ 	}
+ 	if (bytes != NULL) {
+ 		*bytes = ufs_part_bytes(part);
+@@ -2138,10 +2141,10 @@ ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, v
+ 	bzero(cmd_upiu, sizeof(cmd_upiu));
+ 	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
+ 	cmd_upiu[1] = flags;
+-	if (lun != 0u && lun != 4u) {
++	if (lun != 0u && lun != 4u && lun != 5u) {
+ 		return -3;
+ 	}
+-	cmd_upiu[2] = lun; /* LUN 0 (userdata/darwin) or LUN 4 (modem RO firmware) strictly */
++	cmd_upiu[2] = lun; /* LUN 0 (userdata/darwin), LUN 4 (modem firmware) or LUN 5 (modemst/fsg/fsc) strictly, read-only */
+ 	cmd_upiu[3] = 0x00u; /* task tag 0 */
+ 	cmd_upiu[12] = (uint8_t)(data_len >> 24);
+ 	cmd_upiu[13] = (uint8_t)(data_len >> 16);
+@@ -2150,7 +2153,8 @@ ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, v
+ 	memcpy(cmd_upiu + 16, cdb, 16);
+ 
+ 	/* Final belt-and-suspenders read-only invariant check */
+-	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || (cmd_upiu[2] != 0u && cmd_upiu[2] != 4u)) {
++	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 ||
++	    (cmd_upiu[2] != 0u && cmd_upiu[2] != 4u && cmd_upiu[2] != 5u)) {
+ 		return -3;
+ 	}
+ 
+@@ -2365,7 +2369,7 @@ ufs_sm8750_lun4_clear_ua_locked(void)
+ }
+ 
+ static int
+-ufs_sm8750_lun4_read_raw(uint64_t start_lba, uint64_t part_bytes, uint64_t offset, uint8_t *dst, uint64_t len)
++ufs_sm8750_lun_read_raw(uint8_t lun, uint64_t start_lba, uint64_t part_bytes, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
+ 	if (!ufs_sm8750_active || dst == NULL || offset > part_bytes || len > part_bytes - offset) {
+ 		return EINVAL;
+@@ -2408,7 +2412,7 @@ ufs_sm8750_lun4_read_raw(uint64_t start_lba, uint64_t part_bytes, uint64_t offse
+ 		uint8_t st = 0;
+ 		int rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
+ 		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
+-		    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++		    lun, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
+ 		if (rc == -6 && ocs == 0u && st == 0x02u) {
+ 			uint8_t scdb[16], sense[20];
+ 			bzero(scdb, sizeof(scdb));
+@@ -2416,13 +2420,13 @@ ufs_sm8750_lun4_read_raw(uint64_t start_lba, uint64_t part_bytes, uint64_t offse
+ 			scdb[4] = 20u;
+ 			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
+ 			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
+-			    4u, scdb, 20u, sense, NULL, NULL, NULL);
++			    lun, scdb, 20u, sense, NULL, NULL, NULL);
+ 			rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
+ 			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
+-			    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++			    lun, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
+ 		}
+ 		if (rc != 0) {
+-			hakios_say("ufs_sm8750: LUN4 READ(10) lba=%llu failed rc=%d ocs=%#x st=%#x\n",
++			hakios_say("ufs_sm8750: LUN%u READ(10) lba=%llu failed rc=%d ocs=%#x st=%#x\n", (unsigned)lun,
+ 			    (unsigned long long)abs_lba, rc, ocs, st);
+ 			error = EIO;
+ 			break;
+@@ -2438,6 +2442,132 @@ ufs_sm8750_lun4_read_raw(uint64_t start_lba, uint64_t part_bytes, uint64_t offse
+ 	return error;
+ }
+ 
++/*
++ * UFS LUN 5 (Android: /dev/block/sdf): modemst1, modemst2, fsg, fsc -- the modem's own file systems
++ * (RMTFS, board/modem_sm8750.c). Read-only, through the same strictly-read READ(10) path as LUN 4.
++ * Only these four names are ever looked up; the GPT is read once on the first ask.
++ */
++struct ufs_lun5_part {
++	char name[36];
++	uint64_t start_lba;
++	uint64_t blocks;
++};
++static struct ufs_lun5_part ufs_lun5_parts[8];
++static unsigned ufs_lun5_part_count;
++static bool ufs_lun5_scanned;
++
++static void
++ufs_lun5_scan(void)
++{
++	static const char *const wanted[4] = { "modemst1", "modemst2", "fsg", "fsc" };
++	uint8_t *blk;
++	uint32_t num = 0, esz = 0, gpt_blks;
++	uint64_t ent_lba = 0;
++
++	if (ufs_lun5_scanned) {
++		return;
++	}
++	ufs_lun5_scanned = true;
++	if (!ufs_sm8750_active) {
++		return;
++	}
++	blk = kalloc_data(4096, Z_WAITOK | Z_ZERO);
++	if (blk == NULL) {
++		return;
++	}
++	if (ufs_sm8750_lun_read_raw(5u, 1ULL, 4096ULL, 0ULL, blk, 4096ULL) != 0 || memcmp(blk, "EFI PART", 8) != 0) {
++		hakios_say("ufs_sm8750: LUN5 GPT header not read\n");
++		kfree_data(blk, 4096);
++		return;
++	}
++	memcpy(&num, blk + 80, 4);
++	memcpy(&esz, blk + 84, 4);
++	memcpy(&ent_lba, blk + 72, 8);
++	if (esz < 128u || num == 0 || num > 4096u) {
++		kfree_data(blk, 4096);
++		return;
++	}
++	gpt_blks = (uint32_t)(((uint64_t)num * esz + 4095ULL) / 4096ULL);
++	if (gpt_blks > 8u) {
++		gpt_blks = 8u;
++	}
++	for (uint32_t b = 0; b < gpt_blks; b++) {
++		uint32_t per = 4096u / esz;
++		uint64_t glba = ent_lba + b;
++
++		if (ufs_sm8750_lun_read_raw(5u, glba, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
++			break;
++		}
++		for (uint32_t e = 0; e < per && ufs_lun5_part_count < 8; e++) {
++			const uint8_t *ent = blk + e * esz;
++			uint64_t s_lba = 0, e_lba = 0;
++			char pname[36];
++			unsigned k = 0;
++			bool want = false;
++
++			if (ent[0] == 0 && ent[1] == 0 && ent[2] == 0 && ent[3] == 0) {
++				continue;
++			}
++			memcpy(&s_lba, ent + 32, 8);
++			memcpy(&e_lba, ent + 40, 8);
++			if (e_lba < s_lba) {
++				continue;
++			}
++			for (; k < 35u; k++) {
++				uint16_t ch = (uint16_t)ent[56 + 2 * k] | ((uint16_t)ent[57 + 2 * k] << 8);
++				if (ch == 0) {
++					break;
++				}
++				pname[k] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '_';
++			}
++			pname[k] = '\0';
++			if (k == 0) {
++				continue;
++			}
++			for (unsigned w = 0; w < 4; w++) {
++				if (strcmp(pname, wanted[w]) == 0) {
++					want = true;
++					break;
++				}
++			}
++			if (!want) {
++				continue;
++			}
++			memcpy(ufs_lun5_parts[ufs_lun5_part_count].name, pname, k + 1u);
++			ufs_lun5_parts[ufs_lun5_part_count].start_lba = s_lba;
++			ufs_lun5_parts[ufs_lun5_part_count].blocks = e_lba - s_lba + 1ULL;
++			ufs_lun5_part_count++;
++		}
++	}
++	kfree_data(blk, 4096);
++	hakios_say("ufs_sm8750: LUN5 GPT: %u of the modem's partitions found\n", ufs_lun5_part_count);
++}
++
++static int
++ufs_lun5_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
++{
++	ufs_lun5_scan();
++	for (unsigned i = 0; i < ufs_lun5_part_count; i++) {
++		uint64_t total;
++
++		if (strcmp(name, ufs_lun5_parts[i].name) != 0) {
++			continue;
++		}
++		total = ufs_lun5_parts[i].blocks * 4096ULL;
++		if (bytes != NULL) {
++			*bytes = total;
++		}
++		if (len == 0) {
++			return 0;
++		}
++		if (dst == NULL || offset > total || len > total - offset) {
++			return EINVAL;
++		}
++		return ufs_sm8750_lun_read_raw(5u, ufs_lun5_parts[i].start_lba, total, offset, dst, len);
++	}
++	return ENOENT;
++}
++
+ static void
+ ufs_lun4_scan_modem_gpt(void)
+ {
+@@ -2453,7 +2583,7 @@ ufs_lun4_scan_modem_gpt(void)
+ 	if (blk == NULL) {
+ 		return;
+ 	}
+-	if (ufs_sm8750_lun4_read_raw(1ULL, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
++	if (ufs_sm8750_lun_read_raw(4u, 1ULL, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
+ 		hakios_say("ufs_sm8750: LUN4 GPT LBA1 read failed\n");
+ 		kfree_data(blk, 4096);
+ 		return;
+@@ -2478,7 +2608,7 @@ ufs_lun4_scan_modem_gpt(void)
+ 	bool have[4] = { false, false, false, false };
+ 	bzero(found, sizeof(found));
+ 	for (uint32_t b = 0; b < gpt_blks; b++) {
+-		if (ufs_sm8750_lun4_read_raw(part_lba + b, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
++		if (ufs_sm8750_lun_read_raw(4u, part_lba + b, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
+ 			break;
+ 		}
+ 		for (unsigned e = 0; e < 32u; e++) {
+@@ -2582,7 +2712,7 @@ ufs_fat_next_cluster(const struct ufs_modem_part *mp, uint64_t part_bytes, bool
+ 	uint64_t ent_off = fat_off + (uint64_t)cur * (fat32 ? 4ULL : 2ULL);
+ 	uint64_t blk_off = ent_off & ~4095ULL;
+ 	uint32_t in_blk = (uint32_t)(ent_off & 4095ULL);
+-	if (ufs_sm8750_lun4_read_raw(mp->start_lba, part_bytes, blk_off, scratch, 4096ULL) != 0) {
++	if (ufs_sm8750_lun_read_raw(4u, mp->start_lba, part_bytes, blk_off, scratch, 4096ULL) != 0) {
+ 		return 0x0fffffffu;
+ 	}
+ 	if (fat32) {
+@@ -2611,7 +2741,7 @@ ufs_fat_lookup(const struct ufs_modem_part *mp, uint64_t part_bytes, bool fat32,
+ 		uint32_t span = (!fat32 && dir_clus == 0) ? root_sz : csize;
+ 		for (uint32_t off = 0; off < span; off += 4096u) {
+ 			uint32_t ask = (span - off > 4096u) ? 4096u : (span - off);
+-			if (ufs_sm8750_lun4_read_raw(mp->start_lba, part_bytes, base + off, sec, ask) != 0) {
++			if (ufs_sm8750_lun_read_raw(4u, mp->start_lba, part_bytes, base + off, sec, ask) != 0) {
+ 				return false;
+ 			}
+ 			for (uint32_t e = 0; e + 32u <= ask; e += 32u) {
+@@ -2660,7 +2790,7 @@ hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
+ 	for (unsigned p = 0; p < ufs_modem_part_count && !ok; p++) {
+ 		const struct ufs_modem_part *mp = &ufs_modem_parts[p];
+ 		uint64_t pbytes = mp->blocks * 4096ULL;
+-		if (ufs_sm8750_lun4_read_raw(mp->start_lba, pbytes, 0ULL, fat_sec, 4096ULL) != 0) {
++		if (ufs_sm8750_lun_read_raw(4u, mp->start_lba, pbytes, 0ULL, fat_sec, 4096ULL) != 0) {
+ 			continue;
+ 		}
+ 		uint16_t bps = (uint16_t)(fat_sec[11] | ((uint16_t)fat_sec[12] << 8));
+@@ -2733,7 +2863,7 @@ hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
+ 			uint32_t pos = 0;
+ 			while (pos < c_rem) {
+ 				uint32_t chunk = (c_rem - pos > 16384u) ? 16384u : (c_rem - pos);
+-				if (ufs_sm8750_lun4_read_raw(mp->start_lba, pbytes, c_off + pos, buf, chunk) != 0 ||
++				if (ufs_sm8750_lun_read_raw(4u, mp->start_lba, pbytes, c_off + pos, buf, chunk) != 0 ||
+ 				    !sink(ctx, done, buf, chunk)) {
+ 					stream_ok = false;
+ 					break;
+diff --git a/include/board/nas.h b/include/board/nas.h
+index f846003..961e39c 100644
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -42,4 +42,9 @@ int hakios_nas_client_open(struct hakios_nas_client *client, const struct hakios
+ int hakios_nas_client_poll(struct hakios_nas_client *client);
+ void hakios_nas_client_close(struct hakios_nas_client *client);
+ 
++/* Publish a modem's NAS state and SIM presence to sysctl kern.hakios.cellular_* (implemented in
++ * board/mpss.c; both the SM7325 bring-up and the SM8750 driver write through these). */
++void hakios_cellular_publish(bool up, const struct hakios_nas_state *state);
++void hakios_cellular_publish_sim(int state);
++
+ #endif
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+index b84cd2b..4c41a08 100644
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -7,8 +7,10 @@
+  *
+  *   modem_sm8750_test SCENARIO     one scenario a process: the driver keeps its state in statics
+  */
++#include <errno.h>
+ #include <unistd.h>
+ #include "fakekernel.h"
++#include <sys/board/nas.h>
+ 
+ #define SMEM_BYTES      0x200000u
+ #define PART_OFF        0x10000u
+@@ -52,10 +54,28 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
+ 
+ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size) { (void)phys; (void)size; return (vm_offset_t)io_regs; }
+ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size) { return ml_io_map(phys, size); }
++static uint8_t *low4g_buf, *rmtfs_buf;
+ vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int flags)
+ {
+ 	(void)phys; (void)flags;
+-	return size == SMEM_BYTES ? (vm_offset_t)smem_buf : 0;
++	if (size == SMEM_BYTES) {
++		return (vm_offset_t)smem_buf;
++	}
++	if (size == 0x100000u) {
++		if (low4g_buf == NULL) {
++			low4g_buf = aligned_alloc(4096, size);
++			memset(low4g_buf, 0, size);
++		}
++		return (vm_offset_t)low4g_buf;
++	}
++	if (size == 0x400000u) {
++		if (rmtfs_buf == NULL) {
++			rmtfs_buf = aligned_alloc(4096, size);
++			memset(rmtfs_buf, 0, size);
++		}
++		return (vm_offset_t)rmtfs_buf;
++	}
++	return 0;
+ }
+ void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
+ uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
+@@ -71,6 +91,69 @@ bool hakios_aoss_qmp_send(const char *msg) { (void)msg; return true; }
+ bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level) { (void)name; (void)min_level; return true; }
+ const struct hakios_board *hakios_board(void) { return NULL; }
+ 
++/* phase 2: fake UFS partitions for LUN 5 (modemst1/modemst2/fsg/fsc) and the sysctl publishers */
++static uint8_t fake_modemst1[4096], fake_modemst2[4096], fake_fsg[1024], fake_fsc[512];
++static int fake_partitions_made;
++static int published_up, published_registered, published_bars, published_sim, published_calls;
++
++static void
++fake_parts_fill(uint8_t *p, size_t n, unsigned tag)
++{
++	for (size_t i = 0; i < n; i++) {
++		p[i] = (uint8_t)(i * 7u + tag);
++	}
++}
++
++int
++hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
++{
++	struct { const char *n; uint8_t *d; uint64_t s; unsigned tag; } t[4] = {
++		{ "modemst1", fake_modemst1, sizeof(fake_modemst1), 0x11 },
++		{ "modemst2", fake_modemst2, sizeof(fake_modemst2), 0x22 },
++		{ "fsg", fake_fsg, sizeof(fake_fsg), 0x33 },
++		{ "fsc", fake_fsc, sizeof(fake_fsc), 0x44 },
++	};
++
++	if (!fake_partitions_made) {
++		for (unsigned i = 0; i < 4; i++) {
++			fake_parts_fill(t[i].d, (size_t)t[i].s, t[i].tag);
++		}
++		fake_partitions_made = 1;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (strcmp(name, t[i].n) != 0) {
++			continue;
++		}
++		if (bytes != NULL) {
++			*bytes = t[i].s;
++		}
++		if (len == 0) {
++			return 0;
++		}
++		if (dst == NULL || offset > t[i].s || len > t[i].s - offset) {
++			return EINVAL;
++		}
++		memcpy(dst, t[i].d + offset, (size_t)len);
++		return 0;
++	}
++	return ENOENT;
++}
++
++void
++hakios_cellular_publish(bool up, const struct hakios_nas_state *state)
++{
++	published_calls++;
++	published_up = up ? 1 : 0;
++	published_registered = state->registered ? 1 : 0;
++	published_bars = state->bars;
++}
++
++void
++hakios_cellular_publish_sim(int state)
++{
++	published_sim = state;
++}
++
+ #pragma GCC diagnostic ignored "-Wformat"
+ #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+ #pragma GCC diagnostic ignored "-Wsign-compare"
+@@ -236,7 +319,7 @@ static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *l
+ }
+ 
+ static void
+-modem_qrtr_send(const uint8_t *datagram, uint32_t n)
++modem_qrtr_datagram_send(const uint8_t *datagram, uint32_t n)
+ {
+ 	uint32_t words[2] = { n, 0 };
+ 	uint8_t more[128];
+@@ -311,7 +394,7 @@ glink_qrtr_scenario(void)
+ 		h->to_port = QRTR_CONTROL;
+ 		memcpy(dgram + sizeof(*h), &c, sizeof(c));
+ 	}
+-	modem_qrtr_send(dgram, DGRAM_LEN);
++	modem_qrtr_datagram_send(dgram, DGRAM_LEN);
+ 	qrtr_flush_tx();
+ 	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
+ 		if (cmd == GLINK_DONE_REUSE) done_found++;
+@@ -344,7 +427,7 @@ glink_qrtr_scenario(void)
+ 		h->to_port = QRTR_CONTROL;
+ 		memcpy(dgram + sizeof(*h), &c, sizeof(c));
+ 	}
+-	modem_qrtr_send(dgram, dlen);
++	modem_qrtr_datagram_send(dgram, dlen);
+ 	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
+ 	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
+ 	if (failures) {
+@@ -352,12 +435,438 @@ glink_qrtr_scenario(void)
+ 	}
+ }
+ 
++/* ---- phase 2: RMTFS and the QMI clients ----------------------------------------------------------- */
++
++static void
++tx_clear(void)
++{
++	for (uint32_t i = 0; i < tx_count; i++) {
++		kfree_data(tx_queue[i].data, tx_queue[i].len);
++	}
++	tx_count = 0;
++}
++
++static uint32_t
++qrtr_packet(uint8_t *out, uint32_t type, uint32_t from_node, uint32_t from_port, uint32_t to_node, uint32_t to_port,
++    const void *payload, uint32_t len)
++{
++	struct qrtr_header *h = (struct qrtr_header *)out;
++	uint32_t padded = (len + 3) & ~3u;
++
++	memset(out, 0, sizeof(*h) + padded);
++	h->version = 1;
++	h->type = type;
++	h->from_node = from_node;
++	h->from_port = from_port;
++	h->size = len;
++	h->to_node = to_node;
++	h->to_port = to_port;
++	if (len != 0) {
++		memcpy(out + sizeof(*h), payload, len);
++	}
++	return (uint32_t)sizeof(*h) + padded;
++}
++
++/* the QRTR datagram a queued packet (tx_queue[i]) carries */
++static const struct qrtr_header *
++queued(uint32_t i)
++{
++	return (const struct qrtr_header *)tx_queue[i].data;
++}
++
++static const uint8_t *
++queued_payload(uint32_t i)
++{
++	return (const uint8_t *)(queued(i) + 1);
++}
++
++static uint32_t
++qmi_result_begin(uint8_t *m, uint8_t flags, uint16_t txn, uint16_t msg, uint16_t result, uint16_t error)
++{
++	memset(m, 0, 64);
++	m[0] = flags;
++	m[1] = (uint8_t)txn;
++	m[2] = (uint8_t)(txn >> 8);
++	m[3] = (uint8_t)msg;
++	m[4] = (uint8_t)(msg >> 8);
++	m[7] = 2;
++	m[8] = 4;
++	m[9] = 0;
++	m[10] = (uint8_t)result;
++	m[11] = (uint8_t)(result >> 8);
++	m[12] = (uint8_t)error;
++	m[13] = (uint8_t)(error >> 8);
++	m[5] = 7;                               /* the result TLV (2, 4, 0, ..) is 7 bytes */
++	m[6] = 0;
++	return 14;
++}
++
++static uint32_t
++qmi_append(uint8_t *m, uint32_t at, uint8_t type, const void *value, uint16_t len)
++{
++	m[at++] = type;
++	m[at++] = (uint8_t)len;
++	m[at++] = (uint8_t)(len >> 8);
++	if (len != 0) {
++		memcpy(m + at, value, len);
++	}
++	at += len;
++	m[5] = (uint8_t)((at - 7) & 0xff);
++	m[6] = (uint8_t)((at - 7) >> 8);
++	return at;
++}
++
++static void
++rmtfs_scenario(void)
++{
++	uint8_t packet[512], payload[256], value[32];
++	uint32_t n, len;
++	const uint8_t *pl;
++
++	shared_memory();
++	gl.openings = 1;
++	CHECK(rmtfs_prepare(), "rmtfs_prepare");
++	CHECK(rmtfs_port != NULL, "an RMTFS port");
++	CHECK(our_servers[0].service == RMTFS_SERVICE && our_servers[0].instance == 1 && our_servers[0].port == rmtfs_port->number,
++	    "service 14 advertised on the port");
++	CHECK(rmtfs_files[0].size == sizeof(fake_modemst1) && rmtfs_files[0].data != NULL, "modemst1 loaded (%llu)",
++	    (unsigned long long)rmtfs_files[0].size);
++	CHECK(rmtfs_files[1].size == sizeof(fake_modemst2) && rmtfs_files[2].size == sizeof(fake_fsc) &&
++	    rmtfs_files[3].size == sizeof(fake_fsg), "the four partitions loaded");
++	CHECK(rmtfs_buffer_pa == RMTFS_BUFFER_PA && rmtfs_window != NULL && rmtfs_shared, "buffer mapped and shared");
++
++	/* HELLO: answered, and our one service advertised, then the empty end */
++	tx_clear();
++	{
++		struct qrtr_control hello = { .command = QRTR_HELLO };
++
++		n = qrtr_packet(packet, QRTR_HELLO, 0, QRTR_CONTROL, QRTR_US, QRTR_CONTROL, &hello, sizeof(hello));
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 2, "HELLO answer + NEW_SERVER(RMTFS) queued (%u)", tx_count);
++	if (tx_count == 2) {
++		struct qrtr_control *c;
++
++		CHECK(queued(0)->type == QRTR_HELLO, "first is the HELLO answer");
++		CHECK(queued(1)->type == QRTR_NEW_SERVER, "second is NEW_SERVER");
++		c = (struct qrtr_control *)(queued_payload(1));
++		CHECK(c->words[0] == RMTFS_SERVICE && c->words[1] == 1 && c->words[2] == QRTR_US &&
++		    c->words[3] == rmtfs_port->number, "RMTFS advertised (%u %u %u %u)", c->words[0], c->words[1], c->words[2],
++		    c->words[3]);
++	}
++	tx_clear();
++
++	/* LOOKUP of service 14: one NEW_SERVER for RMTFS and the end */
++	{
++		struct qrtr_control lk;
++
++		memset(&lk, 0, sizeof(lk));
++		lk.command = QRTR_NEW_LOOKUP;
++		lk.words[0] = RMTFS_SERVICE;
++		n = qrtr_packet(packet, QRTR_NEW_LOOKUP, 0, QRTR_CONTROL, QRTR_US, QRTR_CONTROL, &lk, sizeof(lk));
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 2, "lookup answered with one server + end (%u)", tx_count);
++	tx_clear();
++
++	/* OPEN /boot/modem_fs1 */
++	{
++		uint32_t at = 7;
++
++		memset(payload, 0, sizeof(payload));
++		payload[1] = 1;
++		payload[3] = RMTFS_OPEN;
++		memcpy(value, "/boot/modem_fs1", 15);
++		qmi_append(payload, at, 1, value, 15);
++		n = qrtr_packet(packet, QRTR_DATA, 0, 0x20, QRTR_US, rmtfs_port->number, payload, 7 + 3 + 15);
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 1, "OPEN answered (%u)", tx_count);
++	if (tx_count == 1) {
++		pl = queued_payload(0);
++		len = queued(0)->size;
++		CHECK(len == 21 && pl[0] == 2 && pl[3] == RMTFS_OPEN && pl[10] == 0 && pl[14] == 0x10 && pl[15] == 4 &&
++		    pl[17] == 1, "OPEN success, caller 1 (%u bytes)", len);
++	}
++	tx_clear();
++
++	/* ALLOC_BUFF: given our buffer */
++	{
++		uint32_t ask = 4096;
++
++		memset(payload, 0, sizeof(payload));
++		payload[1] = 2;
++		payload[3] = RMTFS_ALLOC_BUFF;
++		qmi_append(payload, 7, 2, &ask, 4);
++		n = qrtr_packet(packet, QRTR_DATA, 0, 0x20, QRTR_US, rmtfs_port->number, payload, 7 + 7);
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 1, "ALLOC_BUFF answered (%u)", tx_count);
++	if (tx_count == 1) {
++		uint64_t pa = 0;
++
++		pl = queued_payload(0);
++		len = queued(0)->size;
++		CHECK(len == 25 && pl[14] == 0x10 && pl[15] == 8, "buffer address TLV (%u)", len);
++		if (len == 25) {
++			memcpy(&pa, pl + 17, 8);
++			CHECK(pa == RMTFS_BUFFER_PA, "buffer at %#llx", (unsigned long long)pa);
++		}
++	}
++	tx_clear();
++
++	/* RW_IOVEC read: sector 1, 2 sectors into the buffer at +0x100 */
++	{
++		uint32_t caller = 1, entry[3];
++		uint8_t dir = 0, list[13];
++
++		memset(payload, 0, sizeof(payload));
++		payload[1] = 3;
++		payload[3] = RMTFS_RW_IOVEC;
++		qmi_append(payload, 7, 1, &caller, 4);
++		qmi_append(payload, 7 + 7, 2, &dir, 1);
++		entry[0] = 1;
++		entry[1] = (uint32_t)(RMTFS_BUFFER_PA + 0x100);
++		entry[2] = 2;
++		list[0] = 1;
++		memcpy(list + 1, entry, 12);
++		qmi_append(payload, 7 + 7 + 4, 3, list, sizeof(list));
++		n = qrtr_packet(packet, QRTR_DATA, 0, 0x20, QRTR_US, rmtfs_port->number, payload, 7 + 7 + 4 + 3 + 13);
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 1 && queued_payload(0)[10] == 0, "READ served (result %u)", tx_count ? queued_payload(0)[10] : 99);
++	CHECK(rmtfs_reads == 1 && rmtfs_sectors_read == 2, "one read, 2 sectors");
++	CHECK(memcmp(rmtfs_buf + 0x100, fake_modemst1 + 512, 1024) == 0, "the buffer carries sectors 1..2 of modemst1");
++	tx_clear();
++
++	/* RW_IOVEC write: sector 0 from the buffer at +0x200 goes to memory, never to the storage */
++	{
++		uint32_t caller = 1, entry[3];
++		uint8_t dir = 1, list[13];
++
++		for (unsigned i = 0; i < 512; i++) {
++			rmtfs_buf[0x200 + i] = (uint8_t)(0xa5 ^ i);
++		}
++		memset(payload, 0, sizeof(payload));
++		payload[1] = 4;
++		payload[3] = RMTFS_RW_IOVEC;
++		qmi_append(payload, 7, 1, &caller, 4);
++		qmi_append(payload, 7 + 7, 2, &dir, 1);
++		entry[0] = 0;
++		entry[1] = (uint32_t)(RMTFS_BUFFER_PA + 0x200);
++		entry[2] = 1;
++		list[0] = 1;
++		memcpy(list + 1, entry, 12);
++		qmi_append(payload, 7 + 7 + 4, 3, list, sizeof(list));
++		n = qrtr_packet(packet, QRTR_DATA, 0, 0x20, QRTR_US, rmtfs_port->number, payload, 7 + 7 + 4 + 3 + 13);
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 1 && queued_payload(0)[10] == 0, "WRITE served");
++	CHECK(rmtfs_files[0].data[0] == (0xa5 ^ 0) && rmtfs_files[0].data[511] == (uint8_t)(0xa5 ^ 255),
++	    "the write is in our memory");
++	CHECK(fake_modemst1[0] == (uint8_t)(0 * 7u + 0x11) && fake_modemst1[511] == (uint8_t)(511u * 7u + 0x11),
++	    "the storage is untouched");
++	tx_clear();
++
++	/* a write outside the file is refused */
++	{
++		uint32_t caller = 1, entry[3];
++		uint8_t dir = 1, list[13];
++
++		memset(payload, 0, sizeof(payload));
++		payload[1] = 5;
++		payload[3] = RMTFS_RW_IOVEC;
++		qmi_append(payload, 7, 1, &caller, 4);
++		qmi_append(payload, 7 + 7, 2, &dir, 1);
++		entry[0] = 4096;
++		entry[1] = (uint32_t)(RMTFS_BUFFER_PA + 0x200);
++		entry[2] = 1;
++		list[0] = 1;
++		memcpy(list + 1, entry, 12);
++		qmi_append(payload, 7 + 7 + 4, 3, list, sizeof(list));
++		n = qrtr_packet(packet, QRTR_DATA, 0, 0x20, QRTR_US, rmtfs_port->number, payload, 7 + 7 + 4 + 3 + 13);
++		qrtr_input(packet, n);
++	}
++	CHECK(tx_count == 1 && queued_payload(0)[10] == 1 && rmtfs_refused == 1, "outside the file: refused");
++	tx_clear();
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
++static void
++new_server_to(uint8_t *packet, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
++{
++	struct qrtr_control c;
++	uint32_t n;
++
++	memset(&c, 0, sizeof(c));
++	c.command = QRTR_NEW_SERVER;
++	c.words[0] = service;
++	c.words[1] = instance;
++	c.words[2] = node;
++	c.words[3] = port;
++	n = qrtr_packet(packet, QRTR_NEW_SERVER, 0, QRTR_CONTROL, QRTR_US, QRTR_CONTROL, &c, sizeof(c));
++	qrtr_input(packet, n);
++}
++
++static void
++to_our_port(uint8_t *packet, uint32_t from_port, uint32_t to_port, const uint8_t *qmi, uint32_t len)
++{
++	uint32_t n = qrtr_packet(packet, QRTR_DATA, 0, from_port, QRTR_US, to_port, qmi, len);
++
++	qrtr_input(packet, n);
++}
++
++static void
++qmi_scenario(void)
++{
++	uint8_t packet[512], m[128], card[96];
++	uint32_t n;
++	uint16_t txn;
++
++	shared_memory();
++	gl.openings = 1;
++	published_calls = published_sim = 0;
++	CHECK(qmi_prepare(), "qmi_prepare opens the clients");
++	CHECK(nas_opened && nas_client.port != NULL, "NAS report client opened");
++
++	/* the modem announces DMS (2), NAS (3) and UIM (0x0b) */
++	new_server_to(packet, 2, 1, 0, 0x40);
++	new_server_to(packet, 3, 1, 0, 0x50);
++	new_server_to(packet, 0x0b, 1, 0, 0x60);
++	CHECK(dms_port_number == 0x40 && nas_ctl_port_number == 0x50 && uim_port_number == 0x60, "servers recorded");
++	CHECK(nas_client.connected && nas_client.peer_port == 0x50, "NAS report client connected");
++
++	/* first tick: DMS asked to go online; the NAS client's own questions go out */
++	tx_clear();
++	qmi_tick();
++	{
++		int saw_dms = 0, saw_nas24 = 0, saw_nas4f = 0;
++
++		for (uint32_t i = 0; i < tx_count; i++) {
++			const uint8_t *pl = queued_payload(i);
++
++			if (queued(i)->type != QRTR_DATA) {
++				continue;
++			}
++			if (queued(i)->to_port == 0x40 && pl[3] == (DMS_SET_OPERATING_MODE & 0xff) && pl[4] == 0 &&
++			    pl[10] == 0) {
++				saw_dms++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x24) {
++				saw_nas24++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x4f) {
++				saw_nas4f++;
++			}
++		}
++		CHECK(saw_dms == 1, "DMS SET OPERATING MODE online sent (%d)", saw_dms);
++		CHECK(saw_nas24 == 1 && saw_nas4f == 1, "NAS serving system + signal asked (%d/%d)", saw_nas24, saw_nas4f);
++	}
++	tx_clear();
++	CHECK(nas_polls == 0 || nas_polls == 1, "NAS poll counted");
++
++	/* the modem agrees: online */
++	txn = dms_online_txn;
++	n = qmi_result_begin(m, 2, txn, DMS_SET_OPERATING_MODE, 0, 0);
++	to_our_port(packet, 0x40, dms_port->number, m, n);
++	CHECK(dms_online, "DMS online after the answer");
++	CHECK(dms_replies == 1, "one DMS answer counted");
++
++	/* next tick: UIM card status, NAS selection/registration asked */
++	tx_clear();
++	qmi_tick();
++	{
++		int saw_uim = 0, saw_sel = 0, saw_reg = 0;
++
++		for (uint32_t i = 0; i < tx_count; i++) {
++			const uint8_t *pl = queued_payload(i);
++
++			if (queued(i)->type != QRTR_DATA) {
++				continue;
++			}
++			if (queued(i)->to_port == 0x60 && pl[3] == (UIM_GET_CARD_STATUS & 0xff)) {
++				saw_uim++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x34) {
++				saw_sel++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x22 && pl[10] == 1) {
++				saw_reg++;
++			}
++		}
++		CHECK(saw_uim == 1, "UIM card status asked (%d)", saw_uim);
++		CHECK(saw_sel == 1 && saw_reg == 1, "NAS selection + initiate register asked (%d/%d)", saw_sel, saw_reg);
++	}
++	tx_clear();
++
++	/* the card: one slot, card present, one USIM READY, primary GW set (not 0xffff) */
++	{
++		uint32_t at = qmi_result_begin(card, 2, 5, UIM_GET_CARD_STATUS, 0, 0), v = at;
++		uint8_t data[64];
++
++		memset(data, 0, sizeof(data));
++		data[0] = 0;                    /* primary GW application 0 */
++		data[1] = 0;                    /* in slot 1 */
++		data[2] = 0;
++		data[3] = 0;
++		data[4] = 0;
++		data[5] = 0;
++		data[6] = 0;
++		data[7] = 0;
++		data[8] = 1;                    /* one slot */
++		data[9] = 1;                    /* card present */
++		data[13] = 0;                   /* error 0 */
++		data[14] = 1;                   /* one application */
++		data[15] = 2;                   /* USIM */
++		data[16] = 7;                   /* READY */
++		data[21] = 0;                   /* AID length 0 */
++		data[22] = 0; data[23] = 1; data[24] = 10; data[25] = 0; data[26] = 1; data[27] = 10; data[28] = 0;
++		at = qmi_append(card, at, 0x10, data, 29);
++		(void)v;
++		to_our_port(packet, 0x60, uim_port->number, card, at);
++		CHECK(sim_state == 2 && published_sim == 2, "SIM READY published (state %u, published %d)", sim_state, published_sim);
++		CHECK(nas_ctl_asked == true, "selection/registration asked once");
++	}
++	tx_clear();
++
++	/* NAS: serving system registered on 460-00 "TEST", then signal -95 dBm on LTE */
++	{
++		uint32_t at = qmi_result_begin(m, 2, 1, 0x24, 0, 0);
++		uint8_t serving[5] = { 1, 2, 2, 0, 0 };
++		uint8_t plmn[9] = { 0xcc, 0x01, 0x00, 0x00, 4, 'T', 'E', 'S', 'T' };
++		uint32_t port_number = ((struct qrtr_local_port *)nas_client.port)->number;
++
++		at = qmi_append(m, at, 0x01, serving, sizeof(serving));
++		at = qmi_append(m, at, 0x10, plmn, sizeof(plmn));
++		to_our_port(packet, 0x50, port_number, m, at);
++		CHECK(nas_client.state.registered && published_registered == 1, "registered published");
++		CHECK(strcmp(nas_client.state.operator_name, "TEST") == 0 && nas_client.state.mcc == 460, "operator %s (%u)",
++		    nas_client.state.operator_name, nas_client.state.mcc);
++
++		at = qmi_result_begin(m, 2, 2, 0x4f, 0, 0);
++		uint8_t lte[6] = { 0, 0, 0xa1, 0xff, 0, 0 };
++		at = qmi_append(m, at, 0x14, lte, sizeof(lte));
++		to_our_port(packet, 0x50, port_number, m, at);
++		CHECK(nas_client.state.has_signal && nas_client.state.dbm == -95 && nas_client.state.radio_interface == 8,
++		    "signal -95 LTE (%d, %u)", nas_client.state.dbm, nas_client.state.radio_interface);
++		CHECK(nas_client.state.bars == 4 && published_bars == 4, "bars 4 (%u, %d)", nas_client.state.bars, published_bars);
++		(void)txn;
++	}
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
+ static const struct {
+ 	const char *name;
+ 	void (*run)(void);
+ } scenarios[] = {
+ 	{ "smem", smem_scenario },
+ 	{ "glink_qrtr", glink_qrtr_scenario },
++	{ "rmtfs", rmtfs_scenario },
++	{ "qmi", qmi_scenario },
+ };
+ 
+ int
