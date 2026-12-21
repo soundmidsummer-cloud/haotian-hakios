@@ -1,5 +1,5 @@
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
-index 7688327..8e6865b 100644
+index 7688327..f6c5a45 100644
 --- a/drivers/board/modem_sm8750.c
 +++ b/drivers/board/modem_sm8750.c
 @@ -17,10 +17,15 @@
@@ -102,16 +102,11 @@ index 7688327..8e6865b 100644
  }
  
 +/* A "new server" of one of ours to a node's control port; `end`: the empty one that ends a lookup's answer. */
- static void
--qrtr_announce_end(uint32_t node)
++static void
 +qrtr_announce(uint32_t node, unsigned server, bool end)
- {
--	struct qrtr_control end;
++{
 +	struct qrtr_control packet;
- 
--	bzero(&end, sizeof(end));
--	end.command = QRTR_NEW_SERVER;
--	(void)qrtr_queue(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &end, sizeof(end));
++
 +	bzero(&packet, sizeof(packet));
 +	packet.command = QRTR_NEW_SERVER;
 +	if (!end && server < QRTR_MAX_OUR_SERVERS && our_servers[server].port != 0) {
@@ -156,12 +151,17 @@ index 7688327..8e6865b 100644
 +}
 +
 +/* The services that were there before a lookup asked are told to it now (once). */
-+static void
+ static void
+-qrtr_announce_end(uint32_t node)
 +qrtr_fresh(void)
-+{
+ {
+-	struct qrtr_control end;
 +	for (unsigned p = 0; p < QRTR_MAX_PORTS; p++) {
 +		struct qrtr_local_port *lp = &qrtr_ports[p];
-+
+ 
+-	bzero(&end, sizeof(end));
+-	end.command = QRTR_NEW_SERVER;
+-	(void)qrtr_queue(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &end, sizeof(end));
 +		if (lp->number == 0 || lp->server == NULL) {
 +			continue;
 +		}
@@ -255,7 +255,7 @@ index 7688327..8e6865b 100644
  	}
  	if (header.type == QRTR_RESUME_TX) {
  		return;
-@@ -1838,11 +1955,1039 @@ qrtr_input(const uint8_t *data, uint32_t length)
+@@ -1838,13 +1955,1068 @@ qrtr_input(const uint8_t *data, uint32_t length)
  		qrtr_control_handle(&header, &control);
  		return;
  	}
@@ -274,9 +274,9 @@ index 7688327..8e6865b 100644
 -		    header.type == QRTR_DATA ? ": a client's data; no client port here yet" : "");
 +		say("QRTR: datagram type %u from node %u port %u to port %u (%u bytes): nobody here listens there\n", header.type,
 +		    header.from_node, header.from_port, header.to_port, header.size);
-+	}
-+}
-+
+ 	}
+ }
+ 
 +/* ---- our ports and the transport the QMI helpers take (sys/board/qrtr.h) -------------------------- */
 +
 +static struct qrtr_local_port *
@@ -676,7 +676,7 @@ index 7688327..8e6865b 100644
 +			    rmtfs_files[file].partition, write ? " (kept in memory, not on the storage)" : "");
 +		}
 +		break;
- 	}
++	}
 +	case RMTFS_GET_DEV_ERROR:
 +		tlv[0] = 0x10;                  /* the device's error status: none */
 +		tlv[1] = 1;
@@ -780,7 +780,7 @@ index 7688327..8e6865b 100644
 +static struct qrtr_local_port *dms_port, *uim_port, *nas_ctl_port;
 +static uint32_t dms_node, dms_port_number, uim_node, uim_port_number, nas_ctl_node, nas_ctl_port_number;
 +static uint16_t dms_transaction, uim_transaction, dms_online_txn;
-+static bool dms_online, dms_tried_low, nas_ctl_asked;
++static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, nas_ctl_asked;
 +static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
 +static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
 +static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
@@ -788,7 +788,7 @@ index 7688327..8e6865b 100644
 +static bool sim_switched, sim_provisioned;
 +static struct hakios_nas_client nas_client;
 +static bool nas_opened;
-+static uint32_t nas_polls, nas_changes;
++static uint32_t nas_polls, nas_changes, nas_logged_answers;
 +
 +/* The state goes to the sysctls kern.hakios.cellular_* (published from board/mpss.c). */
 +static void
@@ -855,11 +855,19 @@ index 7688327..8e6865b 100644
 +	}
 +	dms_replies++;
 +	if (message == DMS_GET_OPERATING_MODE) {
++		uint32_t reason = ~0u, hw = ~0u;
++
 +		if ((v = qmi_tlv(m, length, 1, &size)) != NULL && size >= 1) {
 +			dms_last_mode = v[0];
 +		}
-+		say("QMI DMS: operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), result %u error %u\n",
-+		    dms_last_mode, result, error);
++		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 2) {
++			reason = (uint32_t)(v[0] | v[1] << 8);
++		}
++		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 1) {
++			hw = v[0];
++		}
++		say("QMI DMS: operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), offline reason %#x, "
++		    "hardware restriction %u; result %u error %u\n", dms_last_mode, reason, hw, result, error);
 +	} else if (message == DMS_SET_OPERATING_MODE) {
 +		say("QMI DMS: set operating mode: result %u, error %u (transaction %u)\n", result, error, txn);
 +		if (txn == dms_online_txn) {
@@ -868,11 +876,11 @@ index 7688327..8e6865b 100644
 +			if (result == 0) {
 +				dms_online = true;
 +				say("QMI DMS: THE MODEM IS ONLINE\n");
-+			} else if (error == 52 && !dms_tried_low) {
++			} else if (!dms_tried_low) {
 +				dms_tried_low = true;
-+				say("QMI DMS: online refused (error 52); going through low power first\n");
-+				(void)dms_request(DMS_SET_OPERATING_MODE, DMS_LOW_POWER, NULL);
-+				dms_next_us = now_us() + 3000000ULL;
++				dms_need_low = true;
++				say("QMI DMS: online refused (error %u); trying low power first\n", error);
++				dms_next_us = now_us() + 1000000ULL;
 +			}
 +		}
 +	}
@@ -1223,12 +1231,22 @@ index 7688327..8e6865b 100644
 +{
 +	uint64_t now = now_us();
 +
-+	if (dms_port_number != 0 && !dms_online && (dms_next_us == 0 || now >= dms_next_us) && dms_tries < 8) {
-+		if (dms_request(DMS_SET_OPERATING_MODE, DMS_ONLINE, &dms_online_txn)) {
-+			dms_tries++;
-+			say("QMI DMS: asked for operating mode %u (attempt %u)\n", DMS_ONLINE, dms_tries);
++	if (dms_port_number != 0 && !dms_online && (dms_next_us == 0 || now >= dms_next_us) && dms_tries < 12) {
++		uint32_t mode = DMS_ONLINE;
++
++		if (!dms_got_mode) {
++			dms_got_mode = true;
++			(void)dms_request(DMS_GET_OPERATING_MODE, 0, NULL);
 +		}
-+		dms_next_us = now + 5000000ULL;
++		if (dms_need_low) {
++			mode = DMS_LOW_POWER;
++			dms_need_low = false;
++		}
++		if (dms_request(DMS_SET_OPERATING_MODE, mode, &dms_online_txn)) {
++			dms_tries++;
++			say("QMI DMS: asked for operating mode %u (attempt %u)\n", mode, dms_tries);
++		}
++		dms_next_us = now + (mode == DMS_LOW_POWER ? 2000000ULL : 4000000ULL);
 +	}
 +	if (sim_reprobe_us != 0 && now >= sim_reprobe_us) {
 +		sim_reprobe_us = 0;
@@ -1239,7 +1257,8 @@ index 7688327..8e6865b 100644
 +			nas_ctl_asked = false;
 +		}
 +	}
-+	if (dms_online && uim_port_number != 0 && (uim_next_us == 0 || now >= uim_next_us)) {
++	/* the card answers whether or not the modem has agreed to go online yet */
++	if (uim_port_number != 0 && (uim_next_us == 0 || now >= uim_next_us)) {
 +		if (uim_card_request()) {
 +			uim_next_us = now + (sim_state == 2 ? 30000000ULL : 2000000ULL);
 +			if (sim_state == 2 && nas_ctl_port_number != 0) {
@@ -1247,7 +1266,7 @@ index 7688327..8e6865b 100644
 +			}
 +		}
 +	}
-+	if (dms_online && nas_ctl_port_number != 0 && !nas_ctl_asked) {
++	if (nas_ctl_port_number != 0 && !nas_ctl_asked) {
 +		nas_ctl_ask();
 +	}
 +	if (nas_opened && nas_client.connected && (nas_next_us == 0 || now >= nas_next_us)) {
@@ -1255,6 +1274,14 @@ index 7688327..8e6865b 100644
 +			nas_polls++;
 +		}
 +		nas_next_us = now + 1000000ULL;
++	}
++	if (nas_opened && nas_client.answers != nas_logged_answers) {
++		nas_logged_answers = nas_client.answers;
++		if (nas_logged_answers <= 6) {
++			say("NAS: %u answers; registered=%d signal=%d/%d dBm bars=%u operator=\"%s\" (%u-%u)\n", nas_logged_answers,
++			    nas_client.state.registered, nas_client.state.has_signal, nas_client.state.dbm, nas_client.state.bars,
++			    nas_client.state.operator_name, nas_client.state.mcc, nas_client.state.mnc);
++		}
 +	}
 +}
 +
@@ -1295,10 +1322,12 @@ index 7688327..8e6865b 100644
 +	glink_say_pending();
 +	qrtr_fresh();
 +	qmi_tick();
- }
- 
++}
++
  /* ---- the bring-up thread ------------------------------------------------------------------------- */
-@@ -1872,6 +3017,7 @@ static void
+ 
+ static volatile bool modem_leaving;
+@@ -1872,6 +3044,7 @@ static void
  modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  {
  	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
@@ -1306,7 +1335,7 @@ index 7688327..8e6865b 100644
  	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
  	bool nodsm = false;
  	const char *failed = NULL;
-@@ -1881,11 +3027,14 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1881,11 +3054,14 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
  		nodsm = true;
  	}
@@ -1323,7 +1352,7 @@ index 7688327..8e6865b 100644
  
  	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
  		sleep_ms(100);
-@@ -2059,15 +3208,23 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -2059,15 +3235,23 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  
  	step = 9;
@@ -1351,7 +1380,7 @@ index 7688327..8e6865b 100644
  			sleep_ms(2);
  		}
  	}
-@@ -2077,10 +3234,16 @@ summary:
+@@ -2077,10 +3261,16 @@ summary:
  	{
  		unsigned services = qrtr_service_count();
  		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
@@ -1370,7 +1399,7 @@ index 7688327..8e6865b 100644
  		if (services != 0) {
  			say("modem8750: services seen:");
  			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
-@@ -2095,14 +3258,18 @@ summary:
+@@ -2095,14 +3285,18 @@ summary:
  	if (failed != NULL || stop_after(step)) {
  		goto out;
  	}
@@ -1393,7 +1422,7 @@ index 7688327..8e6865b 100644
  	thread_terminate(current_thread());
  }
  
-@@ -2137,6 +3304,8 @@ hakios_modem_sm8750_quiesce(void)
+@@ -2137,6 +3331,8 @@ hakios_modem_sm8750_quiesce(void)
  	}
  	smp2p_set_stop();
  	sleep_ms(50);
@@ -1728,7 +1757,7 @@ index f846003..961e39c 100644
 +
  #endif
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
-index b84cd2b..4c41a08 100644
+index b84cd2b..f67dc81 100644
 --- a/workbench/modem_sm8750_test.c
 +++ b/workbench/modem_sm8750_test.c
 @@ -7,8 +7,10 @@
@@ -1869,7 +1898,7 @@ index b84cd2b..4c41a08 100644
  	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
  	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
  	if (failures) {
-@@ -352,12 +435,438 @@ glink_qrtr_scenario(void)
+@@ -352,12 +435,442 @@ glink_qrtr_scenario(void)
  	}
  }
  
@@ -2180,7 +2209,7 @@ index b84cd2b..4c41a08 100644
 +	tx_clear();
 +	qmi_tick();
 +	{
-+		int saw_dms = 0, saw_nas24 = 0, saw_nas4f = 0;
++		int saw_dms = 0, saw_dms_get = 0, saw_uim = 0, saw_nas24 = 0, saw_nas4f = 0, saw_sel = 0, saw_reg = 0;
 +
 +		for (uint32_t i = 0; i < tx_count; i++) {
 +			const uint8_t *pl = queued_payload(i);
@@ -2188,9 +2217,21 @@ index b84cd2b..4c41a08 100644
 +			if (queued(i)->type != QRTR_DATA) {
 +				continue;
 +			}
++			if (queued(i)->to_port == 0x40 && pl[3] == (DMS_GET_OPERATING_MODE & 0xff) && pl[4] == 0) {
++				saw_dms_get++;
++			}
 +			if (queued(i)->to_port == 0x40 && pl[3] == (DMS_SET_OPERATING_MODE & 0xff) && pl[4] == 0 &&
 +			    pl[10] == 0) {
 +				saw_dms++;
++			}
++			if (queued(i)->to_port == 0x60 && pl[3] == (UIM_GET_CARD_STATUS & 0xff)) {
++				saw_uim++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x34) {
++				saw_sel++;
++			}
++			if (queued(i)->to_port == 0x50 && pl[3] == 0x22 && pl[10] == 1) {
++				saw_reg++;
 +			}
 +			if (queued(i)->to_port == 0x50 && pl[3] == 0x24) {
 +				saw_nas24++;
@@ -2199,8 +2240,11 @@ index b84cd2b..4c41a08 100644
 +				saw_nas4f++;
 +			}
 +		}
++		CHECK(saw_dms_get == 1, "DMS GET OPERATING MODE asked (%d)", saw_dms_get);
 +		CHECK(saw_dms == 1, "DMS SET OPERATING MODE online sent (%d)", saw_dms);
++		CHECK(saw_uim == 1, "UIM card status asked on the first tick (%d)", saw_uim);
 +		CHECK(saw_nas24 == 1 && saw_nas4f == 1, "NAS serving system + signal asked (%d/%d)", saw_nas24, saw_nas4f);
++		CHECK(saw_sel == 1 && saw_reg == 1, "NAS selection + initiate register asked (%d/%d)", saw_sel, saw_reg);
 +	}
 +	tx_clear();
 +	CHECK(nas_polls == 0 || nas_polls == 1, "NAS poll counted");
@@ -2212,30 +2256,19 @@ index b84cd2b..4c41a08 100644
 +	CHECK(dms_online, "DMS online after the answer");
 +	CHECK(dms_replies == 1, "one DMS answer counted");
 +
-+	/* next tick: UIM card status, NAS selection/registration asked */
++	/* no duplicate UIM/NAS-control questions on the very next tick */
 +	tx_clear();
 +	qmi_tick();
 +	{
-+		int saw_uim = 0, saw_sel = 0, saw_reg = 0;
++		int again = 0;
 +
 +		for (uint32_t i = 0; i < tx_count; i++) {
-+			const uint8_t *pl = queued_payload(i);
-+
-+			if (queued(i)->type != QRTR_DATA) {
-+				continue;
-+			}
-+			if (queued(i)->to_port == 0x60 && pl[3] == (UIM_GET_CARD_STATUS & 0xff)) {
-+				saw_uim++;
-+			}
-+			if (queued(i)->to_port == 0x50 && pl[3] == 0x34) {
-+				saw_sel++;
-+			}
-+			if (queued(i)->to_port == 0x50 && pl[3] == 0x22 && pl[10] == 1) {
-+				saw_reg++;
++			if (queued(i)->type == QRTR_DATA && (queued(i)->to_port == 0x60 ||
++			    (queued(i)->to_port == 0x50 && (queued_payload(i)[3] == 0x34 || queued_payload(i)[3] == 0x22)))) {
++				again++;
 +			}
 +		}
-+		CHECK(saw_uim == 1, "UIM card status asked (%d)", saw_uim);
-+		CHECK(saw_sel == 1 && saw_reg == 1, "NAS selection + initiate register asked (%d/%d)", saw_sel, saw_reg);
++		CHECK(again == 0, "card status / selection not repeated before their clocks (%d)", again);
 +	}
 +	tx_clear();
 +
