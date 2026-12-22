@@ -1,5 +1,5 @@
 diff --git a/drivers/board/cell.c b/drivers/board/cell.c
-index a3af857..16abb4f 100644
+index a3af857..e7de5fa 100644
 --- a/drivers/board/cell.c
 +++ b/drivers/board/cell.c
 @@ -230,7 +230,7 @@ cell_ping_note_reply(const uint8_t *packet, size_t length)
@@ -20,15 +20,27 @@ index a3af857..16abb4f 100644
  		return;
  	}
  	now = cell_now_ns();
-@@ -644,7 +644,7 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
- 	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
+@@ -287,7 +287,6 @@ cell_ping_tick(void)
+ 			return;
+ 		}
+ 		printf("cell: echo test: the session is up; %u echoes to 114.114.114.114, one a second\n", CELL_PING_COUNT);
+-		hakios_ipa55_fix_bitmap();
+ 		hakios_ipa55_dump_tables("before the echo test");
+ 		cell_ping.last_ns = now;
+ 		(void)cell_ping_send();
+@@ -645,7 +644,11 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
  	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
  	    mtu, cell_attached ? "" : " (no en1: the IPA's data path is not up)");
--	if (session.up && !was_up) {
-+	if (session.up && !was_up && cell_trace) {
- 		cell_ping_arm();
+ 	if (session.up && !was_up) {
+-		cell_ping_arm();
++		/* The modem clears the IPA filter bitmap even when tracing is off. */
++		hakios_ipa55_fix_bitmap();
++		if (cell_trace) {
++			cell_ping_arm();
++		}
  	}
  	if (cell_attached) {
+ 		if (was_up && session.up && changed) {
 diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
 index a9ed924..29b5bfd 100644
 --- a/drivers/board/modem_sm8750.c
@@ -375,10 +387,20 @@ index 75218ba..65de30b 100644
  	out[i] = 0;
  }
 diff --git a/workbench/cell_driver_test.c b/workbench/cell_driver_test.c
-index a1d3a1b..9744d0c 100644
+index a1d3a1b..6de636d 100644
 --- a/workbench/cell_driver_test.c
 +++ b/workbench/cell_driver_test.c
-@@ -100,6 +100,7 @@ hakios_net_link_state_unit(unsigned unit, bool up)
+@@ -64,7 +64,8 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
+ }
+ 
+ void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "(the test's)"); }
+-void hakios_ipa55_fix_bitmap(void) { }
++static unsigned bitmap_repairs;
++void hakios_ipa55_fix_bitmap(void) { bitmap_repairs++; }
+ void hakios_ipa55_dump_tables(const char *when) { (void)when; }
+ void hakios_cell_data_stats(void) { }
+ bool hakios_ipa_data_ready(void) { return data_ready; }
+@@ -100,6 +101,7 @@ hakios_net_link_state_unit(unsigned unit, bool up)
  
  #pragma GCC diagnostic ignored "-Wformat"
  #include "board/cell.c"
@@ -386,6 +408,14 @@ index a1d3a1b..9744d0c 100644
  
  static int failures;
  #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
+@@ -314,6 +316,7 @@ data_path_stopped(void)
+ 	data_ready = true;
+ 	hakios_cell_session(true, IP(10, 20, 30, 40), 0, 0, IP(8, 8, 8, 8), 0, 1500);
+ 	cell_poll();
++	CHECK(bitmap_repairs == 2 && !cell_ping.armed && !to_modem, "restore IPA on both sessions without external probes");
+ 	CHECK(strcmp(link_changes, "UDU") == 0, "up again: %s", link_changes);
+ }
+ 
 diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
 index 7008376..93c4d00 100644
 --- a/workbench/modem_sm8750_test.c
