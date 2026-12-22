@@ -26,7 +26,7 @@ jobs:
           set -euo pipefail
           xcrun --sdk iphoneos clang -arch arm64e -O1 -mios-version-min=16.0 -fblocks \
             -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
-            -framework Foundation -framework CoreFoundation -lobjc \
+            -framework Foundation -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
             -o libhakios-cellular.dylib tools/inject_cellular.m
           xcrun --sdk iphoneos clang -arch arm64e -O2 -mios-version-min=16.0 -fblocks -fobjc-arc \
             -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib \

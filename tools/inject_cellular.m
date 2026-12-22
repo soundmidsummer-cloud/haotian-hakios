@@ -94,7 +94,8 @@ static const char *const cell_capabilities[] = {
 	"baseband",
 };
 
-static CFTypeRef (*orig_mg_copy_err)(CFStringRef, void *, int *);
+extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, void *unused, int *error) __attribute__((weak_import));
+
 static NSMutableSet *mg_seen;
 static int mg_log_count;
 static BOOL mg_log_all;
@@ -159,7 +160,7 @@ our_MGGetBoolAnswer(CFStringRef key)
 		mg_note("GetBool", buf, YES, kCFBooleanTrue);
 		return true;
 	}
-	CFTypeRef ans = orig_mg_copy_err != NULL ? orig_mg_copy_err(key, NULL, NULL) : NULL;
+	CFTypeRef ans = MGCopyAnswerWithError(key, NULL, NULL);
 	bool yes = (ans != NULL && ans == kCFBooleanTrue);
 	mg_note("GetBool", buf, NO, ans);
 	if (ans != NULL) {
@@ -177,7 +178,7 @@ our_MGCopyAnswer(CFStringRef key)
 		mg_note("Copy", buf, YES, kCFBooleanTrue);
 		return kCFBooleanTrue;
 	}
-	CFTypeRef ans = orig_mg_copy_err != NULL ? orig_mg_copy_err(key, NULL, NULL) : NULL;
+	CFTypeRef ans = MGCopyAnswerWithError(key, NULL, NULL);
 	mg_note("Copy", buf, NO, ans);
 	return ans;
 }
@@ -205,11 +206,88 @@ mg_branch(const char *name, const void *to)
 	return YES;
 }
 
+static CFStringRef
+our_IDSCopyLocalDeviceUniqueID(void)
+{
+	static int told;
+	if (!told++) {
+		cell_log("IDS: IDSCopyLocalDeviceUniqueID() -> local UUID (unblocking identityservicesd)");
+	}
+	return (CFStringRef)CFRetain(CFSTR("00000000-0000-4000-8000-000000000001"));
+}
+
+static void
+ids_noop(id self, SEL _cmd)
+{
+	static int told;
+	if (told++ < 4) {
+		cell_log("IDS: -[%s %s] bypassed (no identityservicesd deadlock)", object_getClassName(self), sel_getName(_cmd));
+	}
+}
+
+static BOOL
+ids_ret_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static BOOL
+ids_ret_no4(id self, SEL _cmd, BOOL a, id b, id c, unsigned int d)
+{
+	static int told;
+	(void)a;
+	(void)b;
+	(void)c;
+	(void)d;
+	if (told++ < 4) {
+		cell_log("IDS: -[%s %s] -> NO (bypassed)", object_getClassName(self), sel_getName(_cmd));
+	}
+	return NO;
+}
+
+static void
+install_ids_unblock(void)
+{
+	static BOOL done_fn, done_cls;
+
+	if (!done_fn) {
+		void *sym = dlsym(RTLD_DEFAULT, "IDSCopyLocalDeviceUniqueID");
+		if (sym != NULL && mg_branch("IDSCopyLocalDeviceUniqueID", (const void *)our_IDSCopyLocalDeviceUniqueID)) {
+			done_fn = YES;
+			cell_log("IDS: inline hook IDSCopyLocalDeviceUniqueID installed");
+		}
+	}
+	if (!done_cls) {
+		Class cls = objc_getClass("IDSDaemonController");
+		if (cls != Nil) {
+			done_cls = YES;
+			Method m;
+			if ((m = class_getInstanceMethod(cls, sel_registerName("blockUntilConnected"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_noop);
+				cell_log("IDS: -[IDSDaemonController blockUntilConnected] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("_blockUntilSendQueueIsEmpty"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_noop);
+				cell_log("IDS: -[IDSDaemonController _blockUntilSendQueueIsEmpty] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("connectToDaemonWithLaunch:services:commands:capabilities:"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_ret_no4);
+				cell_log("IDS: -[IDSDaemonController connectToDaemonWithLaunch:...] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("connectToDaemon"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_ret_no);
+				cell_log("IDS: -[IDSDaemonController connectToDaemon] bypassed");
+			}
+		}
+	}
+}
+
 static void
 install_mg_hooks(BOOL log_all)
 {
-	orig_mg_copy_err = (CFTypeRef (*)(CFStringRef, void *, int *))dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
-	if (orig_mg_copy_err == NULL) {
+	if (dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError") == NULL || &MGCopyAnswerWithError == NULL) {
 		cell_log("MG: MGCopyAnswerWithError missing; MobileGestalt left alone");
 		return;
 	}
@@ -1724,14 +1802,17 @@ hakios_cellular_init(void)
 	}
 	if (phone_or_sms || daemon_ct) {
 		cell_hook_ct();
+		install_ids_unblock();
 		dispatch_source_t ct_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
 		if (ct_timer != NULL) {
-			dispatch_source_set_timer(ct_timer, dispatch_time(DISPATCH_TIME_NOW, 200ull * NSEC_PER_MSEC),
-			    500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+			__block int ct_ticks = 0;
+			dispatch_source_set_timer(ct_timer, dispatch_time(DISPATCH_TIME_NOW, 100ull * NSEC_PER_MSEC),
+			    300ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(ct_timer, ^{
 				cell_hook_ct();
-				if (ct_hooked) {
+				install_ids_unblock();
+				if (++ct_ticks >= 30) {
 					dispatch_source_cancel(ct_timer);
 				}
 			});

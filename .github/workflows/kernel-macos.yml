@@ -647,7 +647,7 @@ jobs:
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib \
             -framework CoreFoundation -lobjc -o "$D26/libhakios-brightness.dylib" "$KROOT/components/brightness/inject_brightness.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
-            -framework Foundation -framework CoreFoundation -lobjc \
+            -framework Foundation -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
             -o "$D26/libhakios-cellular.dylib" "$PWD/tools/inject_cellular.m"
           # SMS (QMI WMS -> /dev/hakios-sms) in imagent / MessagesBlastDoorService / MobileSMS
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib \
