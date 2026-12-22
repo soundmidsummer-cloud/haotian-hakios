@@ -89,10 +89,12 @@ def sub(old, new, n=1):
 PY_TAIL='
 open(p, "w").write(s)'
 
-# 1. Smaller RX rings for lowdma window
+# 1. Smaller RX rings for lowdma window + RX refill shortfall tracking (refill_pending)
 edit ath12k-src/dp.h "$PY_HEAD
 sub('#define DP_RXDMA_BUF_RING_SIZE\t\t4096', '#define DP_RXDMA_BUF_RING_SIZE\t\t512')
-sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\t\t128')$PY_TAIL"
+sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\t\t128')
+sub('struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint bufs_max;\n};',
+    'struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint refill_pending; /* outstanding replacements, protected by srng->lock */\n\tint bufs_max;\n};')$PY_TAIL"
 
 # 2. WMI cmd send wait_event_timeout_once + dump unknown events
 edit ath12k-src/wmi.c "$PY_HEAD
@@ -197,6 +199,10 @@ sub('\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[a
     '\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[ar->pdev_idx]);\n')
 sub('\tif (req->n_ssids) {\n\t\targ->num_ssids = req->n_ssids;\n',
     '\tif (req->n_ssids && !({ extern int haotian_wifi_passive(void); haotian_wifi_passive(); })) {\n\t\targ->num_ssids = req->n_ssids;\n')
+sub('\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(u32, ar->min_tx_power, txpower),\n\t\t\tar->max_tx_power) * 2;\n',
+    '\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(u32, ar->min_tx_power, txpower),\n\t\t\tar->max_tx_power) * 2;\n'
+    '\t{ extern int haotian_wifi_sar(void); int sar = haotian_wifi_sar();\n'
+    '\t  if (sar > 0 && txpower > sar) txpower = sar; }\n')
 sub('\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n',
     '\t{ extern uint32_t haotian_wifi_vcmode(void); uint32_t vc = haotian_wifi_vcmode();\n'
     '\t  if (vc != 0 && ath12k_wmi_pdev_set_param(ar, 0x9a, vc, pdev->pdev_id) != 0) ath12k_warn(ab, \"vc mode %u refused\\\\n\", vc); }\n'
@@ -230,6 +236,31 @@ old = ('\tif (!total_msdu_reaped)\n\t\tgoto exit;\n\n\tfor (device_id = 0; devic
 sub(old, old.replace('\tif (!total_msdu_reaped)\n\t\tgoto exit;\n\n', ''))
 sub('exit:\n\treturn total_msdu_reaped;', '\treturn total_msdu_reaped;')$PY_TAIL"
 edit ath12k-src/dp_rx.c "$PY_HEAD
+sub('\tint num_free;\n\tint num_remain;\n\tu32 cookie;\n',
+    '\tint num_free;\n\tint num_remain;\n\tint pending;\n\tu32 cookie;\n')
+sub('\tnum_free = ath12k_hal_srng_src_num_free(ab, srng, true);\n'
+    '\tif (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))\n'
+    '\t\treq_entries = num_free;\n',
+    '\tnum_free = ath12k_hal_srng_src_num_free(ab, srng, true);\n'
+    '\t/* Track short refills (e.g. temporary DMA/skb pressure) so nw_wifi_step() retries. */\n'
+    '\tpending = rx_ring->refill_pending;\n'
+    '\tif (!list_empty(used_list)) {\n'
+    '\t\tpending += req_entries;\n'
+    '\t} else if (!req_entries) {\n'
+    '\t\tif (num_free > (rx_ring->bufs_max * 3) / 4)\n'
+    '\t\t\tpending = max(pending, num_free);\n'
+    '\t\treq_entries = pending;\n'
+    '\t} else {\n'
+    '\t\treq_entries = min(req_entries, pending);\n'
+    '\t}\n')
+sub('out:\n\tath12k_hal_srng_access_end(ab, srng);\n',
+    'out:\n\tWRITE_ONCE(rx_ring->refill_pending, pending - (req_entries - num_remain));\n'
+    '\tath12k_hal_srng_access_end(ab, srng);\n')
+sub('\trx_ring->bufs_max = rx_ring->refill_buf_ring.size /\n'
+    '\t\t\tath12k_hal_srng_get_entrysize(ab, HAL_RXDMA_BUF);\n',
+    '\trx_ring->refill_pending = 0;\n'
+    '\trx_ring->bufs_max = rx_ring->refill_buf_ring.size /\n'
+    '\t\t\tath12k_hal_srng_get_entrysize(ab, HAL_RXDMA_BUF);\n')
 sub('\t\tkfree(tid_qbuf->vaddr);', '\t\tlx_dma_kfree(tid_qbuf->vaddr);')$PY_TAIL"
 
 # 8. HTT stats + MHI pre-load + MHI pm flush_work & post-cycle reset skip
@@ -304,6 +335,7 @@ cp "$W/src/nw_wifi.c" "$W/src/nw_mac80211.c" "$W/src/nw_sta.c" "$W/src/nw_qrtr.c
 cp "$W/shim/src/lx_rt.c" gen/shim/src/lx_rt.c
 
 edit src/nw_wifi.c "$PY_HEAD
+sub('#include \"pci.h\"\n', '#include \"dp_rx.h\"\n#include \"pci.h\"\n')
 sub('static void wmi_stuck(void) {\n',
     '#define NW_RESTARTS_MOST 12\nstatic int g_restarts;\n'
     'void haotian_wifi_cycle(void);\n'
@@ -335,7 +367,12 @@ sub('static void wmi_stuck(void) {\n',
     '  extern int haotian_wifi_quiet_rddm(void);\n'
     '  if (!g_hw || !haotian_wifi_quiet_rddm()) return;\n'
     '  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n'
-    '  lx_log(3, \"quiet: forcing RDDM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n'
+    '  struct mhi_controller *mc = ath12k_pci_priv(ab)->mhi_ctrl;\n'
+    '  u32 old_to = mc->timeout_ms; mc->timeout_ms = 5000;\n'
+    '  int r = mhi_force_rddm_mode(mc);\n'
+    '  mc->timeout_ms = old_to;\n'
+    '  lx_log(3, \"quiet: forcing RDDM dump: %d (ee %d state %d)\", r, mc->ee, mc->dev_state);\n'
+    '  haotian_wifi_diag();\n'
     '}\n'
     'static void wmi_stuck(void) {\n')
 sub('  for (int p = 1; p <= 4; p++) ring_state(ab, p);\n',
@@ -351,7 +388,19 @@ sub('  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath
     '    queue_work(ab->workqueue_aux, &ab->reset_work);\n'
     '    return;\n'
     '  }\n'
-    '  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n')$PY_TAIL"
+    '  lx_log(3, \"stuck: asking for the RAM dump: %d\", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));\n')
+sub('int nw_wifi_step(void) {\n  static unsigned last_frames; irq_poll(); lx_pump(); nw_sta_run(); wmi_stuck();\n',
+    'int nw_wifi_step(void) {\n  static unsigned last_frames; irq_poll(); lx_pump();\n'
+    '  if (g_hw && g_hw->priv) {\n'
+    '    struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n'
+    '    struct ath12k_dp *dp = ar && ar->ab ? ath12k_ab_to_dp(ar->ab) : 0;\n'
+    '    if (dp && dp->rx_refill_buf_ring.refill_buf_ring.vaddr &&\n'
+    '        READ_ONCE(dp->rx_refill_buf_ring.refill_pending) > 0) {\n'
+    '      LIST_HEAD(available);\n'
+    '      ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &available, 64);\n'
+    '    }\n'
+    '  }\n'
+    '  nw_sta_run(); wmi_stuck();\n')$PY_TAIL"
 
 edit src/nw_mac80211.c "$PY_HEAD
 sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"wifi: firmware restart requested\"); }',
@@ -362,6 +411,52 @@ sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"
     '  INIT_WORK(&g_restart_work, restart_run); lx_queue_work(&g_restart_work); }')$PY_TAIL"
 
 edit src/nw_sta.c "$PY_HEAD
+sub('    if (width == 2 && vht[4] < 200) {                                /* 160 MHz: segment 0 is one half, segment 1 the other */\n'
+    '      u32 other = freq_of_index(vht[4], primary);\n'
+    '      if (other == centre - 40 || other == centre + 40) centre = (centre + other) / 2; }\n'
+    '    if (centre && (centre == primary - 30 || centre == primary - 10 || centre == primary + 10 || centre == primary + 30\n'
+    '                   || centre == primary - 50 || centre == primary + 50 || centre == primary - 70 || centre == primary + 70)) {\n'
+    '      g_center_freq1 = centre;\n'
+    '      if (width == 2) return NL80211_CHAN_WIDTH_160;\n'
+    '      if (width == 1) return NL80211_CHAN_WIDTH_80;\n'
+    '      if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80P80; } }\n',
+    '    bool rev160 = false;\n'
+    '    if (width == 2 && vht[4] < 200) {                                /* 160 MHz: segment 0 is one half, segment 1 the other */\n'
+    '      u32 other = freq_of_index(vht[4], primary);\n'
+    '      if (other == centre - 40 || other == centre + 40) centre = (centre + other) / 2;\n'
+    '    } else if (width == 1 && vht[4] && vht[4] < 200) {\n'
+    '      int d = (int)vht[3] - (int)vht[4];\n'
+    '      if (d == 8 || d == -8) { centre = freq_of_index(vht[4], primary); rev160 = true; }\n'
+    '    }\n'
+    '    if (centre && (centre == primary - 30 || centre == primary - 10 || centre == primary + 10 || centre == primary + 30\n'
+    '                   || centre == primary - 50 || centre == primary + 50 || centre == primary - 70 || centre == primary + 70)) {\n'
+    '      g_center_freq1 = centre;\n'
+    '      if (width == 2 || rev160) return NL80211_CHAN_WIDTH_160;\n'
+    '      if (width == 1) return NL80211_CHAN_WIDTH_80;\n'
+    '      if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80P80; } }\n')
+sub('  const bool wide = g_width == NL80211_CHAN_WIDTH_40 || g_width == NL80211_CHAN_WIDTH_80 || g_width == NL80211_CHAN_WIDTH_160;\n'
+    '  if (sb->ht_cap.ht_supported) {\n'
+    '    struct ieee80211_ht_cap cap; memset(&cap, 0, sizeof cap);\n'
+    '    cap.cap_info = cpu_to_le16(sb->ht_cap.cap & ~(wide ? 0 : IEEE80211_HT_CAP_SUP_WIDTH_20_40));\n',
+    '  const bool wide = g_width == NL80211_CHAN_WIDTH_40 || g_width == NL80211_CHAN_WIDTH_80 || g_width == NL80211_CHAN_WIDTH_160 || g_width == NL80211_CHAN_WIDTH_80P80;\n'
+    '  if (sb->ht_cap.ht_supported) {\n'
+    '    struct ieee80211_ht_cap cap; memset(&cap, 0, sizeof cap);\n'
+    '    u16 hcap = (sb->ht_cap.cap & ~IEEE80211_HT_CAP_SM_PS) | (WLAN_HT_CAP_SM_PS_DISABLED << IEEE80211_HT_CAP_SM_PS_SHIFT);\n'
+    '    if (!wide) hcap &= ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40);\n'
+    '    cap.cap_info = cpu_to_le16(hcap);\n')
+sub('  if (sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ) {\n'
+    '    struct ieee80211_vht_cap cap; memset(&cap, 0, sizeof cap);\n'
+    '    cap.vht_cap_info = cpu_to_le32(sb->vht_cap.cap);\n',
+    '  if (sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ) {\n'
+    '    struct ieee80211_vht_cap cap; memset(&cap, 0, sizeof cap);\n'
+    '    u32 vcap = sb->vht_cap.cap;\n'
+    '    if (g_width != NL80211_CHAN_WIDTH_160 && g_width != NL80211_CHAN_WIDTH_80P80)\n'
+    '      vcap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK | IEEE80211_VHT_CAP_SHORT_GI_160 | IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);\n'
+    '    if (g_width != NL80211_CHAN_WIDTH_80 && g_width != NL80211_CHAN_WIDTH_160 && g_width != NL80211_CHAN_WIDTH_80P80)\n'
+    '      vcap &= ~IEEE80211_VHT_CAP_SHORT_GI_80;\n'
+    '    cap.vht_cap_info = cpu_to_le32(vcap);\n')
+sub('    g_width = NL80211_CHAN_WIDTH_20; g_center_freq1 = C.ap.freq; continue; }\n',
+    '    g_width = NL80211_CHAN_WIDTH_20; g_center_freq1 = C.ap.freq; build_cap_ies(g_cap_band); continue; }\n')
 sub('  g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;\n',
     '  g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;\n'
     '  if (C.state >= NW_STA_AUTH && !memcmp(b.bssid, C.ap.bssid, 6) && b.signal < 0) C.ap.signal = b.signal;\n')
@@ -391,7 +486,7 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
       '  nw_wifi_bss_set(0, 0, 0, 0); nw_wifi_sta_set(0); nw_wifi_chanctx_set(0);\n'
       '  if (!g_vif || !g_ops) return;\n'
       '  nw_wifi_restarted();\n'
-      '  lx_delay_ms(50);\n'
+      '  lx_delay_ms(250);\n'
       '  r = g_ops->start(hw);\n'
       '  if (r) {\n'
       '    if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);\n'

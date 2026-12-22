@@ -509,6 +509,7 @@ mkdir -p \
 	"$TREE/hal" "$TREE/etc" "$TREE/share" "$TREE/dev" \
 	"$TREE/flash" "$TREE/Cryptexes" \
 	"$TREE/private/var" "$TREE/private/preboot"
+chmod 755 "$STAGE_WORK" "$TREE"
 
 # PID 1 is /sbin/launchd (which runs our init, switching root to sda35 /dev/ufs_darwin)
 cp "$D26_DIR/init" "$TREE/sbin/launchd"

@@ -1389,10 +1389,10 @@ index 0000000..991c59c
 +	uint32_t d1 = w_mhi ? w_rd(w_mhi + bhi + 0x34u) : 0xffffffffu;
 +	uint32_t d2 = w_mhi ? w_rd(w_mhi + bhi + 0x38u) : 0xffffffffu;
 +	uint32_t d3 = w_mhi ? w_rd(w_mhi + bhi + 0x3cu) : 0xffffffffu;
++	uint32_t dev_sol = w_tlmm ? (w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u) : 0u;
 +	say("diag: ltssm=%#x mhist=%#x ee=%#x bhi_st=%#x err=%#x dbg=%#x/%#x/%#x dev_sol=%u\n",
-+	    ltssm, mhist, ee, st, err, d1, d2, d3,
-+	    w_tlmm ? (w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u) : 0u);
-+	if (ee == 4u && !w_rddm_scanned) {
++	    ltssm, mhist, ee, st, err, d1, d2, d3, dev_sol);
++	if ((ee == 4u || dev_sol != 0u) && !w_rddm_scanned) {
 +		w_rddm_scanned = true;
 +		w_rddm_scan();
 +	}
@@ -1403,7 +1403,7 @@ index 0000000..991c59c
 +int haotian_wifi_force_wake(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_forcewake", &v, sizeof(v)); return v != 0; }
 +int haotian_wifi_rddm_seen(uint64_t since) { return w_rddm_at != 0 && w_rddm_at >= since; }
 +int haotian_wifi_cbc_cold(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_cbccold", &v, sizeof(v)); return (int)v; }
-+int haotian_wifi_coex(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_coex", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_coex(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_coex", &v, sizeof(v)); return v != 0; }
 +uint32_t haotian_wifi_vcmode(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_vcmode", &v, sizeof(v)); return v; }
 +int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
 +int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
@@ -1416,7 +1416,7 @@ index 0000000..991c59c
 +uint32_t
 +haotian_wifi_credits(uint32_t offered)
 +{
-+	uint32_t most = 1; /* 1 = match haotian WCNSS_qcom_cfg.ini gWmiCreditCount=1 */
++	uint32_t most = 2; /* 2 = prevent init WMI credit starvation on Peach v2 (wifi_credits=1 overrides) */
 +	(void)PE_parse_boot_argn("wifi_credits", &most, sizeof(most));
 +	if (most != 0 && most < offered) {
 +		say("HTC credits: offered=%u capped=%u\n", offered, most);
@@ -1436,7 +1436,7 @@ index 0000000..991c59c
 +void
 +haotian_wifi_settle(void)
 +{
-+	uint32_t settle = 0;
++	uint32_t settle = 250;
 +	(void)PE_parse_boot_argn("wifi_settle", &settle, sizeof(settle));
 +	if (settle != 0) sleep_ms(settle);
 +}
@@ -1680,12 +1680,13 @@ new file mode 100644
 index 0000000..e23f05c
 --- /dev/null
 +++ b/drivers/board/wifi_sm8750_wlan.c
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,443 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) en0 & Apple80211 station bridge on top of Ath12kWifi (nw_wifi_*).
 + * Connects WCN7861 ath12k.o directly to hakios_net (en0 / BoardWLAN.cpp / apple80211.c / wifid).
 + */
 +#include <kern/clock.h>
++#include <kern/locks.h>
 +#include <libkern/libkern.h>
 +#include <mach/mach_types.h>
 +#include <pexpert/pexpert.h>
@@ -1736,6 +1737,8 @@ index 0000000..e23f05c
 +
 +static uint8_t g_mac[6];
 +static bool g_have_mac, g_early_done, g_sta_up;
++static LCK_GRP_DECLARE(g_wlan_tx_lck_grp, "wlan8750_tx");
++static LCK_MTX_DECLARE(g_wlan_tx_lock, &g_wlan_tx_lck_grp);
 +static uint8_t g_tx_frame[HAKIOS_NET_FRAME_MAX];
 +static uint64_t g_tx_ok, g_tx_drop, g_rx_ok;
 +static volatile int g_ev_scan, g_ev_join, g_ev_join_res;
@@ -1803,17 +1806,30 @@ index 0000000..e23f05c
 +static bool
 +link_transmit(mbuf_t packet, size_t length)
 +{
++	uint8_t hdr[80];
++	size_t hdr_len = 0;
++	uint64_t tx_n = 0;
++	bool ok = false;
++
++	lck_mtx_lock(&g_wlan_tx_lock);
 +	if (length > sizeof(g_tx_frame) || nw_wifi_tx == NULL || mbuf_copydata(packet, 0, length, g_tx_frame) != 0) {
 +		g_tx_drop++;
-+		return false;
-+	}
-+	if (nw_wifi_tx(g_tx_frame, length) != 0) {
++	} else if (nw_wifi_tx(g_tx_frame, length) != 0) {
 +		g_tx_drop++;
-+		return false;
++	} else {
++		tx_n = ++g_tx_ok;
++		ok = true;
++		if (tx_n <= 48u) {
++			hdr_len = length < sizeof(hdr) ? length : sizeof(hdr);
++			memcpy(hdr, g_tx_frame, hdr_len);
++		}
 +	}
-+	g_tx_ok++;
-+	log_eth("tx", g_tx_ok, g_tx_frame, length);
-+	return true;
++	lck_mtx_unlock(&g_wlan_tx_lock);
++
++	if (ok && hdr_len >= 14u) {
++		log_eth("tx", tx_n, hdr, length);
++	}
++	return ok;
 +}
 +
 +static struct hakios_net_link g_wlan_link = {
