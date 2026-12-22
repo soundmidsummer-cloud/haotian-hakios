@@ -94,7 +94,9 @@ static const char *const cell_capabilities[] = {
 	"baseband",
 };
 
-extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, void *unused, int *error) __attribute__((weak_import));
+static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef key, void *opts, int *error);
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef key, void *opts);
+static bool (*orig_MGGetBoolAnswer)(CFStringRef key);
 
 static NSMutableSet *mg_seen;
 static int mg_log_count;
@@ -151,6 +153,23 @@ mg_note(const char *fn, const char *key, BOOL ours, CFTypeRef ans)
 	cell_log("MG %s(\"%s\") -> %s", fn, key, val);
 }
 
+static CFTypeRef
+our_MGCopyAnswerWithError(CFStringRef key, void *opts, int *error)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		if (error != NULL) {
+			*error = 0;
+		}
+		mg_note("CopyWithError", buf, YES, kCFBooleanTrue);
+		return kCFBooleanTrue;
+	}
+	CFTypeRef ans = orig_MGCopyAnswerWithError != NULL ? orig_MGCopyAnswerWithError(key, opts, error) : NULL;
+	mg_note("CopyWithError", buf, NO, ans);
+	return ans;
+}
+
 static bool
 our_MGGetBoolAnswer(CFStringRef key)
 {
@@ -160,17 +179,13 @@ our_MGGetBoolAnswer(CFStringRef key)
 		mg_note("GetBool", buf, YES, kCFBooleanTrue);
 		return true;
 	}
-	CFTypeRef ans = MGCopyAnswerWithError(key, NULL, NULL);
-	bool yes = (ans != NULL && ans == kCFBooleanTrue);
-	mg_note("GetBool", buf, NO, ans);
-	if (ans != NULL) {
-		CFRelease(ans);
-	}
+	bool yes = orig_MGGetBoolAnswer != NULL ? orig_MGGetBoolAnswer(key) : false;
+	mg_note("GetBool", buf, NO, yes ? kCFBooleanTrue : kCFBooleanFalse);
 	return yes;
 }
 
 static CFTypeRef
-our_MGCopyAnswer(CFStringRef key)
+our_MGCopyAnswer(CFStringRef key, void *opts)
 {
 	char buf[128];
 
@@ -178,13 +193,27 @@ our_MGCopyAnswer(CFStringRef key)
 		mg_note("Copy", buf, YES, kCFBooleanTrue);
 		return kCFBooleanTrue;
 	}
-	CFTypeRef ans = MGCopyAnswerWithError(key, NULL, NULL);
+	CFTypeRef ans = orig_MGCopyAnswer != NULL ? orig_MGCopyAnswer(key, opts) : NULL;
 	mg_note("Copy", buf, NO, ans);
 	return ans;
 }
 
+/* Reject PC-relative instructions and control-flow instructions when relocating a 4-word prologue. */
 static BOOL
-mg_branch(const char *name, const void *to)
+mg_word_relocatable(uint32_t w)
+{
+	if ((w & 0x7c000000u) == 0x14000000u) return NO; /* b / bl */
+	if ((w & 0xff000010u) == 0x54000000u) return NO; /* b.cond */
+	if ((w & 0x7e000000u) == 0x34000000u) return NO; /* cbz / cbnz */
+	if ((w & 0x7e000000u) == 0x36000000u) return NO; /* tbz / tbnz */
+	if ((w & 0x1f000000u) == 0x10000000u) return NO; /* adr / adrp */
+	if ((w & 0x3b000000u) == 0x18000000u) return NO; /* ldr (literal) */
+	if ((w & 0xfe000000u) == 0xd6000000u) return NO; /* br / blr / ret / retaa / retab */
+	return YES;
+}
+
+static BOOL
+mg_probe_16(const char *name, BOOL need_reloc, uint64_t *where_out, uint32_t orig_out[4])
 {
 	void *at = dlsym(RTLD_DEFAULT, name);
 	if (at == NULL) {
@@ -192,7 +221,45 @@ mg_branch(const char *name, const void *to)
 		return NO;
 	}
 	uint64_t where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
-	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	Dl_info d0 = { 0 }, d1 = { 0 };
+	int ok0 = dladdr((const void *)(uintptr_t)where, &d0);
+	int ok1 = dladdr((const void *)(uintptr_t)(where + 15), &d1);
+	uint32_t w[4];
+	memcpy(w, (const void *)(uintptr_t)where, sizeof(w));
+	cell_log("MG: probe %s @%#llx w=[%08x %08x %08x %08x] sym=%s/%s", name,
+	    (unsigned long long)where, w[0], w[1], w[2], w[3],
+	    (ok0 && d0.dli_sname) ? d0.dli_sname : "?",
+	    (ok1 && d1.dli_sname) ? d1.dli_sname : "?");
+	void *s0 = ok0 && d0.dli_saddr != NULL ? ptrauth_strip(d0.dli_saddr, ptrauth_key_function_pointer) : NULL;
+	void *s1 = ok1 && d1.dli_saddr != NULL ? ptrauth_strip(d1.dli_saddr, ptrauth_key_function_pointer) : NULL;
+	if (!ok0 || !ok1 || s0 == NULL || s0 != (void *)(uintptr_t)where || s1 != s0) {
+		cell_log("MG: %s < 16 bytes (overlaps next symbol %s), skipping patch", name,
+		    (ok1 && d1.dli_sname) ? d1.dli_sname : "?");
+		return NO;
+	}
+	if (need_reloc) {
+		for (int i = 0; i < 4; i++) {
+			if (!mg_word_relocatable(w[i])) {
+				cell_log("MG: %s word[%d]=%08x not relocatable, skipping patch", name, i, w[i]);
+				return NO;
+			}
+		}
+	} else {
+		for (int i = 0; i < 3; i++) {
+			if ((w[i] & 0xfc000000u) == 0x14000000u || (w[i] & 0xfe000000u) == 0xd6000000u) {
+				cell_log("MG: %s ends early at word[%d]=%08x, skipping patch", name, i, w[i]);
+				return NO;
+			}
+		}
+	}
+	*where_out = where;
+	memcpy(orig_out, w, sizeof(w));
+	return YES;
+}
+
+static BOOL
+mg_patch_jump16(const char *name, uint64_t where, uint64_t target)
+{
 	uint32_t words[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)target, (uint32_t)(target >> 32) };
 	vm_address_t page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
 	vm_size_t len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
@@ -203,6 +270,52 @@ mg_branch(const char *name, const void *to)
 	memcpy((void *)(uintptr_t)where, words, sizeof(words));
 	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return YES;
+}
+
+static BOOL
+mg_branch(const char *name, const void *to)
+{
+	uint64_t where = 0;
+	uint32_t orig[4];
+	if (!mg_probe_16(name, NO, &where, orig)) {
+		return NO;
+	}
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	return mg_patch_jump16(name, where, target);
+}
+
+static BOOL
+mg_hook_trampoline(const char *name, const void *to, void **orig_fn_out)
+{
+	uint64_t where = 0;
+	uint32_t orig[4];
+	if (!mg_probe_16(name, YES, &where, orig)) {
+		return NO;
+	}
+	vm_address_t tramp = 0;
+	if (vm_allocate(mach_task_self(), &tramp, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+		cell_log("MG: %s trampoline vm_allocate failed", name);
+		return NO;
+	}
+	uint64_t resume = where + 16;
+	uint32_t stub[8] = {
+		orig[0], orig[1], orig[2], orig[3],
+		0x58000050u, 0xd61f0200u, (uint32_t)resume, (uint32_t)(resume >> 32)
+	};
+	memcpy((void *)(uintptr_t)tramp, stub, sizeof(stub));
+	if (vm_protect(mach_task_self(), tramp, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+		cell_log("MG: %s trampoline vm_protect RX failed", name);
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return NO;
+	}
+	sys_icache_invalidate((void *)(uintptr_t)tramp, sizeof(stub));
+	*orig_fn_out = ptrauth_sign_unauthenticated((void *)(uintptr_t)tramp, ptrauth_key_function_pointer, 0);
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	if (!mg_patch_jump16(name, where, target)) {
+		*orig_fn_out = NULL;
+		return NO;
+	}
 	return YES;
 }
 
@@ -287,15 +400,16 @@ install_ids_unblock(void)
 static void
 install_mg_hooks(BOOL log_all)
 {
-	if (dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError") == NULL || &MGCopyAnswerWithError == NULL) {
-		cell_log("MG: MGCopyAnswerWithError missing; MobileGestalt left alone");
-		return;
-	}
 	mg_log_all = log_all;
 	mg_seen = [[NSMutableSet alloc] init];
-	BOOL ok1 = mg_branch("MGCopyAnswer", (const void *)our_MGCopyAnswer);
-	BOOL ok2 = mg_branch("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer);
-	cell_log("MG: inline hooks Copy=%d GetBool=%d (log_all=%d)", ok1 ? 1 : 0, ok2 ? 1 : 0, log_all ? 1 : 0);
+	BOOL ok_err = mg_hook_trampoline("MGCopyAnswerWithError", (const void *)our_MGCopyAnswerWithError,
+	    (void **)&orig_MGCopyAnswerWithError);
+	BOOL ok_copy = mg_hook_trampoline("MGCopyAnswer", (const void *)our_MGCopyAnswer,
+	    (void **)&orig_MGCopyAnswer);
+	BOOL ok_bool = mg_hook_trampoline("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer,
+	    (void **)&orig_MGGetBoolAnswer);
+	cell_log("MG: trampoline hooks CopyWithError=%d Copy=%d GetBool=%d (log_all=%d)",
+	    ok_err ? 1 : 0, ok_copy ? 1 : 0, ok_bool ? 1 : 0, log_all ? 1 : 0);
 }
 
 static BOOL
