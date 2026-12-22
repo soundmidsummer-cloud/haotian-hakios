@@ -1,56 +1,7 @@
-# Cloud macOS 15 packaging verification for Xiaomi 15 Pro (haotian / SM8750 / Adreno 830):
-#   1. Fetches the 4 verified haotian Adreno 830 GPU firmware files from Google Drive into runner temp.
-#   2. Downloads verified Kernel + GPU2 CI artifacts and verifies --built + GPU2 SHA256 + 0003 strings.
-#   3. Runs scripts/pack-darwin26-boot.sh (--metal 1 --fb-console-keep 0) and full pack_record/--pack gates.
-#   4. SECURITY: NEVER uploads private firmware or boot.img to public Actions Artifacts; uploads ONLY
-#      non-sensitive provenance text files (boot.img.sha256, boot.img.build.json, fw-SHA256SUMS.txt)
-#      and unconditionally deletes temporary firmware and boot.img at job end.
+# Same-run Metal 2 packaging. Private firmware and images stay on the runner.
 name: pack-darwin26-macos
-
 on:
-  workflow_dispatch:
-    inputs:
-      kernel_run_id:
-        description: 'Successful kernel-macos.yml workflow run ID'
-        required: true
-        default: '50230612340'
-        type: string
-      gpu2_run_id:
-        description: 'Successful gpu2-metal-macos.yml workflow run ID'
-        required: true
-        default: '49941828204'
-        type: string
-      metal_mode:
-        description: 'Metal mode passed to pack-darwin26-boot.sh (1 = HakiosMetal)'
-        required: false
-        default: '1'
-        type: choice
-        options:
-          - '1'
-          - '0'
-      fb_console_keep:
-        description: 'Framebuffer console mode (0 = release on first UI frame, 1 = diagnostic text only)'
-        required: false
-        default: '0'
-        type: choice
-        options:
-          - '0'
-          - '1'
-      allow_different_head:
-        description: 'Allow kernel artifact manifest head != current repo HEAD (for non-kernel commits)'
-        required: false
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
-  push:
-    branches: [main, haotian-dev, 'haotian/**']
-    paths:
-      - 'scripts/fetch-haotian-fw.sh'
-      - 'scripts/pack-darwin26-boot.sh'
-      - 'scripts/pack_record.py'
-      - '.github/workflows/pack-darwin26-macos.yml'
+  workflow_call:
 
 permissions:
   contents: read
@@ -119,70 +70,29 @@ jobs:
           ln -sfn "$FW_TMP" "$PWD/work/fw"
           cat "$FW_TMP/SHA256SUMS"
 
-      - name: Download and verify Kernel and GPU2 CI artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-kernel-${{ github.sha }}
+          path: phone/work/device-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-annibale-metal-arm64e-${{ github.sha }}
+          path: phone/work/device-metal
+      - name: Verify same-run artifacts and pack Metal 2 with speakers and haptics
         working-directory: phone
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KERNEL_RUN_ID: ${{ inputs.kernel_run_id || '50230612340' }}
-          GPU2_RUN_ID: ${{ inputs.gpu2_run_id || '49941828204' }}
         run: |
           set -euo pipefail
-          ART_TMP="$RUNNER_TEMP/haotian-pack/artifacts"
-          rm -rf "$ART_TMP"
-          mkdir -p "$ART_TMP/kernel" "$ART_TMP/gpu2"
-          gh run download "$KERNEL_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$ART_TMP/kernel"
-          gh run download "$GPU2_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$ART_TMP/gpu2"
-
-          KDIR=$(find "$ART_TMP/kernel" -name "build-manifest.json" -exec dirname {} \; | head -n 1)
-          GDIR=$(find "$ART_TMP/gpu2" -name "SHA256SUMS.txt" -exec dirname {} \; | head -n 1)
-          test -d "$KDIR"
-          test -d "$GDIR"
-          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
-          echo "GDIR=$GDIR" >> "$GITHUB_ENV"
-
-          echo "== Verify Kernel artifact (--built) =="
+          KDIR="$PWD/work/device-kernel"
+          GDIR="$PWD/work/device-metal"
           bash scripts/verify-build-gates.sh --built "$KDIR"
-
-          echo "== Verify GPU2 artifact (SHA256SUMS + 0003 strings) =="
           (cd "$GDIR" && shasum -a 256 -c SHA256SUMS.txt)
-          for pat in \
-            'heap fallback ok (%llu so far)' \
-            'heap fallback standalone failed (%llu so far)' \
-            'heap created #%d: size %llu (heap %llu)' \
-            'optimized=%d textureType=%lu samples=%lu storageMode=%lu' \
-            'cpuCacheMode=%lu hazardTrackingMode=%lu arrayLength=%lu depth=%lu'; do
-            cnt=$(LC_ALL=C grep -a -F -c -- "$pat" "$GDIR/HakiosMetal.bundle/HakiosMetal" || true)
-            test "$cnt" -ge 1 || { echo "FAIL: missing 0003 string: $pat" >&2; exit 1; }
-            echo "  ok   0003 string ($cnt): $pat"
-          done
-
-      - name: Pack Darwin 26 boot.img and verify sidecars, gates, and firmware hashes
-        working-directory: phone
-        env:
-          METAL_MODE: ${{ inputs.metal_mode || '1' }}
-          FB_CONSOLE_KEEP: ${{ inputs.fb_console_keep || '0' }}
-          ALLOW_DIFF: ${{ inputs.allow_different_head || 'true' }}
-        run: |
-          set -euo pipefail
           PACK_OUT="$RUNNER_TEMP/haotian-pack/out"
-          rm -rf "$PACK_OUT"
           mkdir -p "$PACK_OUT"
-          echo "PACK_OUT=$PACK_OUT" >> "$GITHUB_ENV"
-
-          EXTRA_PACK_FLAGS=()
-          if [ "$ALLOW_DIFF" = "true" ]; then
-            EXTRA_PACK_FLAGS+=(--allow-different-head)
-          fi
-
-          bash scripts/pack-darwin26-boot.sh \
-            --no-sync \
-            --metal "$METAL_MODE" \
-            --fb-console-keep "$FB_CONSOLE_KEEP" \
-            --artifact-dir "$KDIR" \
-            --gpu2-dir "$GDIR" \
-            --fw-dir work/fw \
-            "${EXTRA_PACK_FLAGS[@]}" \
+          bash scripts/pack-darwin26-boot.sh --no-sync --metal 2 --fb-console-keep 0 \
+            --artifact-dir "$KDIR" --annibale-dir "$GDIR" --fw-dir work/fw \
+            --wifi-stage 4 --cellular data --extra-args 'th_boot_grace=0' \
             --out "$PACK_OUT/boot.img"
+          python3 scripts/device-test/check.py "$PACK_OUT/boot.img.build.json" "$GITHUB_SHA"
 
           echo "== Verify boot.img.sha256 =="
           (cd "$PACK_OUT" && shasum -a 256 -c boot.img.sha256)

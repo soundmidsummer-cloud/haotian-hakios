@@ -32,7 +32,7 @@ RC_CMD=""
 RC_PRE_CMD=""
 LAUNCHDAEMONS_DIR=""
 XPC_DIR=""
-METAL_ARG="0"
+METAL_ARG="2"
 ROOT_APFS="ufs_darwin2"
 IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
@@ -65,8 +65,8 @@ Options:
   --run-id ID            Download kernel-macos.yml artifact for GitHub Actions run ID
   --branch BRANCH        Branch used when auto-selecting latest successful CI run
   --fw-dir DIR           Directory with phone firmware (gen80000_zap.mbn, gmu, sqe, aqe, ...)
-  --metal MODE           Metal mode: 0|off (default), 1|hakios (HakiosMetal),
-                         2|annibale (AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
+  --metal MODE           Metal mode: 0|off, 1|hakios (HakiosMetal),
+                         2|annibale (default, AnnibaleMetal + AnnibaleGPU, enforces H-84 & H-85)
   --gpu2-dir DIR         Directory containing arm64e HakiosMetal.bundle (+ optional NativeAdrenoMetal.clients)
   --annibale-dir DIR     Directory containing arm64e AnnibaleMetal.bundle + libannibaleair.dylib (for --metal 2)
   --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
@@ -370,11 +370,30 @@ fi
 	exit 1
 }
 
+# gh run download creates sibling directories for component and final archives.
+if [ -d "$ARTIFACT_DIR/haotian-kernel-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)" ]; then
+	sha=$(git -C "$ROOT" rev-parse HEAD)
+	if [ "$METAL_MODE" = 2 ] && [ -z "$ANNIBALE_DIR" ]; then
+		ANNIBALE_DIR="$ARTIFACT_DIR/haotian-annibale-metal-arm64e-$sha"
+		AIR_DYLIB=${AIR_DYLIB:-"$ANNIBALE_DIR/libannibaleair.dylib"}
+	fi
+	ARTIFACT_DIR="$ARTIFACT_DIR/haotian-kernel-$sha"
+fi
+# Final CI archives also contain boot-payload/ copies. Prefer manifest roots.
 KERNEL_BIN=$(find "$ARTIFACT_DIR" -name "mach.development.bcm2837" -type f | head -n 1 || true)
 LOADER_BIN=$(find "$ARTIFACT_DIR" -name "loader.efi" -type f | head -n 1 || true)
 DUET_BIN=$(find "$ARTIFACT_DIR" -name "OpenDuet.bin" -type f | head -n 1 || true)
 D26_DIR=$(find "$ARTIFACT_DIR" -name "darwin26-arm64e" -type d | head -n 1 || true)
 
+if [ -f "$ARTIFACT_DIR/mach.development.bcm2837" ]; then KERNEL_BIN="$ARTIFACT_DIR/mach.development.bcm2837"; fi
+if [ -f "$ARTIFACT_DIR/loader.efi" ]; then LOADER_BIN="$ARTIFACT_DIR/loader.efi"; fi
+if [ -f "$ARTIFACT_DIR/OpenDuet.bin" ]; then DUET_BIN="$ARTIFACT_DIR/OpenDuet.bin"; fi
+if [ -d "$ARTIFACT_DIR/darwin26-arm64e" ]; then D26_DIR="$ARTIFACT_DIR/darwin26-arm64e"; fi
+if [ "$METAL_MODE" = 2 ]; then
+	for file in mkxpc libhakios26.dylib; do
+		[ -s "$D26_DIR/$file" ] || { echo "Missing Darwin 26 component: $file" >&2; exit 1; }
+	done
+fi
 [ -f "$D26_DIR/init" ] || {
 	echo "pack-darwin26-boot.sh: darwin26-arm64e/init missing under $ARTIFACT_DIR" >&2
 	exit 1
@@ -585,6 +604,10 @@ if [ -n "$ANNIBALE_DIR" ]; then
 elif [ "$METAL_MODE" -eq 2 ]; then
 	echo "pack-darwin26-boot.sh: --metal 2 (AnnibaleMetal) requires --annibale-dir <dir containing AnnibaleMetal.bundle + libannibaleair.dylib>" >&2
 	exit 2
+fi
+if [ "$METAL_MODE" = 1 ] && [ ! -s "$GPU2_DIR/HakiosMetal.bundle/HakiosMetal" ]; then
+	echo "Metal 1 requires --gpu2-dir with HakiosMetal" >&2
+	exit 1
 fi
 if [ -n "$GPU2_DIR" ]; then
 	[ -d "$GPU2_DIR/HakiosMetal.bundle" ] || { echo "pack-darwin26-boot.sh: missing $GPU2_DIR/HakiosMetal.bundle" >&2; exit 2; }

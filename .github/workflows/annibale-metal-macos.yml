@@ -3,9 +3,11 @@
 name: annibale-metal
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, haotian-dev, 'haotian/**']
+    # The network branch builds this artifact inside the kernel run.
+    branches: [main, haotian-dev, 'haotian/**', '!haotian/dada-network']
     paths:
       - 'scripts/build-annibale-metal.sh'
       - 'patches/annibale/*.patch'
