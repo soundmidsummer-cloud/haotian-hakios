@@ -675,9 +675,33 @@ else
 		printf '/hakios/bin/cache_dump %s &\n' "$CACHE_EXPORT_SECS" >> "$TREE/etc/rc"
 		echo "   cache-export /hakios/bin/cache_dump $CACHE_EXPORT_SECS & before launchd (out_mb=$OUTBOX_MB)"
 	fi
-	# mobile data: net_test cell waits for en1 (the modem's packets through the IPA) and asks configd's IPConfiguration
-	# for DHCP on it; it returns at once unless the kernel was given modem_sm8750=1 (and not modem_sm8750_noipa=1)
-	printf '/hakios/bin/net_test cell &\n' >> "$TREE/etc/rc"
+	# mobile data: a launchd job (com.hakios.cell, in launchd's own bootstrap namespace) runs net_test cell: it waits
+	# for en1 (the modem's packets through the IPA) and asks configd's IPConfiguration for DHCP on it; it returns at
+	# once unless the kernel was given modem_sm8750=1 (and not modem_sm8750_noipa=1)
+	mkdir -p "$TREE/etc/launchd"
+	cat > "$TREE/etc/launchd/com.hakios.cell.plist" <<'CELLJOB'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.cell</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/net_test</string>
+		<string>cell</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>
+CELLJOB
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
 		cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"

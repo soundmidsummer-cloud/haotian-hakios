@@ -335,6 +335,7 @@ is_core_job(const char *filename)
 		"com.apple.mobile.installd.plist",
 		"com.apple.mobile.lockdown.plist",
 		"com.apple.PosterBoard.plist",
+		"com.hakios.cell.plist",
 	};
 	for (size_t i = 0; i < sizeof(core) / sizeof(core[0]); i++) {
 		if (strcmp(filename, core[i]) == 0) {
@@ -1688,6 +1689,11 @@ main(int argc, char **argv, char **envp)
 				n_daemons += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchDaemons/", &o, in_mem, in_cap, &seen, &denied);
 				int n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
 				n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
+				/* our own jobs, staged by the ramdisk (com.hakios.cell: net_test cell, en1's DHCP through configd) */
+				int n_ours = scan_job_dir("/hakios/etc/launchd/", &o, in_mem, in_cap, &seen, &denied);
+				if (n_ours > 0) {
+					printf("mkxpc: %d job(s) of ours in /hakios/etc/launchd\n", n_ours);
+				}
 				ob_str(&o, "</dict>\n");
 
 				/*
