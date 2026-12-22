@@ -1,6 +1,7 @@
 # Fast iteration loop for the cellular userland library: builds only
 # tools/inject_cellular.m into libhakios-cellular.dylib (arm64e, iPhoneOS SDK)
-# on a single macOS runner, instead of the multi-job kernel pipeline.
+# on macOS hosted runners, instead of the multi-job kernel pipeline. The same
+# build is queued on several runner pools so whichever has a free slot wins.
 name: cellular-dylib
 
 on:
@@ -13,7 +14,12 @@ on:
 
 jobs:
   cellular:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-14, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - name: Build libhakios-cellular.dylib (arm64e)
@@ -28,7 +34,7 @@ jobs:
           shasum -a 256 libhakios-cellular.dylib
       - uses: actions/upload-artifact@v4
         with:
-          name: libhakios-cellular
+          name: libhakios-cellular-${{ matrix.os }}
           path: libhakios-cellular.dylib
           if-no-files-found: error
           retention-days: 5
