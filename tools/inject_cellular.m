@@ -1335,7 +1335,7 @@ my_stbar_update(id self, SEL _cmd, id data)
 	if (sb_data_logs++ < 3) {
 		log_status_data("STUIStatusBar", self, data);
 	}
-	orig_stbar_update(self, _cmd, augment_status_data(data));
+	orig_stbar_update(self, _cmd, data);
 }
 
 static void
@@ -1344,7 +1344,7 @@ my_stbar_update_c(id self, SEL _cmd, id data, id completion)
 	if (sb_data_logs++ < 3) {
 		log_status_data("STUIStatusBarC", self, data);
 	}
-	orig_stbar_update_c(self, _cmd, augment_status_data(data), completion);
+	orig_stbar_update_c(self, _cmd, data, completion);
 }
 
 static void
@@ -1353,7 +1353,20 @@ my_agg_update(id self, SEL _cmd, id data)
 	if (sb_agg_logs++ < 3) {
 		log_status_data("Aggregator", self, data);
 	}
-	orig_agg_update(self, _cmd, augment_status_data(data));
+	orig_agg_update(self, _cmd, data);
+}
+
+static int sb_bar_logs;
+static const char *
+desc_of(id o)
+{
+	NSString *s;
+
+	if (o == nil) {
+		return "(nil)";
+	}
+	s = [o description];
+	return [s isKindOfClass:[NSString class]] ? [s UTF8String] : "?";
 }
 
 static void
@@ -1370,16 +1383,19 @@ apply_statusbar_view(id v, int depth)
 		} @catch (NSException *e) {
 			cur = nil;
 		}
-		if (cur == nil && [v respondsToSelector:sel_registerName("currentData")]) {
-			cur = ((id (*)(id, SEL))objc_msgSend)(v, sel_registerName("currentData"));
-		}
-		if (cur != nil) {
+		if (sb_bar_logs++ < 4) {
 			id entry = make_cell_entry();
-			if (entry != nil && [cur respondsToSelector:sel_registerName("setCellularEntry:")]) {
-				((void (*)(id, SEL, id))objc_msgSend)(cur, sel_registerName("setCellularEntry:"), entry);
-				((void (*)(id, SEL, id))objc_msgSend)(v, sel_registerName("updateWithData:"), cur);
-				sb_applied_count++;
+			id ce = nil;
+			if (cur != nil) {
+				@try {
+					ce = ((id (*)(id, SEL))objc_msgSend)(cur, sel_registerName("cellularEntry"));
+				} @catch (NSException *e) {
+					ce = nil;
+				}
 			}
+			cell_log("statusbar: found %s currentData=%s", class_getName(object_getClass(v)), desc_of(cur));
+			cell_log("statusbar: made entry: %s", desc_of(entry));
+			cell_log("statusbar: current cellularEntry: %s", desc_of(ce));
 		}
 	}
 	@try {
