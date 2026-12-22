@@ -1335,7 +1335,7 @@ my_stbar_update(id self, SEL _cmd, id data)
 	if (sb_data_logs++ < 3) {
 		log_status_data("STUIStatusBar", self, data);
 	}
-	orig_stbar_update(self, _cmd, data);
+	orig_stbar_update(self, _cmd, augment_status_data(data));
 }
 
 static void
@@ -1344,7 +1344,7 @@ my_stbar_update_c(id self, SEL _cmd, id data, id completion)
 	if (sb_data_logs++ < 3) {
 		log_status_data("STUIStatusBarC", self, data);
 	}
-	orig_stbar_update_c(self, _cmd, data, completion);
+	orig_stbar_update_c(self, _cmd, augment_status_data(data), completion);
 }
 
 static void
@@ -1353,7 +1353,7 @@ my_agg_update(id self, SEL _cmd, id data)
 	if (sb_agg_logs++ < 3) {
 		log_status_data("Aggregator", self, data);
 	}
-	orig_agg_update(self, _cmd, data);
+	orig_agg_update(self, _cmd, augment_status_data(data));
 }
 
 static int sb_bar_logs;
@@ -1437,9 +1437,6 @@ hakios_sb_try_hooks(void)
 {
 	static BOOL h1, h2, h3;
 	Class cls;
-	unsigned bars = (unsigned)kernel_int("kern.hakios.cellular_bars");
-	unsigned data = (unsigned)kernel_int("kern.hakios.cellular_data");
-	unsigned reg = (unsigned)kernel_int("kern.hakios.cellular_registered");
 
 	if (!h1 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
 		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_stbar_update, (IMP *)&orig_stbar_update);
@@ -1453,14 +1450,6 @@ hakios_sb_try_hooks(void)
 	if (!h3 && (cls = objc_getClass("STUIStatusBarDataAggregator")) != Nil) {
 		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_agg_update, (IMP *)&orig_agg_update);
 		h3 = YES;
-	}
-	if (sb_tick++ >= 8 && (bars != sb_applied_bars || data != sb_applied_data || reg != sb_applied_reg)) {
-		sb_applied_bars = bars;
-		sb_applied_data = data;
-		sb_applied_reg = reg;
-		apply_statusbar();
-		cell_log("statusbar: applied the cellular entry to %d bar view(s) (bars=%u data=%u reg=%u)", sb_applied_count, bars,
-		    data, reg);
 	}
 }
 
@@ -1522,19 +1511,7 @@ hakios_cellular_init(void)
 	cell_log("loaded (Preferences=%d)", prefs ? 1 : 0);
 	cell_log_state();
 	if (springboard) {
-		/* the status bar's telephony state is built in SpringBoard; probe the classes that carry it */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			cell_log("probe: SpringBoard statusbar (4 s)");
-			probe_statusbar();
-		});
-		dispatch_source_t sbtimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-		if (sbtimer != NULL) {
-			dispatch_source_set_timer(sbtimer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
-			dispatch_source_set_event_handler(sbtimer, ^{
-				hakios_sb_try_hooks();
-			});
-			dispatch_resume(sbtimer);
-		}
+		hakios_sb_try_hooks();
 	}
 	if (!prefs) {
 		return;
