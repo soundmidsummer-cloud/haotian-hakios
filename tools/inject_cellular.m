@@ -742,6 +742,7 @@ my_cell_enabled(id self, SEL _cmd, BOOL enabled)
 }
 
 static BOOL cells_scanned;
+static BOOL allow_class_scan;
 
 static void
 hook_cellular_classes(void)
@@ -750,7 +751,7 @@ hook_cellular_classes(void)
 		"PSCellularDataSettingsDetail", "PSUICellularDataCache", "PSListController" };
 	BOOL present = NO;
 
-	if (cells_scanned) {
+	if (cells_scanned || !allow_class_scan) {
 		return;
 	}
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1111,19 +1112,6 @@ probe_preferences(void)
 	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsHostUI.framework", 3);
 	probe_scan_tree("/Applications/Preferences.app/Library", 4);
 	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsCellularUI.framework", 2);
-	unsigned count = 0;
-	Class *classes = objc_copyClassList(&count);
-	unsigned shown = 0;
-
-	for (unsigned i = 0; classes != NULL && i < count; i++) {
-		const char *nm = class_getName(classes[i]);
-
-		if (nm != NULL && strstr(nm, "Cellular") != NULL && shown < 90) {
-			cell_log("probe: class %s", nm);
-			shown++;
-		}
-	}
-	free(classes);
 	probe_dump_class("PSCapabilityManager");
 	probe_dump_class("PSUICellularController");
 	probe_dump_class("PSUIAppController");
@@ -1248,6 +1236,63 @@ probe_dump_class(const char *name)
 	free(ivs);
 }
 
+static void (*orig_stbar_update)(id, SEL, id);
+static void (*orig_agg_update)(id, SEL, id);
+static int sb_data_logs;
+static int sb_agg_logs;
+
+static void
+log_status_data(const char *who, id self, id data)
+{
+	NSString *desc = [data description];
+	if (desc.length > 1200) {
+		desc = [[desc substringToIndex:1200] stringByAppendingString:@"..."];
+	}
+	cell_log("sbdata %s(%s): %s", who, class_getName(self), desc.UTF8String);
+	if ([data respondsToSelector:@selector(existingEntryKeys)]) {
+		id keys = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("existingEntryKeys"));
+		cell_log("sbdata keys: %s", [[keys description] UTF8String]);
+	}
+	if ([data respondsToSelector:@selector(cellularEntry)]) {
+		id ce = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("cellularEntry"));
+		cell_log("sbdata cellularEntry: %s", [[ce description] UTF8String]);
+	}
+}
+
+static void
+my_stbar_update(id self, SEL _cmd, id data)
+{
+	if (sb_data_logs++ < 4) {
+		log_status_data("STUIStatusBar", self, data);
+	}
+	orig_stbar_update(self, _cmd, data);
+}
+
+static void
+my_agg_update(id self, SEL _cmd, id data)
+{
+	if (sb_agg_logs++ < 4) {
+		log_status_data("Aggregator", self, data);
+	}
+	orig_agg_update(self, _cmd, data);
+}
+
+static void
+hakios_sb_try_hooks(void)
+{
+	static BOOL h1, h2;
+	Class cls;
+
+	if (!h1 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
+		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_stbar_update, (IMP *)&orig_stbar_update);
+		h1 = YES;
+	}
+	if (!h2 && (cls = objc_getClass("STUIStatusBarDataAggregator")) != Nil) {
+		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_agg_update, (IMP *)&orig_agg_update);
+		h2 = YES;
+	}
+}
+
 static void
 probe_statusbar(void)
 {
@@ -1263,6 +1308,8 @@ probe_statusbar(void)
 		"STMutableStatusBarData", "STMutableStatusBarDataCellularEntry", "STStatusBarDataEntry",
 		"STStatusBarDataStringEntry", "STStatusBarDataImageEntry", "STStatusBarDataSignalStrengthEntry",
 		"STStatusBarDataBoolEntry", "STUIStatusBarCellularItemTypeStringProvider", "STUIStatusBarCellularSignalView",
+		"STTelephonyStatusDomainDataProvider", "STTelephonyStatusDomainData", "STTelephonyStatusDomainPublisher",
+		"STTelephonyStatusDomain", "STStatusDomainData", "STStatusDomainPublisher", "STSystemStatusDomainData",
 	};
 	uint32_t n = _dyld_image_count();
 	int present = 0;
@@ -1283,6 +1330,14 @@ probe_statusbar(void)
 		}
 	}
 	cell_log("probe: statusbar classes present %d of %zu", present, sizeof(names) / sizeof(names[0]));
+	probe_dump_chain("STStatusBarDataCellularEntry");
+	if (objc_getClass("STStatusBarData") != Nil) {
+		id sample = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("STStatusBarData") alloc],
+		    sel_registerName("initWithDate:"), [NSDate date]);
+		if (sample != nil) {
+			log_status_data("sample", sample, sample);
+		}
+	}
 }
 
 static void hakios_cell_try_hooks(void);
@@ -1305,26 +1360,31 @@ hakios_cellular_init(void)
 	cell_log_state();
 	if (springboard) {
 		/* the status bar's telephony state is built in SpringBoard; probe the classes that carry it */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			cell_log("probe: SpringBoard statusbar (6 s)");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			cell_log("probe: SpringBoard statusbar (4 s)");
 			probe_statusbar();
 		});
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			if (objc_getClass("SBStatusBarStateAggregator") == Nil && objc_getClass("STUIStatusBarData") == Nil) {
-				cell_log("probe: SpringBoard statusbar (25 s)");
-				probe_statusbar();
-			}
-		});
+		dispatch_source_t sbtimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+		if (sbtimer != NULL) {
+			dispatch_source_set_timer(sbtimer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(sbtimer, ^{
+				hakios_sb_try_hooks();
+			});
+			dispatch_resume(sbtimer);
+		}
 	}
 	if (!prefs) {
 		return;
 	}
-	probe_preferences();
 	hakios_cell_try_hooks();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		cell_log("probe: Preferences UI (1 s)");
+		probe_preferences();
+		probe_ui();
+	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		cell_log("probe: Preferences UI (4 s)");
 		probe_preferences();
-		probe_ui();
 	});
 	/*
 	 * Classes of the settings bundles and CoreTelephony come in with later images: look again every half second on the
@@ -1335,6 +1395,7 @@ hakios_cellular_init(void)
 	if (timer != NULL) {
 		dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(timer, ^{
+			allow_class_scan = YES;
 			hakios_cell_try_hooks();
 		});
 		dispatch_resume(timer);
