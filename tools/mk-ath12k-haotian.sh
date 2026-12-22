@@ -208,9 +208,9 @@ sub('\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n',
     '\t  if (vc != 0 && ath12k_wmi_pdev_set_param(ar, 0x9a, vc, pdev->pdev_id) != 0) ath12k_warn(ab, \"vc mode %u refused\\\\n\", vc); }\n'
     '\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n')$PY_TAIL"
 
-# 6. wmi.c: coex config command
+# 6. wmi.c: coex config command + Peach v2 STA powersave skip (prevents WMI_STA_POWERSAVE_PARAM_CMDID credit timeout)
 edit ath12k-src/wmi.c "$PY_HEAD
-sub('int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n',
+sub('int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n{\n\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n',
     'int ath12k_wmi_coex_config(struct ath12k *ar, u32 vdev_id, u32 type, const u32 *args)\n'
     '{\n'
     '\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n'
@@ -225,7 +225,13 @@ sub('int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)
     '\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_COEX_CONFIG_CMDID);\n'
     '\tif (ret) dev_kfree_skb(skb);\n'
     '\treturn ret;\n}\n\n'
-    'int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n')$PY_TAIL"
+    'int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable)\n{\n'
+    '\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n'
+    '\t{ extern int haotian_wifi_skip_sta_ps(void); if (haotian_wifi_skip_sta_ps()) return 0; }\n')
+sub('int ath12k_wmi_set_sta_ps_param(struct ath12k *ar, u32 vdev_id,\n\t\t\t\tu32 param, u32 param_value)\n{\n\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n',
+    'int ath12k_wmi_set_sta_ps_param(struct ath12k *ar, u32 vdev_id,\n\t\t\t\tu32 param, u32 param_value)\n{\n'
+    '\tstruct ath12k_wmi_pdev *wmi = ar->wmi;\n'
+    '\t{ extern int haotian_wifi_skip_sta_ps(void); if (haotian_wifi_skip_sta_ps()) return 0; }\n')$PY_TAIL"
 
 # 7. RX reorder queue descriptors in DMA memory & RX refill fix
 edit ath12k-src/wifi7/dp_rx.c "$PY_HEAD
@@ -306,7 +312,10 @@ sub('\tath12k_pci_ce_irqs_enable(ab);\n\tath12k_ce_rx_post_buf(ab);\n',
     '\t\tath12k_pci_force_wake(ab);\n'
     '\t\tath12k_info(ab, \"haotian: MHI wake_lock=%d PCIE_SOC_WAKE=1\\\\n\", g_haotian_wake_held);\n'
     '\t  } }\n'
-    '\tath12k_pci_ce_irqs_enable(ab);\n\tath12k_ce_rx_post_buf(ab);\n')$PY_TAIL"
+    '\tath12k_pci_ce_irqs_enable(ab);\n\tath12k_ce_rx_post_buf(ab);\n')
+sub('\tath12k_dbg(ab, ATH12K_DBG_PCI, \"pci pcie_hot_rst 0x%x\\\\n\", val);\n\n\tmdelay(5);\n}\n',
+    '\tath12k_dbg(ab, ATH12K_DBG_PCI, \"pci pcie_hot_rst 0x%x\\\\n\", val);\n\n\tmdelay(5);\n'
+    '\t{ extern void haotian_wifi_post_hot_rst(void); haotian_wifi_post_hot_rst(); }\n}\n')$PY_TAIL"
 edit ath12k-src/wifi7/pci.c "$PY_HEAD
 sub('#define QCC2072_DEVICE_ID\t\t0x1112\n', '#define QCC2072_DEVICE_ID\t\t0x1112\n#define PEACH_DEVICE_ID\t\t\t0x110e\n')
 sub('\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n', '\t{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },\n\t{ PCI_VDEVICE(QCOM, PEACH_DEVICE_ID) },\n')
@@ -511,6 +520,20 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-station.patch"
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-scan.patch"
 
+# Peach v2 PA & WMI stability hooks (applied after -F 0 patches so context stays exact)
+edit src/nw_sta.c "$PY_HEAD
+sub('  if (vht && vht[1] >= 5 && primary >= 4900) {',
+    '  if (!({ extern int haotian_wifi_max_bw40(void); haotian_wifi_max_bw40(); }) && vht && vht[1] >= 5 && primary >= 4900) {')
+sub('g_vif->bss_conf.txpower = ch->max_power;',
+    'g_vif->bss_conf.txpower = ch->max_power > 12 ? 12 : ch->max_power;')
+sub('  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }\n',
+    '  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb);\n'
+    '  if (len >= 400u) { extern uint32_t haotian_wifi_tx_pace_ms(void); uint32_t _p = haotian_wifi_tx_pace_ms(); if (_p) msleep(_p); } }\n')
+sub('if (n % 10) return; nw_wifi_htt_stats(37); }',
+    'if (n % 10) return; { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) nw_wifi_htt_stats(37); } }')
+sub('  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n',
+    '  if (C.hb_quiet == 1) { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }\n')$PY_TAIL"
+
 edit src/nw_qrtr.c "$PY_HEAD
 sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',
     '  if (le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_LOOKUP || le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_SERVER)\n'
@@ -519,6 +542,8 @@ sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',
     '  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:')$PY_TAIL"
 
 edit shim/src/lx_rt.c "$PY_HEAD
+sub('void lx_delay_us(unsigned int us) { lx_delay_ms((us + 999) / 1000 ? (us + 999) / 1000 : 0); if (!us) return; }\n',
+    'extern void haotian_wifi_delay_us(unsigned int us);\nvoid lx_delay_us(unsigned int us) { if (!us) return; haotian_wifi_delay_us(us); }\n')
 sub('volatile uint64_t nw_wifi_where[4];\n',
     'volatile uint64_t nw_wifi_where[4];\nvolatile int nw_trace;\nvolatile int nw_quiet;\n')
 sub('  { static u64 last_raise; u64 t = lx_now_ms(); if (t != last_raise) { last_raise = t; lx_irq_raise_all(); } }\n',
@@ -581,7 +606,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do

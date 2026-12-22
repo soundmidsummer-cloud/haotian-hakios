@@ -922,6 +922,13 @@ d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile/Library/SpringBoard
 d	755	501	501	/private/var/mobile/Library/UserConfigurationProfiles
+d	755	501	501	/private/var/mobile/Library/SMS
+d	755	501	501	/private/var/mobile/Library/SMS/Attachments
+d	755	501	501	/private/var/mobile/Library/SMS/Drafts
+d	755	501	501	/private/var/mobile/Library/Messages
+d	755	501	501	/private/var/mobile/Library/CallHistoryDB
+d	755	501	501	/private/var/mobile/Library/Voicemail
+d	755	501	501	/private/var/mobile/Library/AddressBook
 l	/usr/share/zoneinfo.default	/private/var/db/timezone/zoneinfo
 l	/var/db/timezone/zoneinfo/UTC	/private/var/db/timezone/localtime
 SKEL
@@ -1007,6 +1014,13 @@ required_dirs = [
     ("755", "501", "501", "/private/var/mobile/Library"),
     ("755", "501", "501", "/private/var/mobile/Library/Preferences"),
     ("755", "501", "501", "/private/var/mobile/Library/Preferences/ByHost"),
+    ("755", "501", "501", "/private/var/mobile/Library/SMS"),
+    ("755", "501", "501", "/private/var/mobile/Library/SMS/Attachments"),
+    ("755", "501", "501", "/private/var/mobile/Library/SMS/Drafts"),
+    ("755", "501", "501", "/private/var/mobile/Library/Messages"),
+    ("755", "501", "501", "/private/var/mobile/Library/CallHistoryDB"),
+    ("755", "501", "501", "/private/var/mobile/Library/Voicemail"),
+    ("755", "501", "501", "/private/var/mobile/Library/AddressBook"),
     ("755", "0", "0", "/private/var/preferences"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
@@ -1213,6 +1227,10 @@ if [ "$METAL_MODE" -ne 0 ]; then
 	case " $EXTRA_ARGS " in
 		*" th_period_ms="*) ;;
 		*) CMDLINE="$CMDLINE th_period_ms=500" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" th_boot_grace="*) ;;
+		*) CMDLINE="$CMDLINE th_boot_grace=0" ;;
 	esac
 fi
 if [ "$ENABLE_HAPTICS" -eq 1 ]; then
