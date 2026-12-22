@@ -1366,9 +1366,6 @@ calls_image_added(const struct mach_header *mh, intptr_t slide)
 __attribute__((constructor)) static void
 calls_init(void)
 {
-	Class class;
-	Method m;
-
 	if (strcmp(getprogname(), "InCallService") == 0) {
 		ics_init();
 		return;

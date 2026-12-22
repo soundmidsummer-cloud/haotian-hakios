@@ -16,12 +16,9 @@ on:
 
 jobs:
   cellular:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-14, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    # The Intel pool has been the one consistently free for this small build (macos-15/14
+    # matrix jobs sat queued and kept the run from ever completing).
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - name: Build libhakios-cellular / -sms / -calls .dylibs (arm64e)
@@ -44,7 +41,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: libhakios-cellular-${{ matrix.os }}
+          name: libhakios-cellular-macos-15-intel
           path: |
             libhakios-cellular.dylib
             libhakios-sms.dylib
