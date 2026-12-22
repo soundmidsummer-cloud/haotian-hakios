@@ -27,8 +27,10 @@
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -47,7 +49,7 @@ cell_log(const char *format, ...)
 	char line[512];
 	int n;
 
-	if (cell_fd < 0 || cell_logs > 1500) {
+	if (cell_fd < 0 || cell_logs > 4000) {
 		return;
 	}
 	cell_logs++;
@@ -882,6 +884,258 @@ cell_log_state(void)
 	    data, mode, op);
 }
 
+/* ---- runtime probes (diagnostics for the Settings row and the status bar) ----------------------- */
+
+static void
+probe_log_dict(const char *what, id obj)
+{
+	NSString *s = [obj description];
+
+	if (![s isKindOfClass:[NSString class]]) {
+		return;
+	}
+	if (s.length > 700) {
+		s = [[s substringToIndex:700] stringByAppendingString:@"..."];
+	}
+	cell_log("probe: %s: %s", what, s.UTF8String);
+}
+
+static void
+probe_walk_specs(id obj, int depth, int *found)
+{
+	NSString *ident, *name, *caps_text;
+	BOOL hit = NO;
+
+	if (depth > 7 || *found >= 24) {
+		return;
+	}
+	if ([obj isKindOfClass:[NSArray class]]) {
+		for (id item in (NSArray *)obj) {
+			probe_walk_specs(item, depth + 1, found);
+		}
+		return;
+	}
+	if (![obj isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	NSDictionary *d = (NSDictionary *)obj;
+
+	ident = [d objectForKey:@"id"] ?: [d objectForKey:@"identifier"];
+	name = [d objectForKey:@"name"];
+	caps_text = [d objectForKey:@"requiredCapabilities"];
+	if ([ident isKindOfClass:[NSString class]] && strstr([(NSString *)ident UTF8String], "CELLULAR") != NULL) {
+		hit = YES;
+	}
+	if ([name isKindOfClass:[NSString class]] &&
+	    (strstr([(NSString *)name UTF8String], "蜂窝") != NULL || strstr([(NSString *)name UTF8String], "Cellular") != NULL)) {
+		hit = YES;
+	}
+	if (caps_text != nil && [[caps_text description] rangeOfString:@"cellular-data"].location != NSNotFound) {
+		hit = YES;
+	}
+	if (hit) {
+		(*found)++;
+		probe_log_dict("specifier", d);
+	}
+	for (id k in d) {
+		id v = [d objectForKey:k];
+
+		if ([v isKindOfClass:[NSArray class]] || [v isKindOfClass:[NSDictionary class]]) {
+			probe_walk_specs(v, depth + 1, found);
+		}
+	}
+}
+
+static void
+probe_preferences(void)
+{
+	static const char *const paths[] = {
+		"/System/Library/PrivateFrameworks/PreferencesUI.framework",
+		"/System/Library/PreferenceBundles/PreferencesUI.bundle",
+		"/System/Library/PreferenceBundles/CellularSettings.bundle",
+		"/System/Library/PrivateFrameworks/Preferences.framework",
+	};
+	NSFileManager *fm = [NSFileManager defaultManager];
+	uint32_t n = _dyld_image_count();
+
+	for (uint32_t i = 0; i < n; i++) {
+		const char *nm = _dyld_get_image_name(i);
+
+		if (nm != NULL && (strstr(nm, "Preferences") != NULL || strstr(nm, "Cellular") != NULL ||
+		    strstr(nm, "Telephony") != NULL)) {
+			cell_log("probe: image %s", nm);
+		}
+	}
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		cell_log("probe: %s %s", paths[i], [fm fileExistsAtPath:[NSString stringWithUTF8String:paths[i]]] ? "exists" : "absent");
+	}
+	Class root = objc_getClass("PSRootController") ?: objc_getClass("PSListController");
+	NSBundle *bundle = root != Nil ? [NSBundle bundleForClass:root] : nil;
+	NSString *plist = [bundle pathForResource:@"Settings" ofType:@"plist"];
+
+	if (plist == nil) {
+		plist = [bundle pathForResource:@"Root" ofType:@"plist"];
+	}
+	cell_log("probe: bundle=%s Settings.plist=%s", bundle != nil ? [bundle.bundlePath UTF8String] : "nil",
+	    plist != nil ? [plist UTF8String] : "nil");
+	if (plist != nil) {
+		NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:plist];
+
+		if ([d isKindOfClass:[NSDictionary class]]) {
+			cell_log("probe: Settings.plist keys=%s", [[[d allKeys] description] UTF8String]);
+			int found = 0;
+
+			probe_walk_specs(d, 0, &found);
+			cell_log("probe: specifier hits %d", found);
+		} else {
+			cell_log("probe: Settings.plist is not a dictionary");
+		}
+	}
+}
+
+static void
+probe_vc(id vc, int depth)
+{
+	if (vc == nil || depth > 4) {
+		return;
+	}
+	Class cls = object_getClass(vc);
+	SEL sspec = sel_registerName("specifiers");
+
+	if ([vc respondsToSelector:sspec]) {
+		id specs = ((id (*)(id, SEL))objc_msgSend)(vc, sspec);
+
+		if ([specs isKindOfClass:[NSArray class]]) {
+			unsigned shown = 0;
+
+			cell_log("probe: %s has %lu specifiers", class_getName(cls), (unsigned long)[(NSArray *)specs count]);
+			for (id sp in (NSArray *)specs) {
+				NSString *ident = [sp respondsToSelector:@selector(identifier)] ?
+				    [sp performSelector:@selector(identifier)] : nil;
+				NSString *name = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
+
+				cell_log("probe:   %s id=%s name=%s %s", class_getName(object_getClass(sp)),
+				    [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : "(nil)",
+				    [name isKindOfClass:[NSString class]] ? [(NSString *)name UTF8String] : "(nil)",
+				    ours_row(sp) ? "(ours)" : "");
+				if (++shown >= 80) {
+					break;
+				}
+			}
+		}
+	}
+	id tops = nil, vcs = nil;
+
+	@try {
+		tops = [vc valueForKey:@"topViewController"];
+	} @catch (NSException *e) {
+		tops = nil;
+	}
+	@try {
+		vcs = [vc valueForKey:@"viewControllers"];
+	} @catch (NSException *e) {
+		vcs = nil;
+	}
+	if (tops != nil && tops != vc) {
+		probe_vc(tops, depth + 1);
+	}
+	if ([vcs isKindOfClass:[NSArray class]]) {
+		for (id v in (NSArray *)vcs) {
+			if (v != vc) {
+				probe_vc(v, depth + 1);
+			}
+		}
+	}
+}
+
+static void
+probe_ui(void)
+{
+	Class uiapp = objc_getClass("UIApplication");
+	SEL shared = sel_registerName("sharedApplication"), swindows = sel_registerName("windows");
+	id app, windows;
+
+	if (uiapp == Nil) {
+		return;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)(uiapp, shared);
+	if (app == nil) {
+		return;
+	}
+	windows = ((id (*)(id, SEL))objc_msgSend)(app, swindows);
+	if (![windows isKindOfClass:[NSArray class]]) {
+		return;
+	}
+	cell_log("probe: UIApplication windows %lu", (unsigned long)[(NSArray *)windows count]);
+	for (id w in (NSArray *)windows) {
+		id vc = nil;
+
+		@try {
+			vc = [w valueForKey:@"rootViewController"];
+		} @catch (NSException *e) {
+			vc = nil;
+		}
+		cell_log("probe: window %s root=%s", class_getName(object_getClass(w)),
+		    vc != nil ? class_getName(object_getClass(vc)) : "nil");
+		probe_vc(vc, 0);
+	}
+}
+
+static void
+probe_dump_class(const char *name)
+{
+	Class cls = objc_getClass(name);
+	unsigned n = 0, shown = 0;
+
+	if (cls == Nil) {
+		cell_log("probe: class %s absent", name);
+		return;
+	}
+	Method *ms = class_copyMethodList(cls, &n);
+
+	cell_log("probe: class %s methods %u", name, n);
+	for (unsigned i = 0; ms != NULL && i < n && shown < 50; i++) {
+		cell_log("probe: -[%s %s] %s", name, sel_getName(method_getName(ms[i])),
+		    method_getTypeEncoding(ms[i]) ?: "?");
+		shown++;
+	}
+	free(ms);
+	unsigned ni = 0;
+	Ivar *ivs = class_copyIvarList(cls, &ni);
+
+	for (unsigned i = 0; ivs != NULL && i < ni && i < 25; i++) {
+		cell_log("probe: ivar %s.%s %s", name, ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]) ?: "?");
+	}
+	free(ivs);
+}
+
+static void
+probe_statusbar(void)
+{
+	static const char *const names[] = {
+		"SBStatusBarStateAggregator", "SBStatusBarDataManager", "SBStatusBarManager",
+		"STUIStatusBarData", "STUIStatusBarDataAggregator", "STUIStatusBarStateAggregator",
+		"STUIStatusBar", "STUIStatusBarCellularItem", "STUIStatusBarCellularDataEntry",
+	};
+	unsigned count = 0;
+	Class *classes = objc_copyClassList(&count);
+	unsigned shown = 0;
+
+	cell_log("probe: statusbar classes of %u", count);
+	for (unsigned i = classes != NULL && i < count; i++) {
+		const char *nm = class_getName(classes[i]);
+
+		if (nm != NULL && strstr(nm, "StatusBar") != NULL && shown < 110) {
+			cell_log("probe: class %s", nm);
+			shown++;
+		}
+	}
+	free(classes);
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		probe_dump_class(names[i]);
+	}
+}
+
 static void hakios_cell_try_hooks(void);
 
 __attribute__((constructor))
@@ -890,8 +1144,7 @@ hakios_cellular_init(void)
 {
 	const char *proc = getprogname();
 	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
-	BOOL sb = proc != NULL && (strcmp(proc, "SpringBoard") == 0 || strcmp(proc, "PosterBoard") == 0);
-	(void)sb;
+	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
 
 	cell_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (cell_fd < 0) {
@@ -901,10 +1154,27 @@ hakios_cellular_init(void)
 	ct_seen = [[NSMutableSet alloc] init];
 	cell_log("loaded (Preferences=%d)", prefs ? 1 : 0);
 	cell_log_state();
+	if (springboard) {
+		/* the status bar's telephony state is built in SpringBoard; probe the classes that carry it */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			cell_log("probe: SpringBoard statusbar (6 s)");
+			probe_statusbar();
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			cell_log("probe: SpringBoard statusbar (25 s)");
+			probe_statusbar();
+		});
+	}
 	if (!prefs) {
 		return;
 	}
+	probe_preferences();
 	hakios_cell_try_hooks();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		cell_log("probe: Preferences UI (4 s)");
+		probe_preferences();
+		probe_ui();
+	});
 	/*
 	 * Classes of the settings bundles and CoreTelephony come in with later images: look again every half second on the
 	 * main queue (each hook is made once; a class not there yet is simply tried again).
