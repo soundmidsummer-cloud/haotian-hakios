@@ -49,7 +49,7 @@ cell_log(const char *format, ...)
 	char line[512];
 	int n;
 
-	if (cell_fd < 0 || cell_logs > 4000) {
+	if (cell_fd < 0 || cell_logs > 8000) {
 		return;
 	}
 	cell_logs++;
@@ -946,51 +946,118 @@ probe_walk_specs(id obj, int depth, int *found)
 	}
 }
 
+static void probe_dump_class(const char *name);
+
+static BOOL
+probe_has(const void *hay, size_t n, const char *needle)
+{
+	size_t m = strlen(needle);
+	const char *p = hay;
+
+	if (m == 0 || n < m) {
+		return NO;
+	}
+	for (size_t i = 0; i + m <= n; i++) {
+		if (p[i] == needle[0] && memcmp(p + i, needle, m) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static void
+probe_scan_bundle(const char *path)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = [NSString stringWithUTF8String:path];
+	NSArray *items;
+	static const char *const subs[] = { "", "Resources", "CellularSettings.bundle", "Settings.bundle", "en.lproj", "Base.lproj" };
+
+	if (![fm fileExistsAtPath:root]) {
+		cell_log("probe: %s absent", path);
+		return;
+	}
+	items = [fm contentsOfDirectoryAtPath:root error:NULL];
+	NSString *listing = [[items componentsJoinedByString:@" "] description];
+	if (listing.length > 700) {
+		listing = [[listing substringToIndex:700] stringByAppendingString:@"..."];
+	}
+	cell_log("probe: %s: %s", path, listing.UTF8String);
+	for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+		NSString *dir = subs[i][0] != 0 ? [root stringByAppendingPathComponent:[NSString stringWithUTF8String:subs[i]]] : root;
+		NSArray *list = [fm contentsOfDirectoryAtPath:dir error:NULL];
+
+		if (list == nil) {
+			continue;
+		}
+		if (subs[i][0] != 0) {
+			NSString *sub_listing = [[list componentsJoinedByString:@" "] description];
+			if (sub_listing.length > 500) {
+				sub_listing = [[sub_listing substringToIndex:500] stringByAppendingString:@"..."];
+			}
+			cell_log("probe:  %s/%s: %s", path, subs[i], sub_listing.UTF8String);
+		}
+		for (NSString *name in list) {
+			if (![name hasSuffix:@".plist"] && ![name hasSuffix:@".strings"] && ![name hasSuffix:@".json"]) {
+				continue;
+			}
+			NSString *full = [dir stringByAppendingPathComponent:name];
+			NSData *data = [NSData dataWithContentsOfFile:full];
+
+			if (data.length == 0 || data.length > 4u * 1024u * 1024u) {
+				continue;
+			}
+			const char *bytes = (const char *)data.bytes;
+			size_t len = (size_t)data.length;
+			BOOL hit = probe_has(bytes, len, "cellular-data") || probe_has(bytes, len, "CELLULAR") ||
+			    probe_has(bytes, len, "Cellular") || probe_has(bytes, len, "cellularData");
+			if (hit) {
+				cell_log("probe:  MATCH %s/%s (%lu B)", path, name.UTF8String, (unsigned long)len);
+			}
+		}
+	}
+}
+
 static void
 probe_preferences(void)
 {
-	static const char *const paths[] = {
-		"/System/Library/PrivateFrameworks/PreferencesUI.framework",
-		"/System/Library/PreferenceBundles/PreferencesUI.bundle",
-		"/System/Library/PreferenceBundles/CellularSettings.bundle",
+	static const char *const bundles[] = {
+		"/Applications/Preferences.app",
+		"/System/Library/PrivateFrameworks/SettingsCellularUI.framework",
+		"/System/Library/PrivateFrameworks/SettingsCellular.framework",
 		"/System/Library/PrivateFrameworks/Preferences.framework",
+		"/System/Library/PrivateFrameworks/PreferencesExtended.framework",
+		"/System/Library/PrivateFrameworks/TelephonyUI.framework",
 	};
-	NSFileManager *fm = [NSFileManager defaultManager];
 	uint32_t n = _dyld_image_count();
 
 	for (uint32_t i = 0; i < n; i++) {
 		const char *nm = _dyld_get_image_name(i);
 
 		if (nm != NULL && (strstr(nm, "Preferences") != NULL || strstr(nm, "Cellular") != NULL ||
-		    strstr(nm, "Telephony") != NULL)) {
+		    strstr(nm, "Telephony") != NULL || strstr(nm, "Settings") != NULL)) {
 			cell_log("probe: image %s", nm);
 		}
 	}
-	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-		cell_log("probe: %s %s", paths[i], [fm fileExistsAtPath:[NSString stringWithUTF8String:paths[i]]] ? "exists" : "absent");
+	for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
+		probe_scan_bundle(bundles[i]);
 	}
-	Class root = objc_getClass("PSRootController") ?: objc_getClass("PSListController");
-	NSBundle *bundle = root != Nil ? [NSBundle bundleForClass:root] : nil;
-	NSString *plist = [bundle pathForResource:@"Settings" ofType:@"plist"];
+	unsigned count = 0;
+	Class *classes = objc_copyClassList(&count);
+	unsigned shown = 0;
 
-	if (plist == nil) {
-		plist = [bundle pathForResource:@"Root" ofType:@"plist"];
-	}
-	cell_log("probe: bundle=%s Settings.plist=%s", bundle != nil ? [bundle.bundlePath UTF8String] : "nil",
-	    plist != nil ? [plist UTF8String] : "nil");
-	if (plist != nil) {
-		NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:plist];
+	for (unsigned i = 0; classes != NULL && i < count; i++) {
+		const char *nm = class_getName(classes[i]);
 
-		if ([d isKindOfClass:[NSDictionary class]]) {
-			cell_log("probe: Settings.plist keys=%s", [[[d allKeys] description] UTF8String]);
-			int found = 0;
-
-			probe_walk_specs(d, 0, &found);
-			cell_log("probe: specifier hits %d", found);
-		} else {
-			cell_log("probe: Settings.plist is not a dictionary");
+		if (nm != NULL && strstr(nm, "Cellular") != NULL && shown < 90) {
+			cell_log("probe: class %s", nm);
+			shown++;
 		}
 	}
+	free(classes);
+	probe_dump_class("PSCapabilityManager");
+	probe_dump_class("PSUICellularController");
+	probe_dump_class("PSUIAppController");
 }
 
 static void
@@ -1114,26 +1181,33 @@ probe_statusbar(void)
 {
 	static const char *const names[] = {
 		"SBStatusBarStateAggregator", "SBStatusBarDataManager", "SBStatusBarManager",
+		"SBSystemStatusBarManager", "SBStatusBarDataAggregator",
 		"STUIStatusBarData", "STUIStatusBarDataAggregator", "STUIStatusBarStateAggregator",
 		"STUIStatusBar", "STUIStatusBarCellularItem", "STUIStatusBarCellularDataEntry",
+		"STUIStatusBarDataEntry", "STUIStatusBarSignalStrengthItemView", "STUIStatusBarCellularNetworkTypeView",
+		"STUIStatusBarCellularSignalView", "STUIStatusBarBatteryItem", "STUIStatusBarTimeItem",
+		"STStatusBarData", "STStatusBarDataCellularEntry", "STStatusBarDataAggregator",
+		"SBStatusBarSignalStrengthItem", "SBStatusBarCellularItem",
 	};
-	unsigned count = 0;
-	Class *classes = objc_copyClassList(&count);
-	unsigned shown = 0;
+	uint32_t n = _dyld_image_count();
+	int present = 0;
 
-	cell_log("probe: statusbar classes of %u", count);
-	for (unsigned i = 0; classes != NULL && i < count; i++) {
-		const char *nm = class_getName(classes[i]);
+	for (uint32_t i = 0; i < n; i++) {
+		const char *nm = _dyld_get_image_name(i);
 
-		if (nm != NULL && strstr(nm, "StatusBar") != NULL && shown < 110) {
-			cell_log("probe: class %s", nm);
-			shown++;
+		if (nm != NULL && (strstr(nm, "Status") != NULL || strstr(nm, "Telephony") != NULL ||
+		    strstr(nm, "SpringBoard") != NULL || strstr(nm, "FrontBoard") != NULL)) {
+			cell_log("probe: image %s", nm);
 		}
 	}
-	free(classes);
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		probe_dump_class(names[i]);
+		if (objc_getClass(names[i]) != Nil) {
+			present++;
+			cell_log("probe: %s present", names[i]);
+			probe_dump_class(names[i]);
+		}
 	}
+	cell_log("probe: statusbar classes present %d of %zu", present, sizeof(names) / sizeof(names[0]));
 }
 
 static void hakios_cell_try_hooks(void);
@@ -1161,8 +1235,10 @@ hakios_cellular_init(void)
 			probe_statusbar();
 		});
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			cell_log("probe: SpringBoard statusbar (25 s)");
-			probe_statusbar();
+			if (objc_getClass("SBStatusBarStateAggregator") == Nil && objc_getClass("STUIStatusBarData") == Nil) {
+				cell_log("probe: SpringBoard statusbar (25 s)");
+				probe_statusbar();
+			}
 		});
 	}
 	if (!prefs) {
