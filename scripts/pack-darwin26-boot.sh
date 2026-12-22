@@ -464,7 +464,7 @@ echo "   metal mode: $METAL_LABEL"
 echo "   artifacts : $D26_DIR"
 
 REQ_D26=(
-	init child var_store rwtouch haptic_check cache_dump HakiosAudio HakiosAudio.plist
+	init child var_store rwtouch haptic_check cache_dump net_test HakiosAudio HakiosAudio.plist
 	libhakios.dylib libhakios-sb.dylib libhakios-statusbar.dylib
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
@@ -587,6 +587,9 @@ cp "$D26_DIR/haptic_check" "$TREE/bin/haptic_check"
 chmod 755 "$TREE/bin/haptic_check"
 cp "$D26_DIR/cache_dump" "$TREE/bin/cache_dump"
 chmod 755 "$TREE/bin/cache_dump"
+# net_test: the network steps run at boot by /etc/rc (cell: en1's DHCP through configd's IPConfiguration)
+cp "$D26_DIR/net_test" "$TREE/bin/net_test"
+chmod 755 "$TREE/bin/net_test"
 
 for dylib in "$D26_DIR"/*.dylib; do
 	cp "$dylib" "$TREE/lib/"
@@ -672,6 +675,9 @@ else
 		printf '/hakios/bin/cache_dump %s &\n' "$CACHE_EXPORT_SECS" >> "$TREE/etc/rc"
 		echo "   cache-export /hakios/bin/cache_dump $CACHE_EXPORT_SECS & before launchd (out_mb=$OUTBOX_MB)"
 	fi
+	# mobile data: net_test cell waits for en1 (the modem's packets through the IPA) and asks configd's IPConfiguration
+	# for DHCP on it; it returns at once unless the kernel was given modem_sm8750=1 (and not modem_sm8750_noipa=1)
+	printf '/hakios/bin/net_test cell &\n' >> "$TREE/etc/rc"
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
 		cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"

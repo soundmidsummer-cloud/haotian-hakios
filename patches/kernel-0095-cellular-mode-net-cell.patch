@@ -1,0 +1,480 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 29b5bfd..a48d744 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -36,6 +36,9 @@
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/board/input.h>
+ #include <sys/board/nas.h>
+@@ -3442,6 +3445,9 @@ static uint16_t dms_transaction, uim_transaction, dms_online_txn;
+ static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, nas_ctl_asked;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
++static uint16_t airplane_txn;                   /* the DMS Set Operating Mode (low power) in flight, 0: none */
++static int airplane_phase;                      /* 0 idle, 1 low power asked, 2 low power confirmed */
++static uint64_t mode_retry_at;
+ static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
+ static uint32_t sim_ready_slot;                 /* the physical slot whose card has a READY app; 0: none */
+ static bool sim_switched, sim_provisioned;
+@@ -3529,7 +3535,16 @@ dms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 		    "hardware restriction %u; result %u error %u\n", dms_last_mode, reason, hw, result, error);
+ 	} else if (message == DMS_SET_OPERATING_MODE) {
+ 		say("QMI DMS: set operating mode: result %u, error %u (transaction %u)\n", result, error, txn);
+-		if (txn == dms_online_txn) {
++		if (airplane_txn != 0 && txn == airplane_txn) {
++			airplane_txn = 0;
++			if (result == 0) {
++				airplane_phase = 2;
++			} else {
++				airplane_phase = 0;
++				mode_retry_at = now_us() + 5000000ULL;
++				say("QMI DMS: low power refused (error %u); asked again in 5 s\n", error);
++			}
++		} else if (txn == dms_online_txn) {
+ 			dms_result = result;
+ 			dms_error = error;
+ 			if (result == 0) {
+@@ -3870,10 +3885,70 @@ nas_info_ask(void)
+  *      kern.hakios.cellular_*; packets then go through the IPA.
+  * The start is retried every 6 s while refused (not registered / packet domain not attached).
+  */
++/*
++ * kern.hakios.cellular_mode: what iOS's two switches ask of the modem (libhakios-cellular.dylib, in Settings and
++ * SpringBoard): bit 0 mobile data off, bit 1 airplane mode. The modem's thread carries it out:
++ *   mobile data off  the data session (WDS, mux 1) is stopped (WDS Stop Network Interface) and not started again until
++ *                    it is on; the modem stays registered and the IPA handshake stays up.
++ *   airplane mode    the data session is stopped and the modem is asked for low power (DMS 0x2e, mode 1); off again the
++ *                    modem goes online again and the registration and the data session come back by themselves.
++ * 0 (nothing asked) is what the phone did before: nothing here acts then. Written by root, SpringBoard or Settings only.
++ */
++#define MODE_DATA_OFF                   1
++#define MODE_AIRPLANE                   2
++static volatile int cellular_mode;              /* what iOS asks (bits above) */
++static volatile int cellular_mode_applied;      /* what the modem's thread has done: 0, 1 (data off) or 2 (airplane) */
++static int sysctl_cellular_mode SYSCTL_HANDLER_ARGS;
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_cellular_mode, "I", "iOS's switches: bit 0 mobile data off, bit 1 airplane mode");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mode_applied, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular_mode_applied, 0,
++    "what the modem was told: 0 normal, 1 mobile data off, 2 airplane mode (low power)");
++
++static int
++cellular_mode_effective(int bits)
++{
++	return (bits & MODE_AIRPLANE) ? MODE_AIRPLANE : (bits & MODE_DATA_OFF) ? MODE_DATA_OFF : 0;
++}
++
++static int
++sysctl_cellular_mode SYSCTL_HANDLER_ARGS
++{
++	int value = cellular_mode, error;
++	char who[32] = "";
++
++	error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (value < 0 || value > (MODE_DATA_OFF | MODE_AIRPLANE)) {
++		return EINVAL;
++	}
++	proc_selfname(who, sizeof(who));
++	if (suser(kauth_cred_get(), NULL) != 0 && strcmp(who, "SpringBoard") != 0 && strcmp(who, "Preferences") != 0) {
++		say("modem8750: mode: %d asked by %s: REFUSED (root, SpringBoard or Settings only)\n", value, who);
++		return EPERM;
++	}
++	if (value != cellular_mode) {
++		say("modem8750: mode: %s asks for %d (mobile data %s, airplane mode %s); was %d\n", who, value,
++		    (value & MODE_DATA_OFF) ? "OFF" : "on", (value & MODE_AIRPLANE) ? "ON" : "off", cellular_mode);
++	}
++	cellular_mode = value;
++	return 0;
++}
++
++/* a data session may be started (or kept): nothing asks it off, and the modem's thread has done what was asked */
++static bool
++data_wanted(void)
++{
++	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0;
++}
++
+ #define QMI_WDS_SVC                     0x01u
+ #define QMI_WDA_SVC                     0x1au
+ #define QMI_DPM_SVC                     0x2fu
+ #define WDS_START_NETWORK_INTERFACE     0x0020u
++#define WDS_STOP_NETWORK_INTERFACE      0x0021u
+ #define WDS_BIND_MUX_DATA_PORT          0x00a2u
+ #define WDS_SET_IP_FAMILY               0x004du
+ #define WDS_GET_CURRENT_SETTINGS        0x002du
+@@ -4219,15 +4294,20 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 			if ((v = qmi_tlv(m, length, 1, &size)) != NULL && size >= 4) {
+ 				wds_handle = le32_at(v);
+ 			}
+-			say("wds: THE DATA SESSION IS STARTED (handle %#x, call end reason %u); its settings asked for\n", wds_handle,
+-			    reason);
+-			{
+-				/* Get Current Settings: requested settings 0x2310: DNS, IPv4 address, gateway, MTU */
+-				uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
+-
+-				if (!qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask))) {
+-					say("wds: the session's settings cannot be asked for\n");
++			if (data_wanted()) {
++				say("wds: THE DATA SESSION IS STARTED (handle %#x, call end reason %u); its settings asked for\n",
++				    wds_handle, reason);
++				{
++					/* Get Current Settings: requested settings 0x2310: DNS, IPv4 address, gateway, MTU */
++					uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
++
++					if (!qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask))) {
++						say("wds: the session's settings cannot be asked for\n");
++					}
+ 				}
++			} else {
++				say("wds: THE DATA SESSION STARTED after mobile data was turned off (handle %#x): it is stopped\n",
++				    wds_handle);
+ 			}
+ 		} else {
+ 			say("wds: the data session is refused for now: result %u, error %u, call end reason %u (verbose type %u reason %u); "
+@@ -4237,6 +4317,9 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 				wds_start_turn = 0;
+ 			}
+ 		}
++	} else if (message == WDS_STOP_NETWORK_INTERFACE) {
++		say("wds: the modem %s the data session's stop (result %u error %u)\n", result == 0 ? "takes" : "REFUSES",
++		    result, error);
+ 	} else if (message == WDS_GET_PACKET_STATISTICS) {
+ 		uint32_t tx_ok = ~0u, rx_ok = ~0u, tx_err = ~0u, rx_err = ~0u, tx_ovf = ~0u, rx_ovf = ~0u;
+ 		uint64_t tx_bytes = ~0ULL, rx_bytes = ~0ULL;
+@@ -4266,7 +4349,7 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 		    (ip >> 8) & 0xff, ip & 0xff, gw >> 24, (gw >> 16) & 0xff, (gw >> 8) & 0xff, gw & 0xff, mask >> 24,
+ 		    (mask >> 16) & 0xff, (mask >> 8) & 0xff, mask & 0xff, dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff,
+ 		    dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff, mtu, result, error);
+-		if (result == 0 && ip != 0 && wds_handle != 0) {
++		if (result == 0 && ip != 0 && wds_handle != 0 && data_wanted()) {
+ 			wds_up = true;
+ 			hakios_cellular_publish_data(true, ip, gw, dns1, dns2, mtu);
+ 			hakios_cell_session(true, ip, mask, gw, dns1, dns2, mtu);
+@@ -4366,6 +4449,116 @@ hakios_cell_data_stats(void)
+ 	wds_stats_wanted = true;
+ }
+ 
++/*
++ * The data session stopped (WDS Stop Network Interface on its handle) and en1 taken down, the WDS client and its bind
++ * kept: wds_advance() starts a session again once data_wanted() says so. From the modem's thread.
++ */
++static void
++data_session_stop(const char *why)
++{
++	uint32_t handle = wds_handle;
++	bool was_up = wds_up;
++
++	if (handle != 0 && wds_port != NULL && wds_port_number != 0) {
++		uint8_t tlv[7];
++
++		tlv[0] = 0x01;
++		tlv[1] = 4;
++		tlv[2] = 0;
++		put32le(tlv + 3, handle);
++		if (qmi_ask(wds_port, wds_node, wds_port_number, WDS_STOP_NETWORK_INTERFACE, tlv, sizeof(tlv))) {
++			say("wds: asked the modem to stop the data session (handle %#x)\n", handle);
++		}
++	}
++	wds_handle = 0;
++	wds_up = false;
++	wds_start_asked = false;
++	wds_start_at = now_us();
++	wds_start_turn = 0;
++	wds_stats_wanted = false;
++	if (was_up || handle != 0) {
++		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
++		hakios_cellular_publish_data(false, 0, 0, 0, 0, 0);
++	}
++	say("wds: THE DATA SESSION IS STOPPED (%s; it was %s, handle %#x)\n", why, was_up ? "up" : "not up", handle);
++}
++
++/*
++ * kern.hakios.cellular_mode carried out, on the modem's thread (the link's thread brings the modem's answers):
++ * data off stops the session; airplane mode stops it and asks DMS for low power; both come back when cleared.
++ */
++static void
++cellular_mode_tick(uint64_t now)
++{
++	int want = cellular_mode_effective(cellular_mode), was = cellular_mode_applied;
++
++	if (now < mode_retry_at) {
++		return;
++	}
++	if (want == was) {
++		if (want != 0 && (wds_up || wds_handle != 0)) {
++			data_session_stop("came up all the same");
++		}
++		return;
++	}
++	if (want == MODE_DATA_OFF) {
++		if (wds_up || wds_handle != 0 || wds_start_asked) {
++			data_session_stop("mobile data off");
++		}
++		if (was == MODE_AIRPLANE) {
++			/* back from airplane mode: the modem goes online again */
++			dms_online = false;
++			dms_tries = 0;
++			dms_next_us = 0;
++			dms_need_low = false;
++			dms_got_mode = false;
++			airplane_phase = 0;
++			airplane_txn = 0;
++		}
++		cellular_mode_applied = MODE_DATA_OFF;
++		say("modem8750: mode: mobile data is OFF (the data session is stopped)\n");
++		return;
++	}
++	if (want == MODE_AIRPLANE) {
++		if (dms_port == NULL || dms_port_number == 0) {
++			mode_retry_at = now + 2000000ULL;
++			return;
++		}
++		if (wds_up || wds_handle != 0 || wds_start_asked) {
++			data_session_stop("airplane mode");
++		}
++		if (airplane_phase == 0) {
++			if (dms_request(DMS_SET_OPERATING_MODE, DMS_LOW_POWER, &airplane_txn)) {
++				airplane_phase = 1;
++				say("modem8750: mode: AIRPLANE MODE ON: asked the modem for low power (no calls, texts or data)\n");
++			}
++			mode_retry_at = now + 2000000ULL;
++		} else if (airplane_phase == 2) {
++			dms_online = false;
++			cellular_mode_applied = MODE_AIRPLANE;
++			say("modem8750: mode: airplane mode is ON (the modem is in low power)\n");
++		}
++		return;
++	}
++	/* want == 0, was != 0: the switches are back on */
++	if (was == MODE_AIRPLANE) {
++		dms_online = false;
++		dms_tries = 0;
++		dms_next_us = 0;
++		dms_need_low = false;
++		dms_got_mode = false;
++		airplane_phase = 0;
++		airplane_txn = 0;
++		cellular_mode_applied = 0;
++		wds_start_at = 0;
++		say("modem8750: mode: airplane mode is OFF: the modem goes online and registers again\n");
++	} else {
++		cellular_mode_applied = 0;
++		wds_start_at = 0;
++		say("modem8750: mode: mobile data is ON: the data session comes up again\n");
++	}
++}
++
+ /* The chain's next step, on every pass of the service loop: idempotent, waiting for each answer. */
+ static void
+ wds_advance(void)
+@@ -4382,6 +4575,9 @@ wds_advance(void)
+ 	if (!ipa_data_ok || !hakios_ipa_data_ready()) {
+ 		return;
+ 	}
++	if (!data_wanted()) {
++		return;
++	}
+ 	/* 1. the embedded port is opened first */
+ 	if (dpm_port_number != 0 && !wds_dpm_done && (!wds_dpm_asked || now - wds_dpm_at >= 20000000ULL)) {
+ 		wds_dpm_at = now;
+@@ -4900,6 +5096,7 @@ qmi_tick(void)
+ 			    nas_client.state.operator_name, nas_client.state.mcc, nas_client.state.mnc);
+ 		}
+ 	}
++	cellular_mode_tick(now);
+ 	wds_advance();
+ }
+ 
+diff --git a/userland/userland/src/net_test.m b/userland/userland/src/net_test.m
+index 9b75327..45d1edf 100644
+--- a/userland/userland/src/net_test.m
++++ b/userland/userland/src/net_test.m
+@@ -24,6 +24,11 @@
+  *                         started with wifi=1, wait for the radio's interface (en0) to appear,
+  *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
+  *                         has no network service of its own for it; else nothing
++ *   cell                  with modem_sm8750=1 (or cell=1) among the kernel's arguments: wait for
++ *                         en1 (the modem's packets through the IPA, drivers/board/cell.c) to appear,
++ *                         ask configd's IPConfiguration for DHCP on it (the kernel answers with the
++ *                         data session's address, router and DNS servers), rank the service after
++ *                         Wi-Fi, and ask again whenever configd is restarted; for the whole run
+  *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
+  *                         state: State:/Network/Service/.../IPv4, State:/Network/Interface/en0/...,
+  *                         State:/Network/Global/IPv4 (the key, whether it is there, the names in it;
+@@ -63,6 +68,7 @@
+ #include <errno.h>
+ #include <ifaddrs.h>
+ #include <mach/mach.h>
++#include <mach/notify.h>
+ #include <sys/sysctl.h>
+ #include <mach/mach_time.h>
+ #include <net/if.h>
+@@ -88,6 +94,7 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
+ extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
+ extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
+ extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
++extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
+ extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
+ extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
+ typedef const struct __SCPreferences *SCPreferencesRef;
+@@ -217,6 +224,40 @@ struct set_reply {
+ };
+ #pragma pack(pop)
+ 
++/* the send right to configd's IPConfiguration of the last dhcp(): kept, so cell() can watch it die */
++static mach_port_t dhcp_server = MACH_PORT_NULL;
++
++/*
++ * en1 has no IOKit object and no preferences entry, so configd had no reason to rank Wi-Fi before it: Wi-Fi never became
++ * the primary interface while mobile data was up. Its service is ranked "Last" (Wi-Fi first whenever it is joined); it is
++ * still the primary one when nothing else is there. IPMonitor reads a service's PrimaryRank from its State: entity.
++ */
++static void
++rank_last(const char *service_id)
++{
++	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
++	NSString *key = [NSString stringWithFormat:@"State:/Network/Service/%s/Service", service_id];
++	NSMutableDictionary *value;
++	CFPropertyListRef old;
++	Boolean ok;
++
++	if (store == NULL) {
++		printf("net_test: rank: no dynamic store: %s\n", SCErrorString(SCError()));
++		return;
++	}
++	old = SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key);
++	value = old != NULL && CFGetTypeID(old) == CFDictionaryGetTypeID() ?
++	    [(__bridge NSDictionary *)old mutableCopy] : [NSMutableDictionary dictionary];
++	if (old != NULL) {
++		CFRelease(old);
++	}
++	value[@"PrimaryRank"] = @"Last";
++	ok = SCDynamicStoreSetValue(store, (__bridge CFStringRef)key, (__bridge CFDictionaryRef)value);
++	printf("net_test: rank: mobile data's service %s ranked Last (Wi-Fi first): %s\n", service_id,
++	    ok ? "done" : SCErrorString(SCError()));
++	CFRelease(store);
++}
++
+ static void
+ dhcp(const char *interface)
+ {
+@@ -236,6 +277,7 @@ dhcp(const char *interface)
+ 		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
+ 		return;
+ 	}
++	dhcp_server = server;
+ 	memset(&message, 0, sizeof(message));
+ 	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+ 	message.request.head.msgh_size = sizeof(message.request);
+@@ -263,6 +305,93 @@ dhcp(const char *interface)
+ 		message.reply.service[sizeof(message.reply.service) - 1] = 0;
+ 		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
+ 		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
++		if (status == 0 && strcmp(interface, "en1") == 0 && message.reply.service[0] != 0) {
++			rank_last(message.reply.service);
++		}
++	}
++}
++
++/* ---- cell ------------------------------------------------------------------------------------------ */
++
++/*
++ * Mobile data: en1 is the modem's packets through the IPA (drivers/board/cell.c), an interface with no IOKit object, so
++ * configd makes no service of it. With modem_sm8750=1 (or cell=1) among the kernel's arguments: wait for en1 (it appears
++ * once the IPA's data path and the data session are up), then ask IPConfiguration for DHCP on it -- the kernel answers
++ * with the session's address, router and DNS servers as soon as the session is up, and configd then routes and resolves
++ * through it. Started from /etc/rc before launchd, so the lookup of configd's service is retried until it is there.
++ * configd may end (jetsam's idle exit) and take en1's service with it: its port is watched, and en1 is asked for again
++ * when a new configd is there. For the whole run.
++ */
++static void
++cell(void)
++{
++	char arguments[1024] = "";
++	size_t size = sizeof(arguments) - 1;
++	double start = seconds();
++	bool wanted = false, there = false, noipa = false;
++
++	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
++		return;
++	}
++	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
++		wanted |= strcmp(word, "modem_sm8750=1") == 0 || strcmp(word, "cell=1") == 0 || strcmp(word, "mpss=1") == 0;
++		noipa |= strcmp(word, "modem_sm8750_noipa=1") == 0;
++	}
++	if (!wanted || noipa) {
++		return;
++	}
++	while (!(there = if_nametoindex("en1") != 0) && seconds() - start < 300) {
++		usleep(500000);
++	}
++	if (!there) {
++		printf("net_test: cell: no en1 after %.0f s: the IPA's data path has not come up\n", seconds() - start);
++		return;
++	}
++	printf("net_test: cell: en1 is there after %.1f s: DHCP asked for (the kernel answers once the data session is up)\n",
++	    seconds() - start);
++	while (dhcp_server == MACH_PORT_NULL && seconds() - start < 420) {
++		dhcp("en1");
++		if (dhcp_server == MACH_PORT_NULL) {
++			usleep(1000000);
++		}
++	}
++	mach_port_t notify = MACH_PORT_NULL;
++	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &notify) != KERN_SUCCESS) {
++		return;
++	}
++	for (unsigned again = 1;; again++) {
++		mach_port_t previous = MACH_PORT_NULL;
++		struct {
++			mach_msg_header_t head;
++			char body[256];
++		} note;
++
++		if (dhcp_server == MACH_PORT_NULL || mach_port_request_notification(mach_task_self(), dhcp_server, MACH_NOTIFY_DEAD_NAME, 0,
++		    notify, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) {
++			printf("net_test: cell: configd's end cannot be watched: en1 is not set up again if it ends\n");
++			return;
++		}
++		if (previous != MACH_PORT_NULL) {
++			mach_port_deallocate(mach_task_self(), previous);
++		}
++		if (mach_msg(&note.head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(note), notify, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) !=
++		    KERN_SUCCESS) {
++			printf("net_test: cell: the watch on configd failed\n");
++			return;
++		}
++		mach_port_deallocate(mach_task_self(), dhcp_server);
++		dhcp_server = MACH_PORT_NULL;
++		printf("net_test: cell: configd ENDED (%u): en1 asked for again once it is back\n", again);
++		for (double since = seconds(); dhcp_server == MACH_PORT_NULL && seconds() - since < 600;) {
++			sleep(1);
++			if (if_nametoindex("en1") != 0) {
++				dhcp("en1");
++			}
++		}
++		if (dhcp_server == MACH_PORT_NULL) {
++			printf("net_test: cell: no configd for 10 min: en1 left as it is\n");
++			return;
++		}
+ 	}
+ }
+ 
+@@ -805,6 +934,8 @@ main(int argc, char **argv)
+ 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
+ 			} else if (strcmp(step, "name") == 0) {
+ 				device_name();
++			} else if (strcmp(step, "cell") == 0) {
++				cell();
+ 			} else if (strcmp(step, "wifi") == 0) {
+ 				/* the job com.hakios.wifi is the one of ours every image with configd runs at its start: the
+ 				 * name goes with it, beside the wait for the radio and not before it */

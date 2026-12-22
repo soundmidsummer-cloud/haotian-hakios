@@ -171,7 +171,7 @@ function Write-Report([string]$Raw) {
     $matchBoot='(?i)wifi_(?:sm8750|coex|credits|settle)=\d+|th_boot_grace=\d+|metal=\d+|\d+ checks, \d+ failed|ignition sequence complete|Early boot complete|exec: (?:SpringBoard|backboardd|PosterBoard) gets|MiniIOSurface: (?:SpringBoard|backboardd|PosterBoard)\[\d+\] created surface \d+|fps: [0-9.]+|input: (?:DOWN|UP)|(?:SpringBoard|backboardd|mobileactivationd|PosterBoard)\[\d+\] ends by signal \d+|panic\(cpu|HTC credits: offered=\d+ capped=\d+|wmi command \d+ timeout|scan request failed: -?\d+|wmi credits 0|firmware restarted \(\d+ of \d+\)|Triggering SYS_ERR|sta_scan done \(bss=\d+\)|ath12k: stage=\d+ scans=\d+ bss=\d+ err=-?\d+'
     $matchBoot+='|adsp_sm8750=\d+|audio_sm8750=\d+|cs35l43=\d+|adreno8=\d+|gpu_coherent=\d+|modem_sm8750(?:_noipa)?=\d+|SM8750 LPASS ADSP READY|LIVE Darwin haptics active|AnnibaleMetal|GPU fault|the data session is (?:UP|down)|SIM READY|SG_SPEAKER|GPU OOB released'
     $boot=@(foreach ($x in [regex]::Matches($Raw,$matchBoot)) { $x.Value })
-    $temps=[regex]::Matches($Raw,'tl: h at (\d+) hottest (\d+) sensor')
+    $temps=@([regex]::Matches($Raw,'tl: h at (\d+) hottest (\d+) sensor'))
     $stats=@('Boot report')
     if ($temps.Count) {
         $peak=($temps | ForEach-Object { [int]$_.Groups[2].Value } | Measure-Object -Maximum).Maximum
@@ -199,7 +199,7 @@ function Write-Report([string]$Raw) {
     $last=($events | Select-Object -Skip $from) -join "`n"
     $verdict=switch -Regex ($last) {
         'DHCP rx (ACK|NAK)' {
-            if ([regex]::Matches($last,'DHCP rx (ACK|NAK)')[-1].Value -eq 'DHCP rx NAK') { '收到 DHCP NAK，服务端拒绝租约。' }
+            if (@([regex]::Matches($last,'DHCP rx (ACK|NAK)'))[-1].Value -eq 'DHCP rx NAK') { '收到 DHCP NAK，服务端拒绝租约。' }
             else { '已收到 DHCP ACK。请核对实际地址、默认路由和 DNS，仍需验证联网。' }
             break
         }

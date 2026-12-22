@@ -544,6 +544,9 @@ ob_utf16be_xml(struct obuf *o, const uint8_t *p, size_t nchars)
 	}
 }
 
+/* com.apple.configd: kept alive (KeepAlive true, EnablePressuredExit dropped) so its en1 network service survives */
+static int keepalive_job;
+
 static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
     int is_top, int core, int disable_sil, int fairplay, int console_io)
@@ -682,6 +685,9 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 			return 0;
 		}
 		ob_str(o, "<dict>");
+		if (is_top && keepalive_job) {
+			ob_str(o, "<key>KeepAlive</key><true/>");
+		}
 		int saw_env = 0, saw_stdout = 0, saw_stderr = 0;
 		for (uint64_t i = 0; i < n; i++) {
 			uint64_t kr = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
@@ -690,6 +696,10 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 			size_t klen = 0;
 			if (bp_get_ascii_str(bp, kr, &ks, &klen)) {
 				if (is_top && should_drop_top_key(ks, klen, core, fairplay)) {
+					continue;
+				}
+				if (is_top && keepalive_job &&
+				    (key_eq(ks, klen, "KeepAlive") || key_eq(ks, klen, "EnablePressuredExit"))) {
 					continue;
 				}
 				if (is_top && klen == 15 && memcmp(ks, "StandardOutPath", 15) == 0) {
@@ -824,7 +834,10 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_xml_esc(o, dir_prefix, strlen(dir_prefix));
 		ob_xml_esc(o, filename, strlen(filename));
 		ob_str(o, "</key>\n");
-		if (!bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io) || o->err) {
+		keepalive_job = strcmp(filename, "com.apple.configd.plist") == 0;
+		int emitted = bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io);
+		keepalive_job = 0;
+		if (!emitted || o->err) {
 			o->len = mark;
 			return 0;
 		}
