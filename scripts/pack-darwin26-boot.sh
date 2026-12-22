@@ -36,6 +36,9 @@ METAL_ARG="0"
 ROOT_APFS="ufs_darwin2"
 IDENTITY_BIN="${IDENTITY_BIN:-}"
 EXTRA_ARGS=""
+WIFI_STAGE=""
+CELLULAR=""
+PRINT_RADIO=0
 CONSOLE_LOG=""
 EXEC_ENV="backboardd,SpringBoard:CA_DISABLE_SECURE_INDICATOR=1"
 NO_BB_INJECT=0
@@ -98,6 +101,9 @@ Options:
   --dpu-scale MODE       SM8750 DPU 12.0 QSEED3LITE hardware scaling + 3-buffer ring: 0=off, 1=on
                          (default: 1 when --dpu-flip 1)
   --no-haptics           Disable CS40L26A live Darwin haptics (cs35l43=5)
+  --print-radio-args     Print resolved radio/extra args without packing or contacting the device
+  --cellular off|register|data  SM8750 off (default), registration without IPA, or IPA/WDS IPv4
+  --wifi-stage 0|1|2|4   WCN7861 off (default), survey, PCIe, or full ath12k + en0
   --no-speaker           Disable SM8750 LPASS ADSP + dual CS35L43-A1 stereo speakers
                          (default: enabled on --metal 2 as adsp_sm8750=1 audio_sm8750=1)
   --speaker-test-tone    Enable 0.5 s -26 dBFS 1 kHz stereo boot test tone (audio_sm8750=2)
@@ -195,6 +201,21 @@ while [ $# -gt 0 ]; do
 		--dpu-flip) need_val "$1" $#; DPU_FLIP="$2"; shift 2 ;;
 		--dpu-scale) need_val "$1" $#; DPU_SCALE="$2"; shift 2 ;;
 		--no-haptics) ENABLE_HAPTICS=0; shift ;;
+		--print-radio-args) PRINT_RADIO=1; shift ;;
+		--cellular)
+			need_val "$1" $#
+			case "$2" in
+				off|register|data) CELLULAR="$2" ;;
+				*) echo "invalid --cellular (use off, register or data)" >&2; exit 2 ;;
+			esac
+			shift 2 ;;
+		--wifi-stage)
+			need_val "$1" $#
+			case "$2" in
+				0|1|2|4) WIFI_STAGE="$2" ;;
+				*) echo "invalid --wifi-stage (use 0, 1, 2 or 4)" >&2; exit 2 ;;
+			esac
+			shift 2 ;;
 		--no-speaker) ENABLE_SPEAKER=0; shift ;;
 		--speaker-test-tone) SPEAKER_TEST_TONE=1; shift ;;
 		--bt) ENABLE_BT=1; shift ;;
@@ -215,6 +236,32 @@ while [ $# -gt 0 ]; do
 		*) echo "pack-darwin26-boot.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
 	esac
 done
+
+if [ -n "$CELLULAR" ]; then
+	if [[ "$EXTRA_ARGS" =~ (^|[[:space:]])modem_sm8750(_noipa)?= ]]; then
+		echo "choose --cellular or explicit modem enable/IPA flags, not both" >&2
+		exit 2
+	fi
+	case "$CELLULAR" in
+		off) radio_args="modem_sm8750=0" ;;
+		register) radio_args="modem_sm8750=1 modem_sm8750_noipa=1" ;;
+		data) radio_args="modem_sm8750=1" ;;
+	esac
+	EXTRA_ARGS="$radio_args${EXTRA_ARGS:+ $EXTRA_ARGS}"
+fi
+
+if [ -n "$WIFI_STAGE" ]; then
+	if [[ "$EXTRA_ARGS" =~ (^|[[:space:]])wifi_sm8750= ]]; then
+		echo "choose --wifi-stage or wifi_sm8750= in --extra-args, not both" >&2
+		exit 2
+	fi
+	EXTRA_ARGS="wifi_sm8750=$WIFI_STAGE${EXTRA_ARGS:+ $EXTRA_ARGS}"
+fi
+
+if [ "$PRINT_RADIO" = 1 ]; then
+	printf '%s\n' "$EXTRA_ARGS"
+	exit 0
+fi
 
 case "$METAL_ARG" in
 	0|off|none) METAL_MODE=0; METAL_LABEL="software (metal=0)" ;;
@@ -627,7 +674,6 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib SpringBoard Preferences
-/hakios/lib/libhakios-cellular.dylib Preferences SpringBoard
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF

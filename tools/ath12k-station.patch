@@ -1,0 +1,267 @@
+--- a/src/nw_sta.c
++++ b/src/nw_sta.c
+@@ -29,7 +29,7 @@
+ static struct nw_wifi_events g_ev;
+ 
+ enum { REQ_NONE, REQ_SCAN, REQ_CONNECT, REQ_DISCONNECT };
+-static struct { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; } g_req;
++static struct { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; } g_req, active_join;
+ 
+ struct txq_item { struct txq_item *next; u16 len; u8 data[]; };
+ static struct txq_item *g_txq_head, *g_txq_tail; static unsigned g_txq_n;
+@@ -328,13 +328,48 @@
+   struct ieee80211_hdr *h = (void *)skb->data;
+   struct ieee80211_tx_control ctl = { .sta = (C.sta && !is_multicast_ether_addr(h->addr1)) ? C.sta : 0 };
+   C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }
+-/* The interface hands Ethernet frames to the hardware, which makes the 802.11 frame and encrypts it with the installed key. */
++/* Selected before the interface is created, including firmware restarts. */
++static int native_tx;
++void nw_wifi_set_native_tx(int enable) { native_tx = enable; }
++static void set_offloads(void) {
++  g_vif->offload_flags = IEEE80211_OFFLOAD_DECAP_ENABLED;
++  if (!native_tx) g_vif->offload_flags |= IEEE80211_OFFLOAD_ENCAP_ENABLED;
++}
+ static void tx_eth(const u8 *e, unsigned len) {
+-  struct sk_buff *skb = new_frame(len); if (!skb) return;
+-  skb_put_data(skb, e, len); skb->protocol = cpu_to_be16(e[12] << 8 | e[13]);
++  if (len < 14 || !C.sta || (C.secure && !C.ptk_key)) return;
++  struct sk_buff *skb = new_frame(len + 32); if (!skb) return;
++  int offload = g_vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED;
++  if (offload) {
++    skb_put_data(skb, e, len);
++  } else {
++    /* Native Wi-Fi on the TCL ring. ath12k strips QoS and supplies the
++     * TID separately. Hardware inserts CCMP IV/MIC with the peer key. */
++    static const u8 snap[] = { 0xaa, 0xaa, 3, 0, 0, 0 };
++    struct ieee80211_hdr *h = skb_put_zero(skb, 26);
++    h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA |
++        IEEE80211_FCTL_TODS | (C.secure ? IEEE80211_FCTL_PROTECTED : 0));
++    memcpy(h->addr1, C.ap.bssid, 6);
++    memcpy(h->addr2, g_vif->addr, 6);
++    memcpy(h->addr3, e, 6);
++    h->seq_ctrl = cpu_to_le16(C.seq++ << 4);
++    skb_put_data(skb, snap, sizeof snap);
++    skb_put_data(skb, e + 12, len - 12);
++  }
++  /* Preserve DHCP classification across ath12k alignment and QoS removal.
++   * This shim has no netfilter user of skb->mark. */
++  if (len >= 42 && e[12] == 8 && e[13] == 0 && e[14] >> 4 == 4 && e[23] == 17) {
++    unsigned ihl = (e[14] & 15) * 4;
++    if (ihl >= 20 && 14 + ihl + 8 <= len && !memcmp(e + 14 + ihl, "\x00\x44\x00\x43", 4))
++      skb->mark = 0x44484350;
++  }
++  skb->protocol = cpu_to_be16(e[12] << 8 | e[13]);
+   struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb); memset(info, 0, sizeof *info);
+-  info->control.vif = g_vif; info->flags = IEEE80211_TX_CTL_HW_80211_ENCAP; info->control.hw_key = C.ptk_key;
+-  struct ieee80211_tx_control ctl = { .sta = is_multicast_ether_addr(e) ? 0 : C.sta };
++  info->control.vif = g_vif;
++  if (offload) info->flags = IEEE80211_TX_CTL_HW_80211_ENCAP;
++  info->control.hw_key = C.ptk_key;
++  /* Infrastructure STA: even DHCP and ARP broadcasts go ToDS to the
++   * associated AP. Keep the Ethernet DA intact for the bridge. */
++  struct ieee80211_tx_control ctl = { .sta = C.sta };
+   C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }
+ 
+ /* ---- the access point's frames ---- */
+@@ -396,7 +431,8 @@
+ static void finish_authorized(void) {
+   if (set_sta_state(IEEE80211_STA_AUTHORIZED)) { connect_done(NW_RES_FAILED); return; }
+   C.state = NW_STA_UP; C.bmiss_at = 0; nw_wifi_stats.stage = 8; C.hb_at = lx_now_ms(); C.hb_frames = nw_wifi_stats.frames; C.hb_beacons = nw_wifi_stats.beacons; C.hb_quiet = 0;
+-  lx_log(6, "wifi: connected"); connect_done(NW_RES_OK); }
++  lx_log(6, "wifi: connected; TX %s", (g_vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) ? "Ethernet" : "native");
++  connect_done(NW_RES_OK); }
+ /* Once a second while connected: what arrived. A second with nothing at all is logged with the receive rings and the transmit outcomes, and the
+  * firmware is asked for its ring and receive statistics once per quiet spell; every tenth second the same line is logged anyway. */
+ static void heartbeat(u64 now) {
+@@ -506,11 +542,35 @@
+     if (C.state == NW_STA_UP || (C.state == NW_STA_KEYS && C.ptk_key)) to_eth(skb); } }
+ 
+ /* ---- the connection's life ---- */
++static int accepting_tx;
++static void flush_tx(void) {
++  lock();
++  accepting_tx = 0;
++  struct txq_item *it = g_txq_head;
++  g_txq_head = g_txq_tail = 0;
++  g_txq_n = 0;
++  unlock();
++  while (it) {
++    struct txq_item *next = it->next;
++    lx_free(it);
++    it = next;
++  }
++}
++
+ static void connect_done(int res) {
++  memset(&active_join, 0, sizeof active_join);
+   C.result = res; lx_cancel_delayed(&g_timer);
+   if (res != NW_RES_OK) { teardown(0, 0); C.state = NW_STA_IDLE; C.result = res; } nw_wifi_stats.last_err = -res;
++  if (res == NW_RES_OK) {
++    lock(); accepting_tx = 1; unlock();
++    /* Open associations may finish outside timer_fn. Keep beacon loss
++     * detection alive even when no handshake timer is pending. */
++    lx_queue_delayed(&g_timer, 100);
++  }
+   if (g_ev.connect_done) g_ev.connect_done(res); }
+ static void teardown(int notify_lost, int reason) {
++  lx_cancel_delayed(&g_timer);
++  flush_tx();
+   if (C.sta) {
+     if (C.ptk_key) { g_ops->set_key(g_hw, DISABLE_KEY, g_vif, C.sta, C.ptk_key); lx_free(C.ptk_key); C.ptk_key = 0; }
+     if (C.gtk_key) { g_ops->set_key(g_hw, DISABLE_KEY, g_vif, 0, C.gtk_key); lx_free(C.gtk_key); C.gtk_key = 0; }
+@@ -540,17 +600,17 @@
+   if (C.state != NW_STA_IDLE && C.state != NW_STA_SCANNING) return;
+   struct bss *best = 0;
+   lock();
+-  for (int i = 0; i < g_nbss; i++) { struct bss *b = &g_bss[i]; if (b->ssid_len != g_req.ssid_len || memcmp(b->ssid, g_req.ssid, b->ssid_len)) continue;
+-    if (g_req.has_bssid && memcmp(b->bssid, g_req.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }
++  for (int i = 0; i < g_nbss; i++) { struct bss *b = &g_bss[i]; if (b->ssid_len != active_join.ssid_len || memcmp(b->ssid, active_join.ssid, b->ssid_len)) continue;
++    if (active_join.has_bssid && memcmp(b->bssid, active_join.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }
+   if (best) C.ap = *best;
+   unlock();
+-  memcpy(C.ssid, g_req.ssid, 32); C.ssid_len = g_req.ssid_len; C.result = 0;
++  memcpy(C.ssid, active_join.ssid, 32); C.ssid_len = active_join.ssid_len; C.result = 0;
+   if (!best) { lx_log(4, "wifi: network not in the scan list"); connect_done(NW_RES_NOT_FOUND); return; }
+-  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); C.secure = g_req.has_pass;
++  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); C.secure = active_join.has_pass;
+   if (C.secure) {
+     if (rsn_check(rsn)) { lx_log(4, "wifi: network security not supported"); connect_done(NW_RES_UNSUPPORTED); return; }
+-    if (g_req.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = g_req.pass + 2 * i; int hi = (s[0] <= '9' ? s[0] - '0' : (s[0] | 32) - 'a' + 10), lo = (s[1] <= '9' ? s[1] - '0' : (s[1] | 32) - 'a' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }
+-    else nw_pbkdf2_sha1(g_req.pass, g_req.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);
++    if (active_join.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = active_join.pass + 2 * i; int hi = (s[0] <= '9' ? s[0] - '0' : (s[0] | 32) - 'a' + 10), lo = (s[1] <= '9' ? s[1] - '0' : (s[1] | 32) - 'a' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }
++    else nw_pbkdf2_sha1(active_join.pass, active_join.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);
+   } else if (rsn) { lx_log(4, "wifi: network needs a passphrase"); connect_done(NW_RES_BAD_KEY); return; }
+   nw_wifi_bss_set(C.ap.bssid, chan_for(C.ap.freq), C.ap.ie, C.ap.ie_len);
+   enum nl80211_band band = C.ap.freq >= 5925 ? NL80211_BAND_6GHZ : C.ap.freq >= 4900 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+@@ -575,11 +635,16 @@
+     if (!it) return;
+     if (C.state == NW_STA_UP && it->len >= 14) tx_eth(it->data, it->len);
+     lx_free(it); } }
+-int nw_sta_tx_pending(void) { return g_txq_n != 0 && nw_wifi_tx_inflight() < 16; }
++int nw_sta_tx_pending(void) {
++  lock(); int pending = g_txq_n != 0; unlock();
++  return pending && nw_wifi_tx_inflight() < 16;
++}
+ int nw_wifi_tx(const uint8_t *eth, size_t len) {
+-  if (len < 14 || len > 2000) return -1; if (g_txq_n >= 256) return -2;
++  if (len < 14 || len > 2000) return -1;
+   struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);
+-  lock(); if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }
++  lock();
++  if (!accepting_tx || g_txq_n >= 256) { unlock(); lx_free(it); return -2; }
++  if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }
+ 
+ /* ---- requests from the board ---- */
+ void nw_wifi_set_events(const struct nw_wifi_events *ev) { g_ev = *ev; }
+@@ -588,20 +653,43 @@
+   if (len > 32 || plen > 64) return -1; if (pass && plen < 8) return -1;
+   lock(); g_req.kind = REQ_CONNECT; g_req.ssid_len = len; memset(g_req.ssid, 0, 32); memcpy(g_req.ssid, ssid, len);
+   g_req.has_bssid = bssid != 0; if (bssid) memcpy(g_req.bssid, bssid, 6); g_req.has_pass = pass != 0; g_req.pass_len = pass ? plen : 0; if (pass) memcpy(g_req.pass, pass, plen); unlock(); return 0; }
+-void nw_wifi_disconnect(void) { lock(); g_req.kind = REQ_DISCONNECT; unlock(); }
++/* A leave can be followed immediately by a scan or join. Use a separate
++ * latch so a new request cannot overwrite teardown in the single slot. */
++static int leave_pending;
++void nw_wifi_disconnect(void) {
++  lock();
++  leave_pending = 1;
++  accepting_tx = 0;
++  memset(&g_req, 0, sizeof g_req);
++  unlock();
++}
+ void nw_wifi_status_get(struct nw_wifi_status *st) {
+   memset(st, 0, sizeof *st); st->state = C.state; st->result = C.result; if (g_vif) memcpy(st->mac, g_vif->addr, 6);
+   if (C.state >= NW_STA_AUTH) { memcpy(st->bssid, C.ap.bssid, 6); st->ssid_len = C.ssid_len; memcpy(st->ssid, C.ssid, 32); st->freq_mhz = C.ap.freq; st->signal_dbm = C.ap.signal; }
+   if (g_hw) for (int b = 0; b < NUM_NL80211_BANDS; b++) if (g_hw->wiphy->bands[b]) st->channels += g_hw->wiphy->bands[b]->n_channels; }
+ void nw_sta_run(void) {
+-  int kind; lock(); kind = g_req.kind; g_req.kind = REQ_NONE; unlock();
++  lock();
++  int leave = leave_pending, kind = g_req.kind;
++  if (leave) memset(&active_join, 0, sizeof active_join);
++  leave_pending = 0;
++  if (kind == REQ_CONNECT) {
++    active_join = g_req;
++    memset(&g_req, 0, sizeof g_req);
++  } else g_req.kind = REQ_NONE;
++  unlock();
+   if (g_vif) {
++    if (leave || kind == REQ_CONNECT) {
++      g_connect_waits = 0;
++      if (C.state >= NW_STA_AUTH) {
++        teardown(0, 0);
++        C.state = NW_STA_IDLE;
++      }
++    }
+     if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);
+     else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan's end */
+       if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, "wifi: join waits for the running scan, which is cancelled"); g_ops->cancel_hw_scan(g_hw, g_vif); } }
+     else if (kind == REQ_CONNECT) start_connect();
+     if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }
+-    else if (kind == REQ_DISCONNECT && C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }
+     if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }
+ /* The firmware's beacon miss while connected is held for 5 s, the way the wireless stack probes the access point first: frames that still arrive
+  * in that time keep the connection (a few missed beacons on a busy channel). */
+@@ -619,7 +707,7 @@
+   g_vif->type = NL80211_IFTYPE_STATION; g_vif->bss_conf.vif = g_vif; g_vif->bss_conf.link_id = 0; g_vif->link_conf[0] = &g_vif->bss_conf;
+   memcpy(g_vif->addr, hw->wiphy->perm_addr, 6); g_vif->addr_valid = true; memcpy(g_vif->bss_conf.addr, hw->wiphy->perm_addr, 6); g_vif->bss_conf.bssid = g_no_bssid;   /* a link's own address: the driver makes its vdev with it */ g_vif->cab_queue = IEEE80211_INVAL_HW_QUEUE;
+   for (int i = 0; i < IEEE80211_NUM_ACS; i++) g_vif->hw_queue[i] = IEEE80211_INVAL_HW_QUEUE;
+-  g_vif->offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED | IEEE80211_OFFLOAD_DECAP_ENABLED;   /* what the wireless stack gives a station of a driver that supports both */
++  set_offloads();   /* what the wireless stack gives a station of a driver that supports both */
+   r = g_ops->add_interface(hw, g_vif); if (r) { lx_log(3, "wifi: add interface failed: %d", r); nw_wifi_stats.last_err = r; return; }
+   nw_wifi_vif_add(g_vif); nw_wifi_stats.stage = 4; C.state = NW_STA_IDLE;
+   INIT_DELAYED_WORK(&g_timer, timer_fn);
+@@ -629,7 +717,13 @@
+ void nw_sta_restart(struct ieee80211_hw *hw) {
+   int r, was = C.state;
+   lx_cancel_delayed(&g_timer);
++  int scanning = g_scan_running, joining = g_connect_waits;
++  memset(&active_join, 0, sizeof active_join);
++  flush_tx();
+   g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;
++  if (scanning && g_ev.scan_done) g_ev.scan_done();
++  if (was == NW_STA_UP && g_ev.link_lost) g_ev.link_lost(0);
++  else if ((joining || was >= NW_STA_AUTH) && g_ev.connect_done) g_ev.connect_done(NW_RES_FAILED);
+   nw_wifi_bss_set(0, 0, 0, 0); nw_wifi_sta_set(0); nw_wifi_chanctx_set(0);
+   if (!g_vif || !g_ops) return;
+   nw_wifi_restarted();
+@@ -640,7 +734,7 @@
+     nw_wifi_stats.last_err = r; return;
+   }
+   /* Restore HW 802.11 encap/decap offload flags cleared if prior WMI vdev set param timed out */
+-  g_vif->offload_flags = IEEE80211_OFFLOAD_ENCAP_ENABLED | IEEE80211_OFFLOAD_DECAP_ENABLED;
++  set_offloads();
+   g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; g_vif->bss_conf.bssid = g_no_bssid;
+   r = g_ops->add_interface(hw, g_vif);
+   if (r) {
+@@ -649,7 +743,8 @@
+   }
+   if (g_ops->reconfig_complete) g_ops->reconfig_complete(hw, IEEE80211_RECONFIG_TYPE_RESTART);
+   C.state = NW_STA_IDLE; nw_wifi_stats.stage = 4; nw_wifi_stats.last_err = 0;
+-  g_req.kind = REQ_SCAN; g_scan_directed = 0;
++  lock();
++  if (!leave_pending && g_req.kind == REQ_NONE) { g_req.kind = REQ_SCAN; g_scan_directed = 0; }
++  unlock();
+   lx_log(6, "wifi: firmware restarted: interface up, scanning");
+-  if (was >= NW_STA_AUTH && g_ev.link_lost) g_ev.link_lost(0);
+ }
+--- a/src/nw_mac80211.c
++++ b/src/nw_mac80211.c
+@@ -126,10 +126,18 @@
+ 
+ /* transmit completion and queue control */
+ unsigned nw_eapol_tx[3];
+-void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; if (skb && skb->protocol == cpu_to_be16(ETH_P_PAE)) nw_eapol_tx[2]++; kfree_skb(skb); }
++void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb) {
++  (void)hw;
++  if (skb && skb->mark == 0x44484350) lx_log(4, "wifi: DHCP TX freed without status");
++  if (skb && skb->protocol == cpu_to_be16(ETH_P_PAE)) nw_eapol_tx[2]++;
++  kfree_skb(skb);
++}
+ void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; kfree_skb(skb); }
+ void ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *st) {
+   (void)hw; if (!st || !st->skb) return;
++  if (st->skb->mark == 0x44484350)
++    lx_log(6, "wifi: DHCP TX %s", (IEEE80211_SKB_CB(st->skb)->flags & IEEE80211_TX_STAT_ACK) ?
++           "802.11 ACK" : "no 802.11 ACK");
+   if (st->skb->protocol == cpu_to_be16(ETH_P_PAE)) { bool ack = !!(IEEE80211_SKB_CB(st->skb)->flags & IEEE80211_TX_STAT_ACK);
+     nw_eapol_tx[!ack]++; if (g_hooks.eapol_status) g_hooks.eapol_status(ack); }
+   kfree_skb(st->skb); }

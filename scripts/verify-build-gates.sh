@@ -239,10 +239,19 @@ if [ -f "$MP" ]; then
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'RMTFS_SERVICE' 'kernel-0091 carries phase 2 (RMTFS/QMI)'
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'ufs_lun5_read_partition' 'kernel-0091 carries LUN 5 modemst read'
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'hakios_cellular_publish' 'kernel-0091 publishes cellular state'
-	if LC_ALL=C grep -q -F 'modem_sm8750=' "$ROOT/scripts/pack-darwin26-boot.sh"; then
-		fail "pack-darwin26-boot.sh enables modem_sm8750 by default"
+	pack="$ROOT/scripts/pack-darwin26-boot.sh"
+	if defaults=$(bash "$pack" --print-radio-args) && [ -z "$defaults" ] &&
+	    ! grep -E 'CMDLINE=.*(wifi_sm8750|modem_sm8750)=' "$pack"; then
+		ok "Wi-Fi and modem stay opt-in"
 	else
-		ok "modem_sm8750 stays opt-in (no default boot-arg in pack-darwin26-boot.sh)"
+		fail "unexpected radio defaults or broken argument parser"
+	fi
+	if [ "$(bash "$pack" --print-radio-args --cellular register)" = "modem_sm8750=1 modem_sm8750_noipa=1" ] &&
+	    [ "$(bash "$pack" --print-radio-args --cellular data --wifi-stage 4)" = "wifi_sm8750=4 modem_sm8750=1" ] &&
+	    ! bash "$pack" --print-radio-args --cellular data --extra-args modem_sm8750=0 >/dev/null 2>&1; then
+		ok "registration, IPA/WDS, Wi-Fi and explicit argument conflicts"
+	else
+		fail "radio mode resolution"
 	fi
 else
 	fail "upstream kernel not patched: $MP missing"

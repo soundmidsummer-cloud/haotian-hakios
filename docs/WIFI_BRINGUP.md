@@ -1,7 +1,38 @@
 # WIFI_BRINGUP — WCN7861 / FastConnect 7900 Wi-Fi（Phase C）与蓝牙回归说明
 
-> 证据：**A-07（审计）**，本节按审计意见修订（2026-12-16）。当前状态：**Wi-Fi 未实现**；蓝牙 **H-141 已验收**但截至本次修订未重跑。
-> 本文只记录代码/审计可核对的事实；凡标注「待本机确认」的项不得当作已验证硬件事实引用。
+## 当前分支的移植进度与复测方法
+
+一份 6831ed9 实机日志中，固件加载后首扫出现 WMI credits 归零，扫描失败并出现 12 次固件重启。另一轮能扫描但连接转圈。未确认这两种现象有同一原因。当前分支保留 e889a39 的两份 credits、关闭 coex 和 250 ms 等待，并参考小米 15 V97i 增加首次扫描的单次延迟重试和超时诊断。详见 [联合验证](DADA_NETWORK.md)。
+
+已有补丁 0089 接入 PCIe、MHI、ath12k、en0 和 Apple80211，0092 解析 iOS 26 的关联请求。0093 和 `tools/ath12k-station.patch` 需要一起构建。新版本优先使用显式 `wifi_mac`，其次使用 loader 提供的 `/chosen/mac-address-wifi0`，最后沿用旧固定地址。更换地址可能影响路由器的白名单和 DHCP 保留地址。
+
+### 构建与两组 RAM 试验
+
+1. 在本分支运行仓库的内核构建流程，按顺序应用至 0094。用 tools/mk-ath12k-haotian.sh 重新生成驱动，和新内核一起链接。仅重新打包旧内核不会带入这些改动。
+2. 保留已有设备固件、身份、图形和启动参数。使用 `scripts/pack-darwin26-boot.sh` 时加 `--wifi-stage 4`，等效于原先的 `--extra-args "wifi_sm8750=4"`，二选一。默认仍关闭。0 关闭，1 读取时钟和引脚，2 训练 PCIe 链路，4 启动完整驱动。不要手填 lowdma 地址，loader 负责保留内存。
+3. 先用原有硬件封装测试。若仍无租约，在相同热点上仅追加 `wifi_native_tx=1` 到已有的 `--extra-args`，使用相同新内核再进行一次 RAM 启动。此项改用原生 802.11 ToDS 帧和 LLC/SNAP，硬件仍负责加密。两次应看到 `wifi: connected; TX Ethernet` 和 `wifi: connected; TX native`。测试普通 WPA2-Personal/CCMP，不支持仅 WPA3 的热点。保持自动 IP 和 DNS，暂时关闭蜂窝数据以免影响联网判断。
+4. 验收需核对地址、子网掩码、网关和 DNS 与路由器相符，实际访问网关、解析域名、用 Safari 加载新 HTTPS 页面，再关闭重开 Wi-Fi、切换热点、重启重连。同步复核蓝牙。不要写入手机分区。
+
+### 日志判读
+
+从启动日志中过滤 `grep -E 'wlan8750:|wifi: (connected|DHCP|associated|key handshake)|net: en0|apple80211: join|failed to transmit'`。分享前隐去网络名称、设备地址等标识。无需提供密码。
+
+| 最后观察到的事件 | 下一步核对 |
+|---|---|
+| 只有扫描或 `associated` | 检查 `sta_join result`、密钥安装与断开原因。界面图标不能证明握手成功 |
+| `sta_join result=0`，没有 `DHCP queued` | 查看 en0 链路事件和 configd 是否开始 DHCP，检查静态配置或缓存租约 |
+| `DHCP dropped` 或 `DHCP TX freed without status` | 分别检查主机队列和 ath12k 的发送错误 |
+| `DHCP queued DISCOVER` 或 `REQUEST` | 表示进入队列。观察后续 `DHCP TX 802.11 ACK` 或 `no 802.11 ACK`。无线确认只证明链路层确认 |
+| 有无线确认但无 `DHCP rx OFFER` 或 `ACK` | 对照路由器 DHCP 日志，区分上行未到服务端、服务端未响应和无线下行未交给 en0 |
+| `DHCP rx ACK` | 驱动已交给网络栈，检查实际租约、默认路由和 DNS。续租可以直接从 REQUEST 开始 |
+
+### 主机回归
+
+应用补丁后，内核 `workbench/run.sh` 包括 `apple80211_test join_ios26`、`wifi_sm8750_test dhcp`、`wifi_sm8750_test join` 及原有 station 场景。生成 ath12k 源码后，在 Linux 用 `CC=clang bash scripts/test-wifi-station.sh work/ath12k-build` 运行模拟 AP。测试通过不代表实机获得租约。
+
+---
+
+以下为 0089 之前的历史审计和蓝牙记录，原始计划中的 `wifi_step` 已由上述 `wifi_sm8750` 参数取代。
 
 ## 1. 已确认 / 证据分级
 

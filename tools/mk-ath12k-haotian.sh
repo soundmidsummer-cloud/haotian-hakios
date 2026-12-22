@@ -507,6 +507,10 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
       '  if (was >= NW_STA_AUTH && g_ev.link_lost) g_ev.link_lost(0);\n'
       '}\n')$PY_TAIL"
 
+# Apply after the queue and firmware restart hooks above.
+patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-station.patch"
+patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-scan.patch"
+
 edit src/nw_qrtr.c "$PY_HEAD
 sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',
     '  if (le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_LOOKUP || le32_to_cpu(p->cmd) == QRTR_TYPE_NEW_SERVER)\n'

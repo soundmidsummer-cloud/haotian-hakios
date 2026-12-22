@@ -1,5 +1,7 @@
 # MODEM_BRINGUP — 基带 / SIM / 蜂窝（Phase D）
 
+> 当前分支新增 0094 会话校验、重连与数据接口测试，使用方法见 [联合验证](DADA_NETWORK.md)。下文是真机基线。
+
 > 状态（2026-12-21）：**Phase 1（SM8750 MPSS 启动与链路）与 Phase 2（RMTFS + QRTR TFTP + QMI DMS/NAS/UIM + 蜂窝 sysctl/UI 注入）均已实现并经真机 RAM 验证**（`patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch`，commit `c8d0bdb`；boot-arg `modem_sm8750=1`，默认关闭，仅 `haotian`）。
 > 真机最终轮（内核 `4622acf2…`）：`QMI DMS: THE MODEM IS ONLINE`、`QMI UIM: SIM STATE 2 (READY)`、`NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`、`SUMMARY: BRING-UP OK at step 10; ... rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=4`。
 > 移动数据（IPA/WDS）、VoLTE（IMS/Voice）、VoNR 仍在 Phase 3/4/5；本轮仍不改 SM7325 `mpss.c` 路径与默认启动参数。
