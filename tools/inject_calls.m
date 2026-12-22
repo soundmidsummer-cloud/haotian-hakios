@@ -18,10 +18,13 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <notify.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
@@ -1353,6 +1356,101 @@ dump_cls_methods(const char *name)
 }
 
 static void
+hk_say_pc(const char *tag, unsigned t, const char *what, uintptr_t pc)
+{
+	Dl_info dl;
+
+	pc &= 0x0000007fffffffffUL;
+	if (pc != 0 && dladdr((void *)pc, &dl) && dl.dli_fname != NULL) {
+		const char *img = strrchr(dl.dli_fname, '/') ? strrchr(dl.dli_fname, '/') + 1 : dl.dli_fname;
+		say("sample %s t%u %s %s`%s+%#lx", tag, t, what, img, dl.dli_sname ?: "?",
+		    (unsigned long)(pc - (uintptr_t)(dl.dli_saddr ?: dl.dli_fbase)));
+	} else {
+		say("sample %s t%u %s %#lx", tag, t, what, (unsigned long)pc);
+	}
+}
+
+static void
+hk_sample_threads(const char *tag)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	thread_t self = mach_thread_self();
+	uintptr_t pcs[14];
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		return;
+	}
+	say("sample %s: %u threads", tag, count);
+	for (unsigned t = 0; t < count && t < 16; t++) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+		char tname[64] = "";
+		pthread_t pt = pthread_from_mach_thread_np(threads[t]);
+		uintptr_t lo = 0, hi = 0;
+		unsigned got = 0;
+
+		if (threads[t] == self) {
+			continue;
+		}
+		if (pt != NULL) {
+			pthread_getname_np(pt, tname, sizeof(tname));
+			hi = (uintptr_t)pthread_get_stackaddr_np(pt);
+			lo = hi - pthread_get_stacksize_np(pt);
+		}
+		if (thread_suspend(threads[t]) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+			uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(st);
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_lr(st);
+			while (got < 14 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+				uintptr_t *frame = (uintptr_t *)fp;
+				pcs[got++] = frame[1];
+				if (frame[0] <= fp) {
+					break;
+				}
+				fp = frame[0];
+			}
+		}
+		thread_resume(threads[t]);
+		say("sample %s t%u '%s' (%u frames)", tag, t, tname, got);
+		for (unsigned i = 0; i < got; i++) {
+			hk_say_pc(tag, t, i == 0 ? "pc" : i == 1 ? "lr" : "fr", pcs[i]);
+		}
+	}
+	for (unsigned t = 0; t < count; t++) {
+		mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+	mach_port_deallocate(mach_task_self(), self);
+}
+
+static volatile int phone_main_ticked;
+
+static void *
+watchdog_thread(void *arg)
+{
+	const char *who = (const char *)arg;
+
+	sleep(6);
+	if (strcmp(who, "MobilePhone") == 0) {
+		if (!phone_main_ticked) {
+			say("MobilePhone main queue STILL BLOCKED after 6s!");
+			hk_sample_threads("MobilePhone-6s");
+		} else {
+			say("MobilePhone main queue alive after 6s");
+		}
+	} else if (manager == nil) {
+		say("callservicesd manager still nil after 6s; sampling threads");
+		hk_sample_threads("callservicesd-6s");
+	}
+	return NULL;
+}
+
+static void
 try_hook_manager(void)
 {
 	Class c;
@@ -1368,14 +1466,6 @@ try_hook_manager(void)
 	}
 	manager_init_was = method_setImplementation(m, (IMP)manager_init);
 	say("loaded: waiting for callservicesd's call source manager");
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), queue, ^{
-		if (manager == nil) {
-			say("probe: manager_init STILL NOT CALLED after 6s; dumping CXCallSourceManager / CSDCallSourceManager");
-			dump_cls_methods("CXCallSourceManager");
-			dump_cls_methods("CSDCallSourceManager");
-			dump_cls_methods("CSDProviderCallDataSource");
-		}
-	});
 }
 
 static void
@@ -1395,11 +1485,30 @@ calls_init(void)
 		ics_init();
 		return;
 	}
+	if (strcmp(getprogname(), "MobilePhone") == 0) {
+		pthread_t th;
+
+		say("MobilePhone loaded (installing main-queue heartbeat + 6s hang sampler)");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			phone_main_ticked = 1;
+			say("MobilePhone main queue ticked at 1s!");
+		});
+		if (pthread_create(&th, NULL, watchdog_thread, (void *)"MobilePhone") == 0) {
+			pthread_detach(th);
+		}
+		return;
+	}
 
 	if (strcmp(getprogname(), "callservicesd") != 0) {
 		return;
 	}
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
+	{
+		pthread_t th;
+		if (pthread_create(&th, NULL, watchdog_thread, (void *)"callservicesd") == 0) {
+			pthread_detach(th);
+		}
+	}
 	_dyld_register_func_for_add_image(calls_image_added);
 	try_hook_manager();
 	if (manager_init_was != NULL) {

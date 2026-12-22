@@ -30,9 +30,12 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <ptrauth.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,7 +82,143 @@ static const char *const cell_capabilities[] = {
 	"telephony",
 	"CellularTelephonyCapability",
 	"any-telephony",
+	"HasBaseband",
+	"Supports5G",
+	"cellular-plan",
+	"green-tea",
+	"sms",
+	"mms",
+	"voip",
+	"DeviceSupportsCellularData",
+	"CellularData",
+	"baseband",
 };
+
+static CFTypeRef (*orig_mg_copy_err)(CFStringRef, void *, int *);
+static NSMutableSet *mg_seen;
+static int mg_log_count;
+static BOOL mg_log_all;
+
+static BOOL
+mg_key_is_ours(CFStringRef key, char *buf, size_t cap)
+{
+	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID()) {
+		return NO;
+	}
+	if (!CFStringGetCString(key, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+		buf[0] = '\0';
+		return NO;
+	}
+	for (size_t i = 0; i < sizeof(cell_capabilities) / sizeof(cell_capabilities[0]); i++) {
+		if (strcmp(buf, cell_capabilities[i]) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static void
+mg_note(const char *fn, const char *key, BOOL ours, CFTypeRef ans)
+{
+	if (!mg_log_all && !ours) {
+		return;
+	}
+	if (key[0] == '\0' || mg_seen == nil) {
+		return;
+	}
+	if (!ours && mg_log_count >= 180) {
+		return;
+	}
+	@synchronized (mg_seen) {
+		NSString *k = [NSString stringWithUTF8String:key];
+		if (k == nil || [mg_seen containsObject:k]) {
+			return;
+		}
+		[mg_seen addObject:k];
+		mg_log_count++;
+	}
+	const char *val = "nil";
+	if (ours) {
+		val = "YES (ours)";
+	} else if (ans == kCFBooleanTrue) {
+		val = "TRUE";
+	} else if (ans == kCFBooleanFalse) {
+		val = "FALSE";
+	} else if (ans != NULL) {
+		val = "non-nil";
+	}
+	cell_log("MG %s(\"%s\") -> %s", fn, key, val);
+}
+
+static bool
+our_MGGetBoolAnswer(CFStringRef key)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		mg_note("GetBool", buf, YES, kCFBooleanTrue);
+		return true;
+	}
+	CFTypeRef ans = orig_mg_copy_err != NULL ? orig_mg_copy_err(key, NULL, NULL) : NULL;
+	bool yes = (ans != NULL && ans == kCFBooleanTrue);
+	mg_note("GetBool", buf, NO, ans);
+	if (ans != NULL) {
+		CFRelease(ans);
+	}
+	return yes;
+}
+
+static CFTypeRef
+our_MGCopyAnswer(CFStringRef key)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		mg_note("Copy", buf, YES, kCFBooleanTrue);
+		return kCFBooleanTrue;
+	}
+	CFTypeRef ans = orig_mg_copy_err != NULL ? orig_mg_copy_err(key, NULL, NULL) : NULL;
+	mg_note("Copy", buf, NO, ans);
+	return ans;
+}
+
+static BOOL
+mg_branch(const char *name, const void *to)
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	if (at == NULL) {
+		cell_log("MG: %s missing", name);
+		return NO;
+	}
+	uint64_t where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	uint32_t words[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)target, (uint32_t)(target >> 32) };
+	vm_address_t page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	vm_size_t len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		cell_log("MG: %s vm_protect RW|COPY failed", name);
+		return NO;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return YES;
+}
+
+static void
+install_mg_hooks(BOOL log_all)
+{
+	orig_mg_copy_err = (CFTypeRef (*)(CFStringRef, void *, int *))dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+	if (orig_mg_copy_err == NULL) {
+		cell_log("MG: MGCopyAnswerWithError missing; MobileGestalt left alone");
+		return;
+	}
+	mg_log_all = log_all;
+	mg_seen = [[NSMutableSet alloc] init];
+	BOOL ok1 = mg_branch("MGCopyAnswer", (const void *)our_MGCopyAnswer);
+	BOOL ok2 = mg_branch("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer);
+	cell_log("MG: inline hooks Copy=%d GetBool=%d (log_all=%d)", ok1 ? 1 : 0, ok2 ? 1 : 0, log_all ? 1 : 0);
+}
 
 static BOOL
 cell_ours(id key)
@@ -428,13 +567,41 @@ answer_with(NSInvocation *inv, id value, BOOL sync)
 	if (strcmp(name, "getSubscriptionInfo:") == 0) {
 		answered = answer_with(inv, the_info, sync);
 	} else if (strcmp(name, "getCurrentDataSubscriptionContext:") == 0 ||
-	    strcmp(name, "getPreferredDataSubscriptionContext:") == 0) {
+	    strcmp(name, "getPreferredDataSubscriptionContext:") == 0 ||
+	    strcmp(name, "getUserDefaultVoiceSubscriptionContext:") == 0 ||
+	    strcmp(name, "getPreferredVoiceSubscriptionContext:") == 0) {
 		answered = answer_with(inv, the_context, sync);
 	} else if (strcmp(name, "getActiveContexts:") == 0) {
 		answered = the_active != nil && answer_with(inv, the_active, sync);
 	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
 		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
 		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
+	} else if (strcmp(name, "getSupports5G:completion:") == 0 ||
+	    strcmp(name, "getDualSimCapability:") == 0) {
+		answered = answer_with(inv, [NSNumber numberWithBool:YES], sync);
+	} else if (strcmp(name, "isDataEnabled:") == 0 ||
+	    strcmp(name, "getCellularDataIsEnabled:") == 0) {
+		answered = answer_with(inv, [NSNumber numberWithBool:data_switch_on()], sync);
+	} else if (strcmp(name, "copyMobileSubscriberCountryCode:completion:") == 0 ||
+	    strcmp(name, "getLastKnownMobileCountryCode:completion:") == 0) {
+		answered = answer_with(inv, @"460", sync);
+	} else if (strcmp(name, "copyMobileSubscriberNetworkCode:completion:") == 0) {
+		answered = answer_with(inv, @"01", sync);
+	} else if (strcmp(name, "copyRegistrationStatus:completion:") == 0 ||
+	    strcmp(name, "getRegistrationStatus:completion:") == 0) {
+		answered = answer_with(inv, @"kCTRegistrationStatusRegisteredHome", sync);
+	} else if (strcmp(name, "copyCarrierName:completion:") == 0 ||
+	    strcmp(name, "copyLocalizedOperatorName:completion:") == 0) {
+		char op[64] = "";
+		size_t on = sizeof(op) - 1;
+		NSString *opStr = @"China Unicom";
+		if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) == 0 && op[0] != '\0') {
+			NSString *s = [NSString stringWithUTF8String:op];
+			if (s != nil && s.length > 0) {
+				opStr = s;
+			}
+		}
+		answered = answer_with(inv, opStr, sync);
 	}
 	@synchronized (ct_seen) {
 		NSString *key = [NSString stringWithUTF8String:name];
@@ -1069,7 +1236,8 @@ probe_dump_chain(const char *name)
 		cell_log("probe: class %s absent", name);
 		return;
 	}
-	while (cls != Nil && depth < 4 && strcmp(class_getName(cls), "NSObject") != 0) {
+	while (cls != Nil && depth < 4 && strcmp(class_getName(cls), "NSObject") != 0 &&
+	    strcmp(class_getName(cls), "_TtCs12_SwiftObject") != 0) {
 		cell_log("probe: chain %s super=%s", class_getName(cls), class_getSuperclass(cls) != Nil ?
 		    class_getName(class_getSuperclass(cls)) : "nil");
 		probe_dump_class(class_getName(cls));
@@ -1535,6 +1703,8 @@ hakios_cellular_init(void)
 	const char *proc = getprogname();
 	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
 	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
+	BOOL phone_or_sms = proc != NULL && (strcmp(proc, "MobilePhone") == 0 || strcmp(proc, "MobileSMS") == 0);
+	BOOL daemon_ct = proc != NULL && (strcmp(proc, "callservicesd") == 0 || strcmp(proc, "imagent") == 0);
 
 	cell_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (cell_fd < 0) {
@@ -1542,26 +1712,40 @@ hakios_cellular_init(void)
 	}
 	cell_asked = [[NSMutableSet alloc] init];
 	ct_seen = [[NSMutableSet alloc] init];
-	cell_log("loaded (Preferences=%d)", prefs ? 1 : 0);
+	cell_log("loaded (Preferences=%d phone_or_sms=%d daemon_ct=%d)", prefs ? 1 : 0, phone_or_sms ? 1 : 0,
+	    daemon_ct ? 1 : 0);
 	cell_log_state();
 	if (springboard) {
 		hakios_sb_try_hooks();
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			probe_dump_class("STStatusBarDataCellularEntry");
-		});
+		return;
+	}
+	if (prefs || phone_or_sms) {
+		install_mg_hooks(prefs);
+	}
+	if (phone_or_sms || daemon_ct) {
+		cell_hook_ct();
+		dispatch_source_t ct_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+		if (ct_timer != NULL) {
+			dispatch_source_set_timer(ct_timer, dispatch_time(DISPATCH_TIME_NOW, 200ull * NSEC_PER_MSEC),
+			    500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(ct_timer, ^{
+				cell_hook_ct();
+				if (ct_hooked) {
+					dispatch_source_cancel(ct_timer);
+				}
+			});
+			dispatch_resume(ct_timer);
+		}
+		return;
 	}
 	if (!prefs) {
 		return;
 	}
 	hakios_cell_try_hooks();
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		cell_log("probe: Preferences UI (1 s)");
-		probe_preferences();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		cell_log("probe: Preferences UI (2 s)");
 		probe_ui();
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		cell_log("probe: Preferences UI (4 s)");
-		probe_preferences();
 	});
 	/*
 	 * Classes of the settings bundles and CoreTelephony come in with later images: look again every half second on the

@@ -23,6 +23,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -898,9 +900,101 @@ our_lpimage_init(id self, SEL _cmd, NSData *data, NSString *mime, id properties)
 	return ((id (*)(id, SEL, NSData *, NSString *, id))orig_lpimage_init)(self, _cmd, data, mime, properties);
 }
 
+static volatile int sms_main_ticked;
+
+static void
+sms_say_pc(const char *tag, unsigned t, const char *what, uintptr_t pc)
+{
+	Dl_info dl;
+
+	pc &= 0x0000007fffffffffUL;
+	if (pc != 0 && dladdr((void *)pc, &dl) && dl.dli_fname != NULL) {
+		const char *img = strrchr(dl.dli_fname, '/') ? strrchr(dl.dli_fname, '/') + 1 : dl.dli_fname;
+		say("sample %s t%u %s %s`%s+%#lx", tag, t, what, img, dl.dli_sname ?: "?",
+		    (unsigned long)(pc - (uintptr_t)(dl.dli_saddr ?: dl.dli_fbase)));
+	} else {
+		say("sample %s t%u %s %#lx", tag, t, what, (unsigned long)pc);
+	}
+}
+
+static void
+sms_sample_threads(const char *tag)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	thread_t self = mach_thread_self();
+	uintptr_t pcs[14];
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		return;
+	}
+	say("sample %s: %u threads", tag, count);
+	for (unsigned t = 0; t < count && t < 16; t++) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+		char tname[64] = "";
+		pthread_t pt = pthread_from_mach_thread_np(threads[t]);
+		uintptr_t lo = 0, hi = 0;
+		unsigned got = 0;
+
+		if (threads[t] == self) {
+			continue;
+		}
+		if (pt != NULL) {
+			pthread_getname_np(pt, tname, sizeof(tname));
+			hi = (uintptr_t)pthread_get_stackaddr_np(pt);
+			lo = hi - pthread_get_stacksize_np(pt);
+		}
+		if (thread_suspend(threads[t]) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+			uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(st);
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_lr(st);
+			while (got < 14 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+				uintptr_t *frame = (uintptr_t *)fp;
+				pcs[got++] = frame[1];
+				if (frame[0] <= fp) {
+					break;
+				}
+				fp = frame[0];
+			}
+		}
+		thread_resume(threads[t]);
+		say("sample %s t%u '%s' (%u frames)", tag, t, tname, got);
+		for (unsigned i = 0; i < got; i++) {
+			sms_say_pc(tag, t, i == 0 ? "pc" : i == 1 ? "lr" : "fr", pcs[i]);
+		}
+	}
+	for (unsigned t = 0; t < count; t++) {
+		mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+	mach_port_deallocate(mach_task_self(), self);
+}
+
+static void *
+sms_watchdog_thread(void *arg)
+{
+	const char *who = (const char *)arg;
+
+	sleep(6);
+	if (!sms_main_ticked) {
+		say("%s main queue STILL BLOCKED after 6s!", who);
+		sms_sample_threads(who);
+	} else {
+		say("%s main queue alive after 6s", who);
+	}
+	return NULL;
+}
+
 static void
 messages_app(void)
 {
+	pthread_t th;
+
 	dlopen("/System/Library/Frameworks/LinkPresentation.framework/LinkPresentation", RTLD_NOW);
 	Class cls = objc_getClass("LPImage");
 
@@ -910,6 +1004,10 @@ messages_app(void)
 	} else {
 		say("Messages: no -[LPImage initWithData:MIMEType:properties:] here");
 	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		sms_main_ticked = 1;
+		say("Messages main queue ticked at 1s!");
+	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		@try {
 			Class app_cls = objc_getClass("UIApplication");
@@ -924,6 +1022,9 @@ messages_app(void)
 			say("Messages probe EXCEPTION: %s", e.name.UTF8String);
 		}
 	});
+	if (pthread_create(&th, NULL, sms_watchdog_thread, (void *)"MobileSMS-6s") == 0) {
+		pthread_detach(th);
+	}
 }
 
 __attribute__((constructor))
@@ -955,6 +1056,7 @@ hakios_sms_init(void)
 		static BOOL hooked;
 		static unsigned ticks;
 		Class sms = objc_getClass("SMSServiceSession");
+		sms_main_ticked = 1;
 
 		/* (the SMS plug-in loads late: looked for during the first three minutes) */
 		if (!hooked && sms != Nil && ticks++ < 90) {
@@ -977,5 +1079,11 @@ hakios_sms_init(void)
 		poll_device();
 	});
 	dispatch_resume(timer);
+	{
+		pthread_t th;
+		if (pthread_create(&th, NULL, sms_watchdog_thread, (void *)"imagent-6s") == 0) {
+			pthread_detach(th);
+		}
+	}
 	say("built in (libhakios-sms): texts from and to the modem (haotian /dev/hakios-sms)");
 }
