@@ -1409,8 +1409,19 @@ find_app_exec_name(const char *app_dir_slash, const char *stem, char *out, size_
 	return found;
 }
 
+static int scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, uint8_t *ibuf, size_t ibuf_sz,
+    int *seen_out, int *denied_out);
+
 static int
 scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_sz,
+    int *seen_out, int *denied_out)
+{
+	/* the job's key: its path in launchd's own LaunchDaemons place (launchd wants jobs there) */
+	return scan_job_dir_as(dir_slash, "/System/Library/LaunchDaemons/", o, ibuf, ibuf_sz, seen_out, denied_out);
+}
+
+static int
+scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, uint8_t *ibuf, size_t ibuf_sz,
     int *seen_out, int *denied_out)
 {
 	int dfd = open(dir_slash, O_RDONLY | O_DIRECTORY, 0);
@@ -1451,11 +1462,12 @@ scan_job_dir(const char *dir_slash, struct obuf *o, uint8_t *ibuf, size_t ibuf_s
 			}
 			close(fd);
 			if (r == 0 && got > 0 && got < ibuf_sz) {
-				if (emit_job_plist(ibuf, got, de->d_name, dir_slash, o)) {
+				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
-					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0) {
+					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
+					    strncmp(de->d_name, "com.hakios.", 11) == 0) {
 						printf("mkxpc: daemon job %s%s (core=%d)\n",
-						    dir_slash, de->d_name, is_core_job(de->d_name));
+						    key_prefix, de->d_name, is_core_job(de->d_name));
 					}
 					added++;
 				}
@@ -1690,7 +1702,8 @@ main(int argc, char **argv, char **envp)
 				int n_angels = scan_job_dir("/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
 				n_angels += scan_job_dir("/System/Cryptexes/OS/System/Library/LaunchAngels/", &o, in_mem, in_cap, &seen, &denied);
 				/* our own jobs, staged by the ramdisk (com.hakios.cell: net_test cell, en1's DHCP through configd) */
-				int n_ours = scan_job_dir("/hakios/etc/launchd/", &o, in_mem, in_cap, &seen, &denied);
+				int n_ours = scan_job_dir_as("/hakios/etc/launchd/", "/System/Library/LaunchDaemons/", &o, in_mem,
+				    in_cap, &seen, &denied);
 				if (n_ours > 0) {
 					printf("mkxpc: %d job(s) of ours in /hakios/etc/launchd\n", n_ours);
 				}
