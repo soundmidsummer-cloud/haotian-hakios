@@ -99,7 +99,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -239,6 +239,23 @@ if [ -f "$MP" ]; then
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'RMTFS_SERVICE' 'kernel-0091 carries phase 2 (RMTFS/QMI)'
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'ufs_lun5_read_partition' 'kernel-0091 carries LUN 5 modemst read'
 	has "$ROOT/patches/kernel-0091-modem-sm8750-rmtfs-qmi-phase2.patch" 'hakios_cellular_publish' 'kernel-0091 publishes cellular state'
+	echo "== 3c. SM8750 text messages / SMS (kernel-0096, WMS + /dev/hakios-sms) =="
+	has "$MP" 'QMI_WMS_SVC             0x05u' 'modem_sm8750 speaks QMI WMS (service 5)'
+	has "$MP" 'WMS_RAW_SEND            0x0020u' 'modem_sm8750 sends SMS-SUBMIT by WMS Raw Send'
+	has "$MP" 'WMS_RAW_READ            0x0022u' 'modem_sm8750 reads received TPDUs by WMS Raw Read'
+	has "$MP" 'WMS_SEND_ACK            0x0037u' 'modem_sm8750 acknowledges delivered texts'
+	has "$MP" 'hakios-sms' 'modem_sm8750 offers /dev/hakios-sms'
+	has "$MP" 'SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_received' 'modem_sm8750 publishes sms_received sysctl'
+	has "$MP" 'SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_sent' 'modem_sm8750 publishes sms_sent sysctl'
+	has "$MP" 'modem_sms_off' 'modem_sm8750 documents modem_sms_off boot-arg'
+	has "$K/workbench/modem_sm8750_test.c" 'wms_scenario' 'workbench tests QMI WMS + /dev/hakios-sms'
+	has "$ROOT/patches/kernel-0096-modem-sms-wms.patch" 'QMI_WMS_SVC' 'kernel-0096 carries the QMI WMS SMS driver'
+	has "$ROOT/tools/inject_sms.m" '/dev/hakios-sms' 'libhakios-sms reads and writes /dev/hakios-sms'
+	has "$ROOT/tools/inject_sms.m" 'MessagesBlastDoorService' 'libhakios-sms handles MessagesBlastDoorService'
+	has "$ROOT/tools/inject_sms.m" 'MobileSMS' 'libhakios-sms fixes the MobileSMS launch crash'
+	has "$ROOT/tools/inject_sms.m" 'modem_sm8750=1' 'libhakios-sms checks the haotian modem boot-arg'
+	has "$ROOT/tools/inject_calls.m" 'com.apple.coretelephony' 'libhakios-calls registers the Phone CallKit call source'
+	has "$ROOT/tools/inject_calls.m" '/dev/hakios-voice' 'libhakios-calls reads kernel call state from /dev/hakios-voice'
 	pack="$ROOT/scripts/pack-darwin26-boot.sh"
 	if defaults=$(bash "$pack" --print-radio-args) && [ -z "$defaults" ] &&
 	    ! grep -E 'CMDLINE=.*(wifi_sm8750|modem_sm8750)=' "$pack"; then
@@ -277,6 +294,11 @@ has "$ROOT/tools/inject_cellular.m" 'kern.hakios.cellular_sim' 'cellular UI libr
 has "$PK" 'libhakios-cellular.dylib' 'pack script requires/stages libhakios-cellular.dylib'
 has "$PK" '/hakios/lib/libhakios-cellular.dylib Preferences' 'pack script injects libhakios-cellular into Preferences'
 has "$WF" 'tools/inject_cellular.m' 'kernel-macos.yml builds tools/inject_cellular.m'
+has "$PK" 'libhakios-sms.dylib imagent' 'pack script injects libhakios-sms into imagent / BlastDoor / MobileSMS'
+has "$PK" 'libhakios-calls.dylib callservicesd' 'pack script injects libhakios-calls into callservicesd / InCallService'
+has "$WF" 'tools/inject_sms.m' 'kernel-macos.yml builds tools/inject_sms.m'
+has "$WF" 'tools/inject_calls.m' 'kernel-macos.yml builds tools/inject_calls.m'
+has "$ROOT/patches/kernel-0096-modem-sms-wms.patch" 'wms_scenario' 'kernel-0096 carries the WMS host test scenario'
 if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
    LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
 	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
@@ -418,7 +440,8 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios.dylib darwin26-arm64e/libhakios-statusbar.dylib darwin26-arm64e/libhakios-poster.dylib \
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
-         darwin26-arm64e/libhakios-cellular.dylib \
+         darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-sms.dylib \
+         darwin26-arm64e/libhakios-calls.dylib \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
@@ -486,6 +509,10 @@ has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio cont
 has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'PSCapabilityManager' "libhakios-cellular.dylib hooks Settings capabilities"
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'hakios-cell:' "libhakios-cellular.dylib carries its console log prefix"
+has "$DIR/darwin26-arm64e/libhakios-sms.dylib" 'hakios-sms:' "libhakios-sms.dylib carries its console log prefix"
+has "$DIR/darwin26-arm64e/libhakios-sms.dylib" '/dev/hakios-sms' "libhakios-sms.dylib targets /dev/hakios-sms"
+has "$DIR/darwin26-arm64e/libhakios-calls.dylib" 'hakios-calls:' "libhakios-calls.dylib carries its console log prefix"
+has "$DIR/darwin26-arm64e/libhakios-calls.dylib" 'com.apple.coretelephony' "libhakios-calls.dylib registers the Phone call source"
 has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/cache_dump" '/dev/hakios-out' "cache_dump (darwin26-arm64e) targets /dev/hakios-out"
 has "$DIR/darwin26-arm64e/cache_dump" 'HTCACHE1' "cache_dump contains the HTCACHE1 archive magic"

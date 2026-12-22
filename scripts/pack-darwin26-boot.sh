@@ -469,6 +469,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
+	libhakios-sms.dylib libhakios-calls.dylib
 	liblocationd-silo.dylib
 )
 for item in "${REQ_D26[@]}"; do
@@ -721,6 +722,8 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard
+/hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -745,6 +748,8 @@ else
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib SpringBoard Preferences
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard
+/hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF

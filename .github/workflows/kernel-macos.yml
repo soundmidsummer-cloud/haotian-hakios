@@ -649,6 +649,12 @@ jobs:
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
             -framework Foundation -framework CoreFoundation -lobjc \
             -o "$D26/libhakios-cellular.dylib" "$PWD/tools/inject_cellular.m"
+          # SMS (QMI WMS -> /dev/hakios-sms) in imagent / MessagesBlastDoorService / MobileSMS
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib \
+            -framework Foundation -lobjc -o "$D26/libhakios-sms.dylib" "$PWD/tools/inject_sms.m"
+          # Phone / CallKit provider in callservicesd + in-call screen route helper in InCallService
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-calls.dylib \
+            -framework Foundation -lobjc -o "$D26/libhakios-calls.dylib" "$PWD/tools/inject_calls.m"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
