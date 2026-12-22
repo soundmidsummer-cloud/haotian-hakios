@@ -20,6 +20,7 @@
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <notify.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1334,6 +1335,34 @@ speaker_notes(void)
 	});
 }
 
+static void
+try_hook_manager(void)
+{
+	Class c;
+	Method m;
+
+	if (manager_init_was != NULL) {
+		return;
+	}
+	c = objc_getClass("CXCallSourceManager");
+	m = c ? class_getInstanceMethod(c, sel_registerName("initWithDelegate:queue:")) : NULL;
+	if (m == NULL) {
+		return;
+	}
+	manager_init_was = method_setImplementation(m, (IMP)manager_init);
+	say("loaded: waiting for callservicesd's call source manager");
+}
+
+static void
+calls_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (manager_init_was == NULL) {
+		try_hook_manager();
+	}
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -1349,24 +1378,21 @@ calls_init(void)
 		return;
 	}
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
-	/* CallKit may not be mapped yet when dyld inserts us: look again for a few seconds */
+	_dyld_register_func_for_add_image(calls_image_added);
+	try_hook_manager();
+	if (manager_init_was != NULL) {
+		return;
+	}
+	/* CallKit may not be mapped yet when dyld inserts us: try again for the first ten seconds */
 	dispatch_source_t find = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
 	__block int tries = 0;
 
-	dispatch_source_set_timer(find, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+	dispatch_source_set_timer(find, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(find, ^{
-		if (manager_init_was != NULL || tries++ > 100) {
+		try_hook_manager();
+		if (manager_init_was != NULL || ++tries > 200) {
 			dispatch_source_cancel(find);
-			return;
 		}
-		Class c = objc_getClass("CXCallSourceManager");
-		Method m = c ? class_getInstanceMethod(c, sel_registerName("initWithDelegate:queue:")) : NULL;
-
-		if (m == NULL) {
-			return;
-		}
-		manager_init_was = method_setImplementation(m, (IMP)manager_init);
-		say("loaded: waiting for callservicesd's call source manager");
 	});
 	dispatch_resume(find);
 }
