@@ -1122,7 +1122,7 @@ probe_statusbar(void)
 	unsigned shown = 0;
 
 	cell_log("probe: statusbar classes of %u", count);
-	for (unsigned i = classes != NULL && i < count; i++) {
+	for (unsigned i = 0; classes != NULL && i < count; i++) {
 		const char *nm = class_getName(classes[i]);
 
 		if (nm != NULL && strstr(nm, "StatusBar") != NULL && shown < 110) {
