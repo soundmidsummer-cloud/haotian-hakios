@@ -803,7 +803,7 @@ trace_install(void)
 /* ---- our call source, in callservicesd's manager ------------------------------------------------------------------- */
 
 static void
-calls_start(void)
+calls_start_unsafe(void)
 {
 	Class source_class = objc_getClass("CXInProcessCallSource"), provider_class = objc_getClass("CXInProcessProvider");
 	id configuration;
@@ -877,6 +877,16 @@ calls_start(void)
 	});
 	dispatch_resume(route_timer);
 	objc_setAssociatedObject(provider, "hk-route-timer", route_timer, OBJC_ASSOCIATION_RETAIN);
+}
+
+static void
+calls_start(void)
+{
+	@try {
+		calls_start_unsafe();
+	} @catch (NSException *e) {
+		say("calls_start FAILED: %s: %s (Phone UI stays up)", e.name.UTF8String, e.reason.UTF8String);
+	}
 }
 
 static void speaker_notes(void);

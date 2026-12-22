@@ -45,8 +45,10 @@
 |---|---|---|
 | **Phase 1** | SMEM/TOC 勘测、DSM `HYP_ASSIGN`、AOSS/RPMh、`modem_dtb`+`modem` PAS 认证、SMP2P、GLINK `IPCRTR`、QRTR 控制面（HELLO/服务表） | **已实现，真机通过**（`kernel-0090`，H-158 / A-27） |
 | **Phase 2** | RMTFS（service 14：`modemst1/2/fsc/fsg` 从 UFS LUN5 只读进 RAM，写只落 RAM 影子）、QRTR TFTP（`0x1000`：`/readonly/firmware/image/...` 从 UFS LUN4，`/readwrite/...` 内存）、QMI `DMS 0x02` online、`UIM 0x0b` SIM 状态、`NAS 0x03` 注册/信号/运营商、`kern.hakios.cellular_*` sysctl、`libhakios-cellular.dylib` 注入 | **已实现，真机通过**（`kernel-0091`，H-165 / A-31） |
+| **短信（WMS）** | `QMI WMS 0x05`（Set Event Report / Set Routes / List / Raw Read / Raw Send / Ack）、`/dev/hakios-sms`、`kern.hakios.sms_*`、`libhakios-sms.dylib`（imagent + BlastDoor + MobileSMS） | **已实现，主机测试与 macOS CI 通过；待真机**（`kernel-0096` + `c9e09b2`，H-166 / A-32） |
+| **电话 UI（CallKit provider）** | `libhakios-calls.dylib` 在 `callservicesd` 注册 `com.apple.coretelephony` in-process source/provider，修复 Phone.app 空白 | **已实现，macOS CI 编译通过；待真机**（`c9e09b2`，H-166 / A-32）；VoLTE/IMS 语音未实现 |
 | **Phase 3** | IPA（haotian `ipa@3e00000` / GSI `3e04000`，固件 `ipa_fws.mdt` 位于 `firmware_mnt`）、`WDS 0x01` 数据会话、`rmnet` 接口（en1/数据通道） | 待做（`data=0`） |
-| **Phase 4** | IMS：`IMSA 0x21`、`IMSS 0x12`、QMI Voice `0x09`、IMS PDN + 宿主替身（参考 ios-hyper 设计，不复制代码），VoLTE 通话 | 待做 |
+| **Phase 4** | IMS：`IMSA 0x21`、`IMSS 0x12`、QMI Voice `0x09`、IMS PDN + `/dev/hakios-voice`、`libhakios-calls` 接通真实语音、VoLTE 通话 | 待做（当前仅完成 Phone UI provider；`/dev/hakios-voice` 未实现） |
 | **Phase 5** | VoNR（NR voice）：在 Phase 4 基础上验证 `NR5G` 接入与 IMS voice over NR | 待做 |
 
 ## 3. Phase 1 驱动实现（`drivers/board/modem_sm8750.c`，kernel-0090）
@@ -107,7 +109,7 @@
 
 ## 6. 验收节点（不得混为一谈）
 
-`基带已启动`（Phase 1） ≠ `SIM 已识别`（Phase 2 UIM） ≠ `已注册网络`（Phase 2 NAS） ≠ `有真实信号值` ≠ `可拨打电话`（Phase 4 VoLTE） ≠ `移动数据可用`（Phase 3） ≠ `VoNR 可用`（Phase 5）。**Phase 2 已达成：基带已启动 + SIM 已识别（READY）+ 已注册网络（460-1 中国联通）+ 有真实信号值（NR -93 dBm / 4 bars）**；数据/通话/VoNR 仍未。禁止伪造信号值/修改系统显示属性；SIM/网络/通话证据必须来自 modem 实际返回。
+`基带已启动`（Phase 1） ≠ `SIM 已识别`（Phase 2 UIM） ≠ `已注册网络`（Phase 2 NAS） ≠ `有真实信号值` ≠ `短信收发`（WMS，2026-12-22 实现待真机） ≠ `Phone UI 可打开`（CallKit provider，2026-12-22 实现待真机） ≠ `可拨打电话`（Phase 4 VoLTE） ≠ `移动数据可用`（Phase 3） ≠ `VoNR 可用`（Phase 5）。**Phase 2 已达成：基带已启动 + SIM 已识别（READY）+ 已注册网络（460-1 中国联通）+ 有真实信号值（NR -93 dBm / 4 bars）**；数据真机与 VoLTE/VoNR 仍未。禁止伪造信号值/修改系统显示属性；SIM/网络/通话证据必须来自 modem 实际返回。
 
 ## 7. 真机验证结果（2026-12-21，仅 RAM，零分区写入）
 
@@ -134,3 +136,11 @@
   3. **Settings Cellular 行可视验证未完成**：v6 中 `hakios-cell: Preferences[305]: loaded (Preferences=1)`、3 个 `PSCapabilityManager` 方法已挂钩、`kernel state: sim=2 up=1 registered=1 bars=4`，但在能力查询前 `backboardd` 在 `metal=0` 软件渲染下崩溃（`crash backboardd[41] signal 6 ... QuartzCore`）触发 runningboardd 批量杀进程；`rwtouch open com.apple.Preferences` 仍打印 `FAILED`（最小 userland 的 `notify_post` 路径不可靠，偶尔 Preferences 仍被拉起）。需在稳定桌面配置（`metal=2`）下复测可视行。
   4. UFS 读 `/image` 时对 `modem_a` 的逐分区 `not found` 日志较吵（实际从 `modemfirmware_a` 命中）。
   5. TFTP 吞吐：modem 请求 `blksize=7680, wsize=10`，OACK 回 `blksize=512, wsize=10`（modem 接受截断）；约 1 MB 配置在开机阶段 1–2 s 内完成。
+
+
+## 8. 2026-12-22：短信（QMI WMS）与电话 UI（`kernel-0096` + `c9e09b2`）
+
+- **内核**：`patches/kernel-0096-modem-sms-wms.patch` 在 `drivers/board/modem_sm8750.c` 增加 WMS（service 5）客户端：Set Event Report 0x01、Set Routes 0x32、List Messages 0x31、Raw Read 0x22、Raw Send 0x20、Send Ack 0x37；收到 TPDU（去掉 SMSC 地址）排入 `/dev/hakios-sms`（0666），读取返回 `R <unix time> <TPDU hex>\n`，写入 `S <TPDU hex>` 发送。新增 `kern.hakios.sms_received / sms_sent / sms_send_failed / sms_reference`；`modem_sms_off=1` 关闭。现有 step 1–10、DMS/UIM/NAS/WDS/IPA 流程不改；`wms` 作为可选客户端失败不阻塞注册与数据。
+- **用户态**：`tools/inject_sms.m`（`libhakios-sms.dylib`，注入 `imagent`、`MessagesBlastDoorService`、`UnknownSendersBlastDoorService`、`MobileSMS`）负责接收解码、发送编码、BlastDoor 与 MobileSMS 空图标启动崩溃修复；`tools/inject_calls.m`（`libhakios-calls.dylib`，注入 `callservicesd`、`InCallService`）注册 `com.apple.coretelephony` CallKit provider，让 Phone.app 不再空白；`/dev/hakios-voice` 未实现时拨号明确失败，不伪造通话。
+- **离线验证**：`workbench/modem_sm8750_test.c` 新增 `wms` 场景，主机 `gcc -Wall -Wextra -Werror` 全部 8 个场景（`smem`/`glink_qrtr`/`rmtfs`/`qmi`/`tftp`/`wds`/`ipa_qmi`/`wms`）通过；`scripts/verify-build-gates.sh --static` PASS；`cellular-dylib` 工作流 `macos-15-intel` job 成功编译并签名三个 arm64e dylib。
+- **待真机**：按 `docs/DADA_NETWORK.md` §短信与电话 UI 测试短信收发、`/dev/hakios-sms`、Phone.app 打开与既有振动/声音/触控/GPU 回归；VoLTE/IMS、VoNR 与真实通话未实现。

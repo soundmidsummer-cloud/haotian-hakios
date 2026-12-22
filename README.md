@@ -41,6 +41,8 @@ CI：`check`（设备包校验，每次推送）｜`kernel`（macOS 上编内核
 
 完整进度与分阶段计划：[`PORT_STATUS.md`](PORT_STATUS.md)
 
+**最新（2026-12-22，H-166 / A-32）**：短信与电话 UI 进入用户态移植：`kernel-0096` 为 `modem_sm8750.c` 增加 QMI WMS（service 5）与 `/dev/hakios-sms`；`libhakios-sms.dylib`（imagent/BlastDoor/MobileSMS）与 `libhakios-calls.dylib`（callservicesd/InCallService 的 CallKit provider）已进入 CI 编译与打包注入，修复“信息/电话打开空白”（短信收发与 Phone.app 打开待真机验证；VoLTE/IMS 语音未实现）。详见 [`docs/DADA_NETWORK.md`](docs/DADA_NETWORK.md)、[`docs/MODEM_BRINGUP.md`](docs/MODEM_BRINGUP.md) §8、[`EVIDENCE_LEDGER.md`](EVIDENCE_LEDGER.md) H-166。
+
 ## 实证发现
 
 **1. 样例 CI 的仓库名是死的。** 内核仓 `samples/device-repo/.github/workflows/check.yml` 里写
