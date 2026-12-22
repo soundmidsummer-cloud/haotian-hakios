@@ -49,7 +49,7 @@ cell_log(const char *format, ...)
 	char line[512];
 	int n;
 
-	if (cell_fd < 0 || cell_logs > 8000) {
+	if (cell_fd < 0 || cell_logs > 12000) {
 		return;
 	}
 	cell_logs++;
@@ -1019,6 +1019,70 @@ probe_scan_bundle(const char *path)
 }
 
 static void
+probe_scan_tree(const char *path, int depth)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = [NSString stringWithUTF8String:path];
+	NSArray *items;
+
+	if (depth < 0 || ![fm fileExistsAtPath:root]) {
+		return;
+	}
+	items = [fm contentsOfDirectoryAtPath:root error:NULL];
+	for (NSString *name in items) {
+		NSString *full = [root stringByAppendingPathComponent:name];
+		BOOL is_dir = NO;
+		[fm fileExistsAtPath:full isDirectory:&is_dir];
+		if (is_dir) {
+			probe_scan_tree([full UTF8String], depth - 1);
+			continue;
+		}
+		if (![name hasSuffix:@".plist"] && ![name hasSuffix:@".json"] && ![name hasSuffix:@".strings"] &&
+		    ![name hasSuffix:@".bundle"]) {
+			continue;
+		}
+		NSData *data = [NSData dataWithContentsOfFile:full];
+		if (data.length == 0 || data.length > 4u * 1024u * 1024u) {
+			continue;
+		}
+		const char *bytes = (const char *)data.bytes;
+		size_t len = (size_t)data.length;
+		BOOL hit = probe_has(bytes, len, "cellular-data") || probe_has(bytes, len, "CELLULAR") ||
+		    probe_has(bytes, len, "Cellular") || probe_has(bytes, len, "cellularData");
+		if (hit) {
+			cell_log("probe:  TREE MATCH %s (%lu B)", [full UTF8String], (unsigned long)len);
+		}
+	}
+}
+
+static void
+probe_dump_chain(const char *name)
+{
+	Class cls = objc_getClass(name);
+	int depth = 0;
+
+	if (cls == Nil) {
+		cell_log("probe: class %s absent", name);
+		return;
+	}
+	while (cls != Nil && depth < 5) {
+		cell_log("probe: chain %s super=%s", class_getName(cls), class_getSuperclass(cls) != Nil ?
+		    class_getName(class_getSuperclass(cls)) : "nil");
+		probe_dump_class(class_getName(cls));
+		if (depth == 0) {
+			unsigned np = 0;
+			Protocol *__unsafe_unretained *protos = class_copyProtocolList(cls, &np);
+			for (unsigned i = 0; protos != NULL && i < np; i++) {
+				cell_log("probe: proto %s", protocol_getName(protos[i]));
+			}
+			free(protos);
+		}
+		cls = class_getSuperclass(cls);
+		depth++;
+	}
+}
+
+static void
 probe_preferences(void)
 {
 	static const char *const bundles[] = {
@@ -1042,6 +1106,11 @@ probe_preferences(void)
 	for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
 		probe_scan_bundle(bundles[i]);
 	}
+	probe_scan_tree("/System/Library/PrivateFrameworks/Settings.framework", 3);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsHost.framework", 3);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsHostUI.framework", 3);
+	probe_scan_tree("/Applications/Preferences.app/Library", 4);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsCellularUI.framework", 2);
 	unsigned count = 0;
 	Class *classes = objc_copyClassList(&count);
 	unsigned shown = 0;
@@ -1058,6 +1127,9 @@ probe_preferences(void)
 	probe_dump_class("PSCapabilityManager");
 	probe_dump_class("PSUICellularController");
 	probe_dump_class("PSUIAppController");
+	probe_dump_chain("SettingsApp.CellularDataListItemProvider");
+	probe_dump_chain("SettingsApp.SingleItemCellularTelephonyStateProvider");
+	probe_dump_chain("SettingsApp.CellularTelephonyStateProvider");
 }
 
 static void
@@ -1161,7 +1233,7 @@ probe_dump_class(const char *name)
 	Method *ms = class_copyMethodList(cls, &n);
 
 	cell_log("probe: class %s methods %u", name, n);
-	for (unsigned i = 0; ms != NULL && i < n && shown < 50; i++) {
+	for (unsigned i = 0; ms != NULL && i < n && shown < 120; i++) {
 		cell_log("probe: -[%s %s] %s", name, sel_getName(method_getName(ms[i])),
 		    method_getTypeEncoding(ms[i]) ?: "?");
 		shown++;
@@ -1170,7 +1242,7 @@ probe_dump_class(const char *name)
 	unsigned ni = 0;
 	Ivar *ivs = class_copyIvarList(cls, &ni);
 
-	for (unsigned i = 0; ivs != NULL && i < ni && i < 25; i++) {
+	for (unsigned i = 0; ivs != NULL && i < ni && i < 60; i++) {
 		cell_log("probe: ivar %s.%s %s", name, ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]) ?: "?");
 	}
 	free(ivs);
@@ -1188,6 +1260,9 @@ probe_statusbar(void)
 		"STUIStatusBarCellularSignalView", "STUIStatusBarBatteryItem", "STUIStatusBarTimeItem",
 		"STStatusBarData", "STStatusBarDataCellularEntry", "STStatusBarDataAggregator",
 		"SBStatusBarSignalStrengthItem", "SBStatusBarCellularItem",
+		"STMutableStatusBarData", "STMutableStatusBarDataCellularEntry", "STStatusBarDataEntry",
+		"STStatusBarDataStringEntry", "STStatusBarDataImageEntry", "STStatusBarDataSignalStrengthEntry",
+		"STStatusBarDataBoolEntry", "STUIStatusBarCellularItemTypeStringProvider", "STUIStatusBarCellularSignalView",
 	};
 	uint32_t n = _dyld_image_count();
 	int present = 0;
