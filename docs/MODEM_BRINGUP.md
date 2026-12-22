@@ -47,7 +47,7 @@
 | **Phase 2** | RMTFS（service 14：`modemst1/2/fsc/fsg` 从 UFS LUN5 只读进 RAM，写只落 RAM 影子）、QRTR TFTP（`0x1000`：`/readonly/firmware/image/...` 从 UFS LUN4，`/readwrite/...` 内存）、QMI `DMS 0x02` online、`UIM 0x0b` SIM 状态、`NAS 0x03` 注册/信号/运营商、`kern.hakios.cellular_*` sysctl、`libhakios-cellular.dylib` 注入 | **已实现，真机通过**（`kernel-0091`，H-165 / A-31） |
 | **短信（WMS）** | `QMI WMS 0x05`（Set Event Report / Set Routes / List / Raw Read / Raw Send / Ack）、`/dev/hakios-sms`、`kern.hakios.sms_*`、`libhakios-sms.dylib`（imagent + BlastDoor + MobileSMS） | **已实现，主机测试与 macOS CI 通过；待真机**（`kernel-0096` + `c9e09b2`，H-166 / A-32） |
 | **电话 UI（CallKit provider）** | `libhakios-calls.dylib` 在 `callservicesd` 注册 `com.apple.coretelephony` in-process source/provider，修复 Phone.app 空白 | **已实现，macOS CI 编译通过；待真机**（`c9e09b2`，H-166 / A-32）；VoLTE/IMS 语音未实现 |
-| **Phase 3** | IPA（haotian `ipa@3e00000` / GSI `3e04000`，固件 `ipa_fws.mdt` 位于 `firmware_mnt`）、`WDS 0x01` 数据会话、`rmnet` 接口（en1/数据通道） | 待做（`data=0`） |
+| **Phase 3** | IPA（haotian `ipa@3e00000` / GSI `3e04000`，固件 `ipa_fws.mdt` 位于 `firmware_mnt`）、`WDS 0x01` 数据会话、`rmnet` 接口（en1/数据通道） | **已实现，主机测试通过；真机待复测**（`kernel-0094` + `kernel-0095` 的 `net_test cell`/`cellular_mode`；`wds`/`ipa_qmi` 场景通过） |
 | **Phase 4** | IMS：`IMSA 0x21`、`IMSS 0x12`、QMI Voice `0x09`、IMS PDN + `/dev/hakios-voice`、`libhakios-calls` 接通真实语音、VoLTE 通话 | 待做（当前仅完成 Phone UI provider；`/dev/hakios-voice` 未实现） |
 | **Phase 5** | VoNR（NR voice）：在 Phase 4 基础上验证 `NR5G` 接入与 IMS voice over NR | 待做 |
 

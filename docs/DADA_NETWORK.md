@@ -67,4 +67,4 @@
 4. **电话 UI**：打开“电话”App，应出现底部标签页、拨号键盘和通话记录（不再空白）；输入号码拨号会立即提示失败并结束（预期行为：VoLTE 尚未实现，日志有 `/dev/hakios-voice cannot be opened` 一次）。短信不依赖 `/dev/hakios-voice`。
 5. 保留既有回归：振动、双扬声器外放、触控、`metal=2` GPU 渲染、蓝牙、Wi-Fi 与移动数据应保持之前的表现（本次不修改这些路径的代码）。结束后 `adb shell reboot` 回 Android，或长按电源重启。
 
-**状态**：内核 WMS/SMS 与用户态 SMS/Phone provider 均为 **IMPLEMENTED / BUILD_VERIFIED**（主机测试 + macOS CI 编译；真机尚未验证）。真机短信收发与 Phone UI 验证通过前不要标记 `DEVICE_VERIFIED`；VoLTE/IMS 通话、VoNR、IMS 数据仍 **NOT_IMPLEMENTED**。
+**状态**：内核 WMS/SMS 与用户态 SMS/Phone provider 均为 **IMPLEMENTED / BUILD_VERIFIED**（主机测试 + macOS CI `cellular-dylib` run `51054430925` 成功编译；真机尚未验证）。真机短信收发与 Phone UI 验证通过前不要标记 `DEVICE_VERIFIED`；VoLTE/IMS 通话、VoNR、IMS 数据仍 **NOT_IMPLEMENTED**。
