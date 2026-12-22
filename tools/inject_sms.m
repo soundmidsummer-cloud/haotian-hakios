@@ -910,6 +910,20 @@ messages_app(void)
 	} else {
 		say("Messages: no -[LPImage initWithData:MIMEType:properties:] here");
 	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		@try {
+			Class app_cls = objc_getClass("UIApplication");
+			id app = app_cls ? ((id (*)(id, SEL))objc_msgSend)(app_cls, sel_registerName("sharedApplication")) : nil;
+			NSArray *wins = app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
+			say("Messages probe (3s): windows=%lu", (unsigned long)wins.count);
+			for (id w in wins) {
+				id rvc = [w valueForKey:@"rootViewController"];
+				say("Messages probe: win=%s rvc=%s", object_getClassName(w), rvc ? object_getClassName(rvc) : "nil");
+			}
+		} @catch (NSException *e) {
+			say("Messages probe EXCEPTION: %s", e.name.UTF8String);
+		}
+	});
 }
 
 __attribute__((constructor))

@@ -1336,6 +1336,23 @@ speaker_notes(void)
 }
 
 static void
+dump_cls_methods(const char *name)
+{
+	Class c = objc_getClass(name);
+	if (c == Nil) {
+		say("probe: class %s absent", name);
+		return;
+	}
+	unsigned n = 0;
+	Method *ms = class_copyMethodList(c, &n);
+	say("probe: class %s has %u instance methods", name, n);
+	for (unsigned i = 0; ms != NULL && i < n && i < 60; i++) {
+		say("probe:  -[%s %s] %s", name, sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i]) ?: "?");
+	}
+	free(ms);
+}
+
+static void
 try_hook_manager(void)
 {
 	Class c;
@@ -1351,6 +1368,14 @@ try_hook_manager(void)
 	}
 	manager_init_was = method_setImplementation(m, (IMP)manager_init);
 	say("loaded: waiting for callservicesd's call source manager");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), queue, ^{
+		if (manager == nil) {
+			say("probe: manager_init STILL NOT CALLED after 6s; dumping CXCallSourceManager / CSDCallSourceManager");
+			dump_cls_methods("CXCallSourceManager");
+			dump_cls_methods("CSDCallSourceManager");
+			dump_cls_methods("CSDProviderCallDataSource");
+		}
+	});
 }
 
 static void

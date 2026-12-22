@@ -76,6 +76,9 @@ cell_log(const char *format, ...)
 /* The capabilities this phone has but MobileGestalt does not tell Settings. */
 static const char *const cell_capabilities[] = {
 	"cellular-data",
+	"telephony",
+	"CellularTelephonyCapability",
+	"any-telephony",
 };
 
 static BOOL
@@ -1248,14 +1251,19 @@ static int sb_applied_count;
 static void
 log_status_data(const char *who, id self, id data)
 {
-	NSString *desc = [data description];
-	if (desc.length > 1200) {
-		desc = [[desc substringToIndex:1200] stringByAppendingString:@"..."];
-	}
-	cell_log("sbdata %s(%s): %s", who, class_getName(self), desc.UTF8String);
-	if ([data respondsToSelector:@selector(existingEntryKeys)]) {
-		id keys = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("existingEntryKeys"));
-		cell_log("sbdata keys: %s", [[keys description] UTF8String]);
+	@try {
+		NSString *desc = data != nil ? [data description] : @"(nil)";
+		if (desc.length > 1200) {
+			desc = [[desc substringToIndex:1200] stringByAppendingString:@"..."];
+		}
+		cell_log("sbdata %s(%s): %s", who, self != nil ? object_getClassName(self) : "nil",
+		    desc != nil ? desc.UTF8String : "(nil)");
+		if (data != nil && [data respondsToSelector:sel_registerName("existingEntryKeys")]) {
+			id keys = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("existingEntryKeys"));
+			cell_log("sbdata keys: %s", keys != nil ? [[keys description] UTF8String] : "(nil)");
+		}
+	} @catch (NSException *e) {
+		cell_log("sbdata %s EXCEPTION: %s", who, e.name.UTF8String);
 	}
 }
 
@@ -1269,6 +1277,9 @@ make_cell_entry(void)
 	int bars = kernel_int("kern.hakios.cellular_bars");
 	int data = kernel_int("kern.hakios.cellular_data");
 	int mode = kernel_int("kern.hakios.cellular_mode");
+	int radio = kernel_int("kern.hakios.cellular_radio");
+	char op[64] = "";
+	size_t on = sizeof(op) - 1;
 	id entry;
 
 	if (ce_cls == Nil) {
@@ -1277,6 +1288,10 @@ make_cell_entry(void)
 	if (ce_cls == Nil) {
 		return nil;
 	}
+	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) != 0) {
+		op[0] = '\0';
+	}
+	op[sizeof(op) - 1] = '\0';
 	if ((mode & MODE_AIRPLANE) != 0) {
 		bars = 0;
 		data = 0;
@@ -1290,18 +1305,30 @@ make_cell_entry(void)
 	if (bars == 0 && (sim == 2 || reg)) {
 		bars = 1;
 	}
+	/* STStatusBarDataCellularType: 0=none, 4=3G, 6=LTE, 10=5G; status: 5=Connected, 2=Searching */
+	int st_type = 0;
+	if (data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
+	}
+	int st_status = (reg || bars > 0) ? 5 : 2;
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
 	    sel_registerName("init"));
 	if (entry == nil) {
 		return nil;
 	}
 	@try {
-		[entry setValue:[NSNumber numberWithBool:(bars > 0 || data)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithBool:(bars > 0 || data || reg)] forKey:@"enabled"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
-		[entry setValue:[NSNumber numberWithInt:(data ? 1 : 0)] forKey:@"displayRawValue"];
-		[entry setValue:[NSNumber numberWithInt:0] forKey:@"status"];
-		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:st_status] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
+		if (op[0] != '\0') {
+			NSString *opStr = [NSString stringWithUTF8String:op];
+			if (opStr != nil) {
+				[entry setValue:opStr forKey:@"string"];
+			}
+		}
 	} @catch (NSException *e) {
 		cell_log("statusbar: cellular entry KVC failed: %s", e.name.UTF8String);
 	}
@@ -1311,20 +1338,27 @@ make_cell_entry(void)
 static id
 augment_status_data(id data)
 {
-	id entry = make_cell_entry();
-	id mut;
+	if (data == nil) {
+		return nil;
+	}
+	@try {
+		id entry = make_cell_entry();
+		id mut;
 
-	if (data == nil || entry == nil) {
-		return data;
-	}
-	if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
-		((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
-		return data;
-	}
-	mut = [data mutableCopy];
-	if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
-		((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
-		return [mut autorelease];
+		if (entry == nil) {
+			return data;
+		}
+		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
+			return data;
+		}
+		mut = [data mutableCopy];
+		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
+			return [mut autorelease];
+		}
+	} @catch (NSException *e) {
+		cell_log("statusbar: augment_status_data EXCEPTION: %s", e.name.UTF8String);
 	}
 	return data;
 }
@@ -1512,6 +1546,9 @@ hakios_cellular_init(void)
 	cell_log_state();
 	if (springboard) {
 		hakios_sb_try_hooks();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			probe_dump_class("STStatusBarDataCellularEntry");
+		});
 	}
 	if (!prefs) {
 		return;
