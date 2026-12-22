@@ -1066,7 +1066,7 @@ probe_dump_chain(const char *name)
 		cell_log("probe: class %s absent", name);
 		return;
 	}
-	while (cls != Nil && depth < 5) {
+	while (cls != Nil && depth < 4 && strcmp(class_getName(cls), "NSObject") != 0) {
 		cell_log("probe: chain %s super=%s", class_getName(cls), class_getSuperclass(cls) != Nil ?
 		    class_getName(class_getSuperclass(cls)) : "nil");
 		probe_dump_class(class_getName(cls));
@@ -1237,9 +1237,13 @@ probe_dump_class(const char *name)
 }
 
 static void (*orig_stbar_update)(id, SEL, id);
+static void (*orig_stbar_update_c)(id, SEL, id, id);
 static void (*orig_agg_update)(id, SEL, id);
 static int sb_data_logs;
 static int sb_agg_logs;
+static int sb_tick;
+static unsigned sb_applied_bars = 0xffffffff, sb_applied_data = 0xffffffff, sb_applied_reg = 0xffffffff;
+static int sb_applied_count;
 
 static void
 log_status_data(const char *who, id self, id data)
@@ -1253,43 +1257,194 @@ log_status_data(const char *who, id self, id data)
 		id keys = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("existingEntryKeys"));
 		cell_log("sbdata keys: %s", [[keys description] UTF8String]);
 	}
-	if ([data respondsToSelector:@selector(cellularEntry)]) {
-		id ce = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("cellularEntry"));
-		cell_log("sbdata cellularEntry: %s", [[ce description] UTF8String]);
+}
+
+/* the cellular entry of the status bar, from kern.hakios.cellular_* (signal bars, data session) */
+static id
+make_cell_entry(void)
+{
+	static Class ce_cls;
+	int sim = kernel_int("kern.hakios.cellular_sim");
+	int reg = kernel_int("kern.hakios.cellular_registered");
+	int bars = kernel_int("kern.hakios.cellular_bars");
+	int data = kernel_int("kern.hakios.cellular_data");
+	int mode = kernel_int("kern.hakios.cellular_mode");
+	id entry;
+
+	if (ce_cls == Nil) {
+		ce_cls = objc_getClass("STStatusBarDataCellularEntry");
 	}
+	if (ce_cls == Nil) {
+		return nil;
+	}
+	if ((mode & MODE_AIRPLANE) != 0) {
+		bars = 0;
+		data = 0;
+	}
+	if (bars < 0) {
+		bars = 0;
+	}
+	if (bars > 4) {
+		bars = 4;
+	}
+	if (bars == 0 && (sim == 2 || reg)) {
+		bars = 1;
+	}
+	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:(bars > 0 || data)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
+		[entry setValue:[NSNumber numberWithInt:(data ? 1 : 0)] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:0] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+	} @catch (NSException *e) {
+		cell_log("statusbar: cellular entry KVC failed: %s", e.name.UTF8String);
+	}
+	return entry;
+}
+
+static id
+augment_status_data(id data)
+{
+	id entry = make_cell_entry();
+	id mut;
+
+	if (data == nil || entry == nil) {
+		return data;
+	}
+	if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
+		return data;
+	}
+	mut = [data mutableCopy];
+	if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
+		return [mut autorelease];
+	}
+	return data;
 }
 
 static void
 my_stbar_update(id self, SEL _cmd, id data)
 {
-	if (sb_data_logs++ < 4) {
+	if (sb_data_logs++ < 3) {
 		log_status_data("STUIStatusBar", self, data);
 	}
-	orig_stbar_update(self, _cmd, data);
+	orig_stbar_update(self, _cmd, augment_status_data(data));
+}
+
+static void
+my_stbar_update_c(id self, SEL _cmd, id data, id completion)
+{
+	if (sb_data_logs++ < 3) {
+		log_status_data("STUIStatusBarC", self, data);
+	}
+	orig_stbar_update_c(self, _cmd, augment_status_data(data), completion);
 }
 
 static void
 my_agg_update(id self, SEL _cmd, id data)
 {
-	if (sb_agg_logs++ < 4) {
+	if (sb_agg_logs++ < 3) {
 		log_status_data("Aggregator", self, data);
 	}
-	orig_agg_update(self, _cmd, data);
+	orig_agg_update(self, _cmd, augment_status_data(data));
+}
+
+static void
+apply_statusbar_view(id v, int depth)
+{
+	if (v == nil || depth > 12) {
+		return;
+	}
+	Class bar_cls = objc_getClass("STUIStatusBar");
+	if (bar_cls != Nil && [v isKindOfClass:bar_cls]) {
+		id cur = nil;
+		@try {
+			cur = [v valueForKey:@"currentData"];
+		} @catch (NSException *e) {
+			cur = nil;
+		}
+		if (cur == nil && [v respondsToSelector:sel_registerName("currentData")]) {
+			cur = ((id (*)(id, SEL))objc_msgSend)(v, sel_registerName("currentData"));
+		}
+		if (cur != nil) {
+			id entry = make_cell_entry();
+			if (entry != nil && [cur respondsToSelector:sel_registerName("setCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(cur, sel_registerName("setCellularEntry:"), entry);
+				((void (*)(id, SEL, id))objc_msgSend)(v, sel_registerName("updateWithData:"), cur);
+				sb_applied_count++;
+			}
+		}
+	}
+	@try {
+		NSArray *subs = [v valueForKey:@"subviews"];
+		if ([subs isKindOfClass:[NSArray class]]) {
+			for (id sv in (NSArray *)subs) {
+				apply_statusbar_view(sv, depth + 1);
+			}
+		}
+	} @catch (NSException *e) {
+	}
+}
+
+static void
+apply_statusbar(void)
+{
+	Class uiapp = objc_getClass("UIApplication");
+	id app, windows;
+
+	if (uiapp == Nil) {
+		return;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)(uiapp, sel_registerName("sharedApplication"));
+	if (app == nil) {
+		return;
+	}
+	windows = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+	if (![windows isKindOfClass:[NSArray class]]) {
+		return;
+	}
+	sb_applied_count = 0;
+	for (id w in (NSArray *)windows) {
+		apply_statusbar_view(w, 0);
+	}
 }
 
 static void
 hakios_sb_try_hooks(void)
 {
-	static BOOL h1, h2;
+	static BOOL h1, h2, h3;
 	Class cls;
+	unsigned bars = (unsigned)kernel_int("kern.hakios.cellular_bars");
+	unsigned data = (unsigned)kernel_int("kern.hakios.cellular_data");
+	unsigned reg = (unsigned)kernel_int("kern.hakios.cellular_registered");
 
 	if (!h1 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
 		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_stbar_update, (IMP *)&orig_stbar_update);
 		h1 = YES;
 	}
-	if (!h2 && (cls = objc_getClass("STUIStatusBarDataAggregator")) != Nil) {
-		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_agg_update, (IMP *)&orig_agg_update);
+	if (!h2 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
+		cell_hook(cls, "_updateWithData:completionHandler:", "v32@0:8@16@?24", (IMP)my_stbar_update_c,
+		    (IMP *)&orig_stbar_update_c);
 		h2 = YES;
+	}
+	if (!h3 && (cls = objc_getClass("STUIStatusBarDataAggregator")) != Nil) {
+		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_agg_update, (IMP *)&orig_agg_update);
+		h3 = YES;
+	}
+	if (sb_tick++ >= 8 && (bars != sb_applied_bars || data != sb_applied_data || reg != sb_applied_reg)) {
+		sb_applied_bars = bars;
+		sb_applied_data = data;
+		sb_applied_reg = reg;
+		apply_statusbar();
+		cell_log("statusbar: applied the cellular entry to %d bar view(s) (bars=%u data=%u reg=%u)", sb_applied_count, bars,
+		    data, reg);
 	}
 }
 
@@ -1330,14 +1485,6 @@ probe_statusbar(void)
 		}
 	}
 	cell_log("probe: statusbar classes present %d of %zu", present, sizeof(names) / sizeof(names[0]));
-	probe_dump_chain("STStatusBarDataCellularEntry");
-	if (objc_getClass("STStatusBarData") != Nil) {
-		id sample = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("STStatusBarData") alloc],
-		    sel_registerName("initWithDate:"), [NSDate date]);
-		if (sample != nil) {
-			log_status_data("sample", sample, sample);
-		}
-	}
 }
 
 static void hakios_cell_try_hooks(void);
