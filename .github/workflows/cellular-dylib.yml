@@ -10,6 +10,8 @@ on:
     branches: [main, haotian-dev, 'haotian/**']
     paths:
       - 'tools/inject_cellular.m'
+      - 'tools/inject_sms.m'
+      - 'tools/inject_calls.m'
       - '.github/workflows/cellular-dylib.yml'
 
 jobs:
