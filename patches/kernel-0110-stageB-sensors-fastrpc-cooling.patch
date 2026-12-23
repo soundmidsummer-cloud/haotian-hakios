@@ -31,41 +31,24 @@ Subject: [PATCH] stageB: SM8750 ADSP FastRPC sensors/ALS, PSCI CL5 bootcpu fix, 
 
 ---
 diff --git a/arch/arm64/kernel/psci_smp.c b/arch/arm64/kernel/psci_smp.c
-index 76c966a..31e3a15 100644
+index 76c966a..28ea931 100644
 --- a/arch/arm64/kernel/psci_smp.c
 +++ b/arch/arm64/kernel/psci_smp.c
-@@ -29,6 +29,7 @@
-  * one core, the boot processor's. psci_smp_stop_others() makes every other
-  * core switch itself off first, wherever it is.
-  */
-+#include <stdarg.h>
- #include <mach/mach_types.h>
- #include <kern/clock.h>
- #include <kern/cpu_number.h>
-@@ -152,6 +153,22 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+@@ -152,6 +152,13 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
  
  static const char *psci_error(int64_t status);
  
-+static void
-+psci_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-+
-+static void
-+psci_log(const char *fmt, ...)
-+{
-+	char line[160];
-+	va_list ap;
-+
-+	va_start(ap, fmt);
-+	vsnprintf(line, sizeof(line), fmt, ap);
-+	va_end(ap);
-+	loader_log_line(line);
-+	printf("%s", line);
-+}
++#define psci_log(...) do { \
++	char _psci_line[160]; \
++	snprintf(_psci_line, sizeof(_psci_line), __VA_ARGS__); \
++	loader_log_line(_psci_line); \
++	printf("%s", _psci_line); \
++} while (0)
 +
  /*
   * The whole phone restarted by its firmware: it comes up as it does from the power key, in Android. The
   * way out when the loader is no longer there to return to (its USB gone while the kernel runs on), which
-@@ -201,6 +218,8 @@ psci_smp_init(void)
+@@ -201,6 +208,8 @@ psci_smp_init(void)
  		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
  		loader_log_line(line);
  	}
@@ -74,7 +57,7 @@ index 76c966a..31e3a15 100644
  	{
  		uint32_t idle_arg = 0, cl5_arg = 0;
  		bool want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg != 0;
-@@ -209,7 +228,7 @@ psci_smp_init(void)
+@@ -209,7 +218,7 @@ psci_smp_init(void)
  		if (want_idle) {
  			int64_t ver = psci_call(PSCI_VERSION, 0, 0, 0);
  			if ((int32_t)ver < 0) {
@@ -83,7 +66,7 @@ index 76c966a..31e3a15 100644
  				    psci_smp_hvc ? "hvc" : "smc", (long long)(int32_t)ver,
  				    psci_error((int32_t)ver));
  			} else {
-@@ -218,7 +237,7 @@ psci_smp_init(void)
+@@ -218,7 +227,7 @@ psci_smp_init(void)
  				if (major >= 1) {
  					int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
  					if ((int32_t)feat < 0) {
@@ -92,7 +75,7 @@ index 76c966a..31e3a15 100644
  						    psci_smp_hvc ? "hvc" : "smc", major, minor,
  						    (long long)(int32_t)feat, psci_error((int32_t)feat));
  					} else {
-@@ -231,7 +250,7 @@ psci_smp_init(void)
+@@ -231,7 +240,7 @@ psci_smp_init(void)
  						if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
  							int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
  							int64_t mode_ret = (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
@@ -101,7 +84,7 @@ index 76c966a..31e3a15 100644
  							    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
  							    (long long)mode_ret, psci_error(mode_ret));
  							if (mode_ret == 0) {
-@@ -242,16 +261,16 @@ psci_smp_init(void)
+@@ -242,16 +251,16 @@ psci_smp_init(void)
  								os_atomic_store(&psci_cl5_ready_abs, mach_absolute_time() + grace_ticks, release);
  								os_atomic_store(&psci_cl5_enabled, true, release);
  							} else {
@@ -121,7 +104,7 @@ index 76c966a..31e3a15 100644
  					    psci_smp_hvc ? "hvc" : "smc", major, minor);
  				}
  			}
-@@ -282,13 +301,34 @@ psci_c1_expected_mask(void)
+@@ -282,13 +291,34 @@ psci_c1_expected_mask(void)
  		cpu_data_t *c = cpu_datap(i);
  
  		if (c != NULL && (c->cpu_phys_id & 0x10000u) != 0u) {
@@ -158,7 +141,7 @@ index 76c966a..31e3a15 100644
  }
  
  /*
-@@ -361,7 +401,7 @@ psci_smp_cpu_idle(void)
+@@ -361,7 +391,7 @@ psci_smp_cpu_idle(void)
  				psci_cl5_err_count[cpu]++;
  			}
  			if (!os_atomic_xchg(&psci_cl5_disabled, true, acq_rel)) {
@@ -167,7 +150,7 @@ index 76c966a..31e3a15 100644
  				    cpu, status, psci_error(status));
  			}
  		}
-@@ -393,7 +433,7 @@ psci_smp_cpu_idle(void)
+@@ -393,7 +423,7 @@ psci_smp_cpu_idle(void)
  			psci_c4_err_count[cpu]++;
  		}
  		if (status != PSCI_RET_DENIED && !os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
