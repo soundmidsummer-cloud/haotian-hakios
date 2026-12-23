@@ -991,8 +991,46 @@ sms_watchdog_thread(void *arg)
 }
 
 static IMP orig_xpc_init_mach;
+static IMP orig_xpc_init_ep;
 static IMP orig_xpc_sync_proxy;
 static int xpc_trace_logs;
+
+@interface HakiosXPCTraceProxy : NSProxy {
+@public
+	id real;
+	NSString *svc;
+}
+@end
+
+@implementation HakiosXPCTraceProxy
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	return [real methodSignatureForSelector:sel];
+}
+
+- (BOOL)respondsToSelector:(SEL)sel
+{
+	return [real respondsToSelector:sel];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	const char *sn = sel_getName(inv.selector);
+	if (xpc_trace_logs < 96) {
+		xpc_trace_logs++;
+		say("XPC SYNC CALL enter: svc=%s sel=%s main=%d",
+		    svc ? svc.UTF8String : "(nil)", sn ?: "?", [NSThread isMainThread] ? 1 : 0);
+	}
+	[inv invokeWithTarget:real];
+	if (xpc_trace_logs < 96) {
+		xpc_trace_logs++;
+		say("XPC SYNC CALL done:  svc=%s sel=%s",
+		    svc ? svc.UTF8String : "(nil)", sn ?: "?");
+	}
+}
+
+@end
 
 static id
 our_xpc_init_mach(id self, SEL _cmd, NSString *name, NSUInteger opts)
@@ -1000,8 +1038,19 @@ our_xpc_init_mach(id self, SEL _cmd, NSString *name, NSUInteger opts)
 	id conn = ((id (*)(id, SEL, NSString *, NSUInteger))orig_xpc_init_mach)(self, _cmd, name, opts);
 	if (xpc_trace_logs < 48) {
 		xpc_trace_logs++;
-		say("MobileSMS XPC init: service=%s opts=%#lx main=%d",
+		say("XPC init: service=%s opts=%#lx main=%d",
 		    name ? name.UTF8String : "(nil)", (unsigned long)opts, [NSThread isMainThread] ? 1 : 0);
+	}
+	return conn;
+}
+
+static id
+our_xpc_init_ep(id self, SEL _cmd, id ep)
+{
+	id conn = ((id (*)(id, SEL, id))orig_xpc_init_ep)(self, _cmd, ep);
+	if (xpc_trace_logs < 48) {
+		xpc_trace_logs++;
+		say("XPC initEndpoint: ep=%p main=%d", (__bridge void *)ep, [NSThread isMainThread] ? 1 : 0);
 	}
 	return conn;
 }
@@ -1012,10 +1061,33 @@ our_xpc_sync_proxy(id self, SEL _cmd, id errHandler)
 	NSString *svc = [self respondsToSelector:@selector(serviceName)] ? [self performSelector:@selector(serviceName)] : nil;
 	if (xpc_trace_logs < 64) {
 		xpc_trace_logs++;
-		say("MobileSMS XPC SYNC proxy: service=%s main=%d",
+		say("XPC SYNC proxy: service=%s main=%d",
 		    svc ? svc.UTF8String : "(nil)", [NSThread isMainThread] ? 1 : 0);
 	}
-	return ((id (*)(id, SEL, id))orig_xpc_sync_proxy)(self, _cmd, errHandler);
+	id proxy = ((id (*)(id, SEL, id))orig_xpc_sync_proxy)(self, _cmd, errHandler);
+	if (proxy != nil && (svc == nil || [svc isEqualToString:@"com.apple.imagent.embedded.auth"] ||
+	    [svc isEqualToString:@"com.apple.sociallayerd"] || [svc hasPrefix:@"com.apple.im"])) {
+		HakiosXPCTraceProxy *wrap = [HakiosXPCTraceProxy alloc];
+		wrap->real = proxy;
+		wrap->svc = svc;
+		return wrap;
+	}
+	return proxy;
+}
+
+static void
+install_xpc_tracer(void)
+{
+	static BOOL done;
+	if (done) return;
+	Class xpc_cls = objc_getClass("NSXPCConnection");
+	if (xpc_cls != Nil) {
+		done = YES;
+		replace(xpc_cls, "initWithMachServiceName:options:", (IMP)our_xpc_init_mach, &orig_xpc_init_mach);
+		replace(xpc_cls, "initWithListenerEndpoint:", (IMP)our_xpc_init_ep, &orig_xpc_init_ep);
+		replace(xpc_cls, "synchronousRemoteObjectProxyWithErrorHandler:", (IMP)our_xpc_sync_proxy, &orig_xpc_sync_proxy);
+		say("NSXPCConnection sync-proxy tracer installed");
+	}
 }
 
 static void
@@ -1023,12 +1095,7 @@ messages_app(void)
 {
 	pthread_t th;
 
-	Class xpc_cls = objc_getClass("NSXPCConnection");
-	if (xpc_cls != Nil) {
-		replace(xpc_cls, "initWithMachServiceName:options:", (IMP)our_xpc_init_mach, &orig_xpc_init_mach);
-		replace(xpc_cls, "synchronousRemoteObjectProxyWithErrorHandler:", (IMP)our_xpc_sync_proxy, &orig_xpc_sync_proxy);
-		say("Messages: NSXPCConnection sync-proxy tracer installed");
-	}
+	install_xpc_tracer();
 	dlopen("/System/Library/Frameworks/LinkPresentation.framework/LinkPresentation", RTLD_NOW);
 	Class cls = objc_getClass("LPImage");
 
@@ -1079,9 +1146,22 @@ hakios_sms_init(void)
 		say("BlastDoor: its sandbox check is answered by the kernel");
 		return;
 	}
+	if (strcmp(getprogname(), "IMDPersistenceAgent") == 0) {
+		install_xpc_tracer();
+		pthread_t th;
+		if (pthread_create(&th, NULL, sms_watchdog_thread, (void *)"IMDPersist-6s") == 0) {
+			pthread_detach(th);
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			sms_main_ticked = 1;
+		});
+		say("IMDPersistenceAgent: tracer active");
+		return;
+	}
 	if (strcmp(getprogname(), "imagent") != 0) {
 		return;
 	}
+	install_xpc_tracer();
 	pending = [NSMutableDictionary dictionary];
 	carry = [NSMutableData data];
 	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());

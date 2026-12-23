@@ -765,6 +765,119 @@ answer_bool_obj_err(NSInvocation *inv, BOOL flag, id value, BOOL sync)
 	return YES;
 }
 
+/* Answer a 1-arg completion block taking (BOOL). */
+static BOOL
+answer_bool(NSInvocation *inv, BOOL flag, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(flag);
+	} else {
+		void (^later)(BOOL) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(flag);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 2-arg completion block taking (BOOL, NSError *). */
+static BOOL
+answer_bool_err(NSInvocation *inv, BOOL flag, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(flag, nil);
+	} else {
+		void (^later)(BOOL, id) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(flag, nil);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 3-arg completion block taking (BOOL, BOOL, NSError *). */
+static BOOL
+answer_bool_bool_err(NSInvocation *inv, BOOL a, BOOL b, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL, BOOL, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(a, b, nil);
+	} else {
+		void (^later)(BOOL, BOOL, id) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(a, b, nil);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 1-arg completion block taking (NSError *). */
+static BOOL
+answer_only_err(NSInvocation *inv, NSError *err, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(err);
+	} else {
+		void (^later)(id) = [done copy];
+		NSError *kept = [err retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(kept);
+			[later release];
+			[kept release];
+		});
+	}
+	return YES;
+}
+
+static BOOL g_roaming_on;
+static BOOL g_low_data_on;
+
 /* Complete a 2-arg completion block (value, NSError *) with an explicit error so sync callers never deadlock. */
 static BOOL
 answer_err(NSInvocation *inv, NSError *err, BOOL sync)
@@ -939,6 +1052,47 @@ build_xpc_response(id req, const char *rcls)
 		answered = answer_with(inv, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "context:getCapability:completion:") == 0) {
 		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "context:canSetCapability:completion:") == 0) {
+		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "isHighDataModeSupported:completion:") == 0) {
+		answered = answer_bool(inv, YES, sync);
+	} else if (strcmp(name, "privacyProxy:completion:") == 0) {
+		answered = answer_bool_bool_err(inv, NO, NO, sync);
+	} else if (strcmp(name, "getSupportsTARandomization:completion:") == 0 ||
+	    strcmp(name, "usageCollectionEnabled:") == 0) {
+		answered = answer_with(inv, @NO, sync);
+	} else if (strcmp(name, "getInternationalDataAccess:completion:") == 0) {
+		answered = answer_bool_err(inv, g_roaming_on, sync);
+	} else if (strcmp(name, "setInternationalDataAccess:status:completion:") == 0 ||
+	    strcmp(name, "setInternationalDataAccessStatus:status:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 5) {
+			BOOL st = NO;
+			[inv getArgument:&st atIndex:3];
+			g_roaming_on = st;
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "lowDataMode:completion:") == 0) {
+		answered = answer_bool_err(inv, g_low_data_on, sync);
+	} else if (strcmp(name, "setLowDataMode:enable:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 5) {
+			BOOL en = NO;
+			[inv getArgument:&en atIndex:3];
+			g_low_data_on = en;
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "setCellularDataEnabled:completion:") == 0 ||
+	    strcmp(name, "setCellularDataIsEnabled:completion:") == 0 ||
+	    strcmp(name, "setDataEnabled:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 4) {
+			BOOL on = NO;
+			[inv getArgument:&on atIndex:2];
+			data_switch_set(on, name);
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "getPrivateNetworkCapabilitiesForContext:completion:") == 0 ||
+	    strcmp(name, "getSIMToolkitMenuForContext:completion:") == 0 ||
+	    strcmp(name, "getCellularUsageWorkspaceInfo:") == 0) {
+		answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
 	} else if (strcmp(name, "getPNRSupportStatus:completion:") == 0) {
 		Class pnr = objc_getClass("CTPNRSupportStatus");
 		id obj = nil;
@@ -1470,6 +1624,42 @@ my_ct_data_set(id self, SEL _cmd, BOOL on)
 }
 
 static BOOL
+my_roaming_get(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return g_roaming_on;
+}
+
+static BOOL
+my_roaming_get_ctx(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	return g_roaming_on;
+}
+
+static void
+my_roaming_set(id self, SEL _cmd, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	g_roaming_on = on;
+	cell_log("Settings: Data Roaming -> %s", on ? "on" : "off");
+}
+
+static void
+my_roaming_set_ctx(id self, SEL _cmd, id ctx, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	g_roaming_on = on;
+	cell_log("Settings: Data Roaming (ctx) -> %s", on ? "on" : "off");
+}
+
+static BOOL
 my_airplane_enabled(id self, SEL _cmd)
 {
 	(void)self;
@@ -1690,7 +1880,10 @@ ours_row(id specifier)
 	id ident = [specifier respondsToSelector:@selector(identifier)] ? [specifier performSelector:@selector(identifier)] : nil;
 
 	return [ident isKindOfClass:[NSString class]] &&
-	    ([ident isEqualToString:@"CELLULAR"] || [ident isEqualToString:@"PERSONAL_HOTSPOT"]);
+	    ([ident isEqualToString:@"CELLULAR"] || [ident isEqualToString:@"PERSONAL_HOTSPOT"] ||
+	     [ident isEqualToString:@"MOBILE_DATA_SETTINGS_ID"] || [ident isEqualToString:@"CELLULAR_DATA"] ||
+	     [ident isEqualToString:@"CELLULAR_DATA_OPTIONS"] || [ident isEqualToString:@"DATA_ROAMING"] ||
+	     [ident isEqualToString:@"CELLULAR_DATA_SWITCH"]);
 }
 
 static void (*orig_set_property)(id, SEL, id, id);
@@ -1799,6 +1992,11 @@ cell_hook_panes(void)
 		cell_hook(cls, "setCellularDataEnabled:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
 		cell_hook(cls, "isAirplaneModeEnabled", "B16@0:8", (IMP)my_airplane_enabled, NULL);
 		cell_hook(cls, "getDataStatus:", "@24@0:8@16", (IMP)my_get_data_status, NULL);
+		cell_hook(cls, "getInternationalDataAccessStatus", "B16@0:8", (IMP)my_roaming_get, NULL);
+		cell_hook(cls, "getInternationalDataAccessStatus:", "B24@0:8@16", (IMP)my_roaming_get_ctx, NULL);
+		cell_hook(cls, "setInternationalDataAccessStatus:", "v20@0:8B16", (IMP)my_roaming_set, NULL);
+		cell_hook(cls, "setInternationalDataAccessStatus:status:", "v28@0:8@16B24", (IMP)my_roaming_set_ctx, NULL);
+		cell_hook(cls, "fetchInternationalDataAccessStatus:", "v24@0:8@16", (IMP)noop_arg, NULL);
 		cell_hook(cls, "fetchCellularDataEnabled", "v16@0:8", (IMP)noop0, NULL);
 		cell_hook(cls, "fetchDataStatus", "v16@0:8", (IMP)noop0, NULL);
 	}
@@ -1828,8 +2026,11 @@ cell_hook_panes(void)
 	}
 	if (!spec_cls_hooked && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
 		spec_cls_hooked = YES;
+		probe_cell_methods("PSUICellularDataSpecifier");
 		cell_hook(cls, "_isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
+		cell_hook(cls, "isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
 		cell_hook(cls, "_setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
+		cell_hook(cls, "setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
 	}
 	if (!sim_cache_hooked && (cls = objc_getClass("PSUIPrefsListController")) != Nil) {
 		sim_cache_hooked = YES;
@@ -2553,7 +2754,8 @@ hakios_cellular_init(void)
 	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
 	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
 	BOOL phone_or_sms = proc != NULL && (strcmp(proc, "MobilePhone") == 0 || strcmp(proc, "MobileSMS") == 0);
-	BOOL daemon_ct = proc != NULL && (strcmp(proc, "callservicesd") == 0 || strcmp(proc, "imagent") == 0);
+	BOOL daemon_ct = proc != NULL && (strcmp(proc, "callservicesd") == 0 || strcmp(proc, "imagent") == 0 ||
+	    strcmp(proc, "IMDPersistenceAgent") == 0);
 
 	cell_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (cell_fd < 0) {
@@ -2568,7 +2770,7 @@ hakios_cellular_init(void)
 		hakios_sb_try_hooks();
 		return;
 	}
-	if (prefs || phone_or_sms) {
+	if (prefs || phone_or_sms || daemon_ct) {
 		install_mg_hooks(prefs);
 	}
 	if (phone_or_sms || daemon_ct) {
