@@ -877,6 +877,7 @@ answer_only_err(NSInvocation *inv, NSError *err, BOOL sync)
 
 static BOOL g_roaming_on;
 static BOOL g_low_data_on;
+static id the_data_status;
 
 /* Complete a 2-arg completion block (value, NSError *) with an explicit error so sync callers never deadlock. */
 static BOOL
@@ -1069,10 +1070,15 @@ build_xpc_response(id req, const char *rcls)
 			BOOL st = NO;
 			[inv getArgument:&st atIndex:3];
 			g_roaming_on = st;
+			if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+				kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+			}
 		}
 		answered = answer_only_err(inv, nil, sync);
 	} else if (strcmp(name, "lowDataMode:completion:") == 0) {
 		answered = answer_bool_err(inv, g_low_data_on, sync);
+	} else if (strcmp(name, "interfaceCostExpensive:completion:") == 0) {
+		answered = answer_bool_err(inv, NO, sync);
 	} else if (strcmp(name, "setLowDataMode:enable:completion:") == 0) {
 		if (inv.methodSignature.numberOfArguments >= 5) {
 			BOOL en = NO;
@@ -1324,7 +1330,6 @@ my_active_data_ctx(id self, SEL _cmd)
 }
 
 static id the_plan_item;
-static id the_data_status;
 
 static id
 make_plan_item(void)
@@ -1427,6 +1432,9 @@ static id
 make_data_status(void)
 {
 	if (the_data_status != nil) {
+		if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+			kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+		}
 		return the_data_status;
 	}
 	Class cls = objc_getClass("CTDataStatus");
@@ -1439,7 +1447,7 @@ make_data_status(void)
 			if ([ds respondsToSelector:sel_registerName("setAttached:")]) kvc_try(ds, @"attached", @YES);
 			if ([ds respondsToSelector:sel_registerName("setCellularDataPossible:")]) kvc_try(ds, @"cellularDataPossible", @YES);
 			if ([ds respondsToSelector:sel_registerName("setInHomeCountry:")]) kvc_try(ds, @"inHomeCountry", @YES);
-			if ([ds respondsToSelector:sel_registerName("setRoamAllowed:")]) kvc_try(ds, @"roamAllowed", @NO);
+			if ([ds respondsToSelector:sel_registerName("setRoamAllowed:")]) kvc_try(ds, @"roamAllowed", @(g_roaming_on));
 			if ([ds respondsToSelector:sel_registerName("setIndicator:")]) kvc_try(ds, @"indicator", @10);
 			if ([ds respondsToSelector:sel_registerName("setRadioTechnology:")]) kvc_try(ds, @"radioTechnology", @10);
 			the_data_status = [ds retain];
@@ -1646,6 +1654,9 @@ my_roaming_set(id self, SEL _cmd, BOOL on)
 	(void)self;
 	(void)_cmd;
 	g_roaming_on = on;
+	if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+	}
 	cell_log("Settings: Data Roaming -> %s", on ? "on" : "off");
 }
 
@@ -1656,6 +1667,9 @@ my_roaming_set_ctx(id self, SEL _cmd, id ctx, BOOL on)
 	(void)_cmd;
 	(void)ctx;
 	g_roaming_on = on;
+	if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+	}
 	cell_log("Settings: Data Roaming (ctx) -> %s", on ? "on" : "off");
 }
 

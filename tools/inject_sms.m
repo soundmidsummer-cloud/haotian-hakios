@@ -979,6 +979,7 @@ static void *
 sms_watchdog_thread(void *arg)
 {
 	const char *who = (const char *)arg;
+	BOOL is_imagent = (strcmp(getprogname(), "imagent") == 0);
 
 	sleep(6);
 	if (!sms_main_ticked) {
@@ -987,13 +988,37 @@ sms_watchdog_thread(void *arg)
 	} else {
 		say("%s main queue alive after 6s", who);
 	}
+	if (is_imagent) {
+		int last_tick = sms_main_ticked;
+		int stalled_logged = 0;
+		for (int round = 0; round < 30; round++) {
+			sleep(10);
+			int cur = sms_main_ticked;
+			if (cur == last_tick && cur > 0) {
+				if (stalled_logged < 2) {
+					stalled_logged++;
+					say("imagent main queue STALLED at tick=%d (round %d)!", cur, round);
+					sms_sample_threads("imagent-stall");
+				}
+			} else {
+				last_tick = cur;
+				if (round == 0 || round == 2) {
+					say("imagent heartbeat: tick=%d sms_cls=%d", cur,
+					    objc_getClass("SMSServiceSession") != Nil ? 1 : 0);
+				}
+			}
+		}
+	}
 	return NULL;
 }
 
 static IMP orig_xpc_init_mach;
 static IMP orig_xpc_init_ep;
 static IMP orig_xpc_sync_proxy;
+static IMP orig_listener_init;
+static IMP orig_listener_resume;
 static int xpc_trace_logs;
+static const void *kListenerNameKey = &kListenerNameKey;
 
 @interface HakiosXPCTraceProxy : NSProxy {
 @public
@@ -1017,13 +1042,14 @@ static int xpc_trace_logs;
 - (void)forwardInvocation:(NSInvocation *)inv
 {
 	const char *sn = sel_getName(inv.selector);
-	if (xpc_trace_logs < 96) {
+	BOOL skip = (sn != NULL && strcmp(sn, "conformsToProtocol:") == 0);
+	if (!skip && xpc_trace_logs < 160) {
 		xpc_trace_logs++;
 		say("XPC SYNC CALL enter: svc=%s sel=%s main=%d",
 		    svc ? svc.UTF8String : "(nil)", sn ?: "?", [NSThread isMainThread] ? 1 : 0);
 	}
 	[inv invokeWithTarget:real];
-	if (xpc_trace_logs < 96) {
+	if (!skip && xpc_trace_logs < 160) {
 		xpc_trace_logs++;
 		say("XPC SYNC CALL done:  svc=%s sel=%s",
 		    svc ? svc.UTF8String : "(nil)", sn ?: "?");
@@ -1075,6 +1101,29 @@ our_xpc_sync_proxy(id self, SEL _cmd, id errHandler)
 	return proxy;
 }
 
+static id
+our_listener_init(id self, SEL _cmd, NSString *name)
+{
+	id l = ((id (*)(id, SEL, NSString *))orig_listener_init)(self, _cmd, name);
+	if (l != nil && name != nil) {
+		objc_setAssociatedObject(l, kListenerNameKey, name, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	}
+	say("XPC listener init: mach=%s main=%d", name ? name.UTF8String : "(nil)", [NSThread isMainThread] ? 1 : 0);
+	return l;
+}
+
+static void
+our_listener_resume(id self, SEL _cmd)
+{
+	NSString *name = objc_getAssociatedObject(self, kListenerNameKey);
+	say("XPC listener resume: mach=%s delegate=%s main=%d",
+	    name ? name.UTF8String : "(anon)",
+	    [self respondsToSelector:@selector(delegate)] && [self performSelector:@selector(delegate)] ?
+	        object_getClassName([self performSelector:@selector(delegate)]) : "nil",
+	    [NSThread isMainThread] ? 1 : 0);
+	((void (*)(id, SEL))orig_listener_resume)(self, _cmd);
+}
+
 static void
 install_xpc_tracer(void)
 {
@@ -1086,7 +1135,12 @@ install_xpc_tracer(void)
 		replace(xpc_cls, "initWithMachServiceName:options:", (IMP)our_xpc_init_mach, &orig_xpc_init_mach);
 		replace(xpc_cls, "initWithListenerEndpoint:", (IMP)our_xpc_init_ep, &orig_xpc_init_ep);
 		replace(xpc_cls, "synchronousRemoteObjectProxyWithErrorHandler:", (IMP)our_xpc_sync_proxy, &orig_xpc_sync_proxy);
-		say("NSXPCConnection sync-proxy tracer installed");
+		Class lst_cls = objc_getClass("NSXPCListener");
+		if (lst_cls != Nil) {
+			replace(lst_cls, "initWithMachServiceName:", (IMP)our_listener_init, &orig_listener_init);
+			replace(lst_cls, "resume", (IMP)our_listener_resume, &orig_listener_resume);
+		}
+		say("NSXPCConnection sync-proxy + listener tracer installed");
 	}
 }
 
@@ -1170,7 +1224,7 @@ hakios_sms_init(void)
 		static BOOL hooked;
 		static unsigned ticks;
 		Class sms = objc_getClass("SMSServiceSession");
-		sms_main_ticked = 1;
+		sms_main_ticked++;
 
 		/* (the SMS plug-in loads late: looked for during the first three minutes) */
 		if (!hooked && sms != Nil && ticks++ < 90) {
