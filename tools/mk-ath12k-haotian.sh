@@ -96,7 +96,7 @@ sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\
 sub('struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint bufs_max;\n};',
     'struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint refill_pending; /* outstanding replacements, protected by srng->lock */\n\tint bufs_max;\n};')$PY_TAIL"
 
-# 2. WMI cmd send wait_event_timeout_once + dump unknown events + MODE_11AC_VHT160
+# 2. WMI cmd send wait_event_timeout_once + dump unknown events + ensure MODE_11AC_VHT160 in put_wmi_channel
 edit ath12k-src/wmi.c "$PY_HEAD
 i = s.index('int ath12k_wmi_cmd_send('); j = s.index('\n}\n', i)
 assert s[i:j].count('wait_event_timeout(') == 1
@@ -104,8 +104,8 @@ s = s[:i] + s[i:j].replace('wait_event_timeout(', 'wait_event_timeout_once(') + 
 sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
     '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
     '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')
-sub('\tcase MODE_11AC_VHT80:\n',
-    '\tcase MODE_11AC_VHT160:\n\tcase MODE_11AC_VHT80:\n')$PY_TAIL"
+if 'MODE_11AC_VHT160' not in s and 'arg->mode == MODE_11AX_HE160)' in s:
+    s = s.replace('arg->mode == MODE_11AX_HE160)', 'arg->mode == MODE_11AX_HE160 ||\n\t\t   arg->mode == MODE_11AC_VHT160)', 1)$PY_TAIL"
 
 # 3. hw.c: Peach v2 (driven as QCC2072) uses external PMIC 32 kHz sleep clock, ASPM off & AUX_UC feature bit only
 edit ath12k-src/wifi7/hw.c "$PY_HEAD
