@@ -1309,6 +1309,11 @@ case " $EXTRA_ARGS " in
 	*" psci_cl5="*) ;;
 	*) CMDLINE="$CMDLINE psci_cl5=1" ;;
 esac
+# Read-only TI BQ27Z561 @ 0x55 fuel gauge poller (kernel-0104; override with battery_sm8750=0)
+case " $EXTRA_ARGS " in
+	*" battery_sm8750="*) ;;
+	*) CMDLINE="$CMDLINE battery_sm8750=1" ;;
+esac
 if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" cs35l43="*) ;;
