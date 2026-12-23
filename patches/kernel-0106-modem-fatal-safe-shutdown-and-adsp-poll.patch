@@ -159,7 +159,7 @@
 +	(void)hakios_rpmh_arc_vote("mss.lvl", 0);
 +	if (smem_lock_base != 0) {
 +		lock_owner = rd(smem_lock_base);
-+		if (lock_owner == (SMEM_HOST_MPSS + 1u)) {
++		if (lock_owner == (SMEM_MPSS + 1u)) {
 +			wr(smem_lock_base, 0);
 +		}
 +	}
