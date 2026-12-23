@@ -96,7 +96,7 @@ sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\
 sub('struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint bufs_max;\n};',
     'struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint refill_pending; /* outstanding replacements, protected by srng->lock */\n\tint bufs_max;\n};')$PY_TAIL"
 
-# 2. WMI cmd send wait_event_timeout_once + dump unknown events + ensure MODE_11AC_VHT160 in put_wmi_channel
+# 2. WMI cmd send wait_event_timeout_once + dump unknown events + ensure MODE_11AC_VHT160 in put_wmi_channel + 60 ms active dwell for 5 GHz
 edit ath12k-src/wmi.c "$PY_HEAD
 i = s.index('int ath12k_wmi_cmd_send('); j = s.index('\n}\n', i)
 assert s[i:j].count('wait_event_timeout(') == 1
@@ -104,6 +104,7 @@ s = s[:i] + s[i:j].replace('wait_event_timeout(', 'wait_event_timeout_once(') + 
 sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
     '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
     '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')
+sub('\targ->dwell_time_active = 50;\n', '\targ->dwell_time_active = 60;\n')
 if 'MODE_11AC_VHT160' not in s and 'arg->mode == MODE_11AX_HE160)' in s:
     s = s.replace('arg->mode == MODE_11AX_HE160)', 'arg->mode == MODE_11AX_HE160 ||\n\t\t   arg->mode == MODE_11AC_VHT160)', 1)$PY_TAIL"
 
@@ -593,18 +594,37 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-station.patch"
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-scan.patch"
 
-# Peach v2 PA, fast 5 GHz active-first scan order & WMI stability hooks (applied after -F 0 patches so context stays exact)
+# Peach v2 PA, 5 GHz discovery (MAX_BSS=128, smart eviction, UNII-1/3 active probing) & WMI stability hooks (applied after -F 0 patches so context stays exact)
 edit src/nw_sta.c "$PY_HEAD
+sub('#define MAX_BSS 48\n', '#define MAX_BSS 128\n')
+sub('  if (at < 0) { if (g_nbss < MAX_BSS) at = g_nbss++; else { u64 old = ~0ull; for (int i = 0; i < MAX_BSS; i++) if (g_bss[i].seen < old) { old = g_bss[i].seen; at = i; } } }\n',
+    '  if (at < 0) {\n'
+    '    if (g_nbss < MAX_BSS) at = g_nbss++;\n'
+    '    else {\n'
+    '      /* Prefer evicting hidden SSIDs and 2.4 GHz entries before named 5 GHz networks. */\n'
+    '      int best_pri = 99; u64 old = ~0ull;\n'
+    '      for (int i = 0; i < MAX_BSS; i++) {\n'
+    '        int pri = (g_bss[i].ssid_len ? 2 : 0) + (g_bss[i].freq >= 4900 ? 1 : 0);\n'
+    '        if (pri < best_pri || (pri == best_pri && g_bss[i].seen < old)) { best_pri = pri; old = g_bss[i].seen; at = i; }\n'
+    '      }\n'
+    '    }\n'
+    '  }\n')
 sub('  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
     '    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n',
-    '  /* Scan active non-DFS channels first (2.4 GHz 1-13 + 5 GHz UNII-1 36-48 & UNII-3 149-165) before DFS/passive channels. */\n'
+    '  /* Scan active non-DFS channels first (2.4 GHz 1-13 + 5 GHz UNII-1 36-48 & UNII-3 149-165) before DFS/passive channels.\n'
+    '   * Clear NO_IR on non-DFS UNII-1/UNII-3 so WCN7861 actively probes 5 GHz APs instead of passive-only listening. */\n'
     '  for (int pass = 0; pass < 2; pass++) {\n'
     '    for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
     '      for (int i = 0; i < sb->n_channels; i++) { struct ieee80211_channel *ch = &sb->channels[i];\n'
     '        if (ch->flags & IEEE80211_CHAN_DISABLED) continue;\n'
     '        int f = ch->center_freq;\n'
-    '        int pri = (f >= 2412 && f <= 2472) || (f >= 5180 && f <= 5240) || (f >= 5745 && f <= 5825);\n'
+    '        int unii_act = (f >= 5180 && f <= 5240) || (f >= 5745 && f <= 5825);\n'
+    '        if (unii_act && !(ch->flags & IEEE80211_CHAN_RADAR)) ch->flags &= ~IEEE80211_CHAN_NO_IR;\n'
+    '        int pri = (f >= 2412 && f <= 2472) || unii_act;\n'
     '        if ((pass == 0) == (pri != 0)) rq->req.channels[k++] = ch; } } }\n')
+sub('  lx_log(6, \"wifi: scan %u finished%s, %u networks\", nw_wifi_stats.scans, aborted ? \" (aborted)\" : \"\", nw_wifi_stats.bss_seen);\n',
+    '  { int n5 = 0; lock(); for (int i = 0; i < g_nbss; i++) if (g_bss[i].freq >= 4900) n5++; unlock();\n'
+    '    lx_log(6, \"wifi: scan %u finished%s, %u networks (%d on 5 GHz)\", nw_wifi_stats.scans, aborted ? \" (aborted)\" : \"\", nw_wifi_stats.bss_seen, n5); }\n')
 sub('  if (vht && vht[1] >= 5 && primary >= 4900) {',
     '  if (!({ extern int haotian_wifi_max_bw40(void); haotian_wifi_max_bw40(); }) && vht && vht[1] >= 5 && primary >= 4900) {')
 sub('g_vif->bss_conf.txpower = ch->max_power;',

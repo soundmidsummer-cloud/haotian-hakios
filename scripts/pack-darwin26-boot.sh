@@ -110,6 +110,9 @@ Options:
   --bt                   Force WCN7861 Bluetooth on: appends "bt=2 bt_peri=1" unless
                          --extra-args already sets bt=. Warns (but still appends) when the
                          5 WCN7861 firmware files are not found in --fw-dir.
+  --sensors-dir DIR      Directory of Xiaomi 15 Pro sensor registry/config files staged into
+                         /fw/sensors with auto-generated /fw/sensors/manifest (auto-detects
+                         work/sensors-dump when present)
   --no-bt                Disable automatic Bluetooth boot-args (no bt=2 bt_peri=1)
                          (default: auto -- append "bt=2 bt_peri=1" only when --fw-dir
                          contains brhperifw20.tlv, brhperinv20.bin, tmel_peach_20.elf,
@@ -161,6 +164,7 @@ need_val() {
 }
 
 GPU2_DIR=""
+SENSORS_DIR=""
 ANNIBALE_DIR=""
 METAL_CLIENTS=""
 DPU_FLIP=""
@@ -178,6 +182,7 @@ while [ $# -gt 0 ]; do
 		--run-id) need_val "$1" $#; RUN_ID="$2"; shift 2 ;;
 		--branch) need_val "$1" $#; BRANCH="$2"; shift 2 ;;
 		--fw-dir) need_val "$1" $#; FW_DIR="$2"; shift 2 ;;
+		--sensors-dir) need_val "$1" $#; SENSORS_DIR="$2"; shift 2 ;;
 		--metal) need_val "$1" $#; METAL_ARG="$2"; shift 2 ;;
 		--gpu2-dir) need_val "$1" $#; GPU2_DIR="$2"; shift 2 ;;
 		--annibale-dir) need_val "$1" $#; ANNIBALE_DIR="$2"; shift 2 ;;
@@ -655,6 +660,35 @@ if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 		[ -f "$gfw" ] && cp "$gfw" "$TREE/fw-gpu/"
 	done
 	MKAPFS_PLAIN=(--plain fw --plain fw-gpu)
+fi
+if [ -z "$SENSORS_DIR" ] && [ -d "$ROOT/work/sensors-dump/mnt/vendor/persist/sensors/registry/registry" ]; then
+	SENSORS_DIR="$ROOT/work/sensors-dump"
+fi
+SENSORS_STAGED=0
+if [ -n "$SENSORS_DIR" ] && [ -d "$SENSORS_DIR" ]; then
+	mkdir -p "$TREE/fw/sensors"
+	for ssub in mnt odm vendor sys; do
+		if [ -d "$SENSORS_DIR/$ssub" ]; then
+			cp -R "$SENSORS_DIR/$ssub" "$TREE/fw/sensors/"
+		fi
+	done
+	"$PY" - "$TREE/fw/sensors" <<'SMANIFEST'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rels = sorted(
+    p.relative_to(root).as_posix()
+    for p in root.rglob('*')
+    if p.is_file() and p.name != 'manifest'
+)
+(root / 'manifest').write_bytes(('\n'.join(rels) + ('\n' if rels else '')).encode('utf-8'))
+print(f"   sensors   staged {len(rels)} files into /fw/sensors (manifest {len(rels)} lines)")
+SMANIFEST
+	if [ -s "$TREE/fw/sensors/manifest" ]; then
+		SENSORS_STAGED=1
+		if [ ${#MKAPFS_PLAIN[@]} -eq 0 ]; then
+			MKAPFS_PLAIN=(--plain fw)
+		fi
+	fi
 fi
 
 printf 'Darwin with iOS %s (%s) user space, haotian HakiOS\n' "$IOS_VERSION" "$IOS_BUILD" > "$TREE/etc/motd"
@@ -1329,6 +1363,12 @@ if [ "$ENABLE_SPEAKER" -eq 1 ] && [ "$METAL_MODE" -eq 2 ]; then
 		*" sensors="*) ;;
 		*) CMDLINE="$CMDLINE sensors=1" ;;
 	esac
+	if [ "$SENSORS_STAGED" -eq 1 ]; then
+		case " $EXTRA_ARGS " in
+			*" bl_auto="*) ;;
+			*) CMDLINE="$CMDLINE bl_auto=1" ;;
+		esac
+	fi
 	case " $EXTRA_ARGS " in
 		*" audio_sm8750="*) ;;
 		*)
