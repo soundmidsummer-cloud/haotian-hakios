@@ -1124,6 +1124,121 @@ our_listener_resume(id self, SEL _cmd)
 	((void (*)(id, SEL))orig_listener_resume)(self, _cmd);
 }
 
+/* ---- ApplePushService (APSConnection) bypass for imagent ---------------------------------------------------------
+ * imagent's main thread deadlocks inside -[APSConnection initWithEnvironmentName:...] -> dispatch_sync(ivarQueue) ->
+ * xpc_connection_send_message_with_reply_sync(com.apple.apsd) because apsd does not run on hackios. That freezes
+ * imagent's main queue before it resumes com.apple.imagent.embedded.auth, causing MobileSMS to hang on a blank white
+ * screen waiting for requestSetupXPCObjectWithClientID:capabilities:context:reply:. Return a harmless no-op
+ * APSConnection stand-in so imagent finishes startup, loads SMSServiceSession, and answers MobileSMS immediately. */
+
+@interface HakiosFakeAPSConnection : NSObject
+@property (weak) id delegate;
+@property (copy) NSArray *enabledTopics;
+@property (copy) NSArray *ignoredTopics;
+@property (copy) NSArray *opportunisticTopics;
+@property (copy) NSArray *nonWakingTopics;
+@end
+
+@implementation HakiosFakeAPSConnection
+
+- (BOOL)isKindOfClass:(Class)aClass
+{
+	Class aps = objc_getClass("APSConnection");
+	if (aps != Nil && aClass == aps) {
+		return YES;
+	}
+	return [super isKindOfClass:aClass];
+}
+
+- (NSData *)publicToken { return nil; }
+- (BOOL)isConnected { return NO; }
+- (NSUInteger)messageSize { return 4096; }
+- (NSUInteger)largeMessageSize { return 4096; }
+- (BOOL)usesAppLaunchStats { return NO; }
+- (void)shutdown {}
+- (void)scheduleInRunLoop:(NSRunLoop *)runLoop { (void)runLoop; }
+- (void)removeFromRunLoop {}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i { self.enabledTopics = e; self.ignoredTopics = i; }
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o;
+}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o nonWakingTopics:(NSArray *)n
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o; self.nonWakingTopics = n;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	NSMethodSignature *sig = [super methodSignatureForSelector:sel];
+	if (sig != nil) return sig;
+	Class aps = objc_getClass("APSConnection");
+	return aps != Nil ? [aps instanceMethodSignatureForSelector:sel] : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	static int aps_fwd_logs;
+	if (aps_fwd_logs++ < 12) {
+		say("APS stub no-op: %s", sel_getName(inv.selector));
+	}
+	const char *rt = inv.methodSignature.methodReturnType;
+	if (rt != NULL && rt[0] != 'v') {
+		NSUInteger len = inv.methodSignature.methodReturnLength;
+		if (len > 0 && len <= 64) {
+			uint8_t zero[64] = { 0 };
+			[inv setReturnValue:zero];
+		}
+	}
+}
+
+@end
+
+static id __attribute__((ns_returns_retained))
+our_aps_init5(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, BOOL sleepPush, id queue)
+{
+	(void)self; (void)_cmd; (void)port; (void)sleepPush; (void)queue;
+	say("APSConnection init bypassed (env=%s) -> HakiosFakeAPSConnection",
+	    [env isKindOfClass:[NSString class]] ? ((NSString *)env).UTF8String : "?");
+	return [[HakiosFakeAPSConnection alloc] init];
+}
+
+static id __attribute__((ns_returns_retained))
+our_aps_init4(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, id queue)
+{
+	return our_aps_init5(self, _cmd, env, port, NO, queue);
+}
+
+static id __attribute__((ns_returns_retained))
+our_aps_init2(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id arg2)
+{
+	return our_aps_init5(self, _cmd, env, arg2, NO, nil);
+}
+
+static id __attribute__((ns_returns_retained))
+our_aps_init1(__attribute__((ns_consumed)) id self, SEL _cmd, id env)
+{
+	return our_aps_init5(self, _cmd, env, nil, NO, nil);
+}
+
+static void
+install_aps_bypass(void)
+{
+	dlopen("/System/Library/PrivateFrameworks/ApplePushService.framework/ApplePushService", RTLD_NOW);
+	Class aps = objc_getClass("APSConnection");
+	if (aps == Nil) {
+		say("APSConnection class not found");
+		return;
+	}
+	IMP unused = NULL;
+	BOOL a = replace(aps, "initWithEnvironmentName:namedDelegatePort:enablePushDuringSleep:queue:", (IMP)our_aps_init5, &unused);
+	BOOL b = replace(aps, "initWithEnvironmentName:namedDelegatePort:queue:", (IMP)our_aps_init4, &unused);
+	BOOL c = replace(aps, "initWithEnvironmentName:queue:", (IMP)our_aps_init2, &unused);
+	BOOL d = replace(aps, "initWithEnvironmentName:namedDelegatePort:", (IMP)our_aps_init2, &unused);
+	BOOL e = replace(aps, "initWithEnvironmentName:", (IMP)our_aps_init1, &unused);
+	say("APSConnection bypass installed (5=%d 4=%d 2q=%d 2p=%d 1=%d)", a, b, c, d, e);
+}
+
 static void
 install_xpc_tracer(void)
 {
@@ -1215,6 +1330,7 @@ hakios_sms_init(void)
 	if (strcmp(getprogname(), "imagent") != 0) {
 		return;
 	}
+	install_aps_bypass();
 	install_xpc_tracer();
 	pending = [NSMutableDictionary dictionary];
 	carry = [NSMutableData data];

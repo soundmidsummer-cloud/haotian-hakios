@@ -1648,6 +1648,19 @@ my_roaming_get_ctx(id self, SEL _cmd, id ctx)
 	return g_roaming_on;
 }
 
+static id
+my_intl_data_access_dict(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	if (the_context != nil) {
+		[d setObject:@(g_roaming_on) forKey:the_context];
+	}
+	return d;
+}
+
 static void
 my_roaming_set(id self, SEL _cmd, BOOL on)
 {
@@ -2008,6 +2021,8 @@ cell_hook_panes(void)
 		cell_hook(cls, "getDataStatus:", "@24@0:8@16", (IMP)my_get_data_status, NULL);
 		cell_hook(cls, "getInternationalDataAccessStatus", "B16@0:8", (IMP)my_roaming_get, NULL);
 		cell_hook(cls, "getInternationalDataAccessStatus:", "B24@0:8@16", (IMP)my_roaming_get_ctx, NULL);
+		cell_hook(cls, "intlDataAccessStatus", "@16@0:8", (IMP)my_intl_data_access_dict, NULL);
+		cell_hook(cls, "hideDataRoaming:", "B24@0:8@16", (IMP)ret_no, NULL);
 		cell_hook(cls, "setInternationalDataAccessStatus:", "v20@0:8B16", (IMP)my_roaming_set, NULL);
 		cell_hook(cls, "setInternationalDataAccessStatus:status:", "v28@0:8@16B24", (IMP)my_roaming_set_ctx, NULL);
 		cell_hook(cls, "fetchInternationalDataAccessStatus:", "v24@0:8@16", (IMP)noop_arg, NULL);
