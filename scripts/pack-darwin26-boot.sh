@@ -752,7 +752,7 @@ CELLJOB
 		<string>/hakios/etc/launchd/com.hakios.xpc-sink.plist</string>
 	</array>
 	<key>RunAtLoad</key>
-	<false/>
+	<true/>
 	<key>StandardErrorPath</key>
 	<string>/dev/null</string>
 	<key>StandardOutPath</key>

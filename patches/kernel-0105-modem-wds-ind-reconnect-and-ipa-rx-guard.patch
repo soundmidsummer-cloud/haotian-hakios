@@ -1,0 +1,252 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] modem_sm8750 & ipa: handle WDS PKT_SRVC_STATUS disconnect/reconnect and guard IPA modem-rx ring
+
+Fixes 5G cellular data freezing after heavy downloads (e.g. 106 MB on en1)
+while TX keeps advancing and RX stops:
+- drivers/board/modem_sm8750.c:
+  * Handle QMI WDS PKT_SRVC_STATUS (0x0022) both as unsolicited indication
+    (m[0] == 4) and as polled response (m[0] == 2).
+  * On DISCONNECTED (status == 1), immediately reset wds_up/wds_handle so
+    wds_tick() automatically re-establishes the 5G WDS session.
+  * On CONNECTED with reconfig_req == 1, re-query WDS_GET_CURRENT_SETTINGS.
+  * When wds_up is true and modem_tx advances by >= 64 packets with zero
+    modem_rx progress for >= 12 s, query WDS_PKT_SRVC_STATUS (0x22) and
+    WDS_GET_PACKET_STATISTICS (0x24) (throttled to once per 15 s).
+- drivers/board/ipa.c & include/board/ipa.h:
+  * Cap channel_events() to 64 events per call and refresh RX channel
+    doorbell every 16 completed slots (plus end-of-batch) so GSI v5.0
+    prefetch never outruns batched RX reposting.
+  * Add hakios_ipa_modem_counts() and a rate-limited modem-rx stall
+    diagnostic + doorbell kick when TX grows by >= 64 pkts with 0 RX
+    progress for >= 10 s.
+- workbench/modem_sm8750_test.c:
+  * Provide hakios_ipa_modem_counts() host test stub.
+
+---
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -622,13 +622,16 @@
+ 		return 0;
+ 	}
+ 	index = (wp - base) / ELEMENT_SIZE;
+-	while (ch->events % ch->slots != index) {
++	while (n < 64u && ch->events % ch->slots != index) {
+ 		struct event *e = (struct event *)(ch->event_ring.virt + (ch->events % ch->slots) * ELEMENT_SIZE);
+ 
+ 		dma_sync((vm_offset_t)e, sizeof(*e));
+ 		each(ch, e, context);
+ 		ch->events++;
+ 		n++;
++		if (!ch->to_ipa && (n & 15u) == 0u) {
++			channel_doorbell(ch);
++		}
+ 	}
+ 	if (n != 0) {
+ 		event_doorbell(ch);
+@@ -1026,6 +1029,9 @@
+ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length))
+ {
+ 	struct receive_context rc = { receive, 0 };
++	static uint64_t rx_guard_tx, rx_guard_ns;
++	static uint32_t rx_guard_ev;
++	static unsigned rx_guard_kicks;
+ 
+ 	if (!ready) {
+ 		return 0;
+@@ -1042,8 +1048,46 @@
+ 		channel_doorbell(&lan_rx);
+ 	}
+ 	channel_events(&modem_tx, transmit_event, NULL);
++	if (sm8750 && modem_rx.started) {
++		if (modem_rx.events != rx_guard_ev) {
++			rx_guard_ev = modem_rx.events;
++			rx_guard_tx = modem_tx.packets;
++			rx_guard_ns = 0;
++		} else if (modem_tx.packets >= rx_guard_tx + 64u) {
++			uint64_t now_ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++			if (rx_guard_ns == 0) {
++				rx_guard_ns = now_ns;
++			} else if (now_ns - rx_guard_ns >= 10000000000ull) {
++				rx_guard_ns = now_ns + 5000000000ull; /* throttle: 15 s between kicks */
++				rx_guard_tx = modem_tx.packets;
++				if (rx_guard_kicks++ < 12u) {
++					printf("ipa: modem-rx quiet while tx=%llu (kick #%u; next %u done %u ev %u; "
++					    "ch0=%#x chRP=%#x/%#x ev0=%#x evWP=%#x/%#x err=%#x)\n",
++					    (unsigned long long)modem_tx.packets, rx_guard_kicks,
++					    modem_rx.next, modem_rx.done, modem_rx.events,
++					    gsi_rd(CH_CNTXT(modem_rx.id, 0)),
++					    gsi_rd(CH_CNTXT(modem_rx.id, 4)), gsi_rd(CH_CNTXT(modem_rx.id, 5)),
++					    gsi_rd(EV_CNTXT(modem_rx.ring_id, 0)),
++					    gsi_rd(EV_CNTXT(modem_rx.ring_id, 4)), gsi_rd(EV_CNTXT(modem_rx.ring_id, 5)),
++					    gsi_rd(ERROR_LOG));
++				}
++				channel_doorbell(&modem_rx);
++				if (modem_rx.events != 0) {
++					event_doorbell(&modem_rx);
++				}
++			}
++		}
++	}
+ 	lck_mtx_unlock(&ipa_lock);
+ 	return rc.packets;
++}
++
++void
++hakios_ipa_modem_counts(uint64_t *tx_packets, uint32_t *rx_events)
++{
++	if (tx_packets != NULL) *tx_packets = modem_tx.packets;
++	if (rx_events != NULL) *rx_events = modem_rx.events;
+ }
+ 
+ void
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4471,6 +4471,7 @@
+ #define QMI_DPM_SVC                     0x2fu
+ #define WDS_START_NETWORK_INTERFACE     0x0020u
+ #define WDS_STOP_NETWORK_INTERFACE      0x0021u
++#define WDS_PKT_SRVC_STATUS             0x0022u
+ #define WDS_BIND_MUX_DATA_PORT          0x00a2u
+ #define WDS_SET_IP_FAMILY               0x004du
+ #define WDS_GET_CURRENT_SETTINGS        0x002du
+@@ -4520,6 +4521,9 @@
+  * WDS all use 0x20. Only replace a pending request after a successful send. */
+ static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1];
+ static bool wds_stats_wanted;
++static uint64_t wds_rx_watch_tx;
++static uint32_t wds_rx_watch_ev;
++static uint64_t wds_rx_watch_at;
+ 
+ static void
+ data_reset(void)
+@@ -4533,6 +4537,9 @@
+ 	wds_handle = 0;
+ 	wds_up = wds_stats_wanted = false;
+ 	wds_dpm_at = wds_wda_at = wds_bind_at = wds_profiles_at = wds_start_at = 0;
++	wds_rx_watch_tx = 0;
++	wds_rx_watch_ev = 0;
++	wds_rx_watch_at = 0;
+ 	wds_dpm_asked = wds_dpm_done = wds_dpm_open = false;
+ 	wds_wda_asked = wds_wda_done = wds_wda_set = false;
+ 	wds_bind_asked = wds_bound = wds_family_asked = false;
+@@ -4721,16 +4728,52 @@
+ }
+ 
+ static void
++wds_handle_pkt_srvc_status(const char *kind, const uint8_t *m, size_t length)
++{
++	const uint8_t *v;
++	uint16_t size = 0;
++	uint8_t status = 0, reconfig = 0;
++
++	if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 1) {
++		status = v[0];
++		if (size >= 2) {
++			reconfig = v[1];
++		}
++	}
++	say("wds: PKT_SRVC_STATUS (%s): status=%u (1 disc, 2 conn, 3 susp) reconfig=%u (was up=%d handle=%#x)\n",
++	    kind, status, reconfig, wds_up ? 1 : 0, wds_handle);
++	if (status == 1 && (wds_up || wds_handle != 0)) {
++		wds_handle = 0;
++		wds_up = false;
++		wds_start_asked = false;
++		wds_start_at = 0;
++		say("wds: data session disconnected by network; scheduling reconnect\n");
++	} else if (status == 2 && reconfig == 1 && wds_up) {
++		uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
++		(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
++	}
++}
++
++static void
+ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+ {
+ 	const uint8_t *m = data, *v;
+ 	uint16_t message, size = 0;
+ 	uint32_t result, error;
+ 
+-	if (length < 7 || m[0] != 2) {
++	if (length < 7) {
+ 		return;
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
++	if (m[0] == 4) {
++		if (node == wds_node && port == wds_port_number && message == WDS_PKT_SRVC_STATUS) {
++			wds_handle_pkt_srvc_status("ind", m, length);
++		}
++		return;
++	}
++	if (m[0] != 2) {
++		return;
++	}
+ 	if (message > WDS_BIND_SUBSCRIPTION || node != wds_node || port != wds_port_number ||
+ 	    !data_result(m, length, &wds_txn[message], &result, &error)) return;
+ 	if (message == WDS_BIND_MUX_DATA_PORT) {
+@@ -4842,6 +4885,10 @@
+ 	} else if (message == WDS_STOP_NETWORK_INTERFACE) {
+ 		say("wds: the modem %s the data session's stop (result %u error %u)\n", result == 0 ? "takes" : "REFUSES",
+ 		    result, error);
++	} else if (message == WDS_PKT_SRVC_STATUS) {
++		if (result == 0) {
++			wds_handle_pkt_srvc_status("resp", m, length);
++		}
+ 	} else if (message == WDS_GET_PACKET_STATISTICS) {
+ 		uint32_t tx_ok = ~0u, rx_ok = ~0u, tx_err = ~0u, rx_err = ~0u, tx_ovf = ~0u, rx_ovf = ~0u;
+ 		uint64_t tx_bytes = ~0ULL, rx_bytes = ~0ULL;
+@@ -5177,6 +5224,28 @@
+ 		wds_stats_wanted = false;
+ 		if (qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PACKET_STATISTICS, ask, sizeof(ask))) {
+ 			say("wds: asked for the data session\'s packet statistics\n");
++		}
++	}
++	if (wds_up && wds_port_number != 0) {
++		uint64_t tx_pkts = 0;
++		uint32_t rx_ev = 0;
++		hakios_ipa_modem_counts(&tx_pkts, &rx_ev);
++		if (rx_ev != wds_rx_watch_ev) {
++			wds_rx_watch_ev = rx_ev;
++			wds_rx_watch_tx = tx_pkts;
++			wds_rx_watch_at = 0;
++		} else if (tx_pkts >= wds_rx_watch_tx + 64u) {
++			if (wds_rx_watch_at == 0) {
++				wds_rx_watch_at = now;
++			} else if (now - wds_rx_watch_at >= 12000000ULL) {
++				static const uint8_t stats_ask[] = { 0x01, 4, 0, 0x7f, 0, 0, 0 };
++				wds_rx_watch_at = now + 3000000ULL; /* throttle: 15 s */
++				wds_rx_watch_tx = tx_pkts;
++				say("wds: RX silent while TX climbed (tx=%llu, rx_ev=%u); probing WDS status + stats\n",
++				    (unsigned long long)tx_pkts, rx_ev);
++				(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_PKT_SRVC_STATUS, NULL, 0);
++				(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_PACKET_STATISTICS, stats_ask, sizeof(stats_ask));
++			}
+ 		}
+ 	}
+ 	if (!nas_client.state.registered || wds_up) {
+diff --git a/include/board/ipa.h b/include/board/ipa.h
+--- a/include/board/ipa.h
++++ b/include/board/ipa.h
+@@ -56,6 +56,8 @@
+ void hakios_ipa_status(char *to, size_t size);
+ /* The IPA endpoints of this processor's data path to and from the modem (for QMI DPM Open Port). */
+ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
++/* Live modem TX packet and RX event counters for WDS liveness monitoring. */
++void hakios_ipa_modem_counts(uint64_t *tx_packets, uint32_t *rx_events);
+ 
+ /* ---- hakios_cell.c: the interface ---- */
+ 
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -172,6 +172,8 @@
+ void hakios_ipa_status(char *to, size_t size) { snprintf(to, size, "stub"); }
+ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
+ { *to_modem = stub_ipa_to_modem; *from_modem = stub_ipa_from_modem; }
++void hakios_ipa_modem_counts(uint64_t *tx_packets, uint32_t *rx_events)
++{ if (tx_packets) *tx_packets = 0; if (rx_events) *rx_events = 0; }
+ uint32_t hakios_ipa_mem_offset(void) { return 0; }
+ uint32_t hakios_ipa_uc_word(uint32_t offset) { (void)offset; return 0; }
+ uint32_t hakios_ipa_endpoint(uint32_t which)

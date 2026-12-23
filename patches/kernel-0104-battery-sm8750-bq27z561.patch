@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..c2fc270
 --- /dev/null
 +++ b/drivers/board/battery_sm8750.c
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,292 @@
 +/*
 + * SM8750 (haotian / Xiaomi 15 Pro) read-only TI BQ27Z561 battery fuel gauge driver.
 + *
@@ -74,7 +74,7 @@ index 0000000..c2fc270
 +#define BQ_REG_SOC          0x2cu   /* 0..100 % */
 +#define BQ_REG_DESIGN_CAP   0x3cu   /* mAh */
 +
-+#define BATT_I2C_HALF_US    5u      /* ~100 kHz standard mode */
++#define BATT_I2C_HALF_US    10u     /* ~50 kHz for reliable TI BQ27Z561 clock stretching */
 +
 +static LCK_GRP_DECLARE(batt_grp, "batt-sm8750");
 +static LCK_MTX_DECLARE(batt_mtx, &batt_grp);
@@ -200,10 +200,22 @@ index 0000000..c2fc270
 +	return ok;
 +}
 +
++static bool
++bq_read_u16_retry(uint8_t reg, uint16_t *out)
++{
++	if (bq_read_u16(reg, out) && *out != 0xffffu) {
++		return true;
++	}
++	sleep_us(200);
++	return bq_read_u16(reg, out) && *out != 0xffffu;
++}
++
 +static void
 +battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	uint32_t fails = 0;
++	uint16_t last_design = 6100u, last_cycles = 0u;
++	int16_t last_curr_ma = 0;
 +
 +	/* Let early boot settle */
 +	sleep_ms(3000);
@@ -211,22 +223,33 @@ index 0000000..c2fc270
 +		uint16_t soc = 0, mv = 0, temp_dk = 0, curr_raw = 0;
 +		uint16_t rem = 0, full = 0, design = 0, cycles = 0;
 +
-+		bool ok = bq_read_u16(BQ_REG_SOC, &soc) &&
-+		    bq_read_u16(BQ_REG_VOLT, &mv) &&
-+		    bq_read_u16(BQ_REG_TEMP, &temp_dk) &&
-+		    bq_read_u16(BQ_REG_CURR, &curr_raw);
++		bool ok = bq_read_u16_retry(BQ_REG_SOC, &soc) &&
++		    bq_read_u16_retry(BQ_REG_VOLT, &mv) &&
++		    bq_read_u16_retry(BQ_REG_TEMP, &temp_dk) &&
++		    bq_read_u16_retry(BQ_REG_CURR, &curr_raw);
 +
-+		if (ok && soc <= 100u && mv >= 2500u && mv <= 5000u) {
++		if (ok && soc <= 100u && mv >= 2500u && mv <= 5000u && temp_dk >= 2400u && temp_dk <= 3600u) {
 +			int16_t curr_ma = (int16_t)curr_raw;
++			if (curr_ma > 15000 || curr_ma < -15000) {
++				curr_ma = last_curr_ma;
++			} else {
++				last_curr_ma = curr_ma;
++			}
 +			int32_t temp_c100 = ((int32_t)temp_dk - 2731) * 10;
 +			bool charging = curr_ma > 20;
 +			struct hakios_battery_state b = { .size = sizeof(b) };
 +
-+			(void)bq_read_u16(BQ_REG_REM_CAP, &rem);
-+			(void)bq_read_u16(BQ_REG_FULL_CAP, &full);
++			(void)bq_read_u16_retry(BQ_REG_REM_CAP, &rem);
++			(void)bq_read_u16_retry(BQ_REG_FULL_CAP, &full);
++			if (rem > 10000u) rem = 0u;
++			if (full > 10000u) full = 0u;
 +			if (round == 0 || round % 30u == 0) {
-+				(void)bq_read_u16(BQ_REG_DESIGN_CAP, &design);
-+				(void)bq_read_u16(BQ_REG_CYCLES, &cycles);
++				if (bq_read_u16_retry(BQ_REG_DESIGN_CAP, &design) && design >= 2000u && design <= 10000u) {
++					last_design = design;
++				}
++				if (bq_read_u16_retry(BQ_REG_CYCLES, &cycles) && cycles <= 5000u) {
++					last_cycles = cycles;
++				}
 +			}
 +			b.percent_hundredths = (int32_t)soc * 100;
 +			b.voltage_uv = (int32_t)mv * 1000;
@@ -237,14 +260,14 @@ index 0000000..c2fc270
 +			b.status = charging ? (soc >= 100u ? 4 : 1) : 2;
 +			b.charge_uah = (int32_t)rem * 1000;
 +			b.full_uah = (int32_t)full * 1000;
-+			b.design_uah = (design != 0 ? (int32_t)design : 6100) * 1000;
-+			b.cycles = (int32_t)cycles;
++			b.design_uah = (int32_t)last_design * 1000;
++			b.cycles = (int32_t)last_cycles;
 +			hakios_battery_report(&b);
 +			fails = 0;
 +			if (round < 2u || round % 12u == 0) {
 +				say("BQ27Z561@0x55: SOC=%u%% V=%umV I=%dmA T=%d.%02dC rem=%u full=%u cyc=%u\n",
 +				    soc, mv, (int)curr_ma, temp_c100 / 100,
-+				    (temp_c100 < 0 ? -temp_c100 : temp_c100) % 100, rem, full, cycles);
++				    (temp_c100 < 0 ? -temp_c100 : temp_c100) % 100, rem, full, last_cycles);
 +			}
 +		} else {
 +			if (fails < 4u) {

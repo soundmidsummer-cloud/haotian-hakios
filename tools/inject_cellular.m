@@ -800,76 +800,154 @@ valid_operator_name(void)
 	char op[64] = "";
 	size_t on = sizeof(op) - 1;
 	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) == 0 && op[0] != '\0') {
-		size_t alnum = 0, total = 0;
+		BOOL clean = YES;
 		for (size_t i = 0; op[i] != '\0' && i < sizeof(op) - 1; i++) {
 			unsigned char c = (unsigned char)op[i];
-			total++;
-			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ') {
-				alnum++;
+			if (c < 0x20 || c == 0x7f) {
+				clean = NO;
+				break;
 			}
 		}
-		if (total >= 3 && alnum == total) {
+		if (clean) {
 			NSString *s = [NSString stringWithUTF8String:op];
-			if (s != nil && s.length > 0) {
+			if (s != nil && s.length >= 2) {
 				return s;
 			}
 		}
 	}
-	return @"China Unicom";
+	return @"中国联通";
+}
+
+static BOOL xpc_classes_probed;
+static Class cached_sim_resp_cls;
+static Class cached_str_resp_cls;
+
+static void
+probe_ctxpc_response_classes(id req, const char *rcls)
+{
+	if (xpc_classes_probed) {
+		return;
+	}
+	xpc_classes_probed = YES;
+	if (req != nil) {
+		unsigned nm = 0;
+		Method *ms = class_copyMethodList(object_getClass(req), &nm);
+		char mbuf[384];
+		size_t off = (size_t)snprintf(mbuf, sizeof(mbuf), "CTXPC req %s methods:", rcls);
+		for (unsigned i = 0; ms != NULL && i < nm && i < 16; i++) {
+			const char *sn = sel_getName(method_getName(ms[i]));
+			if (sn != NULL && off + strlen(sn) + 2 < sizeof(mbuf)) {
+				off += (size_t)snprintf(mbuf + off, sizeof(mbuf) - off, " %s", sn);
+			}
+		}
+		free(ms);
+		cell_log("%s", mbuf);
+	}
+	unsigned cnt = 0;
+	Class *all = objc_copyClassList(&cnt);
+	char cbuf[384];
+	size_t coff = (size_t)snprintf(cbuf, sizeof(cbuf), "CTXPC resp classes:");
+	for (unsigned i = 0; all != NULL && i < cnt; i++) {
+		const char *cn = class_getName(all[i]);
+		if (cn == NULL || strncmp(cn, "CTXPC", 5) != 0 || strstr(cn, "Response") == NULL) {
+			continue;
+		}
+		if (strstr(cn, "SimStatus") != NULL || strstr(cn, "SIMStatus") != NULL) {
+			cached_sim_resp_cls = all[i];
+		}
+		if (strstr(cn, "StringResponse") != NULL || strstr(cn, "GetSimStatus") != NULL) {
+			if (cached_str_resp_cls == Nil) cached_str_resp_cls = all[i];
+		}
+		if (strstr(cn, "Sim") != NULL || strstr(cn, "SIM") != NULL || strstr(cn, "String") != NULL ||
+		    strstr(cn, "Mcc") != NULL || strstr(cn, "Country") != NULL || strstr(cn, "ResponseMessage") != NULL) {
+			if (coff + strlen(cn) + 2 < sizeof(cbuf)) {
+				coff += (size_t)snprintf(cbuf + coff, sizeof(cbuf) - coff, " %s", cn);
+			}
+		}
+	}
+	free(all);
+	cell_log("%s", cbuf);
+	if (cached_sim_resp_cls != Nil) {
+		unsigned nm = 0;
+		Method *ms = class_copyMethodList(cached_sim_resp_cls, &nm);
+		char rbuf[384];
+		size_t roff = (size_t)snprintf(rbuf, sizeof(rbuf), "CTXPC %s methods:", class_getName(cached_sim_resp_cls));
+		for (unsigned i = 0; ms != NULL && i < nm && i < 16; i++) {
+			const char *sn = sel_getName(method_getName(ms[i]));
+			if (sn != NULL && roff + strlen(sn) + 2 < sizeof(rbuf)) {
+				roff += (size_t)snprintf(rbuf + roff, sizeof(rbuf) - roff, " %s", sn);
+			}
+		}
+		free(ms);
+		cell_log("%s", rbuf);
+	}
+}
+
+static id
+make_string_xpc_resp(Class rc, NSString *val)
+{
+	if (rc == Nil || val == nil) {
+		return nil;
+	}
+	id obj = nil;
+	@try {
+		static const char *const inits[] = {
+			"initWithStatus:", "initWithSimStatus:", "initWithSIMStatus:",
+			"initWithResult:", "initWithString:", "initWithMcc:",
+		};
+		for (size_t i = 0; i < sizeof(inits) / sizeof(inits[0]); i++) {
+			SEL s = sel_registerName(inits[i]);
+			if ([rc instancesRespondToSelector:s]) {
+				obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], s, val) autorelease];
+				if (obj != nil) return obj;
+			}
+		}
+		SEL initDict = sel_registerName("initWithMessageBody:");
+		if ([rc instancesRespondToSelector:initDict]) {
+			NSDictionary *body = @{
+				@"kCTSimStatus": val,
+				@"simStatus": val,
+				@"status": val,
+				@"result": val,
+			};
+			obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], initDict, body) autorelease];
+			if (obj != nil) return obj;
+		}
+		obj = [[[rc alloc] init] autorelease];
+		if (obj != nil) {
+			if ([obj respondsToSelector:sel_registerName("setStatus:")]) kvc_try(obj, @"status", val);
+			if ([obj respondsToSelector:sel_registerName("setSimStatus:")]) kvc_try(obj, @"simStatus", val);
+			if ([obj respondsToSelector:sel_registerName("setResult:")]) kvc_try(obj, @"result", val);
+		}
+	} @catch (NSException *e) {
+		cell_log("CommCenter build %s exception: %s", class_getName(rc), e.name.UTF8String);
+		obj = nil;
+	}
+	return obj;
 }
 
 /* Build a CoreTelephony CTXPCResponseMessage subclass for known sendRequest: classes, or nil on unknown. */
 static id
 build_xpc_response(id req, const char *rcls)
 {
+	probe_ctxpc_response_classes(req, rcls);
 	if (strcmp(rcls, "CTXPCSimStatusRequest") == 0) {
-		Class rc = objc_getClass("CTXPCSimStatusResponse");
-		if (rc == Nil) rc = objc_getClass("CTXPCStringResponseMessage");
-		if (rc != Nil) {
-			id obj = nil;
-			@try {
-				if ([rc instancesRespondToSelector:sel_registerName("initWithStatus:")]) {
-					obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], sel_registerName("initWithStatus:"),
-					    @"kCTSIMSupportSIMStatusReady") autorelease];
-				} else if ([rc instancesRespondToSelector:sel_registerName("initWithResult:")]) {
-					obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], sel_registerName("initWithResult:"),
-					    @"kCTSIMSupportSIMStatusReady") autorelease];
-				} else {
-					obj = [[[rc alloc] init] autorelease];
-					kvc_try(obj, @"status", @"kCTSIMSupportSIMStatusReady");
-				}
-			} @catch (NSException *e) {
-				cell_log("CommCenter build %s exception: %s", class_getName(rc), e.name.UTF8String);
-				obj = nil;
-			}
-			if (obj != nil) {
-				return obj;
-			}
+		Class rc = cached_sim_resp_cls ?: objc_getClass("CTXPCSimStatusResponse") ?:
+		    objc_getClass("CTXPCSIMStatusResponse") ?: objc_getClass("CTXPCGetSimStatusResponse") ?:
+		    cached_str_resp_cls ?: objc_getClass("CTXPCStringResponseMessage") ?:
+		    objc_getClass("CTXPCResponseMessage");
+		id obj = make_string_xpc_resp(rc, @"kCTSIMSupportSIMStatusReady");
+		if (obj != nil) {
+			return obj;
 		}
 	} else if (strcmp(rcls, "CTXPCMobileSubscriberCountryCodeRequest") == 0) {
-		Class rc = objc_getClass("CTXPCMobileSubscriberCountryCodeResponse");
-		if (rc == Nil) rc = objc_getClass("CTXPCStringResponseMessage");
-		if (rc != Nil) {
-			id obj = nil;
-			@try {
-				if ([rc instancesRespondToSelector:sel_registerName("initWithMcc:")]) {
-					obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], sel_registerName("initWithMcc:"), @"460") autorelease];
-				} else if ([rc instancesRespondToSelector:sel_registerName("initWithResult:")]) {
-					obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], sel_registerName("initWithResult:"), @"460") autorelease];
-				} else {
-					obj = [[[rc alloc] init] autorelease];
-					kvc_try(obj, @"mcc", @"460");
-				}
-			} @catch (NSException *e) {
-				cell_log("CommCenter build %s exception: %s", class_getName(rc), e.name.UTF8String);
-				obj = nil;
-			}
-			if (obj != nil) {
-				return obj;
-			}
+		Class rc = objc_getClass("CTXPCMobileSubscriberCountryCodeResponse") ?:
+		    cached_str_resp_cls ?: objc_getClass("CTXPCStringResponseMessage");
+		id obj = make_string_xpc_resp(rc, @"460");
+		if (obj != nil) {
+			return obj;
 		}
 	}
-	(void)req;
 	return nil;
 }
 
@@ -1139,6 +1217,259 @@ my_active_data_ctx(id self, SEL _cmd)
 	}
 	make_subscription();
 	return the_context;
+}
+
+static id the_plan_item;
+static id the_data_status;
+
+static id
+make_plan_item(void)
+{
+	if (the_plan_item != nil) {
+		return the_plan_item;
+	}
+	make_subscription();
+	Class item_cls = objc_getClass("CTCellularPlanItem");
+	if (item_cls == Nil) {
+		return nil;
+	}
+	@try {
+		id plan = nil;
+		Class plan_cls = objc_getClass("CTCellularPlan");
+		if (plan_cls != Nil) {
+			plan = [[[plan_cls alloc] init] autorelease];
+		}
+		NSString *op = valid_operator_name();
+		NSString *uuid_str = @"00000000-0000-0000-0000-000000000001";
+		if (the_context != nil && [the_context respondsToSelector:@selector(uuid)]) {
+			id u = [the_context performSelector:@selector(uuid)];
+			if ([u respondsToSelector:@selector(UUIDString)]) {
+				uuid_str = [u performSelector:@selector(UUIDString)];
+			}
+		}
+		id label = nil;
+		Class lbl_cls = objc_getClass("CTUserLabel");
+		if (lbl_cls != Nil) {
+			SEL initLbl = sel_registerName("initWithKey:label:labelId:");
+			SEL initLbl2 = sel_registerName("initWithLabel:");
+			if ([lbl_cls instancesRespondToSelector:initLbl]) {
+				label = [((id (*)(id, SEL, id, id, id))objc_msgSend)([lbl_cls alloc], initLbl,
+				    @"_$!<Primary>!$_", @"Primary", @"hakios-sim-1") autorelease];
+			} else if ([lbl_cls instancesRespondToSelector:initLbl2]) {
+				label = [((id (*)(id, SEL, id))objc_msgSend)([lbl_cls alloc], initLbl2, @"Primary") autorelease];
+			}
+		}
+		id item = nil;
+		SEL init5 = sel_registerName("initWithCellularPlan:uuid:type:phoneNumber:label:");
+		SEL init6 = sel_registerName("initWithCellularPlan:uuid:iccid:name:type:phoneNumber:label:");
+		if ([item_cls instancesRespondToSelector:init6]) {
+			item = ((id (*)(id, SEL, id, id, id, id, long, id, id))objc_msgSend)([item_cls alloc], init6,
+			    plan, uuid_str, @"89860100000000000001", op, 0L, @"", label);
+		} else if ([item_cls instancesRespondToSelector:init5]) {
+			item = ((id (*)(id, SEL, id, id, long, id, id))objc_msgSend)([item_cls alloc], init5,
+			    plan, uuid_str, 0L, @"", label);
+		} else {
+			item = [[item_cls alloc] init];
+		}
+		if (item != nil) {
+			if ([item respondsToSelector:sel_registerName("setIsSelected:")]) kvc_try(item, @"isSelected", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsSimStateValid:")]) kvc_try(item, @"isSimStateValid", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsActiveDataPlan:")]) kvc_try(item, @"isActiveDataPlan", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsDefaultVoice:")]) kvc_try(item, @"isDefaultVoice", @YES);
+			if ([item respondsToSelector:sel_registerName("setUserLabel:")]) kvc_try(item, @"userLabel", label);
+			if ([item respondsToSelector:sel_registerName("setName:")]) kvc_try(item, @"name", op);
+			if ([item respondsToSelector:sel_registerName("setUuid:")]) kvc_try(item, @"uuid", uuid_str);
+			if ([item respondsToSelector:sel_registerName("setIccid:")]) kvc_try(item, @"iccid", @"89860100000000000001");
+			/* Fallback ivar writes for read-only properties on CTCellularPlanItem */
+			Ivar iv;
+			if ((iv = class_getInstanceVariable(item_cls, "_isSelected")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isSimStateValid")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isActiveDataPlan")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isDefaultVoice")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			the_plan_item = [item retain];
+			cell_log("plan: synthetic CTCellularPlanItem ready (op=%s uuid=%s)", op.UTF8String, uuid_str.UTF8String);
+		}
+	} @catch (NSException *e) {
+		cell_log("plan: make_plan_item EXCEPTION: %s (%s)", e.name.UTF8String, e.reason.UTF8String);
+	}
+	return the_plan_item;
+}
+
+static id
+make_data_status(void)
+{
+	if (the_data_status != nil) {
+		return the_data_status;
+	}
+	Class cls = objc_getClass("CTDataStatus");
+	if (cls == Nil) {
+		return nil;
+	}
+	@try {
+		id ds = [[cls alloc] init];
+		if (ds != nil) {
+			if ([ds respondsToSelector:sel_registerName("setAttached:")]) kvc_try(ds, @"attached", @YES);
+			if ([ds respondsToSelector:sel_registerName("setCellularDataPossible:")]) kvc_try(ds, @"cellularDataPossible", @YES);
+			if ([ds respondsToSelector:sel_registerName("setInHomeCountry:")]) kvc_try(ds, @"inHomeCountry", @YES);
+			if ([ds respondsToSelector:sel_registerName("setRoamAllowed:")]) kvc_try(ds, @"roamAllowed", @NO);
+			if ([ds respondsToSelector:sel_registerName("setIndicator:")]) kvc_try(ds, @"indicator", @10);
+			if ([ds respondsToSelector:sel_registerName("setRadioTechnology:")]) kvc_try(ds, @"radioTechnology", @10);
+			the_data_status = [ds retain];
+		}
+	} @catch (NSException *e) {
+		cell_log("plan: make_data_status EXCEPTION: %s", e.name.UTF8String);
+	}
+	return the_data_status;
+}
+
+static id
+my_sim_status_dict(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	if (the_context != nil) {
+		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+		if (uuid != nil) {
+			return @{ @1: @"kCTSIMSupportSIMStatusReady", uuid: @"kCTSIMSupportSIMStatusReady" };
+		}
+	}
+	return @{ @1: @"kCTSIMSupportSIMStatusReady" };
+}
+
+static id
+my_sub_info(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	return the_info;
+}
+
+static BOOL
+my_slot_active(id self, SEL _cmd, long slot)
+{
+	(void)self;
+	(void)_cmd;
+	return slot == 1;
+}
+
+static void
+noop0(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+}
+
+static void
+noop_bool(id self, SEL _cmd, BOOL flag)
+{
+	(void)self;
+	(void)_cmd;
+	(void)flag;
+}
+
+static id (*orig_plan_items)(id, SEL);
+static id
+my_plan_items(id self, SEL _cmd)
+{
+	static int hits;
+	id res = orig_plan_items != NULL ? orig_plan_items(self, _cmd) : nil;
+	if ([res isKindOfClass:[NSArray class]] && [(NSArray *)res count] > 0) {
+		return res;
+	}
+	id item = make_plan_item();
+	if (hits++ < 3) {
+		cell_log("Settings: -[PSUICellularPlanManagerCache planItems] -> %s", item ? "1 synthetic plan" : "empty");
+	}
+	return item != nil ? @[ item ] : @[];
+}
+
+static id (*orig_selected_plan)(id, SEL);
+static id
+my_selected_plan(id self, SEL _cmd)
+{
+	id res = orig_selected_plan != NULL ? orig_selected_plan(self, _cmd) : nil;
+	if (res != nil) {
+		return res;
+	}
+	return make_plan_item();
+}
+
+static id
+my_empty_array(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @[];
+}
+
+static id
+my_sub_ctx_for_plan(id self, SEL _cmd, id plan, id cached)
+{
+	(void)self;
+	(void)_cmd;
+	(void)plan;
+	(void)cached;
+	make_subscription();
+	return the_context;
+}
+
+static id
+my_get_data_status(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	return make_data_status();
+}
+
+static void
+my_cpm_plan_items_async(id self, SEL _cmd, BOOL update, id completion)
+{
+	static int hits;
+	(void)self;
+	(void)_cmd;
+	(void)update;
+	id item = make_plan_item();
+	NSArray *arr = item != nil ? @[ item ] : @[];
+	if (hits++ < 3) {
+		cell_log("Settings: -[CTCellularPlanManager planItemsShouldUpdate:completion:] -> %lu item(s)", (unsigned long)arr.count);
+	}
+	if (completion != nil) {
+		void (^blk)(id, id) = completion;
+		blk(arr, nil);
+	}
+}
+
+static id
+my_cpm_plan_items_sync(id self, SEL _cmd, id *err_out)
+{
+	(void)self;
+	(void)_cmd;
+	if (err_out != NULL) *err_out = nil;
+	id item = make_plan_item();
+	return item != nil ? @[ item ] : @[];
+}
+
+static void
+my_cpm_dangling_async(id self, SEL _cmd, BOOL update, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)update;
+	if (completion != nil) {
+		void (^blk)(id, id) = completion;
+		blk(@[], nil);
+	}
 }
 
 static long
@@ -1472,7 +1803,7 @@ hook_cellular_classes(void)
 }
 
 static BOOL pane_hooked, sim_cache_hooked, detail_hooked, data_cache_hooked, ct_data_cache_hooked, plan_cache_probed,
-    spec_cls_hooked, list_cls_hooked, netrb_hooked, ctrl_hooked, spec_hooked, list_hooked;
+    cpm_hooked, spec_cls_hooked, list_cls_hooked, netrb_hooked, ctrl_hooked, spec_hooked, list_hooked;
 
 static void
 cell_hook_panes(void)
@@ -1483,14 +1814,22 @@ cell_hook_panes(void)
 		pane_hooked = YES;
 		probe_cell_methods("PSSimStatusCache");
 		cell_hook(cls, "simStatus:", "@24@0:8@16", (IMP)my_sim_status, (IMP *)&orig_sim_status);
+		cell_hook(cls, "simStatusDict", "@16@0:8", (IMP)my_sim_status_dict, NULL);
+		cell_hook(cls, "subscriptionInfo", "@16@0:8", (IMP)my_sub_info, NULL);
 		cell_hook(cls, "isSIMMissing", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isAnySimPresent", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "isDualSimCapable", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "isSlotActiveDataSlot:", "B24@0:8q16", (IMP)my_slot_active, NULL);
 		cell_hook(cls, "simHardwareInfo:", "q24@0:8@16", (IMP)my_sim_hw_info, NULL);
 		cell_hook(cls, "subscriptionsInUse", "@16@0:8", (IMP)my_subs_in_use, (IMP *)&orig_subs_in_use);
 		cell_hook(cls, "subscriptionContexts", "@16@0:8", (IMP)my_sub_contexts, (IMP *)&orig_sub_contexts);
 		cell_hook(cls, "activeDataSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, (IMP *)&orig_active_data_ctx);
 		cell_hook(cls, "currentDataSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
 		cell_hook(cls, "userDefaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
+		cell_hook(cls, "defaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
+		cell_hook(cls, "fetchSubscriptionContextsHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
+		cell_hook(cls, "fetchSimStatusHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
+		cell_hook(cls, "fetchSimHardwareInfoHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
 	}
 	if (!detail_hooked && (cls = objc_getClass("PSCellularDataSettingsDetail")) != Nil) {
 		detail_hooked = YES;
@@ -1510,14 +1849,33 @@ cell_hook_panes(void)
 		cell_hook(cls, "cellularDataSettingInitialized", "B16@0:8", (IMP)ret_yes, NULL);
 		cell_hook(cls, "setCellularDataEnabled:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
 		cell_hook(cls, "isAirplaneModeEnabled", "B16@0:8", (IMP)my_airplane_enabled, NULL);
+		cell_hook(cls, "getDataStatus:", "@24@0:8@16", (IMP)my_get_data_status, NULL);
+		cell_hook(cls, "fetchCellularDataEnabled", "v16@0:8", (IMP)noop0, NULL);
+		cell_hook(cls, "fetchDataStatus", "v16@0:8", (IMP)noop0, NULL);
 	}
 	if (!plan_cache_probed && (cls = objc_getClass("PSUICellularPlanManagerCache")) != Nil) {
 		plan_cache_probed = YES;
 		probe_cell_methods("PSUICellularPlanManagerCache");
+		probe_cell_methods("CTCellularPlanItem");
 		cell_hook(cls, "hasSubscriptions", "B16@0:8", (IMP)ret_yes, NULL);
 		cell_hook(cls, "isCellularDisabled", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isAnyPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isSelectedPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "shouldShowAddPlan", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "shouldShowPlanSelector", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "planItems", "@16@0:8", (IMP)my_plan_items, (IMP *)&orig_plan_items);
+		cell_hook(cls, "selectedPlanItem", "@16@0:8", (IMP)my_selected_plan, (IMP *)&orig_selected_plan);
+		cell_hook(cls, "embeddedPlanItems", "@16@0:8", (IMP)my_empty_array, NULL);
+		cell_hook(cls, "danglingPlanItems", "@16@0:8", (IMP)my_empty_array, NULL);
+		cell_hook(cls, "subscriptionContextForPlanItem:cachedSubscriptionContexts:", "@32@0:8@16@24",
+		    (IMP)my_sub_ctx_for_plan, NULL);
+		cell_hook(cls, "_fetchPlanItemsIfNeeded", "v16@0:8", (IMP)noop0, NULL);
+	}
+	if (!cpm_hooked && (cls = objc_getClass("CTCellularPlanManager")) != Nil) {
+		cpm_hooked = YES;
+		cell_hook(cls, "planItemsShouldUpdate:completion:", "v28@0:8B16@?20", (IMP)my_cpm_plan_items_async, NULL);
+		cell_hook(cls, "planItemsWithError:", "@24@0:8^@16", (IMP)my_cpm_plan_items_sync, NULL);
+		cell_hook(cls, "danglingPlanItemsShouldUpdate:completion:", "v28@0:8B16@?20", (IMP)my_cpm_dangling_async, NULL);
 	}
 	if (!spec_cls_hooked && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
 		spec_cls_hooked = YES;
