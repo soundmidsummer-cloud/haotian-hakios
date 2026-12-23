@@ -593,8 +593,18 @@ s += ('\nvoid nw_wifi_restarted(void);\n'
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-station.patch"
 patch -d gen -p1 -F 0 < "$ROOT/tools/ath12k-scan.patch"
 
-# Peach v2 PA & WMI stability hooks (applied after -F 0 patches so context stays exact)
+# Peach v2 PA, fast 5 GHz active-first scan order & WMI stability hooks (applied after -F 0 patches so context stays exact)
 edit src/nw_sta.c "$PY_HEAD
+sub('  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
+    '    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n',
+    '  /* Scan active non-DFS channels first (2.4 GHz 1-13 + 5 GHz UNII-1 36-48 & UNII-3 149-165) before DFS/passive channels. */\n'
+    '  for (int pass = 0; pass < 2; pass++) {\n'
+    '    for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
+    '      for (int i = 0; i < sb->n_channels; i++) { struct ieee80211_channel *ch = &sb->channels[i];\n'
+    '        if (ch->flags & IEEE80211_CHAN_DISABLED) continue;\n'
+    '        int f = ch->center_freq;\n'
+    '        int pri = (f >= 2412 && f <= 2472) || (f >= 5180 && f <= 5240) || (f >= 5745 && f <= 5825);\n'
+    '        if ((pass == 0) == (pri != 0)) rq->req.channels[k++] = ch; } } }\n')
 sub('  if (vht && vht[1] >= 5 && primary >= 4900) {',
     '  if (!({ extern int haotian_wifi_max_bw40(void); haotian_wifi_max_bw40(); }) && vht && vht[1] >= 5 && primary >= 4900) {')
 sub('g_vif->bss_conf.txpower = ch->max_power;',
