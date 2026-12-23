@@ -364,13 +364,15 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+      - name: Cache prebuilt LLVM 19.1.7 and host gawk (macOS X64)
         uses: actions/cache@v4
         with:
-          path: ~/llvm-19.1.7
-          key: llvm-19.1.7-macos-x64-v1
+          path: |
+            ~/llvm-19.1.7
+            ~/gawk-5.3.1
+          key: llvm-19.1.7-gawk-5.3.1-macos-x64-v2
 
-      - name: Host tools (prebuilt LLVM/LLD 19.1.7, autotools, Python 3.12)
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, autotools, gawk, Python 3.12)
         run: |
           set -euo pipefail
           LLVM_DIR="$HOME/llvm-19.1.7"
@@ -378,6 +380,26 @@ jobs:
             mkdir -p "$LLVM_DIR"
             curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
               | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          GAWK_DIR="$HOME/gawk-5.3.1"
+          if ! command -v gawk >/dev/null 2>&1 && [ ! -x "$GAWK_DIR/bin/gawk" ]; then
+            TMP_GAWK=$(mktemp -d)
+            for u in \
+              "https://mirror.fcix.net/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://mirrors.kernel.org/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://mirrors.ocf.berkeley.edu/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://ftpmirror.gnu.org/gnu/gawk/gawk-5.3.1.tar.xz"; do
+              if curl -fsSL --retry 2 --connect-timeout 15 "$u" -o "$TMP_GAWK/gawk.tar.xz"; then
+                break
+              fi
+            done
+            tar -xJf "$TMP_GAWK/gawk.tar.xz" -C "$TMP_GAWK"
+            (cd "$TMP_GAWK/gawk-5.3.1" && ./configure --prefix="$GAWK_DIR" --without-readline --disable-mpfr --disable-nls >/dev/null && make -j"$(sysctl -n hw.logicalcpu)" >/dev/null && make install >/dev/null)
+            rm -rf "$TMP_GAWK"
+          fi
+          if [ -x "$GAWK_DIR/bin/gawk" ]; then
+            echo "$GAWK_DIR/bin" >> "$GITHUB_PATH"
+            export PATH="$GAWK_DIR/bin:$PATH"
           fi
           echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
           export PATH="$LLVM_DIR/bin:$PATH"
