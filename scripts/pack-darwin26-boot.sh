@@ -703,6 +703,67 @@ else
 </dict>
 </plist>
 CELLJOB
+	if [ -f "$D26_DIR/pandora_sink" ]; then
+		cp "$D26_DIR/pandora_sink" "$TREE/bin/pandora_sink"; chmod 755 "$TREE/bin/pandora_sink"
+		cat > "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'XPCSINK'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>ImmediateRejectServices</key>
+	<array>
+		<string>com.apple.passd.assertions</string>
+		<string>com.apple.passd.in-app-payment</string>
+		<string>com.apple.passd.library</string>
+		<string>com.apple.passd.payment</string>
+	</array>
+	<key>Label</key>
+	<string>com.hakios.xpc-sink</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.StatusKit.local</key>
+		<true/>
+		<key>com.apple.StatusKit.presence</key>
+		<true/>
+		<key>com.apple.StatusKit.publish</key>
+		<true/>
+		<key>com.apple.StatusKit.subscribe</key>
+		<true/>
+		<key>com.apple.aonsensed.ipc</key>
+		<true/>
+		<key>com.apple.aonsensed.xpc</key>
+		<true/>
+		<key>com.apple.passd.assertions</key>
+		<true/>
+		<key>com.apple.passd.in-app-payment</key>
+		<true/>
+		<key>com.apple.passd.library</key>
+		<true/>
+		<key>com.apple.passd.payment</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/pandora_sink</string>
+		<string>/hakios/etc/launchd/com.hakios.xpc-sink.plist</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>
+XPCSINK
+		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit/aonsensed/passd)"
+	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
 		cp "$D26_DIR/mkxpc" "$TREE/bin/mkxpc"; chmod 755 "$TREE/bin/mkxpc"
@@ -811,6 +872,8 @@ with open(os.path.join(prefs, 'com.apple.assistant.support.plist'), 'wb') as f:
 	plistlib.dump({'Offline Dictation Status': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.VideoProcessing.plist'), 'wb') as f:
 	plistlib.dump({'threading': 'auto', 'max-threads': '7'}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(tree, 'var/preferences/com.apple.libEDR.plist'), 'wb') as f:
+	plistlib.dump({'MinEDRScalingFactorLimit': 1.0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist'), 'wb') as f:
 	plistlib.dump({'core_data': {'Enabled': int(version.split('.')[0]) >= 27}}, f)
 with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
@@ -1047,6 +1110,7 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist\t/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
+    "f\t644\t0\t0\t/private/var/preferences/com.apple.libEDR.plist\t/var/preferences/com.apple.libEDR.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
 ])
 if varcache is not None and varcache.is_file():
@@ -1132,6 +1196,10 @@ if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	case " $EXTRA_ARGS " in
 		*" adreno8="*) ;;
 		*) CMDLINE="$CMDLINE adreno8=14" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" adreno8_ifpc="*) ;;
+		*) CMDLINE="$CMDLINE adreno8_ifpc=1" ;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" adreno8_preempt="*) ;;
@@ -1233,6 +1301,14 @@ if [ "$METAL_MODE" -ne 0 ]; then
 		*) CMDLINE="$CMDLINE th_boot_grace=0" ;;
 	esac
 fi
+case " $EXTRA_ARGS " in
+	*" psci_idle="*) ;;
+	*) CMDLINE="$CMDLINE psci_idle=1" ;;
+esac
+case " $EXTRA_ARGS " in
+	*" psci_cl5="*) ;;
+	*) CMDLINE="$CMDLINE psci_cl5=1" ;;
+esac
 if [ "$ENABLE_HAPTICS" -eq 1 ]; then
 	case " $EXTRA_ARGS " in
 		*" cs35l43="*) ;;
@@ -1243,6 +1319,10 @@ if [ "$ENABLE_SPEAKER" -eq 1 ] && [ "$METAL_MODE" -eq 2 ]; then
 	case " $EXTRA_ARGS " in
 		*" adsp_sm8750="*) ;;
 		*) CMDLINE="$CMDLINE adsp_sm8750=1" ;;
+	esac
+	case " $EXTRA_ARGS " in
+		*" sensors="*) ;;
+		*) CMDLINE="$CMDLINE sensors=1" ;;
 	esac
 	case " $EXTRA_ARGS " in
 		*" audio_sm8750="*) ;;

@@ -67,27 +67,45 @@ static const struct qmi_elem_info nw_qdss_cfg_resp_ei[] = {
 
 static int nw_qmi_qdss_cfg_send(struct ath12k_base *ab)
 {
-	const struct firmware *fw;
+	extern int haotian_wifi_qdss(void);
+	static const char qdss_etb_lp[] =
+		"seq_start;\nseq_type:mem_req;\nsink:etb_lp,0x1,0x1000;\nsw_pwr_mask:0x35;\nseq_end;\n";
+	int mode = haotian_wifi_qdss();
+	const struct firmware *fw = NULL;
 	struct nw_qdss_cfg_req *req;
 	struct nw_qdss_cfg_resp resp;
 	struct qmi_txn txn;
 	const u8 *at;
-	size_t left;
+	size_t total, left;
 	u32 piece = 0;
 	int ret = 0;
 
-	fw = ath12k_core_firmware_request(ab, "qdss_trace_config.cfg");
-	if (IS_ERR(fw)) {
-		ath12k_warn(ab, "qmi qdss: no trace configuration: %ld\n", PTR_ERR(fw));
-		return PTR_ERR(fw);
+	if (mode == 2) {
+		ath12k_info(ab, "qmi qdss: skipped by wifi_qdss=2\n");
+		return 0;
 	}
+	if (mode == 1) {
+		fw = ath12k_core_firmware_request(ab, "qdss_trace_config.cfg");
+		if (IS_ERR(fw)) {
+			ath12k_warn(ab, "qmi qdss: no trace configuration: %ld (falling back to etb_lp)\n", PTR_ERR(fw));
+			fw = NULL;
+		}
+	}
+	if (fw) {
+		at = fw->data;
+		total = fw->size;
+	} else {
+		/* Built-in amss20.bin safe QDSS config: sink:etb_lp keeps WCSS_DBG (0xe1001000) powered on BW switch */
+		at = (const u8 *)qdss_etb_lp;
+		total = sizeof(qdss_etb_lp);
+	}
+	left = total;
 	req = kzalloc(sizeof(*req), GFP_KERNEL);
 	if (!req) {
-		release_firmware(fw);
+		if (fw)
+			release_firmware(fw);
 		return -ENOMEM;
 	}
-	at = fw->data;
-	left = fw->size;
 	while (left) {
 		memset(req, 0, sizeof(*req));
 		memset(&resp, 0, sizeof(resp));
@@ -126,9 +144,11 @@ static int nw_qmi_qdss_cfg_send(struct ath12k_base *ab)
 		piece++;
 	}
 	if (!ret)
-		ath12k_info(ab, "qmi qdss: trace configuration sent, %zu bytes in %u pieces\n", fw->size, piece);
+		ath12k_info(ab, "qmi qdss: trace configuration sent (%s, %zu bytes in %u pieces)\n",
+			    fw ? "file" : "etb_lp", total, piece);
 	kfree(req);
-	release_firmware(fw);
+	if (fw)
+		release_firmware(fw);
 	return ret;
 }
 '''

@@ -1,0 +1,1014 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] adsp_sm8750 & fastrpc: wire ADSP GLINK IPCRTR/SSC (auto-brightness), FastRPC, and PMIC_RTR battmgr
+
+Verified strictly against Xiaomi 15 Pro (haotian) android.dts and live
+dumpsys sensorservice (TCS3720ALSPRX ALS/Prox + lsm6dsv IMU behind ADSP
+SSC; ZERO OnePlus I2C sensor GPIOs — haotian GPIO16 stays WLAN_EN):
+- drivers/board/adsp_sm8750.c:
+  * Open SM8750 ADSP GLINK "IPCRTR" (intents 0x800x5, 0x2000x3, 0x4400x2,
+    haotian DTS L13756-13759) + self-contained QRTR layer feeding existing
+    board/ssc.c (QMI 400 SNS_CLIENT) -> hakios_als_report() in backlight.c.
+  * Open "fastrpcglink-apps-dsp" (haotian DTS L13774) -> board/fastrpc.c.
+  * Open "PMIC_RTR_ADSP_APPS" (haotian DTS L13763) -> battmgr ->
+    hakios_battery_report() -> BoardBattery.cpp.
+  * Preserves adsp_apps GPR speaker path untouched; all RX callbacks
+    dispatch lock-free outside a8750_rx_mtx.
+- drivers/board/adsp.c:
+  * Add hakios_adsp_register_alt() delegation so workbench/adsp_driver_test.c
+    stays dependency-free while fastrpc.c / QRTR users work on SM8750.
+- drivers/board/fastrpc.c:
+  * Select SM8750 sensorspd SMMU stream 0x1005 (5ull << 32, haotian DTS
+    compute-cb@3 pd-type=2 iommus=<0x7c 0x1005 0x80>) on board "haotian".
+
+---
+diff --git a/drivers/board/adsp.c b/drivers/board/adsp.c
+index 26f43a2..404dce4 100644
+--- a/drivers/board/adsp.c
++++ b/drivers/board/adsp.c
+@@ -2445,27 +2445,50 @@ qrtr_close(struct hakios_qrtr_port *port)
+ 
+ static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+ 
++/* Optional alternate ADSP transport (e.g. SM8750 adsp_sm8750.c) for shared SSC/FastRPC clients. */
++static const struct hakios_qrtr_ops *(*adsp_alt_qrtr)(void);
++static bool (*adsp_alt_fastrpc_open)(void);
++static int (*adsp_alt_fastrpc_send)(const void *message, uint32_t length);
++
++void
++hakios_adsp_register_alt(const struct hakios_qrtr_ops *(*qrtr_fn)(void),
++    bool (*fastrpc_open_fn)(void), int (*fastrpc_send_fn)(const void *message, uint32_t length))
++{
++	adsp_alt_qrtr = qrtr_fn;
++	adsp_alt_fastrpc_open = fastrpc_open_fn;
++	adsp_alt_fastrpc_send = fastrpc_send_fn;
++}
++
+ /* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
+ const struct hakios_qrtr_ops *
+ hakios_adsp_qrtr(void)
+ {
+-	return glink.channel[CHANNEL_QRTR].open ? &qrtr_ops : NULL;
++	if (glink.channel[CHANNEL_QRTR].open) {
++		return &qrtr_ops;
++	}
++	return adsp_alt_qrtr != NULL ? adsp_alt_qrtr() : NULL;
+ }
+ 
+ /* FastRPC's channel, for board/fastrpc.c: whether it is open both ways, and one message on it (may sleep). */
+ bool
+ hakios_adsp_fastrpc_open(void)
+ {
+-	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
++	if (glink.up && glink.channel[CHANNEL_FASTRPC].open) {
++		return true;
++	}
++	return adsp_alt_fastrpc_open != NULL ? adsp_alt_fastrpc_open() : false;
+ }
+ 
+ int
+ hakios_adsp_fastrpc_send(const void *message, uint32_t length)
+ {
+-	if (!hakios_adsp_fastrpc_open()) {
+-		return ENXIO;
++	if (glink.up && glink.channel[CHANNEL_FASTRPC].open) {
++		return glink_send(&glink.channel[CHANNEL_FASTRPC], message, length);
++	}
++	if (adsp_alt_fastrpc_send != NULL) {
++		return adsp_alt_fastrpc_send(message, length);
+ 	}
+-	return glink_send(&glink.channel[CHANNEL_FASTRPC], message, length);
++	return ENXIO;
+ }
+ 
+ /* ---- APR: the audio services' protocol, on the channel apr_audio_svc ------------------------------------- */
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 9eb1dd0..73e88ea 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -24,6 +24,9 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/board/qrtr.h>
++#include <sys/errno.h>
+ #include <sys/systm.h>
+ #include <vm/memory_types.h>
+ #include <vm/vm_kern.h>
+@@ -34,9 +37,18 @@
+ #include "kernel.h"
+ #include "log.h"
+ #include "mmio.h"
++#include "qrtr_frame.h"
+ #include "time.h"
+ #include "rpmh.h"
+ 
++extern void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
++extern void hakios_ssc_dsp_down(void);
++extern void hakios_fastrpc_dsp_up(void);
++extern void hakios_fastrpc_dsp_down(void);
++extern void hakios_fastrpc_input(const uint8_t *data, uint32_t length);
++extern void hakios_adsp_register_alt(const struct hakios_qrtr_ops *(*qrtr_fn)(void),
++    bool (*fastrpc_open_fn)(void), int (*fastrpc_send_fn)(const void *message, uint32_t length));
++
+ extern bool adreno8_gpu_ready(void);
+ extern bool hakios_ufs_sm8750_ready(void);
+ extern bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
+@@ -133,6 +145,16 @@ bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
+ #define GLINK_DONE_REUSE          14u
+ #define GLINK_MAX_INTENTS         32u
+ #define GLINK_REASM_MAX           2048u
++#define A8750_IPCRTR_LCID         4u
++#define A8750_FRPC_LCID           5u
++#define A8750_PMIC_LCID           6u
++#define A8750_IPCRTR_REASM_MAX    0x4400u /* haotian android.dts qcom,adsp_qrtr largest intent */
++#define A8750_QRTR_MAX            8192u
++#define A8750_QRTR_FIRST_PORT     0x4000u
++#define A8750_BATTMGR_OWNER       32778u
++#define A8750_BATTMGR_REQ         1u
++#define A8750_BATTMGR_BATT_GET    0x30u
++#define A8750_BATTMGR_USB_GET     0x32u
+ 
+ #define APM_CMD_GET_SPF_STATE     0x01001021u
+ #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
+@@ -200,6 +222,53 @@ static bool adsp_started_by_us;
+ 
+ static uint16_t gpr_our_cid, gpr_their_cid;
+ static struct glink_intent_slot gpr_intents[GLINK_MAX_INTENTS];
++
++/* Additional SM8750 GLINK channels verified in haotian android.dts (L13755-13776):
++ *   ch 0: IPCRTR (QRTR -> board/ssc.c -> TCS3720ALSPRX ALS auto-brightness & lsm6dsv IMU)
++ *   ch 1: fastrpcglink-apps-dsp (FastRPC -> board/fastrpc.c sensorspd registry)
++ *   ch 2: PMIC_RTR_ADSP_APPS (PMIC GLINK battmgr -> board/battery.c -> BoardBattery.cpp)
++ */
++enum { A8750_CH_IPCRTR = 0, A8750_CH_FRPC = 1, A8750_CH_PMIC = 2, A8750_CH_COUNT = 3 };
++struct a8750_glink_ch {
++	const char *name;
++	uint16_t our_cid, their_cid;
++	bool our_ack, open, intents_queued;
++	uint32_t openings;
++	struct glink_intent_slot intents[GLINK_MAX_INTENTS];
++	uint8_t *reasm_buf;
++	uint32_t reasm_cap, reasm_total, reasm_got;
++	bool reasm_on, reasm_over;
++};
++static struct a8750_glink_ch a8750_ch[A8750_CH_COUNT] = {
++	[A8750_CH_IPCRTR] = { .name = "IPCRTR", .reasm_cap = A8750_IPCRTR_REASM_MAX },
++	[A8750_CH_FRPC]   = { .name = "fastrpcglink-apps-dsp", .reasm_cap = 2048u },
++	[A8750_CH_PMIC]   = { .name = "PMIC_RTR_ADSP_APPS", .reasm_cap = 2048u },
++};
++
++/* Minimal QRTR layer for board/ssc.c on SM8750 ADSP IPCRTR */
++struct hakios_qrtr_port {
++	uint32_t number;
++	hakios_qrtr_receive_t receive;
++	hakios_qrtr_server_t server;
++	void *context;
++	struct { uint32_t service, instance; bool asked, fresh; } lookups[4];
++};
++static LCK_MTX_DECLARE(a8750_qrtr_mtx, &a8750_grp);
++static struct hakios_qrtr_port a8750_qrtr_ports[8];
++static struct { bool there; uint32_t service, instance, node, port; } a8750_qrtr_servers[64];
++static uint32_t a8750_qrtr_peer, a8750_qrtr_hello_ack, a8750_qrtr_next_port = A8750_QRTR_FIRST_PORT;
++static bool a8750_ssc_started, a8750_frpc_started, a8750_battmgr_started;
++
++/* Minimal PMIC GLINK battmgr state on PMIC_RTR_ADSP_APPS */
++struct a8750_battmgr_msg {
++	uint32_t owner, type, opcode;
++	uint32_t words[3];
++};
++static struct {
++	volatile uint32_t answers;
++	uint32_t opcode, prop, val, res, len;
++	bool runs;
++} a8750_bm;
+ static uint32_t g_our_r, g_our_w, g_their_r, g_their_w;
+ static uint32_t g_our_q, g_their_q, g_our_qsz, g_their_qsz, g_tx_pos;
+ static uint32_t smp2p_our_val;
+@@ -951,42 +1020,457 @@ glink_queue_our_intents(uint16_t cid)
+ }
+ 
+ static void
+-glink_add_their_intent(uint32_t id, uint32_t sz)
++glink_add_intent_pool(struct glink_intent_slot *pool, uint32_t id, uint32_t sz)
+ {
+ 	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
+-		if (gpr_intents[i].valid && gpr_intents[i].id == id) {
+-			gpr_intents[i].size = sz;
+-			gpr_intents[i].free = true;
++		if (pool[i].valid && pool[i].id == id) {
++			pool[i].size = sz;
++			pool[i].free = true;
+ 			return;
+ 		}
+ 	}
+ 	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
+-		if (!gpr_intents[i].valid) {
+-			gpr_intents[i].id = id;
+-			gpr_intents[i].size = sz;
+-			gpr_intents[i].valid = true;
+-			gpr_intents[i].free = true;
++		if (!pool[i].valid) {
++			pool[i].id = id;
++			pool[i].size = sz;
++			pool[i].valid = true;
++			pool[i].free = true;
+ 			return;
+ 		}
+ 	}
+ }
+ 
+ static void
+-glink_done_their_intent(uint32_t id, bool reuse)
++glink_done_intent_pool(struct glink_intent_slot *pool, uint32_t id, bool reuse)
+ {
+ 	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
+-		if (gpr_intents[i].valid && gpr_intents[i].id == id) {
++		if (pool[i].valid && pool[i].id == id) {
+ 			if (reuse) {
+-				gpr_intents[i].free = true;
++				pool[i].free = true;
+ 			} else {
+-				gpr_intents[i].valid = false;
+-				gpr_intents[i].free = false;
++				pool[i].valid = false;
++				pool[i].free = false;
+ 			}
+ 			return;
+ 		}
+ 	}
+ }
+ 
++static void
++glink_add_their_intent(uint32_t id, uint32_t sz)
++{
++	glink_add_intent_pool(gpr_intents, id, sz);
++}
++
++static void
++glink_done_their_intent(uint32_t id, bool reuse)
++{
++	glink_done_intent_pool(gpr_intents, id, reuse);
++}
++
++static void
++a8750_ch_queue_intents(unsigned idx)
++{
++	struct a8750_glink_ch *c = &a8750_ch[idx];
++	if (c->our_cid == 0) return;
++	if (idx == A8750_CH_IPCRTR) {
++		static const uint32_t sizes[10] = {
++			0x800u, 0x800u, 0x800u, 0x800u, 0x800u,
++			0x2000u, 0x2000u, 0x2000u, 0x4400u, 0x4400u,
++		};
++		for (uint32_t i = 0; i < 10u; i++) {
++			uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)c->our_cid << 16), 1u, sizes[i], i + 1u };
++			(void)glink_q_write(pkt, sizeof(pkt));
++		}
++	} else if (idx == A8750_CH_FRPC) {
++		for (uint32_t i = 0; i < 16u; i++) {
++			uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)c->our_cid << 16), 1u, 0x200u, i + 1u };
++			(void)glink_q_write(pkt, sizeof(pkt));
++		}
++	} else if (idx == A8750_CH_PMIC) {
++		static const uint32_t sizes[8] = { 0x200u, 0x200u, 0x200u, 0x200u, 0x200u, 0x200u, 0x1000u, 0x1000u };
++		for (uint32_t i = 0; i < 8u; i++) {
++			uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)c->our_cid << 16), 1u, sizes[i], i + 1u };
++			(void)glink_q_write(pkt, sizeof(pkt));
++		}
++	}
++	c->intents_queued = true;
++}
++
++static bool
++a8750_ch_take_intent(unsigned idx, uint32_t need, uint32_t *id_out)
++{
++	struct a8750_glink_ch *c = &a8750_ch[idx];
++	lck_mtx_lock(&a8750_rx_mtx);
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (c->intents[i].valid && c->intents[i].free && c->intents[i].size >= need) {
++			c->intents[i].free = false;
++			*id_out = c->intents[i].id;
++			lck_mtx_unlock(&a8750_rx_mtx);
++			return true;
++		}
++	}
++	lck_mtx_unlock(&a8750_rx_mtx);
++	return false;
++}
++
++static int
++a8750_ch_send(unsigned idx, const void *data, uint32_t len)
++{
++	struct a8750_glink_ch *c = &a8750_ch[idx];
++	uint32_t iid = 0;
++	if (!adsp_hw_up || g_our_q == 0 || !c->open || c->our_cid == 0 || data == NULL || len == 0) {
++		return ENOTCONN;
++	}
++	if (16u + len >= g_our_qsz - 16u) {
++		return EMSGSIZE;
++	}
++	bool got = false;
++	for (unsigned t = 0; t < 25u && !got; t++) {
++		got = a8750_ch_take_intent(idx, len, &iid);
++		if (!got) sleep_us(200);
++	}
++	if (!got) {
++		return EAGAIN;
++	}
++	uint8_t *tx = (uint8_t *)kalloc_data(16u + len, Z_WAITOK);
++	if (tx == NULL) {
++		lck_mtx_lock(&a8750_rx_mtx);
++		glink_done_intent_pool(c->intents, iid, true);
++		lck_mtx_unlock(&a8750_rx_mtx);
++		return ENOMEM;
++	}
++	uint32_t w0 = GLINK_TX_DATA | ((uint32_t)c->our_cid << 16), left = 0;
++	memcpy(tx + 0, &w0, 4);
++	memcpy(tx + 4, &iid, 4);
++	memcpy(tx + 8, &len, 4);
++	memcpy(tx + 12, &left, 4);
++	memcpy(tx + 16, data, len);
++	bool sent = glink_q_write(tx, 16u + len);
++	kfree_data(tx, 16u + len);
++	if (!sent) {
++		lck_mtx_lock(&a8750_rx_mtx);
++		glink_done_intent_pool(c->intents, iid, true);
++		lck_mtx_unlock(&a8750_rx_mtx);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++a8750_qrtr_out(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t len)
++{
++	if (len == 0 || len > A8750_QRTR_MAX) return EINVAL;
++	uint32_t padded = (len + 3u) & ~3u;
++	struct qrtr_header *pkt = (struct qrtr_header *)kalloc_data(sizeof(*pkt) + padded, Z_WAITOK | Z_ZERO);
++	if (pkt == NULL) return ENOMEM;
++	pkt->version = 1;
++	pkt->type = type;
++	pkt->from_node = QRTR_US;
++	pkt->from_port = from_port;
++	pkt->size = len;
++	pkt->to_node = to_node;
++	pkt->to_port = to_port;
++	memcpy(pkt + 1, data, len);
++	int err = a8750_ch_send(A8750_CH_IPCRTR, pkt, (uint32_t)sizeof(*pkt) + padded);
++	kfree_data(pkt, sizeof(*pkt) + padded);
++	return err;
++}
++
++static bool
++a8750_qrtr_matches(uint32_t service, uint32_t instance, unsigned i)
++{
++	return a8750_qrtr_servers[i].there && a8750_qrtr_servers[i].service == service &&
++	       (instance == 0 || a8750_qrtr_servers[i].instance == instance);
++}
++
++static void
++a8750_qrtr_tell(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, bool arrived)
++{
++	for (unsigned p = 0; p < 8u; p++) {
++		for (unsigned l = 0; l < 4u; l++) {
++			hakios_qrtr_server_t cb = NULL;
++			void *ctx = NULL;
++			lck_mtx_lock(&a8750_qrtr_mtx);
++			if (a8750_qrtr_ports[p].number != 0 && a8750_qrtr_ports[p].lookups[l].asked &&
++			    !a8750_qrtr_ports[p].lookups[l].fresh &&
++			    a8750_qrtr_ports[p].lookups[l].service == service &&
++			    (a8750_qrtr_ports[p].lookups[l].instance == 0 || a8750_qrtr_ports[p].lookups[l].instance == instance)) {
++				cb = a8750_qrtr_ports[p].server;
++				ctx = a8750_qrtr_ports[p].context;
++			}
++			lck_mtx_unlock(&a8750_qrtr_mtx);
++			if (cb != NULL) {
++				cb(ctx, arrived, service, instance & 0xffu, instance >> 8, node, port);
++			}
++		}
++	}
++}
++
++static void
++a8750_qrtr_fresh(void)
++{
++	for (unsigned p = 0; p < 8u; p++) {
++		for (unsigned l = 0; l < 4u; l++) {
++			hakios_qrtr_server_t cb = NULL;
++			uint32_t service = 0, instance = 0;
++			void *ctx = NULL;
++			lck_mtx_lock(&a8750_qrtr_mtx);
++			if (a8750_qrtr_ports[p].number == 0 || !a8750_qrtr_ports[p].lookups[l].fresh) {
++				lck_mtx_unlock(&a8750_qrtr_mtx);
++				continue;
++			}
++			a8750_qrtr_ports[p].lookups[l].fresh = false;
++			cb = a8750_qrtr_ports[p].server;
++			service = a8750_qrtr_ports[p].lookups[l].service;
++			instance = a8750_qrtr_ports[p].lookups[l].instance;
++			ctx = a8750_qrtr_ports[p].context;
++			lck_mtx_unlock(&a8750_qrtr_mtx);
++			for (unsigned i = 0; i < 64u && cb != NULL; i++) {
++				if (a8750_qrtr_matches(service, instance, i)) {
++					cb(ctx, true, a8750_qrtr_servers[i].service, a8750_qrtr_servers[i].instance & 0xffu,
++					    a8750_qrtr_servers[i].instance >> 8, a8750_qrtr_servers[i].node, a8750_qrtr_servers[i].port);
++				}
++			}
++		}
++	}
++}
++
++static void
++a8750_qrtr_input(const uint8_t *data, uint32_t len)
++{
++	struct qrtr_header h;
++	uint32_t at = 0;
++	if (qrtr_frame(data, len, &h, &at) != QRTR_FRAME_OK) return;
++	if (a8750_qrtr_peer == 0) a8750_qrtr_peer = h.from_node;
++	if (h.type == QRTR_RESUME_TX) return;
++	if (h.confirm) {
++		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { h.to_node, h.to_port } };
++		(void)a8750_qrtr_out(QRTR_RESUME_TX, h.to_port, h.from_node, h.from_port, &resume, sizeof(resume));
++	}
++	if (h.to_port == QRTR_CONTROL || h.type == QRTR_HELLO || h.type == QRTR_BYE ||
++	    h.type == QRTR_NEW_SERVER || h.type == QRTR_DEL_SERVER || h.type == QRTR_NEW_LOOKUP) {
++		struct qrtr_control c = { 0 };
++		memcpy(&c, data + at, h.size < sizeof(c) ? h.size : sizeof(c));
++		if (c.command == QRTR_HELLO) {
++			uint32_t opening = a8750_ch[A8750_CH_IPCRTR].openings;
++			if (opening != a8750_qrtr_hello_ack) {
++				struct qrtr_control hello = { .command = QRTR_HELLO };
++				a8750_qrtr_hello_ack = opening;
++				int err = a8750_qrtr_out(QRTR_HELLO, QRTR_CONTROL, h.from_node, QRTR_CONTROL, &hello, sizeof(hello));
++				say("IPCRTR QRTR HELLO from node %u (reply err=%d)\n", h.from_node, err);
++			}
++		} else if (c.command == QRTR_NEW_SERVER) {
++			int found = -1;
++			lck_mtx_lock(&a8750_qrtr_mtx);
++			for (unsigned i = 0; i < 64u; i++) {
++				if (a8750_qrtr_servers[i].there && a8750_qrtr_servers[i].node == c.words[2] &&
++				    a8750_qrtr_servers[i].port == c.words[3]) {
++					found = (int)i; break;
++				}
++				if (!a8750_qrtr_servers[i].there && found < 0) found = (int)i;
++			}
++			if (found >= 0) {
++				a8750_qrtr_servers[found].there = true;
++				a8750_qrtr_servers[found].service = c.words[0];
++				a8750_qrtr_servers[found].instance = c.words[1];
++				a8750_qrtr_servers[found].node = c.words[2];
++				a8750_qrtr_servers[found].port = c.words[3];
++			}
++			lck_mtx_unlock(&a8750_qrtr_mtx);
++			if (c.words[0] == 400u) {
++				say("IPCRTR QRTR: SNS_CLIENT (400) online at node %u port %u\n", c.words[2], c.words[3]);
++			}
++			a8750_qrtr_tell(c.words[0], c.words[1], c.words[2], c.words[3], true);
++		} else if (c.command == QRTR_DEL_SERVER || c.command == QRTR_BYE) {
++			for (unsigned i = 0; i < 64u; i++) {
++				bool gone;
++				uint32_t sv, inst, nd, pt;
++				lck_mtx_lock(&a8750_qrtr_mtx);
++				gone = a8750_qrtr_servers[i].there &&
++				    (c.command == QRTR_BYE ? a8750_qrtr_servers[i].node == h.from_node :
++				    (a8750_qrtr_servers[i].node == c.words[2] && a8750_qrtr_servers[i].port == c.words[3]));
++				sv = a8750_qrtr_servers[i].service; inst = a8750_qrtr_servers[i].instance;
++				nd = a8750_qrtr_servers[i].node; pt = a8750_qrtr_servers[i].port;
++				if (gone) a8750_qrtr_servers[i].there = false;
++				lck_mtx_unlock(&a8750_qrtr_mtx);
++				if (gone) a8750_qrtr_tell(sv, inst, nd, pt, false);
++			}
++		}
++		return;
++	}
++	hakios_qrtr_receive_t rx = NULL;
++	void *ctx = NULL;
++	lck_mtx_lock(&a8750_qrtr_mtx);
++	for (unsigned p = 0; p < 8u; p++) {
++		if (a8750_qrtr_ports[p].number == h.to_port && h.type == QRTR_DATA) {
++			rx = a8750_qrtr_ports[p].receive;
++			ctx = a8750_qrtr_ports[p].context;
++			break;
++		}
++	}
++	lck_mtx_unlock(&a8750_qrtr_mtx);
++	if (rx != NULL) rx(ctx, h.from_node, h.from_port, data + at, h.size);
++}
++
++static struct hakios_qrtr_port *
++a8750_qrtr_open(hakios_qrtr_receive_t rx, hakios_qrtr_server_t srv, void *ctx)
++{
++	struct hakios_qrtr_port *port = NULL;
++	lck_mtx_lock(&a8750_qrtr_mtx);
++	for (unsigned p = 0; p < 8u; p++) {
++		if (a8750_qrtr_ports[p].number == 0) {
++			port = &a8750_qrtr_ports[p];
++			bzero(port, sizeof(*port));
++			port->number = a8750_qrtr_next_port++;
++			port->receive = rx;
++			port->server = srv;
++			port->context = ctx;
++			break;
++		}
++	}
++	lck_mtx_unlock(&a8750_qrtr_mtx);
++	return port;
++}
++
++static int
++a8750_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t len)
++{
++	if (port == NULL || port->number == 0 || len > A8750_QRTR_MAX) return EINVAL;
++	return a8750_qrtr_out(QRTR_DATA, port->number, node, to, data, (uint32_t)len);
++}
++
++static int
++a8750_qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
++{
++	int err = ENOSPC;
++	lck_mtx_lock(&a8750_qrtr_mtx);
++	for (unsigned l = 0; l < 4u && err != 0 && port != NULL && port->number != 0; l++) {
++		if (!port->lookups[l].asked) {
++			port->lookups[l].service = service;
++			port->lookups[l].instance = instance != 0 ? (version & 0xffu) | (instance << 8) : 0;
++			port->lookups[l].asked = true;
++			port->lookups[l].fresh = true;
++			err = 0;
++		}
++	}
++	lck_mtx_unlock(&a8750_qrtr_mtx);
++	return err;
++}
++
++static void
++a8750_qrtr_close(struct hakios_qrtr_port *port)
++{
++	if (port == NULL || port->number == 0) return;
++	uint32_t num = port->number;
++	lck_mtx_lock(&a8750_qrtr_mtx);
++	port->number = 0;
++	lck_mtx_unlock(&a8750_qrtr_mtx);
++	if (a8750_qrtr_peer != 0 && a8750_ch[A8750_CH_IPCRTR].open) {
++		struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, num } };
++		(void)a8750_qrtr_out(QRTR_DEL_CLIENT, num, a8750_qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
++	}
++}
++
++static const struct hakios_qrtr_ops a8750_qrtr_ops = {
++	.open = a8750_qrtr_open, .send = a8750_qrtr_send, .lookup = a8750_qrtr_lookup, .close = a8750_qrtr_close,
++};
++
++static const struct hakios_qrtr_ops *a8750_alt_qrtr_get(void) { return a8750_ch[A8750_CH_IPCRTR].open ? &a8750_qrtr_ops : NULL; }
++static bool a8750_alt_frpc_open(void) { return adsp_hw_up && a8750_ch[A8750_CH_FRPC].open; }
++static int a8750_alt_frpc_send(const void *msg, uint32_t len) { return a8750_ch_send(A8750_CH_FRPC, msg, len); }
++
++static void
++a8750_battmgr_input(const uint8_t *data, uint32_t len)
++{
++	struct a8750_battmgr_msg m = { 0 };
++	if (len < 12u) return;
++	memcpy(&m, data, MIN(len, (uint32_t)sizeof(m)));
++	if (m.owner != A8750_BATTMGR_OWNER || m.type != A8750_BATTMGR_REQ) return;
++	a8750_bm.opcode = m.opcode;
++	a8750_bm.prop = m.words[0];
++	a8750_bm.val = m.words[1];
++	a8750_bm.res = m.words[2];
++	a8750_bm.len = len;
++	__atomic_add_fetch(&a8750_bm.answers, 1u, __ATOMIC_RELEASE);
++}
++
++static bool
++a8750_battmgr_get(uint32_t op, uint32_t prop, uint32_t *val)
++{
++	struct a8750_battmgr_msg q = { A8750_BATTMGR_OWNER, A8750_BATTMGR_REQ, op, { 0, prop, 0 } };
++	uint32_t before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++	if (a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q)) != 0) return false;
++	for (unsigned ms = 0; ms < 800u; ms += 2u) {
++		if (__atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE) != before) {
++			if (a8750_bm.opcode != op || a8750_bm.prop != prop || a8750_bm.len < sizeof(q)) {
++				before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++				continue;
++			}
++			if (a8750_bm.res != 0) return false;
++			*val = a8750_bm.val;
++			return true;
++		}
++		sleep_ms(2);
++	}
++	return false;
++}
++
++static void
++a8750_battmgr_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	a8750_bm.runs = true;
++	for (unsigned ms = 0; ms < 15000u && !adsp_leaving && !a8750_ch[A8750_CH_PMIC].open; ms += 50u) {
++		sleep_ms(50);
++	}
++	if (!a8750_ch[A8750_CH_PMIC].open) {
++		say("battmgr: PMIC_RTR_ADSP_APPS not opened; skipping ADSP battmgr\n");
++		a8750_bm.runs = false;
++		thread_terminate(current_thread());
++		return;
++	}
++	say("battmgr: PMIC_RTR_ADSP_APPS open; probing SM8750 battery telemetry\n");
++	for (unsigned round = 0; !adsp_leaving && adsp_hw_up && a8750_ch[A8750_CH_PMIC].open; round++) {
++		uint32_t cap = 0, st = 0, pres = 0, volt = 0, curr = 0, temp = 0, usb = 0;
++		/* Standard qcom_battmgr property IDs (SM8350-SM8750) */
++		bool ok = a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 5u, &cap) &&
++		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 0u, &st) &&
++		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 3u, &pres) &&
++		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 8u, &volt) &&
++		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 10u, &curr) &&
++		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 15u, &temp) &&
++		    a8750_battmgr_get(A8750_BATTMGR_USB_GET, 0u, &usb);
++		if (ok && cap <= 10000u) {
++			struct hakios_battery_state b = { .size = sizeof(b) };
++			b.percent_hundredths = (int32_t)cap;
++			b.voltage_uv = (int32_t)volt;
++			b.current_ua = (int32_t)curr;
++			b.temperature_hundredths = (int32_t)temp;
++			b.present = pres != 0;
++			b.external = usb != 0;
++			b.status = (int32_t)st;
++			b.design_uah = 6100000; /* haotian Xiaomi 15 Pro 6100 mAh pack */
++			hakios_battery_report(&b);
++			if (round < 2u || round % 12u == 0) {
++				int32_t t = (int32_t)temp;
++				int32_t tabs = t < 0 ? -t : t;
++				say("battmgr: SOC=%u.%02u%% V=%dmV I=%dmA T=%d.%02dC usb=%u st=%u\n",
++				    cap / 100u, cap % 100u, (int)(volt / 1000u), (int)((int32_t)curr / 1000),
++				    (int)(t / 100), (int)(tabs % 100), usb, st);
++			}
++		} else if (round == 0) {
++			say("battmgr: PMIC_RTR_ADSP_APPS standard query unsupported (ok=%u cap=%u); use battery_sm8750=1 BQ27Z561\n",
++			    ok ? 1u : 0u, cap);
++			break;
++		}
++		for (unsigned ms = 0; ms < 10000u && !adsp_leaving; ms += 100u) {
++			sleep_ms(100);
++		}
++	}
++	a8750_bm.runs = false;
++	thread_terminate(current_thread());
++}
++
+ static bool
+ glink_take_their_intent(uint32_t need, uint32_t *id_out)
+ {
+@@ -1036,9 +1520,38 @@ handle_gpr_rx(const uint8_t *data, uint32_t len)
+ 	}
+ }
+ 
++struct a8750_rx_pkt {
++	uint8_t ch;
++	uint8_t *buf;
++	uint32_t len;
++};
++
++static int
++a8750_ch_by_their(uint16_t rcid)
++{
++	if (rcid == 0) return -1;
++	for (unsigned i = 0; i < A8750_CH_COUNT; i++) {
++		if (a8750_ch[i].their_cid == rcid) return (int)i;
++	}
++	return -1;
++}
++
++static int
++a8750_ch_by_our(uint16_t lcid)
++{
++	if (lcid == 0) return -1;
++	for (unsigned i = 0; i < A8750_CH_COUNT; i++) {
++		if (a8750_ch[i].our_cid == lcid) return (int)i;
++	}
++	return -1;
++}
++
+ static void
+ glink_poll_rx(void)
+ {
++	struct a8750_rx_pkt pending[16];
++	unsigned npend = 0;
++
+ 	lck_mtx_lock(&a8750_rx_mtx);
+ 	if (g_their_q == 0) {
+ 		g_their_q = smem_item(ITEM_GLINK_THEIR_Q, &g_their_qsz);
+@@ -1055,7 +1568,7 @@ glink_poll_rx(void)
+ 		lck_mtx_unlock(&a8750_rx_mtx);
+ 		return;
+ 	}
+-	while (r != w && r < g_their_qsz && w < g_their_qsz) {
++	while (r != w && r < g_their_qsz && w < g_their_qsz && npend < 16u) {
+ 		uint32_t w0 = glink_rd32(g_their_q, g_their_qsz, r);
+ 		uint32_t w1 = glink_rd32(g_their_q, g_their_qsz, r + 4u);
+ 		uint16_t cmd = (uint16_t)(w0 & 0xffffu), param = (uint16_t)(w0 >> 16);
+@@ -1086,18 +1599,57 @@ glink_poll_rx(void)
+ 						glink_queue_our_intents(gpr_our_cid);
+ 					}
+ 					say("GLINK channel '%s' opened (rcid=%u lcid=%u)\n", name, gpr_their_cid, gpr_our_cid);
++				} else {
++					for (unsigned ci = 0; ci < A8750_CH_COUNT; ci++) {
++						if (strcmp(name, a8750_ch[ci].name) == 0) {
++							static const uint16_t lcids[A8750_CH_COUNT] = { A8750_IPCRTR_LCID, A8750_FRPC_LCID, A8750_PMIC_LCID };
++							a8750_ch[ci].their_cid = param;
++							if (a8750_ch[ci].our_cid == 0) {
++								a8750_ch[ci].our_cid = lcids[ci];
++								glink_send_open(a8750_ch[ci].our_cid, name);
++							}
++							if (a8750_ch[ci].our_ack && !a8750_ch[ci].open) {
++								a8750_ch[ci].open = true;
++								a8750_ch[ci].openings++;
++								a8750_ch_queue_intents(ci);
++							}
++							say("GLINK channel '%s' remote open (rcid=%u lcid=%u open=%u)\n",
++							    name, param, a8750_ch[ci].our_cid, a8750_ch[ci].open ? 1u : 0u);
++							break;
++						}
++					}
+ 				}
+ 			}
+ 		} else if (cmd == GLINK_OPEN_ACK) {
+ 			if (param == gpr_our_cid && gpr_their_cid != 0) {
+ 				glink_queue_our_intents(gpr_our_cid);
++			} else {
++				int ci = a8750_ch_by_our(param);
++				if (ci >= 0) {
++					a8750_ch[ci].our_ack = true;
++					if (a8750_ch[ci].their_cid != 0 && !a8750_ch[ci].open) {
++						a8750_ch[ci].open = true;
++						a8750_ch[ci].openings++;
++						a8750_ch_queue_intents((unsigned)ci);
++						say("GLINK channel '%s' ready (rcid=%u lcid=%u)\n",
++						    a8750_ch[ci].name, a8750_ch[ci].their_cid, a8750_ch[ci].our_cid);
++					}
++				}
+ 			}
+ 		} else if (cmd == GLINK_CLOSE) {
++			int ci = a8750_ch_by_their(param);
++			if (ci >= 0) {
++				a8750_ch[ci].their_cid = 0;
++				a8750_ch[ci].open = false;
++			}
+ 			glink_cmd2(GLINK_CLOSE_ACK, param, 0);
+ 		} else if (cmd == GLINK_RX_INTENT_REQ) {
+ 			glink_cmd2(GLINK_RX_INTENT_REQ_ACK, param, 1);
+ 			if (param == gpr_their_cid && gpr_our_cid != 0) {
+ 				glink_queue_our_intents(gpr_our_cid);
++			} else {
++				int ci = a8750_ch_by_their(param);
++				if (ci >= 0) a8750_ch_queue_intents((unsigned)ci);
+ 			}
+ 		} else if (cmd == GLINK_INTENT) {
+ 			uint32_t cnt = w1;
+@@ -1110,10 +1662,22 @@ glink_poll_rx(void)
+ 					uint32_t iid = glink_rd32(g_their_q, g_their_qsz, r + 12u + 8u * i);
+ 					glink_add_their_intent(iid, sz);
+ 				}
++			} else {
++				int ci = a8750_ch_by_their(param);
++				if (ci >= 0) {
++					for (uint32_t i = 0; i < cnt; i++) {
++						uint32_t sz = glink_rd32(g_their_q, g_their_qsz, r + 8u + 8u * i);
++						uint32_t iid = glink_rd32(g_their_q, g_their_qsz, r + 12u + 8u * i);
++						glink_add_intent_pool(a8750_ch[ci].intents, iid, sz);
++					}
++				}
+ 			}
+ 		} else if (cmd == GLINK_RX_DONE || cmd == GLINK_DONE_REUSE) {
+ 			if (param == gpr_their_cid && gpr_their_cid != 0) {
+ 				glink_done_their_intent(w1, cmd == GLINK_DONE_REUSE);
++			} else {
++				int ci = a8750_ch_by_their(param);
++				if (ci >= 0) glink_done_intent_pool(a8750_ch[ci].intents, w1, cmd == GLINK_DONE_REUSE);
+ 			}
+ 		} else if (cmd == GLINK_TX_DATA || cmd == GLINK_TX_DATA_CONT) {
+ 			uint32_t chunk = glink_rd32(g_their_q, g_their_qsz, r + 8u);
+@@ -1155,6 +1719,56 @@ glink_poll_rx(void)
+ 				if (left == 0 && gpr_our_cid != 0) {
+ 					glink_cmd2(GLINK_DONE_REUSE, gpr_our_cid, w1);
+ 				}
++			} else {
++				int ci = a8750_ch_by_their(param);
++				if (ci >= 0) {
++					struct a8750_glink_ch *c = &a8750_ch[ci];
++					if (c->reasm_buf == NULL) {
++						c->reasm_buf = (uint8_t *)kalloc_data(c->reasm_cap, Z_WAITOK);
++					}
++					if (c->reasm_buf != NULL) {
++						if (cmd == GLINK_TX_DATA) {
++							uint64_t total = (uint64_t)chunk + left;
++							if (total == 0 || total > c->reasm_cap) {
++								c->reasm_on = true; c->reasm_over = true; c->reasm_got = 0; c->reasm_total = 0;
++							} else {
++								c->reasm_on = true; c->reasm_over = false; c->reasm_total = (uint32_t)total;
++								for (uint32_t i = 0; i < chunk; i++) {
++									smem_peek(g_their_q + (((uint64_t)r + 16ULL + i) % g_their_qsz), &c->reasm_buf[i], 1);
++								}
++								c->reasm_got = chunk;
++							}
++						} else if (c->reasm_on) {
++							if (!c->reasm_over && (uint64_t)c->reasm_got + chunk <= c->reasm_total &&
++							    (uint64_t)c->reasm_got + chunk <= c->reasm_cap) {
++								for (uint32_t i = 0; i < chunk; i++) {
++									smem_peek(g_their_q + (((uint64_t)r + 16ULL + i) % g_their_qsz),
++									    &c->reasm_buf[c->reasm_got + i], 1);
++								}
++								c->reasm_got += chunk;
++							} else {
++								c->reasm_over = true;
++							}
++						}
++						if (left == 0) {
++							if (c->reasm_on && !c->reasm_over && c->reasm_got == c->reasm_total && c->reasm_total > 0) {
++								uint8_t *copy = (uint8_t *)kalloc_data(c->reasm_total, Z_WAITOK);
++								if (copy != NULL) {
++									memcpy(copy, c->reasm_buf, c->reasm_total);
++									pending[npend].ch = (uint8_t)ci;
++									pending[npend].buf = copy;
++									pending[npend].len = c->reasm_total;
++									npend++;
++								}
++							}
++							c->reasm_on = false;
++							c->reasm_over = false;
++						}
++					}
++					if (left == 0 && c->our_cid != 0) {
++						glink_cmd2(GLINK_DONE_REUSE, c->our_cid, w1);
++					}
++				}
+ 			}
+ 		} else {
+ 			bad = true;
+@@ -1169,6 +1783,17 @@ glink_poll_rx(void)
+ 		smem_peek(g_their_w, &w, 4);
+ 	}
+ 	lck_mtx_unlock(&a8750_rx_mtx);
++
++	for (unsigned i = 0; i < npend; i++) {
++		if (pending[i].ch == A8750_CH_IPCRTR) {
++			a8750_qrtr_input(pending[i].buf, pending[i].len);
++		} else if (pending[i].ch == A8750_CH_FRPC) {
++			hakios_fastrpc_input(pending[i].buf, pending[i].len);
++		} else if (pending[i].ch == A8750_CH_PMIC) {
++			a8750_battmgr_input(pending[i].buf, pending[i].len);
++		}
++		kfree_data(pending[i].buf, pending[i].len);
++	}
+ }
+ 
+ static bool
+@@ -1433,8 +2058,38 @@ adsp_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 		thread_terminate(current_thread());
+ 		return;
+ 	}
++	hakios_adsp_register_alt(a8750_alt_qrtr_get, a8750_alt_frpc_open, a8750_alt_frpc_send);
++	uint32_t want_sensors = 0, want_battmgr = 1;
++	(void)PE_parse_boot_argn("sensors", &want_sensors, sizeof(want_sensors));
++	(void)PE_parse_boot_argn("battmgr", &want_battmgr, sizeof(want_battmgr));
++	if (want_sensors != 0 && a8750_ch[A8750_CH_IPCRTR].our_cid == 0) {
++		a8750_ch[A8750_CH_IPCRTR].our_cid = A8750_IPCRTR_LCID;
++		glink_send_open(A8750_IPCRTR_LCID, "IPCRTR");
++	}
++	if (want_battmgr != 0 && a8750_ch[A8750_CH_PMIC].our_cid == 0) {
++		a8750_ch[A8750_CH_PMIC].our_cid = A8750_PMIC_LCID;
++		glink_send_open(A8750_PMIC_LCID, "PMIC_RTR_ADSP_APPS");
++	}
+ 	while (!adsp_leaving) {
+ 		glink_poll_rx();
++		a8750_qrtr_fresh();
++		if (want_sensors != 0 && a8750_ch[A8750_CH_IPCRTR].open && !a8750_ssc_started) {
++			a8750_ssc_started = true;
++			hakios_ssc_dsp_up(&a8750_qrtr_ops);
++			say("IPCRTR up -> started board/ssc.c (TCS3720ALSPRX ALS auto-brightness + IMU)\n");
++		}
++		if (want_sensors != 0 && a8750_ch[A8750_CH_FRPC].open && !a8750_frpc_started) {
++			a8750_frpc_started = true;
++			hakios_fastrpc_dsp_up();
++		}
++		if (want_battmgr != 0 && a8750_ch[A8750_CH_PMIC].open && !a8750_battmgr_started) {
++			a8750_battmgr_started = true;
++			thread_t bth;
++			if (kernel_thread_start(a8750_battmgr_thread, NULL, &bth) == KERN_SUCCESS) {
++				thread_set_thread_name(bth, "adsp8750-battmgr");
++				thread_deallocate(bth);
++			}
++		}
+ 		sleep_ms(adsp_audio_active ? 2u : (gpr_our_cid == 0 ? 5u : 20u));
+ 	}
+ 	thread_terminate(current_thread());
+@@ -1462,6 +2117,14 @@ void
+ hakios_adsp_sm8750_quiesce(void)
+ {
+ 	adsp_leaving = true;
++	if (a8750_ssc_started) {
++		hakios_ssc_dsp_down();
++		a8750_ssc_started = false;
++	}
++	if (a8750_frpc_started) {
++		hakios_fastrpc_dsp_down();
++		a8750_frpc_started = false;
++	}
+ 	if (!adsp_started_by_us) {
+ 		return;
+ 	}
+diff --git a/drivers/board/fastrpc.c b/drivers/board/fastrpc.c
+index 5757844..6df55c9 100644
+--- a/drivers/board/fastrpc.c
++++ b/drivers/board/fastrpc.c
+@@ -47,6 +47,8 @@
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
+ 
++#include "board.h"
++
+ extern kern_return_t thread_terminate(thread_t thread);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);
+@@ -152,12 +154,28 @@ put(struct block *b, uint32_t offset, uint32_t value)
+ #define SMMU_FSR_ALL            0xc00001fe
+ #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
+ 
+-#define FRPC_STREAM             0x1803
+-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
++#define FRPC_STREAM_DEFAULT     0x1803u
++#define FRPC_STREAM_SM8750      0x1005u         /* haotian android.dts compute-cb@3 (pd-type=2 sensorspd, iommus=<0x7c 0x1005 0x80>) */
+ #define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
+ #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
+ #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
+ 
++static uint32_t
++frpc_stream_id(void)
++{
++	const struct hakios_board *b = hakios_board();
++	if (b != NULL && b->name != NULL && strcmp(b->name, "haotian") == 0) {
++		return FRPC_STREAM_SM8750;
++	}
++	return FRPC_STREAM_DEFAULT;
++}
++
++static uint64_t
++frpc_stream_bits(void)
++{
++	return (uint64_t)(frpc_stream_id() & 0xfu) << 32;
++}
++
+ static struct {
+ 	bool found, on;
+ 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+@@ -183,6 +201,7 @@ space_find(void)
+ 		tell("fastrpc: the SMMU's layout is not a megabyte: its contexts are not looked for\n");
+ 		return false;
+ 	}
++	uint32_t want_stream = frpc_stream_id();
+ 	space.match = ~0u;
+ 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
+ 		uint32_t smr = get(&apps_smmu, SMMU_SMR(n)), s2cr = get(&apps_smmu, SMMU_S2CR(n));
+@@ -190,9 +209,9 @@ space_find(void)
+ 
+ 		if (smr >> 31) {
+ 			used[s2cr & 0xff] = true;
+-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
++			if (((stream ^ want_stream) & ~mask) == 0) {
+ 				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
+-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
++				    "somebody's, and is left alone\n", n, want_stream, stream, mask, s2cr);
+ 				return false;
+ 			}
+ 		} else if (space.match == ~0u) {
+@@ -266,18 +285,19 @@ space_on(void)
+ 		}
+ 		sleep_ms(1);
+ 	}
++	uint32_t want_stream = frpc_stream_id();
+ 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+ 	space.on = true;
+ 	put(&apps_smmu, s2cr, space.context);
+-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
+-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
++	put(&apps_smmu, smr, 1u << 31 | want_stream);
++	if (get(&apps_smmu, smr) != (1u << 31 | want_stream) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+ 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
+-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
++		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", want_stream,
+ 		    space.context);
+ 		return false;
+ 	}
+ 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
+-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
++	    want_stream, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+ 	return true;
+ }
+ 
+@@ -316,7 +336,7 @@ space_off(void)
+ static uint64_t
+ dsp_address(vm_offset_t at)
+ {
+-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
++	return frpc_stream_bits() | (FRPC_ADDRESSES + (at - pool));
+ }
+ 
+ static void

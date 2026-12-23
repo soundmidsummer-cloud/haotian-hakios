@@ -1,0 +1,61 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] wifi_sm8750: add haotian_wifi_qdss() (etb_lp default) and align L1.2 threshold to haotian DTS (0x40960000)
+
+Layered cleanly on top of kernel-0097-wifi-sm8750-dada-peach-v2:
+- Export haotian_wifi_qdss() (boot-arg wifi_qdss, default 0 = built-in
+  amss20.bin safe etb_lp QDSS sink) for ath12k.o.
+- Align PCIe0 RC/EP L1.2 threshold register (both initial link-up and
+  post-hot-reset) to haotian android.dts (qcom,l1-2-th-scale = 0x2,
+  qcom,l1-2-th-value = 0x96 -> 0x40960000).
+- Preserves Xiaomi 15 Pro (haotian) ldok6 rail and GPIOs untouched.
+
+---
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index 59ff982..738ca1b 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -86,6 +86,7 @@ int haotian_wifi_skip_sta_ps(void);
+ int haotian_wifi_htt_stats(void);
+ uint32_t haotian_wifi_tx_pace_ms(void);
+ int haotian_wifi_max_bw40(void);
++int haotian_wifi_qdss(void);
+ 
+ #define GCC_PHYS                0x00100000UL
+ #define GCC_SIZE                0x00200000UL
+@@ -622,14 +623,14 @@ w_link_up(void)
+ 	say("EP enumerated: ID=%#x class=%#x BAR0=%#x\n", ep_id, w_rd(w_conf + 8), w_rd(w_conf + 0x10));
+ 	if ((ep_id & 0xffffu) != 0x17cbu) return;
+ 
+-	/* LTR & L1.2 threshold (prevents Peach firmware 'Invalid LTR threshold - PANIC') */
++	/* LTR & L1.2 threshold (haotian android.dts: l1-2-th-scale=2, l1-2-th-value=0x96 -> 0x40960000) */
+ 	uint32_t ltr = 1;
+ 	(void)PE_parse_boot_argn("wifi_ltr", &ltr, sizeof(ltr));
+ 	if (ltr != 0) {
+ 		w_wr(w_dbi + 0x98u, w_rd(w_dbi + 0x98u) | (1u << 10));
+ 		w_wr(w_conf + 0x98u, w_rd(w_conf + 0x98u) | (1u << 10));
+-		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
+-		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40960000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40960000u | (ltr >= 2u ? 0xfu : 0u));
+ 		if (ltr >= 2u) {
+ 			w_wr(w_dbi + DBI_LINK_CONTROL, w_rd(w_dbi + DBI_LINK_CONTROL) | 3u);
+ 			w_wr(w_conf + 0x80u, w_rd(w_conf + 0x80u) | 3u);
+@@ -1125,8 +1126,8 @@ haotian_wifi_post_hot_rst(void)
+ 	if (ltr != 0) {
+ 		w_wr(w_dbi + 0x98u, w_rd(w_dbi + 0x98u) | (1u << 10));
+ 		w_wr(w_conf + 0x98u, w_rd(w_conf + 0x98u) | (1u << 10));
+-		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
+-		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40960000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40960000u | (ltr >= 2u ? 0xfu : 0u));
+ 	}
+ 	if (w_msi_cap != 0 && w_msi_sink_pa != 0 && w_rd(w_conf + w_msi_cap + 4u) == 0) {
+ 		uint32_t mctl = w_rd(w_conf + w_msi_cap);
+@@ -1197,6 +1198,7 @@ int haotian_wifi_sar(void) { uint32_t v = 24; (void)PE_parse_boot_argn("wifi_sar
+ int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_no_cbc(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_qdss(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_qdss", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_htt_stats(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_httstats", &v, sizeof(v)); return v != 0; }
+ uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 2; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }
+ int haotian_wifi_max_bw40(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_bw40", &v, sizeof(v)); return v != 0; }

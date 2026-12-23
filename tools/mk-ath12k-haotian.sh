@@ -96,14 +96,16 @@ sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\
 sub('struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint bufs_max;\n};',
     'struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint refill_pending; /* outstanding replacements, protected by srng->lock */\n\tint bufs_max;\n};')$PY_TAIL"
 
-# 2. WMI cmd send wait_event_timeout_once + dump unknown events
+# 2. WMI cmd send wait_event_timeout_once + dump unknown events + MODE_11AC_VHT160
 edit ath12k-src/wmi.c "$PY_HEAD
 i = s.index('int ath12k_wmi_cmd_send('); j = s.index('\n}\n', i)
 assert s[i:j].count('wait_event_timeout(') == 1
 s = s[:i] + s[i:j].replace('wait_event_timeout(', 'wait_event_timeout_once(') + s[j:]
 sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
     '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
-    '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')$PY_TAIL"
+    '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')
+sub('\tcase MODE_11AC_VHT80:\n',
+    '\tcase MODE_11AC_VHT160:\n\tcase MODE_11AC_VHT80:\n')$PY_TAIL"
 
 # 3. hw.c: Peach v2 (driven as QCC2072) uses external PMIC 32 kHz sleep clock, ASPM off & AUX_UC feature bit only
 edit ath12k-src/wifi7/hw.c "$PY_HEAD
@@ -606,7 +608,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_qdss haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do

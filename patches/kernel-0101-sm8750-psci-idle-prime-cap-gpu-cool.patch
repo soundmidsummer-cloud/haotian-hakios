@@ -1,0 +1,401 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] sm8750: add PSCI C4/CL5 idle, Prime 3514 MHz ceiling, and 640 MiB GPU keep pool
+
+Reduces SoC and Adreno 830 GPU heat on SM8750 (Xiaomi 15 Pro / haotian):
+- arch/arm64/kernel/psci_smp.{c,h} + 0002-platform-arm64.patch:
+  Port SM8750-generic PSCI_CPU_SUSPEND idle (psci_idle=1 psci_cl5=1) with
+  C4 (0x00000004, min-residency 560us/686us) and cluster1 CL5 (0x01000054,
+  min-residency 9144us, OSI mode, 15s boot grace, automatic WFI fallback),
+  matching haotian android.dts cpu-idle-states bit-for-bit.
+- workbench/psci_smp_test.c: add stub fields/macros for host test build.
+- drivers/board/scmi_perf.c: add SM8750 Prime cluster ceiling
+  (scmi_prime_mhz=3514 default, 0=uncapped) to stop 4.09+ GHz heat spikes.
+- drivers/iokit/BoardGPU.cpp: raise GPU_KEPT_BYTES from 384 MiB to 640 MiB
+  to reduce GEM/SMMU churn during UI compositing.
+
+---
+diff --git a/arch/arm64/kernel/psci_smp.c b/arch/arm64/kernel/psci_smp.c
+index f1eae0f..76c966a 100644
+--- a/arch/arm64/kernel/psci_smp.c
++++ b/arch/arm64/kernel/psci_smp.c
+@@ -64,10 +64,21 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
+ 
+ #if defined(GENERIC_PSCI_SMP)
+ 
++#define PSCI_VERSION            0x84000000u
++#define PSCI_CPU_SUSPEND        0xC4000001u
+ #define PSCI_CPU_OFF            0x84000002u
+ #define PSCI_CPU_ON             0xC4000003u
+ #define PSCI_AFFINITY_INFO      0xC4000004u
+ #define PSCI_SYSTEM_RESET       0x84000009u
++#define PSCI_FEATURES           0x8400000Au
++#define PSCI_SET_SUSPEND_MODE   0x8400000Fu
++#define PSCI_SUSPEND_MODE_OSI   1u
++#define PSCI_RET_DENIED         (-3)
++#define PSCI_C4_STATE_ID        0x00000004u     /* SM8750 C4 retention (haotian DTS: 0x4) */
++#define PSCI_CL5_STATE_ID       0x01000054u     /* SM8750 cluster1 CL5 retention/PLL-off (haotian DTS: 0x1000054) */
++#define PSCI_C4_MIN_RES_C0_US   560u            /* haotian android.dts: 0x230 us */
++#define PSCI_C4_MIN_RES_C1_US   686u            /* haotian android.dts: 0x2ae us */
++#define PSCI_CL5_MIN_RES_C1_US  9144u           /* haotian android.dts: 0x23b8 us */
+ #define PSCI_AFFINITY_OFF       1
+ 
+ #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
+@@ -105,6 +116,21 @@ static int      psci_smp_stop_owner = -1;       /* the processor that began the
+ static bool     psci_smp_boot_wanted;           /* it was not the boot processor: that one is to finish */
+ static bool     psci_smp_boot_busy;             /* ... and has begun to */
+ static bool     psci_smp_stopping;              /* every other core switches itself off */
++static bool     psci_idle_enabled;              /* gated by psci_idle=1 and PSCI >= 1.0 CPU_SUSPEND support */
++static bool     psci_idle_disabled;             /* latched on non-transient C4 PSCI_CPU_SUSPEND error */
++static bool     psci_cl5_enabled;               /* gated by psci_idle=1, psci_cl5=1, OSI + ext_stateid */
++static bool     psci_cl5_disabled;              /* latched on non-transient CL5 error */
++static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
++static uint64_t psci_cl5_min_ticks;             /* cluster1 CL5 threshold (9144 us) */
++static uint64_t psci_cl5_ready_abs;
++static uint32_t psci_c1_lock;                   /* spinlock around cluster1 idle mask and wake deadlines */
++static uint32_t psci_c1_idle_mask;              /* bit (phys_id >> 8) & 1 for idle cluster1 cores */
++static uint64_t psci_c1_pop[2];                 /* next wake deadline per cluster1 core while idle */
++static uint64_t psci_c4_count[MAX_CPUS];
++static uint64_t psci_c4_err_count[MAX_CPUS];
++static uint64_t psci_cl5_count[MAX_CPUS];
++static uint64_t psci_cl5_denied_count[MAX_CPUS];
++static uint64_t psci_cl5_err_count[MAX_CPUS];
+ 
+ static int64_t
+ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+@@ -121,7 +147,7 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+ 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+ 	}
+-	return (int64_t)x0;
++	return (int64_t)(int32_t)(uint32_t)x0;
+ }
+ 
+ static const char *psci_error(int64_t status);
+@@ -175,6 +201,211 @@ psci_smp_init(void)
+ 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
+ 		loader_log_line(line);
+ 	}
++	{
++		uint32_t idle_arg = 0, cl5_arg = 0;
++		bool want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg != 0;
++		bool want_cl5 = want_idle && PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg)) && cl5_arg != 0;
++
++		if (want_idle) {
++			int64_t ver = psci_call(PSCI_VERSION, 0, 0, 0);
++			if ((int32_t)ver < 0) {
++				printf("psci: method=%s version=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
++				    psci_smp_hvc ? "hvc" : "smc", (long long)(int32_t)ver,
++				    psci_error((int32_t)ver));
++			} else {
++				uint32_t major = ((uint32_t)ver >> 16) & 0x7fffu;
++				uint32_t minor = (uint32_t)ver & 0xffffu;
++				if (major >= 1) {
++					int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
++					if ((int32_t)feat < 0) {
++						printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
++						    psci_smp_hvc ? "hvc" : "smc", major, minor,
++						    (long long)(int32_t)feat, psci_error((int32_t)feat));
++					} else {
++						uint32_t f = (uint32_t)feat;
++						nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
++						    &psci_c4_min_ticks[0]);
++						nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
++						    &psci_c4_min_ticks[1]);
++						os_atomic_store(&psci_idle_enabled, true, release);
++						if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
++							int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
++							int64_t mode_ret = (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
++							printf("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
++							    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
++							    (long long)mode_ret, psci_error(mode_ret));
++							if (mode_ret == 0) {
++								uint64_t grace_ticks = 0;
++								nanoseconds_to_absolutetime((uint64_t)PSCI_CL5_MIN_RES_C1_US * NSEC_PER_USEC,
++								    &psci_cl5_min_ticks);
++								nanoseconds_to_absolutetime(15ULL * NSEC_PER_SEC, &grace_ticks);
++								os_atomic_store(&psci_cl5_ready_abs, mach_absolute_time() + grace_ticks, release);
++								os_atomic_store(&psci_cl5_enabled, true, release);
++							} else {
++								printf("psci: SET_SUSPEND_MODE(OSI) failed: %lld (%s); psci_cl5=0\n",
++								    (long long)mode_ret, psci_error(mode_ret));
++							}
++						}
++						printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=1 psci_cl5=%u\n",
++						    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
++						    os_atomic_load(&psci_cl5_enabled, relaxed) ? 1u : 0u);
++					}
++				} else {
++					printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
++					    psci_smp_hvc ? "hvc" : "smc", major, minor);
++				}
++			}
++		}
++	}
++}
++
++static inline void
++psci_c1_lock_acquire(void)
++{
++	while (os_atomic_xchg(&psci_c1_lock, 1u, acq_rel) != 0u) {
++	}
++}
++
++static inline void
++psci_c1_lock_release(void)
++{
++	os_atomic_store(&psci_c1_lock, 0u, release);
++}
++
++static uint32_t
++psci_c1_expected_mask(void)
++{
++	uint32_t mask = 0;
++	int max_cpu = ml_get_max_cpu_number();
++
++	for (int i = 0; i <= max_cpu && i < MAX_CPUS; i++) {
++		cpu_data_t *c = cpu_datap(i);
++
++		if (c != NULL && (c->cpu_phys_id & 0x10000u) != 0u) {
++			if (os_atomic_load(&psci_smp_cpu_stage[i], acquire) != PSCI_SMP_CPU_RUNNING) {
++				return 0u;
++			}
++			mask |= 1u << ((c->cpu_phys_id >> 8) & 1u);
++		}
++	}
++	return mask == 0x3u ? mask : 0u;
++}
++
++/*
++ * Per-core C4 retention idle (0x00000004) and, when psci_idle=1 && psci_cl5=1 with OSI mode
++ * active, coordinated cluster1 CL5 retention/PLL-off idle (0x01000054) on the last idle core
++ * when all online cluster1 cores have >= 9144 us remaining residency.
++ */
++void
++psci_smp_cpu_idle(void)
++{
++	if (!os_atomic_load(&psci_idle_enabled, acquire) ||
++	    os_atomic_load(&psci_idle_disabled, acquire)) {
++		__builtin_arm_wfi();
++		return;
++	}
++	cpu_data_t *cdp = current_cpu_datap();
++	uint64_t now = mach_absolute_time();
++	uint64_t pop = cdp->rtcPop;
++	if (cdp->cpu_idle_pop > now && (pop <= now || cdp->cpu_idle_pop < pop)) {
++		pop = cdp->cpu_idle_pop;
++	}
++	unsigned cluster = (cdp->cpu_phys_id & 0x10000u) ? 1u : 0u;
++	if (pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
++		__builtin_arm_wfi();
++		return;
++	}
++	int cpu = cpu_number();
++	uint32_t state_id = PSCI_C4_STATE_ID;
++	bool try_cl5 = false, c1_tracked = false;
++	uint32_t my_bit = 0;
++	unsigned sub = (cdp->cpu_phys_id >> 8) & 1u;
++
++	if (cluster == 1u &&
++	    os_atomic_load(&psci_cl5_enabled, acquire) &&
++	    !os_atomic_load(&psci_cl5_disabled, acquire) &&
++	    now >= os_atomic_load(&psci_cl5_ready_abs, acquire)) {
++		uint32_t expected = psci_c1_expected_mask();
++
++		if (expected != 0u) {
++			my_bit = 1u << sub;
++			psci_c1_lock_acquire();
++			psci_c1_pop[sub] = pop;
++			psci_c1_idle_mask |= my_bit;
++			c1_tracked = true;
++			if ((psci_c1_idle_mask & expected) == expected) {
++				uint64_t earliest = pop;
++				for (unsigned b = 0; b < 2u; b++) {
++					if ((expected & (1u << b)) != 0u &&
++					    (psci_c1_pop[b] == 0u || psci_c1_pop[b] < earliest)) {
++						earliest = psci_c1_pop[b];
++					}
++				}
++				if (earliest > now && (earliest - now) >= psci_cl5_min_ticks) {
++					state_id = PSCI_CL5_STATE_ID;
++					try_cl5 = true;
++				}
++			}
++			psci_c1_lock_release();
++		}
++	}
++
++	int64_t status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state_id, 0, 0);
++	if (try_cl5 && status != 0) {
++		if (status == PSCI_RET_DENIED) {
++			if (cpu >= 0 && cpu < MAX_CPUS) {
++				psci_cl5_denied_count[cpu]++;
++			}
++		} else {
++			if (cpu >= 0 && cpu < MAX_CPUS) {
++				psci_cl5_err_count[cpu]++;
++			}
++			if (!os_atomic_xchg(&psci_cl5_disabled, true, acq_rel)) {
++				printf("psci: cpu %d CL5 suspend failed: %lld (%s); falling back to C4\n",
++				    cpu, status, psci_error(status));
++			}
++		}
++		now = mach_absolute_time();
++		if (pop > now && (pop - now) >= psci_c4_min_ticks[cluster]) {
++			try_cl5 = false;
++			status = (int32_t)psci_call(PSCI_CPU_SUSPEND, PSCI_C4_STATE_ID, 0, 0);
++		} else {
++			if (c1_tracked) {
++				psci_c1_lock_acquire();
++				psci_c1_idle_mask &= ~my_bit;
++				psci_c1_pop[sub] = 0;
++				psci_c1_lock_release();
++			}
++			__builtin_arm_wfi();
++			return;
++		}
++	}
++
++	if (c1_tracked) {
++		psci_c1_lock_acquire();
++		psci_c1_idle_mask &= ~my_bit;
++		psci_c1_pop[sub] = 0;
++		psci_c1_lock_release();
++	}
++
++	if (status != 0) {
++		if (cpu >= 0 && cpu < MAX_CPUS) {
++			psci_c4_err_count[cpu]++;
++		}
++		if (status != PSCI_RET_DENIED && !os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
++			printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
++			    cpu, status, psci_error(status));
++		}
++		__builtin_arm_wfi();
++		return;
++	}
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		if (try_cl5) {
++			psci_cl5_count[cpu]++;
++		} else {
++			psci_c4_count[cpu]++;
++		}
++	}
+ }
+ 
+ /* A processor other than the boot processor says how far it has come. */
+diff --git a/arch/arm64/kernel/psci_smp.h b/arch/arm64/kernel/psci_smp.h
+index 4878ffb..98cfaab 100644
+--- a/arch/arm64/kernel/psci_smp.h
++++ b/arch/arm64/kernel/psci_smp.h
+@@ -19,6 +19,7 @@ extern void             psci_smp_init(void);
+ extern kern_return_t    psci_smp_start_cpu(int cpu);
+ extern void             psci_smp_cpu_reached(uint32_t stage);
+ extern void             psci_smp_cpu_running(void);
++extern void             psci_smp_cpu_idle(void);
+ extern void             psci_smp_cpu_off(void) __dead2;
+ 
+ extern void             psci_smp_stop_others(void);
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index 18a919d..e454b52 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -376,7 +376,19 @@ hakios_scmi_perf_init(void)
+ 			bool described = false;
+ 
+ 			if (scmi_doorbell_v2 != 0 && indexed) {
+-				described = scmi_describe_levels(domain, version, indexed, sustained_khz, &min_lvl, &top_lvl);
++				uint32_t cap_khz = sustained_khz;
++				if (domain == 1u) {
++					/* SM8750 Prime cluster thermal ceiling (3514 MHz default prevents 4.09+ GHz heat spikes) */
++					uint32_t prime_mhz = 3514u;
++					(void)PE_parse_boot_argn("scmi_prime_mhz", &prime_mhz, sizeof(prime_mhz));
++					if (prime_mhz != 0u) {
++						uint32_t prime_khz = prime_mhz * 1000u;
++						if (cap_khz == 0u || prime_khz < cap_khz) {
++							cap_khz = prime_khz;
++						}
++					}
++				}
++				described = scmi_describe_levels(domain, version, indexed, cap_khz, &min_lvl, &top_lvl);
+ 			}
+ 			scmi_min[domain] = min_lvl;
+ 			if (top_lvl > level) {
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index baeb569..97abf65 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -704,7 +704,7 @@ struct gpu_kept {
+ 	uint32_t                        flags;
+ };
+ #define GPU_KEPT                512
+-#define GPU_KEPT_BYTES          (384ull << 20)
++#define GPU_KEPT_BYTES          (640ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+ #define GPU_KEEP_FROM           (4u << 10)      /* keep 4 KiB+ buffers like K90 b5r29 to cut gemNew/SMMU churn */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 870c554..8e0b858 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -504,7 +504,17 @@ diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/core
+ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+ --- a/osfmk/arm64/cpu.c
+ +++ b/osfmk/arm64/cpu.c
+-@@ -586,7 +586,12 @@ cpu_idle(void)
++@@ -75,6 +75,9 @@
++ 
++ extern boolean_t        idle_enable;
++ extern uint64_t         wake_abstime;
+++#if defined(GENERIC_PSCI_SMP)
+++extern void             psci_smp_cpu_idle(void);
+++#endif
++ 
++ #if WITH_CLASSIC_S2R
++ void sleep_token_buffer_init(void);
++@@ -586,7 +589,12 @@ cpu_idle(void)
+  #endif /* CONFIG_CPU_COUNTERS */
+  
+  	if (wfi) {
+@@ -518,6 +528,15 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+  		platform_cache_idle_enter();
+  #endif
+  
++@@ -610,6 +618,8 @@ cpu_idle(void)
++ 		__builtin_arm_dsb(DSB_SY);
++ #if HAS_RETENTION_STATE
++ 		arm64_retention_wfi();
+++#elif defined(GENERIC_PSCI_SMP)
+++		psci_smp_cpu_idle();
++ #else
++ 		__builtin_arm_wfi();
++ #endif
+ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+ --- a/osfmk/arm64/kpc.c
+ +++ b/osfmk/arm64/kpc.c
+diff --git a/workbench/psci_smp_test.c b/workbench/psci_smp_test.c
+index b683910..fd8af54 100644
+--- a/workbench/psci_smp_test.c
++++ b/workbench/psci_smp_test.c
+@@ -35,11 +35,12 @@ static void test_delay(uint32_t interval, uint32_t scale);      /* (below: a cor
+ 
+ #define CORES   3                               /* the kernel's cpus 0 (the boot processor), 1 and 2 */
+ 
+-typedef struct { uint32_t cpu_phys_id, cpu_sleep_token; } cpu_data_t;
+-static cpu_data_t cpu_data[CORES] = { { 0x000, 0 }, { 0x100, 0 }, { 0x200, 0 } };     /* MPIDR: core n is n << 8 */
++typedef struct { uint32_t cpu_phys_id, cpu_sleep_token; uint64_t rtcPop, cpu_idle_pop; } cpu_data_t;
++static cpu_data_t cpu_data[CORES] = { { 0x000, 0, 0, 0 }, { 0x100, 0, 0, 0 }, { 0x200, 0, 0, 0 } };     /* MPIDR: core n is n << 8 */
+ static int this_cpu;
+ #define cpu_number()                            this_cpu
+ #define getCpuDatap()                           (&cpu_data[this_cpu])
++#define current_cpu_datap()                     getCpuDatap()
+ #define ARM_CPU_ON_SLEEP_PATH                   0x50535553u    /* (what cpu_exit_wait() waits for) */
+ static cpu_data_t *cpu_datap(int cpu) { return cpu >= 0 && cpu < CORES ? &cpu_data[cpu] : NULL; }
+ static int ml_get_max_cpu_number(void) { return CORES - 1; }
+@@ -75,6 +76,7 @@ static void thread_bind(processor_t processor) { (void)processor; }
+ 
+ #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
+ #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
++#define os_atomic_xchg(pointer, value, order)   __atomic_exchange_n((pointer), (value), __ATOMIC_SEQ_CST)
+ #define os_atomic_or(pointer, value, order)     __atomic_fetch_or((pointer), (value), __ATOMIC_SEQ_CST)
+ #define os_atomic_andnot(pointer, value, order) __atomic_fetch_and((pointer), ~(value), __ATOMIC_SEQ_CST)
+ 

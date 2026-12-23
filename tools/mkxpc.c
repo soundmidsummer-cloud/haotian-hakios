@@ -336,6 +336,7 @@ is_core_job(const char *filename)
 		"com.apple.mobile.lockdown.plist",
 		"com.apple.PosterBoard.plist",
 		"com.hakios.cell.plist",
+		"com.hakios.xpc-sink.plist",
 	};
 	for (size_t i = 0; i < sizeof(core) / sizeof(core[0]); i++) {
 		if (strcmp(filename, core[i]) == 0) {
