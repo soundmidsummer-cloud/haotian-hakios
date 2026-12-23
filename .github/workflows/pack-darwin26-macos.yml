@@ -18,7 +18,7 @@ env:
 jobs:
   pack:
     name: Pack & verify haotian Darwin 26 boot.img (macOS 15, private fw sanitized)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5

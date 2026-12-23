@@ -106,7 +106,7 @@ env:
 jobs:
   uefi:
     name: uefi (${{ inputs.xnu_arch || 'arm64e' }}) - provided xnu-uefi OpenDuet + stable OpenDuet (macOS 15)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -215,7 +215,7 @@ jobs:
 
   xnuloader:
     name: xnuloader (${{ inputs.xnu_arch || 'arm64e' }}) - XNULoader arch/arm64/boot (macOS 15)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -306,7 +306,7 @@ jobs:
 
   xnu:
     name: xnu (${{ inputs.xnu_arch || 'arm64e' }}) - XNU 12377 + Darwin 26 userland + OpenLaunchd (macOS 15)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -765,7 +765,7 @@ jobs:
   boot-payload:
     name: boot-payload (${{ inputs.xnu_arch || 'arm64e' }}) - interface tests, unified payload, QEMU gate (macOS 15)
     needs: [uefi, xnuloader, xnu]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
