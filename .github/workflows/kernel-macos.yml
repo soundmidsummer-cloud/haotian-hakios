@@ -131,17 +131,28 @@ jobs:
           ref: ${{ env.UEFI_SHA }}
           path: phone/upstream/uefi
 
-      - name: Host tools (LLVM, LLD, Python 3.12)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-19.1.7
+          key: llvm-19.1.7-macos-x64-v1
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, Python 3.12)
         run: |
           set -euo pipefail
-          brew install llvm lld python@3.12
-          llvm_bin="$(brew --prefix llvm)/bin"
-          lld_bin="$(brew --prefix lld)/bin"
-          py_bin="$(brew --prefix python@3.12)/libexec/bin"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
-          echo "$lld_bin" >> "$GITHUB_PATH"
-          echo "$py_bin" >> "$GITHUB_PATH"
-          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
           for tool in clang ld.lld lld-link llvm-objcopy llvm-objdump python3; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
@@ -234,17 +245,27 @@ jobs:
           ref: ${{ env.BOOTLOADER_SHA }}
           path: phone/upstream/bootloader
 
-      - name: Host tools (LLVM, LLD, Python 3.12)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-19.1.7
+          key: llvm-19.1.7-macos-x64-v1
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, Python 3.12)
         run: |
           set -euo pipefail
-          brew install llvm lld python@3.12
-          llvm_bin="$(brew --prefix llvm)/bin"
-          lld_bin="$(brew --prefix lld)/bin"
-          py_bin="$(brew --prefix python@3.12)/libexec/bin"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
-          echo "$lld_bin" >> "$GITHUB_PATH"
-          echo "$py_bin" >> "$GITHUB_PATH"
-          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
           for tool in clang lld-link llvm-objdump python3; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
@@ -339,18 +360,31 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (LLVM, LLD, autotools, Python 3.12)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-19.1.7
+          key: llvm-19.1.7-macos-x64-v1
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, autotools, Python 3.12)
         run: |
           set -euo pipefail
-          brew install gawk llvm lld autoconf automake python@3.12 xz
-          llvm_bin="$(brew --prefix llvm)/bin"
-          lld_bin="$(brew --prefix lld)/bin"
-          py_bin="$(brew --prefix python@3.12)/libexec/bin"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
-          echo "$lld_bin" >> "$GITHUB_PATH"
-          echo "$py_bin" >> "$GITHUB_PATH"
-          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
-          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake; do
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
+          brew install autoconf automake
+          command -v gawk >/dev/null 2>&1 || brew install gawk
+          command -v xz >/dev/null 2>&1 || brew install xz
+          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake gawk xz python3; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
               exit 1
@@ -380,9 +414,18 @@ jobs:
           python3 tools/boards.py check
           python3 tools/boards.py status haotian || true
 
-      - name: setup-macos.sh --check
+      - name: Verify host toolchain (Xcode + prebuilt LLVM/LLD + Python 3.12)
         working-directory: phone/upstream/kernel
-        run: bash scripts/setup-macos.sh --check
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'
+          for tool in gawk ld64.lld lld-link xz; do
+            command -v "$tool" >/dev/null
+          done
+          echo "Xcode: $(xcode-select -p)"
+          echo "iPhoneOS SDK: $(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Python: $(python3 --version 2>&1)"
+          echo "LLVM: $(dirname "$(dirname "$(command -v ld64.lld)")")"
 
       - name: Cache ath12k pinned sources (Linux v7.0.14 + UniXNU/Ath12kWifi)
         uses: actions/cache@v4
@@ -763,9 +806,9 @@ jobs:
           retention-days: 14
 
   boot-payload:
-    name: boot-payload (${{ inputs.xnu_arch || 'arm64e' }}) - interface tests, unified payload, QEMU gate (macOS 15)
+    name: boot-payload (${{ inputs.xnu_arch || 'arm64e' }}) - interface tests, unified payload, QEMU gate (Ubuntu 24.04)
     needs: [uefi, xnuloader, xnu]
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -787,11 +830,9 @@ jobs:
       - name: Host tools (QEMU, Python 3.12)
         run: |
           set -euo pipefail
-          brew install qemu python@3.12
-          py_bin="$(brew --prefix python@3.12)/libexec/bin"
-          echo "$py_bin" >> "$GITHUB_PATH"
-          export PATH="$py_bin:$PATH"
-          for tool in python3 qemu-system-aarch64; do
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm
+          for tool in python3 qemu-system-aarch64 shasum; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
               exit 1
