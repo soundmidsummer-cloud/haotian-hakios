@@ -990,11 +990,45 @@ sms_watchdog_thread(void *arg)
 	return NULL;
 }
 
+static IMP orig_xpc_init_mach;
+static IMP orig_xpc_sync_proxy;
+static int xpc_trace_logs;
+
+static id
+our_xpc_init_mach(id self, SEL _cmd, NSString *name, NSUInteger opts)
+{
+	id conn = ((id (*)(id, SEL, NSString *, NSUInteger))orig_xpc_init_mach)(self, _cmd, name, opts);
+	if (xpc_trace_logs < 48) {
+		xpc_trace_logs++;
+		say("MobileSMS XPC init: service=%s opts=%#lx main=%d",
+		    name ? name.UTF8String : "(nil)", (unsigned long)opts, [NSThread isMainThread] ? 1 : 0);
+	}
+	return conn;
+}
+
+static id
+our_xpc_sync_proxy(id self, SEL _cmd, id errHandler)
+{
+	NSString *svc = [self respondsToSelector:@selector(serviceName)] ? [self performSelector:@selector(serviceName)] : nil;
+	if (xpc_trace_logs < 64) {
+		xpc_trace_logs++;
+		say("MobileSMS XPC SYNC proxy: service=%s main=%d",
+		    svc ? svc.UTF8String : "(nil)", [NSThread isMainThread] ? 1 : 0);
+	}
+	return ((id (*)(id, SEL, id))orig_xpc_sync_proxy)(self, _cmd, errHandler);
+}
+
 static void
 messages_app(void)
 {
 	pthread_t th;
 
+	Class xpc_cls = objc_getClass("NSXPCConnection");
+	if (xpc_cls != Nil) {
+		replace(xpc_cls, "initWithMachServiceName:options:", (IMP)our_xpc_init_mach, &orig_xpc_init_mach);
+		replace(xpc_cls, "synchronousRemoteObjectProxyWithErrorHandler:", (IMP)our_xpc_sync_proxy, &orig_xpc_sync_proxy);
+		say("Messages: NSXPCConnection sync-proxy tracer installed");
+	}
 	dlopen("/System/Library/Frameworks/LinkPresentation.framework/LinkPresentation", RTLD_NOW);
 	Class cls = objc_getClass("LPImage");
 

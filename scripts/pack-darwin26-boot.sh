@@ -716,6 +716,10 @@ CELLJOB
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
+		<string>com.apple.StatusKit.local</string>
+		<string>com.apple.StatusKit.presence</string>
+		<string>com.apple.StatusKit.publish</string>
+		<string>com.apple.StatusKit.subscribe</string>
 		<string>com.apple.passd.assertions</string>
 		<string>com.apple.passd.in-app-payment</string>
 		<string>com.apple.passd.library</string>
@@ -733,10 +737,6 @@ CELLJOB
 		<true/>
 		<key>com.apple.StatusKit.subscribe</key>
 		<true/>
-		<key>com.apple.aonsensed.ipc</key>
-		<true/>
-		<key>com.apple.aonsensed.xpc</key>
-		<true/>
 		<key>com.apple.passd.assertions</key>
 		<true/>
 		<key>com.apple.passd.in-app-payment</key>
@@ -752,7 +752,7 @@ CELLJOB
 		<string>/hakios/etc/launchd/com.hakios.xpc-sink.plist</string>
 	</array>
 	<key>RunAtLoad</key>
-	<true/>
+	<false/>
 	<key>StandardErrorPath</key>
 	<string>/dev/null</string>
 	<key>StandardOutPath</key>
@@ -762,7 +762,7 @@ CELLJOB
 </dict>
 </plist>
 XPCSINK
-		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit/aonsensed/passd)"
+		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit/passd, on-demand)"
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
