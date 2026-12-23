@@ -1,0 +1,2923 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] sm8750: add TrustZone QTEE SMCInvoke, UFS 4.0 RPMB W-LUN 0xC4, read-only persist ext4 VFS, and QRTR qteels_v01 (0x423)
+
+Port real Qualcomm TrustZone QTEE CPFM (qwes TA, UID 119) license verification
+to Xiaomi 15 Pro (haotian, SM8750) so MPSS Smart Transmit (FID 1118) passes
+natively and eliminates the ~213s rtsar_framework.c:3546 crash & hard reset:
+
+- drivers/board/ufs.c + ufshc.h:
+  * Add LUN 5 "persist" (/dev/block/sdf7, verified on haotian) to ufs_lun5_scan()
+    so hakios_ufs_read_partition("persist", ...) works strictly read-only.
+  * Add UFS 4.0 Query Read Descriptor (Device 0x00, Geometry 0x07, RPMB Unit 0x02/0xC4)
+    and W-LUN 0xC4 SCSI SPO (0xB5) / SPI (0xA2) / REQUEST SENSE (0x03) serialized on
+    ufs_lock using ufs_sm8750's < 4 GiB 128 KiB DMA window.
+- drivers/board/qtee_sm8750.h + qtee_sm8750.c + qtee_sm8750_fs.inc:
+  * ShmBridge enable/create (Gunyah self-owner & HLOS VMID fallback), SMCInvoke
+    synchronous INBOUND_REQ callback loop, QSEOS 0x72000202 deregister for stale
+    UEFI QseeComDxe lid=0x2000, listeners 0x2000 (RPMB), 0x0a (read-only persist
+    ext4 seeded RAM VFS), 0x0b (TIME), embedded qwes TA loader, and CPFM UID 119.
+- drivers/board/modem_sm8750.c:
+  * Register QRTR qteels_v01 (service 0x0423 / 1059, v1, inst 0) on our_servers[3]
+    with background worker thread and single-threaded tx_queue drain in qrtr_service().
+- kernel/patches/0001-build.patch:
+  * Wire bsd/dev/board/qtee_sm8750.c into XNU bsd/conf/files.
+
+---
+diff --git a/drivers/board/qtee_sm8750.h b/drivers/board/qtee_sm8750.h
+new file mode 100644
+index 0000000..b280a3e
+--- /dev/null
++++ b/drivers/board/qtee_sm8750.h
+@@ -0,0 +1,44 @@
++/*
++ * qtee_sm8750.h - SM8750 (haotian / Xiaomi 15 Pro) QTEE ShmBridge, SMCInvoke
++ * transport, QSEE listeners (RPMB 0x2000, FS 0x0a, TIME 0x0b), and CPFM
++ * (qwes TA, UID 119) client.
++ *
++ * Services MPSS Smart Transmit (FID 1118) license verification natively via
++ * this device's own TrustZone QTEE, UFS 4.0 RPMB W-LUN (0xC4), and read-only
++ * UFS LUN 5 persist (/dev/block/sdf7) /data/pfm ext4 snapshot.
++ */
++
++#ifndef _HAKIOS_QTEE_SM8750_H_
++#define _HAKIOS_QTEE_SM8750_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(FAKEKERNEL_H)
++static inline int hakios_qtee_init(void) { return -1; }
++static inline bool hakios_qtee_ready(void) { return false; }
++static inline int hakios_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
++    uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out)
++{
++	(void)is_secure; (void)req; (void)req_len; (void)resp_out; (void)resp_cap;
++	if (resp_len_out != NULL) *resp_len_out = 0;
++	return -1;
++}
++#else
++/* Initialize QTEE ShmBridge, listeners, embedded qwes TA, and CPFM handle. */
++int hakios_qtee_init(void);
++
++/* Returns true once CPFM handle is open and ready to service requests. */
++bool hakios_qtee_ready(void);
++
++/*
++ * Invoke CPFM CheckSecured (is_secure=true, op=4) or CheckFeatureIds
++ * (is_secure=false, op=7) with QTEE busy retry semantics.
++ * Returns 0 on QTEE OBJECT_OK, positive QTEE error code, or negative errno.
++ */
++int hakios_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
++    uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out);
++#endif
++
++#endif /* _HAKIOS_QTEE_SM8750_H_ */
+diff --git a/drivers/board/qtee_sm8750_fs.inc b/drivers/board/qtee_sm8750_fs.inc
+new file mode 100644
+index 0000000..9607825
+--- /dev/null
++++ b/drivers/board/qtee_sm8750_fs.inc
+@@ -0,0 +1,1193 @@
++/*
++ * qtee_sm8750_fs.inc - SM8750 QTEE QSEE listeners:
++ *   - lid 0x2000 (RPMB): bridges to native SM8750 UFS W-LUN 0xC4 (ufs.c)
++ *   - lid 0x000a (FS):   in-memory VFS seeded read-only from UFS LUN 5 persist /data/pfm
++ *   - lid 0x000b (TIME): UTC/calendar clock from XNU platform time
++ *
++ * Strictly read-only on UFS persist (zero flash writes to persist).
++ * Included by drivers/board/qtee_sm8750.c.
++ */
++
++#ifndef _HAKIOS_QTEE_SM8750_FS_INC_
++#define _HAKIOS_QTEE_SM8750_FS_INC_
++
++#define QTEE_VFS_MAX_NODES      128u
++#define QTEE_VFS_MAX_FDS        32u
++#define QTEE_VFS_MAX_DIRS       16u
++#define QTEE_VFS_PATH_MAX       256u
++#define QTEE_VFS_MAX_FILE_SIZE  (256u * 1024u)
++#define QTEE_VFS_MAX_TOTAL_MEM  (8u * 1024u * 1024u)
++#define QTEE_FS_MAX_IO          20000u
++
++/* Linux/Android open(2) flags used by QTEE libdrmfs requests. */
++#define QTEE_LINUX_O_WRONLY     0x0001u
++#define QTEE_LINUX_O_RDWR       0x0002u
++#define QTEE_LINUX_O_CREAT      0x0040u
++#define QTEE_LINUX_O_EXCL       0x0080u
++#define QTEE_LINUX_O_TRUNC      0x0200u
++#define QTEE_LINUX_O_APPEND     0x0400u
++
++struct qtee_vfs_node {
++	bool used;
++	bool is_dir;
++	uint64_t ino;
++	char path[QTEE_VFS_PATH_MAX];
++	uint8_t *data;
++	size_t size;
++	size_t cap;
++};
++
++struct qtee_vfs_fd {
++	bool used;
++	uint32_t node_idx;
++	uint32_t flags;
++	size_t offset;
++};
++
++struct qtee_vfs_dir {
++	bool used;
++	char prefix[QTEE_VFS_PATH_MAX];
++	uint32_t cursor;
++};
++
++static struct qtee_vfs_node qtee_vfs_nodes[QTEE_VFS_MAX_NODES];
++static struct qtee_vfs_fd qtee_vfs_fds[QTEE_VFS_MAX_FDS];
++static struct qtee_vfs_dir qtee_vfs_dirs[QTEE_VFS_MAX_DIRS];
++static size_t qtee_vfs_total_bytes;
++static uint64_t qtee_vfs_next_ino = 100u;
++static int32_t qtee_fs_last_errno;
++static bool qtee_vfs_seeded;
++
++static uint64_t qtee_rpmb_ops;
++static uint64_t qtee_fs_ops;
++static uint64_t qtee_time_ops;
++
++static inline uint32_t
++qtee_rd_u32(const uint8_t *p)
++{
++	uint32_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline uint16_t
++qtee_rd_u16(const uint8_t *p)
++{
++	uint16_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline uint64_t
++qtee_rd_u64(const uint8_t *p)
++{
++	uint64_t v;
++	memcpy(&v, p, sizeof(v));
++	return v;
++}
++
++static inline void
++qtee_wr_u32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void
++qtee_wr_i32(uint8_t *p, int32_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void
++qtee_wr_u16(uint8_t *p, uint16_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++static inline void
++qtee_wr_u64(uint8_t *p, uint64_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++/*
++ * Normalize Android /vendor/persist, /mnt/vendor/persist, /persist, and
++ * /data/vendor/pfm aliases into canonical "/persist/..." paths.
++ */
++static void
++qtee_vfs_norm_path(const char *raw, char *out, size_t out_cap)
++{
++	char tmp[QTEE_VFS_PATH_MAX];
++	const char *p = raw != NULL ? raw : "";
++	size_t n = 0;
++
++	if (strncmp(p, "/mnt/vendor/persist", 19) == 0 && (p[19] == '/' || p[19] == '\0')) {
++		snprintf(tmp, sizeof(tmp), "/persist%s", p + 19);
++	} else if (strncmp(p, "/vendor/persist", 15) == 0 && (p[15] == '/' || p[15] == '\0')) {
++		snprintf(tmp, sizeof(tmp), "/persist%s", p + 15);
++	} else if (strncmp(p, "/data/vendor/pfm", 16) == 0 && (p[16] == '/' || p[16] == '\0')) {
++		snprintf(tmp, sizeof(tmp), "/persist/data/pfm%s", p + 16);
++	} else if (strncmp(p, "/data/pfm", 9) == 0 && (p[9] == '/' || p[9] == '\0')) {
++		snprintf(tmp, sizeof(tmp), "/persist/data/pfm%s", p + 9);
++	} else if (p[0] != '/') {
++		snprintf(tmp, sizeof(tmp), "/persist/%s", p);
++	} else {
++		strlcpy(tmp, p, sizeof(tmp));
++	}
++
++	/* Collapse duplicate slashes and trim trailing slash (except root "/"). */
++	for (size_t i = 0; tmp[i] != '\0' && n + 1 < out_cap; i++) {
++		if (tmp[i] == '/' && n > 0 && out[n - 1] == '/') {
++			continue;
++		}
++		out[n++] = tmp[i];
++	}
++	while (n > 1 && out[n - 1] == '/') {
++		n--;
++	}
++	out[n] = '\0';
++}
++
++static int
++qtee_vfs_find(const char *norm_path)
++{
++	for (uint32_t i = 0; i < QTEE_VFS_MAX_NODES; i++) {
++		if (qtee_vfs_nodes[i].used && strcmp(qtee_vfs_nodes[i].path, norm_path) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static int
++qtee_vfs_ensure_dir(const char *norm_path)
++{
++	char cur[QTEE_VFS_PATH_MAX];
++	size_t len = strlen(norm_path);
++	int idx;
++
++	if (len == 0 || len >= sizeof(cur)) {
++		return -1;
++	}
++	strlcpy(cur, norm_path, sizeof(cur));
++	for (size_t i = 1; i <= len; i++) {
++		if (cur[i] != '/' && cur[i] != '\0') {
++			continue;
++		}
++		char saved = cur[i];
++		cur[i] = '\0';
++		idx = qtee_vfs_find(cur);
++		if (idx < 0) {
++			for (uint32_t s = 0; s < QTEE_VFS_MAX_NODES; s++) {
++				if (!qtee_vfs_nodes[s].used) {
++					qtee_vfs_nodes[s].used = true;
++					qtee_vfs_nodes[s].is_dir = true;
++					qtee_vfs_nodes[s].ino = qtee_vfs_next_ino++;
++					strlcpy(qtee_vfs_nodes[s].path, cur, sizeof(qtee_vfs_nodes[s].path));
++					qtee_vfs_nodes[s].data = NULL;
++					qtee_vfs_nodes[s].size = 0;
++					qtee_vfs_nodes[s].cap = 0;
++					idx = (int)s;
++					break;
++				}
++			}
++		} else if (!qtee_vfs_nodes[idx].is_dir) {
++			return -1;
++		}
++		cur[i] = saved;
++		if (idx < 0) {
++			return -1;
++		}
++	}
++	return qtee_vfs_find(norm_path);
++}
++
++static int
++qtee_vfs_create_file(const char *norm_path, const uint8_t *initial, size_t initial_len)
++{
++	char parent[QTEE_VFS_PATH_MAX];
++	int idx = qtee_vfs_find(norm_path);
++
++	if (initial_len > QTEE_VFS_MAX_FILE_SIZE) {
++		return -1;
++	}
++	if (idx >= 0) {
++		if (qtee_vfs_nodes[idx].is_dir) {
++			return -1;
++		}
++	} else {
++		strlcpy(parent, norm_path, sizeof(parent));
++		char *slash = strrchr(parent, '/');
++		if (slash != NULL && slash != parent) {
++			*slash = '\0';
++			(void)qtee_vfs_ensure_dir(parent);
++		}
++		for (uint32_t s = 0; s < QTEE_VFS_MAX_NODES; s++) {
++			if (!qtee_vfs_nodes[s].used) {
++				qtee_vfs_nodes[s].used = true;
++				qtee_vfs_nodes[s].is_dir = false;
++				qtee_vfs_nodes[s].ino = qtee_vfs_next_ino++;
++				strlcpy(qtee_vfs_nodes[s].path, norm_path, sizeof(qtee_vfs_nodes[s].path));
++				qtee_vfs_nodes[s].data = NULL;
++				qtee_vfs_nodes[s].size = 0;
++				qtee_vfs_nodes[s].cap = 0;
++				idx = (int)s;
++				break;
++			}
++		}
++		if (idx < 0) {
++			return -1;
++		}
++	}
++
++	if (initial != NULL && initial_len > 0) {
++		if (qtee_vfs_total_bytes + initial_len > QTEE_VFS_MAX_TOTAL_MEM) {
++			return -1;
++		}
++		uint8_t *buf = kalloc_data(initial_len, Z_WAITOK);
++		if (buf == NULL) {
++			return -1;
++		}
++		memcpy(buf, initial, initial_len);
++		if (qtee_vfs_nodes[idx].data != NULL) {
++			kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
++			qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
++		}
++		qtee_vfs_nodes[idx].data = buf;
++		qtee_vfs_nodes[idx].size = initial_len;
++		qtee_vfs_nodes[idx].cap = initial_len;
++		qtee_vfs_total_bytes += initial_len;
++	}
++	return idx;
++}
++
++/* ---- Read-only ext4 walker for UFS LUN 5 persist (/dev/block/sdf7) /data/pfm ---- */
++
++struct qtee_ext4_sb {
++	uint32_t block_size;
++	uint32_t inodes_per_grp;
++	uint32_t inodes_count;
++	uint16_t inode_size;
++	uint16_t desc_size;
++};
++
++static int
++qtee_persist_read(uint64_t offset, void *buf, uint64_t len)
++{
++	return hakios_ufs_read_partition("persist", offset, (uint8_t *)buf, len, NULL);
++}
++
++static int
++qtee_ext4_read_inode(const struct qtee_ext4_sb *sb, uint32_t ino, uint8_t *inode_buf, size_t cap)
++{
++	uint8_t desc[64] = { 0 };
++	uint32_t grp, idx;
++	uint64_t desc_off, itab_blk, inode_off;
++
++	if (ino == 0 || ino > sb->inodes_count || cap < 128u) {
++		return -1;
++	}
++	grp = (ino - 1u) / sb->inodes_per_grp;
++	idx = (ino - 1u) % sb->inodes_per_grp;
++	desc_off = (sb->block_size == 1024u ? 2048ULL : (uint64_t)sb->block_size) +
++	    (uint64_t)grp * sb->desc_size;
++	if (qtee_persist_read(desc_off, desc, MIN(sb->desc_size, (uint16_t)sizeof(desc))) != 0) {
++		return -1;
++	}
++	itab_blk = qtee_rd_u32(desc + 8);
++	if (sb->desc_size >= 64u) {
++		itab_blk |= (uint64_t)qtee_rd_u32(desc + 40) << 32;
++	}
++	if (itab_blk == 0) {
++		return -1;
++	}
++	inode_off = itab_blk * sb->block_size + (uint64_t)idx * sb->inode_size;
++	if (qtee_persist_read(inode_off, inode_buf, MIN(cap, (size_t)sb->inode_size)) != 0) {
++		return -1;
++	}
++	return 0;
++}
++
++static int
++qtee_ext4_walk_extents(const struct qtee_ext4_sb *sb, const uint8_t *hdr, int depth_guard,
++    uint8_t *dst, size_t file_size)
++{
++	uint16_t magic = qtee_rd_u16(hdr + 0);
++	uint16_t entries = qtee_rd_u16(hdr + 2);
++	uint16_t depth = qtee_rd_u16(hdr + 6);
++
++	if (magic != 0xf30au || depth_guard > 4) {
++		return -1;
++	}
++	if (depth == 0) {
++		for (uint16_t i = 0; i < entries; i++) {
++			const uint8_t *ex = hdr + 12u + (size_t)i * 12u;
++			uint32_t ee_block = qtee_rd_u32(ex + 0);
++			uint16_t ee_len = qtee_rd_u16(ex + 4);
++			uint64_t pblk = (uint64_t)qtee_rd_u32(ex + 8) | ((uint64_t)qtee_rd_u16(ex + 6) << 32);
++			bool unwritten = (ee_len > 32768u);
++			uint32_t nblks = unwritten ? (ee_len - 32768u) : ee_len;
++
++			for (uint32_t b = 0; b < nblks; b++) {
++				size_t foff = (size_t)(ee_block + b) * sb->block_size;
++				if (foff >= file_size) {
++					break;
++				}
++				size_t take = MIN((size_t)sb->block_size, file_size - foff);
++				if (unwritten) {
++					bzero(dst + foff, take);
++				} else if (qtee_persist_read((pblk + b) * sb->block_size, dst + foff, take) != 0) {
++					return -1;
++				}
++			}
++		}
++		return 0;
++	}
++
++	uint8_t *blk = kalloc_data(sb->block_size, Z_WAITOK);
++	if (blk == NULL) {
++		return -1;
++	}
++	int rc = 0;
++	for (uint16_t i = 0; i < entries && rc == 0; i++) {
++		const uint8_t *ix = hdr + 12u + (size_t)i * 12u;
++		uint64_t leaf_blk = (uint64_t)qtee_rd_u32(ix + 4) | ((uint64_t)qtee_rd_u16(ix + 8) << 32);
++		if (leaf_blk == 0 ||
++		    qtee_persist_read(leaf_blk * sb->block_size, blk, sb->block_size) != 0) {
++			rc = -1;
++			break;
++		}
++		rc = qtee_ext4_walk_extents(sb, blk, depth_guard + 1, dst, file_size);
++	}
++	kfree_data(blk, sb->block_size);
++	return rc;
++}
++
++static uint8_t *
++qtee_ext4_read_file(const struct qtee_ext4_sb *sb, const uint8_t *inode, size_t *size_out)
++{
++	uint64_t sz = (uint64_t)qtee_rd_u32(inode + 4);
++	uint16_t mode = qtee_rd_u16(inode + 0);
++	uint32_t flags = qtee_rd_u32(inode + 32);
++
++	if ((mode & 0xf000u) == 0x8000u) {
++		sz |= (uint64_t)qtee_rd_u32(inode + 108) << 32;
++	}
++	if (sz > QTEE_VFS_MAX_FILE_SIZE) {
++		return NULL;
++	}
++	*size_out = (size_t)sz;
++	if (sz == 0) {
++		return NULL;
++	}
++	uint8_t *buf = kalloc_data((size_t)sz, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return NULL;
++	}
++	if ((flags & 0x80000u) != 0) {
++		if (qtee_ext4_walk_extents(sb, inode + 40, 0, buf, (size_t)sz) != 0) {
++			kfree_data(buf, (size_t)sz);
++			return NULL;
++		}
++		return buf;
++	}
++	/* Direct blocks fallback (non-extent inode). */
++	for (uint32_t i = 0; i < 12u; i++) {
++		uint32_t pblk = qtee_rd_u32(inode + 40 + i * 4u);
++		size_t foff = (size_t)i * sb->block_size;
++		if (foff >= sz) {
++			break;
++		}
++		if (pblk == 0) {
++			continue;
++		}
++		size_t take = MIN((size_t)sb->block_size, (size_t)sz - foff);
++		if (qtee_persist_read((uint64_t)pblk * sb->block_size, buf + foff, take) != 0) {
++			kfree_data(buf, (size_t)sz);
++			return NULL;
++		}
++	}
++	return buf;
++}
++
++static uint32_t
++qtee_ext4_lookup_child(const struct qtee_ext4_sb *sb, uint32_t dir_ino, const char *name)
++{
++	uint8_t inode[256] = { 0 };
++	size_t dir_sz = 0;
++	size_t nlen = strlen(name);
++	uint32_t found = 0;
++
++	if (qtee_ext4_read_inode(sb, dir_ino, inode, sizeof(inode)) != 0) {
++		return 0;
++	}
++	uint8_t *dir_data = qtee_ext4_read_file(sb, inode, &dir_sz);
++	if (dir_data == NULL || dir_sz == 0) {
++		return 0;
++	}
++	for (size_t off = 0; off + 8u <= dir_sz;) {
++		uint32_t ino = qtee_rd_u32(dir_data + off);
++		uint16_t rec_len = qtee_rd_u16(dir_data + off + 4);
++		uint8_t elen = dir_data[off + 6];
++		if (rec_len < 8u || off + rec_len > dir_sz) {
++			break;
++		}
++		if (ino != 0 && elen == nlen && memcmp(dir_data + off + 8, name, nlen) == 0) {
++			found = ino;
++			break;
++		}
++		off += rec_len;
++	}
++	kfree_data(dir_data, dir_sz);
++	return found;
++}
++
++static void
++qtee_ext4_import_dir(const struct qtee_ext4_sb *sb, uint32_t dir_ino, const char *vfs_dir,
++    int depth, uint32_t *files_imported)
++{
++	uint8_t inode[256] = { 0 };
++	size_t dir_sz = 0;
++
++	if (depth > 4) {
++		return;
++	}
++	(void)qtee_vfs_ensure_dir(vfs_dir);
++	if (qtee_ext4_read_inode(sb, dir_ino, inode, sizeof(inode)) != 0) {
++		return;
++	}
++	uint8_t *dir_data = qtee_ext4_read_file(sb, inode, &dir_sz);
++	if (dir_data == NULL || dir_sz == 0) {
++		return;
++	}
++
++	for (size_t off = 0; off + 8u <= dir_sz;) {
++		uint32_t ino = qtee_rd_u32(dir_data + off);
++		uint16_t rec_len = qtee_rd_u16(dir_data + off + 4);
++		uint8_t elen = dir_data[off + 6];
++		if (rec_len < 8u || off + rec_len > dir_sz) {
++			break;
++		}
++		if (ino != 0 && elen > 0 && elen < 128u && off + 8u + elen <= dir_sz) {
++			char name[128];
++			memcpy(name, dir_data + off + 8, elen);
++			name[elen] = '\0';
++			if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
++				char child_path[QTEE_VFS_PATH_MAX];
++				uint8_t cinode[256] = { 0 };
++				snprintf(child_path, sizeof(child_path), "%s/%s", vfs_dir, name);
++				if (qtee_ext4_read_inode(sb, ino, cinode, sizeof(cinode)) == 0) {
++					uint16_t mode = qtee_rd_u16(cinode + 0) & 0xf000u;
++					if (mode == 0x4000u) {
++						qtee_ext4_import_dir(sb, ino, child_path, depth + 1, files_imported);
++					} else if (mode == 0x8000u) {
++						size_t fsz = 0;
++						uint8_t *fdata = qtee_ext4_read_file(sb, cinode, &fsz);
++						if (qtee_vfs_create_file(child_path, fdata, fsz) >= 0) {
++							(*files_imported)++;
++						}
++						if (fdata != NULL) {
++							kfree_data(fdata, fsz);
++						}
++					}
++				}
++			}
++		}
++		off += rec_len;
++	}
++	kfree_data(dir_data, dir_sz);
++}
++
++static void
++qtee_vfs_seed_from_persist(void)
++{
++	uint8_t sb_buf[2048];
++	struct qtee_ext4_sb sb;
++	uint32_t imported = 0;
++
++	if (qtee_vfs_seeded) {
++		return;
++	}
++	qtee_vfs_seeded = true;
++	(void)qtee_vfs_ensure_dir("/persist/data/pfm/licenses");
++	(void)qtee_vfs_ensure_dir("/persist/secnvm");
++
++	if (qtee_persist_read(0, sb_buf, sizeof(sb_buf)) != 0) {
++		hakios_say("qtee8750: persist partition unreadable; starting with empty VFS\n");
++		return;
++	}
++	const uint8_t *s = sb_buf + 1024;
++	uint16_t magic = qtee_rd_u16(s + 0x38);
++	uint32_t log_bs = qtee_rd_u32(s + 0x18);
++	uint32_t incompat = qtee_rd_u32(s + 0x60);
++
++	bzero(&sb, sizeof(sb));
++	sb.block_size = (log_bs <= 4u) ? (1024u << log_bs) : 0;
++	sb.inodes_count = qtee_rd_u32(s + 0x00);
++	sb.inodes_per_grp = qtee_rd_u32(s + 0x28);
++	sb.inode_size = qtee_rd_u16(s + 0x58);
++	sb.desc_size = ((incompat & 0x80u) != 0) ? qtee_rd_u16(s + 0xfe) : 32u;
++
++	if (magic != 0xef53u || sb.block_size < 1024u || sb.inodes_per_grp == 0 ||
++	    sb.inode_size < 128u || sb.inode_size > 1024u || sb.desc_size < 32u) {
++		hakios_say("qtee8750: persist ext4 superblock invalid (magic=%#x bs=%u)\n", magic, sb.block_size);
++		return;
++	}
++
++	uint32_t data_ino = qtee_ext4_lookup_child(&sb, 2u, "data");
++	uint32_t pfm_ino = data_ino ? qtee_ext4_lookup_child(&sb, data_ino, "pfm") : 0;
++	if (pfm_ino != 0) {
++		qtee_ext4_import_dir(&sb, pfm_ino, "/persist/data/pfm", 0, &imported);
++	}
++	uint32_t secnvm_ino = qtee_ext4_lookup_child(&sb, 2u, "secnvm");
++	if (secnvm_ino != 0) {
++		qtee_ext4_import_dir(&sb, secnvm_ino, "/persist/secnvm", 0, &imported);
++	}
++	hakios_say("qtee8750: seeded VFS from persist ext4: %u files (%zu bytes)\n", imported, qtee_vfs_total_bytes);
++}
++
++/* ---- FS listener (lid 0x0a, libdrmfs.so smci_dispatch_cfi contract) ---- */
++
++static void
++qtee_fs_fill_stat(uint8_t *rsp, const struct qtee_vfs_node *node)
++{
++	bzero(rsp + 4, 96);
++	qtee_wr_u64(rsp + 4, 1ULL);
++	qtee_wr_u32(rsp + 20, node->is_dir ? 0040755u : 0100644u);
++	qtee_wr_u32(rsp + 24, 1u);
++	qtee_wr_u64(rsp + 48, (uint64_t)node->size);
++	qtee_wr_u32(rsp + 56, 4096u);
++	qtee_wr_u64(rsp + 60, (uint64_t)((node->size + 511u) / 512u));
++	qtee_wr_u64(rsp + 92, node->ino);
++	qtee_wr_i32(rsp + 100, 0);
++}
++
++static void
++qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
++{
++	uint32_t cmd = qtee_rd_u32(buf);
++	char path[QTEE_VFS_PATH_MAX];
++	char path2[QTEE_VFS_PATH_MAX];
++
++	if (buf_len < 512u) {
++		return;
++	}
++	qtee_fs_ops++;
++
++	switch (cmd) {
++	case 514u: { /* open */
++		char raw[QTEE_VFS_PATH_MAX];
++		uint32_t flags = qtee_rd_u32(buf + 0x104);
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++
++		int nidx = qtee_vfs_find(path);
++		if (nidx < 0 && (flags & QTEE_LINUX_O_CREAT) != 0) {
++			nidx = qtee_vfs_create_file(path, NULL, 0);
++		} else if (nidx >= 0 && (flags & QTEE_LINUX_O_CREAT) != 0 && (flags & QTEE_LINUX_O_EXCL) != 0) {
++			qtee_fs_last_errno = EEXIST;
++			qtee_wr_u32(buf, 514u);
++			qtee_wr_i32(buf + 4, -1);
++			return;
++		}
++		if (nidx < 0 || qtee_vfs_nodes[nidx].is_dir) {
++			qtee_fs_last_errno = (nidx < 0) ? ENOENT : EISDIR;
++			qtee_wr_u32(buf, 514u);
++			qtee_wr_i32(buf + 4, -1);
++			return;
++		}
++		if ((flags & QTEE_LINUX_O_TRUNC) != 0) {
++			qtee_vfs_nodes[nidx].size = 0;
++		}
++		int fd = -1;
++		for (uint32_t i = 0; i < QTEE_VFS_MAX_FDS; i++) {
++			if (!qtee_vfs_fds[i].used) {
++				qtee_vfs_fds[i].used = true;
++				qtee_vfs_fds[i].node_idx = (uint32_t)nidx;
++				qtee_vfs_fds[i].flags = flags;
++				qtee_vfs_fds[i].offset = (flags & QTEE_LINUX_O_APPEND) != 0 ?
++				    qtee_vfs_nodes[nidx].size : 0;
++				fd = (int)(i + 1u);
++				break;
++			}
++		}
++		if (fd < 0) {
++			qtee_fs_last_errno = EMFILE;
++		}
++		qtee_wr_u32(buf, 514u);
++		qtee_wr_i32(buf + 4, fd);
++		return;
++	}
++	case 519u: { /* read */
++		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
++		uint32_t count = qtee_rd_u32(buf + 8);
++		if (buf_len < QTEE_FS_MAX_IO + 8u) {
++			return;
++		}
++		if (fd < 1 || (uint32_t)fd > QTEE_VFS_MAX_FDS || !qtee_vfs_fds[fd - 1].used) {
++			qtee_fs_last_errno = EBADF;
++			qtee_wr_u32(buf, 519u);
++			qtee_wr_i32(buf + QTEE_FS_MAX_IO + 4u, -1);
++			return;
++		}
++		struct qtee_vfs_fd *f = &qtee_vfs_fds[fd - 1];
++		struct qtee_vfs_node *n = &qtee_vfs_nodes[f->node_idx];
++		if (count > QTEE_FS_MAX_IO) {
++			count = QTEE_FS_MAX_IO;
++		}
++		size_t avail = (f->offset < n->size) ? (n->size - f->offset) : 0;
++		size_t take = MIN((size_t)count, avail);
++		if (take > 0 && n->data != NULL) {
++			memcpy(buf + 4, n->data + f->offset, take);
++			f->offset += take;
++		}
++		qtee_wr_u32(buf, 519u);
++		qtee_wr_i32(buf + QTEE_FS_MAX_IO + 4u, (int32_t)take);
++		return;
++	}
++	case 520u: { /* write (RAM VFS only; never writes flash) */
++		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
++		uint32_t count = (buf_len >= QTEE_FS_MAX_IO + 12u) ? qtee_rd_u32(buf + QTEE_FS_MAX_IO + 8u) : 0;
++		if (fd < 1 || (uint32_t)fd > QTEE_VFS_MAX_FDS || !qtee_vfs_fds[fd - 1].used) {
++			qtee_fs_last_errno = EBADF;
++			qtee_wr_u32(buf, 520u);
++			qtee_wr_i32(buf + 4, -1);
++			return;
++		}
++		struct qtee_vfs_fd *f = &qtee_vfs_fds[fd - 1];
++		struct qtee_vfs_node *n = &qtee_vfs_nodes[f->node_idx];
++		if (count > QTEE_FS_MAX_IO) {
++			count = QTEE_FS_MAX_IO;
++		}
++		if ((f->flags & QTEE_LINUX_O_APPEND) != 0) {
++			f->offset = n->size;
++		}
++		size_t need = f->offset + count;
++		if (need > QTEE_VFS_MAX_FILE_SIZE) {
++			qtee_fs_last_errno = ENOSPC;
++			qtee_wr_u32(buf, 520u);
++			qtee_wr_i32(buf + 4, -1);
++			return;
++		}
++		if (need > n->cap) {
++			size_t new_cap = (need + 4095u) & ~4095ULL;
++			if (new_cap > QTEE_VFS_MAX_FILE_SIZE) {
++				new_cap = QTEE_VFS_MAX_FILE_SIZE;
++			}
++			if (qtee_vfs_total_bytes - n->cap + new_cap > QTEE_VFS_MAX_TOTAL_MEM) {
++				qtee_fs_last_errno = ENOSPC;
++				qtee_wr_u32(buf, 520u);
++				qtee_wr_i32(buf + 4, -1);
++				return;
++			}
++			uint8_t *nbuf = kalloc_data(new_cap, Z_WAITOK | Z_ZERO);
++			if (nbuf == NULL) {
++				qtee_fs_last_errno = ENOMEM;
++				qtee_wr_u32(buf, 520u);
++				qtee_wr_i32(buf + 4, -1);
++				return;
++			}
++			if (n->data != NULL) {
++				memcpy(nbuf, n->data, n->size);
++				kfree_data(n->data, n->cap);
++				qtee_vfs_total_bytes -= n->cap;
++			}
++			n->data = nbuf;
++			n->cap = new_cap;
++			qtee_vfs_total_bytes += new_cap;
++		}
++		if (count > 0) {
++			memcpy(n->data + f->offset, buf + 8, count);
++			f->offset += count;
++			if (f->offset > n->size) {
++				n->size = f->offset;
++			}
++		}
++		qtee_wr_u32(buf, 520u);
++		qtee_wr_i32(buf + 4, (int32_t)count);
++		return;
++	}
++	case 521u: { /* close */
++		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
++		int32_t ret = -1;
++		if (fd >= 1 && (uint32_t)fd <= QTEE_VFS_MAX_FDS && qtee_vfs_fds[fd - 1].used) {
++			qtee_vfs_fds[fd - 1].used = false;
++			ret = 0;
++		} else {
++			qtee_fs_last_errno = EBADF;
++		}
++		qtee_wr_u32(buf, 521u);
++		qtee_wr_i32(buf + 4, ret);
++		return;
++	}
++	case 522u: { /* lseek */
++		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
++		int32_t off = (int32_t)qtee_rd_u32(buf + 8);
++		int32_t whence = (int32_t)qtee_rd_u32(buf + 12);
++		int32_t ret = -1;
++		if (fd >= 1 && (uint32_t)fd <= QTEE_VFS_MAX_FDS && qtee_vfs_fds[fd - 1].used) {
++			struct qtee_vfs_fd *f = &qtee_vfs_fds[fd - 1];
++			struct qtee_vfs_node *n = &qtee_vfs_nodes[f->node_idx];
++			int64_t target = (whence == 0) ? off :
++			    (whence == 1) ? ((int64_t)f->offset + off) :
++			    (whence == 2) ? ((int64_t)n->size + off) : -1;
++			if (target >= 0 && (uint64_t)target <= QTEE_VFS_MAX_FILE_SIZE) {
++				f->offset = (size_t)target;
++				ret = (int32_t)target;
++			} else {
++				qtee_fs_last_errno = EINVAL;
++			}
++		} else {
++			qtee_fs_last_errno = EBADF;
++		}
++		qtee_wr_u32(buf, 522u);
++		qtee_wr_i32(buf + 4, ret);
++		return;
++	}
++	case 524u:   /* unlink */
++	case 525u: { /* rmdir */
++		char raw[QTEE_VFS_PATH_MAX];
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++		int idx = qtee_vfs_find(path);
++		int32_t ret = -1;
++		if (idx >= 0) {
++			if (qtee_vfs_nodes[idx].data != NULL) {
++				kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
++				qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
++			}
++			bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
++			ret = 0;
++		} else {
++			qtee_fs_last_errno = ENOENT;
++		}
++		qtee_wr_u32(buf, cmd);
++		qtee_wr_i32(buf + 4, ret);
++		return;
++	}
++	case 526u: { /* fstat */
++		int32_t fd = (int32_t)qtee_rd_u32(buf + 4);
++		qtee_wr_u32(buf, 526u);
++		if (fd >= 1 && (uint32_t)fd <= QTEE_VFS_MAX_FDS && qtee_vfs_fds[fd - 1].used) {
++			qtee_fs_fill_stat(buf, &qtee_vfs_nodes[qtee_vfs_fds[fd - 1].node_idx]);
++		} else {
++			qtee_fs_last_errno = EBADF;
++			qtee_wr_i32(buf + 100, -1);
++		}
++		return;
++	}
++	case 527u: { /* lstat */
++		char raw[QTEE_VFS_PATH_MAX];
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++		int idx = qtee_vfs_find(path);
++		qtee_wr_u32(buf, 527u);
++		if (idx >= 0) {
++			qtee_fs_fill_stat(buf, &qtee_vfs_nodes[idx]);
++		} else {
++			qtee_fs_last_errno = ENOENT;
++			qtee_wr_i32(buf + 100, -1);
++		}
++		return;
++	}
++	case 528u: { /* mkdir */
++		char raw[QTEE_VFS_PATH_MAX];
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++		int idx = qtee_vfs_ensure_dir(path);
++		qtee_wr_u32(buf, 528u);
++		qtee_wr_i32(buf + 4, idx >= 0 ? 0 : -1);
++		return;
++	}
++	case 529u: { /* testdir */
++		char raw[QTEE_VFS_PATH_MAX];
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++		int idx = qtee_vfs_find(path);
++		qtee_wr_u32(buf, 529u);
++		qtee_wr_i32(buf + 4, (idx >= 0 && qtee_vfs_nodes[idx].is_dir) ? 1 : 0);
++		return;
++	}
++	case 534u: { /* sync */
++		qtee_wr_u32(buf, 534u);
++		qtee_wr_i32(buf + 4, 0);
++		return;
++	}
++	case 535u: { /* rename */
++		char raw1[QTEE_VFS_PATH_MAX], raw2[QTEE_VFS_PATH_MAX];
++		memcpy(raw1, buf + 4, sizeof(raw1) - 1);
++		raw1[sizeof(raw1) - 1] = '\0';
++		memcpy(raw2, buf + 260, sizeof(raw2) - 1);
++		raw2[sizeof(raw2) - 1] = '\0';
++		qtee_vfs_norm_path(raw1, path, sizeof(path));
++		qtee_vfs_norm_path(raw2, path2, sizeof(path2));
++		int src = qtee_vfs_find(path);
++		int dst = qtee_vfs_find(path2);
++		int32_t ret = -1;
++		if (src >= 0) {
++			if (dst >= 0 && dst != src) {
++				if (qtee_vfs_nodes[dst].data != NULL) {
++					kfree_data(qtee_vfs_nodes[dst].data, qtee_vfs_nodes[dst].cap);
++					qtee_vfs_total_bytes -= qtee_vfs_nodes[dst].cap;
++				}
++				bzero(&qtee_vfs_nodes[dst], sizeof(qtee_vfs_nodes[dst]));
++			}
++			strlcpy(qtee_vfs_nodes[src].path, path2, sizeof(qtee_vfs_nodes[src].path));
++			ret = 0;
++		} else {
++			qtee_fs_last_errno = ENOENT;
++		}
++		qtee_wr_u32(buf, 535u);
++		qtee_wr_i32(buf + 4, ret);
++		return;
++	}
++	case 537u: { /* opendir */
++		char raw[QTEE_VFS_PATH_MAX];
++		memcpy(raw, buf + 4, sizeof(raw) - 1);
++		raw[sizeof(raw) - 1] = '\0';
++		qtee_vfs_norm_path(raw, path, sizeof(path));
++		int idx = qtee_vfs_find(path);
++		qtee_wr_u32(buf, 537u);
++		if (idx < 0 || !qtee_vfs_nodes[idx].is_dir) {
++			qtee_fs_last_errno = ENOENT;
++			qtee_wr_u64(buf + 4, 0);
++			qtee_wr_i32(buf + 12, -3);
++			return;
++		}
++		for (uint32_t d = 0; d < QTEE_VFS_MAX_DIRS; d++) {
++			if (!qtee_vfs_dirs[d].used) {
++				qtee_vfs_dirs[d].used = true;
++				strlcpy(qtee_vfs_dirs[d].prefix, path, sizeof(qtee_vfs_dirs[d].prefix));
++				qtee_vfs_dirs[d].cursor = 0;
++				qtee_wr_u64(buf + 4, (uint64_t)(d + 1u));
++				qtee_wr_i32(buf + 12, 0);
++				return;
++			}
++		}
++		qtee_fs_last_errno = EMFILE;
++		qtee_wr_u64(buf + 4, 0);
++		qtee_wr_i32(buf + 12, -1);
++		return;
++	}
++	case 538u: { /* readdir: packed 283-byte response matching libdrmfs.so */
++		uint64_t dh = qtee_rd_u64(buf + 4);
++		bzero(buf, 284u);
++		qtee_wr_u32(buf, 538u);
++		if (dh == 0 || dh > QTEE_VFS_MAX_DIRS || !qtee_vfs_dirs[dh - 1].used) {
++			qtee_fs_last_errno = EBADF;
++			qtee_wr_i32(buf + 279, -2);
++			return;
++		}
++		struct qtee_vfs_dir *dir = &qtee_vfs_dirs[dh - 1];
++		size_t plen = strlen(dir->prefix);
++		while (dir->cursor < QTEE_VFS_MAX_NODES) {
++			const struct qtee_vfs_node *n = &qtee_vfs_nodes[dir->cursor++];
++			if (!n->used) {
++				continue;
++			}
++			if (strncmp(n->path, dir->prefix, plen) != 0 || n->path[plen] != '/') {
++				continue;
++			}
++			const char *child = n->path + plen + 1;
++			if (*child == '\0' || strchr(child, '/') != NULL) {
++				continue;
++			}
++			qtee_wr_u64(buf + 4, n->ino);
++			qtee_wr_u64(buf + 12, (uint64_t)dir->cursor);
++			qtee_wr_u16(buf + 20, (uint16_t)(24u + strlen(child) + 1u));
++			buf[22] = n->is_dir ? 4u : 8u; /* DT_DIR / DT_REG */
++			strlcpy((char *)(buf + 23), child, 256u);
++			qtee_wr_i32(buf + 279, 0);
++			return;
++		}
++		/* EOF: d_ino = 0, ret = 0 */
++		qtee_wr_u64(buf + 4, 0);
++		qtee_wr_i32(buf + 279, 0);
++		return;
++	}
++	case 539u: { /* closedir */
++		uint64_t dh = qtee_rd_u64(buf + 4);
++		int32_t ret = -2;
++		if (dh >= 1 && dh <= QTEE_VFS_MAX_DIRS && qtee_vfs_dirs[dh - 1].used) {
++			qtee_vfs_dirs[dh - 1].used = false;
++			ret = 0;
++		}
++		qtee_wr_u32(buf, 539u);
++		qtee_wr_i32(buf + 4, ret);
++		return;
++	}
++	case 540u: { /* get_errno */
++		qtee_wr_u32(buf, 540u);
++		qtee_wr_i32(buf + 4, qtee_fs_last_errno);
++		return;
++	}
++	case 541u: { /* end */
++		qtee_wr_u32(buf, 541u);
++		qtee_wr_i32(buf + 4, 0);
++		return;
++	}
++	default:
++		hakios_say("qtee8750: fs listener unhandled cmd=%u\n", cmd);
++		qtee_wr_u32(buf, cmd);
++		qtee_wr_i32(buf + 4, -1);
++		return;
++	}
++}
++
++/* ---- RPMB listener (lid 0x2000, librpmb.so smci_dispatch_cfi contract) ---- */
++
++static uint32_t qtee_rpmb_size_mult;
++static uint32_t qtee_rpmb_rel_wr_sec_c = 1u;
++static bool qtee_rpmb_inited;
++
++static void
++qtee_listener_dispatch_rpmb(uint8_t *buf, size_t buf_len)
++{
++	uint32_t cmd = qtee_rd_u32(buf);
++
++	if (buf_len < 64u) {
++		return;
++	}
++	qtee_rpmb_ops++;
++
++	if (!qtee_rpmb_inited) {
++		uint32_t sm = 0, rw = 0;
++		if (hakios_ufs_rpmb_get_info(&sm, &rw) == 0 && rw > 0) {
++			qtee_rpmb_size_mult = sm;
++			qtee_rpmb_rel_wr_sec_c = rw;
++			qtee_rpmb_inited = true;
++		}
++	}
++
++	switch (cmd) {
++	case 257u: { /* RPMB_INIT */
++		uint32_t ver = qtee_rd_u32(buf + 4);
++		int32_t st = qtee_rpmb_inited ? 0 : -1;
++		uint32_t rel_wr = qtee_rpmb_rel_wr_sec_c;
++		/* Ensure max single-transfer response fits inside listener buffer. */
++		uint32_t max_frames = (uint32_t)((buf_len - 20u) / 512u);
++		if (rel_wr == 0) {
++			rel_wr = 1u;
++		}
++		if (rel_wr > max_frames) {
++			rel_wr = max_frames;
++		}
++		qtee_wr_u32(buf + 0, 257u);
++		qtee_wr_u32(buf + 4, ver >= 2u ? 2u : 1u);
++		qtee_wr_i32(buf + 8, st);
++		qtee_wr_u32(buf + 12, qtee_rpmb_size_mult);
++		qtee_wr_u32(buf + 16, rel_wr);
++		if (ver >= 2u) {
++			qtee_wr_u32(buf + 20, 9u); /* UFS */
++			bzero(buf + 24, 16u);
++		}
++		return;
++	}
++	case 258u: { /* RPMB_READ */
++		uint32_t num_blks = qtee_rd_u32(buf + 4);
++		uint32_t req_off = qtee_rd_u32(buf + 12);
++		uint32_t max_frames = (uint32_t)((buf_len - 20u) / 512u);
++		uint32_t max_chunk = qtee_rpmb_rel_wr_sec_c ? qtee_rpmb_rel_wr_sec_c : 1u;
++		if (max_chunk > max_frames) {
++			max_chunk = max_frames;
++		}
++		uint32_t total_bytes = num_blks * 512u;
++		int e = 0;
++
++		if (num_blks == 0 || req_off >= buf_len || buf_len - req_off < 512u ||
++		    total_bytes > buf_len - 20u) {
++			qtee_wr_i32(buf + 4, -1);
++			qtee_wr_u32(buf + 8, 0);
++			qtee_wr_u32(buf + 12, 20u);
++			return;
++		}
++
++		/* Copy request frames aside because responses overwrite buf + 20. */
++		uint32_t num_reqs = (num_blks + max_chunk - 1u) / max_chunk;
++		uint32_t req_bytes = num_reqs * 512u;
++		if (req_bytes > buf_len - req_off) {
++			req_bytes = 512u;
++			num_reqs = 1u;
++		}
++		uint8_t *req_copy = kalloc_data(req_bytes, Z_WAITOK);
++		if (req_copy == NULL) {
++			qtee_wr_i32(buf + 4, -1);
++			qtee_wr_u32(buf + 8, 0);
++			qtee_wr_u32(buf + 12, 20u);
++			return;
++		}
++		memcpy(req_copy, buf + req_off, req_bytes);
++
++		uint32_t done = 0;
++		for (uint32_t r = 0; done < num_blks && e == 0; r++) {
++			uint32_t cnt = MIN(max_chunk, num_blks - done);
++			uint32_t ridx = (r < num_reqs) ? r : 0;
++			const uint8_t *rf = req_copy + ridx * 512u;
++			uint16_t req_type = ((uint16_t)rf[510] << 8) | rf[511];
++			/* Read Write Counter (0x0002) always returns 1 frame; data read (0x0004) returns cnt frames. */
++			uint32_t spi_blks = (req_type == 0x0002u) ? 1u : cnt;
++			e = hakios_ufs_rpmb_spo(rf, 512u);
++			if (e == 0) {
++				e = hakios_ufs_rpmb_spi(buf + 20u + done * 512u, spi_blks * 512u);
++			}
++			if (e != 0) {
++				hakios_say("qtee8750: rpmb read failed (e=%d num_blks=%u cnt=%u spi_blks=%u req_type=%#04x rel_wr=%u)\n",
++				    e, num_blks, cnt, spi_blks, req_type, max_chunk);
++			}
++			done += cnt;
++		}
++		kfree_data(req_copy, req_bytes);
++
++		qtee_wr_u32(buf + 0, 258u);
++		qtee_wr_i32(buf + 4, e == 0 ? 0 : -1);
++		qtee_wr_u32(buf + 8, e == 0 ? total_bytes : 0);
++		qtee_wr_u32(buf + 12, 20u);
++		return;
++	}
++	case 259u: { /* RPMB_WRITE */
++		uint32_t num_blks = qtee_rd_u32(buf + 4);
++		uint32_t req_off = qtee_rd_u32(buf + 12);
++		uint32_t rel_wr = qtee_rd_u32(buf + 20);
++		uint8_t result_req[512] = { 0 };
++		uint8_t resp_frame[512] = { 0 };
++		int e = 0;
++
++		if (rel_wr == 0) {
++			rel_wr = 1u;
++		}
++		if (num_blks == 0 || req_off >= buf_len || (uint64_t)num_blks * 512u > buf_len - req_off) {
++			qtee_wr_i32(buf + 4, -1);
++			qtee_wr_u32(buf + 8, 0);
++			qtee_wr_u32(buf + 12, 20u);
++			return;
++		}
++		result_req[510] = 0x00u;
++		result_req[511] = 0x05u; /* RPMB_REQ_RESULT_READ */
++
++		uint32_t done = 0;
++		while (done < num_blks && e == 0) {
++			uint32_t cnt = MIN(rel_wr, num_blks - done);
++			e = hakios_ufs_rpmb_spo(buf + req_off + done * 512u, cnt * 512u);
++			if (e == 0) {
++				e = hakios_ufs_rpmb_spo(result_req, 512u);
++			}
++			if (e == 0) {
++				e = hakios_ufs_rpmb_spi(resp_frame, 512u);
++			}
++			done += cnt;
++		}
++		if (e == 0) {
++			memcpy(buf + 20u, resp_frame, 512u);
++		}
++		qtee_wr_u32(buf + 0, 259u);
++		qtee_wr_i32(buf + 4, e == 0 ? 0 : -1);
++		qtee_wr_u32(buf + 8, e == 0 ? 512u : 0);
++		qtee_wr_u32(buf + 12, 20u);
++		return;
++	}
++	case 260u: { /* RPMB_PARTI_CFG */
++		qtee_wr_u32(buf + 0, 260u);
++		qtee_wr_i32(buf + 4, -1);
++		qtee_wr_u32(buf + 8, 0);
++		qtee_wr_u32(buf + 12, 16u);
++		return;
++	}
++	default:
++		hakios_say("qtee8750: rpmb listener unhandled cmd=%u\n", cmd);
++		qtee_wr_i32(buf + 4, -1);
++		return;
++	}
++}
++
++/* ---- TIME listener (lid 0x0b, libdrmtime.so contract) ---- */
++
++static void
++qtee_unix_to_tm(uint64_t sec, int32_t tm_out[9])
++{
++	/* Civil date from Unix days (Howard Hinnant's algorithm). */
++	int64_t days = (int64_t)(sec / 86400ULL);
++	int32_t rem = (int32_t)(sec % 86400ULL);
++	int64_t z = days + 719468LL;
++	int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
++	uint32_t doe = (uint32_t)(z - era * 146097LL);
++	uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
++	int64_t y = (int64_t)yoe + era * 400LL;
++	uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
++	uint32_t mp = (5u * doy + 2u) / 153u;
++	uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
++	uint32_t m = mp < 10u ? mp + 3u : mp - 9u;
++	if (m <= 2u) {
++		y++;
++	}
++
++	bool leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
++	uint32_t yday = (m >= 3u) ? (doy + (leap ? 60u : 59u)) : (doy - 306u);
++
++	tm_out[0] = rem % 60;           /* tm_sec */
++	tm_out[1] = (rem / 60) % 60;    /* tm_min */
++	tm_out[2] = rem / 3600;         /* tm_hour */
++	tm_out[3] = (int32_t)d;         /* tm_mday */
++	tm_out[4] = (int32_t)(m - 1u);  /* tm_mon (0..11) */
++	tm_out[5] = (int32_t)(y - 1900);/* tm_year */
++	tm_out[6] = (int32_t)((days + 4LL) % 7LL); /* tm_wday (1970-01-01 = Thu) */
++	tm_out[7] = (int32_t)yday;      /* tm_yday (0..365 from Jan 1) */
++	tm_out[8] = 0;                  /* tm_isdst */
++}
++
++static void
++qtee_listener_dispatch_time(uint8_t *buf, size_t buf_len)
++{
++	uint32_t cmd = qtee_rd_u32(buf);
++	clock_sec_t sec = 0;
++	clock_nsec_t nsec = 0;
++
++	if (buf_len < 64u) {
++		return;
++	}
++	qtee_time_ops++;
++	clock_get_calendar_nanotime(&sec, &nsec);
++
++	switch (cmd) {
++	case 0x302u: /* time_getutcsec */
++		qtee_wr_u32(buf + 0, 0);
++		qtee_wr_u32(buf + 4, (uint32_t)sec);
++		qtee_wr_u32(buf + 8, 0);
++		qtee_wr_i32(buf + 12, 0);
++		return;
++	case 0x303u: { /* time_getsystime */
++		int32_t tm[9];
++		qtee_unix_to_tm((uint64_t)sec, tm);
++		qtee_wr_u32(buf + 0, 0);
++		for (int i = 0; i < 9; i++) {
++			qtee_wr_i32(buf + 4 + i * 4, tm[i]);
++		}
++		qtee_wr_i32(buf + 40, 0);
++		return;
++	}
++	case 0x304u: /* time_gettimems */
++		qtee_wr_u32(buf + 0, 0);
++		qtee_wr_u64(buf + 4, (uint64_t)sec * 1000ULL + (uint64_t)(nsec / 1000000u));
++		return;
++	case 0x305u: /* time_gethlosutc */
++		qtee_wr_u32(buf + 0, 0);
++		qtee_wr_u32(buf + 4, (uint32_t)sec);
++		qtee_wr_u32(buf + 8, (uint32_t)nsec);
++		qtee_wr_i32(buf + 12, 0);
++		return;
++	case 0x306u: /* time_end */
++		qtee_wr_u32(buf + 0, 0);
++		qtee_wr_i32(buf + 4, 0);
++		return;
++	default:
++		qtee_wr_u32(buf + 0, 0);
++		qtee_wr_i32(buf + 4, -1);
++		return;
++	}
++}
++
++#endif /* _HAKIOS_QTEE_SM8750_FS_INC_ */
+diff --git a/drivers/board/qtee_sm8750.c b/drivers/board/qtee_sm8750.c
+new file mode 100644
+index 0000000..38ac833
+--- /dev/null
++++ b/drivers/board/qtee_sm8750.c
+@@ -0,0 +1,775 @@
++/*
++ * qtee_sm8750.c - SM8750 (haotian / Xiaomi 15 Pro) QTEE ShmBridge, SMCInvoke
++ * transport, QSEE listeners (RPMB 0x2000, FS 0x0a, TIME 0x0b), and CPFM
++ * (qwes TA, UID 119) client.
++ *
++ * Services MPSS Smart Transmit (FID 1118) license verification natively via
++ * this device's own TrustZone QTEE, UFS 4.0 RPMB W-LUN (0xC4), and read-only
++ * UFS LUN 5 persist (/dev/block/sdf7) /data/pfm ext4 snapshot.
++ */
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <sys/errno.h>
++#include <sys/param.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++
++#include "kernel.h"
++#include "log.h"
++#include "ufshc.h"
++#include "qtee_sm8750.h"
++
++extern void IOSleep(unsigned int milliseconds);
++extern int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes);
++
++/* ---- SMCCC / QCOM SCM constants ---- */
++
++#define QTEE_SMC_SHM_ENABLE     0x42000c1cULL
++#define QTEE_SMC_SHM_CREATE     0x42000c1eULL
++
++#define QTEE_SMC_QSEOS_DEREG_LID 0x72000202ULL
++#define QTEE_SMC_INVOKE_LEGACY  0x72000600ULL
++#define QTEE_SMC_CB_RSP         0x72000601ULL
++#define QTEE_SMC_INVOKE         0x72000602ULL
++
++#define QTEE_INVOKE_PARAM_ID    0x224ULL /* 4 args: RW, VAL, RW, VAL */
++#define QTEE_CB_RSP_PARAM_ID    0x22ULL  /* 2 args: RW, VAL */
++
++#define QTEE_PERM_RW            6u
++#define QTEE_VMID_HLOS          3u
++#define QTEE_SHM_NOT_SUPPORTED  4LL
++
++#define QTEE_RESULT_INBOUND_REQ 3ULL
++
++/* SMCInvoke object handles and operations */
++#define QTEE_OBJ_NULL           0u
++#define QTEE_OBJ_ROOT           1u
++#define QTEE_OP_RETAIN          0xfffeu
++#define QTEE_OP_RELEASE         0xffffu
++
++#define QTEE_ROOT_OP_REG_CRED   5u
++#define QTEE_ROOT_OP_REG_LEGACY 2u
++#define QTEE_CLIENTENV_OP_OPEN  0u
++
++#define QTEE_UID_APPLOADER      3u
++#define QTEE_UID_REG_LISTENER   87u
++#define QTEE_UID_CPFM           119u
++
++#define QTEE_APPLOADER_OP_EMBED 2u
++#define QTEE_CPFM_OP_CHECK_SEC  4u
++#define QTEE_CPFM_OP_CHECK_FIDS 7u
++
++#define QTEE_OBJ_OK             0
++#define QTEE_OBJ_ERR_INVALID    2
++#define QTEE_OBJ_ERR_BADOBJ     (-2)
++#define QTEE_OBJ_ERR_BUSY       (-99)
++
++#define QTEE_KRNL_SRVR_ID       0u
++#define QTEE_MEM_RGN_SRVR_ID    1u
++#define QTEE_MEM_MAP_SRVR_ID    2u
++#define QTEE_CBOBJ_SRVR_ID      0x10u
++
++#define QTEE_HANDLE_MAKE_LOCAL(srvr, objid) \
++	((uint32_t)((((0x8000u | ((objid) & 0x7fffu)) << 16) | ((srvr) & 0xffffu))))
++#define QTEE_HANDLE_IS_LOCAL(h) (((h) & 0x80000000u) != 0)
++#define QTEE_HANDLE_SRVR(h)     ((uint16_t)((h) & 0xffffu))
++#define QTEE_HANDLE_OBJID(h)    ((uint16_t)(((h) >> 16) & 0x7fffu))
++
++#define QTEE_COUNTS_PACK(bi, bo, oi, oo) \
++	(((uint32_t)(bi) & 0xfu) | (((uint32_t)(bo) & 0xfu) << 4) | \
++	(((uint32_t)(oi) & 0xfu) << 8) | (((uint32_t)(oo) & 0xfu) << 12))
++
++#define QTEE_ALIGN8(x)          (((x) + 7u) & ~7u)
++
++/* Page-aligned shared memory sizes (multiples of both 4 KB and 16 KB XNU pages). */
++#define QTEE_MSG_BUF_SIZE       16384u
++#define QTEE_LISTENER_BUF_SIZE  65536u
++#define QTEE_MAX_CALLBACKS      256u
++#define QTEE_MAX_ARGS           16u
++
++struct qtee_msg_hdr {
++	uint32_t tzhandle;
++	uint32_t op;
++	uint32_t counts;
++};
++
++union qtee_tz_arg {
++	struct {
++		uint32_t offset;
++		uint32_t size;
++	} b;
++	int32_t handle;
++	uint64_t raw;
++};
++
++struct qtee_cb_req {
++	int32_t result;
++	struct qtee_msg_hdr hdr;
++	union qtee_tz_arg args[];
++};
++
++struct qtee_map_info {
++	uint64_t paddr;
++	uint64_t len;
++	uint32_t perms;
++} __attribute__((packed));
++
++struct qtee_shm {
++	uint8_t *va;
++	uint64_t pa;
++	size_t size;
++	uint64_t bridge_handle;
++	bool registered;
++};
++
++struct qtee_listener {
++	uint32_t lid;
++	const char *name;
++	void (*dispatch)(uint8_t *buf, size_t len);
++	struct qtee_shm shm;
++	uint32_t reg_obj;
++	uint32_t cbo_handle;
++	uint32_t mem_rgn_handle;
++	uint32_t mem_map_handle;
++	bool active;
++};
++
++/* Include listeners (RPMB, persist ext4 VFS FS, TIME). */
++#include "qtee_sm8750_fs.inc"
++
++static LCK_GRP_DECLARE(qtee_lck_grp, "hakios-qtee");
++static LCK_MTX_DECLARE(qtee_lock, &qtee_lck_grp);
++
++static int qtee_ready_flag;
++static bool qtee_shm_enabled;
++static int qtee_shm_mode; /* 0=unprobed, 1=hyp-self-owner, 2=hlos-vmid */
++static uint64_t qtee_invoke_smc_id = QTEE_SMC_INVOKE;
++
++static struct qtee_shm qtee_in_shm;
++static struct qtee_shm qtee_out_shm;
++
++static uint32_t qtee_client_env;
++static uint32_t qtee_app_loader;
++static uint32_t qtee_qwes_ctrl;
++static uint32_t qtee_cpfm_obj;
++
++static uint64_t qtee_pfm_calls;
++static uint64_t qtee_pfm_ok;
++static uint64_t qtee_pfm_err;
++
++static struct qtee_listener qtee_listeners[3] = {
++	{ .lid = 0x2000u, .name = "rpmb", .dispatch = qtee_listener_dispatch_rpmb },
++	{ .lid = 0x000au, .name = "fs",   .dispatch = qtee_listener_dispatch_fs },
++	{ .lid = 0x000bu, .name = "time", .dispatch = qtee_listener_dispatch_time },
++};
++
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_INT(_kern_hakios, OID_AUTO, qtee_ready, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_ready_flag, 0, "QTEE CPFM (qwes) ready state");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_pfm_calls, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_pfm_calls, "Total QTEE CPFM license check calls");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_pfm_ok, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_pfm_ok, "Successful QTEE CPFM license check calls");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_pfm_err, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_pfm_err, "Failed QTEE CPFM license check calls");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_rpmb_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_rpmb_ops, "QTEE RPMB listener operations");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_fs_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_fs_ops, "QTEE FS listener operations");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_time_ops, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &qtee_time_ops, "QTEE TIME listener operations");
++
++/* ---- Low-level ARM SMCCC SMC64 transport ---- */
++
++static int64_t
++qtee_smc64(uint64_t smc_id, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
++    uint64_t *r1_out, uint64_t *r2_out, uint64_t *r3_out)
++{
++#if defined(__arm64__) || defined(__aarch64__)
++	uint64_t x0 = smc_id;
++	uint64_t x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x5 = a3, x6 = 0;
++	unsigned busy_tries = 0;
++
++	for (unsigned tries = 0; tries < 2000u; tries++) {
++		register uint64_t rx0 __asm__("x0") = x0;
++		register uint64_t rx1 __asm__("x1") = x1;
++		register uint64_t rx2 __asm__("x2") = x2;
++		register uint64_t rx3 __asm__("x3") = x3;
++		register uint64_t rx4 __asm__("x4") = x4;
++		register uint64_t rx5 __asm__("x5") = x5;
++		register uint64_t rx6 __asm__("x6") = x6;
++		register uint64_t rx7 __asm__("x7") = 0;
++
++		__asm__ volatile("smc #0"
++		    : "+r"(rx0), "+r"(rx1), "+r"(rx2), "+r"(rx3), "+r"(rx4), "+r"(rx5), "+r"(rx6), "+r"(rx7)
++		    :
++		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++
++		if (rx0 == 1ULL) {
++			/* QCOM_SCM_INTERRUPTED: resume with session ID in x6. */
++			x0 = 1ULL;
++			x1 = arginfo;
++			x2 = a0;
++			x3 = a1;
++			x4 = a2;
++			x5 = a3;
++			x6 = rx6;
++			delay_for_interval(1, NSEC_PER_MSEC);
++			continue;
++		}
++		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
++		if ((sr0 == -12 || sr0 == -3145800) && busy_tries < 200u) {
++			busy_tries++;
++			x0 = smc_id;
++			x1 = arginfo;
++			x2 = a0;
++			x3 = a1;
++			x4 = a2;
++			x5 = a3;
++			x6 = 0;
++			IOSleep(20);
++			continue;
++		}
++		if (r1_out != NULL) {
++			*r1_out = rx1;
++		}
++		if (r2_out != NULL) {
++			*r2_out = rx2;
++		}
++		if (r3_out != NULL) {
++			*r3_out = rx3;
++		}
++		return sr0;
++	}
++	return -ETIMEDOUT;
++#else
++	(void)smc_id; (void)arginfo; (void)a0; (void)a1; (void)a2; (void)a3;
++	(void)r1_out; (void)r2_out; (void)r3_out;
++	return -ENODEV;
++#endif
++}
++
++/* ---- ShmBridge management ---- */
++
++static void
++qtee_shm_enable(void)
++{
++	uint64_t r1 = 0;
++	int64_t sr = qtee_smc64(QTEE_SMC_SHM_ENABLE, 0, 0, 0, 0, 0, &r1, NULL, NULL);
++	int64_t st = (sr != 0) ? sr : (int64_t)(int32_t)r1;
++
++	if (st == 0 || st == 15) {
++		qtee_shm_enabled = true;
++	} else if (st == QTEE_SHM_NOT_SUPPORTED) {
++		qtee_shm_enabled = false;
++	} else {
++		/* Try ShmBridge registration anyway if TZ already enabled it earlier in boot. */
++		qtee_shm_enabled = true;
++	}
++	hakios_say("qtee8750: shmbridge enable sr=%lld r1=%lld -> enabled=%u\n",
++	    (long long)sr, (long long)r1, qtee_shm_enabled ? 1u : 0u);
++}
++
++static int
++qtee_shm_create_try(uint64_t pa, size_t size, int mode, uint64_t *handle_out)
++{
++	uint64_t a0, a1, a2, a3, r1 = 0, r2 = 0;
++	int64_t sr;
++
++	if (mode == 1) {
++		/* Gunyah/Hypervisor self-owner format (support_hyp=true). */
++		a0 = pa;
++		a1 = pa | QTEE_PERM_RW;
++		a2 = (uint64_t)size | (1ULL << 1) | ((uint64_t)QTEE_PERM_RW << 2);
++		a3 = 0ULL;
++	} else {
++		/* Direct HLOS VMID format (support_hyp=false). */
++		a0 = pa | QTEE_PERM_RW;
++		a1 = pa | QTEE_PERM_RW;
++		a2 = (uint64_t)size | (1ULL << 9);
++		a3 = QTEE_VMID_HLOS;
++	}
++	sr = qtee_smc64(QTEE_SMC_SHM_CREATE, 4ULL, a0, a1, a2, a3, &r1, &r2, NULL);
++	if (sr == 0 && (int32_t)r1 == 0) {
++		*handle_out = r2;
++		return 0;
++	}
++	hakios_say("qtee8750: shmbridge create mode=%d pa=%#llx sz=%zu failed (sr=%lld r1=%lld)\n",
++	    mode, (unsigned long long)pa, size, (long long)sr, (long long)(int32_t)r1);
++	return EIO;
++}
++
++static int
++qtee_shm_alloc(struct qtee_shm *shm, size_t size)
++{
++	vm_offset_t va = 0;
++	size_t alloc_sz = round_page(size);
++
++	bzero(shm, sizeof(*shm));
++	if (kmem_alloc_contig(kernel_map, &va, alloc_sz, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	uint64_t pa = kvtophys(va);
++	if (pa == 0) {
++		kmem_free(kernel_map, va, alloc_sz);
++		return EFAULT;
++	}
++	FlushPoC_DcacheRegion(va, alloc_sz);
++
++	shm->va = (uint8_t *)va;
++	shm->pa = pa;
++	shm->size = alloc_sz;
++
++	if (qtee_shm_enabled) {
++		int e = EIO;
++		if (qtee_shm_mode != 0) {
++			e = qtee_shm_create_try(pa, alloc_sz, qtee_shm_mode, &shm->bridge_handle);
++		} else {
++			if (qtee_shm_create_try(pa, alloc_sz, 1, &shm->bridge_handle) == 0) {
++				qtee_shm_mode = 1;
++				e = 0;
++			} else if (qtee_shm_create_try(pa, alloc_sz, 2, &shm->bridge_handle) == 0) {
++				qtee_shm_mode = 2;
++				e = 0;
++			}
++		}
++		if (e == 0) {
++			shm->registered = true;
++		} else {
++			/* Keep buffer usable even if ShmBridge is disabled in TZ. */
++			qtee_shm_enabled = false;
++		}
++	}
++	return 0;
++}
++
++/* ---- Inbound callback dispatcher (KRNL / MEM_MAP / CListenerCBO) ---- */
++
++static void
++qtee_handle_inbound_cb(void)
++{
++	struct qtee_cb_req *cb = (struct qtee_cb_req *)qtee_out_shm.va;
++	uint32_t h = cb->hdr.tzhandle;
++	uint32_t op = cb->hdr.op & 0xffffu;
++	uint32_t counts = cb->hdr.counts;
++
++	if (!QTEE_HANDLE_IS_LOCAL(h)) {
++		hakios_say("qtee8750: inbound cb for non-local handle=%#x op=%u\n", h, op);
++		cb->result = QTEE_OBJ_ERR_BADOBJ;
++		return;
++	}
++
++	uint16_t srvr = QTEE_HANDLE_SRVR(h);
++	uint16_t objid = QTEE_HANDLE_OBJID(h);
++
++	if (srvr == QTEE_KRNL_SRVR_ID) {
++		switch (op) {
++		case 0u: { /* MAP_REGION */
++			if (counts != QTEE_COUNTS_PACK(0, 1, 1, 1) ||
++			    cb->args[0].b.offset + sizeof(struct qtee_map_info) > qtee_out_shm.size) {
++				cb->result = QTEE_OBJ_ERR_INVALID;
++				return;
++			}
++			uint32_t rgn_h = (uint32_t)cb->args[1].handle;
++			uint16_t rgn_idx = QTEE_HANDLE_OBJID(rgn_h);
++			if (!QTEE_HANDLE_IS_LOCAL(rgn_h) || QTEE_HANDLE_SRVR(rgn_h) != QTEE_MEM_RGN_SRVR_ID ||
++			    rgn_idx < 1u || rgn_idx > 3u) {
++				cb->result = QTEE_OBJ_ERR_BADOBJ;
++				return;
++			}
++			struct qtee_listener *l = &qtee_listeners[rgn_idx - 1u];
++			struct qtee_map_info info;
++			info.paddr = l->shm.pa;
++			info.len = l->shm.size;
++			info.perms = QTEE_PERM_RW;
++			memcpy(qtee_out_shm.va + cb->args[0].b.offset, &info, sizeof(info));
++			cb->args[2].handle = (int32_t)l->mem_map_handle;
++			cb->result = QTEE_OBJ_OK;
++			hakios_say("qtee8750: cb MAP_REGION lid=%#x pa=%#llx sz=%zu -> map=%#x\n",
++			    l->lid, (unsigned long long)l->shm.pa, l->shm.size, l->mem_map_handle);
++			return;
++		}
++		case 1u: /* YIELD */
++			cb->result = QTEE_OBJ_OK;
++			return;
++		case 2u: { /* SLEEP */
++			if (counts == QTEE_COUNTS_PACK(1, 0, 0, 0) &&
++			    cb->args[0].b.size >= sizeof(uint32_t) &&
++			    cb->args[0].b.offset + sizeof(uint32_t) <= qtee_out_shm.size) {
++				uint32_t ms = qtee_rd_u32(qtee_out_shm.va + cb->args[0].b.offset);
++				IOSleep(MIN(ms, 5000u));
++				cb->result = QTEE_OBJ_OK;
++			} else {
++				cb->result = QTEE_OBJ_ERR_INVALID;
++			}
++			return;
++		}
++		default:
++			cb->result = QTEE_OBJ_ERR_INVALID;
++			return;
++		}
++	}
++
++	if (srvr == QTEE_MEM_MAP_SRVR_ID || srvr == QTEE_MEM_RGN_SRVR_ID) {
++		cb->result = (op == QTEE_OP_RELEASE || op == QTEE_OP_RETAIN) ? QTEE_OBJ_OK : QTEE_OBJ_ERR_INVALID;
++		return;
++	}
++
++	if (srvr == QTEE_CBOBJ_SRVR_ID && objid >= 1u && objid <= 3u) {
++		struct qtee_listener *l = &qtee_listeners[objid - 1u];
++		if (op == 0u) {
++			FlushPoC_DcacheRegion((vm_offset_t)l->shm.va, l->shm.size);
++			l->dispatch(l->shm.va, l->shm.size);
++			FlushPoC_DcacheRegion((vm_offset_t)l->shm.va, l->shm.size);
++			/* Match CListenerCBO_invoke (counts == 0x4020): align OB[0] size, zero OB[1] & OO[0..3]. */
++			if (counts == 0x4020u) {
++				cb->args[0].b.size &= ~3u;
++				if (cb->args[1].b.size >= 4u &&
++				    cb->args[1].b.offset + 4u <= qtee_out_shm.size) {
++					qtee_wr_u32(qtee_out_shm.va + cb->args[1].b.offset, 0);
++				}
++				for (int i = 2; i < 6; i++) {
++					cb->args[i].handle = 0;
++				}
++			}
++			cb->result = QTEE_OBJ_OK;
++			return;
++		}
++		if (op == 1u || op == QTEE_OP_RETAIN || op == QTEE_OP_RELEASE) {
++			cb->result = QTEE_OBJ_OK;
++			return;
++		}
++		cb->result = QTEE_OBJ_ERR_INVALID;
++		return;
++	}
++
++	hakios_say("qtee8750: inbound cb unknown srvr=%u objid=%u op=%u\n", srvr, objid, op);
++	cb->result = QTEE_OBJ_ERR_BADOBJ;
++}
++
++/* ---- SMCInvoke object invocation ---- */
++
++struct qtee_buf_arg {
++	void *ptr;
++	size_t size;
++	size_t out_len;
++};
++
++static int
++qtee_invoke(uint32_t obj, uint32_t op,
++    struct qtee_buf_arg *bi, uint32_t n_bi,
++    struct qtee_buf_arg *bo, uint32_t n_bo,
++    const uint32_t *oi, uint32_t n_oi,
++    uint32_t *oo, uint32_t n_oo,
++    int32_t *obj_result_out)
++{
++	uint32_t n_total = n_bi + n_bo + n_oi + n_oo;
++	if (n_total > QTEE_MAX_ARGS || qtee_in_shm.va == NULL || qtee_out_shm.va == NULL) {
++		return EINVAL;
++	}
++
++	bzero(qtee_in_shm.va, qtee_in_shm.size);
++	bzero(qtee_out_shm.va, qtee_out_shm.size);
++
++	struct qtee_msg_hdr *hdr = (struct qtee_msg_hdr *)qtee_in_shm.va;
++	union qtee_tz_arg *args = (union qtee_tz_arg *)(qtee_in_shm.va + sizeof(*hdr));
++	size_t off = QTEE_ALIGN8(sizeof(*hdr) + (size_t)n_total * sizeof(*args));
++	uint32_t idx = 0;
++
++	hdr->tzhandle = obj;
++	hdr->op = op;
++	hdr->counts = QTEE_COUNTS_PACK(n_bi, n_bo, n_oi, n_oo);
++
++	for (uint32_t i = 0; i < n_bi; i++, idx++) {
++		if (off + bi[i].size > qtee_in_shm.size) {
++			return E2BIG;
++		}
++		args[idx].b.offset = (uint32_t)off;
++		args[idx].b.size = (uint32_t)bi[i].size;
++		if (bi[i].size > 0 && bi[i].ptr != NULL) {
++			memcpy(qtee_in_shm.va + off, bi[i].ptr, bi[i].size);
++		}
++		off += QTEE_ALIGN8(bi[i].size);
++	}
++	for (uint32_t i = 0; i < n_bo; i++, idx++) {
++		if (off + bo[i].size > qtee_in_shm.size) {
++			return E2BIG;
++		}
++		args[idx].b.offset = (uint32_t)off;
++		args[idx].b.size = (uint32_t)bo[i].size;
++		off += QTEE_ALIGN8(bo[i].size);
++	}
++	for (uint32_t i = 0; i < n_oi; i++, idx++) {
++		args[idx].handle = (int32_t)oi[i];
++	}
++	for (uint32_t i = 0; i < n_oo; i++, idx++) {
++		args[idx].handle = 0;
++	}
++
++	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, qtee_in_shm.size);
++	FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
++
++	uint64_t resp_type = 0, r2 = 0, r3 = 0;
++	int64_t sr = qtee_smc64(qtee_invoke_smc_id, QTEE_INVOKE_PARAM_ID,
++	    qtee_in_shm.pa, qtee_in_shm.size, qtee_out_shm.pa, qtee_out_shm.size,
++	    &resp_type, &r2, &r3);
++	if (sr == -1 && qtee_invoke_smc_id == QTEE_SMC_INVOKE) {
++		qtee_invoke_smc_id = QTEE_SMC_INVOKE_LEGACY;
++		sr = qtee_smc64(qtee_invoke_smc_id, QTEE_INVOKE_PARAM_ID,
++		    qtee_in_shm.pa, qtee_in_shm.size, qtee_out_shm.pa, qtee_out_shm.size,
++		    &resp_type, &r2, &r3);
++	}
++	if (sr != 0) {
++		hakios_say("qtee8750: smc invoke obj=%u op=%u failed sr=%lld\n", obj, op, (long long)sr);
++		return EIO;
++	}
++
++	uint32_t cb_iter = 0;
++	while (resp_type == QTEE_RESULT_INBOUND_REQ) {
++		if (++cb_iter > QTEE_MAX_CALLBACKS) {
++			hakios_say("qtee8750: exceeded max inbound callbacks (%u)\n", QTEE_MAX_CALLBACKS);
++			return ELOOP;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
++		qtee_handle_inbound_cb();
++		FlushPoC_DcacheRegion((vm_offset_t)qtee_out_shm.va, qtee_out_shm.size);
++
++		sr = qtee_smc64(QTEE_SMC_CB_RSP, QTEE_CB_RSP_PARAM_ID,
++		    qtee_out_shm.pa, qtee_out_shm.size, 0, 0,
++		    &resp_type, &r2, &r3);
++		if (sr != 0) {
++			hakios_say("qtee8750: smc cb_rsp failed sr=%lld\n", (long long)sr);
++			return EIO;
++		}
++	}
++
++	FlushPoC_DcacheRegion((vm_offset_t)qtee_in_shm.va, qtee_in_shm.size);
++	int32_t obj_res = (int32_t)r2;
++	if (obj_result_out != NULL) {
++		*obj_result_out = obj_res;
++	}
++	if (obj_res != QTEE_OBJ_OK) {
++		hakios_say("qtee8750: invoke obj=%u op=%u counts=%#x -> resp_type=%llu res=%d r3=%#llx cbs=%u\n",
++		    obj, op, hdr->counts, (unsigned long long)resp_type, obj_res, (unsigned long long)r3, cb_iter);
++		return 0;
++	}
++
++	for (uint32_t i = 0; i < n_bo; i++) {
++		uint32_t ai = n_bi + i;
++		uint32_t roff = args[ai].b.offset;
++		uint32_t rlen = args[ai].b.size;
++		if (roff + rlen > qtee_in_shm.size) {
++			return EPROTO;
++		}
++		size_t copy_len = MIN((size_t)rlen, bo[i].size);
++		if (copy_len > 0 && bo[i].ptr != NULL) {
++			memcpy(bo[i].ptr, qtee_in_shm.va + roff, copy_len);
++		}
++		bo[i].out_len = copy_len;
++	}
++	for (uint32_t i = 0; i < n_oo; i++) {
++		uint32_t ai = n_bi + n_bo + n_oi + i;
++		oo[i] = (uint32_t)args[ai].handle;
++	}
++	return 0;
++}
++
++static int
++qtee_client_env_open(uint32_t uid, uint32_t *obj_out)
++{
++	uint32_t uid_le = uid;
++	struct qtee_buf_arg bi = { .ptr = &uid_le, .size = sizeof(uid_le) };
++	int32_t res = -1;
++	int e = qtee_invoke(qtee_client_env, QTEE_CLIENTENV_OP_OPEN,
++	    &bi, 1, NULL, 0, NULL, 0, obj_out, 1, &res);
++	if (e != 0 || res != QTEE_OBJ_OK || *obj_out == QTEE_OBJ_NULL) {
++		hakios_say("qtee8750: IClientEnv_open(uid=%u) failed (e=%d res=%d obj=%u)\n",
++		    uid, e, res, *obj_out);
++		return e != 0 ? e : EIO;
++	}
++	return 0;
++}
++
++/* ---- Public initialization & CPFM API ---- */
++
++int
++hakios_qtee_init(void)
++{
++	lck_mtx_lock(&qtee_lock);
++	if (qtee_ready_flag) {
++		lck_mtx_unlock(&qtee_lock);
++		return 0;
++	}
++
++	qtee_vfs_seed_from_persist();
++	if (qtee_in_shm.va == NULL) {
++		qtee_shm_enable();
++		if (qtee_shm_alloc(&qtee_in_shm, QTEE_MSG_BUF_SIZE) != 0 ||
++		    qtee_shm_alloc(&qtee_out_shm, QTEE_MSG_BUF_SIZE) != 0) {
++			hakios_say("qtee8750: failed to allocate in/out shared buffers\n");
++			lck_mtx_unlock(&qtee_lock);
++			return ENOMEM;
++		}
++	}
++
++	/* 1. Obtain root clientEnv (try op=5 REG_WITH_CREDENTIALS, fall back to op=2). */
++	if (qtee_client_env == QTEE_OBJ_NULL) {
++		uint32_t cred = QTEE_OBJ_NULL;
++		int32_t res = -1;
++		int e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_CRED,
++		    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
++		if (e == 0 && res == QTEE_OBJ_ERR_INVALID) {
++			e = qtee_invoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_LEGACY,
++			    NULL, 0, NULL, 0, &cred, 1, &qtee_client_env, 1, &res);
++		}
++		if (e != 0 || res != QTEE_OBJ_OK || qtee_client_env == QTEE_OBJ_NULL) {
++			hakios_say("qtee8750: root clientEnv open failed (e=%d res=%d)\n", e, res);
++			lck_mtx_unlock(&qtee_lock);
++			return EIO;
++		}
++		hakios_say("qtee8750: clientEnv opened (handle=%u shm_mode=%d)\n", qtee_client_env, qtee_shm_mode);
++	}
++
++	/* 2. Register QSEE listeners: RPMB (0x2000), FS (0x0a), TIME (0x0b). */
++	for (uint32_t i = 0; i < 3u; i++) {
++		struct qtee_listener *l = &qtee_listeners[i];
++		if (l->active) {
++			continue;
++		}
++		if (l->shm.va == NULL && qtee_shm_alloc(&l->shm, QTEE_LISTENER_BUF_SIZE) != 0) {
++			hakios_say("qtee8750: listener %s shm alloc failed\n", l->name);
++			lck_mtx_unlock(&qtee_lock);
++			return ENOMEM;
++		}
++		l->cbo_handle = QTEE_HANDLE_MAKE_LOCAL(QTEE_CBOBJ_SRVR_ID, i + 1u);
++		l->mem_rgn_handle = QTEE_HANDLE_MAKE_LOCAL(QTEE_MEM_RGN_SRVR_ID, i + 1u);
++		l->mem_map_handle = QTEE_HANDLE_MAKE_LOCAL(QTEE_MEM_MAP_SRVR_ID, i + 1u);
++
++		if (qtee_client_env_open(QTEE_UID_REG_LISTENER, &l->reg_obj) != 0) {
++			lck_mtx_unlock(&qtee_lock);
++			return EIO;
++		}
++		uint32_t lid = l->lid;
++		struct qtee_buf_arg bi = { .ptr = &lid, .size = sizeof(lid) };
++		uint32_t oi[2] = { l->cbo_handle, l->mem_rgn_handle };
++		int32_t res = -1;
++		int e = qtee_invoke(l->reg_obj, 0u, &bi, 1, NULL, 0, oi, 2, NULL, 0, &res);
++		if (e == 0 && res == QTEE_OBJ_ERR_BUSY) {
++			/* UEFI QseeComDxe leaves legacy QSEOS listeners registered when ExitBootServices is skipped. */
++			uint64_t dr1 = 0, dr2 = 0, dr3 = 0;
++			int64_t dsr = qtee_smc64(QTEE_SMC_QSEOS_DEREG_LID, 1ULL, lid, 0, 0, 0, &dr1, &dr2, &dr3);
++			hakios_say("qtee8750: QSEOS deregister lid=%#x -> sr=%lld r1=%lld r2=%#llx r3=%#llx\n",
++			    lid, (long long)dsr, (long long)(int32_t)dr1,
++			    (unsigned long long)dr2, (unsigned long long)dr3);
++			res = -1;
++			e = qtee_invoke(l->reg_obj, 0u, &bi, 1, NULL, 0, oi, 2, NULL, 0, &res);
++		}
++		if (e != 0 || res != QTEE_OBJ_OK) {
++			hakios_say("qtee8750: register listener %s (lid=%#x) failed (e=%d res=%d)\n",
++			    l->name, l->lid, e, res);
++			continue;
++		}
++		l->active = true;
++		hakios_say("qtee8750: listener %s (lid=%#x) registered (reg=%u pa=%#llx sz=%zu)\n",
++		    l->name, l->lid, l->reg_obj, (unsigned long long)l->shm.pa, l->shm.size);
++	}
++
++	/* 3. Load embedded qwes TA (hosts CPFM UID 119). */
++	if (qtee_qwes_ctrl == QTEE_OBJ_NULL) {
++		if (qtee_app_loader == QTEE_OBJ_NULL &&
++		    qtee_client_env_open(QTEE_UID_APPLOADER, &qtee_app_loader) != 0) {
++			lck_mtx_unlock(&qtee_lock);
++			return EIO;
++		}
++		char app_name[4] = { 'q', 'w', 'e', 's' };
++		struct qtee_buf_arg bi = { .ptr = app_name, .size = sizeof(app_name) };
++		int32_t res = -1;
++		int e = qtee_invoke(qtee_app_loader, QTEE_APPLOADER_OP_EMBED,
++		    &bi, 1, NULL, 0, NULL, 0, &qtee_qwes_ctrl, 1, &res);
++		if (e != 0 || res != QTEE_OBJ_OK || qtee_qwes_ctrl == QTEE_OBJ_NULL) {
++			hakios_say("qtee8750: IAppLoader_loadEmbedded(qwes) failed (e=%d res=%d ctrl=%u)\n",
++			    e, res, qtee_qwes_ctrl);
++			/* Continue to try CPFM open in case qwes was already loaded by TZ. */
++		} else {
++			hakios_say("qtee8750: embedded qwes TA loaded (ctrl=%u)\n", qtee_qwes_ctrl);
++		}
++	}
++
++	/* 4. Open CPFM (LicenseManager, UID 119). */
++	if (qtee_cpfm_obj == QTEE_OBJ_NULL) {
++		if (qtee_client_env_open(QTEE_UID_CPFM, &qtee_cpfm_obj) != 0) {
++			lck_mtx_unlock(&qtee_lock);
++			return EIO;
++		}
++	}
++
++	qtee_ready_flag = 1;
++	hakios_say("qtee8750: CPFM (UID 119) ready (handle=%u rpmb_ops=%llu fs_ops=%llu time_ops=%llu)\n",
++	    qtee_cpfm_obj, qtee_rpmb_ops, qtee_fs_ops, qtee_time_ops);
++	lck_mtx_unlock(&qtee_lock);
++	return 0;
++}
++
++bool
++hakios_qtee_ready(void)
++{
++	return qtee_ready_flag != 0;
++}
++
++int
++hakios_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
++    uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out)
++{
++	if (req == NULL || req_len == 0 || resp_out == NULL || resp_cap == 0 || resp_len_out == NULL) {
++		return -EINVAL;
++	}
++	*resp_len_out = 0;
++
++	if (!qtee_ready_flag) {
++		int ie = hakios_qtee_init();
++		if (ie != 0) {
++			return -ie;
++		}
++	}
++
++	lck_mtx_lock(&qtee_lock);
++	qtee_pfm_calls++;
++	uint32_t op = is_secure ? QTEE_CPFM_OP_CHECK_SEC : QTEE_CPFM_OP_CHECK_FIDS;
++	int32_t res = -1;
++	int e = EIO;
++
++	for (unsigned attempt = 0; attempt < 5u; attempt++) {
++		struct qtee_buf_arg bi = { .ptr = (uint8_t *)(uintptr_t)req, .size = req_len };
++		struct qtee_buf_arg bo = { .ptr = resp_out, .size = resp_cap, .out_len = 0 };
++
++		res = -1;
++		e = qtee_invoke(qtee_cpfm_obj, op, &bi, 1, &bo, 1, NULL, 0, NULL, 0, &res);
++		if (e == 0 && res == QTEE_OBJ_OK) {
++			*resp_len_out = bo.out_len;
++			qtee_pfm_ok++;
++			lck_mtx_unlock(&qtee_lock);
++			return 0;
++		}
++		if (e == 0 && res == QTEE_OBJ_ERR_BUSY && attempt + 1u < 5u) {
++			IOSleep(1000);
++			continue;
++		}
++		break;
++	}
++
++	qtee_pfm_err++;
++	hakios_say("qtee8750: CPFM op=%u failed (e=%d res=%d rpmb_ops=%llu fs_ops=%llu time_ops=%llu)\n",
++	    op, e, res, qtee_rpmb_ops, qtee_fs_ops, qtee_time_ops);
++	lck_mtx_unlock(&qtee_lock);
++	return e != 0 ? -e : (res != 0 ? res : -EIO);
++}
+diff --git a/drivers/board/ufshc.h b/drivers/board/ufshc.h
+index 3e0fe1a..5197e8d 100644
+--- a/drivers/board/ufshc.h
++++ b/drivers/board/ufshc.h
+@@ -36,4 +36,9 @@ int ufshc_flush(uint8_t lun);
+ void ufshc_report(const char *when);
+ void hakios_ufs_quiesce(void);
+ 
++/* SM8750 UFS 4.0 RPMB W-LUN (0xC4) & read-only Query Read Descriptor (board/ufs.c) */
++int hakios_ufs_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out);
++int hakios_ufs_rpmb_spo(const uint8_t *buf, uint32_t len);
++int hakios_ufs_rpmb_spi(uint8_t *buf, uint32_t len);
++
+ #endif
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 9908a16..e2a16da 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2459,7 +2459,7 @@ static bool ufs_lun5_scanned;
+ static void
+ ufs_lun5_scan(void)
+ {
+-	static const char *const wanted[4] = { "modemst1", "modemst2", "fsg", "fsc" };
++	static const char *const wanted[5] = { "modemst1", "modemst2", "fsg", "fsc", "persist" };
+ 	uint8_t *blk;
+ 	uint32_t num = 0, esz = 0, gpt_blks;
+ 	uint64_t ent_lba = 0;
+@@ -2524,7 +2524,7 @@ ufs_lun5_scan(void)
+ 			if (k == 0) {
+ 				continue;
+ 			}
+-			for (unsigned w = 0; w < 4; w++) {
++			for (unsigned w = 0; w < 5; w++) {
+ 				if (strcmp(pname, wanted[w]) == 0) {
+ 					want = true;
+ 					break;
+@@ -2568,6 +2568,359 @@ ufs_lun5_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_
+ 	return ENOENT;
+ }
+ 
++/*
++ * SM8750 UFS 4.0 RPMB W-LUN (0xC4) & read-only Query Read Descriptor support for QTEE (qtee_sm8750.c).
++ * Serialized on ufs_lock with all other ufs_sm8750 slot-0 transfers. Strictly whitelisted to:
++ *   - QUERY REQUEST (0x16) READ DESCRIPTOR (0x01) for Device (0x00), Geometry (0x07), RPMB Unit (0x02/0xC4)
++ *   - SCSI REQUEST SENSE (0x03), SECURITY PROTOCOL OUT (0xB5), SECURITY PROTOCOL IN (0xA2) on W-LUN 0xC4 only.
++ */
++#define UFS_SM8750_WLUN_RPMB        0xc4u
++#define UFS_SM8750_RPMB_FRAME_SIZE  512u
++
++static uint32_t ufs_sm8750_rpmb_max_bytes = UFS_SM8750_RPMB_FRAME_SIZE;
++
++static int
++ufs_sm8750_query_read_desc_locked(uint8_t idn, uint8_t idx, uint8_t *out, uint16_t max_len, uint16_t *actual_len)
++{
++	if (!ufs_sm8750_active || out == NULL || max_len == 0 || max_len > 255u) {
++		return EINVAL;
++	}
++	if (!((idn == 0x00u && idx == 0u) || (idn == 0x07u && idx == 0u) ||
++	    (idn == 0x02u && idx == UFS_SM8750_WLUN_RPMB))) {
++		return EPERM;
++	}
++
++	uint8_t upiu[32];
++	bzero(upiu, sizeof(upiu));
++	upiu[0] = 0x16u; /* UPIU_QUERY_REQUEST */
++	upiu[3] = 0x00u; /* tag 0 */
++	upiu[5] = 0x01u; /* STANDARD_READ */
++	upiu[12] = 0x01u; /* READ_DESCRIPTOR */
++	upiu[13] = idn;
++	upiu[14] = idx;
++	upiu[18] = (uint8_t)(max_len >> 8);
++	upiu[19] = (uint8_t)max_len;
++
++	ufs_dma_zero32(ufs_sm8750_ucd_va + 0x200u, 512u);
++	ufs_dma_write32(ufs_sm8750_ucd_va, upiu, sizeof(upiu));
++
++	uint32_t utrd[8] = {
++		(1u << 28), 0u, 0x0fu, 0u, /* CT=UFS, DD=NONE */
++		(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++		((0x200u / 4u) << 16) | (0x200u / 4u), /* response @ +0x200, len 512 B */
++		((0x400u / 4u) << 16) | 0u,
++	};
++	ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		return EBUSY;
++	}
++	uint64_t started = mach_absolute_time();
++	wr(ufs_sm8750_hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint64_t elapsed_ns = 0;
++	while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++		if (elapsed_ns >= 500000000ULL) {
++			ufs_probe_clear_slot0(ufs_sm8750_hc);
++			return ETIMEDOUT;
++		}
++		if (elapsed_ns < 500000ULL) {
++			__builtin_arm_yield();
++		} else {
++			delay(10);
++		}
++	}
++	hakios_barrier();
++	if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++		wr(ufs_sm8750_hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++
++	uint32_t utrd_out[8];
++	uint8_t resp_full[32u + 256u];
++	ufs_dma_read32(utrd_out, ufs_sm8750_utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp_full, ufs_sm8750_ucd_va + 0x200u, sizeof(resp_full));
++
++	uint32_t ocs = utrd_out[2] & 0xffu;
++	if (ocs != 0u || (resp_full[0] & 0x3fu) != 0x36u || resp_full[3] != 0u || resp_full[6] != 0u) {
++		hakios_say("ufs_sm8750: QUERY READ DESC idn=%u idx=%#x failed: OCS=%#x rsp=%02x tag=%02x qresp=%02x\n",
++		    idn, idx, ocs, resp_full[0], resp_full[3], resp_full[6]);
++		return EIO;
++	}
++	uint16_t seg_len = ((uint16_t)resp_full[10] << 8) | resp_full[11];
++	if (seg_len > max_len) {
++		seg_len = max_len;
++	}
++	memcpy(out, resp_full + 32u, seg_len);
++	if (actual_len != NULL) {
++		*actual_len = seg_len;
++	}
++	return 0;
++}
++
++static int
++ufs_sm8750_rpmb_request_sense_locked(void)
++{
++	uint8_t cmd_upiu[32];
++	uint32_t len = 20u; /* 4-byte aligned for UFSHCI PRDT */
++
++	bzero(cmd_upiu, sizeof(cmd_upiu));
++	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
++	cmd_upiu[1] = 0x40u; /* UPIU_FLAG_READ */
++	cmd_upiu[2] = UFS_SM8750_WLUN_RPMB;
++	cmd_upiu[3] = 0x00u;
++	cmd_upiu[15] = (uint8_t)len;
++	cmd_upiu[16] = 0x03u; /* REQUEST SENSE */
++	cmd_upiu[20] = (uint8_t)len;
++
++	ufs_dma_zero32(ufs_sm8750_ucd_va + 0x80u, 64u);
++	ufs_dma_zero32(ufs_sm8750_data_va, len);
++	ufs_dma_write32(ufs_sm8750_ucd_va, cmd_upiu, sizeof(cmd_upiu));
++
++	uint32_t prd[4] = {
++		(uint32_t)ufs_sm8750_data_pa, (uint32_t)(ufs_sm8750_data_pa >> 32), 0u, len - 1u
++	};
++	ufs_dma_write32(ufs_sm8750_ucd_va + 0x100u, prd, sizeof(prd));
++
++	uint32_t utrd[8] = {
++		(1u << 28) | (2u << 25), 0u, 0x0fu, 0u, /* CT=UFS, DD=IN */
++		(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | 1u,
++	};
++	ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		return EBUSY;
++	}
++	uint64_t started = mach_absolute_time();
++	wr(ufs_sm8750_hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint64_t elapsed_ns = 0;
++	while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++		if (elapsed_ns >= 500000000ULL) {
++			ufs_probe_clear_slot0(ufs_sm8750_hc);
++			return ETIMEDOUT;
++		}
++		if (elapsed_ns < 500000ULL) {
++			__builtin_arm_yield();
++		} else {
++			delay(10);
++		}
++	}
++	hakios_barrier();
++	if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++		wr(ufs_sm8750_hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++	return 0;
++}
++
++int
++hakios_ufs_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out)
++{
++	uint8_t dev_desc[64] = { 0 };
++	uint8_t geom_desc[72] = { 0 };
++	uint8_t unit_desc[36] = { 0 };
++	uint16_t dev_len = 0, geom_len = 0, unit_len = 0;
++	int e;
++
++	if (!ufs_sm8750_active) {
++		return ENXIO;
++	}
++	if (size_mult_out == NULL || rel_wr_out == NULL) {
++		return EINVAL;
++	}
++
++	lck_mtx_lock(&ufs_lock);
++	e = ufs_sm8750_query_read_desc_locked(0x00u, 0u, dev_desc, sizeof(dev_desc), &dev_len);
++	if (e == 0 && dev_len < 18u) {
++		e = EIO;
++	}
++	if (e == 0) {
++		e = ufs_sm8750_query_read_desc_locked(0x07u, 0u, geom_desc, sizeof(geom_desc), &geom_len);
++		if (e == 0 && geom_len < 24u) {
++			e = EIO;
++		}
++	}
++	if (e == 0) {
++		e = ufs_sm8750_query_read_desc_locked(0x02u, UFS_SM8750_WLUN_RPMB, unit_desc, 35u, &unit_len);
++		if (e == 0 && unit_len < 20u) {
++			e = EIO;
++		}
++	}
++	if (e == 0) {
++		/* Clear initial UNIT ATTENTION on W-LUN 0xC4 (matches librpmb rpmb_ufs_init_cfi). */
++		(void)ufs_sm8750_rpmb_request_sense_locked();
++	}
++	lck_mtx_unlock(&ufs_lock);
++
++	if (e != 0) {
++		return e;
++	}
++
++	uint8_t spec_major = dev_desc[16];
++	uint32_t rel_wr = geom_desc[23];
++	uint32_t size_mult;
++	if (spec_major > 2u) {
++		size_mult = (uint32_t)unit_desc[19] << 8;
++	} else {
++		uint32_t qblk_lo = ((uint32_t)unit_desc[15] << 24) | ((uint32_t)unit_desc[16] << 16) |
++		    ((uint32_t)unit_desc[17] << 8) | unit_desc[18];
++		size_mult = qblk_lo >> 1;
++	}
++
++	uint32_t max_bytes = (rel_wr ? rel_wr : 1u) * UFS_SM8750_RPMB_FRAME_SIZE;
++	if (max_bytes > UFS_SM8750_DMA_MAX) {
++		max_bytes = UFS_SM8750_DMA_MAX;
++	}
++	ufs_sm8750_rpmb_max_bytes = max_bytes;
++	*size_mult_out = size_mult;
++	*rel_wr_out = rel_wr;
++	hakios_say("ufs_sm8750: RPMB info: spec=%u.%u size_mult=%u rel_wr_sec_c=%u max_bytes=%u (desc lens %u/%u/%u)\n",
++	    dev_desc[16], dev_desc[17], size_mult, rel_wr, max_bytes, dev_len, geom_len, unit_len);
++	return 0;
++}
++
++static int
++ufs_sm8750_rpmb_xfer(bool is_out, uint8_t *buf, uint32_t len)
++{
++	int e = EIO;
++
++	if (!ufs_sm8750_active) {
++		return ENXIO;
++	}
++	if (buf == NULL || len == 0 || len > ufs_sm8750_rpmb_max_bytes ||
++	    len > UFS_SM8750_DMA_MAX || (len % UFS_SM8750_RPMB_FRAME_SIZE) != 0) {
++		return EINVAL;
++	}
++
++	lck_mtx_lock(&ufs_lock);
++	for (int attempt = 0; attempt < 2; attempt++) {
++		uint8_t cmd_upiu[32];
++		bzero(cmd_upiu, sizeof(cmd_upiu));
++		cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
++		cmd_upiu[1] = is_out ? 0x20u : 0x40u; /* WRITE or READ */
++		cmd_upiu[2] = UFS_SM8750_WLUN_RPMB;
++		cmd_upiu[3] = 0x00u; /* tag 0 */
++		cmd_upiu[12] = (uint8_t)(len >> 24);
++		cmd_upiu[13] = (uint8_t)(len >> 16);
++		cmd_upiu[14] = (uint8_t)(len >> 8);
++		cmd_upiu[15] = (uint8_t)len;
++		cmd_upiu[16] = is_out ? 0xb5u : 0xa2u; /* SECURITY PROTOCOL OUT / IN */
++		cmd_upiu[17] = 0xecu;
++		cmd_upiu[18] = 0x00u;
++		cmd_upiu[19] = 0x01u;
++		cmd_upiu[22] = (uint8_t)(len >> 24);
++		cmd_upiu[23] = (uint8_t)(len >> 16);
++		cmd_upiu[24] = (uint8_t)(len >> 8);
++		cmd_upiu[25] = (uint8_t)len;
++
++		ufs_dma_zero32(ufs_sm8750_ucd_va + 0x80u, 64u);
++		if (is_out) {
++			ufs_dma_write32(ufs_sm8750_data_va, buf, len);
++		} else {
++			ufs_dma_zero32(ufs_sm8750_data_va, len);
++		}
++		ufs_dma_write32(ufs_sm8750_ucd_va, cmd_upiu, sizeof(cmd_upiu));
++
++		uint32_t prd[4] = {
++			(uint32_t)ufs_sm8750_data_pa, (uint32_t)(ufs_sm8750_data_pa >> 32), 0u, len - 1u
++		};
++		ufs_dma_write32(ufs_sm8750_ucd_va + 0x100u, prd, sizeof(prd));
++
++		uint32_t utrd[8] = {
++			(1u << 28) | (is_out ? (1u << 25) : (2u << 25)), 0u, 0x0fu, 0u,
++			(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++			((0x80u / 4u) << 16) | (0x80u / 4u),
++			((0x100u / 4u) << 16) | 1u,
++		};
++		ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++		hakios_barrier();
++
++		if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			e = EBUSY;
++			break;
++		}
++		uint64_t started = mach_absolute_time();
++		wr(ufs_sm8750_hc + 0x58u, 1u);
++		hakios_barrier();
++
++		uint64_t elapsed_ns = 0;
++		bool timed_out = false;
++		while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++			if (elapsed_ns >= 2000000000ULL) {
++				ufs_probe_clear_slot0(ufs_sm8750_hc);
++				timed_out = true;
++				break;
++			}
++			if (elapsed_ns < 500000ULL) {
++				__builtin_arm_yield();
++			} else {
++				delay(10);
++			}
++		}
++		if (timed_out) {
++			hakios_say("ufs_sm8750: %s timed out (DBR=%#x IS=%#x)\n",
++			    is_out ? "RPMB SPO" : "RPMB SPI",
++			    rd(ufs_sm8750_hc + 0x58u), rd(ufs_sm8750_hc + 0x20u));
++			e = ETIMEDOUT;
++			break;
++		}
++		hakios_barrier();
++		if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++			wr(ufs_sm8750_hc + 0x64u, 1u);
++			hakios_barrier();
++		}
++
++		uint32_t utrd_out[8];
++		uint8_t resp[64];
++		ufs_dma_read32(utrd_out, ufs_sm8750_utrl_va, sizeof(utrd_out));
++		ufs_dma_read32(resp, ufs_sm8750_ucd_va + 0x80u, sizeof(resp));
++
++		uint32_t ocs = utrd_out[2] & 0xffu;
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u && resp[7] == 0u) {
++			if (!is_out) {
++				ufs_dma_read32(buf, ufs_sm8750_data_va, len);
++			}
++			e = 0;
++			break;
++		}
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u &&
++		    resp[7] == 0x02u && (resp[34u + 2u] & 0x0fu) == 0x06u && attempt == 0) {
++			(void)ufs_sm8750_rpmb_request_sense_locked();
++			e = EIO;
++			continue;
++		}
++		hakios_say("ufs_sm8750: %s failed: OCS=%#x rsp=%02x status=%02x sk=%x asc=%02x\n",
++		    is_out ? "RPMB SPO" : "RPMB SPI", ocs, resp[6], resp[7],
++		    resp[34u + 2u] & 0x0fu, resp[34u + 12u]);
++		e = EIO;
++		break;
++	}
++	lck_mtx_unlock(&ufs_lock);
++	return e;
++}
++
++int
++hakios_ufs_rpmb_spo(const uint8_t *buf, uint32_t len)
++{
++	return ufs_sm8750_rpmb_xfer(true, (uint8_t *)(uintptr_t)buf, len);
++}
++
++int
++hakios_ufs_rpmb_spi(uint8_t *buf, uint32_t len)
++{
++	return ufs_sm8750_rpmb_xfer(false, buf, len);
++}
++
+ static void
+ ufs_lun4_scan_modem_gpt(void)
+ {
+@@ -3952,6 +4305,22 @@ ufs_probe_sm8750_readonly(uint32_t level)
+ 	}
+ }
+ 
++#else
++int hakios_ufs_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out)
++{
++	(void)size_mult_out; (void)rel_wr_out;
++	return ENXIO;
++}
++int hakios_ufs_rpmb_spo(const uint8_t *buf, uint32_t len)
++{
++	(void)buf; (void)len;
++	return ENXIO;
++}
++int hakios_ufs_rpmb_spi(uint8_t *buf, uint32_t len)
++{
++	(void)buf; (void)len;
++	return ENXIO;
++}
+ #endif /* !FAKEKERNEL_H */
+ 
+ void
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 1e7e71f..e26a423 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -57,6 +57,7 @@
+ #include "kernel.h"
+ #include "log.h"
+ #include "mmio.h"
++#include "qtee_sm8750.h"
+ #include "time.h"
+ 
+ extern bool hakios_ufs_sm8750_ready(void);
+@@ -3372,6 +3373,352 @@ tftp_stop(void)
+ 	}
+ }
+ 
++/* ---- QRTR qteels_v01 (service 0x0423 / 1059, v1, inst 0) -> QTEE CPFM (qwes TA, UID 119) -------- */
++
++#define QMI_SVC_QTEELS          0x0423u /* 1059 */
++#define QMI_QTEELS_VERSION      1u
++#define QMI_QTEELS_INSTANCE     0u
++#define QMI_QTEELS_REQ_MSG_0    0x0020u
++#define QMI_QTEELS_REQ_MSG_1    0x0021u
++#define QMI_QTEELS_IND_MSG      0x0020u
++#define QMI_QTEELS_MAX_DATA     1024u
++#define QTEELS_QUEUE_DEPTH      8u
++
++struct qteels_req_item {
++	bool used;
++	uint32_t from_node;
++	uint32_t from_port;
++	uint16_t transaction_id;
++	uint8_t is_secure;
++	uint16_t req_len;
++	uint8_t req_data[QMI_QTEELS_MAX_DATA];
++};
++
++struct qteels_rsp_item {
++	bool used;
++	uint32_t to_node;
++	uint32_t to_port;
++	uint32_t status;
++	uint16_t transaction_id;
++	uint8_t is_secure;
++	uint16_t req_len;
++	int rc;
++	uint16_t resp_len;
++	uint8_t resp_data[QMI_QTEELS_MAX_DATA];
++};
++
++static LCK_GRP_DECLARE(qteels_lck_grp, "hakios-qteels");
++static LCK_MTX_DECLARE(qteels_lock, &qteels_lck_grp);
++
++static struct qrtr_local_port *qteels_port;
++static struct qteels_req_item qteels_req_q[QTEELS_QUEUE_DEPTH];
++static uint32_t qteels_req_head, qteels_req_tail, qteels_req_count;
++static struct qteels_rsp_item qteels_rsp_q[QTEELS_QUEUE_DEPTH];
++static uint32_t qteels_rsp_head, qteels_rsp_tail, qteels_rsp_count;
++static uint16_t qteels_ind_txn = 1u;
++#if !defined(FAKEKERNEL_H)
++static bool qteels_worker_started;
++#endif
++
++static const uint8_t *
++qteels_find_tlv(const uint8_t *tlvs, size_t len, uint8_t type, uint16_t *out_len)
++{
++	size_t off = 0;
++
++	while (off + 3u <= len) {
++		uint8_t t = tlvs[off];
++		uint16_t l = (uint16_t)tlvs[off + 1u] | ((uint16_t)tlvs[off + 2u] << 8);
++		if (off + 3u + l > len) {
++			break;
++		}
++		if (t == type) {
++			if (out_len != NULL) {
++				*out_len = l;
++			}
++			return tlvs + off + 3u;
++		}
++		off += 3u + l;
++	}
++	return NULL;
++}
++
++#if !defined(FAKEKERNEL_H)
++static void
++qteels_worker(__unused void *arg, __unused wait_result_t wr)
++{
++	/* Warm up QTEE ShmBridge, listeners (RPMB/FS/TIME), and qwes TA proactively. */
++	(void)hakios_qtee_init();
++
++	uint8_t *resp_buf = (uint8_t *)kalloc_data(QMI_QTEELS_MAX_DATA, Z_WAITOK);
++	if (resp_buf == NULL) {
++		say("qteels: worker OOM\n");
++		return;
++	}
++
++	for (;;) {
++		struct qteels_req_item item;
++		bool have = false;
++
++		lck_mtx_lock(&qteels_lock);
++		while (qteels_req_count == 0) {
++			(void)msleep(&qteels_req_count, &qteels_lock, PZERO, "qteels-w", NULL);
++		}
++		item = qteels_req_q[qteels_req_head];
++		qteels_req_q[qteels_req_head].used = false;
++		qteels_req_head = (qteels_req_head + 1u) % QTEELS_QUEUE_DEPTH;
++		qteels_req_count--;
++		have = item.used;
++		lck_mtx_unlock(&qteels_lock);
++
++		if (!have) {
++			continue;
++		}
++
++		size_t resp_len = 0;
++		bzero(resp_buf, QMI_QTEELS_MAX_DATA);
++		int rc = hakios_qtee_pfm_check(item.is_secure != 0, item.req_data, item.req_len,
++		    resp_buf, QMI_QTEELS_MAX_DATA, &resp_len);
++
++		uint32_t ind_status;
++		if (rc == 0) {
++			ind_status = 0u;
++		} else if (!hakios_qtee_ready()) {
++			ind_status = 5u; /* no LicenseManager */
++		} else {
++			ind_status = 6u; /* QTEE check error */
++		}
++		if (resp_len > QMI_QTEELS_MAX_DATA) {
++			resp_len = QMI_QTEELS_MAX_DATA;
++		}
++
++		lck_mtx_lock(&qteels_lock);
++		if (qteels_rsp_count < QTEELS_QUEUE_DEPTH) {
++			struct qteels_rsp_item *r = &qteels_rsp_q[qteels_rsp_tail];
++			r->used = true;
++			r->to_node = item.from_node;
++			r->to_port = item.from_port;
++			r->status = ind_status;
++			r->transaction_id = item.transaction_id;
++			r->is_secure = item.is_secure;
++			r->req_len = item.req_len;
++			r->rc = rc;
++			r->resp_len = (uint16_t)resp_len;
++			if (resp_len > 0) {
++				memcpy(r->resp_data, resp_buf, resp_len);
++			}
++			qteels_rsp_tail = (qteels_rsp_tail + 1u) % QTEELS_QUEUE_DEPTH;
++			qteels_rsp_count++;
++		} else {
++			say("qteels: response queue full, dropping txn=%u\n", item.transaction_id);
++		}
++		lck_mtx_unlock(&qteels_lock);
++	}
++}
++#endif
++
++/* Drains completed QTEE responses on modem_sm8750_thread so tx_queue stays single-threaded. */
++static void
++qteels_tick(void)
++{
++	if (qteels_port == NULL) {
++		return;
++	}
++	for (;;) {
++		struct qteels_rsp_item rsp;
++		bool have = false;
++
++		lck_mtx_lock(&qteels_lock);
++		if (qteels_rsp_count > 0) {
++			rsp = qteels_rsp_q[qteels_rsp_head];
++			qteels_rsp_q[qteels_rsp_head].used = false;
++			qteels_rsp_head = (qteels_rsp_head + 1u) % QTEELS_QUEUE_DEPTH;
++			qteels_rsp_count--;
++			have = rsp.used;
++		}
++		lck_mtx_unlock(&qteels_lock);
++
++		if (!have) {
++			break;
++		}
++
++		uint8_t *pkt = (uint8_t *)kalloc_data(1280u, Z_WAITOK);
++		if (pkt == NULL) {
++			say("qteels: OOM sending IND txn=%u\n", rsp.transaction_id);
++			continue;
++		}
++		uint16_t txn = qteels_ind_txn++;
++		if (qteels_ind_txn == 0) {
++			qteels_ind_txn = 1u;
++		}
++		size_t pos = 7u;
++		/* TLV 0x01: u32 status */
++		pkt[pos + 0] = 0x01u;
++		pkt[pos + 1] = 4u;
++		pkt[pos + 2] = 0u;
++		memcpy(pkt + pos + 3, &rsp.status, 4u);
++		pos += 7u;
++		/* TLV 0x02: u16 transactionID */
++		pkt[pos + 0] = 0x02u;
++		pkt[pos + 1] = 2u;
++		pkt[pos + 2] = 0u;
++		pkt[pos + 3] = (uint8_t)(rsp.transaction_id & 0xffu);
++		pkt[pos + 4] = (uint8_t)(rsp.transaction_id >> 8);
++		pos += 5u;
++		/* TLV 0x03: u8 is_secure */
++		pkt[pos + 0] = 0x03u;
++		pkt[pos + 1] = 1u;
++		pkt[pos + 2] = 0u;
++		pkt[pos + 3] = rsp.is_secure;
++		pos += 4u;
++		/* TLV 0x04: [u16 len LE][u8 data[len]] */
++		uint16_t tlv4_len = (uint16_t)(2u + rsp.resp_len);
++		pkt[pos + 0] = 0x04u;
++		pkt[pos + 1] = (uint8_t)(tlv4_len & 0xffu);
++		pkt[pos + 2] = (uint8_t)(tlv4_len >> 8);
++		pkt[pos + 3] = (uint8_t)(rsp.resp_len & 0xffu);
++		pkt[pos + 4] = (uint8_t)(rsp.resp_len >> 8);
++		if (rsp.resp_len > 0) {
++			memcpy(pkt + pos + 5u, rsp.resp_data, rsp.resp_len);
++		}
++		pos += 5u + rsp.resp_len;
++
++		uint16_t payload_len = (uint16_t)(pos - 7u);
++		pkt[0] = 0x04u; /* QMI IND */
++		pkt[1] = (uint8_t)(txn & 0xffu);
++		pkt[2] = (uint8_t)(txn >> 8);
++		pkt[3] = (uint8_t)(QMI_QTEELS_IND_MSG & 0xffu);
++		pkt[4] = (uint8_t)(QMI_QTEELS_IND_MSG >> 8);
++		pkt[5] = (uint8_t)(payload_len & 0xffu);
++		pkt[6] = (uint8_t)(payload_len >> 8);
++
++		int send_err = port_send(qteels_port, rsp.to_node, rsp.to_port, pkt, pos);
++		kfree_data(pkt, 1280u);
++		say("qteels: txn=%u sec=%u req=%uB -> rc=%d status=%u resp=%uB send_err=%d\n",
++		    rsp.transaction_id, rsp.is_secure, rsp.req_len, rsp.rc, rsp.status, rsp.resp_len, send_err);
++	}
++}
++
++static void
++qteels_receive(__unused void *ctx, uint32_t from_node, uint32_t from_port, const void *data, size_t len)
++{
++	const uint8_t *p = (const uint8_t *)data;
++	uint32_t q_status = 3u;
++
++	if (len < 7u || p[0] != 0x00u) {
++		return;
++	}
++	uint16_t txn_id = (uint16_t)p[1] | ((uint16_t)p[2] << 8);
++	uint16_t msg_id = (uint16_t)p[3] | ((uint16_t)p[4] << 8);
++	uint16_t tlv_len = (uint16_t)p[5] | ((uint16_t)p[6] << 8);
++	if (7u + tlv_len > len) {
++		return;
++	}
++	const uint8_t *tlvs = p + 7u;
++
++	if (msg_id == QMI_QTEELS_REQ_MSG_0 || msg_id == QMI_QTEELS_REQ_MSG_1) {
++		uint16_t l_tid = 0, l_sec = 0, l_dat = 0;
++		const uint8_t *v_tid = qteels_find_tlv(tlvs, tlv_len, 0x02u, &l_tid);
++		const uint8_t *v_sec = qteels_find_tlv(tlvs, tlv_len, 0x03u, &l_sec);
++		const uint8_t *v_dat = qteels_find_tlv(tlvs, tlv_len, 0x04u, &l_dat);
++
++		if (v_tid != NULL && l_tid >= 2u && v_sec != NULL && l_sec >= 1u &&
++		    v_dat != NULL && l_dat >= 2u) {
++			uint16_t tid = (uint16_t)v_tid[0] | ((uint16_t)v_tid[1] << 8);
++			uint16_t dlen = (uint16_t)v_dat[0] | ((uint16_t)v_dat[1] << 8);
++			if (dlen <= QMI_QTEELS_MAX_DATA && (size_t)dlen + 2u <= l_dat) {
++				lck_mtx_lock(&qteels_lock);
++				if (qteels_req_count < QTEELS_QUEUE_DEPTH) {
++					struct qteels_req_item *it = &qteels_req_q[qteels_req_tail];
++					it->used = true;
++					it->from_node = from_node;
++					it->from_port = from_port;
++					it->transaction_id = tid;
++					it->is_secure = v_sec[0];
++					it->req_len = dlen;
++					if (dlen > 0) {
++						memcpy(it->req_data, v_dat + 2u, dlen);
++					}
++					qteels_req_tail = (qteels_req_tail + 1u) % QTEELS_QUEUE_DEPTH;
++					qteels_req_count++;
++					q_status = 0u;
++					wakeup(&qteels_req_count);
++				} else {
++					q_status = 1u; /* OOM / queue full */
++				}
++				lck_mtx_unlock(&qteels_lock);
++			}
++		}
++		if (q_status == 3u) {
++			say("qteels: bad req msg=%#x tlv_len=%u (tid=%u sec=%u dat=%u)\n",
++			    msg_id, tlv_len, l_tid, l_sec, l_dat);
++		}
++	} else {
++		say("qteels: unexpected msg=%#x tlv_len=%u\n", msg_id, tlv_len);
++	}
++
++	/* Send QMI RESP immediately (TLV 0x02 result=0/0 + TLV 0x10 u32 status). */
++	uint8_t rsp[7u + 7u + 7u];
++	bzero(rsp, sizeof(rsp));
++	rsp[0] = 0x02u; /* QMI RESP */
++	rsp[1] = (uint8_t)(txn_id & 0xffu);
++	rsp[2] = (uint8_t)(txn_id >> 8);
++	rsp[3] = (uint8_t)(msg_id & 0xffu);
++	rsp[4] = (uint8_t)(msg_id >> 8);
++	rsp[5] = 14u;   /* 7 + 7 bytes of TLVs */
++	rsp[6] = 0u;
++	/* TLV 0x02: qmi_response_type_v01 (result=0, error=0) */
++	rsp[7] = 0x02u;
++	rsp[8] = 4u;
++	rsp[9] = 0u;
++	/* TLV 0x10: u32 status */
++	rsp[14] = 0x10u;
++	rsp[15] = 4u;
++	rsp[16] = 0u;
++	memcpy(rsp + 17, &q_status, 4u);
++	(void)port_send(qteels_port, from_node, from_port, rsp, sizeof(rsp));
++}
++
++static bool
++qteels_prepare(void)
++{
++	if (qteels_port == NULL) {
++		qteels_port = port_open(qteels_receive, NULL, NULL);
++		if (qteels_port == NULL) {
++			say("qteels: no port\n");
++			return false;
++		}
++		our_servers[3].service = QMI_SVC_QTEELS;
++		our_servers[3].instance = QMI_QTEELS_VERSION | (QMI_QTEELS_INSTANCE << 8);
++		our_servers[3].port = qteels_port->number;
++		say("qteels: service %u (%#x, v%u, inst %u) is offered on port %u -> QTEE CPFM\n",
++		    QMI_SVC_QTEELS, QMI_SVC_QTEELS, QMI_QTEELS_VERSION, QMI_QTEELS_INSTANCE, our_servers[3].port);
++		if (qrtr_peer_known) {
++			qrtr_announce(qrtr_peer, 3, false);
++		}
++	}
++#if !defined(FAKEKERNEL_H)
++	if (!qteels_worker_started) {
++		thread_t th = THREAD_NULL;
++		if (kernel_thread_start(qteels_worker, NULL, &th) == KERN_SUCCESS) {
++			thread_set_thread_name(th, "qteels-sm8750");
++			qteels_worker_started = true;
++			thread_deallocate(th);
++		}
++	}
++#endif
++	return true;
++}
++
++static void
++qteels_stop(void)
++{
++	if (qteels_port != NULL) {
++		port_close(qteels_port);
++		qteels_port = NULL;
++	}
++	our_servers[3].port = 0;
++}
++
+ /* ---- the haotian IPA v5.5: clock, SMMU, firmware (PAS 15) and the data path ---------------------- */
+ 
+ /*
+@@ -5823,6 +6170,7 @@ modem_fatal_teardown(void)
+ 	qmi_stop();
+ 	rmtfs_stop();
+ 	tftp_stop();
++	qteels_stop();
+ 	if (ipa_prepared) {
+ 		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
+ 		hakios_ipa_data_stop(true);
+@@ -5868,6 +6216,7 @@ qrtr_service(void)
+ 	}
+ 	glink_process_rx();
+ 	tftp_tick();
++	qteels_tick();
+ 	qrtr_flush_tx();
+ 	glink_say_pending();
+ 	qrtr_fresh();
+@@ -5896,7 +6245,7 @@ static void
+ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
+-	bool rmtfs_ok = false, qmi_ok = false, tftp_ok = false, ipa_ok = false, normtfs = false;
++	bool rmtfs_ok = false, qmi_ok = false, tftp_ok = false, qteels_ok = false, ipa_ok = false, normtfs = false;
+ 	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
+ 	bool nodsm = false;
+ 	const char *failed = NULL;
+@@ -6094,6 +6443,7 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	ipa_ok = ipa_prepare();
+ 	qmi_ok = qmi_prepare();
+ 	tftp_ok = tftp_prepare();
++	qteels_ok = qteels_prepare();
+ 	if (stop_after(9)) {
+ 		goto summary;
+ 	}
+@@ -6115,11 +6465,11 @@ summary:
+ 	{
+ 		unsigned services = qrtr_service_count();
+ 		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
+-		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d tftp=%d ipa=%d "
++		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u rmtfs=%d tftp=%d qteels=%d ipa=%d "
+ 		    "qmi=%d dms_online=%d sim=%u nas=%s registered=%d bars=%u data=%d%s%s\n",
+ 		    failed == NULL ? "BRING-UP OK" : "BRING-UP STOPPED", step, dsm_ok ? 1 : 0, aoss_ok ? 1 : 0, rails_ok ? 1 : 0,
+ 		    dtb_ok ? 1 : 0, fw_ok ? 1 : 0, smp2p_state, gl.agreed ? 1 : 0, gl.open ? 1 : 0, qrtr_peer, qrtr_hellos,
+-		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, tftp_ok ? 1 : 0, ipa_ok ? 1 : 0,
++		    services, qrtr_lookups, qrtr_in, qrtr_out, rmtfs_ok ? 1 : 0, tftp_ok ? 1 : 0, qteels_ok ? 1 : 0, ipa_ok ? 1 : 0,
+ 		    qmi_ok ? 1 : 0, dms_online ? 1 : 0, sim_state, nas_client.connected ? "there" : "none",
+ 		    nas_client.state.registered ? 1 : 0, nas_client.state.bars, wds_up ? 1 : 0, failed != NULL ? " -- " : "",
+ 		    failed != NULL ? failed : "");
+@@ -6168,6 +6518,7 @@ out:
+ 			rmtfs_stop();
+ 		}
+ 		tftp_stop();
++		qteels_stop();
+ 	}
+ 	thread_terminate(current_thread());
+ }
+@@ -6214,6 +6565,7 @@ hakios_modem_sm8750_quiesce(void)
+ 	qmi_stop();
+ 	rmtfs_stop();
+ 	tftp_stop();
++	qteels_stop();
+ 	if (ipa_prepared) {
+ 		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
+ 		hakios_ipa_data_stop(true);
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 57065c2..6d49d7a 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,71 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,72 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -109,6 +109,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/wifi_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750_wlan.c	standard
+ +bsd/dev/board/modem_sm8750.c	standard
+++bsd/dev/board/qtee_sm8750.c	standard
+ +bsd/dev/board/battery_sm8750.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
