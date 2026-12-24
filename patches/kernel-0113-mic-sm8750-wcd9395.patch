@@ -1,0 +1,1334 @@
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 4f9bc7d..00298b6 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -64,7 +64,9 @@ bool hakios_adsp_sm8750_gpr_ready(void);
+ bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
+ void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
++void hakios_adsp_sm8750_set_event2(hakios_adsp_sm8750_event_fn fn);
+ void hakios_adsp_sm8750_set_active(bool active);
++void hakios_adsp_sm8750_set_mic_active(bool active);
+ bool hakios_aoss_qmp_send(const char *msg);
+ bool hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode);
+ bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level);
+@@ -217,7 +219,7 @@ static LCK_MTX_DECLARE(a8750_qmp_mtx, &a8750_grp);
+ static volatile uint8_t *smem_base;
+ static vm_offset_t aoss_base, ipcc_base;
+ static uint32_t aoss_our_box;
+-static volatile bool adsp_hw_up, adsp_leaving, adsp_audio_active;
++static volatile bool adsp_hw_up, adsp_leaving, adsp_audio_active, adsp_mic_active;
+ static volatile uint64_t a8750_last_rx_us;
+ static bool adsp_started_by_us;
+ 
+@@ -286,7 +288,7 @@ static uint8_t g_reasm_buf[GLINK_REASM_MAX];
+ static uint32_t g_reasm_total, g_reasm_got;
+ static bool g_reasm_on, g_reasm_over;
+ 
+-static hakios_adsp_sm8750_event_fn g_event_fn;
++static hakios_adsp_sm8750_event_fn g_event_fn, g_event2_fn;
+ static uint32_t g_wait_tok, g_wait_op, g_wait_words[16], g_wait_nwords;
+ static uint32_t g_wait_src, g_wait_dst;
+ static bool g_wait_done;
+@@ -1537,12 +1539,18 @@ handle_gpr_rx(const uint8_t *data, uint32_t len)
+ 		return;
+ 	}
+ 	hakios_adsp_sm8750_event_fn fn = g_event_fn;
++	hakios_adsp_sm8750_event_fn fn2 = g_event2_fn;
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
+-	if (fn != NULL) {
++	if (fn != NULL || fn2 != NULL) {
+ 		uint32_t w[16] = { 0 };
+ 		uint32_t copy = MIN(plen, (uint32_t)sizeof(w));
+ 		if (copy > 0) memcpy(w, pay, copy);
+-		fn(op, tok, w, plen);
++		if (fn != NULL) {
++			fn(op, tok, w, plen);
++		}
++		if (fn2 != NULL) {
++			fn2(op, tok, w, plen);
++		}
+ 	}
+ }
+ 
+@@ -1930,12 +1938,26 @@ hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn)
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
+ }
+ 
++void
++hakios_adsp_sm8750_set_event2(hakios_adsp_sm8750_event_fn fn)
++{
++	lck_mtx_lock(&a8750_gpr_mtx);
++	g_event2_fn = fn;
++	lck_mtx_unlock(&a8750_gpr_mtx);
++}
++
+ void
+ hakios_adsp_sm8750_set_active(bool active)
+ {
+ 	adsp_audio_active = active;
+ }
+ 
++void
++hakios_adsp_sm8750_set_mic_active(bool active)
++{
++	adsp_mic_active = active;
++}
++
+ bool
+ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
+@@ -2016,6 +2038,10 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 				ok = (g_wait_op == APM_CMD_RSP_GET_SPF_STATE && g_wait_nwords >= 1u);
+ 			} else if (op == OP_MEM_MAP) {
+ 				ok = (g_wait_op == OP_MEM_MAP_DONE && g_wait_nwords >= 1u);
++			} else if (op == 0x0100100fu) { /* PRM_CMD_REQUEST_HW_RSC */
++				ok = (g_wait_op == 0x02001002u);
++			} else if (op == 0x01001010u) { /* PRM_CMD_RELEASE_HW_RSC */
++				ok = (g_wait_op == 0x02001003u);
+ 			}
+ 			lck_mtx_unlock(&a8750_gpr_mtx);
+ 			return ok;
+@@ -2127,7 +2153,7 @@ adsp_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (a8750_last_rx_us != 0 && (now_us() - a8750_last_rx_us) < 1000000ULL) {
+ 			sleep_us(250u);
+ 		} else {
+-			sleep_ms(adsp_audio_active ? 1u : (gpr_our_cid == 0 ? 5u : 20u));
++			sleep_ms((adsp_audio_active || adsp_mic_active) ? 1u : (gpr_our_cid == 0 ? 5u : 20u));
+ 		}
+ 	}
+ 	thread_terminate(current_thread());
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 4ae7327..8fd63c4 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -37,6 +37,7 @@ extern void hakios_adreno8_init(void);
+ extern void hakios_cs35l43_init(void);
+ extern void hakios_adsp_sm8750_init(void);
+ extern void hakios_audio_sm8750_init(void);
++extern void hakios_mic_sm8750_init(void);
+ extern void hakios_wifi_sm8750_init(void);
+ extern void hakios_modem_sm8750_init(void);
+ extern void hakios_battery_sm8750_init(void);
+@@ -149,6 +150,7 @@ hakios_drivers_init(void)
+ 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
+ 	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
+ 	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
++	hakios_mic_sm8750_init();      /* boot-arg mic_sm8750=1/2: WCD9395 + VA/TX SoundWire + /dev/hakios-mic */
+ 	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
+ 	hakios_modem_sm8750_init();    /* boot-arg modem_sm8750=1: SM8750 MPSS PAS/SMP2P/GLINK/QRTR (phase 1) */
+ 	hakios_battery_sm8750_init();  /* boot-arg battery_sm8750=1: haotian TI BQ27Z561@0x55 fuel gauge */
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 6d49d7a..07a33e4 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,72 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,73 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -106,6 +106,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/cs35l43.c	standard
+ +bsd/dev/board/adsp_sm8750.c	standard
+ +bsd/dev/board/audio_sm8750.c	standard
+++bsd/dev/board/mic_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750_wlan.c	standard
+ +bsd/dev/board/modem_sm8750.c	standard
+@@ -155,7 +156,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +214,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +215,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -175,7 +176,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +452,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +453,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -183,7 +184,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +476,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +477,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+new file mode 100644
+index 0000000..3c114e3
+--- /dev/null
++++ b/drivers/board/mic_sm8750.c
+@@ -0,0 +1,1160 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) WCD9395 + LPASS VA/TX Macro + AudioReach microphone capture driver.
++ *
++ * All hardware bindings verified directly against Xiaomi 15 Pro (haotian) android.dts:
++ *   - wcd939x-codec supplies:
++ *       cdc-vdd-buck/tx/rx (<0x299>) = ldob15 (1800 mV, mode 4)
++ *       cdc-vdd-mic-bias   (<0x3fc>) = bobb1  (3296 mV, mode 0)
++ *       cdc-vdd-px         (<0x412>) = ldoi2  (1200 mV, mode 4)
++ *       qcom,cdc-micbias1..4-mv      = 0xabe  (2750 mV)
++ *   - wcd939x_reset_active (<0x3a2>): TLMM gpio101 (0x0f100000 + 101*0x1000, 16 mA, output-high)
++ *   - tx_swr_clk_data_pinctrl (<0x809>): LPI TLMM 0x07760000
++ *       gpio0  (TX SWR CLK):   func1, 4 mA, bias-disable, slew 1
++ *       gpio1  (TX SWR DATA0): func1, 4 mA, bias-bus-hold, slew 1
++ *       gpio2  (TX SWR DATA1): func1, 4 mA, bias-bus-hold, slew 1
++ *       gpio14 (TX SWR DATA2): func1, 4 mA, bias-bus-hold, slew 1
++ *     (cdc_dmic01_pinctrl is disabled on haotian; no DMIC pins are touched.)
++ *   - va-macro@7660000 / va_swr_master (swrm-io-base 0x07630000, slave wcd939x-tx-slave 0x0223)
++ *   - tx-macro@6AE0000 (0x06ae0000)
++ *
++ * Character device /dev/hakios-mic (mode 0666):
++ *   Matches components/audio/audio_plugin.c (HakiosAudio):
++ *     48000 Hz, 16-bit signed LE mono PCM, non-blocking read() (returns 0 if empty).
++ *     open() starts capture on demand; close() of last client stops capture cleanly.
++ *
++ * Boot-args:
++ *   mic_sm8750=0   off (default)
++ *   mic_sm8750=1   register /dev/hakios-mic (on-demand capture)
++ *   mic_sm8750=2   same + 1.5 s boot-time self-capture diagnostic (WCD9395 ID + peak check)
++ *   mic_adc=1..4   select TX DEC1 SWR_MIC input channel (default 1 = SWR_MIC0 / AMIC1)
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++
++typedef void (*hakios_adsp_sm8750_event_fn)(uint32_t opcode, uint32_t token,
++    const uint32_t *words, uint32_t byte_len);
++
++extern bool hakios_adsp_sm8750_gpr_ready(void);
++extern bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
++    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
++extern void hakios_adsp_sm8750_set_event2(hakios_adsp_sm8750_event_fn fn);
++extern void hakios_adsp_sm8750_set_mic_active(bool active);
++extern bool hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode);
++
++void hakios_mic_sm8750_init(void);
++
++#define say(...) hakios_say("mic8750: " __VA_ARGS__)
++
++/* Xiaomi 15 Pro (haotian) physical blocks from android.dts */
++#define TLMM_PHYS                       0x0f100000UL
++#define WCD_RST_GPIO                    101u
++#define LPI_TLMM_PHYS                   0x07760000UL
++#define LPI_TLMM_SIZE                   0x00020000UL
++#define VA_MACRO_PHYS                   0x07660000UL
++#define VA_MACRO_SIZE                   0x00010000UL
++#define VA_SWRM_PHYS                    0x07630000UL
++#define VA_SWRM_SIZE                    0x00010000UL
++#define TX_MACRO_PHYS                   0x06ae0000UL
++#define TX_MACRO_SIZE                   0x00020000UL
++#define APPS_SMMU_PHYS                  0x15000000UL
++#define APPS_SMMU_SIZE                  0x00100000UL
++#define SMMU_IDR0                       0x020u
++#define SMMU_IDR1                       0x024u
++#define SMMU_SMR(n)                     (0x800u + 4u * (n))
++#define SMMU_S2CR(n)                    (0xc00u + 4u * (n))
++#define SMMU_CBAR(n)                    (0x1000u + 4u * (n))
++#define SMMU_CBA2R(n)                   (0x1800u + 4u * (n))
++#define SMMU_SMR_VALID                  (1u << 31)
++
++/* AudioReach GPR protocol */
++#define GPR_DOMAIN_ADSP                 2u
++#define GPR_DOMAIN_APPS                 3u
++#define OUR_MIC_PORT                    0x2002u
++#define APM_IID                         1u
++#define PRM_IID                         2u
++
++#define APM_CMD_GET_SPF_STATE           0x01001021u
++#define APM_CMD_RSP_GET_SPF_STATE       0x02001007u
++#define GPR_BASIC_RSP_RESULT            0x02001005u
++#define OP_GRAPH_OPEN                   0x01001000u
++#define OP_GRAPH_PREPARE                0x01001001u
++#define OP_GRAPH_START                  0x01001002u
++#define OP_GRAPH_STOP                   0x01001003u
++#define OP_GRAPH_CLOSE                  0x01001004u
++#define OP_SET_CFG                      0x01001006u
++#define OP_MEM_MAP                      0x0100100cu
++#define OP_MEM_MAP_DONE                 0x02001001u
++#define OP_READ_BUF                     0x0400100bu
++#define OP_READ_BUF_DONE                0x05001005u
++
++#define PRM_CMD_REQUEST_HW_RSC          0x0100100fu
++#define PRM_CMD_RSP_REQUEST_HW_RSC      0x02001002u
++#define PARAM_ID_RSC_AUDIO_HW_CLK       0x0800102cu
++#define PARAM_ID_RSC_HW_CORE            0x08001032u
++#define Q6PRM_HW_CORE_ID_LPASS          1u
++#define Q6PRM_HW_CORE_ID_DCODEC         2u
++#define Q6PRM_LPASS_CLK_ID_VA_MCLK      0x307u
++#define Q6PRM_LPASS_CLK_ID_VA_2XMCLK    0x308u
++#define Q6PRM_LPASS_CLK_ID_TX_MCLK      0x30cu
++#define VA_MACRO_MCLK_HZ                19200000u
++
++#define MOD_RD_SHMEM                    0x07001001u
++#define MOD_PCM_CNV                     0x07001003u
++#define MOD_PCM_ENC                     0x07001004u
++#define MOD_MFC                         0x07001015u
++#define MOD_CODEC_DMA_SOURCE            0x07001024u
++
++#define SG_CAPTURE                      0x4003u
++#define SG_MIC                          0x4007u
++#define IID_CAP_SHMEM                   0x6021u
++#define IID_CAP_ENC                     0x6022u
++#define IID_CAP_CNV                     0x6023u
++#define IID_CAP_MFC                     0x6025u
++#define IID_MIC_SOURCE                  0x6071u
++
++/* Dedicated 64 KiB DMA slice at lowdma + 0x10000 (audio_sm8750 uses [0..0x10000)). */
++#define MIC_DMA_OFFSET                  0x10000u
++#define MIC_BUFFER_BYTES                0x10000u
++#define MIC_CMD_OFFSET                  0xc000u
++#define MIC_RATE                        48000u
++#define MIC_PERIOD_FRAMES               960u            /* 20 ms mono */
++#define MIC_PERIOD_BYTES                (MIC_PERIOD_FRAMES * 2u)
++#define MIC_SLOTS                       4u
++#define MIC_RING_SAMPLES                65536u
++#define MIC_RING_MASK                   (MIC_RING_SAMPLES - 1u)
++
++static uint32_t g_mic_mode;
++static uint32_t g_mic_adc = 1u;         /* SWR_MIC0..3 (1..4) */
++static uint64_t g_mic_pa, g_mic_dsp_addr;
++static volatile uint8_t *g_mic_buf;
++static uint32_t g_mic_map_handle, g_mic_token = 500u;
++
++static bool g_mic_hw_ready, g_mic_wcd_ok, g_mic_running;
++static uint32_t g_mic_graphs_opened;
++static uint32_t g_mic_open_clients;
++static uint8_t g_wcd_dev;
++static uint8_t g_swr_wid = 1u, g_swr_rid = 1u;
++static uint8_t g_wcd_cid[4];
++static uint32_t g_mic_captured_frames, g_mic_peak, g_mic_done_cnt, g_mic_done_bad;
++static volatile uint32_t g_mic_slot_done_mask;
++static int g_mic_ev, g_mic_ctrl_ev;
++static int g_mic_major = -1;
++static char g_mic_status[160] = "not started";
++
++static int16_t *g_mic_ring;
++static uint32_t g_mic_ring_head, g_mic_ring_tail;
++static LCK_GRP_DECLARE(mic8750_grp, "mic-sm8750");
++static LCK_MTX_DECLARE(mic8750_mtx, &mic8750_grp);
++static LCK_SPIN_DECLARE(mic8750_ring_lock, &mic8750_grp);
++
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_STRING(_kern_hakios, OID_AUTO, mic_status, CTLFLAG_RD | CTLFLAG_LOCKED, g_mic_status, 0,
++    "SM8750 WCD9395 microphone status and capture diagnostics");
++
++/* ---- GPR packet builder -------------------------------------------------------------------- */
++struct mic_pkt { uint8_t b[1024]; uint32_t n; };
++struct mic_mod { uint32_t module, iid, ins, outs; };
++struct mic_lnk { uint32_t from, to; };
++
++static void mp_u32(struct mic_pkt *p, uint32_t v) { if (p->n + 4u <= sizeof(p->b)) { memcpy(p->b + p->n, &v, 4); p->n += 4u; } }
++static void mp_u16(struct mic_pkt *p, uint32_t v) { if (p->n + 2u <= sizeof(p->b)) { p->b[p->n] = (uint8_t)v; p->b[p->n + 1] = (uint8_t)(v >> 8); p->n += 2u; } }
++static void mp_u8(struct mic_pkt *p, uint32_t v) { if (p->n < sizeof(p->b)) p->b[p->n++] = (uint8_t)v; }
++static void mp_set32(struct mic_pkt *p, uint32_t at, uint32_t v) { memcpy(p->b + at, &v, 4); }
++static void mp_pad(struct mic_pkt *p, uint32_t end) { while (p->n < end && p->n < sizeof(p->b)) p->b[p->n++] = 0; }
++
++static void
++mp_begin(struct mic_pkt *p, uint32_t dst, uint32_t op)
++{
++	p->n = 0;
++	mp_u32(p, 0);
++	mp_u32(p, GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8));
++	mp_u32(p, OUR_MIC_PORT);
++	mp_u32(p, dst);
++	mp_u32(p, ++g_mic_token);
++	mp_u32(p, op);
++}
++
++static void mp_finish(struct mic_pkt *p) { mp_set32(p, 0, (6u << 4) | (p->n << 8)); }
++
++static uint32_t
++mp_cmd_begin(struct mic_pkt *p)
++{
++	uint32_t at = p->n;
++	mp_u32(p, 0); mp_u32(p, 0); mp_u32(p, 0); mp_u32(p, 0);
++	return at;
++}
++
++static void mp_cmd_end(struct mic_pkt *p, uint32_t at) { mp_set32(p, at + 12u, p->n - at - 16u); }
++
++static uint32_t
++mp_param_begin(struct mic_pkt *p, uint32_t iid, uint32_t id)
++{
++	uint32_t at = p->n;
++	mp_u32(p, iid); mp_u32(p, id); mp_u32(p, 0); mp_u32(p, 0);
++	return at;
++}
++
++static void
++mp_param_end(struct mic_pkt *p, uint32_t at)
++{
++	mp_pad(p, at + ((p->n - at + 7u) & ~7u));
++	mp_set32(p, at + 8u, p->n - at - 16u);
++}
++
++static bool
++mic_gpr_cmd(struct mic_pkt *p, const char *what)
++{
++	uint32_t op = 0, words[4] = { 0 }, sent = 0;
++
++	memcpy(&sent, p->b + 20, 4);
++	if (p->n > 128u) {
++		uint32_t sz = p->n - 40u, hdr[4];
++		uint64_t at = g_mic_dsp_addr + MIC_CMD_OFFSET;
++		if (g_mic_map_handle == 0 || sz > MIC_BUFFER_BYTES - MIC_CMD_OFFSET) {
++			say("%s: OOB payload too big (%u)\n", what, p->n);
++			return false;
++		}
++		for (uint32_t i = 0; i < sz; i++) {
++			g_mic_buf[MIC_CMD_OFFSET + i] = p->b[40u + i];
++		}
++		__builtin_arm_dsb(0xf);
++		hdr[0] = (uint32_t)at;
++		hdr[1] = (uint32_t)(at >> 32);
++		hdr[2] = g_mic_map_handle;
++		hdr[3] = sz;
++		memcpy(p->b + 24, hdr, sizeof(hdr));
++		p->n = 40u;
++		mp_finish(p);
++	}
++	if (!hakios_adsp_sm8750_gpr_send(p->b, p->n, 2000u, &op, words, 4u)) {
++		say("%s: failed (rsp=%#x w0=%#x w1=%#x)\n", what, op, words[0], words[1]);
++		return false;
++	}
++	if (op == OP_MEM_MAP_DONE) {
++		g_mic_map_handle = words[0];
++		say("%s: handle=%#x\n", what, g_mic_map_handle);
++		return true;
++	}
++	if (sent == PRM_CMD_REQUEST_HW_RSC) {
++		return op == PRM_CMD_RSP_REQUEST_HW_RSC;
++	}
++	return op == GPR_BASIC_RSP_RESULT && words[0] == sent && words[1] == 0;
++}
++
++static void
++mp_graph_open(struct mic_pkt *p, uint32_t sg, uint32_t dir,
++    const struct mic_mod *m, unsigned nm, const struct mic_lnk *l, unsigned nl)
++{
++	mp_begin(p, APM_IID, OP_GRAPH_OPEN);
++	uint32_t cmd = mp_cmd_begin(p);
++	uint32_t at = mp_param_begin(p, APM_IID, 0x08001001u);
++	mp_u32(p, 1); mp_u32(p, sg); mp_u32(p, 3);
++	mp_u32(p, 0x0800100eu); mp_u32(p, 4); mp_u32(p, 2);
++	mp_u32(p, 0x0800100fu); mp_u32(p, 4); mp_u32(p, dir);
++	mp_u32(p, 0x08001010u); mp_u32(p, 4); mp_u32(p, 1);
++	mp_param_end(p, at);
++
++	at = mp_param_begin(p, APM_IID, 0x08001000u);
++	mp_u32(p, 1); mp_u32(p, sg); mp_u32(p, 4);
++	mp_u32(p, 0x08001011u); mp_u32(p, 8); mp_u32(p, 1); mp_u32(p, 0x0b001001u);
++	mp_u32(p, 0x08001012u); mp_u32(p, 4); mp_u32(p, 1);
++	mp_u32(p, 0x08001013u); mp_u32(p, 4); mp_u32(p, 8192);
++	mp_u32(p, 0x08001014u); mp_u32(p, 4); mp_u32(p, 2);
++	mp_param_end(p, at);
++
++	at = mp_param_begin(p, APM_IID, 0x08001002u);
++	mp_u32(p, 1); mp_u32(p, sg); mp_u32(p, sg); mp_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) { mp_u32(p, m[i].module); mp_u32(p, m[i].iid); }
++	mp_param_end(p, at);
++
++	at = mp_param_begin(p, APM_IID, 0x08001003u);
++	mp_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) {
++		mp_u32(p, m[i].iid); mp_u32(p, 1); mp_u32(p, 0x08001015u); mp_u32(p, 8);
++		mp_u32(p, m[i].ins); mp_u32(p, m[i].outs);
++	}
++	mp_param_end(p, at);
++
++	at = mp_param_begin(p, APM_IID, 0x08001004u);
++	mp_u32(p, nl);
++	for (unsigned i = 0; i < nl; i++) {
++		mp_u32(p, l[i].from); mp_u32(p, 1); mp_u32(p, l[i].to); mp_u32(p, 2);
++	}
++	mp_param_end(p, at);
++
++	mp_cmd_end(p, cmd);
++	mp_finish(p);
++}
++
++static bool
++mic_graph_ctrl(uint32_t op, uint32_t sg, const char *what)
++{
++	struct mic_pkt p;
++	mp_begin(&p, APM_IID, op);
++	uint32_t cmd = mp_cmd_begin(&p);
++	uint32_t at = mp_param_begin(&p, APM_IID, 0x08001005u);
++	mp_u32(&p, 1); mp_u32(&p, sg);
++	mp_param_end(&p, at);
++	mp_cmd_end(&p, cmd);
++	mp_finish(&p);
++	return mic_gpr_cmd(&p, what);
++}
++
++static bool
++mic_prm_vote_core(uint32_t core_id, const char *what)
++{
++	struct mic_pkt p;
++	mp_begin(&p, PRM_IID, PRM_CMD_REQUEST_HW_RSC);
++	uint32_t cmd = mp_cmd_begin(&p);
++	uint32_t at = mp_param_begin(&p, PRM_IID, PARAM_ID_RSC_HW_CORE);
++	mp_u32(&p, core_id);
++	mp_param_end(&p, at);
++	mp_cmd_end(&p, cmd);
++	mp_finish(&p);
++	return mic_gpr_cmd(&p, what);
++}
++
++static bool
++mic_prm_set_clk(uint32_t clk_id, uint32_t hz, const char *what)
++{
++	struct mic_pkt p;
++	mp_begin(&p, PRM_IID, PRM_CMD_REQUEST_HW_RSC);
++	uint32_t cmd = mp_cmd_begin(&p);
++	uint32_t at = mp_param_begin(&p, PRM_IID, PARAM_ID_RSC_AUDIO_HW_CLK);
++	mp_u32(&p, 1u);
++	mp_u32(&p, clk_id);
++	mp_u32(&p, hz);
++	mp_u32(&p, 1u);         /* internal source */
++	mp_u32(&p, 0u);         /* default root */
++	mp_param_end(&p, at);
++	mp_cmd_end(&p, cmd);
++	mp_finish(&p);
++	return mic_gpr_cmd(&p, what);
++}
++
++static void
++mic_smmu_ensure_bypass(uint32_t stream)
++{
++	vm_offset_t smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
++	if (smmu == 0) {
++		return;
++	}
++	uint32_t idr0 = rd(smmu + SMMU_IDR0), idr1 = rd(smmu + SMMU_IDR1);
++	uint32_t count = MIN(idr0 & 0xffu, 128u), banks = idr1 & 0xffu;
++	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if ((idr1 >> 31) || banks < 2u || pages > 128u) {
++		return;
++	}
++	uint32_t bank = banks - 1u, slot = ~0u, cb = (pages + bank) * 0x1000u;
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t smr = rd(smmu + SMMU_SMR(i));
++		if (!(smr & SMMU_SMR_VALID)) {
++			if (slot == ~0u) slot = i;
++			continue;
++		}
++		uint32_t mask = (smr >> 16) & 0x7fffu;
++		if (((smr ^ stream) & 0xffffu & ~mask) == 0) {
++			return; /* already configured (e.g. by audio_sm8750) */
++		}
++	}
++	if (slot == ~0u || (rd(smmu + cb) & 1u) != 0) {
++		return;
++	}
++	wr(smmu + cb, 0);
++	wr(smmu + SMMU_CBA2R(bank), 1u);
++	wr(smmu + SMMU_CBAR(bank), 0x10000u);
++	wr(smmu + SMMU_S2CR(slot), bank);
++	wr(smmu + SMMU_SMR(slot), SMMU_SMR_VALID | stream);
++}
++
++/* ---- WCD9395 power, reset, SoundWire v2.0 CMD_FIFO, and codec init ------------------------- */
++
++static void
++wcd9395_power_and_reset(void)
++{
++	bool r1 = hakios_rpmh_vrm_vote("ldob15", 1800u, true, 4u);
++	bool r2 = hakios_rpmh_vrm_vote("bobb1", 3296u, true, 0u);
++	bool r3 = hakios_rpmh_vrm_vote("ldoi2", 1200u, true, 4u);
++	say("WCD9395 RPMh supplies: ldob15=%d bobb1=%d ldoi2=%d\n", r1 ? 1 : 0, r2 ? 1 : 0, r3 ? 1 : 0);
++	sleep_ms(5);
++
++	vm_offset_t tlmm = ml_io_map(TLMM_PHYS + 0x1000UL * WCD_RST_GPIO, 0x1000u);
++	if (tlmm == 0) {
++		say("WCD9395 reset gpio101 map failed\n");
++		return;
++	}
++	/* haotian wcd939x_reset_active: gpio101, func 0 (gpio), output, 16 mA (7 << 6), bias-disable */
++	uint32_t cfg = (rd(tlmm) & ~0x3ffu) | (1u << 9) | (7u << 6);
++	wr(tlmm + 4u, 0u);
++	wr(tlmm, cfg);
++	__builtin_arm_dsb(0xf);
++	sleep_ms(2);
++	wr(tlmm + 4u, 2u);
++	__builtin_arm_dsb(0xf);
++	sleep_ms(20);
++	say("WCD9395 reset gpio101 released: cfg=%#x io=%#x\n", rd(tlmm), rd(tlmm + 4u));
++}
++
++static bool
++lpi_swr_pins_init(void)
++{
++	vm_offset_t lpi = ml_io_map(LPI_TLMM_PHYS, LPI_TLMM_SIZE);
++	if (lpi == 0) {
++		say("LPI TLMM map failed\n");
++		return false;
++	}
++	/* haotian tx_swr_clk_data_pinctrl: gpio0 clk (func1, 4mA, bias-disable),
++	 * gpio1/2/14 data0..2 (func1, 4mA, bias-bus-hold). */
++	uint32_t clk = (rd(lpi) & ~0x3ffu) | (1u << 9) | (1u << 6) | (1u << 2);
++	wr(lpi + 4u, 2u);
++	wr(lpi, clk);
++	static const unsigned data_pins[3] = { 1u, 2u, 14u };
++	for (unsigned i = 0; i < 3u; i++) {
++		vm_offset_t reg = lpi + 0x1000UL * data_pins[i];
++		uint32_t v = (rd(reg) & ~0x3ffu) | (1u << 6) | (1u << 2) | 3u;
++		wr(reg, v);
++	}
++	__builtin_arm_dsb(0xf);
++	return true;
++}
++
++static inline uint32_t
++swr_pack(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg)
++{
++	return (uint32_t)reg | ((uint32_t)id << 16) | ((uint32_t)dev << 20) | ((uint32_t)data << 24);
++}
++
++static bool
++swr_wait_wr(volatile uint32_t *s)
++{
++	for (unsigned i = 0; i < 200u; i++) {
++		if (((s[0x5050 / 4] >> 8) & 0x1fu) < 12u) {
++			return true;
++		}
++		sleep_us(50);
++	}
++	return false;
++}
++
++static bool
++swr_wr(volatile uint32_t *s, uint8_t dev, uint16_t reg, uint8_t val)
++{
++	uint8_t id;
++	if (!swr_wait_wr(s)) {
++		return false;
++	}
++	if (dev == 0x0fu) {
++		id = 0x0fu;
++	} else {
++		g_swr_wid = (g_swr_wid >= 14u) ? 1u : (uint8_t)(g_swr_wid + 1u);
++		id = g_swr_wid;
++	}
++	s[0x5020 / 4] = swr_pack(val, dev, id, reg);
++	__builtin_arm_dsb(0xf);
++	for (unsigned i = 0; i < 100u; i++) {
++		if (((s[0x5050 / 4] >> 8) & 0x1fu) == 0u) {
++			break;
++		}
++		sleep_us(50);
++	}
++	sleep_us(dev == 0x0fu ? 5000u : 250u);
++	return true;
++}
++
++static bool
++swr_rd(volatile uint32_t *s, uint8_t dev, uint16_t reg, uint8_t *out)
++{
++	for (unsigned attempt = 0; attempt < 5u; attempt++) {
++		if (!swr_wait_wr(s)) {
++			return false;
++		}
++		g_swr_rid = (g_swr_rid >= 14u) ? 1u : (uint8_t)(g_swr_rid + 1u);
++		s[0x5024 / 4] = swr_pack(1u, dev, g_swr_rid, reg);
++		__builtin_arm_dsb(0xf);
++		sleep_us(300);
++		uint32_t cnt = 0;
++		for (unsigned t = 0; t < 50u; t++) {
++			cnt = (s[0x5050 / 4] >> 16) & 0x1fu;
++			if (cnt > 0) break;
++			sleep_us(50);
++		}
++		if (cnt > 0) {
++			uint32_t w = s[0x5040 / 4];
++			if (((w >> 8) & 0x0fu) == g_swr_rid) {
++				*out = (uint8_t)(w & 0xffu);
++				return true;
++			}
++		}
++		s[0x0308 / 4] = 1u; /* CMD_FIFO_FLUSH */
++		__builtin_arm_dsb(0xf);
++		sleep_us(500);
++	}
++	return false;
++}
++
++static bool
++swr_rmw(volatile uint32_t *s, uint8_t dev, uint16_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t cur = 0;
++	if (!swr_rd(s, dev, reg, &cur)) {
++		return false;
++	}
++	return swr_wr(s, dev, reg, (uint8_t)((cur & ~mask) | (val & mask)));
++}
++
++static bool
++wcd9395_init_on_swr(volatile uint32_t *s)
++{
++	uint32_t st = 0;
++	uint8_t dev = 0;
++
++	for (unsigned i = 0; i < 200u && dev == 0; i++) {
++		st = s[0x1090 / 4]; /* SWRM_MCP_SLV_STATUS */
++		for (unsigned d = 1u; d <= 11u; d++) {
++			if (((st >> (d * 2u)) & 3u) == 1u) {
++				uint32_t id2 = s[(0x0534u + d * 8u) / 4];
++				if ((id2 & 0xffffu) == 0x0223u || dev == 0) {
++					dev = (uint8_t)d;
++				}
++			}
++		}
++		if (dev == 0) {
++			sleep_ms(1);
++		}
++	}
++	if (dev == 0 && (st & 3u) == 1u) {
++		(void)swr_wr(s, 0u, 0x0046u, 1u);
++		sleep_ms(5);
++		st = s[0x1090 / 4];
++		dev = 1u;
++	}
++	if (dev == 0) {
++		say("WCD9395 not enumerated on VA SWR (slv_st=%#x irq=%#x)\n", st, s[0x5000 / 4]);
++		return false;
++	}
++	g_wcd_dev = dev;
++
++	for (unsigned i = 0; i < 4u; i++) {
++		g_wcd_cid[i] = 0;
++		(void)swr_rd(s, dev, (uint16_t)(0x3401u + i), &g_wcd_cid[i]);
++	}
++	say("WCD9395 dev=%u chip_id=%02x %02x %02x %02x (slv_st=%#x)\n",
++	    dev, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3], st);
++	if (g_wcd_cid[0] == 0 && g_wcd_cid[1] == 0 && g_wcd_cid[2] == 0 && g_wcd_cid[3] == 0) {
++		return false;
++	}
++
++	/* Analog bias precharge & release */
++	(void)swr_wr(s, dev, 0x3001u, 0xc0u);
++	sleep_ms(10);
++	(void)swr_wr(s, dev, 0x3001u, 0x80u);
++
++	/* MICB1..4 noise filter & driver bias */
++	static const uint16_t ctl1[4] = { 0x306bu, 0x306eu, 0x3071u, 0x3074u };
++	static const uint16_t ctl2[4] = { 0x306cu, 0x306fu, 0x3072u, 0x3075u };
++	for (unsigned i = 0; i < 4u; i++) {
++		(void)swr_rmw(s, dev, ctl1[i], 0xe0u, 0xe0u);
++		(void)swr_rmw(s, dev, ctl2[i], 0x07u, 0x01u);
++	}
++
++	/* TX clocks & ADC bias */
++	(void)swr_wr(s, dev, 0x3409u, 0xf0u);
++	(void)swr_wr(s, dev, 0x3408u, 0x18u);
++	(void)swr_wr(s, dev, 0x3417u, 0x1fu);
++
++	/* MICB1..4 @ 2750 mV (haotian DTB qcom,cdc-micbias*-mv = 0xabe = 2750):
++	 * VOUT = (2750 - 1000) / 50 = 35 (0x23), ENABLE = 0x40 -> 0x63. */
++	(void)swr_wr(s, dev, 0x3022u, 0x63u);
++	(void)swr_wr(s, dev, 0x3023u, 0x63u);
++	(void)swr_wr(s, dev, 0x3025u, 0x63u);
++	(void)swr_wr(s, dev, 0x3026u, 0x63u);
++	sleep_ms(2);
++
++	/* FS_RATE 4.8 MHz, AMIC1..4 -> ADC1..4, NORMAL mode, SWR TX 9.6 MHz */
++	(void)swr_wr(s, dev, 0x3457u, 0x02u);
++	(void)swr_wr(s, dev, 0x3127u, 0x19u);
++	(void)swr_wr(s, dev, 0x3128u, 0x1au);
++	(void)swr_wr(s, dev, 0x3410u, 0x33u);
++	(void)swr_wr(s, dev, 0x3411u, 0x33u);
++	(void)swr_wr(s, dev, 0x3405u, 0x00u);
++
++	/* Enable ANA_TX_CH1..4 (+12 dB analog gain, HPF init) */
++	(void)swr_wr(s, dev, 0x300eu, 0xa8u);
++	(void)swr_wr(s, dev, 0x300fu, 0xe8u);
++	(void)swr_wr(s, dev, 0x3010u, 0xa8u);
++	(void)swr_wr(s, dev, 0x3011u, 0xe8u);
++	sleep_ms(2);
++	(void)swr_wr(s, dev, 0x300fu, 0x88u);
++	(void)swr_wr(s, dev, 0x3011u, 0x88u);
++
++	/* Configure slave DP1 (ADC1..2, ch_mask=0x03) -> VA SWR master port 2, lane 2 */
++	uint32_t cur = s[0x104c / 4] & 1u;
++	uint32_t nb = cur ^ 1u;
++	uint16_t boff = (uint16_t)(nb ? 0x10u : 0x00u);
++	uint32_t mboff = nb ? 0x40u : 0u;
++
++	(void)swr_wr(s, dev, 0x0048u, 0x00u);
++	(void)swr_wr(s, dev, 0x0049u, 0x00u);
++	(void)swr_wr(s, dev, 0x0102u, 0x00u);
++	(void)swr_wr(s, dev, 0x0103u, 0x00u);
++	(void)swr_wr(s, dev, (uint16_t)(0x0122u + boff), 0x01u);
++	(void)swr_wr(s, dev, (uint16_t)(0x0124u + boff), 0x00u);
++	(void)swr_wr(s, dev, (uint16_t)(0x0125u + boff), 0x00u);
++	(void)swr_wr(s, dev, (uint16_t)(0x0126u + boff), 0x0fu);
++	(void)swr_wr(s, dev, (uint16_t)(0x0127u + boff), 0x00u);
++	(void)swr_wr(s, dev, (uint16_t)(0x0128u + boff), 0x02u); /* lane 2 */
++	(void)swr_wr(s, dev, 0x0105u, 0x03u); /* DP1 prepare ch0..1 */
++	for (unsigned w = 0; w < 20u; w++) {
++		uint8_t pst = 0;
++		if (swr_rd(s, dev, 0x0104u, &pst) && (pst & 0x03u) == 0x03u) {
++			break;
++		}
++		sleep_us(500);
++	}
++	(void)swr_wr(s, dev, (uint16_t)(0x0120u + boff), 0x03u); /* DP1 channel enable */
++
++	/* Master port 2 (0x1220) on bank nb, lane 2, 50 rows x 16 cols */
++	uint32_t mbase = 0x1220u;
++	s[(0x1124u + mboff) / 4] = 0u;
++	s[(mbase + 0x0cu) / 4] = 0u;
++	s[(mbase + 0x08u + mboff) / 4] = 2u;
++	s[(mbase + 0x10u + mboff) / 4] = 0u;
++	s[(mbase + 0x14u + mboff) / 4] = 0xf0u;
++	s[(mbase + 0x18u + mboff) / 4] = 0u;
++	s[(mbase + 0x04u + mboff) / 4] = (0x0fu << 24) | 1u;
++	s[(0x101cu + mboff) / 4] = (1u << 3) | 7u;
++	__builtin_arm_dsb(0xf);
++
++	uint32_t b1 = cur;
++	for (unsigned t = 0; t < 3u && b1 == cur; t++) {
++		(void)swr_wr(s, 0x0fu, (uint16_t)(0x0060u + boff), (1u << 3) | 7u);
++		sleep_ms(6);
++		b1 = s[0x104c / 4] & 1u;
++	}
++	uint8_t post_dp1 = 0;
++	(void)swr_rd(s, dev, (uint16_t)(0x0120u + (b1 ? 0x10u : 0x00u)), &post_dp1);
++	say("WCD9395 SoundWire DP1 configured: bank %u->%u post_dp1=%#x\n", cur, b1, post_dp1);
++	return post_dp1 != 0;
++}
++
++static void
++program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, bool is_tx)
++{
++	uint32_t mux = 0x0100u + dec * 8u;
++	uint32_t tx = 0x0400u + dec * 0x80u;
++	uint32_t adpt = 0x0800u + dec * 0x80u;
++
++	regs[(mux + 4u) / 4] = 1u;      /* SWR_MIC mode */
++	regs[mux / 4] = sel;            /* SWR_MIC(sel-1) */
++	regs[(tx + 4u) / 4] = (2u << 5); /* SWR/AMIC, 150 Hz HPF */
++	regs[tx / 4] = (1u << 5) | 4u;  /* TX CLK_EN, 48 kHz, unmuted */
++	regs[(tx + 0x18u) / 4] = 0u;
++	__builtin_arm_dsb(0xf);
++	sleep_ms(1);
++	regs[(tx + 0x18u) / 4] = 2u;
++	sleep_ms(1);
++	regs[(tx + 0x18u) / 4] = 0u;
++	regs[(tx + 0x18u) / 4] = 1u;
++	sleep_ms(6);
++	regs[(tx + 0x0cu) / 4] = 0u;    /* 0 dB digital gain */
++	if (!is_tx) {
++		regs[adpt / 4] &= ~0xffu;
++	}
++}
++
++static bool
++mic_hw_bringup(void)
++{
++	if (g_mic_hw_ready) {
++		return true;
++	}
++	if (!mic_prm_vote_core(Q6PRM_HW_CORE_ID_LPASS, "PRM LPASS CORE") ||
++	    !mic_prm_vote_core(Q6PRM_HW_CORE_ID_DCODEC, "PRM DCODEC CORE") ||
++	    !mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_MCLK, VA_MACRO_MCLK_HZ, "PRM VA MCLK") ||
++	    !mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_VA_2XMCLK, VA_MACRO_MCLK_HZ, "PRM VA 2X MCLK") ||
++	    !mic_prm_set_clk(Q6PRM_LPASS_CLK_ID_TX_MCLK, VA_MACRO_MCLK_HZ, "PRM TX MCLK")) {
++		say("PRM clock/core vote failed\n");
++		return false;
++	}
++	wcd9395_power_and_reset();
++	if (!lpi_swr_pins_init()) {
++		return false;
++	}
++
++	vm_offset_t va_va = ml_io_map(VA_MACRO_PHYS, VA_MACRO_SIZE);
++	vm_offset_t swr_va = ml_io_map(VA_SWRM_PHYS, VA_SWRM_SIZE);
++	vm_offset_t tx_va = ml_io_map(TX_MACRO_PHYS, TX_MACRO_SIZE);
++	if (va_va == 0 || swr_va == 0 || tx_va == 0) {
++		say("LPASS VA/SWR/TX MMIO map failed\n");
++		return false;
++	}
++	volatile uint32_t *va = (volatile uint32_t *)va_va;
++	volatile uint32_t *s = (volatile uint32_t *)swr_va;
++	volatile uint32_t *tx = (volatile uint32_t *)tx_va;
++
++	/* VA macro MCLK, FS counter (v4.1 bypass), SWR clock & reset pulse */
++	va[0x0000 / 4] |= 1u;
++	va[0x0004 / 4] = 0x83u;
++	va[0x0004 / 4] = 0x81u;
++	va[0x0008 / 4] |= 1u;
++	va[0x0008 / 4] |= 2u;
++	__builtin_arm_dsb(0xf);
++	sleep_ms(1);
++	va[0x0008 / 4] &= ~2u;
++
++	/* VA SoundWire Master v2.0 init */
++	uint32_t ver = s[0x0000 / 4];
++	s[0x0008 / 4] = 1u;
++	s[0x0008 / 4] = 1u;
++	__builtin_arm_dsb(0xf);
++	sleep_ms(2);
++	uint32_t frame = (1u << 3) | 7u; /* 50 rows x 16 cols @ 9.6 MHz */
++	s[0x101c / 4] = frame;
++	s[0x105c / 4] = frame;
++	s[0x0500 / 4] = 1u;
++	s[0x1048 / 4] = (s[0x1048 / 4] & ~0x3e0000u) | (0x1fu << 17);
++	s[0x0314 / 4] = 0x80000007u;
++	if (ver >= 0x02000000u) {
++		s[0x0018 / 4] = 1u;
++		s[0x5060 / 4] = 1u;
++		s[0x0004 / 4] = 1u;
++		s[0x0004 / 4] = 2u;
++		s[0x5008 / 4] = 0xffffffffu;
++		s[0x5004 / 4] = 0x1fdfdu;
++	} else {
++		s[0x1044 / 4] = 1u;
++		s[0x1044 / 4] = 2u;
++		s[0x0004 / 4] = 1u;
++		s[0x0004 / 4] = 2u;
++		s[0x0208 / 4] = 0xffffffffu;
++		s[0x0204 / 4] = 0x1fdfdu;
++	}
++	s[0x0004 / 4] = 3u;
++	__builtin_arm_dsb(0xf);
++	for (unsigned i = 0; i < 100u; i++) {
++		if (((ver >= 0x02000000u ? s[0x5064 / 4] : s[0x0014 / 4]) & 1u) != 0) {
++			break;
++		}
++		sleep_ms(1);
++	}
++	say("VA SWR master ver=%#x link_st=%#x\n", ver, ver >= 0x02000000u ? s[0x5064 / 4] : s[0x0014 / 4]);
++
++	g_mic_wcd_ok = wcd9395_init_on_swr(s);
++	va[0x0080 / 4] |= 2u; /* FS_BROADCAST_EN */
++	program_decimator(va, 0u, g_mic_adc, false);
++
++	/* TX macro @ 0x6AE0000 MCLK, FS, SWR_CLK, DEC1 */
++	tx[0x0000 / 4] |= 1u;
++	tx[0x0004 / 4] = 0x83u;
++	tx[0x0004 / 4] = 0x81u;
++	tx[0x0008 / 4] |= 1u;
++	tx[0x0080 / 4] |= 2u;
++	program_decimator(tx, 1u, g_mic_adc, true);
++
++	g_mic_hw_ready = true;
++	snprintf(g_mic_status, sizeof(g_mic_status), "hw_ready wcd=%d dev=%u cid=%02x%02x%02x%02x adc=%u",
++	    g_mic_wcd_ok ? 1 : 0, (unsigned)g_wcd_dev, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3], g_mic_adc);
++	return true;
++}
++
++/* ---- AudioReach capture graphs (SG_MIC 0x4007 + SG_CAPTURE 0x4003) ------------------------- */
++
++static bool
++mic_setup_graphs(void)
++{
++	static const struct mic_mod mic_m[1] = { { MOD_CODEC_DMA_SOURCE, IID_MIC_SOURCE, 0, 1 } };
++	static const struct mic_mod cap_m[4] = {
++		{ MOD_RD_SHMEM, IID_CAP_SHMEM, 1, 0 },
++		{ MOD_PCM_ENC,  IID_CAP_ENC,   1, 1 },
++		{ MOD_PCM_CNV,  IID_CAP_CNV,   1, 1 },
++		{ MOD_MFC,      IID_CAP_MFC,   1, 1 },
++	};
++	static const struct mic_lnk cap_l[4] = {
++		{ IID_MIC_SOURCE, IID_CAP_MFC },
++		{ IID_CAP_MFC,    IID_CAP_CNV },
++		{ IID_CAP_CNV,    IID_CAP_ENC },
++		{ IID_CAP_ENC,    IID_CAP_SHMEM },
++	};
++	struct mic_pkt p;
++	uint32_t cmd, at;
++
++	if (g_mic_map_handle == 0) {
++		mp_begin(&p, APM_IID, OP_MEM_MAP);
++		mp_u16(&p, 3); mp_u16(&p, 1); mp_u32(&p, 0);
++		mp_u32(&p, (uint32_t)g_mic_dsp_addr);
++		mp_u32(&p, (uint32_t)(g_mic_dsp_addr >> 32));
++		mp_u32(&p, MIC_BUFFER_BYTES);
++		mp_pad(&p, p.n + 16u);
++		mp_finish(&p);
++		if (!mic_gpr_cmd(&p, "MIC MEM_MAP")) {
++			return false;
++		}
++	}
++	if ((g_mic_graphs_opened & 1u) == 0) {
++		mp_graph_open(&p, SG_MIC, 1u, mic_m, 1u, NULL, 0u);
++		if (!mic_gpr_cmd(&p, "OPEN SG_MIC")) return false;
++		g_mic_graphs_opened |= 1u;
++
++		/* RXTX LPAIF (1), TX_CDC_DMA_TX_3 (intf 4), slot bitmask 0x2 (DEC1), 48 kHz 16-bit mono */
++		mp_begin(&p, APM_IID, OP_SET_CFG);
++		cmd = mp_cmd_begin(&p);
++		at = mp_param_begin(&p, IID_MIC_SOURCE, 0x08001063u);
++		mp_u32(&p, 1u); mp_u32(&p, 4u); mp_u32(&p, 2u);
++		mp_param_end(&p, at);
++		at = mp_param_begin(&p, IID_MIC_SOURCE, 0x08001018u);
++		mp_u32(&p, 1u);
++		mp_param_end(&p, at);
++		at = mp_param_begin(&p, IID_MIC_SOURCE, 0x08001017u);
++		mp_u32(&p, MIC_RATE); mp_u16(&p, 16u); mp_u16(&p, 1u); mp_u32(&p, 1u);
++		mp_param_end(&p, at);
++		mp_cmd_end(&p, cmd);
++		mp_finish(&p);
++		if (!mic_gpr_cmd(&p, "CFG MIC_SOURCE")) return false;
++	}
++	if ((g_mic_graphs_opened & 2u) == 0) {
++		mp_graph_open(&p, SG_CAPTURE, 1u, cap_m, 4u, cap_l, 4u);
++		if (!mic_gpr_cmd(&p, "OPEN SG_CAPTURE")) return false;
++		g_mic_graphs_opened |= 2u;
++
++		mp_begin(&p, APM_IID, OP_SET_CFG);
++		cmd = mp_cmd_begin(&p);
++		at = mp_param_begin(&p, IID_CAP_MFC, 0x08001024u);
++		mp_u32(&p, MIC_RATE); mp_u16(&p, 16u); mp_u16(&p, 1u);
++		mp_u16(&p, 1u); mp_u16(&p, 0u);
++		mp_param_end(&p, at);
++		mp_cmd_end(&p, cmd);
++		mp_finish(&p);
++		if (!mic_gpr_cmd(&p, "CFG CAP_MFC")) return false;
++
++		mp_begin(&p, APM_IID, OP_SET_CFG);
++		cmd = mp_cmd_begin(&p);
++		static const uint32_t iids[2] = { IID_CAP_CNV, IID_CAP_ENC };
++		for (unsigned i = 0; i < 2u; i++) {
++			at = mp_param_begin(&p, iids[i], 0x08001008u);
++			mp_u32(&p, 1u); mp_u32(&p, 0x09001000u); mp_u32(&p, 17u);
++			mp_u16(&p, 16u); mp_u16(&p, 1u); mp_u16(&p, 16u); mp_u16(&p, 15u);
++			mp_u16(&p, 1u); mp_u16(&p, 1u); mp_u16(&p, 0u); mp_u16(&p, 1u);
++			mp_u8(&p, 1u);
++			mp_param_end(&p, at);
++		}
++		mp_cmd_end(&p, cmd);
++		mp_finish(&p);
++		if (!mic_gpr_cmd(&p, "CFG CAP_CNV/ENC")) return false;
++	}
++	return mic_graph_ctrl(OP_GRAPH_PREPARE, SG_MIC, "PREPARE SG_MIC") &&
++	    mic_graph_ctrl(OP_GRAPH_PREPARE, SG_CAPTURE, "PREPARE SG_CAPTURE") &&
++	    mic_graph_ctrl(OP_GRAPH_START, SG_CAPTURE, "START SG_CAPTURE") &&
++	    mic_graph_ctrl(OP_GRAPH_START, SG_MIC, "START SG_MIC");
++}
++
++static void
++mic_stop_graphs(void)
++{
++	if (!g_mic_running) {
++		return;
++	}
++	(void)mic_graph_ctrl(OP_GRAPH_STOP, SG_MIC, "STOP SG_MIC");
++	(void)mic_graph_ctrl(OP_GRAPH_STOP, SG_CAPTURE, "STOP SG_CAPTURE");
++	g_mic_running = false;
++	hakios_adsp_sm8750_set_mic_active(false);
++}
++
++static bool
++mic_post_read(uint32_t slot)
++{
++	struct mic_pkt p;
++	uint64_t addr = g_mic_dsp_addr + (uint64_t)slot * MIC_PERIOD_BYTES;
++
++	mp_begin(&p, IID_CAP_SHMEM, OP_READ_BUF);
++	/* Token carries slot index in low bits (0x7000 | slot) for OP_READ_BUF_DONE matching. */
++	mp_set32(&p, 16u, 0x7000u | slot);
++	mp_u32(&p, (uint32_t)addr);
++	mp_u32(&p, (uint32_t)(addr >> 32));
++	mp_u32(&p, g_mic_map_handle);
++	mp_u32(&p, MIC_PERIOD_BYTES);
++	mp_finish(&p);
++	return hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0);
++}
++
++static void
++on_mic_gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t byte_len)
++{
++	if (opcode != OP_READ_BUF_DONE || (tok & 0xfffffff0u) != 0x7000u) {
++		return;
++	}
++	uint32_t slot = tok & 0x0fu;
++	if (slot >= MIC_SLOTS) {
++		return;
++	}
++	if (byte_len >= 4u && words[0] != 0) {
++		g_mic_done_bad++;
++	} else {
++		__builtin_arm_dsb(0xf);
++		const volatile int16_t *src = (const volatile int16_t *)(g_mic_buf + slot * MIC_PERIOD_BYTES);
++		uint32_t peak = 0;
++
++		lck_spin_lock(&mic8750_ring_lock);
++		for (uint32_t i = 0; i < MIC_PERIOD_FRAMES; i++) {
++			int16_t s = src[i];
++			uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
++			if (a > peak) {
++				peak = a;
++			}
++			if (g_mic_ring != NULL) {
++				g_mic_ring[g_mic_ring_head & MIC_RING_MASK] = s;
++				g_mic_ring_head++;
++				if (g_mic_ring_head - g_mic_ring_tail > MIC_RING_SAMPLES) {
++					g_mic_ring_tail = g_mic_ring_head - MIC_RING_SAMPLES;
++				}
++			}
++		}
++		lck_spin_unlock(&mic8750_ring_lock);
++		if (peak > g_mic_peak) {
++			g_mic_peak = peak;
++		}
++		g_mic_captured_frames += MIC_PERIOD_FRAMES;
++	}
++	g_mic_done_cnt++;
++	__atomic_fetch_or(&g_mic_slot_done_mask, (1u << slot), __ATOMIC_RELEASE);
++	thread_wakeup((event_t)&g_mic_ev);
++}
++
++/* ---- /dev/hakios-mic character device (48 kHz 16-bit LE mono, non-blocking read) ----------- */
++
++static int
++mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	lck_mtx_lock(&mic8750_mtx);
++	g_mic_open_clients++;
++	lck_mtx_unlock(&mic8750_mtx);
++	thread_wakeup((event_t)&g_mic_ctrl_ev);
++	return 0;
++}
++
++static int
++mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	lck_mtx_lock(&mic8750_mtx);
++	if (g_mic_open_clients > 0) {
++		g_mic_open_clients--;
++	}
++	lck_mtx_unlock(&mic8750_mtx);
++	thread_wakeup((event_t)&g_mic_ctrl_ev);
++	return 0;
++}
++
++static int
++mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t tmp[512];
++	int error = 0;
++
++	if (g_mic_ring == NULL) {
++		return 0;
++	}
++	while (uio_resid(uio) >= 2) {
++		uint32_t want = (uint32_t)(uio_resid(uio) / 2);
++		if (want > 512u) {
++			want = 512u;
++		}
++		uint32_t got = 0;
++		lck_spin_lock(&mic8750_ring_lock);
++		while (got < want && g_mic_ring_tail != g_mic_ring_head) {
++			tmp[got++] = g_mic_ring[g_mic_ring_tail & MIC_RING_MASK];
++			g_mic_ring_tail++;
++		}
++		lck_spin_unlock(&mic8750_ring_lock);
++		if (got == 0) {
++			break;
++		}
++		error = uiomove((caddr_t)tmp, (int)(got * 2u), uio);
++		if (error != 0) {
++			break;
++		}
++	}
++	return error;
++}
++
++static const struct cdevsw mic_cdevsw = {
++	.d_open = mic_dev_open, .d_close = mic_dev_close, .d_read = mic_dev_read, .d_write = eno_rdwrt,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++/* ---- Background worker thread -------------------------------------------------------------- */
++
++static bool
++wait_spf_ready(void)
++{
++	for (unsigned t = 0; t < 120u; t++) {
++		if (!hakios_adsp_sm8750_gpr_ready()) {
++			sleep_ms(250);
++			continue;
++		}
++		struct mic_pkt p;
++		mp_begin(&p, APM_IID, APM_CMD_GET_SPF_STATE);
++		mp_finish(&p);
++		uint32_t op = 0, w[2] = { 0 };
++		if (hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 2u) &&
++		    op == APM_CMD_RSP_GET_SPF_STATE && w[0] == 1u) {
++			return true;
++		}
++		sleep_ms(500);
++	}
++	return false;
++}
++
++static void
++mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	if (!wait_spf_ready()) {
++		say("SPF audio framework never became ready; mic disabled\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	mic_smmu_ensure_bypass(0x1001u);
++	mic_smmu_ensure_bypass(0x1081u);
++	mic_smmu_ensure_bypass(0x1061u);
++
++	g_mic_ring = (int16_t *)kalloc_data(MIC_RING_SAMPLES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
++	if (g_mic_ring == NULL) {
++		thread_terminate(current_thread());
++		return;
++	}
++	hakios_adsp_sm8750_set_event2(on_mic_gpr_event);
++
++	g_mic_major = cdevsw_add(-1, &mic_cdevsw);
++	if (g_mic_major < 0 || devfs_make_node(makedev((uint32_t)g_mic_major, 0), DEVFS_CHAR,
++	    UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
++		say("/dev/hakios-mic cannot be created\n");
++		g_mic_major = -1;
++	} else {
++		say("/dev/hakios-mic ready (48 kHz mono 16-bit, WCD9395 + VA/TX SoundWire, mic_adc=%u)\n", g_mic_adc);
++	}
++
++	/* Optional 1.5 s boot self-capture verification (mic_sm8750=2) */
++	if (g_mic_mode >= 2u) {
++		if (mic_hw_bringup() && mic_setup_graphs()) {
++			g_mic_running = true;
++			hakios_adsp_sm8750_set_mic_active(true);
++			g_mic_slot_done_mask = 0;
++			for (uint32_t s = 0; s < MIC_SLOTS; s++) {
++				(void)mic_post_read(s);
++			}
++			for (unsigned tick = 0; tick < 75u; tick++) {
++				assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
++				thread_block(THREAD_CONTINUE_NULL);
++				uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
++				for (uint32_t s = 0; s < MIC_SLOTS; s++) {
++					if ((done & (1u << s)) != 0) {
++						(void)mic_post_read(s);
++					}
++				}
++			}
++			say("boot self-capture: frames=%u done=%u bad=%u peak=%u wcd=%d cid=%02x%02x%02x%02x\n",
++			    g_mic_captured_frames, g_mic_done_cnt, g_mic_done_bad, g_mic_peak,
++			    g_mic_wcd_ok ? 1 : 0, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3]);
++			mic_stop_graphs();
++		}
++	}
++
++	for (;;) {
++		lck_mtx_lock(&mic8750_mtx);
++		bool wanted = g_mic_open_clients > 0;
++		lck_mtx_unlock(&mic8750_mtx);
++
++		if (wanted && !g_mic_running) {
++			if (mic_hw_bringup() && mic_setup_graphs()) {
++				g_mic_running = true;
++				hakios_adsp_sm8750_set_mic_active(true);
++				g_mic_slot_done_mask = 0;
++				for (uint32_t s = 0; s < MIC_SLOTS; s++) {
++					(void)mic_post_read(s);
++				}
++				say("capture started (clients=%u)\n", g_mic_open_clients);
++			} else {
++				sleep_ms(500);
++				continue;
++			}
++		} else if (!wanted && g_mic_running) {
++			mic_stop_graphs();
++			snprintf(g_mic_status, sizeof(g_mic_status),
++			    "idle wcd=%d cid=%02x%02x%02x%02x frames=%u peak=%u bad=%u",
++			    g_mic_wcd_ok ? 1 : 0, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3],
++			    g_mic_captured_frames, g_mic_peak, g_mic_done_bad);
++			say("capture stopped (frames=%u peak=%u bad=%u)\n",
++			    g_mic_captured_frames, g_mic_peak, g_mic_done_bad);
++		}
++
++		if (g_mic_running) {
++			assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++			uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
++			for (uint32_t s = 0; s < MIC_SLOTS; s++) {
++				if ((done & (1u << s)) != 0) {
++					(void)mic_post_read(s);
++				}
++			}
++		} else {
++			assert_wait_timeout((event_t)&g_mic_ctrl_ev, THREAD_UNINT, 200u, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++void
++hakios_mic_sm8750_init(void)
++{
++	uint64_t low = 0;
++
++	if (!PE_parse_boot_argn("mic_sm8750", &g_mic_mode, sizeof(g_mic_mode)) || g_mic_mode == 0) {
++		return;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("mic_adc", &g_mic_adc, sizeof(g_mic_adc));
++	if (g_mic_adc < 1u || g_mic_adc > 4u) {
++		g_mic_adc = 1u;
++	}
++	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0 || (low & 0xfffULL) != 0 ||
++	    low + MIC_DMA_OFFSET + MIC_BUFFER_BYTES > 0x100000000ULL) {
++		say("no lowdma= below 4 GB; mic disabled\n");
++		return;
++	}
++	g_mic_pa = low + MIC_DMA_OFFSET;
++	g_mic_dsp_addr = g_mic_pa | (1ULL << 32);
++	g_mic_buf = (volatile uint8_t *)ml_io_map_wcomb(g_mic_pa, MIC_BUFFER_BYTES);
++	if (g_mic_buf == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < MIC_BUFFER_BYTES; i += 4u) {
++		*(volatile uint32_t *)(g_mic_buf + i) = 0;
++	}
++	say("DMA buffer %#llx (DSP %#llx), mode=%u adc=%u\n",
++	    (unsigned long long)g_mic_pa, (unsigned long long)g_mic_dsp_addr, g_mic_mode, g_mic_adc);
++	thread_t th;
++	if (kernel_thread_start(mic_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "mic-sm8750");
++		thread_deallocate(th);
++	}
++}
