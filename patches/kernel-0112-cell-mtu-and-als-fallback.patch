@@ -1,0 +1,178 @@
+diff --git a/include/board/net.h b/include/board/net.h
+index 373c64f..ea9093e 100644
+--- a/include/board/net.h
++++ b/include/board/net.h
+@@ -57,6 +57,8 @@ void hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length);
+ /* Frames can pass now / can no longer pass (on en0 / on en<unit>). */
+ void hakios_net_link_state(bool up);
+ void hakios_net_link_state_unit(unsigned unit, bool up);
++/* Update the interface MTU on en<unit> (clamped to IF_MINMTU..ETHERMTU; used by cellular carrier MTU). */
++void hakios_net_set_mtu_unit(unsigned unit, uint32_t mtu);
+ 
+ void hakios_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
+ /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: board/apple80211.c */
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 3eb0c0d..683b7d5 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -309,6 +309,26 @@ hakios_net_link_state(bool up)
+ 	hakios_net_link_state_unit(0, up);
+ }
+ 
++void
++hakios_net_set_mtu_unit(unsigned unit, uint32_t mtu)
++{
++	struct net_if *n = net_if_unit(unit);
++
++	if (n == NULL || n->ifp == NULL) {
++		return;
++	}
++	if (mtu < IF_MINMTU) {
++		mtu = IF_MINMTU;
++	} else if (mtu > ETHERMTU) {
++		mtu = ETHERMTU;
++	}
++	if (ifnet_mtu(n->ifp) != mtu) {
++		if (ifnet_set_mtu(n->ifp, mtu) == 0) {
++			printf("net: en%u MTU set to %u\n", n->unit, mtu);
++		}
++	}
++}
++
+ /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
+ static void
+ net_thread(void *parameter, __unused wait_result_t result)
+diff --git a/drivers/board/cell.c b/drivers/board/cell.c
+index e7de5fa..056d1f6 100644
+--- a/drivers/board/cell.c
++++ b/drivers/board/cell.c
+@@ -651,6 +651,13 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway,
+ 		}
+ 	}
+ 	if (cell_attached) {
++		if (session.up) {
++			/* Apply the carrier's real MTU (e.g. 1400 on 5G) directly to en1 so Darwin TCP advertises
++			 * the right MSS and avoids PMTUD blackholes (configd ignores DHCP option 26 on en1). */
++			uint32_t en_mtu = (session.mtu >= 576u && session.mtu <= 1500u) ? session.mtu : 1400u;
++
++			hakios_net_set_mtu_unit(CELL_UNIT, en_mtu);
++		}
+ 		if (was_up && session.up && changed) {
+ 			/*
+ 			 * (another address, other DNS servers or another MTU while the link stays up: down and up again, so that DHCP
+@@ -674,6 +681,9 @@ hakios_cell_attach(void)
+ 	cell_trace = t != 0;
+ 	cell_attached = hakios_net_attach(&cell_link);
+ 	if (cell_attached && session.up) {
++		uint32_t en_mtu = (session.mtu >= 576u && session.mtu <= 1500u) ? session.mtu : 1400u;
++
++		hakios_net_set_mtu_unit(CELL_UNIT, en_mtu);
+ 		hakios_net_link_state_unit(CELL_UNIT, true);
+ 	}
+ }
+diff --git a/workbench/cell_driver_test.c b/workbench/cell_driver_test.c
+index 6de636d..66df37e 100644
+--- a/workbench/cell_driver_test.c
++++ b/workbench/cell_driver_test.c
+@@ -89,6 +89,8 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
+ 
+ bool hakios_net_attach(const struct hakios_net_link *link) { return link->unit == 1; }
+ 
++static uint32_t last_mtu;
++
+ void
+ hakios_net_link_state_unit(unsigned unit, bool up)
+ {
+@@ -99,6 +101,14 @@ hakios_net_link_state_unit(unsigned unit, bool up)
+ 	}
+ }
+ 
++void
++hakios_net_set_mtu_unit(unsigned unit, uint32_t mtu)
++{
++	if (unit == 1) {
++		last_mtu = mtu;
++	}
++}
++
+ #pragma GCC diagnostic ignored "-Wformat"
+ #include "board/cell.c"
+ #undef printf
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 3dfaacd..d0104f5 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -639,15 +639,15 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
+ 	uint64_t value;
+ 	const uint8_t *bytes;
+ 	size_t n;
+-	uint32_t v[3] = { 0, 0, 0 };
++	uint32_t v[6] = { 0, 0, 0, 0, 0, 0 };
+ 	int32_t accuracy = -1;
+ 	uint32_t count;
+ 
+ 	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+-		if (field == 1 && wire == 5 && k < 3) {
++		if (field == 1 && wire == 5 && k < 6) {
+ 			v[k++] = (uint32_t)value;
+ 		} else if (field == 1 && wire == 2) {
+-			for (size_t i = 0; i + 4 <= n && k < 3; i += 4) {
++			for (size_t i = 0; i + 4 <= n && k < 6; i += 4) {
+ 				v[k++] = (uint32_t)bytes[i] | (uint32_t)bytes[i + 1] << 8 | (uint32_t)bytes[i + 2] << 16 | (uint32_t)bytes[i + 3] << 24;
+ 			}
+ 		} else if (field == 2 && wire == 0) {
+@@ -670,12 +670,22 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
+ 		long long millilux = milli(v[0]);
+ 		const char *als_src = ssc.sensor[HAKIOS_MOTION_LIGHT].name[0] ? ssc.sensor[HAKIOS_MOTION_LIGHT].name : "ssc-als";
+ 
++		/* Under-OLED Xiaomi TCS3720 reports compensated lux in data[0] (clamped to 0 indoors without
++		 * mi_disp feedback) and raw sensor counts in data[1]; fall back to data[1] when data[0]==0. */
++		if (millilux <= 0 && k >= 2) {
++			long long raw = milli(v[1]);
++
++			if (raw > 0) {
++				millilux = raw;
++			}
++		}
+ 		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, als_src);
+ 	}
+ 	if (count <= 2 && s == HAKIOS_MOTION_PROXIMITY) {
+ 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
+-	} else if (count <= 5 && s == HAKIOS_MOTION_LIGHT) {
+-		tell("ssc: ambient_light sample %u: %s%lld.%03d lux (accuracy %d)\n", count, MILLI(v[0]), accuracy);
++	} else if (count <= 8 && s == HAKIOS_MOTION_LIGHT) {
++		tell("ssc: ambient_light sample %u (k=%u): d0=%s%lld.%03d d1=%s%lld.%03d d2=%s%lld.%03d d3=%s%lld.%03d (acc %d)\n",
++		    count, k, MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), MILLI(v[3]), accuracy);
+ 	} else if (count <= 2) {
+ 		tell("ssc: %s sample %u: %s%lld.%03d %s%lld.%03d %s%lld.%03d, accuracy %d (hub time %llu, ours %llu)\n", kinds[s].name, count,
+ 		    MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), accuracy, hub_time, mach_absolute_time());
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 2d9e854..6b02b52 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -654,8 +654,16 @@ hakios_backlight_set_cap(uint32_t level)
+ void
+ hakios_als_report(uint32_t millilux, const char *source)
+ {
++	static uint32_t als_logs;
++	uint32_t prev = ambient_mlx;
++
+ 	ambient_mlx = millilux;
+ 	ambient_source = source;
++	if (als_logs < 8u && (millilux != prev || als_logs == 0)) {
++		als_logs++;
++		say("backlight: als %s -> %u.%03u lux (auto=%u shown=%u offset=%d)\n",
++		    source ? source : "?", millilux / 1000u, millilux % 1000u, automatic, shown_level, auto_offset);
++	}
+ 	if (automatic) {
+ 		bl_poke();
+ 	}
+@@ -687,6 +695,8 @@ sysctl_level SYSCTL_HANDLER_ARGS
+ 		value = value != 0;
+ 		if (value != automatic) {
+ 			auto_offset = 0;
++			say("backlight: sysctl auto %u -> %u (ambient=%u.%03u lux)\n",
++			    automatic, value, ambient_mlx / 1000u, ambient_mlx % 1000u);
+ 		}
+ 		automatic = value;
+ 	} else if (arg1 == &power) {

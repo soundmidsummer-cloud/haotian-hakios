@@ -1623,12 +1623,96 @@ my_plan_label(id self, SEL _cmd)
 	return @"Primary";
 }
 
+static NSHashTable *g_cell_ctrls;
+
+static void
+track_cell_ctrl(id ctrl)
+{
+	if (ctrl == nil) {
+		return;
+	}
+	if (g_cell_ctrls == nil) {
+		g_cell_ctrls = [[NSHashTable weakObjectsHashTable] retain];
+	}
+	[g_cell_ctrls addObject:ctrl];
+}
+
+static void
+sync_data_status_fields(void)
+{
+	if (the_data_status == nil) {
+		return;
+	}
+	BOOL data_on = data_switch_on();
+	if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setAttached:")]) {
+		kvc_try(the_data_status, @"attached", @(data_on));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setCellularDataPossible:")]) {
+		kvc_try(the_data_status, @"cellularDataPossible", @(data_on));
+	}
+}
+
+static void
+notify_cell_controllers(void)
+{
+	sync_data_status_fields();
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"PSUICellularDataOptionsChangedNotification" object:nil];
+		if (g_cell_ctrls == nil) {
+			return;
+		}
+		for (id ctrl in [g_cell_ctrls allObjects]) {
+			@try {
+				if ([ctrl respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+					((void (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("reloadSpecifiers"));
+				}
+			} @catch (NSException *e) {
+				cell_log("Settings: reloadSpecifiers EXCEPTION: %s", e.name.UTF8String);
+			}
+		}
+	});
+}
+
+static id (*orig_data_options_detail)(id, SEL, id);
+static id
+my_data_options_detail(id self, SEL _cmd, id spec)
+{
+	static int hits;
+	track_cell_ctrl(self);
+	id res = orig_data_options_detail != NULL ? orig_data_options_detail(self, _cmd, spec) : nil;
+	if (hits++ < 8) {
+		cell_log("Settings: cellularDataOptionsDetailText -> \"%s\" (roam=%d data=%d)",
+		    [res isKindOfClass:[NSString class]] ? [(NSString *)res UTF8String] : "(nil)",
+		    g_roaming_on ? 1 : 0, data_switch_on() ? 1 : 0);
+	}
+	if ([res isKindOfClass:[NSString class]]) {
+		NSString *s = (NSString *)res;
+		BOOL is_zh = ([s rangeOfString:@"漫游"].location != NSNotFound ||
+		    [s rangeOfString:@"关闭"].location != NSNotFound ||
+		    [s rangeOfString:@"打开"].location != NSNotFound);
+		if (g_roaming_on && ([s rangeOfString:@"已关闭"].location != NSNotFound ||
+		    [s rangeOfString:@"Off"].location != NSNotFound)) {
+			return is_zh ? @"漫游已打开" : @"Roaming On";
+		}
+		if (!g_roaming_on && ([s rangeOfString:@"已打开"].location != NSNotFound ||
+		    [s rangeOfString:@"已开启"].location != NSNotFound ||
+		    [s rangeOfString:@"On"].location != NSNotFound)) {
+			return is_zh ? @"漫游已关闭" : @"Roaming Off";
+		}
+	}
+	return res;
+}
+
 static void
 my_ct_data_set(id self, SEL _cmd, BOOL on)
 {
 	(void)self;
 	(void)_cmd;
 	data_switch_set(on, "-[PSUICoreTelephonyDataCache setCellularDataEnabled:]");
+	notify_cell_controllers();
 }
 
 static BOOL
@@ -1655,8 +1739,14 @@ my_intl_data_access_dict(id self, SEL _cmd)
 	(void)_cmd;
 	make_subscription();
 	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	NSNumber *val = @(g_roaming_on);
+	[d setObject:val forKey:@1];
 	if (the_context != nil) {
-		[d setObject:@(g_roaming_on) forKey:the_context];
+		[d setObject:val forKey:the_context];
+		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+		if (uuid != nil) {
+			[d setObject:val forKey:uuid];
+		}
 	}
 	return d;
 }
@@ -1667,10 +1757,8 @@ my_roaming_set(id self, SEL _cmd, BOOL on)
 	(void)self;
 	(void)_cmd;
 	g_roaming_on = on;
-	if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
-		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
-	}
 	cell_log("Settings: Data Roaming -> %s", on ? "on" : "off");
+	notify_cell_controllers();
 }
 
 static void
@@ -1680,10 +1768,8 @@ my_roaming_set_ctx(id self, SEL _cmd, id ctx, BOOL on)
 	(void)_cmd;
 	(void)ctx;
 	g_roaming_on = on;
-	if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
-		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
-	}
 	cell_log("Settings: Data Roaming (ctx) -> %s", on ? "on" : "off");
+	notify_cell_controllers();
 }
 
 static BOOL
@@ -1787,6 +1873,10 @@ my_spec_set(id self, SEL _cmd, id value, id specifier)
 	}
 	id host = [self respondsToSelector:sel_registerName("hostController")] ?
 	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("hostController")) : nil;
+	if (host != nil) {
+		track_cell_ctrl(host);
+	}
+	notify_cell_controllers();
 	if (host != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
 		dispatch_async(dispatch_get_main_queue(), ^{
 			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), self);
@@ -1832,6 +1922,8 @@ my_set_pref(id self, SEL _cmd, id value, id specifier)
 		BOOL on = [value boolValue];
 
 		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+		track_cell_ctrl(self);
+		notify_cell_controllers();
 		return;
 	}
 	orig_set_pref(self, _cmd, value, specifier);
@@ -1858,6 +1950,7 @@ my_perform_setter(id self, SEL _cmd, id value)
 
 		data_switch_set(on, on ? "Settings' Cellular Data switch (specifier): on" :
 		    "Settings' Cellular Data switch (specifier): off");
+		notify_cell_controllers();
 		return;
 	}
 	orig_perform_setter(self, _cmd, value);
@@ -2025,11 +2118,13 @@ cell_hook_panes(void)
 		cell_hook(cls, "cellularDataSetting", "B16@0:8", (IMP)my_data_enabled_cache, NULL);
 		cell_hook(cls, "cellularDataSettingInitialized", "B16@0:8", (IMP)ret_yes, NULL);
 		cell_hook(cls, "setCellularDataEnabled:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
+		cell_hook(cls, "setCellularDataSetting:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
 		cell_hook(cls, "isAirplaneModeEnabled", "B16@0:8", (IMP)my_airplane_enabled, NULL);
 		cell_hook(cls, "getDataStatus:", "@24@0:8@16", (IMP)my_get_data_status, NULL);
 		cell_hook(cls, "getInternationalDataAccessStatus", "B16@0:8", (IMP)my_roaming_get, NULL);
 		cell_hook(cls, "getInternationalDataAccessStatus:", "B24@0:8@16", (IMP)my_roaming_get_ctx, NULL);
 		cell_hook(cls, "intlDataAccessStatus", "@16@0:8", (IMP)my_intl_data_access_dict, NULL);
+		cell_hook(cls, "setIntlDataAccessStatus:", "v24@0:8@16", (IMP)noop_arg, NULL);
 		cell_hook(cls, "hideDataRoaming:", "B24@0:8@16", (IMP)ret_no, NULL);
 		cell_hook(cls, "setInternationalDataAccessStatus:", "v20@0:8B16", (IMP)my_roaming_set, NULL);
 		cell_hook(cls, "setInternationalDataAccessStatus:status:", "v28@0:8@16B24", (IMP)my_roaming_set_ctx, NULL);
@@ -2083,6 +2178,8 @@ cell_hook_panes(void)
 		cell_hook(cls, "isCellularDisabled", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "activeDataPlanCarrierName", "@16@0:8", (IMP)my_carrier_name, NULL);
 		cell_hook(cls, "activeDataPlanLabel", "@16@0:8", (IMP)my_plan_label, NULL);
+		cell_hook(cls, "cellularDataOptionsDetailText:", "@24@0:8@16", (IMP)my_data_options_detail,
+		    (IMP *)&orig_data_options_detail);
 		cell_hook(cls, "setUpAppUsageGroup:", "v24@0:8@16", (IMP)noop_arg, NULL);
 	}
 	if (!spec_hooked && (cls = objc_getClass("PSSpecifier")) != Nil) {
