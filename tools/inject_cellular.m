@@ -1971,6 +1971,14 @@ hook_cellular_classes(void)
 	}
 }
 
+static BOOL
+my_dual_sim_capable(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return kernel_int("kern.hakios.cellular_sim2") > 0;
+}
+
 static BOOL pane_hooked, sim_cache_hooked, detail_hooked, data_cache_hooked, ct_data_cache_hooked, plan_cache_probed,
     cpm_hooked, spec_cls_hooked, list_cls_hooked, netrb_hooked, ctrl_hooked, spec_hooked, list_hooked;
 
@@ -1987,7 +1995,7 @@ cell_hook_panes(void)
 		cell_hook(cls, "subscriptionInfo", "@16@0:8", (IMP)my_sub_info, NULL);
 		cell_hook(cls, "isSIMMissing", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isAnySimPresent", "B16@0:8", (IMP)ret_yes, NULL);
-		cell_hook(cls, "isDualSimCapable", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "isDualSimCapable", "B16@0:8", (IMP)my_dual_sim_capable, NULL);
 		cell_hook(cls, "isSlotActiveDataSlot:", "B24@0:8q16", (IMP)my_slot_active, NULL);
 		cell_hook(cls, "simHardwareInfo:", "q24@0:8@16", (IMP)my_sim_hw_info, NULL);
 		cell_hook(cls, "subscriptionsInUse", "@16@0:8", (IMP)my_subs_in_use, (IMP *)&orig_subs_in_use);
@@ -2582,6 +2590,56 @@ make_cell_entry(void)
 	return entry;
 }
 
+/* Secondary SIM status bar entry: only populated when QMI UIM reports a real card in slot 2. */
+static id
+make_secondary_cell_entry(void)
+{
+	static Class ce_cls;
+	int sim2 = kernel_int("kern.hakios.cellular_sim2");
+	int mode = kernel_int("kern.hakios.cellular_mode");
+	int bars = kernel_int("kern.hakios.cellular_bars");
+	id entry;
+
+	if (sim2 <= 0) {
+		return nil;
+	}
+	if (ce_cls == Nil) {
+		ce_cls = objc_getClass("STStatusBarDataCellularEntry");
+	}
+	if (ce_cls == Nil) {
+		return nil;
+	}
+	if ((mode & MODE_AIRPLANE) != 0) {
+		bars = 0;
+	} else {
+		if (bars < 0) {
+			bars = 0;
+		}
+		if (bars > 4) {
+			bars = 4;
+		}
+		if (bars == 0 && sim2 == 2) {
+			bars = 1;
+		}
+	}
+	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:((mode & MODE_AIRPLANE) == 0)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
+		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:(sim2 == 2 ? 5 : 2)] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+	} @catch (NSException *e) {
+		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
+	}
+	return [entry autorelease];
+}
+
 static id
 augment_status_data(id data)
 {
@@ -2590,6 +2648,7 @@ augment_status_data(id data)
 	}
 	@try {
 		id entry = make_cell_entry();
+		id sec = make_secondary_cell_entry();
 		id mut;
 
 		if (entry == nil) {
@@ -2597,11 +2656,17 @@ augment_status_data(id data)
 		}
 		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
+			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
+			}
 			return data;
 		}
 		mut = [data mutableCopy];
 		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
+			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setSecondaryCellularEntry:"), sec);
+			}
 			return [mut autorelease];
 		}
 	} @catch (NSException *e) {

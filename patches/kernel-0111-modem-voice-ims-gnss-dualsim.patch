@@ -1,0 +1,1219 @@
+diff --git a/include/board/nas.h b/include/board/nas.h
+index 51f1364..5429080 100644
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -46,7 +46,13 @@ void hakios_nas_client_close(struct hakios_nas_client *client);
+  * board/mpss.c; both the SM7325 bring-up and the SM8750 driver write through these). */
+ void hakios_cellular_publish(bool up, const struct hakios_nas_state *state);
+ void hakios_cellular_publish_sim(int state);
++void hakios_cellular_publish_sim_slots(int slot1, int slot2);
+ /* The data session (QMI WDS): its IPv4 address, gateway, DNS servers and MTU, or down. */
+ void hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
+ 
++/* GNSS (QMI LOC 0x10) sharing board/mpss.c's kern.hakios.gnss* sysctls and board/loc.c client. */
++bool hakios_gnss_open(const struct hakios_qrtr_ops *ops);
++void hakios_gnss_tick(void);
++void hakios_gnss_close(void);
++
+ #endif
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 9486ecd..9f0bd96 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -5477,6 +5477,8 @@ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the dat
+ static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+ static uint32_t nas_polls, nas_changes;
+ static int cellular_sim;		/* UIM card: 0 none, 1 present, 2 an application READY */
++static int cellular_sim2;		/* Slot 2 UIM card: 0 none, 1 present, 2 an application READY */
++static int cellular_sim_count;		/* Number of SIM cards present across slots 1 and 2 */
+ 
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
+@@ -5496,6 +5498,10 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED,
+     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim, 0,
+     "the SIM (QMI UIM): 0 no card, 1 card present, 2 an application READY");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim2, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim2, 0,
++    "slot 2 SIM (QMI UIM): 0 no card, 1 card present, 2 an application READY");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim_count, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim_count, 0,
++    "number of SIM cards present across slots 1 and 2");
+ 
+ void
+ hakios_cellular_publish(bool up, const struct hakios_nas_state *state)
+@@ -5512,6 +5518,20 @@ void
+ hakios_cellular_publish_sim(int state)
+ {
+ 	cellular_sim = state;
++	if (state == 0) {
++		cellular_sim2 = 0;
++		cellular_sim_count = 0;
++	} else if (cellular_sim_count == 0) {
++		cellular_sim_count = 1;
++	}
++}
++
++void
++hakios_cellular_publish_sim_slots(int slot1, int slot2)
++{
++	cellular_sim = slot1 >= slot2 ? slot1 : slot2;
++	cellular_sim2 = slot2;
++	cellular_sim_count = (slot1 > 0 ? 1 : 0) + (slot2 > 0 ? 1 : 0);
+ }
+ 
+ void
+@@ -6771,6 +6791,55 @@ gnss_advance(void)
+ 	}
+ }
+ 
++static uint64_t gnss_last_tick_us;
++
++bool
++hakios_gnss_open(const struct hakios_qrtr_ops *ops)
++{
++	if (loc_opened) {
++		return true;
++	}
++	if (ops == NULL) {
++		return false;
++	}
++	if (hakios_loc_client_open(&loc, ops, loc_changed, NULL) == 0) {
++		loc_opened = true;
++		gnss_last_tick_us = 0;
++		return true;
++	}
++	return false;
++}
++
++void
++hakios_gnss_tick(void)
++{
++	uint64_t now;
++
++	if (!loc_opened) {
++		return;
++	}
++	now = now_us();
++	if (gnss_poke || gnss_last_tick_us == 0 || now - gnss_last_tick_us >= 1000000ULL) {
++		gnss_poke = false;
++		gnss_last_tick_us = now;
++		gnss_advance();
++	}
++}
++
++void
++hakios_gnss_close(void)
++{
++	if (!loc_opened) {
++		return;
++	}
++	if (loc.running) {
++		(void)hakios_loc_client_stop(&loc);
++	}
++	hakios_loc_client_close(&loc);
++	loc_opened = false;
++	gnss_last_tick_us = 0;
++}
++
+ static int
+ sysctl_gnss SYSCTL_HANDLER_ARGS
+ {
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 195df77..d56fce8 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1878,8 +1878,8 @@ static struct {
+ 	uint32_t service, instance, port;
+ } our_servers[QRTR_MAX_OUR_SERVERS];
+ 
+-/* our own ports: one per QMI client (DMS, NAS, UIM) and one per service we answer (RMTFS) */
+-#define QRTR_MAX_PORTS          16u
++/* our own ports: one per QMI client (DMS, NAS, UIM, WDS, WMS, Voice, IMSA, IMSS, LOC) and our servers */
++#define QRTR_MAX_PORTS          24u
+ #define QRTR_MAX_LOOKUPS        4u
+ struct qrtr_local_port {
+ 	uint32_t number;
+@@ -3845,6 +3845,7 @@ static uint16_t airplane_txn;                   /* the DMS Set Operating Mode (l
+ static int airplane_phase;                      /* 0 idle, 1 low power asked, 2 low power confirmed */
+ static uint64_t mode_retry_at;
+ static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
++static uint32_t sim_slot_state[2];              /* per-slot UIM state: 0 none, 1 present, 2 READY */
+ static uint32_t sim_ready_slot;                 /* the physical slot whose card has a READY app; 0: none */
+ static bool sim_switched, sim_provisioned;
+ static struct hakios_nas_client nas_client;
+@@ -4024,6 +4025,7 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 		unsigned at = 9, slots = v[8], first_card = ~0u, primary_gw = (unsigned)(v[0] | v[1] << 8);
+ 		uint8_t ready_aid[1 + 32] = { 0 };
+ 		uint32_t new_state = 0;
++		uint32_t slot_states[2] = { 0, 0 };
+ 
+ 		say("QMI UIM: the primary GW application is slot %u application %u%s, %u slots\n", v[1], v[0],
+ 		    primary_gw == 0xffff ? " (0xff: none)" : "", slots);
+@@ -4038,6 +4040,9 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 			if (card == 1 && new_state == 0) {
+ 				new_state = 1;
+ 			}
++			if (slot < 2 && card == 1 && slot_states[slot] == 0) {
++				slot_states[slot] = 1;
++			}
+ 			at += 6;
+ 			for (unsigned a = 0; a < apps && at + 7 <= size; a++) {
+ 				unsigned type = v[at], state = v[at + 1], aid = v[at + 6], pin = at + 7 + aid;
+@@ -4047,6 +4052,9 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 				    pin + 2 < size ? v[pin + 2] : 0);
+ 				if (card == 1 && state == 7) {
+ 					new_state = 2;
++					if (slot < 2) {
++						slot_states[slot] = 2;
++					}
+ 					if (sim_ready_slot == 0) {
+ 						sim_ready_slot = slot + 1;
+ 					}
+@@ -4059,10 +4067,13 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 				at += 7 + aid + 7;
+ 			}
+ 		}
+-		if (new_state != sim_state) {
++		if (new_state != sim_state || slot_states[0] != sim_slot_state[0] || slot_states[1] != sim_slot_state[1]) {
+ 			sim_state = new_state;
+-			hakios_cellular_publish_sim((int)sim_state);
+-			say("QMI UIM: SIM STATE %u (%s)\n", sim_state, sim_state == 2 ? "READY" : sim_state == 1 ? "present" : "none");
++			sim_slot_state[0] = slot_states[0];
++			sim_slot_state[1] = slot_states[1];
++			hakios_cellular_publish_sim_slots((int)slot_states[0], (int)slot_states[1]);
++			say("QMI UIM: SIM STATE %u (%s, slot1=%u slot2=%u)\n", sim_state,
++			    sim_state == 2 ? "READY" : sim_state == 1 ? "present" : "none", slot_states[0], slot_states[1]);
+ 		}
+ 		/* logical slot 1 is pointed at the physical slot where the card is READY (as Android's telephony does) */
+ 		if (first_card != 1 && sim_ready_slot > 1 && !sim_switched && uim_port != NULL) {
+@@ -4411,10 +4422,12 @@ static struct sms_out {
+ static uint8_t wms_ims_layer = 0xff;            /* the modem's IMS transport for texts: 0 none, 1 there */
+ static uint8_t wms_ims_state = 0xff;            /* its registration: 0 none, 1 starting, 2 failed, 3 limited, 4 full */
+ 
++static uint32_t ims_registered, ims_voice, ims_sms;
++
+ static bool
+ ims_option(void)
+ {
+-	return false;                          /* IMS is not brought up here; texts take LTE signalling */
++	return ims_registered == 2u && ims_sms == 2u;
+ }
+ 
+ static void
+@@ -4859,6 +4872,739 @@ wms_close(void)
+ 	lck_mtx_unlock(&sms_lock);
+ }
+ 
++/* ---- QMI Voice (0x09) + /dev/hakios-voice + QMI IMSA (0x21) / IMSS (0x12) ------------------------
++ *
++ * Character device /dev/hakios-voice (mode 0666) matches tools/inject_calls.m (callservicesd):
++ *   writes (one line per command):
++ *     "D <number>\n"       -> VOICE_DIAL_CALL (0x0020)
++ *     "A <id>\n"           -> VOICE_ANSWER_CALL (0x0022)
++ *     "E <id>\n"           -> VOICE_END_CALL (0x0021)
++ *     "T <id> <digit>\n"   -> VOICE_START_CONT_DTMF (0x0029)
++ *     "U <id>\n"           -> VOICE_STOP_CONT_DTMF (0x002A)
++ *     "Q\n"                -> VOICE_GET_ALL_CALL_INFO (0x002F)
++ *   reads (non-blocking drain of queued lines):
++ *     "C <id> <state> <direction> <type> <mode> <number>\n"
++ *     "R <msg_hex> <result> <error> <id_or_->\n"
++ * Boot-arg modem_voice_off=1 leaves Voice and /dev/hakios-voice off.
++ */
++#define QMI_VOICE_SVC                   0x09u
++#define VOICE_INDICATION_REGISTER       0x0003u
++#define VOICE_DIAL_CALL                 0x0020u
++#define VOICE_END_CALL                  0x0021u
++#define VOICE_ANSWER_CALL               0x0022u
++#define VOICE_START_CONT_DTMF           0x0029u
++#define VOICE_STOP_CONT_DTMF            0x002au
++#define VOICE_DTMF_IND                  0x002cu
++#define VOICE_ALL_CALL_STATUS_IND       0x002eu
++#define VOICE_GET_ALL_CALL_INFO         0x002fu
++#define VOICE_SPEECH_CODEC_IND          0x0037u
++
++#define QMI_IMSA_SVC                    0x21u
++#define IMSA_GET_REG_STATUS             0x0020u
++#define IMSA_GET_SVC_STATUS             0x0021u
++#define IMSA_IND_REG                    0x0022u
++#define IMSA_REG_STATUS_IND             0x0023u
++#define IMSA_SVC_STATUS_IND             0x0024u
++
++#define QMI_IMSS_SVC                    0x12u
++#define IMSS_GET_SVC_ENABLE             0x0090u
++
++#define VOICE_QUEUE                     32u
++#define VOICE_LINE_MAX                  128u
++
++static struct qrtr_local_port *voice_port, *imsa_port, *imss_port;
++static uint32_t voice_node, voice_port_number;
++static uint32_t imsa_node, imsa_port_number, imss_node, imss_port_number;
++static uint16_t voice_transaction = 0x300, imsa_transaction = 0x400, imss_transaction = 0x500;
++static bool voice_off;
++static int voice_major = -1;
++static uint32_t voice_calls, voice_dials, voice_answers, voice_ends, voice_events;
++static uint64_t imsa_next_us;
++static uint32_t imsa_polls;
++static bool gnss_opened;
++
++static LCK_GRP_DECLARE(voice_lock_grp, "modem-voice");
++static LCK_MTX_DECLARE(voice_lock, &voice_lock_grp);
++
++static char voice_queue[VOICE_QUEUE][VOICE_LINE_MAX];
++static unsigned voice_head, voice_tail;
++
++SYSCTL_UINT(_kern_hakios, OID_AUTO, voice_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &voice_calls, 0,
++    "active voice calls reported by QMI Voice");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, ims_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &ims_registered, 0,
++    "IMS registration status (QMI IMSA): 0 none, 1 registering, 2 registered, 3 limited");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, ims_voice, CTLFLAG_RD | CTLFLAG_LOCKED, &ims_voice, 0,
++    "IMS VoIP/VoLTE/VoNR service status (QMI IMSA): 0 none, 1 limited, 2 full");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, ims_sms, CTLFLAG_RD | CTLFLAG_LOCKED, &ims_sms, 0,
++    "IMS SMS service status (QMI IMSA): 0 none, 1 limited, 2 full");
++
++static void
++voice_enqueue(const char *line)
++{
++	lck_mtx_lock(&voice_lock);
++	strlcpy(voice_queue[voice_head], line, VOICE_LINE_MAX);
++	voice_head = (voice_head + 1u) % VOICE_QUEUE;
++	if (voice_head == voice_tail) {
++		voice_tail = (voice_tail + 1u) % VOICE_QUEUE;
++	}
++	lck_mtx_unlock(&voice_lock);
++}
++
++static int
++voice_request(uint16_t message, const uint8_t *tlvs, size_t length)
++{
++	uint8_t q[7 + 80];
++	uint16_t txn;
++
++	if (voice_port == NULL || voice_port_number == 0) {
++		return ENXIO;
++	}
++	if (length > sizeof(q) - 7u) {
++		return EINVAL;
++	}
++	txn = ++voice_transaction;
++	if (txn == 0) {
++		txn = voice_transaction = 1;
++	}
++	q[0] = 0;
++	q[1] = (uint8_t)txn;
++	q[2] = (uint8_t)(txn >> 8);
++	q[3] = (uint8_t)(message & 0xffu);
++	q[4] = (uint8_t)(message >> 8);
++	q[5] = (uint8_t)length;
++	q[6] = (uint8_t)(length >> 8);
++	if (length != 0 && tlvs != NULL) {
++		memcpy(q + 7, tlvs, length);
++	}
++	if (port_send(voice_port, voice_node, voice_port_number, q, 7u + length) != 0) {
++		say("voice: request %#x NOT sent\n", message);
++		return EIO;
++	}
++	return 0;
++}
++
++static void
++voice_parse_calls(const uint8_t *m, size_t length, uint8_t info_tlv, uint8_t num_tlv)
++{
++	struct {
++		uint8_t id;
++		char number[52];
++	} nums[16];
++	unsigned n_nums = 0, active = 0;
++	uint16_t sz = 0;
++	const uint8_t *v;
++
++	if ((v = qmi_tlv(m, length, num_tlv, &sz)) != NULL && sz >= 1u) {
++		unsigned count = v[0], at = 1u;
++
++		for (unsigned i = 0; i < count && i < 16u && at + 3u <= sz; i++) {
++			uint8_t cid = v[at];
++			unsigned nlen = v[at + 2u];
++			unsigned out = 0;
++
++			at += 3u;
++			if (at + nlen > sz) {
++				break;
++			}
++			nums[n_nums].id = cid;
++			for (unsigned j = 0; j < nlen && out + 1u < sizeof(nums[n_nums].number); j++) {
++				char ch = (char)v[at + j];
++
++				if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '#') {
++					nums[n_nums].number[out++] = ch;
++				}
++			}
++			nums[n_nums].number[out] = 0;
++			n_nums++;
++			at += nlen;
++		}
++	}
++	if ((v = qmi_tlv(m, length, info_tlv, &sz)) == NULL || sz < 1u) {
++		return;
++	}
++	{
++		unsigned count = v[0], at = 1u;
++
++		for (unsigned i = 0; i < count && at + 8u <= sz; i++, at += 8u) {
++			uint8_t cid = v[at], state = v[at + 1u], type = v[at + 2u], dir = v[at + 3u], mode = v[at + 4u];
++			const char *number = "-";
++			char line[VOICE_LINE_MAX];
++
++			for (unsigned j = 0; j < n_nums; j++) {
++				if (nums[j].id == cid && nums[j].number[0] != 0) {
++					number = nums[j].number;
++					break;
++				}
++			}
++			if (state != 9u) {
++				active++;
++			}
++			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", cid, state, dir, type, mode, number);
++			voice_enqueue(line);
++			voice_events++;
++			say("voice: call %u state=%u dir=%u type=%u mode=%u (%zu digits)\n", cid, state, dir, type, mode,
++			    strcmp(number, "-") == 0 ? (size_t)0 : strlen(number));
++		}
++		voice_calls = active;
++	}
++}
++
++static void
++voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint16_t message, sz = 0;
++	const uint8_t *v;
++
++	if (length < 7u) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (m[0] == 4u) {
++		if (message == VOICE_ALL_CALL_STATUS_IND) {
++			voice_parse_calls(m, length, 0x01u, 0x10u);
++		} else if (message == VOICE_SPEECH_CODEC_IND && (v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 5u) {
++			uint32_t codec = (uint32_t)v[1] | ((uint32_t)v[2] << 8) | ((uint32_t)v[3] << 16) | ((uint32_t)v[4] << 24);
++			say("voice: speech codec ind: net=%u codec=%#x\n", v[0], codec);
++		}
++		return;
++	}
++	if (m[0] != 2u) {
++		return;
++	}
++	if (message == VOICE_GET_ALL_CALL_INFO) {
++		voice_parse_calls(m, length, 0x10u, 0x11u);
++		return;
++	}
++	if (message == VOICE_DIAL_CALL || message == VOICE_END_CALL || message == VOICE_ANSWER_CALL ||
++	    message == VOICE_START_CONT_DTMF || message == VOICE_STOP_CONT_DTMF) {
++		uint32_t result = 1u, error = 0u;
++		char id_text[16] = "-";
++		char line[VOICE_LINE_MAX];
++
++		if ((v = qmi_tlv(m, length, 0x02u, &sz)) != NULL && sz >= 4u) {
++			result = (uint32_t)(v[0] | v[1] << 8);
++			error = (uint32_t)(v[2] | v[3] << 8);
++		}
++		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 1u) {
++			snprintf(id_text, sizeof(id_text), "%u", v[0]);
++		}
++		snprintf(line, sizeof(line), "R %x %u %u %s\n", (unsigned)message, result, error, id_text);
++		voice_enqueue(line);
++		say("voice: response %#x result=%u error=%u call=%s\n", (unsigned)message, result, error, id_text);
++	} else if (message == VOICE_INDICATION_REGISTER) {
++		uint32_t result = 1u, error = 0u;
++
++		if ((v = qmi_tlv(m, length, 0x02u, &sz)) != NULL && sz >= 4u) {
++			result = (uint32_t)(v[0] | v[1] << 8);
++			error = (uint32_t)(v[2] | v[3] << 8);
++		}
++		say("voice: indications registered (result=%u error=%u)\n", result, error);
++	}
++}
++
++static bool
++voice_parse_uint(const char *s, unsigned *out, const char **next)
++{
++	unsigned v = 0;
++	bool any = false;
++
++	while (*s == ' ') {
++		s++;
++	}
++	while (*s >= '0' && *s <= '9') {
++		any = true;
++		v = v * 10u + (unsigned)(*s - '0');
++		if (v > 255u) {
++			return false;
++		}
++		s++;
++	}
++	if (!any) {
++		return false;
++	}
++	*out = v;
++	if (next != NULL) {
++		*next = s;
++	}
++	return true;
++}
++
++static int
++voice_handle_cmd(const char *cmd)
++{
++	char op;
++
++	while (*cmd == ' ' || *cmd == '\t') {
++		cmd++;
++	}
++	op = cmd[0];
++	if (op == 0) {
++		return 0;
++	}
++	if (op == 'Q') {
++		if (voice_port == NULL || voice_port_number == 0) {
++			return 0;
++		}
++		return voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++	}
++	if (cmd[1] != ' ') {
++		return EINVAL;
++	}
++	if (op == 'D') {
++		uint8_t tlvs[3 + 48 + 4];
++		const char *p = cmd + 2;
++		unsigned n = 0;
++
++		while (*p == ' ') {
++			p++;
++		}
++		while (*p != 0 && *p != ' ' && *p != '\r' && *p != '\n' && n < 48u) {
++			char ch = *p++;
++
++			if (!((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '#')) {
++				return EINVAL;
++			}
++			tlvs[3u + n++] = (uint8_t)ch;
++		}
++		if (n == 0) {
++			return EINVAL;
++		}
++		tlvs[0] = 0x01u;
++		tlvs[1] = (uint8_t)n;
++		tlvs[2] = 0;
++		tlvs[3u + n] = 0x10u;
++		tlvs[4u + n] = 1u;
++		tlvs[5u + n] = 0;
++		tlvs[6u + n] = 0x00u;           /* voice call */
++		voice_dials++;
++		say("voice: dial (%u digits)\n", n);
++		return voice_request(VOICE_DIAL_CALL, tlvs, 7u + n);
++	}
++	if (op == 'A' || op == 'E' || op == 'U') {
++		unsigned cid = 0;
++		uint8_t tlv[4];
++
++		if (!voice_parse_uint(cmd + 2, &cid, NULL) || cid == 0) {
++			return EINVAL;
++		}
++		tlv[0] = 0x01u;
++		tlv[1] = 1u;
++		tlv[2] = 0;
++		tlv[3] = (uint8_t)cid;
++		if (op == 'A') {
++			voice_answers++;
++			say("voice: answer call %u\n", cid);
++			return voice_request(VOICE_ANSWER_CALL, tlv, sizeof(tlv));
++		}
++		if (op == 'E') {
++			voice_ends++;
++			say("voice: end call %u\n", cid);
++			return voice_request(VOICE_END_CALL, tlv, sizeof(tlv));
++		}
++		return voice_request(VOICE_STOP_CONT_DTMF, tlv, sizeof(tlv));
++	}
++	if (op == 'T') {
++		unsigned cid = 0;
++		const char *rest = NULL;
++		uint8_t tlv[5];
++		char digit;
++
++		if (!voice_parse_uint(cmd + 2, &cid, &rest) || cid == 0 || rest == NULL) {
++			return EINVAL;
++		}
++		while (*rest == ' ') {
++			rest++;
++		}
++		digit = *rest;
++		if (!((digit >= '0' && digit <= '9') || digit == '*' || digit == '#' || (digit >= 'A' && digit <= 'D'))) {
++			return EINVAL;
++		}
++		tlv[0] = 0x01u;
++		tlv[1] = 2u;
++		tlv[2] = 0;
++		tlv[3] = (uint8_t)cid;
++		tlv[4] = (uint8_t)digit;
++		return voice_request(VOICE_START_CONT_DTMF, tlv, sizeof(tlv));
++	}
++	return EINVAL;
++}
++
++static int
++voice_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char line[VOICE_LINE_MAX];
++	int error = 0;
++
++	for (;;) {
++		size_t n;
++
++		lck_mtx_lock(&voice_lock);
++		if (voice_tail == voice_head) {
++			lck_mtx_unlock(&voice_lock);
++			break;
++		}
++		n = strlcpy(line, voice_queue[voice_tail], sizeof(line));
++		if (n >= sizeof(line)) {
++			n = sizeof(line) - 1u;
++		}
++		if (uio_resid(uio) < (user_ssize_t)n) {
++			lck_mtx_unlock(&voice_lock);
++			break;
++		}
++		voice_tail = (voice_tail + 1u) % VOICE_QUEUE;
++		lck_mtx_unlock(&voice_lock);
++		if ((error = uiomove(line, (int)n, uio)) != 0) {
++			break;
++		}
++	}
++	return error;
++}
++
++static int
++voice_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char text[160];
++	user_ssize_t want = uio_resid(uio);
++	int error;
++	char *p;
++
++	if (want <= 0 || want >= (user_ssize_t)sizeof(text)) {
++		return EINVAL;
++	}
++	if ((error = uiomove(text, (int)want, uio)) != 0) {
++		return error;
++	}
++	text[want] = 0;
++	p = text;
++	while (*p != 0) {
++		char *nl = p;
++
++		while (*nl != 0 && *nl != '\n' && *nl != '\r') {
++			nl++;
++		}
++		if (*nl != 0) {
++			*nl++ = 0;
++			while (*nl == '\n' || *nl == '\r') {
++				nl++;
++			}
++		}
++		if (*p != 0) {
++			error = voice_handle_cmd(p);
++			if (error != 0) {
++				return error;
++			}
++		}
++		p = nl;
++	}
++	return 0;
++}
++
++static int
++voice_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static const struct cdevsw voice_cdevsw = {
++	.d_open = voice_dev_open, .d_close = voice_dev_open, .d_read = voice_read, .d_write = voice_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++voice_device(void)
++{
++	if (voice_off || voice_major >= 0) {
++		return;
++	}
++	voice_major = cdevsw_add(-1, &voice_cdevsw);
++	if (voice_major < 0 || devfs_make_node(makedev((uint32_t)voice_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
++	    "hakios-voice") == NULL) {
++		say("voice: /dev/hakios-voice cannot be made\n");
++		voice_major = -1;
++		return;
++	}
++	say("voice: /dev/hakios-voice ready\n");
++}
++
++static void
++voice_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	static const uint8_t ind_reg[] = {
++		0x10u, 1u, 0u, 1u,      /* DTMF events */
++		0x14u, 1u, 0u, 1u,      /* speech codec events */
++		0x17u, 1u, 0u, 1u,      /* handover events */
++	};
++
++	if (service != QMI_VOICE_SVC) {
++		return;
++	}
++	if (!arrived) {
++		if (node == voice_node && port == voice_port_number) {
++			voice_node = voice_port_number = 0;
++			voice_calls = 0;
++		}
++		return;
++	}
++	voice_node = node;
++	voice_port_number = port;
++	say("voice: QMI Voice (0x09) is at node %u port %u\n", node, port);
++	(void)voice_request(VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
++	(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++}
++
++static void
++voice_open(void)
++{
++	if (voice_port != NULL || voice_off) {
++		return;
++	}
++	voice_port = port_open(voice_receive, voice_server, NULL);
++	if (voice_port != NULL) {
++		(void)port_lookup(voice_port, QMI_VOICE_SVC, 0, 0);
++	}
++	voice_device();
++}
++
++static void
++voice_close(void)
++{
++	if (voice_port != NULL) {
++		port_close(voice_port);
++		voice_port = NULL;
++	}
++	voice_node = voice_port_number = 0;
++	voice_calls = 0;
++	lck_mtx_lock(&voice_lock);
++	voice_head = voice_tail = 0;
++	lck_mtx_unlock(&voice_lock);
++}
++
++static void
++imsa_request(uint16_t message, const uint8_t *tlvs, size_t length)
++{
++	uint8_t q[7 + 32];
++	uint16_t txn;
++
++	if (imsa_port == NULL || imsa_port_number == 0 || length > sizeof(q) - 7u) {
++		return;
++	}
++	txn = ++imsa_transaction;
++	if (txn == 0) {
++		txn = imsa_transaction = 1;
++	}
++	q[0] = 0;
++	q[1] = (uint8_t)txn;
++	q[2] = (uint8_t)(txn >> 8);
++	q[3] = (uint8_t)(message & 0xffu);
++	q[4] = (uint8_t)(message >> 8);
++	q[5] = (uint8_t)length;
++	q[6] = (uint8_t)(length >> 8);
++	if (length != 0 && tlvs != NULL) {
++		memcpy(q + 7, tlvs, length);
++	}
++	(void)port_send(imsa_port, imsa_node, imsa_port_number, q, 7u + length);
++}
++
++static void
++imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	const uint8_t *v;
++	uint16_t message, sz = 0;
++
++	if (length < 7u) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if ((message == IMSA_GET_REG_STATUS && m[0] == 2u) || (message == IMSA_REG_STATUS_IND && m[0] == 4u)) {
++		uint32_t reg = ims_registered;
++
++		if (message == IMSA_GET_REG_STATUS) {
++			if ((v = qmi_tlv(m, length, 0x12u, &sz)) != NULL && sz >= 4u) {
++				reg = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
++			} else if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 1u) {
++				reg = v[0] != 0 ? 2u : 0u;
++			}
++		} else {
++			if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 4u) {
++				reg = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
++			} else if ((v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 1u) {
++				reg = v[0] != 0 ? 2u : 0u;
++			}
++		}
++		if (reg != ims_registered) {
++			ims_registered = reg;
++			say("imsa: IMS registration status=%u (0=none 1=registering 2=registered 3=limited)\n", ims_registered);
++		}
++	} else if ((message == IMSA_GET_SVC_STATUS && m[0] == 2u) || (message == IMSA_SVC_STATUS_IND && m[0] == 4u)) {
++		uint32_t sms = ims_sms, voip = ims_voice;
++
++		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 4u) {
++			sms = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
++		}
++		if ((v = qmi_tlv(m, length, 0x11u, &sz)) != NULL && sz >= 4u) {
++			voip = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
++		}
++		if (sms != ims_sms || voip != ims_voice) {
++			ims_sms = sms;
++			ims_voice = voip;
++			say("imsa: IMS services: voice=%u sms=%u (0=none 1=limited 2=full)\n", ims_voice, ims_sms);
++		}
++	}
++}
++
++static void
++imsa_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	static const uint8_t reg[] = {
++		0x10u, 1u, 0u, 1u,      /* registration status ind */
++		0x11u, 1u, 0u, 1u,      /* service status ind */
++		0x12u, 1u, 0u, 1u,      /* rat handover ind */
++	};
++
++	if (service != QMI_IMSA_SVC) {
++		return;
++	}
++	if (!arrived) {
++		if (node == imsa_node && port == imsa_port_number) {
++			imsa_node = imsa_port_number = 0;
++			ims_registered = ims_voice = ims_sms = 0;
++		}
++		return;
++	}
++	imsa_node = node;
++	imsa_port_number = port;
++	imsa_next_us = 0;
++	imsa_polls = 0;
++	say("imsa: QMI IMSA (0x21) is at node %u port %u\n", node, port);
++	imsa_request(IMSA_IND_REG, reg, sizeof(reg));
++	imsa_request(IMSA_GET_REG_STATUS, NULL, 0);
++	imsa_request(IMSA_GET_SVC_STATUS, NULL, 0);
++}
++
++static void
++imsa_open(void)
++{
++	if (imsa_port != NULL) {
++		return;
++	}
++	imsa_port = port_open(imsa_receive, imsa_server, NULL);
++	if (imsa_port != NULL) {
++		(void)port_lookup(imsa_port, QMI_IMSA_SVC, 0, 0);
++	}
++}
++
++static void
++imsa_close(void)
++{
++	if (imsa_port != NULL) {
++		port_close(imsa_port);
++		imsa_port = NULL;
++	}
++	imsa_node = imsa_port_number = 0;
++	ims_registered = ims_voice = ims_sms = 0;
++	imsa_next_us = 0;
++	imsa_polls = 0;
++}
++
++static void
++imsa_tick(uint64_t now)
++{
++	if (imsa_port == NULL || imsa_port_number == 0 || ims_registered == 2u || imsa_polls >= 12u) {
++		return;
++	}
++	if (imsa_next_us == 0 || now >= imsa_next_us) {
++		imsa_polls++;
++		imsa_next_us = now + 15000000ULL;
++		imsa_request(IMSA_GET_REG_STATUS, NULL, 0);
++		imsa_request(IMSA_GET_SVC_STATUS, NULL, 0);
++	}
++}
++
++static void
++imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	const uint8_t *v;
++	uint16_t message, sz = 0;
++
++	if (length < 7u || m[0] != 2u) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (message == IMSS_GET_SVC_ENABLE) {
++		int volte = -1, sms = -1, vt = -1;
++
++		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 1u) {
++			volte = v[0];
++		}
++		if ((v = qmi_tlv(m, length, 0x11u, &sz)) != NULL && sz >= 1u) {
++			vt = v[0];
++		}
++		if ((v = qmi_tlv(m, length, 0x15u, &sz)) != NULL && sz >= 1u) {
++			sms = v[0];
++		}
++		say("imss: IMS service config: volte=%d vt=%d sms=%d\n", volte, vt, sms);
++	}
++}
++
++static void
++imss_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	uint8_t q[7];
++	uint16_t txn;
++
++	if (service != QMI_IMSS_SVC) {
++		return;
++	}
++	if (!arrived) {
++		if (node == imss_node && port == imss_port_number) {
++			imss_node = imss_port_number = 0;
++		}
++		return;
++	}
++	imss_node = node;
++	imss_port_number = port;
++	say("imss: QMI IMSS (0x12) is at node %u port %u\n", node, port);
++	txn = ++imss_transaction;
++	if (txn == 0) {
++		txn = imss_transaction = 1;
++	}
++	bzero(q, sizeof(q));
++	q[1] = (uint8_t)txn;
++	q[2] = (uint8_t)(txn >> 8);
++	q[3] = (uint8_t)(IMSS_GET_SVC_ENABLE & 0xffu);
++	q[4] = (uint8_t)(IMSS_GET_SVC_ENABLE >> 8);
++	(void)port_send(imss_port, imss_node, imss_port_number, q, sizeof(q));
++}
++
++static void
++imss_open(void)
++{
++	if (imss_port != NULL) {
++		return;
++	}
++	imss_port = port_open(imss_receive, imss_server, NULL);
++	if (imss_port != NULL) {
++		(void)port_lookup(imss_port, QMI_IMSS_SVC, 0, 0);
++	}
++}
++
++static void
++imss_close(void)
++{
++	if (imss_port != NULL) {
++		port_close(imss_port);
++		imss_port = NULL;
++	}
++	imss_node = imss_port_number = 0;
++}
++
+ #define QMI_WDS_SVC                     0x01u
+ #define QMI_WDA_SVC                     0x1au
+ #define QMI_DPM_SVC                     0x2fu
+@@ -5996,6 +6742,12 @@ qmi_prepare(void)
+ 		}
+ 	}
+ 	wms_open();
++	voice_open();
++	imsa_open();
++	imss_open();
++	if (!gnss_opened) {
++		gnss_opened = hakios_gnss_open(&modem_qrtr_ops);
++	}
+ 	if (ipa_host_port == NULL) {
+ 		ipa_host_port = port_open(ipa_host_receive, NULL, NULL);
+ 		if (ipa_host_port != NULL) {
+@@ -6013,10 +6765,13 @@ qmi_prepare(void)
+ 			(void)port_lookup(ipa_client_port, QMI_IPA_SVC, IPA_QMI_MODEM_VERSION, IPA_QMI_MODEM_INSTANCE);
+ 		}
+ 	}
+-	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s, WMS %s, IPA host %s, IPA client %s\n",
++	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s, WMS %s, "
++	    "Voice %s, IMSA %s, IMSS %s, GNSS %s, IPA host %s, IPA client %s\n",
+ 	    dms_port != NULL ? "yes" : "no", uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no",
+ 	    nas_opened ? "yes" : "no", wds_port != NULL ? "yes" : "no", wda_port != NULL ? "yes" : "no",
+ 	    dpm_port != NULL ? "yes" : "no", sms_off ? "off" : wms_port != NULL ? "yes" : "no",
++	    voice_off ? "off" : voice_port != NULL ? "yes" : "no", imsa_port != NULL ? "yes" : "no",
++	    imss_port != NULL ? "yes" : "no", gnss_opened ? "yes" : "no",
+ 	    ipa_host_port != NULL ? "yes" : "no", ipa_client_port != NULL ? "yes" : "no");
+ 	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened && wds_port != NULL &&
+ 	    wda_port != NULL && dpm_port != NULL && ipa_host_port != NULL && ipa_client_port != NULL;
+@@ -6087,6 +6842,10 @@ qmi_tick(void)
+ 	}
+ 	cellular_mode_tick(now);
+ 	wds_advance();
++	imsa_tick(now);
++	if (gnss_opened) {
++		hakios_gnss_tick();
++	}
+ }
+ 
+ static void
+@@ -6121,6 +6880,13 @@ qmi_stop(void)
+ 		dpm_port = NULL;
+ 	}
+ 	wms_close();
++	voice_close();
++	imsa_close();
++	imss_close();
++	if (gnss_opened) {
++		hakios_gnss_close();
++		gnss_opened = false;
++	}
+ 	if (ipa_host_port != NULL) {
+ 		port_close(ipa_host_port);
+ 		ipa_host_port = NULL;
+@@ -6142,8 +6908,10 @@ qmi_stop(void)
+ 		struct hakios_nas_state zero;
+ 
+ 		bzero(&zero, sizeof(zero));
++		sim_state = 0;
++		sim_slot_state[0] = sim_slot_state[1] = 0;
+ 		hakios_cellular_publish(false, &zero);
+-		hakios_cellular_publish_sim(0);
++		hakios_cellular_publish_sim_slots(0, 0);
+ 	}
+ }
+ 
+@@ -6492,6 +7260,12 @@ summary:
+ 		say("modem8750: wms: port=%d queued=%u received=%u sent=%u failed=%u reference=%u; /dev/hakios-sms %s\n",
+ 		    wms_port_number != 0 ? 1 : 0, sms_received, sms_received_total, sms_sent, sms_send_failed, sms_reference,
+ 		    sms_major >= 0 ? "ready" : sms_off ? "off (modem_sms_off=1)" : "missing");
++		say("modem8750: voice/ims/gnss: voice_port=%d calls=%u dials=%u answers=%u ends=%u events=%u /dev/hakios-voice=%s; "
++		    "imsa=%d imss=%d reg=%u voip=%u ims_sms=%u; gnss=%d; sim1=%u sim2=%u\n",
++		    voice_port_number != 0 ? 1 : 0, voice_calls, voice_dials, voice_answers, voice_ends, voice_events,
++		    voice_major >= 0 ? "ready" : voice_off ? "off (modem_voice_off=1)" : "missing",
++		    imsa_port_number != 0 ? 1 : 0, imss_port_number != 0 ? 1 : 0, ims_registered, ims_voice, ims_sms,
++		    gnss_opened ? 1 : 0, sim_slot_state[0], sim_slot_state[1]);
+ 		if (services != 0) {
+ 			say("modem8750: services seen:");
+ 			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
+@@ -6557,6 +7331,11 @@ hakios_modem_sm8750_init(void)
+ 			sms_off = true;
+ 		}
+ 		sms_device();
++		off = 0;
++		if (PE_parse_boot_argn("modem_voice_off", &off, sizeof(off)) && off != 0) {
++			voice_off = true;
++		}
++		voice_device();
+ 	}
+ 	if (kernel_thread_start(modem_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_set_thread_name(th, "modem-sm8750");
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+index 167277d..0ba0d53 100644
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -92,7 +92,9 @@ const struct hakios_board *hakios_board(void) { return NULL; }
+ /* phase 2: fake UFS partitions for LUN 5 (modemst1/modemst2/fsg/fsc) and the sysctl publishers */
+ static uint8_t fake_modemst1[4096], fake_modemst2[4096], fake_fsg[1024], fake_fsc[512];
+ static int fake_partitions_made;
+-static int published_up, published_registered, published_bars, published_sim, published_calls;
++static int published_up, published_registered, published_bars, published_sim, published_sim2, published_calls;
++static bool stub_gnss_opened;
++static unsigned stub_gnss_ticks;
+ 
+ static void
+ fake_parts_fill(uint8_t *p, size_t n, unsigned tag)
+@@ -150,6 +152,37 @@ void
+ hakios_cellular_publish_sim(int state)
+ {
+ 	published_sim = state;
++	if (state == 0) {
++		published_sim2 = 0;
++	}
++}
++
++void
++hakios_cellular_publish_sim_slots(int slot1, int slot2)
++{
++	published_sim = slot1 >= slot2 ? slot1 : slot2;
++	published_sim2 = slot2;
++}
++
++bool
++hakios_gnss_open(const struct hakios_qrtr_ops *ops)
++{
++	stub_gnss_opened = ops != NULL;
++	return stub_gnss_opened;
++}
++
++void
++hakios_gnss_tick(void)
++{
++	if (stub_gnss_opened) {
++		stub_gnss_ticks++;
++	}
++}
++
++void
++hakios_gnss_close(void)
++{
++	stub_gnss_opened = false;
+ }
+ 
+ /* phase 3: the IPA data path and board/cell.c's en1, as stubs the WDS scenario can inspect */
+@@ -1721,6 +1754,126 @@ wms_scenario(void)
+ 	}
+ }
+ 
++static void
++voice_ims_scenario(void)
++{
++	uint8_t packet[1024], m[256];
++	char line[512];
++	uint32_t at;
++	size_t done = 0;
++	int got, saw_ind = 0, saw_all = 0, saw_dial = 0, saw_dtmf_on = 0, saw_dtmf_off = 0, saw_end = 0;
++	uint16_t dial_txn = 0;
++
++	shared_memory();
++	gl.openings = 1;
++	tx_clear();
++	CHECK(qmi_prepare(), "qmi_prepare opens Voice, IMSA, IMSS, GNSS");
++	CHECK(voice_port != NULL && voice_major >= 0, "Voice port and /dev/hakios-voice made");
++	CHECK(imsa_port != NULL && imss_port != NULL && stub_gnss_opened, "IMSA, IMSS, GNSS opened");
++	CHECK(fake_dev_write("hakios-voice", "X 1\n", 4) != 0, "bad /dev/hakios-voice cmd refused");
++
++	new_server_to(packet, QMI_VOICE_SVC, 1, 0, 0x80);
++	CHECK(voice_port_number == 0x80, "Voice server at port 0x80");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		uint16_t msg;
++
++		if (h->type != QRTR_DATA || h->to_port != 0x80) {
++			continue;
++		}
++		msg = (uint16_t)(pl[3] | pl[4] << 8);
++		if (msg == VOICE_INDICATION_REGISTER) saw_ind++;
++		if (msg == VOICE_GET_ALL_CALL_INFO) saw_all++;
++	}
++	CHECK(saw_ind == 1 && saw_all == 1, "Voice init: ind=%d all=%d", saw_ind, saw_all);
++	tx_clear();
++
++	/* Dial via /dev/hakios-voice */
++	CHECK(fake_dev_write("hakios-voice", "D +8610086\n", 11) == 0, "D +8610086 accepted");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++
++		if (h->type == QRTR_DATA && h->to_port == 0x80 && (uint16_t)(pl[3] | pl[4] << 8) == VOICE_DIAL_CALL) {
++			saw_dial++;
++			dial_txn = (uint16_t)(pl[1] | pl[2] << 8);
++		}
++	}
++	CHECK(saw_dial == 1 && dial_txn != 0, "VOICE_DIAL_CALL sent");
++	tx_clear();
++
++	/* Modem answers Dial with result=0, call_id=1 */
++	at = qmi_result_begin(m, 2, dial_txn, VOICE_DIAL_CALL, 0, 0);
++	{
++		uint8_t cid = 1;
++		at = qmi_append(m, at, 0x10, &cid, 1);
++	}
++	to_our_port(packet, 0x80, voice_port->number, m, at);
++
++	/* Modem sends ALL_CALL_STATUS_IND: call 1 connected (state=3), MO (dir=1), voice (type=0), LTE (mode=4) */
++	at = qmi_indication_begin(m, 0x401, VOICE_ALL_CALL_STATUS_IND);
++	{
++		uint8_t info[9] = { 1, 1, 3, 0, 1, 4, 0, 0, 0 };
++		uint8_t num[1 + 3 + 8] = { 1, 1, 0, 8, '+', '8', '6', '1', '0', '0', '8', '6' };
++
++		at = qmi_append(m, at, 0x01, info, sizeof(info));
++		at = qmi_append(m, at, 0x10, num, sizeof(num));
++	}
++	to_our_port(packet, 0x80, voice_port->number, m, at);
++	CHECK(voice_calls == 1, "active voice call tracked (%u)", voice_calls);
++
++	got = fake_dev_pread("hakios-voice", line, sizeof(line) - 1, 0, &done);
++	line[done] = 0;
++	CHECK(got == 0 && strstr(line, "R 20 0 0 1\n") != NULL && strstr(line, "C 1 3 1 0 4 +8610086\n") != NULL,
++	    "voice device read: %s", line);
++
++	/* DTMF start/stop + End call */
++	CHECK(fake_dev_write("hakios-voice", "T 1 5\nU 1\nE 1\n", 14) == 0, "DTMF + End accepted");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		uint16_t msg;
++
++		if (h->type != QRTR_DATA || h->to_port != 0x80) {
++			continue;
++		}
++		msg = (uint16_t)(pl[3] | pl[4] << 8);
++		if (msg == VOICE_START_CONT_DTMF) saw_dtmf_on++;
++		if (msg == VOICE_STOP_CONT_DTMF) saw_dtmf_off++;
++		if (msg == VOICE_END_CALL) saw_end++;
++	}
++	CHECK(saw_dtmf_on == 1 && saw_dtmf_off == 1 && saw_end == 1, "DTMF/End sent (%d/%d/%d)",
++	    saw_dtmf_on, saw_dtmf_off, saw_end);
++	tx_clear();
++
++	/* IMSA registration + VoLTE/SMSoIP service indications */
++	new_server_to(packet, QMI_IMSA_SVC, 1, 0, 0x81);
++	CHECK(imsa_port_number == 0x81, "IMSA server at port 0x81");
++	tx_clear();
++
++	at = qmi_indication_begin(m, 0x402, IMSA_REG_STATUS_IND);
++	{
++		uint32_t reg = 2;
++		at = qmi_append(m, at, 0x10, &reg, 4);
++	}
++	to_our_port(packet, 0x81, imsa_port->number, m, at);
++
++	at = qmi_indication_begin(m, 0x403, IMSA_SVC_STATUS_IND);
++	{
++		uint32_t full = 2;
++		at = qmi_append(m, at, 0x10, &full, 4);
++		at = qmi_append(m, at, 0x11, &full, 4);
++	}
++	to_our_port(packet, 0x81, imsa_port->number, m, at);
++	CHECK(ims_registered == 2 && ims_voice == 2 && ims_sms == 2, "IMSA reg=%u voice=%u sms=%u",
++	    ims_registered, ims_voice, ims_sms);
++
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
+ static const struct {
+ 	const char *name;
+ 	void (*run)(void);
+@@ -1733,6 +1886,7 @@ static const struct {
+ 	{ "wds", wds_scenario },
+ 	{ "ipa_qmi", ipa_qmi_scenario },
+ 	{ "wms", wms_scenario },
++	{ "voice_ims", voice_ims_scenario },
+ };
+ 
+ int
