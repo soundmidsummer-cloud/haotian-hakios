@@ -1051,6 +1051,35 @@ build_xpc_response(id req, const char *rcls)
 		answered = answer_with(inv, valid_operator_name(), sync);
 	} else if (strcmp(name, "getPhoneServicesDeviceInfo:") == 0) {
 		answered = answer_with(inv, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "getCallCapabilities:completion:") == 0) {
+		Class cc = objc_getClass("CTCallCapabilities");
+		id obj = nil;
+		if (cc != Nil) {
+			@try {
+				obj = [[[cc alloc] init] autorelease];
+				if (obj != nil) {
+					if ([obj respondsToSelector:sel_registerName("setIsCSCallingAvailable:")])
+						kvc_try(obj, @"isCSCallingAvailable", @YES);
+					if ([obj respondsToSelector:sel_registerName("setIsVoLTECallingAvailable:")])
+						kvc_try(obj, @"isVoLTECallingAvailable", @YES);
+					if ([obj respondsToSelector:sel_registerName("setIsWifiCallingAvailable:")])
+						kvc_try(obj, @"isWifiCallingAvailable", @NO);
+					if ([obj respondsToSelector:sel_registerName("setIsEmergencyCallingOnWifiAllowed:")])
+						kvc_try(obj, @"isEmergencyCallingOnWifiAllowed", @NO);
+					if ([obj respondsToSelector:sel_registerName("setIsCarrierSupportsEmergencyCallOnWifiNoLimit:")])
+						kvc_try(obj, @"isCarrierSupportsEmergencyCallOnWifiNoLimit", @NO);
+				}
+			} @catch (NSException *e) {
+				obj = nil;
+			}
+		}
+		if (obj != nil) {
+			answered = answer_with(inv, obj, sync);
+		} else {
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+	} else if (strcmp(name, "context:getSystemCapabilities:") == 0) {
+		answered = answer_with(inv, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "context:getCapability:completion:") == 0) {
 		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "context:canSetCapability:completion:") == 0) {

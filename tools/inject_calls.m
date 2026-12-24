@@ -895,14 +895,115 @@ calls_start(void)
 
 static void speaker_notes(void);
 
+/* ---- ApplePushService (APSConnection) bypass for callservicesd ---------------------------------------------------
+ * apsd does not run on hackios; callservicesd instantiating APSConnection deadlocks on xpc_send_with_reply_sync
+ * before CXCallSourceManager initializes. Return a lightweight no-op APSConnection stand-in. */
+@interface HKCallsFakeAPSConnection : NSObject
+@property (weak) id delegate;
+@property (copy) NSArray *enabledTopics;
+@property (copy) NSArray *ignoredTopics;
+@property (copy) NSArray *opportunisticTopics;
+@property (copy) NSArray *nonWakingTopics;
+@end
+
+@implementation HKCallsFakeAPSConnection
+- (BOOL)isKindOfClass:(Class)aClass
+{
+	Class aps = objc_getClass("APSConnection");
+	return (aps != Nil && aClass == aps) ? YES : [super isKindOfClass:aClass];
+}
+- (NSData *)publicToken { return nil; }
+- (BOOL)isConnected { return NO; }
+- (NSUInteger)messageSize { return 4096; }
+- (NSUInteger)largeMessageSize { return 4096; }
+- (BOOL)usesAppLaunchStats { return NO; }
+- (void)shutdown {}
+- (void)scheduleInRunLoop:(NSRunLoop *)runLoop { (void)runLoop; }
+- (void)removeFromRunLoop {}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i { self.enabledTopics = e; self.ignoredTopics = i; }
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o;
+}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o nonWakingTopics:(NSArray *)n
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o; self.nonWakingTopics = n;
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	NSMethodSignature *sig = [super methodSignatureForSelector:sel];
+	if (sig != nil) return sig;
+	Class aps = objc_getClass("APSConnection");
+	return aps != Nil ? [aps instanceMethodSignatureForSelector:sel] : nil;
+}
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	const char *rt = inv.methodSignature.methodReturnType;
+	if (rt != NULL && rt[0] != 'v') {
+		NSUInteger len = inv.methodSignature.methodReturnLength;
+		if (len > 0 && len <= 64) {
+			uint8_t zero[64] = { 0 };
+			[inv setReturnValue:zero];
+		}
+	}
+}
+@end
+
+static id __attribute__((ns_returns_retained))
+calls_aps_init5(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, BOOL sleepPush, id q)
+{
+	(void)self; (void)_cmd; (void)port; (void)sleepPush; (void)q;
+	say("APSConnection init bypassed (env=%s)", [env isKindOfClass:[NSString class]] ? ((NSString *)env).UTF8String : "?");
+	return [[HKCallsFakeAPSConnection alloc] init];
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init4(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, id q)
+{
+	return calls_aps_init5(self, _cmd, env, port, NO, q);
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init2(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id a2)
+{
+	return calls_aps_init5(self, _cmd, env, a2, NO, nil);
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init1(__attribute__((ns_consumed)) id self, SEL _cmd, id env)
+{
+	return calls_aps_init5(self, _cmd, env, nil, NO, nil);
+}
+
+static bool
+calls_replace_sel(Class c, const char *sel, IMP fn, IMP *was)
+{
+	Method m = c ? class_getInstanceMethod(c, sel_registerName(sel)) : NULL;
+	if (m == NULL) return false;
+	IMP old = method_setImplementation(m, fn);
+	if (was != NULL) *was = old;
+	return true;
+}
+
+static void
+calls_install_aps_bypass(void)
+{
+	dlopen("/System/Library/PrivateFrameworks/ApplePushService.framework/ApplePushService", RTLD_NOW);
+	Class aps = objc_getClass("APSConnection");
+	if (aps == Nil) return;
+	bool a = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:enablePushDuringSleep:queue:", (IMP)calls_aps_init5, NULL);
+	bool b = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:queue:", (IMP)calls_aps_init4, NULL);
+	bool c = calls_replace_sel(aps, "initWithEnvironmentName:queue:", (IMP)calls_aps_init2, NULL);
+	bool d = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:", (IMP)calls_aps_init2, NULL);
+	bool e = calls_replace_sel(aps, "initWithEnvironmentName:", (IMP)calls_aps_init1, NULL);
+	say("APSConnection bypass installed (5=%d 4=%d 2q=%d 2p=%d 1=%d)", a, b, c, d, e);
+}
+
 /* callservicesd's CXCallSourceManager, caught as it is made (its delegate: CSDProviderCallDataSource) */
 static IMP manager_init_was;
+static IMP manager_init3_was;
+static IMP manager_init4_was;
 
-static id
-manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
+static void
+manager_capture(id made, id delegate, dispatch_queue_t q)
 {
-	id made = ((id (*)(id, SEL, id, dispatch_queue_t))manager_init_was)(self, _cmd, delegate, q);
-
 	say("a call source manager is made (delegate %s)", delegate ? object_getClassName(delegate) : "none");
 	if (made != nil && manager == nil) {
 		manager = made;
@@ -914,6 +1015,29 @@ manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
 			calls_start();
 		});
 	}
+}
+
+static id
+manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t))manager_init_was)(self, _cmd, delegate, q);
+	manager_capture(made, delegate, q);
+	return made;
+}
+
+static id
+manager_init3(id self, SEL _cmd, id delegate, dispatch_queue_t q, id a3)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t, id))manager_init3_was)(self, _cmd, delegate, q, a3);
+	manager_capture(made, delegate, q);
+	return made;
+}
+
+static id
+manager_init4(id self, SEL _cmd, id delegate, dispatch_queue_t q, id a3, id a4)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t, id, id))manager_init4_was)(self, _cmd, delegate, q, a3, a4);
+	manager_capture(made, delegate, q);
 	return made;
 }
 
@@ -1445,6 +1569,7 @@ watchdog_thread(void *arg)
 		}
 	} else if (manager == nil) {
 		say("callservicesd manager still nil after 6s; sampling threads");
+		dump_cls_methods("CXCallSourceManager");
 		hk_sample_threads("callservicesd-6s");
 	}
 	return NULL;
@@ -1456,16 +1581,48 @@ try_hook_manager(void)
 	Class c;
 	Method m;
 
-	if (manager_init_was != NULL) {
+	if (manager_init_was != NULL || manager_init3_was != NULL || manager_init4_was != NULL) {
 		return;
 	}
 	c = objc_getClass("CXCallSourceManager");
-	m = c ? class_getInstanceMethod(c, sel_registerName("initWithDelegate:queue:")) : NULL;
-	if (m == NULL) {
+	if (c == Nil) {
 		return;
 	}
-	manager_init_was = method_setImplementation(m, (IMP)manager_init);
-	say("loaded: waiting for callservicesd's call source manager");
+	unsigned hooked = 0;
+	m = class_getInstanceMethod(c, sel_registerName("initWithDelegate:queue:"));
+	if (m != NULL) {
+		manager_init_was = method_setImplementation(m, (IMP)manager_init);
+		hooked++;
+	}
+	static const char *const init3s[] = {
+		"initWithDelegate:queue:featureFlags:",
+		"initWithDelegate:queue:delegateQueue:",
+		"initWithDelegate:queue:transactionManager:",
+	};
+	for (unsigned i = 0; i < sizeof(init3s) / sizeof(init3s[0]) && manager_init3_was == NULL; i++) {
+		m = class_getInstanceMethod(c, sel_registerName(init3s[i]));
+		if (m != NULL) {
+			manager_init3_was = method_setImplementation(m, (IMP)manager_init3);
+			hooked++;
+			say("hooked -[%s %s]", "CXCallSourceManager", init3s[i]);
+		}
+	}
+	static const char *const init4s[] = {
+		"initWithDelegate:queue:featureFlags:transactionManager:",
+		"initWithDelegate:queue:delegateQueue:featureFlags:",
+	};
+	for (unsigned i = 0; i < sizeof(init4s) / sizeof(init4s[0]) && manager_init4_was == NULL; i++) {
+		m = class_getInstanceMethod(c, sel_registerName(init4s[i]));
+		if (m != NULL) {
+			manager_init4_was = method_setImplementation(m, (IMP)manager_init4);
+			hooked++;
+			say("hooked -[%s %s]", "CXCallSourceManager", init4s[i]);
+		}
+	}
+	if (hooked == 0) {
+		return;
+	}
+	say("loaded: waiting for callservicesd's call source manager (%u init hooks)", hooked);
 }
 
 static void
@@ -1502,6 +1659,7 @@ calls_init(void)
 	if (strcmp(getprogname(), "callservicesd") != 0) {
 		return;
 	}
+	calls_install_aps_bypass();
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{
 		pthread_t th;

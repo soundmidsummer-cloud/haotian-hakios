@@ -209,7 +209,33 @@ sub('\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(
 sub('\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n',
     '\t{ extern uint32_t haotian_wifi_vcmode(void); uint32_t vc = haotian_wifi_vcmode();\n'
     '\t  if (vc != 0 && ath12k_wmi_pdev_set_param(ar, 0x9a, vc, pdev->pdev_id) != 0) ath12k_warn(ab, \"vc mode %u refused\\\\n\", vc); }\n'
-    '\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n')$PY_TAIL"
+    '\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_PMF_QOS,\n')
+# 5 GHz on Peach v2 (QCC2072): downgrade EHT -> VHT (or HE) and clear passive flag for STA joining a beaconing AP
+vi = s.index('ath12k_mac_vdev_start_restart('); vj = s.index('\n}\n', vi)
+vs = s[vi:vj]
+assert vs.count('\targ.min_power = 0;\n') == 1
+vs = vs.replace('\targ.min_power = 0;\n',
+    '\t{ extern int haotian_wifi_vdev_ac(void); int vac = haotian_wifi_vdev_ac();\n'
+    '\t  if (chandef->chan->band == NL80211_BAND_5GHZ && vac != 99) {\n'
+    '\t\tif (vac == 2) {\n'
+    '\t\t\tif (arg.mode == MODE_11BE_EHT160) arg.mode = MODE_11AX_HE160;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT80) arg.mode = MODE_11AX_HE80;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT40) arg.mode = MODE_11AX_HE40;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT20) arg.mode = MODE_11AX_HE20;\n'
+    '\t\t} else if (vac == 1 || (vac == 0 && ab->hw_rev == ATH12K_HW_QCC2072_HW10)) {\n'
+    '\t\t\tif (arg.mode == MODE_11BE_EHT160) arg.mode = MODE_11AC_VHT160;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT80) arg.mode = MODE_11AC_VHT80;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT40) arg.mode = MODE_11AC_VHT40;\n'
+    '\t\t\telse if (arg.mode == MODE_11BE_EHT20) arg.mode = MODE_11AC_VHT20;\n'
+    '\t\t}\n'
+    '\t  } }\n'
+    '\targ.min_power = 0;\n', 1)
+assert vs.count('\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n') == 1
+vs = vs.replace('\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n',
+    '\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n'
+    '\tif (ahvif->vdev_type == WMI_VDEV_TYPE_STA)\n'
+    '\t\targ.passive = 0;\n', 1)
+s = s[:vi] + vs + s[vj:]$PY_TAIL"
 
 # 5b. reg.c: keep 5 GHz in ar->freq_range on single_pdev_only 6 GHz-capable chips (WCN7861/QCC2072)
 #     when regdomain (e.g. CN) has 0 6 GHz rules, and fix band[] index (NL80211_BAND_* vs WMI_HOST_WLAN_*_CAP)
@@ -628,7 +654,7 @@ sub('  lx_log(6, \"wifi: scan %u finished%s, %u networks\", nw_wifi_stats.scans,
 sub('  if (vht && vht[1] >= 5 && primary >= 4900) {',
     '  if (!({ extern int haotian_wifi_max_bw40(void); haotian_wifi_max_bw40(); }) && vht && vht[1] >= 5 && primary >= 4900) {')
 sub('g_vif->bss_conf.txpower = ch->max_power;',
-    'g_vif->bss_conf.txpower = ch->max_power > 12 ? 12 : ch->max_power;')
+    'g_vif->bss_conf.txpower = ch->max_power > 14 ? 14 : ch->max_power;')
 sub('  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }\n',
     '  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb);\n'
     '  if (len >= 400u) { extern uint32_t haotian_wifi_tx_pace_ms(void); uint32_t _p = haotian_wifi_tx_pace_ms(); if (_p) msleep(_p); } }\n')
@@ -709,7 +735,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_qdss haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_qdss haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 haotian_wifi_vdev_ac memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do
