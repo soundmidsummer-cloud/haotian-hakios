@@ -1912,6 +1912,100 @@ vm_avcap_auth(id self, SEL _cmd, id mediaType)
 
 static IMP vm_setcat_was, vm_setcat2_was, vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
 static IMP vm_cap_start_was, vm_aw_start_was;
+static IMP vm_pref_ch_was, vm_pref_sr_was, vm_pref_ds_was, vm_pref_in_was, vm_ov_port_was;
+
+static BOOL
+vm_pref_ch_fn(id self, SEL _cmd, NSInteger ch, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError **))vm_pref_ch_was)(self, _cmd, ch, &local);
+	say("VoiceMemos setPreferredInputNumberOfChannels=%ld -> %d err=%s",
+	    (long)ch, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_sr_fn(id self, SEL _cmd, double sr, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, double, NSError **))vm_pref_sr_was)(self, _cmd, sr, &local);
+	say("VoiceMemos setPreferredSampleRate=%.0f -> %d err=%s",
+	    sr, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_ds_fn(id self, SEL _cmd, id ds, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_ds_was)(self, _cmd, ds, &local);
+	say("VoiceMemos setPreferredDataSource=%s -> %d err=%s",
+	    ds ? [ds description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_in_fn(id self, SEL _cmd, id inp, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_in_was)(self, _cmd, inp, &local);
+	say("VoiceMemos setPreferredInput=%s -> %d err=%s",
+	    inp ? [inp description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_ov_port_fn(id self, SEL _cmd, NSUInteger port, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSUInteger, NSError **))vm_ov_port_was)(self, _cmd, port, &local);
+	say("VoiceMemos overrideOutputAudioPort=%#lx -> %d err=%s",
+	    (unsigned long)port, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static void
+vm_scan_rc_classes(void)
+{
+	unsigned int ncls = 0, shown = 0;
+	Class *cls = objc_copyClassList(&ncls);
+	if (cls == NULL) return;
+	for (unsigned int i = 0; i < ncls && shown < 16; i++) {
+		const char *cn = class_getName(cls[i]);
+		if (cn == NULL) continue;
+		if (strstr(cn, "RCRecord") == NULL && strstr(cn, "RCCapture") == NULL &&
+		    strstr(cn, "RCAudioSession") == NULL && strstr(cn, "VMRecord") == NULL) {
+			continue;
+		}
+		unsigned int nm = 0, mshown = 0;
+		Method *ms = class_copyMethodList(cls[i], &nm);
+		char buf[420];
+		size_t off = (size_t)snprintf(buf, sizeof(buf), "VoiceMemos cls %s (%u):", cn, nm);
+		for (unsigned int j = 0; ms != NULL && j < nm && mshown < 8; j++) {
+			const char *sn = sel_getName(method_getName(ms[j]));
+			if (sn == NULL) continue;
+			if (strstr(sn, "start") != NULL || strstr(sn, "Start") != NULL ||
+			    strstr(sn, "stop") != NULL || strstr(sn, "Stop") != NULL ||
+			    strstr(sn, "fail") != NULL || strstr(sn, "Fail") != NULL ||
+			    strstr(sn, "error") != NULL || strstr(sn, "Error") != NULL ||
+			    strstr(sn, "record") != NULL || strstr(sn, "Record") != NULL ||
+			    strstr(sn, "input") != NULL || strstr(sn, "Input") != NULL) {
+				off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s", sn);
+				mshown++;
+				if (off + 40 >= sizeof(buf)) break;
+			}
+		}
+		free(ms);
+		say("%s", buf);
+		shown++;
+	}
+	free(cls);
+}
 
 static void
 vm_cap_start_fn(id self, SEL _cmd)
@@ -1928,31 +2022,6 @@ vm_aw_start_fn(id self, SEL _cmd)
 	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
 	say("VoiceMemos AVAssetWriter startWriting -> %d err=%s", ok ? 1 : 0, err ? [err description].UTF8String : "nil");
 	return ok;
-}
-
-static void
-vm_dump_audio_session(const char *tag)
-{
-	@try {
-		Class s = objc_getClass("AVAudioSession");
-		if (s == Nil) return;
-		id sh = ((id (*)(id, SEL))objc_msgSend)(s, sel_registerName("sharedInstance"));
-		if (sh == nil) return;
-		BOOL avail = [sh respondsToSelector:sel_registerName("isInputAvailable")] ?
-		    ((BOOL (*)(id, SEL))objc_msgSend)(sh, sel_registerName("isInputAvailable")) : NO;
-		NSInteger ch = [sh respondsToSelector:sel_registerName("inputNumberOfChannels")] ?
-		    ((NSInteger (*)(id, SEL))objc_msgSend)(sh, sel_registerName("inputNumberOfChannels")) : -1;
-		id inputs = [sh respondsToSelector:sel_registerName("availableInputs")] ?
-		    ((id (*)(id, SEL))objc_msgSend)(sh, sel_registerName("availableInputs")) : nil;
-		id route = [sh respondsToSelector:sel_registerName("currentRoute")] ?
-		    ((id (*)(id, SEL))objc_msgSend)(sh, sel_registerName("currentRoute")) : nil;
-		say("VoiceMemos session(%s): inputAvail=%d inCh=%ld availInputs=%s route=%s",
-		    tag, avail ? 1 : 0, (long)ch,
-		    inputs ? [inputs description].UTF8String : "nil",
-		    route ? [route description].UTF8String : "nil");
-	} @catch (NSException *e) {
-		say("VoiceMemos session(%s) exc: %s", tag, e.reason.UTF8String ?: "?");
-	}
 }
 
 static BOOL
@@ -2007,9 +2076,7 @@ vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
 	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))vm_setact_was)(self, _cmd, active, opts, &local);
 	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
 	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
-	if (active) {
-		vm_dump_audio_session("after-setActive1");
-	}
+	/* Never re-enter AVAudioSession synchronously inside setActive (deadlocks VoiceMemos 0x8badf00d). */
 	if (err) *err = local;
 	return ok;
 }
@@ -2068,6 +2135,31 @@ voicememos_install_hooks(void)
 			vm_setact2_was = method_setImplementation(m, (IMP)vm_setact2_fn);
 			hooked++;
 		}
+		if (vm_pref_ch_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredInputNumberOfChannels:error:"))) != NULL) {
+			vm_pref_ch_was = method_setImplementation(m, (IMP)vm_pref_ch_fn);
+			hooked++;
+		}
+		if (vm_pref_sr_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredSampleRate:error:"))) != NULL) {
+			vm_pref_sr_was = method_setImplementation(m, (IMP)vm_pref_sr_fn);
+			hooked++;
+		}
+		if (vm_pref_ds_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredDataSource:error:"))) != NULL) {
+			vm_pref_ds_was = method_setImplementation(m, (IMP)vm_pref_ds_fn);
+			hooked++;
+		}
+		if (vm_pref_in_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredInput:error:"))) != NULL) {
+			vm_pref_in_was = method_setImplementation(m, (IMP)vm_pref_in_fn);
+			hooked++;
+		}
+		if (vm_ov_port_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("overrideOutputAudioPort:error:"))) != NULL) {
+			vm_ov_port_was = method_setImplementation(m, (IMP)vm_ov_port_fn);
+			hooked++;
+		}
 	}
 	Class ac = objc_getClass("AVCaptureDevice");
 	if (ac != Nil) {
@@ -2124,6 +2216,10 @@ calls_init(void)
 		voicememos_install_hooks();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			voicememos_install_hooks();
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			vm_scan_rc_classes();
 		});
 		return;
 	}

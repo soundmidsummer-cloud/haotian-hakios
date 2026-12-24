@@ -1,0 +1,707 @@
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -200,6 +200,14 @@
+ 		}
+ 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
+ 		int lvl = (int)(number * 1000.0 + 0.5);
++		if (strcmp(process, "backboardd") == 0 && lvl == 500 && log_count == 0) {
++			int automatic = 0;
++			if (read_value("hw.backlight.auto", &automatic) && automatic != 0) {
++				say("hakios-brightness: backboardd: skipped initial boot default 0.500 while auto=1\n");
++				log_count++;
++				return;
++			}
++		}
+ 		bool ok = write_value("hw.backlight.level", lvl);
+ 		if (log_count < 15 || (log_count % 8) == 0) {
+ 			char k[64] = "?", line[192];
+@@ -254,6 +262,55 @@
+ static id
+ copy_property(int which, id self, SEL selector, id key)
+ {
++	if (key_is((CFTypeRef)key, CFSTR("DisplayBrightness")) ||
++	    key_is((CFTypeRef)key, CFSTR("DisplayBrightness2"))) {
++		id theirs = original_copy[which](self, selector, key);
++		int automatic = 0, value = 0;
++		if (read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
++		    &value)) {
++			float level = (float)value / 1000.0f;
++			if (theirs != NULL && CFGetTypeID((CFTypeRef)theirs) == CFDictionaryGetTypeID()) {
++				CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)theirs);
++				if (m != NULL) {
++					CFNumberRef fnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
++					float nits = 5.0f + level * 395.0f;
++					CFNumberRef nnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &nits);
++					if (fnum != NULL) {
++						if (CFDictionaryContainsKey(m, CFSTR("Brightness")) ||
++						    !CFDictionaryContainsKey(m, CFSTR("DisplayBrightness"))) {
++							CFDictionarySetValue(m, CFSTR("Brightness"), fnum);
++						}
++						if (CFDictionaryContainsKey(m, CFSTR("DisplayBrightness"))) {
++							CFDictionarySetValue(m, CFSTR("DisplayBrightness"), fnum);
++						}
++						CFRelease(fnum);
++					}
++					if (nnum != NULL) {
++						if (CFDictionaryContainsKey(m, CFSTR("Nits"))) {
++							CFDictionarySetValue(m, CFSTR("Nits"), nnum);
++						}
++						if (CFDictionaryContainsKey(m, CFSTR("NitsPhysical"))) {
++							CFDictionarySetValue(m, CFSTR("NitsPhysical"), nnum);
++						}
++						CFRelease(nnum);
++					}
++					CFRelease((CFTypeRef)theirs);
++					trace_key("copy (ours-dict)", which, (CFTypeRef)key, m);
++					return (id)m;
++				}
++			}
++			if (theirs != NULL) {
++				CFRelease((CFTypeRef)theirs);
++			}
++			CFTypeRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
++			if (num != NULL) {
++				trace_key("copy (ours)", which, (CFTypeRef)key, num);
++				return (id)num;
++			}
++		}
++		trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
++		return theirs;
++	}
+ 	CFTypeRef ours = from_kernel((CFTypeRef)key);
+ 	id theirs;
+ 
+@@ -325,6 +382,9 @@
+ static bool hook_queued;                /* a look on the main queue is asked for and has not begun */
+ 
+ static bool sb_bc_hooked;
++static bool cb_proxy_hooked;
++typedef void (*cb_disable_fn)(id, SEL, signed char);
++static cb_disable_fn orig_cb_disable;
+ typedef void (*sb_set_br_fn)(id, SEL, float, int, int, int, int);
+ static sb_set_br_fn orig_sb_set_br;
+ typedef void (*cc_slider_fn)(id, SEL, id);
+@@ -341,6 +401,27 @@
+ static unsigned orig_dyn_d_n;
+ 
+ static void
++my_cb_disable(id self, SEL _cmd, signed char disabled)
++{
++	static int hits;
++	if (disabled && hits++ < 8) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: CBBrightnessProxyCA setBrightnessControlDisabled:%d -> forced 0\n",
++		    process, (int)disabled);
++		say(line);
++	}
++	if (orig_cb_disable != NULL) {
++		orig_cb_disable(self, _cmd, 0);
++	}
++}
++
++static signed char
++cc_ret_yes(id self __attribute__((unused)), SEL _cmd __attribute__((unused)))
++{
++	return 1;
++}
++
++static void
+ my_uiscreen_br(id self, SEL _cmd, double level)
+ {
+ 	static int hits;
+@@ -511,6 +592,19 @@
+ static void
+ hook_cc_brightness(void)
+ {
++	if (!cb_proxy_hooked) {
++		Class cbp = objc_getClass("CBBrightnessProxyCA");
++		if (cbp != NULL) {
++			Method md = class_getInstanceMethod(cbp, sel_registerName("setBrightnessControlDisabled:"));
++			if (md != NULL) {
++				orig_cb_disable = (cb_disable_fn)method_setImplementation(md, (IMP)my_cb_disable);
++				cb_proxy_hooked = true;
++				char line[160];
++				snprintf(line, sizeof(line), "hakios-brightness: %s: hooked CBBrightnessProxyCA setBrightnessControlDisabled:\n", process);
++				say(line);
++			}
++		}
++	}
+ 	if (sb_bc_hooked || (strcmp(process, "SpringBoard") != 0 && strcmp(process, "ControlCenterControlsExtension") != 0)) {
+ 		return;
+ 	}
+@@ -539,16 +633,31 @@
+ 		"CCUIDisplayModuleViewController",
+ 		"CCUIDisplayBackgroundViewController",
+ 		"CCUIBrightnessViewController",
++		"CCUIBrightnessModuleViewController",
+ 	};
+-	for (unsigned i = 0; i < 3 && orig_cc_slider == NULL; i++) {
++	for (unsigned i = 0; i < 4 && orig_cc_slider == NULL; i++) {
+ 		Class cc = objc_getClass(cc_classes[i]);
+ 		if (cc == NULL) continue;
++		unsigned int nm = 0;
++		Method *ms = class_copyMethodList(cc, &nm);
++		for (unsigned int j = 0; ms != NULL && j < nm && j < 32; j++) {
++			char line[224];
++			snprintf(line, sizeof(line), "hakios-brightness: %s: %s -[%s] (%s)\n",
++			    process, cc_classes[i], sel_getName(method_getName(ms[j])),
++			    method_getTypeEncoding(ms[j]) ?: "?");
++			say(line);
++		}
++		free(ms);
++		Method me = class_getInstanceMethod(cc, sel_registerName("isBrightnessControlEnabled"));
++		if (me != NULL) {
++			method_setImplementation(me, (IMP)cc_ret_yes);
++		}
+ 		Method m = class_getInstanceMethod(cc, sel_registerName("_sliderValueDidChange:"));
+ 		if (m == NULL) m = class_getInstanceMethod(cc, sel_registerName("sliderValueDidChange:"));
+ 		if (m != NULL) {
+ 			orig_cc_slider = (cc_slider_fn)method_setImplementation(m, (IMP)my_cc_slider);
+ 			char line[160];
+-			snprintf(line, sizeof(line), "hakios-brightness: SpringBoard: hooked %s slider\n", cc_classes[i]);
++			snprintf(line, sizeof(line), "hakios-brightness: %s: hooked %s slider\n", process, cc_classes[i]);
+ 			say(line);
+ 			sb_bc_hooked = true;
+ 		}
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -655,12 +655,15 @@
+ hakios_als_report(uint32_t millilux, const char *source)
+ {
+ 	static uint32_t als_logs;
++	static uint32_t last_logged_mlx;
+ 	uint32_t prev = ambient_mlx;
+ 
+ 	ambient_mlx = millilux;
+ 	ambient_source = source;
+-	if (als_logs < 8u && (millilux != prev || als_logs == 0)) {
++	if ((als_logs < 8u && (millilux != prev || als_logs == 0)) ||
++	    (als_logs < 64u && bl_lux_moved(millilux, last_logged_mlx))) {
+ 		als_logs++;
++		last_logged_mlx = millilux;
+ 		say("backlight: als %s -> %u.%03u lux (auto=%u shown=%u offset=%d)\n",
+ 		    source ? source : "?", millilux / 1000u, millilux % 1000u, automatic, shown_level, auto_offset);
+ 	}
+@@ -686,7 +689,15 @@
+ 	}
+ 	if (arg1 == &user_level) {
+ 		static uint32_t lvl_logs;
++		static bool boot_default_ignored;
+ 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
++		if (automatic && !boot_default_ignored && value == 500u && lvl_logs == 0u) {
++			boot_default_ignored = true;
++			lvl_logs++;
++			say("backlight: ignored boot default level 500 while auto=1 (keeping offset=0, ambient=%u.%03u lux)\n",
++			    ambient_mlx / 1000u, ambient_mlx % 1000u);
++			return 0;
++		}
+ 		user_level = value;
+ 		if (automatic) {
+ 			/* by hand while automatic: the curve moves by the difference */
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5027,7 +5027,8 @@
+ 	{
+ 		unsigned count = v[0], at = 1u;
+ 
+-		for (unsigned i = 0; i < count && at + 8u <= sz; i++, at += 8u) {
++		/* QMI Voice call_info entry is 7 bytes: call_id, state, type, dir, mode, multiparty, als. */
++		for (unsigned i = 0; i < count && at + 7u <= sz; i++, at += 7u) {
+ 			uint8_t cid = v[at], state = v[at + 1u], type = v[at + 2u], dir = v[at + 3u], mode = v[at + 4u];
+ 			const char *number = "-";
+ 			char line[VOICE_LINE_MAX];
+@@ -5047,8 +5048,19 @@
+ 			say("voice: call %u state=%u dir=%u type=%u mode=%u (%zu digits)\n", cid, state, dir, type, mode,
+ 			    strcmp(number, "-") == 0 ? (size_t)0 : strlen(number));
+ 		}
++		if (count > 0 && sz < 8u) {
++			say("voice: info_tlv %#x count=%u short sz=%u\n", (unsigned)info_tlv, count, (unsigned)sz);
++		}
+ 		voice_calls = active;
+ 	}
++	/* Log call_end_reason_list (TLV 0x16 in 0x2E) if present. */
++	if ((v = qmi_tlv(m, length, 0x16u, &sz)) != NULL && sz >= 4u) {
++		unsigned n = v[0], at = 1u;
++		for (unsigned i = 0; i < n && at + 3u <= sz; i++, at += 3u) {
++			uint16_t reason = (uint16_t)(v[at + 1u] | (v[at + 2u] << 8));
++			say("voice: call %u end_reason=%u (%#x)\n", v[at], (unsigned)reason, (unsigned)reason);
++		}
++	}
+ }
+ 
+ static void
+@@ -5624,15 +5636,14 @@
+ 			}
+ 			say("imss: 0x0090 TLVs: %s\n", tbuf);
+ 		}
+-		if (!imss_enable_sent && (volte != 1 || ims == 0)) {
+-			/* Enable VoLTE/VoNR + SMS-over-IP + IMS service on sub 0 (RAM-only via rmtfs). */
++		if (!imss_enable_sent && vt == 0) {
++			/* Enable VoLTE/VoNR only if modem NV actually has it disabled. */
+ 			static const uint8_t enable_tlvs[] = {
+ 				0x11u, 1u, 0u, 1u,      /* vt/volte = 1 */
+ 				0x12u, 1u, 0u, 1u,      /* volte_enabled = 1 */
+-				0x15u, 1u, 0u, 1u,      /* sms_service_status = 1 */
+ 			};
+ 			imss_enable_sent = true;
+-			say("imss: sending SET_SVC_ENABLE(0x11=1, 0x12=1, 0x15=1)\n");
++			say("imss: sending SET_SVC_ENABLE(0x11=1, 0x12=1)\n");
+ 			imss_send(IMSS_SET_SVC_ENABLE, enable_tlvs, sizeof(enable_tlvs));
+ 		}
+ 	} else if (message == IMSS_SET_SVC_ENABLE) {
+@@ -5708,10 +5719,12 @@
+ #define DATA_ENDPOINT_EMBEDDED          4u
+ #define DATA_ENDPOINT_INTERFACE         1u
+ #define DATA_MUX                        1u
++#define IMS_DATA_MUX                    2u
+ #define WDS_IP_FAMILY_IPV4              4u      /* libqmi's QmiWdsIpFamily: 4 IPv4, 6 IPv6 */
++#define WDS_IP_FAMILY_IPV6              6u
+ 
+-static struct qrtr_local_port *wds_port, *wda_port, *dpm_port;
+-static uint32_t wds_node, wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
++static struct qrtr_local_port *wds_port, *ims_wds_port, *wda_port, *dpm_port;
++static uint32_t wds_node, wds_port_number, ims_wds_node, ims_wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
+ static uint16_t wds_transaction;
+ static bool wds_dpm_asked, wds_dpm_done, wds_dpm_open;
+ static uint64_t wds_dpm_at;
+@@ -5743,13 +5756,29 @@
+ 
+ /* Each QRTR client owns a separate transaction space. DPM, WDA and
+  * WDS all use 0x20. Only replace a pending request after a successful send. */
+-static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1];
++static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1], ims_wds_txn[WDS_BIND_SUBSCRIPTION + 1];
++static bool ims_wds_bound, ims_wds_subs_sent, ims_wds_start_asked, ims_wds_up;
++static uint8_t ims_wds_family_set;
++static uint32_t ims_wds_handle;
++static unsigned ims_wds_turn;
++static uint64_t ims_wds_at;
+ static bool wds_stats_wanted;
+ static uint64_t wds_rx_watch_tx;
+ static uint32_t wds_rx_watch_ev;
+ static uint64_t wds_rx_watch_at;
+ 
+ static void
++ims_wds_reset(void)
++{
++	bzero(ims_wds_txn, sizeof(ims_wds_txn));
++	ims_wds_bound = ims_wds_subs_sent = ims_wds_start_asked = ims_wds_up = false;
++	ims_wds_family_set = 0;
++	ims_wds_handle = 0;
++	ims_wds_turn = 0;
++	ims_wds_at = 0;
++}
++
++static void
+ data_reset(void)
+ {
+ 	if (wds_up) {
+@@ -5758,6 +5787,7 @@
+ 	}
+ 	dpm_txn = wda_txn = 0;
+ 	bzero(wds_txn, sizeof(wds_txn));
++	ims_wds_reset();
+ 	wds_handle = 0;
+ 	wds_up = wds_stats_wanted = false;
+ 	wds_dpm_at = wds_wda_at = wds_bind_at = wds_profiles_at = wds_start_at = 0;
+@@ -5800,6 +5830,7 @@
+ 	if (port == dpm_port) pending = &dpm_txn;
+ 	else if (port == wda_port) pending = &wda_txn;
+ 	else if (port == wds_port && message <= WDS_BIND_SUBSCRIPTION) pending = &wds_txn[message];
++	else if (port == ims_wds_port && message <= WDS_BIND_SUBSCRIPTION) pending = &ims_wds_txn[message];
+ 	else return false;
+ 	if (port_send(port, node, port_number, request, 7u + tlv_len) != 0) return false;
+ 	*pending = txn;
+@@ -6499,6 +6530,189 @@
+ 
+ }
+ 
++/* ---- Secondary WDS client for IMS PDN (mux 2, APN "IMS") for VoNR/VoLTE registration ------------- */
++
++static uint8_t
++ims_profile_find(void)
++{
++	for (unsigned i = 0; i < wds_profile_count; i++) {
++		const char *a = wds_profile_apn[i];
++		if ((a[0] == 'I' || a[0] == 'i') && (a[1] == 'M' || a[1] == 'm') &&
++		    (a[2] == 'S' || a[2] == 's') && a[3] == '\0') {
++			return wds_profile_id[i];
++		}
++	}
++	return 0;
++}
++
++static void
++ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t message, size = 0;
++	uint32_t result, error;
++
++	if (length < 7u) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (m[0] == 4u) {
++		if (node == ims_wds_node && port == ims_wds_port_number && message == WDS_PKT_SRVC_STATUS) {
++			if ((v = qmi_tlv(m, length, 0x01u, &size)) != NULL && size >= 1u) {
++				say("ims_wds: PKT_SRVC_STATUS ind status=%u (was up=%d)\n", v[0], ims_wds_up ? 1 : 0);
++				if (v[0] == 1u && ims_wds_up) {
++					ims_wds_up = false;
++					ims_wds_handle = 0;
++					ims_wds_start_asked = false;
++					ims_wds_at = now_us();
++				}
++			}
++		}
++		return;
++	}
++	if (m[0] != 2u || message > WDS_BIND_SUBSCRIPTION || node != ims_wds_node || port != ims_wds_port_number ||
++	    !data_result(m, length, &ims_wds_txn[message], &result, &error)) {
++		return;
++	}
++	if (message == WDS_BIND_MUX_DATA_PORT) {
++		ims_wds_bound = (result == 0);
++		ims_wds_at = now_us();
++		say("ims_wds: bind mux %u result=%u error=%u\n", IMS_DATA_MUX, result, error);
++	} else if (message == WDS_BIND_SUBSCRIPTION) {
++		say("ims_wds: bind primary sub result=%u error=%u\n", result, error);
++	} else if (message == WDS_SET_IP_FAMILY) {
++		say("ims_wds: set IP family %u result=%u error=%u\n", (unsigned)ims_wds_family_set, result, error);
++	} else if (message == WDS_START_NETWORK_INTERFACE) {
++		uint32_t reason = ~0u, vtype = 0, vreason = 0;
++		ims_wds_start_asked = false;
++		ims_wds_at = now_us();
++		if ((v = qmi_tlv(m, length, 0x10u, &size)) != NULL && size >= 2u) {
++			reason = (uint32_t)(v[0] | v[1] << 8);
++		}
++		if ((v = qmi_tlv(m, length, 0x11u, &size)) != NULL && size >= 4u) {
++			vtype = (uint32_t)(v[0] | v[1] << 8);
++			vreason = (uint32_t)(v[2] | v[3] << 8);
++		}
++		if (result == 0) {
++			if ((v = qmi_tlv(m, length, 0x01u, &size)) != NULL && size >= 4u) {
++				ims_wds_handle = le32_at(v);
++			}
++			ims_wds_up = true;
++			say("ims_wds: IMS PDN STARTED (handle %#x, family %u, turn %u) -> polling IMSA\n",
++			    ims_wds_handle, (unsigned)ims_wds_family_set, ims_wds_turn);
++			imsa_polls = 0;
++			imsa_next_us = 0;
++		} else {
++			say("ims_wds: IMS PDN refused (turn %u family %u): result=%u err=%u reason=%u (vtype=%u vreason=%u)\n",
++			    ims_wds_turn, (unsigned)ims_wds_family_set, result, error, reason, vtype, vreason);
++			ims_wds_turn++;
++			ims_wds_family_set = 0;
++		}
++	}
++}
++
++static void
++ims_wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_WDS_SVC) {
++		return;
++	}
++	if (arrived) {
++		if (ims_wds_port_number && (node != ims_wds_node || port != ims_wds_port_number)) {
++			ims_wds_reset();
++		}
++		ims_wds_node = node;
++		ims_wds_port_number = port;
++	} else if (node == ims_wds_node && port == ims_wds_port_number) {
++		ims_wds_reset();
++		ims_wds_node = ims_wds_port_number = 0;
++	}
++}
++
++static void
++ims_wds_advance(void)
++{
++	uint64_t now = now_us();
++	uint8_t prof;
++
++	/* Never interfere with primary internet WDS bring-up; start IMS PDN only once internet en1 is up. */
++	if (!wds_up || !wds_profiles_done || ims_wds_port == NULL || ims_wds_port_number == 0 ||
++	    ims_wds_up || ims_wds_turn >= 8u || cellular_mode_effective(cellular_mode) == MODE_AIRPLANE) {
++		return;
++	}
++	prof = ims_profile_find();
++	if (prof == 0) {
++		return;
++	}
++	if (!ims_wds_bound) {
++		static const uint8_t bind_tlv[] = {
++			0x10u, 8u, 0u, DATA_ENDPOINT_EMBEDDED, 0u, 0u, 0u, DATA_ENDPOINT_INTERFACE, 0u, 0u, 0u,
++			0x11u, 1u, 0u, IMS_DATA_MUX,
++		};
++		if (ims_wds_at == 0 || now - ims_wds_at >= 3000000ULL) {
++			ims_wds_at = now;
++			(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number, WDS_BIND_MUX_DATA_PORT,
++			    bind_tlv, sizeof(bind_tlv));
++		}
++		return;
++	}
++	if (!ims_wds_subs_sent) {
++		static const uint8_t sub_tlv[] = { 0x01u, 4u, 0u, 1u, 0u, 0u, 0u };
++		ims_wds_subs_sent = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++		    WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
++		return;
++	}
++	{
++		uint8_t want_fam = ((ims_wds_turn & 1u) == 0) ? WDS_IP_FAMILY_IPV6 : WDS_IP_FAMILY_IPV4;
++		if (ims_wds_family_set != want_fam) {
++			uint8_t fam_tlv[4] = { 0x01u, 1u, 0u, want_fam };
++			if (qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number, WDS_SET_IP_FAMILY,
++			    fam_tlv, sizeof(fam_tlv))) {
++				ims_wds_family_set = want_fam;
++			}
++			return;
++		}
++		if (ims_wds_start_asked) {
++			if (now - ims_wds_at >= 8000000ULL) {
++				ims_wds_txn[WDS_START_NETWORK_INTERFACE] = 0;
++				ims_wds_start_asked = false;
++				ims_wds_turn++;
++				ims_wds_family_set = 0;
++				ims_wds_at = now;
++			}
++			return;
++		}
++		if (ims_wds_at != 0 && now - ims_wds_at < 4000000ULL) {
++			return;
++		}
++		{
++			uint8_t tlv[48];
++			unsigned at = 0;
++			bool by_name = ((ims_wds_turn & 2u) != 0);
++
++			tlv[at++] = 0x19u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = want_fam;
++			if (by_name) {
++				tlv[at++] = 0x14u; tlv[at++] = 3u; tlv[at++] = 0u;
++				tlv[at++] = 'I'; tlv[at++] = 'M'; tlv[at++] = 'S';
++				tlv[at++] = 0x16u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = 0u;
++				tlv[at++] = 0x35u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = 1u;
++				tlv[at++] = 0x39u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = 1u;
++				tlv[at++] = 0x3cu; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = 1u;
++			} else {
++				tlv[at++] = 0x31u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = prof;
++			}
++			ims_wds_at = now;
++			ims_wds_start_asked = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++			    WDS_START_NETWORK_INTERFACE, tlv, (uint16_t)at);
++			if (ims_wds_start_asked) {
++				say("ims_wds: starting IMS PDN (turn %u, IPv%u, %s %u)\n", ims_wds_turn,
++				    want_fam == WDS_IP_FAMILY_IPV6 ? 6u : 4u, by_name ? "APN IMS" : "profile", (unsigned)prof);
++			}
++		}
++	}
++}
++
+ /* ---- the IPA's QMI handshake with the modem (service 0x31; Linux's ipa_qmi.c) -------------------- */
+ 
+ /*
+@@ -6814,6 +7028,12 @@
+ 			(void)port_lookup(wds_port, QMI_WDS_SVC, 0, 0);
+ 		}
+ 	}
++	if (ims_wds_port == NULL) {
++		ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
++		if (ims_wds_port != NULL) {
++			(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++		}
++	}
+ 	if (wda_port == NULL) {
+ 		wda_port = port_open(wda_receive, wda_server, NULL);
+ 		if (wda_port != NULL) {
+@@ -6927,6 +7147,7 @@
+ 	}
+ 	cellular_mode_tick(now);
+ 	wds_advance();
++	ims_wds_advance();
+ 	imsa_tick(now);
+ 	if (gnss_opened) {
+ 		hakios_gnss_tick();
+@@ -6956,6 +7177,10 @@
+ 		port_close(wds_port);
+ 		wds_port = NULL;
+ 	}
++	if (ims_wds_port != NULL) {
++		port_close(ims_wds_port);
++		ims_wds_port = NULL;
++	}
+ 	if (wda_port != NULL) {
+ 		port_close(wda_port);
+ 		wda_port = NULL;
+@@ -6987,7 +7212,7 @@
+ 	ipa_init_tries = 0;
+ 	ipa_client_datagrams = 0;
+ 	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
+-	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
++	wds_node = wds_port_number = ims_wds_node = ims_wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+ 	data_reset();
+ 	{
+ 		struct hakios_nas_state zero;
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -110,6 +110,13 @@
+ 		uint32_t count;
+ 		char name[40], vendor[40];
+ 	} aux_light;
++	/* Front raw ambient_light_raw sensor (TCS3720 under-OLED near front camera) for 360-deg diagnostics. */
++	struct {
++		uint64_t low, high;
++		bool found, told, active;
++		uint32_t count;
++		char name[40], vendor[40];
++	} front_raw;
+ 	struct {
+ 		uint64_t low, high;
+ 		bool asked, told;
+@@ -552,14 +559,22 @@
+ 			}
+ 		}
+ 	}
+-	/* Also capture unobstructed rear ALS if exposed under ambient_light_rear (never bind flicker/rgb frequency). */
++	/* Direct lookup bindings for haotian's rear TCS3408 ("ambient_light_back") and front raw TCS3720 ("ambient_light_raw"). */
+ 	if (type != NULL && ids != 0 && !ssc.aux_light.found &&
+-	    type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0) {
++	    ((type_length == 18 && memcmp(type, "ambient_light_back", 18) == 0) ||
++	     (type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0))) {
+ 		ssc.aux_light.low = low;
+ 		ssc.aux_light.high = high;
+ 		ssc.aux_light.found = true;
+ 		tell("ssc: rear/aux light sensor (\"%.*s\"): id %#llx %#llx\n", (int)type_length, (const char *)type, low, high);
+ 	}
++	if (type != NULL && ids != 0 && !ssc.front_raw.found &&
++	    type_length == 17 && memcmp(type, "ambient_light_raw", 17) == 0) {
++		ssc.front_raw.low = low;
++		ssc.front_raw.high = high;
++		ssc.front_raw.found = true;
++		tell("ssc: front raw light sensor (\"ambient_light_raw\"): id %#llx %#llx\n", low, high);
++	}
+ }
+ 
+ /* A string attribute's text into TO (NAME and VENDOR are wanted for the log). */
+@@ -921,13 +936,62 @@
+ 							    ssc.aux_light.name[0] ? ssc.aux_light.name : "aux-als", ssc.aux_light.count, ks,
+ 							    MILLI(vv[0]), MILLI(vv[1]), MILLI(vv[2]), MILLI(vv[3]));
+ 						}
+-						if (mlx > 0) {
++						if (mlx >= 0) {
+ 							ssc.aux_light.has_lux = true;
+ 							const char *src = ssc.aux_light.name[0] ? ssc.aux_light.name : "ssc-aux-als";
+ 							hakios_als_report(mlx > 0xffffffffll ? 0xffffffffu : (uint32_t)mlx, src);
+ 						}
+ 					}
+ 				}
++			} else if (ssc.front_raw.found && low == ssc.front_raw.low && high == ssc.front_raw.high && body != NULL) {
++				if (message == EVENT_ATTRIBUTES && !ssc.front_raw.told) {
++					struct pr ra = { body, body + body_length };
++					unsigned fa, wa;
++					uint64_t xa;
++					const uint8_t *ba;
++					size_t na;
++
++					while (pr_field(&ra, &fa, &wa, &xa, &ba, &na)) {
++						if (fa != 1 || wa != 2) continue;
++						struct pr aa = { ba, ba + na };
++						unsigned f2, w2;
++						uint64_t x2, aid = ~0ull;
++						const uint8_t *b2, *vals = NULL;
++						size_t m2, vlen = 0;
++
++						while (pr_field(&aa, &f2, &w2, &x2, &b2, &m2)) {
++							if (f2 == 1 && w2 == 0) aid = x2;
++							else if (f2 == 2 && w2 == 2) { vals = b2; vlen = m2; }
++						}
++						if (aid == 0 && vals != NULL) attribute_string(vals, vlen, ssc.front_raw.name, sizeof(ssc.front_raw.name));
++						else if (aid == 1 && vals != NULL) attribute_string(vals, vlen, ssc.front_raw.vendor, sizeof(ssc.front_raw.vendor));
++					}
++					ssc.front_raw.told = true;
++					tell("ssc: front raw light sensor is \"%s\" of \"%s\"\n", ssc.front_raw.name, ssc.front_raw.vendor);
++				} else if (message == EVENT_SAMPLE) {
++					struct pr rs = { body, body + body_length };
++					unsigned fs, ws, ks = 0;
++					uint64_t xs;
++					const uint8_t *bs;
++					size_t ns;
++					uint32_t vv[6] = { 0, 0, 0, 0, 0, 0 };
++
++					while (pr_field(&rs, &fs, &ws, &xs, &bs, &ns)) {
++						if (fs == 1 && ws == 5 && ks < 6) {
++							vv[ks++] = (uint32_t)xs;
++						} else if (fs == 1 && ws == 2) {
++							for (size_t i = 0; i + 4 <= ns && ks < 6; i += 4) {
++								vv[ks++] = (uint32_t)bs[i] | (uint32_t)bs[i + 1] << 8 |
++								    (uint32_t)bs[i + 2] << 16 | (uint32_t)bs[i + 3] << 24;
++							}
++						}
++					}
++					if (ks >= 1 && ++ssc.front_raw.count <= 12) {
++						tell("ssc: front_raw (%s) sample %u (k=%u): d0=%s%lld.%03d d1=%s%lld.%03d d2=%s%lld.%03d d3=%s%lld.%03d\n",
++						    ssc.front_raw.name[0] ? ssc.front_raw.name : "front-raw", ssc.front_raw.count, ks,
++						    MILLI(vv[0]), MILLI(vv[1]), MILLI(vv[2]), MILLI(vv[3]));
++					}
++				}
+ 			} else if (message == EVENT_ATTRIBUTES && body != NULL) {
+ 				for (unsigned pi = 0; pi < ssc.probe_count; pi++) {
+ 					if (ssc.probe[pi].low == low && ssc.probe[pi].high == high && !ssc.probe[pi].told) {
+@@ -1116,7 +1180,7 @@
+ 			tell("ssc: the %s %s\n", kinds[s].name, should ? (kinds[s].on_change ? "started (on change)" : "started at 50 Hz") : "stopped");
+ 		}
+ 	}
+-	/* Also stream secondary ambient_light (e.g. rear TCS3408) when light sensor is wanted. */
++	/* Also stream secondary ambient_light (rear TCS3408) and front raw TCS3720 when light sensor is wanted. */
+ 	if (ssc.peer != 0 && ssc.aux_light.found) {
+ 		bool want_aux = ((want >> HAKIOS_MOTION_LIGHT) & 1u) != 0;
+ 		if (want_aux && !ssc.aux_light.active) {
+@@ -1134,6 +1198,23 @@
+ 			ssc.aux_light.active = false;
+ 		}
+ 	}
++	if (ssc.peer != 0 && ssc.front_raw.found) {
++		bool want_aux = ((want >> HAKIOS_MOTION_LIGHT) & 1u) != 0;
++		if (want_aux && !ssc.front_raw.active) {
++			uint8_t abody[4];
++			struct pb ap = { abody, sizeof(abody), 0, false };
++			pb_tag(&ap, 2, 0);
++			pb_varint(&ap, 0);
++			(void)ssc_request(ssc.front_raw.low, ssc.front_raw.high, MSG_ATTRIBUTES, abody, ap.length);
++			sleep_ms(20);
++			(void)ssc_request(ssc.front_raw.low, ssc.front_raw.high, MSG_ON_CHANGE, NULL, 0);
++			ssc.front_raw.active = true;
++			tell("ssc: front raw light sensor started (on change)\n");
++		} else if (!want_aux && ssc.front_raw.active) {
++			(void)ssc_request(ssc.front_raw.low, ssc.front_raw.high, MSG_DISABLE, NULL, 0);
++			ssc.front_raw.active = false;
++		}
++	}
+ }
+ 
+ static void
+@@ -1164,7 +1245,10 @@
+ 				}
+ 			}
+ 			if (!ssc.aux_light.found) {
+-				ask_lookup("ambient_light_rear", true);
++				ask_lookup("ambient_light_back", true);
++			}
++			if (!ssc.front_raw.found) {
++				ask_lookup("ambient_light_raw", true);
+ 			}
+ 		}
+ 		{
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -399,8 +399,8 @@
+ 			break;
+ 		}
+ 	}
+-	st->country[0] = '0';
+-	st->country[1] = '0';
++	st->country[0] = 'U';
++	st->country[1] = 'S';
+ }
+ 
+ static unsigned

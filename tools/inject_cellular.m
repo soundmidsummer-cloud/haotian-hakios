@@ -1887,9 +1887,14 @@ my_supports(id self, SEL _cmd)
 static BOOL
 my_detail_enabled(id self, SEL _cmd)
 {
+	static int hits;
+	BOOL on = data_switch_on();
 	(void)self;
 	(void)_cmd;
-	return data_switch_on();
+	if (hits++ < 4) {
+		cell_log("+[PSCellularDataSettingsDetail isEnabled] -> %d", on ? 1 : 0);
+	}
+	return on;
 }
 
 static void
@@ -1903,10 +1908,70 @@ my_detail_set(id self, SEL _cmd, BOOL on)
 static id
 my_spec_enabled(id self, SEL _cmd, id specifier)
 {
+	static int hits;
+	BOOL on = data_switch_on();
 	(void)self;
 	(void)_cmd;
 	(void)specifier;
-	return [NSNumber numberWithBool:data_switch_on()];
+	if (hits++ < 4) {
+		cell_log("-[PSUICellularDataSpecifier %s] -> %d", sel_getName(_cmd), on ? 1 : 0);
+	}
+	return [NSNumber numberWithBool:on];
+}
+
+static Boolean
+our_CTCellularDataPlanGetIsEnabled(void)
+{
+	static int hits;
+	Boolean on = data_switch_on() ? true : false;
+	if (hits++ < 4) {
+		cell_log("CT C: CTCellularDataPlanGetIsEnabled() -> %d", on ? 1 : 0);
+	}
+	return on;
+}
+
+static uint64_t
+our_CTServerConnectionGetCellularDataIsEnabled(void *conn, Boolean *isEnabled)
+{
+	static int hits;
+	Boolean on = data_switch_on() ? true : false;
+	(void)conn;
+	if (isEnabled != NULL) {
+		*isEnabled = on;
+	}
+	if (hits++ < 4) {
+		cell_log("CT C: _CTServerConnectionGetCellularDataIsEnabled() -> %d", on ? 1 : 0);
+	}
+	return 0ULL; /* CTError { domain=0, error=0 } */
+}
+
+static uint64_t
+our_CTServerConnectionSetCellularDataIsEnabled(void *conn, Boolean enabled)
+{
+	(void)conn;
+	data_switch_set(enabled ? YES : NO, "_CTServerConnectionSetCellularDataIsEnabled");
+	return 0ULL;
+}
+
+static void
+install_ct_c_hooks(void)
+{
+	static BOOL done_get, done_sget, done_sset;
+	if (!done_get && dlsym(RTLD_DEFAULT, "CTCellularDataPlanGetIsEnabled") != NULL &&
+	    mg_branch("CTCellularDataPlanGetIsEnabled", (const void *)our_CTCellularDataPlanGetIsEnabled)) {
+		done_get = YES;
+		cell_log("CT C: hooked CTCellularDataPlanGetIsEnabled");
+	}
+	if (!done_sget && dlsym(RTLD_DEFAULT, "_CTServerConnectionGetCellularDataIsEnabled") != NULL &&
+	    mg_branch("_CTServerConnectionGetCellularDataIsEnabled", (const void *)our_CTServerConnectionGetCellularDataIsEnabled)) {
+		done_sget = YES;
+		cell_log("CT C: hooked _CTServerConnectionGetCellularDataIsEnabled");
+	}
+	if (!done_sset && dlsym(RTLD_DEFAULT, "_CTServerConnectionSetCellularDataIsEnabled") != NULL &&
+	    mg_branch("_CTServerConnectionSetCellularDataIsEnabled", (const void *)our_CTServerConnectionSetCellularDataIsEnabled)) {
+		done_sset = YES;
+		cell_log("CT C: hooked _CTServerConnectionSetCellularDataIsEnabled");
+	}
 }
 
 static void
@@ -2088,7 +2153,6 @@ hook_cellular_classes(void)
 {
 	static const char *const names[] = {
 		"PSCellularDataSpecifier",
-		"PSUICellularDataSpecifier",
 		"PSUICellularController",
 		"PSUICellularDataListItemsController",
 	};
@@ -3010,10 +3074,44 @@ hakios_cellular_init(void)
 	cell_log_state();
 	if (springboard) {
 		hakios_sb_try_hooks();
+		/* Hook ONLY PSCellularDataSettingsDetail & CoreTelephony C data-enabled helpers in SpringBoard
+		 * (never cell_hook_ct() or MG hooks, preserving the 5G status bar 100%). */
+		install_ct_c_hooks();
+		dispatch_source_t sb_det = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+		if (sb_det != NULL) {
+			__block int sb_ticks = 0;
+			__block BOOL det_hooked = NO, cc_logged = NO;
+			dispatch_source_set_timer(sb_det, dispatch_time(DISPATCH_TIME_NOW, 1ull * NSEC_PER_SEC),
+			    2ull * NSEC_PER_SEC, 200ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(sb_det, ^{
+				install_ct_c_hooks();
+				if (!det_hooked) {
+					Class det = objc_getClass("PSCellularDataSettingsDetail");
+					if (det != Nil) {
+						det_hooked = YES;
+						cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+						cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+						cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+					}
+				}
+				if (!cc_logged && sb_ticks >= 2) {
+					cc_logged = YES;
+					cell_log("SpringBoard CC classes: CellularDataVC=%d Detail=%d",
+					    objc_getClass("CCUIConnectivityCellularDataViewController") != Nil ? 1 : 0,
+					    objc_getClass("PSCellularDataSettingsDetail") != Nil ? 1 : 0);
+				}
+				if (++sb_ticks >= 15) {
+					dispatch_source_cancel(sb_det);
+				}
+			});
+			dispatch_resume(sb_det);
+		}
 		return;
 	}
 	if (cc_ext) {
 		install_mg_hooks(YES);
+		install_ct_c_hooks();
 		cell_hook_ct();
 		dispatch_source_t sb_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
@@ -3067,6 +3165,7 @@ hakios_cellular_init(void)
 	if (!prefs) {
 		return;
 	}
+	install_ct_c_hooks();
 	hakios_cell_try_hooks();
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		cell_log("probe: Preferences UI (2 s)");
