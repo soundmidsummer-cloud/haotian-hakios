@@ -14,9 +14,18 @@ This research port targets the **Xiaomi 15 Pro** (haotian, 2410DPN6CC), Snapdrag
 - **Existing P8 kit**. Run `8-Verify.cmd` before selecting a [test profile](docs/DEPLOY.md#windows). A complete P8 kit pairs a resident loader with separate XNUP payloads. Keep these files together.
 - **Porting**. Check the [hardware matrix](HARDWARE_MATRIX.md) and [porting guide](docs/PORTING.md) before reusing code. Confirm each board-specific assumption on the target.
 
-## What to verify on hardware
+## Xiaomi 15 Pro hardware results
 
-Earlier haotian tests reached the desktop and exercised touch, buttons, speaker output, haptics, battery reporting and Wi-Fi browsing. Repeat these tests on your build. Check frame times under thermal load, microphone routing, automatic brightness and app launch latency independently.
+See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for the scope of each observation. These results span multiple builds.
+
+| Status | Observed on haotian |
+|---|---|
+| ✅ Device tested | SpringBoard, touch, physical buttons, stereo speakers, native haptics, manual backlight, battery display and Safari over Wi-Fi |
+| ✅ Device tested in H-163 | Metal 2 rendered the desktop at 60.0 FPS in a steady interval. Later builds need fresh frame-time measurements |
+| 🟡 Partial | H-165 recorded one ready USIM, a second detected card and NR registration with `data=0`. Mobile browsing and dual-SIM UI still need verification |
+| Pending | Automatic brightness, microphone recording, voice calls, SMS delivery and launch responsiveness in Settings and Messages |
+
+The [reference projects](README.md#references) report results for Xiaomi 15, REDMI K90, OnePlus Ace 5 Pro and RedMagic 10 Pro. Their results apply only to those devices.
 
 Test SIM detection, network registration and mobile data in separate runs. Confirm that a new HTTPS request succeeds with Wi-Fi disabled before testing handover. Mobile data, calls and SMS may incur charges.
 
