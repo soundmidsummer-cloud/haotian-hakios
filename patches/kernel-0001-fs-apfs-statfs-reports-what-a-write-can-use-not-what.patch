@@ -1,25 +1,5 @@
-From 8049ad0fb7483509d44587a714a7d21914edbabf Mon Sep 17 00:00:00 2001
-From: haotian port <haotian@localhost>
-Date: Wed, 2 Dec 2026 20:07:59 +0800
-Subject: [PATCH 1/4] fs/apfs: statfs reports what a write can use, not what
- the container has
-
-apfs_rw_write refuses a write when the free count is below APFS_RW_RESERVE
-plus the blocks the write needs, but statfs and getattr report the raw free
-count.  A caller that plans against statfs -- SQLite reads it to decide it
-has room, then reports a full disk when the write comes back ENOSPC -- is
-told about 512 blocks (2 MB) it cannot have.
-
-Report free minus APFS_RW_RESERVE in both places, so that what statfs says
-and what a write is allowed to do describe the same space.  The same fault,
-one order of magnitude larger, kept /private/var unwritable on a haotian
-phone at 61 MB free; see haotian-hakios for the measurements.
----
- fs/apfs/apfs_rw.c | 18 ++++++++++++++++--
- 1 file changed, 16 insertions(+), 2 deletions(-)
-
 diff --git a/fs/apfs/apfs_rw.c b/fs/apfs/apfs_rw.c
-index 5991db8..807b0a4 100644
+index 5991db82..807b0a41 100644
 --- a/fs/apfs/apfs_rw.c
 +++ b/fs/apfs/apfs_rw.c
 @@ -177,6 +177,20 @@ rw_us(uint64_t t0)

@@ -1,0 +1,81 @@
+diff --git a/userland/userland/src/inject.c b/userland/userland/src/inject.c
+index ec3bafc8..856a80b0 100644
+--- a/userland/userland/src/inject.c
++++ b/userland/userland/src/inject.c
+@@ -50,6 +50,13 @@
+ #include <sys/ucontext.h>
+ #include <unistd.h>
+ 
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#define HAKIOS_STRIP_IMP(p) ((uintptr_t)ptrauth_strip((void *)(p), ptrauth_key_function_pointer))
++#else
++#define HAKIOS_STRIP_IMP(p) ((uintptr_t)(p))
++#endif
++
+ #include "board/gl.h"
+ #include "board/input.h"
+ 
+@@ -2168,10 +2175,11 @@ container_manager_fixes(void)
+ 	Class cls = objc_getClass("MCMUserIdentityCache");
+ 	Method method = cls ? class_getClassMethod(cls, sel_registerName("personasAreSupported")) : NULL;
+ 	IMP original = method ? method_getImplementation(method) : NULL;
++	uintptr_t orig_addr = original ? HAKIOS_STRIP_IMP(original) : 0;
+ 
+-	if (original == NULL || (uintptr_t)original != 0x1c3ea6298UL + slide) {
++	if (original == NULL || orig_addr != 0x1c3ea6298UL + slide) {
+ 		say("hakios: +[MCMUserIdentityCache personasAreSupported]: found %#lx, not what was expected; left alone\n",
+-		    original ? (uintptr_t)original - slide : 0);
++		    orig_addr ? orig_addr - slide : 0);
+ 		return;
+ 	}
+ 	method_setImplementation(method, (IMP)personas_are_supported);
+diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
+index 9e1207f2..ab651064 100644
+--- a/userland/userland/src/inject_sb.c
++++ b/userland/userland/src/inject_sb.c
+@@ -52,6 +52,13 @@
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+ 
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#define HAKIOS_STRIP_IMP(p) ((uintptr_t)ptrauth_strip((void *)(p), ptrauth_key_function_pointer))
++#else
++#define HAKIOS_STRIP_IMP(p) ((uintptr_t)(p))
++#endif
++
+ /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
+ static int say_fd = 2;
+ 
+@@ -223,14 +230,15 @@ replace_method_of_kind(char kind, const char *class_name, const char *selector,
+ 	Method method = cls == NULL ? NULL : kind == '+' ? class_getClassMethod(cls, sel_registerName(selector)) :
+ 	    class_getInstanceMethod(cls, sel_registerName(selector));
+ 	IMP original = method ? method_getImplementation(method) : NULL;
++	uintptr_t orig_addr = original ? HAKIOS_STRIP_IMP(original) : 0;
+ 
+-	if (original == NULL || (uintptr_t)original != expected + slide) {
++	if (original == NULL || orig_addr != expected + slide) {
+ 		say("hakios: %c[%s %s]: found %#lx, expected %#lx; left alone\n", kind, class_name, selector,
+-		    original ? (uintptr_t)original - slide : 0, expected);
++		    orig_addr ? orig_addr - slide : 0, expected);
+ 		return false;
+ 	}
+ 	if (original_out != NULL) {
+-		*original_out = original;
++		*original_out = original; /* Keep PAC-signed IMP so indirect calls authenticate on arm64e */
+ 	}
+ 	method_setImplementation(method, replacement);
+ 	return true;
+@@ -1970,7 +1978,10 @@ hakios_springboard_init(void)
+ 	}
+ 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
+ 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
+-	plain_vibrancy();
++	/* Defer CFPreferencesSetAppValue off the dyld constructor so synchronous cfprefsd XPC cannot hang SpringBoard before main(). */
++	dispatch_async(dispatch_get_main_queue(), ^{
++		plain_vibrancy();
++	});
+ 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
+ 	    (IMP *)&original_lock_long_press);
+ 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",

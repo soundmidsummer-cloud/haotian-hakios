@@ -1,0 +1,467 @@
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+index dac3c60..ae56c13 100644
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -176,6 +176,7 @@ enum {
+ 
+ 	kAudioStreamPropertyIsActive = 'sact', kAudioStreamPropertyDirection = 'sdir', kAudioStreamPropertyTerminalType = 'term',
+ 	kAudioStreamPropertyStartingChannel = 'schn', kAudioStreamPropertyLatency = 'ltnc',
++	kAudioStreamPropertyTapStream = 'taps',
+ 	kAudioStreamPropertyVirtualFormat = 'sfmt', kAudioStreamPropertyAvailableVirtualFormats = 'sfma',
+ 	kAudioStreamPropertyPhysicalFormat = 'pft ', kAudioStreamPropertyAvailablePhysicalFormats = 'pfta',
+ 
+@@ -198,7 +199,7 @@ enum {
+  */
+ enum {
+ 	OBJECT_PLUGIN = 1,
+-	OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, OBJECT_SPEAKER_INPUT,
++	OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, OBJECT_SPEAKER_INPUT, OBJECT_SPEAKER_TAP,
+ 	OBJECT_HAWKING, OBJECT_HAWKING_INPUT,
+ 	OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT,
+ 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
+@@ -212,8 +213,8 @@ enum {
+ struct device {
+ 	AudioObjectID object;
+ 	CFStringRef uid;                /* the name the virtual audio device knows it by */
+-	AudioObjectID output, input;    /* its streams; 0 = none */
+-	UInt32 output_channels, input_channels;
++	AudioObjectID output, input, tap;       /* its streams; 0 = none */
++	UInt32 output_channels, input_channels, tap_channels;
+ 	/* its clock, running while anybody does I/O */
+ 	unsigned running;               /* how many clients have started I/O */
+ 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did (read and written atomically) */
+@@ -251,7 +252,8 @@ static CFDictionaryRef codec_mcc_dict = NULL;
+ 
+ static struct device devices[] = {
+ 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
+-	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
++	  .tap = OBJECT_SPEAKER_TAP, .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 12,
++	  .tap_channels = HAKIOS_AUDIO_CHANNELS },
+ 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
+ 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 2 },
+ 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
+@@ -267,8 +269,8 @@ static struct device devices[] = {
+  * is one microphone here, at the bottom: 'imic', the iPhone's internal (bottom) one.
+  */
+ #define MANUFACTURER            CFSTR("HakiOS")
+-/* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
+-#define TIMESTAMP_PERIOD        16384
++/* how often a device says where its clock is, in frames (40 ms @ 48 kHz for VoiceMemos/VirtualAudio capture) */
++#define TIMESTAMP_PERIOD        1920
+ 
+ static AudioServerPlugInHostRef host;
+ /*
+@@ -349,7 +351,8 @@ static struct device *
+ device_of(AudioObjectID object)
+ {
+ 	for (unsigned i = 0; i < DEVICES; i++) {
+-		if (object == devices[i].object || (object != 0 && (object == devices[i].output || object == devices[i].input))) {
++		if (object == devices[i].object ||
++		    (object != 0 && (object == devices[i].output || object == devices[i].input || object == devices[i].tap))) {
+ 			return &devices[i];
+ 		}
+ 	}
+@@ -361,7 +364,8 @@ static AudioStreamBasicDescription
+ format_of(AudioObjectID stream)
+ {
+ 	const struct device *d = device_of(stream);
+-	UInt32 channels = stream == d->output ? d->output_channels : d->input_channels;
++	UInt32 channels = stream == d->output ? d->output_channels :
++	    (d->tap != 0 && stream == d->tap) ? d->tap_channels : d->input_channels;
+ 
+ 	return (AudioStreamBasicDescription) {
+ 		       .mSampleRate = HAKIOS_AUDIO_RATE, .mFormatID = kAudioFormatLinearPCM,
+@@ -859,6 +863,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			if (scope != kAudioObjectPropertyScopeOutput && d->input != 0) {
+ 				LIST(d->input);
+ 			}
++			if (scope != kAudioObjectPropertyScopeOutput && d->tap != 0) {
++				LIST(d->tap);
++			}
+ 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER) {
+ 				LIST(OBJECT_SPEAKER_VOLUME);
+ 			}
+@@ -937,18 +944,25 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			(void)actuator_device_property(address, &v);
+ 		}
+ 	} else {
++		bool is_input = (object == d->input || (d->tap != 0 && object == d->tap));
++
+ 		switch (selector) {
+ 		case kAudioStreamPropertyIsActive:
+ 			WORD(!inactive[object]);
+ 			break;
+ 		case kAudioStreamPropertyDirection:
+-			WORD(object == d->input);
++			WORD(is_input);
+ 			break;
+ 		case kAudioStreamPropertyTerminalType:
+-			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
++			WORD(is_input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
+ 			break;
+ 		case kAudioStreamPropertyStartingChannel:
+-			WORD(1);
++			WORD((d->tap != 0 && object == d->tap) ? (1 + d->input_channels) : 1);
++			break;
++		case kAudioStreamPropertyTapStream:
++			if (scope == kAudioObjectPropertyScopeGlobal && is_input) {
++				WORD((d->tap != 0 && object == d->tap) ? 1u : 0u);
++			}
+ 			break;
+ 		case kAudioStreamPropertyLatency:
+ 			WORD(object == OBJECT_CODEC_INPUT ? LATENCY_MIC_STR : 0);
+@@ -1511,8 +1525,9 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
+ 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
+ 		codec_read(buffer, frames);
+ 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
+-		/* the speaker's and Hawking's inputs: silence */
+-		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
++		/* the speaker's tap/sense and Hawking's inputs: silence */
++		UInt32 ch = (d->tap != 0 && stream == d->tap) ? d->tap_channels : d->input_channels;
++		memset(buffer, 0, (size_t)frames * 2 * ch);
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+ 		actuator_write(buffer, frames);
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
+index 9a37cf9..35e0b06 100644
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -109,26 +109,71 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
+ 	say(line);
+ }
+ 
++/* extract a brightness double from a CFNumber, CFBoolean, or CFDictionary (iOS 26 DisplayBrightness2) */
++static bool
++brightness_of(CFTypeRef value, double *out)
++{
++	if (number_of(value, out)) {
++		return true;
++	}
++	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
++		CFDictionaryRef d = (CFDictionaryRef)value;
++		static CFStringRef keys[4];
++		if (keys[0] == NULL) {
++			keys[0] = CFSTR("Brightness");
++			keys[1] = CFSTR("DisplayBrightness");
++			keys[2] = CFSTR("Nits");
++			keys[3] = CFSTR("NitsPhysical");
++		}
++		for (int i = 0; i < 4; i++) {
++			CFTypeRef v = CFDictionaryGetValue(d, keys[i]);
++			double n = 0;
++			if (number_of(v, &n)) {
++				if (i >= 2 && n > 1.0) {
++					/* nits (5..400) -> 0..1 */
++					n = (n - 5.0) / 395.0;
++				}
++				*out = n;
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ /* What the kernel is told, for a property of ours (any other is not looked at). */
+ static void
+ to_kernel(CFTypeRef key, CFTypeRef value)
+ {
++	static int log_count;
+ 	double number;
+ 
+-	if (!number_of(value, &number)) {
+-		return;
+-	}
+-	if (key_is(key, CFSTR("DisplayBrightness"))) {
+-		/*
+-		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
+-		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
+-		 */
+-		if (!(number == number)) {
++	if (key_is(key, CFSTR("DisplayBrightness")) || key_is(key, CFSTR("DisplayBrightness2")) ||
++	    key_is(key, CFSTR("Brightness"))) {
++		if (!brightness_of(value, &number) || !(number == number)) {
++			if (log_count++ < 25) {
++				char k[64] = "?", line[192];
++				CFStringGetCString((CFStringRef)key, k, sizeof(k), kCFStringEncodingUTF8);
++				snprintf(line, sizeof(line), "hakios-brightness: %s: %s ignored (type=%lu)\n",
++				    process, k, value ? (unsigned long)CFGetTypeID(value) : 0ul);
++				say(line);
++			}
+ 			return;
+ 		}
+ 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
+-		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
++		int lvl = (int)(number * 1000.0 + 0.5);
++		bool ok = write_value("hw.backlight.level", lvl);
++		if (log_count++ < 25) {
++			char k[64] = "?", line[192];
++			CFStringGetCString((CFStringRef)key, k, sizeof(k), kCFStringEncodingUTF8);
++			snprintf(line, sizeof(line), "hakios-brightness: %s: set %s -> level %d (%s)\n",
++			    process, k, lvl, ok ? "ok" : "err");
++			say(line);
++		}
+ 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
++		if (!number_of(value, &number)) {
++			return;
++		}
+ 		write_value("hw.backlight.auto", number != 0.0);
+ 	}
+ }
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 6b02b52..3b0dffb 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -685,12 +685,16 @@ sysctl_level SYSCTL_HANDLER_ARGS
+ 		return error;
+ 	}
+ 	if (arg1 == &user_level) {
++		static uint32_t lvl_logs;
+ 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
+ 		user_level = value;
+ 		if (automatic) {
+ 			/* by hand while automatic: the curve moves by the difference */
+ 			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+ 		}
++		if (lvl_logs++ < 12u) {
++			say("backlight: sysctl level -> %u (auto=%u offset=%d)\n", value, automatic, auto_offset);
++		}
+ 	} else if (arg1 == &automatic) {
+ 		value = value != 0;
+ 		if (value != automatic) {
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+index 7d13d13..91fa3f1 100644
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -143,7 +143,8 @@ void hakios_mic_sm8750_init(void);
+ #define MIC_RING_MASK                   (MIC_RING_SAMPLES - 1u)
+ 
+ static uint32_t g_mic_mode;
+-static uint32_t g_mic_adc = 1u;         /* SWR_MIC0..3 (1..4) */
++static uint32_t g_mic_adc = 3u;         /* Default DMIC2 (handset-mic dmic3 per haotian mixer_paths_sun_mtp.xml) */
++static uint32_t g_mic_swr_mode;         /* 0 = MSM_DMIC (haotian handset/speaker mic), 1 = SWR_MIC */
+ static bool g_mic_adc_explicit;
+ static volatile uint32_t *g_tx_regs;
+ static uint64_t g_mic_pa, g_mic_dsp_addr;
+@@ -435,6 +436,22 @@ lpi_swr_pins_init(void)
+ 		uint32_t v = (rd(reg) & ~0x3ffu) | (1u << 6) | (1u << 2) | 3u;
+ 		wr(reg, v);
+ 	}
++	/* haotian android.dts dmic01_clk/data (LPI gpio6/7) and dmic23_clk/data (LPI gpio8/9):
++	 * func1, 8 mA (3 << 6); clk output-high, data input-enable.
++	 * Matches /odm/etc/audio/sku_sun/mixer_paths_sun_mtp.xml handset-mic=dmic3 (DMIC2) & speaker-mic=dmic1 (DMIC0). */
++	static const struct { unsigned pin; bool is_clk; } dmic_pins[4] = {
++		{ 6u, true }, { 7u, false },
++		{ 8u, true }, { 9u, false },
++	};
++	for (unsigned i = 0; i < 4u; i++) {
++		vm_offset_t reg = lpi + 0x1000UL * dmic_pins[i].pin;
++		uint32_t v = (rd(reg) & ~0x3ffu) | (3u << 6) | (1u << 2);
++		if (dmic_pins[i].is_clk) {
++			v |= (1u << 9);
++			wr(reg + 4u, 2u);
++		}
++		wr(reg, v);
++	}
+ 	__builtin_arm_dsb(0xf);
+ 	return true;
+ }
+@@ -669,16 +686,16 @@ wcd9395_init_on_swr(volatile uint32_t *s)
+ }
+ 
+ static void
+-program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, bool is_tx)
++program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, uint32_t swr, bool is_tx)
+ {
+ 	uint32_t mux = 0x0100u + dec * 8u;
+ 	uint32_t tx = 0x0400u + dec * 0x80u;
+ 	uint32_t adpt = 0x0800u + dec * 0x80u;
+ 
+-	regs[(mux + 4u) / 4] = 1u;      /* SWR_MIC mode */
+-	regs[mux / 4] = sel;            /* SWR_MIC(sel-1) */
+-	regs[(tx + 4u) / 4] = (2u << 5); /* SWR/AMIC, 150 Hz HPF */
+-	regs[tx / 4] = (1u << 5) | 4u;  /* TX CLK_EN, 48 kHz, unmuted */
++	regs[(mux + 4u) / 4] = swr ? 1u : 0u;           /* CFG1: 0 = MSM_DMIC, 1 = SWR_MIC */
++	regs[mux / 4] = swr ? sel : (sel << 4);         /* CFG0[7:4] DMICn, CFG0[3:0] SWR_MICn */
++	regs[(tx + 4u) / 4] = (swr ? 0u : (1u << 7)) | (2u << 5); /* DMIC vs SWR/AMIC, 150 Hz HPF */
++	regs[tx / 4] = (1u << 5) | 4u;                  /* TX CLK_EN, 48 kHz, unmuted */
+ 	regs[(tx + 0x18u) / 4] = 0u;
+ 	__builtin_arm_dsb(0xf);
+ 	sleep_ms(1);
+@@ -687,7 +704,7 @@ program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, bool is_t
+ 	regs[(tx + 0x18u) / 4] = 0u;
+ 	regs[(tx + 0x18u) / 4] = 1u;
+ 	sleep_ms(6);
+-	regs[(tx + 0x0cu) / 4] = 0u;    /* 0 dB digital gain */
++	regs[(tx + 0x0cu) / 4] = is_tx ? 12u : 0u;      /* +12 dB digital gain on TX (mixer_paths TX_DEC2 Volume=98) */
+ 	if (!is_tx) {
+ 		regs[adpt / 4] &= ~0xffu;
+ 	}
+@@ -773,16 +790,25 @@ mic_hw_bringup(void)
+ 	g_mic_wcd_ok = wcd9395_init_on_swr(s);
+ 	va[0x0080 / 4] |= 2u; /* FS_BROADCAST_EN */
+ 	va[0x0094 / 4] = 0u;  /* release RESET_ALL_DMICS */
+-	program_decimator(va, 0u, g_mic_adc, false);
++	/* Enable VA DMIC0/1 & DMIC2/3 clocks (/16 = 1.2 MHz, matching haotian android.dts qcom,va-dmic-clk-div-factor = 0x10) */
++	va[0x0084 / 4] = (5u << 1) | 1u;
++	va[0x0088 / 4] = (5u << 1) | 1u;
++	va[0x008c / 4] = (5u << 1) | 1u;
++	va[0x0090 / 4] = (5u << 1) | 1u;
++	for (unsigned i = 0; i < 3u; i++) {
++		uint32_t off = 0x00d0u + i * 4u;
++		va[off / 4] = (va[off / 4] & ~0xeeu) | 0xccu;
++	}
++	program_decimator(va, 0u, g_mic_adc, 0u, false);
+ 
+-	/* TX macro @ 0x6AE0000 MCLK, FS, SWR_CLK, DEC1 */
++	/* TX macro @ 0x6AE0000 MCLK, FS, SWR_CLK, DEC2 (TX_AIF1_CAP Mixer DEC2 per haotian mixer_paths_sun_mtp.xml) */
+ 	g_tx_regs = tx;
+ 	tx[0x0000 / 4] |= 1u;
+ 	tx[0x0004 / 4] = 0x83u;
+ 	tx[0x0004 / 4] = 0x81u;
+ 	tx[0x0008 / 4] |= 1u;
+ 	tx[0x0080 / 4] |= 2u;
+-	program_decimator(tx, 1u, g_mic_adc, true);
++	program_decimator(tx, 2u, g_mic_adc, g_mic_swr_mode, true);
+ 
+ 	g_mic_hw_ready = true;
+ 	snprintf(g_mic_status, sizeof(g_mic_status), "hw_ready wcd=%d dev=%u cid=%02x%02x%02x%02x adc=%u",
+@@ -828,11 +854,11 @@ mic_setup_graphs(void)
+ 		if (!mic_gpr_cmd(&p, "OPEN SG_MIC")) return false;
+ 		g_mic_graphs_opened |= 1u;
+ 
+-		/* RXTX LPAIF (1), TX_CDC_DMA_TX_3 (intf 4), slot bitmask 0x2 (DEC1), 48 kHz 16-bit mono */
++		/* RXTX LPAIF (1), TX_CDC_DMA_TX_3 (intf 4), slot bitmask 0x4 (DEC2 = TX_AIF1_CAP Mixer DEC2), 48 kHz 16-bit mono */
+ 		mp_begin(&p, APM_IID, OP_SET_CFG);
+ 		cmd = mp_cmd_begin(&p);
+ 		at = mp_param_begin(&p, IID_MIC_SOURCE, 0x08001063u);
+-		mp_u32(&p, 1u); mp_u32(&p, 4u); mp_u32(&p, 2u);
++		mp_u32(&p, 1u); mp_u32(&p, 4u); mp_u32(&p, 4u);
+ 		mp_param_end(&p, at);
+ 		at = mp_param_begin(&p, IID_MIC_SOURCE, 0x08001018u);
+ 		mp_u32(&p, 1u);
+@@ -1069,12 +1095,22 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 
+ 	/* Optional boot self-capture verification (mic_sm8750=2).
+-	 * If mic_adc= was not forced on boot-args, probe AMIC1..4 (300 ms each) and lock onto
+-	 * the physical WCD9395 channel with the highest non-zero peak on Xiaomi 15 Pro (haotian). */
++	 * Probes Xiaomi 15 Pro (haotian) real mixer_paths_sun_mtp.xml paths on TX DEC2:
++	 *   DMIC2 (handset-mic dmic3), DMIC0 (speaker-mic dmic1), DMIC1, DMIC3, SWR_MIC4 (AMIC1), SWR_MIC5 (AMIC2)
++	 * and locks onto the candidate with the highest live non-zero peak. */
+ 	if (g_mic_mode >= 2u) {
+ 		if (mic_hw_bringup() && mic_setup_graphs()) {
+-			uint32_t adc_peaks[4] = { 0, 0, 0, 0 };
+-			uint32_t best_adc = g_mic_adc, best_peak = 0;
++			static const struct { uint32_t sel, swr; const char *name; } cands[6] = {
++				{ 3u, 0u, "dmic2(handset)" },
++				{ 1u, 0u, "dmic0(speaker)" },
++				{ 2u, 0u, "dmic1" },
++				{ 4u, 0u, "dmic3" },
++				{ 5u, 1u, "swr_mic4(amic1)" },
++				{ 6u, 1u, "swr_mic5(amic2)" },
++			};
++			uint32_t peaks[6] = { 0 };
++			unsigned best = 0;
++			uint32_t best_peak = 0;
+ 
+ 			g_mic_running = true;
+ 			hakios_adsp_sm8750_set_mic_active(true);
+@@ -1082,15 +1118,17 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 			for (uint32_t s = 0; s < MIC_SLOTS; s++) {
+ 				(void)mic_post_read(s);
+ 			}
+-			uint32_t first_adc = g_mic_adc_explicit ? g_mic_adc : 1u;
+-			uint32_t last_adc = g_mic_adc_explicit ? g_mic_adc : 4u;
+-			for (uint32_t cand = first_adc; cand <= last_adc; cand++) {
+-				if (g_tx_regs != NULL && cand != g_mic_adc) {
+-					program_decimator(g_tx_regs, 1u, cand, true);
+-					g_mic_adc = cand;
++			unsigned n_cands = g_mic_adc_explicit ? 1u : 6u;
++			for (unsigned ci = 0; ci < n_cands; ci++) {
++				uint32_t sel = g_mic_adc_explicit ? g_mic_adc : cands[ci].sel;
++				uint32_t swr = g_mic_adc_explicit ? g_mic_swr_mode : cands[ci].swr;
++				if (g_tx_regs != NULL) {
++					program_decimator(g_tx_regs, 2u, sel, swr, true);
++					g_mic_adc = sel;
++					g_mic_swr_mode = swr;
+ 				}
+ 				g_mic_peak = 0;
+-				for (unsigned tick = 0; tick < 16u; tick++) {
++				for (unsigned tick = 0; tick < 12u; tick++) {
+ 					assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
+ 					thread_block(THREAD_CONTINUE_NULL);
+ 					uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
+@@ -1100,20 +1138,22 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 						}
+ 					}
+ 				}
+-				adc_peaks[cand - 1u] = g_mic_peak;
++				peaks[ci] = g_mic_peak;
+ 				if (g_mic_peak > best_peak) {
+ 					best_peak = g_mic_peak;
+-					best_adc = cand;
++					best = ci;
+ 				}
+ 			}
+-			if (g_tx_regs != NULL && best_adc != g_mic_adc) {
+-				program_decimator(g_tx_regs, 1u, best_adc, true);
++			if (!g_mic_adc_explicit && g_tx_regs != NULL) {
++				g_mic_adc = cands[best].sel;
++				g_mic_swr_mode = cands[best].swr;
++				program_decimator(g_tx_regs, 2u, g_mic_adc, g_mic_swr_mode, true);
+ 			}
+-			g_mic_adc = best_adc;
+ 			g_mic_peak = best_peak;
+-			say("boot self-capture: frames=%u done=%u bad=%u peak=%u adc_peaks=[%u,%u,%u,%u] picked=adc%u wcd=%d cid=%02x%02x%02x%02x\n",
++			say("boot self-capture: frames=%u done=%u bad=%u peak=%u peaks=[d2:%u d0:%u d1:%u d3:%u s4:%u s5:%u] picked=%s wcd=%d cid=%02x%02x%02x%02x\n",
+ 			    g_mic_captured_frames, g_mic_done_cnt, g_mic_done_bad, best_peak,
+-			    adc_peaks[0], adc_peaks[1], adc_peaks[2], adc_peaks[3], g_mic_adc,
++			    peaks[0], peaks[1], peaks[2], peaks[3], peaks[4], peaks[5],
++			    g_mic_adc_explicit ? "explicit" : cands[best].name,
+ 			    g_mic_wcd_ok ? 1 : 0, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3]);
+ 			mic_stop_graphs();
+ 		}
+@@ -1178,8 +1218,9 @@ hakios_mic_sm8750_init(void)
+ 	if (PE_parse_boot_argn("mic_adc", &g_mic_adc, sizeof(g_mic_adc))) {
+ 		g_mic_adc_explicit = true;
+ 	}
+-	if (g_mic_adc < 1u || g_mic_adc > 4u) {
+-		g_mic_adc = 1u;
++	(void)PE_parse_boot_argn("mic_swr", &g_mic_swr_mode, sizeof(g_mic_swr_mode));
++	if (g_mic_adc < 1u || g_mic_adc > 10u) {
++		g_mic_adc = 3u;
+ 		g_mic_adc_explicit = false;
+ 	}
+ 	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0 || (low & 0xfffULL) != 0 ||
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 023c909..68f5947 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -524,6 +524,15 @@ lookup_event(const uint8_t *data, size_t length)
+ 			}
+ 		}
+ 	}
++	/* Also capture unobstructed rear ALS ("ambient_light_rear" / "rgb", e.g. TCS3408 on haotian). */
++	if (type != NULL && ids != 0 && !ssc.aux_light.found &&
++	    ((type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0) ||
++	     (type_length == 3 && memcmp(type, "rgb", 3) == 0))) {
++		ssc.aux_light.low = low;
++		ssc.aux_light.high = high;
++		ssc.aux_light.found = true;
++		tell("ssc: rear/aux light sensor (\"%.*s\"): id %#llx %#llx\n", (int)type_length, (const char *)type, low, high);
++	}
+ }
+ 
+ /* A string attribute's text into TO (NAME and VENDOR are wanted for the log). */
+@@ -1130,6 +1139,10 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 					ask_lookup(kinds[s].type, true);
+ 				}
+ 			}
++			if (!ssc.aux_light.found) {
++				ask_lookup("ambient_light_rear", true);
++				ask_lookup("rgb", true);
++			}
+ 		}
+ 		found = 0;
+ 		for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {

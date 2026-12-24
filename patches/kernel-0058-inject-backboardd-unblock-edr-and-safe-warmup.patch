@@ -1,0 +1,93 @@
+diff --git a/userland/userland/src/inject.c b/userland/userland/src/inject.c
+index 856a80b0..8898c9bd 100644
+--- a/userland/userland/src/inject.c
++++ b/userland/userland/src/inject.c
+@@ -665,8 +665,8 @@ window_server_keeps_opengl_es(Method method)
+  * kernel's backlight driver keeps). The job keeps the service's name (root26-ios.sh), or the listener would have no
+  * port to check in.
+  */
+-static void
+-edr_server_start(void)
++static void *
++edr_server_thread(__unused void *arg)
+ {
+ 	void *edr = dlopen("/System/Library/PrivateFrameworks/libEDR.framework/libEDR", RTLD_NOW);
+ 	void (*start)(void) = edr != NULL ? (void (*)(void))dlsym(edr, "EDRServerStartService") : NULL;
+@@ -674,11 +674,27 @@ edr_server_start(void)
+ 
+ 	if (start == NULL || add_main == NULL) {
+ 		say("hakios: no libEDR server to start (%s)\n", edr == NULL ? dlerror() : "its functions are missing");
+-		return;
++		return NULL;
+ 	}
+ 	start();
+ 	add_main(1);            /* (CoreAnimation's client asks for display 1: "EDRCreateClientForDisplayWithTimeout: cid=0 did=1") */
+ 	say("hakios: libEDR's server started for display 1\n");
++	return NULL;
++}
++
++static void
++edr_server_start(const char *arguments)
++{
++	pthread_t thread;
++
++	if (arguments != NULL && strstr(arguments, "edr_server=0") != NULL) {
++		say("hakios: libEDR server skipped (edr_server=0)\n");
++		return;
++	}
++	/* Run off the dyld constructor so dlopen/bootstrap_check_in never deadlocks backboardd before main(). */
++	if (pthread_create(&thread, NULL, edr_server_thread, NULL) == 0) {
++		pthread_detach(thread);
++	}
+ }
+ 
+ static void
+@@ -695,9 +711,10 @@ window_server_fixes(void)
+ 	 * there, so one method is looked at first, and nothing of QuartzCore's is read or written
+ 	 * unless that method is where 16.5 has it.
+ 	 */
+-	if (detect == NULL || (uintptr_t)detect != CA_DETECT_DISPLAYS + slide) {
++	uintptr_t detect_addr = detect ? HAKIOS_STRIP_IMP(detect) : 0;
++	if (detect == NULL || detect_addr != CA_DETECT_DISPLAYS + slide) {
+ 		say("hakios: -[CAWindowServer _detectDisplays]: found %#lx, not 16.5's; the window server is left alone, "
+-		    "and CoreAnimation may take the Metal road\n", detect ? (uintptr_t)detect - slide : 0);
++		    "and CoreAnimation may take the Metal road\n", detect_addr ? detect_addr - slide : 0);
+ 		return;
+ 	}
+ 	window_server_keeps_opengl_es(method);
+@@ -3122,11 +3139,15 @@ warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
+ 	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
+ 	uintptr_t found;
+ 
+-	if ((uintptr_t)entry < cache || (uintptr_t)entry + sizeof(*entry) > cache + cache_length) {
+-		say("hakios: CoreAnimation's warm-up: the table is not in this cache; left alone\n");
++	uintptr_t raw_entry = 0;
++	vm_size_t raw_read = 0;
++	if ((uintptr_t)entry < cache || (uintptr_t)entry + sizeof(*entry) > cache + cache_length ||
++	    vm_read_overwrite(mach_task_self(), (vm_address_t)entry, sizeof(raw_entry),
++	    (vm_address_t)&raw_entry, &raw_read) != KERN_SUCCESS || raw_read != sizeof(raw_entry)) {
++		say("hakios: CoreAnimation's warm-up: the table is not mapped in this cache; left alone\n");
+ 		return;
+ 	}
+-	found = (uintptr_t)ptrauth_strip((void *)*entry, ptrauth_key_asia);
++	found = (uintptr_t)ptrauth_strip((void *)raw_entry, ptrauth_key_asia);
+ 	if (found != CA27_WARMUP_SHADERS + slide) {
+ 		say("hakios: CoreAnimation's warm-up: found %#lx, expected %#lx; left alone\n", found - slide, CA27_WARMUP_SHADERS);
+ 		return;
+@@ -3208,7 +3229,7 @@ hakios_init(void)
+ 		}
+ 		dyld_count_start(arguments);
+ 		wait_stack_start(arguments);
+-		edr_server_start();
++		edr_server_start(arguments);
+ 		warmup_off_the_main_thread((uintptr_t)cache, length);
+ 		/*
+ 		 * No layer detached to the display: the window server hands an app's full-screen Metal layer (Maps' map) to the
+@@ -3247,6 +3268,7 @@ hakios_init(void)
+ 		 * survive; not tried again since, and until it is, the five seconds stay.)
+ 		 */
+ 		input_start();
++		say("hakios: backboardd constructor finished, entering main()\n");
+ 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
+ 		container_manager_fixes();
+ 	}

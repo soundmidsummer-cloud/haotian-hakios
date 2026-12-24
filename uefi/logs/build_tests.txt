@@ -1,0 +1,22 @@
+== uname ==
+Linux DESKTOP-4Q0CC9N 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+== python ==
+Python 3.12.3
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Ubuntu LLD 18.1.3 (compatible with GNU linkers)
+== compileall ==
+compileall-ok
+== boards/kconfig ==
+5 boards, 4 SoCs: ok
+kconfig: 7 files, 60 symbols, 4 fragments: ok
+== OpenCore tests ==
+----------------------------------------------------------------------
+Ran 75 tests in 2.567s
+
+OK (skipped=7)
+== SM8750 host harness ==
+sm8750 host test: all checks passed
+== OpenDuet build ==
+OpenDuet bytes: 1703936 warnings: 0
+== sha256 ==
+5a354f89454a34d638f9318d680cf36742e8aa8f425e525308598173652e4ede  /mnt/e/uefi/logs/OpenDuet.fd

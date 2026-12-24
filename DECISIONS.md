@@ -9,6 +9,8 @@
 
 ## D-02 · 叫停 `OpenDuet` 裸机 DWC3 USB 设备栈研发（归档 H-50..H-64）
 
+> **2026-12-18 更新（见 D-26）**：用户要求修复 USB；`opencore-0008` 已在 OpenDuet 内实现 SPMI v7 + PMIH010x eUSB2 中继器 + M31 eUSB2 PHY + DWC3 设备模式（USB2 High-Speed）+ UEFI 设备协议。下方「停研」保留为历史背景，当前以 D-26 为准。
+
 - **背景**：H-50..H-64 曾尝试在 `OpenDuet` 中手写 DWC3 设备驱动以支持 `fastboot get_staged` 取日志；真机实证 DWC3 控制器存活（H-55），但 USB2 信号经 PMIC `pmih010x@7/eusb2-repeater@fd00`（SPMI 总线）中继，ABL 跳转前已关闭中继器（H-64）。
 - **决策**：立即停止在 `OpenDuet` 内重写 SPMI + PMIC eUSB2 repeater + M31 PHY + QMP Combo PHY + DWC3 全栈，原实验补丁归档至 `patches/archived-experiments/opencore-0004-opendu-usb-driver.patch`。
 - **替代路径**：短期采用 `OpenDuet` 全 ASCII 屏幕输出 + XNU `console_scale=2`（16×32 大字体）+ `OpenLaunchd` `startup.sh` 自动诊断脚本；中后期若需高频驻留 USB 通道，评估在本地（不入公开库）使用 `iola1999/hackios-mu-silicium` (`PakalaPkg`) 加载手机自身 `uefi.img` 的原厂 USB DXE。
@@ -67,4 +69,116 @@
 - **背景**：在 `OpenDuet` 纯裸机引导下（无驻留 `UFSDxe`），真机转储 ABL 遗留的末条 Command UPIU（`abl_upiu=62d00001 ... 0000001b 00000030`，H-131）证实高通 `UFSDxe`（`UEFIExitUfsSSURequired=1`）在 `ExitBootServices` 前对 `WLUN 0xD0` 下发了 `START STOP UNIT (PC=3 = UFS-PowerDown)`。依据 JEDEC JESD220F，器件处于 `UFS-PowerDown` 时无法响应任何软件 UPIU（`NOP OUT`、`SSU_ACTIVE`、`TUR` 全部超时）；同时 `apps-smmu@0x15000000` CB0 处于 `M=0, tcr=0` 低位直通态，ABL 自身 DMA 始终位于 `< 4 GiB`。
 - **决策**：
   1. 唤醒序列严格遵循主线 `ufs-qcom` / `pinctrl-sm8750` / JEDEC 规范：先经 RPMh 投票开启 UFS 与 QMP PHY 全部 8 路电源轨（`ldob17` 2504mV VCC、`ldod1` 1200mV VCCQ、`smpi7` 1256mV、`ldoi2` 1200mV、`ldoj1/ldof1/ldog3/ldoi3`），再对 SM8750 专用 `UFS_RESET`（Pin 215：`ctl=0x0f1e2004, io=0x0f1e3000`）施加 50 µs 低脉冲 + 3 ms 释放延时，随后切换 `HCE 0→1`（保留 QMP PHY 校准与 `SYS1CLK_1US=0x193` / `REG_UFS_DEBUG_SPARE_CFG=0x41`）、关闭 TX LCC 并执行 `DME_LINKSTARTUP (0x16)` + `NOP_OUT` + `fDeviceInit` 易失握手。
-  2. DMA 缓冲固定使用 OpenDuet 64 MiB 窗口尾部的 `< 4 GiB` 物理地址 `0xBC000000`（经 `ml_io_map_wcomb` 映射，全程 32-bit 对齐 `volatile` 访问），并继续执行硬白名单纯只读策略（仅允许 LUN 0 `TUR / REQUEST SENSE / INQUIRY / READ CAPACITY(10) / READ(10)`，严禁开启 `ufs_write` 或任何闪存介质写命令）。
+  2. DMA 缓冲固定使用 `< 4 GiB` 物理地址（经 `ml_io_map_wcomb` 映射，全程 32-bit 对齐 `volatile` 访问），并继续执行硬白名单纯只读策略（仅允许 LUN 0 `TUR / REQUEST SENSE / INQUIRY / READ CAPACITY(10) / READ(10)`，严禁开启 `ufs_write` 或任何闪存介质写命令）；其中 `ufs_probe=4` 活体块设备 DMA 已按 D-13 迁至 `0xBD000000`。
+
+
+## D-13 · Phase 8A/8B/8C：UFS 活体 DMA 迁至 `0xBD000000`、`sda35` `flash_root_mode=2` 与 `AnnibaleGPU`/`metal=2` 双栈兼容
+
+- **背景**：
+  1. `OpenDuet` 64 MiB 载荷窗口固定在 `0xB9000000..0xBD000000`。此前 `ufs_probe` 使用 `0xBC000000`（距起点 48 MiB），在装载 48–64 MiB 的 Darwin 26 RAM 引导卷（含 `libannibaleair.dylib` 与固件）时会与 `md0` 载荷重叠；同时 `ufs_serve` 缺少 `buf_map()` 回退无法服务 Cluster I/O 无 KVA 页，`ufs_probe` 裸机代码未以 `!FAKEKERNEL_H` 隔离导致 `workbench/ufs_driver_test` 无法编译。
+  2. 手机闪存 `sda35` 上的 iOS 26.6.2 (`23G90`) 系统卷入口为 `/sbin/launchd.ios`，且可能已存在 `/hakios` 目录，不能无条件失败于 `EEXIST` 或硬编码根路径绑定。
+  3. 本机旧血缘实证通过的 `AnnibaleMetal.bundle` + `libannibaleair.dylib`（H-84/H-85）要求 `AnnibaleGPU`（继承 `IOGPU`）服务、24 字节 `annibale_gem_new`（`handle + iova`）、`type==1` RunningBoard 控制客户端、`GPU_ID=830` / `GMEM_BASE=0x04000000` 及 `IOAcceleratorES` 的 `AnnibaleMetal` / `AnnibaleMetalDevice` 属性；同时必须保持主线 `HakiosGPU` 与 `metal=1`（`HakiosMetal`）零回归。
+- **决策**：
+  1. **`patches/kernel-0044`**：将 `ufs_probe>=4` 活体 DMA 迁至 `0xBD000000`（严格位于 `0xB9000000..0xBD000000` 载荷窗之后，仍在 134 MiB `< 4 GiB` 空闲 RAM 内）；`ufs_sm8750_read` 对 4 KiB 整块对齐读直写目标缓冲免 bounce `memcpy`；`ufs_serve` 补 `buf_map()` 回退；以 `!FAKEKERNEL_H` 隔离裸机探测恢复 `workbench/ufs_driver_test` 52 项全绿；`init/init.c` `sda35` `launchd.ios` 分支设 `flash_root_mode=2`（`run_command` 自动将 `/sbin/launchd.darwin` 映射为 `/sbin/launchd.ios`）、`/flash/hakios` 幂等创建、并用 `in_image()` 可选绑定 `LaunchDaemons/empty/xpc/hal/fw`。
+  2. **`patches/kernel-0045`**：`adreno8_gpu_parameter` 返回 `GPU_ID=830`、`GMEM_BASE=0x04000000`；`BoardGPU.cpp` 为 Adreno 830 (`0x44050001`) 同步注册 `AnnibaleGPU` (`IOGPU`) 别名并兼容 24B `annibale_gem_new` 与 `type==1` RunningBoard 控制客户端；`MiniIOMobileFramebuffer.cpp` 保留 `metal=1` (`HakiosMetal`) 并新增 `metal=2` (`AnnibaleMetal` / `AnnibaleMetalDevice`)。
+  3. **CI 与打包门禁**：`.github/workflows/kernel-macos.yml` 在 `darwin26-arm64e/` 同步编译签名 `libhakios-console.dylib`、`rwtouch`、`child`、`var_store` 与 `HakiosAudio.plist`；新增 `scripts/pack-darwin26-boot.sh` 固化 H-84/H-85 硬校验、LF `0100755` manifest、64 MiB 载荷红线检查与 `--metal` 模式切换。
+
+
+## D-14 · 上游 `hakios-xnu-kernel@f6255b62` 变基同步与全仓系统性代码审计修复（2026-12-13）
+
+- **背景**：上游 `oosexgang/hakios-xnu-kernel` (`common`) 推进至 `f6255b62`，合入了 `recount` 修复（`0bec4f51`，取代本仓 `kernel-0005`）、`ufs.c` `buf_map_range()` / `buf_unmap_range()`（修复多 UPL 并发下的 `pmap_assert_free`）、`MiniIOMobileFramebuffer` `ArcturusDevice` 以及 `inj26.sh`（`inject_shader_hud.m` + `cb_barrier.c`）。同时系统性代码审计在内核驱动、`init.c`、`mkxpc.c`、打包脚本与测试工具中发现了多处潜在故障（如 `pack-darwin26-boot.sh` 内置 `var.skel` 目录倒置导致 `/private/var/mobile/**` 截断、`init.c` `failed[64]` 悬垂栈指针、`mkxpc.c` 日志路径冲突与截断、`adreno_gen8.c` DCVS 在 RB1 忙时误排空、`ufs.c` 超时清槽写 `0u`、以及 `fetch-ci-and-pack.sh` 覆盖 CI `root.img` 丢失测试工具等）。
+- **决策**：
+  1. 升级 `upstream.lock` 与 `.github/workflows/kernel-macos.yml` 至 `f6255b62`；移除已合入上游的 `kernel-0005`，将其余 54 个内核补丁顺序变基并保留上游 `buf_map_range` / `ArcturusDevice` / `inj26.sh` 改进，在 `patches/kernel-0056-systematic-audit-bugfixes.patch` 中集中落地全部内核/驱动/`init.c` 审计修复。
+  2. 同步修复 `opencore-0004/0005/0007`（OpenDuet GOP 清屏与动态分辨率、WCN7861 固件分组、Phase 7C 安全默认 `first_bootargs`）、`tools/mkxpc.c`（并纳入 CI `HOST_TEST`）、`tools/gpu_render.c` / `gpu_check.c` / `pac_check.c` / `var-skel-from-ipsw.sh`、`scripts/pack-darwin26-boot.sh` / `fetch-ci-and-pack.sh` / `sync-upstream.sh` / `build-loader.sh` / `capture-device.sh` / `boot-now.sh` / `watch-boot.sh` / `watch-screen.py` 与板级/文档描述。
+
+
+
+---
+
+## 2026-12-16 新增决策
+
+### D-15 补丁编号唯一且连续，空位只允许"已并入上游"的历史项
+`patches/<group>-NNNN-*.patch` 的 NNNN 在同组内不得重复；新补丁递增分配；`kernel-0005`（`recount_track_cpu_kind` UAF，H-91）已并入上游 `hakios-xnu-kernel@0bec4f51/f6255b62`，其编号永不复用并在 `scripts/build_manifest.py` 的 `ALLOWED_GAPS` 中登记。原重号 `kernel-0071-boardgpu-…` 更名为 `kernel-0072-boardgpu-answer-the-ntnl-tunnel-probe-quietly.patch`（应用顺序不变）。
+
+### D-16 每次构建必须产出 `build-manifest.json`，并以符号/产物门禁作为上传前置
+CI 的 `kernel` 工作流在 QEMU 冒烟之后运行 `scripts/build_manifest.py` 写入 `out-artifacts/build-manifest.json`（commit/补丁 SHA256/工具链/run id/全部产物 SHA256）并执行 `scripts/verify-build-gates.sh --built out-artifacts`；门禁失败则不上传 artifact。`verify-build-gates.sh --static` 在 `check.yml` 与 `kernel` 补丁应用后必须通过。这一决策的直接原因是：历史已多次出现"修复未编入/被旧包覆盖"（任务书；视频 A-01 也显示录制包仍带 `d5c95ff` 前的 `libhakios-mad` 注入崩溃）。
+
+### D-17 证据编号职责分离：`H-*` 只记录真机实测，`A-*` 记录审计/视频/代码轮次
+`H-01..H-146` 原文不改；下一条真机测试从 **H-147** 开始。审计、视频取证、构建门禁结论使用 `A-00..A-09`，避免把静态/视频分析伪装成真机测试。
+
+### D-18 `upstream.lock` 不自动跟随上游前进
+`sync-upstream.sh --check` 报 `kernel@common -> e0a081ab`、`k90-port` 前移时只作提示（`pins` 定时任务失败属设计内信号）；须人工审阅 diff（BoardGPU/Arcturus/mescal 3 个提交）并单独提交更新后在最新 lock 上重跑 `apply-patches --check`、`--static` 与 macOS CI `--built`。
+
+### D-18 补充 · 上游 `e0a081ab` diff 人工审阅结论（2026-12-17，A-12.1.8）
+
+D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62` / `bootloader@4a434f86` 不变，不吸收本轮上游前进**。依据：
+
+1. **漂移实测**：`git ls-remote` 显示 `oosexgang/hakios-xnu-kernel` 的 `refs/heads/common` 已到 `e0a081abc507…`（pin `f6255b626910…`）、`iola1999/hackios-xnu-kernel` 的 `refs/heads/k90-port` 已到 `c8102945b3dd…`（pin `aca2995634d4…`）；`bootloader`（`4a434f86b9`，main）与 `sm8750-sibling`（`f1ae906fcc4`，main）仍相同。目标分支上直接运行 `bash scripts/sync-upstream.sh --check` 报 `kernel MOVED`、`sm8750-k90 MOVED`，退出码 1 —— 与 `check.yml` 的 `pins` 定时任务语义一致。
+2. **上游 3 个提交的范围**（`f6255b62..e0a081ab`，`609 insertions / 53 deletions`，仅 3 文件）：
+   - `ca471628` `components/apple-id/src/inject_mescal.m` —— Weather 的 `+[AMSMescal signatureFromData:type:bag:error:]` 同步签名形态改走 sapd；提交说明自述 **"Not run on the phone yet"**。与本项目触觉/桌面/GPU 主链路无关。
+   - `2d101f8c` `graphics/arcturus/runtime/ArcturusEngineCA.m` —— `CAMetalLayer` drawable 死锁恢复（`-nextDrawable` ≥400 ms 时切 `textureUsage` 强制队列 flush，避免 `0x8badf00d`/黑帧），以及客户端 gating 重构（`HM_POSTERS`、`metal_not=/arcturus_not=`、`metal_apps=0`、已安装 app bundle 判定）。作用于上游 Arcturus 图形运行时，**不是** gpu2-metal / nativemetal bundle。
+   - `e0a081ab` `drivers/iokit/BoardGPU.cpp` —— 内核 `HakiosGPU` 侧：`GPU_BUFFER_MAX` 由 256 MiB 放宽到 `4ull << 30`、`hang blame`（重复 GPU hang 的 pid 归责与终止）、预分配 spare buffers（1..32 MiB 后台线程，`gpu_spare=0` 可关）。
+3. **与 A-12 根因不是同一问题，不构成对既有结论的反驳**：A-12/A-12.1 定位的 `OutOfMemory(Heap)` 是**用户态 nativemetal/Metal heap**（客户端 `MTLHeapDescriptor.size=131072`、查询与分配同为 `69,632 B @4096`、`patches/gpu2/0003` 诊断）；`e0a081ab` 改的是**内核 `HakiosGPU::gemNew` 的 GEM buffer 上限**与 hang 归责。二者层次不同，吸收该提交**不会**修复 A-12 的 131,072 B 堆拒绝，也未改变 `docs/GPU_HEAP_BRINGUP.md` 的结论。
+4. **吸收代价的实测证据**：把当前 75 个内核补丁按序 `git apply --check` 到 `e0a081ab` 导出的树上，**仅 62 个可应用、13 个被拒**，首个为 `kernel-0041-adreno-gen8-hwsched-preempt.patch`（H-146 真机验收的 GMU HWSCHED/CB3 双环抢占）。被拒清单还包括 `kernel-0045`（AnnibaleMetal 兼容）、`kernel-0056`（系统性审计修复）、`kernel-0067`、`kernel-0068`、`kernel-0069`、`kernel-0071`、`kernel-0074`、`kernel-0076` 等。即吸收新 pin 需要对至少 13 个补丁变基，其中含多项已真机验收成果，且 `BoardGPU.cpp` 被 `e0a081ab` 改动 402 行。按"严格保护已能进入桌面的启动链/图形/触控/蓝牙成果不回归"，本轮**不执行**变基。
+5. **后续触发条件**：如需吸收，必须单独开轮次：先更新 `upstream.lock` 与两个 workflow 的 `KERNEL_SHA`，逐项审阅 13 个补丁的变基语义，重跑 `apply-patches --check`、`--static`、macOS `kernel` CI 与 `--built`，并在真机复测 H-146 相关 GPU 抢占后再合并。在此之前，`pins` 定时任务持续报红属**设计内告警**，不得据此判定目标分支回归。
+
+### D-19 定时 `check` 失败必须与目标分支回归区分（2026-12-17，A-12.1.8）
+`check.yml` 的 `pins` job 带 `if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`，且定时事件默认检出**默认分支 `main`**，不是 `haotian/phase1-shell-bringup`。因此 schedule run `49818071333`（`4a961ba`，`main`）的两个失败 job 均非本分支回归：
+- `upstream commits vs upstream.lock`：`sync-upstream.sh --check` 报 `kernel pinned d07af09f92 → e0a081abc5`、`sm8750-k90 pinned aca2995634 → c8102945b3`；`main` 分支 env 的 `KERNEL_SHA=d07af09f92`（ref main），与本分支 `[kernel] ref=common / sha=f6255b62` 是**不同 pin 集**。
+- `patches, device package, OpenDuet & scripts`：`apply-patches.sh --check` 在 `main` 的 `d07af09` 上于 `kernel-0067-sm8750-scmi-fastchannel-and-adreno8-1100mhz.patch` 失败（`drivers/board/adreno.c`、`adreno_gen8.c`、`drivers/iokit/BoardGPU.cpp`、`include/board/input.h` 均 `patch does not apply`），属 `main` 分支补丁栈与上游漂移的独立问题。
+判定目标分支健康度只看该分支 push/dispatch 触发的 `check`/`kernel`/`gpu2-metal` runs 与本地 `--static`/`--built`/`--pack`，不得把 `main` 的 schedule 失败记为目标分支回归。
+
+
+## 2026-12-18 新增决策（a12.8 / A-13）
+
+### D-20 着色器缓存以 var.skel `f` 行进 RAM `/private/var`，不启用 var_apfs/var_store
+- **背景**：K90 的缓存跨开机是因为 `/private/var` 持久（APFS 或 var_store）；haotian 的 `ufs_probe=4` 严格只读，`--var-apfs` 被脚本阻断、`var_store` 也写 flash 分区。`init.c` 每次开机把 `/private/var` 挂成新 RAM fs，再按 `etc/var.skel` 建目录、按 `f` 行从镜像复制文件。
+- **决策**：不改存储路径、不写闪存；把 AnnibaleMetal 缓存（`annibale-{pipeharvest,aircache,ir3cache,nircache}`）以只读镜像文件形式放在 `/etc/hakios-varcache/...`，在 `var.skel` 写 `d 777 0 0` 与 `f 666 0 0 <target> <image source>`，由 `init.c` 每次启动复制到 `/private/var/db/...`（`kernel-0081` 另在 `init.c` 补建 nircache/pipeharvest 两目录）。打包入口 `--shader-cache-dir`（默认 `work/haotian-shader-cache`），收集入口 `scripts/collect-annibale-cache.sh`；缓存文件总大小 ≤32 MiB、路径 <200 B、var.skel <32768 B。
+
+### D-21 开机宽限只抬 trip/clear，critical 与稳态策略不变
+- **决策**：`th_boot_grace=SEC`（默认 180）内使用 `th_boot_policy()`：trip+15 °C（850→1000）、clear=trip−3 °C（970），trip 不超过 critical−2 °C、不低于原值，critical 不变（1020）；窗口结束恢复 `th_trip/th_clear/th_critical`。不做"取消温控"，不提高 critical 上限（TH_THRESHOLD_MOST=1250 不动）。稳态行为不变，`th_boot_grace=0` 可关。
+
+### D-22 编译线程降为后台 QoS（draw 侧 steal 保留）
+- **决策**：`patches/annibale/0001` 把 K90 prewarm 回放线程从 `UTILITY` 降为 `BACKGROUND`；`0002` 把 K90 `ir3-compile-steal` 设置的 ir3 compile-queue 线程从 `USER_INITIATED` 降为 `BACKGROUND`。`ir3_get_shader()` 的 steal 机制不变：等 shader 的 draw 线程仍以自身 QoS 直接运行该 job，前台不因后台队列排队。补丁由 `build-annibale-metal.sh` 在 K90 序列后 `--fuzz=0` 套用并 grep 校验，`annibale-metal-macos.yml` 触发路径含 `patches/annibale/*.patch`。
+
+### D-23 5 分钟 diag 版用内核采样线程 + `--diag` 打包预设，不新增用户态工具
+- **决策**：`diag=1`（`diag_sec=300`、`diag_period_ms=5000`）在 `thermal.c` 起内核线程，打印 `diag:` 行（temp/step/gpu/swap/grace/scmi busy）+ 结束总结；`swap` 来自 `MiniIOMobileFramebuffer.cpp` 的 `gSwapsShownTotal`（keep=1 时也计数）。`pack-darwin26-boot.sh --diag` 追加 `diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1` 并默认 `fb_console_keep=1`（可用 `--fb-console-keep 0` 覆盖）；`--diag` 不用于判 UI（keep=1 不呈现用户态帧），只判 slow（swap 增长/CPU 忙）vs stuck（swap 冻结+stuck 日志）。
+
+### D-24 证据编号 A-13（a12.8），避免与 A-12.8 verifier 冲突
+- **决策**：任务称 a12.8；因 `EVIDENCE_LEDGER.md` 的 `A-12.8` 已是 A-12 独立复核行，本轮工程证据编为 **A-13.1–A-13.6**，文档标题同时保留 a12.8。仍遵守 H-* 只记真机：本轮无 H-147。
+
+
+## 2026-12-18 A-13.8 新增决策
+
+### D-25 haotian 出站复用 `/dev/hakios-out` + loader `oem sound`，不新增内核 sysctl，不改闪存只读策略
+- **背景**：K90 的缓存跨开机靠持久 `/private/var`（`darwin_var` APFS）+ 自带 USB 的 loader；haotian 的 `/private/var` 是 RAM fs，UFS 只读（D-13/D-20），OpenDuet 无 USB（H-48/H-62/H-64、D-02）。按 K90 仓库把 outbox 机制移植到 haotian 时，**不新增 `kern.annibale.outbox` 之类内核驱动**，直接复用上游已有 `/dev/hakios-out`（boot-arg `out_mb=N`，写 `loader_sound`，上限 256 MB，与 `rec_sound` 互斥）。
+- **决策**：
+  1. 新增 freestanding libmini 工具 `tools/cache_dump.c`（CI 编入 `darwin26-arm64e/cache_dump`，53,824 B），等待 `SECS` 后把 `/private/var/db/annibale-{pipeharvest,aircache,ir3cache,nircache}` 以 `HTCACHE1` 自描述流（`{u16 path_len; u32 data_len; path; data}` + 0/0 终止符，设备前缀 `RWOUT001`）写入 `/dev/hakios-out`。
+  2. `pack-darwin26-boot.sh` 增 `--cache-export SECS`（`/etc/rc` 首行 `/hakios/bin/cache_dump SECS &`，与 `--rc-cmd` 互斥；cmdline 追加 `out_mb=N`，1..256 MB）、`--emit-run-files DIR` + `--run-secs N`（`resident.img`=loader+`usb=1`；`run.payload`=kernel+ramdisk(+identity)+cmdline+`loader_return_after=N`）。`pack_args` 记录 `cache_export_secs`/`outbox_mb`/`run_secs`。
+  3. `scripts/export-haotian-cache.sh` 按 OpenCore `run_resident` 的顺序编排：`boot resident.img` → 等 `getvar board` → `stage run.payload` → `oem run` → 轮询 `getvar result` → `oem sound` → `get_staged cache.outbox` → `oem log`/`get_staged run.log` → `reboot`；`cache_archive.py` 严格解包（路径不得越界/重复/截断）→ `collect-annibale-cache.sh`。
+  4. **边界不变**：不启用 `ufs_write=1`/`var_store`/`var_apfs`，不改 `board.dts storage { }`，不写任何分区；缓存回填仍走 a12.8 的 `--shader-cache-dir` → `var.skel f` 行（RAM `/private/var`）。
+  5. **已知阻塞与后续**：取回步骤需要带 USB 的 UEFI/loader；当前 OpenDuet 无 USB，故本轮只验证编译/门禁/夹具/mock，**真机取回未打通、无 H-147**。路径 A：按 D-02 本地评估 K90 体系带 USB DXE 的 UEFI（Mu-Silicium/原厂 DXE）；路径 B：经用户明确授权且拿到分区表后开放 haotian 自有数据分区写（上游 `ufs_write` + `storage { }`）。两条路都不得擅自启用。
+  6. 这些缓存只对 `--metal 2`（AnnibaleMetal + libannibaleair）有效；`--metal 1`（HakiosMetal/gpu2）不产生也不读取 `annibale-*` 目录。
+
+## 2026-12-18 A-14 新增决策
+
+### D-26 OpenDuet 自带 USB2 设备栈（`opencore-0008`），替代 D-02 的停研决定
+- **背景**：A-13.8 的 haotian 缓存导出依赖 resident loader 的 USB fastboot 取回，而 `upstream/bootloader@4a434f86` 的 OpenDuet 没有任何 USB 代码（H-48/H-62/H-64；D-02 曾因「SPMI + PMIC eUSB2 中继器 + M31 PHY + QMP SS PHY + DWC3 全栈」风险停研）。用户明确要求「把 USB 修复了」，并要求按 K90 仓库移植。
+- **决策**：
+  1. 在 `Platform/OpenDuet/` 新增 `DuetUsbHw.c` + `DuetUsbGadget.c` 并修改 `OpenDuet.c`（`patches/opencore-0008-opendu-usb-device-stack.patch`）：SPMI v7（`0x0c400000/0x0c42d000/0x0c440000/0x0c500000`，EE 0，通道 `ppid=0x7fd`）→ PMIH010x eUSB2 中继器（`0xfd00`，`EN_CTL1=0x80`、主线/厂商调参、`RPTR_STATUS` bit7）→ M31 eUSB2 PHY（`hsphy@88e3000`，主线 `phy-qcom-m31-eusb2.c` 的 setup/override/reset 序列；`tcsrcc` USB2 clkref `0x0f206008` bit0、`gcc` `QUSB2PHY_PRIM_BCR` `0x00112000` bit0）→ DWC3（`0x0a600000` 软复位、device 模式、`DCFG` HS/地址 0/清 LPMCap、4 KiB 事件环、`DEVTEN=0x0f`、先停 200 ms 再 `RUN_STOP`）；gadget EP0 + bulk OUT 0x01 / IN 0x81，发布 `HAKIOS_USB_DEVICE_GUID` 协议（`start_ex/send/handle_event/...`）。
+  2. **只做 USB2 High-Speed 设备模式**：不启用 QMP/combo SS PHY，不做 SuperSpeed/BOS/LPM。
+  3. **DTB 驱动**：`read_tree` 从 ABL 提供的 DTB 解析 `snps,dwc3`、`*-m31-eusb2-phy`、`*-eusb2-repeater`（SPMI 总线 `#address-cells=2` 取首格为 slave，PMIC 节点 `#address-cells=1` 取首格为外设基址）与调参属性（`qcom,tune-usb2-preem/amplitude/disc-thres`、`qcom,tune-res-fsdif`、`qcom,squelch-detector-bp`、`qcom,param-override-seq`）；缺省回退 haotian 实测值 `preem=3/amplitude=0xa/squelch=-2000`；SPMI 基址按 haotian 固定值。
+  4. **安全边界**：仅写 USB 链路寄存器（SPMI 中继器外设、M31 PHY、DWC3）与上述 2 个 clk/reset 位；不写其它 PMIC 寄存器/GPIO/闪存/分区，不启用 `ufs_write`，不改 `var_store`；继续只支持 RAM `fastboot boot`。
+  5. **验证**：本机 clang `-Werror` 编译 OpenDuet + 本地链接；主机自测 `tools/duet_usb_selftest.c`（模拟 DWC3，包含真实 `DuetUsbGadget.c`）覆盖枚举/控制/批量/STALL/HALT/reset/disconnect，经 `scripts/test-duet-usb.sh` 在本机 wasm32+node 实跑 PASS；`--static` §4b、`apply-patches --check`（88 补丁）PASS；CI 结果记入 `EVIDENCE_LEDGER.md` A-14。**无设备，未上机、无 H-147**；失败阶段码 stage 1..7 与真机步骤见 `docs/USB_DEVICE_STACK.md`。
+- **后果**：D-02 的「路径 A（本地 Mu-Silicium/原厂 USB DXE）」与「路径 B（持久 var，需授权）」继续保留为备选；A-13.8 的 `export-haotian-cache.sh` 取回步骤在 OpenDuet 下不再缺 USB 栈，待真机验证。
+
+
+## 2026-12-18 A-15 / H-147 新增决策
+
+### D-27 真机 DTB 优先：`qcom,param-override-seq` 以真机长度为准，容量做编译期断言并加硬件层主机自测
+- **背景**：H-147 首次在本轮拿到真机（`c6968f99`，Android 侧 root adb），只读核对 `opencore-0008` 的全部硬件假设。全部一致，唯独真机 `eusb2-repeater@fd00` 的 `qcom,param-override-seq` 是 **96 B = 24 u32 = 12 对**（覆盖 `0x50..0x5b`），而 A-14 按「K90/主线常见长度」写了 `overrides[16]`，`read_tree`（`override_count+2<=16`）与 `usb_repeater_init`（`i<16`）双重截断到 7 对，漏写 `0x58..0x5b`。厂商 `repeater-qti-pmic-eusb2.c` 的 `eusb2_repeater_update_seq()` 不设上限（动态分配，仅要求偶数），故 16 不是任何上游约束。
+- **决策**：
+  1. `DuetUsbHw.c` 用 `#define USB_OVERRIDE_MAX 32` + `typedef char usb_override_capacity_check[(USB_OVERRIDE_MAX >= 24) ? 1 : -1]`，把「至少容纳真机 24 u32」变成 OpenDuet `-Werror` 编译期要求；`read_tree`/`usb_repeater_init` 上限统一用该宏，`read_tree` 另加 `depth >= 1` 保护。
+  2. 不引入动态分配、不改 DTB 解析的 `(value, register)` 语义、不改设备模式只用 `qcom,param-override-seq`（不用 host 序列）的既有决定；无调参属性时的 haotian 回退值保留但真机 DT 有 override 序列，不会触发。
+  3. 新增 `DUET_USB_HW_TEST` 守卫（仅排除 5 个 MMIO/时延/cache 维护函数），让 `tools/duet_usb_hw_selftest.c` 以稀疏 SPMI v7 模型 include **真实** `DuetUsbHw.c`，断言 12 对全部写入；`scripts/test-duet-usb-hw.sh` 进 `check.yml` 与 `--static` §4b。**不得**用「模拟等价解析逻辑」替代真代码测试。
+  4. H-147 只记真机只读取证（DTB/iomem/sysfs），**不**据此宣称 USB 枚举、HakiOS RAM 启动或缓存取回验收；`/dev/mem` 不存在，未直接读 SPMI 通道表/中继器寄存器当前值。真机证据下一次从 **H-148** 起，仍只做 RAM `fastboot boot`，零闪存写入。

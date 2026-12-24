@@ -1,15 +1,5 @@
-From ffc7c88c33691a3f8ae4258a267e5ddae624d1c5 Mon Sep 17 00:00:00 2001
-From: Vae <vae@localhost>
-Date: Sun, 6 Dec 2026 17:32:21 +0800
-Subject: [PATCH] haptics: add Phase 6 SPMI v7 PMIH010x probe & PM8550 GPIO1
- CS40L26A wake (cs35l43=3)
-
----
- drivers/board/cs35l43.c | 152 ++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 145 insertions(+), 7 deletions(-)
-
 diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
-index 54d9681..b283172 100644
+index 54d9681f..b2831727 100644
 --- a/drivers/board/cs35l43.c
 +++ b/drivers/board/cs35l43.c
 @@ -1,16 +1,19 @@
@@ -208,6 +198,3 @@ index 54d9681..b283172 100644
 +		cs35_step3_haptics();
 +	}
  }
--- 
-2.43.0
-

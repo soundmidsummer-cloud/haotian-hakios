@@ -1,0 +1,2601 @@
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index c252a0d..7124d93 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -38,6 +38,7 @@ extern void hakios_cs35l43_init(void);
+ extern void hakios_adsp_sm8750_init(void);
+ extern void hakios_audio_sm8750_init(void);
+ extern void hakios_wifi_sm8750_init(void);
++extern void hakios_modem_sm8750_init(void);
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -148,6 +149,7 @@ hakios_drivers_init(void)
+ 	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
+ 	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
+ 	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
++	hakios_modem_sm8750_init();    /* boot-arg modem_sm8750=1: SM8750 MPSS PAS/SMP2P/GLINK/QRTR (phase 1) */
+ 	if (CONFIG_VIRTIO_SOUND) {
+ 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
+ 	}
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+new file mode 100644
+index 0000000..7688327
+--- /dev/null
++++ b/drivers/board/modem_sm8750.c
+@@ -0,0 +1,2151 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) MPSS modem bring-up, phase 1: the modem out of reset, linked, and
++ * its QRTR service registry read.
++ *
++ * Everything below is this phone's own, from its live device tree (work/modem/fdt_key_nodes.txt,
++ * docs/EVIDENCE.md H-88):
++ *   SMEM       0x81d00000 (0x200000), host 1 MPSS; hardware lock (TCSR) 0x01f43000
++ *     SMP2P items: 428 ours ("master-kernel"), 435 the modem's ("slave-kernel"), 421 crash reason
++ *     GLINK items: 478 descriptor, 479 our queue, 480 the modem's queue
++ *   IPCC       0x00406000, client 2 (MPSS), signal 0 GLINK, signal 2 SMP2P
++ *   AOSS QMP   0x0c300000: the mailbox helper of adsp_sm8750.c (hakios_aoss_qmp_send)
++ *   RPMh       cx.lvl >= 384 (TURBO), mss.lvl >= 320 (NOM_L1), through the board's rpmh { }
++ *   TrustZone  PAS: modem_dtb 38 @ 0x9b000000 (0x80000), modem 4 @ 0x8ba00000 (0xf600000)
++ *              DSM1 0x84a00000 (0x4900000) and DSM2 0x89300000 (0xa80000): HYP_ASSIGN, VMID 15
++ *              (MSA), read/write, exclusive (sun's sun_mpss_resource: region_assign_shared = 0)
++ *   Firmware   read-only stream from UFS LUN 4 modemfirmware /image (hakios_ufs_modem_fw_stream):
++ *              modem_dtb.mdt + .b00..b02, modem.mdt + .b00..b40; nothing enters the XNUP payload
++ *   GLINK      channel "IPCRTR" (QRTR); AP is node 1, the modem announces its own node in HELLO
++ *
++ * Boot-arg: modem_sm8750=1 (default 0: off). modem_sm8750_step=N stops after step N (1..9);
++ * modem_sm8750_listen=S waits S seconds for QRTR hello/services (default 4); modem_sm8750_nodsm=1
++ * skips the two DSM HYP_ASSIGN calls (to tell whether TrustZone needs them).
++ * Nothing here writes storage, touches the SIM, opens a data session or calls QMI on its own.
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++
++#include "board.h"
++#include "cache.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++
++extern bool hakios_ufs_sm8750_ready(void);
++extern bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
++    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
++extern bool hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap);
++extern bool hakios_aoss_qmp_send(const char *msg);
++extern bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level);
++
++void hakios_modem_sm8750_init(void);
++void hakios_modem_sm8750_quiesce(void);
++
++#define say(...) hakios_say("modem8750: " __VA_ARGS__)
++
++/* ---- haotian / SM8750 map (FDT: see the header comment) ------------------------------------------ */
++
++#define SMEM_PHYS                 0x81d00000u
++#define SMEM_SIZE                 0x00200000u
++#define SMEM_US                   0u
++#define SMEM_MPSS                 1u
++#define SMEM_GLOBAL               0xfffeu
++#define SMEM_CANARY               0xa5a5u
++#define SMEM_LOCK_PHYS            0x01f43000u
++
++#define ITEM_SMP2P_OURS           428u
++#define ITEM_SMP2P_THEIRS         435u
++#define ITEM_CRASH_REASON         421u
++#define ITEM_GLINK_DESCRIPTOR     478u
++#define ITEM_GLINK_OUR_QUEUE      479u
++#define ITEM_GLINK_THEIR_QUEUE    480u
++
++#define IPCC_PHYS                 0x00406000u
++#define IPCC_SIZE                 0x00001000u
++#define IPCC_SEND                 0x0cu
++#define IPCC_CLIENT_MPSS          2u
++#define IPCC_SIGNAL_GLINK         0u
++#define IPCC_SIGNAL_SMP2P         2u
++
++#define DSM1_PHYS                 0x84a00000ULL
++#define DSM1_SIZE                 0x04900000ULL
++#define DSM2_PHYS                 0x89300000ULL
++#define DSM2_SIZE                 0x00a80000ULL
++#define VMID_HLOS                 3u
++#define VMID_MSS_MSA              15u
++#define VM_PERM_RW                6u
++
++#define MODEM_DTB_PHYS            0x9b000000ULL
++#define MODEM_DTB_SIZE            0x00080000ULL
++#define PAS_MODEM_DTB             38u
++#define MODEM_FW_PHYS             0x8ba00000ULL
++#define MODEM_FW_SIZE             0x0f600000ULL
++#define PAS_MODEM                 4u
++
++#define MPSS_RAIL_CX_LEVEL        384u     /* RPMh level "TURBO" of cx.lvl while the modem boots */
++#define MPSS_RAIL_MSS_LEVEL       320u     /* RPMh level "NOM_L1" of mss.lvl */
++
++/*
++ * TrustZone on SM8750 refuses PAS metadata (the .mdt header page and the HYP_ASSIGN argument page)
++ * above 4 GiB ("SM8750 TZ PAS rejects metadata headers >= 4 GiB", K90/annibale notes); the round
++ * of 09:29 was refused with x0 -3145797 for the 64 KiB kmem_alloc_contig header at 0x8c7804000.
++ * Reserve the low 4 GiB part of the phone's own reserved-memory cdsp_region@9d200000 (25 MiB,
++ * no-map; the CDSP is never started here) for the modems's metadata slots: dtb header, modem
++ * header, HYP_ASSIGN page.
++ */
++#define LOW4G_WIN_PA              0x9d200000ULL
++#define LOW4G_WIN_SIZE            0x00100000ULL
++#define LOW4G_HDR_DTB             0x00000u
++#define LOW4G_HDR_MODEM           0x10000u
++#define LOW4G_ASSIGN              0x20000u
++
++#define SMEM_POKE_LIMIT           0x200000u
++
++/* ---- logging helpers ----------------------------------------------------------------------------- */
++
++static char *
++printable(char *to, size_t to_size, const void *from, size_t size)
++{
++	const uint8_t *in = from;
++	size_t n;
++
++	if (to_size == 0) {
++		return to;
++	}
++	for (n = 0; n < size && n < to_size - 1 && in[n] != 0; n++) {
++		to[n] = in[n] >= 0x20 && in[n] <= 0x7e ? (char)in[n] : '?';
++	}
++	to[n] = 0;
++	return to;
++}
++
++/* ---- the shared memory: TOC, partition, items (as board/mpss.c for the SM7325) -------------------- */
++
++struct smem_table_entry {
++	uint32_t offset, size, flags;
++	uint16_t host0, host1;
++	uint32_t cacheline, reserved[7];
++};
++struct smem_table {
++	uint8_t magic[4];
++	uint32_t version, count, reserved[5];
++};
++struct smem_partition {
++	uint8_t magic[4];
++	uint16_t host0, host1;
++	uint32_t size, free_uncached, free_cached, reserved[3];
++};
++struct smem_entry {
++	uint16_t canary, item;
++	uint32_t size;
++	uint16_t padding_data, padding_header;
++	uint32_t reserved;
++};
++struct smem_item {
++	uint32_t item, offset, size;
++};
++
++static const volatile uint8_t *smem;
++static vm_offset_t ipcc_base;
++static vm_offset_t smem_lock_base;
++
++static bool
++smem_peek(uint64_t offset, void *to, uint32_t size)
++{
++	if (smem == NULL) {
++		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
++		if (smem == NULL) {
++			return false;
++		}
++	}
++	if (offset + size > SMEM_SIZE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < size; i++) {
++		((uint8_t *)to)[i] = smem[offset + i];
++	}
++	return true;
++}
++
++static void
++smem_poke(uint32_t offset, uint32_t value)
++{
++	if (smem == NULL || (uint64_t)offset + 4 > SMEM_POKE_LIMIT || (offset & 3)) {
++		say("refusing shared-memory write at %#x\n", offset);
++		return;
++	}
++	wr((vm_offset_t)smem + offset, value);
++}
++
++static uint32_t
++smem_word(uint32_t offset)
++{
++	if (smem == NULL) {
++		return 0;
++	}
++	return rd((vm_offset_t)smem + offset);
++}
++
++static uint32_t
++smem_partition_find(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size)
++{
++	struct smem_table table;
++	struct smem_table_entry entry;
++	struct smem_partition header;
++
++	if (!smem_peek(SMEM_SIZE - 0x1000, &table, sizeof(table)) || memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
++	    table.count > 64) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < table.count; i++) {
++		if (!smem_peek(SMEM_SIZE - 0x1000 + sizeof(table) + i * sizeof(entry), &entry, sizeof(entry)) || entry.offset == 0 ||
++		    entry.size == 0) {
++			continue;
++		}
++		if (!((entry.host0 == one && entry.host1 == other) || (entry.host0 == other && entry.host1 == one))) {
++			continue;
++		}
++		if ((uint64_t)entry.offset + entry.size > SMEM_SIZE - 0x1000 || !smem_peek(entry.offset, &header, sizeof(header)) ||
++		    memcmp(header.magic, "$PRT", 4) != 0 || header.size != entry.size) {
++			return 0;
++		}
++		if (cacheline != NULL) *cacheline = entry.cacheline;
++		if (size != NULL) *size = entry.size;
++		return entry.offset;
++	}
++	return 0;
++}
++
++static unsigned
++smem_items(uint32_t partition, uint32_t cacheline, struct smem_item *found, unsigned max)
++{
++	struct smem_partition header;
++	struct smem_entry entry;
++	uint32_t at, step_back;
++	unsigned count = 0;
++
++	if (partition == 0 || !smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.size ||
++	    header.free_cached > header.size || (uint64_t)partition + header.size > SMEM_SIZE) {
++		return 0;
++	}
++	for (at = sizeof(header); at + sizeof(entry) <= header.free_uncached;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > header.size ||
++		    entry.padding_data > entry.size ||
++		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
++			break;
++		}
++		if (count < max) {
++			found[count].item = entry.item;
++			found[count].offset = partition + at + sizeof(entry) + entry.padding_header;
++			found[count].size = entry.size - entry.padding_data;
++		}
++		count++;
++		at += sizeof(entry) + entry.padding_header + entry.size;
++	}
++	if (cacheline == 0 || (cacheline & (cacheline - 1))) {
++		return count;
++	}
++	step_back = ((uint32_t)sizeof(entry) + cacheline - 1) & ~(cacheline - 1);
++	for (at = header.size - step_back; at > header.free_cached && at < header.size;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > at ||
++		    entry.padding_data > entry.size || at - entry.size < header.free_cached) {
++			break;
++		}
++		if (count < max) {
++			found[count].item = entry.item;
++			found[count].offset = partition + at - entry.size;
++			found[count].size = entry.size - entry.padding_data;
++		}
++		count++;
++		if (entry.size + step_back > at) {
++			break;
++		}
++		at -= entry.size + step_back;
++	}
++	return count;
++}
++
++static uint32_t
++smem_item_in(uint16_t one, uint16_t other, uint32_t wanted, uint32_t *size)
++{
++	static struct smem_item found[256];
++	uint32_t cacheline = 0, partition_size = 0, partition = smem_partition_find(one, other, &cacheline, &partition_size);
++	unsigned count = smem_items(partition, cacheline, found, 256);
++
++	for (unsigned i = 0; i < count && i < 256; i++) {
++		if (found[i].item == wanted) {
++			if (size != NULL) *size = found[i].size;
++			return found[i].offset;
++		}
++	}
++	return 0;
++}
++
++static uint32_t
++smem_item(uint32_t wanted, uint32_t *size)
++{
++	uint32_t at = smem_item_in(SMEM_US, SMEM_MPSS, wanted, size);
++
++	return at != 0 ? at : smem_item_in(SMEM_GLOBAL, SMEM_GLOBAL, wanted, size);
++}
++
++/*
++ * An item of our partition with the modem, made at the partition's own mark under the hardware lock
++ * (as board/mpss.c's our_item_make(): the same layout Linux's qcom_smem_alloc_private() writes).
++ */
++static bool
++smem_item_make(uint32_t partition, uint32_t item, uint32_t bytes, uint32_t *made_at)
++{
++	struct smem_partition header;
++	struct smem_entry entry;
++	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
++	uint32_t owner = ~0u, at;
++	bool made = false;
++
++	if (smem_lock_base == 0) {
++		smem_lock_base = ml_io_map(SMEM_LOCK_PHYS, 0x1000);
++	}
++	if (smem_lock_base == 0) {
++		say("cannot map the shared memory's lock\n");
++		return false;
++	}
++	for (uint32_t ms = 0; ms <= 1000; ms++) {
++		wr(smem_lock_base, 1u);
++		owner = rd(smem_lock_base);
++		if (owner == 1u) {
++			break;
++		}
++		sleep_ms(1);
++	}
++	if (owner != 1u) {
++		say("the shared memory's lock is held by processor %u: item %u not made\n", owner, item);
++		return false;
++	}
++	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
++	    header.free_cached > header.size) {
++		say("the partition's marks make no sense: item %u not made\n", item);
++		goto out;
++	}
++	for (at = sizeof(header); at < header.free_uncached;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item ||
++		    entry.size > header.size) {
++			break;
++		}
++		at += sizeof(entry) + entry.padding_header + entry.size;
++	}
++	if (at != header.free_uncached || at + need_bytes > header.free_cached) {
++		say("no room for item %u: at +%#x, mark +%#x, cached end +%#x (need %u bytes)\n", item, at, header.free_uncached,
++		    header.free_cached, need_bytes);
++		goto out;
++	}
++	smem_poke(partition + at, SMEM_CANARY | item << 16);
++	smem_poke(partition + at + 4, item_size);
++	smem_poke(partition + at + 8, item_size - bytes);
++	smem_poke(partition + at + 12, 0);
++	for (uint32_t z = 0; z < item_size; z += 4) {
++		smem_poke(partition + at + (uint32_t)sizeof(entry) + z, 0);
++	}
++	hakios_barrier();
++	smem_poke(partition + __builtin_offsetof(struct smem_partition, free_uncached), at + need_bytes);
++	hakios_barrier();
++	*made_at = partition + at + (uint32_t)sizeof(entry);
++	made = true;
++out:
++	wr(smem_lock_base, 0);
++	return made;
++}
++
++static uint32_t
++smem_item_find_or_make(uint16_t one, uint16_t other, uint32_t item, uint32_t bytes, const char *what)
++{
++	uint32_t size = 0, at = smem_item_in(one, other, item, &size);
++
++	if (at != 0) {
++		if (size >= bytes) {
++			say("%s: item %u present at %#x (%u bytes)\n", what, item, at, size);
++			return at;
++		}
++		say("%s: item %u present but too small (%u < %u bytes)\n", what, item, size, bytes);
++		return 0;
++	}
++	uint32_t partition = smem_partition_find(one, other, NULL, NULL);
++	if (partition == 0) {
++		say("%s: no shared-memory partition for hosts %u and %u\n", what, one, other);
++		return 0;
++	}
++	if (!smem_item_make(partition, item, bytes, &at)) {
++		return 0;
++	}
++	say("%s: item %u made at %#x (%u bytes)\n", what, item, at, bytes);
++	return at;
++}
++
++static void
++smem_dump_items(void)
++{
++	static struct smem_item found[256];
++	struct smem_partition header;
++	uint32_t cacheline = 0, size = 0, partition = smem_partition_find(SMEM_US, SMEM_MPSS, &cacheline, &size);
++	unsigned count;
++
++	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
++		say("step 1: no partition for hosts %u and %u\n", SMEM_US, SMEM_MPSS);
++		return;
++	}
++	count = smem_items(partition, cacheline, found, 256);
++	say("step 1: partition at %#x size %#x (free uncached %#x, cached %#x), cacheline %u: %u items\n", SMEM_PHYS + partition,
++	    size, header.free_uncached, header.free_cached, cacheline, count);
++	for (unsigned i = 0; i < count && i < 256 && i < 28; i++) {
++		say("step 1:   item %u at %#x, %u bytes\n", found[i].item, found[i].offset, found[i].size);
++	}
++}
++
++/* ---- TrustZone SMC ------------------------------------------------------------------------------- */
++
++#define SCM_64                  (1ULL << 30)
++#define SCM_SIP                 (2ULL << 24)
++#define SCM_CALL(service, cmd)  (((uint64_t)(service) << 8) | (cmd))
++#define SCM_PAS_INIT_IMAGE      SCM_CALL(2, 1)
++#define SCM_PAS_MEM_SETUP       SCM_CALL(2, 2)
++#define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
++#define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
++#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
++#define SCM_PAS_INIT_ARG_NORMAL (2u | (2u << 6))
++#define SCM_PAS_INIT_ARG_ALT    (2u | (2u << 4))
++#define SCM_PAS_MEM_SETUP_ARGS  3
++#define SCM_PAS_AUTH_ARGS       1
++#define SCM_ASSIGN_ARGINFO      0x1117
++
++/*
++ * One SMC to the secure monitor, with the retry rules Linux's qcom_scm uses on this generation:
++ * 1 (interrupted) re-enters with x0 = 1; 2, 6, -6, -13 retry the whole call; -12 (busy) retries
++ * for up to ~3.6 s. Returns x0 (0 when the call was accepted), *answer = x1.
++ */
++static int32_t
++scm_call(const char *what, uint64_t function, uint64_t arguments, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
++    uint64_t *answer)
++{
++	uint64_t res1 = 0;
++	int32_t rc = -1;
++
++	function |= SCM_64 | SCM_SIP;
++	if (answer != NULL) {
++		*answer = ~0ULL;
++	}
++	say("TrustZone %s: smc %#llx args %#llx %#llx %#llx %#llx (arginfo %#llx)\n", what, (unsigned long long)function,
++	    (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3,
++	    (unsigned long long)arguments);
++#if defined(__arm64__) || defined(__aarch64__)
++	{
++		uint64_t cur0 = function, cur6 = 0;
++		unsigned busy = 0;
++
++		for (unsigned tries = 0; tries < 600; tries++) {
++			register uint64_t r0 __asm__("x0") = cur0;
++			register uint64_t r1 __asm__("x1") = arguments;
++			register uint64_t r2 __asm__("x2") = a0;
++			register uint64_t r3 __asm__("x3") = a1;
++			register uint64_t r4 __asm__("x4") = a2;
++			register uint64_t r5 __asm__("x5") = a3;
++			register uint64_t r6 __asm__("x6") = cur6;
++			register uint64_t r7 __asm__("x7") = 0;
++
++			__asm__ volatile("smc #0"
++			    : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
++			    :
++			    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			if (r0 == 1) {
++				cur0 = 1;
++				cur6 = r6;
++				sleep_ms(1);
++				continue;
++			}
++			if (r0 == 2 || r0 == 6 || (int64_t)r0 == -6 || (int64_t)r0 == -13) {
++				cur0 = function;
++				cur6 = 0;
++				sleep_ms(1);
++				continue;
++			}
++			if ((int64_t)r0 == -12 && busy < 120) {
++				busy++;
++				cur0 = function;
++				cur6 = 0;
++				sleep_ms(30);
++				continue;
++			}
++			rc = (int32_t)(int64_t)r0;
++			res1 = r1;
++			break;
++		}
++	}
++#else
++#endif
++	if (answer != NULL) {
++		*answer = res1;
++	}
++	say("TrustZone %s: returned %d, answer %#llx\n", what, rc, (unsigned long long)res1);
++	return rc;
++}
++
++/* The low-4GiB metadata window: mapped once, kept for the driver's life (TrustZone reads it). */
++static vm_offset_t low4g_va;
++
++static bool
++low4g_ensure(void)
++{
++	if (low4g_va == 0) {
++		low4g_va = ml_io_map_unmappable((vm_offset_t)LOW4G_WIN_PA, LOW4G_WIN_SIZE, VM_WIMG_DEFAULT);
++		if (low4g_va == 0) {
++			say("cannot map the low4G metadata window at %#llx\n", (unsigned long long)LOW4G_WIN_PA);
++			return false;
++		}
++	}
++	return true;
++}
++
++/* ---- HYP_ASSIGN: the modem's DSM memory (and, for later phases, shared buffers) ------------------- */
++
++struct tz_dest {
++	uint32_t vmid, perm;
++	uint64_t context;
++	uint32_t context_size, unused;
++};
++
++#define TZ_ASSIGN_PAGE_SIZE     0x1000u
++static vm_offset_t tz_assign_va;
++static uint64_t tz_assign_pa;
++
++static bool
++tz_assign_mem(uint64_t region_pa, uint64_t region_size, uint32_t peer_vmid, bool shared)
++{
++	struct tz_dest *dst;
++	uint64_t *more;
++	uint32_t *sources;
++	uint64_t answer = ~0ULL;
++	int32_t rc;
++
++	if (!low4g_ensure()) {
++		return false;
++	}
++	tz_assign_va = low4g_va + LOW4G_ASSIGN;
++	tz_assign_pa = LOW4G_WIN_PA + LOW4G_ASSIGN;
++	bzero((void *)tz_assign_va, TZ_ASSIGN_PAGE_SIZE);
++	/* +0: the memory; +64: who has it now; +128: who is to have it; +240: the arguments beyond the registers */
++	memcpy((void *)(tz_assign_va + 0), &region_pa, 8);
++	memcpy((void *)(tz_assign_va + 8), &region_size, 8);
++	sources = (uint32_t *)(tz_assign_va + 64);
++	sources[0] = VMID_HLOS;
++	dst = (struct tz_dest *)(tz_assign_va + 128);
++	if (shared) {
++		dst[0].vmid = VMID_HLOS;
++		dst[0].perm = VM_PERM_RW;
++		dst[1].vmid = peer_vmid;
++		dst[1].perm = VM_PERM_RW;
++	} else {
++		dst[0].vmid = peer_vmid;
++		dst[0].perm = VM_PERM_RW;
++	}
++	more = (uint64_t *)(tz_assign_va + 240);
++	more[0] = 4ULL;                                         /* size of the sources array */
++	more[1] = tz_assign_pa + 128;                           /* the destinations */
++	more[2] = (shared ? 2ULL : 1ULL) * sizeof(struct tz_dest);
++	more[3] = 0;
++	more[4] = 0;
++	more[5] = 0;
++	more[6] = 0;
++	hakios_cache_flush((uintptr_t)tz_assign_va, (uintptr_t)tz_assign_va + TZ_ASSIGN_PAGE_SIZE);
++	hakios_barrier();
++	rc = scm_call(shared ? "to share memory with the modem" : "to give memory to the modem", SCM_MP_ASSIGN,
++	    SCM_ASSIGN_ARGINFO, tz_assign_pa, 16, tz_assign_pa + 64, tz_assign_pa + 240, &answer);
++	if (rc != 0 || answer != 0) {
++		say("HYP_ASSIGN %#llx/%#llx vmid %u (%s) FAILED: rc %d answer %#llx\n", (unsigned long long)region_pa,
++		    (unsigned long long)region_size, peer_vmid, shared ? "shared" : "exclusive", rc, (unsigned long long)answer);
++		return false;
++	}
++	say("HYP_ASSIGN %#llx/%#llx to vmid %u (%s) ok\n", (unsigned long long)region_pa, (unsigned long long)region_size,
++	    peer_vmid, shared ? "shared" : "exclusive");
++	return true;
++}
++
++/* ---- firmware from UFS LUN 4, streamed into the carveout ------------------------------------------ */
++
++#define MDT_HASH(flags)         ((((flags) >> 24) & 7u) == 2u)
++#define MDT_RELOCATABLE(flags)  (((flags) & (1u << 27)) != 0)
++#define MDT_MAX_SEGMENTS        64u
++#define MDT_SLOT_SIZE           0x10000u
++
++struct mdt_seg {
++	uint32_t at;            /* offset from the image's base */
++	uint32_t file_size, memory_size, index;
++};
++
++struct fw_mdt {
++	uint8_t *hdr;           /* the contiguous slot the header was read into (TrustZone reads it too) */
++	uint32_t hdr_size, base;  /* where the image's segments begin (region_base, or lowest for a relocatable image) */
++	uint64_t hdr_pa;        /* its low4G physical address (TrustZone reads the header there) */
++	unsigned segments;
++	struct mdt_seg seg[MDT_MAX_SEGMENTS];
++	uint32_t span;
++};
++
++struct carveout_stream {
++	uint64_t base_pa;
++	uint64_t win_pa;
++	vm_offset_t win_va;
++};
++
++#define CARVEOUT_WIN_SIZE       0x200000ULL
++
++static void
++carveout_close(struct carveout_stream *st)
++{
++	if (st->win_va != 0) {
++		hakios_barrier();
++		ml_io_unmap(st->win_va, CARVEOUT_WIN_SIZE);
++		st->win_va = 0;
++	}
++}
++
++static bool
++carveout_ensure(struct carveout_stream *st, uint64_t pa)
++{
++	uint64_t aligned = pa & ~(CARVEOUT_WIN_SIZE - 1ULL);
++
++	if (st->win_va != 0 && st->win_pa == aligned) {
++		return true;
++	}
++	carveout_close(st);
++	st->win_va = ml_io_map_unmappable((vm_offset_t)aligned, CARVEOUT_WIN_SIZE, VM_WIMG_WCOMB);
++	if (st->win_va == 0) {
++		say("cannot map carveout window at %#llx\n", (unsigned long long)aligned);
++		return false;
++	}
++	st->win_pa = aligned;
++	return true;
++}
++
++static bool
++carveout_write_sink(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len)
++{
++	struct carveout_stream *st = (struct carveout_stream *)ctx;
++	uint32_t done = 0;
++
++	while (done < len) {
++		uint64_t pa = st->base_pa + offset + done;
++		if (!carveout_ensure(st, pa)) {
++			return false;
++		}
++		uint64_t in_win = pa - st->win_pa;
++		uint64_t room = CARVEOUT_WIN_SIZE - in_win;
++		uint32_t take = (uint64_t)(len - done) > room ? (uint32_t)room : (len - done);
++		volatile uint8_t *dst = (volatile uint8_t *)(st->win_va + in_win);
++		const uint8_t *src = data + done;
++		for (uint32_t i = 0; i < take; i++) {
++			dst[i] = src[i];
++		}
++		done += take;
++	}
++	return true;
++}
++
++static bool
++carveout_zero(uint64_t base_pa, uint64_t len)
++{
++	struct carveout_stream st = { base_pa, 0, 0 };
++	uint64_t done = 0;
++	bool ok = true;
++
++	while (done < len) {
++		uint64_t pa = base_pa + done;
++		if (!carveout_ensure(&st, pa)) {
++			ok = false;
++			break;
++		}
++		uint64_t in_win = pa - st.win_pa;
++		uint64_t room = CARVEOUT_WIN_SIZE - in_win;
++		uint64_t take = len - done > room ? room : len - done;
++		volatile uint8_t *dst = (volatile uint8_t *)(st.win_va + in_win);
++		for (uint64_t i = 0; i < take; i++) {
++			dst[i] = 0;
++		}
++		done += take;
++	}
++	carveout_close(&st);
++	return ok;
++}
++
++/*
++ * Read <stem>.mdt from the modem firmware volume into a 64 KiB low physical slot and work out where
++ * each loadable segment goes: an SM8750 modem image's segments are at absolute addresses inside the
++ * TrustZone region (or, for a relocatable one, relative to the lowest).
++ */
++static bool
++mdt_parse(struct fw_mdt *fw, const char *stem, uint64_t region_base, uint64_t region_size, unsigned slot)
++{
++	char name[32];
++	uint64_t total = 0, size = 0;
++	uint8_t *hdr;
++	uint32_t count, lowest = ~0u, highest = 0;
++	bool reloc = false;
++
++	bzero(fw, sizeof(*fw));
++	snprintf(name, sizeof(name), "%s.mdt", stem);
++	if (!hakios_ufs_modem_fw_read(name, &size, NULL, 0) || size < 116 || size > MDT_SLOT_SIZE) {
++		say("no %s in the modem firmware volume, or it is not a plausible size (%llu bytes)\n", name, (unsigned long long)size);
++		return false;
++	}
++	if (!low4g_ensure()) {
++		return false;
++	}
++	vm_offset_t va = low4g_va + slot * MDT_SLOT_SIZE;
++	uint64_t pa = LOW4G_WIN_PA + (uint64_t)slot * MDT_SLOT_SIZE;
++	hdr = (uint8_t *)va;
++	bzero(hdr, MDT_SLOT_SIZE);
++	if (!hakios_ufs_modem_fw_read(name, &size, hdr, MDT_SLOT_SIZE)) {
++		say("%s: read failed\n", name);
++		return false;
++	}
++	fw->hdr = hdr;
++	fw->hdr_pa = pa;
++	fw->hdr_size = (uint32_t)size;
++	count = (uint32_t)(hdr[44] | ((uint32_t)hdr[45] << 8));
++	if (memcmp(hdr, "\177ELF\1", 5) != 0 || count < 2 || count > MDT_MAX_SEGMENTS || 52u + 32u * count > size) {
++		say("%s: not an ELF32 MDT header (segments %u, %llu bytes)\n", name, count, (unsigned long long)size);
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t type, paddr, filesz, memsz, flags;
++
++		memcpy(&type, hdr + 52 + 32 * i + 0, 4);
++		memcpy(&paddr, hdr + 52 + 32 * i + 12, 4);
++		memcpy(&filesz, hdr + 52 + 32 * i + 16, 4);
++		memcpy(&memsz, hdr + 52 + 32 * i + 20, 4);
++		memcpy(&flags, hdr + 52 + 32 * i + 24, 4);
++		if (type != 1u || MDT_HASH(flags) || memsz == 0) {
++			continue;
++		}
++		if (MDT_RELOCATABLE(flags)) {
++			reloc = true;
++		}
++		if (paddr < lowest) lowest = paddr;
++	}
++	if (lowest == ~0u) {
++		say("%s: no loadable segments\n", name);
++		return false;
++	}
++	uint32_t base = reloc ? lowest : (uint32_t)region_base;
++	fw->base = base;
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t type, paddr, filesz, memsz, flags, rel;
++
++		memcpy(&type, hdr + 52 + 32 * i + 0, 4);
++		memcpy(&paddr, hdr + 52 + 32 * i + 12, 4);
++		memcpy(&filesz, hdr + 52 + 32 * i + 16, 4);
++		memcpy(&memsz, hdr + 52 + 32 * i + 20, 4);
++		memcpy(&flags, hdr + 52 + 32 * i + 24, 4);
++		if (type != 1u || MDT_HASH(flags) || memsz == 0) {
++			continue;
++		}
++		if (paddr < base || filesz > memsz || (uint64_t)(paddr - base) + memsz > region_size) {
++			say("%s: segment %u (%#x + %#x) does not fit %#llx/%#llx\n", name, i, paddr, memsz,
++			    (unsigned long long)region_base, (unsigned long long)region_size);
++			return false;
++		}
++		rel = paddr - base;
++		fw->seg[fw->segments].at = rel;
++		fw->seg[fw->segments].file_size = filesz;
++		fw->seg[fw->segments].memory_size = memsz;
++		fw->seg[fw->segments].index = i;
++		fw->segments++;
++		if (rel + memsz > highest) highest = rel + memsz;
++	}
++	fw->span = (highest + 0xfffu) & ~0xfffu;
++	if ((uint64_t)base < region_base || (uint64_t)base + fw->span > region_base + region_size) {
++		say("%s: segments span %#x from %#x, outside %#llx/%#llx\n", name, fw->span, base,
++		    (unsigned long long)region_base, (unsigned long long)region_size);
++		return false;
++	}
++	total = 0;
++	for (unsigned s = 0; s < fw->segments; s++) {
++		total += fw->seg[s].file_size;
++	}
++	say("%s: %u bytes, %u segments (%llu bytes of files), span %#x, base %s%#x\n", name, fw->hdr_size, fw->segments,
++	    (unsigned long long)total, fw->span, reloc ? "relocatable, " : "fixed, ", base);
++	return fw->segments > 0 && fw->span != 0;
++}
++
++static bool
++pas_init_header(uint32_t pas_id, struct fw_mdt *fw)
++{
++	uint64_t answer = ~0ULL;
++	int32_t rc;
++
++	hakios_cache_flush((uintptr_t)fw->hdr, (uintptr_t)fw->hdr + MDT_SLOT_SIZE);
++	hakios_barrier();
++	rc = scm_call("PAS_INIT_IMAGE", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_NORMAL, pas_id, fw->hdr_pa, 0, 0, &answer);
++	if (rc != 0 || answer != 0) {
++		rc = scm_call("PAS_INIT_IMAGE (alt)", SCM_PAS_INIT_IMAGE, SCM_PAS_INIT_ARG_ALT, pas_id, fw->hdr_pa, 0, 0,
++		    &answer);
++	}
++	if (rc != 0 || answer != 0) {
++		say("PAS_INIT_IMAGE(pas %u) refused: rc %d answer %#llx\n", pas_id, rc, (unsigned long long)answer);
++		return false;
++	}
++	return true;
++}
++
++static bool
++pas_mem_setup(uint32_t pas_id, uint64_t region_base, uint64_t region_size)
++{
++	uint64_t answer = ~0ULL;
++	int32_t rc = scm_call("PAS_MEM_SETUP", SCM_PAS_MEM_SETUP, SCM_PAS_MEM_SETUP_ARGS, pas_id, region_base, region_size, 0,
++	    &answer);
++
++	if (rc != 0 || answer != 0) {
++		say("PAS_MEM_SETUP(pas %u, %#llx/%#llx) refused: rc %d answer %#llx\n", pas_id, (unsigned long long)region_base,
++		    (unsigned long long)region_size, rc, (unsigned long long)answer);
++		return false;
++	}
++	return true;
++}
++
++/* Stream the image's segments straight into the TrustZone region; zero the tail of each memory image. */
++static bool
++pas_write_segments(struct fw_mdt *fw, const char *stem)
++{
++	for (unsigned s = 0; s < fw->segments; s++) {
++		struct mdt_seg *seg = &fw->seg[s];
++		uint64_t seg_pa = (uint64_t)fw->base + seg->at;
++
++		if (seg->file_size != 0) {
++			char bname[32];
++			uint64_t got = 0;
++			struct carveout_stream st = { seg_pa, 0, 0 };
++			bool ok;
++
++			snprintf(bname, sizeof(bname), "%s.b%02u", stem, seg->index);
++			ok = hakios_ufs_modem_fw_stream(bname, &got, seg->file_size, carveout_write_sink, &st);
++			carveout_close(&st);
++			if (!ok || got != seg->file_size) {
++				say("%s: stream failed (ok=%d got=%llu want=%u)\n", bname, ok ? 1 : 0, (unsigned long long)got,
++				    seg->file_size);
++				return false;
++			}
++		}
++		if (seg->memory_size > seg->file_size) {
++			if (!carveout_zero(seg_pa + seg->file_size, seg->memory_size - seg->file_size)) {
++				say("%s: zeroing the tail of segment %u failed\n", stem, seg->index);
++				return false;
++			}
++		}
++	}
++	hakios_barrier();
++	return true;
++}
++
++/*
++ * TrustZone takes the header and where the image goes, the segments are streamed into place, and
++ * TrustZone is asked to authenticate and reset it. Separate header slots for modem_dtb and modem:
++ * the hypervisor may read the metadata until the authentication.
++ */
++static bool
++pas_boot(const char *stem, uint32_t pas_id, uint64_t region_base, uint64_t region_size, unsigned slot)
++{
++	struct fw_mdt fw;
++	int32_t rc;
++	uint64_t answer = ~0ULL;
++
++	if (!mdt_parse(&fw, stem, region_base, region_size, slot)) {
++		return false;
++	}
++	if (!pas_init_header(pas_id, &fw)) {
++		return false;
++	}
++	if (!pas_mem_setup(pas_id, region_base, region_size)) {
++		return false;
++	}
++	if (!pas_write_segments(&fw, stem)) {
++		return false;
++	}
++	rc = scm_call("PAS_AUTH_AND_RESET", SCM_PAS_AUTH_AND_RESET, SCM_PAS_AUTH_ARGS, pas_id, 0, 0, 0, &answer);
++	if (rc != 0 || answer != 0) {
++		say("PAS_AUTH_AND_RESET(%s, pas %u) FAILED: rc %d answer %#llx\n", stem, pas_id, rc, (unsigned long long)answer);
++		return false;
++	}
++	say("PAS_AUTH_AND_RESET(%s, pas %u) ok: %s is authenticated and out of reset\n", stem, pas_id, stem);
++	return true;
++}
++
++static bool
++pas_shutdown(uint32_t pas_id, const char *stem)
++{
++	uint64_t answer = ~0ULL;
++	int32_t rc = scm_call("PAS_SHUTDOWN", SCM_PAS_SHUTDOWN, SCM_PAS_AUTH_ARGS, pas_id, 0, 0, 0, &answer);
++
++	if (rc != 0 || answer != 0) {
++		say("PAS_SHUTDOWN(%s, pas %u) failed: rc %d answer %#llx\n", stem, pas_id, rc, (unsigned long long)answer);
++		return false;
++	}
++	return true;
++}
++
++/* ---- SMP2P --------------------------------------------------------------------------------------- */
++
++#define SMP2P_MAGIC             0x504d5324u
++#define SMP2P_VERSION           1u
++#define SMP2P_RESTART_ACKS      1u      /* feature bit: restart acknowledgement */
++#define SMP2P_RESTART_DONE      (1u << 0)
++#define SMP2P_RESTART_ACK       (1u << 1)
++#define SMP2P_FATAL             (1u << 0)
++#define SMP2P_READY             (1u << 1)
++#define SMP2P_HANDOVER          (1u << 2)
++#define SMP2P_STOP_ACK          (1u << 3)
++#define SMP2P_OUR_NAME          "master-kernel"
++#define SMP2P_THEIR_NAME        "slave-kernel"
++
++struct smp2p {
++	uint32_t magic;
++	uint32_t version;
++	uint16_t local, remote, total, valid;
++	uint32_t flags;
++	struct {
++		char name[16];
++		uint32_t value;
++	} entry[16];
++};
++
++static uint32_t our_smp2p_item;
++static uint32_t smp2p_ssr_ack;          /* mirrors our RESTART_ACK bit when the modem's RESTART_DONE flips */
++
++static void
++ipcc_ring(uint32_t client, uint32_t signal)
++{
++	if (ipcc_base == 0) {
++		ipcc_base = ml_io_map(IPCC_PHYS, IPCC_SIZE);
++	}
++	if (ipcc_base != 0) {
++		wr(ipcc_base + IPCC_SEND, (client << 16) | (signal & 0xffffu));
++	}
++}
++
++static bool
++smp2p_prepare(void)
++{
++	struct smp2p ours;
++	uint32_t size = 0, at;
++
++	at = smem_item_find_or_make(SMEM_US, SMEM_MPSS, ITEM_SMP2P_OURS, sizeof(ours), "smp2p");
++	if (at == 0) {
++		return false;
++	}
++	our_smp2p_item = at;
++	if (!smem_peek(at, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC) {
++		bzero(&ours, sizeof(ours));
++		ours.magic = SMP2P_MAGIC;
++		ours.version = SMP2P_VERSION | (SMP2P_RESTART_ACKS << 8);
++		ours.local = SMEM_US;
++		ours.remote = SMEM_MPSS;
++		ours.total = 16;
++		ours.valid = 1;
++		ours.flags = 0;
++		strlcpy(ours.entry[0].name, SMP2P_OUR_NAME, sizeof(ours.entry[0].name));
++		ours.entry[0].value = 0;
++		for (uint32_t off = 0; off < sizeof(ours); off += 4) {
++			uint32_t word = 0;
++			memcpy(&word, (const uint8_t *)&ours + off, 4);
++			smem_poke(at + off, word);
++		}
++		hakios_barrier();
++		smp2p_ssr_ack = 0;
++		ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
++		say("SMP2P item %u written (\"%s\", hosts %u->%u); doorbell rung\n", ITEM_SMP2P_OURS, SMP2P_OUR_NAME, SMEM_US,
++		    SMEM_MPSS);
++	} else {
++		say("SMP2P item %u already carried a valid item at %#x (version %#x, %u entries)\n", ITEM_SMP2P_OURS, at,
++		    ours.version, ours.valid);
++	}
++	(void)size;
++	return true;
++}
++
++static int
++smp2p_entry(const struct smp2p *item, const char *name)
++{
++	for (unsigned i = 0; i < item->valid && i < 16; i++) {
++		if (strncmp(item->entry[i].name, name, sizeof(item->entry[i].name)) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++/* Read the modem's item 435; handle the restart handshake; returns true when the entry was found. */
++static bool
++smp2p_read_slave(uint32_t *value, uint32_t *flags)
++{
++	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz);
++	struct smp2p item;
++	int entry;
++
++	if (at == 0 || sz < sizeof(item) || !smem_peek(at, &item, sizeof(item)) || item.magic != SMP2P_MAGIC) {
++		return false;
++	}
++	if (((item.version >> 8) & SMP2P_RESTART_ACKS) != 0 &&
++	    (((item.flags & SMP2P_RESTART_DONE) != 0) != (smp2p_ssr_ack != 0))) {
++		uint32_t ours_sz = 0, ours_at = smem_item(ITEM_SMP2P_OURS, &ours_sz);
++		if (ours_at != 0 && ours_sz >= sizeof(item)) {
++			uint32_t foff = (uint32_t)__builtin_offsetof(struct smp2p, flags);
++			uint32_t cur = smem_word(ours_at + foff);
++			smp2p_ssr_ack = smp2p_ssr_ack ? 0 : 1;
++			cur = (cur & ~SMP2P_RESTART_ACK) | (smp2p_ssr_ack ? SMP2P_RESTART_ACK : 0);
++			smem_poke(ours_at + foff, cur);
++			hakios_barrier();
++			ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
++		}
++	}
++	entry = smp2p_entry(&item, SMP2P_THEIR_NAME);
++	if (entry < 0) {
++		return false;
++	}
++	if (value != NULL) *value = item.entry[entry].value;
++	if (flags != NULL) *flags = item.flags;
++	return true;
++}
++
++static void
++smp2p_set_stop(void)
++{
++	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_OURS, &sz);
++	if (at == 0 || sz < sizeof(struct smp2p)) {
++		return;
++	}
++	/* stop is bit 0 of our first entry's value ("master-kernel"; dt: qcom,smem-states stop): offset 20 + 16 = 36 */
++	uint32_t v = smem_word(at + 36u);
++	smem_poke(at + 36u, v | 1u);
++	hakios_barrier();
++	ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P);
++}
++
++static void
++show_crash_reason(void)
++{
++	uint32_t sz = 0, at = smem_item(ITEM_CRASH_REASON, &sz);
++	char raw[257], clean[257];
++
++	if (at == 0 || sz == 0) {
++		at = smem_item_in(SMEM_GLOBAL, SMEM_GLOBAL, ITEM_CRASH_REASON, &sz);
++	}
++	if (at == 0 || sz == 0) {
++		say("no modem crash reason (item %u) in the shared memory\n", ITEM_CRASH_REASON);
++		return;
++	}
++	bzero(raw, sizeof(raw));
++	smem_peek(at, raw, sz < sizeof(raw) - 1 ? sz : (uint32_t)(sizeof(raw) - 1));
++	printable(clean, sizeof(clean), raw, sizeof(raw) - 1);
++	if (clean[0] != 0) {
++		say("MODEM'S LAST WORDS (item %u): \"%s\"\n", ITEM_CRASH_REASON, clean);
++	} else {
++		say("modem crash reason item %u is empty (%u bytes)\n", ITEM_CRASH_REASON, sz);
++	}
++}
++
++static bool
++wait_smp2p_ready(uint32_t timeout_ms, uint32_t *state_out)
++{
++	uint64_t began = now_us();
++	uint32_t last = 0, last_flags = 0;
++	bool saw = false, ready = false;
++	uint64_t limit = began + (uint64_t)timeout_ms * 1000ULL;
++
++	while (now_us() < limit) {
++		uint32_t v = 0, f = 0;
++
++		if (smp2p_read_slave(&v, &f)) {
++			if (!saw || v != last || f != last_flags) {
++				say("SMP2P slave-kernel: value %#x flags %#x (+%llu ms)\n", v, f,
++				    (unsigned long long)((now_us() - began) / 1000));
++				saw = true;
++				last = v;
++				last_flags = f;
++			}
++			if ((v & SMP2P_FATAL) != 0 && (v & SMP2P_READY) == 0) {
++				say("SMP2P: the modem says FATAL (%#x)\n", v);
++				show_crash_reason();
++				break;
++			}
++			if ((v & SMP2P_READY) != 0) {
++				say("SMP2P: THE MODEM SAYS IT IS UP (slave-kernel value %#x) after %llu ms\n", v,
++				    (unsigned long long)((now_us() - began) / 1000));
++				ready = true;
++				break;
++			}
++		}
++		sleep_ms(2);
++	}
++	if (!ready) {
++		say("SMP2P: no READY within %u ms (state %#x flags %#x)\n", timeout_ms, last, last_flags);
++		if (!saw) {
++			show_crash_reason();
++		}
++	}
++	if (state_out != NULL) {
++		*state_out = last;
++	}
++	return ready;
++}
++
++/* ---- GLINK over the shared memory (channel "IPCRTR" only) ----------------------------------------- */
++
++#define GLINK_QUEUE_SIZE        0x4000u
++#define GLINK_DESC_SIZE         32u
++#define GLINK_RESERVE           16u
++#define GLINK_VERSION_1         1u
++#define GLINK_INTENT_REUSE      1u
++
++#define GLINK_OUR_TAIL          0
++#define GLINK_OUR_HEAD          4
++#define GLINK_THEIR_TAIL        8
++#define GLINK_THEIR_HEAD        12
++
++enum {
++	GLINK_VERSION = 0, GLINK_VERSION_ACK = 1, GLINK_OPEN = 2, GLINK_CLOSE = 3, GLINK_OPEN_ACK = 4,
++	GLINK_INTENT = 5, GLINK_DONE = 6, GLINK_INTENT_REQUEST = 7, GLINK_INTENT_REQUEST_ACK = 8,
++	GLINK_DATA = 9, GLINK_CLOSE_ACK = 11, GLINK_DATA_MORE = 12, GLINK_READ_NOTIFY = 13,
++	GLINK_DONE_REUSE = 14, GLINK_SIGNALS = 15,
++};
++
++#define GLINK_OURS_CID          1u
++#define GLINK_MAX_THEIR         64u
++#define GLINK_MAX_OUR           16u
++#define GLINK_CHANNEL_NAME      "IPCRTR"
++#define GLINK_CHANNEL_LEN       6u      /* "IPCRTR" without the zero, as the modem's channel opens name it */
++
++static struct {
++	uint32_t descriptor;            /* SMEM offset of the descriptor item (478) */
++	uint32_t ours, ours_size;       /* queue item 479 and its size */
++	uint32_t theirs, theirs_size;   /* queue item 480 and its size */
++	bool prepared;                  /* descriptor and our queue exist */
++	bool up, agreed, asked, acknowledged, open;
++	uint32_t features, openings;
++	uint32_t theirs_cid;
++	uint32_t said, heard;
++	struct {
++		uint32_t id, size;
++		bool there, in_use;
++	} their_intents[GLINK_MAX_THEIR];
++	struct {
++		uint32_t id, size, fill;
++		uint8_t *data;
++		bool dropping;
++	} our_intents[GLINK_MAX_OUR];
++	uint32_t our_intent_count;
++	char others[4][33];
++	struct {
++		uint8_t data[64];
++		uint32_t len;
++	} pending[16];
++	uint32_t pending_count, pending_lost;
++} gl;
++
++static bool
++glink_prepare(void)
++{
++	uint32_t dsz = 0, qsz = 0, at;
++
++	at = smem_item_find_or_make(SMEM_US, SMEM_MPSS, ITEM_GLINK_DESCRIPTOR, GLINK_DESC_SIZE, "glink desc");
++	if (at == 0) {
++		return false;
++	}
++	gl.descriptor = at;
++	at = smem_item(ITEM_GLINK_OUR_QUEUE, &qsz);
++	if (at != 0 && qsz >= 1024 && (qsz & 7) == 0) {
++		gl.ours = at;
++		gl.ours_size = qsz;
++		say("glink our queue: existing item %u at %#x (%u bytes)\n", ITEM_GLINK_OUR_QUEUE, at, qsz);
++	} else {
++		at = smem_item_find_or_make(SMEM_US, SMEM_MPSS, ITEM_GLINK_OUR_QUEUE, GLINK_QUEUE_SIZE, "glink our queue");
++		if (at == 0) {
++			return false;
++		}
++		gl.ours = at;
++		gl.ours_size = GLINK_QUEUE_SIZE;
++	}
++	(void)dsz;
++	/* A fresh descriptor: our head and tail marks zero; the modem sets its own marks when it boots. */
++	for (uint32_t off = 0; off < GLINK_DESC_SIZE; off += 4) {
++		smem_poke(at + off, 0);
++	}
++	hakios_barrier();
++	gl.prepared = true;
++	gl.theirs = 0;
++	gl.theirs_size = 0;
++	gl.said = gl.heard = 0;
++	gl.pending_count = gl.pending_lost = 0;
++	say("GLINK: descriptor item %u at %#x, our queue item %u at %#x (%u bytes); queues prepared\n",
++	    ITEM_GLINK_DESCRIPTOR, gl.descriptor, ITEM_GLINK_OUR_QUEUE, gl.ours, gl.ours_size);
++	return true;
++}
++
++static bool
++glink_locate_theirs(void)
++{
++	uint32_t sz = 0, at = smem_item(ITEM_GLINK_THEIR_QUEUE, &sz);
++
++	if (at == 0 || sz < 1024 || (sz & 7)) {
++		return false;
++	}
++	if (gl.theirs != at || gl.theirs_size != sz) {
++		say("GLINK: the modem's queue item %u at %#x, %u bytes\n", ITEM_GLINK_THEIR_QUEUE, at, sz);
++	}
++	gl.theirs = at;
++	gl.theirs_size = sz;
++	return true;
++}
++
++static uint32_t
++glink_room(void)
++{
++	uint32_t head = smem_word(gl.descriptor + GLINK_OUR_HEAD), tail = smem_word(gl.descriptor + GLINK_OUR_TAIL);
++
++	if (head >= gl.ours_size || tail >= gl.ours_size) {
++		return 0;
++	}
++	uint32_t room = tail <= head ? gl.ours_size - head + tail : tail - head;
++	return room <= GLINK_RESERVE ? 0 : room - GLINK_RESERVE;
++}
++
++static bool
++glink_put(const void *first, uint32_t first_len, const void *second, uint32_t second_len)
++{
++	uint32_t len = first_len + second_len, padded = (len + 7) & ~7u;
++	uint32_t head = smem_word(gl.descriptor + GLINK_OUR_HEAD);
++	volatile uint8_t *queue;
++
++	if (!gl.up || smem == NULL || head >= gl.ours_size || glink_room() < padded) {
++		return false;
++	}
++	queue = (volatile uint8_t *)smem + gl.ours;
++	for (uint32_t i = 0; i < padded; i++) {
++		uint8_t b = i < first_len ? ((const uint8_t *)first)[i] :
++		    i < len ? ((const uint8_t *)second)[i - first_len] : 0;
++		queue[(head + i) % gl.ours_size] = b;
++	}
++	hakios_barrier();
++	smem_poke(gl.descriptor + GLINK_OUR_HEAD, (head + padded) % gl.ours_size);
++	hakios_barrier();
++	ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_GLINK);
++	gl.said++;
++	return true;
++}
++
++static const char *
++glink_name(unsigned cmd)
++{
++	static const char *const names[] = {
++		"version", "version-ack", "open", "close", "open-ack", "intent", "done", "intent-request", "intent-request-ack",
++		"data", "10", "close-ack", "data-more", "read-notify", "done-reuse", "signals",
++	};
++	return cmd < sizeof(names) / sizeof(names[0]) ? names[cmd] : "?";
++}
++
++/* Our queue carries control messages in order: one that found no room waits here. */
++static void
++glink_say_pending(void)
++{
++	while (gl.pending_count != 0) {
++		if (!glink_put(gl.pending[0].data, 8, gl.pending[0].data + 8, gl.pending[0].len - 8)) {
++			return;
++		}
++		memmove(&gl.pending[0], &gl.pending[1], (gl.pending_count - 1) * sizeof(gl.pending[0]));
++		gl.pending_count--;
++	}
++}
++
++static void
++glink_say(unsigned cmd, uint32_t param1, uint32_t param2, const void *more, uint32_t more_len)
++{
++	uint8_t packet[72];
++	uint16_t c = (uint16_t)cmd;
++	uint32_t p1 = (uint32_t)param1;
++	uint32_t padded = (more_len + 7) & ~7u;
++
++	glink_say_pending();
++	memcpy(packet + 0, &c, 2);
++	memcpy(packet + 2, &p1, 2);
++	memcpy(packet + 4, &param2, 4);
++	if (more_len != 0 && more != NULL) {
++		bzero(packet + 8, padded);
++		memcpy(packet + 8, more, more_len);
++	}
++	if (gl.pending_count != 0 || !glink_put(packet, 8, packet + 8, padded)) {
++		if (gl.pending_count < sizeof(gl.pending) / sizeof(gl.pending[0]) && 8 + padded <= sizeof(gl.pending[0].data)) {
++			memcpy(gl.pending[gl.pending_count].data, packet, 8 + padded);
++			gl.pending[gl.pending_count].len = 8 + padded;
++			gl.pending_count++;
++			say("GLINK: > %s %u %#x waits for room\n", glink_name(cmd), param1, param2);
++		} else {
++			gl.pending_lost++;
++			say("GLINK: > %s %u %#x DROPPED (no room)\n", glink_name(cmd), param1, param2);
++		}
++	}
++}
++
++static void glink_process_rx(void);
++
++static bool
++glink_offer(uint32_t size)
++{
++	uint32_t words[2];
++
++	if (gl.our_intent_count >= GLINK_MAX_OUR || size == 0 || size > 0x10000) {
++		return false;
++	}
++	unsigned i = gl.our_intent_count;
++	if (gl.our_intents[i].data != NULL && gl.our_intents[i].size != size) {
++		kfree_data(gl.our_intents[i].data, gl.our_intents[i].size);
++		gl.our_intents[i].data = NULL;
++	}
++	if (gl.our_intents[i].data == NULL) {
++		gl.our_intents[i].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
++		if (gl.our_intents[i].data == NULL) {
++			return false;
++		}
++	}
++	gl.our_intents[i].id = i + 1;
++	gl.our_intents[i].size = size;
++	gl.our_intents[i].fill = 0;
++	gl.our_intents[i].dropping = false;
++	gl.our_intent_count++;
++	words[0] = size;
++	words[1] = gl.our_intents[i].id;
++	glink_say(GLINK_INTENT, GLINK_OURS_CID, 1, words, sizeof(words));
++	return true;
++}
++
++static void
++glink_offer_all(void)
++{
++	static const uint32_t sizes[10] = { 0x800, 0x800, 0x800, 0x800, 0x800, 0x2000, 0x2000, 0x2000, 0x4400, 0x4400 };
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		(void)glink_offer(sizes[i]);
++	}
++	say("GLINK: offered %u intents (5x 2048, 3x 8192, 2x 17408 bytes)\n", gl.our_intent_count);
++}
++
++/* The modem's QRTR receive (phase 1: log registry / answer hello; QMI follows in later phases). */
++static void qrtr_input(const uint8_t *data, uint32_t length);
++
++static void
++glink_handle_data(uint32_t p1, uint32_t p2, uint32_t chunk, uint32_t left, uint32_t tail_offset)
++{
++	uint32_t idx = p2 - 1;
++	uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
++	volatile uint8_t *q = (volatile uint8_t *)smem + gl.theirs;
++
++	if (p1 != gl.theirs_cid || idx >= gl.our_intent_count || gl.our_intents[idx].data == NULL) {
++		say("GLINK: data %u bytes for intent %u on channel %u: not ours, dropped\n", chunk, p2, p1);
++		return;
++	}
++	if (gl.our_intents[idx].dropping || chunk > gl.our_intents[idx].size - gl.our_intents[idx].fill) {
++		say("GLINK: data too big for intent %u (%u bytes, fill %u of %u): dropped\n", p2, chunk, gl.our_intents[idx].fill,
++		    gl.our_intents[idx].size);
++		gl.our_intents[idx].dropping = left != 0;
++		gl.our_intents[idx].fill = 0;
++		if (left != 0) {
++			return;
++		}
++		glink_say(GLINK_DONE_REUSE, GLINK_OURS_CID, p2, NULL, 0);
++		return;
++	}
++	uint32_t at = (head + tail_offset) % gl.theirs_size;
++	for (uint32_t i = 0; i < chunk; i++) {
++		gl.our_intents[idx].data[gl.our_intents[idx].fill + i] = q[(at + i) % gl.theirs_size];
++	}
++	gl.our_intents[idx].fill += chunk;
++	if (left == 0) {
++		uint32_t len = gl.our_intents[idx].fill;
++		uint8_t *buf = gl.our_intents[idx].data;
++		gl.our_intents[idx].fill = 0;
++		qrtr_input(buf, len);
++		glink_say(GLINK_DONE_REUSE, GLINK_OURS_CID, p2, NULL, 0);
++	}
++}
++
++static void
++glink_peek(uint8_t *to, uint32_t offset, uint32_t count)
++{
++	uint32_t tail = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
++	volatile uint8_t *q = (volatile uint8_t *)smem + gl.theirs;
++
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t at = (tail % gl.theirs_size + (offset + i) % gl.theirs_size) % gl.theirs_size;
++		to[i] = q[at];
++	}
++}
++
++static void
++glink_process_rx(void)
++{
++	uint8_t hdr[16];
++	uint32_t guard = 0;
++
++	if (!gl.up || gl.theirs == 0 || smem == NULL) {
++		return;
++	}
++	for (;;) {
++		uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_HEAD);
++		uint32_t tail = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
++		uint32_t waiting, whole, param1, param2;
++		uint16_t cmd;
++
++		if (head >= gl.theirs_size || tail >= gl.theirs_size || head == tail) {
++			return;
++		}
++		waiting = head >= tail ? head - tail : gl.theirs_size - tail + head;
++		if (waiting < 8 || guard++ > 64) {
++			return;
++		}
++		glink_peek(hdr, 0, 8);
++		memcpy(&cmd, hdr + 0, 2);
++		memcpy(&param1, hdr + 2, 2);
++		memcpy(&param2, hdr + 4, 4);
++		whole = 8;
++		if (cmd == GLINK_OPEN) {
++			whole = 8 + ((param2 + 7) & ~7u);
++		} else if (cmd == GLINK_INTENT) {
++			whole = 8 + param2 * 8;
++		} else if (cmd == GLINK_DATA || cmd == GLINK_DATA_MORE) {
++			uint32_t words[2];
++			if (waiting < 16) {
++				return;
++			}
++			glink_peek(hdr, 8, 8);
++			memcpy(&words[0], hdr + 0, 4);
++			memcpy(&words[1], hdr + 4, 4);
++			whole = 16 + ((words[0] + 7) & ~7u);
++		}
++		if (whole > gl.theirs_size - 8) {
++			say("GLINK: message %s %u %#x of %u bytes is not believable; stopping\n", glink_name(cmd), param1, param2, whole);
++			return;
++		}
++		if (waiting < whole) {
++			return;
++		}
++		gl.heard++;
++		switch (cmd) {
++		case GLINK_VERSION:
++			if (param1 == GLINK_VERSION_1) {
++				gl.features &= param2;
++			}
++			glink_say(GLINK_VERSION_ACK, GLINK_VERSION_1, gl.features, NULL, 0);
++			break;
++		case GLINK_VERSION_ACK:
++			if (param1 == GLINK_VERSION_1 && param2 == gl.features) {
++				gl.agreed = true;
++				say("GLINK: versions agreed (1, features %#x)\n", gl.features);
++			} else if (param1 != 0) {
++				gl.features &= param2;
++				glink_say(GLINK_VERSION, GLINK_VERSION_1, gl.features, NULL, 0);
++			}
++			break;
++		case GLINK_OPEN: {
++			char name[33];
++			uint32_t n = param2 < sizeof(name) - 1 ? param2 : (uint32_t)(sizeof(name) - 1);
++			bzero(name, sizeof(name));
++			glink_peek((uint8_t *)name, 8, n);
++			say("GLINK: the modem opens \"%s\" as its channel %u\n", name, param1);
++			if (strcmp(name, GLINK_CHANNEL_NAME) == 0) {
++				gl.theirs_cid = param1;
++				glink_say(GLINK_OPEN_ACK, gl.theirs_cid, 0, NULL, 0);
++				if (!gl.asked) {
++					uint8_t nm[8] = { 0 };
++					memcpy(nm, GLINK_CHANNEL_NAME, GLINK_CHANNEL_LEN);
++					glink_say(GLINK_OPEN, GLINK_OURS_CID, GLINK_CHANNEL_LEN + 1u, nm, 8);
++					gl.asked = true;
++				}
++			} else {
++				for (unsigned i = 0; i < 4; i++) {
++					if (gl.others[i][0] == 0) {
++						strlcpy(gl.others[i], name, sizeof(gl.others[i]));
++						break;
++					}
++				}
++			}
++			break;
++		}
++		case GLINK_OPEN_ACK:
++			if (param1 == GLINK_OURS_CID) {
++				gl.acknowledged = true;
++				say("GLINK: the modem acknowledged our open of \"%s\"\n", GLINK_CHANNEL_NAME);
++			}
++			break;
++		case GLINK_INTENT: {
++			uint8_t pairs[8];
++			uint32_t num = param2 < 64 ? param2 : 64;
++			for (uint32_t i = 0; i < num; i++) {
++				uint32_t sz, id;
++				glink_peek(pairs, 8 + 8 * i, 8);
++				memcpy(&sz, pairs + 0, 4);
++				memcpy(&id, pairs + 4, 4);
++				if (id == 0 || sz == 0) {
++					continue;
++				}
++				int place = -1;
++				for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
++					if (gl.their_intents[n].there && gl.their_intents[n].id == id) {
++						place = (int)n;
++						break;
++					}
++					if (!gl.their_intents[n].there && place < 0) {
++						place = (int)n;
++					}
++				}
++				if (place >= 0) {
++					gl.their_intents[place].there = true;
++					gl.their_intents[place].in_use = false;
++					gl.their_intents[place].size = sz;
++					gl.their_intents[place].id = id;
++				}
++			}
++			break;
++		}
++		case GLINK_DONE:
++		case GLINK_DONE_REUSE:
++			for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
++				if (gl.their_intents[n].there && gl.their_intents[n].id == param2) {
++					gl.their_intents[n].in_use = false;
++					if (cmd == GLINK_DONE) {
++						gl.their_intents[n].there = false;
++					}
++				}
++			}
++			break;
++		case GLINK_INTENT_REQUEST:
++			if (param1 == gl.theirs_cid) {
++				bool granted = glink_offer(param2);
++				glink_say(GLINK_INTENT_REQUEST_ACK, GLINK_OURS_CID, granted ? 1u : 0u, NULL, 0);
++			}
++			break;
++		case GLINK_INTENT_REQUEST_ACK:
++			break;
++		case GLINK_DATA:
++		case GLINK_DATA_MORE: {
++			uint32_t words[2];
++			glink_peek(hdr, 8, 8);
++			memcpy(&words[0], hdr + 0, 4);
++			memcpy(&words[1], hdr + 4, 4);
++			glink_handle_data(param1, param2, words[0], words[1], 16);
++			break;
++		}
++		case GLINK_CLOSE:
++			glink_say(GLINK_CLOSE_ACK, param1, 0, NULL, 0);
++			if (param1 == gl.theirs_cid) {
++				say("GLINK: the modem closed \"%s\"\n", GLINK_CHANNEL_NAME);
++				if (gl.asked) {
++					glink_say(GLINK_CLOSE, GLINK_OURS_CID, 0, NULL, 0);
++				}
++				gl.open = false;
++				gl.asked = false;
++				gl.acknowledged = false;
++				gl.theirs_cid = 0;
++				gl.our_intent_count = 0;
++				bzero(gl.their_intents, sizeof(gl.their_intents));
++			}
++			break;
++		case GLINK_READ_NOTIFY:
++			ipcc_ring(IPCC_CLIENT_MPSS, IPCC_SIGNAL_GLINK);
++			break;
++		case GLINK_CLOSE_ACK:
++		case GLINK_SIGNALS:
++			break;
++		default:
++			say("GLINK: unknown message %s (%u, %u, %#x): ignored\n", glink_name(cmd), cmd, param1, param2);
++			break;
++		}
++		tail = (tail + whole) % gl.theirs_size;
++		smem_poke(gl.descriptor + GLINK_THEIR_TAIL, tail);
++		hakios_barrier();
++		if (gl.theirs_cid != 0 && gl.acknowledged && !gl.open) {
++			gl.open = true;
++			gl.openings++;
++			say("GLINK: \"%s\" is OPEN both ways (ours %u, the modem's %u)\n", GLINK_CHANNEL_NAME, GLINK_OURS_CID,
++			    gl.theirs_cid);
++			glink_offer_all();
++		}
++	}
++}
++
++static bool
++glink_send(const void *data, uint32_t len, uint32_t wait_ms)
++{
++	uint64_t began = now_us();
++
++	if (!gl.up || !gl.open || len == 0) {
++		return false;
++	}
++	for (;;) {
++		int found = -1;
++
++		glink_process_rx();
++		glink_say_pending();
++		for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
++			if (!gl.their_intents[n].there || gl.their_intents[n].in_use || gl.their_intents[n].size < len) {
++				continue;
++			}
++			if (found < 0 || gl.their_intents[n].size < gl.their_intents[(unsigned)found].size) {
++				found = (int)n;
++			}
++		}
++		if (found >= 0 && gl.pending_count == 0 && glink_room() >= ((len + 24u + 7u) & ~7u)) {
++			uint8_t prefix[16];
++			uint16_t cmd = GLINK_DATA;
++			uint32_t p1 = GLINK_OURS_CID, iid = gl.their_intents[found].id, zero = 0;
++
++			memcpy(prefix + 0, &cmd, 2);
++			memcpy(prefix + 2, &p1, 2);
++			memcpy(prefix + 4, &iid, 4);
++			memcpy(prefix + 8, &len, 4);
++			memcpy(prefix + 12, &zero, 4);
++			gl.their_intents[found].in_use = true;
++			if (!glink_put(prefix, 16, data, len)) {
++				gl.their_intents[found].in_use = false;
++				return false;
++			}
++			return true;
++		}
++		if (now_us() - began >= (uint64_t)wait_ms * 1000ULL) {
++			return false;
++		}
++		sleep_ms(1);
++	}
++}
++
++/* ---- QRTR on "IPCRTR" ---------------------------------------------------------------------------- */
++
++#define QRTR_US                 1u
++#define QRTR_CONTROL            0xfffffffeu
++#define QRTR_MAX_PACKET         2048u
++
++enum {
++	QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6,
++	QRTR_RESUME_TX = 7, QRTR_NEW_LOOKUP = 10, QRTR_DEL_LOOKUP = 11,
++};
++
++struct qrtr_header {
++	uint32_t version, type, from_node, from_port, confirm, size, to_node, to_port;
++};
++struct qrtr_control {
++	uint32_t command;
++	uint32_t words[4];
++};
++
++#define QRTR_MAX_SERVICES       96u
++static struct {
++	uint32_t service, instance, node, port;
++	bool there;
++} qrtr_services[QRTR_MAX_SERVICES];
++static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups, qrtr_hello_answered;
++
++static struct {
++	uint8_t *data;
++	uint32_t len;
++} tx_queue[8];
++static uint32_t tx_count;
++
++/* Queue one QRTR datagram of any type for the GLINK sender (keeps order, never re-enters send). */
++static bool
++qrtr_queue(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
++{
++	uint32_t padded = (length + 3) & ~3u;
++	uint32_t total = (uint32_t)sizeof(struct qrtr_header) + padded;
++	struct qrtr_header *p;
++
++	if (length == 0 || total > QRTR_MAX_PACKET || tx_count >= sizeof(tx_queue) / sizeof(tx_queue[0])) {
++		return false;
++	}
++	p = (struct qrtr_header *)kalloc_data(total, Z_WAITOK | Z_ZERO);
++	if (p == NULL) {
++		return false;
++	}
++	p->version = 1;
++	p->type = type;
++	p->from_node = QRTR_US;
++	p->from_port = from_port;
++	p->size = length;
++	p->to_node = to_node;
++	p->to_port = to_port;
++	memcpy(p + 1, data, length);
++	tx_queue[tx_count].data = (uint8_t *)p;
++	tx_queue[tx_count].len = total;
++	tx_count++;
++	return true;
++}
++
++static void
++qrtr_flush_tx(void)
++{
++	while (tx_count != 0) {
++		if (!glink_send(tx_queue[0].data, tx_queue[0].len, 20)) {
++			return;
++		}
++		kfree_data(tx_queue[0].data, tx_queue[0].len);
++		memmove(&tx_queue[0], &tx_queue[1], (tx_count - 1) * sizeof(tx_queue[0]));
++		tx_count--;
++		qrtr_out++;
++	}
++}
++
++static void
++qrtr_announce_end(uint32_t node)
++{
++	struct qrtr_control end;
++
++	bzero(&end, sizeof(end));
++	end.command = QRTR_NEW_SERVER;
++	(void)qrtr_queue(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &end, sizeof(end));
++}
++
++static void
++qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control *control)
++{
++	switch (control->command) {
++	case QRTR_HELLO: {
++		struct qrtr_control hello;
++		uint32_t opening;
++
++		qrtr_hellos++;
++		opening = gl.openings;
++		say("QRTR: HELLO from node %u (opening %u, answered %u)\n", header->from_node, opening, qrtr_hello_answered);
++		qrtr_peer = header->from_node;
++		if (opening == qrtr_hello_answered) {
++			break;
++		}
++		qrtr_hello_answered = opening;
++		bzero(&hello, sizeof(hello));
++		hello.command = QRTR_HELLO;
++		(void)qrtr_queue(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
++		break;
++	}
++	case QRTR_NEW_SERVER: {
++		int found = -1;
++		for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++			if (qrtr_services[i].there && qrtr_services[i].node == control->words[2] &&
++			    qrtr_services[i].port == control->words[3]) {
++				found = (int)i;
++				break;
++			}
++			if (!qrtr_services[i].there && found < 0) {
++				found = (int)i;
++			}
++		}
++		if (found >= 0) {
++			qrtr_services[found].there = true;
++			qrtr_services[found].service = control->words[0];
++			qrtr_services[found].instance = control->words[1];
++			qrtr_services[found].node = control->words[2];
++			qrtr_services[found].port = control->words[3];
++		}
++		say("QRTR: service %u (%#x), version %u instance %u, at node %u port %u\n", control->words[0], control->words[0],
++		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
++		break;
++	}
++	case QRTR_DEL_SERVER:
++	case QRTR_BYE:
++		for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++			bool gone = qrtr_services[i].there &&
++			    (control->command == QRTR_BYE ? qrtr_services[i].node == header->from_node :
++			     qrtr_services[i].node == control->words[2] && qrtr_services[i].port == control->words[3]);
++			if (gone) {
++				say("QRTR: service %u at node %u port %u has gone\n", qrtr_services[i].service, qrtr_services[i].node,
++				    qrtr_services[i].port);
++				qrtr_services[i].there = false;
++			}
++		}
++		break;
++	case QRTR_NEW_LOOKUP:
++		qrtr_lookups++;
++		if (qrtr_lookups <= 16) {
++			say("QRTR: the modem looks for service %u (%#x) instance %u: %u of ours\n", control->words[0],
++			    control->words[0], control->words[1], 0u);
++		}
++		qrtr_announce_end(header->from_node);
++		break;
++	default:
++		break;
++	}
++}
++
++static void
++qrtr_input(const uint8_t *data, uint32_t length)
++{
++	struct qrtr_header header;
++	uint32_t at;
++
++	if (length >= sizeof(header) && data[0] == 1) {
++		memcpy(&header, data, sizeof(header));
++		at = (uint32_t)sizeof(header);
++	} else if (length >= 16 && data[0] == 3) {
++		bzero(&header, sizeof(header));
++		header.type = data[1];
++		header.confirm = data[2] & 1;
++		memcpy(&header.size, data + 4, 4);
++		header.from_node = (uint32_t)(data[8] | data[9] << 8);
++		header.from_port = (uint32_t)(data[10] | data[11] << 8);
++		header.to_node = (uint32_t)(data[12] | data[13] << 8);
++		header.to_port = (uint32_t)(data[14] | data[15] << 8);
++		if (header.from_port == 0xfffe) header.from_port = QRTR_CONTROL;
++		if (header.to_port == 0xfffe) header.to_port = QRTR_CONTROL;
++		at = 16u + data[3];
++	} else {
++		say("QRTR: %u bytes that are no datagram\n", length);
++		return;
++	}
++	if (header.size == 0 || (uint64_t)at + header.size > length) {
++		say("QRTR: bad datagram size %u in %u bytes\n", header.size, length);
++		return;
++	}
++	qrtr_in++;
++	if (qrtr_peer == 0) {
++		qrtr_peer = header.from_node;
++	}
++	if (header.type == QRTR_RESUME_TX) {
++		return;
++	}
++	if (header.confirm) {
++		struct qrtr_control resume;
++		bzero(&resume, sizeof(resume));
++		resume.command = QRTR_RESUME_TX;
++		resume.words[0] = header.to_node;
++		resume.words[1] = header.to_port;
++		(void)qrtr_queue(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
++	}
++	if (header.to_port == QRTR_CONTROL || header.type == QRTR_HELLO || header.type == QRTR_BYE ||
++	    header.type == QRTR_NEW_SERVER || header.type == QRTR_DEL_SERVER || header.type == QRTR_NEW_LOOKUP) {
++		struct qrtr_control control;
++		bzero(&control, sizeof(control));
++		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
++		qrtr_control_handle(&header, &control);
++		return;
++	}
++	if (qrtr_in <= 40) {
++		say("QRTR: datagram type %u from node %u port %u to port %u (%u bytes)%s\n", header.type, header.from_node,
++		    header.from_port, header.to_port, header.size,
++		    header.type == QRTR_DATA ? ": a client's data; no client port here yet" : "");
++	}
++}
++
++/* ---- the bring-up thread ------------------------------------------------------------------------- */
++
++static volatile bool modem_leaving;
++static bool modem_dtb_authed, modem_fw_authed;
++static uint32_t max_step;
++static uint32_t listen_seconds = 4;
++
++static bool
++stop_after(unsigned step)
++{
++	return max_step != 0 && step >= max_step;
++}
++
++static unsigned
++qrtr_service_count(void)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++		n += qrtr_services[i].there ? 1 : 0;
++	}
++	return n;
++}
++
++static void
++modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	bool dtb_ok = false, fw_ok = false, glink_ok = false, dsm_ok = true, aoss_ok = false, rails_ok = false;
++	uint32_t smp2p_state = 0, step = 1, host_arg = 0, wait_ms = 8000;
++	bool nodsm = false;
++	const char *failed = NULL;
++
++	PE_parse_boot_argn("modem_sm8750_step", &max_step, sizeof(max_step));
++	PE_parse_boot_argn("modem_sm8750_listen", &listen_seconds, sizeof(listen_seconds));
++	if (PE_parse_boot_argn("modem_sm8750_nodsm", &host_arg, sizeof(host_arg)) && host_arg != 0) {
++		nodsm = true;
++	}
++	if (listen_seconds > 60) {
++		listen_seconds = 60;
++	}
++	say("SM8750 MPSS bring-up thread beginning (step limit %u, listen %u s, nodsm %d)\n", max_step, listen_seconds,
++	    nodsm ? 1 : 0);
++
++	for (unsigned i = 0; i < 100 && !hakios_ufs_sm8750_ready(); i++) {
++		sleep_ms(100);
++	}
++	if (!hakios_ufs_sm8750_ready()) {
++		failed = "UFS (SM8750) not ready";
++		goto summary;
++	}
++	ipcc_base = ml_io_map(IPCC_PHYS, IPCC_SIZE);
++	if (ipcc_base == 0) {
++		failed = "cannot map IPCC";
++		goto summary;
++	}
++	if (smem == NULL) {
++		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
++	}
++	if (smem == NULL) {
++		failed = "cannot map SMEM";
++		goto summary;
++	}
++
++	step = 1;
++	say("step 1: shared memory survey at %#x\n", SMEM_PHYS);
++	if (smem_partition_find(SMEM_US, SMEM_MPSS, NULL, NULL) == 0) {
++		failed = "no SMEM partition for hosts 0/1";
++		goto summary;
++	}
++	smem_dump_items();
++	{
++		uint32_t sz = 0;
++		say("step 1: items present: 428=%s 435=%s 478=%s 479=%s 480=%s 421=%s; IPCC received %#x\n",
++		    smem_item(ITEM_SMP2P_OURS, &sz) ? "yes" : "no", smem_item(ITEM_SMP2P_THEIRS, &sz) ? "yes" : "no",
++		    smem_item(ITEM_GLINK_DESCRIPTOR, &sz) ? "yes" : "no", smem_item(ITEM_GLINK_OUR_QUEUE, &sz) ? "yes" : "no",
++		    smem_item(ITEM_GLINK_THEIR_QUEUE, &sz) ? "yes" : "no", smem_item(ITEM_CRASH_REASON, &sz) ? "yes" : "no",
++		    rd(ipcc_base + 0x10));
++	}
++	if (stop_after(1)) {
++		goto summary;
++	}
++
++	step = 2;
++	say("step 2: TrustZone HYP_ASSIGN of the modem's DSM1/DSM2 (VMID %u, exclusive%s)\n", VMID_MSS_MSA,
++	    nodsm ? ", skipped)" : ")");
++	if (!nodsm) {
++		if (!tz_assign_mem(DSM1_PHYS, DSM1_SIZE, VMID_MSS_MSA, false) ||
++		    !tz_assign_mem(DSM2_PHYS, DSM2_SIZE, VMID_MSS_MSA, false)) {
++			dsm_ok = false;
++			failed = "DSM HYP_ASSIGN failed";
++			goto summary;
++		}
++	}
++	if (stop_after(2)) {
++		goto summary;
++	}
++
++	step = 3;
++	say("step 3: SMP2P item and GLINK queues\n");
++	if (!smp2p_prepare()) {
++		failed = "SMP2P item 428 not prepared";
++		goto summary;
++	}
++	if (!glink_prepare()) {
++		failed = "GLINK descriptor/queue not prepared";
++		goto summary;
++	}
++	if (stop_after(3)) {
++		goto summary;
++	}
++
++	step = 4;
++	say("step 4: AOSS QMP \"modem on\" and RPMh votes\n");
++	aoss_ok = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: on}");
++	say("step 4: AOSS QMP modem on: %s\n", aoss_ok ? "sent" : "FAILED");
++	rails_ok = hakios_rpmh_arc_vote("cx.lvl", MPSS_RAIL_CX_LEVEL);
++	say("step 4: RPMh cx.lvl >= %u: %s\n", MPSS_RAIL_CX_LEVEL, rails_ok ? "voted" : "FAILED");
++	if (hakios_rpmh_arc_vote("mss.lvl", MPSS_RAIL_MSS_LEVEL)) {
++		say("step 4: RPMh mss.lvl >= %u: voted\n", MPSS_RAIL_MSS_LEVEL);
++	} else {
++		say("step 4: RPMh mss.lvl >= %u: FAILED\n", MPSS_RAIL_MSS_LEVEL);
++	}
++	if (!aoss_ok) {
++		failed = "AOSS QMP did not take the modem-on message";
++		goto summary;
++	}
++	if (!rails_ok) {
++		failed = "RPMh cx.lvl vote failed";
++		goto summary;
++	}
++	if (stop_after(4)) {
++		goto summary;
++	}
++
++	step = 5;
++	say("step 5: modem_dtb (PAS %u) at %#llx/%#llx\n", PAS_MODEM_DTB, (unsigned long long)MODEM_DTB_PHYS,
++	    (unsigned long long)MODEM_DTB_SIZE);
++	if (!pas_boot("modem_dtb", PAS_MODEM_DTB, MODEM_DTB_PHYS, MODEM_DTB_SIZE, 0)) {
++		failed = "modem_dtb PAS failed";
++		goto summary;
++	}
++	dtb_ok = modem_dtb_authed = true;
++	if (stop_after(5)) {
++		goto summary;
++	}
++
++	step = 6;
++	say("step 6: modem image (PAS %u) at %#llx/%#llx\n", PAS_MODEM, (unsigned long long)MODEM_FW_PHYS,
++	    (unsigned long long)MODEM_FW_SIZE);
++	if (!pas_boot("modem", PAS_MODEM, MODEM_FW_PHYS, MODEM_FW_SIZE, 1)) {
++		failed = "modem PAS failed";
++		goto summary;
++	}
++	fw_ok = modem_fw_authed = true;
++	if (stop_after(6)) {
++		goto summary;
++	}
++
++	step = 7;
++	say("step 7: waiting for SMP2P READY\n");
++	(void)wait_smp2p_ready(wait_ms, &smp2p_state);
++	if (stop_after(7)) {
++		goto summary;
++	}
++	if ((smp2p_state & SMP2P_READY) == 0) {
++		failed = "modem did not say READY in SMP2P";
++		goto summary;
++	}
++
++	step = 8;
++	say("step 8: GLINK version and IPCRTR\n");
++	if (!glink_locate_theirs()) {
++		failed = "modem's GLINK queue item 480 missing";
++		goto summary;
++	}
++	gl.up = true;
++	gl.features = GLINK_INTENT_REUSE;
++	gl.agreed = gl.asked = gl.acknowledged = gl.open = false;
++	gl.theirs_cid = 0;
++	gl.openings = gl.said = gl.heard = 0;
++	gl.our_intent_count = 0;
++	bzero(gl.their_intents, sizeof(gl.their_intents));
++	/* our own two marks start at zero; the modem's (OUR_TAIL, THEIR_HEAD) are its to move */
++	smem_poke(gl.descriptor + GLINK_OUR_HEAD, 0);
++	smem_poke(gl.descriptor + GLINK_THEIR_TAIL, 0);
++	hakios_barrier();
++	glink_say(GLINK_VERSION, GLINK_VERSION_1, gl.features, NULL, 0);
++	{
++		uint64_t began = now_us(), last_retry = began;
++		while (now_us() - began < 5000000ULL && !gl.open && !glink_ok) {
++			glink_process_rx();
++			glink_say_pending();
++			if (gl.open) {
++				glink_ok = true;
++				break;
++			}
++			if (now_us() - last_retry >= 500000ULL) {
++				last_retry = now_us();
++				say("GLINK: no IPCRTR yet; sending VERSION again\n");
++				glink_say(GLINK_VERSION, GLINK_VERSION_1, gl.features, NULL, 0);
++			}
++			sleep_ms(1);
++		}
++	}
++	say("step 8: versions %s, IPCRTR %s, modem opened \"%s\" \"%s\" \"%s\" \"%s\"\n", gl.agreed ? "agreed" : "NOT agreed",
++	    gl.open ? "OPEN" : "NOT OPEN", gl.others[0], gl.others[1], gl.others[2], gl.others[3]);
++	if (stop_after(8)) {
++		goto summary;
++	}
++	if (!gl.open) {
++		failed = "GLINK channel IPCRTR did not open";
++		goto summary;
++	}
++
++	step = 9;
++	say("step 9: listening to QRTR for %u s\n", listen_seconds);
++	{
++		uint64_t began = now_us();
++		uint32_t ms = listen_seconds * 1000u;
++
++		while (!modem_leaving && now_us() - began < (uint64_t)ms * 1000ULL) {
++			glink_process_rx();
++			qrtr_flush_tx();
++			glink_say_pending();
++			sleep_ms(2);
++		}
++	}
++	glink_ok = true;
++
++summary:
++	{
++		unsigned services = qrtr_service_count();
++		say("modem8750: SUMMARY: %s at step %u; dsm=%d aoss=%d rails=%d dtb=%d fw=%d smp2p=%#x glink_agreed=%d "
++		    "ipcrtr_open=%d qrtr_peer=%u hellos=%u services=%u lookups=%u rx=%u tx=%u%s%s\n",
++		    failed == NULL ? "BRING-UP OK" : "BRING-UP STOPPED", step, dsm_ok ? 1 : 0, aoss_ok ? 1 : 0, rails_ok ? 1 : 0,
++		    dtb_ok ? 1 : 0, fw_ok ? 1 : 0, smp2p_state, gl.agreed ? 1 : 0, gl.open ? 1 : 0, qrtr_peer, qrtr_hellos,
++		    services, qrtr_lookups, qrtr_in, qrtr_out, failed != NULL ? " -- " : "", failed != NULL ? failed : "");
++		if (services != 0) {
++			say("modem8750: services seen:");
++			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
++				if (qrtr_services[i].there && i < 40) {
++					say(" 0x%02x(v%u,i%u,n%u,p%u)", qrtr_services[i].service, qrtr_services[i].instance & 0xff,
++					    qrtr_services[i].instance >> 8, qrtr_services[i].node, qrtr_services[i].port);
++				}
++			}
++			say("\n");
++		}
++	}
++	if (failed != NULL || stop_after(step)) {
++		goto out;
++	}
++	/* Keep the link alive and answer the modem's QRTR messages; no QMI client yet. */
++	while (!modem_leaving) {
++		glink_process_rx();
++		qrtr_flush_tx();
++		glink_say_pending();
++		sleep_ms(4);
++	}
++out:
++	thread_terminate(current_thread());
++}
++
++void
++hakios_modem_sm8750_init(void)
++{
++	uint32_t on = 0;
++	const struct hakios_board *b;
++	thread_t th;
++
++	if (!PE_parse_boot_argn("modem_sm8750", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		say("modem_sm8750=%u is for the haotian board only\n", on);
++		return;
++	}
++	if (kernel_thread_start(modem_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "modem-sm8750");
++		thread_deallocate(th);
++	}
++}
++
++/* On the way back to the loader / power down: ask the modem to stop, then TrustZone to shut it down. */
++void
++hakios_modem_sm8750_quiesce(void)
++{
++	modem_leaving = true;
++	if (!modem_dtb_authed && !modem_fw_authed) {
++		return;
++	}
++	smp2p_set_stop();
++	sleep_ms(50);
++	if (modem_fw_authed) {
++		(void)pas_shutdown(PAS_MODEM, "modem");
++		modem_fw_authed = false;
++	}
++	if (modem_dtb_authed) {
++		(void)pas_shutdown(PAS_MODEM_DTB, "modem_dtb");
++		modem_dtb_authed = false;
++	}
++	(void)hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: off}");
++	(void)hakios_rpmh_arc_vote("cx.lvl", 0);
++	(void)hakios_rpmh_arc_vote("mss.lvl", 0);
++}
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index a28bdc7..4ea1fd4 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,69 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,70 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -108,6 +108,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/audio_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750_wlan.c	standard
+++bsd/dev/board/modem_sm8750.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+new file mode 100644
+index 0000000..b84cd2b
+--- /dev/null
++++ b/workbench/modem_sm8750_test.c
+@@ -0,0 +1,384 @@
++/*
++ * SM8750 modem phase-1 (drivers/board/modem_sm8750.c, kernel-0090), compiled as it is into a host
++ * program: the shared-memory TOC scan, and GLINK "IPCRTR" + QRTR against a model of the modem's side
++ * of the queues. What is tested: the partition and its items are found by the SMEM TOC rules; a
++ * modem that opens "IPCRTR" and acks ours has the channel opened and our intents offered; its QRTR
++ * HELLO is answered on the channel; a NEW_SERVER it tells is kept in the service table.
++ *
++ *   modem_sm8750_test SCENARIO     one scenario a process: the driver keeps its state in statics
++ */
++#include <unistd.h>
++#include "fakekernel.h"
++
++#define SMEM_BYTES      0x200000u
++#define PART_OFF        0x10000u
++#define PART_SIZE       0x10000u
++#define QUEUE_BYTES     0x2000u
++
++static uint8_t *smem_buf;
++static uint8_t io_regs[0x10000];
++static uint32_t ipcc_rings;
++
++uint32_t
++hakios_test_rd(vm_offset_t address)
++{
++	uint32_t v = 0;
++	if (address >= (vm_offset_t)smem_buf && address + 4 <= (vm_offset_t)smem_buf + SMEM_BYTES) {
++		memcpy(&v, (const void *)address, 4);
++		return v;
++	}
++	if (address >= (vm_offset_t)io_regs && address + 4 <= (vm_offset_t)io_regs + sizeof(io_regs)) {
++		memcpy(&v, (const void *)address, 4);
++		return v;
++	}
++	return 0;
++}
++
++void
++hakios_test_wr(vm_offset_t address, uint32_t value)
++{
++	if (address >= (vm_offset_t)smem_buf && address + 4 <= (vm_offset_t)smem_buf + SMEM_BYTES) {
++		memcpy((void *)address, &value, 4);
++		return;
++	}
++	if (address >= (vm_offset_t)io_regs && address + 4 <= (vm_offset_t)io_regs + sizeof(io_regs)) {
++		memcpy((void *)address, &value, 4);
++		if (address - (vm_offset_t)io_regs == 0x0cu) {
++			ipcc_rings++;
++		}
++		return;
++	}
++}
++
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size) { (void)phys; (void)size; return (vm_offset_t)io_regs; }
++vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size) { return ml_io_map(phys, size); }
++vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int flags)
++{
++	(void)phys; (void)flags;
++	return size == SMEM_BYTES ? (vm_offset_t)smem_buf : 0;
++}
++void ml_io_unmap(vm_offset_t addr, vm_size_t sz) { (void)addr; (void)sz; }
++uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
++void FlushPoC_DcacheRegion(vm_offset_t va, size_t length) { (void)va; (void)length; }
++
++bool hakios_ufs_sm8750_ready(void) { return false; }
++bool hakios_ufs_modem_fw_stream(const char *n, uint64_t *s, uint64_t c,
++    bool (*sink)(void *, uint64_t, const uint8_t *, uint32_t), void *ctx)
++{ (void)n; (void)s; (void)c; (void)sink; (void)ctx; return false; }
++bool hakios_ufs_modem_fw_read(const char *n, uint64_t *s, void *d, uint64_t c)
++{ (void)n; (void)d; (void)c; if (s) *s = 0; return false; }
++bool hakios_aoss_qmp_send(const char *msg) { (void)msg; return true; }
++bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level) { (void)name; (void)min_level; return true; }
++const struct hakios_board *hakios_board(void) { return NULL; }
++
++#pragma GCC diagnostic ignored "-Wformat"
++#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#pragma GCC diagnostic ignored "-Wformat-truncation"
++#define HAKIOS_MMIO_TEST 1
++#include "board/modem_sm8750.c"
++
++static int failures;
++extern char log_text[];
++#define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
++	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static uint32_t
++smem_u32(uint32_t off)
++{
++	uint32_t v;
++	memcpy(&v, smem_buf + off, 4);
++	return v;
++}
++
++static void
++smem_set_u32(uint32_t off, uint32_t v)
++{
++	memcpy(smem_buf + off, &v, 4);
++}
++
++static void
++shared_memory(void)
++{
++	struct smem_table table = { .magic = "$TOC", .version = 1, .count = 1 };
++	struct smem_table_entry entry = { .offset = PART_OFF, .size = PART_SIZE, .host0 = 0, .host1 = 1, .cacheline = 64 };
++	struct smem_partition header = { .magic = "$PRT", .host0 = 0, .host1 = 1, .size = PART_SIZE,
++		                         .free_uncached = sizeof(header), .free_cached = PART_SIZE };
++
++	smem_buf = aligned_alloc(4096, SMEM_BYTES);
++	memset(smem_buf, 0, SMEM_BYTES);
++	memcpy(smem_buf + SMEM_BYTES - 0x1000, &table, sizeof(table));
++	memcpy(smem_buf + SMEM_BYTES - 0x1000 + sizeof(table), &entry, sizeof(entry));
++	memcpy(smem_buf + PART_OFF, &header, sizeof(header));
++}
++
++static uint32_t
++item_made(uint32_t item, uint32_t len)
++{
++	struct smem_partition header;
++	struct smem_entry e;
++	uint32_t padded = (len + 7) & ~7u, where;
++
++	memcpy(&header, smem_buf + PART_OFF, sizeof(header));
++	memset(&e, 0, sizeof(e));
++	e.canary = SMEM_CANARY;
++	e.item = (uint16_t)item;
++	e.size = padded;
++	e.padding_data = (uint16_t)(padded - len);
++	where = PART_OFF + header.free_uncached + (uint32_t)sizeof(e);
++	memcpy(smem_buf + PART_OFF + header.free_uncached, &e, sizeof(e));
++	header.free_uncached += (uint32_t)sizeof(e) + padded;
++	memcpy(smem_buf + PART_OFF, &header, sizeof(header));
++	return where;
++}
++
++static void
++smem_scenario(void)
++{
++	struct smem_partition header;
++	uint32_t at;
++
++	shared_memory();
++	CHECK(smem_partition_find(0, 1, NULL, NULL) == PART_OFF, "partition hosts 0/1 found");
++	(void)item_made(ITEM_SMP2P_OURS, 340);
++	at = smem_item(ITEM_SMP2P_OURS, NULL);
++	CHECK(at != 0 && at > PART_OFF && at < PART_OFF + PART_SIZE, "item 428 found at %#x", at);
++	CHECK(smem_item(ITEM_GLINK_THEIR_QUEUE, NULL) == 0, "missing item 480 is 0");
++	CHECK(glink_prepare(), "glink_prepare makes descriptor and our queue");
++	CHECK(glink_prepare(), "glink_prepare is idempotent");
++	CHECK(smem_item(ITEM_GLINK_DESCRIPTOR, NULL) != 0, "descriptor 478 present after prepare");
++	CHECK(smem_item(ITEM_GLINK_OUR_QUEUE, NULL) != 0, "our queue 479 present after prepare");
++	memcpy(&header, smem_buf + PART_OFF, sizeof(header));
++	CHECK(header.free_uncached <= header.free_cached, "partition mark within bounds (%#x/%#x)", header.free_uncached,
++	    header.free_cached);
++	CHECK(smem_buf[SMEM_BYTES - 0x1000] == '$', "TOC untouched");
++}
++
++/* ---- GLINK + QRTR loopback ----------------------------------------------------------------------- */
++
++static uint32_t desc_at, ours_at, theirs_at, ours_read;
++#define DGRAM_LEN         (32u + 20u)
++
++static void
++glink_link_up(void)
++{
++	shared_memory();
++	(void)item_made(ITEM_GLINK_DESCRIPTOR, 32);
++	(void)item_made(ITEM_GLINK_OUR_QUEUE, QUEUE_BYTES);
++	(void)item_made(ITEM_GLINK_THEIR_QUEUE, QUEUE_BYTES);
++	CHECK(glink_prepare(), "prepare");
++	CHECK(glink_locate_theirs(), "locate their queue");
++	desc_at = gl.descriptor;
++	ours_at = gl.ours;
++	theirs_at = gl.theirs;
++	gl.up = true;
++	gl.features = GLINK_INTENT_REUSE;
++	gl.open = gl.asked = gl.acknowledged = gl.agreed = false;
++	gl.theirs_cid = 0;
++	gl.openings = gl.said = gl.heard = 0;
++	gl.our_intent_count = 0;
++	ours_read = 0;
++}
++
++static void
++modem_says(uint16_t cmd, uint16_t p1, uint32_t p2, const void *more, uint32_t more_len)
++{
++	uint8_t hdr[8];
++	uint32_t head = smem_u32(desc_at + GLINK_THEIR_HEAD), len = 8 + more_len, padded = (len + 7) & ~7u;
++
++	memcpy(hdr + 0, &cmd, 2);
++	memcpy(hdr + 2, &p1, 2);
++	memcpy(hdr + 4, &p2, 4);
++	for (uint32_t i = 0; i < padded; i++) {
++		uint8_t b = i < 8 ? hdr[i] : i < len ? ((const uint8_t *)more)[i - 8] : 0;
++		smem_buf[theirs_at + (head + i) % QUEUE_BYTES] = b;
++	}
++	smem_set_u32(desc_at + GLINK_THEIR_HEAD, (head + padded) % QUEUE_BYTES);
++}
++
++static uint8_t *read_ours(uint16_t *cmd, uint16_t *p1, uint32_t *p2, uint32_t *len)
++{
++	static uint8_t payload[4096];
++	uint32_t head = smem_u32(desc_at + GLINK_OUR_HEAD), hdr_len = 8, total;
++
++	if (ours_read == head) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < 8; i++) {
++		payload[i] = smem_buf[ours_at + (ours_read + i) % QUEUE_BYTES];
++	}
++	memcpy(cmd, payload + 0, 2);
++	memcpy(p1, payload + 2, 2);
++	memcpy(p2, payload + 4, 4);
++	total = 8;
++	if (*cmd == GLINK_DATA) {
++		uint32_t words[2] = { 0, 0 };
++		for (uint32_t i = 0; i < 8; i++) {
++			((uint8_t *)words)[i] = smem_buf[ours_at + (ours_read + 8 + i) % QUEUE_BYTES];
++		}
++		hdr_len = 16;
++		total = 16 + words[0];
++		*len = words[0];
++	} else if (*cmd == GLINK_OPEN) {
++		total = 8 + *p2;
++		*len = *p2;
++	} else if (*cmd == GLINK_INTENT) {
++		total = 8 + 8 * *p2;
++		*len = 8 * *p2;
++	} else {
++		*len = 0;
++	}
++	for (uint32_t i = 0; i < *len && i < sizeof(payload) - 64; i++) {
++		payload[i] = smem_buf[ours_at + (ours_read + hdr_len + i) % QUEUE_BYTES];
++	}
++	ours_read = (ours_read + ((total + 7) & ~7u)) % QUEUE_BYTES;
++	return payload;
++}
++
++static void
++modem_qrtr_send(const uint8_t *datagram, uint32_t n)
++{
++	uint32_t words[2] = { n, 0 };
++	uint8_t more[128];
++	uint16_t cmd = GLINK_DATA, p1 = 2;
++
++	CHECK(n + 8 <= sizeof(more), "test datagram fits");
++	memcpy(more, words, 8);
++	memcpy(more + 8, datagram, n);
++	modem_says((uint16_t)cmd, p1, 1, more, 8 + n);
++	glink_process_rx();
++}
++
++static void
++glink_qrtr_scenario(void)
++{
++	uint16_t cmd, p1;
++	uint32_t p2, len;
++	uint8_t *p;
++	int open_found = 0, open_ack_found = 0, intent_count = 0, version_ack = 0, data_found = 0, done_found = 0;
++	uint8_t dgram[64];
++	uint32_t dlen;
++
++	glink_link_up();
++	/* modem: VERSION 1, features 1 */
++	modem_says(GLINK_VERSION, GLINK_VERSION_1, GLINK_INTENT_REUSE, NULL, 0);
++	glink_process_rx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_VERSION_ACK && p1 == GLINK_VERSION_1 && p2 == GLINK_INTENT_REUSE) {
++			version_ack++;
++		}
++	}
++	CHECK(version_ack == 1, "VERSION_ACK sent once (got %d)", version_ack);
++
++	/* modem opens IPCRTR as channel 2 */
++	{
++		char nm[8] = "IPCRTR";
++		modem_says(GLINK_OPEN, 2, 7, nm, 8);
++	}
++	glink_process_rx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_OPEN_ACK && p1 == 2) open_ack_found++;
++		if (cmd == GLINK_OPEN && p1 == GLINK_OURS_CID && len == 7 && strncmp((char *)p, "IPCRTR", 6) == 0) open_found++;
++	}
++	CHECK(open_ack_found == 1, "OPEN_ACK for their channel 2 (%d)", open_ack_found);
++	CHECK(open_found == 1, "our OPEN of IPCRTR sent (%d)", open_found);
++
++	/* modem acks our open and offers one intent (id 7, 512 bytes) */
++	modem_says(GLINK_OPEN_ACK, GLINK_OURS_CID, 0, NULL, 0);
++	{
++		uint32_t pair[2] = { 512, 7 };
++		modem_says(GLINK_INTENT, 2, 1, pair, sizeof(pair));
++	}
++	glink_process_rx();
++	CHECK(gl.open, "channel open both ways");
++	CHECK(gl.theirs_cid == 2, "their cid is 2");
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_INTENT && p1 == GLINK_OURS_CID && p2 == 1) intent_count++;
++	}
++	CHECK(intent_count == 10, "10 our intents offered (%d)", intent_count);
++
++	/* modem sends a QRTR HELLO from node 0 */
++	memset(dgram, 0, sizeof(dgram));
++	{
++		struct qrtr_header *h = (struct qrtr_header *)dgram;
++		struct qrtr_control c = { .command = QRTR_HELLO };
++		h->version = 1;
++		h->type = QRTR_HELLO;
++		h->from_node = 0;
++		h->from_port = QRTR_CONTROL;
++		h->size = sizeof(c);
++		h->to_node = QRTR_US;
++		h->to_port = QRTR_CONTROL;
++		memcpy(dgram + sizeof(*h), &c, sizeof(c));
++	}
++	modem_qrtr_send(dgram, DGRAM_LEN);
++	qrtr_flush_tx();
++	while ((p = read_ours(&cmd, &p1, &p2, &len)) != NULL) {
++		if (cmd == GLINK_DONE_REUSE) done_found++;
++		if (cmd == GLINK_DATA) {
++			data_found++;
++			CHECK(len >= 32 + 16, "TX_DATA carries a QRTR datagram (%u)", len);
++			if (len >= 32 + 16) {
++				struct qrtr_header *h = (struct qrtr_header *)p;
++				CHECK(h->type == QRTR_HELLO && h->to_node == 0 && h->to_port == QRTR_CONTROL,
++				    "HELLO answered to node 0 control (type %u node %u port %u)", h->type, h->to_node, h->to_port);
++			}
++		}
++	}
++	CHECK(data_found >= 1, "HELLO answer went out (%d)", data_found);
++	CHECK(done_found >= 1, "RX intent returned with DONE_REUSE (%d)", done_found);
++	CHECK(qrtr_hellos == 1, "one HELLO counted (%u)", qrtr_hellos);
++
++	/* modem announces DMS (service 2) */
++	dlen = DGRAM_LEN;
++	memset(dgram, 0, sizeof(dgram));
++	{
++		struct qrtr_header *h = (struct qrtr_header *)dgram;
++		struct qrtr_control c = { .command = QRTR_NEW_SERVER, .words = { 2, 1, 0, 0x40 } };
++		h->version = 1;
++		h->type = QRTR_NEW_SERVER;
++		h->from_node = 0;
++		h->from_port = QRTR_CONTROL;
++		h->size = sizeof(c);
++		h->to_node = QRTR_US;
++		h->to_port = QRTR_CONTROL;
++		memcpy(dgram + sizeof(*h), &c, sizeof(c));
++	}
++	modem_qrtr_send(dgram, dlen);
++	CHECK(qrtr_service_count() == 1, "one service recorded (%u)", qrtr_service_count());
++	CHECK(qrtr_services[0].service == 2 && qrtr_services[0].port == 0x40, "DMS recorded at port 0x40");
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
++static const struct {
++	const char *name;
++	void (*run)(void);
++} scenarios[] = {
++	{ "smem", smem_scenario },
++	{ "glink_qrtr", glink_qrtr_scenario },
++};
++
++int
++main(int argc, char **argv)
++{
++	if (argc < 2) {
++		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++			printf("%s\n", scenarios[i].name);
++		}
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
++		if (strcmp(argv[1], scenarios[i].name) == 0) {
++			if (freopen("/dev/null", "w", stdout) == NULL) {
++				return 2;
++			}
++			scenarios[i].run();
++			fprintf(stderr, "%-24s %s\n", argv[1], failures ? "FAILED" : "ok");
++			return failures ? 1 : 0;
++		}
++	}
++	fprintf(stderr, "no scenario %s\n", argv[1]);
++	return 2;
++}
+diff --git a/workbench/run.sh b/workbench/run.sh
+index adb3c40..2ce123f 100644
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test modem_sm8750_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"

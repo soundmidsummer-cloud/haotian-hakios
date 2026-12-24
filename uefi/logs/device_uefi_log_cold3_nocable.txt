@@ -1,0 +1,64 @@
+OpenDuet: hypervisor watchdog stopped 0x0000000000000000
+OpenDuet: started at 0x00000000aa600000
+OpenDuet: device tree at 0x00000000b2013000
+OpenDuet: EL 0x0000000000000001
+OpenDuet: USB controller 0x000000000a600000
+OpenDuet:   its id 0x0000000033313130
+OpenDuet:   halted 0x0000000000000001
+OpenDuet: RAM ranges 0x0000000000000010
+OpenDuet: reserved regions 0x000000000000002f
+OpenDuet: MMU on, page tables 0x000000000000002a
+OpenDuet: payload at 0x00000000d0000000
+OpenDuet: random numbers (0 none, 1 the processor's, 2 the firmware's) 0x0000000000000001
+OpenDuet: UFS controller 0x0000000001d84000
+OpenDuet:   OpenDuet's list at 0x00000000ff7f0000
+OpenDuet: UFS: a command not done in 10 s, LUN 0x0000000000000000
+OpenDuet:   partitions 0x0000000000000000
+OpenDuet: USB: an SM8750 DWC3 controller at 0x000000000a600000
+OpenDuet: loader.efi at 0x0000000bfeff0000
+recovery note: misc could not be read
+OpenDuet: USB: SM8750: the OpenDuet module brings up its clocks, reset and M31 eUSB2 PHY, blocks 0x0000000000000004
+OpenDuet: SM8750 USB: GCC 0x0000000000100000
+OpenDuet: SM8750 USB: TCSRCC 0x000000000f204008
+OpenDuet: SM8750 USB: M31 eUSB2 PHY 0x00000000088e3000
+OpenDuet: SM8750 USB: DWC3 0x000000000a600000
+OpenDuet: SM8750 USB: eUSB2 repeater on SPMI is in the recipe; its status is read and it is enabled only if not already up 0x0000000000000001
+OpenDuet: SM8750 USB: TCSRCC USB2 reference clock gate on at 0x000000000f206008
+OpenDuet: SM8750 USB: USB30 primary GDSC was already on, CFG_GDSCR 0x0000000004070000
+OpenDuet: SM8750 USB: USB30 core reset asserted 200 us and released, GCC BCR 0x0000000000139000
+OpenDuet: SM8750 USB: USB30 master clock source CFG (200 MHz) 0x0000000000000105
+OpenDuet: SM8750 USB: mock UTMI clock source CFG (19.2 MHz) 0x0000000000000001
+OpenDuet: SM8750 USB: clock gate on, gate 0x000000000013908c
+OpenDuet: SM8750 USB: clock gate on, gate 0x0000000000139090
+OpenDuet: SM8750 USB: clock gate on, gate 0x0000000000139018
+OpenDuet: SM8750 USB: clock gate on, gate 0x0000000000139028
+OpenDuet: SM8750 USB: clock gate on, gate 0x000000000013902c
+OpenDuet: SM8750 USB: powering the USB LDOs over RPMh, drv 0x0000000016520000
+OpenDuet: SM8750 USB: RPMh LDO on, resource address 0x0000000000040c00
+OpenDuet: SM8750 USB: RPMh LDO on, resource address 0x0000000000041300
+OpenDuet: SM8750 USB: RPMh LDO on, resource address 0x0000000000043000
+OpenDuet: SM8750 USB: RPMh LDO on, resource address 0x0000000000044000
+OpenDuet: SM8750 USB: RPMh LDO on, resource address 0x0000000000043200
+OpenDuet: SM8750 USB: SPMI repeater PPID, APID 0x000007fd0000028b
+OpenDuet:   SPMI arbiter core VERSION, FEATURES 0x8006038070020000
+OpenDuet: SM8750 USB: eUSB2 repeater already enabled and OK, left as the bootloader set it, EN_CTL1|STATUS 0x0000000000008080
+OpenDuet: SM8750 USB: M31 eUSB2 PHY reset pulsed 5 us, GCC BCR 0x0000000000112000
+OpenDuet: SM8750 USB: M31 eUSB2 PHY initialized, COMMON0 0x000000006b6b6b6b
+OpenDuet: SM8750 USB: DWC3 wrapper on UTMI PIPE clock, session forced valid 0x000000000a6f8800
+OpenDuet: SM8750 USB: PHY, clocks and wrapper up: device mode may start 0x00000000088e3000
+OpenDuet: USB: the controller's id 0x0000000033313130
+OpenDuet: USB: its stream passes the IOMMU, as it was left 0x0000000000000003
+OpenDuet: USB: on the bus. DSTS 0x0000000000820001
+usb: started
+OpenDuet: USB: 10 s and no computer. DSTS 0x00000000008e0001
+OpenDuet:   events 0x0000000000000000
+OpenDuet:   IOMMU's faults 0x0000000000000000
+OpenDuet: USB: a computer has chosen it, bytes a packet 0x0000000000000200
+XNULOADER v3  |  UEFI recovery
+CurrentEL=1 MIDR=514f0014 MMFR0=2100122100001024 CNTFRQ=19200000 image=bfeff0000
+recovery note: misc could not be read
+display: unknown framebuffer; keeping the firmware mode
+display 1440 x 3200 at fc800000
+platform qemu-virt
+usb: started
+adb: a computer, version 1000001

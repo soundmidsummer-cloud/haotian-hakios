@@ -1,0 +1,9 @@
+﻿
+
+FriendlyName : UEFI
+InstanceId   : USB\VID_18D1&PID_D001\UEFI000001
+Status       : OK
+Class        : USBDevice
+
+
+

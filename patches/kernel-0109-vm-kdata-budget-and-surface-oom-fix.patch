@@ -1,0 +1,174 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] vm/gpu: expand KMA_DATA_SHARED VA (~5.4 GB), disable kdata VMGO fragmentation, cap GPU_KEPT_BYTES=256M, and rate-limit MiniIOSurface OOM
+
+Fixes the Stage A (032d36d) live-device MiniIOSurface OOM storm
+("no memory for 4259840 bytes (10 surfaces, 70 MB in use)", 6,662 repeats)
+that caused Safari crash-on-launch, wallpaper black/change, SpringBoard
+respring (PID 30 -> 534), and UI freeze:
+
+- kernel/patches/0005-vm.patch:
+  1. Set VMGO_MAX_KDATA_SIZE=0 in osfmk/vm/vm_map_store.c so 16 KB..1 MB
+     allocations in KMEM_RANGE_ID_DATA_SHARED / KMEM_RANGE_ID_DATA_PRIVATE
+     (pure byte buffers with no kernel pointers) no longer scatter 8-16 slot
+     VMGO guard chunks (up to 8 MB each) and fragment the range.
+  2. Port K90's BCM2837 VA budget fixes: lower ZONE_MAP_VA_SIZE from 24 GiB
+     to 16 GiB (osfmk/kern/zalloc.c) and cap compressor_pool_size at 4 GiB
+     (osfmk/vm/vm_compressor.c), expanding kmem_data_shared_range from
+     1,849 MB to ~5.4 GB.
+  3. Port K90's vm_pressure_response sane_size fix (osfmk/vm/vm_pageout.c)
+     so memorystatus_level matches kern_memorystatus.
+- drivers/iokit/BoardGPU.cpp:
+  Cap GPU_KEPT_BYTES back to 256 MiB (matching K90 AnnibaleGPUMemory.inc)
+  so multi-process Metal clients do not pin 640 MiB each of wired RAM.
+- drivers/iokit/MiniIOSurface.cpp:
+  Log kmem_alloc(KMA_DATA_SHARED) kr + vm_page_free/wire counts on the first
+  8 OOMs, and exponentially rate-limit OOM/create-failed logging after 32
+  lines so an app retry loop cannot wedge the console or wrap the log ring.
+
+---
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 97abf65..7d8d707 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -704,7 +704,7 @@ struct gpu_kept {
+ 	uint32_t                        flags;
+ };
+ #define GPU_KEPT                512
+-#define GPU_KEPT_BYTES          (640ull << 20)
++#define GPU_KEPT_BYTES          (256ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+ #define GPU_KEEP_FROM           (4u << 10)      /* keep 4 KiB+ buffers like K90 b5r29 to cut gemNew/SMMU churn */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+diff --git a/drivers/iokit/MiniIOSurface.cpp b/drivers/iokit/MiniIOSurface.cpp
+index f3885d4..b6a32b3 100644
+--- a/drivers/iokit/MiniIOSurface.cpp
++++ b/drivers/iokit/MiniIOSurface.cpp
+@@ -33,6 +33,8 @@
+ #include <sys/sysctl.h>
+ 
+ #include "MiniIOSurface.h"
++#include <vm/vm_kern_xnu.h>
++extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+ /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
+@@ -914,8 +916,22 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+ 	}
+ 	if (s->memory == NULL) {
+-		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
+-		    gSurfaceBytes >> 20);
++		static uint32_t oomLogged;
++		uint32_t n = ++oomLogged;
++		if (n <= 8) {
++			vm_offset_t probe = 0;
++			vm_size_t want = (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc);
++			kern_return_t kr = kmem_alloc(kernel_map, &probe, want,
++			    (kma_flags_t)(KMA_DATA_SHARED | KMA_ZERO), VM_KERN_MEMORY_IOKIT);
++			if (kr == KERN_SUCCESS) {
++				kmem_free(kernel_map, probe, want);
++			}
++			IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use; kmem_alloc=%d free=%u wire=%u)\n",
++			    alloc, gSurfaceCount, gSurfaceBytes >> 20, kr, vm_page_free_count, vm_page_wire_count);
++		} else if (n <= 32 || (n & (n - 1)) == 0) {
++			IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use; count=%u)\n",
++			    alloc, gSurfaceCount, gSurfaceBytes >> 20, n);
++		}
+ 		s->release();
+ 		*error = kIOReturnNoMemory;
+ 		return NULL;
+@@ -1790,9 +1806,13 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
+ 	s = surfaceCreate(props, &ret);
+ 	made_at = mach_absolute_time() - made_at;
+ 	if (s == NULL) {
+-		IOLog("MiniIOSurface: create failed 0x%x: %ux%u format 0x%x alloc %u\n", ret,
+-		    dictNumber(props, "IOSurfaceWidth", 0), dictNumber(props, "IOSurfaceHeight", 0),
+-		    dictNumber(props, "IOSurfacePixelFormat", 0), dictNumber(props, "IOSurfaceAllocSize", 0));
++		static uint32_t cfLogged;
++		uint32_t n = ++cfLogged;
++		if (n <= 32 || (n & (n - 1)) == 0) {
++			IOLog("MiniIOSurface: create failed 0x%x: %ux%u format 0x%x alloc %u (count=%u)\n", ret,
++			    dictNumber(props, "IOSurfaceWidth", 0), dictNumber(props, "IOSurfaceHeight", 0),
++			    dictNumber(props, "IOSurfacePixelFormat", 0), dictNumber(props, "IOSurfaceAllocSize", 0), n);
++		}
+ 		props->release();
+ 		return ret;
+ 	}
+diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
+index 908c42c..d6681f4 100644
+--- a/kernel/patches/0005-vm.patch
++++ b/kernel/patches/0005-vm.patch
+@@ -212,17 +212,68 @@ diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+ index a55d833..1135a42 100644
+ --- a/osfmk/vm/vm_map_store.c
+ +++ b/osfmk/vm/vm_map_store.c
+-@@ -63,7 +63,12 @@
++@@ -63,7 +63,13 @@
+   */
+  #define VMGO_SMALL_CONFIG       1
+  
+ -#define VMGO_MAX_KDATA_SIZE     MiB(128)
+ +/*
+-+ * haotian (matching K90): data allocations from 1 MB up are placed without guard objects.
+-+ * A guard object rounds up to the next power of two and reserves a 4-slot chunk, so
+-+ * 1-14 MB MiniIOSurface allocations exhausted KMA_DATA_SHARED at ~78 MB in use.
+++ * haotian: disable guard objects on KMA_DATA_SHARED / KMA_DATA_PRIVATE (pure byte buffers
+++ * with no kernel pointers). With MiB(1), 16 KB..1 MB surfaces/buffers still carved 8-16 slot
+++ * VMGO chunks (up to 8 MB each) and fragmented kmem_data_shared_range until 4 MB surface
+++ * allocations failed with KERN_NO_SPACE at 70 MB in use.
+ + */
+-+#define VMGO_MAX_KDATA_SIZE     MiB(1)
+++#define VMGO_MAX_KDATA_SIZE     0
+  
+  #define VMGO_CHUNK_LIMIT_2      MiB(64)
+  #define VMGO_CHUNK_LIMIT_3      MiB(2)
++diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
++index 9edf8c5c0c01..6a876dd412c7 100644
++--- a/osfmk/kern/zalloc.c
+++++ b/osfmk/kern/zalloc.c
++@@ -170,6 +170,14 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
++ #if   XNU_PLATFORM_MacOSX
++ #define ZONE_MAP_MAX            (32ULL << 30)
++ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+++#elif defined(ARM64_BOARD_CONFIG_BCM2837)
+++/*
+++ * haotian (matching K90): without KTRR the kernel heap lies between the physical
+++ * aperture and the CPU windows; lowering ZONE_MAP_VA_SIZE from 24 GiB to 16 GiB
+++ * reclaims 8 GiB of VA for kmem_data_shared_range / kmem_data_private_range.
+++ */
+++#define ZONE_MAP_MAX            (8ULL << 30)
+++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++ #else
++ #define ZONE_MAP_MAX            (8ULL << 30)
++ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
++diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
++index 147488f36ea4..8c6160157a98 100644
++--- a/osfmk/vm/vm_compressor.c
+++++ b/osfmk/vm/vm_compressor.c
++@@ -864,6 +864,12 @@ vm_compressor_set_size(void)
++ 
++ 	if (vm_compression_limit == 0) {
++ 		compressor_pool_size = max_mem;
+++#if defined(ARM64_BOARD_CONFIG_BCM2837)
+++		/* haotian (matching K90): cap compressor VA (~1.2x pool) to expand kmem ranges */
+++		if (compressor_pool_size > (4ULL << 30)) {
+++			compressor_pool_size = 4ULL << 30;
+++		}
+++#endif
++ 	}
++ 
++ #if XNU_TARGET_OS_WATCH
++diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
++index c082d1afcaa8..57d97025730a 100644
++--- a/osfmk/vm/vm_pageout.c
+++++ b/osfmk/vm/vm_pageout.c
++@@ -5276,7 +5276,8 @@ vm_pressure_response()
++ 
++ 	available_memory = (uint64_t) memorystatus_get_available_page_count();
++ 
++-	total_pages = (unsigned int) atop_64(max_mem);
+++	/* haotian (matching K90): sane_size, matching memstat_memory_size in kern_memorystatus */
+++	total_pages = (unsigned int) atop_64(sane_size);
++ #if CONFIG_SECLUDED_MEMORY
++ 	total_pages -= vm_page_secluded_count;
++ #endif /* CONFIG_SECLUDED_MEMORY */

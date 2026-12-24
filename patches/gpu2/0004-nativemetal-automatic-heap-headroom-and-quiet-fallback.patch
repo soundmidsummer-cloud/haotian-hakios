@@ -1,0 +1,65 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] AdrenoMetal: 2x automatic heap headroom for uncompressed Turnip targets and quiet fallback logging
+
+On-device logs (IMG_3320/IMG_3321, backboardd + SpringBoard) showed:
+  - backboardd's 25 MiB (26,214,400 B) MTLHeapTypeAutomatic heap repeatedly
+    refused 1206x2622 pf 115 (25,788,416 B) and 1350x852 pf 63 (5,111,808 B)
+    textures with OutOfMemory(Heap), driving 252 standalone gemNew + SMMU CB0
+    TLB sync allocations per 5 s plus continuous NBLOG console spam.
+  - SpringBoard's 128 KiB automatic heap refused the second 122x122 pf 80
+    (69,632 B) texture.
+
+Fixes:
+  1. Give MTLHeapTypeAutomatic heaps (<= 64 MiB) 2x backing capacity (falling
+     back to the exact requested size if allocation fails). MTLHeapTypePlacement
+     heaps are untouched.
+  2. Rate-limit NBLOG("native-metal: heap texture refused") to the first 8
+     when the automatic standalone fallback succeeds; always log on failure.
+
+Applies cleanly on AdrenoMetal c6d29ca after nativemetal-dada.patch and 0003.
+---
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 6e6885c..2c5356b 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1963,13 +1963,15 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NmbRenderPipelineDes
+     (int)(d.allowGPUOptimizedContents?1:0),(unsigned long)d.textureType,(unsigned long)d.sampleCount,(unsigned long)d.storageMode,(unsigned long)d.resourceOptions,
+     (unsigned long)d.cpuCacheMode,(unsigned long)d.hazardTrackingMode,(unsigned long)d.arrayLength,(unsigned long)d.depth]);
+   }
+-  NBLOG(@"native-metal: heap texture refused: %@",lastError());
+   // dada: an automatic heap's texture that does not fit is made on its own instead of refused: CoreAnimation draws nothing where its heap
+   // refuses (g2k26: full 25 MB heaps, and some fragmented -- 13 MB asked with 17.6 MB free in pieces of 8 MB), the screen flickering.
+   // Such a texture belongs to no heap's range; making it aliasable gives nothing back, and freeing it frees its own memory.
+   if(offset==UINT64_MAX && self.heapType!=MTLHeapTypePlacement) {
+    MTLTextureDescriptor *own=[d copy];own.resourceOptions=self.options&(MTLResourceStorageModeMask|MTLResourceCPUCacheModeMask);
+    if(id<MTLTexture> t=[(id<MTLDevice>)gDeviceObject newTextureWithDescriptor:own]) {
++    // haotian (0004): silence per-frame NBLOG console spam once automatic fallback succeeds (keep first 8).
++    static std::atomic<int> nbRefused{0};
++    if(nbRefused.fetch_add(1)<8)NBLOG(@"native-metal: heap texture refused (fallback ok): %@",lastError());
+     static std::atomic<uint64_t> apart{0};
+     if(apart.fetch_add(1)%50==0)consoleLine([NSString stringWithFormat:@"heap texture made apart (%llu so far)",(unsigned long long)apart.load()]);
+     // haotian (0003): did the fallback that follows the refusal hand the client a texture? First and every 50th.
+@@ -1982,6 +1984,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NmbRenderPipelineDes
+    static std::atomic<uint64_t> fallbacksFailed{0};
+    if(fallbacksFailed.fetch_add(1)%50==0)consoleLine([NSString stringWithFormat:@"native-metal: heap fallback standalone failed (%llu so far)",(unsigned long long)fallbacksFailed.load()]);
+   }
++  NBLOG(@"native-metal: heap texture refused: %@",lastError());
+   return nil;
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -2208,7 +2211,14 @@ struct NBWatermark {uint64_t value[2];};
+ }
+ - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
+  if(!d)return nil;
+- NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
++ // haotian (0004): tiered automatic heap headroom for uncompressed Turnip targets:
++ // <= 4 MiB gets 2x (SpringBoard 128 KiB -> 256 KiB); > 4 MiB gets +8 MiB (backboardd 25 MiB -> 33 MiB
++ // instead of 50 MiB, fitting 1206x2622 pf115 + 1350x852 pf63 without 50 MiB zero-fill/jetsam thrash).
++ uint64_t heapSize=(uint64_t)d.size;
++ if(d.type==MTLHeapTypeAutomatic && heapSize>0 && heapSize<=(4ull<<20))heapSize*=2ull;
++ else if(d.type==MTLHeapTypeAutomatic && heapSize>(4ull<<20) && heapSize<=(64ull<<20))heapSize+=(8ull<<20);
++ NmbHeap *handle=nmb_heap_new(gDevice,d.type,heapSize,(uint64_t)d.resourceOptions);
++ if(!handle && heapSize!=(uint64_t)d.size)handle=nmb_heap_new(gDevice,d.type,(uint64_t)d.size,(uint64_t)d.resourceOptions);
+  if(!handle){NBLOG(@"native-metal: heap refused: %@",lastError());return nil;}
+  // haotian (0003): the first 8 heaps a process makes, with the size it asked and the size the heap keeps (rounded to 16 KiB), type and modes.
+  static std::atomic<int> heapsMade{0};

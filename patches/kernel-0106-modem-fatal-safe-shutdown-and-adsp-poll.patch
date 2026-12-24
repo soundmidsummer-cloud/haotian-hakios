@@ -1,0 +1,197 @@
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -218,6 +218,7 @@
+ static vm_offset_t aoss_base, ipcc_base;
+ static uint32_t aoss_our_box;
+ static volatile bool adsp_hw_up, adsp_leaving, adsp_audio_active;
++static volatile uint64_t a8750_last_rx_us;
+ static bool adsp_started_by_us;
+ 
+ static uint16_t gpr_our_cid, gpr_their_cid;
+@@ -1568,6 +1569,9 @@
+ 		lck_mtx_unlock(&a8750_rx_mtx);
+ 		return;
+ 	}
++	if (r != w) {
++		a8750_last_rx_us = now_us();
++	}
+ 	while (r != w && r < g_their_qsz && w < g_their_qsz && npend < 16u) {
+ 		uint32_t w0 = glink_rd32(g_their_q, g_their_qsz, r);
+ 		uint32_t w1 = glink_rd32(g_their_q, g_their_qsz, r + 4u);
+@@ -2090,7 +2094,11 @@
+ 				thread_deallocate(bth);
+ 			}
+ 		}
+-		sleep_ms(adsp_audio_active ? 2u : (gpr_our_cid == 0 ? 5u : 20u));
++		if (a8750_last_rx_us != 0 && (now_us() - a8750_last_rx_us) < 1000000ULL) {
++			sleep_us(250u);
++		} else {
++			sleep_ms(adsp_audio_active ? 1u : (gpr_our_cid == 0 ? 5u : 20u));
++		}
+ 	}
+ 	thread_terminate(current_thread());
+ }
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1187,6 +1187,9 @@
+ }
+ 
+ /* Runtime monitor for MPSS slave-kernel SMP2P state changes and ERR_FATAL crashes (item 421). */
++static volatile bool modem_fatal_seen;
++static volatile bool modem_crashed;
++
+ static void
+ smp2p_monitor_runtime(void)
+ {
+@@ -1196,7 +1199,7 @@
+ 	uint64_t now = now_us();
+ 	uint32_t v = 0, f = 0;
+ 
+-	if (now - last_check < 100000ULL) {
++	if (modem_crashed || now - last_check < 100000ULL) {
+ 		return;
+ 	}
+ 	last_check = now;
+@@ -1215,6 +1218,7 @@
+ 		fatal_logged = true;
+ 		say("SMP2P: MODEM ERR_FATAL AT RUNTIME (slave-kernel=%#x flags=%#x)\n", v, f);
+ 		show_crash_reason();
++		modem_fatal_seen = true;
+ 	}
+ }
+ 
+@@ -2082,7 +2086,7 @@
+ 			}
+ 		}
+ 		qrtr_announce(header->from_node, 0, true);
+-		if (qrtr_lookups++ < 16) {
++		if (qrtr_lookups++ < 64) {
+ 			say("QRTR: the modem looks for service %u (%#x) instance %u: %u of ours\n", control->words[0],
+ 			    control->words[0], control->words[1], matches);
+ 		}
+@@ -3131,9 +3135,7 @@
+ 		if (tftp_writable(name)) {
+ 			mem = tftp_mem_named(name, false);
+ 			if (mem == NULL) {
+-				if (tftp_logged++ < TFTP_LOGGED) {
+-					say("tftp: RRQ %s: no such file\n", name);
+-				}
++				say("tftp: RRQ %s: no such file\n", name);
+ 				tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
+ 				return;
+ 			}
+@@ -3142,26 +3144,20 @@
+ 		} else if (tftp_readonly(name)) {
+ 			fw = tftp_fw_file(name);
+ 			if (fw == NULL) {
+-				if (tftp_logged++ < TFTP_LOGGED) {
+-					say("tftp: RRQ %s: not served\n", name);
+-				}
++				say("tftp: RRQ %s: not served\n", name);
+ 				tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
+ 				return;
+ 			}
+ 			bytes = fw->data;
+ 			size = fw->size;
+ 		} else {
+-			if (tftp_logged++ < TFTP_LOGGED) {
+-				say("tftp: RRQ %s: outside the served trees\n", name);
+-			}
++			say("tftp: RRQ %s: outside the served trees\n", name);
+ 			tftp_send_error(node, port, TFTP_ERR_NOT_FOUND, "file not found");
+ 			return;
+ 		}
+ 	} else {
+ 		if (!tftp_writable(name)) {
+-			if (tftp_logged++ < TFTP_LOGGED) {
+-				say("tftp: WRQ %s: refused (read-only)\n", name);
+-			}
++			say("tftp: WRQ %s: refused (read-only)\n", name);
+ 			tftp_send_error(node, port, TFTP_ERR_ACCESS, "Access violation");
+ 			return;
+ 		}
+@@ -5804,11 +5800,72 @@
+ 	}
+ }
+ 
++static volatile bool modem_leaving;
++static bool modem_dtb_authed, modem_fw_authed;
++static uint32_t max_step;
++static uint32_t listen_seconds = 4;
++
++/*
++ * Safe runtime MPSS ERR_FATAL teardown (matches Linux qcom_q6v5_pas.c / remoteproc_core.c):
++ * shuts down the crashed MPSS cleanly via PAS_SHUTDOWN + AOSS load_state=off + SMEM TCSR lock
++ * release so an unhandled modem fatal state cannot trip SM8750 watchdog/PS_HOLD and hard-reset
++ * the entire phone. Does not attempt warm MPSS restart while IPA v5.5 is active.
++ */
++static void
++modem_fatal_teardown(void)
++{
++	unsigned tries = 0;
++	uint32_t lock_owner = 0;
++	bool aoss_off = false;
++
++	modem_crashed = true;
++	modem_fatal_seen = false;
++	qmi_stop();
++	rmtfs_stop();
++	tftp_stop();
++	if (ipa_prepared) {
++		hakios_cell_session(false, 0, 0, 0, 0, 0, 0);
++		hakios_ipa_data_stop(true);
++		ipa_data_ok = false;
++	}
++	while (modem_fw_authed && tries < 50u) {
++		tries++;
++		if (pas_shutdown(PAS_MODEM, "modem")) {
++			modem_fw_authed = false;
++			break;
++		}
++		sleep_ms(100);
++	}
++	if (modem_dtb_authed) {
++		if (pas_shutdown(PAS_MODEM_DTB, "modem_dtb")) {
++			modem_dtb_authed = false;
++		}
++	}
++	aoss_off = hakios_aoss_qmp_send("{class: image, res: load_state, name: modem, val: off}");
++	(void)hakios_rpmh_arc_vote("mss.lvl", 0);
++	if (smem_lock_base != 0) {
++		lock_owner = rd(smem_lock_base);
++		if (lock_owner == (SMEM_MPSS + 1u)) {
++			wr(smem_lock_base, 0);
++		}
++	}
++	say("SMP2P: modem ERR_FATAL handled cleanly (pas_fw_off=%d tries=%u pas_dtb_off=%d aoss_off=%d smem_lock=%#x); "
++	    "modem left off to prevent SM8750 SoC reset\n",
++	    modem_fw_authed ? 0 : 1, tries, modem_dtb_authed ? 0 : 1, aoss_off ? 1 : 0, lock_owner);
++}
++
+ static void
+ qrtr_service(void)
+ {
++	if (modem_crashed) {
++		return;
++	}
+ 	smp2p_ipa_service();
+ 	smp2p_monitor_runtime();
++	if (modem_fatal_seen) {
++		modem_fatal_teardown();
++		return;
++	}
+ 	glink_process_rx();
+ 	tftp_tick();
+ 	qrtr_flush_tx();
+@@ -5819,11 +5876,6 @@
+ 
+ /* ---- the bring-up thread ------------------------------------------------------------------------- */
+ 
+-static volatile bool modem_leaving;
+-static bool modem_dtb_authed, modem_fw_authed;
+-static uint32_t max_step;
+-static uint32_t listen_seconds = 4;
+-
+ static bool
+ stop_after(unsigned step)
+ {

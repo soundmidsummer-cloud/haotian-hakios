@@ -1,0 +1,22 @@
+diff --git a/init/init.c b/init/init.c
+index 08e83904..996093e6 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -2579,6 +2579,17 @@ main(int argc, char **argv, char **envp)
+ 	for (int i = 0; i < failures && i < 64; i++) {
+ 		printf("  FAILED: %s\n", failed[i]);
+ 	}
++	/*
++	 * init_hold_early: stop before the rc runs, after the failing checks are listed. init_hold (after
++	 * run_rc) is never reached when the rc mounts and launchd starts and then dies -- init has been
++	 * replaced by then, and the console it printed goes with the reboot.
++	 */
++	if (boot_arg("init_hold_early") != NULL) {
++		printf("\n  init_hold_early: staying here, the console above is the record\n");
++		for (;;) {
++			usleep(1000000);
++		}
++	}
+ 	/* daemons that do not run as root get the console as their standard error too */
+ 	chmod("/dev/console", 0666);
+ 	configure_inject();

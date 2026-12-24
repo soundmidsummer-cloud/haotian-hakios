@@ -1,0 +1,393 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] power/gpu: add dynamic SCMI CPU governor (scmi_gov=1) and Adreno 830 IFPC (adreno8_ifpc=1)
+
+Addresses the 89.6-98.7 C idle/UI thermal ceiling observed in IMG_3319-3323
+(aligned with K90 2026-11-22-idle-heat-vs-android.md and adreno8_gpu.c):
+
+  1. drivers/board/scmi_perf.c:
+     Previously scmi_perf=2 pinned both SM8750 Oryon CPU clusters (CPU0-5 @
+     3.53 GHz, CPU6-7 @ 4.32 GHz) permanently at maximum frequency until
+     thermal=2 stepped them down at 85-98 C. Add a lightweight dynamic SCMI
+     CPU frequency governor (scmi_gov=1 default, scmi_gov=0 disables):
+       - Records each domain's lowest described firmware level key (scmi_min)
+         for idle scaling while preserving scmi_found for loader_return quiesce.
+       - Treats thermal.c hakios_scmi_perf_set() calls as a dynamic ceiling
+         (scmi_cap) instead of fighting the governor.
+       - Samples per-CPU ml_cpu_idle_time() every 30 ms per cluster, ramps UP
+         immediately on load or touch (hakios_touch_last, 600 ms boost), and
+         steps DOWN smoothly to scmi_min when idle.
+
+  2. drivers/board/adreno_gen8.c:
+     Add adreno8_ifpc boot-arg (default 1 on HWSCHED, adreno8_ifpc=0 disables):
+       - Enables HFI feature 9 (IFPC) during HWSCHED START (powerup list
+         a8_powerup_ifpc + a8_powerup + a8_powerup_ext is already uploaded).
+       - Releases GMU OOB_GPU (BIT(31) on GMU_HOST2GMU_SET) after the step 14g
+         RB0 smoke test passes, matching K90 adreno8_gpu_oob_release() so GMU
+         collapses GX 3D core power between idle frames.
+---
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index b216637..e054b86 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2028,6 +2028,7 @@ static struct {
+ 	bool ready;
+ 	bool hwsched;
+ 	bool preempt;
++	bool ifpc;
+ 	uint32_t hwctx_count;
+ 	struct adreno8_hwctx hwctx[ADRENO8_HWCTX_SLOTS];
+ 	vm_offset_t gpu;
+@@ -4117,8 +4118,10 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	uint32_t cb0_off = (pages + GPU_CONTEXT) * page_sz;
+ 	uint32_t cb3_off = (pages + SECURE_CONTEXT) * page_sz;
+ 	uint32_t preempt = 0u;
++	uint32_t ifpc = 1u;
+ 
+ 	(void)PE_parse_boot_argn("adreno8_preempt", &preempt, sizeof(preempt));
++	(void)PE_parse_boot_argn("adreno8_ifpc", &ifpc, sizeof(ifpc));
+ 	if (sqe_img == NULL || sqe_sz < 8u || (sqe_sz & 3u) != 0 ||
+ 	    aqe_img == NULL || aqe_sz < 8u || (aqe_sz & 3u) != 0) {
+ 		printf("adreno8: step 14: missing/invalid sqe/aqe in fw-gpu\n");
+@@ -4222,14 +4225,14 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	mctx.sec_next = ADRENO8_SECURE_IOVA_START;
+ 	ctx->mem_ctx = &mctx;
+ 
+-	const uint32_t f_ifpc[3]   = { 9u, 0u, 0u };
++	const uint32_t f_ifpc[3]   = { 9u, ifpc ? 1u : 0u, 0u };
+ 	const uint32_t f_hwsch[3]  = { 1u, 1u, 0u };
+ 	const uint32_t f_16[3]     = { 16u, 1u, 0u };
+ 	const uint32_t handle      = 0u;
+ 	const uint32_t f_pre[3]    = { 2u, preempt ? 1u : 0u, 0u };
+ 	const uint32_t f_aqe[3]    = { 29u, 1u, 0u };
+ 	const uint32_t dcvs_on[3]  = { 1u, 1u, 2u };
+-	if (!adreno8_hfi_send(ctx, 11u, f_ifpc, 3u, "HWSCHED IFPC=0") ||
++	if (!adreno8_hfi_send(ctx, 11u, f_ifpc, 3u, "HWSCHED IFPC") ||
+ 	    !adreno8_hfi_send(ctx, 11u, f_hwsch, 3u, "HWSCHED enable") ||
+ 	    !adreno8_hfi_send(ctx, 11u, f_16, 3u, "HWSCHED feat16") ||
+ 	    !adreno8_hfi_send(ctx, 14u, &handle, 1u, "HWSCHED core fw") ||
+@@ -4505,9 +4508,16 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 		}
+ 	}
+ 
++	if (ifpc != 0u) {
++		/* gen8_gmu_oob_clear(oob_gpu): BIT(31) on HOST2GMU_SET releases OOB so GMU collapses GX between frames. */
++		wr(gmu + GMU_HOST2GMU_SET, 1u << 31);
++		__asm__ volatile ("dsb sy" : : : "memory");
++		g_a8.ifpc = true;
++		printf("adreno8: step 14: GPU OOB released for IFPC inter-frame GX collapse\n");
++	}
+ 	adreno8_hfi_irq_attach();
+-	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums tick=%llums irq=%u)\n",
+-	    nslots, preempt ? 1u : 0u, mctx.sec_cb3_on ? 1u : 0u, ADRENO8_VA_START, ADRENO8_VA_SIZE_HWSCHED,
++	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u ifpc=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums tick=%llums irq=%u)\n",
++	    nslots, preempt ? 1u : 0u, g_a8.ifpc ? 1u : 0u, mctx.sec_cb3_on ? 1u : 0u, ADRENO8_VA_START, ADRENO8_VA_SIZE_HWSCHED,
+ 	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u,
+ 	    adreno8_opp_hz[g_a8.dcvs_boost_lvl] / 1000000u, g_a8.dcvs_boost_ms,
+ 	    g_a8.dcvs_tick_ns / NSEC_PER_MSEC, g_a8_hfi_irq_on ? 1u : 0u);
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index 34c486c..12d3235 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -14,6 +14,8 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/vm_param.h>
+ #include <machine/machine_routines.h>
+@@ -25,6 +27,9 @@
+ #include "log.h"
+ #include <sys/systm.h>
+ 
++extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
++extern uint64_t hakios_touch_last;
++
+ #define SCMI_SHMEM_SIZE         0x80UL
+ #define SCMI_SHMEM_SIZE_V2      0x200UL
+ #define SCMI_MAILBOX_SIZE       0x1000UL
+@@ -40,6 +45,10 @@
+ #define SCMI_PERF_DESCRIBE_FASTCHANNEL  0xb
+ #define SCMI_DOMAINS_MAX        4
+ #define SCMI_LEVELS_MAX         64u
++#define SCMI_GOV_MAX_CPUS       16u
++#define SCMI_GOV_TICK_MS        30u
++#define SCMI_GOV_DOWN_TICKS     8u
++#define SCMI_GOV_TOUCH_BOOST_MS 600u
+ 
+ static vm_offset_t scmi_shmem, scmi_mailbox;
+ static vm_size_t scmi_shmem_size = SCMI_SHMEM_SIZE;
+@@ -50,6 +59,12 @@ static unsigned scmi_domains;                   /* domains with their level, lim
+ static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
+ static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
+ static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
++static uint32_t scmi_min[SCMI_DOMAINS_MAX];     /* lowest described firmware level key (idle governor floor) */
++static uint32_t scmi_cap[SCMI_DOMAINS_MAX];     /* dynamic thermal ceiling set by thermal.c */
++static uint32_t scmi_gov_mode = 1;              /* boot-arg scmi_gov=0 disables dynamic CPU frequency scaling */
++static bool scmi_gov_active;
++static volatile bool scmi_gov_leaving;
++static int scmi_gov_poke;
+ static uint32_t scmi_fc_mode = 1;               /* boot-arg scmi_fc=0 disables fast-channel writes */
+ static volatile uint32_t *scmi_fc_level[SCMI_DOMAINS_MAX];
+ static volatile uint8_t *scmi_fc_bell[SCMI_DOMAINS_MAX];
+@@ -138,6 +153,8 @@ void hakios_scmi_perf_init(void);
+ int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
+ int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+ static int scmi_set(unsigned domain, uint32_t level);
++static int scmi_set_level(unsigned domain, uint32_t level, uint32_t floor_lvl);
++static void scmi_gov_thread(void *arg, wait_result_t wr);
+ 
+ /*
+  * Query PERFORMANCE_DESCRIBE_LEVELS (SCMI 4.0: 5 words/entry when version >= 4.0) for a domain whose
+@@ -146,7 +163,8 @@ static int scmi_set(unsigned domain, uint32_t level);
+  * because SM8750's sustained level index attribute can name a non-existent or turbo-only level.
+  */
+ static bool
+-scmi_describe_levels(uint32_t domain, uint32_t version, bool indexed, uint32_t sustained_khz, uint32_t *top_out)
++scmi_describe_levels(uint32_t domain, uint32_t version, bool indexed, uint32_t sustained_khz,
++    uint32_t *min_out, uint32_t *top_out)
+ {
+ 	uint32_t answer[SCMI_WORDS_MAX];
+ 	unsigned entry = version >= 0x40000 ? 5u : 3u;
+@@ -206,6 +224,9 @@ scmi_describe_levels(uint32_t domain, uint32_t version, bool indexed, uint32_t s
+ 	}
+ 	hakios_say("scmi-perf: domain %u levels: %u entries (%u..%u kHz, keys %u..%u), target key %u (%u kHz)\n",
+ 	    domain, count, min_khz, max_khz, min_key, max_key, best_key, best_khz);
++	if (min_out != NULL && min_key != UINT32_MAX) {
++		*min_out = min_key;
++	}
+ 	*top_out = best_key;
+ 	return true;
+ }
+@@ -350,18 +371,20 @@ hakios_scmi_perf_init(void)
+ 			hakios_say("scmi-perf: domain %u limits %u..%u\n", domain, limits[1], limits[0]);
+ 		} else {
+ 			uint32_t top_lvl = sustained;
++			uint32_t min_lvl = level;
+ 			bool described = false;
+ 
+ 			if (scmi_doorbell_v2 != 0 && indexed) {
+-				described = scmi_describe_levels(domain, version, indexed, sustained_khz, &top_lvl);
++				described = scmi_describe_levels(domain, version, indexed, sustained_khz, &min_lvl, &top_lvl);
+ 			}
++			scmi_min[domain] = min_lvl;
+ 			if (top_lvl > level) {
+ 				/* Firmware with set_limits=0 refuses PERFORMANCE_LIMITS_GET (SM8750): raise to described/sustained top. */
+ 				limits[0] = top_lvl;
+ 				limits[1] = level;
+ 				have_limits = true;
+-				hakios_say("scmi-perf: domain %u no limits from the firmware: top %u (%s), floor %u (found)\n",
+-				    domain, limits[0], described ? "levels" : "sustained", limits[1]);
++				hakios_say("scmi-perf: domain %u no limits from the firmware: top %u (%s), floor %u (found), min %u\n",
++				    domain, limits[0], described ? "levels" : "sustained", limits[1], min_lvl);
+ 			}
+ 		}
+ 		/* only a prefix of domains that answered both is handed on: a gap would shift the numbering */
+@@ -383,7 +406,11 @@ hakios_scmi_perf_init(void)
+ 		}
+ 		scmi_found[domain] = scmi_now[domain] = level;
+ 		scmi_top[domain] = limits[0];
++		scmi_cap[domain] = limits[0];
+ 		scmi_floor[domain] = MAX(level, limits[1]);
++		if (scmi_min[domain] > scmi_floor[domain]) {
++			scmi_min[domain] = scmi_floor[domain];
++		}
+ 		scmi_domains++;
+ 	}
+ 	if (enabled >= 2) {
+@@ -418,11 +445,147 @@ hakios_scmi_perf_init(void)
+ 			if (status != 0) {
+ 				scmi_top[domain] = scmi_found[domain];
+ 			}
++			scmi_cap[domain] = scmi_top[domain];
+ 		}
+ 		scmi_handed = scmi_domains;
++		(void)PE_parse_boot_argn("scmi_gov", &scmi_gov_mode, sizeof(scmi_gov_mode));
++		if (scmi_gov_mode != 0 && scmi_handed > 0) {
++			thread_t thread;
++			scmi_gov_active = true;
++			if (kernel_thread_start(scmi_gov_thread, NULL, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++			} else {
++				scmi_gov_active = false;
++			}
++		}
+ 	}
+ }
+ 
++static void
++scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	unsigned ncpus = topology ? MIN((unsigned)topology->num_cpus, SCMI_GOV_MAX_CPUS) : 8u;
++	uint64_t idle_prev[SCMI_GOV_MAX_CPUS] = { 0 };
++	uint64_t then = mach_absolute_time(), report_at = then, touch_boost_abs = 0;
++	uint32_t light_ticks[SCMI_DOMAINS_MAX] = { 0 };
++	uint32_t changes = 0;
++
++	nanoseconds_to_absolutetime((uint64_t)SCMI_GOV_TOUCH_BOOST_MS * NSEC_PER_MSEC, &touch_boost_abs);
++	for (unsigned c = 0; c < ncpus; c++) {
++		(void)ml_cpu_idle_time((int)c, &idle_prev[c]);
++	}
++	hakios_say("scmi-gov: dynamic CPU governor active (%u domains, %u CPUs, tick %u ms, touch boost %u ms)\n",
++	    scmi_handed, ncpus, SCMI_GOV_TICK_MS, SCMI_GOV_TOUCH_BOOST_MS);
++
++	while (!__atomic_load_n(&scmi_gov_leaving, __ATOMIC_ACQUIRE)) {
++		uint32_t busy_max[SCMI_DOMAINS_MAX] = { 0 };
++		uint64_t now, span;
++
++		assert_wait_timeout((event_t)&scmi_gov_poke, THREAD_UNINT, SCMI_GOV_TICK_MS, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		if (__atomic_load_n(&scmi_gov_leaving, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++		now = mach_absolute_time();
++		span = now - then;
++		then = now;
++		if (span == 0) {
++			continue;
++		}
++		for (unsigned c = 0; c < ncpus; c++) {
++			uint64_t idle_now = 0, didle, dbusy;
++			unsigned dom = (scmi_handed >= 2 && c >= 6u) ? 1u : 0u;
++			uint32_t permille;
++
++			if (!ml_cpu_idle_time((int)c, &idle_now)) {
++				continue;
++			}
++			didle = (idle_now >= idle_prev[c]) ? (idle_now - idle_prev[c]) : 0ULL;
++			idle_prev[c] = idle_now;
++			dbusy = (didle < span) ? (span - didle) : 0ULL;
++			permille = (uint32_t)((dbusy * 1000ULL) / span);
++			if (permille > busy_max[dom]) {
++				busy_max[dom] = permille;
++			}
++		}
++
++		uint64_t touched = hakios_touch_last;
++		bool touch_active = (touched != 0 && now >= touched && (now - touched) < touch_boost_abs);
++
++		for (unsigned d = 0; d < scmi_handed; d++) {
++			uint32_t lo = scmi_min[d];
++			uint32_t hi = scmi_top[d];
++			uint32_t cap = __atomic_load_n(&scmi_cap[d], __ATOMIC_ACQUIRE);
++			uint32_t cur = scmi_now[d];
++			uint32_t want;
++
++			if (hi <= lo) {
++				continue;
++			}
++			if (cap > hi) {
++				cap = hi;
++			}
++			if (cap < lo) {
++				cap = lo;
++			}
++			if (cur == UINT32_MAX || cur > hi) {
++				cur = hi;
++			}
++			/* Target ~65% busy so interactive bursts ramp swiftly while idle settles to min. */
++			uint32_t span_lvl = hi - lo;
++			uint32_t load_want = lo + (uint32_t)(((uint64_t)span_lvl * busy_max[d] + 325ULL) / 650ULL);
++			if (load_want > hi) {
++				load_want = hi;
++			}
++			if (busy_max[d] < 120u) {
++				load_want = lo;
++			}
++			want = load_want;
++			if (touch_active) {
++				uint32_t boost = lo + (span_lvl * 65u) / 100u;
++				if (want < boost) {
++					want = boost;
++				}
++			}
++			if (want > cap) {
++				want = cap;
++			}
++			if (want >= cur) {
++				light_ticks[d] = 0;
++				if (want > cur && scmi_set_level(d, want, lo) == 0) {
++					changes++;
++				}
++			} else if (++light_ticks[d] >= SCMI_GOV_DOWN_TICKS) {
++				light_ticks[d] = 0;
++				/* Step down smoothly (halfway to target, at least 1 step) to avoid audio/UI dips. */
++				uint32_t next = (cur - want > 2u) ? (cur - (cur - want) / 2u) : want;
++				if (next < lo) {
++					next = lo;
++				}
++				if (scmi_set_level(d, next, lo) == 0) {
++					changes++;
++				}
++			}
++		}
++
++		uint64_t report_ns = 0;
++		absolutetime_to_nanoseconds(now - report_at, &report_ns);
++		if (report_ns >= 30ULL * NSEC_PER_SEC) {
++			report_at = now;
++			if (scmi_handed >= 2) {
++				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) dom1=%u/%u(cap=%u busy=%u%%) changes=%u\n",
++				    scmi_now[0], scmi_top[0], scmi_cap[0], busy_max[0] / 10u,
++				    scmi_now[1], scmi_top[1], scmi_cap[1], busy_max[1] / 10u, changes);
++			} else {
++				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) changes=%u\n",
++				    scmi_now[0], scmi_top[0], scmi_cap[0], busy_max[0] / 10u, changes);
++			}
++		}
++	}
++	thread_terminate(current_thread());
++}
++
+ /*
+  * At the run's end (osfmk/arm64/loader_return.c; the other processors stopped, interrupts off): each domain asked back to
+  * the level it was found at. The loader runs a next kernel without a reset: one left at the top finds it there, takes it for
+@@ -434,6 +597,7 @@ hakios_scmi_perf_quiesce(void)
+ {
+ 	unsigned domain, i;
+ 
++	__atomic_store_n(&scmi_gov_leaving, true, __ATOMIC_RELEASE);
+ 	for (domain = 0; domain < scmi_domains && scmi_now[domain] == scmi_found[domain]; domain++) {
+ 	}
+ 	if (domain == scmi_domains) {
+@@ -500,18 +664,26 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
+ 	if (domain >= scmi_handed) {
+ 		return -1;
+ 	}
++	if (scmi_gov_active) {
++		uint32_t cap = MIN(MAX(level, scmi_min[domain]), scmi_top[domain]);
++		__atomic_store_n(&scmi_cap[domain], cap, __ATOMIC_RELEASE);
++		if (scmi_now[domain] != UINT32_MAX && scmi_now[domain] > cap) {
++			return scmi_set_level(domain, cap, scmi_min[domain]);
++		}
++		return 0;
++	}
+ 	return scmi_set(domain, level);
+ }
+ 
+ static int
+-scmi_set(unsigned domain, uint32_t level)
++scmi_set_level(unsigned domain, uint32_t level, uint32_t floor_lvl)
+ {
+ 	uint32_t in[2], was;
+ 	unsigned words;
+ 	int status;
+ 
+ 	/* (the top wins over a floor above it: a domain not raised has the level found for its top) */
+-	level = MIN(MAX(level, scmi_floor[domain]), scmi_top[domain]);
++	level = MIN(MAX(level, floor_lvl), scmi_top[domain]);
+ 	in[0] = domain;
+ 	in[1] = level;
+ 	lck_mtx_lock(&scmi_lock);
+@@ -535,3 +707,9 @@ scmi_set(unsigned domain, uint32_t level)
+ 	lck_mtx_unlock(&scmi_lock);
+ 	return status;
+ }
++
++static int
++scmi_set(unsigned domain, uint32_t level)
++{
++	return scmi_set_level(domain, level, scmi_floor[domain]);
++}

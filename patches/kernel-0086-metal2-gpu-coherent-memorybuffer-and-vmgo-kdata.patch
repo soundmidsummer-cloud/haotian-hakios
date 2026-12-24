@@ -1,0 +1,308 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] metal=2: VMGO_MAX_KDATA_SIZE=1MiB, MiniIOSurface OOM eviction, zero-copy memoryBuffer (0x7c), and gpu_coherent=1
+
+Fixes the two remaining root causes observed on real Xiaomi 15 Pro under metal=2
+(AnnibaleMetal) after MTLCompilerService restoration (0e06d52):
+
+  1. Screen blackout after ~2 minutes (13,950 MiniIOSurface OOM lines:
+     "no memory for 1064960 bytes (19 surfaces, 78 MB in use)"):
+     - Append K90's osfmk/vm/vm_map_store.c fix (VMGO_MAX_KDATA_SIZE MiB(1)) to
+       kernel/patches/0005-vm.patch so 1-14 MB MiniIOSurface KMA_DATA_SHARED
+       allocations do not consume 4x power-of-2 VM guard object chunks.
+     - Add an OOM fallback in MiniIOSurface.cpp::surfaceMemory() that evicts
+       idle gSurfaceKept[] entries and retries once before returning kIOReturnNoMemory.
+
+  2. Severe UI lag (~3-5 FPS; 200-315 ms/frame in mesa.buffer_textures_refresh):
+     - Implement zero-copy memoryBuffer() on ioctl 0x7c under metal=2 (matching
+       K90 AnnibaleGPUUserClient::memoryBuffer), wiring caller pages directly
+       with kIODirectionOut + MSM_BO_GPU_READONLY fallback for read-only mmaps
+       and zero kernel_map VA usage. Eliminates AnnibaleMetal's per-frame
+       vm_read_overwrite + FNV-1a CPU mirror hashing fallback.
+     - Add gpu_coherent=1 support in adreno_gen8.c (CB0 S2CR SHCFG_DEF + user BO
+       PTE MAIR[1] WB-WA ISH) and BoardGPU.cpp (skip submit/gemNew/drawn cache
+       flushes when gpu_coherent=1), while keeping safe non-coherent single-flush
+       RO and per-submit RW physical-address cache sync when gpu_coherent=0.
+---
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 1b57017..f54e165 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -105,6 +105,7 @@ static uint32_t g_a8_opp_count = 10u;
+ #define SMMU_PHYS_LIMIT         (1ULL << 36)
+ #define SMMU_SMR_VALID          (1u << 31)
+ #define SMMU_S2CR_FAULT         (2u << 16)
++#define SMMU_S2CR_SHCFG_DEF     (0u << 8)
+ #define SMMU_S2CR_SHCFG_NSH     (3u << 8)
+ #define SMMU_CB_SCTLR_ON        (1u | 2u | 4u | 32u) /* M, TRE, AFE, CFRE */
+ #define SMMU_PTE_TABLE          3ULL
+@@ -381,6 +382,8 @@ adreno8_scm_call4(uint64_t fn, uint64_t nargs, uint64_t a0, uint64_t a1, uint64_
+ 	return status;
+ }
+ 
++static bool g_a8_coherent;                      /* boot-arg gpu_coherent=1: cacheable ISH user BO PTEs */
++
+ static uint64_t
+ adreno8_gpu_pte_attr(uint32_t prot)
+ {
+@@ -397,6 +400,17 @@ adreno8_gpu_pte_attr(uint32_t prot)
+ 	return attr;
+ }
+ 
++static uint64_t
++adreno8_bo_pte_attr(uint32_t prot)
++{
++	uint64_t attr = adreno8_gpu_pte_attr(prot);
++	if (g_a8_coherent) {
++		/* Match K90 adreno8_smmu_private.h: MAIR[1] (0xff WB-WA) + Inner Shareable (SH=3). */
++		attr |= (1ULL << 2) | (3ULL << 8);
++	}
++	return attr;
++}
++
+ static uint64_t *
+ adreno8_pt_alloc(struct adreno8_pt_pool *pool, uint64_t *pa_out)
+ {
+@@ -2812,7 +2826,7 @@ adreno8_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ 		return false;
+ 	}
+ 	uint32_t prot = ADRENO8_MEM_READ | ADRENO8_MEM_EXEC | (read_only ? 0u : ADRENO8_MEM_WRITE);
+-	return adreno8_pt_map_one_pa(g_a8.pt, g_a8.l0, address, phys, adreno8_gpu_pte_attr(prot));
++	return adreno8_pt_map_one_pa(g_a8.pt, g_a8.l0, address, phys, adreno8_bo_pte_attr(prot));
+ }
+ 
+ void
+@@ -4365,7 +4379,7 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	adreno8_flush_mem(scratch_va, scratch_map);
+ 	adreno8_pt_commit(&gpu_pt);
+ 
+-	uint32_t s2cr0 = SMMU_S2CR_SHCFG_NSH | GPU_CONTEXT;
++	uint32_t s2cr0 = (g_a8_coherent ? SMMU_S2CR_SHCFG_DEF : SMMU_S2CR_SHCFG_NSH) | GPU_CONTEXT;
+ 	uint64_t ttbr0 = l0_pa | ((uint64_t)GPU_CONTEXT << 48);
+ 	wr(smmu + SMMU_S2CR(GPU_MATCH), SMMU_S2CR_FAULT | SMMU_S2CR_SHCFG_NSH);
+ 	wr(smmu + SMMU_SMR(GPU_MATCH), SMMU_SMR_VALID | GPU_STREAM);
+@@ -5355,6 +5369,11 @@ hakios_adreno8_init(void)
+ 	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
+ 		return;
+ 	}
++	uint32_t coherent = 0;
++	g_a8_coherent = PE_parse_boot_argn("gpu_coherent", &coherent, sizeof(coherent)) && coherent == 1u;
++	if (g_a8_coherent) {
++		printf("adreno8: gpu_coherent=1 (CB0 SHCFG_DEF + BO PTE MAIR[1] WB-WA ISH)\n");
++	}
+ 	if (hakios_board()->adreno.gpucc == 0) {
+ 		printf("adreno8: adreno8=%u asked, but this SoC has no adreno { }\n", steps);
+ 		return;
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 2cd8300..baeb569 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -268,6 +268,7 @@ gpuRefusalSaid(void)
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
++static bool gGPUCoherent;                       /* boot-arg gpu_coherent=1: GPU snoops CPU caches */
+ static uint32_t gGPUMetalMode;                  /* boot-arg metal=1 (HakiosMetal) or metal=2 (AnnibaleMetal) */
+ /*
+  * boot-arg gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's
+@@ -387,7 +388,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+ 		if (done && surface->cpuSynced != fence) {
+ 			surface->cpuSynced = fence;
+-			syncCache = surface->client == NULL && surface->kbase != NULL &&
++			syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
+ 			    surface->info.allocSize != 0;
+ 		}
+ 		IOLockUnlock(gGPULock);
+@@ -589,7 +590,10 @@ HakiosGPUStart(void)
+ 	uint32_t cached = 0;
+ 	uint64_t chip_id = 0;
+ 
+-	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
++	uint32_t coherent = 0;
++
++	gGPUCoherent = PE_parse_boot_argn("gpu_coherent", &coherent, sizeof(coherent)) && coherent == 1u;
++	gGPUCached = (PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0) || gGPUCoherent;
+ 	gGPUMetalMode = 0;
+ 	(void)PE_parse_boot_argn("metal", &gGPUMetalMode, sizeof(gGPUMetalMode));
+ 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
+@@ -1506,7 +1510,9 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+ 		if (passing != NULL) {
+ 			bzero((void *) passing->getVirtualAddress(), (size_t) size);
+-			hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
++			if (!gGPUCoherent) {
++				hakios_gpu_to_memory((void *) passing->getVirtualAddress(), size);
++			}
+ 			passing->release();
+ 		}
+ 	}
+@@ -1549,8 +1555,55 @@ IOReturn
+ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
+ {
+ 	if (gGPUMetalMode == 2u) {
+-		/* Match K90 AnnibaleGPUMemory.inc (!gGPUCoherent): refuse 0x7c so AnnibaleMetal uses WC BOs + mirror pull. */
+-		return kIOReturnUnsupported;
++		/*
++		 * AnnibaleMetal zero-copy -newBufferWithBytesNoCopy: import (0x7c), matching K90
++		 * AnnibaleGPUUserClient::memoryBuffer(). Avoids AnnibaleMetal's slow vm_read_overwrite
++		 * per-frame mirror-hash fallback (~200 ms/frame in backboardd). Wires caller pages
++		 * directly without consuming kernel_map VA; read-only mappings (wallpaper/asset mmap)
++		 * fall back to kIODirectionOut + MSM_BO_GPU_READONLY.
++		 */
++		IOMemoryDescriptor * memory;
++		struct gpu_buffer * b = NULL;
++		uint32_t flags = GPU_BUFFER_HOST;
++		IOReturn ret;
++
++		if (request->bytes == 0 || request->bytes > GPU_BUFFER_MAX ||
++		    ((request->address | request->bytes) & 4095ull) != 0) {
++			return kIOReturnBadArgument;
++		}
++		memory = IOMemoryDescriptor::withAddressRange(request->address, request->bytes, kIODirectionInOut, fTask);
++		if (memory == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if ((ret = memory->prepare()) == KERN_PROTECTION_FAILURE) {
++			memory->release();
++			memory = IOMemoryDescriptor::withAddressRange(request->address, request->bytes, kIODirectionOut, fTask);
++			if (memory == NULL) {
++				return kIOReturnNoMemory;
++			}
++			ret = memory->prepare();
++			flags |= MSM_BO_GPU_READONLY;
++		}
++		if (ret != kIOReturnSuccess) {
++			memory->release();
++			return ret;
++		}
++		IOLockLock(gGPULock);
++		b = newBuffer(memory, 0, request->bytes, flags, &request->handle);
++		if (b != NULL) {
++			b->memory = memory;
++			b->map = NULL;
++			b->kernel = NULL;
++			b->client = !gGPUCoherent;
++			b->pushed = 0;
++		}
++		IOLockUnlock(gGPULock);
++		if (b == NULL) {
++			memory->complete();
++			memory->release();
++			return kIOReturnNoMemory;
++		}
++		return kIOReturnSuccess;
+ 	}
+ 	const uint64_t start = trunc_page_64(request->address), end = round_page_64(request->address + request->bytes);
+ 	const uint64_t from = request->address - start, size = (request->bytes + 4095) & ~4095ull;
+@@ -1998,7 +2051,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 	if (++fFlushes == 0) {
+ 		fFlushes = 1;
+ 	}
+-	for (uint32_t i = 0; i < request->nr_bos; i++) {
++	for (uint32_t i = 0; i < request->nr_bos && !gGPUCoherent; i++) {
+ 		struct gpu_buffer * b = buffer(bos[i].handle);
+ 
+ 		/*
+@@ -2029,7 +2082,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 				b->pushed = began;
+ 			}
+ 		} else if (b->client) {
+-			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
++			/* Read-only client pages (mmap'd wallpaper/assets) only need one initial cache clean. */
++			if ((b->flags & MSM_BO_GPU_READONLY) != 0 && b->pushed != 0) {
++				continue;
++			}
++			/* the client's own pages are ordinary memory: out of the cache by their physical addresses */
+ 			for (uint64_t offset = 0; offset < b->size;) {
+ 				IOByteCount length = 0;
+ 				addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+@@ -2041,6 +2098,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 				flush_dcache64(phys, (unsigned) length, TRUE);
+ 				offset += length;
+ 			}
++			b->pushed = began;
+ 			gGPUStat.flushed += b->size;
+ 			continue;
+ 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
+@@ -2485,8 +2543,21 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+ 					waitOver(&r.cpuPrep.timeout, fences[0] ? fences[0] : fences[1]);
+ 				}
+-			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && b->kernel != NULL) {
+-				hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
++			} else if (b != NULL && (b->flags & GPU_BUFFER_HOST) && !gGPUCoherent) {
++				if (b->kernel != NULL) {
++					hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
++				} else if (b->client && !(b->flags & MSM_BO_GPU_READONLY)) {
++					for (uint64_t offset = 0; offset < b->size;) {
++						IOByteCount length = 0;
++						addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
++						if (phys == 0 || length == 0) {
++							break;
++						}
++						length = MIN(length, b->size - offset);
++						flush_dcache64(phys, (unsigned) length, TRUE);
++						offset += length;
++					}
++				}
+ 			}
+ 		}
+ 		IOLockUnlock(gGPULock);
+diff --git a/drivers/iokit/MiniIOSurface.cpp b/drivers/iokit/MiniIOSurface.cpp
+index 2c882e7..f3885d4 100644
+--- a/drivers/iokit/MiniIOSurface.cpp
++++ b/drivers/iokit/MiniIOSurface.cpp
+@@ -307,6 +307,27 @@ surfaceMemory(vm_size_t bytes)
+ 	if (memory == NULL) {
+ 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+ 		    PAGE_SIZE);
++		if (memory == NULL && gSurfaceKeptLock != NULL) {
++			IOBufferMemoryDescriptor * drop[SURFACE_KEPT];
++			unsigned ndrop = 0;
++
++			IOLockLock(gSurfaceKeptLock);
++			for (unsigned i = 0; i < SURFACE_KEPT; i++) {
++				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy) {
++					drop[ndrop++] = gSurfaceKept[i].memory;
++					gSurfaceKept[i].memory = NULL;
++					gSurfaceKept[i].clear = false;
++				}
++			}
++			IOLockUnlock(gSurfaceKeptLock);
++			for (unsigned i = 0; i < ndrop; i++) {
++				drop[i]->release();
++			}
++			if (ndrop > 0) {
++				memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
++				    bytes, PAGE_SIZE);
++			}
++		}
+ 		/* (new memory is zeroed by the processor too, page by page) */
+ 		if (memory != NULL) {
+ 			surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
+index b6734d2..908c42c 100644
+--- a/kernel/patches/0005-vm.patch
++++ b/kernel/patches/0005-vm.patch
+@@ -208,3 +208,21 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+  #endif /* __has_feature(ptrauth_calls) */
+  		} else {
+  			// the value already has the correct low bits, so just add in the high8 if it exists
++diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
++index a55d833..1135a42 100644
++--- a/osfmk/vm/vm_map_store.c
+++++ b/osfmk/vm/vm_map_store.c
++@@ -63,7 +63,12 @@
++  */
++ #define VMGO_SMALL_CONFIG       1
++ 
++-#define VMGO_MAX_KDATA_SIZE     MiB(128)
+++/*
+++ * haotian (matching K90): data allocations from 1 MB up are placed without guard objects.
+++ * A guard object rounds up to the next power of two and reserves a 4-slot chunk, so
+++ * 1-14 MB MiniIOSurface allocations exhausted KMA_DATA_SHARED at ~78 MB in use.
+++ */
+++#define VMGO_MAX_KDATA_SIZE     MiB(1)
++ 
++ #define VMGO_CHUNK_LIMIT_2      MiB(64)
++ #define VMGO_CHUNK_LIMIT_3      MiB(2)

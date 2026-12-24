@@ -1,0 +1,87 @@
+--- a/sta_sim.c
++++ b/sta_sim.c
+@@ -93,6 +93,12 @@
+   else { g_gk = k; CHECK(!memcmp(k->key, GTK, 16) && k->keyidx == 1, "GTK and its index arrive intact"); } return 0; }
+ static void op_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *c, struct sk_buff *skb) {
+   (void)hw; (void)c; n_tx++; struct ieee80211_hdr *h = (void *)skb->data; u16 fc = le16_to_cpu(h->frame_control);
++  if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
++    CHECK(c->sta != NULL, "broadcast names AP peer");
++    if (g_last_data) kfree_skb(g_last_data);
++    g_last_data = skb;
++    return;
++  }
+   if (ieee80211_is_auth(h->frame_control)) { g_auth_seen = 1; u8 b[6] = { 0, 0, 2, 0, 0, 0 }; inject(mgmt_to_sta(IEEE80211_STYPE_AUTH, b, 6), 2437); }
+   else if (ieee80211_is_assoc_req(h->frame_control)) { g_assoc_seen = 1;
+     const u8 *ie = skb->data + 24 + 4; unsigned left = skb->len - 28; int ssid_ok = 0, rsn_ok = 0;
+@@ -125,6 +131,9 @@
+   memcpy(hw->wiphy->perm_addr, "\x02\xaa\xbb\xcc\xdd\xee", 6); memcpy(g_sta_mac, hw->wiphy->perm_addr, 6);
+   struct nw_wifi_events ev = { ev_scan, ev_conn, ev_lost, ev_rx }; nw_wifi_set_events(&ev);
+   nw_pbkdf2_sha1(PASS, strlen(PASS), (const u8 *)SSID, strlen(SSID), 4096, g_pmk, 32); for (int i = 0; i < 32; i++) g_anonce[i] = 0x40 + i;
++  extern void nw_wifi_set_native_tx(int enable);
++  int native = getenv("NATIVE_TX") != NULL;
++  nw_wifi_set_native_tx(native);
+   nw_sta_ready(hw);
+   spin(5); CHECK(g_scan_req == 3, "first scan covers all three channels (%d)", g_scan_req);
+   beacon(); nw_sta_scan_done(false); CHECK(g_scan_done == 1 && nw_wifi_bss_count() == 1, "scan finished with one network");
+@@ -140,20 +149,56 @@
+   CHECK(n_state >= 4 && g_states[0] == IEEE80211_STA_NONE && g_states[n_state - 1] == IEEE80211_STA_AUTHORIZED, "station state ends authorized");
+   struct nw_wifi_status st; nw_wifi_status_get(&st); CHECK(st.state == NW_STA_UP && st.freq_mhz == 2437, "status says up");
+   /* data out */
+-  u8 eth[60]; memset(eth, 0, sizeof eth); memcpy(eth, AP, 6); memcpy(eth + 6, g_sta_mac, 6); eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, "payload-bytes", 13);
++  u8 eth[60]; memset(eth, 0, sizeof eth); memset(eth, 0xff, 6); memcpy(eth + 6, g_sta_mac, 6); eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, "payload-bytes", 13);
+   nw_wifi_tx(eth, 27); spin(5);
+   CHECK(g_last_data != 0, "a data frame reached the driver");
+   if (g_last_data) { struct ieee80211_hdr *h = (void *)g_last_data->data; struct ieee80211_tx_info *info = IEEE80211_SKB_CB(g_last_data);
+-    CHECK(ieee80211_has_tods(h->frame_control) && ieee80211_has_protected(h->frame_control), "to-DS and protected");
+-    CHECK(info->control.hw_key == g_pk && info->control.vif != 0, "frame names the pairwise key and the interface");
+-    CHECK(!memcmp(g_last_data->data + 26 + 8 + 6, "\x08\x00", 2) && !memcmp(g_last_data->data + 26 + 8 + 8, "payload-bytes", 13), "payload behind CCMP header and LLC"); }
++    CHECK(info->control.hw_key == g_pk && info->control.vif != 0, "pairwise key and interface");
++    if (native) {
++      CHECK(ieee80211_has_tods(h->frame_control) && ieee80211_has_protected(h->frame_control), "protected ToDS");
++      CHECK(!memcmp(h->addr1, AP, 6) && !memcmp(h->addr2, g_sta_mac, 6) && !memcmp(h->addr3, eth, 6), "AP, station and broadcast addresses");
++      CHECK(g_last_data->len == 47 && !memcmp(g_last_data->data + 26, "\xaa\xaa\x03\0\0\0", 6) &&
++          !memcmp(g_last_data->data + 32, eth + 12, 15), "SNAP and payload before hardware encryption");
++    } else {
++      CHECK(g_last_data->len == 27 && !memcmp(g_last_data->data, eth, 27), "offloaded Ethernet broadcast");
++    }
++    kfree_skb(g_last_data); g_last_data = NULL;
++  }
++  /* A client DHCP packet must survive the queue and report TX status. */
++  memset(eth + 14, 0, sizeof eth - 14);
++  eth[14] = 0x45; eth[23] = 17; eth[35] = 68; eth[37] = 67;
++  nw_wifi_tx(eth, sizeof eth); spin(5);
++  CHECK(g_last_data && g_last_data->mark == 0x44484350, "DHCP completion marker");
++  if (g_last_data) {
++    struct ieee80211_tx_status status = { .skb = g_last_data };
++    IEEE80211_SKB_CB(g_last_data)->flags |= IEEE80211_TX_STAT_ACK;
++    ieee80211_tx_status_ext(hw, &status);
++    g_last_data = NULL;
++  }
+   /* data in */
+   { struct sk_buff *skb = alloc_skb(200, 0); struct ieee80211_hdr *h = skb_put_zero(skb, 26); h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA | IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_PROTECTED);
+     memcpy(h->addr1, g_sta_mac, 6); memcpy(h->addr2, AP, 6); memcpy(h->addr3, "\x02\x77\x66\x55\x44\x33", 6); u8 snap[8] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x06 }; skb_put_data(skb, snap, 8); skb_put_data(skb, "ARPDATA", 7);
+     struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb); memset(rs, 0, sizeof *rs); rs->freq = 2437; rs->flag = RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED; nw_sta_rx(skb); kfree_skb(skb); }
+   CHECK(g_rx_n == 1 && g_rx_len == 14 + 7 && g_rx_eth[12] == 0x08 && g_rx_eth[13] == 0x06 && !memcmp(g_rx_eth, g_sta_mac, 6) && !memcmp(g_rx_eth + 6, "\x02\x77\x66\x55\x44\x33", 6), "frame from the AP becomes an Ethernet frame");
+   /* open network */
+-  nw_wifi_disconnect(); spin(5); g_open = 1; beacon(); g_conn_done = -1; n_state = 0;
++  CHECK(!nw_wifi_tx(eth, 27), "frame queued before leave");
++  nw_wifi_disconnect(); nw_wifi_scan(NULL, 0); spin(5);
++  nw_wifi_status_get(&st);
++  CHECK(st.state != NW_STA_UP && !nw_sta_tx_pending() && !g_last_data, "leave before scan flushes old TX");
++  nw_sta_scan_done(false);
++  g_open = 1; beacon(); g_conn_done = -1; n_state = 0;
+   nw_wifi_connect((const u8 *)SSID, strlen(SSID), 0, 0, 0); spin(3000);
+   CHECK(g_conn_done == NW_RES_OK, "open network connects (%d)", g_conn_done);
++  g_conn_done = -1;
++  nw_wifi_connect((const u8 *)SSID, strlen(SSID), 0, 0, 0); spin(3000);
++  CHECK(g_conn_done == NW_RES_OK, "rejoin while connected");
+   printf("%s\n", fails ? "FAILED" : "all passed"); return fails ? 1 : 0; }
++
++int nw_wifi_tx_inflight(void) { return 0; }
++void nw_wifi_htt_stats(int type) {}
++void nw_wifi_rx_state(char *b, int n) { *b = 0; }
++void nw_wifi_ring_state(char *b, int n) { *b = 0; }
++void nw_wifi_tx_reasons(char *b, int n) { *b = 0; }
++void nw_wifi_restarted(void) {}
++void nw_wifi_diag_quiet(void) {}
++void nw_wifi_diag_quiet_rddm(void) {}

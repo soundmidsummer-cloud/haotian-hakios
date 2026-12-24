@@ -15,7 +15,7 @@ writes down when each first appeared -- so a boot that ends in a reset still lea
 
     python scripts/watch-screen.py --aim                 # is the phone in view? (one frame, a picture)
     python scripts/watch-screen.py --seconds 240         # watch, print, log
-    python scripts/watch-screen.py --seconds 240 --roi x,y,w,h --record logs/run.avi
+    python scripts/watch-screen.py --seconds 240 --roi x,y,w,h --record --out logs/screen
 
 A colour is reported as present only when it covers whole ROWS (a band), not when a few pixels happen to
 be that colour: a white wall or a blue jumper should not read as a stage reached.
@@ -123,7 +123,7 @@ def main() -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(args.camera)
     if not cap.isOpened():
         sys.exit(f"watch-screen: camera {args.camera} did not open")
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
@@ -135,6 +135,8 @@ def main() -> int:
             x, y, w, h = (int(v) for v in args.roi.split(","))
         except ValueError:
             sys.exit("watch-screen: --roi wants x,y,w,h")
+        if x < 0 or y < 0 or w <= 0 or h <= 0:
+            sys.exit("watch-screen: --roi requires x>=0, y>=0, w>0, h>0")
         roi = (x, y, w, h)
 
     writer = None
@@ -162,6 +164,8 @@ def main() -> int:
             if roi:
                 x, y, w, h = roi
                 frame = frame[y:y + h, x:x + w]
+                if frame.size == 0:
+                    sys.exit("watch-screen: --roi lies outside the captured camera frame")
             height, width = frame.shape[:2]
 
             m = masks(frame)

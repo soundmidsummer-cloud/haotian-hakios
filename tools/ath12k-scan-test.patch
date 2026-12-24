@@ -1,0 +1,26 @@
+--- a/sta_sim.c
++++ b/sta_sim.c
+@@ -77,10 +77,10 @@
+ 
+ /* ---- the fake driver ---- */
+ static int n_tx, n_setkey, n_state; static int g_states[8]; static struct ieee80211_key_conf *g_pk, *g_gk; static struct sk_buff *g_last_data;
+-static u8 g_auth_seen, g_assoc_seen, g_msg2_seen, g_msg4_seen; static int g_scan_req;
++static u8 g_auth_seen, g_assoc_seen, g_msg2_seen, g_msg4_seen; static int g_scan_req, scan_calls;
+ static int op_start(struct ieee80211_hw *hw) { (void)hw; return 0; }
+ static int op_add_if(struct ieee80211_hw *hw, struct ieee80211_vif *v) { (void)hw; (void)v; return 0; }
+-static int op_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *v, struct ieee80211_scan_request *r) { (void)hw; (void)v; g_scan_req = r->req.n_channels; return 0; }
++static int op_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *v, struct ieee80211_scan_request *r) { (void)hw; (void)v; g_scan_req = r->req.n_channels; return ++scan_calls == 1 ? -EAGAIN : 0; }
+ static int op_add_ctx(struct ieee80211_hw *hw, struct ieee80211_chanctx_conf *c) { (void)hw; CHECK(c->def.chan->center_freq == 2437, "chanctx on the AP's channel"); return 0; }
+ static void op_rm_ctx(struct ieee80211_hw *hw, struct ieee80211_chanctx_conf *c) { (void)hw; (void)c; }
+ static int op_assign(struct ieee80211_hw *hw, struct ieee80211_vif *v, struct ieee80211_bss_conf *b, struct ieee80211_chanctx_conf *c) { (void)hw; (void)v; (void)b; (void)c; return 0; }
+@@ -136,6 +136,10 @@
+   nw_wifi_set_native_tx(native);
+   nw_sta_ready(hw);
+   spin(5); CHECK(g_scan_req == 3, "first scan covers all three channels (%d)", g_scan_req);
++  spin(1400);
++  CHECK(scan_calls == 1 && !g_scan_done, "no premature scan callback");
++  spin(200);
++  CHECK(scan_calls == 2 && !g_scan_done, "one delayed scan retry");
+   beacon(); nw_sta_scan_done(false); CHECK(g_scan_done == 1 && nw_wifi_bss_count() == 1, "scan finished with one network");
+   struct nw_bss_info bi; CHECK(!nw_wifi_bss_get(0, &bi) && bi.ssid_len == strlen(SSID) && bi.freq_mhz == 2437 && bi.signal_dbm == -47, "network details");
+   /* wrong passphrase: handshake must fail with a key error, not hang */

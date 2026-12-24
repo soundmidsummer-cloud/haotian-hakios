@@ -1,0 +1,2693 @@
+/*
+ * libhakios-calls.dylib: Phone / CallKit provider for iOS on Xiaomi 15 Pro (haotian, SM8750, iOS 26 23G90).
+ *
+ * Ported from ios-hyper's components/calls/inject_calls.m (melvincarroz/ios-hyper, iOS 27).
+ * Real iOS's CommCenter is the CallKit provider "com.apple.coretelephony", reporting the modem's
+ * calls to callservicesd and taking the Phone app's dial / answer / end actions. No CommCenter
+ * runs in this port, so this library registers an in-process CallKit call source and provider
+ * with that identifier inside callservicesd, which makes the Phone app's dialer, recents and
+ * in-call UI work instead of opening blank.
+ *
+ * Kernel side: /dev/hakios-voice (driver's Voice service); when that device is absent (VoLTE/IMS
+ * voice is not brought up yet on haotian), the CallKit UI still opens and a dial fails cleanly
+ * ("call failed") instead of hanging. Voice audio and real calls need the kernel voice/IMS work
+ * (see docs/DADA_NETWORK.md); nothing here fakes a successful call.
+ *
+ * Lines on /dev/console: "hakios-calls: ...". Phone numbers are never logged (digit count only).
+ */
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <notify.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
+
+/* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
+@interface NSObject (HKCallKit)
+- (id)initWithIdentifier:(NSString *)identifier bundleIdentifier:(NSString *)bundleIdentifier;
+- (id)initWithUniqueIdentifier:(NSString *)identifier name:(NSString *)name;
+- (id)initWithConfiguration:(id)configuration callSource:(id)source;
+- (void)setDelegate:(id)delegate queue:(dispatch_queue_t)queue;
+- (void)addCallSource:(id)source;
+- (id)callSourceWithIdentifier:(NSString *)identifier;
+- (id)provider;
+- (void)setProvider:(id)provider;
+- (id)initWithLocalizedName:(NSString *)name;
+- (void)setSupportsVideo:(BOOL)v;
+- (void)setSupportsVoicemail:(BOOL)v;
+- (void)setSupportsEmergency:(BOOL)v;
+- (void)setSupportsAudioOnly:(BOOL)v;
+- (void)setSupportsRinging:(BOOL)v;
+- (void)setIncludesCallsInRecents:(BOOL)v;
+- (void)setMaximumCallGroups:(NSUInteger)n;
+- (void)setMaximumCallsPerCallGroup:(NSUInteger)n;
+- (void)setSupportedHandleTypes:(NSSet *)types;
+- (id)initWithType:(NSInteger)type value:(NSString *)value;
+- (void)setRemoteHandle:(id)handle;
+- (void)setHasVideo:(BOOL)v;
+- (void)setSupportsHolding:(BOOL)v;
+- (void)setSupportsGrouping:(BOOL)v;
+- (void)setSupportsUngrouping:(BOOL)v;
+- (void)setSupportsDTMF:(BOOL)v;
+- (void)reportNewIncomingCallWithUUID:(NSUUID *)uuid update:(id)update completion:(void (^)(NSError *))completion;
+- (void)reportCallWithUUID:(NSUUID *)uuid endedAtDate:(NSDate *)date reason:(NSInteger)reason;
+- (void)reportOutgoingCallWithUUID:(NSUUID *)uuid startedConnectingAtDate:(NSDate *)date;
+- (void)reportOutgoingCallWithUUID:(NSUUID *)uuid connectedAtDate:(NSDate *)date;
+- (NSUUID *)callUUID;
+- (id)handle;
+- (NSString *)value;
+- (NSString *)digits;
+- (void)fulfill;
+- (void)fail;
+- (id)delegate;
+- (dispatch_queue_t)queue;
+@end
+
+#define CX_HANDLE_PHONE_NUMBER  2
+#define CX_ENDED_FAILED         1
+#define CX_ENDED_REMOTE         2
+#define CX_ENDED_UNANSWERED     3
+
+static void
+say(const char *format, ...)
+{
+	static int said;
+	char line[600];
+	int n = snprintf(line, sizeof(line), "hakios-calls: %s[%d]: ", getprogname(), getpid());
+	va_list ap;
+
+	if (said++ > 3000) {
+		return;
+	}
+	va_start(ap, format);
+	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
+	va_end(ap);
+	if (n > (int)sizeof(line) - 2) {
+		n = sizeof(line) - 2;
+	}
+	line[n++] = '\n';
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (fd >= 0) {
+		write(fd, line, (size_t)n);
+		close(fd);
+	}
+}
+
+/* ---- the calls: the modem's id <-> CallKit's UUID ---------------------------------------------------------------- */
+
+#define MAX_CALLS 8
+static struct hk_call {
+	bool used;
+	unsigned id;                    /* the modem's (1..); 0 = an outgoing one not yet numbered by the modem */
+	__strong NSUUID *uuid;
+	int state, direction;
+	bool connecting_told, connected, ended_by_us;
+} calls[MAX_CALLS];
+
+static dispatch_queue_t queue;          /* everything of ours, and the provider's delegate, on this one */
+static id manager, source, provider;    /* callservicesd's CXCallSourceManager; our CXInProcessCallSource, CXInProcessProvider */
+static int voice = -1;                  /* /dev/hakios-voice */
+
+static struct hk_call *
+call_by_id(unsigned id)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used && calls[i].id == id) {
+			return &calls[i];
+		}
+	}
+	return NULL;
+}
+
+static struct hk_call *
+call_by_uuid(NSUUID *uuid)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used && [calls[i].uuid isEqual:uuid]) {
+			return &calls[i];
+		}
+	}
+	return NULL;
+}
+
+static struct hk_call *
+call_new(unsigned id, NSUUID *uuid, int direction)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (!calls[i].used) {
+			calls[i] = (struct hk_call){ .used = true, .id = id, .direction = direction };
+			calls[i].uuid = uuid;
+			return &calls[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+call_forget(struct hk_call *c)
+{
+	c->uuid = nil;
+	c->used = false;
+}
+
+/* a command to the kernel (one line) */
+static bool
+voice_write(const char *format, ...)
+{
+	char line[80];
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line) - 1, format, ap);
+	va_end(ap);
+	if (voice < 0 || n <= 0) {
+		say("command NOT written: /dev/hakios-voice is not open");
+		return false;
+	}
+	line[n++] = '\n';
+	if (write(voice, line, (size_t)n) != n) {
+		say("command %c NOT taken by the kernel: %s", line[0], strerror(errno));
+		return false;
+	}
+	return true;
+}
+
+/* ---- what the modem says ------------------------------------------------------------------------------------------- */
+
+static void
+call_line(unsigned cid, int state, int direction, const char *number)
+{
+	struct hk_call *c = call_by_id(cid);
+
+	if (c == NULL && direction == 1) {
+		/* a call we dialed: the oldest outgoing one the modem has not numbered yet */
+		for (int i = 0; i < MAX_CALLS && c == NULL; i++) {
+			if (calls[i].used && calls[i].id == 0 && calls[i].direction == 1) {
+				c = &calls[i];
+				c->id = cid;
+				say("call %u = the one iOS dialed", cid);
+			}
+		}
+	}
+	if (c == NULL && (state == 2 || state == 7) && direction == 2) {
+		/* a new incoming call: to iOS, which rings */
+		NSUUID *uuid = [NSUUID UUID];
+		id update = [[objc_getClass("CXCallUpdate") alloc] init];
+		NSString *value = strcmp(number, "-") ? @(number) : @"";
+
+		c = call_new(cid, uuid, 2);
+		if (c == NULL) {
+			say("call %u: no room (%d calls)", cid, MAX_CALLS);
+			return;
+		}
+		[update setRemoteHandle:[[objc_getClass("CXHandle") alloc] initWithType:CX_HANDLE_PHONE_NUMBER value:value]];
+		[update setHasVideo:NO];
+		[update setSupportsHolding:NO];
+		[update setSupportsGrouping:NO];
+		[update setSupportsUngrouping:NO];
+		[update setSupportsDTMF:YES];
+		say("call %u: INCOMING (%zu digits): reported to iOS", cid, strlen(number));
+		[provider reportNewIncomingCallWithUUID:uuid update:update completion:^(NSError *error) {
+			if (error != nil) {
+				say("call %u: iOS REFUSED the incoming call: %s", cid, error.description.UTF8String);
+				dispatch_async(queue, ^{
+					struct hk_call *gone = call_by_id(cid);
+
+					if (gone != NULL) {
+						gone->ended_by_us = true;
+					}
+					voice_write("E %u", cid);
+				});
+			} else {
+				say("call %u: iOS took the incoming call (ringing)", cid);
+			}
+		}];
+	}
+	if (c == NULL) {
+		if (state != 9) {
+			say("call %u: state %d, direction %d: not one of ours", cid, state, direction);
+		}
+		return;
+	}
+	c->state = state;
+	if (c->direction == 1 && !c->connecting_told && (state == 1 || state == 4 || state == 5 || state == 10)) {
+		c->connecting_told = true;
+		[provider reportOutgoingCallWithUUID:c->uuid startedConnectingAtDate:[NSDate date]];
+		say("call %u: connecting (told iOS)", cid);
+	}
+	if (state == 3 && !c->connected) {
+		c->connected = true;
+		if (c->direction == 1) {
+			[provider reportOutgoingCallWithUUID:c->uuid connectedAtDate:[NSDate date]];
+		}
+		say("call %u: CONNECTED", cid);
+	}
+	if (state == 9) {
+		if (!c->ended_by_us) {
+			NSInteger reason = c->connected ? CX_ENDED_REMOTE : c->direction == 2 ? CX_ENDED_UNANSWERED : CX_ENDED_FAILED;
+
+			[provider reportCallWithUUID:c->uuid endedAtDate:[NSDate date] reason:reason];
+			say("call %u: ENDED by the other side or the network (told iOS, reason %ld)", cid, (long)reason);
+		} else {
+			say("call %u: ended (as iOS asked)", cid);
+		}
+		call_forget(c);
+	}
+}
+
+static void
+answer_line(unsigned message, unsigned result, unsigned error, const char *id_text)
+{
+	say("the modem answers %#x: result %u, error %u, call %s", message, result, error, id_text);
+	if (message == 0x20 && result == 0 && id_text != NULL && id_text[0] >= '1' && id_text[0] <= '9') {
+		unsigned cid = (unsigned)strtoul(id_text, NULL, 10);
+		for (int i = 0; i < MAX_CALLS; i++) {
+			if (calls[i].used && calls[i].id == 0 && calls[i].direction == 1) {
+				calls[i].id = cid;
+				say("assigned call id %u from 0x20 dial response", cid);
+				break;
+			}
+		}
+	}
+	if (message == 0x20 && result != 0) {
+		/* the dial was refused: the outgoing call the modem never numbered fails */
+		for (int i = 0; i < MAX_CALLS; i++) {
+			if (calls[i].used && calls[i].id == 0 && calls[i].direction == 1) {
+				[provider reportCallWithUUID:calls[i].uuid endedAtDate:[NSDate date] reason:CX_ENDED_FAILED];
+				say("the dial FAILED (error %u): told iOS", error);
+				call_forget(&calls[i]);
+				break;
+			}
+		}
+	}
+}
+
+static void
+voice_poll(void)
+{
+	static char pending[2048];
+	static size_t have;
+	ssize_t n;
+
+	if (voice < 0) {
+		voice = open("/dev/hakios-voice", O_RDWR | O_NONBLOCK);
+		if (voice < 0) {
+			static int told;
+
+			if (!told++) {
+				say("/dev/hakios-voice cannot be opened (%s): no modem calls (needs ims=1 and a kernel with it at 0666)",
+				    strerror(errno));
+			}
+			return;
+		}
+		say("/dev/hakios-voice open");
+		voice_write("Q");       /* the calls there are now */
+	}
+	while ((n = read(voice, pending + have, sizeof(pending) - 1 - have)) > 0) {
+		char *line, *end;
+
+		have += (size_t)n;
+		pending[have] = 0;
+		line = pending;
+		while ((end = strchr(line, '\n')) != NULL) {
+			unsigned id, state, direction, type, mode, message, result, error;
+			char number[64], id_text[16];
+
+			*end = 0;
+			if (sscanf(line, "C %u %u %u %u %u %63s", &id, &state, &direction, &type, &mode, number) == 6) {
+				call_line(id, (int)state, (int)direction, number);
+			} else if (sscanf(line, "R %x %u %u %15s", &message, &result, &error, id_text) == 4) {
+				answer_line(message, result, error, id_text);
+			}
+			line = end + 1;
+		}
+		have = strlen(line);
+		memmove(pending, line, have + 1);
+		if (have >= sizeof(pending) - 1) {
+			have = 0;
+		}
+	}
+}
+
+/* ---- what iOS asks (the provider's delegate) ----------------------------------------------------------------------- */
+
+@interface HKCallsDelegate : NSObject
+@end
+
+@implementation HKCallsDelegate
+
+- (void)providerDidReset:(id)p
+{
+	say("iOS reset the provider: every call forgotten");
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used && calls[i].id != 0) {
+			voice_write("E %u", calls[i].id);
+		}
+		call_forget(&calls[i]);
+	}
+}
+
+- (void)providerDidBegin:(id)p
+{
+	say("the provider has begun");
+}
+
+- (void)provider:(id)p performStartCallAction:(id)action
+{
+	NSString *value = [[action handle] value];
+	char number[49];
+	size_t n = 0;
+
+	for (NSUInteger i = 0; i < value.length && n < sizeof(number) - 1; i++) {
+		unichar ch = [value characterAtIndex:i];
+
+		if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '#') {
+			number[n++] = (char)ch;
+		}
+	}
+	number[n] = 0;
+	say("iOS DIALS (%zu digits)", n);
+	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D %s", number)) {
+		struct hk_call *c = call_by_uuid([action callUUID]);
+
+		if (c != NULL) {
+			call_forget(c);
+		}
+		[action fail];
+		return;
+	}
+	[action fulfill];
+}
+
+- (void)provider:(id)p performAnswerCallAction:(id)action
+{
+	struct hk_call *c = call_by_uuid([action callUUID]);
+
+	if (c == NULL || c->id == 0 || !voice_write("A %u", c->id)) {
+		say("iOS answers a call that is not there");
+		[action fail];
+		return;
+	}
+	say("iOS ANSWERS call %u", c->id);
+	[action fulfill];
+}
+
+- (void)provider:(id)p performEndCallAction:(id)action
+{
+	struct hk_call *c = call_by_uuid([action callUUID]);
+
+	if (c == NULL) {
+		say("iOS ends a call that is not there");
+		[action fulfill];
+		return;
+	}
+	c->ended_by_us = true;
+	if (c->id != 0) {
+		say("iOS ENDS call %u (%s)", c->id, c->direction == 2 && !c->connected ? "declined" : "hung up");
+		voice_write("E %u", c->id);
+	} else {
+		say("iOS ends the call it is dialing before the modem numbered it");
+		call_forget(c);
+	}
+	[action fulfill];
+}
+
+- (void)provider:(id)p performSetHeldCallAction:(id)action
+{
+	say("iOS asks to hold a call: not yet");
+	[action fail];
+}
+
+- (void)provider:(id)p performSetMutedCallAction:(id)action
+{
+	say("iOS asks to mute: not yet (the microphone stays on)");
+	[action fulfill];
+}
+
+- (void)provider:(id)p performPlayDTMFCallAction:(id)action
+{
+	struct hk_call *c = call_by_uuid([action callUUID]);
+	NSString *digits = [action digits];
+
+	if (c == NULL || c->id == 0) {
+		[action fail];
+		return;
+	}
+	for (NSUInteger i = 0; i < digits.length; i++) {
+		unichar ch = [digits characterAtIndex:i];
+
+		if ((ch >= '0' && ch <= '9') || ch == '*' || ch == '#') {
+			unsigned id = c->id;
+
+			voice_write("T %u %c", id, (char)ch);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 + 200 * i) * NSEC_PER_MSEC), queue, ^{
+				voice_write("U %u", id);
+			});
+		}
+	}
+	[action fulfill];
+}
+
+- (void)provider:(id)p timedOutPerformingAction:(id)action
+{
+	say("iOS: an action timed out: %s", NSStringFromClass([action class]).UTF8String);
+}
+
+- (void)provider:(id)p didActivateAudioSession:(id)session
+{
+	say("iOS activated the call's audio session");
+}
+
+- (void)provider:(id)p didDeactivateAudioSession:(id)session
+{
+	say("iOS deactivated the call's audio session");
+}
+
+@end
+
+static HKCallsDelegate *calls_delegate;
+
+/*
+ * ---- trace of callservicesd's way from "answer" to the provider (12-11, all286) ---------------------------------------
+ * all285's first incoming call rang on iOS, but the answer tap never reached performAnswerCallAction (nothing logged, the
+ * modem never asked). Each step of the way says what it got: class names only (a request or a call can carry the number).
+ */
+static const char *
+trace_what(id a)
+{
+	static char text[300];
+
+	if (a == nil) {
+		return "nil";
+	}
+	if ([a respondsToSelector:@selector(actions)]) {
+		NSMutableArray *names = [NSMutableArray array];
+
+		for (id action in [a performSelector:@selector(actions)]) {
+			[names addObject:NSStringFromClass([action class])];
+		}
+		snprintf(text, sizeof(text), "%s [%s]", object_getClassName(a), [names componentsJoinedByString:@","].UTF8String);
+		return text;
+	}
+	if ([a respondsToSelector:@selector(identifier)] && [a isKindOfClass:objc_getClass("CXCallSource")]) {
+		snprintf(text, sizeof(text), "%s \"%s\" connected %d%s", object_getClassName(a),
+		    [[a performSelector:@selector(identifier)] description].UTF8String,
+		    (int)((BOOL (*)(id, SEL))objc_msgSend)(a, sel_registerName("isConnected")), a == source ? " (OURS)" : "");
+		return text;
+	}
+	if ([a isKindOfClass:[NSString class]]) {
+		snprintf(text, sizeof(text), "\"%s\"", [(NSString *)a UTF8String]);
+		return text;
+	}
+	return object_getClassName(a);
+}
+
+#define TRACE0(tag, cls, sel)                                                                                             \
+	static IMP tag##_was;                                                                                             \
+	static void tag##_fn(id self, SEL _cmd)                                                                           \
+	{                                                                                                                 \
+		say("trace: -[%s %s]", cls, sel);                                                                         \
+		((void (*)(id, SEL))tag##_was)(self, _cmd);                                                               \
+	}
+#define TRACE1(tag, cls, sel)                                                                                             \
+	static IMP tag##_was;                                                                                             \
+	static void tag##_fn(id self, SEL _cmd, id a)                                                                     \
+	{                                                                                                                 \
+		say("trace: -[%s %s] self %s, arg %s", cls, sel, object_getClassName(self), trace_what(a));               \
+		((void (*)(id, SEL, id))tag##_was)(self, _cmd, a);                                                        \
+	}
+#define TRACE2(tag, cls, sel)                                                                                             \
+	static IMP tag##_was;                                                                                             \
+	static void tag##_fn(id self, SEL _cmd, id a, id b)                                                               \
+	{                                                                                                                 \
+		char first[300];                                                                                          \
+		strlcpy(first, trace_what(a), sizeof(first));                                                             \
+		say("trace: -[%s %s] %s / %s", cls, sel, first, trace_what(b));                                           \
+		((void (*)(id, SEL, id, id))tag##_was)(self, _cmd, a, b);                                                 \
+	}
+#define TRACE3(tag, cls, sel)                                                                                             \
+	static IMP tag##_was;                                                                                             \
+	static void tag##_fn(id self, SEL _cmd, id a, id b, id c)                                                         \
+	{                                                                                                                 \
+		char first[300];                                                                                          \
+		strlcpy(first, trace_what(a), sizeof(first));                                                             \
+		say("trace: -[%s %s] %s / %s", cls, sel, first, trace_what(b));                                           \
+		((void (*)(id, SEL, id, id, id))tag##_was)(self, _cmd, a, b, c);                                          \
+	}
+#define TRACE4(tag, cls, sel)                                                                                             \
+	static IMP tag##_was;                                                                                             \
+	static void tag##_fn(id self, SEL _cmd, id a, id b, id c, id d)                                                   \
+	{                                                                                                                 \
+		char first[300];                                                                                          \
+		strlcpy(first, trace_what(a), sizeof(first));                                                             \
+		say("trace: -[%s %s] %s / %s", cls, sel, first, trace_what(b));                                           \
+		((void (*)(id, SEL, id, id, id, id))tag##_was)(self, _cmd, a, b, c, d);                                   \
+	}
+
+TRACE1(t_csc_answer, "CSDCallStateController", "answerCallWithRequest:")
+TRACE1(t_call_answer, "CSDProviderCall", "answerWithRequest:")
+TRACE4(t_pds_answer, "CSDProviderCallDataSource", "answerCall:withRequest:whileDisconnectingCalls:andHoldingCalls:")
+TRACE2(t_pds_perform, "CSDProviderCallDataSource", "_performRequestedTransaction:onCallSource:")
+TRACE3(t_pds_process, "CSDProviderCallDataSource", "_processRequestedTransaction:fromCallSource:completion:")
+TRACE2(t_m_add, "CXCallSourceManager", "addAction:toUncommittedTransactionForCallSourceWithIdentifier:")
+TRACE0(t_m_commit, "CXCallSourceManager", "commitUncommittedTransactions")
+TRACE1(t_src_commit, "CXCallSource", "commitTransaction:")
+TRACE1(t_ipsrc_commit, "CXInProcessCallSource", "commitTransaction:")
+TRACE1(t_prov_commit, "CXProvider", "commitTransaction:")
+/*
+ * (12-11, all287) all286: the answer reached -[CXProvider performAction:] on OUR provider, but our delegate's
+ * performAnswerCallAction never ran. Here: what delegate the provider has, whether it answers to the selector, and -- for
+ * our provider -- if the action is still not done 500 ms later, our delegate is given it directly.
+ */
+static IMP t_prov_perform_was;
+static void
+t_prov_perform_fn(id self, SEL _cmd, id action)
+{
+	id delegate = [self respondsToSelector:@selector(delegate)] ? [self valueForKey:@"delegate"] : nil;
+	const char *name = object_getClassName(action);
+	SEL wanted = NULL;
+
+	if (strcmp(name, "CXAnswerCallAction") == 0) {
+		wanted = sel_registerName("provider:performAnswerCallAction:");
+	} else if (strcmp(name, "CXEndCallAction") == 0) {
+		wanted = sel_registerName("provider:performEndCallAction:");
+	} else if (strcmp(name, "CXStartCallAction") == 0) {
+		wanted = sel_registerName("provider:performStartCallAction:");
+	} else if (strcmp(name, "CXPlayDTMFCallAction") == 0) {
+		wanted = sel_registerName("provider:performPlayDTMFCallAction:");
+	} else if (strcmp(name, "CXSetMutedCallAction") == 0) {
+		wanted = sel_registerName("provider:performSetMutedCallAction:");
+	} else if (strcmp(name, "CXSetHeldCallAction") == 0) {
+		wanted = sel_registerName("provider:performSetHeldCallAction:");
+	}
+	if (self == provider) {
+		say("iOS asks %s (CallKit sees delegate %s)", name, delegate ? object_getClassName(delegate) : "nil");
+	}
+	((void (*)(id, SEL, id))t_prov_perform_was)(self, _cmd, action);
+	/*
+	 * (all288) all287 proved it: CallKit's performAction: finds NO delegate on our in-process provider (nil, though
+	 * providerDidBegin reached ours), so the action is never performed; given to our delegate, answer and dial work
+	 * (owner 12-11 ~03:37: incoming answered, outgoing from the Phone app, hang-up both ways). No wait any more: at once,
+	 * on our queue, if CallKit's own has not completed it.
+	 */
+	if (self == provider && wanted != NULL) {
+		dispatch_async(queue, ^{
+			if (((BOOL (*)(id, SEL))objc_msgSend)(action, sel_registerName("isComplete"))) {
+				return;
+			}
+			((void (*)(id, SEL, id, id))objc_msgSend)(calls_delegate, wanted, self, action);
+		});
+	}
+}
+TRACE3(t_m_timeout, "CXCallSourceManager", "transactionManager:actionTimedOut:forCallSource:")
+
+/*
+ * ---- the speaker button (12-11, all290 + kernel sip9) -----------------------------------------------------------------
+ * all288: answer and dial work, but the speaker button did nothing (the kernel kept the earpiece). The in-call screen's
+ * audio button picks a route in callservicesd: -[CSDRouteController pickRouteWithUniqueIdentifier:...]. The picked route
+ * (TURoute) is the loudspeaker (isSpeaker) or the receiver (isReceiver): told to the kernel, "S 1" / "S 0", which switches
+ * the top amplifier's output. Any other route (Bluetooth, ...): the earpiece, said in the log. What iOS's own audio session
+ * reports as its route is only logged (AVAudioSessionRouteChangeNotification), to compare.
+ */
+static IMP route_pick_was;
+
+static void
+route_pick_fn(id self, SEL _cmd, id identifier, BOOL wait, long long provenance)
+{
+	id route = nil;
+	BOOL speaker = NO, receiver = NO;
+
+	/*
+	 * (all291) the in-call screen's pick comes over XPC to -[CSDCallStateController pickLocalRouteWithUniqueIdentifier:...]
+	 * (all290 hooked CSDRouteController's pick: a Swift class called from Swift, never through objc_msgSend -- not one line)
+	 */
+	@try {
+		route = [[[self valueForKey:@"localRouteController"] valueForKey:@"routesByUniqueIdentifier"] objectForKey:identifier];
+	} @catch (NSException *e) {
+		say("the route list could not be read: %s", e.reason.UTF8String ?: "?");
+		route = nil;
+	}
+	if (route != nil && [route respondsToSelector:sel_registerName("isSpeaker")]) {
+		speaker = ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isSpeaker"));
+	}
+	if (route != nil && [route respondsToSelector:sel_registerName("isReceiver")]) {
+		receiver = ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isReceiver"));
+	}
+	say("iOS picks the audio route \"%s\" (%s, provenance %lld)", [[identifier description] UTF8String],
+	    route == nil ? "not in the route list" : speaker ? "THE LOUDSPEAKER" : receiver ? "the receiver" : "another route",
+	    provenance);
+	if (route == nil && [identifier isKindOfClass:[NSString class]]) {
+		/* (all291) not in the list (read failed): by its name, as the log shows it */
+		speaker = [(NSString *)identifier rangeOfString:@"speaker" options:NSCaseInsensitiveSearch].location != NSNotFound;
+		route = identifier;
+	}
+	if (route != nil) {
+		BOOL on = speaker;
+
+		dispatch_async(queue, ^{
+			voice_write("S %d", on ? 1 : 0);
+		});
+	}
+	((void (*)(id, SEL, id, BOOL, long long))route_pick_was)(self, _cmd, identifier, wait, provenance);
+}
+
+/* (all292, on our queue) the route iOS's audio system has picked: told to the kernel when it changes */
+static int route_last = -1;     /* what the kernel was last told (-1: nothing this call; each call begins on the earpiece) */
+
+static void
+route_follow(bool say_it)
+{
+	int last = route_last;
+	static int asked;
+	Class avsc = objc_getClass("AVSystemController");
+	id controller, picked;
+	NSString *text;
+	int speaker;
+
+	if (avsc == Nil) {
+		if (asked++ == 0) {
+			say("no AVSystemController here: the speaker cannot be followed");
+		}
+		return;
+	}
+	controller = [avsc performSelector:sel_registerName("sharedAVSystemController")];
+	picked = [controller respondsToSelector:sel_registerName("attributeForKey:")] ?
+	    [controller performSelector:sel_registerName("attributeForKey:") withObject:@"AVSystemController_PickedRouteAttribute"] : nil;
+	text = picked == nil ? @"" : [picked description];
+	speaker = [text rangeOfString:@"Speaker" options:NSCaseInsensitiveSearch].location != NSNotFound ? 1 :
+	    [text rangeOfString:@"Receiver" options:NSCaseInsensitiveSearch].location != NSNotFound ? 0 : -1;
+	if (say_it || speaker != last) {
+		NSString *flat = [[text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]
+		    componentsJoinedByString:@" "];
+
+		say("iOS's picked route: %s -> %s", flat.length > 300 ? [[flat substringToIndex:300] UTF8String] : flat.UTF8String,
+		    speaker == 1 ? "THE LOUDSPEAKER" : speaker == 0 ? "the earpiece" : "neither (left as it is)");
+	}
+	if (speaker >= 0 && speaker != last) {
+		route_last = speaker;
+		voice_write("S %d", speaker);
+	}
+}
+
+/* (all292) every second: while one of our calls is there, iOS's picked route followed; between calls forgotten */
+static void
+route_tick(void)
+{
+	static bool told_this_call;
+	bool any = false;
+
+	for (int i = 0; i < MAX_CALLS; i++) {
+		any = any || calls[i].used;
+	}
+	if (!any) {
+		if (told_this_call) {
+			notify_post("org.hakios.calls.idle");   /* (all294: the in-call screen's own routes back to the earpiece) */
+		}
+		route_last = -1;
+		told_this_call = false;
+		return;
+	}
+	/*
+	 * (all295 cleanup) the audio system's PickedRoute answered nothing in every call of all292-294 (it offers calls no
+	 * routes here): no longer asked. The speaker comes from the in-call screen's picks (speaker_notes).
+	 */
+	told_this_call = true;
+}
+
+static void
+route_watch(void)
+{
+	Class class = objc_getClass("CSDCallStateController");
+	Method m = class ? class_getInstanceMethod(class,
+	    sel_registerName("pickLocalRouteWithUniqueIdentifier:shouldWaitUntilAvailable:routeSelectionProvenance:")) : NULL;
+
+	if (m == NULL) {
+		say("no -[CSDCallStateController pickLocalRouteWithUniqueIdentifier:...]: the speaker button stays without effect");
+	} else {
+		route_pick_was = method_setImplementation(m, (IMP)route_pick_fn);
+	}
+	/*
+	 * (all292) all291: not one pick reached callservicesd either -- the in-call screen picks its route with iOS's audio
+	 * system itself (MediaExperience). So the picked route is ASKED: AVSystemController's PickedRoute attribute, every
+	 * second while a call has audio and at each route notification; "Speaker" -> "S 1", "Receiver" -> "S 0".
+	 */
+	static const char *const route_notes[] = { "AVSystemController_ActiveAudioRouteDidChangeNotification",
+		"AVSystemController_PickableRoutesDidChangeNotification", "AVSystemController_PickedRouteDidChangeNotification" };
+
+	for (unsigned i = 0; i < sizeof(route_notes) / sizeof(route_notes[0]); i++) {
+		const char *name = route_notes[i];
+
+		[[NSNotificationCenter defaultCenter] addObserverForName:@(name) object:nil queue:nil usingBlock:^(NSNotification *note) {
+			say("iOS's audio system: %s", name + 19);
+			dispatch_async(queue, ^{
+				route_tick();
+			});
+		}];
+	}
+	[[NSNotificationCenter defaultCenter] addObserverForName:@"AVAudioSessionRouteChangeNotification" object:nil queue:nil
+	    usingBlock:^(NSNotification *note) {
+		id session = [objc_getClass("AVAudioSession") performSelector:sel_registerName("sharedInstance")];
+		id outputs = [[session valueForKey:@"currentRoute"] valueForKey:@"outputs"];
+		NSArray *types = [outputs valueForKey:@"portType"];
+
+		say("iOS's audio session: route now %s (reason %s)", [[types componentsJoinedByString:@","] UTF8String],
+		    [[[note.userInfo objectForKey:@"AVAudioSessionRouteChangeReasonKey"] description] UTF8String]);
+	}];
+}
+
+static void
+trace_one(const char *cls, const char *sel, IMP fn, IMP *was)
+{
+	Class class = objc_getClass(cls);
+	Method m = class ? class_getInstanceMethod(class, sel_registerName(sel)) : NULL;
+
+	/* only a method the class itself has (a subclass hook must not replace its superclass's method) */
+	if (m != NULL) {
+		unsigned count = 0;
+		Method *own = class_copyMethodList(class, &count);
+		bool mine = false;
+
+		for (unsigned i = 0; i < count; i++) {
+			if (own[i] == m) {
+				mine = true;
+			}
+		}
+		free(own);
+		if (!mine) {
+			say("trace: %s has no %s of its own", cls, sel);
+			return;
+		}
+		*was = method_setImplementation(m, fn);
+	} else {
+		say("trace: NO -[%s %s]", cls, sel);
+	}
+}
+
+static void
+trace_install(void)
+{
+#define T(tag, cls, sel) trace_one(cls, sel, (IMP)tag##_fn, &tag##_was)
+	/* (all288) the action hand-over is needed always; the step-by-step trace only with /hakios/etc/calls-trace present */
+	T(t_prov_perform, "CXProvider", "performAction:");
+	if (access("/hakios/etc/calls-trace", F_OK) != 0) {
+		return;
+	}
+	T(t_csc_answer, "CSDCallStateController", "answerCallWithRequest:");
+	T(t_call_answer, "CSDProviderCall", "answerWithRequest:");
+	T(t_pds_answer, "CSDProviderCallDataSource", "answerCall:withRequest:whileDisconnectingCalls:andHoldingCalls:");
+	T(t_pds_perform, "CSDProviderCallDataSource", "_performRequestedTransaction:onCallSource:");
+	T(t_pds_process, "CSDProviderCallDataSource", "_processRequestedTransaction:fromCallSource:completion:");
+	T(t_m_add, "CXCallSourceManager", "addAction:toUncommittedTransactionForCallSourceWithIdentifier:");
+	T(t_m_commit, "CXCallSourceManager", "commitUncommittedTransactions");
+	T(t_src_commit, "CXCallSource", "commitTransaction:");
+	T(t_ipsrc_commit, "CXInProcessCallSource", "commitTransaction:");
+	T(t_prov_commit, "CXProvider", "commitTransaction:");
+	T(t_m_timeout, "CXCallSourceManager", "transactionManager:actionTimedOut:forCallSource:");
+#undef T
+}
+
+/* ---- our call source, in callservicesd's manager ------------------------------------------------------------------- */
+
+static void
+calls_start_unsafe(void)
+{
+	Class source_class = objc_getClass("CXInProcessCallSource"), provider_class = objc_getClass("CXInProcessProvider");
+	id configuration;
+
+	if (source_class == Nil || provider_class == Nil || objc_getClass("CXProviderConfiguration") == Nil) {
+		say("no in-process CallKit classes: nothing done");
+		return;
+	}
+	if (![source_class instancesRespondToSelector:sel_registerName("initWithIdentifier:bundleIdentifier:")] ||
+	    ![provider_class instancesRespondToSelector:sel_registerName("initWithConfiguration:callSource:")]) {
+		say("in-process CallKit initializers missing on this system: nothing done");
+		return;
+	}
+	if ([manager callSourceWithIdentifier:@"com.apple.coretelephony"] != nil) {
+		say("a com.apple.coretelephony call source is there already (CommCenter?): ours not added");
+		return;
+	}
+	configuration = [[objc_getClass("CXProviderConfiguration") alloc] initWithLocalizedName:@"Phone"];
+	[configuration setSupportsVideo:NO];
+	[configuration setSupportsVoicemail:YES];
+	[configuration setSupportsEmergency:YES];
+	[configuration setSupportsAudioOnly:YES];
+	[configuration setSupportsRinging:YES];
+	[configuration setIncludesCallsInRecents:YES];
+	[configuration setMaximumCallGroups:2];
+	[configuration setMaximumCallsPerCallGroup:1];
+	[configuration setSupportedHandleTypes:[NSSet setWithObject:@(CX_HANDLE_PHONE_NUMBER)]];
+	source = [[source_class alloc] initWithIdentifier:@"com.apple.coretelephony" bundleIdentifier:@"com.apple.CommCenter"];
+	if ([source valueForKey:@"queue"] == nil && [manager valueForKey:@"queue"] != nil) {
+		[source setValue:[manager valueForKey:@"queue"] forKey:@"queue"];
+	}
+	[manager addCallSource:source];
+	provider = [[provider_class alloc] initWithConfiguration:configuration callSource:source];
+	if ([source provider] == nil) {
+		[source setProvider:provider];
+	}
+	calls_delegate = [[HKCallsDelegate alloc] init];
+	[provider setDelegate:calls_delegate queue:queue];
+	/*
+	 * (12-11, all286) "connected", as an XPC source is once its app has come (callSourceConnectionStarted:); all285's
+	 * answer never reached us. callservicesd's own FaceTime source is said next to ours, to compare.
+	 */
+	{
+		id owner = [manager valueForKey:@"delegate"];
+		id facetime = [owner respondsToSelector:sel_registerName("faceTimeCallSource")] ?
+		    [owner valueForKey:@"faceTimeCallSource"] : nil;
+		char ours[300];
+
+		strlcpy(ours, trace_what(source), sizeof(ours));
+		say("before: ours %s; FaceTime's %s", ours, trace_what(facetime));
+		((void (*)(id, SEL, BOOL))objc_msgSend)(source, sel_registerName("setConnected:"), YES);
+		say("now: ours %s", trace_what(source));
+	}
+	say("our call source \"com.apple.coretelephony\" is in callservicesd's manager (%s): sources now %s",
+	    [manager callSourceWithIdentifier:@"com.apple.coretelephony"] == source ? "found again" : "NOT FOUND AGAIN",
+	    [[[manager valueForKey:@"callSources"] valueForKey:@"identifier"] description].UTF8String);
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 150 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(timer, ^{
+		voice_poll();
+	});
+	dispatch_resume(timer);
+	objc_setAssociatedObject(provider, "hk-timer", timer, OBJC_ASSOCIATION_RETAIN);
+	/* (all292) iOS's picked route (speaker / earpiece), once a second during a call */
+	dispatch_source_t route_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+	dispatch_source_set_timer(route_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+	dispatch_source_set_event_handler(route_timer, ^{
+		@autoreleasepool {
+			route_tick();
+		}
+	});
+	dispatch_resume(route_timer);
+	objc_setAssociatedObject(provider, "hk-route-timer", route_timer, OBJC_ASSOCIATION_RETAIN);
+}
+
+static void
+calls_start(void)
+{
+	@try {
+		calls_start_unsafe();
+	} @catch (NSException *e) {
+		say("calls_start FAILED: %s: %s (Phone UI stays up)", e.name.UTF8String, e.reason.UTF8String);
+	}
+}
+
+static void speaker_notes(void);
+
+/* ---- ApplePushService (APSConnection) bypass for callservicesd ---------------------------------------------------
+ * apsd does not run on hackios; callservicesd instantiating APSConnection deadlocks on xpc_send_with_reply_sync
+ * before CXCallSourceManager initializes. Return a lightweight no-op APSConnection stand-in. */
+@interface HKCallsFakeAPSConnection : NSObject
+@property (weak) id delegate;
+@property (copy) NSArray *enabledTopics;
+@property (copy) NSArray *ignoredTopics;
+@property (copy) NSArray *opportunisticTopics;
+@property (copy) NSArray *nonWakingTopics;
+@end
+
+@implementation HKCallsFakeAPSConnection
+- (BOOL)isKindOfClass:(Class)aClass
+{
+	Class aps = objc_getClass("APSConnection");
+	return (aps != Nil && aClass == aps) ? YES : [super isKindOfClass:aClass];
+}
+- (NSData *)publicToken { return nil; }
+- (BOOL)isConnected { return NO; }
+- (NSUInteger)messageSize { return 4096; }
+- (NSUInteger)largeMessageSize { return 4096; }
+- (BOOL)usesAppLaunchStats { return NO; }
+- (void)shutdown {}
+- (void)scheduleInRunLoop:(NSRunLoop *)runLoop { (void)runLoop; }
+- (void)removeFromRunLoop {}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i { self.enabledTopics = e; self.ignoredTopics = i; }
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o;
+}
+- (void)setEnabledTopics:(NSArray *)e ignoredTopics:(NSArray *)i opportunisticTopics:(NSArray *)o nonWakingTopics:(NSArray *)n
+{
+	self.enabledTopics = e; self.ignoredTopics = i; self.opportunisticTopics = o; self.nonWakingTopics = n;
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	NSMethodSignature *sig = [super methodSignatureForSelector:sel];
+	if (sig != nil) return sig;
+	Class aps = objc_getClass("APSConnection");
+	return aps != Nil ? [aps instanceMethodSignatureForSelector:sel] : nil;
+}
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	const char *rt = inv.methodSignature.methodReturnType;
+	if (rt != NULL && rt[0] != 'v') {
+		NSUInteger len = inv.methodSignature.methodReturnLength;
+		if (len > 0 && len <= 64) {
+			uint8_t zero[64] = { 0 };
+			[inv setReturnValue:zero];
+		}
+	}
+}
+@end
+
+static id __attribute__((ns_returns_retained))
+calls_aps_init5(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, BOOL sleepPush, id q)
+{
+	(void)self; (void)_cmd; (void)port; (void)sleepPush; (void)q;
+	say("APSConnection init bypassed (env=%s)", [env isKindOfClass:[NSString class]] ? ((NSString *)env).UTF8String : "?");
+	return [[HKCallsFakeAPSConnection alloc] init];
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init4(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id port, id q)
+{
+	return calls_aps_init5(self, _cmd, env, port, NO, q);
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init2(__attribute__((ns_consumed)) id self, SEL _cmd, id env, id a2)
+{
+	return calls_aps_init5(self, _cmd, env, a2, NO, nil);
+}
+static id __attribute__((ns_returns_retained))
+calls_aps_init1(__attribute__((ns_consumed)) id self, SEL _cmd, id env)
+{
+	return calls_aps_init5(self, _cmd, env, nil, NO, nil);
+}
+
+static bool
+calls_replace_sel(Class c, const char *sel, IMP fn, IMP *was)
+{
+	Method m = c ? class_getInstanceMethod(c, sel_registerName(sel)) : NULL;
+	if (m == NULL) return false;
+	IMP old = method_setImplementation(m, fn);
+	if (was != NULL) *was = old;
+	return true;
+}
+
+static void
+calls_install_aps_bypass(void)
+{
+	dlopen("/System/Library/PrivateFrameworks/ApplePushService.framework/ApplePushService", RTLD_NOW);
+	Class aps = objc_getClass("APSConnection");
+	if (aps == Nil) return;
+	bool a = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:enablePushDuringSleep:queue:", (IMP)calls_aps_init5, NULL);
+	bool b = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:queue:", (IMP)calls_aps_init4, NULL);
+	bool c = calls_replace_sel(aps, "initWithEnvironmentName:queue:", (IMP)calls_aps_init2, NULL);
+	bool d = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:", (IMP)calls_aps_init2, NULL);
+	bool e = calls_replace_sel(aps, "initWithEnvironmentName:", (IMP)calls_aps_init1, NULL);
+	say("APSConnection bypass installed (5=%d 4=%d 2q=%d 2p=%d 1=%d)", a, b, c, d, e);
+}
+
+/* callservicesd's CXCallSourceManager, caught as it is made (its delegate: CSDProviderCallDataSource) */
+static IMP manager_init_was;
+static IMP manager_init3_was;
+static IMP manager_init4_was;
+
+static void
+manager_capture(id made, id delegate, dispatch_queue_t q)
+{
+	say("a call source manager is made (delegate %s)", delegate ? object_getClassName(delegate) : "none");
+	if (made != nil && manager == nil) {
+		manager = made;
+		trace_install();
+		/* (all295 cleanup) route_watch() not any more: its CSDCallStateController pick and AVSystemController notes never fired */
+		speaker_notes();
+		/* (once callservicesd has set up the rest: its own sources are added right after) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), q ? q : dispatch_get_main_queue(), ^{
+			calls_start();
+		});
+	}
+}
+
+static id
+manager_init(id self, SEL _cmd, id delegate, dispatch_queue_t q)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t))manager_init_was)(self, _cmd, delegate, q);
+	manager_capture(made, delegate, q);
+	return made;
+}
+
+static id
+manager_init3(id self, SEL _cmd, id delegate, dispatch_queue_t q, id a3)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t, id))manager_init3_was)(self, _cmd, delegate, q, a3);
+	manager_capture(made, delegate, q);
+	return made;
+}
+
+static id
+manager_init4(id self, SEL _cmd, id delegate, dispatch_queue_t q, id a3, id a4)
+{
+	id made = ((id (*)(id, SEL, id, dispatch_queue_t, id, id))manager_init4_was)(self, _cmd, delegate, q, a3, a4);
+	manager_capture(made, delegate, q);
+	return made;
+}
+
+/*
+ * ---- the speaker button, in the in-call screen (12-11, all293) --------------------------------------------------------
+ * all290-292: no pick ever reached callservicesd and iOS's audio system never named a picked route there. So the library
+ * is also in InCallService (etc/inject.conf): the screen's TURouteController picks are logged with the routes it offers,
+ * and a pick of the speaker / receiver is posted as a notification ("org.hakios.calls.speaker.1" / ".0") that callservicesd
+ * turns into "S 1" / "S 0" for the kernel (a notification passes the in-call screen's sandbox; the device might not).
+ */
+#define SPEAKER_ON_NOTE  "org.hakios.calls.speaker.1"
+#define SPEAKER_OFF_NOTE "org.hakios.calls.speaker.0"
+static bool ics_speaker;        /* (the in-call screen: the loudspeaker is picked) */
+
+static void
+ics_route_text(id route, char *text, size_t size)
+{
+	BOOL speaker = [route respondsToSelector:sel_registerName("isSpeaker")] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isSpeaker"));
+	BOOL receiver = [route respondsToSelector:sel_registerName("isReceiver")] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isReceiver"));
+	NSString *ident = [route respondsToSelector:sel_registerName("uniqueIdentifier")] ? [route valueForKey:@"uniqueIdentifier"] : nil;
+
+	snprintf(text, size, "\"%s\"%s%s", ident ? ident.UTF8String : "?", speaker ? " SPEAKER" : "", receiver ? " RECEIVER" : "");
+}
+
+static void
+ics_pick(id controller, id route, const char *how)
+{
+	char text[200];
+
+	if (route == nil) {
+		say("the screen picks %s: NO ROUTE", how);
+		return;
+	}
+	ics_route_text(route, text, sizeof(text));
+	say("the screen picks %s: %s", how, text);
+	if ([route respondsToSelector:sel_registerName("isSpeaker")] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isSpeaker"))) {
+		ics_speaker = true;
+		notify_post(SPEAKER_ON_NOTE);
+	} else if ([route respondsToSelector:sel_registerName("isReceiver")] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(route, sel_registerName("isReceiver"))) {
+		ics_speaker = false;
+		notify_post(SPEAKER_OFF_NOTE);
+	}
+}
+
+static void
+ics_routes(id controller)
+{
+	static int told;
+	NSMutableArray *names = [NSMutableArray array];
+
+	if (told++ >= 12) {
+		return;
+	}
+	@try {
+		for (id route in [controller valueForKey:@"routes"]) {
+			char text[200];
+
+			ics_route_text(route, text, sizeof(text));
+			[names addObject:@(text)];
+		}
+	} @catch (NSException *e) {
+		[names addObject:@"(unreadable)"];
+	}
+	say("the screen's routes: %s", [[names componentsJoinedByString:@", "] UTF8String]);
+}
+
+static IMP ics_pick1_was, ics_pick2_was, ics_pick3_was, ics_pick4_was;
+
+/*
+ * (all294) all293 found it: the screen's TURouteController has NO routes ("Forcing speaker/audioRoute button to be selected=1
+ * due to 0 audio routes" in InCallService): iOS's audio system offers none here, so the button shows on and does nothing.
+ * When its list is empty, the screen is given two: "hakios.receiver" (the earpiece) and "hakios.speaker"; a pick of one of
+ * them is ours (the state, the screen told through handleRoutesByUniqueIdentifierUpdated:, callservicesd -> the kernel).
+ * Every call begins on the earpiece (callservicesd posts org.hakios.calls.idle between calls).
+ */
+#define CALLS_IDLE_NOTE "org.hakios.calls.idle"
+static IMP ics_rbu_was, ics_routes_was, ics_picked_was, ics_spk_was, ics_rcv_was, ics_handle_was;
+static __weak id ics_controller;
+
+static id
+ics_route(bool speaker)
+{
+	Class class = objc_getClass("TURoute");
+	id route = [[class alloc] initWithUniqueIdentifier:speaker ? @"hakios.speaker" : @"hakios.receiver"
+	    name:speaker ? @"Speaker" : @"iPhone"];
+
+	((void (*)(id, SEL, BOOL))objc_msgSend)(route, sel_registerName(speaker ? "setSpeaker:" : "setReceiver:"), YES);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(route, sel_registerName("setCurrentlyPicked:"), speaker == ics_speaker);
+	if (!speaker) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(route, sel_registerName("setDefaultRoute:"), YES);
+	}
+	return route;
+}
+
+/*
+ * (all296) all295's first call: speaker on, then NOT back. audiomxd crashed right after the switch (FigUserCrashWithMessage,
+ * CoreMedia +0x10c; also on calls10/11, never on all294's good call); once it was back, the screen's list was evidently no
+ * longer empty, so all294/295 (ours only for an EMPTY list) gave the screen the real list -- no earpiece to go back to.
+ * Now the screen ALWAYS has ours: real built-in speaker/receiver routes are replaced by ours, any other real route (Bluetooth,
+ * AirPods, car, wired) is kept and then ours are not picked if it is. The real routes are said the first times they differ.
+ */
+static bool
+ics_flag(id route, const char *what)
+{
+	SEL sel = sel_registerName(what);
+
+	return [route respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(route, sel);
+}
+
+static bool
+ics_builtin(id route)
+{
+	NSString *ident = [route respondsToSelector:sel_registerName("uniqueIdentifier")] ? [route valueForKey:@"uniqueIdentifier"] : nil;
+
+	return ics_flag(route, "isSpeaker") || ics_flag(route, "isReceiver") ||
+	    ([ident isKindOfClass:[NSString class]] && [ident hasPrefix:@"hakios."]);
+}
+
+static void
+ics_tell_real(id real)
+{
+	static int told;
+	static NSUInteger last_count = ~0ul;
+	NSUInteger count = [real respondsToSelector:@selector(count)] ? [real count] : 0;
+	NSMutableArray *names = [NSMutableArray array];
+
+	if (count == last_count || told >= 8) {
+		return;
+	}
+	last_count = count;
+	told++;
+	for (id route in ([real isKindOfClass:[NSDictionary class]] ? [real allValues] : real)) {
+		char text[200];
+
+		ics_route_text(route, text, sizeof(text));
+		[names addObject:@(text)];
+	}
+	say("the screen's REAL routes now (%lu): %s", (unsigned long)count, [[names componentsJoinedByString:@", "] UTF8String]);
+}
+
+/* the real routes as a list: ours instead of the built-in ones; *other_picked = a kept (other) route is the picked one */
+static NSArray *
+ics_merged_list(id real, bool *other_picked)
+{
+	NSMutableArray *list = [NSMutableArray array];
+	bool other = false;
+
+	if (real != nil && [real respondsToSelector:@selector(count)] && [real count] != 0) {
+		ics_tell_real(real);
+		for (id route in ([real isKindOfClass:[NSDictionary class]] ? [real allValues] : real)) {
+			if (ics_builtin(route)) {
+				continue;
+			}
+			[list addObject:route];
+			other = other || ics_flag(route, "isCurrentlyPicked");
+		}
+	}
+	if (other_picked != NULL) {
+		*other_picked = other;
+	}
+	return list;
+}
+
+static id
+ics_route_picked(bool speaker, bool other_picked)
+{
+	id route = ics_route(speaker);
+
+	if (other_picked) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(route, sel_registerName("setCurrentlyPicked:"), NO);
+	}
+	return route;
+}
+
+static NSArray *
+ics_merge_array(id real)
+{
+	bool other;
+	NSMutableArray *list = [ics_merged_list(real, &other) mutableCopy];
+
+	[list insertObject:ics_route_picked(true, other) atIndex:0];
+	[list insertObject:ics_route_picked(false, other) atIndex:0];
+	return list;
+}
+
+static NSDictionary *
+ics_merge_dict(id real)
+{
+	bool other;
+	NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+
+	for (id route in ics_merged_list(real, &other)) {
+		id ident = [route valueForKey:@"uniqueIdentifier"];
+
+		if (ident != nil) {
+			dict[ident] = route;
+		}
+	}
+	dict[@"hakios.receiver"] = ics_route_picked(false, other);
+	dict[@"hakios.speaker"] = ics_route_picked(true, other);
+	return dict;
+}
+
+static id
+ics_rbu_fn(id self, SEL _cmd)
+{
+	id real = ((id (*)(id, SEL))ics_rbu_was)(self, _cmd);
+
+	ics_controller = self;
+	return ics_merge_dict(real);
+}
+
+static id
+ics_routes_fn(id self, SEL _cmd)
+{
+	id real = ((id (*)(id, SEL))ics_routes_was)(self, _cmd);
+
+	ics_controller = self;
+	return ics_merge_array(real);
+}
+
+static id
+ics_picked_fn(id self, SEL _cmd)
+{
+	id real = ((id (*)(id, SEL))ics_picked_was)(self, _cmd);
+
+	/* a picked Bluetooth/car/wired route stays; a real built-in one (or none) = ours */
+	return real != nil && !ics_builtin(real) ? real : ics_route(ics_speaker);
+}
+
+static id
+ics_spk_fn(id self, SEL _cmd)
+{
+	(void)((id (*)(id, SEL))ics_spk_was)(self, _cmd);
+	return ics_route(true);
+}
+
+static id
+ics_rcv_fn(id self, SEL _cmd)
+{
+	(void)((id (*)(id, SEL))ics_rcv_was)(self, _cmd);
+	return ics_route(false);
+}
+
+static void
+ics_handle_fn(id self, SEL _cmd, id updated)
+{
+	ics_controller = self;
+	((void (*)(id, SEL, id))ics_handle_was)(self, _cmd, ics_merge_dict(updated));
+}
+
+/* a pick of one of our two routes: true when it was ours (the real pick is then not made: callservicesd has no such route) */
+static bool
+ics_pick_ours(id controller, id route)
+{
+	NSString *ident = [route respondsToSelector:sel_registerName("uniqueIdentifier")] ? [route valueForKey:@"uniqueIdentifier"] : nil;
+
+	if (![ident isKindOfClass:[NSString class]] || ![ident hasPrefix:@"hakios."]) {
+		return false;
+	}
+	ics_speaker = [ident isEqualToString:@"hakios.speaker"];
+	say("the screen picks OUR route %s", ics_speaker ? "THE LOUDSPEAKER" : "the earpiece");
+	notify_post(ics_speaker ? SPEAKER_ON_NOTE : SPEAKER_OFF_NOTE);
+	if (ics_handle_was != NULL) {
+		id real = ics_rbu_was != NULL ? ((id (*)(id, SEL))ics_rbu_was)(controller, sel_registerName("routesByUniqueIdentifier")) : nil;
+
+		((void (*)(id, SEL, id))ics_handle_was)(controller, sel_registerName("handleRoutesByUniqueIdentifierUpdated:"),
+		    ics_merge_dict(real));
+	}
+	return true;
+}
+
+static void
+ics_pick1_fn(id self, SEL _cmd, id route)
+{
+	ics_routes(self);
+	if (ics_pick_ours(self, route)) {
+		return;
+	}
+	ics_pick(self, route, "pickRoute:");
+	((void (*)(id, SEL, id))ics_pick1_was)(self, _cmd, route);
+}
+
+static void
+ics_pick2_fn(id self, SEL _cmd, id route, long long provenance)
+{
+	ics_routes(self);
+	if (ics_pick_ours(self, route)) {
+		return;
+	}
+	ics_pick(self, route, "pickRoute:routeSelectionProvenance:");
+	((void (*)(id, SEL, id, long long))ics_pick2_was)(self, _cmd, route, provenance);
+}
+
+static void
+ics_pick3_fn(id self, SEL _cmd, id identifier)
+{
+	id route = nil;
+
+	@try {
+		route = [[self valueForKey:@"routesByUniqueIdentifier"] objectForKey:identifier];
+	} @catch (NSException *e) {
+	}
+	ics_routes(self);
+	if (ics_pick_ours(self, route)) {
+		return;
+	}
+	ics_pick(self, route, "pickRouteWithUniqueIdentifier:");
+	((void (*)(id, SEL, id))ics_pick3_was)(self, _cmd, identifier);
+}
+
+static void
+ics_pick4_fn(id self, SEL _cmd, id identifier, long long provenance)
+{
+	id route = nil;
+
+	@try {
+		route = [[self valueForKey:@"routesByUniqueIdentifier"] objectForKey:identifier];
+	} @catch (NSException *e) {
+	}
+	ics_routes(self);
+	if (ics_pick_ours(self, route)) {
+		return;
+	}
+	ics_pick(self, route, "pickRouteWithUniqueIdentifier:routeSelectionProvenance:");
+	((void (*)(id, SEL, id, long long))ics_pick4_was)(self, _cmd, identifier, provenance);
+}
+
+static void
+ics_init(void)
+{
+	Class class = objc_getClass("TURouteController");
+	struct {
+		const char *sel;
+		IMP fn;
+		IMP *was;
+	} hooks[] = {
+		{ "pickRoute:", (IMP)ics_pick1_fn, &ics_pick1_was },
+		{ "pickRoute:routeSelectionProvenance:", (IMP)ics_pick2_fn, &ics_pick2_was },
+		{ "pickRouteWithUniqueIdentifier:", (IMP)ics_pick3_fn, &ics_pick3_was },
+		{ "pickRouteWithUniqueIdentifier:routeSelectionProvenance:", (IMP)ics_pick4_fn, &ics_pick4_was },
+	};
+	unsigned done = 0;
+
+	for (unsigned i = 0; class != Nil && i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		Method m = class_getInstanceMethod(class, sel_registerName(hooks[i].sel));
+
+		if (m != NULL) {
+			*hooks[i].was = method_setImplementation(m, hooks[i].fn);
+			done++;
+		}
+	}
+	say("in the in-call screen: %u of 4 TURouteController picks watched", done);
+	{
+		struct {
+			const char *sel;
+			IMP fn;
+			IMP *was;
+		} lists[] = {
+			{ "routesByUniqueIdentifier", (IMP)ics_rbu_fn, &ics_rbu_was },
+			{ "routes", (IMP)ics_routes_fn, &ics_routes_was },
+			{ "pickedRoute", (IMP)ics_picked_fn, &ics_picked_was },
+			{ "speakerRoute", (IMP)ics_spk_fn, &ics_spk_was },
+			{ "receiverRoute", (IMP)ics_rcv_fn, &ics_rcv_was },
+			{ "handleRoutesByUniqueIdentifierUpdated:", (IMP)ics_handle_fn, &ics_handle_was },
+		};
+		unsigned got = 0;
+
+		for (unsigned i = 0; class != Nil && i < sizeof(lists) / sizeof(lists[0]); i++) {
+			Method m = class_getInstanceMethod(class, sel_registerName(lists[i].sel));
+
+			if (m != NULL) {
+				*lists[i].was = method_setImplementation(m, lists[i].fn);
+				got++;
+			}
+		}
+		/* ics_picked_fn needs the real list: without it, no own routes at all */
+		if (ics_rbu_was == NULL) {
+			say("in the in-call screen: no routesByUniqueIdentifier: no own routes");
+		}
+		say("in the in-call screen: %u of 6 route list methods given our earpiece + speaker when empty", got);
+	}
+	{
+		int token;
+
+		notify_register_dispatch(CALLS_IDLE_NOTE, &token, dispatch_get_main_queue(), ^(int t) {
+			id controller = ics_controller;
+
+			if (!ics_speaker) {
+				return;
+			}
+			ics_speaker = false;        /* (the next call begins on the earpiece, as the kernel's) */
+			if (controller != nil && ics_handle_was != NULL && ics_rbu_was != NULL) {
+				id real = ((id (*)(id, SEL))ics_rbu_was)(controller, sel_registerName("routesByUniqueIdentifier"));
+
+				((void (*)(id, SEL, id))ics_handle_was)(controller, sel_registerName("handleRoutesByUniqueIdentifierUpdated:"),
+				    ics_merge_dict(real));
+			}
+		});
+	}
+}
+
+/* (callservicesd) the in-call screen's speaker picks, for the kernel */
+static void
+speaker_notes(void)
+{
+	int token;
+
+	notify_register_dispatch(SPEAKER_ON_NOTE, &token, queue, ^(int t) {
+		say("the in-call screen picked THE LOUDSPEAKER");
+		route_last = 1;
+		voice_write("S 1");
+	});
+	notify_register_dispatch(SPEAKER_OFF_NOTE, &token, queue, ^(int t) {
+		say("the in-call screen picked the receiver");
+		route_last = 0;
+		voice_write("S 0");
+	});
+}
+
+static void
+dump_cls_methods(const char *name)
+{
+	Class c = objc_getClass(name);
+	if (c == Nil) {
+		say("probe: class %s absent", name);
+		return;
+	}
+	unsigned n = 0;
+	Method *ms = class_copyMethodList(c, &n);
+	say("probe: class %s has %u instance methods", name, n);
+	for (unsigned i = 0; ms != NULL && i < n && i < 60; i++) {
+		say("probe:  -[%s %s] %s", name, sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i]) ?: "?");
+	}
+	free(ms);
+}
+
+static void
+hk_say_pc(const char *tag, unsigned t, const char *what, uintptr_t pc)
+{
+	Dl_info dl;
+
+	pc &= 0x0000007fffffffffUL;
+	if (pc != 0 && dladdr((void *)pc, &dl) && dl.dli_fname != NULL) {
+		const char *img = strrchr(dl.dli_fname, '/') ? strrchr(dl.dli_fname, '/') + 1 : dl.dli_fname;
+		say("sample %s t%u %s %s`%s+%#lx", tag, t, what, img, dl.dli_sname ?: "?",
+		    (unsigned long)(pc - (uintptr_t)(dl.dli_saddr ?: dl.dli_fbase)));
+	} else {
+		say("sample %s t%u %s %#lx", tag, t, what, (unsigned long)pc);
+	}
+}
+
+static void
+hk_sample_threads(const char *tag)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	thread_t self = mach_thread_self();
+	uintptr_t pcs[14];
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		return;
+	}
+	say("sample %s: %u threads", tag, count);
+	for (unsigned t = 0; t < count && t < 16; t++) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+		char tname[64] = "";
+		pthread_t pt = pthread_from_mach_thread_np(threads[t]);
+		uintptr_t lo = 0, hi = 0;
+		unsigned got = 0;
+
+		if (threads[t] == self) {
+			continue;
+		}
+		if (pt != NULL) {
+			pthread_getname_np(pt, tname, sizeof(tname));
+			hi = (uintptr_t)pthread_get_stackaddr_np(pt);
+			lo = hi - pthread_get_stacksize_np(pt);
+		}
+		if (thread_suspend(threads[t]) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+			uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_pc(st);
+			pcs[got++] = (uintptr_t)__darwin_arm_thread_state64_get_lr(st);
+			while (got < 14 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+				uintptr_t *frame = (uintptr_t *)fp;
+				pcs[got++] = frame[1];
+				if (frame[0] <= fp) {
+					break;
+				}
+				fp = frame[0];
+			}
+		}
+		thread_resume(threads[t]);
+		say("sample %s t%u '%s' (%u frames)", tag, t, tname, got);
+		for (unsigned i = 0; i < got; i++) {
+			hk_say_pc(tag, t, i == 0 ? "pc" : i == 1 ? "lr" : "fr", pcs[i]);
+		}
+	}
+	for (unsigned t = 0; t < count; t++) {
+		mach_port_deallocate(mach_task_self(), threads[t]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(threads[0]));
+	mach_port_deallocate(mach_task_self(), self);
+}
+
+static volatile int phone_main_ticked;
+
+static void *
+watchdog_thread(void *arg)
+{
+	const char *who = (const char *)arg;
+
+	sleep(6);
+	if (strcmp(who, "MobilePhone") == 0) {
+		if (!phone_main_ticked) {
+			say("MobilePhone main queue STILL BLOCKED after 6s!");
+			hk_sample_threads("MobilePhone-6s");
+		} else {
+			say("MobilePhone main queue alive after 6s");
+		}
+	} else if (manager == nil) {
+		say("callservicesd manager still nil after 6s; sampling threads");
+		dump_cls_methods("CXCallSourceManager");
+		hk_sample_threads("callservicesd-6s");
+	}
+	return NULL;
+}
+
+static void
+try_hook_manager(void)
+{
+	Class c;
+	Method m;
+
+	if (manager_init_was != NULL || manager_init3_was != NULL || manager_init4_was != NULL) {
+		return;
+	}
+	c = objc_getClass("CXCallSourceManager");
+	if (c == Nil) {
+		return;
+	}
+	unsigned hooked = 0;
+	m = class_getInstanceMethod(c, sel_registerName("initWithDelegate:queue:"));
+	if (m != NULL) {
+		manager_init_was = method_setImplementation(m, (IMP)manager_init);
+		hooked++;
+	}
+	static const char *const init3s[] = {
+		"initWithDelegate:queue:featureFlags:",
+		"initWithDelegate:queue:delegateQueue:",
+		"initWithDelegate:queue:transactionManager:",
+	};
+	for (unsigned i = 0; i < sizeof(init3s) / sizeof(init3s[0]) && manager_init3_was == NULL; i++) {
+		m = class_getInstanceMethod(c, sel_registerName(init3s[i]));
+		if (m != NULL) {
+			manager_init3_was = method_setImplementation(m, (IMP)manager_init3);
+			hooked++;
+			say("hooked -[%s %s]", "CXCallSourceManager", init3s[i]);
+		}
+	}
+	static const char *const init4s[] = {
+		"initWithDelegate:queue:featureFlags:transactionManager:",
+		"initWithDelegate:queue:delegateQueue:featureFlags:",
+	};
+	for (unsigned i = 0; i < sizeof(init4s) / sizeof(init4s[0]) && manager_init4_was == NULL; i++) {
+		m = class_getInstanceMethod(c, sel_registerName(init4s[i]));
+		if (m != NULL) {
+			manager_init4_was = method_setImplementation(m, (IMP)manager_init4);
+			hooked++;
+			say("hooked -[%s %s]", "CXCallSourceManager", init4s[i]);
+		}
+	}
+	if (hooked == 0) {
+		return;
+	}
+	say("loaded: waiting for callservicesd's call source manager (%u init hooks)", hooked);
+}
+
+static void
+calls_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (manager_init_was == NULL) {
+		try_hook_manager();
+	}
+}
+
+static BOOL
+tu_cap_yes(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static int
+tu_cap_direct(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 2; /* TUCallCapabilitiesSupportDirect */
+}
+
+static IMP tu_dial1_was, tu_dial2_was, tu_launch_was, ui_openurl_was, csd_dial1_was, csd_dial2_was;
+static id
+tu_dial1_fn(id self, SEL _cmd, id req)
+{
+	say("TUCallCenter dialWithRequest: %s", req ? object_getClassName(req) : "nil");
+	return ((id (*)(id, SEL, id))tu_dial1_was)(self, _cmd, req);
+}
+static void
+tu_dial2_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("TUCallCenter dialWithRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))tu_dial2_was)(self, _cmd, req, comp);
+}
+static void
+tu_launch_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("TUCallCenter launchAppForDialRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))tu_launch_was)(self, _cmd, req, comp);
+}
+static void
+ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
+{
+	NSString *scheme = [url respondsToSelector:@selector(scheme)] ? [url performSelector:@selector(scheme)] : nil;
+	say("UIApplication openURL scheme=%s", scheme ? scheme.UTF8String : "?");
+	if (scheme != nil && ([scheme caseInsensitiveCompare:@"tel"] == NSOrderedSame ||
+	    [scheme caseInsensitiveCompare:@"telprompt"] == NSOrderedSame)) {
+		@try {
+			Class dr_cls = objc_getClass("TUDialRequest");
+			Class cc_cls = objc_getClass("TUCallCenter");
+			id req = nil;
+			if (dr_cls != Nil && [dr_cls instancesRespondToSelector:sel_registerName("initWithURL:")]) {
+				req = ((id (*)(id, SEL, id))objc_msgSend)([dr_cls alloc], sel_registerName("initWithURL:"), url);
+			}
+			if (req == nil && dr_cls != Nil) {
+				Class pm_cls = objc_getClass("TUCallProviderManager");
+				Class h_cls = objc_getClass("TUHandle");
+				id pm = pm_cls != Nil ? [[pm_cls alloc] init] : nil;
+				id tp = (pm != nil && [pm respondsToSelector:sel_registerName("telephonyProvider")]) ?
+				    ((id (*)(id, SEL))objc_msgSend)(pm, sel_registerName("telephonyProvider")) : nil;
+				NSString *raw = [url respondsToSelector:@selector(resourceSpecifier)] ?
+				    [url performSelector:@selector(resourceSpecifier)] : nil;
+				if (tp != nil && raw != nil) {
+					req = ((id (*)(id, SEL, id))objc_msgSend)([dr_cls alloc], sel_registerName("initWithProvider:"), tp);
+					if (req != nil && h_cls != Nil) {
+						id h = ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([h_cls alloc],
+						    sel_registerName("initWithType:value:"), (NSInteger)2, raw);
+						if ([req respondsToSelector:sel_registerName("setHandle:")]) {
+							((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setHandle:"), h);
+						}
+					}
+				}
+			}
+			if (req != nil && cc_cls != Nil && [cc_cls respondsToSelector:sel_registerName("sharedInstance")]) {
+				if ([req respondsToSelector:sel_registerName("setShowUIPrompt:")]) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShowUIPrompt:"), NO);
+				}
+				id cc = ((id (*)(id, SEL))objc_msgSend)(cc_cls, sel_registerName("sharedInstance"));
+				say("MobilePhone direct-dialing via TUCallCenter (req=%s valid=%d desc=%s)",
+				    object_getClassName(req),
+				    [req respondsToSelector:sel_registerName("isValid")] ?
+				        (int)((BOOL (*)(id, SEL))objc_msgSend)(req, sel_registerName("isValid")) : -1,
+				    [req description].UTF8String ?: "?");
+				if ([cc respondsToSelector:sel_registerName("dialWithRequest:")]) {
+					id c = ((id (*)(id, SEL, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:"), req);
+					say("MobilePhone direct-dial returned call=%s", c ? object_getClassName(c) : "nil");
+				} else if ([cc respondsToSelector:sel_registerName("dialWithRequest:completion:")]) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:completion:"), req, nil);
+					say("MobilePhone direct-dial sent with nil completion");
+				}
+				if (comp != nil) {
+					void (^cblk)(BOOL) = comp;
+					cblk(YES);
+				}
+				return;
+			}
+		} @catch (NSException *e) {
+			say("MobilePhone direct-dial exception: %s", e.reason.UTF8String ?: "?");
+		}
+	}
+	((void (*)(id, SEL, id, id, id))ui_openurl_was)(self, _cmd, url, opts, comp);
+}
+static id
+csd_dial1_fn(id self, SEL _cmd, id req)
+{
+	say("CSDCallStateController dialWithRequest: %s", req ? object_getClassName(req) : "nil");
+	return ((id (*)(id, SEL, id))csd_dial1_was)(self, _cmd, req);
+}
+static void
+csd_dial2_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("CSDCallStateController dialWithRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))csd_dial2_was)(self, _cmd, req, comp);
+}
+
+static void
+calls_enable_tu_capabilities(void)
+{
+	Class tc = objc_getClass("TUCallCapabilities");
+	if (tc != Nil) {
+		static const char *const cls_sels[] = {
+			"supportsTelephonyCalls",
+			"supportsPrimaryCalling",
+			"isDirectTelephonyCallingCurrentlyAvailable",
+			"canAttemptTelephonyCallsWithoutBringingUpAirplaneMode",
+			"supportsDisplayingTelephonyCalls",
+			"areCTCapabilitiesValid",
+			"supportsCellularData",
+		};
+		unsigned ok = 0;
+		for (unsigned i = 0; i < sizeof(cls_sels) / sizeof(cls_sels[0]); i++) {
+			Method m = class_getClassMethod(tc, sel_registerName(cls_sels[i]));
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)tu_cap_yes);
+				ok++;
+			}
+		}
+		Method md = class_getClassMethod(tc, sel_registerName("telephonyCallSupport"));
+		if (md != NULL) {
+			method_setImplementation(md, (IMP)tu_cap_direct);
+			ok++;
+		}
+		say("TUCallCapabilities hooked %u class capability getters", ok);
+	}
+	Class tcs = objc_getClass("TUCallCapabilitiesState");
+	if (tcs != Nil) {
+		static const char *const inst_sels[] = {
+			"supportsPrimaryCalling",
+			"supportsTelephonyCalls",
+			"isCTCapabilitiesValid",
+			"areCTCapabilitiesValid",
+			"isDirectTelephonyCallingCurrentlyAvailable",
+			"canAttemptTelephonyCallsWithoutBringingUpAirplaneMode",
+			"supportsDisplayingTelephonyCalls",
+			"supportsCellularData",
+			"supportsRelayCalling",
+		};
+		unsigned ok = 0;
+		for (unsigned i = 0; i < sizeof(inst_sels) / sizeof(inst_sels[0]); i++) {
+			Method m = class_getInstanceMethod(tcs, sel_registerName(inst_sels[i]));
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)tu_cap_yes);
+				ok++;
+			}
+		}
+		Method md = class_getInstanceMethod(tcs, sel_registerName("telephonyCallSupport"));
+		if (md != NULL) {
+			method_setImplementation(md, (IMP)tu_cap_direct);
+			ok++;
+		}
+		say("TUCallCapabilitiesState hooked %u instance getters", ok);
+	}
+	Class cc = objc_getClass("TUCallCenter");
+	if (cc != Nil) {
+		Method m1 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:"));
+		if (m1 != NULL && tu_dial1_was == NULL) {
+			tu_dial1_was = method_setImplementation(m1, (IMP)tu_dial1_fn);
+			say("hooked -[TUCallCenter dialWithRequest:] (%s)", method_getTypeEncoding(m1) ?: "?");
+		}
+		Method m2 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:completion:"));
+		if (m2 != NULL && tu_dial2_was == NULL) {
+			tu_dial2_was = method_setImplementation(m2, (IMP)tu_dial2_fn);
+			say("hooked -[TUCallCenter dialWithRequest:completion:] (%s)", method_getTypeEncoding(m2) ?: "?");
+		}
+		Method m3 = class_getInstanceMethod(cc, sel_registerName("launchAppForDialRequest:completion:"));
+		if (m3 != NULL && tu_launch_was == NULL) {
+			tu_launch_was = method_setImplementation(m3, (IMP)tu_launch_fn);
+			say("hooked -[TUCallCenter launchAppForDialRequest:completion:]");
+		}
+	}
+	Class ua = objc_getClass("UIApplication");
+	if (ua != Nil && ui_openurl_was == NULL) {
+		Method mu = class_getInstanceMethod(ua, sel_registerName("openURL:options:completionHandler:"));
+		if (mu != NULL) {
+			ui_openurl_was = method_setImplementation(mu, (IMP)ui_openurl_fn);
+			say("hooked -[UIApplication openURL:options:completionHandler:]");
+		}
+	}
+	Class csd = objc_getClass("CSDCallStateController");
+	if (csd != Nil) {
+		Method m1 = class_getInstanceMethod(csd, sel_registerName("dialWithRequest:"));
+		if (m1 != NULL && csd_dial1_was == NULL) {
+			csd_dial1_was = method_setImplementation(m1, (IMP)csd_dial1_fn);
+			say("hooked -[CSDCallStateController dialWithRequest:]");
+		}
+		Method m2 = class_getInstanceMethod(csd, sel_registerName("dialWithRequest:completion:"));
+		if (m2 != NULL && csd_dial2_was == NULL) {
+			csd_dial2_was = method_setImplementation(m2, (IMP)csd_dial2_fn);
+			say("hooked -[CSDCallStateController dialWithRequest:completion:]");
+		}
+	}
+}
+
+static void
+calls_dump_phone_state(void)
+{
+	@try {
+		Class pm_cls = objc_getClass("TUCallProviderManager");
+		if (pm_cls != Nil) {
+			id pm = [[pm_cls alloc] init];
+			id tp = [pm respondsToSelector:sel_registerName("telephonyProvider")] ?
+			    ((id (*)(id, SEL))objc_msgSend)(pm, sel_registerName("telephonyProvider")) : nil;
+			say("MobilePhone probe: telephonyProvider=%s", tp ? [tp description].UTF8String : "nil");
+		}
+		Class cc = objc_getClass("TUCallCenter");
+		if (cc != Nil) {
+			unsigned n = 0, shown = 0;
+			Method *ms = class_copyMethodList(cc, &n);
+			for (unsigned i = 0; ms != NULL && i < n && shown < 20; i++) {
+				const char *sn = sel_getName(method_getName(ms[i]));
+				if (strstr(sn, "dial") != NULL || strstr(sn, "Dial") != NULL || strstr(sn, "Call") != NULL) {
+					say("MobilePhone TUCallCenter sel: %s", sn);
+					shown++;
+				}
+			}
+			free(ms);
+		}
+	} @catch (NSException *e) {
+		say("MobilePhone probe exception: %s", e.reason.UTF8String ?: "?");
+	}
+}
+
+static NSUInteger
+vm_rec_perm_granted(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 1735552628u; /* 'gran' = AVAudioSessionRecordPermissionGranted */
+}
+
+static void
+vm_req_rec_perm(id self, SEL _cmd, void (^resp)(BOOL))
+{
+	(void)self;
+	(void)_cmd;
+	say("VoiceMemos requestRecordPermission -> YES");
+	if (resp != nil) {
+		resp(YES);
+	}
+}
+
+static long
+vm_avcap_auth(id self, SEL _cmd, id mediaType)
+{
+	(void)self;
+	(void)_cmd;
+	(void)mediaType;
+	return 3; /* AVAuthorizationStatusAuthorized */
+}
+
+static IMP vm_setcat_was, vm_setcat2_was, vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
+static IMP vm_cap_start_was, vm_aw_start_was;
+static IMP vm_pref_ch_was, vm_pref_sr_was, vm_pref_ds_was, vm_pref_in_was, vm_ov_port_was;
+
+static BOOL
+vm_pref_ch_fn(id self, SEL _cmd, NSInteger ch, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError **))vm_pref_ch_was)(self, _cmd, ch, &local);
+	say("VoiceMemos setPreferredInputNumberOfChannels=%ld -> %d err=%s",
+	    (long)ch, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_sr_fn(id self, SEL _cmd, double sr, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, double, NSError **))vm_pref_sr_was)(self, _cmd, sr, &local);
+	say("VoiceMemos setPreferredSampleRate=%.0f -> %d err=%s",
+	    sr, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_ds_fn(id self, SEL _cmd, id ds, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_ds_was)(self, _cmd, ds, &local);
+	say("VoiceMemos setPreferredDataSource=%s -> %d err=%s",
+	    ds ? [ds description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_pref_in_fn(id self, SEL _cmd, id inp, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_in_was)(self, _cmd, inp, &local);
+	say("VoiceMemos setPreferredInput=%s -> %d err=%s",
+	    inp ? [inp description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_ov_port_fn(id self, SEL _cmd, NSUInteger port, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSUInteger, NSError **))vm_ov_port_was)(self, _cmd, port, &local);
+	say("VoiceMemos overrideOutputAudioPort=%#lx -> %d err=%s",
+	    (unsigned long)port, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static void
+vm_scan_rc_classes(void)
+{
+	unsigned int ncls = 0, shown = 0;
+	Class *cls = objc_copyClassList(&ncls);
+	if (cls == NULL) return;
+	for (unsigned int i = 0; i < ncls && shown < 24; i++) {
+		const char *cn = class_getName(cls[i]);
+		if (cn == NULL || strncmp(cn, "_TtG", 4) == 0 || strstr(cn, "KeyPath") != NULL ||
+		    strstr(cn, "Combine") != NULL) {
+			continue;
+		}
+		if (strstr(cn, "RCRecord") == NULL && strstr(cn, "RCCapture") == NULL &&
+		    strstr(cn, "RCAudio") == NULL && strstr(cn, "RCAsset") == NULL &&
+		    strstr(cn, "RCSavedRecording") == NULL && strstr(cn, "VMRecord") == NULL) {
+			continue;
+		}
+		unsigned int nm = 0, mshown = 0;
+		Method *ms = class_copyMethodList(cls[i], &nm);
+		char buf[420];
+		size_t off = (size_t)snprintf(buf, sizeof(buf), "VoiceMemos cls %s (%u):", cn, nm);
+		for (unsigned int j = 0; ms != NULL && j < nm && mshown < 8; j++) {
+			const char *sn = sel_getName(method_getName(ms[j]));
+			if (sn == NULL) continue;
+			if (strstr(sn, "start") != NULL || strstr(sn, "Start") != NULL ||
+			    strstr(sn, "stop") != NULL || strstr(sn, "Stop") != NULL ||
+			    strstr(sn, "fail") != NULL || strstr(sn, "Fail") != NULL ||
+			    strstr(sn, "error") != NULL || strstr(sn, "Error") != NULL ||
+			    strstr(sn, "record") != NULL || strstr(sn, "Record") != NULL ||
+			    strstr(sn, "input") != NULL || strstr(sn, "Input") != NULL ||
+			    strstr(sn, "begin") != NULL || strstr(sn, "Begin") != NULL) {
+				off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s", sn);
+				mshown++;
+				if (off + 40 >= sizeof(buf)) break;
+			}
+		}
+		free(ms);
+		say("%s", buf);
+		shown++;
+	}
+	free(cls);
+}
+
+static NSInteger
+vm_avapp_rec_perm(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 1735552628; /* 'grnt' = AVAudioApplicationRecordPermissionGranted */
+}
+
+static void
+vm_avapp_req_perm(id self, SEL _cmd, void (^resp)(BOOL))
+{
+	(void)self;
+	(void)_cmd;
+	say("VoiceMemos AVAudioApplication requestRecordPermission -> YES");
+	if (resp != nil) {
+		resp(YES);
+	}
+}
+
+static IMP vm_avfile_w1_was, vm_avfile_w2_was;
+
+static id
+vm_avfile_w1_fn(id self, SEL _cmd, id url, id settings, NSError **err)
+{
+	NSError *local = nil;
+	id r = ((id (*)(id, SEL, id, id, NSError **))vm_avfile_w1_was)(self, _cmd, url, settings, &local);
+	say("VoiceMemos AVAudioFile initForWriting url=%s -> %p err=%s",
+	    url ? [url description].UTF8String : "nil", r, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return r;
+}
+
+static id
+vm_avfile_w2_fn(id self, SEL _cmd, id url, id settings, NSUInteger fmt, BOOL interleaved, NSError **err)
+{
+	NSError *local = nil;
+	id r = ((id (*)(id, SEL, id, id, NSUInteger, BOOL, NSError **))vm_avfile_w2_was)(
+	    self, _cmd, url, settings, fmt, interleaved, &local);
+	say("VoiceMemos AVAudioFile initForWriting2 url=%s fmt=%lu ilv=%d -> %p err=%s",
+	    url ? [url description].UTF8String : "nil", (unsigned long)fmt, interleaved ? 1 : 0,
+	    r, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return r;
+}
+
+static void
+vm_cap_start_fn(id self, SEL _cmd)
+{
+	say("VoiceMemos AVCaptureSession startRunning");
+	((void (*)(id, SEL))vm_cap_start_was)(self, _cmd);
+}
+
+static BOOL
+vm_aw_start_fn(id self, SEL _cmd)
+{
+	BOOL ok = ((BOOL (*)(id, SEL))vm_aw_start_was)(self, _cmd);
+	id err = [self respondsToSelector:sel_registerName("error")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
+	say("VoiceMemos AVAssetWriter startWriting -> %d err=%s", ok ? 1 : 0, err ? [err description].UTF8String : "nil");
+	return ok;
+}
+
+static BOOL
+vm_setcat2_fn(id self, SEL _cmd, id cat, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_setcat2_was)(self, _cmd, cat, &local);
+	say("VoiceMemos AVAudioSession setCategory2=%s -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setact2_fn(id self, SEL _cmd, BOOL active, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSError **))vm_setact2_was)(self, _cmd, active, &local);
+	say("VoiceMemos AVAudioSession setActive2=%d -> %d err=%s",
+	    active ? 1 : 0, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static id
+vm_rec_init_fn(id self, SEL _cmd, id url, id settings, NSError **err)
+{
+	NSError *local = nil;
+	id r = ((id (*)(id, SEL, id, id, NSError **))vm_rec_init_was)(self, _cmd, url, settings, &local);
+	say("VoiceMemos AVAudioRecorder initWithURL=%s -> %p err=%s",
+	    url ? [url description].UTF8String : "nil", r, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return r;
+}
+
+static BOOL
+vm_setcat_fn(id self, SEL _cmd, id cat, id mode, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(self, _cmd, cat, mode, opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s opts=%#lx -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
+	    (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))vm_setact_was)(self, _cmd, active, opts, &local);
+	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
+	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	/* Never re-enter AVAudioSession synchronously inside setActive (deadlocks VoiceMemos 0x8badf00d). */
+	if (active && ok) {
+		__unsafe_unretained id sess = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			@try {
+				id route = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("currentRoute"));
+				id ins = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("inputs")) : nil;
+				id outs = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("outputs")) : nil;
+				BOOL avail = ((BOOL (*)(id, SEL))objc_msgSend)(sess, sel_registerName("isInputAvailable"));
+				id avin = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("availableInputs"));
+				id cat = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("category"));
+				id mode = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("mode"));
+				NSUInteger copts = ((NSUInteger (*)(id, SEL))objc_msgSend)(sess, sel_registerName("categoryOptions"));
+				double sr = ((double (*)(id, SEL))objc_msgSend)(sess, sel_registerName("sampleRate"));
+				long ich = ((long (*)(id, SEL))objc_msgSend)(sess, sel_registerName("inputNumberOfChannels"));
+				say("VoiceMemos route: cat=%s mode=%s opts=%#lx inputAvailable=%d sr=%.0f inCh=%ld inputs=%s outputs=%s available=%s",
+				    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
+				    (unsigned long)copts, avail ? 1 : 0, sr, ich, ins ? [ins description].UTF8String : "nil",
+				    outs ? [outs description].UTF8String : "nil", avin ? [avin description].UTF8String : "nil");
+			} @catch (id e) {
+				say("VoiceMemos route: exception %s", [[e description] UTF8String]);
+			}
+		});
+	}
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_rec_fn(id self, SEL _cmd)
+{
+	BOOL ok = ((BOOL (*)(id, SEL))vm_rec_was)(self, _cmd);
+	say("VoiceMemos AVAudioRecorder record -> %d", ok ? 1 : 0);
+	return ok;
+}
+
+static BOOL
+vm_eng_fn(id self, SEL _cmd, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSError **))vm_eng_was)(self, _cmd, &local);
+	say("VoiceMemos AVAudioEngine startAndReturnError -> %d err=%s",
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static void
+voicememos_install_hooks(void)
+{
+	unsigned hooked = 0;
+	Class s = objc_getClass("AVAudioSession");
+	if (s != Nil) {
+		Method m;
+		if ((m = class_getInstanceMethod(s, sel_registerName("recordPermission"))) != NULL) {
+			method_setImplementation(m, (IMP)vm_rec_perm_granted);
+			hooked++;
+		}
+		if ((m = class_getInstanceMethod(s, sel_registerName("requestRecordPermission:"))) != NULL) {
+			method_setImplementation(m, (IMP)vm_req_rec_perm);
+			hooked++;
+		}
+		if (vm_setcat_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:mode:options:error:"))) != NULL) {
+			vm_setcat_was = method_setImplementation(m, (IMP)vm_setcat_fn);
+			hooked++;
+		}
+		if (vm_setcat2_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:error:"))) != NULL) {
+			vm_setcat2_was = method_setImplementation(m, (IMP)vm_setcat2_fn);
+			hooked++;
+		}
+		if (vm_setact_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setActive:withOptions:error:"))) != NULL) {
+			vm_setact_was = method_setImplementation(m, (IMP)vm_setact_fn);
+			hooked++;
+		}
+		if (vm_setact2_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setActive:error:"))) != NULL) {
+			vm_setact2_was = method_setImplementation(m, (IMP)vm_setact2_fn);
+			hooked++;
+		}
+		if (vm_pref_ch_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredInputNumberOfChannels:error:"))) != NULL) {
+			vm_pref_ch_was = method_setImplementation(m, (IMP)vm_pref_ch_fn);
+			hooked++;
+		}
+		if (vm_pref_sr_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredSampleRate:error:"))) != NULL) {
+			vm_pref_sr_was = method_setImplementation(m, (IMP)vm_pref_sr_fn);
+			hooked++;
+		}
+		if (vm_pref_ds_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredDataSource:error:"))) != NULL) {
+			vm_pref_ds_was = method_setImplementation(m, (IMP)vm_pref_ds_fn);
+			hooked++;
+		}
+		if (vm_pref_in_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setPreferredInput:error:"))) != NULL) {
+			vm_pref_in_was = method_setImplementation(m, (IMP)vm_pref_in_fn);
+			hooked++;
+		}
+		if (vm_ov_port_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("overrideOutputAudioPort:error:"))) != NULL) {
+			vm_ov_port_was = method_setImplementation(m, (IMP)vm_ov_port_fn);
+			hooked++;
+		}
+	}
+	Class avapp = objc_getClass("AVAudioApplication");
+	if (avapp != Nil) {
+		Method m = class_getInstanceMethod(avapp, sel_registerName("recordPermission"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avapp_rec_perm);
+			hooked++;
+		}
+		m = class_getClassMethod(avapp, sel_registerName("requestRecordPermissionWithCompletionHandler:"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avapp_req_perm);
+			hooked++;
+		}
+	}
+	Class af = objc_getClass("AVAudioFile");
+	if (af != Nil) {
+		Method m;
+		if (vm_avfile_w1_was == NULL &&
+		    (m = class_getInstanceMethod(af, sel_registerName("initForWriting:settings:error:"))) != NULL) {
+			vm_avfile_w1_was = method_setImplementation(m, (IMP)vm_avfile_w1_fn);
+			hooked++;
+		}
+		if (vm_avfile_w2_was == NULL &&
+		    (m = class_getInstanceMethod(af, sel_registerName("initForWriting:settings:commonFormat:interleaved:error:"))) != NULL) {
+			vm_avfile_w2_was = method_setImplementation(m, (IMP)vm_avfile_w2_fn);
+			hooked++;
+		}
+	}
+	Class ac = objc_getClass("AVCaptureDevice");
+	if (ac != Nil) {
+		Method m = class_getClassMethod(ac, sel_registerName("authorizationStatusForMediaType:"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avcap_auth);
+			hooked++;
+		}
+	}
+	Class ar = objc_getClass("AVAudioRecorder");
+	if (ar != Nil) {
+		Method m;
+		if (vm_rec_init_was == NULL &&
+		    (m = class_getInstanceMethod(ar, sel_registerName("initWithURL:settings:error:"))) != NULL) {
+			vm_rec_init_was = method_setImplementation(m, (IMP)vm_rec_init_fn);
+			hooked++;
+		}
+		if (vm_rec_was == NULL && (m = class_getInstanceMethod(ar, sel_registerName("record"))) != NULL) {
+			vm_rec_was = method_setImplementation(m, (IMP)vm_rec_fn);
+			hooked++;
+		}
+	}
+	Class ae = objc_getClass("AVAudioEngine");
+	if (ae != Nil && vm_eng_was == NULL) {
+		Method m = class_getInstanceMethod(ae, sel_registerName("startAndReturnError:"));
+		if (m != NULL) {
+			vm_eng_was = method_setImplementation(m, (IMP)vm_eng_fn);
+			hooked++;
+		}
+	}
+	Class cs = objc_getClass("AVCaptureSession");
+	if (cs != Nil && vm_cap_start_was == NULL) {
+		Method m = class_getInstanceMethod(cs, sel_registerName("startRunning"));
+		if (m != NULL) {
+			vm_cap_start_was = method_setImplementation(m, (IMP)vm_cap_start_fn);
+			hooked++;
+		}
+	}
+	Class aw = objc_getClass("AVAssetWriter");
+	if (aw != Nil && vm_aw_start_was == NULL) {
+		Method m = class_getInstanceMethod(aw, sel_registerName("startWriting"));
+		if (m != NULL) {
+			vm_aw_start_was = method_setImplementation(m, (IMP)vm_aw_start_fn);
+			hooked++;
+		}
+	}
+	say("VoiceMemos audio/permission hooks installed (%u)", hooked);
+}
+
+/* ---- audiomxd / VoiceMemos MobileGestalt Exclaves mic disable (no hardcoded OS offsets) ---- */
+
+typedef CFTypeRef (*calls_mg_copy_fn)(CFStringRef, void *);
+typedef CFTypeRef (*calls_mg_copy_err_fn)(CFStringRef, void *, int *);
+typedef Boolean (*calls_mg_bool_fn)(CFStringRef);
+typedef int32_t (*calls_mg_s32_fn)(CFStringRef, int32_t);
+typedef Boolean (*calls_mg_valid_fn)(CFStringRef);
+
+static calls_mg_copy_err_fn calls_mg_orig_copy_err;
+static calls_mg_copy_fn calls_mg_got_copy;
+static calls_mg_copy_err_fn calls_mg_got_copy_err;
+static calls_mg_bool_fn calls_mg_got_bool;
+static calls_mg_s32_fn calls_mg_got_s32;
+static calls_mg_valid_fn calls_mg_got_valid;
+static unsigned calls_mg_logged;
+static const char *calls_mg_tag = "audiomxd";
+
+static bool
+calls_mg_key_eq(CFStringRef key, CFStringRef want)
+{
+	return key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && CFEqual(key, want);
+}
+
+static bool
+calls_mg_is_false_key(CFStringRef key, unsigned *bit_out)
+{
+	if (calls_mg_key_eq(key, CFSTR("AudioExclaveMicInputCapability"))) { *bit_out = 1u << 0; return true; }
+	if (calls_mg_key_eq(key, CFSTR("ExclaveCapability"))) { *bit_out = 1u << 1; return true; }
+	if (calls_mg_key_eq(key, CFSTR("DeviceSupportsAOP"))) { *bit_out = 1u << 2; return true; }
+	if (calls_mg_key_eq(key, CFSTR("IsVirtualDevice"))) { *bit_out = 1u << 3; return true; }
+	return false;
+}
+
+static void
+calls_mg_log_once(unsigned bit, const char *what)
+{
+	if ((__atomic_fetch_or(&calls_mg_logged, bit, __ATOMIC_RELAXED) & bit) == 0) {
+		say("%s: MG %s", calls_mg_tag, what);
+	}
+}
+
+static CFTypeRef
+calls_mg_patch_cf(CFStringRef key, CFTypeRef res, int *err)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		if (res != NULL) CFRelease(res);
+		if (err != NULL) *err = 0;
+		return CFRetain(kCFBooleanFalse);
+	}
+	if (calls_mg_key_eq(key, CFSTR("MicrophoneCount"))) {
+		int32_t cur = 0;
+		if (res == NULL || CFGetTypeID(res) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue((CFNumberRef)res, kCFNumberSInt32Type, &cur) || cur <= 0) {
+			const int32_t v = 4;
+			calls_mg_log_once(1u << 4, "MicrophoneCount -> 4");
+			if (res != NULL) CFRelease(res);
+			if (err != NULL) *err = 0;
+			return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+		}
+	}
+	return res;
+}
+
+static Boolean
+calls_mg_bool_tramp(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		return 0;
+	}
+	CFTypeRef res = calls_mg_orig_copy_err ? calls_mg_orig_copy_err(key, NULL, NULL) : NULL;
+	Boolean yes = (res != NULL && res == kCFBooleanTrue);
+	if (res != NULL) CFRelease(res);
+	return yes;
+}
+
+static CFTypeRef
+calls_mg_got_copy_fn(CFStringRef key, void *arg1)
+{
+	CFTypeRef res = calls_mg_got_copy ? calls_mg_got_copy(key, arg1) : NULL;
+	return calls_mg_patch_cf(key, res, NULL);
+}
+
+static CFTypeRef
+calls_mg_got_copy_err_fn(CFStringRef key, void *arg1, int *err)
+{
+	CFTypeRef res = calls_mg_got_copy_err ? calls_mg_got_copy_err(key, arg1, err) : NULL;
+	return calls_mg_patch_cf(key, res, err);
+}
+
+static Boolean
+calls_mg_got_bool_fn(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		return 0;
+	}
+	return calls_mg_got_bool ? calls_mg_got_bool(key) : 0;
+}
+
+static int32_t
+calls_mg_got_s32_fn(CFStringRef key, int32_t def)
+{
+	int32_t res = calls_mg_got_s32 ? calls_mg_got_s32(key, def) : def;
+	if (calls_mg_key_eq(key, CFSTR("MicrophoneCount")) && res <= 0) {
+		calls_mg_log_once(1u << 4, "MicrophoneCount -> 4");
+		return 4;
+	}
+	return res;
+}
+
+static Boolean
+calls_mg_got_valid_fn(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit) || calls_mg_key_eq(key, CFSTR("MicrophoneCount"))) {
+		return 1;
+	}
+	return calls_mg_got_valid ? calls_mg_got_valid(key) : 0;
+}
+
+static bool
+calls_mg_branch(const char *name, const void *to)
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	uint64_t where, target;
+	uint32_t words[4];
+	vm_address_t page;
+	vm_size_t len;
+
+	if (at == NULL) return false;
+#if __has_feature(ptrauth_calls)
+	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+#else
+	where = (uint64_t)(uintptr_t)at;
+	target = (uint64_t)(uintptr_t)to;
+#endif
+	if (((const volatile uint32_t *)(uintptr_t)where)[0] == 0x58000050u &&
+	    ((const volatile uint32_t *)(uintptr_t)where)[1] == 0xd61f0200u) {
+		return true;
+	}
+	{
+		Dl_info i0, i1;
+		if (dladdr((void *)(uintptr_t)where, &i0) && dladdr((void *)(uintptr_t)(where + 12u), &i1) &&
+		    i0.dli_saddr != i1.dli_saddr) {
+			say("%s: MG skip %s (<16 bytes, overlaps %s)", calls_mg_tag, name,
+			    i1.dli_sname ? i1.dli_sname : "?");
+			return false;
+		}
+	}
+	words[0] = 0x58000050u;
+	words[1] = 0xd61f0200u;
+	words[2] = (uint32_t)target;
+	words[3] = (uint32_t)(target >> 32);
+	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return true;
+}
+
+static unsigned
+calls_mg_rebind_image(const struct mach_header_64 *h, intptr_t slide)
+{
+	const struct load_command *lc = (const void *)(h + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	unsigned rebound = 0;
+
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
+			linkedit = (const void *)lc;
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const void *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)lc;
+		}
+	}
+	if (!linkedit || !symtab || !dysymtab) return 0;
+
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
+	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+	static const char *const names[5] = {
+		"_MGCopyAnswer", "_MGCopyAnswerWithError", "_MGGetBoolAnswer",
+		"_MGGetSInt32Answer", "_MGIsQuestionValid",
+	};
+	void *const hooks[5] = {
+		(void *)calls_mg_got_copy_fn, (void *)calls_mg_got_copy_err_fn, (void *)calls_mg_got_bool_fn,
+		(void *)calls_mg_got_s32_fn, (void *)calls_mg_got_valid_fn,
+	};
+	void **const reals[5] = {
+		(void **)&calls_mg_got_copy, (void **)&calls_mg_got_copy_err, (void **)&calls_mg_got_bool,
+		(void **)&calls_mg_got_s32, (void **)&calls_mg_got_valid,
+	};
+	const size_t ps = (size_t)getpagesize();
+
+	lc = (const void *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const void *)lc;
+		const struct section_64 *sect = (const void *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t type = sect->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+				const char *sym = strs + syms[idx].n_un.n_strx;
+				for (unsigned n = 0; n < 5; ++n) {
+					if (strcmp(sym, names[n]) != 0) continue;
+#if __has_feature(ptrauth_calls)
+					void *signed_hook = is_auth_got
+					    ? ptrauth_auth_and_resign(hooks[n], ptrauth_key_function_pointer, 0,
+					        ptrauth_key_asia, &slots[k])
+					    : hooks[n];
+#else
+					void *signed_hook = hooks[n];
+#endif
+					if (slots[k] == signed_hook) continue;
+					const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
+					if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
+					    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
+					        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+						continue;
+					}
+					if (*reals[n] == NULL) {
+#if __has_feature(ptrauth_calls)
+						*reals[n] = is_auth_got
+						    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
+						        ptrauth_key_function_pointer, 0)
+						    : slots[k];
+#else
+						*reals[n] = slots[k];
+#endif
+					}
+					slots[k] = signed_hook;
+					rebound++;
+				}
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+calls_mg_image_added(const struct mach_header *h, intptr_t slide)
+{
+	Dl_info info;
+
+	if (h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
+		return;
+	}
+	if (strstr(info.dli_fname, "VirtualAudio.plugin/") != NULL ||
+	    strstr(info.dli_fname, "MediaExperience.framework/") != NULL ||
+	    strstr(info.dli_fname, "AudioSession") != NULL) {
+		unsigned n = calls_mg_rebind_image((const struct mach_header_64 *)h, slide);
+		if (n > 0) {
+			say("%s: MG GOT rebound %u slot(s) in %s", calls_mg_tag, n, info.dli_fname);
+		}
+	}
+}
+
+static void
+install_exclaves_mg_hooks(const char *tag)
+{
+	calls_mg_tag = tag;
+	calls_mg_orig_copy_err = (calls_mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+	if (calls_mg_orig_copy_err != NULL) {
+		bool b = calls_mg_branch("MGGetBoolAnswer", (const void *)calls_mg_bool_tramp);
+		say("%s: MG Exclaves mic disable active (bool=%d)", tag, b ? 1 : 0);
+	}
+	_dyld_register_func_for_add_image(calls_mg_image_added);
+}
+
+__attribute__((constructor)) static void
+calls_init(void)
+{
+	if (strcmp(getprogname(), "audiomxd") == 0) {
+		install_exclaves_mg_hooks("audiomxd");
+		return;
+	}
+	if (strcmp(getprogname(), "VoiceMemos") == 0) {
+		voicememos_install_hooks();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			voicememos_install_hooks();
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			vm_scan_rc_classes();
+		});
+		return;
+	}
+	if (strcmp(getprogname(), "SpringBoard") == 0) {
+		calls_enable_tu_capabilities();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			calls_enable_tu_capabilities();
+		});
+		return;
+	}
+	if (strcmp(getprogname(), "InCallService") == 0) {
+		ics_init();
+		return;
+	}
+	if (strcmp(getprogname(), "MobilePhone") == 0) {
+		pthread_t th;
+
+		say("MobilePhone loaded (installing main-queue heartbeat + TUCallCapabilities + 6s hang sampler)");
+		calls_enable_tu_capabilities();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			phone_main_ticked = 1;
+			calls_enable_tu_capabilities();
+			calls_dump_phone_state();
+			say("MobilePhone main queue ticked at 1s!");
+		});
+		if (pthread_create(&th, NULL, watchdog_thread, (void *)"MobilePhone") == 0) {
+			pthread_detach(th);
+		}
+		return;
+	}
+
+	if (strcmp(getprogname(), "callservicesd") != 0) {
+		return;
+	}
+	calls_install_aps_bypass();
+	calls_enable_tu_capabilities();
+	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
+	{
+		pthread_t th;
+		if (pthread_create(&th, NULL, watchdog_thread, (void *)"callservicesd") == 0) {
+			pthread_detach(th);
+		}
+	}
+	_dyld_register_func_for_add_image(calls_image_added);
+	try_hook_manager();
+	if (manager_init_was != NULL) {
+		return;
+	}
+	/* CallKit may not be mapped yet when dyld inserts us: try again for the first ten seconds */
+	dispatch_source_t find = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+	__block int tries = 0;
+
+	dispatch_source_set_timer(find, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(find, ^{
+		try_hook_manager();
+		if (manager_init_was != NULL || ++tries > 200) {
+			dispatch_source_cancel(find);
+		}
+	});
+	dispatch_resume(find);
+}

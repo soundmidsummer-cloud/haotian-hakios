@@ -1,0 +1,2175 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] wifi: SM8750 PCIe0 RC + WCN7861 (Peach v2, 17cb:110e) + ath12k + en0/Apple80211 (haotian)
+
+Brings up WCN7861 / FastConnect 7900 Wi-Fi on Xiaomi 15 Pro (haotian / SM8750), gated by
+boot-arg wifi_sm8750=1/2/4 (default 0: off, zero regression when disabled):
+
+  1. drivers/board/ufs.c:
+     - Extend strictly read-only UFS LUN 4 modem_a/b FAT16/FAT32 reader to traverse slash-separated
+       subdirectories under /image/ (e.g. "peach/amss20.bin", "peach/bd_o2.elf") with zero bytes
+       added to the 64 MiB XNUP payload.
+
+  2. drivers/board/adsp_sm8750.c:
+     - Export shared mutex-locked AOSS QMP (hakios_aoss_qmp_send) and RPMh VRM/ARC/BCM helpers
+       (hakios_rpmh_vrm_vote, hakios_rpmh_arc_vote, hakios_rpmh_bcm_write) so ADSP audio and
+       WCN7861 Wi-Fi safely share AOSS QMP and Apps RSC.
+
+  3. drivers/board/wifi_sm8750.c (new, boot-arg wifi_sm8750=1/2/4):
+     - SM8750 PCIe0 RC (0x1c00000) + QMP Gen3x2 PHY (haotian 138-entry qcom,phy-sequence) +
+       RPMh rails + AOSS QMP wlan_pdc s5f + PMK8550 GPIO3 32 kHz sleep_clk (under hakios_spmi_lock) +
+       ICC BCM votes + SW_CTRL/coex_idle + LTSSM + BDF-to-SID slot 0x15 + LTR/L1SS threshold +
+       BAR0 + Apps SMMU 0x1400/0x1401 bypass + Normal-NC lowdma+4MiB heap + UFS LUN 4 /image/peach/
+       firmware loader (bd_o2.elf default) + ath12k.o (nw_wifi_*) runtime loop & quiesce.
+
+  4. drivers/board/wifi_sm8750_wlan.c (new):
+     - Early en0 attachment (hakios_net_attach, wireless=true) and Apple80211 station bridge
+       (hakios_sta_attach) connecting WCN7861 ath12k.o to iOS 26 wifid, Settings Wi-Fi UI, and DHCP.
+---
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index f0806b7..9eb1dd0 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -53,6 +53,10 @@ bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
+ void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
+ void hakios_adsp_sm8750_set_active(bool active);
++bool hakios_aoss_qmp_send(const char *msg);
++bool hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode);
++bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level);
++bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
+ 
+ #define say(...) hakios_say("adsp8750: " __VA_ARGS__)
+ 
+@@ -76,15 +80,18 @@ void hakios_adsp_sm8750_set_active(bool active);
+ #define AOSS_SIZE                 0x00000400UL
+ #define QMP_MAGIC_VALUE           0x4d41494cu
+ #define QMP_UP                    0x0000ffffu
+-#define QMP_OUR_LINK              0x14u
+-#define QMP_OUR_LINK_ACK          0x1cu
+-#define QMP_OUR_CHANNEL           0x24u
+-#define QMP_OUR_CHANNEL_ACK       0x2cu
+-#define QMP_THEIR_CHANNEL         0x28u
+-#define QMP_THEIR_CHANNEL_ACK     0x30u
++#define QMP_VERSION               0x04u
++#define QMP_THEIR_LINK            0x0cu
++#define QMP_THEIR_LINK_ACK        0x10u
++#define QMP_THEIR_CHANNEL         0x14u
++#define QMP_THEIR_CHANNEL_ACK     0x18u
++#define QMP_OUR_LINK              0x24u
++#define QMP_OUR_LINK_ACK          0x28u
++#define QMP_OUR_CHANNEL           0x2cu
++#define QMP_OUR_CHANNEL_ACK       0x30u
++#define QMP_OUR_BOX_SIZE          0x34u
+ #define QMP_OUR_BOX               0x38u
+-#define QMP_OUR_BOX_SIZE          0x3cu
+-#define QMP_MESSAGE               96u
++#define QMP_MESSAGE               64u
+ 
+ #define IPCC_PHYS                 0x00406000UL
+ #define IPCC_SIZE                 0x00001000UL
+@@ -451,29 +458,48 @@ aoss_qmp_send(const char *msg)
+ 		}
+ 	}
+ 	if (aoss_our_box == 0) {
+-		if (m_rd(aoss_base) != QMP_MAGIC_VALUE) {
++		uint32_t magic = m_rd(aoss_base);
++		uint32_t ver = m_rd(aoss_base + QMP_VERSION);
++		uint32_t box = m_rd(aoss_base + QMP_OUR_BOX);
++		uint32_t bsz = m_rd(aoss_base + QMP_OUR_BOX_SIZE);
++		if (magic != QMP_MAGIC_VALUE || ver != 1u || bsz < QMP_MESSAGE + 4u ||
++		    box < 0x3cu || box + bsz > AOSS_SIZE || (box & 3u)) {
++			say("AOSS QMP invalid: magic=%#x ver=%u box=%#x bsz=%u\n", magic, ver, box, bsz);
+ 			lck_mtx_unlock(&a8750_qmp_mtx);
+ 			return false;
+ 		}
+-		m_wr(aoss_base + QMP_OUR_LINK, QMP_UP);
+-		ipcc_ring(IPCC_CLIENT_AOP, 0);
+-		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_LINK_ACK) != QMP_UP; i++) {
+-			sleep_ms(1);
+-		}
+-		m_wr(aoss_base + QMP_OUR_CHANNEL, QMP_UP);
+-		if (m_rd(aoss_base + QMP_THEIR_CHANNEL) == QMP_UP) {
++		if (!(m_rd(aoss_base + QMP_OUR_LINK) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_LINK_ACK) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_CHANNEL) == QMP_UP &&
++		    m_rd(aoss_base + QMP_THEIR_CHANNEL) == QMP_UP &&
++		    m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) == QMP_UP)) {
++			m_wr(aoss_base + QMP_THEIR_LINK_ACK, m_rd(aoss_base + QMP_THEIR_LINK));
++			m_wr(aoss_base + QMP_OUR_LINK, QMP_UP);
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_OUR_LINK_ACK) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
++			m_wr(aoss_base + QMP_OUR_CHANNEL, QMP_UP);
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_THEIR_CHANNEL) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
+ 			m_wr(aoss_base + QMP_THEIR_CHANNEL_ACK, QMP_UP);
+-		}
+-		ipcc_ring(IPCC_CLIENT_AOP, 0);
+-		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP; i++) {
+-			sleep_ms(1);
+-		}
+-		uint32_t box = m_rd(aoss_base + QMP_OUR_BOX), bsz = m_rd(aoss_base + QMP_OUR_BOX_SIZE);
+-		if (box >= AOSS_SIZE || bsz < QMP_MESSAGE) {
+-			lck_mtx_unlock(&a8750_qmp_mtx);
+-			return false;
++			ipcc_ring(IPCC_CLIENT_AOP, 0);
++			for (unsigned i = 0; i < 500u && m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP; i++) {
++				sleep_ms(2);
++			}
++			if (m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP) {
++				say("AOSS QMP open failed: links=%#x/%#x ch=%#x/%#x ack=%#x\n",
++				    m_rd(aoss_base + QMP_OUR_LINK), m_rd(aoss_base + QMP_THEIR_LINK),
++				    m_rd(aoss_base + QMP_OUR_CHANNEL), m_rd(aoss_base + QMP_THEIR_CHANNEL),
++				    m_rd(aoss_base + QMP_OUR_CHANNEL_ACK));
++				lck_mtx_unlock(&a8750_qmp_mtx);
++				return false;
++			}
+ 		}
+ 		aoss_our_box = box;
++		say("AOSS QMP mailbox open (box=%#x bsz=%u)\n", box, bsz);
+ 	}
+ 	if (m_rd(aoss_base + aoss_our_box) == 0) {
+ 		strlcpy((char *)words, msg, sizeof(words));
+@@ -497,6 +523,114 @@ aoss_qmp_send(const char *msg)
+ 	return ok;
+ }
+ 
++/* ---- Shared RPMh & AOSS QMP helpers (mutex-safe across ADSP, Wi-Fi, touch) ---------------- */
++static vm_offset_t shared_cdb_va, shared_rsc_va;
++static uint32_t shared_cdb_sz, shared_tcs_off;
++
++static bool
++shared_rpmh_ensure(void)
++{
++	if (shared_cdb_va != 0 && shared_rsc_va != 0) {
++		return true;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->rpmh.cmd_db == 0 || b->rpmh.rsc == 0) {
++		return false;
++	}
++	if (shared_cdb_va == 0) {
++		shared_cdb_va = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
++		shared_cdb_sz = b->rpmh.cmd_db_size;
++	}
++	if (shared_rsc_va == 0) {
++		shared_rsc_va = ml_io_map(b->rpmh.rsc, 0x10000);
++		shared_tcs_off = b->rpmh.tcs_offset;
++	}
++	return shared_cdb_va != 0 && shared_rsc_va != 0;
++}
++
++bool
++hakios_aoss_qmp_send(const char *msg)
++{
++	return (msg != NULL) && aoss_qmp_send(msg);
++}
++
++bool
++hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode)
++{
++	if (name == NULL || !shared_rpmh_ensure()) {
++		return false;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)shared_cdb_va;
++	const struct cmd_db_entry *e = hakios_cmd_db_find(db, shared_cdb_sz, name, CMD_DB_VRM, NULL);
++	if (e == NULL || e->address == 0) {
++		return false;
++	}
++	uint32_t addrs[3], vals[3];
++	unsigned n = 0;
++	if (mv != 0) {
++		addrs[n] = e->address + 0u; /* VRM_VOLTAGE */
++		vals[n] = mv;
++		n++;
++	}
++	addrs[n] = e->address + 4u; /* VRM_ENABLE */
++	vals[n] = enable ? 1u : 0u;
++	n++;
++	if (mode != 0) {
++		addrs[n] = e->address + 8u; /* VRM_MODE */
++		vals[n] = mode;
++		n++;
++	}
++	return hakios_rpmh_send_shared(shared_rsc_va, shared_tcs_off, addrs, vals, n, false) == NULL;
++}
++
++bool
++hakios_rpmh_arc_vote(const char *name, uint32_t min_level)
++{
++	if (name == NULL || !shared_rpmh_ensure()) {
++		return false;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)shared_cdb_va;
++	unsigned slave = 0, dlen = 0;
++	const struct cmd_db_entry *e = hakios_cmd_db_find(db, shared_cdb_sz, name, CMD_DB_ARC, &slave);
++	if (e == NULL || e->address == 0) {
++		return false;
++	}
++	const uint8_t *aux = hakios_cmd_db_data(db, shared_cdb_sz, slave, e, &dlen);
++	uint32_t sel = 0;
++	bool matched = (min_level == 0);
++	for (unsigned i = 0; min_level != 0 && aux != NULL && i < dlen / 2u && i < 16u; i++) {
++		uint32_t lv = (uint32_t)(aux[2u * i] | ((uint32_t)aux[2u * i + 1u] << 8));
++		if (lv >= min_level) {
++			sel = i;
++			matched = true;
++			break;
++		}
++	}
++	if (!matched) {
++		return false;
++	}
++	uint32_t addr = e->address;
++	return hakios_rpmh_send_shared(shared_rsc_va, shared_tcs_off, &addr, &sel, 1u, false) == NULL;
++}
++
++bool
++hakios_rpmh_bcm_write(const char *name, uint32_t value)
++{
++	if (name == NULL || !shared_rpmh_ensure()) {
++		return false;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)shared_cdb_va;
++	const struct cmd_db_entry *e = hakios_cmd_db_find(db, shared_cdb_sz, name, CMD_DB_BCM, NULL);
++	if (e == NULL || e->address == 0) {
++		e = hakios_cmd_db_find(db, shared_cdb_sz, name, CMD_DB_ANY, NULL);
++	}
++	if (e == NULL || e->address == 0) {
++		return false;
++	}
++	uint32_t addr = e->address;
++	return hakios_rpmh_send_shared(shared_rsc_va, shared_tcs_off, &addr, &value, 1u, false) == NULL;
++}
++
+ /* ---- TrustZone PAS SMC & Streaming Carveout Loader ----------------------------------------- */
+ static int
+ scm_pas_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res1, bool can_sleep)
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index ba7305d..c80d274 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -992,6 +992,7 @@ bool hakios_cs35l43_spk_setup(void);
+ void hakios_cs35l43_spk_power(bool on);
+ void hakios_cs35l43_spk_status(const char *when);
+ extern void hakios_adsp_sm8750_quiesce(void);
++extern void hakios_wifi_sm8750_quiesce(void);
+ 
+ static bool
+ cs35_spk_update32(uint8_t addr7, uint32_t reg32, uint32_t mask, uint32_t val)
+@@ -1163,6 +1164,7 @@ hakios_cs35l43_quiesce(void)
+ 		wr(GPIO_CFG(CS35_PIN_SPKSW), cs35_saved_cfg_sw);
+ 		cs35_spk_ready_mask = 0;
+ 	}
++	hakios_wifi_sm8750_quiesce();
+ 	hakios_adsp_sm8750_quiesce();
+ 	if (!cs40_released) {
+ 		return;
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 957a787..c252a0d 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -37,6 +37,7 @@ extern void hakios_adreno8_init(void);
+ extern void hakios_cs35l43_init(void);
+ extern void hakios_adsp_sm8750_init(void);
+ extern void hakios_audio_sm8750_init(void);
++extern void hakios_wifi_sm8750_init(void);
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -146,6 +147,7 @@ hakios_drivers_init(void)
+ 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
+ 	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
+ 	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
++	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
+ 	if (CONFIG_VIRTIO_SOUND) {
+ 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
+ 	}
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 4e790db..73af7c7 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2691,9 +2691,28 @@ hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
+ 			    mp->name, bps, spc, fat32 ? 1u : 0u, root_ents);
+ 			continue;
+ 		}
++		const char *leaf = name;
++		bool dir_ok = true;
++		for (const char *sl = strchr(leaf, '/'); sl != NULL; sl = strchr(leaf, '/')) {
++			char sub[64];
++			size_t slen = (size_t)(sl - leaf);
++			if (slen == 0 || slen >= sizeof(sub)) { dir_ok = false; break; }
++			memcpy(sub, leaf, slen);
++			sub[slen] = '\0';
++			if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
++			    fat_sec, dir_c, sub, true, &dir_c, &dir_sz)) {
++				dir_ok = false;
++				break;
++			}
++			leaf = sl + 1;
++		}
++		if (!dir_ok || leaf[0] == '\0') {
++			hakios_say("ufs_sm8750: %s subdir for /image/%s not found\n", mp->name, name);
++			continue;
++		}
+ 		uint32_t f_clus = 0, f_size = 0;
+ 		if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
+-		    fat_sec, dir_c, name, false, &f_clus, &f_size)) {
++		    fat_sec, dir_c, leaf, false, &f_clus, &f_size)) {
+ 			hakios_say("ufs_sm8750: %s /image/%s not found (dir_c=%u)\n", mp->name, name, dir_c);
+ 			continue;
+ 		}
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+new file mode 100644
+index 0000000..991c59c
+--- /dev/null
++++ b/drivers/board/wifi_sm8750.c
+@@ -0,0 +1,1347 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) Wi-Fi: Qualcomm WCN7861 / Peach v2 (FastConnect 7900, PCI 17cb:110e)
++ * on PCIe Root Complex 0 (pcie@1c00000) + QMP PHY (0x1c06000) + Linux v7.0.14 ath12k/MHI/QMI (ath12k.o).
++ *
++ * All registers, PHY sequence (138 entries), GPIOs, RPMh rails, and firmware files are verified directly
++ * against haotian android.dts and live phone hardware (/vendor/firmware_mnt/image/peach/ on UFS LUN 4):
++ *   - PCIe0 RC:  PARF 0x01c00000, PHY 0x01c06000, DBI 0x40000000, iATU 0x40001000, CONF 0x40100000
++ *   - Pins:      WLAN_EN=16, SW_CTRL=18, WL_CX=19, PERST#=102, CLKREQ#=103, WAKE#=104, HOST_SOL=202, DEV_SOL=203
++ *   - Rails:     ldof3 (1800mV), ldof2 (1200mV), smpd4 (876mV), smpf5 (876mV), smpg3 (1860mV), smpi7 (1312mV),
++ *                ldok6 (1800mV), rfclka1 (RF_CLK1), plus PMK8550 GPIO3 (0x0ba) 32.768 kHz sleep clock
++ *   - AOSS QMP:  wlan_pdc s5f (4 messages, mutex-shared with ADSP via hakios_aoss_qmp_send)
++ *   - SMMU:      Apps SMMU 0x15000000 streams 0x1400/0x1401 -> bypass CB82 (shared cleanly with audio)
++ *   - DMA heap:  lowdma + 4 MiB..lowdma_mb (124 MiB Normal-NC via hakios_normal_nc_lo/hi)
++ *   - Firmware:  streamed strictly read-only from UFS LUN 4 modem_a /image/peach/ (0 B added to XNUP):
++ *                amss20.bin, phy_ucode20.elf, aux_ucode20.elf, bd_o2.elf (default; wifi_bd= overrides),
++ *                qdss_trace_config_v2.cfg, regdb_xiaomi.bin
++ *
++ * Boot-arg:
++ *   wifi_sm8750=0  off (default)
++ *   wifi_sm8750=1  read-only PCIe0 clock/pin survey
++ *   wifi_sm8750=2  power up WCN7861 + PCIe0 RC/PHY + train link + enumerate 17cb:110e + BAR0/MHI/BHI
++ *   wifi_sm8750=4  full ath12k + MHI + QMI + CBC + en0 + Apple80211 station (Settings Wi-Fi + internet)
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++
++#define say(...) hakios_say("wifi8750: " __VA_ARGS__)
++
++extern uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++extern bool adreno8_gpu_ready(void);
++extern bool hakios_ufs_sm8750_ready(void);
++extern bool hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap);
++extern bool hakios_aoss_qmp_send(const char *msg);
++extern bool hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode);
++extern bool hakios_rpmh_arc_vote(const char *name, uint32_t min_level);
++extern bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
++extern void hakios_spmi_lock(void);
++extern void hakios_spmi_unlock(void);
++extern void hakios_wifi_sm8750_wlan_early(void);
++extern void hakios_wifi_sm8750_wlan_events(void);
++extern void hakios_wifi_sm8750_wlan_poll(void);
++extern bool hakios_wifi_sm8750_wlan_address(uint8_t *address);
++
++void hakios_wifi_sm8750_init(void);
++void hakios_wifi_sm8750_quiesce(void);
++
++/* Exported callbacks required by tools/mk-ath12k-haotian.sh (ath12k.o) */
++void haotian_wifi_note(const char *what);
++void haotian_wifi_diag(void);
++int haotian_wifi_quiet_rddm(void);
++int haotian_wifi_shadow(void);
++int haotian_wifi_iova(void);
++int haotian_wifi_force_wake(void);
++int haotian_wifi_rddm_seen(uint64_t since);
++int haotian_wifi_cbc_cold(void);
++int haotian_wifi_sol_crash(void);
++int haotian_wifi_coex(void);
++uint32_t haotian_wifi_vcmode(void);
++uint32_t haotian_wifi_credits(uint32_t offered);
++void haotian_wifi_cycle(void);
++void haotian_wifi_settle(void);
++int haotian_wifi_skip_nss(void);
++int haotian_wifi_idle_ps(void);
++int haotian_wifi_hw_mode(void);
++int haotian_wifi_sar(void);
++int haotian_wifi_passive(void);
++int haotian_wifi_nm_modem(void);
++int haotian_wifi_just_cycled(void);
++uint64_t haotian_wifi_features(uint64_t own);
++int haotian_wifi_no_cbc(void);
++
++#define GCC_PHYS                0x00100000UL
++#define GCC_SIZE                0x00200000UL
++#define TLMM_PHYS               0x0f100000UL
++#define TCSR_CLKREF_PHYS        0x0f204000UL
++#define PARF_PHYS               0x01c00000UL
++#define PHY_PHYS                0x01c06000UL
++#define DBI_PHYS                0x40000000UL
++#define ATU_PHYS                0x40001000UL
++#define CONF_PHYS               0x40100000UL
++#define APPS_SMMU_PHYS          0x15000000UL
++#define WIFI_STREAM             0x1401u
++
++#define GCC_VOTE0               0x52000u
++#define GCC_VOTE8               0x52008u
++#define GCC_COLLAPSE            0x5214cu
++#define GCC_PCIE0_GDSC          0x6b004u
++#define GCC_PCIE0_PHY_GDSC      0x6c000u
++#define GCC_PCIE0_BCR           0x6b000u
++#define GCC_PCIE0_PHY_BCR       0x6c01cu
++#define GCC_PIPE_MUX            0x6b080u
++#define GCC_AUX_RCG             0x6b084u
++#define GCC_RCHNG_RCG           0x6b068u
++#define VOTE8_BITS              0x7fu
++#define VOTE0_BITS              ((1u << 11) | (1u << 12) | (1u << 19) | (1u << 22))
++
++#define PARF_SYS_CTRL           0x00u
++#define PARF_PM_CTRL            0x20u
++#define PARF_PHY_CTRL           0x40u
++#define PARF_MHI_CLOCK_RESET    0x174u
++#define PARF_AXI_HALT           0x1a8u
++#define PARF_LTSSM              0x1b0u
++#define PARF_DBI_BASE           0x350u
++#define PARF_SLV_SPACE          0x358u
++#define PARF_ATU_BASE           0x634u
++#define PARF_DEVICE_TYPE        0x1000u
++
++#define DBI_COMMAND             0x04u
++#define DBI_BUS_NUMBERS         0x18u
++#define DBI_LINK_CAP            0x7cu
++#define DBI_LINK_CONTROL        0x80u
++#define DBI_LINK_CONTROL2       0xa0u
++#define DBI_PORT_DEBUG0         0x728u
++#define DBI_PORT_DEBUG1         0x72cu
++#define DBI_MISC_CONTROL_1      0x8bcu
++
++#define PHY_STATUS              0x414u
++#define PHY_STATUS_BIT          (1u << 6)
++
++#define PIN_WLAN_EN             16u
++#define PIN_SW_CTRL             18u
++#define PIN_WL_CX               19u
++#define PIN_PERST               102u
++#define PIN_CLKREQ              103u
++#define PIN_WAKE                104u
++
++#define SPMI_CORE               0x0c400000UL
++#define SPMI_CNFG               0x0c42d000UL
++#define SPMI_OBS                0x0c440000UL
++#define SPMI_CHNLS              0x0c500000UL
++
++static const struct { const char *name; uint32_t halt; } g_branches[] = {
++	{ "slv_axi", 0x6b020u }, { "mstr_axi", 0x6b030u }, { "cfg_ahb", 0x6b040u }, { "aux", 0x6b044u },
++	{ "pipe", 0x6b054u }, { "slv_q2a", 0x6b01cu }, { "cnoc_sf", 0x10058u }, { "aggre_noc", 0x10068u },
++	{ "ddrss_qtb", 0x1007cu }, { "rchng", 0x6b064u }, { "qmip_ahb", 0x6b018u },
++};
++#define NEEDED_BRANCHES         0xfu
++
++/* Verified 138-entry qcom,phy-sequence from haotian android.dts pcie@1c00000 */
++static const uint32_t g_phy_seq[][3] = {
++	{ 0x440, 0x3, 0 }, { 0xc0, 0x1, 0 }, { 0xcc, 0x62, 0 }, { 0xd0, 0x2, 0 },
++	{ 0x60, 0xf8, 0 }, { 0x64, 0x1, 0 }, { 0x0, 0x93, 0 }, { 0x4, 0x1, 0 },
++	{ 0xe0, 0x90, 0 }, { 0xe4, 0x82, 0 }, { 0xf4, 0x7, 0 }, { 0x70, 0x2, 0 },
++	{ 0x10, 0x2, 0 }, { 0x74, 0x16, 0 }, { 0x14, 0x16, 0 }, { 0x78, 0x36, 0 },
++	{ 0x18, 0x36, 0 }, { 0x110, 0x8, 0 }, { 0xbc, 0xa, 0 }, { 0x120, 0x42, 0 },
++	{ 0x80, 0x4, 0 }, { 0x84, 0xd, 0 }, { 0x20, 0xa, 0 }, { 0x24, 0x1a, 0 },
++	{ 0x88, 0x41, 0 }, { 0x28, 0x34, 0 }, { 0x90, 0xab, 0 }, { 0x94, 0xaa, 0 },
++	{ 0x98, 0x1, 0 }, { 0x30, 0x55, 0 }, { 0x34, 0x55, 0 }, { 0x38, 0x1, 0 },
++	{ 0x140, 0x14, 0 }, { 0x164, 0x34, 0 }, { 0x3c, 0x1, 0 }, { 0x1c, 0x4, 0 },
++	{ 0x174, 0x16, 0 }, { 0x1bc, 0xf, 0 }, { 0x170, 0xa0, 0 }, { 0x13a4, 0x38, 0 },
++	{ 0x12dc, 0x11, 0 }, { 0x1360, 0xbf, 0 }, { 0x1364, 0xbf, 0 }, { 0x1368, 0xb7, 0 },
++	{ 0x136c, 0xea, 0 }, { 0x135c, 0x3f, 0 }, { 0x1374, 0x9, 0 }, { 0x1378, 0x49, 0 },
++	{ 0x137c, 0x1b, 0 }, { 0x1380, 0x8f, 0 }, { 0x1370, 0xd1, 0 }, { 0x1388, 0x9, 0 },
++	{ 0x138c, 0x49, 0 }, { 0x1390, 0x1b, 0 }, { 0x1394, 0x8f, 0 }, { 0x1384, 0xd1, 0 },
++	{ 0x12c4, 0x3e, 0 }, { 0x12c8, 0x1e, 0 }, { 0x12cc, 0xd2, 0 }, { 0x1208, 0x9, 0 },
++	{ 0x1214, 0x5, 0 }, { 0x124c, 0x8, 0 }, { 0x1250, 0x8, 0 }, { 0x12d8, 0x9, 0 },
++	{ 0x1318, 0x1c, 0 }, { 0x131c, 0x60, 0 }, { 0x12f8, 0x7, 0 }, { 0x13f8, 0x8, 0 },
++	{ 0x1800, 0x0, 0 }, { 0x1084, 0x35, 0 }, { 0x108c, 0x10, 0 }, { 0x1090, 0x31, 0 },
++	{ 0x1094, 0x7f, 0 }, { 0x10e4, 0x2, 0 }, { 0x1040, 0x8, 0 }, { 0x103c, 0x14, 0 },
++	{ 0x1ba4, 0x38, 0 }, { 0x1adc, 0x11, 0 }, { 0x1b60, 0xbf, 0 }, { 0x1b64, 0xbf, 0 },
++	{ 0x1b68, 0xb7, 0 }, { 0x1b6c, 0xea, 0 }, { 0x1b5c, 0x3f, 0 }, { 0x1b74, 0x9, 0 },
++	{ 0x1b78, 0x49, 0 }, { 0x1b7c, 0x1b, 0 }, { 0x1b80, 0x8f, 0 }, { 0x1b70, 0xd1, 0 },
++	{ 0x1b88, 0x9, 0 }, { 0x1b8c, 0x49, 0 }, { 0x1b90, 0x1b, 0 }, { 0x1b94, 0x8f, 0 },
++	{ 0x1b84, 0xd1, 0 }, { 0x1ac4, 0x3e, 0 }, { 0x1ac8, 0x1e, 0 }, { 0x1acc, 0xd2, 0 },
++	{ 0x1a08, 0x9, 0 }, { 0x1a14, 0x5, 0 }, { 0x1a4c, 0x8, 0 }, { 0x1a50, 0x8, 0 },
++	{ 0x1ad8, 0x9, 0 }, { 0x1b18, 0x1c, 0 }, { 0x1b1c, 0x60, 0 }, { 0x1af8, 0x7, 0 },
++	{ 0x1bf8, 0x8, 0 }, { 0x1884, 0x35, 0 }, { 0x188c, 0x10, 0 }, { 0x1890, 0x31, 0 },
++	{ 0x1894, 0x7f, 0 }, { 0x18e4, 0x2, 0 }, { 0x1840, 0x8, 0 }, { 0x183c, 0x14, 0 },
++	{ 0x4dc, 0x5, 0 }, { 0x588, 0x77, 0 }, { 0x598, 0xb, 0 }, { 0x8a4, 0x1e, 0 },
++	{ 0x8f4, 0x27, 0 }, { 0x5e4, 0xf, 0 }, { 0x80c, 0x1d, 0 }, { 0x814, 0x7, 0 },
++	{ 0x820, 0xc1, 0 }, { 0x894, 0x0, 0 }, { 0x8f8, 0x1f, 0 }, { 0x5d0, 0x8c, 0 },
++	{ 0x568, 0x17, 0 }, { 0x570, 0x2e, 0 }, { 0x400, 0x0, 0 }, { 0x444, 0x3, 0 },
++};
++
++static vm_offset_t w_gcc, w_tlmm, w_parf, w_phy, w_dbi, w_atu, w_conf, w_clkref, w_mhi;
++static uint64_t w_bar_size, w_msi_sink_pa;
++static uint16_t w_cfg_pcie, w_msi_cap;
++static uint32_t w_fw_rev = 2;
++static volatile bool w_leaving;
++static volatile int w_just_cycled;
++static uint64_t w_rddm_at;
++static bool w_rddm_scanned;
++
++static vm_offset_t w_spmi_core, w_spmi_cnfg, w_spmi_obs, w_spmi_chnls;
++static uint32_t w_spmi_apids;
++
++static inline uint32_t w_rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
++static inline void w_wr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; __builtin_arm_dsb(0xf); }
++
++static uint64_t
++w_now_ms(void)
++{
++	return now_us() / 1000ULL;
++}
++
++static void
++w_pin(unsigned n, uint32_t config, int level)
++{
++	vm_offset_t cfg = w_tlmm + 0x1000UL * n;
++	uint32_t old = w_rd(cfg);
++	if (old & (1u << 11)) {
++		config |= 1u << 12;
++	}
++	if (level >= 0) w_wr(cfg + 4, level ? 2u : 0u);
++	w_wr(cfg, config);
++	if (level >= 0) w_wr(cfg + 4, level ? 2u : 0u);
++}
++
++static unsigned
++w_pin_state(unsigned n)
++{
++	return ((w_rd(w_tlmm + 0x1000UL * n) & 0x3fffu) << 4) | (w_rd(w_tlmm + 0x1000UL * n + 4) & 3u);
++}
++
++static uint32_t
++w_branches_off(void)
++{
++	uint32_t off = 0;
++	for (unsigned i = 0; i < sizeof(g_branches) / sizeof(g_branches[0]); i++) {
++		if (w_rd(w_gcc + g_branches[i].halt) & (1u << 31)) {
++			off |= 1u << i;
++		}
++	}
++	return off;
++}
++
++static void
++w_look(const char *when)
++{
++	uint32_t off = w_branches_off();
++	char line[200];
++	int at = 0;
++	for (unsigned i = 0; i < sizeof(g_branches) / sizeof(g_branches[0]); i++) {
++		if ((off & (1u << i)) && (size_t)at < sizeof(line) - 1u) {
++			int n = snprintf(line + at, sizeof(line) - (size_t)at, " %s", g_branches[i].name);
++			if (n > 0) at += ((size_t)n < sizeof(line) - (size_t)at) ? n : (int)(sizeof(line) - 1u - (size_t)at);
++		}
++	}
++	line[at] = 0;
++	say("%s: GDSCs %#x/%#x votes %#x %#x coll %#x off:%s pins EN=%#x SW=%#x PERST=%#x CLKREQ=%#x WAKE=%#x\n",
++	    when, w_rd(w_gcc + GCC_PCIE0_GDSC), w_rd(w_gcc + GCC_PCIE0_PHY_GDSC),
++	    w_rd(w_gcc + GCC_VOTE8), w_rd(w_gcc + GCC_VOTE0), w_rd(w_gcc + GCC_COLLAPSE),
++	    at ? line : " none", w_pin_state(PIN_WLAN_EN), w_pin_state(PIN_SW_CTRL),
++	    w_pin_state(PIN_PERST), w_pin_state(PIN_CLKREQ), w_pin_state(PIN_WAKE));
++}
++
++static bool
++w_wait_clear(vm_offset_t reg, uint32_t mask, unsigned tries)
++{
++	for (unsigned i = 0; i < tries; i++) {
++		if (!(w_rd(reg) & mask)) return true;
++		sleep_us(100);
++	}
++	return !(w_rd(reg) & mask);
++}
++
++static void
++w_pulse(uint32_t bcr)
++{
++	w_wr(w_gcc + bcr, w_rd(w_gcc + bcr) | 1u);
++	sleep_us(1000);
++	w_wr(w_gcc + bcr, w_rd(w_gcc + bcr) & ~1u);
++	sleep_us(1000);
++}
++
++/* ---- SPMI v7 (mutex-protected via hakios_spmi_lock) for PMK8550 GPIO3 32 kHz sleep clk ---- */
++static int
++w_spmi_apid(uint32_t ppid)
++{
++	int found = -1;
++	if (w_spmi_core == 0) {
++		w_spmi_core = ml_io_map(SPMI_CORE, 0x3000);
++		w_spmi_cnfg = ml_io_map(SPMI_CNFG, 0x4000);
++		if (w_spmi_core == 0 || w_spmi_cnfg == 0) return -1;
++		w_spmi_apids = w_rd(w_spmi_core + 4) & 0x7ffu;
++		if (w_spmi_apids == 0 || w_spmi_apids > 1024u) return -1;
++		w_spmi_obs = ml_io_map(SPMI_OBS, 0x8000);
++		w_spmi_chnls = ml_io_map(SPMI_CHNLS, 0x1000UL * w_spmi_apids);
++	}
++	if (w_spmi_obs == 0 || w_spmi_chnls == 0) return -1;
++	for (uint32_t i = 0; i < w_spmi_apids; i++) {
++		uint32_t map = w_rd(w_spmi_core + 0x2000 + 4u * i);
++		if (map != 0 && ((map >> 8) & 0xfffu) == ppid && (found < 0 || (w_rd(w_spmi_cnfg + 4u * i) & 7u) == 0)) {
++			found = (int)i;
++		}
++	}
++	return found;
++}
++
++static int
++w_spmi_wait(vm_offset_t ch)
++{
++	for (unsigned n = 0; n < 100000u; n++) {
++		uint32_t st = w_rd(ch + 8);
++		if (st & 1u) return (st & 0xeu) ? (int)(st & 0xeu) : 0;
++	}
++	return 1;
++}
++
++static int
++w_spmi_write8(int apid, uint8_t reg, uint8_t val)
++{
++	vm_offset_t ch = w_spmi_chnls + 0x1000UL * (uint32_t)apid;
++	hakios_spmi_lock();
++	w_wr(ch + 0x10, val);
++	w_wr(ch, (uint32_t)reg << 4);
++	int rc = w_spmi_wait(ch);
++	hakios_spmi_unlock();
++	return rc;
++}
++
++static void
++w_sleep_clock(void)
++{
++	static bool clk_done;
++	if (clk_done) return;
++	int apid = w_spmi_apid(0x0bau); /* PMK8550 GPIO3 = 32.768 kHz sleep_clk */
++	if (apid < 0) {
++		say("sleep_clk: no SPMI APID for PMK8550 GPIO3 (0x0ba)\n");
++		return;
++	}
++	int rc = w_spmi_write8(apid, 0x42, 5);
++	rc = rc ? rc : w_spmi_write8(apid, 0x41, 0);
++	rc = rc ? rc : w_spmi_write8(apid, 0x44, 2);
++	rc = rc ? rc : w_spmi_write8(apid, 0x40, 1);
++	rc = rc ? rc : w_spmi_write8(apid, 0x46, 0x80);
++	say("sleep_clk: PMK8550 GPIO3 (APID %d) 32 kHz enabled: rc=%d\n", apid, rc);
++	clk_done = true;
++	uint32_t bten = 0;
++	(void)PE_parse_boot_argn("wifi_bten", &bten, sizeof(bten));
++	if (bten != 0) {
++		int bapid = w_spmi_apid(0x58au); /* PM8550VE_F GPIO3 = BT_EN */
++		if (bapid >= 0) {
++			int brc = w_spmi_write8(bapid, 0x41, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x42, 5);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x45, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x40, 1);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x44, 0x80);
++			brc = brc ? brc : w_spmi_write8(bapid, 0x46, 0x80);
++			say("BT_EN: PM8550VE_F GPIO3 (APID %d) HIGH: rc=%d\n", bapid, brc);
++		}
++	}
++}
++
++static void
++w_rails(void)
++{
++	static const struct { const char *name; uint32_t mv, mode, top; } rails[] = {
++		{ "ldof3", 1800, 7, 1800 }, { "ldof2", 1200, 7, 1200 },
++		{ "smpd4",  876, 0, 1036 }, { "smpf5",  876, 0, 1000 },
++		{ "smpg3", 1860, 0, 2000 }, { "smpi7", 1312, 0, 1340 },
++		{ "ldok6", 1800, 7, 1860 },
++	};
++	uint32_t top = 1, more = 1, antshare = 1;
++	(void)PE_parse_boot_argn("wifi_railtop", &top, sizeof(top));
++	(void)PE_parse_boot_argn("wifi_rails", &more, sizeof(more));
++	(void)PE_parse_boot_argn("wifi_antshare", &antshare, sizeof(antshare));
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
++		uint32_t mode = (rails[i].mode != 0 || !more) ? rails[i].mode : 7u;
++		if (strcmp(rails[i].name, "ldok6") == 0 && !more && !antshare) continue;
++		if (!hakios_rpmh_vrm_vote(rails[i].name, top ? rails[i].top : rails[i].mv, true, mode)) {
++			say("rails: %s vote failed\n", rails[i].name);
++		}
++	}
++	/* AOSS QMP WLAN PDC: default 1 = exact haotian Android DT (876 mV; no 814 mV undervolt) */
++	static bool pdc_sent;
++	uint32_t pdc = 1, swctrl = 1;
++	(void)PE_parse_boot_argn("wifi_pdc", &pdc, sizeof(pdc));
++	(void)PE_parse_boot_argn("wifi_swctrl", &swctrl, sizeof(swctrl));
++	if ((pdc | swctrl) && !pdc_sent) {
++		static const char *const msgs[] = {
++			"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
++			"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
++			"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",
++			"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",
++		};
++		unsigned ok = 0;
++		for (unsigned i = 0; i < 4u; i++) {
++			if (hakios_aoss_qmp_send(msgs[i])) ok++;
++		}
++		if (pdc == 2u) {
++			static const char *const up[] = {
++				"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 814}",
++				"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 822}",
++				"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
++				"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
++			};
++			for (unsigned i = 0; i < 4u; i++) (void)hakios_aoss_qmp_send(up[i]);
++		} else if (pdc >= 3u) {
++			static const char *const up3[] = {
++				"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 876}",
++				"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
++				"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
++			};
++			for (unsigned i = 0; i < 3u; i++) (void)hakios_aoss_qmp_send(up3[i]);
++		}
++		say("WLAN PDC QMP: %u/4 messages taken\n", ok);
++		pdc_sent = true;
++	}
++	/* Crystal clocks: haotian cmd_db uses rfclka1 (try clka1 fallback) */
++	if (!hakios_rpmh_vrm_vote("rfclka1", 0, true, 0)) {
++		(void)hakios_rpmh_vrm_vote("clka1", 0, true, 0);
++	}
++	if (!hakios_rpmh_vrm_vote("lnbbclk1", 0, true, 0)) {
++		(void)hakios_rpmh_vrm_vote("clka3", 0, true, 0);
++	}
++}
++
++static void
++w_coex_idle(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("wifi_coexidle", &on, sizeof(on));
++	if (!on) return;
++	w_pin(149u, 1u << 9, 1);
++	w_pin(151u, 1u << 9, 1);
++	w_pin(148u, 3u, -1);
++	w_pin(150u, 3u, -1);
++}
++
++static void
++w_sw_ctrl(void)
++{
++	static const unsigned pins[2] = { PIN_SW_CTRL, PIN_WL_CX };
++	uint32_t want = 1;
++	(void)PE_parse_boot_argn("wifi_swctrl", &want, sizeof(want));
++	if (!want) return;
++	for (unsigned i = 0; i < 2u; i++) {
++		vm_offset_t cfg = w_tlmm + 0x1000UL * pins[i];
++		w_pin(pins[i], (w_rd(cfg) & ~((0xfu << 2) | (1u << 9) | (1u << 12))) | (1u << 2), -1);
++		uint32_t intr = w_rd(cfg + 8);
++		if (intr & (1u << 6)) w_wr(cfg + 8, intr | (1u << 7));
++	}
++}
++
++static bool w_link_ok;
++
++static void
++w_link_up(void)
++{
++	w_link_ok = false;
++	w_rails();
++	w_sleep_clock();
++
++	uint32_t cx_lvl = 0, phyvreg = 1, icc = 0x1000u;
++	(void)PE_parse_boot_argn("wifi_cx", &cx_lvl, sizeof(cx_lvl));
++	(void)PE_parse_boot_argn("wifi_phyvreg", &phyvreg, sizeof(phyvreg));
++	(void)PE_parse_boot_argn("wifi_icc", &icc, sizeof(icc));
++	if (cx_lvl != 0) {
++		(void)hakios_rpmh_arc_vote("cx.lvl", cx_lvl);
++		(void)hakios_rpmh_arc_vote("mx.lvl", cx_lvl);
++	}
++	if (phyvreg != 0) {
++		(void)hakios_rpmh_vrm_vote("ldof1", 880, true, 7);
++		(void)hakios_rpmh_vrm_vote("ldog3", 1200, true, 7);
++	}
++	if (icc != 0) {
++		uint32_t bw = (1u << 30) | (1u << 29) | ((icc & 0x3fffu) << 14) | (icc & 0x3fffu);
++		uint32_t on = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
++		bool s4 = hakios_rpmh_bcm_write("SN4", bw);
++		bool s1 = hakios_rpmh_bcm_write("SH1", on);
++		bool ac = hakios_rpmh_bcm_write("ACV", on);
++		bool s0 = hakios_rpmh_bcm_write("SH0", bw);
++		bool m0 = hakios_rpmh_bcm_write("MC0", bw);
++		say("ICC BCM votes: SN4=%u SH1=%u ACV=%u SH0=%u MC0=%u\n",
++		    s4 ? 1u : 0u, s1 ? 1u : 0u, ac ? 1u : 0u, s0 ? 1u : 0u, m0 ? 1u : 0u);
++	}
++	sleep_ms(5);
++
++	/* PERST# low, CLKREQ# func, coex idle, SW_CTRL, clean WLAN_EN reset pulse */
++	w_pin(PIN_PERST, 1u | (1u << 9), 0);
++	w_pin(PIN_CLKREQ, 3u | (1u << 2), -1);
++	w_coex_idle();
++	w_sw_ctrl();
++	w_pin(PIN_WLAN_EN, 1u | (7u << 6) | (1u << 9), 0);
++	sleep_ms(150);
++	w_pin(PIN_WLAN_EN, 1u | (7u << 6) | (1u << 9), 1);
++	sleep_ms(100);
++	w_look("WLAN_EN up");
++
++	/* PCIe0 + PHY GDSCs */
++	w_wr(w_gcc + GCC_COLLAPSE, w_rd(w_gcc + GCC_COLLAPSE) & ~((1u << 0) | (1u << 2)));
++	for (unsigned t = 0; t < 100u && (!(w_rd(w_gcc + GCC_PCIE0_GDSC) & (1u << 31)) ||
++	    !(w_rd(w_gcc + GCC_PCIE0_PHY_GDSC) & (1u << 31))); t++) {
++		sleep_us(10);
++	}
++	if (!(w_rd(w_gcc + GCC_PCIE0_GDSC) & (1u << 31)) || !(w_rd(w_gcc + GCC_PCIE0_PHY_GDSC) & (1u << 31))) {
++		w_look("GDSCs failed");
++		return;
++	}
++	/* Release BCR reset (held by haotian_wifi_cycle across WLAN_EN cut) before checking branch halts */
++	w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) & ~1u);
++	w_wr(w_gcc + GCC_PCIE0_PHY_BCR, w_rd(w_gcc + GCC_PCIE0_PHY_BCR) & ~1u);
++	sleep_us(1000);
++	/* Clocks: aux 19.2 MHz, rchng 100 MHz, pipe mux TCXO during PHY init, branch votes */
++	w_wr(w_gcc + GCC_AUX_RCG + 4, 0);
++	w_wr(w_gcc + GCC_AUX_RCG, w_rd(w_gcc + GCC_AUX_RCG) | 1u);
++	w_wr(w_gcc + GCC_RCHNG_RCG + 4, (6u << 8) | 5u);
++	w_wr(w_gcc + GCC_RCHNG_RCG, w_rd(w_gcc + GCC_RCHNG_RCG) | 1u);
++	(void)w_wait_clear(w_gcc + GCC_AUX_RCG, 1u, 100u);
++	(void)w_wait_clear(w_gcc + GCC_RCHNG_RCG, 1u, 100u);
++	w_wr(w_gcc + GCC_PIPE_MUX, (w_rd(w_gcc + GCC_PIPE_MUX) & ~3u) | 2u);
++	w_wr(w_gcc + GCC_VOTE8, w_rd(w_gcc + GCC_VOTE8) | VOTE8_BITS);
++	w_wr(w_gcc + GCC_VOTE0, w_rd(w_gcc + GCC_VOTE0) | VOTE0_BITS);
++
++	uint32_t noclkgate = 1;
++	(void)PE_parse_boot_argn("wifi_noclkgate", &noclkgate, sizeof(noclkgate));
++	if (noclkgate) {
++		w_wr(w_gcc + 0x10068u, w_rd(w_gcc + 0x10068u) & ~2u);
++		w_wr(w_gcc + 0x6b018u, w_rd(w_gcc + 0x6b018u) & ~2u);
++	}
++	if (w_clkref == 0) w_clkref = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
++	if (w_clkref != 0) w_wr(w_clkref + 8, w_rd(w_clkref + 8) | 1u);
++	sleep_us(200);
++	if (w_branches_off() & NEEDED_BRANCHES) {
++		w_look("needed clocks still halted");
++		return;
++	}
++	w_pulse(GCC_PCIE0_BCR);
++	w_pulse(GCC_PCIE0_PHY_BCR);
++
++	if (w_parf == 0) w_parf = ml_io_map(PARF_PHYS, 0x3000);
++	if (w_dbi == 0)  w_dbi  = ml_io_map(DBI_PHYS, 0x1000);
++	if (w_phy == 0)  w_phy  = ml_io_map(PHY_PHYS, 0x2000);
++	if (w_atu == 0)  w_atu  = ml_io_map(ATU_PHYS, 0x1000);
++	if (w_conf == 0) w_conf = ml_io_map(CONF_PHYS, 0x1000);
++	if (w_parf == 0 || w_dbi == 0 || w_phy == 0 || w_atu == 0 || w_conf == 0) return;
++
++	w_wr(w_parf + PARF_DEVICE_TYPE, 4u);
++	w_wr(w_parf + PARF_PHY_CTRL, w_rd(w_parf + PARF_PHY_CTRL) & ~1u);
++	w_wr(w_parf + PARF_DBI_BASE, (uint32_t)DBI_PHYS);
++	w_wr(w_parf + PARF_DBI_BASE + 4, 0);
++	w_wr(w_parf + PARF_ATU_BASE, (uint32_t)ATU_PHYS);
++	w_wr(w_parf + PARF_ATU_BASE + 4, 0);
++	w_wr(w_parf + PARF_SLV_SPACE, 0);
++	w_wr(w_parf + PARF_SLV_SPACE + 4, 0x80000000u);
++	w_wr(w_parf + PARF_SYS_CTRL, w_rd(w_parf + PARF_SYS_CTRL) & ~(1u << 29));
++	w_wr(w_parf + PARF_MHI_CLOCK_RESET, w_rd(w_parf + PARF_MHI_CLOCK_RESET) | (1u << 4));
++	w_wr(w_parf + PARF_PM_CTRL, w_rd(w_parf + PARF_PM_CTRL) & ~(1u << 5));
++	w_wr(w_parf + PARF_AXI_HALT, w_rd(w_parf + PARF_AXI_HALT) | (1u << 31));
++
++	/* QMP Gen3x2 PHY sequence */
++	for (unsigned i = 0; i < sizeof(g_phy_seq) / sizeof(g_phy_seq[0]); i++) {
++		if (g_phy_seq[i][0] == 0x400u || g_phy_seq[i][0] == 0x444u) continue;
++		w_wr(w_phy + g_phy_seq[i][0], g_phy_seq[i][1]);
++		if (g_phy_seq[i][2]) sleep_us(g_phy_seq[i][2]);
++	}
++	w_wr(w_gcc + GCC_PIPE_MUX, w_rd(w_gcc + GCC_PIPE_MUX) & ~3u);
++	w_wr(w_phy + 0x400u, 0);
++	w_wr(w_phy + 0x444u, 3u);
++	sleep_us(1000);
++	bool phy_ok = w_wait_clear(w_phy + PHY_STATUS, PHY_STATUS_BIT, 200u);
++	say("PHY %s (status=%#x pipe=%s)\n", phy_ok ? "READY" : "FAILED",
++	    w_rd(w_phy + PHY_STATUS), (w_rd(w_gcc + 0x6b054u) & (1u << 31)) ? "off" : "on");
++	if (!phy_ok) return;
++
++	w_wr(w_dbi + DBI_BUS_NUMBERS, 0x00010100u);
++	w_wr(w_dbi + DBI_COMMAND, w_rd(w_dbi + DBI_COMMAND) | 6u);
++	uint32_t gen = 0;
++	(void)PE_parse_boot_argn("wifi_gen", &gen, sizeof(gen));
++	if (gen >= 1u && gen <= 3u) {
++		w_wr(w_dbi + DBI_MISC_CONTROL_1, w_rd(w_dbi + DBI_MISC_CONTROL_1) | 1u);
++		w_wr(w_dbi + DBI_LINK_CAP, (w_rd(w_dbi + DBI_LINK_CAP) & ~0xfu) | gen);
++		w_wr(w_dbi + DBI_LINK_CONTROL2, (w_rd(w_dbi + DBI_LINK_CONTROL2) & ~0xfu) | gen);
++		w_wr(w_dbi + DBI_MISC_CONTROL_1, w_rd(w_dbi + DBI_MISC_CONTROL_1) & ~1u);
++	}
++
++	/* Release PERST# and train LTSSM */
++	sleep_ms(100);
++	w_pin(PIN_PERST, 1u | (1u << 9), 1);
++	sleep_us(1000);
++	w_wr(w_parf + PARF_LTSSM, w_rd(w_parf + PARF_LTSSM) | (1u << 8));
++	uint32_t d0 = 0, d1 = 0;
++	unsigned t = 0;
++	for (; t < 1000u; t++) {
++		d0 = w_rd(w_dbi + DBI_PORT_DEBUG0);
++		d1 = w_rd(w_dbi + DBI_PORT_DEBUG1);
++		if ((d1 & (1u << 4)) && (d0 & 0x3fu) == 0x11u) break;
++		sleep_ms(1);
++	}
++	say("PCIe0 link %s in %u ms (LTSSM=%#x dbg1=%#x lnkctl=%#x)\n",
++	    t < 1000u ? "UP" : "FAILED", t, d0 & 0x3fu, d1, w_rd(w_dbi + DBI_LINK_CONTROL));
++	if (t >= 1000u) return;
++
++	/* BDF-to-SID table: BDF 0x100 -> SID 0x1401 at CRC-8 slot 0x15 */
++	for (uint32_t i = 0; i < 256u; i++) w_wr(w_parf + 0x2000u + 4u * i, 0);
++	w_wr(w_parf + 0x2c00u, w_rd(w_parf + 0x2c00u) & ~1u);
++	w_wr(w_parf + 0x2000u + 4u * 0x15u, (0x100u << 16) | (1u << 8));
++
++	/* iATU region 0 -> bus 1 type 0 config space */
++	w_wr(w_atu + 0x08u, (uint32_t)CONF_PHYS);
++	w_wr(w_atu + 0x0cu, 0);
++	w_wr(w_atu + 0x10u, (uint32_t)(CONF_PHYS + 0xfffffu));
++	w_wr(w_atu + 0x20u, 0);
++	w_wr(w_atu + 0x14u, 1u << 24);
++	w_wr(w_atu + 0x18u, 0);
++	w_wr(w_atu + 0x00u, 0x4u);
++	w_wr(w_atu + 0x04u, 1u << 31);
++	sleep_us(100);
++	uint32_t ep_id = w_rd(w_conf);
++	say("EP enumerated: ID=%#x class=%#x BAR0=%#x\n", ep_id, w_rd(w_conf + 8), w_rd(w_conf + 0x10));
++	if ((ep_id & 0xffffu) != 0x17cbu) return;
++
++	/* LTR & L1.2 threshold (prevents Peach firmware 'Invalid LTR threshold - PANIC') */
++	uint32_t ltr = 1;
++	(void)PE_parse_boot_argn("wifi_ltr", &ltr, sizeof(ltr));
++	if (ltr != 0) {
++		w_wr(w_dbi + 0x98u, w_rd(w_dbi + 0x98u) | (1u << 10));
++		w_wr(w_conf + 0x98u, w_rd(w_conf + 0x98u) | (1u << 10));
++		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++		if (ltr >= 2u) {
++			w_wr(w_dbi + DBI_LINK_CONTROL, w_rd(w_dbi + DBI_LINK_CONTROL) | 3u);
++			w_wr(w_conf + 0x80u, w_rd(w_conf + 0x80u) | 3u);
++		}
++	}
++
++	/* Size & map 64-bit BAR0 into 0x40300000..0x44000000 */
++	w_wr(w_conf + 0x10u, 0xffffffffu);
++	w_wr(w_conf + 0x14u, 0xffffffffu);
++	uint64_t mask = ((uint64_t)w_rd(w_conf + 0x14u) << 32) | (w_rd(w_conf + 0x10u) & ~0xfu);
++	uint64_t sz = ~mask + 1ULL;
++	uint64_t bar = (0x40300000ULL + sz - 1ULL) & ~(sz - 1ULL);
++	if (sz == 0 || sz > 0x2000000ULL || bar + sz > 0x44000000ULL) {
++		say("BAR0 invalid size=%#llx\n", (unsigned long long)sz);
++		return;
++	}
++	w_wr(w_conf + 0x10u, (uint32_t)bar | 4u);
++	w_wr(w_conf + 0x14u, (uint32_t)(bar >> 32));
++	w_wr(w_dbi + 0x20u, (uint32_t)((bar >> 16) & 0xfff0u) | (uint32_t)((bar + sz - 1ULL) & 0xfff00000u));
++	w_wr(w_atu + 0x208u, (uint32_t)bar);
++	w_wr(w_atu + 0x20cu, 0);
++	w_wr(w_atu + 0x210u, (uint32_t)(bar + sz - 1ULL));
++	w_wr(w_atu + 0x220u, 0);
++	w_wr(w_atu + 0x214u, (uint32_t)bar);
++	w_wr(w_atu + 0x218u, 0);
++	w_wr(w_atu + 0x200u, 0);
++	w_wr(w_atu + 0x204u, 1u << 31);
++	sleep_us(100);
++	w_wr(w_conf + 0x04u, w_rd(w_conf + 0x04u) | 6u);
++	sleep_us(100);
++
++	uint64_t map_sz = (sz > 0x100000ULL) ? 0x100000ULL : sz;
++	if (w_mhi == 0) w_mhi = ml_io_map((vm_offset_t)bar, (vm_size_t)map_sz);
++	w_bar_size = map_sz;
++	if (w_mhi == 0) return;
++	uint32_t bhi = w_rd(w_mhi + 0x28u);
++	say("BAR0=%#llx (%u KiB) MHI ver=%#x BHI=%#x BHIe=%#x status=%#x\n",
++	    (unsigned long long)bar, (uint32_t)(sz >> 10), w_rd(w_mhi + 8), bhi, w_rd(w_mhi + 0x2cu), w_rd(w_mhi + 0x48u));
++	if (bhi != 0 && bhi < map_sz - 0x40u) {
++		say("BHI ver=%#x/%#x EE=%u st=%#x err=%#x\n",
++		    w_rd(w_mhi + bhi), w_rd(w_mhi + bhi + 4), w_rd(w_mhi + bhi + 0x28u),
++		    w_rd(w_mhi + bhi + 0x2cu), w_rd(w_mhi + bhi + 0x30u));
++	}
++	w_link_ok = true;
++}
++
++/* ---- Apps SMMU bypass for streams 0x1400 & 0x1401 (shares last CB cleanly with audio) ---- */
++static bool
++w_smmu_pass(uint16_t stream)
++{
++	static vm_offset_t smmu;
++	if (smmu == 0) smmu = ml_io_map(APPS_SMMU_PHYS, 0x100000);
++	if (smmu == 0) return false;
++	uint32_t idr0 = w_rd(smmu + 0x20u), idr1 = w_rd(smmu + 0x24u);
++	uint32_t count = MIN(idr0 & 0xffu, 128u), banks = idr1 & 0xffu;
++	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if ((idr1 >> 31) || banks < 2u || pages > 128u) return false;
++	uint32_t bank = banks - 1u, slot = ~0u, cb = (pages + bank) * 0x1000u;
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t smr = w_rd(smmu + 0x800u + 4u * i), mask = (smr >> 16) & 0x7fffu;
++		if (!(smr & (1u << 31))) {
++			if (slot == ~0u) slot = i;
++			continue;
++		}
++		if (((smr ^ stream) & 0x7fffu & ~mask) == 0) {
++			uint32_t s2cr = w_rd(smmu + 0xc00u + 4u * i);
++			say("SMMU stream %#x already matched (SMR %u -> s2cr=%#x)\n", stream, i, s2cr);
++			return (((s2cr >> 16) & 3u) == 1u) || ((s2cr & 0xffu) == bank && !(w_rd(smmu + cb) & 1u));
++		}
++	}
++	if (slot == ~0u || (w_rd(smmu + cb) & 1u)) return false;
++	if (w_rd(smmu + 0x1000u + 4u * bank) != 0x10000u || w_rd(smmu + 0x1800u + 4u * bank) != 1u) {
++		w_wr(smmu + cb, 0);
++		w_wr(smmu + 0x1800u + 4u * bank, 1u);
++		w_wr(smmu + 0x1000u + 4u * bank, 0x10000u);
++	}
++	w_wr(smmu + 0xc00u + 4u * slot, bank);
++	w_wr(smmu + 0x800u + 4u * slot, (1u << 31) | stream);
++	say("SMMU stream %#x -> bypass CB%u (SMR %u)\n", stream, bank, slot);
++	return w_rd(smmu + 0x800u + 4u * slot) == ((1u << 31) | stream);
++}
++
++/* ---- Ath12kWifi ABI & Normal-NC DMA heap in lowdma + 4 MiB ------------------------------ */
++struct lx_platform {
++	uint64_t (*now_ms)(void);
++	void (*sleep_ms)(unsigned int ms);
++	void (*poll)(void);
++	void (*log)(int level, const char *line);
++	void (*halt)(void);
++	void *(*alloc)(size_t n);
++	void (*free)(void *p);
++	void *(*dma_alloc)(size_t n, uint64_t *bus);
++	void (*dma_free)(size_t n, void *p, uint64_t bus);
++	uint64_t (*dma_map)(void *p, size_t n, int dir);
++	void (*dma_sync)(uint64_t bus, size_t n, int dir);
++	int (*fw_get)(const char *name, const uint8_t **data, size_t *size);
++};
++struct nw_board {
++	void *bar;
++	size_t bar_len;
++	uint16_t device_id, msi_cap;
++	int irq_base;
++	int (*cfg_read)(int off, int size, uint32_t *v);
++	int (*cfg_write)(int off, int size, uint32_t v);
++	int (*msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);
++	void *(*map_phys)(uint64_t pa, size_t n);
++};
++struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
++
++extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
++extern volatile uint64_t nw_wifi_where[4] __attribute__((weak));
++extern int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) __attribute__((weak));
++extern int nw_wifi_step(void) __attribute__((weak));
++extern void nw_wifi_stop(void) __attribute__((weak));
++
++static struct {
++	vm_offset_t base_va;
++	uint64_t base_pa, size, used, peak;
++	uint32_t free_off[32];
++	uint32_t live, fails;
++	uint8_t *big;
++} hp;
++
++static unsigned
++hp_class(uint64_t n)
++{
++	unsigned c = 6;
++	uint64_t s = 64;
++	while (s < n) { s <<= 1; c++; }
++	return c < 31u ? c : 31u;
++}
++
++static void *
++hp_alloc(uint64_t bytes, uint64_t *pa)
++{
++	unsigned c = hp_class(bytes);
++	uint64_t block = 1ULL << c, off;
++	if (hp.free_off[c] != 0) {
++		off = hp.free_off[c] - 1u;
++		memcpy(&hp.free_off[c], (void *)(hp.base_va + off), 4);
++	} else {
++		uint64_t align = block >= 4096ULL ? block : 64ULL;
++		uint64_t head = block >= 4096ULL ? 0ULL : 8ULL;
++		uint64_t pa_off = (hp.base_pa + hp.used + head + align - 1ULL) & ~(align - 1ULL);
++		off = pa_off - hp.base_pa;
++		if (off + block > hp.size || (block >= 4096ULL && hp.big == NULL)) {
++			hp.fails++;
++			return NULL;
++		}
++		if (block >= 4096ULL) {
++			hp.big[off >> 12] = (uint8_t)c;
++		} else {
++			memcpy((void *)(hp.base_va + off - 8), &block, 8);
++		}
++		hp.used = off + block;
++		if (hp.used > hp.peak) hp.peak = hp.used;
++	}
++	hp.live++;
++	bzero((void *)(hp.base_va + off), (size_t)block);
++	if (pa != NULL) *pa = hp.base_pa + off;
++	return (void *)(hp.base_va + off);
++}
++
++static void
++hp_free(void *p)
++{
++	if (p == NULL || (vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) return;
++	uint64_t off = (uint64_t)((vm_offset_t)p - hp.base_va), block = 0;
++	unsigned c;
++	if ((off & 0xfffULL) == 0 && hp.big != NULL && hp.big[off >> 12] != 0) {
++		c = hp.big[off >> 12];
++	} else {
++		memcpy(&block, (void *)(hp.base_va + off - 8), 8);
++		c = hp_class(block);
++	}
++	memcpy((void *)(hp.base_va + off), &hp.free_off[c], 4);
++	hp.free_off[c] = (uint32_t)off + 1u;
++	hp.live--;
++}
++
++static bool
++w_has(const char *hay, const char *needle)
++{
++	size_t n = strlen(needle);
++	for (; *hay; hay++) {
++		if (strncmp(hay, needle, n) == 0) return true;
++	}
++	return false;
++}
++
++static void
++w_rddm_scan(void)
++{
++	static const char *const keys[] = {
++		"err_fatal", "Err_Fatal", "ASSERT", "Assert", "ssert", ".c:", "FATAL", "PANIC", "panic", "Exception"
++	};
++	const char *mem = (const char *)hp.base_va;
++	uint64_t start = 0;
++	unsigned shown = 0, run = 0, skipped_fmt = 0;
++	say("rddm: scanning %llu..%llu MiB DMA heap (skipping low 16 MiB fw .rodata & %% fmt)\n",
++	    (unsigned long long)(hp.used > 0x1000000ULL ? 16ULL : 0ULL), (unsigned long long)(hp.used >> 20));
++	uint64_t begin = hp.used > 0x1000000ULL ? 0x1000000ULL : 0ULL;
++	for (uint64_t at = begin; at < hp.used && shown < 48u; at++) {
++		char c = mem[at];
++		if (c >= 0x20 && c < 0x7f) {
++			if (run++ == 0) start = at;
++			continue;
++		}
++		if (run >= 12u) {
++			char line[160];
++			size_t n = MIN((size_t)run, sizeof(line) - 1u);
++			memcpy(line, mem + start, n);
++			line[n] = 0;
++			if (strchr(line, '%') != NULL) {
++				skipped_fmt++;
++			} else {
++				for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++					if (w_has(line, keys[k])) {
++						say("rddm +%#llx: %s\n", (unsigned long long)start, line);
++						shown++;
++						break;
++					}
++				}
++			}
++		}
++		run = 0;
++	}
++	say("rddm: %u non-format hits (skipped %u format strings)\n", shown, skipped_fmt);
++}
++
++static void
++w_ol_cpr(const char *line)
++{
++	static const struct { const char *pin, *rail; uint32_t min, max; } map[] = {
++		{ "VDDD_AON_0P9", "smpf5", 876, 1000 }, { "VDDA_RFA_1P9", "smpg3", 1860, 2000 },
++		{ "VDDA_RFA_1P3", "smpi7", 1312, 1340 }, { "VDDA_RFA_0P9", "smpf5", 876, 1000 },
++		{ "VDDD_WLMX_0P9", "smpd4", 876, 1036 }, { "VDDD_WLCX_0P9", "smpf5", 876, 1000 },
++		{ "VDDD_BTCX_0P9", "smpf5", 876, 1000 }, { "VDDD_BTCMX_0P9", "smpf5", 876, 1000 },
++		{ "VDDA_PCIE_1P2", "smpi7", 1312, 1340 }, { "VDDA_PCIE_0P9", "smpi7", 1312, 1340 },
++	};
++	static uint32_t voted[10];
++	const char *at = line;
++	for (; *at && strncmp(at, "ol cpr: ", 8) != 0; at++) {}
++	if (!*at) return;
++	at += 8;
++	char pin[32];
++	unsigned n = 0;
++	while (at[n] && at[n] != ' ' && n < sizeof(pin) - 1u) { pin[n] = at[n]; n++; }
++	pin[n] = 0;
++	const char *w = at;
++	for (; *w && strncmp(w, " wake ", 6) != 0; w++) {}
++	if (!*w) return;
++	uint32_t mv = 0;
++	for (w += 6; *w >= '0' && *w <= '9'; w++) mv = mv * 10u + (uint32_t)(*w - '0');
++	if (mv > 5000u) mv /= 1000u;
++	for (unsigned i = 0; i < 10u; i++) {
++		if (strcmp(pin, map[i].pin) != 0 || mv == 0) continue;
++		uint32_t want = mv > map[i].max ? map[i].max : mv;
++		bool raise = want > map[i].min;
++		for (unsigned k = 0; k < 10u; k++) {
++			if (strcmp(map[k].rail, map[i].rail) == 0 && voted[k] >= want) raise = false;
++		}
++		voted[i] = want;
++		if (raise) {
++			say("ol cpr: %s on %s -> %u mV: %s\n", pin, map[i].rail, want,
++			    hakios_rpmh_vrm_vote(map[i].rail, want, true, 7) ? "voted" : "FAIL");
++		}
++	}
++}
++
++static void
++plat_sleep(unsigned int n)
++{
++	if (n) sleep_ms(n);
++	else sleep_us(200);
++}
++static void plat_poll(void) { }
++static void plat_halt(void) { say("ath12k halted\n"); }
++
++static void
++plat_log(__unused int level, const char *line)
++{
++	static const char *const chatter[] = {
++		"target_reg ", "bdf download req fixed addr", "bdf download request remaining",
++		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel ["
++	};
++	for (size_t k = 0; k < sizeof(chatter) / sizeof(chatter[0]); k++) {
++		if (w_has(line, chatter[k])) return;
++	}
++	hakios_say("wifi8750/ath12k: %s\n", line);
++	w_ol_cpr(line);
++	if (w_rddm_at == 0 && w_has(line, "MHI_CB_EE_RDDM")) w_rddm_at = w_now_ms();
++}
++
++static void *
++plat_alloc(size_t n)
++{
++	uint64_t total = n + 16u;
++	uint8_t *p = (uint8_t *)kalloc_data((vm_size_t)total, Z_WAITOK | Z_ZERO);
++	if (p == NULL) return NULL;
++	memcpy(p, &total, 8);
++	return p + 16;
++}
++
++static void
++plat_free(void *p)
++{
++	if (p == NULL) return;
++	uint8_t *base = (uint8_t *)p - 16;
++	uint64_t total = 0;
++	memcpy(&total, base, 8);
++	kfree_data(base, (vm_size_t)total);
++}
++
++static void *plat_dma_alloc(size_t n, uint64_t *bus) { return hp_alloc(n, bus); }
++static void plat_dma_free(__unused size_t n, void *p, __unused uint64_t bus) { hp_free(p); }
++static uint64_t
++plat_dma_map(void *p, __unused size_t n, __unused int dir)
++{
++	if ((vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) return 0;
++	return hp.base_pa + (uint64_t)((vm_offset_t)p - hp.base_va);
++}
++static void plat_dma_sync(__unused uint64_t bus, __unused size_t n, __unused int dir) { __builtin_arm_dsb(0xf); }
++
++/* Stream WCN7861 Peach v2 firmware strictly read-only from UFS LUN 4 modem_a /image/peach/ */
++static int
++plat_fw_get(const char *name, const uint8_t **data, size_t *size)
++{
++	uint32_t which = w_fw_rev;
++	(void)PE_parse_boot_argn("wifi_fw", &which, sizeof(which));
++	const char *base = name;
++	for (const char *p = name; *p; p++) {
++		if (*p == '/') base = p + 1;
++	}
++	if (strcmp(base, "board.bin") == 0 || strcmp(base, "board-2.bin") == 0 || strcmp(base, "caldata.bin") == 0) {
++		return 2;
++	}
++	if (strcmp(base, "wlan_mac.bin") == 0) {
++		static char text[40];
++		uint8_t a[6];
++		(void)hakios_wifi_sm8750_wlan_address(a);
++		snprintf(text, sizeof(text), "Intf0MacAddress=%02X%02X%02X%02X%02X%02X\n",
++		    a[0], a[1], a[2], a[3], a[4], a[5]);
++		*data = (const uint8_t *)text;
++		*size = strlen(text);
++		return 0;
++	}
++	char rel[80];
++	if (strcmp(base, "amss.bin") == 0) {
++		snprintf(rel, sizeof(rel), "peach/%s", which == 2u ? "amss20.bin" : "amss.bin");
++	} else if (strcmp(base, "m3.bin") == 0) {
++		snprintf(rel, sizeof(rel), "peach/%s", which == 2u ? "phy_ucode20.elf" : "phy_ucode.elf");
++	} else if (strcmp(base, "aux_ucode.bin") == 0) {
++		snprintf(rel, sizeof(rel), "peach/%s", which == 2u ? "aux_ucode20.elf" : "aux_ucode.elf");
++	} else if (strncmp(base, "bdwlan.", 7) == 0) {
++		char bd[24] = "o2"; /* haotian = Xiaomi 15 Pro (bd_o2.elf) */
++		(void)PE_parse_boot_arg_str("wifi_bd", bd, sizeof(bd));
++		snprintf(rel, sizeof(rel), "peach/bd_%s.elf", bd);
++	} else if (strcmp(base, "qdss_trace_config.cfg") == 0) {
++		snprintf(rel, sizeof(rel), "peach/qdss_trace_config_v2.cfg");
++	} else if (strcmp(base, "regdb.bin") == 0) {
++		snprintf(rel, sizeof(rel), "peach/regdb_xiaomi.bin");
++	} else {
++		snprintf(rel, sizeof(rel), "peach/%s", base);
++	}
++
++	uint64_t fsz = 0;
++	if (!hakios_ufs_modem_fw_read(rel, &fsz, NULL, 0) || fsz == 0 || fsz > (16ULL << 20)) {
++		say("fw: UFS LUN4 /image/%s missing (for %s)\n", rel, base);
++		return 2;
++	}
++	uint8_t *buf = (uint8_t *)kalloc_data((vm_size_t)fsz, Z_WAITOK);
++	if (buf == NULL) return 2;
++	if (!hakios_ufs_modem_fw_read(rel, &fsz, buf, fsz)) {
++		kfree_data(buf, (vm_size_t)fsz);
++		say("fw: UFS LUN4 /image/%s read failed\n", rel);
++		return 2;
++	}
++	say("fw: loaded UFS LUN4 /image/%s (%llu B) for %s\n", rel, (unsigned long long)fsz, base);
++	*data = buf;
++	*size = (size_t)fsz;
++	return 0;
++}
++
++static int
++w_cfg_read(int off, int size, uint32_t *v)
++{
++	uint32_t uoff = (uint32_t)off;
++	uint32_t real = (uoff & 0x80000000u) ? (uint32_t)w_cfg_pcie + (uoff & 0xffffu) : uoff;
++	if (w_conf == 0 || real + 4u > 0x1000u) return 1;
++	uint32_t word = w_rd(w_conf + (real & ~3u));
++	*v = (size >= 4) ? word : ((word >> ((real & 3u) * 8u)) & ((1u << ((uint32_t)size * 8u)) - 1u));
++	return 0;
++}
++
++static int
++w_cfg_write(int off, int size, uint32_t v)
++{
++	uint32_t uoff = (uint32_t)off;
++	uint32_t real = (uoff & 0x80000000u) ? (uint32_t)w_cfg_pcie + (uoff & 0xffffu) : uoff;
++	if (w_conf == 0 || real + 4u > 0x1000u) return 1;
++	if (size >= 4) {
++		w_wr(w_conf + (real & ~3u), v);
++	} else {
++		uint32_t shift = (real & 3u) * 8u;
++		uint32_t mask = ((1u << ((uint32_t)size * 8u)) - 1u) << shift;
++		w_wr(w_conf + (real & ~3u), (w_rd(w_conf + (real & ~3u)) & ~mask) | ((v << shift) & mask));
++	}
++	return 0;
++}
++
++static int
++w_msi_target(uint32_t *lo, uint32_t *hi, uint32_t *data)
++{
++	if (w_msi_sink_pa == 0) return 1;
++	*lo = (uint32_t)w_msi_sink_pa;
++	*hi = (uint32_t)(w_msi_sink_pa >> 32);
++	*data = 0;
++	return 0;
++}
++
++static void *w_map_phys(uint64_t pa, size_t n) { return (void *)ml_io_map((vm_offset_t)pa, (vm_size_t)n); }
++
++/* ---- ath12k.o Peach v2 tuning & recovery hooks (all boot-arg overridable) --------------- */
++void haotian_wifi_note(const char *what) { say("note: %s\n", what); }
++void
++haotian_wifi_diag(void)
++{
++	uint32_t ltssm = w_parf ? w_rd(w_parf + PARF_LTSSM) : 0;
++	uint32_t mhist = w_mhi ? w_rd(w_mhi + 0x48u) : 0xffffffffu;
++	uint32_t bhi = w_mhi ? w_rd(w_mhi + 0x28u) : 0;
++	if (bhi == 0 || bhi >= w_bar_size) bhi = 0x100u;
++	uint32_t ee = w_mhi ? w_rd(w_mhi + bhi + 0x28u) : 0xffffffffu;
++	uint32_t st = w_mhi ? w_rd(w_mhi + bhi + 0x2cu) : 0xffffffffu;
++	uint32_t err = w_mhi ? w_rd(w_mhi + bhi + 0x30u) : 0xffffffffu;
++	uint32_t d1 = w_mhi ? w_rd(w_mhi + bhi + 0x34u) : 0xffffffffu;
++	uint32_t d2 = w_mhi ? w_rd(w_mhi + bhi + 0x38u) : 0xffffffffu;
++	uint32_t d3 = w_mhi ? w_rd(w_mhi + bhi + 0x3cu) : 0xffffffffu;
++	uint32_t dev_sol = w_tlmm ? (w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u) : 0u;
++	say("diag: ltssm=%#x mhist=%#x ee=%#x bhi_st=%#x err=%#x dbg=%#x/%#x/%#x dev_sol=%u\n",
++	    ltssm, mhist, ee, st, err, d1, d2, d3, dev_sol);
++	if ((ee == 4u || dev_sol != 0u) && !w_rddm_scanned) {
++		w_rddm_scanned = true;
++		w_rddm_scan();
++	}
++}
++int haotian_wifi_quiet_rddm(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_quietrddm", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_shadow(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_shadow", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_iova(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_iova", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_force_wake(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_forcewake", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_rddm_seen(uint64_t since) { return w_rddm_at != 0 && w_rddm_at >= since; }
++int haotian_wifi_cbc_cold(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_cbccold", &v, sizeof(v)); return (int)v; }
++int haotian_wifi_coex(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_coex", &v, sizeof(v)); return v != 0; }
++uint32_t haotian_wifi_vcmode(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_vcmode", &v, sizeof(v)); return v; }
++int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
++int haotian_wifi_hw_mode(void) { uint32_t m = 1; (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
++int haotian_wifi_sar(void) { uint32_t v = 20; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
++int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_no_cbc(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++
++uint32_t
++haotian_wifi_credits(uint32_t offered)
++{
++	uint32_t most = 2; /* 2 = prevent init WMI credit starvation on Peach v2 (wifi_credits=1 overrides) */
++	(void)PE_parse_boot_argn("wifi_credits", &most, sizeof(most));
++	if (most != 0 && most < offered) {
++		say("HTC credits: offered=%u capped=%u\n", offered, most);
++		return most;
++	}
++	return offered;
++}
++
++uint64_t
++haotian_wifi_features(uint64_t own)
++{
++	uint64_t want = own | (1ULL << 4); /* PERST_NO_PULL | AUX_UC (0x50, SM8750 Peach v2) */
++	(void)PE_parse_boot_argn("wifi_features", &want, sizeof(want));
++	return want;
++}
++
++void
++haotian_wifi_settle(void)
++{
++	uint32_t settle = 250;
++	(void)PE_parse_boot_argn("wifi_settle", &settle, sizeof(settle));
++	if (settle != 0) sleep_ms(settle);
++}
++
++int
++haotian_wifi_just_cycled(void)
++{
++	int was = w_just_cycled;
++	uint32_t want = 1;
++	(void)PE_parse_boot_argn("wifi_skipreset", &want, sizeof(want));
++	w_just_cycled = 0;
++	return want ? was : 0;
++}
++
++int
++haotian_wifi_sol_crash(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("wifi_solrddm", &on, sizeof(on)) || on == 0 || w_tlmm == 0) return 0;
++	say("stuck pins: EN=%#x SW=%#x WL_CX=%#x HOST_SOL=%#x DEV_SOL=%#x\n",
++	    w_pin_state(16u), w_pin_state(18u), w_pin_state(19u), w_pin_state(202u), w_pin_state(203u));
++	w_pin(202u, 1u | (1u << 6) | (1u << 9), 1);
++	for (unsigned i = 0; i < 30u; i++) {
++		sleep_ms(100);
++		if (w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u) {
++			say("stuck: DEV_SOL (gpio203) HIGH after %u ms!\n", (i + 1u) * 100u);
++			break;
++		}
++	}
++	say("stuck: after HOST_SOL: DEV_SOL=%u\n", w_rd(w_tlmm + 0x1000UL * 203u + 4u) & 1u);
++	sleep_ms(4000);
++	w_rddm_scan();
++	while (!w_leaving) sleep_ms(1000);
++	return 1;
++}
++
++void
++haotian_wifi_cycle(void)
++{
++	uint32_t cmd = 0, ctl = 0, msi[4] = { 0 };
++	bool have_msi = false;
++	w_just_cycled = 1;
++	if (w_conf != 0 && w_msi_cap != 0) {
++		have_msi = (w_cfg_read(w_msi_cap + 0, 4, &msi[0]) == 0 &&
++		    w_cfg_read(w_msi_cap + 4, 4, &msi[1]) == 0 &&
++		    w_cfg_read(w_msi_cap + 8, 4, &msi[2]) == 0 &&
++		    w_cfg_read(w_msi_cap + 12, 4, &msi[3]) == 0);
++	}
++	if (w_conf != 0 && w_cfg_read(0x04, 2, &cmd) == 0) {
++		(void)w_cfg_write(0x04, 2, cmd & ~6u);
++		sleep_ms(20);
++	}
++	/* Isolate PCIe0 RC & PHY in BCR reset BEFORE cutting PERST#/WLAN_EN so Surprise Down never faults AXI/NoC */
++	if (w_parf != 0) {
++		w_wr(w_parf + PARF_LTSSM, w_rd(w_parf + PARF_LTSSM) & ~(1u << 8));
++		sleep_ms(5);
++	}
++	if (w_gcc != 0) {
++		w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) | 1u);
++		w_wr(w_gcc + GCC_PCIE0_PHY_BCR, w_rd(w_gcc + GCC_PCIE0_PHY_BCR) | 1u);
++		sleep_ms(5);
++	}
++	say("power-cycling WCN7861 (PCIe0 BCR held, WLAN_EN cycle) and retraining link\n");
++	w_link_up();
++	if (!w_link_ok || w_mhi == 0 || w_conf == 0) {
++		say("cycle FAILED: PCIe0 link did not come back\n");
++		return;
++	}
++	if (w_cfg_read((int)0x80000008u, 2, &ctl) == 0) {
++		(void)w_cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
++	}
++	if (have_msi && w_msi_cap != 0) {
++		(void)w_cfg_write(w_msi_cap + 4, 4, msi[1]);
++		(void)w_cfg_write(w_msi_cap + 8, 4, msi[2]);
++		(void)w_cfg_write(w_msi_cap + 12, 4, msi[3]);
++		(void)w_cfg_write(w_msi_cap + 0, 4, msi[0]);
++	}
++	say("cycle complete: MHI status=%#x devctl=%#x msi=%s(%#x@%#x)\n",
++	    w_rd(w_mhi + 0x48u), ctl & ~0x7000u, have_msi ? "restored" : "none", msi[0], msi[1]);
++}
++
++static void
++w_run_driver(void)
++{
++	static const struct lx_platform plat = {
++		w_now_ms, plat_sleep, plat_poll, plat_log, plat_halt, plat_alloc, plat_free,
++		plat_dma_alloc, plat_dma_free, plat_dma_map, plat_dma_sync, plat_fw_get,
++	};
++	static struct nw_board board;
++	if (nw_wifi_start == NULL) {
++		say("ath12k.o not linked into this kernel\n");
++		return;
++	}
++	if (w_mhi == 0 || w_conf == 0) {
++		say("PCIe0 link not up; cannot start ath12k\n");
++		return;
++	}
++	uint64_t low = 0, mb = 0;
++	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) ||
++	    !PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) || mb < 48 ||
++	    low == 0 || low + (mb << 20) > 0x100000000ULL) {
++		say("need >=48 MiB lowdma= below 4 GB\n");
++		return;
++	}
++	hp.base_pa = (low + (4ULL << 20) + 0x3fffULL) & ~0x3fffULL;
++	hp.size = ((low + (mb << 20)) - hp.base_pa) & ~0x3fffULL;
++	hakios_normal_nc_lo = hp.base_pa;
++	hakios_normal_nc_hi = hp.base_pa + hp.size;
++	hp.base_va = ml_io_map_wcomb((vm_offset_t)hp.base_pa, (vm_size_t)hp.size);
++	hp.big = (uint8_t *)kalloc_data((vm_size_t)(hp.size >> 12), Z_WAITOK | Z_ZERO);
++	if (hp.base_va == 0 || hp.big == NULL) return;
++
++	(void)w_smmu_pass(0x1400u);
++	if (!w_smmu_pass(WIFI_STREAM)) {
++		say("SMMU 0x1401 bypass failed\n");
++		return;
++	}
++	uint32_t cap = w_rd(w_conf + 0x34u) & 0xffu;
++	for (unsigned g = 0; cap >= 0x40u && cap + 4u <= 0x1000u && g < 48u; g++) {
++		uint32_t w = w_rd(w_conf + cap);
++		if ((w & 0xffu) == 0x05u) { board.msi_cap = (uint16_t)cap; w_msi_cap = (uint16_t)cap; }
++		else if ((w & 0xffu) == 0x10u) w_cfg_pcie = (uint16_t)cap;
++		cap = (w >> 8) & 0xffu;
++	}
++	uint64_t sink = 0;
++	if (hp_alloc(4096u, &sink) == NULL) return;
++	w_msi_sink_pa = sink;
++
++	uint32_t soc = w_rd(w_mhi + 0x224u), major = (soc >> 8) & 0xfu;
++	w_fw_rev = (major >= 2u) ? 2u : 1u;
++	say("WCN7861 SoC=%#x rev=%u (fw=%s) DMA=%llu MiB @%#llx msi_cap=%#x pcie_cap=%#x\n",
++	    soc, major, w_fw_rev == 2u ? "..20" : "10", (unsigned long long)(hp.size >> 20),
++	    (unsigned long long)hp.base_pa, board.msi_cap, w_cfg_pcie);
++
++	board.bar = (void *)w_mhi;
++	board.bar_len = (size_t)w_bar_size;
++	board.device_id = 0x110eu;
++	board.irq_base = 1;
++	board.cfg_read = w_cfg_read;
++	board.cfg_write = w_cfg_write;
++	board.msi_target = w_msi_target;
++	board.map_phys = w_map_phys;
++
++	hakios_wifi_sm8750_wlan_events();
++	int r = nw_wifi_start(&plat, &board);
++	say("nw_wifi_start returned %d (stage=%u err=%d)\n", r, nw_wifi_stats.stage, nw_wifi_stats.last_err);
++	if (r != 0) return;
++
++	uint32_t stage_was = 0, scans_was = 0, quiet = 0;
++	while (!w_leaving) {
++		int moved = nw_wifi_step();
++		hakios_wifi_sm8750_wlan_poll();
++		if (w_rddm_at != 0 && !w_rddm_scanned && w_now_ms() - w_rddm_at > 3000ULL) {
++			w_rddm_scanned = true;
++			w_rddm_scan();
++		}
++		if (!moved) {
++			sleep_ms(2);
++			quiet++;
++		} else {
++			quiet = 0;
++		}
++		if (nw_wifi_stats.stage != stage_was || nw_wifi_stats.scans != scans_was || (quiet % 30000u) == 29999u) {
++			say("ath12k: stage=%u scans=%u bss=%u err=%d dma=%uKiB/%lluMiB\n",
++			    nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
++			    (uint32_t)(hp.peak >> 10), (unsigned long long)(hp.size >> 20));
++			stage_was = nw_wifi_stats.stage;
++			scans_was = nw_wifi_stats.scans;
++		}
++	}
++}
++
++static void
++wifi_sm8750_thread(void *arg, __unused wait_result_t wr)
++{
++	uint32_t stage = (uint32_t)(uintptr_t)arg;
++	/* Wait for UFS LUN 4 + GPU + ADSP boot to settle first */
++	for (unsigned w = 0; w < 100u && (!hakios_ufs_sm8750_ready() || !adreno8_gpu_ready()); w++) {
++		sleep_ms(100);
++	}
++	sleep_ms(3000);
++	w_look("initial");
++	if (stage >= 2u) {
++		w_link_up();
++	}
++	if (stage >= 4u) {
++		w_run_driver();
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_wifi_sm8750_init(void)
++{
++	uint32_t stage = 0;
++	if (!PE_parse_boot_argn("wifi_sm8750", &stage, sizeof(stage)) || stage == 0) {
++		return;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		return;
++	}
++	w_gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
++	w_tlmm = ml_io_map(TLMM_PHYS, 0x200000);
++	if (w_gcc == 0 || w_tlmm == 0) return;
++
++	if (stage >= 4u) {
++		hakios_wifi_sm8750_wlan_early();
++	}
++	thread_t th;
++	if (kernel_thread_start(wifi_sm8750_thread, (void *)(uintptr_t)stage, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "wifi-sm8750");
++		thread_deallocate(th);
++	}
++}
++
++void
++hakios_wifi_sm8750_quiesce(void)
++{
++	w_leaving = true;
++	if (w_conf != 0) {
++		uint32_t cmd = 0;
++		if (w_cfg_read(0x04, 2, &cmd) == 0) {
++			(void)w_cfg_write(0x04, 2, cmd & ~6u);
++		}
++	}
++	if (w_parf != 0) {
++		w_wr(w_parf + PARF_LTSSM, w_rd(w_parf + PARF_LTSSM) & ~(1u << 8));
++	}
++	if (w_gcc != 0 && w_mhi != 0) {
++		w_wr(w_gcc + GCC_PCIE0_BCR, w_rd(w_gcc + GCC_PCIE0_BCR) | 1u);
++	}
++	if (w_tlmm != 0 && w_mhi != 0) {
++		w_pin(PIN_PERST, 1u | (1u << 9), 0);
++		w_pin(PIN_WLAN_EN, 1u | (7u << 6) | (1u << 9), 0);
++		say("quiesced (bus master off, PCIe0 BCR held, PERST#/WLAN_EN low)\n");
++	}
++}
+diff --git a/drivers/board/wifi_sm8750_wlan.c b/drivers/board/wifi_sm8750_wlan.c
+new file mode 100644
+index 0000000..e23f05c
+--- /dev/null
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -0,0 +1,443 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) en0 & Apple80211 station bridge on top of Ath12kWifi (nw_wifi_*).
++ * Connects WCN7861 ath12k.o directly to hakios_net (en0 / BoardWLAN.cpp / apple80211.c / wifid).
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/net.h>
++#include <sys/board/sta.h>
++#include <sys/errno.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/systm.h>
++
++#include "log.h"
++#include "time.h"
++
++#define say(...) hakios_say("wlan8750: " __VA_ARGS__)
++
++struct nw_bss_info {
++	uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
++	uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
++	uint16_t ie_len; uint8_t ie[384];
++};
++enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
++enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
++struct nw_wifi_status {
++	uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm;
++	uint8_t mac[6]; uint32_t channels;
++};
++struct nw_wifi_events {
++	void (*scan_done)(void);
++	void (*connect_done)(int result);
++	void (*link_lost)(int reason);
++	void (*rx)(const uint8_t *eth, size_t len);
++};
++struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
++
++extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
++extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
++extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
++extern int nw_wifi_bss_count(void) __attribute__((weak));
++extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak));
++extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
++extern void nw_wifi_disconnect(void) __attribute__((weak));
++extern int nw_wifi_tx(const uint8_t *eth, size_t len) __attribute__((weak));
++extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
++
++bool hakios_wifi_sm8750_wlan_address(uint8_t *address);
++void hakios_wifi_sm8750_wlan_early(void);
++void hakios_wifi_sm8750_wlan_events(void);
++void hakios_wifi_sm8750_wlan_poll(void);
++
++static uint8_t g_mac[6];
++static bool g_have_mac, g_early_done, g_sta_up;
++static LCK_GRP_DECLARE(g_wlan_tx_lck_grp, "wlan8750_tx");
++static LCK_MTX_DECLARE(g_wlan_tx_lock, &g_wlan_tx_lck_grp);
++static uint8_t g_tx_frame[HAKIOS_NET_FRAME_MAX];
++static uint64_t g_tx_ok, g_tx_drop, g_rx_ok;
++static volatile int g_ev_scan, g_ev_join, g_ev_join_res;
++
++static int
++hexval(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static bool
++parse_mac_arg(uint8_t out[6])
++{
++	char s[24] = { 0 };
++	if (!PE_parse_boot_arg_str("wifi_mac", s, sizeof(s))) return false;
++	unsigned k = 0;
++	for (unsigned i = 0; s[i] && k < 12u; i++) {
++		if (s[i] == ':' || s[i] == '-') continue;
++		int v = hexval(s[i]);
++		if (v < 0) return false;
++		out[k / 2u] = (uint8_t)((k & 1u) ? ((out[k / 2u] << 4) | (uint8_t)v) : (uint8_t)v);
++		k++;
++	}
++	return k == 12u && !(out[0] & 1u) && (out[0] | out[1] | out[2] | out[3] | out[4] | out[5]) != 0;
++}
++
++bool
++hakios_wifi_sm8750_wlan_address(uint8_t *address)
++{
++	if (!g_have_mac) {
++		if (!parse_mac_arg(g_mac)) {
++			static const uint8_t def[6] = { 0x02, 0x87, 0x50, 0x15, 0x00, 0x02 };
++			memcpy(g_mac, def, 6);
++		}
++		g_have_mac = true;
++	}
++	memcpy(address, g_mac, 6);
++	return true;
++}
++
++static void
++log_eth(const char *dir, uint64_t n, const uint8_t *f, size_t len)
++{
++	if (n > 48u || len < 14u) return;
++	uint16_t et = (uint16_t)(((uint16_t)f[12] << 8) | f[13]);
++	unsigned p1 = 0, p2 = 0, p3 = 0;
++	if (et == 0x0806u && len >= 22u) {
++		p1 = (unsigned)(((uint16_t)f[20] << 8) | f[21]);
++	} else if (et == 0x0800u && len >= 38u) {
++		p1 = f[23];
++		unsigned ihl = (unsigned)(f[14] & 0xfu) * 4u;
++		if (ihl >= 20u && 14u + ihl + 4u <= len) {
++			p2 = (unsigned)(((uint16_t)f[14u + ihl] << 8) | f[14u + ihl + 1u]);
++			p3 = (unsigned)(((uint16_t)f[14u + ihl + 2u] << 8) | f[14u + ihl + 3u]);
++		}
++	}
++	say("%s#%llu len=%zu et=0x%04x p=%u/%u->%u dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x\n",
++	    dir, (unsigned long long)n, len, (unsigned)et, p1, p2, p3,
++	    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
++}
++
++static bool
++link_transmit(mbuf_t packet, size_t length)
++{
++	uint8_t hdr[80];
++	size_t hdr_len = 0;
++	uint64_t tx_n = 0;
++	bool ok = false;
++
++	lck_mtx_lock(&g_wlan_tx_lock);
++	if (length > sizeof(g_tx_frame) || nw_wifi_tx == NULL || mbuf_copydata(packet, 0, length, g_tx_frame) != 0) {
++		g_tx_drop++;
++	} else if (nw_wifi_tx(g_tx_frame, length) != 0) {
++		g_tx_drop++;
++	} else {
++		tx_n = ++g_tx_ok;
++		ok = true;
++		if (tx_n <= 48u) {
++			hdr_len = length < sizeof(hdr) ? length : sizeof(hdr);
++			memcpy(hdr, g_tx_frame, hdr_len);
++		}
++	}
++	lck_mtx_unlock(&g_wlan_tx_lock);
++
++	if (ok && hdr_len >= 14u) {
++		log_eth("tx", tx_n, hdr, length);
++	}
++	return ok;
++}
++
++static struct hakios_net_link g_wlan_link = {
++	.name = "haotian WCN7861 (ath12k)",
++	.wireless = true,
++	.up = false,
++	.transmit = link_transmit,
++};
++
++void
++hakios_wifi_sm8750_wlan_early(void)
++{
++	if (g_early_done || nw_wifi_tx == NULL) return;
++	g_early_done = true;
++	(void)hakios_wifi_sm8750_wlan_address(g_wlan_link.address);
++	say("en0 %s (%02x:%02x:%02x:%02x:%02x:%02x)\n",
++	    hakios_net_attach(&g_wlan_link) ? "attached (link down until joined)" : "FAILED to attach",
++	    g_wlan_link.address[0], g_wlan_link.address[1], g_wlan_link.address[2],
++	    g_wlan_link.address[3], g_wlan_link.address[4], g_wlan_link.address[5]);
++}
++
++static void ev_scan(void) { g_ev_scan = 1; }
++static void
++ev_join(int result)
++{
++	g_ev_join_res = result;
++	g_ev_join = 1;
++	if (result == NW_RES_OK) {
++		hakios_net_link_state(true);
++	}
++}
++static void
++ev_lost(int reason)
++{
++	say("link lost (reason=%d)\n", reason);
++	hakios_net_link_state(false);
++	hakios_sta_lost(ECONNRESET);
++}
++static void
++ev_rx(const uint8_t *eth, size_t len)
++{
++	g_rx_ok++;
++	log_eth("rx", g_rx_ok, eth, len);
++	hakios_net_input(eth, len);
++}
++
++static const struct nw_wifi_events g_events = { ev_scan, ev_join, ev_lost, ev_rx };
++
++void
++hakios_wifi_sm8750_wlan_events(void)
++{
++	if (nw_wifi_set_events != NULL) {
++		nw_wifi_set_events(&g_events);
++	}
++}
++
++static bool
++wait_flag(volatile int *flag, uint32_t most_ms)
++{
++	for (uint32_t w = 0; !*flag && w < most_ms; w += 20u) {
++		sleep_ms(20);
++	}
++	return *flag != 0;
++}
++
++static int
++sta_power(bool on)
++{
++	say("sta_power(%s)\n", on ? "ON" : "OFF");
++	if (!on && nw_wifi_disconnect != NULL) {
++		nw_wifi_disconnect();
++		hakios_net_link_state(false);
++	}
++	return 0;
++}
++
++static int
++sta_scan(const struct hakios_sta_scan *what)
++{
++	struct nw_wifi_status s;
++	if (nw_wifi_status_get != NULL) {
++		nw_wifi_status_get(&s);
++		if (s.state >= NW_STA_AUTH) {
++			/* Off-channel 41-ch hw_scan on active vdev 0 wedges Peach v2 WMI and kills DHCP;
++			 * return cached BSSes immediately while joining/connected. */
++			say("sta_scan skipped while state=%u (cached bss=%d)\n",
++			    (unsigned)s.state, nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
++			return 0;
++		}
++	}
++	g_ev_scan = 0;
++	say("sta_scan(ssid_len=%u)\n", what != NULL ? (unsigned)what->ssid_length : 0u);
++	if (nw_wifi_scan != NULL) {
++		(void)nw_wifi_scan((what != NULL && what->ssid_length) ? what->ssid : NULL,
++		    what != NULL ? what->ssid_length : 0);
++	}
++	if (!wait_flag(&g_ev_scan, 15000u)) {
++		say("scan timeout (returning heard BSSes so far)\n");
++	}
++	say("sta_scan done (bss=%d)\n", nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
++	return 0;
++}
++
++static struct hakios_sta_bss g_heard_one;
++
++static void
++sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
++{
++	static struct nw_bss_info b;
++	int n = (nw_wifi_bss_count != NULL) ? nw_wifi_bss_count() : 0;
++	for (int i = 0; i < n; i++) {
++		if (nw_wifi_bss_get == NULL || nw_wifi_bss_get(i, &b) != 0) continue;
++		bzero(&g_heard_one, sizeof(g_heard_one));
++		memcpy(g_heard_one.bssid, b.bssid, 6);
++		g_heard_one.ssid_length = b.ssid_len > 32u ? 32u : b.ssid_len;
++		memcpy(g_heard_one.ssid, b.ssid, g_heard_one.ssid_length);
++		g_heard_one.frequency = (uint16_t)b.freq_mhz;
++		g_heard_one.rssi = b.signal_dbm;
++		g_heard_one.beacon_interval = b.beacon_int;
++		g_heard_one.capability = b.caps;
++		g_heard_one.age_ms = b.age_ms;
++		size_t max_ie = sizeof(b.ie) < sizeof(g_heard_one.elements) ? sizeof(b.ie) : sizeof(g_heard_one.elements);
++		g_heard_one.elements_length = b.ie_len > max_ie ? (uint16_t)max_ie : b.ie_len;
++		memcpy(g_heard_one.elements, b.ie, g_heard_one.elements_length);
++		each(&g_heard_one, context);
++	}
++}
++
++static int
++sta_join(const struct hakios_sta_join *what)
++{
++	static const uint8_t zero[6] = { 0 };
++	char pass[65];
++	size_t plen = 0;
++	const uint8_t *bssid = (memcmp(what->bssid, zero, 6) != 0) ? what->bssid : NULL;
++
++	if (what->security == HAKIOS_STA_WPA2_PSK) {
++		if (what->passphrase_length != 0) {
++			plen = what->passphrase_length > 63u ? 63u : what->passphrase_length;
++			memcpy(pass, what->passphrase, plen);
++		} else {
++			for (int i = 0; i < 32; i++) {
++				snprintf(pass + 2 * i, 3, "%02x", what->pmk[i]);
++			}
++			plen = 64;
++		}
++		pass[plen] = 0;
++	}
++	char ssid_s[33];
++	size_t slen = what->ssid_length > 32u ? 32u : what->ssid_length;
++	memcpy(ssid_s, what->ssid, slen);
++	ssid_s[slen] = '\0';
++	say("sta_join('%s' sec=%u key_len=%u)\n", ssid_s, (unsigned)what->security, (unsigned)plen);
++	g_ev_join = 0;
++	if (nw_wifi_connect == NULL ||
++	    nw_wifi_connect(what->ssid, what->ssid_length, bssid, plen ? pass : NULL, plen) != 0) {
++		bzero(pass, sizeof(pass));
++		say("sta_join('%s') -> nw_wifi_connect failed\n", ssid_s);
++		return EIO;
++	}
++	bzero(pass, sizeof(pass));
++	if (!wait_flag(&g_ev_join, 30000u)) {
++		say("sta_join('%s') -> ETIMEDOUT\n", ssid_s);
++		return ETIMEDOUT;
++	}
++	say("sta_join('%s') -> res=%d\n", ssid_s, (int)g_ev_join_res);
++	switch (g_ev_join_res) {
++	case NW_RES_OK:          return 0;
++	case NW_RES_NOT_FOUND:   return ENOENT;
++	case NW_RES_TIMEOUT:     return ETIMEDOUT;
++	case NW_RES_BAD_KEY:     return EAUTH;
++	case NW_RES_REJECTED:    return ECONNREFUSED;
++	case NW_RES_UNSUPPORTED: return ENOTSUP;
++	default:                 return EIO;
++	}
++}
++
++static int
++sta_leave(void)
++{
++	if (nw_wifi_disconnect != NULL) nw_wifi_disconnect();
++	hakios_net_link_state(false);
++	return 0;
++}
++
++static void
++sta_state(struct hakios_sta_state *st)
++{
++	struct nw_wifi_status s;
++	bzero(st, sizeof(*st));
++	if (nw_wifi_status_get == NULL) return;
++	nw_wifi_status_get(&s);
++	switch (s.state) {
++	case NW_STA_OFF:      st->phase = HAKIOS_STA_OFF; break;
++	case NW_STA_IDLE:     st->phase = HAKIOS_STA_IDLE; break;
++	case NW_STA_SCANNING: st->phase = HAKIOS_STA_SCANNING; break;
++	case NW_STA_UP:       st->phase = HAKIOS_STA_JOINED; break;
++	default:              st->phase = HAKIOS_STA_JOINING; break;
++	}
++	memcpy(st->bss.bssid, s.bssid, 6);
++	st->bss.ssid_length = s.ssid_len > 32u ? 32u : s.ssid_len;
++	memcpy(st->bss.ssid, s.ssid, st->bss.ssid_length);
++	st->bss.frequency = (uint16_t)s.freq_mhz;
++	st->bss.rssi = s.signal_dbm;
++	if (s.state == NW_STA_UP) {
++		st->noise = -95;
++		st->tx_kbps = 72200;
++		st->tx_kind = HAKIOS_STA_RATE_HT;
++		st->tx_mhz = 20;
++	}
++	if (s.state == NW_STA_UP && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {
++		int n = nw_wifi_bss_count();
++		for (int i = 0; i < n; i++) {
++			struct nw_bss_info b;
++			if (nw_wifi_bss_get(i, &b) != 0) continue;
++			if (memcmp(b.bssid, s.bssid, 6) != 0) continue;
++			st->bss.beacon_interval = b.beacon_int;
++			st->bss.capability = b.caps;
++			st->bss.age_ms = b.age_ms;
++			size_t max_ie = sizeof(b.ie) < sizeof(st->bss.elements) ? sizeof(b.ie) : sizeof(st->bss.elements);
++			st->bss.elements_length = b.ie_len > max_ie ? (uint16_t)max_ie : b.ie_len;
++			memcpy(st->bss.elements, b.ie, st->bss.elements_length);
++			break;
++		}
++	}
++	st->country[0] = '0';
++	st->country[1] = '0';
++}
++
++static unsigned
++sta_channels(struct hakios_sta_channel *c, unsigned most)
++{
++	static const uint16_t five[] = {
++		5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++		5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
++		5745, 5765, 5785, 5805, 5825
++	};
++	unsigned n = 0;
++	for (unsigned ch = 1u; ch <= 13u && n < most; ch++) {
++		c[n].frequency = (uint16_t)(2407u + 5u * ch);
++		c[n++].flags = 0;
++	}
++	for (unsigned i = 0; i < sizeof(five) / sizeof(five[0]) && n < most; i++) {
++		bool radar = (five[i] >= 5260u && five[i] <= 5720u);
++		c[n].frequency = five[i];
++		c[n++].flags = radar ? (HAKIOS_STA_CHANNEL_PASSIVE | HAKIOS_STA_CHANNEL_RADAR) : 0;
++	}
++	return n;
++}
++
++static int8_t g_last_rssi;
++
++static bool
++sta_quality(void)
++{
++	struct nw_wifi_status s;
++	if (nw_wifi_status_get == NULL) return false;
++	nw_wifi_status_get(&s);
++	if (s.state != NW_STA_UP || s.signal_dbm >= 0) return false;
++	bool changed = (s.signal_dbm != g_last_rssi);
++	g_last_rssi = s.signal_dbm;
++	return changed;
++}
++
++static struct hakios_sta_ops g_wlan_ops = {
++	.power = sta_power,
++	.scan = sta_scan,
++	.heard = sta_heard,
++	.join = sta_join,
++	.leave = sta_leave,
++	.state = sta_state,
++	.channels = sta_channels,
++	.quality = sta_quality,
++};
++
++void
++hakios_wifi_sm8750_wlan_poll(void)
++{
++	static uint64_t said_us, last_tx, last_rx;
++	if (!g_sta_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4u && nw_wifi_stats.last_err == 0) {
++		g_sta_up = true;
++		(void)hakios_wifi_sm8750_wlan_address(g_wlan_ops.address);
++		hakios_sta_attach(&g_wlan_ops);
++		say("station attached -> iOS 26 Wi-Fi radio READY!\n");
++	}
++	uint64_t now = now_us();
++	if (g_sta_up && now - said_us > 60000000ULL && (g_tx_ok != last_tx || g_rx_ok != last_rx)) {
++		said_us = now;
++		last_tx = g_tx_ok;
++		last_rx = g_rx_ok;
++		say("frames: tx=%llu drop=%llu rx=%llu\n",
++		    (unsigned long long)g_tx_ok, (unsigned long long)g_tx_drop, (unsigned long long)g_rx_ok);
++	}
++}
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index fa97d79..a28bdc7 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,67 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,69 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -106,6 +106,8 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/cs35l43.c	standard
+ +bsd/dev/board/adsp_sm8750.c	standard
+ +bsd/dev/board/audio_sm8750.c	standard
+++bsd/dev/board/wifi_sm8750.c	standard
+++bsd/dev/board/wifi_sm8750_wlan.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard
+@@ -150,7 +152,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +212,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +214,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -170,7 +172,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +450,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +452,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -178,7 +180,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +474,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +476,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard

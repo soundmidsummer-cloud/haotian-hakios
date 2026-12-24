@@ -1,0 +1,21 @@
+diff --git a/init/init.c b/init/init.c
+index 175c710d..9d7fb533 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -2386,6 +2386,8 @@ run_rc(const char *path)
+ 	static char script[65536];
+ 
+ 	if (read_whole(path, script, sizeof(script)) < 0) {
++		/* Silence here is how a boot that halts before launchd leaves no sign of why. */
++		printf("  %s: %s\n", path, strerror(errno));
+ 		return;
+ 	}
+ 
+@@ -2549,6 +2551,7 @@ main(int argc, char **argv, char **envp)
+ 	}
+ 
+ 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
++	printf("  image base \"%s\"\n", base);
+ 	{
+ 		const char *dev = boot_arg("root_apfs");
+ 

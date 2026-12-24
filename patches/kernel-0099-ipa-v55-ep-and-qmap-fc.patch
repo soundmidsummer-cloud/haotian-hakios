@@ -1,0 +1,155 @@
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -210,10 +210,14 @@
+ #define ENDP_INIT_MODE(ep)      ep_reg((ep), 0x18u)
+ #define ENDP_INIT_AGGR(ep)      ep_reg((ep), 0x1cu)
+ #define ENDP_INIT_HOL_BLOCK_EN(ep) ep_reg((ep), 0x24u)
++#define ENDP_INIT_HOL_BLOCK_TMR(ep) ep_reg((ep), 0x28u)
+ #define ENDP_INIT_DEAGGR(ep)    ep_reg((ep), 0x2cu)
+ #define ENDP_INIT_RSRC_GRP(ep)  ep_reg((ep), 0x30u)
+ #define ENDP_INIT_SEQ(ep)       ep_reg((ep), 0x34u)
+ #define ENDP_STATUS(ep)         ep_reg((ep), 0x38u)
++#define ENDP_INIT_CONN_TRACK(ep) ep_reg((ep), 0x48u)
++#define ENDP_INIT_PROD_CFG(ep)  ep_reg((ep), 0x64u)
++#define ENDP_INIT_NAT_EXC_SUP(ep) ep_reg((ep), 0x70u)
+ #define IPA_SHARED_MEM_SIZE     (sm8750 ? 0x5cu : 0x54u)     /* bits 31:16: the local memory's offset in 8-byte units */
+ #define IPA_FILT_ROUT_HASH_FLUSH (sm8750 ? 0x404u : 0x14cu)
+ 
+@@ -412,6 +416,10 @@
+ 	gsi_wr(INTER_EE_SRC_CH_IRQ_MSK, 0);
+ 	gsi_wr(INTER_EE_SRC_EV_CH_IRQ_MSK, 0);
+ 	gsi_wr(CNTXT_GSI_IRQ_EN, 0);
++	if (sm8750) {
++		gsi_wr(ERROR_LOG, 0);
++		gsi_wr(ERROR_LOG_CLR, ~0u);
++	}
+ }
+ 
+ /* As Linux's gsi_evt_ring_program() and gsi_channel_program(), for the GPI protocol. */
+@@ -489,7 +497,7 @@
+ {
+ 	uint32_t ep = ch->endpoint, value;
+ 
+-	ipa_wr(ENDP_INIT_CFG(ep), 0);                   /* no fragment or checksum offload */
++	ipa_wr(ENDP_INIT_CFG(ep), (sm8750 && !ch->command) ? (1u << 9) /* PIPE_REPLICATE_EN */ : 0u);
+ 	ipa_wr(ENDP_INIT_NAT(ep), 0);                   /* NAT bypassed */
+ 	value = 0;
+ 	if (ch->qmap) {
+@@ -522,22 +530,43 @@
+ 		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |
+ 		    (ch->close_eof ? 1u << 23 /* SW_EOF_ACTIVE */ : 0);
+ 	} else if (ch->to_ipa && ch->qmap) {
+-		value = 2 /* AGGR_EN: deaggregate */ | 6u << 2 /* AGGR_TYPE: QCMAP */;
++		/* IPA v5.5 AP_MODEM_TX (EP 2) sends one QMAP frame per TRE: AGGR_EN = BYPASS (0) */
++		value = sm8750 ? 0u : (2u /* AGGR_EN: deaggregate */ | 6u << 2 /* AGGR_TYPE: QCMAP */);
+ 	} else {
+ 		value = 0;
+ 	}
+ 	ipa_wr(ENDP_INIT_AGGR(ep), value);
+ 	if (!ch->to_ipa) {
+-		ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 0);  /* no head-of-line blocking drops */
++		if (sm8750) {
++			/* IPA v5.5 HOLB (31 ms, double-write EN=1) prevents consumer backpressure from wedging TX */
++			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 0);
++			ipa_wr(ENDP_INIT_HOL_BLOCK_TMR(ep), 0x011fu);
++			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 1u);
++			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 1u);
++			ipa_wr(ENDP_INIT_PROD_CFG(ep), ch == &modem_rx ? 1u /* TX_SEL_DL */ : 0u /* TX_SEL_UL */);
++		} else {
++			ipa_wr(ENDP_INIT_HOL_BLOCK_EN(ep), 0);  /* no head-of-line blocking drops */
++		}
+ 	} else {
+ 		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
++		if (sm8750 && ch->qmap) {
++			ipa_wr(ENDP_INIT_NAT_EXC_SUP(ep), 0);
++			ipa_wr(ENDP_INIT_CONN_TRACK(ep), 0);
++		}
+ 	}
+ 	/* resource group: source UL for what goes to the IPA, destination UL except the modem receive (destination DL) */
+ 	ipa_wr(ENDP_INIT_RSRC_GRP(ep), sm8750 && ch == &modem_rx ? 1u : 0u);
+ 	if (ch->to_ipa) {
+ 		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
+ 	}
+-	ipa_wr(ENDP_STATUS(ep), 0);                     /* no status packets */
++	if (sm8750 && ch == &modem_tx) {
++		/* STATUS_EN=1 | STATUS_EP=22 (MODEM_AP_RX) | STATUS_PKT_SUPPRESS: avoids flooding MPSS EP 22 on UL TX */
++		ipa_wr(ENDP_STATUS(ep), 1u | (22u << 1) | (1u << 9));
++	} else if (sm8750 && ch == &lan_rx) {
++		ipa_wr(ENDP_STATUS(ep), 1u);
++	} else {
++		ipa_wr(ENDP_STATUS(ep), 0);             /* no status packets */
++	}
+ }
+ 
+ /* The TRE at `index` of the channel's ring, filled and written out; the doorbell is rung separately. */
+@@ -809,6 +838,46 @@
+ 	unsigned        packets;
+ };
+ 
++static void transmit_event(struct channel *ch, const struct event *e, void *context);
++
++/* Reply to modem QMAP control requests (FLOW_DISABLE=1 / FLOW_ENABLE=2) so MPSS never stalls UL EP 22. */
++static void
++qmap_reply_ctrl_locked(uint8_t mux, const uint8_t *cmd, uint32_t cmd_len)
++{
++	static unsigned qmap_ctrl_logs;
++	struct channel *tx = &modem_tx;
++
++	if (!sm8750 || !ready || cmd_len < 8u || cmd_len + 4u > tx->buffer_size) {
++		return;
++	}
++	uint8_t cmd_name = cmd[0];
++	uint8_t cmd_type = cmd[1] & 0x03u;
++	if (cmd_type != 0u) {                           /* only reply to REQ (0) */
++		return;
++	}
++	uint8_t ack_type = (cmd_name == 1u || cmd_name == 2u) ? 1u /* ACK */ : 2u /* UNSUPPORTED */;
++	if (qmap_ctrl_logs++ < 16) {
++		printf("ipa: modem-rx: QMAP cmd %u req on mux %u (%u bytes) -> reply %u\n",
++		    cmd_name, mux, cmd_len, ack_type);
++	}
++	channel_events(tx, transmit_event, NULL);
++	if (tx->next - tx->done >= tx->slots - 1) {
++		return;
++	}
++	uint32_t slot = tx->next % tx->slots;
++	uint8_t *dst = (uint8_t *)slot_virt(tx, slot);
++	dst[0] = 0x80u;                                 /* QMAP_FLAG_CMD */
++	dst[1] = mux;
++	dst[2] = (uint8_t)(cmd_len >> 8);
++	dst[3] = (uint8_t)cmd_len;
++	memcpy(dst + 4, cmd, cmd_len);
++	dst[5] = (uint8_t)((cmd[1] & 0xfcu) | ack_type);
++	dma_sync((vm_offset_t)dst, cmd_len + 4u);
++	tre_fill(tx, tx->next, slot_phys(tx, slot), (uint16_t)(cmd_len + 4u), TRE_TYPE_XFER | TRE_IEOT);
++	tx->next++;
++	channel_doorbell(tx);
++}
++
+ /* A receive buffer is full (or closed): the QMAP packets in it, one by one; then the slot is posted again. */
+ static void
+ receive_event(struct channel *ch, const struct event *e, void *context)
+@@ -866,8 +935,11 @@
+ 				if (rc->receive != NULL) {
+ 					rc->receive((uint8_t)mux, buffer + at + 4, packet - pad);
+ 				}
+-			} else if (trace) {
+-				printf("ipa: %s: a QMAP command (%u bytes) on mux %u\n", ch->name, packet, mux);
++			} else {
++				if (trace) {
++					printf("ipa: %s: a QMAP command (%u bytes) on mux %u\n", ch->name, packet, mux);
++				}
++				qmap_reply_ctrl_locked((uint8_t)mux, buffer + at + 4, packet);
+ 			}
+ 			at += 4 + packet;
+ 		}
+@@ -889,7 +961,7 @@
+ 		printf("ipa: %s: slot %u finished while slot %u was expected (code %u)\n", ch->name, slot, ch->done % ch->slots, e->code);
+ 	}
+ 	ch->done++;
+-	if ((ch == &modem_tx && ch->done <= 8) || (e->code != 0 && ch->errors < 8)) {
++	if ((ch == &modem_tx && ch->done <= 8) || (e->code != 0 && e->code != 1 && e->code != 2 && ch->errors < 8)) {
+ 		printf("ipa: %s: slot %u finished: %u bytes, event code %u (type %u, chid %u); done %u of %u\n", ch->name, slot, e->len,
+ 		    e->code, e->type, e->chid, ch->done, ch->next);
+ 	}

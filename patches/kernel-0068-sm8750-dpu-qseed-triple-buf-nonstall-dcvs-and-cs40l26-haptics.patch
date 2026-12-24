@@ -1,0 +1,2226 @@
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 8baebfa..4a30387 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -57,6 +57,7 @@ extern void hakios_mpss_stop(void);
+ extern void hakios_mpss_quiesce(void);
+ extern void hakios_ddr_quiesce(void);
+ extern void hakios_haptic_quiesce(void);
++extern void hakios_cs35l43_quiesce(void);
+ extern void hakios_imu_quiesce(void);
+ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+@@ -626,6 +627,7 @@ loader_return(void)
+ 	hakios_mpss_quiesce();         /* nor the modem */
+ 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+ 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
++	hakios_cs35l43_quiesce();      /* haotian CS40L26A PM8550 GPIO1 reset restored, if released */
+ 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
+ 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 438c32d..ffb1b1a 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -40,6 +40,7 @@
+ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+ extern void HakiosGPUStart(void);
+ extern uint32_t gpu_va;
++extern uint32_t gpu_log;
+ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+ extern void gic_v3_spi_mask(uint32_t intid);
+ extern void gic_v3_spi_detach(uint32_t intid);
+@@ -1135,7 +1136,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
+ 		return false;
+ 	}
+ 	t0 = mach_absolute_time();
+-	for (;;) {
++	for (uint32_t polls = 0;; polls++) {
+ 		bool ack = false;
+ 		if (!adreno8_hfi_pump(ctx, msg[0], what, &ack)) {
+ 			return false;
+@@ -1148,7 +1149,7 @@ adreno8_hfi_send(struct adreno8_hfi_ctx *ctx, uint32_t id, const uint32_t *paylo
+ 			printf("adreno8: HFI %u (%s) timed out\n", id, what);
+ 			return false;
+ 		}
+-		delay(100);
++		delay(polls < 25u ? 20u : 100u);
+ 	}
+ }
+ 
+@@ -1987,9 +1988,11 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ #define ADRENO8_DCVS_UP_PERMILLE     200u         /* >= 20% at 160 MHz -> scale up */
+ #define ADRENO8_DCVS_TARGET_PERMILLE 250u         /* target < 25% load at chosen OPP */
+ #define ADRENO8_DCVS_DOWN_PERMILLE   100u         /* < 10% at 160 MHz -> scale down */
+-#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring before HFI msg 30 */
++#define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring when drain is enabled */
+ #define ADRENO8_DCVS_BOOST_MS_DEF    1500u        /* hold touch-boosted OPP for 1500 ms after last touch */
+ #define ADRENO8_DCVS_BOOST_LVL_DEF   11u          /* OPP 11 = 900 MHz (DDR bus idx 10; clamped to dcvs_max) */
++#define ADRENO8_DCVS_FRAME_US_DEF    3000u        /* boost immediately if any single submit exceeds 3 ms */
++#define ADRENO8_DCVS_THERMAL_MIN     4u           /* OPP 4 = 389 MHz floor under non-critical thermal step */
+ 
+ static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+@@ -2052,10 +2055,13 @@ static struct {
+ 	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
+ 	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
+ 	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
++	uint32_t dcvs_frame_us;      /* boot-arg adreno8_frame_us=US (default 3000 us, 0 = load-only) */
++	bool dcvs_drain;             /* boot-arg adreno8_dcvs_drain (default 0 on HWSCHED, 1 on legacy ring) */
+ 	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..g_a8_opp_count) */
+ 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
+ 	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
+ 	uint64_t dcvs_ticks_seen;    /* total_ticks snapshot at last evaluation */
++	uint64_t dcvs_longest_ticks; /* longest single submission retired since last evaluation */
+ 	uint64_t dcvs_light_since;   /* start of light-load hysteresis window */
+ 	struct {
+ 		uint64_t start;
+@@ -2158,7 +2164,8 @@ adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
+ static void
+ adreno8_dcvs_parse_args(void)
+ {
+-	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0, arg_tick_ms = 0;
++	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0;
++	uint32_t arg_tick_ms = 0, arg_frame_us = 0, arg_drain = 0;
+ 	uint32_t opp_max = g_a8_opp_count;
+ 
+ 	if (opp_max < 1u || opp_max > ADRENO8_OPP_MAX_COUNT) {
+@@ -2170,6 +2177,9 @@ adreno8_dcvs_parse_args(void)
+ 	g_a8.dcvs_boost_ms = ADRENO8_DCVS_BOOST_MS_DEF;
+ 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
+ 	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
++	g_a8.dcvs_frame_us = ADRENO8_DCVS_FRAME_US_DEF;
++	g_a8.dcvs_drain = !g_a8.hwsched;
++	g_a8.dcvs_longest_ticks = 0;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+ 		if (arg_speed < 1u) { arg_speed = 1u; }
+ 		if (arg_speed > opp_max) { arg_speed = opp_max; }
+@@ -2194,6 +2204,13 @@ adreno8_dcvs_parse_args(void)
+ 		if (arg_tick_ms > 200u) { arg_tick_ms = 200u; }
+ 		g_a8.dcvs_tick_ns = (uint64_t)arg_tick_ms * NSEC_PER_MSEC;
+ 	}
++	if (PE_parse_boot_argn("adreno8_frame_us", &arg_frame_us, sizeof(arg_frame_us))) {
++		if (arg_frame_us > 50000u) { arg_frame_us = 50000u; }
++		g_a8.dcvs_frame_us = arg_frame_us;
++	}
++	if (PE_parse_boot_argn("adreno8_dcvs_drain", &arg_drain, sizeof(arg_drain))) {
++		g_a8.dcvs_drain = (arg_drain != 0u);
++	}
+ 	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
+ 		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
+ 	}
+@@ -2244,6 +2261,9 @@ adreno8_hwsched_note_retire(const uint32_t *msg)
+ 	g_a8.timed_by[by]++;
+ 	g_a8.timed_ticks += ticks;
+ 	g_a8.total_ticks += ticks;
++	if (ticks > g_a8.dcvs_longest_ticks) {
++		g_a8.dcvs_longest_ticks = ticks;
++	}
+ 	g_a8.timed_count++;
+ }
+ 
+@@ -2320,6 +2340,9 @@ adreno8_gpu_times_add(void)
+ 			g_a8.timed_by[by]++;
+ 			g_a8.timed_ticks += ticks;
+ 			g_a8.total_ticks += ticks;
++			if (ticks > g_a8.dcvs_longest_ticks) {
++				g_a8.dcvs_longest_ticks = ticks;
++			}
+ 			g_a8.timed_count++;
+ 		}
+ 	}
+@@ -2328,15 +2351,14 @@ adreno8_gpu_times_add(void)
+ /*
+  * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..1100 MHz OPP + DDR BW).
+  * Called under BoardGPU's gGPULock from adreno8_gpu_submit* and adreno8_gpu_worked().
+- * Incorporates Touch Boost (hakios_touch_last, adreno8_boost_ms / adreno8_boost_lvl) so the very
+- * first swipe/scroll frame runs at 900+ MHz instead of waiting at 160 MHz, while still
+- * strictly respecting thermal throttling caps.
+- * Drains the active pipeline cleanly before switching GX clock/voltage/DDR bandwidth.
++ * Incorporates Touch Boost (hakios_touch_last) and per-frame latency boost (adreno8_frame_us),
++ * and on HWSCHED sends HFI msg 30 directly without stalling gGPULock on a 20 ms pipeline drain
++ * (matching Linux a6xx_gmu_set_freq / ios-hyper; override with adreno8_dcvs_drain=1).
+  */
+ static void
+ adreno8_gpu_dcvs_tick(void)
+ {
+-	uint64_t now, since = 0, light = 0, busy_ns, permille = 0;
++	uint64_t now, since = 0, light = 0, busy_ns, permille = 0, longest_us = 0;
+ 	uint32_t want, load_want, floor, step_floor, cap, th_step, th_most = 0;
+ 	uint32_t boost_target = 1u;
+ 	bool touch_active = false;
+@@ -2355,6 +2377,9 @@ adreno8_gpu_dcvs_tick(void)
+ 		} else {
+ 			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
+ 			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
++			if (cap < ADRENO8_DCVS_THERMAL_MIN && g_a8.dcvs_max >= ADRENO8_DCVS_THERMAL_MIN) {
++				cap = ADRENO8_DCVS_THERMAL_MIN;
++			}
+ 		}
+ 	}
+ 	if (g_a8.dcvs_boost_ms > 0u && g_a8.dcvs_boost_lvl > 1u) {
+@@ -2372,6 +2397,7 @@ adreno8_gpu_dcvs_tick(void)
+ 	if (g_a8.dcvs_ticked == 0) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		g_a8.dcvs_longest_ticks = 0;
+ 		if (touch_active && g_a8.dcvs_now < boost_target) {
+ 			want = boost_target;
+ 			fast_boost = true;
+@@ -2391,10 +2417,12 @@ adreno8_gpu_dcvs_tick(void)
+ 		return;
+ 	}
+ 	busy_ns = (g_a8.total_ticks - g_a8.dcvs_ticks_seen) * 10000ULL / 192ULL;
++	longest_us = g_a8.dcvs_longest_ticks * 10ULL / 192ULL;
+ 	permille = since != 0 ?
+ 	    (busy_ns * 1000ULL / since) * adreno8_opp_hz[g_a8.dcvs_now] / adreno8_opp_hz[1] : 0ULL;
+ 	g_a8.dcvs_ticked = now;
+ 	g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++	g_a8.dcvs_longest_ticks = 0;
+ 
+ 	floor = g_a8.dcvs_floor < 1u ? 1u : (g_a8.dcvs_floor > g_a8.dcvs_max ? g_a8.dcvs_max : g_a8.dcvs_floor);
+ 	if (touch_active && boost_target > floor) {
+@@ -2417,6 +2445,20 @@ adreno8_gpu_dcvs_tick(void)
+ 		load_want = g_a8.dcvs_now < step_floor ? g_a8.dcvs_now : step_floor;
+ 	}
+ 
++	/* Per-frame latency target (adreno8_frame_us): boost immediately if any single submission
++	 * exceeded the target at the current clock, even when overall window utilization is low. */
++	if (g_a8.dcvs_frame_us != 0u && longest_us > (uint64_t)g_a8.dcvs_frame_us) {
++		uint32_t frame_want = g_a8.dcvs_now;
++		while (frame_want < g_a8.dcvs_max &&
++		    (uint64_t)adreno8_opp_hz[frame_want] * (uint64_t)g_a8.dcvs_frame_us <
++		    longest_us * (uint64_t)adreno8_opp_hz[g_a8.dcvs_now]) {
++			frame_want++;
++		}
++		if (frame_want > load_want) {
++			load_want = frame_want;
++		}
++	}
++
+ 	want = g_a8.dcvs_now;
+ 	if (load_want > g_a8.dcvs_now) {
+ 		want = load_want;
+@@ -2444,33 +2486,36 @@ adreno8_gpu_dcvs_tick(void)
+ 	}
+ 
+ do_vote:
+-	/* Wait briefly until the GPU pipeline is idle before asking GMU to switch GX clock/voltage/DDR. */
+-	bool idle = false;
+-	for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
+-		if (g_a8.hwsched) {
+-			bool all_done = true;
+-			for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
+-				if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
+-				    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
+-					all_done = false;
++	/* Only drain the GPU pipeline when explicitly requested (legacy ring or adreno8_dcvs_drain=1).
++	 * On SM8750 HWSCHED, GMU handles HFI msg 30 GX_BW_PERF_VOTE cleanly while CP is executing. */
++	if (g_a8.dcvs_drain) {
++		bool idle = false;
++		for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
++			if (g_a8.hwsched) {
++				bool all_done = true;
++				for (uint32_t i = 0; i < g_a8.hwctx_count; i++) {
++					if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
++					    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
++						all_done = false;
++						break;
++					}
++				}
++				if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
++					idle = true;
++					break;
++				}
++			} else {
++				if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
++				    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
++					idle = true;
+ 					break;
+ 				}
+ 			}
+-			if (all_done && (rd(g_a8.gmu + GMU_AO_GPU_CX_BUSY) & (1u << 23)) == 0) {
+-				idle = true;
+-				break;
+-			}
+-		} else {
+-			if ((g_a8.fence == 0 || adreno8_gpu_done(g_a8.fence)) &&
+-			    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_RB_RPTR_BR) == g_a8.ring_at) {
+-				idle = true;
+-				break;
+-			}
++			delay_for_interval(100, NSEC_PER_USEC);
++		}
++		if (!idle) {
++			return;
+ 		}
+-		delay_for_interval(100, NSEC_PER_USEC);
+-	}
+-	if (!idle) {
+-		return;
+ 	}
+ 
+ 	const uint32_t msg[3] = { 1u, want, adreno8_opp_bus[want] };
+@@ -2487,10 +2532,14 @@ do_vote:
+ 	if (fast_boost) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		g_a8.dcvs_longest_ticks = 0;
++	}
++	if (gpu_log != 0u || g_a8.dcvs_changes <= 6u || (g_a8.dcvs_changes % 64u) == 0u) {
++		printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000, max=%lluus%s, changes=%u)\n",
++		    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
++		    want, adreno8_opp_bus[want], permille, longest_us,
++		    touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
+ 	}
+-	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000%s, changes=%u)\n",
+-	    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
+-	    want, adreno8_opp_bus[want], permille, touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
+ }
+ 
+ bool
+@@ -2810,7 +2859,7 @@ adreno8_hwctx_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32
+ 	struct adreno8_hwctx *s = &g_a8.hwctx[slot];
+ 	adreno8_gpu_times_add();
+ 	bool other_busy = false;
+-	if (slot == 0u) {
++	if (g_a8.dcvs_drain && slot == 0u) {
+ 		for (uint32_t i = 1u; i < g_a8.hwctx_count; i++) {
+ 			if (g_a8.hwctx[i].registered && g_a8.hwctx[i].last != 0 &&
+ 			    !adreno8_gpu_done(adreno8_hwctx_encode(i, g_a8.hwctx[i].last))) {
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index bf9a263..cf9ad93 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -1,12 +1,12 @@
+ /*
+- * Phase 6: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
+- * & PMIH010x SPMI v7 staged bring-up driver for Xiaomi 15 Pro (haotian / SM8750).
++ * Phase 6 / Stage B: Cirrus Logic Dual CS35L43 Smart Speaker Amplifiers, CS40L26A Haptic
++ * & PMIH010x SPMI v7 driver for Xiaomi 15 Pro (haotian / SM8750).
+  *
+  * Bus (verified from haotian live FDT, i2c@980000 / qupv3_hub_i2c0):
+  *   SDA = TLMM gpio64, SCL = TLMM gpio65 (100 kHz open-drain GPIO I2C; pins restored after each xfer)
+  *   0x40 = cs35l43 Bottom amp (rst = TLMM gpio107, irq = gpio84, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
+  *   0x42 = cs35l43 Top amp    (rst = TLMM gpio108, irq = gpio66, H-133 verified DEVID = 0x35a42 REVID = 0xa1)
+- *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, expected DEVID = 0x40a26)
++ *   0x43 = cs40l26a Haptic    (rst = PM8550 GPIO1 SPMI 0x188, irq = gpio197, H-134 verified DEVID = 0x40a260 REVID = 0xa1)
+  *   SPMI 0x7f0/0x7f1/0x7f2 = PMIH010x hv-haptics (DT status="disabled" on haotian; pure read-only check)
+  *
+  * Step-gated via boot-arg cs35l43=N (default 0: off):
+@@ -14,27 +14,47 @@
+  *   cs35l43=2  step 1 + drive gpio107/108 high (5 ms) -> I2C read DEVID/REVID/FABID/RELID -> restore pins.
+  *   cs35l43=3  step 2 + SPMI v7 read-only probe of PMIH010x (0x7f0..0x7f2) & PM8550 GPIO1 (0x188);
+  *              if PM8550 GPIO1 owner==0, release high (10 ms) -> I2C read CS40L26A @0x43 -> restore GPIO1.
+- *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 2x ROM tap (0x01800001) + MBOX/IRQ verify.
++ *   cs35l43=4  step 3 + CS40L26A ROM mailbox PREVENT_HIBERNATION + 130Hz/200ms ROM buzz + verify + restore.
++ *   cs35l43=5  live Darwin haptics service: release PM8550 GPIO1, wake CS40L26A ROM firmware (F0=130Hz,
++ *              clean buzz level 0x48, boost peak current capped <= 2.6 A), create /dev/hakios-haptic,
++ *              publish AHSFirmwareReadyNotifier (HakiosHapticsReady), and serve Actuator PCM waveforms
++ *              until quiesce with a 1000 ms burst cap, 6 s heat budget, thread_call watchdog, and IRQ fault guard.
+  */
+ #include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <miscfs/devfs/devfs.h>
+ #include <pexpert/pexpert.h>
++#include <sys/conf.h>
+ #include <sys/systm.h>
++#include <sys/uio.h>
+ 
+ #include "board.h"
+ #include "kernel.h"
++#include "log.h"
+ #include "mmio.h"
+ #include "spmi.h"
+ 
+ extern void hakios_spmi_lock(void);
+ extern void hakios_spmi_unlock(void);
++extern void HakiosHapticsReady(void);
++extern void HakiosHapticsGone(void);
++
++void hakios_cs35l43_init(void);
++void hakios_cs35l43_quiesce(void);
+ 
+ static vm_offset_t cs35_tlmm;
+ #define HAKIOS_TLMM cs35_tlmm
+ #include "tlmm.h"
+ #include "time.h"
+ 
++static LCK_GRP_DECLARE(cs35_bus_grp, "cs35-i2c");
++static LCK_MTX_DECLARE(cs35_bus_mtx, &cs35_bus_grp);
++
+ #define CS35_PIN_SDA        64u
+ #define CS35_PIN_SCL        65u
+ #define CS35_PIN_RST_BOT    107u
+@@ -52,11 +72,12 @@ static vm_offset_t cs35_tlmm;
+ #define CIRRUS_REG_FABID    0x00000008u
+ #define CIRRUS_REG_RELID    0x0000000cu
+ 
++#define CS40_REG_BST_IPK    0x00003808u
+ #define CS40_REG_IRQ1_EINT1 0x00010010u
+ #define CS40_REG_DSP_MBOX2  0x00013004u
+ #define CS40_REG_DSP_MBOX3  0x00013008u
+ #define CS40_REG_DSP_V1MBOX 0x00013020u
+-/* CS40L26A-A1 ROM firmware control map (base 0x02800000) */
++/* CS40L26A-A1 ROM firmware control map (base 0x02800000, verified H-134..H-137) */
+ #define CS40_REG_HALO_STATE 0x02800fa8u
+ #define CS40_REG_F0_OTP     0x02802128u
+ #define CS40_REG_BUZZ_FREQ  0x02807008u
+@@ -66,7 +87,11 @@ static vm_offset_t cs35_tlmm;
+ #define CS40_MBOX_HIBERN    0x02000004u
+ #define CS40_MBOX_PAUSE     0x05000000u
+ #define CS40_MBOX_BUZ_PLAY  0x01800080u
++#define CS40_MBOX_ROM(n)    (0x01800000u + ((n) & 0x3fu))
++#define CS40_ROM_EFFECTS    39u
+ #define CS40_HAOTIAN_F0_Q9  0x00208000u /* haotian.dts cirrus,f0-default = 130 Hz */
++#define CS40_BST_IPK_CAP    0x24u       /* (0x24 + 16) * 50 mA = 2.6 A max peak boost current */
++#define CS40_IRQ1_FAULTS    ((1u << 20) | (1u << 21) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28))
+ 
+ #define SPMI_ID_PM8550_GPIO1  0x188u    /* PM8550 slave 1, pinctrl@8800 pin 1 */
+ #define SPMI_ID_PMIH_HAP_CFG  0x7f0u    /* PMIH010x slave 7, 0xf000 */
+@@ -79,6 +104,63 @@ static vm_offset_t cs35_tlmm;
+ #define PMIC_GPIO_REG_OUT_SRC 0x44u
+ #define PMIC_GPIO_REG_ENABLE  0x46u
+ 
++/* Live CS40L26A haptics service state (cs35l43=5) */
++#define CS40_HAPTIC_MAX_MS    1000u
++#define CS40_GUARD_MS         (CS40_HAPTIC_MAX_MS + 250u)
++#define CS40_ACTIVE_US        30000ull
++#define CS40_SILENT_BELOW     256u
++#define CS40_TAP_US           60000ull
++#define CS40_SETTLE_US        4000ull
++#define CS40_BUZZ_RENEW_US    180000ull
++#define CS40_HEAT_MAX_US      6000000ull
++#define CS40_TOLD_EVENTS      64u
++
++static volatile bool cs40_leaving;
++static volatile bool cs40_broken;
++static bool cs40_released;
++static vm_offset_t cs40_spmi_wch;
++static uint8_t cs40_saved_mode;
++static uint8_t cs40_saved_out;
++static uint8_t cs40_saved_en;
++static uint32_t cs40_tap_effect;
++static bool cs40_tap_buzz;
++static thread_call_t cs40_guard_call;
++static volatile uint64_t cs40_guarded_us;
++static volatile uint64_t cs40_heard_us;
++static volatile uint64_t cs40_quiet_us;
++static volatile uint64_t cs40_onset_us;
++static volatile uint32_t cs40_heard_peak;
++static uint64_t cs40_written_frames;
++static uint32_t cs40_taps, cs40_loops, cs40_capped;
++
++static inline uint64_t
++cs40_now_us(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ull;
++}
++
++static void
++cs40_reset_restore(void)
++{
++	if (!cs40_released || cs40_spmi_wch == 0) {
++		return;
++	}
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		hakios_spmi_lock();
++	}
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_OUT_SRC, cs40_saved_out);
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_MODE, cs40_saved_mode);
++	(void)hakios_spmi_write(cs40_spmi_wch, PMIC_GPIO_REG_ENABLE, cs40_saved_en);
++	if (lock) {
++		hakios_spmi_unlock();
++	}
++	cs40_released = false;
++}
++
+ /* SM8750-aware open-drain line helper: preserves CFG_EGPIO_APPS if EGPIO_PRESENT is set. */
+ static void
+ cs35_i2c_line(unsigned pin, bool high, uint32_t egpio_flag)
+@@ -119,7 +201,7 @@ cs35_i2c_read_byte(unsigned sda, unsigned scl, uint32_t sda_eg, uint32_t scl_eg,
+ 	uint8_t b = 0;
+ 
+ 	for (int bit = 7; bit >= 0; bit--) {
+-		b = (uint8_t)((b << 1) | (cs35_i2c_bit(sda, scl, sda_eg, scl_eg, true) ? 1u : 0u));
++		b = (uint8_t)(((unsigned)b << 1) | (cs35_i2c_bit(sda, scl, sda_eg, scl_eg, true) ? 1u : 0u));
+ 	}
+ 	(void)cs35_i2c_bit(sda, scl, sda_eg, scl_eg, !more);
+ 	return b;
+@@ -128,6 +210,10 @@ cs35_i2c_read_byte(unsigned sda, unsigned scl, uint32_t sda_eg, uint32_t scl_eg,
+ static bool
+ cs35_i2c_read32(uint8_t addr7, uint32_t reg32, uint32_t *val_out)
+ {
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		lck_mtx_lock(&cs35_bus_mtx);
++	}
+ 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
+ 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
+ 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
+@@ -170,7 +256,7 @@ cs35_i2c_read32(uint8_t addr7, uint32_t reg32, uint32_t *val_out)
+ 	spin_us(5);
+ 
+ 	/* Read 4-byte big-endian register value */
+-	if (!cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)((addr7 << 1) | 1u))) {
++	if (!cs35_i2c_write_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, (uint8_t)(((unsigned)addr7 << 1) | 1u))) {
+ 		goto stop_and_restore;
+ 	}
+ 	rb[0] = cs35_i2c_read_byte(CS35_PIN_SDA, CS35_PIN_SCL, sda_eg, scl_eg, true);
+@@ -193,12 +279,19 @@ restore:
+ 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
+ 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
+ 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
++	if (lock) {
++		lck_mtx_unlock(&cs35_bus_mtx);
++	}
+ 	return ok;
+ }
+ 
+ static bool
+ cs35_i2c_write32(uint8_t addr7, uint32_t reg32, uint32_t val32)
+ {
++	bool lock = !cs40_leaving && ml_get_interrupts_enabled();
++	if (lock) {
++		lck_mtx_lock(&cs35_bus_mtx);
++	}
+ 	uint32_t cfg_sda = rd(GPIO_CFG(CS35_PIN_SDA));
+ 	uint32_t cfg_scl = rd(GPIO_CFG(CS35_PIN_SCL));
+ 	uint32_t io_sda = rd(GPIO_IO(CS35_PIN_SDA));
+@@ -246,28 +339,289 @@ restore:
+ 	wr(GPIO_IO(CS35_PIN_SCL), io_scl & 2u);
+ 	wr(GPIO_CFG(CS35_PIN_SDA), cfg_sda);
+ 	wr(GPIO_CFG(CS35_PIN_SCL), cfg_scl);
++	if (lock) {
++		lck_mtx_unlock(&cs35_bus_mtx);
++	}
+ 	return ok;
+ }
+ 
+ static bool
+-cs40_mbox_send(uint32_t cmd, const char *what)
++cs40_mbox_send(uint32_t cmd, const char *what, bool wait_clear)
+ {
+ 	uint32_t rb = 0xffffffffu;
++	bool wrote = false;
+ 
+-	if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
+-		printf("cs35l43: step 4 CS40L26A mbox %s (%#x): I2C NACK\n", what, cmd);
++	for (unsigned attempt = 0; attempt < 5u; attempt++) {
++		if (cs40_broken || cs40_leaving) {
++			return false;
++		}
++		if (cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, cmd)) {
++			wrote = true;
++			break;
++		}
++		hakios_wait_ms(1, cs40_leaving);
++	}
++	if (!wrote) {
++		hakios_say("cs40l26: mbox %s (%#x): I2C NACK\n", what, cmd);
+ 		return false;
+ 	}
+-	for (unsigned i = 0; i < 30u; i++) {
+-		delay(1000);
++	if (!wait_clear) {
++		return true;
++	}
++	for (unsigned i = 0; i < 40u; i++) {
++		hakios_wait_ms(1, cs40_leaving);
+ 		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_V1MBOX, &rb) && rb == 0u) {
+ 			return true;
+ 		}
+ 	}
+-	printf("cs35l43: step 4 CS40L26A mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
++	hakios_say("cs40l26: mbox %s (%#x) did not clear (rb=%#x)\n", what, cmd, rb);
+ 	return false;
+ }
+ 
++static void
++cs40_give_up(const char *why)
++{
++	if (cs40_broken) {
++		return;
++	}
++	cs40_broken = true;
++	hakios_say("cs40l26: %s: holding CS40L26A in reset\n", why);
++	cs40_reset_restore();
++}
++
++static void
++cs40_guard_fired(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	uint64_t began = cs40_guarded_us;
++
++	if (began != 0 && !cs40_leaving && !cs40_broken &&
++	    cs40_now_us() - began >= (uint64_t)CS40_GUARD_MS * 1000ull) {
++		cs40_give_up("WATCHDOG: vibration exceeded limit");
++	}
++}
++
++static void
++cs40_guard_start(void)
++{
++	uint64_t deadline;
++
++	cs40_guarded_us = cs40_now_us();
++	if (cs40_guard_call != NULL) {
++		clock_interval_to_deadline(CS40_GUARD_MS + 1u, NSEC_PER_MSEC, &deadline);
++		thread_call_enter_delayed(cs40_guard_call, deadline);
++	}
++}
++
++static bool
++cs40_motor_stop(void)
++{
++	bool ok = cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
++
++	cs40_guarded_us = 0;
++	if (cs40_guard_call != NULL) {
++		thread_call_cancel(cs40_guard_call);
++	}
++	if (!ok) {
++		cs40_give_up("stop mailbox failed");
++	}
++	return ok;
++}
++
++static bool
++cs40_healthy(const char *when)
++{
++	uint32_t flags = 0;
++
++	if (cs40_broken || cs40_leaving) {
++		return false;
++	}
++	if (!cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &flags)) {
++		cs40_give_up("IRQ1_EINT1 read failed");
++		return false;
++	}
++	if ((flags & CS40_IRQ1_FAULTS) != 0) {
++		hakios_say("cs40l26: %s: hardware fault latched %#x\n", when, flags);
++		cs40_give_up("hardware fault");
++		return false;
++	}
++	return true;
++}
++
++static int
++cs40_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++/* Called from HakiosAudio.driver (audiomxd Actuator I/O thread): strictly non-blocking. */
++static int
++cs40_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t samples[256];
++	int error = 0;
++
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t bytes = uio_resid(uio);
++		uint32_t peak = 0;
++
++		if (bytes > (user_ssize_t)sizeof(samples)) {
++			bytes = sizeof(samples);
++		}
++		bytes &= ~(user_ssize_t)1;
++		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
++			break;
++		}
++		for (unsigned i = 0; i < (unsigned)(bytes / 2); i++) {
++			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
++			if (v > peak) {
++				peak = v;
++			}
++		}
++		cs40_written_frames += (uint64_t)(bytes / 2);
++		if (peak > CS40_SILENT_BELOW) {
++			uint64_t now = cs40_now_us();
++			if (cs40_heard_us == 0 || cs40_quiet_us > cs40_heard_us || now - cs40_heard_us >= CS40_ACTIVE_US) {
++				cs40_onset_us = now;
++				cs40_heard_peak = 0;
++			}
++			cs40_heard_us = now;
++			if (peak > cs40_heard_peak) {
++				cs40_heard_peak = peak;
++			}
++		} else {
++			cs40_quiet_us = cs40_now_us();
++		}
++	}
++	return error;
++}
++
++static const struct cdevsw cs40_haptic_cdevsw = {
++	.d_open = cs40_haptic_open, .d_close = cs40_haptic_open, .d_read = eno_rdwrt, .d_write = cs40_haptic_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static bool
++cs40_play_tap(void)
++{
++	if (cs40_tap_buzz) {
++		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 5u); /* 20 ms crisp 130 Hz pulse */
++		return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
++	}
++	return cs40_mbox_send(CS40_MBOX_ROM(cs40_tap_effect), "rom-tap", false);
++}
++
++static bool
++cs40_play_buzz(void)
++{
++	(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 200 ms resonant 130 Hz buzz */
++	return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz", false);
++}
++
++static void
++cs40_serve_thread(__unused void *param, __unused wait_result_t result)
++{
++	enum { IDLE, TAP, LOOP, REST } state = IDLE;
++	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, renewed = 0, heat = 0;
++	uint64_t last = cs40_now_us();
++	int major = cdevsw_add(-1, &cs40_haptic_cdevsw);
++
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		hakios_say("cs40l26: failed to create /dev/hakios-haptic\n");
++		cs40_reset_restore();
++		thread_terminate(current_thread());
++	}
++	hakios_say("cs40l26: LIVE Darwin haptics active (/dev/hakios-haptic, tap=%s%u, buzz=130Hz/0x48)\n",
++	    cs40_tap_buzz ? "buzz20ms/" : "rom#", cs40_tap_effect);
++	HakiosHapticsReady();
++
++	while (!cs40_broken && !cs40_leaving) {
++		uint64_t now = cs40_now_us();
++		bool active = cs40_heard_us != 0 && now >= cs40_heard_us && (now - cs40_heard_us) < CS40_ACTIVE_US;
++		uint32_t peak = cs40_heard_peak;
++		uint64_t passed = now > last ? now - last : 0ull;
++
++		last = now;
++		heat = state == LOOP ? heat + passed : (heat > passed / 2ull ? heat - passed / 2ull : 0ull);
++		switch (state) {
++		case IDLE:
++		case TAP:
++			if (active && cs40_onset_us != tap_onset && now >= cs40_onset_us &&
++			    (now - cs40_onset_us) >= CS40_SETTLE_US) {
++				tap_onset = cs40_onset_us;
++				if (!cs40_play_tap()) {
++					cs40_give_up("tap mailbox failed");
++					break;
++				}
++				state = TAP;
++				since = now;
++				cs40_taps++;
++				if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
++					hakios_say("cs40l26: tap %u (peak %u)\n", cs40_taps, peak);
++				}
++				break;
++			}
++			if (state == IDLE) {
++				break;
++			}
++			if (active && cs40_quiet_us < tap_onset && now - since > CS40_TAP_US) {
++				cs40_guard_start();
++				if (cs40_mbox_send(CS40_MBOX_PAUSE, "pre-buzz-pause", true) && cs40_play_buzz()) {
++					state = LOOP;
++					renewed = now;
++					cs40_loops++;
++					if (cs40_taps + cs40_loops <= CS40_TOLD_EVENTS) {
++						hakios_say("cs40l26: vibration %u (peak %u, max %u ms)\n",
++						    cs40_loops, peak, CS40_HAPTIC_MAX_MS);
++					}
++				} else {
++					cs40_give_up("vibration mailbox failed");
++				}
++			} else if (!active && now - since > CS40_TAP_US) {
++				state = IDLE;
++			}
++			break;
++		case LOOP:
++			if (!active || now - since > (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull || heat > CS40_HEAT_MAX_US) {
++				bool cut = active;
++				if (cut) {
++					cs40_capped++;
++					rest_until = now + (heat > CS40_HEAT_MAX_US ? 2ull : 1ull) *
++					    (uint64_t)CS40_HAPTIC_MAX_MS * 1000ull;
++				}
++				if (cs40_motor_stop()) {
++					state = cut ? REST : IDLE;
++				}
++			} else if (now - renewed >= CS40_BUZZ_RENEW_US) {
++				renewed = now;
++				if (!cs40_play_buzz()) {
++					cs40_give_up("vibration renew failed");
++				}
++			}
++			break;
++		case REST:
++			if (now >= rest_until) {
++				state = IDLE;
++			}
++			break;
++		}
++		if (!cs40_broken && !cs40_leaving && state != IDLE && state != REST && now - last_look > 50000ull) {
++			last_look = now;
++			if (!cs40_healthy("while playing")) {
++				break;
++			}
++		}
++		hakios_wait_ms(4, cs40_leaving);
++	}
++
++	if (!cs40_leaving) {
++		HakiosHapticsGone();
++		hakios_say("cs40l26: stopped (%u taps, %u vibrations, %u capped)\n",
++		    cs40_taps, cs40_loops, cs40_capped);
++	}
++	thread_terminate(current_thread());
++}
++
+ static void
+ cs35_probe_chip(const char *tag, uint8_t addr7)
+ {
+@@ -332,10 +686,12 @@ cs35_step3_haptics(uint32_t mode)
+ 		return;
+ 	}
+ 
+-	/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
+-	cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
++	if (mode < 5u) {
++		/* 3a: Pure read-only SPMI v7 probe of PMIH010x hv-haptics (slave 7, 0xf000..0xf200). */
++		cs35_spmi_probe_periph(&arb, "pmih-hap-cfg", SPMI_ID_PMIH_HAP_CFG);
++		cs35_spmi_probe_periph(&arb, "pmih-hap-ptn", SPMI_ID_PMIH_HAP_PTN);
++		cs35_spmi_probe_periph(&arb, "pmih-hap-v2", SPMI_ID_PMIH_HAP_V2);
++	}
+ 
+ 	/* 3b: Inspect PM8550 GPIO1 (0x188, reset-gpios for CS40L26A @0x43). */
+ 	ch = cs35_spmi_find(&arb, SPMI_ID_PM8550_GPIO1);
+@@ -357,20 +713,25 @@ cs35_step3_haptics(uint32_t mode)
+ 		printf("cs35l43: step 3: PM8550 GPIO1 ch=%d owner=%u read err (%s)\n", ch, owner, err);
+ 		return;
+ 	}
+-	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x 40..47=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+-	    ch, owner, ts[0], ts[1], st, cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]);
++	printf("cs35l43: step 3 PM8550 GPIO1 (0x188) ch=%d owner=%u type=%#x/%#x st=%#x\n",
++	    ch, owner, ts[0], ts[1], st);
+ 
+ 	if (owner != arb.system || ts[0] != 0x10u || ts[1] < 0x10u || ts[1] > 0x13u) {
+ 		printf("cs35l43: step 3: PM8550 GPIO1 not owned by APSS (owner=%u) or unknown type: refusing write\n", owner);
+ 		return;
+ 	}
+ 
+-	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43), probe DEVID, then restore. */
++	/* 3c: Release PM8550 GPIO1 high (deassert active-low reset of CS40L26A @0x43). */
+ 	vm_offset_t wch = hakios_spmi_map_write(&arb, (uint32_t)ch);
+ 	if (wch == 0) {
+ 		printf("cs35l43: step 3: cannot map SPMI write channel %d\n", ch);
+ 		return;
+ 	}
++	cs40_spmi_wch = wch;
++	cs40_saved_mode = cfg[0];
++	cs40_saved_out = cfg[4];
++	cs40_saved_en = cfg[6];
++
+ 	hakios_spmi_lock();
+ 	err = hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, 0x80u); /* output HIGH */
+ 	if (err == NULL) {
+@@ -382,55 +743,103 @@ cs35_step3_haptics(uint32_t mode)
+ 	hakios_spmi_unlock();
+ 	if (err != NULL) {
+ 		printf("cs35l43: step 3: PM8550 GPIO1 write err (%s)\n", err);
+-	} else {
+-		delay(10000); /* 10 ms for CS40L26A boot-from-reset */
+-		uint8_t st_after = 0;
+-		hakios_spmi_lock();
+-		(void)hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)ch), PMIC_GPIO_REG_STATUS, &st_after, 1u);
+-		hakios_spmi_unlock();
+-		printf("cs35l43: step 3 after PM8550 GPIO1 high (st=%#x):\n", st_after);
+-		cs35_probe_chip("wake-H", CS40_ADDR_HAP);
+-		if (mode >= 4u) {
+-			uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
+-			(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
+-			bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern");
+-			bool ok_cfg = ok0 &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
+-			    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u); /* 50 * 4 ms = 200 ms */
+-			bool ok1 = false, ok_hib = false;
+-			if (ok_cfg) {
+-				(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
+-				ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz");
+-				if (ok1) {
+-					delay(260000); /* wait 260 ms for full 200 ms resonant buzz + braking */
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
+-					(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
+-					/* Clean soft ramp-down into hibernation before asserting RESET_N low (no pop). */
+-					(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause");
+-					delay(20000);
+-				}
++		return;
++	}
++	cs40_released = true;
++	delay(15000); /* 15 ms for CS40L26A ROM boot-from-reset */
++
++	uint32_t devid = 0, revid = 0;
++	if (!cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_DEVID, &devid) ||
++	    !cs35_i2c_read32(CS40_ADDR_HAP, CIRRUS_REG_REVID, &revid)) {
++		printf("cs35l43: CS40L26A @0x43 did not answer after reset release\n");
++		cs40_reset_restore();
++		return;
++	}
++	printf("cs35l43: wake-H @0x43: DEVID=%#x REVID=%#x\n", devid, revid);
++
++	if (mode == 4u) {
++		uint32_t halo = 0, eint1 = 0, mb2 = 0, mb3 = 0;
++		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
++		bool ok0 = cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true);
++		bool ok_cfg = ok0 &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) &&
++		    cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u);
++		bool ok1 = false, ok_hib = false;
++		if (ok_cfg) {
++			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
++			ok1 = cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "rom-buzz-130hz", true);
++			if (ok1) {
++				delay(260000);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, &eint1);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX2, &mb2);
++				(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_DSP_MBOX3, &mb3);
++				(void)cs40_mbox_send(CS40_MBOX_PAUSE, "pause", true);
++				delay(20000);
+ 			}
+-			if (ok0) {
+-				ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern");
+-				if (ok_hib) {
+-					delay(80000);
+-				}
++		}
++		if (ok0) {
++			ok_hib = cs40_mbox_send(CS40_MBOX_HIBERN, "allow-hibern", true);
++			if (ok_hib) {
++				delay(80000);
+ 			}
+-			printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
+-			    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
+-			    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
+ 		}
++		printf("cs35l43: step 4 CS40L26A 130Hz/200ms BUZZ %s! (halo=%u cfg=%u play=%u hib=%u eint1=%#x mb2=%#x mb3=%#x)\n",
++		    (ok0 && ok_cfg && ok1 && ok_hib) ? "PASSED" : "FAILED",
++		    halo, ok_cfg, ok1, ok_hib, eint1, mb2, mb3);
++		cs40_reset_restore();
++		return;
+ 	}
+ 
+-	/* Cleanly restore PM8550 GPIO1 registers to inherited ABL state. */
+-	hakios_spmi_lock();
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_OUT_SRC, cfg[4]);
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_MODE, cfg[0]);
+-	(void)hakios_spmi_write(wch, PMIC_GPIO_REG_ENABLE, cfg[6]);
+-	hakios_spmi_unlock();
++	if (mode >= 5u) {
++		uint32_t id24 = devid & 0xffffffu;
++		uint32_t halo = 0, ipk = 0, tap_arg = 0, buzz_arg = 0;
++		thread_t thread;
++
++		if (id24 != 0x40a260u && id24 != 0x40a26u && id24 != 0x40a270u) {
++			hakios_say("cs40l26: unknown DEVID %#x: leaving in reset\n", devid);
++			cs40_reset_restore();
++			return;
++		}
++		if (PE_parse_boot_argn("haptic_tap_effect", &tap_arg, sizeof(tap_arg)) && tap_arg < CS40_ROM_EFFECTS) {
++			cs40_tap_effect = tap_arg;
++		}
++		if (PE_parse_boot_argn("haptic_tap_buzz", &buzz_arg, sizeof(buzz_arg))) {
++			cs40_tap_buzz = (buzz_arg != 0u);
++		}
++		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_IRQ1_EINT1, 0xffffffffu);
++		if (!cs40_mbox_send(CS40_MBOX_NO_HIBERN, "prevent-hibern", true)) {
++			cs40_reset_restore();
++			return;
++		}
++		(void)cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_HALO_STATE, &halo);
++		/* Cap boost peak current <= 2.6 A (never raise above chip default). */
++		if (cs35_i2c_read32(CS40_ADDR_HAP, CS40_REG_BST_IPK, &ipk) && (ipk & 0xffu) > CS40_BST_IPK_CAP) {
++			(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BST_IPK, (ipk & ~0xffu) | CS40_BST_IPK_CAP);
++		}
++		if (!cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_F0_OTP, CS40_HAOTIAN_F0_Q9) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_FREQ, 130u) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_LEVEL, 0x48u) ||
++		    !cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 50u)) {
++			hakios_say("cs40l26: ROM F0/buzz config write failed: leaving in reset\n");
++			cs40_reset_restore();
++			return;
++		}
++		cs40_guard_call = thread_call_allocate(cs40_guard_fired, NULL);
++		hakios_say("cs40l26: armed (halo=%u ipk=%#x); starting /dev/hakios-haptic server\n", halo, ipk);
++		if (kernel_thread_start(cs40_serve_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_set_thread_name(thread, "cs40l26-haptic");
++			thread_deallocate(thread);
++			return; /* keep PM8550 GPIO1 released until cs40_give_up() or quiesce */
++		}
++		hakios_say("cs40l26: failed to start server thread: leaving in reset\n");
++		cs40_reset_restore();
++		return;
++	}
++
++	/* mode == 3: clean restore after probe */
++	cs40_reset_restore();
+ 	printf("cs35l43: step 3 restored PM8550 GPIO1 cleanly\n");
+ }
+ 
+@@ -457,40 +866,55 @@ hakios_cs35l43_init(void)
+ 		return;
+ 	}
+ 
+-	uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
+-	uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
+-	uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
+-	uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
+-	printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
+-	    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
+-	    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
+-	    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
+-
+-	cs35_probe_chip("cold-B", CS35_ADDR_BOT);
+-	cs35_probe_chip("cold-T", CS35_ADDR_TOP);
+-	cs35_probe_chip("cold-H", CS40_ADDR_HAP);
++	if (mode < 5u) {
++		uint32_t c_sda = rd(GPIO_CFG(CS35_PIN_SDA)), i_sda = rd(GPIO_IO(CS35_PIN_SDA));
++		uint32_t c_scl = rd(GPIO_CFG(CS35_PIN_SCL)), i_scl = rd(GPIO_IO(CS35_PIN_SCL));
++		uint32_t c_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT)), i_rb = rd(GPIO_IO(CS35_PIN_RST_BOT));
++		uint32_t c_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP)), i_rt = rd(GPIO_IO(CS35_PIN_RST_TOP));
++		printf("cs35l43: step 1 pins: sda64=%#x/%u scl65=%#x/%u rst107=%#x/%u rst108=%#x/%u irq84=%u irq66=%u irq197=%u\n",
++		    c_sda, i_sda & 1u, c_scl, i_scl & 1u, c_rb, i_rb & 1u, c_rt, i_rt & 1u,
++		    rd(GPIO_IO(CS35_PIN_IRQ_BOT)) & 1u, rd(GPIO_IO(CS35_PIN_IRQ_TOP)) & 1u,
++		    rd(GPIO_IO(CS35_PIN_IRQ_HAP)) & 1u);
++
++		cs35_probe_chip("cold-B", CS35_ADDR_BOT);
++		cs35_probe_chip("cold-T", CS35_ADDR_TOP);
++		cs35_probe_chip("cold-H", CS40_ADDR_HAP);
++
++		if (mode < 2u) {
++			return;
++		}
+ 
+-	if (mode < 2u) {
+-		return;
++		/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
++		gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
++		gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
++		delay(5000);
++		printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
++		    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
++		cs35_probe_chip("wake-B", CS35_ADDR_BOT);
++		cs35_probe_chip("wake-T", CS35_ADDR_TOP);
++
++		/* Restore inherited reset pin configuration cleanly. */
++		wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
++		wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
++		wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
++		wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
++		printf("cs35l43: step 2 restored rst107/108 cleanly\n");
+ 	}
+ 
+-	/* Step 2: drive Bottom (gpio107) and Top (gpio108) reset high for 5 ms, read IDs, then restore. */
+-	gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
+-	gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
+-	delay(5000);
+-	printf("cs35l43: step 2 after rst107/108 high (io=%u/%u):\n",
+-	    gpio_get(CS35_PIN_RST_BOT) ? 1u : 0u, gpio_get(CS35_PIN_RST_TOP) ? 1u : 0u);
+-	cs35_probe_chip("wake-B", CS35_ADDR_BOT);
+-	cs35_probe_chip("wake-T", CS35_ADDR_TOP);
+-
+-	/* Restore inherited reset pin configuration cleanly. */
+-	wr(GPIO_IO(CS35_PIN_RST_BOT), i_rb & 2u);
+-	wr(GPIO_IO(CS35_PIN_RST_TOP), i_rt & 2u);
+-	wr(GPIO_CFG(CS35_PIN_RST_BOT), c_rb);
+-	wr(GPIO_CFG(CS35_PIN_RST_TOP), c_rt);
+-	printf("cs35l43: step 2 restored rst107/108 cleanly\n");
+-
+ 	if (mode >= 3u) {
+ 		cs35_step3_haptics(mode);
+ 	}
+ }
++
++/* Called on loader return / panic with preemption disabled: restore PM8550 GPIO1 reset without sleeping. */
++void
++hakios_cs35l43_quiesce(void)
++{
++	if (!cs40_released) {
++		return;
++	}
++	cs40_leaving = true;
++	cs40_reset_restore();
++	hakios_say("cs40l26: quiesced back to reset (%u taps, %u vibrations, %u capped, %llu frames)\n",
++	    cs40_taps, cs40_loops, cs40_capped, (unsigned long long)cs40_written_frames);
++}
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 55e2585..c9fca50 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -1,36 +1,35 @@
+ /*
+- * SM8750 (Snapdragon 8 Elite, DPU 12.0) hardware double-buffer page flip for Xiaomi 15 Pro (haotian)
+- * and sibling SM8750 boards.
++ * SM8750 (Snapdragon 8 Elite, DPU 12.0) hardware double/triple-buffer page flip and
++ * dual-VIG QSEED3LITE hardware scaling for Xiaomi 15 Pro (haotian) and sibling SM8750 boards.
+  *
+  * Why this exists:
+- *   Writing every frame directly into the single boot framebuffer (0xFC800000) while the DPU scans
+- *   it out produces visible horizontal tearing waves during Home Screen swipes and vertical scrolling.
+- *   On SM8750, the Qualcomm hypervisor restricts the display SMMU stream (0x800) to the DT
+- *   continuous-splash reservation (splash_region: 0xFC800000, size 0x2B00000 = 43 MiB). On haotian
+- *   (1440x3200x4 = 17.58 MiB, 1 MiB aligned = 18 MiB), two full panel buffers fit inside
+- *   splash_region (0xFC800000 and 0xFDA00000, total 36 MiB <= 43 MiB, 7 MiB spare).
+- *
+- * Design:
+- *   1. Before touching any MDSS register, enable GCC_DISP_AHB_CBCR (0x127004), verify DISPCC
+- *      MDSS_GDSCR (0x0AF09000 / CFG_GDSCR +4) is powered on, and enable the DISPCC MDSS AHB/MDP/VSYNC
+- *      branches (reading MDSS with clocks off causes an unlogged reset).
+- *   2. Discover whichever SSPP pipes (vig0..3, dma0..5) currently fetch the boot framebuffer and which
+- *      CTL drives the active DSI interface (INTF1/INTF2). Keep ABL's exact geometry, dual-pipe split,
+- *      format, stride, and offset intact; only swap SSPP_SRC0_ADDR (+ each pipe's original delta from
+- *      fb) and kick CTL_FLUSH (+ CTL_START if command mode requires it).
+- *   3. Buffer 0 uses the boot framebuffer (already mapped write-combining by XNU); buffer 1 is mapped
+- *      with ml_io_map_wcomb() after verifying !pmap_valid_address() across every 1 MiB chunk.
+- *   4. Test one CTL_FLUSH during init; if hardware does not latch and clear it within 50 ms, fall back
+- *      cleanly to single-buffer CPU drawing.
++ *   1. Writing every frame directly into the single boot framebuffer (0xFC800000) while the DPU
++ *      scans it out produces visible horizontal tearing waves during Home Screen swipes and
++ *      vertical scrolling. On SM8750, the Qualcomm hypervisor restricts the display SMMU stream
++ *      (0x800) to the DT continuous-splash reservation (splash_region: 0xFC800000, 43 MiB).
++ *   2. On haotian (1440x3200 panel, 1206x2622 iOS display), CPU bilinear scaling across 4.6M
++ *      pixels writes 18 MiB/frame over write-combining splash RAM (~6-10 ms/frame on 4 cores)
++ *      and only 2 unscaled buffers fit inside 43 MiB (2 x 18 = 36 MiB), forcing a VSYNC stall
++ *      before CPU drawing can even begin.
++ *   3. With SM8750 DPU 12.0 dual-VIG QSEED3LITE hardware scaling (dpu_scale=1, default on when
++ *      dpu_flip=1), the presenter copies the raw 1206x2622 BGRA surface (~12.16 MiB) in parallel
++ *      (<1 ms across 4 Oryon cores) into a 3-slot splash ring (3 x 13 MiB = 39 MiB <= 43 MiB:
++ *      0xFC800000, 0xFD500000, 0xFE200000), eliminating BOTH CPU scaling and VSYNC stalls before
++ *      drawing. Multi-layer frames, partial rects, unsupported formats, and quiesce cleanly
++ *      transition back to the saved 1440x3200 1:1 boot pipe state with zero buffer overlap.
+  *
+  * Boot-args:
+  *   dpu_flip=0   off (default; zero registers touched)
+- *   dpu_flip=1   enable SM8750 DPU 12.0 hardware double-buffer page flip (with look() dump)
++ *   dpu_flip=1   enable SM8750 DPU 12.0 hardware flip (+ QSEED3LITE scaling unless dpu_scale=0)
+  *   dpu_flip=2   read-only DPU register dump (look()) only, no pipe writes or flips
+  *   dpu_flip=3   clocks/GDSC check only, do not map MDSS
+- *   dpu_async=1  return immediately after kicking CTL_FLUSH (default 1); wait before reusing buffer
++ *   dpu_scale=1  enable dual-VIG QSEED3LITE hardware scaling + 3-buffer splash ring (default 1)
++ *   dpu_scale=0  disable hardware scaling; use 2-buffer 1440x3200 CPU-scaled flip
++ *   dpu_seam=1   2-column center-seam bilinear overlap with vig1 preload+2 (default 1; 0=exact split)
++ *   dpu_async=1  return immediately after kicking CTL_FLUSH (default 1)
+  *   dpu_async=0  wait synchronously for CTL_FLUSH to clear on every flip
+  */
++#ifndef DPU_SM8750_HOST_TEST
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+@@ -45,6 +44,7 @@
+ #define dpu_say(...) hakios_say("dpu_sm8750: " __VA_ARGS__)
+ 
+ extern boolean_t pmap_valid_address(uint64_t pa);
++#endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+ #define MDSS_PHYS               0x0ae00000UL
+@@ -71,6 +71,46 @@ extern boolean_t pmap_valid_address(uint64_t pa);
+ #define SSPP_UNPACK             0x34u
+ #define SSPP_OP_MODE            0x38u
+ #define SSPP_FETCH_CONFIG       0x48u
++#define SSPP_SW_PIX_EXT_C0_LR   0x100u
++#define SSPP_SW_PIX_EXT_C0_TB   0x104u
++#define SSPP_SW_PIX_EXT_C0_REQ  0x108u
++#define SSPP_SW_PIX_EXT_C1C2_LR 0x110u
++#define SSPP_SW_PIX_EXT_C1C2_TB 0x114u
++#define SSPP_SW_PIX_EXT_C1C2_REQ 0x118u
++#define SSPP_SW_PIX_EXT_C3_LR   0x120u
++#define SSPP_SW_PIX_EXT_C3_TB   0x124u
++#define SSPP_SW_PIX_EXT_C3_REQ  0x128u
++
++/* SM8750 DPU 12.0 VIG SSPP QSEED3LITE scaler block (+0xa00, verified on SM8750) */
++#define QSEED_OFFSET            0xa00u
++#define QSEED_OP_MODE           0x04u
++#define QSEED_PHASE_STEP_Y_H    0x10u
++#define QSEED_PHASE_STEP_Y_V    0x14u
++#define QSEED_PHASE_STEP_UV_H   0x18u
++#define QSEED_PHASE_STEP_UV_V   0x1cu
++#define QSEED_PRELOAD           0x20u
++#define QSEED_SRC_SIZE_Y_RGB_A  0x40u
++#define QSEED_SRC_SIZE_UV       0x44u
++#define QSEED_DST_SIZE          0x48u
++#define QSEED_PHASE_INIT_Y_H    0x90u
++#define QSEED_PHASE_INIT_Y_V    0x94u
++#define QSEED_PHASE_INIT_UV_H   0x98u
++#define QSEED_PHASE_INIT_UV_V   0x9cu
++
++#define QSEED_PHASE_SHIFT       21u
++#define QSEED_PHASE_UNIT        (1u << QSEED_PHASE_SHIFT)
++#define QSEED_PHASE_INIT_MASK   0x1fffffu
++#define QSEED_PHASE_STEP_MASK   0xffffffu
++#define QSEED_OP_ENABLE         (1u << 0)
++#define QSEED_OP_ALPHA_EN       (1u << 10)
++#define QSEED_OP_8BIT           (1u << 14)
++#define QSEED_OP_FILTER_BIL     (3u << 16)
++#define QSEED_OP_ALPHA_BIL      (1u << 29)
++#define QSEED_OP_BLEND_CFG      (1u << 31)
++#define SRC_FORMAT_DX_BIT       (1u << 14)
++#define DPU_FOURCC_BGRA         0x42475241u
++#define DPU_FOURCC_L10R         0x6c313072u
++#define DPU_SEAM_OVERLAP        2u
+ 
+ /* SM8750 GCC / DISPCC register clocks (gcc-sm8750.c, dispcc-sm8750.c, verified H-65/H-110) */
+ #define GCC_DISP_AHB_CBCR       0x00127004UL
+@@ -87,8 +127,10 @@ extern boolean_t pmap_valid_address(uint64_t pa);
+ 
+ /* SM8750 DT reserved-memory splash_region (hypervisor display SMMU stream 0x800 window) */
+ #define SPLASH_PHYS             0xfc800000UL
+-#define SPLASH_SIZE             0x2b00000UL
++#define SPLASH_SIZE             0x2b00000UL     /* 43 MiB (0xFC800000..0xFF300000) */
+ #define DPU_BUFFERS             2u
++#define DPU_SCALE_SLOTS         3u
++#define DPU_SCALE_SLOT_BYTES    0xd00000u       /* 13 MiB per slot: 3 x 13 = 39 MiB <= 43 MiB */
+ #define DPU_PIPES               10u
+ 
+ static const struct {
+@@ -108,11 +150,32 @@ static const struct {
+ 	{ "dma5", 0x2e000u, 1u << 14 },
+ };
+ 
++struct dpu_pipe_saved {
++	uint32_t src_size, src_xy, out_size, out_xy, ystride0;
++	uint32_t src_format, unpack_pattern, op_mode;
++	uint32_t pe_lr[3], pe_tb[3], pe_req[3];
++	uint32_t q_op_mode, q_step_yh, q_step_yv, q_step_uvh, q_step_uvv;
++	uint32_t q_preload, q_src_y, q_src_uv, q_dst;
++	uint32_t q_init_yh, q_init_yv, q_init_uvh, q_init_uvv;
++};
++
++struct dpu_scale_plan {
++	uint32_t src_x[2], src_w[2], dst_x[2], dst_w[2];
++	uint32_t src_h, dst_h, stride;
++	uint32_t src_format, unpack_pattern;
++	uint32_t phase_step_h, phase_step_v;
++	uint32_t init_phase_x[2], init_phase_y;
++	uint32_t preload[2], qseed_op_mode;
++	bool     scale_enable;
++};
++
+ static struct {
+ 	bool ready;
+ 	bool need_start;
+ 	bool pending;
+ 	uint32_t async;                 /* boot-arg dpu_async (default 1) */
++	uint32_t scale_en;              /* boot-arg dpu_scale (default 1) */
++	uint32_t seam_en;               /* boot-arg dpu_seam (default 1) */
+ 	vm_offset_t mdss;
+ 	uint32_t ctl;
+ 	uint32_t pipes;
+@@ -125,8 +188,22 @@ static struct {
+ 	uint32_t buffer_pa[DPU_BUFFERS];
+ 	uint32_t buffer_bytes;
+ 	uint8_t *buffer[DPU_BUFFERS];
+-	unsigned shown;                 /* 0 or 1: buffer currently scanned out by DPU */
++	/* Hardware QSEED3LITE scaling + 3-slot ring inside splash_region */
++	bool scale_capable;
++	bool scale_active;
++	bool scale_inflight;
++	uint32_t dst_w[2], dst_h;
++	uint32_t scale_pa[DPU_SCALE_SLOTS];
++	uint8_t *scale_va[DPU_SCALE_SLOTS];
++	uint32_t scale_w, scale_h, scale_stride, scale_fmt;
++	struct dpu_scale_plan next_plan;
++	uint32_t next_w, next_h, next_stride, next_fmt;
++	struct dpu_pipe_saved boot_vig[2];
++	unsigned shown;                 /* slot currently scanned out by DPU */
++	unsigned pending_idx;           /* slot flushed and awaiting CTL_FLUSH clear */
++	unsigned draw_slot;             /* slot currently being populated by caller */
+ 	uint64_t shows;
++	uint64_t scale_shows;
+ 	uint64_t waits_long;
+ } g_dpu;
+ 
+@@ -134,9 +211,13 @@ int hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w,
+ uint8_t *hakios_dpu_sm8750_backbuffer(void);
+ void hakios_dpu_sm8750_copy_front_to_back(void);
+ bool hakios_dpu_sm8750_flip(void);
+-void hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *slow);
++uint8_t *hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
++bool hakios_dpu_sm8750_scale_commit(void);
++void hakios_dpu_sm8750_scale_abort(void);
++void hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow);
+ void hakios_dpu_sm8750_quiesce(void);
+ 
++#ifndef DPU_SM8750_HOST_TEST
+ static inline uint32_t
+ dpu_rd(vm_offset_t a)
+ {
+@@ -156,6 +237,232 @@ dpu_reg(uint32_t off)
+ 	return dpu_rd(g_dpu.mdss + off);
+ }
+ 
++static inline void
++dpu_reg_wr(uint32_t off, uint32_t v)
++{
++	dpu_wr(g_dpu.mdss + off, v);
++}
++#endif
++
++static inline uint32_t
++dpu_l10r_to_bgra(uint32_t p)
++{
++	uint32_t b = ((p & 0x3ffu) * 255u + 511u) / 1023u;
++	uint32_t g = (((p >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
++	uint32_t r = (((p >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
++	uint32_t a = ((p >> 30) & 0x3u) * 85u;
++
++	return b | (g << 8) | (r << 16) | (a << 24);
++}
++
++static void
++dpu_pipe_save(unsigned p, struct dpu_pipe_saved *s)
++{
++	uint32_t b = MDP + sspp_pipes[p].base;
++	uint32_t q = b + QSEED_OFFSET;
++
++	s->src_size = dpu_reg(b + SSPP_SRC_SIZE);
++	s->src_xy = dpu_reg(b + SSPP_SRC_XY);
++	s->out_size = dpu_reg(b + SSPP_OUT_SIZE);
++	s->out_xy = dpu_reg(b + SSPP_OUT_XY);
++	s->ystride0 = dpu_reg(b + SSPP_YSTRIDE0);
++	s->src_format = dpu_reg(b + SSPP_SRC_FORMAT);
++	s->unpack_pattern = dpu_reg(b + SSPP_UNPACK);
++	s->op_mode = dpu_reg(b + SSPP_OP_MODE);
++	s->pe_lr[0] = dpu_reg(b + SSPP_SW_PIX_EXT_C0_LR);
++	s->pe_tb[0] = dpu_reg(b + SSPP_SW_PIX_EXT_C0_TB);
++	s->pe_req[0] = dpu_reg(b + SSPP_SW_PIX_EXT_C0_REQ);
++	s->pe_lr[1] = dpu_reg(b + SSPP_SW_PIX_EXT_C1C2_LR);
++	s->pe_tb[1] = dpu_reg(b + SSPP_SW_PIX_EXT_C1C2_TB);
++	s->pe_req[1] = dpu_reg(b + SSPP_SW_PIX_EXT_C1C2_REQ);
++	s->pe_lr[2] = dpu_reg(b + SSPP_SW_PIX_EXT_C3_LR);
++	s->pe_tb[2] = dpu_reg(b + SSPP_SW_PIX_EXT_C3_TB);
++	s->pe_req[2] = dpu_reg(b + SSPP_SW_PIX_EXT_C3_REQ);
++	s->q_op_mode = dpu_reg(q + QSEED_OP_MODE);
++	s->q_step_yh = dpu_reg(q + QSEED_PHASE_STEP_Y_H);
++	s->q_step_yv = dpu_reg(q + QSEED_PHASE_STEP_Y_V);
++	s->q_step_uvh = dpu_reg(q + QSEED_PHASE_STEP_UV_H);
++	s->q_step_uvv = dpu_reg(q + QSEED_PHASE_STEP_UV_V);
++	s->q_preload = dpu_reg(q + QSEED_PRELOAD);
++	s->q_src_y = dpu_reg(q + QSEED_SRC_SIZE_Y_RGB_A);
++	s->q_src_uv = dpu_reg(q + QSEED_SRC_SIZE_UV);
++	s->q_dst = dpu_reg(q + QSEED_DST_SIZE);
++	s->q_init_yh = dpu_reg(q + QSEED_PHASE_INIT_Y_H);
++	s->q_init_yv = dpu_reg(q + QSEED_PHASE_INIT_Y_V);
++	s->q_init_uvh = dpu_reg(q + QSEED_PHASE_INIT_UV_H);
++	s->q_init_uvv = dpu_reg(q + QSEED_PHASE_INIT_UV_V);
++}
++
++static void
++dpu_pipe_restore(unsigned p, const struct dpu_pipe_saved *s)
++{
++	uint32_t b = MDP + sspp_pipes[p].base;
++	uint32_t q = b + QSEED_OFFSET;
++
++	dpu_reg_wr(b + SSPP_SRC_SIZE, s->src_size);
++	dpu_reg_wr(b + SSPP_SRC_XY, s->src_xy);
++	dpu_reg_wr(b + SSPP_OUT_SIZE, s->out_size);
++	dpu_reg_wr(b + SSPP_OUT_XY, s->out_xy);
++	dpu_reg_wr(b + SSPP_YSTRIDE0, s->ystride0);
++	dpu_reg_wr(b + SSPP_SRC_FORMAT, s->src_format);
++	dpu_reg_wr(b + SSPP_UNPACK, s->unpack_pattern);
++	dpu_reg_wr(b + SSPP_OP_MODE, s->op_mode);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_LR, s->pe_lr[0]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_TB, s->pe_tb[0]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_REQ, s->pe_req[0]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_LR, s->pe_lr[1]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_TB, s->pe_tb[1]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_REQ, s->pe_req[1]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_LR, s->pe_lr[2]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_TB, s->pe_tb[2]);
++	dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_REQ, s->pe_req[2]);
++	dpu_reg_wr(q + QSEED_PHASE_INIT_Y_H, s->q_init_yh);
++	dpu_reg_wr(q + QSEED_PHASE_INIT_Y_V, s->q_init_yv);
++	dpu_reg_wr(q + QSEED_PHASE_INIT_UV_H, s->q_init_uvh);
++	dpu_reg_wr(q + QSEED_PHASE_INIT_UV_V, s->q_init_uvv);
++	dpu_reg_wr(q + QSEED_PHASE_STEP_Y_H, s->q_step_yh);
++	dpu_reg_wr(q + QSEED_PHASE_STEP_Y_V, s->q_step_yv);
++	dpu_reg_wr(q + QSEED_PHASE_STEP_UV_H, s->q_step_uvh);
++	dpu_reg_wr(q + QSEED_PHASE_STEP_UV_V, s->q_step_uvv);
++	dpu_reg_wr(q + QSEED_PRELOAD, s->q_preload);
++	dpu_reg_wr(q + QSEED_SRC_SIZE_Y_RGB_A, s->q_src_y);
++	dpu_reg_wr(q + QSEED_SRC_SIZE_UV, s->q_src_uv);
++	dpu_reg_wr(q + QSEED_DST_SIZE, s->q_dst);
++	dpu_reg_wr(q + QSEED_OP_MODE, s->q_op_mode);
++}
++
++static bool
++dpu_sm8750_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1, uint32_t dst_h,
++    uint32_t stride, uint32_t fmt, uint32_t boot_format, uint32_t boot_unpack, bool seam_overlap,
++    struct dpu_scale_plan *out)
++{
++	bool is_l10r = fmt == DPU_FOURCC_L10R;
++	uint32_t dst_w = dst_w0 + dst_w1;
++
++	if ((fmt != DPU_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
++		return false;
++	}
++	if (src_w < 16u || src_h < 16u || stride < src_w * 4u || (stride & 3u) != 0) {
++		return false;
++	}
++	/* QSEED3LITE supports up to 4x upscale or 4x downscale along each axis. */
++	if (src_w * 4u < dst_w || dst_w * 4u < src_w || src_h * 4u < dst_h || dst_h * 4u < src_h) {
++		return false;
++	}
++
++	uint32_t step_h = (uint32_t)(((uint64_t)src_w << QSEED_PHASE_SHIFT) / dst_w);
++	uint32_t step_v = (uint32_t)(((uint64_t)src_h << QSEED_PHASE_SHIFT) / dst_h);
++	uint32_t split_x;
++	uint32_t init_x0 = 0u, init_x1 = 0u, init_y = 0u;
++	uint32_t pre_x0 = 4u, pre_x1 = 4u;
++	uint32_t pre_y = 2u; /* SM8750 DPU 12.0 QSEED4 vertical preload */
++	uint32_t ov = 0u;
++
++	if (src_w > dst_w) {
++		/* Horizontal downscaling: positive half-step initial phase with exact seam continuity. */
++		int64_t ix0 = (int64_t)(step_h - QSEED_PHASE_UNIT) / 2;
++		int64_t seam_pos = ix0 + (int64_t)dst_w0 * (int64_t)step_h;
++		split_x = (uint32_t)(seam_pos >> QSEED_PHASE_SHIFT);
++		init_x0 = (uint32_t)ix0 & QSEED_PHASE_INIT_MASK;
++		init_x1 = (uint32_t)(seam_pos - ((int64_t)split_x << QSEED_PHASE_SHIFT)) & QSEED_PHASE_INIT_MASK;
++	} else {
++		/* Horizontal upscaling / 1:1 (e.g. haotian 1206 -> 1440 = 603 + 603 -> 720 + 720):
++		 * start phase 0 (proven on HakiOS pipeScaled + ios-hyper dual-VIG), with optional
++		 * 2-column seam overlap (vig0 fetches +2 cols right, vig1 starts -2 cols left with
++		 * preload_x = 4 + 2) so bilinear filtering across the center seam has real neighbours. */
++		uint64_t seam_pos = (uint64_t)dst_w0 * (uint64_t)step_h;
++		split_x = (uint32_t)((seam_pos + (QSEED_PHASE_UNIT >> 1)) >> QSEED_PHASE_SHIFT);
++		if (split_x * dst_w == src_w * dst_w0) {
++			init_x1 = 0u;
++		} else {
++			split_x = (uint32_t)(seam_pos >> QSEED_PHASE_SHIFT);
++			init_x1 = (uint32_t)(seam_pos - ((uint64_t)split_x << QSEED_PHASE_SHIFT)) & QSEED_PHASE_INIT_MASK;
++		}
++		if (seam_overlap && src_w < dst_w && split_x >= DPU_SEAM_OVERLAP &&
++		    split_x + DPU_SEAM_OVERLAP <= src_w) {
++			ov = DPU_SEAM_OVERLAP;
++			pre_x1 = 4u + ov;
++		}
++	}
++	if (src_h > dst_h) {
++		init_y = (uint32_t)((step_v - QSEED_PHASE_UNIT) / 2u) & QSEED_PHASE_INIT_MASK;
++	}
++	if (split_x == 0 || split_x >= src_w) {
++		return false;
++	}
++
++	out->src_x[0] = 0u;
++	out->src_w[0] = split_x + ov;
++	out->src_x[1] = split_x - ov;
++	out->src_w[1] = (src_w - split_x) + ov;
++	out->dst_x[0] = 0u;
++	out->dst_w[0] = dst_w0;
++	out->dst_x[1] = dst_w0;
++	out->dst_w[1] = dst_w1;
++	out->src_h = src_h;
++	out->dst_h = dst_h;
++	out->stride = stride;
++	out->src_format = (boot_format & ~SRC_FORMAT_DX_BIT) | (is_l10r ? SRC_FORMAT_DX_BIT : 0u);
++	out->unpack_pattern = boot_unpack;
++	out->phase_step_h = step_h & QSEED_PHASE_STEP_MASK;
++	out->phase_step_v = step_v & QSEED_PHASE_STEP_MASK;
++	out->init_phase_x[0] = init_x0;
++	out->init_phase_x[1] = init_x1;
++	out->init_phase_y = init_y;
++	out->preload[0] = (pre_x0 & 0xffu) | (pre_y << 8) | ((pre_x0 & 0xffu) << 16) | (pre_y << 24);
++	out->preload[1] = (pre_x1 & 0xffu) | (pre_y << 8) | ((pre_x1 & 0xffu) << 16) | (pre_y << 24);
++	out->scale_enable = (src_w != dst_w || src_h != dst_h);
++	out->qseed_op_mode = QSEED_OP_ALPHA_EN | QSEED_OP_ALPHA_BIL | (is_l10r ? 0u : QSEED_OP_8BIT);
++	if (out->scale_enable) {
++		out->qseed_op_mode |= QSEED_OP_ENABLE | QSEED_OP_FILTER_BIL | QSEED_OP_BLEND_CFG;
++	}
++	return true;
++}
++
++static void
++dpu_apply_scale_plan(const struct dpu_scale_plan *plan)
++{
++	for (unsigned p = 0; p < 2u; p++) {
++		uint32_t b = MDP + sspp_pipes[p].base;
++		uint32_t q = b + QSEED_OFFSET;
++		uint32_t src_sz = (plan->src_h << 16) | plan->src_w[p];
++		uint32_t dst_sz = (plan->dst_h << 16) | plan->dst_w[p];
++
++		dpu_reg_wr(b + SSPP_SRC_SIZE, src_sz);
++		dpu_reg_wr(b + SSPP_SRC_XY, plan->src_x[p]);
++		dpu_reg_wr(b + SSPP_OUT_SIZE, dst_sz);
++		dpu_reg_wr(b + SSPP_OUT_XY, plan->dst_x[p]);
++		dpu_reg_wr(b + SSPP_YSTRIDE0, plan->stride);
++		dpu_reg_wr(b + SSPP_SRC_FORMAT, plan->src_format);
++		dpu_reg_wr(b + SSPP_UNPACK, plan->unpack_pattern);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_LR, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_TB, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C0_REQ, src_sz);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_LR, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_TB, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C1C2_REQ, src_sz);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_LR, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_TB, 0u);
++		dpu_reg_wr(b + SSPP_SW_PIX_EXT_C3_REQ, src_sz);
++		if (plan->scale_enable) {
++			dpu_reg_wr(q + QSEED_PHASE_INIT_Y_H, plan->init_phase_x[p]);
++			dpu_reg_wr(q + QSEED_PHASE_INIT_Y_V, plan->init_phase_y);
++			dpu_reg_wr(q + QSEED_PHASE_INIT_UV_H, plan->init_phase_x[p]);
++			dpu_reg_wr(q + QSEED_PHASE_INIT_UV_V, plan->init_phase_y);
++			dpu_reg_wr(q + QSEED_PHASE_STEP_Y_H, plan->phase_step_h);
++			dpu_reg_wr(q + QSEED_PHASE_STEP_Y_V, plan->phase_step_v);
++			dpu_reg_wr(q + QSEED_PHASE_STEP_UV_H, plan->phase_step_h);
++			dpu_reg_wr(q + QSEED_PHASE_STEP_UV_V, plan->phase_step_v);
++			dpu_reg_wr(q + QSEED_PRELOAD, plan->preload[p]);
++			dpu_reg_wr(q + QSEED_SRC_SIZE_Y_RGB_A, src_sz);
++			dpu_reg_wr(q + QSEED_SRC_SIZE_UV, src_sz);
++			dpu_reg_wr(q + QSEED_DST_SIZE, dst_sz);
++		}
++		dpu_reg_wr(q + QSEED_OP_MODE, plan->qseed_op_mode);
++	}
++}
++
++#ifndef DPU_SM8750_HOST_TEST
+ static bool
+ dpu_branch_on(vm_offset_t cbcr, const char *name)
+ {
+@@ -262,6 +569,7 @@ dpu_look(uint64_t fb_phys)
+ 		    n, dpu_reg(i + 0x0u), dpu_reg(i + 0x4u), frame, line, dpu_reg(i + 0xacu));
+ 	}
+ }
++#endif /* !DPU_SM8750_HOST_TEST */
+ 
+ static bool
+ dpu_flush_taken(uint32_t limit_us, bool may_sleep)
+@@ -270,11 +578,14 @@ dpu_flush_taken(uint32_t limit_us, bool may_sleep)
+ 		if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
+ 			return true;
+ 		}
++		if (limit_us == 0) {
++			return false;
++		}
+ 		delay(50);
+ 	}
+-	for (uint32_t waited = 200u; waited < limit_us; waited += (may_sleep ? 500u : 50u)) {
++	for (uint32_t waited = 200u; waited < limit_us; waited += (may_sleep ? 200u : 50u)) {
+ 		if (may_sleep) {
+-			delay_for_interval(500, NSEC_PER_USEC);
++			delay_for_interval(200, NSEC_PER_USEC);
+ 		} else {
+ 			delay(50);
+ 		}
+@@ -285,13 +596,38 @@ dpu_flush_taken(uint32_t limit_us, bool may_sleep)
+ 	return (dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0;
+ }
+ 
++static bool
++dpu_retire_pending(bool wait, uint32_t limit_us, bool may_sleep)
++{
++	if (!g_dpu.pending) {
++		return true;
++	}
++	if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++		g_dpu.shown = g_dpu.pending_idx;
++		g_dpu.pending = false;
++		return true;
++	}
++	if (!wait) {
++		return false;
++	}
++	if (dpu_flush_taken(limit_us, may_sleep)) {
++		g_dpu.shown = g_dpu.pending_idx;
++		g_dpu.pending = false;
++		return true;
++	}
++	g_dpu.waits_long++;
++	return false;
++}
++
+ static void
+ dpu_kick(void)
+ {
++#ifndef DPU_SM8750_HOST_TEST
+ 	__builtin_arm_dsb(0xf);
+-	dpu_wr(g_dpu.mdss + CTL(g_dpu.ctl) + CTL_FLUSH, g_dpu.flush);
++#endif
++	dpu_reg_wr(CTL(g_dpu.ctl) + CTL_FLUSH, g_dpu.flush);
+ 	if (g_dpu.need_start) {
+-		dpu_wr(g_dpu.mdss + CTL(g_dpu.ctl) + CTL_START, 1u);
++		dpu_reg_wr(CTL(g_dpu.ctl) + CTL_START, 1u);
+ 	}
+ }
+ 
+@@ -302,20 +638,32 @@ dpu_copy_frame(uint8_t *dst, const uint8_t *src, uint32_t height, uint32_t row_b
+ 	const bool odd = (width & 1u) != 0;
+ 
+ 	for (uint32_t y = 0; y < height; y++) {
+-		const volatile uint64_t *from = (const volatile uint64_t *)(src + (size_t)y * row_bytes);
+-		volatile uint64_t *to = (volatile uint64_t *)(dst + (size_t)y * row_bytes);
++		const volatile uint64_t *from = (const volatile uint64_t *)(const void *)(src + (size_t)y * row_bytes);
++		volatile uint64_t *to = (volatile uint64_t *)(void *)(dst + (size_t)y * row_bytes);
+ 
+ 		for (uint32_t x = 0; x < words64; x++) {
+ 			to[x] = from[x];
+ 		}
+ 		if (odd) {
+-			const volatile uint32_t *from32 = (const volatile uint32_t *)(src + (size_t)y * row_bytes);
+-			volatile uint32_t *to32 = (volatile uint32_t *)(dst + (size_t)y * row_bytes);
++			const volatile uint32_t *from32 = (const volatile uint32_t *)(const void *)(src + (size_t)y * row_bytes);
++			volatile uint32_t *to32 = (volatile uint32_t *)(void *)(dst + (size_t)y * row_bytes);
+ 			to32[width - 1u] = from32[width - 1u];
+ 		}
+ 	}
+ }
+ 
++static void
++dpu_point_pipes(uint32_t base_pa, bool add_pipe_off)
++{
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		if ((g_dpu.pipes & (1u << p)) != 0) {
++			uint32_t b = MDP + sspp_pipes[p].base;
++			dpu_reg_wr(b + SSPP_SRC0_ADDR, base_pa + (add_pipe_off ? g_dpu.pipe_off[p] : 0u));
++		}
++	}
++}
++
++#ifndef DPU_SM8750_HOST_TEST
+ int
+ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes)
+ {
+@@ -333,7 +681,11 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 	}
+ 	bzero(&g_dpu, sizeof(g_dpu));
+ 	g_dpu.async = 1u;
++	g_dpu.scale_en = 1u;
++	g_dpu.seam_en = 1u;
+ 	(void)PE_parse_boot_argn("dpu_async", &g_dpu.async, sizeof(g_dpu.async));
++	(void)PE_parse_boot_argn("dpu_scale", &g_dpu.scale_en, sizeof(g_dpu.scale_en));
++	(void)PE_parse_boot_argn("dpu_seam", &g_dpu.seam_en, sizeof(g_dpu.seam_en));
+ 
+ 	if (!dpu_clocks_on()) {
+ 		dpu_say("display clocks/GDSC unavailable: left alone, single-buffer CPU draw\n");
+@@ -394,21 +746,76 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 		    SPLASH_PHYS, SPLASH_SIZE, buf_bytes, pa1);
+ 		return -1;
+ 	}
+-	for (uint32_t off = 0; off < buf_bytes; off += 0x100000u) {
+-		if (pmap_valid_address((uint64_t)pa1 + off)) {
+-			dpu_say("pa %#x is kernel-managed RAM: refusing splash buffer\n", pa1 + off);
++
++	/* Check if 3x 13 MiB QSEED3LITE scaled slots fit alongside unscaled buf1 inside splash_region. */
++	uint32_t scale_pa1 = (uint32_t)(fb_phys + DPU_SCALE_SLOT_BYTES);
++	uint32_t scale_pa2 = (uint32_t)(fb_phys + 2u * DPU_SCALE_SLOT_BYTES);
++	uint32_t extra_start = scale_pa1 < pa1 ? scale_pa1 : pa1;
++	uint32_t unscaled_end = pa1 + buf_bytes;
++	uint32_t scaled_end = scale_pa2 + DPU_SCALE_SLOT_BYTES;
++	bool can_map_scale = (g_dpu.scale_en != 0) && (g_dpu.pipes == 0x3u) &&
++	    (g_dpu.pipe_off[0] == 0u) && (g_dpu.pipe_off[1] == 0u) &&
++	    ((uint64_t)fb_phys + 3ULL * (uint64_t)DPU_SCALE_SLOT_BYTES <= SPLASH_PHYS + SPLASH_SIZE) &&
++	    (scale_pa2 >= pa1);
++	uint32_t map_start = can_map_scale ? extra_start : pa1;
++	uint32_t map_end = can_map_scale ? (scaled_end > unscaled_end ? scaled_end : unscaled_end) : unscaled_end;
++	uint32_t map_bytes = map_end - map_start;
++
++	for (uint32_t off = 0; off < map_bytes; off += 0x100000u) {
++		if (pmap_valid_address((uint64_t)map_start + off)) {
++			if (can_map_scale) {
++				can_map_scale = false;
++				map_start = pa1;
++				map_end = unscaled_end;
++				map_bytes = map_end - map_start;
++				break;
++			}
++			dpu_say("pa %#x is kernel-managed RAM: refusing splash buffer\n", map_start + off);
+ 			return -1;
+ 		}
+ 	}
++	if (!can_map_scale) {
++		for (uint32_t off = 0; off < map_bytes; off += 0x100000u) {
++			if (pmap_valid_address((uint64_t)map_start + off)) {
++				dpu_say("pa %#x is kernel-managed RAM: refusing splash buffer\n", map_start + off);
++				return -1;
++			}
++		}
++	}
++
++	uint8_t *extra_virt = (uint8_t *)ml_io_map_wcomb(map_start, map_bytes);
++	if (extra_virt == NULL) {
++		dpu_say("ml_io_map_wcomb(%#x, %#x) failed\n", map_start, map_bytes);
++		return -1;
++	}
+ 
+ 	g_dpu.buffer_bytes = buf_bytes;
+ 	g_dpu.buffer_pa[0] = (uint32_t)fb_phys;
+ 	g_dpu.buffer_pa[1] = pa1;
+ 	g_dpu.buffer[0] = fb_virt;
+-	g_dpu.buffer[1] = (uint8_t *)ml_io_map_wcomb(pa1, buf_bytes);
+-	if (g_dpu.buffer[1] == NULL) {
+-		dpu_say("ml_io_map_wcomb(%#x, %#x) failed\n", pa1, buf_bytes);
+-		return -1;
++	g_dpu.buffer[1] = extra_virt + (pa1 - map_start);
++
++	if (can_map_scale) {
++		dpu_pipe_save(0u, &g_dpu.boot_vig[0]);
++		dpu_pipe_save(1u, &g_dpu.boot_vig[1]);
++		uint32_t w0 = g_dpu.boot_vig[0].out_size & 0xffffu;
++		uint32_t h0 = g_dpu.boot_vig[0].out_size >> 16;
++		uint32_t w1 = g_dpu.boot_vig[1].out_size & 0xffffu;
++		uint32_t h1 = g_dpu.boot_vig[1].out_size >> 16;
++		if (w0 != 0 && w1 != 0 && h0 != 0 && h0 == h1 &&
++		    w0 + w1 == panel_w && h0 == panel_h &&
++		    g_dpu.boot_vig[0].out_xy == 0u && g_dpu.boot_vig[1].out_xy == w0) {
++			g_dpu.dst_w[0] = w0;
++			g_dpu.dst_w[1] = w1;
++			g_dpu.dst_h = h0;
++			g_dpu.scale_pa[0] = (uint32_t)fb_phys;
++			g_dpu.scale_pa[1] = scale_pa1;
++			g_dpu.scale_pa[2] = scale_pa2;
++			g_dpu.scale_va[0] = fb_virt;
++			g_dpu.scale_va[1] = extra_virt + (scale_pa1 - map_start);
++			g_dpu.scale_va[2] = extra_virt + (scale_pa2 - map_start);
++			g_dpu.scale_capable = true;
++		}
+ 	}
+ 
+ 	/* Verify CTL latches our flush mask before enabling live flipping. */
+@@ -429,12 +836,123 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 
+ 	g_dpu.shown = 0u;
+ 	g_dpu.pending = false;
++	g_dpu.pending_idx = 0u;
++	g_dpu.draw_slot = 1u;
+ 	g_dpu.ready = true;
+ 	dpu_say("ACTIVE ctl%u pipes=%#x flush=%#x%s async=%u buf0=%#x buf1=%#x (%u KiB each)\n",
+ 	    g_dpu.ctl, g_dpu.pipes, g_dpu.flush, g_dpu.need_start ? " +CTL_START" : "",
+ 	    g_dpu.async ? 1u : 0u, g_dpu.buffer_pa[0], g_dpu.buffer_pa[1], g_dpu.buffer_bytes >> 10);
++	if (g_dpu.scale_capable) {
++		dpu_say("QSEED3LITE triple-buffer ready: %u+%ux%u slots %#x/%#x/%#x (%u MiB each, seam=%u)\n",
++		    g_dpu.dst_w[0], g_dpu.dst_w[1], g_dpu.dst_h,
++		    g_dpu.scale_pa[0], g_dpu.scale_pa[1], g_dpu.scale_pa[2],
++		    DPU_SCALE_SLOT_BYTES >> 20, g_dpu.seam_en ? 1u : 0u);
++	}
+ 	return 0;
+ }
++#endif /* !DPU_SM8750_HOST_TEST */
++
++uint8_t *
++hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc)
++{
++	struct dpu_scale_plan plan;
++	unsigned slot = 0u;
++
++	if (!g_dpu.ready || !g_dpu.scale_capable || g_dpu.scale_en == 0) {
++		return NULL;
++	}
++	if ((uint64_t)src_h * (uint64_t)stride > (uint64_t)DPU_SCALE_SLOT_BYTES) {
++		return NULL;
++	}
++	if (!dpu_sm8750_scale_plan(src_w, src_h, g_dpu.dst_w[0], g_dpu.dst_w[1], g_dpu.dst_h,
++	    stride, fourcc, g_dpu.boot_vig[0].src_format, g_dpu.boot_vig[0].unpack_pattern,
++	    g_dpu.seam_en != 0, &plan)) {
++		return NULL;
++	}
++
++	if (!g_dpu.scale_active) {
++		/* Transitioning unscaled (18 MiB slots) -> scaled (13 MiB slots): wait for any
++		 * in-flight unscaled flip, then pick a scaled slot completely outside the active
++		 * unscaled buffer (unscaled 0 = 0xFC8..0xFDA -> scaled 2 = 0xFE2..0xFEF;
++		 * unscaled 1 = 0xFDA..0xFEC -> scaled 0 = 0xFC8..0xFD5). */
++		(void)dpu_retire_pending(true, 40000u, true);
++		slot = (g_dpu.shown == 0u) ? 2u : 0u;
++	} else {
++		/* Steady-state triple-buffered scaled mode: non-blocking check to retire pending,
++		 * then pick the free slot != shown && != pending (zero VSYNC stall before copy!). */
++		(void)dpu_retire_pending(false, 0u, false);
++		for (unsigned c = 0u; c < DPU_SCALE_SLOTS; c++) {
++			if (c != g_dpu.shown && (!g_dpu.pending || c != g_dpu.pending_idx)) {
++				slot = c;
++				break;
++			}
++		}
++	}
++
++	g_dpu.draw_slot = slot;
++	g_dpu.next_plan = plan;
++	g_dpu.next_w = src_w;
++	g_dpu.next_h = src_h;
++	g_dpu.next_stride = stride;
++	g_dpu.next_fmt = fourcc;
++	g_dpu.scale_inflight = true;
++	return g_dpu.scale_va[slot];
++}
++
++void
++hakios_dpu_sm8750_scale_abort(void)
++{
++	g_dpu.scale_inflight = false;
++}
++
++bool
++hakios_dpu_sm8750_scale_commit(void)
++{
++	if (!g_dpu.ready || !g_dpu.scale_inflight) {
++		return false;
++	}
++	g_dpu.scale_inflight = false;
++
++	/* Wait for previous pending flip to latch before staging the next SRC0_ADDR + QSEED regs. */
++	if (!dpu_retire_pending(true, 25000u, true)) {
++		return false;
++	}
++
++#ifndef DPU_SM8750_HOST_TEST
++	__builtin_arm_dsb(0xf);
++#endif
++	if (!g_dpu.scale_active || g_dpu.scale_w != g_dpu.next_w || g_dpu.scale_h != g_dpu.next_h ||
++	    g_dpu.scale_stride != g_dpu.next_stride || g_dpu.scale_fmt != g_dpu.next_fmt) {
++		dpu_apply_scale_plan(&g_dpu.next_plan);
++		g_dpu.scale_w = g_dpu.next_w;
++		g_dpu.scale_h = g_dpu.next_h;
++		g_dpu.scale_stride = g_dpu.next_stride;
++		g_dpu.scale_fmt = g_dpu.next_fmt;
++		if (g_dpu.scale_shows == 0ULL) {
++			dpu_say("QSEED3LITE active: %ux%u (stride %u) -> %u+%ux%u step %#x/%#x preload %#x/%#x\n",
++			    g_dpu.scale_w, g_dpu.scale_h, g_dpu.scale_stride,
++			    g_dpu.dst_w[0], g_dpu.dst_w[1], g_dpu.dst_h,
++			    g_dpu.next_plan.phase_step_h, g_dpu.next_plan.phase_step_v,
++			    g_dpu.next_plan.preload[0], g_dpu.next_plan.preload[1]);
++		}
++	}
++	dpu_point_pipes(g_dpu.scale_pa[g_dpu.draw_slot], false);
++	dpu_kick();
++	g_dpu.scale_active = true;
++	g_dpu.pending = true;
++	g_dpu.pending_idx = g_dpu.draw_slot;
++	g_dpu.shows++;
++	g_dpu.scale_shows++;
++	if (g_dpu.async == 0u) {
++		(void)dpu_retire_pending(true, 40000u, true);
++	}
++	if (g_dpu.shows == 1ULL || (g_dpu.shows % 1024ULL) == 0ULL) {
++		dpu_say("%llu frames flipped (%llu hw-scaled, %llu slow waits)\n",
++		    (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.scale_shows,
++		    (unsigned long long)g_dpu.waits_long);
++	}
++	return true;
++}
+ 
+ uint8_t *
+ hakios_dpu_sm8750_backbuffer(void)
+@@ -442,22 +960,42 @@ hakios_dpu_sm8750_backbuffer(void)
+ 	if (!g_dpu.ready) {
+ 		return NULL;
+ 	}
+-	if (g_dpu.pending) {
+-		if (!dpu_flush_taken(40000u, true)) {
+-			g_dpu.waits_long++;
++	(void)dpu_retire_pending(true, 40000u, true);
++
++	if (g_dpu.scale_active) {
++		/* Transitioning scaled -> unscaled: ensure the unscaled target buffer never
++		 * overlaps the scaled slot currently scanned out by the DPU. */
++		if (g_dpu.shown == 1u) {
++			/* Scaled slot 1 (0xFD5..0xFE2) overlaps both unscaled buffers: park scanout
++			 * onto scaled slot 2 (0xFE2..0xFEF) first so unscaled buffer 0 is disjoint. */
++			size_t copy_bytes = (size_t)g_dpu.scale_h * (size_t)g_dpu.scale_stride;
++			if (copy_bytes > DPU_SCALE_SLOT_BYTES) {
++				copy_bytes = DPU_SCALE_SLOT_BYTES;
++			}
++			memcpy(g_dpu.scale_va[2], g_dpu.scale_va[1], copy_bytes);
++#ifndef DPU_SM8750_HOST_TEST
++			__builtin_arm_dsb(0xf);
++#endif
++			dpu_point_pipes(g_dpu.scale_pa[2], false);
++			dpu_kick();
++			(void)dpu_flush_taken(40000u, true);
++			g_dpu.shown = 2u;
+ 		}
+-		g_dpu.pending = false;
++		g_dpu.draw_slot = (g_dpu.shown == 0u) ? 1u : 0u;
++		return g_dpu.buffer[g_dpu.draw_slot];
+ 	}
+-	return g_dpu.buffer[g_dpu.shown ^ 1u];
++
++	g_dpu.draw_slot = g_dpu.shown ^ 1u;
++	return g_dpu.buffer[g_dpu.draw_slot];
+ }
+ 
+ void
+ hakios_dpu_sm8750_copy_front_to_back(void)
+ {
+-	if (!g_dpu.ready) {
++	if (!g_dpu.ready || g_dpu.scale_active) {
+ 		return;
+ 	}
+-	dpu_copy_frame(g_dpu.buffer[g_dpu.shown ^ 1u], g_dpu.buffer[g_dpu.shown],
++	dpu_copy_frame(g_dpu.buffer[g_dpu.draw_slot], g_dpu.buffer[g_dpu.shown],
+ 	    g_dpu.panel_h, g_dpu.row_bytes, g_dpu.panel_w);
+ }
+ 
+@@ -469,39 +1007,43 @@ hakios_dpu_sm8750_flip(void)
+ 	if (!g_dpu.ready) {
+ 		return false;
+ 	}
+-	if (!dpu_flush_taken(20000u, true)) {
+-		g_dpu.waits_long++;
++	if (!dpu_retire_pending(true, 20000u, true)) {
+ 		return false;
+ 	}
++#ifndef DPU_SM8750_HOST_TEST
+ 	__builtin_arm_dsb(0xf);
+-	next = g_dpu.shown ^ 1u;
+-	for (unsigned p = 0; p < DPU_PIPES; p++) {
+-		if ((g_dpu.pipes & (1u << p)) != 0) {
+-			vm_offset_t b = g_dpu.mdss + MDP + sspp_pipes[p].base;
+-			dpu_wr(b + SSPP_SRC0_ADDR, g_dpu.buffer_pa[next] + g_dpu.pipe_off[p]);
+-		}
++#endif
++	if (g_dpu.scale_active) {
++		dpu_pipe_restore(0u, &g_dpu.boot_vig[0]);
++		dpu_pipe_restore(1u, &g_dpu.boot_vig[1]);
++		g_dpu.scale_active = false;
+ 	}
++	next = g_dpu.draw_slot & 1u;
++	dpu_point_pipes(g_dpu.buffer_pa[next], true);
+ 	dpu_kick();
+-	g_dpu.shown = next;
++	g_dpu.pending = true;
++	g_dpu.pending_idx = next;
+ 	g_dpu.shows++;
+-	if (g_dpu.async != 0) {
+-		g_dpu.pending = true;
+-	} else if (!dpu_flush_taken(40000u, true)) {
+-		g_dpu.waits_long++;
++	if (g_dpu.async == 0u) {
++		(void)dpu_retire_pending(true, 40000u, true);
+ 	}
+ 	if (g_dpu.shows == 1ULL || (g_dpu.shows % 1024ULL) == 0ULL) {
+-		dpu_say("%llu frames flipped (%llu slow waits)\n",
+-		    (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.waits_long);
++		dpu_say("%llu frames flipped (%llu hw-scaled, %llu slow waits)\n",
++		    (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.scale_shows,
++		    (unsigned long long)g_dpu.waits_long);
+ 	}
+ 	return true;
+ }
+ 
+ void
+-hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *slow)
++hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow)
+ {
+ 	if (flips != NULL) {
+ 		*flips = g_dpu.shows;
+ 	}
++	if (scaled != NULL) {
++		*scaled = g_dpu.scale_shows;
++	}
+ 	if (slow != NULL) {
+ 		*slow = g_dpu.waits_long;
+ 	}
+@@ -514,23 +1056,60 @@ hakios_dpu_sm8750_quiesce(void)
+ 	if (!g_dpu.ready) {
+ 		return;
+ 	}
+-	(void)dpu_flush_taken(20000u, false);
+-	if (g_dpu.shown != 0u && g_dpu.buffer[0] != NULL && g_dpu.buffer[g_dpu.shown] != NULL) {
++	(void)dpu_retire_pending(true, 20000u, false);
++	if (g_dpu.scale_active) {
++		const uint8_t *src = g_dpu.scale_va[g_dpu.shown];
++		uint8_t *dst = (g_dpu.shown == 0u) ? g_dpu.buffer[1] : g_dpu.buffer[0];
++		bool is_l10r = g_dpu.scale_fmt == DPU_FOURCC_L10R;
++
++		if (g_dpu.shown == 1u && src != NULL && g_dpu.scale_va[2] != NULL) {
++			size_t copy_bytes = (size_t)g_dpu.scale_h * (size_t)g_dpu.scale_stride;
++			if (copy_bytes > DPU_SCALE_SLOT_BYTES) {
++				copy_bytes = DPU_SCALE_SLOT_BYTES;
++			}
++			memcpy(g_dpu.scale_va[2], src, copy_bytes);
++			src = g_dpu.scale_va[2];
++		}
++		if (src != NULL && dst != NULL && g_dpu.scale_w != 0 && g_dpu.scale_h != 0) {
++			for (uint32_t y = 0; y < g_dpu.panel_h; y++) {
++				uint32_t sy = (uint32_t)((uint64_t)y * g_dpu.scale_h / g_dpu.panel_h);
++				const uint32_t *srow = (const uint32_t *)(const void *)(src + (size_t)sy * g_dpu.scale_stride);
++				uint32_t *drow = (uint32_t *)(void *)(dst + (size_t)y * g_dpu.row_bytes);
++
++				for (uint32_t x = 0; x < g_dpu.panel_w; x++) {
++					uint32_t sx = (uint32_t)((uint64_t)x * g_dpu.scale_w / g_dpu.panel_w);
++					drow[x] = is_l10r ? dpu_l10r_to_bgra(srow[sx]) : srow[sx];
++				}
++			}
++			if (dst != g_dpu.buffer[0] && g_dpu.buffer[0] != NULL) {
++				dpu_copy_frame(g_dpu.buffer[0], dst, g_dpu.panel_h, g_dpu.row_bytes, g_dpu.panel_w);
++			}
++#ifndef DPU_SM8750_HOST_TEST
++			__builtin_arm_dsb(0xf);
++#endif
++		}
++		dpu_pipe_restore(0u, &g_dpu.boot_vig[0]);
++		dpu_pipe_restore(1u, &g_dpu.boot_vig[1]);
++		g_dpu.scale_active = false;
++	} else if (g_dpu.shown != 0u && g_dpu.buffer[0] != NULL && g_dpu.buffer[g_dpu.shown] != NULL) {
+ 		dpu_copy_frame(g_dpu.buffer[0], g_dpu.buffer[g_dpu.shown],
+ 		    g_dpu.panel_h, g_dpu.row_bytes, g_dpu.panel_w);
++#ifndef DPU_SM8750_HOST_TEST
+ 		__builtin_arm_dsb(0xf);
++#endif
+ 	}
+ 	for (unsigned p = 0; p < DPU_PIPES; p++) {
+ 		if ((g_dpu.pipes & (1u << p)) != 0) {
+-			vm_offset_t b = g_dpu.mdss + MDP + sspp_pipes[p].base;
+-			dpu_wr(b + SSPP_SRC0_ADDR, g_dpu.saved_addr[p]);
++			uint32_t b = MDP + sspp_pipes[p].base;
++			dpu_reg_wr(b + SSPP_SRC0_ADDR, g_dpu.saved_addr[p]);
+ 		}
+ 	}
+ 	dpu_kick();
+ 	(void)dpu_flush_taken(20000u, false);
+ 	g_dpu.shown = 0u;
+ 	g_dpu.pending = false;
++	g_dpu.scale_inflight = false;
+ 	g_dpu.ready = false;
+-	dpu_say("quiesced back to boot fb %#x (%llu frames flipped)\n",
+-	    g_dpu.buffer_pa[0], (unsigned long long)g_dpu.shows);
++	dpu_say("quiesced back to boot fb %#x (%llu frames flipped, %llu hw-scaled)\n",
++	    g_dpu.buffer_pa[0], (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.scale_shows);
+ }
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index fc85c83..a42c53e 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -289,7 +289,10 @@ extern "C" int hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t * fb_virt, uint3
+ extern "C" uint8_t * hakios_dpu_sm8750_backbuffer(void);
+ extern "C" void hakios_dpu_sm8750_copy_front_to_back(void);
+ extern "C" bool hakios_dpu_sm8750_flip(void);
+-extern "C" void hakios_dpu_sm8750_stats(uint64_t * flips, uint64_t * slow);
++extern "C" uint8_t * hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
++extern "C" bool hakios_dpu_sm8750_scale_commit(void);
++extern "C" void hakios_dpu_sm8750_scale_abort(void);
++extern "C" void hakios_dpu_sm8750_stats(uint64_t * flips, uint64_t * scaled, uint64_t * slow);
+ extern "C" void hakios_dpu_sm8750_quiesce(void);
+ #define CTL_INTF_FLUSH          0x110
+ #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
+@@ -1667,13 +1670,34 @@ sample_at(int64_t i, int64_t in, int64_t out)
+  */
+ struct RowJob {
+ 	const uint8_t * pixels;
++	uint8_t *       rawDst;                 /* SM8750 DPU QSEED3LITE: parallel raw memcpy destination */
+ 	uint32_t        stride;
++	uint32_t        rawCopyStride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	int32_t         cy0, cy1;               /* the rows of [py0, py1) that are on the panel (as cx0, cx1 its columns) */
+-	bool            filter, unscaled, over;
++	bool            filter, unscaled, over, rawWhole;
+ 	uint64_t        target;                 /* the panel's readout it is for (scanWaitRows()) */
+ };
+ 
++static void
++copyRawRows(const RowJob * job, int32_t r0, int32_t r1)
++{
++	if (r1 <= r0) {
++		return;
++	}
++	if (job->rawWhole) {
++		memcpy(job->rawDst + (size_t) r0 * job->stride,
++		    job->pixels + (size_t) r0 * job->stride,
++		    (size_t) (r1 - r0) * job->stride);
++	} else {
++		for (int32_t y = r0; y < r1; y++) {
++			memcpy(job->rawDst + (size_t) y * job->rawCopyStride,
++			    job->pixels + (size_t) (job->sy + y) * job->stride + (size_t) job->sx * 4u,
++			    job->rawCopyStride);
++		}
++	}
++}
++
+ void
+ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
+ {
+@@ -1818,7 +1842,11 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 			bound = true;           /* (at the first frame: every core is up by then) */
+ 			bindDrawer(index + 1, "a helper");
+ 		}
+-		if (job->pixels == NULL) {
++		if (job->rawDst != NULL) {
++			int32_t r0 = (int32_t) ((int64_t) job->sh * (index + 1) / fb->fThreads);
++			int32_t r1 = (int32_t) ((int64_t) job->sh * (index + 2) / fb->fThreads);
++			copyRawRows(job, r0, r1);
++		} else if (job->pixels == NULL) {
+ 			int32_t y0 = (int32_t) ((int64_t) fb->fPanelHeight * (index + 1) / fb->fThreads);
+ 			int32_t y1 = (int32_t) ((int64_t) fb->fPanelHeight * (index + 2) / fb->fThreads);
+ 			if (y1 > y0 && fb->fBackBuffer != NULL && fb->fBase != NULL) {
+@@ -2192,6 +2220,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 		}
+ 	}
+ 	job.pixels = s->pixels();
++	job.rawDst = NULL;
++	job.rawCopyStride = 0;
++	job.rawWhole = false;
+ 	job.stride = s->info.bytesPerRow;
+ 	job.sx = sx;
+ 	job.sy = sy;
+@@ -2564,6 +2595,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	uint64_t scannedAt = 0;
+ 	uint8_t * sm8750Back = NULL;
+ 	bool sm8750Drew = false;
++	bool sm8750Scaled = false;
+ 	if (fFlipCount != 0 && fGraphics) {
+ 		flipSettle();
+ 		if (fFlipCount != 0) {
+@@ -2574,14 +2606,102 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			}
+ 		}
+ 	} else if (fFlipCount == 0 && fSm8750Dpu) {
+-		sm8750Back = hakios_dpu_sm8750_backbuffer();
+-		if (sm8750Back != NULL) {
+-			fBase = sm8750Back;
++		/* Fast path: single-layer full-screen BGRA/l10r swap -> 4-thread raw memcpy into
++		 * 3-buffer splash_region ring + DPU 12.0 dual-VIG QSEED3LITE hardware scaling. */
++		if (fBackBuffer == NULL && !fDiff && fRecBase == NULL &&
++		    surfaces[0] != NULL && swapWord(swap, SWAP_SURFACE(0)) != 0 &&
++		    swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
++		    swapWord(swap, SWAP_SURFACE(3)) == 0) {
++			MiniIOSurface * s0 = surfaces[0];
++			const uint8_t * px0 = s0->pixels();
++			int32_t src0[4], dst0[4];
++
++			memcpy(src0, swap + SWAP_SOURCE(0), sizeof(src0));
++			memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
++			int32_t sx0 = src0[0], sy0 = src0[1], sw0 = src0[2], sh0 = src0[3];
++			int32_t dx0 = dst0[0], dy0 = dst0[1], dw0 = dst0[2], dh0 = dst0[3];
++			if (sw0 <= 0 || sh0 <= 0) {
++				sx0 = sy0 = 0;
++				sw0 = (int32_t) s0->info.width;
++				sh0 = (int32_t) s0->info.height;
++			}
++			if (dw0 <= 0 || dh0 <= 0) {
++				dx0 = dy0 = 0;
++				dw0 = (int32_t) fWidth;
++				dh0 = (int32_t) fHeight;
++			}
++			if (px0 != NULL && s0->info.bytesPerElement == 4 && s0->info.planeCount == 0 &&
++			    dx0 == 0 && dy0 == 0 && dw0 == (int32_t) fWidth && dh0 == (int32_t) fHeight &&
++			    sx0 >= 0 && sy0 >= 0 && sw0 > 0 && sh0 > 0 &&
++			    (uint32_t) (sx0 + sw0) <= s0->info.width && (uint32_t) (sy0 + sh0) <= s0->info.height &&
++			    s0->holds((uint64_t) (sy0 + sh0 - 1) * s0->info.bytesPerRow, (uint64_t) (sx0 + sw0) * 4u)) {
++				bool wholeSurf = (sx0 == 0 && sy0 == 0 && (uint32_t) sw0 == s0->info.width);
++				uint32_t copyStride = wholeSurf ? s0->info.bytesPerRow : (uint32_t) sw0 * 4u;
++				uint8_t * scaleDst = hakios_dpu_sm8750_scale_begin((uint32_t) sw0, (uint32_t) sh0,
++				    copyStride, s0->info.pixelFormat);
++				if (scaleDst != NULL) {
++					if (!fGraphics) {
++						fGraphics = true;
++						PE_initialize_console(NULL, kPEGraphicsMode);
++						PE_initialize_console(NULL, kPEReleaseScreen);
++					}
++					for (unsigned i = 0; i < 8; i++) {
++						if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == s0->sid) {
++							fStatSurfaces[i] = s0->sid;
++							break;
++						}
++					}
++					RowJob copyJob;
++					bzero(&copyJob, sizeof(copyJob));
++					copyJob.pixels = px0;
++					copyJob.rawDst = scaleDst;
++					copyJob.stride = s0->info.bytesPerRow;
++					copyJob.rawCopyStride = copyStride;
++					copyJob.sx = sx0;
++					copyJob.sy = sy0;
++					copyJob.sw = sw0;
++					copyJob.sh = sh0;
++					copyJob.rawWhole = wholeSurf;
++
++					OSIncrementAtomic((volatile SInt32 *) &s0->shownReading);
++					if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
++						copyRawRows(&copyJob, 0, sh0);
++					} else {
++						IOLockLock(fHelperLock);
++						fHelperJob = &copyJob;
++						fHelpersBusy = fThreads - 1;
++						fHelperGeneration++;
++						IOLockWakeup(fHelperLock, &fHelperGeneration, false);
++						IOLockUnlock(fHelperLock);
++
++						copyRawRows(&copyJob, 0, (int32_t) ((int64_t) sh0 / fThreads));
++
++						IOLockLock(fHelperLock);
++						while (fHelpersBusy != 0) {
++							IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
++						}
++						IOLockUnlock(fHelperLock);
++					}
++					OSDecrementAtomic((volatile SInt32 *) &s0->shownReading);
++					sm8750Scaled = hakios_dpu_sm8750_scale_commit();
++					if (!sm8750Scaled) {
++						hakios_dpu_sm8750_scale_abort();
++					} else {
++						layers = 1u;
++					}
++				}
++			}
++		}
++		if (!sm8750Scaled) {
++			sm8750Back = hakios_dpu_sm8750_backbuffer();
++			if (sm8750Back != NULL) {
++				fBase = sm8750Back;
++			}
+ 		}
+ 	}
+ 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
+ 	fComposing = false;
+-	if (scanned != NULL) {
++	if (scanned != NULL || sm8750Scaled) {
+ 		layers = 1;
+ 	} else {
+ 	if (fBackBuffer == NULL) {
+@@ -2737,9 +2857,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			}
+ 		}
+ 	}
+-	}       /* (scanned == NULL) */
++	}       /* (scanned == NULL && !sm8750Scaled) */
+ 	composed = mach_absolute_time();
+-	if (scanned == NULL) {
++	if (scanned == NULL && !sm8750Scaled) {
+ 		copyBackBuffer();
+ 	}
+ 	if (fComposing) {
+@@ -2824,10 +2944,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
+ 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
+ 		} else if (fSm8750Dpu) {
+-			uint64_t dpuFlips = 0, dpuSlow = 0;
+-			hakios_dpu_sm8750_stats(&dpuFlips, &dpuSlow);
+-			IOLog("MiniIOMobileFramebuffer: dpu_sm8750: %llu total hardware flips (%llu slow waits)\n",
+-			    (unsigned long long) dpuFlips, (unsigned long long) dpuSlow);
++			uint64_t dpuFlips = 0, dpuScaled = 0, dpuSlow = 0;
++			hakios_dpu_sm8750_stats(&dpuFlips, &dpuScaled, &dpuSlow);
++			IOLog("MiniIOMobileFramebuffer: dpu_sm8750: %llu total hardware flips (%llu hw-scaled, %llu slow waits)\n",
++			    (unsigned long long) dpuFlips, (unsigned long long) dpuScaled, (unsigned long long) dpuSlow);
+ 		}
+ 		if (surfaces[0] != NULL) {
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",

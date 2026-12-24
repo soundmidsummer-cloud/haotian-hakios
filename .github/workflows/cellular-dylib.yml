@@ -1,0 +1,50 @@
+# Fast iteration loop for the cellular userland library: builds only
+# tools/inject_cellular.m into libhakios-cellular.dylib (arm64e, iPhoneOS SDK)
+# on macOS hosted runners, instead of the multi-job kernel pipeline. The same
+# build is queued on several runner pools so whichever has a free slot wins.
+name: cellular-dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, haotian-dev, 'haotian/**']
+    paths:
+      - 'tools/inject_cellular.m'
+      - 'tools/inject_sms.m'
+      - 'tools/inject_calls.m'
+      - '.github/workflows/cellular-dylib.yml'
+
+jobs:
+  cellular:
+    # The Intel pool has been the one consistently free for this small build (macos-15/14
+    # matrix jobs sat queued and kept the run from ever completing).
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build libhakios-cellular / -sms / -calls .dylibs (arm64e)
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang -arch arm64e -O1 -mios-version-min=16.0 -fblocks \
+            -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
+            -framework Foundation -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
+            -o libhakios-cellular.dylib tools/inject_cellular.m
+          xcrun --sdk iphoneos clang -arch arm64e -O2 -mios-version-min=16.0 -fblocks -fobjc-arc \
+            -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib \
+            -framework Foundation -lobjc -o libhakios-sms.dylib tools/inject_sms.m
+          xcrun --sdk iphoneos clang -arch arm64e -O2 -mios-version-min=16.0 -fblocks -fobjc-arc \
+            -dynamiclib -install_name /hakios/lib/libhakios-calls.dylib \
+            -framework Foundation -lobjc -o libhakios-calls.dylib tools/inject_calls.m
+          for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib; do
+            codesign --force --sign - "$f"
+            lipo -archs "$f"
+            shasum -a 256 "$f"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libhakios-cellular-macos-15-intel
+          path: |
+            libhakios-cellular.dylib
+            libhakios-sms.dylib
+            libhakios-calls.dylib
+          if-no-files-found: error
+          retention-days: 5

@@ -1,0 +1,22 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] AnnibaleMetal: run the boot pipeline replay at background QoS (haotian a12.8)
+
+K90 sets the prewarm replay thread to QOS_CLASS_UTILITY. On haotian, SpringBoard and a
+handful of system daemons are waiting on CPU during the cold-cache boot (shader compile
+storm); a background-QoS replay yields to them and to the render threads, and a draw that
+needs a pipeline first still builds it itself at its own QoS (ir3-compile-steal.patch).
+---
+--- a/tools/userland-driver/annibalemetal_prewarm.inc
++++ b/tools/userland-driver/annibalemetal_prewarm.inc
+@@ -619,7 +619,10 @@
+ 	char path[256];
+ 	uint64_t began = mach_absolute_time();
+ 
+-	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++	/* haotian a12.8: the boot replay runs at background QoS so SpringBoard's render
++	 * threads and the services waiting on them are served first; a draw that needs a
++	 * pipeline before the replay reaches it builds its own copy at its own priority. */
++	pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+ 	snprintf(path, sizeof(path), "%s/%s.harvest", RW_HARVEST_DIR, getprogname());
+ 	int fd = open(path, O_RDONLY);
+ 

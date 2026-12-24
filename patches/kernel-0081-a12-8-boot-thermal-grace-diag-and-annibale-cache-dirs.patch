@@ -1,0 +1,431 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] a12.8: boot thermal grace, 5-minute diag sampler, and Annibale cache dirs
+
+Cold-cache boot on haotian spends the first minutes compiling Metal/ir3 shaders on the CPU;
+the 15 Dec-17 Dec videos show 93-95 C, scmi-gov held back 2-3 of 13, and several daemons stuck
+behind SpringBoard. Three changes, all off by default for the steady state:
+
+  1. drivers/board/thermal.c + thermal_core.h:
+     - boot-arg th_boot_grace=SEC (default 180, 0 disables): during the first SEC seconds the
+       trip and clear are raised by th_boot_policy() (default +15 C, capped at critical - 2 C);
+       the critical stays in force and the steady-state policy applies again at the deadline.
+       Logs "thermal: boot grace N s: ..." / "thermal: boot grace over: ...".
+     - boot-arg diag=1 [diag_sec=N (default 300)] [diag_period_ms=N (default 5000)]: a sampler
+       thread prints a line every period for the window and a final summary:
+         diag: t=5s temp=93.4 C step=2/13 gpu=450 swap=12 grace=175s scmi0=12/12(cap=12,busy=95%) ...
+         diag: window 300 s complete: swaps 0 -> 1234
+       A rising swap count / busy CPU is a slow-but-progressing boot; a frozen swap with stuck
+       process lines is a stuck one.
+     - hakios_thermal_status() exports hottest/step/most/grace-left for the diag line.
+
+  2. drivers/board/scmi_perf.c:
+     - keep the last governor busy permille per domain in scmi_gov_busy[] and export
+       hakios_scmi_perf_status(domain, cur, top, cap, busy) for the diag line.
+
+  3. drivers/iokit/MiniIOMobileFramebuffer.cpp:
+     - count every swap show() takes in gSwapsShownTotal (also with fb_console_keep=1, where
+       show() acknowledges a swap without drawing it) and export hakios_fb_swaps_shown().
+
+  4. init/init.c:
+     - create /private/var/db/annibale-nircache and /private/var/db/annibale-pipeharvest as 0777
+       beside the air/ir3 caches (kernel-0080), matching K90's var.skel.extra, so the NIR cache
+       and the pipeline harvest/prewarm replay work across processes on the RAM data volume.
+
+  5. workbench/thermal_test.c:
+     - host-test th_boot_policy() (850/780/1020 -> 1000/970/1020; thresholds, clamp near the cap,
+       critical unchanged).
+---
+--- a/drivers/board/thermal_core.h
++++ b/drivers/board/thermal_core.h
+@@ -63,6 +63,38 @@
+ 	int32_t trip, clear, critical;
+ };
+ 
++/*
++ * The policy while the system is still coming up (boot-arg th_boot_grace=SEC): the first minute or
++ * so after boot the CPUs are busy compiling shaders for the desktop, and holding them back at
++ * 85 C starves the services SpringBoard waits on. The same critical stays in force (a runaway is
++ * still cut at once); the trip and clear move up, by 15 C and 3 C below that, so the grades at
++ * 93-95 C are given back while the system is coming up. Never above critical - 2 C, never below
++ * what was configured; the grace ends at the deadline and the steady policy applies again.
++ */
++static inline struct th_policy
++th_boot_policy(struct th_policy p)
++{
++	int32_t trip = p.trip + 150;
++	int32_t clear;
++
++	if (trip > p.critical - 20) {
++		trip = p.critical - 20;
++	}
++	if (trip < p.trip) {
++		trip = p.trip;
++	}
++	clear = trip - 30;
++	if (clear < p.clear) {
++		clear = p.clear;
++	}
++	if (clear >= trip) {
++		clear = trip - 1;
++	}
++	p.trip = trip;
++	p.clear = clear;
++	return p;
++}
++
+ static inline uint32_t
+ th_next_step(uint32_t step, uint32_t most, int32_t hottest, const struct th_policy *p)
+ {
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -31,6 +31,11 @@
+  *   thermal=2          held back as above
+  *   th_trip=N th_clear=N th_critical=N   in tenths of a degree (default 700, 620, 950)
+  *   th_period_ms=N     how often it looks (default 1000)
++ *   th_boot_grace=SEC  boot grace window (default 180, 0 off): during the first SEC seconds the trip and
++ *                      clear are raised (th_boot_policy), critical unchanged, so the shader-compile storm
++ *                      of a cold cache is not held back at 85 C
++ *   diag=1 [diag_sec=N] [diag_period_ms=N]   a "diag: t=..s temp=.. step=.. swap=.. scmi0=.." line every
++ *                      period (default 5000 ms) for N seconds (default 300): slow boot or stuck one
+  *
+  * sysctl hw.thermal: hottest (tenths of a degree), step and most (how far held back, of how far it can
+  * be), trip, clear, critical (root may change them while it runs: tuning without a new kernel; each 0 to 125.0 C,
+@@ -66,6 +71,8 @@
+ extern uint32_t hakios_adreno_core_mhz(void);
+ extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
+ extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
++extern unsigned hakios_scmi_perf_status(unsigned domain, uint32_t *cur, uint32_t *top, uint32_t *cap, uint32_t *busy);
++extern uint32_t hakios_fb_swaps_shown(void);
+ 
+ #define say hakios_say
+ 
+@@ -96,6 +103,32 @@
+ static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
+ static volatile int32_t hottest = TH_NONE;
+ static volatile uint32_t step, most;
++/*
++ * Boot grace (boot-arg th_boot_grace=SEC, default 180; 0 disables): while the system is still coming
++ * up, the CPUs are compiling shaders for the desktop and holding them back at the steady-state trip
++ * starved the services SpringBoard waits on (video A-01: 93-95 C, held back 2-3 of 13, several
++ * daemons stuck). The trip/clear move up for the window (thermal_core.h th_boot_policy); the
++ * critical stays in force, and the steady-state policy applies again at the deadline.
++ */
++#define TH_BOOT_GRACE_S         180u
++static uint32_t boot_grace_s = TH_BOOT_GRACE_S;
++static uint64_t boot_grace_until;               /* absolute time; 0: no grace */
++static bool boot_grace_done;                    /* the deadline has been reported */
++static struct th_policy grace_policy;
++
++/*
++ * diag=1 (boot-arg; diag_sec=N, default 300; diag_period_ms=N, default 5000): a line every period
++ * for the window, to tell a slow boot from a stuck one on a recorded screen:
++ *
++ *   diag: t=NNNs temp=93.4 step=2/13 gpu=450 swap=12 scmi0=12/12(cap=12,busy=95%) scmi1=... grace=175s
++ *
++ * `swap` counts the userland frames MiniIOMobileFramebuffer::show() has taken (even with
++ * fb_console_keep=1, where it acks but does not draw them): a rising swap and a busy CPU is a
++ * slow-but-progressing boot, a frozen swap with stuck-process lines is a stuck one.
++ */
++#define DIAG_SEC_DEFAULT        300u
++#define DIAG_PERIOD_MS_DEFAULT  5000u
++static int diag_poke;
+ 
+ #define HAKIOS_MMIO_SYNC
+ #include "mmio.h"
+@@ -267,12 +300,25 @@
+ 			 * one failed call
+ 			 */
+ 			struct th_policy now = policy;
++			const struct th_policy *held = &in_force;
+ 			uint32_t next;
+ 
+ 			if (now.clear < now.trip && now.trip < now.critical) {
+ 				in_force = now;
+ 			}
+-			next = th_next_step(step, most, t, &in_force);
++			if (boot_grace_until != 0) {
++				uint64_t abs_now = mach_absolute_time();
++
++				if (abs_now < boot_grace_until) {
++					held = &grace_policy;
++				} else if (!boot_grace_done) {
++					boot_grace_done = true;
++					say("thermal: boot grace over: trip %d.%d C, clear %d.%d C, critical %d.%d C\n",
++					    in_force.trip / 10, in_force.trip % 10, in_force.clear / 10, in_force.clear % 10,
++					    in_force.critical / 10, in_force.critical % 10);
++				}
++			}
++			next = th_next_step(step, most, t, held);
+ 			/*
+ 			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
+ 			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
+@@ -320,6 +366,86 @@
+ 	return step;
+ }
+ 
++/* For the diag line (and anything else that wants the picture without the logs). */
++void
++hakios_thermal_status(int32_t *hottest_tenths, uint32_t *step_out, uint32_t *most_out, uint32_t *grace_left_s)
++{
++	if (hottest_tenths != NULL) {
++		*hottest_tenths = hottest;
++	}
++	if (step_out != NULL) {
++		*step_out = step;
++	}
++	if (most_out != NULL) {
++		*most_out = most;
++	}
++	if (grace_left_s != NULL) {
++		uint64_t left = 0;
++
++		if (boot_grace_until != 0 && !boot_grace_done) {
++			uint64_t now = mach_absolute_time();
++
++			if (now < boot_grace_until) {
++				uint64_t ns;
++
++				absolutetime_to_nanoseconds(boot_grace_until - now, &ns);
++				left = (ns + NSEC_PER_SEC - 1) / NSEC_PER_SEC;
++			}
++		}
++		*grace_left_s = (uint32_t)left;
++	}
++}
++
++/* The diag=1 sampler: see the comment by DIAG_SEC_DEFAULT. */
++static void
++diag_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t secs = DIAG_SEC_DEFAULT, period = DIAG_PERIOD_MS_DEFAULT;
++	uint64_t began = mach_absolute_time();
++	uint32_t swaps0 = hakios_fb_swaps_shown(), swaps = swaps0;
++
++	(void)PE_parse_boot_argn("diag_sec", &secs, sizeof(secs));
++	(void)PE_parse_boot_argn("diag_period_ms", &period, sizeof(period));
++	if (secs == 0 || secs > 3600) {
++		secs = DIAG_SEC_DEFAULT;
++	}
++	if (period < 100 || period > 60000) {
++		period = DIAG_PERIOD_MS_DEFAULT;
++	}
++	say("diag: window %u s, period %u ms, swaps at start %u\n", secs, period, swaps0);
++	for (;;) {
++		uint64_t elapsed_ns;
++		uint32_t gt = 0, st = 0, mst = 0, dom;
++		int32_t ht = TH_NONE;
++		char line[320], degrees[16];
++		size_t at;
++
++		assert_wait_timeout((event_t)&diag_poke, THREAD_UNINT, period, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed_ns);
++		hakios_thermal_status(&ht, &st, &mst, &gt);
++		swaps = hakios_fb_swaps_shown();
++		at = (size_t)snprintf(line, sizeof(line), "diag: t=%llus temp=%s C step=%u/%u gpu=%u swap=%u grace=%us",
++		    elapsed_ns / NSEC_PER_SEC, ht == TH_NONE ? "na" : tenths_text(ht, degrees, sizeof(degrees)),
++		    st, mst, hakios_adreno_core_mhz(), swaps, gt);
++		for (dom = 0; dom < 2; dom++) {
++			uint32_t c, t, cap, busy;
++
++			if (hakios_scmi_perf_status(dom, &c, &t, &cap, &busy) == 0) {
++				continue;
++			}
++			at += (size_t)snprintf(line + at, sizeof(line) - at, " scmi%u=%u/%u(cap=%u,busy=%u%%)", dom, c, t, cap,
++			    busy / 10u);
++		}
++		say("%s\n", line);
++		if (elapsed_ns >= (uint64_t)secs * NSEC_PER_SEC) {
++			break;
++		}
++	}
++	say("diag: window %u s complete: swaps %u -> %u\n", secs, swaps0, swaps);
++	thread_terminate(current_thread());
++}
++
+ /* ---- sysctl hw.thermal ---------------------------------------------------------------------------- */
+ 
+ SYSCTL_NODE(_hw, OID_AUTO, thermal, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "keeping the phone from getting hot");
+@@ -364,6 +490,19 @@
+ 	int32_t value;
+ 
+ 	PE_parse_boot_argn("thermal", &mode, sizeof(mode));
++	{
++		uint32_t diag = 0;
++
++		/* the boot-arg diag=1 sampler (diag_thread above) runs even with thermal=0 */
++		if (PE_parse_boot_argn("diag", &diag, sizeof(diag)) && diag != 0) {
++			thread_t dthread;
++
++			if (kernel_thread_start(diag_thread, NULL, &dthread) == KERN_SUCCESS) {
++				thread_set_thread_name(dthread, "diag");
++				thread_deallocate(dthread);
++			}
++		}
++	}
+ 	if (mode == 0) {
+ 		return;
+ 	}
+@@ -405,6 +544,26 @@
+ 		policy = (struct th_policy){ 700, 620, 950 };
+ 	}
+ 	in_force = policy;
++	grace_policy = th_boot_policy(policy);
++	{
++		uint32_t grace = TH_BOOT_GRACE_S;
++
++		(void)PE_parse_boot_argn("th_boot_grace", &grace, sizeof(grace));
++		if (grace > 3600) {
++			grace = 3600;
++		}
++		boot_grace_s = grace;
++		if (mode >= 2 && boot_grace_s != 0 &&
++		    (grace_policy.trip != policy.trip || grace_policy.clear != policy.clear)) {
++			uint64_t span;
++
++			nanoseconds_to_absolutetime((uint64_t)boot_grace_s * NSEC_PER_SEC, &span);
++			boot_grace_until = mach_absolute_time() + span;
++			say("thermal: boot grace %u s: trip %d.%d C, clear %d.%d C, critical %d.%d C\n", boot_grace_s,
++			    grace_policy.trip / 10, grace_policy.trip % 10, grace_policy.clear / 10, grace_policy.clear % 10,
++			    grace_policy.critical / 10, grace_policy.critical % 10);
++		}
++	}
+ 	for (unsigned c = 0; c < TH_CONTROLLERS; c++) {
+ 		tsens[c] = this_board->thermal.tsens[c] ? ml_io_map(this_board->thermal.tsens[c], 0x200) : 0;
+ 	}
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -61,6 +61,7 @@
+ static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
+ static uint32_t scmi_min[SCMI_DOMAINS_MAX];     /* lowest described firmware level key (idle governor floor) */
+ static uint32_t scmi_cap[SCMI_DOMAINS_MAX];     /* dynamic thermal ceiling set by thermal.c */
++static volatile uint32_t scmi_gov_busy[SCMI_DOMAINS_MAX]; /* % busy of the busiest CPU, last governor tick (diag) */
+ static uint32_t scmi_gov_mode = 1;              /* boot-arg scmi_gov=0 disables dynamic CPU frequency scaling */
+ static bool scmi_gov_active;
+ static volatile bool scmi_gov_leaving;
+@@ -515,6 +516,8 @@
+ 
+ 		for (unsigned d = 0; d < scmi_handed; d++) {
+ 			uint32_t lo = scmi_min[d];
++
++			__atomic_store_n(&scmi_gov_busy[d], busy_max[d], __ATOMIC_RELAXED);
+ 			uint32_t hi = scmi_top[d];
+ 			uint32_t cap = __atomic_load_n(&scmi_cap[d], __ATOMIC_ACQUIRE);
+ 			uint32_t cur = scmi_now[d];
+@@ -675,6 +678,28 @@
+ 	return scmi_set(domain, level);
+ }
+ 
++/* Snapshot for the diag line (thermal.c): current/top/cap level and the last governor busy %*10; 0 if no such domain. */
++unsigned
++hakios_scmi_perf_status(unsigned domain, uint32_t *cur, uint32_t *top, uint32_t *cap, uint32_t *busy)
++{
++	if (domain >= scmi_domains) {
++		return 0;
++	}
++	if (cur != NULL) {
++		*cur = scmi_now[domain];
++	}
++	if (top != NULL) {
++		*top = scmi_top[domain];
++	}
++	if (cap != NULL) {
++		*cap = __atomic_load_n(&scmi_cap[domain], __ATOMIC_RELAXED);
++	}
++	if (busy != NULL) {
++		*busy = __atomic_load_n(&scmi_gov_busy[domain], __ATOMIC_RELAXED);
++	}
++	return 1;
++}
++
+ static int
+ scmi_set_level(unsigned domain, uint32_t level, uint32_t floor_lvl)
+ {
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -129,6 +129,9 @@
+ static TUNABLE(uint32_t, gKeepConsole, "fb_console_keep", 0);
+ /* Runtime flag set by hakios_display_reveal_console() on fatal GPU hang (TUNABLE gKeepConsole is read-only after boot). */
+ static volatile uint32_t gConsoleRevealed = 0;
++/* Every swap show() has taken, across instances (diag=1 line, drivers/board/thermal.c). Counted even with
++ * fb_console_keep=1, where show() acknowledges a swap without drawing it: a rising count is a live window server. */
++static volatile uint32_t gSwapsShownTotal = 0;
+ 
+ /*
+  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
+@@ -1549,6 +1552,13 @@
+ 	printf("\n=== HakiOS: GPU fault - text console revealed ===\n");
+ }
+ 
++/* Swaps acknowledged so far (diag=1 line, drivers/board/thermal.c). */
++extern "C" uint32_t
++hakios_fb_swaps_shown(void)
++{
++	return gSwapsShownTotal;
++}
++
+ void
+ IOMobileFramebuffer::record(MiniIOSurface * s)
+ {
+@@ -2924,6 +2934,7 @@
+ 		record(recorded);
+ 	}
+ 	fSwapsShown++;
++	gSwapsShownTotal++;
+ 	if (gTouchLat) {
+ 		hakios_tl("tl: v %u ready %llu shown %llu done %llu composed %llu target %llu late %u lead %llu\n",
+ 		    swapWord(swap, SWAP_ID), micros(ready), micros(shown), micros(drawn), micros(composed),
+--- a/init/init.c
++++ b/init/init.c
+@@ -1480,6 +1480,10 @@
+ 	(void)chmod("/private/var/db/annibale-aircache", 0777);
+ 	(void)mkdir("/private/var/db/annibale-ir3cache", 0777);
+ 	(void)chmod("/private/var/db/annibale-ir3cache", 0777);
++	(void)mkdir("/private/var/db/annibale-nircache", 0777);
++	(void)chmod("/private/var/db/annibale-nircache", 0777);
++	(void)mkdir("/private/var/db/annibale-pipeharvest", 0777);
++	(void)chmod("/private/var/db/annibale-pipeharvest", 0777);
+ 
+ 	/*
+ 	 * the wall clock: without a time of day the lock screen's wallpaper (Mercury, which follows it)
+--- a/workbench/thermal_test.c
++++ b/workbench/thermal_test.c
+@@ -64,6 +64,38 @@
+ 	CHECK(th_backlight_cap(0, 6, 600) == 1000 && th_backlight_cap(6, 6, 600) == 600 && th_backlight_cap(3, 6, 600) == 800,
+ 	    "%u %u %u", th_backlight_cap(0, 6, 600), th_backlight_cap(6, 6, 600), th_backlight_cap(3, 6, 600));
+ 	CHECK(th_backlight_cap(3, 0, 600) == 1000, "nothing to hold back: full");
++	/* the boot grace policy (a12.8): trip/clear move up, critical stays; never past critical - 2 C */
++	{
++		const struct th_policy base = { 850, 780, 1020 };
++		struct th_policy g = th_boot_policy(base);
++
++		CHECK(g.trip == 1000 && g.clear == 970 && g.critical == 1020, "grace from 850/780/1020: %d/%d/%d", g.trip, g.clear, g.critical);
++		CHECK(th_next_step(2, 13, 930, &g) == 1, "93.0 C in grace: given back a step");
++		CHECK(th_next_step(2, 13, 950, &g) == 1, "95.0 C in grace: given back (under the 97.0 clear)");
++		CHECK(th_next_step(0, 13, 950, &g) == 0, "95.0 C in grace from cool: not held back");
++		CHECK(th_next_step(2, 13, 1000, &g) == 3, "100.0 C in grace: held a step more");
++		CHECK(th_next_step(2, 13, 1020, &g) == 13, "critical in grace: all at once");
++		{
++			const struct th_policy tight = { 700, 620, 950 };
++			struct th_policy gt = th_boot_policy(tight);
++
++			CHECK(gt.trip == 850 && gt.clear == 820 && gt.critical == 950, "grace from 700/620/950: %d/%d/%d", gt.trip, gt.clear, gt.critical);
++		}
++		{
++			const struct th_policy hot = { 1200, 1100, 1240 };
++			struct th_policy gh = th_boot_policy(hot);
++
++			CHECK(gh.trip == 1220 && gh.clear == 1190 && gh.critical == 1240 && gh.trip < gh.critical && gh.clear < gh.trip,
++			    "grace near the cap: %d/%d/%d", gh.trip, gh.clear, gh.critical);
++		}
++		{
++			const struct th_policy edge = { 1230, 1220, 1250 };
++			struct th_policy ge = th_boot_policy(edge);
++
++			CHECK(ge.trip == 1230 && ge.clear == 1220 && ge.critical == 1250, "grace at the edge stays ordered: %d/%d/%d",
++			    ge.trip, ge.clear, ge.critical);
++		}
++	}
+ 	printf("thermal_test: %d checks, %d failed\n", checks, failures);
+ 	return failures != 0;
+ }

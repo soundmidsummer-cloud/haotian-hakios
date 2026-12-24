@@ -1,0 +1,245 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] metal=2: BoardGPU surface cache sync, mapping size parity, hostBuffer/param alignment, and HWSCHED fault cool-down
+
+Aligns haotian's BoardGPU.cpp and adreno_gen8.c with K90 AnnibaleGPU for
+metal=2 (AnnibaleMetal / Mesa 26.2.5 Gallium Freedreno) while keeping
+metal=1 (HakiosMetal / Turnip) behavior unchanged:
+
+  1. BoardGPU.cpp MiniIOSurfaceDrawn():
+     - Clean/invalidate CPU cache lines (hakios_gpu_to_memory / dc civac)
+       after gpuWait() retires a new surface->drawn fence, guarded by
+       surface->cpuSynced != fence, so MiniIOMobileFramebuffer CPU display
+       reads never see stale cached zeroes after GPU writes to DRAM.
+
+  2. BoardGPU.cpp surfaceBuffer():
+     - Under metal=2, return request->size = round_page_64(allocSize)
+       matching IOSubMemoryDescriptor length (while keeping trailing SMMU
+       guard pages mapped in newBuffer), fixing the live backboardd SIGSEGV
+       in fd_bo_prefault() when mapping imported IOSurfaces.
+     - Under metal=2, return kIOReturnUnsupported for s->client != NULL
+       surfaces (matching K90 AnnibaleGPUMemory.inc) so AnnibaleMetal takes
+       its client-memory upload path.
+
+  3. BoardGPU.cpp hostBuffer() + clientMemoryForType() + kMsmSetParam:
+     - Under metal=2, return kIOReturnUnsupported from hostBuffer() (0x7c),
+       matching K90 (!gGPUCoherent) so AnnibaleMetal uses WC BOs + mirror
+       pull instead of incoherent host mappings.
+     - Set kIOMapGuardedSmall in clientMemoryForType() for non-IOBuffer
+       non-surface descriptors (matching K90 AnnibaleGPU.cpp).
+     - Match K90 kMsmSetParam: accept MSM_PARAM_COMM (0x0c) and
+       MSM_PARAM_CMDLINE (0x0d), return kIOReturnBadArgument otherwise.
+
+  4. adreno_gen8.c:
+     - Under metal=2, align adreno8_gpu_parameter() with K90
+       annibale_gpu_parameter() (refuse 0x05/0x0e/0x0f/0x12/0x13/0x15/0x17).
+     - Add adreno8_fault_cool_down() when HWSCHED latches hfi_failed so GX
+       attempts a one-shot HFI 30 drop to OPP 1 (160 MHz) instead of baking
+       at high clock after a fault.
+---
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index da527aa..1b57017 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2061,6 +2061,7 @@ static struct {
+ 	bool close_on_stop;
+ 	bool hfi_failed;
+ 	bool ifpc;
++	uint32_t metal_mode;
+ 	uint32_t hwctx_count;
+ 	struct adreno8_hwctx hwctx[ADRENO8_HWCTX_SLOTS];
+ 	vm_offset_t gpu;
+@@ -2343,6 +2344,23 @@ adreno8_ring_time(uint32_t which, uint32_t end)
+ 	adreno8_ring_put(0u);
+ }
+ 
++/* Best-effort thermal drop to OPP 1 (160 MHz) when HWSCHED latches a fatal fault so GX does not bake at 1050 MHz. */
++static void
++adreno8_fault_cool_down(void)
++{
++	if (g_a8.hfi.view == 0 || g_a8.dcvs_now <= 1u) {
++		g_a8.dcvs_max = 1u;
++		return;
++	}
++	const uint32_t msg[3] = { 1u, 1u, adreno8_opp_bus[1] };
++	if (adreno8_hfi_send(&g_a8.hfi, 30u, msg, 3u, "fault cool-down")) {
++		printf("adreno8: HWSCHED fault cool-down: %u -> %u MHz\n",
++		    adreno8_opp_hz[g_a8.dcvs_now] / 1000000u, adreno8_opp_hz[1] / 1000000u);
++		g_a8.dcvs_now = 1u;
++	}
++	g_a8.dcvs_max = 1u;
++}
++
+ /* Keep the translation and all outstanding BOs pinned on a fatal HFI fault.
+  * Clearing ready here would let BoardGPU free active DMA pages. */
+ static bool
+@@ -2351,6 +2369,7 @@ adreno8_hwctx_poll(void)
+ 	if (!g_a8.hfi_failed && !adreno8_hfi_poll(&g_a8.hfi)) {
+ 		g_a8.hfi_failed = true;
+ 		printf("adreno8: HWSCHED fault: submissions closed until cold boot\n");
++		adreno8_fault_cool_down();
+ 	}
+ 	return !g_a8.hfi_failed;
+ }
+@@ -2635,8 +2654,13 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x09: /* FAULTS */
+ 	case 0x0a: /* SUSPENDS */
+ 	case 0x11: /* RAYTRACING */
++		*value = 0ULL;
++		return true;
+ 	case 0x15: /* HAS_PRR */
+ 	case 0x17: /* AQE */
++		if (g_a8.metal_mode == 2u) {
++			return false;
++		}
+ 		*value = 0ULL;
+ 		return true;
+ 	case 0x02: /* GMEM_SIZE */
+@@ -2650,6 +2674,9 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		    (uint64_t)adreno8_opp_hz[g_a8_opp_count] : ADRENO8_MAX_FREQ_HZ;
+ 		return true;
+ 	case 0x05: /* TIMESTAMP */
++		if (g_a8.metal_mode == 2u) {
++			return false;
++		}
+ 		*value = mach_absolute_time();
+ 		return true;
+ 	case 0x07: /* PRIORITIES */
+@@ -2657,6 +2684,9 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		return true;
+ 	case 0x0e: /* VA_START */
+ 	case 0x0f: /* VA_SIZE */
++		if (g_a8.metal_mode == 2u) {
++			return false;
++		}
+ 		*value = (which == 0x0e) ? ADRENO8_VA_START :
+ 		    (g_a8.hwsched ? ADRENO8_VA_SIZE_HWSCHED : ADRENO8_VA_SIZE);
+ 		return true;
+@@ -2664,9 +2694,15 @@ adreno8_gpu_parameter(uint32_t which, uint64_t *value)
+ 		*value = 16ULL;
+ 		return true;
+ 	case 0x12: /* UBWC_SWIZZLE */
++		if (g_a8.metal_mode == 2u) {
++			return false;
++		}
+ 		*value = 6ULL;
+ 		return true;
+ 	case 0x13: /* MACROTILE_MODE */
++		if (g_a8.metal_mode == 2u) {
++			return false;
++		}
+ 		*value = 1ULL;
+ 		return true;
+ 	case 0x14: /* UCHE_TRAP_BASE */
+@@ -4557,6 +4593,7 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	uint32_t close_on_stop = 0;
+ 	(void)PE_parse_boot_argn("adreno8_close", &close_on_stop, sizeof(close_on_stop));
+ 	g_a8.close_on_stop = close_on_stop == 1u;
++	(void)PE_parse_boot_argn("metal", &g_a8.metal_mode, sizeof(g_a8.metal_mode));
+ 	g_a8.hwctx_count = nslots;
+ 	g_a8.gpu = gpu;
+ 	g_a8.gmu = gmu;
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index b813f98..2cd8300 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -268,6 +268,7 @@ gpuRefusalSaid(void)
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
++static uint32_t gGPUMetalMode;                  /* boot-arg metal=1 (HakiosMetal) or metal=2 (AnnibaleMetal) */
+ /*
+  * boot-arg gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's
+  * 40-55 ms ones, widgets) has the window server's frames wait behind all of them. Every program but the window server
+@@ -379,11 +380,21 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ {
+ 	uint32_t fence = surface->drawn;
+ 	bool done = true;
++	bool syncCache = false;
+ 
+ 	if (fence != 0 && gGPULock != NULL) {
+ 		IOLockLock(gGPULock);
+ 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
++		if (done && surface->cpuSynced != fence) {
++			surface->cpuSynced = fence;
++			syncCache = surface->client == NULL && surface->kbase != NULL &&
++			    surface->info.allocSize != 0;
++		}
+ 		IOLockUnlock(gGPULock);
++		if (syncCache) {
++			/* Clean/invalidate stale CPU cache lines before CPU reads GPU-rendered DRAM pixels. */
++			hakios_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
++		}
+ 	}
+ 	return done;
+ }
+@@ -579,6 +590,8 @@ HakiosGPUStart(void)
+ 	uint64_t chip_id = 0;
+ 
+ 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
++	gGPUMetalMode = 0;
++	(void)PE_parse_boot_argn("metal", &gGPUMetalMode, sizeof(gGPUMetalMode));
+ 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
+ 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
+ 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
+@@ -1535,6 +1548,10 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ IOReturn
+ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
+ {
++	if (gGPUMetalMode == 2u) {
++		/* Match K90 AnnibaleGPUMemory.inc (!gGPUCoherent): refuse 0x7c so AnnibaleMetal uses WC BOs + mirror pull. */
++		return kIOReturnUnsupported;
++	}
+ 	const uint64_t start = trunc_page_64(request->address), end = round_page_64(request->address + request->bytes);
+ 	const uint64_t from = request->address - start, size = (request->bytes + 4095) & ~4095ull;
+ 	struct gpu_buffer * b;
+@@ -1601,6 +1618,11 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ 		return kIOReturnNotFound;
+ 	}
+ 	if (s->client != NULL) {
++		if (gGPUMetalMode == 2u) {
++			/* Match K90 AnnibaleGPUMemory.inc: AnnibaleMetal uploads client-memory surfaces via its copy path. */
++			MiniIOSurfaceDrop(s);
++			return kIOReturnUnsupported;
++		}
+ 		return clientSurfaceBuffer(s, request, began);
+ 	}
+ 	size = round_page_64(s->info.allocSize);
+@@ -1613,11 +1635,13 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	/*
+ 	 * (the GPU's buffer runs past the surface: freedreno lays an image out with its height aligned to four
+ 	 * rows, and SpringBoard's 2622x1206 surfaces -- 1208 rows of 10496 bytes -- were refused for wanting
+-	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory)
++	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory.
++	 * For metal=2 / AnnibaleMetal, report the exact IOSubMemoryDescriptor length `size` so fd_bo_prefault()
++	 * never faults past the end of the user mapping while SMMU still maps the trailing guard pages.)
+ 	 */
+ 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
+ 
+-	request->size = mapped;
++	request->size = (gGPUMetalMode == 2u) ? size : mapped;
+ 	request->offset = s->info.offset;
+ 	request->rowBytes = s->info.bytesPerRow;
+ 	request->width = s->info.width;
+@@ -2283,6 +2307,9 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
+ 		b->seen = true;
+ 		*memory = b->memory;
+ 		*options = 0;
++		if (OSDynamicCast(IOBufferMemoryDescriptor, b->memory) == NULL && b->surface == NULL) {
++			*options = kIOMapGuardedSmall | ((b->flags & MSM_BO_GPU_READONLY) ? kIOMapReadOnly : 0);
++		}
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
+@@ -2402,7 +2429,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kMsmGetParam:
+ 		ret = hakios_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
+ 		break;
+-	case kMsmSetParam:                              /* the program's name, for Linux's lists of who uses the GPU */
++	case kMsmSetParam:                              /* the program's name/cmdline (0x0c/0x0d); refuse others like EN_VM_BIND */
++		if (r.param.param != 0x0cu && r.param.param != 0x0du) {
++			ret = kIOReturnBadArgument;
++		}
++		break;
+ 	case kMsmGemCpuFini:
+ 		break;
+ 	case kMsmSubmitQueueClose: {

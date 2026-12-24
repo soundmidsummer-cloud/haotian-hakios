@@ -1,15 +1,5 @@
-From fb2aed8ef5b8e3e6b6ecb933eedf34741cdc6248 Mon Sep 17 00:00:00 2001
-From: Vae <vae@localhost>
-Date: Sun, 6 Dec 2026 09:31:15 +0800
-Subject: [PATCH] adreno_gen8: add step 6 SMMU CB2/fw load and step 7 GMU CM3
- boot
-
----
- drivers/board/adreno_gen8.c | 616 +++++++++++++++++++++++++++++++++++-
- 1 file changed, 608 insertions(+), 8 deletions(-)
-
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 53a8fc6..e292174 100644
+index 53a8fc6b..e2921743 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -6,20 +6,28 @@
@@ -708,6 +698,3 @@ index 53a8fc6..e292174 100644
  	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
  		return;
  	}
--- 
-2.43.0
-

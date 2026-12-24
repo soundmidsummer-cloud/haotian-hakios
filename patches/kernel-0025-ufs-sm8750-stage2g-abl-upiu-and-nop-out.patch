@@ -1,19 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 05:49:07 +0000
-Subject: [PATCH] ufs: dump ABL last UPIU and test pure transport NOP OUT ping
- in Stage 2
-
----
- drivers/board/ufs.c | 75 ++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 71 insertions(+), 4 deletions(-)
-
 diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
-index 0ae4e01..fcf3a97 100644
+index ac63e5d8..23b57ceb 100644
 --- a/drivers/board/ufs.c
 +++ b/drivers/board/ufs.c
-@@ -2141,6 +2141,60 @@ ufs_probe_try_hibern8_exit(vm_offset_t hc, struct ufs_hiber_diag *d)
+@@ -2251,6 +2251,60 @@ ufs_probe_try_hibern8_exit(vm_offset_t hc, struct ufs_hiber_diag *d)
  	d->uhxs_us = us2;
  }
  
@@ -74,7 +63,7 @@ index 0ae4e01..fcf3a97 100644
  static void
  ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t is,
      uint32_t orig_ba, uint32_t orig_bau, uint32_t orig_dbr)
-@@ -2152,8 +2206,9 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2262,8 +2316,9 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  		return;
  	}
  
@@ -85,7 +74,7 @@ index 0ae4e01..fcf3a97 100644
  	uint64_t orig_full = ((uint64_t)orig_bau << 32) | orig_ba;
  	if (orig_full != 0 && (orig_full & 0xfffULL) == 0) {
  		vm_offset_t orig_map = ml_io_map((vm_offset_t)orig_full, 0x1000u);
-@@ -2161,6 +2216,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2271,6 +2326,12 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  			for (unsigned k = 0; k < 8u; k++) {
  				abl_utrd[k] = rd(orig_map + 4u * k);
  			}
@@ -98,7 +87,7 @@ index 0ae4e01..fcf3a97 100644
  		}
  	}
  
-@@ -2194,6 +2255,11 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2304,6 +2365,11 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  	printf("ufs_probe: stage2: UTRL switched to %#llx (saved %#x:%08x)\n",
  	    utrl_pa, orig_bau, orig_ba);
  
@@ -110,7 +99,7 @@ index 0ae4e01..fcf3a97 100644
  	/* 1. TEST UNIT READY (LUN 0) -- link already awake in PA_PWRMODE=0x11 (2-lane FAST_MODE) */
  	uint8_t cdb[16];
  	uint32_t ocs = 0, us = 0;
-@@ -2204,9 +2270,10 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
+@@ -2314,9 +2380,10 @@ ufs_probe_stage2_scsi_gpt(vm_offset_t hc, uint32_t hce, uint32_t hcs, uint32_t i
  
  	printf("ufs_probe: stage2: dma low4g=%u utrl=%#llx ucd=%#llx data=%#llx\n",
  	    low4g ? 1u : 0u, utrl_pa, ucd_pa, data_pa);
@@ -124,6 +113,3 @@ index 0ae4e01..fcf3a97 100644
  	printf("ufs_probe: stage2: LUN0 TUR rc=%d ocs=%#x st=%#x in %u us\n", rc, ocs, st, us);
  	if (rc != 0) {
  		uint32_t utrd_d[8];
--- 
-2.56.1
-

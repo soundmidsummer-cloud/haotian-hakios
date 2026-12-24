@@ -1,16 +1,5 @@
-From 5673a9191fc7c50f8aa8510425bd4e8fd19de75e Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Sun, 6 Dec 2026 03:34:21 +0000
-Subject: [PATCH] adreno8: step 12 TrustZone PAS 13 zap (0x9b09a000) +
- CP_SET_PROTECTED_MODE(0) + post-ZAP write
-
----
- drivers/board/adreno_gen8.c | 263 +++++++++++++++++++++++++++++++++++-
- 1 file changed, 261 insertions(+), 2 deletions(-)
-
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 586b986..84a64d6 100644
+index 586b9868..84a64d61 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -13,6 +13,7 @@
@@ -305,6 +294,3 @@ index 586b986..84a64d6 100644
  	}
  
  out:
--- 
-2.56.1
-

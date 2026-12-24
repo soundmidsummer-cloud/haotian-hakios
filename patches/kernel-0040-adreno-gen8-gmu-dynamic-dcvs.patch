@@ -1,20 +1,8 @@
-From a90efbe5437afaf44cfab3bbbe7e57c685e2f7b6 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 11:41:41 +0000
-Subject: [PATCH] adreno8: add live GMU dynamic DCVS governor (160..832 MHz)
- and sysctl/GET_PARAM telemetry
-
----
- drivers/board/adreno.c      |  33 ++++++
- drivers/board/adreno_gen8.c | 198 +++++++++++++++++++++++++++++++++++-
- 2 files changed, 227 insertions(+), 4 deletions(-)
-
 diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
-index 2c8afdf..42f07f9 100644
+index af10536c..8b3d58e8 100644
 --- a/drivers/board/adreno.c
 +++ b/drivers/board/adreno.c
-@@ -3406,6 +3406,8 @@ static void gpu_block_stop(void);
+@@ -3458,6 +3458,8 @@ static void gpu_block_stop(void);
  #if !defined(FAKEKERNEL_H)
  extern bool adreno8_gpu_ready(void);
  extern bool adreno8_gpu_owned(void);
@@ -23,7 +11,7 @@ index 2c8afdf..42f07f9 100644
  extern bool adreno8_gpu_parameter(uint32_t which, uint64_t *value);
  extern uint64_t adreno8_gpu_address(uint64_t size);
  extern void adreno8_gpu_address_free(uint64_t address, uint64_t size);
-@@ -3488,6 +3490,11 @@ hakios_gpu_ready(void)
+@@ -3540,6 +3542,11 @@ hakios_gpu_ready(void)
  uint32_t
  hakios_adreno_core_mhz(void)
  {
@@ -35,7 +23,7 @@ index 2c8afdf..42f07f9 100644
  	uint32_t hz;
  
  	if (!gpu_kept || !core_is_on) {
-@@ -3766,6 +3773,32 @@ uint32_t hakios_gpu_kept_seconds = 10;
+@@ -3830,6 +3837,32 @@ uint32_t hakios_gpu_kept_seconds = 10;
  SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_kept_seconds, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_kept_seconds, 0,
      "a GPU buffer kept for its program is let go this many seconds after it was given back (0: never so)");
  
@@ -69,7 +57,7 @@ index 2c8afdf..42f07f9 100644
  
  static int
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 8a154b7..19b9555 100644
+index 8a154b72..f6b2a991 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -1708,6 +1708,8 @@ adreno8_step12_zap_authenticate(void)
@@ -369,6 +357,3 @@ index 8a154b7..19b9555 100644
  	}
  
  out:
--- 
-2.56.1
-

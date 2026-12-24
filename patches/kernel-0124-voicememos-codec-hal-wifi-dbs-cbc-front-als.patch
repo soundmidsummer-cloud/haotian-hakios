@@ -1,0 +1,65 @@
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -249,8 +249,8 @@ struct device {
+  */
+ #ifdef HAKIOS_IOS27
+ #define CODEC_CHANNELS          4
+-static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic', 'emic' };
+-static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2", "MicrophoneBuiltIn" };
++static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic' };
++static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2" };
+ #else
+ #define CODEC_CHANNELS          1
+ static const UInt32 mic_sources[] = { MIC_SOURCE };
+@@ -266,7 +266,7 @@ static CFDictionaryRef codec_mcc_dict = NULL;
+ #define LATENCY_SPK_DEV         3840u           /* 80 ms: 4 x 20 ms DSP in-flight */
+ #define LATENCY_SPK_STR         960u            /* 20 ms prefill / guard */
+ #define SAFETY_SPK              480u            /* 10 ms safety offset */
+-#define LATENCY_MIC_DEV         1920u           /* 40 ms capture ring buffer */
++#define LATENCY_MIC_DEV         960u            /* 20 ms capture (matches reference HAL) */
+ #define LATENCY_MIC_STR         480u            /* 10 ms capture period */
+ #define SAFETY_MIC              480u            /* 10 ms safety offset */
+ 
+@@ -993,6 +993,17 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 	struct value v;
+ 
+ 	memset(&v, 0, sizeof(v));
++#ifdef HAKIOS_IOS27
++	/* custom property list: empty on every object but the codec (volume/source controls included) */
++	if (selector == 'cust' && object != OBJECT_CODEC && object >= OBJECT_PLUGIN && object <= OBJECT_LAST) {
++		v.empty = true;
++		return v;
++	}
++	if (selector == 'clk#' && object == OBJECT_PLUGIN) {
++		v.empty = true;         /* kAudioPlugInPropertyClockDeviceList */
++		return v;
++	}
++#endif
+ #define WORD(x)         (v.u.words[0] = (x), v.size = sizeof(UInt32))
+ #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
+ #define STRING(x)       (v.u.string = (x), v.string = true, v.size = sizeof(CFStringRef))
+@@ -1155,6 +1166,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			WORD(d->object);
+ 			break;
+ 		case kAudioDevicePropertyClockDomain:
++			WORD(1);                /* one shared system clock domain (as the reference HAL) */
++			break;
+ 		case kAudioDevicePropertyIsHidden:
+ 			WORD(0);
+ 			break;
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -1194,11 +1194,11 @@ uint32_t haotian_wifi_vcmode(void) { uint32_t v = 5; (void)PE_parse_boot_argn("w
+ int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_skip_sta_ps(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_skip_staps", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
+-int haotian_wifi_hw_mode(void) { uint32_t m = 255; (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
++int haotian_wifi_hw_mode(void) { uint32_t m = 1; /* DBS: mac0 = 2.4G, mac1 = all 5G */ (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
+ int haotian_wifi_sar(void) { uint32_t v = 28; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
+-int haotian_wifi_no_cbc(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_no_cbc(void) { uint32_t v = 0; /* haotian DT: qcom,wlan-cbc-enabled */ (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_qdss(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_qdss", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_htt_stats(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_httstats", &v, sizeof(v)); return v != 0; }
+ uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 2; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }

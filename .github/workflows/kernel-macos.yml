@@ -1,5 +1,13 @@
-# Build XNU kernel, loader.efi, OpenDuet.bin, and OpenLaunchd (launchd + root.img) on macOS 15,
-# then smoke-test the full OpenDuet -> loader.efi -> XNU -> OpenLaunchd boot chain in QEMU!
+# Unified boot-chain CI on macOS 15:
+#   uefi         - builds the provided UEFI module (xnu-uefi v0.8.0 + uefi/patches -> OpenDuet.fd) and the
+#                  unchanged stable OpenDuet.bin (xnu-opencore + patches/opencore-*.patch)
+#   xnuloader    - builds XNULoader (arch/arm64/boot of the pinned hakios-xnu-kernel; haotian 0xB9000000 flags)
+#   xnu          - builds XNU 12377 arm64e + Darwin 26 userland + OpenLaunchd root.img (stable path unchanged)
+#   boot-payload - collects the three component artifacts, runs the boot interface tests, packs the unified
+#                  payload with SHA256 manifest, runs QEMU feasibility tests (stable OpenDuet and provided UEFI
+#                  module with XNULoader), runs post-build gates and uploads haotian-kernel-<sha>.
+# The stable device path (fetch-ci-and-pack.sh / pack-darwin26-boot.sh / boot-now.sh) keeps the same artifact
+# files and the same OpenDuet.bin; no step here flashes or modifies a phone.
 name: kernel
 
 on:
@@ -20,36 +28,306 @@ on:
       - 'soc.dtsi'
       - 'upstream.lock'
       - 'patches/*.patch'
-      - 'tools/pac_check.c'
-      - 'tools/gpu_check.c'
-      - 'tools/gpu_render.c'
+      - 'patches/gpu2/*.patch'
+      - 'tools/*.c'
+      - 'tools/*.h'
+      - 'tools/**'
+      - 'scripts/pack-darwin26-boot.sh'
+      - 'scripts/device-test/**'
+      - 'scripts/build-annibale-metal.sh'
+      - 'patches/annibale/*.patch'
+      - '.github/workflows/pack-darwin26-macos.yml'
+      - '.github/workflows/annibale-metal-macos.yml'
+      - 'scripts/fetch-ci-and-pack.sh'
+      - 'scripts/build-gpu2-metal.sh'
+      - 'scripts/build-manifest.sh'
+      - 'scripts/build_manifest.py'
+      - 'scripts/verify-build-gates.sh'
+      - 'scripts/apply-patches.sh'
+      - 'scripts/test-boot-interface.py'
+      - 'scripts/qemu_boot_test.py'
+      - 'scripts/pack_boot_payload.py'
+      - 'scripts/make_qemu_chain_image.py'
+      - 'boot/**'
+      - 'uefi/build.sh'
+      - 'uefi/module.json'
+      - 'uefi/patches/**'
+      - 'README.md'
       - '.github/workflows/kernel-macos.yml'
   pull_request:
     paths:
       - 'board.dts'
       - 'soc.dtsi'
+      - 'upstream.lock'
       - 'patches/*.patch'
-      - 'tools/pac_check.c'
-      - 'tools/gpu_check.c'
-      - 'tools/gpu_render.c'
+      - 'patches/gpu2/*.patch'
+      - 'tools/*.c'
+      - 'tools/*.h'
+      - 'tools/**'
+      - 'scripts/pack-darwin26-boot.sh'
+      - 'scripts/device-test/**'
+      - 'scripts/build-annibale-metal.sh'
+      - 'patches/annibale/*.patch'
+      - '.github/workflows/pack-darwin26-macos.yml'
+      - '.github/workflows/annibale-metal-macos.yml'
+      - 'scripts/fetch-ci-and-pack.sh'
+      - 'scripts/build-gpu2-metal.sh'
+      - 'scripts/build-manifest.sh'
+      - 'scripts/build_manifest.py'
+      - 'scripts/verify-build-gates.sh'
+      - 'scripts/apply-patches.sh'
+      - 'scripts/test-boot-interface.py'
+      - 'scripts/qemu_boot_test.py'
+      - 'scripts/pack_boot_payload.py'
+      - 'scripts/make_qemu_chain_image.py'
+      - 'boot/**'
+      - 'uefi/build.sh'
+      - 'uefi/module.json'
+      - 'uefi/patches/**'
+      - 'README.md'
+      - '.github/workflows/kernel-macos.yml'
 
 permissions:
   contents: read
+  actions: read
 
 env:
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
-  KERNEL_SHA: d07af09f92ab284d73f00969803dbda04d59b796
+  KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
   BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
+  UEFI_REPOSITORY: oosexgang/xnu-uefi
+  UEFI_SHA: 34f62f9b00028eab92c50f7224890354f31160e0
   XNU_ARCH: ${{ inputs.xnu_arch || 'arm64e' }}
   LOADER_CFLAGS: '-DPAYLOAD_BASE=0xB9000000ULL -DPAYLOAD_MAX_SIZE=0x04000000ULL'
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
-  kernel:
-    name: kernel (${{ inputs.xnu_arch || 'arm64e' }}) + loader + OpenDuet + OpenLaunchd (macOS 15)
-    runs-on: macos-15
+  uefi:
+    name: uefi (${{ inputs.xnu_arch || 'arm64e' }}) - provided xnu-uefi OpenDuet + stable OpenDuet (macOS 15)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UEFI_REPOSITORY }}
+          ref: ${{ env.UEFI_SHA }}
+          path: phone/upstream/uefi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-19.1.7
+          key: llvm-19.1.7-macos-x64-v1
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, Python 3.12)
+        run: |
+          set -euo pipefail
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
+          for tool in clang ld.lld lld-link llvm-objcopy llvm-objdump python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v "$tool")"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
+        working-directory: phone
+        run: bash scripts/verify-build-gates.sh --static
+
+      - name: Build stable OpenDuet.bin (xnu-opencore + patches/opencore-0001..0008, unchanged path)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          python3 - "$PWD/upstream/bootloader" "$OUT" <<'PY'
+          import pathlib, sys
+          oc, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          sys.path.insert(0, str(oc))
+          from Library import OcDuetLib
+          p = OcDuetLib.build(out / "OpenDuet.bin")
+          assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
+          d = p.read_bytes()
+          assert len(d) > 0 and len(d) % 4096 == 0 and d[56:60] == b"ARMd" and d[64:68] == b"ODCF"
+          print(f"stable OpenDuet.bin {len(d)} bytes")
+          PY
+          (cd "$OUT" && shasum -a 256 OpenDuet.bin > uefi-stable.sha256)
+
+      - name: Build provided UEFI module (xnu-uefi v0.8.0 + uefi/patches -> OpenDuet.fd) + module tests
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          bash uefi/build.sh --upstream "$PWD/upstream/uefi" --out "$OUT" --tests
+
+      - name: Boot interface contract tests (source + provided UEFI snapshot vs pinned upstream)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --uefi-upstream "$PWD/upstream/uefi" \
+            --artifacts "$OUT" --json "$OUT/boot-interface-uefi.json"
+
+      - name: Summary (UEFI)
+        run: |
+          {
+            echo "### haotian UEFI build: provided xnu-uefi OpenDuet.fd + stable OpenDuet.bin"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/uefi-stable.sha256"
+            cat "$GITHUB_WORKSPACE/out-artifacts/uefi.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-uefi-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  xnuloader:
+    name: xnuloader (${{ inputs.xnu_arch || 'arm64e' }}) - XNULoader arch/arm64/boot (macOS 15)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 (macOS X64)
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm-19.1.7
+          key: llvm-19.1.7-macos-x64-v1
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, Python 3.12)
+        run: |
+          set -euo pipefail
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
+          for tool in clang lld-link llvm-objdump python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v $tool)"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - name: Stage haotian device package and check board tables
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          mkdir -p work/pkg/haotian
+          cp board.dts soc.dtsi README.md work/pkg/haotian/
+          cd upstream/kernel
+          python3 tools/device.py add --from "$GITHUB_WORKSPACE/phone/work/pkg"
+          python3 tools/boards.py check
+          python3 tools/boards.py status haotian || true
+
+      - name: Build XNULoader (haotian PAYLOAD_BASE=0xB9000000, PAYLOAD_MAX_SIZE=0x04000000)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          bash boot/xnuloader/build.sh --kernel "$PWD/upstream/kernel" --out "$OUT"
+
+      - name: Boot interface contract tests (XNULoader module + loader.efi artifact)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --artifacts "$OUT" \
+            --json "$OUT/boot-interface-xnuloader.json"
+
+      - name: Summary (XNULoader)
+        run: |
+          {
+            echo "### haotian XNULoader build (arch/arm64/boot of pinned hakios-xnu-kernel)"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/loader.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-xnuloader-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  xnu:
+    name: xnu (${{ inputs.xnu_arch || 'arm64e' }}) - XNU 12377 + Darwin 26 userland + OpenLaunchd (macOS 15)
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -82,18 +360,53 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
           echo "XCODE_VERSION=$(xcodebuild -version | head -1)" >> "$GITHUB_ENV"
 
-      - name: Host tools (LLVM, LLD, autotools, Python 3.12, QEMU)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache prebuilt LLVM 19.1.7 and host gawk (macOS X64)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/llvm-19.1.7
+            ~/gawk-5.3.1
+          key: llvm-19.1.7-gawk-5.3.1-macos-x64-v2
+
+      - name: Host tools (prebuilt LLVM/LLD 19.1.7, autotools, gawk, Python 3.12)
         run: |
           set -euo pipefail
-          brew install gawk llvm lld autoconf automake python@3.12 xz qemu
-          llvm_bin="$(brew --prefix llvm)/bin"
-          lld_bin="$(brew --prefix lld)/bin"
-          py_bin="$(brew --prefix python@3.12)/libexec/bin"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
-          echo "$lld_bin" >> "$GITHUB_PATH"
-          echo "$py_bin" >> "$GITHUB_PATH"
-          export PATH="$llvm_bin:$lld_bin:$py_bin:$PATH"
-          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake qemu-system-aarch64; do
+          LLVM_DIR="$HOME/llvm-19.1.7"
+          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
+          fi
+          GAWK_DIR="$HOME/gawk-5.3.1"
+          if ! command -v gawk >/dev/null 2>&1 && [ ! -x "$GAWK_DIR/bin/gawk" ]; then
+            TMP_GAWK=$(mktemp -d)
+            for u in \
+              "https://mirror.fcix.net/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://mirrors.kernel.org/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://mirrors.ocf.berkeley.edu/gnu/gawk/gawk-5.3.1.tar.xz" \
+              "https://ftpmirror.gnu.org/gnu/gawk/gawk-5.3.1.tar.xz"; do
+              if curl -fsSL --retry 2 --connect-timeout 15 "$u" -o "$TMP_GAWK/gawk.tar.xz"; then
+                break
+              fi
+            done
+            tar -xJf "$TMP_GAWK/gawk.tar.xz" -C "$TMP_GAWK"
+            (cd "$TMP_GAWK/gawk-5.3.1" && ./configure --prefix="$GAWK_DIR" --without-readline --disable-mpfr --disable-nls >/dev/null && make -j"$(sysctl -n hw.logicalcpu)" >/dev/null && make install >/dev/null)
+            rm -rf "$TMP_GAWK"
+          fi
+          if [ -x "$GAWK_DIR/bin/gawk" ]; then
+            echo "$GAWK_DIR/bin" >> "$GITHUB_PATH"
+            export PATH="$GAWK_DIR/bin:$PATH"
+          fi
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_DIR/bin:$PATH"
+          brew install autoconf automake
+          command -v gawk >/dev/null 2>&1 || brew install gawk
+          command -v xz >/dev/null 2>&1 || brew install xz
+          for tool in clang ld.lld ld64.lld lld-link llvm-objcopy llvm-objdump autoreconf automake gawk xz python3; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               echo "missing $tool" >&2
               exit 1
@@ -108,6 +421,10 @@ jobs:
           bash scripts/apply-patches.sh --check
           bash scripts/apply-patches.sh
 
+      - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
+        working-directory: phone
+        run: bash scripts/verify-build-gates.sh --static
+
       - name: Stage haotian device package and check board tables
         working-directory: phone
         run: |
@@ -119,9 +436,40 @@ jobs:
           python3 tools/boards.py check
           python3 tools/boards.py status haotian || true
 
-      - name: setup-macos.sh --check
+      - name: Verify host toolchain (Xcode + prebuilt LLVM/LLD + Python 3.12)
         working-directory: phone/upstream/kernel
-        run: bash scripts/setup-macos.sh --check
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'
+          for tool in gawk ld64.lld lld-link xz; do
+            command -v "$tool" >/dev/null
+          done
+          echo "Xcode: $(xcode-select -p)"
+          echo "iPhoneOS SDK: $(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Python: $(python3 --version 2>&1)"
+          echo "LLVM: $(dirname "$(dirname "$(command -v ld64.lld)")")"
+
+      - name: Cache ath12k pinned sources (Linux v7.0.14 + UniXNU/Ath12kWifi)
+        uses: actions/cache@v4
+        with:
+          path: |
+            phone/work/ath12k-build/deps
+            phone/work/ath12k-build/ath12kwifi
+          key: ath12k-v7.0.14-f6bf561f
+
+      - name: Build ath12k.o Wi-Fi driver (${{ env.XNU_ARCH }}, WCN7861 Peach v2 17cb:110e)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          ATH_OUT="$PWD/upstream/xnu-12377-hakios-deps/build/ath11k/out/ath11k.o"
+          bash tools/mk-ath12k-haotian.sh \
+            --arch "${XNU_ARCH}" \
+            --build-dir "$PWD/work/ath12k-build" \
+            --out "$ATH_OUT"
+          test -s "$ATH_OUT"
+          file "$ATH_OUT"
+          nm -g "$ATH_OUT" > "$RUNNER_TEMP/ath12k.nm"
+          grep -q '_nw_wifi_start' "$RUNNER_TEMP/ath12k.nm"
 
       - name: Build XNU kernel (${{ env.XNU_ARCH }})
         working-directory: phone/upstream/kernel
@@ -136,32 +484,21 @@ jobs:
             file "$K" | grep -q 'arm64e'
             otool -l "$K" | grep -q '__pac_keys'
           fi
+          nm "$K" > "$RUNNER_TEMP/kernel.nm"
+          grep -q '_nw_wifi_start' "$RUNNER_TEMP/kernel.nm"
           shasum -a 256 "$K" | tee kernel.sha256
 
-      - name: Build loader.efi (PAYLOAD_BASE=0xB9000000, Aff2=1 MPIDR, direct-boot PAC handoff)
-        working-directory: phone/upstream/kernel
-        run: |
-          set -euo pipefail
-          bash arch/arm64/boot/build.sh
-          test -f arch/arm64/boot/loader.efi
-          llvm-objdump -d arch/arm64/boot/loader.efi > "${RUNNER_TEMP}/loader.dis" 2>/dev/null || true
-          grep -q 'movk.*0xb900' "${RUNNER_TEMP}/loader.dis"
-          shasum -a 256 arch/arm64/boot/loader.efi | tee loader.sha256
-
-      - name: Build OpenDuet.bin, OpenLaunchd, arm64e pac_check & smoke-test in QEMU
+      - name: Build XNU 12377 userland, PAC/GPU/haptics test tools and OpenLaunchd root.img (stable path)
         working-directory: phone
         run: |
           set -euo pipefail
           OUT="$GITHUB_WORKSPACE/out-artifacts"
           mkdir -p "$OUT"
           K="$PWD/upstream/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837"
-          L="$PWD/upstream/kernel/arch/arm64/boot/loader.efi"
+          test -f "$K"
           cp "$K" "$OUT/mach.development.bcm2837"
-          cp "$L" "$OUT/loader.efi"
           cp upstream/kernel/kernel.sha256 "$OUT/kernel.sha256"
-          cp upstream/kernel/loader.sha256 "$OUT/loader.sha256"
-
-          # Build freestanding arm64e (CPU_SUBTYPE_ARM64E) hardware PAC & Adreno 830 BoardGPU test binaries
+          # Build freestanding hardware PAC (arm64e) & Adreno 830 BoardGPU (${XNU_ARCH}) test binaries
           xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
@@ -171,32 +508,278 @@ jobs:
           otool -hv "$OUT/pac_check"
           file "$OUT/pac_check" | grep -q 'arm64e'
 
-          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
             -o "$OUT/gpu_check" tools/gpu_check.c
           chmod 755 "$OUT/gpu_check"
           file "$OUT/gpu_check"
           otool -hv "$OUT/gpu_check"
-          file "$OUT/gpu_check" | grep -q 'arm64e'
+          file "$OUT/gpu_check" | grep -q "${XNU_ARCH}"
 
-          xcrun --sdk iphoneos clang -arch arm64e -O2 -static -nostdlib -ffreestanding \
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
             -fno-builtin -fno-stack-protector -Wall -Wextra \
             -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
             -o "$OUT/gpu_render" tools/gpu_render.c
           chmod 755 "$OUT/gpu_render"
           file "$OUT/gpu_render"
           otool -hv "$OUT/gpu_render"
-          file "$OUT/gpu_render" | grep -q 'arm64e'
+          file "$OUT/gpu_render" | grep -q "${XNU_ARCH}"
 
-          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" "$XNU_ARCH" <<'PY'
+          xcrun --sdk iphoneos clang -arch "${XNU_ARCH}" -O2 -static -nostdlib -ffreestanding \
+            -fno-builtin -fno-stack-protector -Wall -Wextra \
+            -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$OUT/haptic_check" tools/haptic_check.c
+          chmod 755 "$OUT/haptic_check"
+          file "$OUT/haptic_check"
+          otool -hv "$OUT/haptic_check"
+          file "$OUT/haptic_check" | grep -q "${XNU_ARCH}"
+
+          # Host-side unit test for tools/mkxpc.c (bplist00 + XML1 + deny/fairplayd dedup + native launchd.plist key preservation)
+          cc -DHOST_TEST -O2 -Wall -Wextra -Werror tools/mkxpc.c -o "${RUNNER_TEMP}/mkxpc_host_test"
+          python3 - "${RUNNER_TEMP}/mkxpc_host_test" <<'PY'
+          import datetime, pathlib, plistlib, subprocess, sys, tempfile
+          bin_path = sys.argv[1]
+          with tempfile.TemporaryDirectory() as td:
+              root = pathlib.Path(td)
+              ld = root / "LaunchDaemons"
+              ld.mkdir()
+              with (ld / "com.apple.fairplayd.H2.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.fairplayd.H2", "Program": "/usr/libexec/fairplayd.H2", "MachServices": {"com.apple.fairplayd": True}, "ThrottleInterval": 10}, f, fmt=plistlib.FMT_BINARY)
+              with (ld / "com.apple.SpringBoard.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.SpringBoard", "Program": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"}, f, fmt=plistlib.FMT_BINARY)
+              with (ld / "com.apple.notifyd.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.notifyd", "Program": "/usr/sbin/notifyd"}, f, fmt=plistlib.FMT_XML)
+              with (ld / "com.apple.softwareupdated.plist").open("wb") as f:
+                  plistlib.dump({"Label": "com.apple.softwareupdated", "Program": "/bin/false", "MachServices": {"com.apple.su": True}}, f, fmt=plistlib.FMT_BINARY)
+              native = root / "native-launchd.plist"
+              ts = datetime.datetime(2026, 7, 30, 21, 35, 16)
+              with native.open("wb") as f:
+                  plistlib.dump({
+                      "LaunchDaemons": {
+                          "/System/Library/LaunchDaemons/com.apple.stale.plist": {"Label": "com.apple.stale"},
+                      },
+                      "AppExtensions": {
+                          "/System/Library/AppExtensions/WeatherWidget.appex": {"CFBundleIdentifier": "com.apple.weather.widget", "Enabled": True},
+                      },
+                      "SystemLibraryTreeState": {
+                          "/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc": {
+                              "CFBundleIdentifier": "com.apple.MTLCompilerService",
+                              "Modified": ts,
+                              "Blob": b"\x01\x02\x03\x04",
+                          },
+                      },
+                      "Symlinks": {"/System/Library/Foo": "/System/Library/Bar"},
+                  }, f, fmt=plistlib.FMT_BINARY)
+              jobs = [
+                  str(ld / "com.apple.fairplayd.H2.plist"),
+                  str(ld / "com.apple.SpringBoard.plist"),
+                  str(ld / "com.apple.notifyd.plist"),
+                  str(ld / "com.apple.softwareupdated.plist"),
+              ]
+              res = subprocess.run([bin_path, *jobs], check=True, capture_output=True)
+              parsed = plistlib.loads(res.stdout)
+              daemons = parsed["LaunchDaemons"]
+              assert "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.notifyd.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist" in daemons
+              assert "/System/Library/LaunchDaemons/com.apple.softwareupdated.plist" not in daemons
+              assert daemons["/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist"]["ThrottleInterval"] == 600
+              assert daemons["/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"]["EnvironmentVariables"]["CA_DISABLE_SECURE_INDICATOR"] == "1"
+
+              res2 = subprocess.run([bin_path, "--native", str(native), *jobs], check=True, capture_output=True)
+              merged = plistlib.loads(res2.stdout)
+              assert "/System/Library/LaunchDaemons/com.apple.stale.plist" not in merged["LaunchDaemons"]
+              assert "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist" in merged["LaunchDaemons"]
+              assert merged["AppExtensions"]["/System/Library/AppExtensions/WeatherWidget.appex"]["Enabled"] is True
+              mtl = merged["SystemLibraryTreeState"]["/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc"]
+              assert mtl["CFBundleIdentifier"] == "com.apple.MTLCompilerService"
+              assert mtl["Modified"] == ts
+              assert mtl["Blob"] == b"\x01\x02\x03\x04"
+              assert merged["Symlinks"]["/System/Library/Foo"] == "/System/Library/Bar"
+              print("mkxpc HOST_TEST PASSED:", len(daemons), "jobs + native merge verified")
+          PY
+
+          # Build authentic Apple Xcode arm64e (CPU_SUBTYPE_ARM64E + real hardware PAC) Stage 8B Darwin 26 (23G90) userland
+          D26="$OUT/darwin26-arm64e"
+          STUBS="${RUNNER_TEMP}/ios-stubs"
+          B26="${RUNNER_TEMP}/p8b"
+          mkdir -p "$D26" "$STUBS/include/IOKit" "$STUBS/Frameworks/IOKit.framework" "$STUBS/Frameworks/CMPhoto.framework" "$B26/src" "$B26/boards"
+          cat > "$STUBS/include/IOKit/IOKitLib.h" <<'HDR'
+          #pragma once
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <mach/mach.h>
+          typedef mach_port_t io_object_t;
+          typedef io_object_t io_registry_entry_t;
+          typedef io_object_t io_service_t;
+          typedef io_object_t io_connect_t;
+          typedef int32_t IOReturn;
+          typedef uint32_t IOOptionBits;
+          #define kIOMasterPortDefault ((mach_port_t)0)
+          #define kIOMainPortDefault   ((mach_port_t)0)
+          extern CFMutableDictionaryRef IOServiceMatching(const char *name);
+          extern io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
+          extern io_registry_entry_t IORegistryEntryFromPath(mach_port_t mainPort, const char *path);
+          extern CFTypeRef IORegistryEntryCreateCFProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef allocator, IOOptionBits options);
+          extern kern_return_t IOObjectRelease(io_object_t object);
+          HDR
+          cat > "$STUBS/Frameworks/IOKit.framework/IOKit.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64e-ios ]
+          install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
+          exports:
+            - targets:     [ arm64-ios, arm64e-ios ]
+              symbols:
+                - _IOCFUnserialize
+                - _IOHIDEventAppendEvent
+                - _IOHIDEventCreateAccelerometerEvent
+                - _IOHIDEventCreateAmbientLightSensorEvent
+                - _IOHIDEventCreateCompassEvent
+                - _IOHIDEventCreateDeviceOrientationEventWithUsage
+                - _IOHIDEventCreateDigitizerEvent
+                - _IOHIDEventCreateDigitizerFingerEvent
+                - _IOHIDEventCreateGyroEvent
+                - _IOHIDEventCreateKeyboardEvent
+                - _IOHIDEventCreateProximtyEvent
+                - _IOHIDEventCreateVendorDefinedEvent
+                - _IOHIDEventSetIntegerValue
+                - _IOHIDEventSystemClientCreateWithType
+                - _IOHIDEventSystemClientScheduleWithDispatchQueue
+                - _IOHIDVirtualServiceClientCreateWithCallbacks
+                - _IOHIDVirtualServiceClientDispatchEvent
+                - _IOHIDVirtualServiceClientRemove
+                - _IOObjectRelease
+                - _IORegistryEntryCreateCFProperty
+                - _IORegistryEntryFromPath
+                - _IOServiceGetMatchingService
+                - _IOServiceMatching
+          ...
+          TBD
+          cat > "$STUBS/Frameworks/CMPhoto.framework/CMPhoto.tbd" <<'TBD'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64-ios, arm64e-ios ]
+          install-name:    '/System/Library/PrivateFrameworks/CMPhoto.framework/CMPhoto'
+          exports:
+            - targets:     [ arm64-ios, arm64e-ios ]
+              symbols:
+                - _CMPhotoDecompressionContainerCreateImageForIndex
+                - _CMPhotoDecompressionContainerCreateThumbnailImageForIndex
+                - _CMPhotoDecompressionContainerDecodeImageForIndexAsync
+                - _CMPhotoDecompressionContainerDecodeImageForIndexAsyncF
+          ...
+          TBD
+          KROOT="$PWD/upstream/kernel"
+          cp "$KROOT/userland/userland/src"/*.c "$B26/src/"
+          cp "$KROOT/userland/userland/src"/*.h "$B26/src/"
+          cp -R "$KROOT/userland/userland/src/board" "$B26/src/"
+          sed -i '' \
+            -e 's/0x1c4bc8dfcUL/0x224533dc0UL/' \
+            -e 's/0x1c4cdd3a4UL/0x224699b68UL/' \
+            -e 's/0x1f0144c30UL/0x2253f2b0cUL/' \
+            -e 's/0x1f1c91480UL/0x27686bde4UL/' \
+            "$B26/src/inject_sb.c"
+          (cd "$KROOT" && python3 tools/boards.py gen --out "$B26/boards")
+          DYN_FLAGS=(-arch arm64e -O1 -mios-version-min=16.0 -I"$STUBS/include" -F"$STUBS/Frameworks")
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios.dylib \
+            -framework CoreFoundation -framework IOKit -lobjc -o "$D26/libhakios.dylib" "$B26/src/inject.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios26.dylib \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+            -Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd -Wl,-U,_IOMobileFramebufferSwapSetLayer \
+            -Wl,-U,_IOMobileFramebufferSwapSetEventWait -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
+            -o "$D26/libhakios26.dylib" "$B26/src/inject26.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-mad.dylib \
+            -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
+            -o "$D26/libhakios-mad.dylib" "$KROOT/components/apple-id/src/inject_mad.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -c \
+            -o "$B26/inject_shader_hud.o" "$KROOT/darwin/userland/inject_shader_hud.m"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib \
+            -framework CoreFoundation -framework IOKit -framework Foundation -framework CoreGraphics -framework UIKit -framework QuartzCore -weak_framework CMPhoto -lobjc \
+            -o "$D26/libhakios-sb.dylib" "$B26/src/inject_sb.c" "$B26/inject_shader_hud.o" -I"$B26/boards" \
+            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib \
+            -framework CoreFoundation -framework IOKit -weak_framework CMPhoto -lobjc \
+            -o "$D26/libhakios-statusbar.dylib" -I"$B26/boards" \
+            "$KROOT/components/statusbar/inject_statusbar.c" "$KROOT/darwin/userland/heic_vt.c" "$KROOT/darwin/userland/uncaught.c" "$KROOT/darwin/userland/cb_barrier.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-poster.dylib" "$KROOT/components/wallpaper/inject_poster.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib \
+            -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \
+            -o "$D26/libhakios-wallpaper.dylib" "$KROOT/components/wallpaper/inject_wallpaper.m"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-backlight.dylib" "$KROOT/components/brightness/inject_backlight.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib \
+            -framework CoreFoundation -lobjc -o "$D26/libhakios-brightness.dylib" "$KROOT/components/brightness/inject_brightness.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-cellular.dylib \
+            -framework Foundation -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup \
+            -o "$D26/libhakios-cellular.dylib" "$PWD/tools/inject_cellular.m"
+          # SMS (QMI WMS -> /dev/hakios-sms) in imagent / MessagesBlastDoorService / MobileSMS
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sms.dylib \
+            -framework Foundation -lobjc -o "$D26/libhakios-sms.dylib" "$PWD/tools/inject_sms.m"
+          # Phone / CallKit provider in callservicesd + in-call screen route helper in InCallService
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-calls.dylib \
+            -framework Foundation -lobjc -o "$D26/libhakios-calls.dylib" "$PWD/tools/inject_calls.m"
+          # Pure-C (zero Foundation/ObjC) MobileGestalt Exclaves mic disable for audiomxd before MediaExperience dispatch_once
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-audiomg.dylib \
+            -framework CoreFoundation -o "$D26/libhakios-audiomg.dylib" "$PWD/tools/inject_audiomg.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
+            -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
+            -lobjc -o "$D26/liblocationd-silo.dylib" "$KROOT/components/location/inject_locationd.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-console.dylib \
+            -o "$D26/libhakios-console.dylib" "$KROOT/darwin/userland/console_log.c"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \
+            -o "$D26/HakiosAudio" "$KROOT/components/audio/audio_plugin.c"
+          cp "$KROOT/components/audio/audio_plugin.plist" "$D26/HakiosAudio.plist"
+          # net_test: the network steps (cell: ask configd's IPConfiguration for DHCP on en1, the modem's IPA interface)
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -lobjc \
+            -o "$D26/net_test" "$KROOT/userland/userland/src/net_test.m"
+          chmod 755 "$D26/net_test"
+          codesign --force --sign - "$D26/net_test"
+          cp "$OUT/haptic_check" "$D26/haptic_check"
+          chmod 755 "$D26/haptic_check"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -I"$B26/src" \
+            -o "$D26/rwtouch" "$B26/src/rwtouch.c"
+          chmod 755 "$D26/rwtouch"
+          # pandora_sink: adaptive XPC sink for StatusKit/aonsensed/passd (fixes MobileSMS blank white hang)
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -framework CoreFoundation \
+            -o "$D26/pandora_sink" "$PWD/tools/pandora_sink.c"
+          chmod 755 "$D26/pandora_sink"
+          for prog in init child var_store; do
+            xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+              -Wall -Wextra -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+              -o "$D26/$prog" "$KROOT/init/$prog.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+            chmod 755 "$D26/$prog"
+            codesign --force --sign - "$D26/$prog"
+          done
+          # mkxpc: PID 1 helper, generates /System/Library/xpc/launchd.plist for launchd_cache_loader
+          xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+            -Wall -Wextra -I"$KROOT/lib/libmini" -I"$KROOT/init" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$D26/mkxpc" "$PWD/tools/mkxpc.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+          chmod 755 "$D26/mkxpc"
+          codesign --force --sign - "$D26/mkxpc"
+          # A-13.8 cache_dump: freestanding arm64 helper streaming /private/var/db/annibale-* to /dev/hakios-out
+          xcrun --sdk iphoneos clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin \
+            -Wall -Wextra -I"$KROOT/lib/libmini" -Wl,-e,_start -Wl,-pagezero_size,0x100000000 \
+            -o "$D26/cache_dump" "$PWD/tools/cache_dump.c" "$KROOT/lib/libmini/mini.c" "$KROOT/lib/libmini/start.S"
+          chmod 755 "$D26/cache_dump"
+          codesign --force --sign - "$D26/cache_dump"
+          for f in "$D26"/*.dylib "$D26/HakiosAudio" "$D26/rwtouch" "$D26/pandora_sink"; do
+            codesign --force --sign - "$f"
+            file "$f" | grep -q 'arm64e'
+          done
+          codesign --force --sign - "$D26/haptic_check"
+          file "$D26/haptic_check" | grep -q "${XNU_ARCH}"
+          ls -lh "$D26/"
+          (cd "$D26" && shasum -a 256 * | tee SHA256SUMS)
+
+          python3 - "$PWD/upstream/kernel" "$PWD/upstream/bootloader" "$OUT" <<'PY'
           import pathlib, shutil, subprocess, sys, tempfile
-          hakios, oc, out, xnu_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
+          hakios, oc, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
           sys.path.insert(0, str(oc))
-          from Library import OcBootImageLib, OcDuetLib, OcRamDiskLib
+          from Library import OcRamDiskLib
 
-          duet = OcDuetLib.build(out / "OpenDuet.bin")
-          assert not OcDuetLib.warnings, f"OpenDuet warnings: {OcDuetLib.warnings}"
           launchd = OcRamDiskLib.build_launchd(hakios, out / "launchd")
           mkapfs = hakios / "tools/apfs/mkapfs.py"
 
@@ -213,10 +796,12 @@ jobs:
                   (root / "sbin/gpu_check").chmod(0o755)
                   shutil.copy2(out / "gpu_render", root / "sbin/gpu_render")
                   (root / "sbin/gpu_render").chmod(0o755)
+                  shutil.copy2(out / "haptic_check", root / "sbin/haptic_check")
+                  (root / "sbin/haptic_check").chmod(0o755)
                   (root / "etc/motd").write_text("HakiOS OpenCore: the small root. help lists the commands.\n")
                   show, timeout, hide = picker
                   (root / "etc/opencore/picker").write_text(f"{int(bool(show))} {max(0, int(timeout))} {int(not hide)}\n")
-                  (root / "etc/opencore/version").write_text("1.0\n")
+                  (root / "etc/opencore/version").write_text(OcRamDiskLib.__version__ + "\n")
                   (root / "etc/opencore/screen").write_text(f"{screen[0]} {screen[1]}\n")
                   (root / "etc/opencore/startup").write_text(startup)
                   if dest.exists():
@@ -226,70 +811,189 @@ jobs:
 
           # 1440x3200 at console_scale=2 (16x32 font) -> 90 columns x 100 rows
           make_root(out / "root.img", (90, 100), OcRamDiskLib.STARTUP, (True, 5, False))
-          if xnu_arch == "arm64e":
-              qemu_startup = (
-                  "sysctl hw.board.name hw.ncpu hw.optional.arm.FEAT_PAuth hw.optional.arm.FEAT_FPAC\n"
-                  "run /sbin/pac_check\n"
-                  "run /sbin/pac_check\n"
-                  "uptime\n"
-                  "ps\n"
-              )
-              qemu_cmdline = "cpus=2 serial=3 rtc=0 rd=md0"
-          else:
-              qemu_startup = "sysctl hw.board\nuptime\nps\n"
-              qemu_cmdline = "cpus=1 serial=3 rtc=0 rd=md0"
-
-          qemu_root = make_root(pathlib.Path("/tmp/qemu_root.img"), (80, 25), qemu_startup, (False, 0, False))
-          pay = OcBootImageLib.payload(
-              [("loader.efi", (out / "loader.efi").read_bytes()),
-               ("kernel", (out / "mach.development.bcm2837").read_bytes()),
-               ("ramdisk", qemu_root.read_bytes())],
-              qemu_cmdline
-          )
-          cfg = OcDuetLib.configure(duet.read_bytes(), None, len(pay), payload_base=0xB9000000)
-          pathlib.Path("/tmp/qemu_duet.img").write_bytes(cfg + pay)
           PY
 
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render root.img | tee SHA256SUMS)
+      - name: Summary (XNU)
+        run: |
+          {
+            echo "### haotian XNU 12377 build (${{ env.XNU_ARCH }}) + Darwin 26 userland + OpenLaunchd root.img"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/out-artifacts/kernel.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          # Boot OpenDuet -> loader.efi -> XNU -> OpenLaunchd (+ arm64e pac_check + 2-core SMP) in QEMU!
-          python3 - "$XNU_ARCH" <<'PY'
-          import subprocess, sys
-          xnu_arch = sys.argv[1]
-          qemu_cpu = "cortex-a710" if xnu_arch == "arm64e" else "cortex-a76"
-          qemu_smp = "2" if xnu_arch == "arm64e" else "1"
-          proc = subprocess.Popen(
-              ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", qemu_cpu, "-smp", qemu_smp, "-m", "6G",
-               "-accel", "tcg,tb-size=384", "-kernel", "/tmp/qemu_duet.img", "-display", "none",
-               "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nic", "none"],
-              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-          )
-          try:
-              out, _ = proc.communicate(input="\n", timeout=180)
-          except subprocess.TimeoutExpired:
-              proc.kill()
-              out, _ = proc.communicate()
-          print("\n".join(out.splitlines()[-80:]))
-          assert "OC: Handing over to the shell" in out, "QEMU smoke test did not reach OpenLaunchd shell!"
-          assert "errno 13" not in out and "PANIC:" not in out, "QEMU smoke test panicked!"
-          if xnu_arch == "arm64e":
-              assert "ROUNDTRIP-OK" in out, "loader.efi PAC SELFTEST IA did not pass!"
-              assert "KEYMEM mism=0" in out, "loader.efi PAC KEYMEM mismatch!"
-              assert out.count("pac_check: ALL 4 ARM64E HARDWARE PAC TESTS PASSED!") >= 2, "arm64e pac_check did not pass twice!"
-          print(f"QEMU end-to-end smoke test PASSED ({xnu_arch}, cpu={qemu_cpu}, smp={qemu_smp})!")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-xnu-${{ github.sha }}
+          path: out-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  boot-payload:
+    name: boot-payload (${{ inputs.xnu_arch || 'arm64e' }}) - interface tests, unified payload, QEMU gate (Ubuntu 24.04)
+    needs: [uefi, xnuloader, xnu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: phone
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.KERNEL_REPOSITORY }}
+          ref: ${{ env.KERNEL_SHA }}
+          path: phone/upstream/kernel
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BOOTLOADER_REPOSITORY }}
+          ref: ${{ env.BOOTLOADER_SHA }}
+          path: phone/upstream/bootloader
+
+      - name: Host tools (QEMU, Python 3.12)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm
+          for tool in python3 qemu-system-aarch64 shasum; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "missing $tool" >&2
+              exit 1
+            fi
+            echo "$tool -> $(command -v "$tool")"
+          done
+
+      - name: Apply kernel and bootloader patches
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          bash scripts/apply-patches.sh --check
+          bash scripts/apply-patches.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-uefi-${{ github.sha }}
+          path: dl/uefi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-xnuloader-${{ github.sha }}
+          path: dl/xnuloader
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: haotian-xnu-${{ github.sha }}
+          path: dl/xnu
+
+      - name: Merge component artifacts into out-artifacts
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          mkdir -p "$OUT"
+          for d in uefi xnuloader xnu; do
+            src="$GITHUB_WORKSPACE/dl/$d"
+            if [ -d "$src/out-artifacts" ]; then src="$src/out-artifacts"; fi
+            cp -R "$src/." "$OUT/"
+            echo "merged $d from $src"
+          done
+          ls -la "$OUT"
+
+      - name: Pack unified boot payload + SHA256 verification
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          CMDLINE=$(python3 - "$PWD/upstream/bootloader" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, sys.argv[1])
+          from Library import OcConfigurationLib as C
+          p = json.loads((pathlib.Path(sys.argv[1]) / "Include/Devices.json").read_text(encoding="utf-8"))["haotian"]
+          print(" ".join(C.arguments(C.DEFAULT_ARGS + p["first_bootargs"])))
           PY
+          )
+          python3 scripts/pack_boot_payload.py --artifacts "$OUT" --arch "$XNU_ARCH" \
+            --ci-run-id "$GITHUB_RUN_ID" --ci-workflow "$GITHUB_WORKFLOW" --out "$OUT" --cmdline "$CMDLINE"
+          python3 scripts/pack_boot_payload.py --verify "$OUT/boot-payload"
+          (cd "$OUT" && shasum -a 256 -c "haotian-boot-payload-${{ env.XNU_ARCH }}.tar.gz.sha256")
+
+      - name: Boot interface contract tests (strict - source + all artifacts + unified payload)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/test-boot-interface.py --repo . --artifacts "$OUT" --strict \
+            --json "$OUT/boot-interface.json"
+
+      - name: Build QEMU chain images (stable OpenDuet + provided UEFI module)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          QDIR="$RUNNER_TEMP/qemu-chain"
+          rm -rf "$QDIR"
+          mkdir -p "$QDIR"
+          python3 scripts/make_qemu_chain_image.py --kind stable --artifacts "$OUT" \
+            --libs "$PWD/upstream/bootloader" --kernel "$PWD/upstream/kernel" --arch "$XNU_ARCH" --out "$QDIR"
+          python3 scripts/make_qemu_chain_image.py --kind uefi --artifacts "$OUT" \
+            --libs "$PWD/uefi/repo/boot/opencore" --kernel "$PWD/upstream/kernel" --arch "$XNU_ARCH" --out "$QDIR" \
+            --root-img "$QDIR/qemu_root.img"
+
+      - name: QEMU feasibility - stable OpenDuet -> XNULoader -> XNU -> Darwin shell
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/qemu_boot_test.py --image "$RUNNER_TEMP/qemu-chain/qemu-duet-stable.img" \
+            --arch "$XNU_ARCH" --label stable-opendu \
+            --log "$OUT/qemu-boot-stable.log" --json "$OUT/qemu-boot-stable.json"
+
+      - name: QEMU feasibility - provided UEFI module -> XNULoader -> XNU -> Darwin shell
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          python3 scripts/qemu_boot_test.py --image "$RUNNER_TEMP/qemu-chain/qemu-duet-uefi.img" \
+            --arch "$XNU_ARCH" --label uefi-module \
+            --log "$OUT/qemu-boot-uefi.log" --json "$OUT/qemu-boot-uefi.json"
+
+      - name: Build manifest + SHA256SUMS + post-build gates (stable artifact layout kept)
+        working-directory: phone
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=manifest-step::failed at line $LINENO: $BASH_COMMAND"' ERR
+          OUT="$GITHUB_WORKSPACE/out-artifacts"
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 loader.efi OpenDuet.bin launchd pac_check gpu_check gpu_render haptic_check root.img | tee SHA256SUMS)
+          XNU_V=$(strings "$OUT/mach.development.bcm2837" | grep -oE 'xnu-12377[0-9.]*' | head -1 || true)
+          COMPILER=$(clang --version | sed -n '1p' || true)
+          echo "manifest: xnu=${XNU_V:-12377} arch=$XNU_ARCH compiler=$COMPILER sdk=${SDK_VERSION:-unknown}"
+          python3 scripts/build_manifest.py --repo "$PWD" --out "$OUT/build-manifest.json" \
+            --xnu-version "${XNU_V:-12377}" --xnu-arch "$XNU_ARCH" \
+            --compiler "$COMPILER" --sdk "iPhoneOS ${SDK_VERSION:-unknown}" --config "bcm2837 development" \
+            --command "bash kernel/build.sh; bash boot/xnuloader/build.sh; bash uefi/build.sh; pack_boot_payload.py" \
+            --build-ok 1 --ci-run-id "${GITHUB_RUN_ID}" --ci-workflow "${GITHUB_WORKFLOW}" \
+            --artifacts-dir "$OUT" \
+            --artifact "kernel=$OUT/mach.development.bcm2837" --artifact "loader=$OUT/loader.efi" \
+            --artifact "opencore=$OUT/OpenDuet.bin" --artifact "uefi_module=$OUT/OpenDuet.fd" \
+            --artifact "launchd=$OUT/launchd" --artifact "root=$OUT/root.img" \
+            --artifact "unified_payload=$OUT/haotian-boot-payload-${XNU_ARCH}.tar.gz"
+          cp "$OUT/build-manifest.json" build-manifest.json
+          bash scripts/verify-build-gates.sh --built "$OUT"
 
       - name: Summary
         run: |
           {
-            echo "### haotian build (${XNU_ARCH}) + QEMU PID-1 smoke test PASSED"
+            echo "### haotian unified boot build (${{ env.XNU_ARCH }}) + QEMU feasibility PASSED"
             echo
             echo '```'
             cat "$GITHUB_WORKSPACE/out-artifacts/SHA256SUMS"
-            echo "arch     ${XNU_ARCH}"
-            echo "xcode    ${XCODE_VERSION}"
-            echo "sdk      iPhoneOS ${SDK_VERSION}"
+            cat "$GITHUB_WORKSPACE/out-artifacts/haotian-boot-payload-${{ env.XNU_ARCH }}.tar.gz.sha256"
+            echo "arch     ${{ env.XNU_ARCH }}"
             echo '```'
+            echo
+            echo '- QEMU stable OpenDuet gate: qemu-boot-stable.json'
+            echo '- QEMU provided UEFI module gate: qemu-boot-uefi.json'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -298,14 +1002,37 @@ jobs:
           path: |
             out-artifacts/mach.development.bcm2837
             out-artifacts/loader.efi
+            out-artifacts/loader.obj
             out-artifacts/OpenDuet.bin
+            out-artifacts/OpenDuet.fd
             out-artifacts/launchd
             out-artifacts/pac_check
             out-artifacts/gpu_check
             out-artifacts/gpu_render
+            out-artifacts/haptic_check
             out-artifacts/root.img
+            out-artifacts/darwin26-arm64e/
             out-artifacts/kernel.sha256
             out-artifacts/loader.sha256
+            out-artifacts/loader.build.json
+            out-artifacts/uefi.sha256
+            out-artifacts/uefi.build.json
+            out-artifacts/uefi-stable.sha256
+            out-artifacts/boot-interface*.json
+            out-artifacts/qemu-boot-*.log
+            out-artifacts/qemu-boot-*.json
             out-artifacts/SHA256SUMS
+            out-artifacts/build-manifest.json
+            out-artifacts/boot-payload/
+            out-artifacts/haotian-boot-payload-*.tar.gz
+            out-artifacts/haotian-boot-payload-*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
+
+  device-metal:
+    if: github.ref == 'refs/heads/haotian/dada-network' && github.event_name != 'pull_request' && inputs.xnu_arch != 'arm64'
+    uses: ./.github/workflows/annibale-metal-macos.yml
+
+  device-pack:
+    needs: [boot-payload, device-metal]
+    uses: ./.github/workflows/pack-darwin26-macos.yml

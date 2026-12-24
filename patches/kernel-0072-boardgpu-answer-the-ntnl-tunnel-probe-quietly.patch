@@ -1,0 +1,46 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] BoardGPU: answer the pipeline-cache export's NTNL tunnel probe
+
+NativeMetal's CacheExport (dada's RedwoodGPUUserClient on its own kernel) looks for its
+pipeline-cache tunnel by sending { 'NTNL' (0x4e544e4c), method } on each selector from 0x39 up,
+the structure eight bytes long; { NTNL, 0xffffffff } is the probe that asks whether this user
+client speaks it. This client does not, so every selector fell to the default and was logged
+"request %#x is not known here", and the same word in a request's first field (a buffer's handle,
+a user pointer, a surface's name) logged "not there" / "not whole pages" / "not found".
+
+Recognise the word once, after the request is copied in: the probe is answered yes so the caller
+stops walking selectors, and any other method (0x7100, the export itself) is refused quietly --
+the tunnel is not here, and saying so is not an error to print.
+
+---
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -2345,6 +2345,20 @@
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+ 
++	/*
++	 * The pipeline-cache export's tunnel (NativeMetal's CacheExport; dada's RedwoodGPUUserClient
++	 * takes it the same way): a call that begins { 'NTNL' (0x4e544e4c), method } and travels on
++	 * whichever selector the caller is trying -- it is not a request of this client's own. The
++	 * probe { NTNL, 0xffffffff } asks only whether the client speaks it; answer yes so the caller
++	 * stops walking the selectors, and refuse any other method (0x7100, the export) quietly. The
++	 * same word in a request's first field is such a probe too: without this, every one is logged
++	 * as "not known here", a buffer "not there" or a surface "not found".
++	 */
++	if (size >= 8 && ((const uint32_t *)&r)[0] == 0x4e544e4cu) {
++		ret = ((const uint32_t *)&r)[1] == 0xffffffffu ? kIOReturnSuccess : kIOReturnUnsupported;
++		goto answer;
++	}
++
+ 	switch (selector) {
+ 	case kMsmGetParam:
+ 		ret = hakios_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
+@@ -2527,6 +2541,7 @@
+ 		ret = kIOReturnUnsupported;
+ 		break;
+ 	}
++answer:
+ 	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
+ 		if (args->structureOutputSize > size) {
+ 			args->structureOutputSize = (uint32_t) size;

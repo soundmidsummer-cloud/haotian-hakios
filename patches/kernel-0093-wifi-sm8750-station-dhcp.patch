@@ -1,0 +1,443 @@
+diff --git a/drivers/board/wifi_sm8750_wlan.c b/drivers/board/wifi_sm8750_wlan.c
+index 1283139..b64c82b 100644
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -7,6 +7,7 @@
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ #include <sys/board/net.h>
+ #include <sys/board/sta.h>
+ #include <sys/errno.h>
+@@ -38,6 +39,7 @@ struct nw_wifi_events {
+ struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+ 
+ extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
++extern void nw_wifi_set_native_tx(int enable) __attribute__((weak));
+ extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
+ extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
+ extern int nw_wifi_bss_count(void) __attribute__((weak));
+@@ -58,7 +60,7 @@ static LCK_GRP_DECLARE(g_wlan_tx_lck_grp, "wlan8750_tx");
+ static LCK_MTX_DECLARE(g_wlan_tx_lock, &g_wlan_tx_lck_grp);
+ static uint8_t g_tx_frame[HAKIOS_NET_FRAME_MAX];
+ static uint64_t g_tx_ok, g_tx_drop, g_rx_ok;
+-static volatile int g_ev_scan, g_ev_join, g_ev_join_res;
++static int g_ev_scan, g_ev_join;
+ 
+ static int
+ hexval(char c)
+@@ -85,11 +87,23 @@ parse_mac_arg(uint8_t out[6])
+ 	return k == 12u && !(out[0] & 1u) && (out[0] | out[1] | out[2] | out[3] | out[4] | out[5]) != 0;
+ }
+ 
++static bool
++identity_mac(uint8_t out[6])
++{
++	DTEntry chosen;
++	const void *value;
++	unsigned size;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "mac-address-wifi0", &value, &size) != kSuccess || size != 6) return false;
++	memcpy(out, value, 6);
++	return !(out[0] & 1u) && (out[0] | out[1] | out[2] | out[3] | out[4] | out[5]) != 0;
++}
++
+ bool
+ hakios_wifi_sm8750_wlan_address(uint8_t *address)
+ {
+ 	if (!g_have_mac) {
+-		if (!parse_mac_arg(g_mac)) {
++		if (!parse_mac_arg(g_mac) && !identity_mac(g_mac)) {
+ 			static const uint8_t def[6] = { 0x02, 0x87, 0x50, 0x15, 0x00, 0x02 };
+ 			memcpy(g_mac, def, 6);
+ 		}
+@@ -99,53 +113,64 @@ hakios_wifi_sm8750_wlan_address(uint8_t *address)
+ 	return true;
+ }
+ 
++static unsigned
++be16_at(const uint8_t *p)
++{
++	return ((unsigned)p[0] << 8) | p[1];
++}
++
++/* DHCP option 53. Bound every read by both the captured and declared lengths.
++ * Ignore fragments, padding after the datagram and unrelated UDP traffic. */
++static unsigned
++dhcp_type(const uint8_t *f, size_t len)
++{
++	if (len < 34 || be16_at(f + 12) != 0x0800) return 0;
++	const uint8_t *ip = f + 14;
++	unsigned ihl = (ip[0] & 15u) * 4u, total = be16_at(ip + 2);
++	if (ip[0] >> 4 != 4 || ihl < 20 || ip[9] != 17 || (be16_at(ip + 6) & 0x3fff) ||
++	    total > len - 14 || total < ihl + 8) return 0;
++	const uint8_t *udp = ip + ihl;
++	unsigned src = be16_at(udp), dst = be16_at(udp + 2), end = be16_at(udp + 4);
++	if (!((src == 67 && dst == 68) || (src == 68 && dst == 67)) ||
++	    end > total - ihl || end < 248 || memcmp(udp + 244, "\x63\x82\x53\x63", 4)) return 0;
++	for (unsigned i = 248; i < end;) {
++		unsigned code = udp[i++];
++		if (code == 0) continue;
++		if (code == 255 || i == end) break;
++		unsigned n = udp[i++];
++		if (n > end - i) break;
++		if (code == 53 && n == 1) return udp[i];
++		i += n;
++	}
++	return 0;
++}
++
+ static void
+-log_eth(const char *dir, uint64_t n, const uint8_t *f, size_t len)
++log_dhcp(const char *dir, unsigned type)
+ {
+-	if (n > 48u || len < 14u) return;
+-	uint16_t et = (uint16_t)(((uint16_t)f[12] << 8) | f[13]);
+-	unsigned p1 = 0, p2 = 0, p3 = 0;
+-	if (et == 0x0806u && len >= 22u) {
+-		p1 = (unsigned)(((uint16_t)f[20] << 8) | f[21]);
+-	} else if (et == 0x0800u && len >= 38u) {
+-		p1 = f[23];
+-		unsigned ihl = (unsigned)(f[14] & 0xfu) * 4u;
+-		if (ihl >= 20u && 14u + ihl + 4u <= len) {
+-			p2 = (unsigned)(((uint16_t)f[14u + ihl] << 8) | f[14u + ihl + 1u]);
+-			p3 = (unsigned)(((uint16_t)f[14u + ihl + 2u] << 8) | f[14u + ihl + 3u]);
+-		}
++	static const char *const names[] = { "", "DISCOVER", "OFFER", "REQUEST", "DECLINE",
++	    "ACK", "NAK", "RELEASE", "INFORM" };
++	if (type && type < sizeof(names) / sizeof(names[0])) {
++		say("DHCP %s %s\n", dir, names[type]);
+ 	}
+-	say("%s#%llu len=%zu et=0x%04x p=%u/%u->%u dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x\n",
+-	    dir, (unsigned long long)n, len, (unsigned)et, p1, p2, p3,
+-	    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+ }
+ 
+ static bool
+ link_transmit(mbuf_t packet, size_t length)
+ {
+-	uint8_t hdr[80];
+-	size_t hdr_len = 0;
+-	uint64_t tx_n = 0;
+ 	bool ok = false;
++	unsigned type = 0;
+ 
+ 	lck_mtx_lock(&g_wlan_tx_lock);
+-	if (length > sizeof(g_tx_frame) || nw_wifi_tx == NULL || mbuf_copydata(packet, 0, length, g_tx_frame) != 0) {
+-		g_tx_drop++;
+-	} else if (nw_wifi_tx(g_tx_frame, length) != 0) {
+-		g_tx_drop++;
+-	} else {
+-		tx_n = ++g_tx_ok;
+-		ok = true;
+-		if (tx_n <= 48u) {
+-			hdr_len = length < sizeof(hdr) ? length : sizeof(hdr);
+-			memcpy(hdr, g_tx_frame, hdr_len);
+-		}
++	if (length <= sizeof(g_tx_frame) && nw_wifi_tx != NULL &&
++	    mbuf_copydata(packet, 0, length, g_tx_frame) == 0) {
++		type = dhcp_type(g_tx_frame, length);
++		ok = nw_wifi_tx(g_tx_frame, length) == 0;
+ 	}
++	if (ok) g_tx_ok++;
++	else g_tx_drop++;
+ 	lck_mtx_unlock(&g_wlan_tx_lock);
+-
+-	if (ok && hdr_len >= 14u) {
+-		log_eth("tx", tx_n, hdr, length);
+-	}
++	log_dhcp(ok ? "queued" : "dropped", type);
+ 	return ok;
+ }
+ 
+@@ -160,23 +185,17 @@ void
+ hakios_wifi_sm8750_wlan_early(void)
+ {
+ 	if (g_early_done || nw_wifi_tx == NULL) return;
+-	g_early_done = true;
+ 	(void)hakios_wifi_sm8750_wlan_address(g_wlan_link.address);
+-	say("en0 %s (%02x:%02x:%02x:%02x:%02x:%02x)\n",
+-	    hakios_net_attach(&g_wlan_link) ? "attached (link down until joined)" : "FAILED to attach",
+-	    g_wlan_link.address[0], g_wlan_link.address[1], g_wlan_link.address[2],
+-	    g_wlan_link.address[3], g_wlan_link.address[4], g_wlan_link.address[5]);
++	g_early_done = hakios_net_attach(&g_wlan_link);
++	say("en0 %s\n", g_early_done ? "attached (link down until joined)" : "FAILED to attach");
+ }
+ 
+-static void ev_scan(void) { g_ev_scan = 1; }
++static void ev_scan(void) { __atomic_store_n(&g_ev_scan, 1, __ATOMIC_RELEASE); }
+ static void
+ ev_join(int result)
+ {
+-	g_ev_join_res = result;
+-	g_ev_join = 1;
+-	if (result == NW_RES_OK) {
+-		hakios_net_link_state(true);
+-	}
++	/* The station thread alone publishes link-up after accepting this completion. */
++	__atomic_store_n(&g_ev_join, result + 1, __ATOMIC_RELEASE);
+ }
+ static void
+ ev_lost(int reason)
+@@ -189,7 +208,7 @@ static void
+ ev_rx(const uint8_t *eth, size_t len)
+ {
+ 	g_rx_ok++;
+-	log_eth("rx", g_rx_ok, eth, len);
++	log_dhcp("rx", dhcp_type(eth, len));
+ 	hakios_net_input(eth, len);
+ }
+ 
+@@ -198,18 +217,21 @@ static const struct nw_wifi_events g_events = { ev_scan, ev_join, ev_lost, ev_rx
+ void
+ hakios_wifi_sm8750_wlan_events(void)
+ {
++	uint32_t native_tx = 0;
++	(void)PE_parse_boot_argn("wifi_native_tx", &native_tx, sizeof(native_tx));
++	if (nw_wifi_set_native_tx != NULL) nw_wifi_set_native_tx(native_tx != 0);
+ 	if (nw_wifi_set_events != NULL) {
+ 		nw_wifi_set_events(&g_events);
+ 	}
+ }
+ 
+ static bool
+-wait_flag(volatile int *flag, uint32_t most_ms)
++wait_flag(int *flag, uint32_t most_ms)
+ {
+-	for (uint32_t w = 0; !*flag && w < most_ms; w += 20u) {
++	for (uint32_t w = 0; !__atomic_load_n(flag, __ATOMIC_ACQUIRE) && w < most_ms; w += 20u) {
+ 		sleep_ms(20);
+ 	}
+-	return *flag != 0;
++	return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+ }
+ 
+ static int
+@@ -237,14 +259,14 @@ sta_scan(const struct hakios_sta_scan *what)
+ 			return 0;
+ 		}
+ 	}
+-	g_ev_scan = 0;
++	__atomic_store_n(&g_ev_scan, 0, __ATOMIC_RELEASE);
+ 	say("sta_scan(ssid_len=%u)\n", what != NULL ? (unsigned)what->ssid_length : 0u);
+-	if (nw_wifi_scan != NULL) {
+-		(void)nw_wifi_scan((what != NULL && what->ssid_length) ? what->ssid : NULL,
+-		    what != NULL ? what->ssid_length : 0);
+-	}
++	if (nw_wifi_scan == NULL) return ENXIO;
++	if (nw_wifi_scan((what != NULL && what->ssid_length) ? what->ssid : NULL,
++	    what != NULL ? what->ssid_length : 0) != 0) return EIO;
+ 	if (!wait_flag(&g_ev_scan, 15000u)) {
+-		say("scan timeout (returning heard BSSes so far)\n");
++		say("scan timeout\n");
++		return ETIMEDOUT;
+ 	}
+ 	say("sta_scan done (bss=%d)\n", nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
+ 	return 0;
+@@ -295,26 +317,31 @@ sta_join(const struct hakios_sta_join *what)
+ 		}
+ 		pass[plen] = 0;
+ 	}
+-	char ssid_s[33];
+-	size_t slen = what->ssid_length > 32u ? 32u : what->ssid_length;
+-	memcpy(ssid_s, what->ssid, slen);
+-	ssid_s[slen] = '\0';
+-	say("sta_join('%s' sec=%u key_len=%u)\n", ssid_s, (unsigned)what->security, (unsigned)plen);
+-	g_ev_join = 0;
+-	if (nw_wifi_connect == NULL ||
+-	    nw_wifi_connect(what->ssid, what->ssid_length, bssid, plen ? pass : NULL, plen) != 0) {
+-		bzero(pass, sizeof(pass));
+-		say("sta_join('%s') -> nw_wifi_connect failed\n", ssid_s);
+-		return EIO;
+-	}
+-	bzero(pass, sizeof(pass));
++	say("sta_join(ssid_len=%u sec=%u)\n", (unsigned)what->ssid_length, (unsigned)what->security);
++	/* A new association tears the old peer down. Give configd a fresh
++	 * link transition even when switching directly between networks. */
++	hakios_net_link_state(false);
++	__atomic_store_n(&g_ev_join, 0, __ATOMIC_RELEASE);
++	int rc = nw_wifi_connect == NULL ? -1 :
++	    nw_wifi_connect(what->ssid, what->ssid_length, bssid, plen ? pass : NULL, plen);
++	memset_s(pass, sizeof(pass), 0, sizeof(pass));
++	if (rc != 0) return EIO;
+ 	if (!wait_flag(&g_ev_join, 30000u)) {
+-		say("sta_join('%s') -> ETIMEDOUT\n", ssid_s);
++		if (nw_wifi_disconnect != NULL) nw_wifi_disconnect();
++		say("sta_join timed out\n");
+ 		return ETIMEDOUT;
+ 	}
+-	say("sta_join('%s') -> res=%d\n", ssid_s, (int)g_ev_join_res);
+-	switch (g_ev_join_res) {
+-	case NW_RES_OK:          return 0;
++	int result = __atomic_load_n(&g_ev_join, __ATOMIC_ACQUIRE) - 1;
++	say("sta_join result=%d\n", result);
++	switch (result) {
++	case NW_RES_OK: {
++		struct nw_wifi_status status;
++		if (nw_wifi_status_get == NULL) return ENXIO;
++		nw_wifi_status_get(&status);
++		if (status.state != NW_STA_UP) return ENETDOWN;
++		hakios_net_link_state(true);
++		return 0;
++	}
+ 	case NW_RES_NOT_FOUND:   return ENOENT;
+ 	case NW_RES_TIMEOUT:     return ETIMEDOUT;
+ 	case NW_RES_BAD_KEY:     return EAUTH;
+@@ -426,7 +453,7 @@ void
+ hakios_wifi_sm8750_wlan_poll(void)
+ {
+ 	static uint64_t said_us, last_tx, last_rx;
+-	if (!g_sta_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4u && nw_wifi_stats.last_err == 0) {
++	if (g_early_done && !g_sta_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4u && nw_wifi_stats.last_err == 0) {
+ 		g_sta_up = true;
+ 		(void)hakios_wifi_sm8750_wlan_address(g_wlan_ops.address);
+ 		hakios_sta_attach(&g_wlan_ops);
+diff --git a/workbench/apple80211_test.c b/workbench/apple80211_test.c
+index c217765..70261ca 100644
+--- a/workbench/apple80211_test.c
++++ b/workbench/apple80211_test.c
+@@ -255,6 +255,22 @@ short_buffer(void)
+ }
+ 
+ /* a join: the name, and the passphrase as typed; lengths that do not fit refused; nothing of either in the log */
++static void
++join_ios26(void)
++{
++	/* Independent wire offsets from the 908-byte ASSOCIATE request. */
++	uint8_t data[908] = { [0] = 1, [4] = 1, [8] = 1, [12] = 8, [16] = 4,
++	    [52] = 2, [57] = 7, [60] = 1, [64] = 32, [68] = 6 };
++	memcpy(data + 20, "home", 4);
++	for (unsigned i = 0; i < 32; i++) data[76 + i] = (uint8_t)i;
++	CHECK(request(true, 20, data, sizeof(data), NULL) == 0 && joins == 1, "iOS 26 PMK join");
++	CHECK(asked_join.security == HAKIOS_STA_WPA2_PSK && asked_join.passphrase_length == 0 &&
++	    asked_join.ssid_length == 4 && !memcmp(asked_join.ssid, data + 20, 4) &&
++	    !memcmp(asked_join.bssid, data + 52, 6) && !memcmp(asked_join.pmk, data + 76, 32), "v2 field offsets");
++	data[64] = 31;
++	CHECK(request(true, 20, data, sizeof(data), NULL) == EINVAL && joins == 1, "short PMK refused");
++}
++
+ static void
+ join(void)
+ {
+@@ -729,7 +745,7 @@ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+ 		{ "scan_results", scan_results }, { "radio_says_too_much", radio_says_too_much }, { "caller_room", caller_room },
+-		{ "short_buffer", short_buffer }, { "join", join }, { "scan_request", scan_request }, { "channels_by_number", channels_by_number },
++		{ "short_buffer", short_buffer }, { "join", join }, { "join_ios26", join_ios26 }, { "scan_request", scan_request }, { "channels_by_number", channels_by_number },
+ 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },
+ 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
+ 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
+diff --git a/workbench/run.sh b/workbench/run.sh
+index 2ce123f..1743cd4 100755
+--- a/workbench/run.sh
++++ b/workbench/run.sh
+@@ -144,7 +144,7 @@ scenarios() {
+ 		timeout 120 $runner "$binary" "$scenario" || failed=1
+ 	done
+ }
+-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test modem_sm8750_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
++for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test touch_synaptics_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test modem_sm8750_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test wifi_sm8750_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+ 	source=$HERE/$test.c
+ 	[ -f "$source" ] || source=$EXAMPLES/$test.c
+ 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
+diff --git a/workbench/wifi_sm8750_test.c b/workbench/wifi_sm8750_test.c
+new file mode 100644
+index 0000000..834cae3
+--- /dev/null
++++ b/workbench/wifi_sm8750_test.c
+@@ -0,0 +1,93 @@
++/* The haotian bridge with the same asynchronous completion API as ath12k.o. */
++#include "fakekernel.h"
++#include <assert.h>
++#define KERNEL 1
++static int mbuf_copydata(mbuf_t m, size_t off, size_t n, void *out)
++{
++	memcpy(out, (uint8_t *)m + off, n);
++	return 0;
++}
++#include "board/wifi_sm8750_wlan.c"
++
++extern char log_text[];
++struct nw_wifi_stats nw_wifi_stats;
++static bool up, reject_tx, timeout;
++static unsigned joins, disconnects, received, scans;
++static int result;
++static uint8_t packet[300];
++
++bool hakios_net_attach(const struct hakios_net_link *link) { return true; }
++void hakios_net_link_state(bool on) { up = on; }
++void hakios_sta_attach(const struct hakios_sta_ops *ops) {}
++void hakios_sta_lost(int error) {}
++void hakios_net_input(const uint8_t *data, size_t len) { received++; }
++int nw_wifi_tx(const uint8_t *eth, size_t len) { return reject_tx ? -1 : 0; }
++void nw_wifi_status_get(struct nw_wifi_status *s) { s->state = joins && !result ? NW_STA_UP : NW_STA_IDLE; }
++int nw_wifi_scan(const uint8_t *ssid, size_t len) { scans++; ev_scan(); return 0; }
++void nw_wifi_disconnect(void) { disconnects++; }
++int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen)
++{
++	assert(!up && plen == 64 && !memcmp(pass, "ab00", 4));
++	joins++;
++	if (!timeout) ev_join(result);
++	return 0;
++}
++
++static void dhcp(void)
++{
++	uint8_t *ip = packet + 14, *udp = ip + 20;
++	packet[12] = 8;
++	ip[0] = 0x45;
++	ip[2] = 1;
++	ip[3] = 30;
++	ip[9] = 17;
++	udp[1] = 68;
++	udp[3] = 67;
++	udp[4] = 1;
++	udp[5] = 10;
++	memcpy(udp + 244, "\x63\x82\x53\x63\x00\x35\x01\x01\xff", 9);
++	assert(dhcp_type(packet, sizeof(packet)) == 1);
++	for (unsigned n = 0; n < sizeof(packet); n++) assert(!dhcp_type(packet, n));
++	assert(link_transmit((mbuf_t)packet, sizeof(packet)));
++	assert(strstr(log_text, "DHCP queued DISCOVER"));
++	reject_tx = true;
++	assert(!link_transmit((mbuf_t)packet, sizeof(packet)));
++	assert(strstr(log_text, "DHCP dropped DISCOVER"));
++	udp[1] = 67;
++	udp[3] = 68;
++	udp[251] = 2;
++	ev_rx(packet, sizeof(packet));
++	udp[251] = 5;
++	ev_rx(packet, sizeof(packet));
++	assert(received == 2 && strstr(log_text, "DHCP rx OFFER") && strstr(log_text, "DHCP rx ACK"));
++	ip[6] = 0x20;
++	assert(!dhcp_type(packet, sizeof(packet)));
++	ip[6] = 0;
++	udp[250] = 255;
++	assert(!dhcp_type(packet, sizeof(packet)));
++}
++
++static void join(void)
++{
++	struct hakios_sta_join req = { .ssid = "test", .ssid_length = 4, .security = HAKIOS_STA_WPA2_PSK, .pmk = { 0xab } };
++	assert(!sta_scan(NULL) && scans == 1);
++	assert(!sta_join(&req) && up);
++	assert(!sta_scan(NULL) && scans == 1);
++	result = NW_RES_REJECTED;
++	assert(sta_join(&req) == ECONNREFUSED && !up);
++	timeout = true;
++	fake_delay_divisor = 100000;
++	assert(sta_join(&req) == ETIMEDOUT && disconnects == 1);
++	ev_join(NW_RES_OK);
++	assert(!up);
++}
++
++int main(int argc, char **argv)
++{
++	if (argc == 1) { puts("dhcp join"); return 0; }
++	if (!strcmp(argv[1], "join")) join();
++	else if (!strcmp(argv[1], "dhcp")) dhcp();
++	else return 1;
++	printf("%s ok\n", argv[1]);
++	return 0;
++}

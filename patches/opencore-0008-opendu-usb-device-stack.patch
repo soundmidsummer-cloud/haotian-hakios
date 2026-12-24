@@ -1,0 +1,1721 @@
+diff --git a/Platform/OpenDuet/DuetUsbGadget.c b/Platform/OpenDuet/DuetUsbGadget.c
+new file mode 100644
+index 0000000..af9d4db
+--- /dev/null
++++ b/Platform/OpenDuet/DuetUsbGadget.c
+@@ -0,0 +1,1026 @@
++/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the DWC3 gadget and the UEFI device protocol
++ * HakiOS's loader speaks fastboot through.
++ *
++ * The protocol is the polled gadget interface loader.efi's src/usb.c expects:
++ *   StartEx(descriptors)   one configuration, USB 2.0 high speed, one bulk pair
++ *   Send(ep, size, buf)    queue one transfer on endpoint 0x01 (OUT) or 0x81 (IN)
++ *   HandleEvent(&msg, ...) poll the controller once and pop the oldest event
++ *   AllocateTransferBuffer  DMA-able buffers below 4 GiB
++ * The control endpoint is answered here from the loader's descriptors: device/config/string/qualifier,
++ * SET_ADDRESS, SET/GET_CONFIGURATION, SET/GET_INTERFACE, GET_STATUS, endpoint HALT.
++ *
++ * DWC3 endpoint model follows Linux drivers/usb/dwc3 (and U-Boot's copy of it): physical endpoint 0 = control
++ * OUT, 1 = control IN, 2 = bulk OUT (address 0x01), 3 = bulk IN (address 0x81); endpoint numbers are event
++ * indices. One TRB per endpoint (no chains); every transfer is cache-cleaned before the controller gets it and
++ * invalidated after it writes back (H-59).
++ *
++ * Failures after the hardware chain (DuetUsbHw.c) are reported through start_ex's status:
++ *   USB_ERR(0x106) endpoint/EP0 setup command failed
++ *   USB_ERR(0x107) DWC3 did not leave the stopped state (RUN_STOP / DEVCTRLHLT)
++ * The loader prints it as "usb: start failed 8000000000000106" (or ...107).
++ */
++
++/* --- the loader's interface, laid out as its arch/arm64/boot/efi.h has it ------------------------------------- */
++enum { USB_EVT_NO_EVENT, USB_EVT_DEVICE_STATE_CHANGE, USB_EVT_TRANSFER_NOTIFICATION, USB_EVT_OEM_EVENT };
++enum { USB_XFER_STATUS_ACTIVE, USB_XFER_STATUS_COMPLETE_OK, USB_XFER_STATUS_CANCELLED,
++       USB_XFER_STATUS_COMPLETE_ERROR };
++enum { USB_STATE_CONNECTED, USB_STATE_DISCONNECTED };
++
++typedef union {
++	uint32_t device_state;
++	struct { uint32_t status; uint8_t endpoint_index; uint64_t bytes_completed; void *data_buffer; } transfer;
++	uint64_t raw[8];
++} usb_dev_event_data;
++
++typedef struct {
++	const void *device_descriptor;
++	const void **descriptors;
++	const void *ss_device_descriptor;
++	const void **ss_descriptors;
++	const void *device_qualifier;
++	const void *bos;
++	uint8_t string_count;
++	const void **strings;
++} usb_dev_desc_set;
++
++typedef struct usb_dev_proto {
++	uint64_t revision;
++	void *start;
++	efi_status (*send)(uint8_t endpoint, uint64_t size, void *buffer);
++	efi_status (*handle_event)(uint32_t *event, uint64_t *size, usb_dev_event_data *data);
++	efi_status (*allocate_transfer_buffer)(uint64_t size, void **buffer);
++	efi_status (*free_transfer_buffer)(void *buffer);
++	efi_status (*stop)(void);
++	efi_status (*abort_xfer)(uint8_t endpoint);
++	efi_status (*set_endpoint_stall_state)(uint8_t endpoint, uint8_t state);
++	efi_status (*start_ex)(usb_dev_desc_set *set);
++} usb_dev_proto;
++
++#define USB_EFI_ALREADY_STARTED EFI_ERR(21)
++#define USB_EFI_DEVICE_ERROR EFI_ERR(7)
++
++/* --- DWC3 endpoint and TRB definitions (U-Boot / Linux core.h and gadget.h) ----------------------------------- */
++#define USB_DEPCMD_CMDACT        (1u << 10)
++#define USB_DEPCMD_CMDIOC        (1u << 8)
++#define USB_DEPCMD_PARAM(n)      ((uint32_t)(n) << 16)
++#define USB_DEPCMD_SETEPCONFIG   0x01u
++#define USB_DEPCMD_SETTRANSFRES  0x02u
++#define USB_DEPCMD_SETSTALL      0x04u
++#define USB_DEPCMD_CLEARSTALL    0x05u
++#define USB_DEPCMD_STARTTRANSFER 0x06u
++#define USB_DEPCMD_ENDTRANSFER   0x08u
++#define USB_DEPCMD_DEPSTARTCFG   0x09u
++
++#define USB_TRB_HWO              (1u << 0)
++#define USB_TRB_LST              (1u << 1)
++#define USB_TRB_IOC              (1u << 11)
++#define USB_TRB_ISP_IMI          (1u << 10)
++#define USB_TRBCTL(n)            ((uint32_t)(n) << 4)
++#define USB_TRBCTL_NORMAL        USB_TRBCTL(1)
++#define USB_TRBCTL_CONTROL_SETUP USB_TRBCTL(2)
++#define USB_TRBCTL_STATUS2       USB_TRBCTL(3)
++#define USB_TRBCTL_STATUS3       USB_TRBCTL(4)
++#define USB_TRBCTL_CONTROL_DATA  USB_TRBCTL(5)
++
++struct usb_trb {
++	uint32_t bpl, bph, size, ctrl;
++} __attribute__((packed));
++
++static struct usb_trb usb_ep0_out_trb __attribute__((aligned(64)));
++static struct usb_trb usb_ep0_in_trb __attribute__((aligned(64)));
++static struct usb_trb usb_ep_out_trb __attribute__((aligned(64)));
++static struct usb_trb usb_ep_in_trb __attribute__((aligned(64)));
++static uint8_t usb_ctrl_req[8] __attribute__((aligned(64)));
++static uint8_t usb_ep0_data[64] __attribute__((aligned(64)));
++
++/* --- state ---------------------------------------------------------------------------------------------------- */
++static usb_dev_desc_set usb_set;
++static uint8_t usb_config[64];
++static uint8_t usb_config_len, usb_config_value;
++static int usb_conf_valid;
++
++static int usb_started, usb_configured;
++static uint8_t usb_dev_addr;
++
++enum { EP0_SETUP, EP0_DATA_IN, EP0_DATA_OUT, EP0_STATUS };
++enum { EP0_NEXT_NONE, EP0_NEXT_STATUS };
++static uint8_t usb_ep0_state, usb_ep0_next, usb_ep0_three, usb_ep0_in;
++static uint16_t usb_ep0_wlength;
++static uint8_t usb_ep0_busy, usb_ep0_active_phys;
++static uint32_t usb_ep0_res_index;
++
++struct usb_bulk_ep {
++	uint8_t phys, addr, in;
++	uint8_t enabled, stalled, busy, queued, pending_nrdy;
++	uint32_t res_index;
++	uint8_t *buf;
++	uint64_t size;
++	uint32_t xfer_len;
++	struct usb_trb *trb;
++};
++
++static struct usb_bulk_ep usb_ep_out = { .phys = 2, .addr = 0x01, .in = 0, .trb = &usb_ep_out_trb };
++static struct usb_bulk_ep usb_ep_in = { .phys = 3, .addr = 0x81, .in = 1, .trb = &usb_ep_in_trb };
++static uint8_t usb_start_config_issued;
++
++/* events handed to the loader through HandleEvent */
++#define USB_EVQ_SIZE 32
++static struct {
++	uint32_t msg;
++	usb_dev_event_data data;
++} usb_evq[USB_EVQ_SIZE];
++static uint32_t usb_evq_head, usb_evq_tail;
++
++/* the controller's event ring (in DuetUsbHw.c) */
++static uint32_t usb_ev_pos;
++
++/* forward declarations (the control state machine calls each other) */
++static void usb_ep0_out_start(void);
++static void usb_ep0_stall(void);
++static void usb_ep0_inspect_setup(void);
++static void usb_bulk_disable(void);
++static int usb_bulk_enable(void);
++
++static void usb_post_event(uint32_t msg, const usb_dev_event_data *data)
++{
++	uint32_t next = (usb_evq_tail + 1) % USB_EVQ_SIZE;
++
++	if (next == usb_evq_head) {
++		return;                         /* queue full: drop, as the reference glue does */
++	}
++	usb_evq[usb_evq_tail].msg = msg;
++	usb_evq[usb_evq_tail].data = *data;
++	usb_evq_tail = next;
++}
++
++static void usb_post_state(uint32_t state)
++{
++	usb_dev_event_data data;
++
++	memset(&data, 0, sizeof(data));
++	data.device_state = state;
++	usb_post_event(USB_EVT_DEVICE_STATE_CHANGE, &data);
++}
++
++/* --- endpoint commands ---------------------------------------------------------------------------------------- */
++static int usb_dep_cmd(uint8_t phys, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
++{
++	usb_wr(DWC3_DEPCMDPAR2(phys), p2);
++	usb_wr(DWC3_DEPCMDPAR1(phys), p1);
++	usb_wr(DWC3_DEPCMDPAR0(phys), p0);
++	usb_wr(DWC3_DEPCMD(phys), cmd | USB_DEPCMD_CMDACT);
++	for (uint32_t i = 0; i < 50000; i++) {
++		if ((usb_rd(DWC3_DEPCMD(phys)) & USB_DEPCMD_CMDACT) == 0) {
++			return 0;
++		}
++		usb_udelay(1);
++	}
++	return -1;
++}
++
++static uint32_t usb_dep_res_index(uint8_t phys)
++{
++	return (usb_rd(DWC3_DEPCMD(phys)) >> 16) & 0x7fu;
++}
++
++/* DEPCFG: type 0 control, 2 bulk; EP_NUMBER is the physical endpoint index (2 and 3 for the bulk pair) */
++static int usb_ep_set_cfg(uint8_t phys, uint32_t type, uint32_t maxpacket, uint32_t dir_in, uint32_t fifo)
++{
++	uint32_t p0 = (type << 1) | (maxpacket << 3);
++	uint32_t p1 = (1u << 8) | (1u << 10) | ((uint32_t)phys << 25);   /* XferComplete, XferNotReady, ep number */
++
++	if (type != 0) {
++		p1 |= (1u << 9);                /* XferInProgress for non-control endpoints */
++	}
++	if (dir_in) {
++		p0 |= fifo << 17;
++	}
++	return usb_dep_cmd(phys, USB_DEPCMD_SETEPCONFIG, p0, p1, 0);
++}
++
++static struct usb_trb *usb_ep0_trb(uint8_t phys)
++{
++	return phys ? &usb_ep0_in_trb : &usb_ep0_out_trb;
++}
++
++static int usb_ep0_start(uint8_t phys, const void *buf, uint32_t len, uint32_t type)
++{
++	struct usb_trb *trb = usb_ep0_trb(phys);
++	uint64_t dma = (uint64_t)(uintptr_t)buf, trb_dma = (uint64_t)(uintptr_t)trb;
++
++	if (usb_ep0_busy) {
++		return -1;
++	}
++	trb->bpl = (uint32_t)dma;
++	trb->bph = (uint32_t)(dma >> 32);
++	trb->size = len & 0xffffffu;
++	trb->ctrl = type | USB_TRB_HWO | USB_TRB_ISP_IMI | USB_TRB_IOC | USB_TRB_LST;
++	usb_dc_clean(trb, sizeof(*trb));
++	if (usb_dep_cmd(phys, USB_DEPCMD_STARTTRANSFER, (uint32_t)(trb_dma >> 32), (uint32_t)trb_dma, 0) != 0) {
++		return -1;
++	}
++	usb_ep0_res_index = usb_dep_res_index(phys);
++	usb_ep0_active_phys = phys;
++	usb_ep0_busy = 1;
++	return 0;
++}
++
++static void usb_ep0_out_start(void)
++{
++	usb_ep0_busy = 0;
++	(void)usb_ep0_start(0, usb_ctrl_req, 8, USB_TRBCTL_CONTROL_SETUP);
++}
++
++static void usb_bulk_reset_state(struct usb_bulk_ep *ep)
++{
++	ep->enabled = ep->stalled = ep->busy = ep->queued = ep->pending_nrdy = 0;
++	ep->res_index = 0;
++	ep->buf = NULL;
++	ep->size = 0;
++	ep->xfer_len = 0;
++}
++
++static struct usb_bulk_ep *usb_bulk_by_addr(uint8_t addr)
++{
++	if (addr == usb_ep_out.addr) {
++		return &usb_ep_out;
++	}
++	if (addr == usb_ep_in.addr) {
++		return &usb_ep_in;
++	}
++	return NULL;
++}
++
++/* --- the control endpoint's answer to a SETUP packet --------------------------------------------------------- */
++static int usb_ep0_reply(const void *data, uint32_t len)
++{
++	uint32_t n;
++
++	if (usb_ep0_wlength == 0 || !usb_ep0_in) {
++		return usb_ep0_wlength == 0 ? 0 : -1;
++	}
++	n = len < usb_ep0_wlength ? len : usb_ep0_wlength;
++	if (n > sizeof(usb_ep0_data)) {
++		n = sizeof(usb_ep0_data);
++	}
++	if (data != NULL && n != 0) {
++		memcpy(usb_ep0_data, data, n);
++	}
++	usb_dc_clean(usb_ep0_data, sizeof(usb_ep0_data));
++	if (usb_ep0_start(1, usb_ep0_data, n, USB_TRBCTL_CONTROL_DATA) != 0) {
++		return -1;
++	}
++	usb_ep0_state = EP0_DATA_IN;
++	return 0;
++}
++
++static int usb_ep0_handle_request(uint8_t bm, uint8_t req, uint16_t wval, uint16_t widx, uint16_t wlen)
++{
++	uint8_t recipient = bm & 0x1fu;
++
++	if ((bm & 0x60u) != 0) {
++		return -1;                      /* standard requests only */
++	}
++	switch (req) {
++	case 6: {                               /* GET_DESCRIPTOR */
++		uint8_t type = (uint8_t)(wval >> 8), index = (uint8_t)wval;
++
++		if ((bm & 0x80u) == 0) {
++			return -1;
++		}
++		switch (type) {
++		case 1: {                       /* DEVICE */
++			uint8_t buf[18];
++
++			if (usb_set.device_descriptor == NULL) {
++				return -1;
++			}
++			memcpy(buf, usb_set.device_descriptor, sizeof(buf));
++			buf[2] = 0x00;              /* bcdUSB 2.00: no LPM / BOS promise (the reference glue does the same) */
++			buf[3] = 0x02;
++			buf[7] = 64;                /* bMaxPacketSize0 */
++			return usb_ep0_reply(buf, sizeof(buf));
++		}
++		case 2: case 7: {               /* CONFIGURATION / OTHER_SPEED_CONFIG */
++			uint8_t buf[64];
++
++			if (!usb_conf_valid) {
++				return -1;
++			}
++			memcpy(buf, usb_config, usb_config_len);
++			buf[1] = type;
++			return usb_ep0_reply(buf, usb_config_len);
++		}
++		case 3: {                       /* STRING */
++			uint8_t buf[64];
++			const uint8_t *s;
++
++			if (usb_set.strings == NULL || index >= usb_set.string_count) {
++				return -1;
++			}
++			s = usb_set.strings[index];
++			if (s == NULL || s[0] < 2 || s[0] > sizeof(buf)) {
++				return -1;
++			}
++			memcpy(buf, s, s[0]);
++			return usb_ep0_reply(buf, s[0]);
++		}
++		case 6: {                       /* DEVICE_QUALIFIER */
++			uint8_t buf[10];
++
++			if (usb_set.device_qualifier == NULL) {
++				return -1;
++			}
++			memcpy(buf, usb_set.device_qualifier, sizeof(buf));
++			return usb_ep0_reply(buf, sizeof(buf));
++		}
++		default:
++			return -1;
++		}
++	}
++	case 5: {                               /* SET_ADDRESS */
++		uint8_t addr = (uint8_t)(wval & 0x7fu);
++
++		if (recipient != 0 || wlen != 0) {
++			return -1;
++		}
++		usb_wr(DWC3_DCFG, (usb_rd(DWC3_DCFG) & ~(0x7fu << 3)) | ((uint32_t)addr << 3));
++		usb_dev_addr = addr;
++		return 0;
++	}
++	case 9: {                               /* SET_CONFIGURATION */
++		uint8_t cfg = (uint8_t)wval;
++
++		if (recipient != 0 || wlen != 0) {
++			return -1;
++		}
++		if (cfg == 0) {
++			if (usb_configured) {
++				usb_configured = 0;
++				usb_bulk_disable();
++				usb_post_state(USB_STATE_DISCONNECTED);
++			}
++			return 0;
++		}
++		if (!usb_conf_valid || cfg != usb_config_value) {
++			return -1;
++		}
++		if (!usb_configured) {
++			if (usb_bulk_enable() != 0) {
++				return -1;
++			}
++			usb_configured = 1;
++			usb_post_state(USB_STATE_CONNECTED);
++		}
++		return 0;
++	}
++	case 8: {                               /* GET_CONFIGURATION */
++		uint8_t v = usb_configured ? usb_config_value : 0;
++
++		if ((bm & 0x80u) == 0) {
++			return -1;
++		}
++		return usb_ep0_reply(&v, 1);
++	}
++	case 0: {                               /* GET_STATUS */
++		uint8_t buf[2] = { 0, 0 };
++
++		if ((bm & 0x80u) == 0) {
++			return -1;
++		}
++		if (recipient == 2) {
++			struct usb_bulk_ep *ep = usb_bulk_by_addr((uint8_t)(widx & 0xffu));
++
++			if (ep != NULL && ep->stalled) {
++				buf[0] = 1;
++			}
++		}
++		return usb_ep0_reply(buf, 2);
++	}
++	case 3: case 1: {                       /* SET_FEATURE / CLEAR_FEATURE */
++		int set = req == 3;
++
++		if (wlen != 0) {
++			return -1;
++		}
++		if (recipient == 2 && (wval & 0xffu) == 0) {    /* ENDPOINT_HALT */
++			struct usb_bulk_ep *ep = usb_bulk_by_addr((uint8_t)(widx & 0xffu));
++
++			if (ep == NULL) {
++				return -1;
++			}
++			if (usb_dep_cmd(ep->phys, set ? USB_DEPCMD_SETSTALL : USB_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
++				return -1;
++			}
++			ep->stalled = set ? 1 : 0;
++			return 0;
++		}
++		if (recipient == 0 && (wval & 0xffu) == 1) {    /* REMOTE_WAKEUP: accepted, not used */
++			return 0;
++		}
++		return -1;
++	}
++	case 11:                                /* SET_INTERFACE */
++		return (wval == 0 && wlen == 0) ? 0 : -1;
++	case 10: {                              /* GET_INTERFACE */
++		uint8_t v = 0;
++
++		if ((bm & 0x80u) == 0) {
++			return -1;
++		}
++		return usb_ep0_reply(&v, 1);
++	}
++	default:
++		return -1;
++	}
++}
++
++static void usb_ep0_stall(void)
++{
++	if (usb_ep0_busy && usb_ep0_state != EP0_SETUP) {
++		(void)usb_dep_cmd(usb_ep0_active_phys,
++		    USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_CMDIOC | USB_DEPCMD_PARAM(usb_ep0_res_index), 0, 0, 0);
++		usb_udelay(100);
++		usb_ep0_busy = 0;
++		usb_ep0_res_index = 0;
++	}
++	(void)usb_dep_cmd(0, USB_DEPCMD_SETSTALL, 0, 0, 0);
++	usb_ep0_busy = 0;
++	usb_ep0_res_index = 0;
++	usb_ep0_state = EP0_SETUP;
++	usb_ep0_next = EP0_NEXT_NONE;
++	usb_ep0_out_start();
++}
++
++static void usb_ep0_inspect_setup(void)
++{
++	uint8_t bm, req;
++	uint16_t wval, widx, wlen;
++	int rc;
++
++	usb_dc_inv(usb_ctrl_req, sizeof(usb_ctrl_req));
++	bm = usb_ctrl_req[0];
++	req = usb_ctrl_req[1];
++	wval = (uint16_t)(usb_ctrl_req[2] | (usb_ctrl_req[3] << 8));
++	widx = (uint16_t)(usb_ctrl_req[4] | (usb_ctrl_req[5] << 8));
++	wlen = (uint16_t)(usb_ctrl_req[6] | (usb_ctrl_req[7] << 8));
++	usb_ep0_wlength = wlen;
++	usb_ep0_three = wlen != 0;
++	usb_ep0_in = (bm & 0x80u) != 0;
++	usb_ep0_next = usb_ep0_three ? EP0_NEXT_NONE : EP0_NEXT_STATUS;
++	rc = usb_ep0_handle_request(bm, req, wval, widx, wlen);
++	if (rc < 0) {
++		usb_ep0_stall();
++	}
++}
++
++static void usb_ep0_complete(uint8_t phys)
++{
++	if (!usb_ep0_busy || phys != usb_ep0_active_phys) {
++		return;
++	}
++	usb_ep0_busy = 0;
++	usb_ep0_res_index = 0;
++	usb_dc_inv(usb_ep0_trb(phys), sizeof(struct usb_trb));
++	switch (usb_ep0_state) {
++	case EP0_SETUP:
++		usb_ep0_inspect_setup();
++		break;
++	case EP0_DATA_IN:
++	case EP0_DATA_OUT:
++		usb_ep0_next = EP0_NEXT_STATUS;
++		break;
++	case EP0_STATUS:
++		usb_ep0_state = EP0_SETUP;
++		usb_ep0_next = EP0_NEXT_NONE;
++		usb_ep0_out_start();
++		break;
++	default:
++		break;
++	}
++}
++
++static void usb_ep0_nrdy(uint8_t phys, uint8_t status)
++{
++	if (status == 2) {                       /* CONTROL_STATUS */
++		uint32_t type;
++
++		if (usb_ep0_next != EP0_NEXT_STATUS || usb_ep0_state == EP0_STATUS || usb_ep0_busy) {
++			return;
++		}
++		type = usb_ep0_three ? USB_TRBCTL_STATUS3 : USB_TRBCTL_STATUS2;
++		if (usb_ep0_start(phys, usb_ctrl_req, 0, type) != 0) {
++			usb_ep0_stall();
++			return;
++		}
++		usb_ep0_state = EP0_STATUS;
++	} else if (status == 1) {                /* CONTROL_DATA */
++		uint8_t expect;
++
++		if (usb_ep0_state != EP0_DATA_IN && usb_ep0_state != EP0_DATA_OUT) {
++			return;
++		}
++		expect = usb_ep0_state == EP0_DATA_IN ? 1 : 0;
++		if (phys == expect) {
++			return;                   /* already started from the SETUP handler */
++		}
++		usb_ep0_stall();              /* the host asked for the other direction */
++	}
++}
++
++static void usb_ep0_event(uint8_t phys, uint8_t ev, uint8_t status)
++{
++	if (ev == 1) {
++		usb_ep0_complete(phys);
++	} else if (ev == 3) {
++		usb_ep0_nrdy(phys, status);
++	}
++}
++
++/* --- the bulk pair -------------------------------------------------------------------------------------------- */
++static int usb_bulk_start(struct usb_bulk_ep *ep)
++{
++	uint64_t trb_dma = (uint64_t)(uintptr_t)ep->trb;
++
++	if (usb_dep_cmd(ep->phys, USB_DEPCMD_STARTTRANSFER, (uint32_t)(trb_dma >> 32), (uint32_t)trb_dma, 0) != 0) {
++		return -1;
++	}
++	ep->res_index = usb_dep_res_index(ep->phys);
++	ep->busy = 1;
++	ep->queued = 0;
++	ep->pending_nrdy = 0;
++	return 0;
++}
++
++static int usb_bulk_enable(void)
++{
++	if (!usb_start_config_issued) {
++		if (usb_dep_cmd(0, USB_DEPCMD_DEPSTARTCFG | USB_DEPCMD_PARAM(2), 0, 0, 0) != 0) {
++			return -1;
++		}
++		usb_start_config_issued = 1;
++	}
++	/* physical 2: bulk OUT, 512 byte packets, no TX FIFO; physical 3: bulk IN, FIFO 1 */
++	if (usb_ep_set_cfg(2, 2, 512, 0, 0) != 0 || usb_dep_cmd(2, USB_DEPCMD_SETTRANSFRES, 1, 0, 0) != 0) {
++		return -1;
++	}
++	if (usb_ep_set_cfg(3, 2, 512, 1, 1) != 0 || usb_dep_cmd(3, USB_DEPCMD_SETTRANSFRES, 1, 0, 0) != 0) {
++		return -1;
++	}
++	usb_bulk_reset_state(&usb_ep_out);
++	usb_bulk_reset_state(&usb_ep_in);
++	usb_wr(DWC3_DALEPENA, usb_rd(DWC3_DALEPENA) | (1u << 2) | (1u << 3));
++	usb_ep_out.enabled = 1;
++	usb_ep_in.enabled = 1;
++	return 0;
++}
++
++static void usb_bulk_disable(void)
++{
++	struct usb_bulk_ep *eps[2] = { &usb_ep_out, &usb_ep_in };
++
++	for (unsigned i = 0; i < 2; i++) {
++		struct usb_bulk_ep *ep = eps[i];
++
++		if (ep->busy && ep->res_index != 0) {
++			(void)usb_dep_cmd(ep->phys, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_CMDIOC |
++			    USB_DEPCMD_PARAM(ep->res_index), 0, 0, 0);
++			usb_udelay(100);
++		}
++		usb_bulk_reset_state(ep);
++	}
++	usb_wr(DWC3_DALEPENA, usb_rd(DWC3_DALEPENA) & ~((1u << 2) | (1u << 3)));
++	usb_start_config_issued = 0;
++}
++
++static void usb_bulk_event(struct usb_bulk_ep *ep, uint8_t ev, uint8_t status)
++{
++	uint32_t remaining, actual;
++	usb_dev_event_data data;
++
++	if (ev == 3) {                           /* XFERNOTREADY */
++		if (ep->busy) {
++			return;
++		}
++		if (ep->queued) {
++			(void)usb_bulk_start(ep);
++		} else {
++			ep->pending_nrdy = 1;
++		}
++		return;
++	}
++	if (ev != 1) {                           /* XFERCOMPLETE only: one TRB per transfer, no chains */
++		return;
++	}
++	if (!ep->busy) {
++		return;
++	}
++	usb_dc_inv(ep->trb, sizeof(*ep->trb));
++	remaining = ep->trb->size & 0xffffffu;
++	actual = ep->xfer_len >= remaining ? ep->xfer_len - remaining : ep->xfer_len;
++	if (!ep->in) {
++		usb_dc_inv(ep->buf, ep->xfer_len);
++		if ((uint64_t)actual > ep->size) {
++			actual = (uint32_t)ep->size;
++		}
++	} else if ((uint64_t)actual > ep->size) {
++		actual = (uint32_t)ep->size;
++	}
++	memset(&data, 0, sizeof(data));
++	data.transfer.status = (status & 1u) != 0 ? USB_XFER_STATUS_COMPLETE_ERROR : USB_XFER_STATUS_COMPLETE_OK;
++	data.transfer.endpoint_index = ep->addr;
++	data.transfer.bytes_completed = actual;
++	data.transfer.data_buffer = ep->buf;
++	ep->busy = 0;
++	ep->queued = 0;
++	ep->res_index = 0;
++	usb_post_event(USB_EVT_TRANSFER_NOTIFICATION, &data);
++}
++
++/* --- device events -------------------------------------------------------------------------------------------- */
++static void usb_dev_reset(void)
++{
++	usb_wr(DWC3_DCFG, usb_rd(DWC3_DCFG) & ~(0x7fu << 3));
++	usb_dev_addr = 0;
++	if (usb_configured) {
++		usb_configured = 0;
++		usb_bulk_disable();
++		usb_post_state(USB_STATE_DISCONNECTED);
++	} else if (usb_ep_out.enabled || usb_ep_in.enabled) {
++		usb_bulk_disable();
++	}
++	if (usb_ep0_state != EP0_SETUP) {
++		if (usb_ep0_busy) {
++			(void)usb_dep_cmd(usb_ep0_active_phys, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_CMDIOC |
++			    USB_DEPCMD_PARAM(usb_ep0_res_index), 0, 0, 0);
++			usb_udelay(100);
++			usb_ep0_busy = 0;
++			usb_ep0_res_index = 0;
++		}
++		usb_ep0_state = EP0_SETUP;
++		usb_ep0_next = EP0_NEXT_NONE;
++		usb_ep0_out_start();
++	} else {
++		usb_ep0_next = EP0_NEXT_NONE;
++		if (!usb_ep0_busy) {
++			usb_ep0_out_start();    /* between a SETUP and its status nothing was armed */
++		}
++	}
++}
++
++static void usb_dev_conndone(void)
++{
++	/* USB 2.0 high speed: endpoint 0 takes 64 byte packets. Program both directions again, as the reference
++	 * driver's connect-done handler does. */
++	(void)usb_ep_set_cfg(0, 0, 64, 0, 0);
++	(void)usb_ep_set_cfg(1, 0, 64, 1, 0);
++}
++
++static void usb_dev_event(uint32_t type)
++{
++	switch (type) {
++	case 0:                          /* disconnect */
++		if (usb_configured) {
++			usb_configured = 0;
++			usb_bulk_disable();
++			usb_post_state(USB_STATE_DISCONNECTED);
++		}
++		break;
++	case 1:                          /* USB reset */
++		usb_dev_reset();
++		break;
++	case 2:                          /* connect done */
++		usb_dev_conndone();
++		break;
++	default:
++		break;
++	}
++}
++
++static void usb_poll_events(void)
++{
++	uint32_t count = usb_rd(DWC3_GEVNTCOUNT) & 0xfffcu, left;
++
++	if (count == 0) {
++		return;
++	}
++	if (count > sizeof(usb_events)) {
++		count = (uint32_t)sizeof(usb_events);
++	}
++	usb_dc_inv(usb_events, sizeof(usb_events));
++	left = count;
++	while (left >= 4) {
++		uint32_t raw = *(volatile uint32_t *)(usb_events + usb_ev_pos);
++
++		usb_ev_pos = (usb_ev_pos + 4) % (uint32_t)sizeof(usb_events);
++		left -= 4;
++		if ((raw & 1u) == 0) {                   /* endpoint event */
++			uint8_t phys = (uint8_t)((raw >> 1) & 0x1fu);
++			uint8_t ev = (uint8_t)((raw >> 6) & 0xfu);
++			uint8_t status = (uint8_t)((raw >> 12) & 0xfu);
++
++			if (phys <= 1) {
++				usb_ep0_event(phys, ev, status);
++			} else if (phys == 2) {
++				usb_bulk_event(&usb_ep_out, ev, status);
++			} else if (phys == 3) {
++				usb_bulk_event(&usb_ep_in, ev, status);
++			}
++		} else {                                 /* device event: type in bits 11:8 */
++			usb_dev_event((raw >> 8) & 0xfu);
++		}
++	}
++	usb_wr(DWC3_GEVNTCOUNT, count);
++}
++
++/* --- controller start / stop ---------------------------------------------------------------------------------- */
++static int usb_dwc3_ep0_init(void)
++{
++	usb_ep0_state = EP0_SETUP;
++	usb_ep0_next = EP0_NEXT_NONE;
++	usb_ep0_three = 0;
++	usb_ep0_in = 0;
++	usb_ep0_wlength = 0;
++	usb_ep0_busy = 0;
++	usb_ep0_res_index = 0;
++	usb_start_config_issued = 0;
++	usb_wr(DWC3_DEVTEN, 0);
++	usb_wr(DWC3_DALEPENA, 0);
++	if (usb_dep_cmd(0, USB_DEPCMD_DEPSTARTCFG, 0, 0, 0) != 0) {
++		return -1;
++	}
++	if (usb_ep_set_cfg(0, 0, 64, 0, 0) != 0 || usb_dep_cmd(0, USB_DEPCMD_SETTRANSFRES, 1, 0, 0) != 0) {
++		return -1;
++	}
++	if (usb_ep_set_cfg(1, 0, 64, 1, 0) != 0 || usb_dep_cmd(1, USB_DEPCMD_SETTRANSFRES, 1, 0, 0) != 0) {
++		return -1;
++	}
++	usb_wr(DWC3_DALEPENA, 3u);
++	usb_ep0_out_start();
++	return 0;
++}
++
++static int usb_dwc3_run(void)
++{
++	/* The disconnect/200 ms quiet-bus interval is in usb_dwc3_core_init() (after CSftRst, before any
++	 * endpoint command), matching dwc3_gadget_soft_connect(). usb_dwc3_ep0_init() has already armed the
++	 * EP0 setup TRB: clearing RUN_STOP here would strand that active transfer and the host's
++	 * GET_DESCRIPTOR would time out (H-149). Only enable events and start the controller.
++	 * dwc3_gadget_run_stop(is_on=true) also clears KEEP_CONNECT on 1.94a+ cores and writes DCTL through
++	 * dctl_write_safe (ULSTCHNGREQ clear); RUN_STOP must transition 0->1 here, which
++	 * usb_dwc3_core_init() guarantees by clearing it during CSftRst (H-151). */
++	usb_wr(DWC3_DEVTEN, 0x0fu);             /* disconnect, reset, connect done, link status change */
++	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) | (1u << 31)) & ~((0xfu << 5) | (1u << 19)));
++	for (int i = 0; i < 200; i++) {
++		if ((usb_rd(DWC3_DSTS) & (1u << 22)) == 0) {
++			return 0;
++		}
++		usb_udelay(1000);
++	}
++	return -1;
++}
++
++/* --- the protocol the loader calls ---------------------------------------------------------------------------- */
++#define USB_MAX_XFER_BUFS 8
++static struct {
++	uint64_t addr, pages;
++} usb_xfer_bufs[USB_MAX_XFER_BUFS];
++
++static efi_status usb_duet_allocate_transfer_buffer(uint64_t size, void **buffer)
++{
++	uint64_t room, pages, address;
++	unsigned i;
++
++	if (buffer == NULL || size == 0) {
++		return EFI_INVALID_PARAMETER;
++	}
++	room = (size + 4095u) & ~4095ULL;
++	room += 4096u;
++	pages = room >> 12;
++	for (i = 0; i < USB_MAX_XFER_BUFS; i++) {
++		if (usb_xfer_bufs[i].addr == 0) {
++			break;
++		}
++	}
++	if (i == USB_MAX_XFER_BUFS) {
++		return EFI_OUT_OF_RESOURCES;
++	}
++	address = 0xffffffffULL;                /* below 4 GiB: the controller's DMA is safest there */
++	if (bs_allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &address) != EFI_SUCCESS) {
++		address = 0;
++		if (bs_allocate_pages(AllocateAnyPages, EfiLoaderData, pages, &address) != EFI_SUCCESS) {
++			return EFI_OUT_OF_RESOURCES;
++		}
++	}
++	usb_xfer_bufs[i].addr = address;
++	usb_xfer_bufs[i].pages = pages;
++	*buffer = (void *)(uintptr_t)address;
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_free_transfer_buffer(void *buffer)
++{
++	for (unsigned i = 0; i < USB_MAX_XFER_BUFS; i++) {
++		if (usb_xfer_bufs[i].addr == (uint64_t)(uintptr_t)buffer) {
++			(void)bs_free_pages(usb_xfer_bufs[i].addr, usb_xfer_bufs[i].pages);
++			usb_xfer_bufs[i].addr = 0;
++			usb_xfer_bufs[i].pages = 0;
++			return EFI_SUCCESS;
++		}
++	}
++	return EFI_INVALID_PARAMETER;
++}
++
++static efi_status usb_duet_send(uint8_t endpoint, uint64_t size, void *buffer)
++{
++	struct usb_bulk_ep *ep = usb_bulk_by_addr(endpoint);
++	uint32_t len;
++	uint64_t dma;
++
++	if (ep == NULL || buffer == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	if (!usb_started || !usb_configured || !ep->enabled) {
++		return EFI_NOT_READY;
++	}
++	if (ep->busy || ep->queued) {
++		return USB_EFI_ALREADY_STARTED;
++	}
++	if (size == 0 || size > 0xffffe00ULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	if (ep->in) {
++		len = (uint32_t)size;
++	} else {
++		len = ((uint32_t)size + 511u) & ~511u;   /* OUT transfers are whole packets for this controller */
++	}
++	ep->buf = (uint8_t *)buffer;
++	ep->size = size;
++	ep->xfer_len = len;
++	dma = (uint64_t)(uintptr_t)buffer;
++	ep->trb->bpl = (uint32_t)dma;
++	ep->trb->bph = (uint32_t)(dma >> 32);
++	ep->trb->size = len & 0xffffffu;
++	ep->trb->ctrl = USB_TRBCTL_NORMAL | USB_TRB_HWO | USB_TRB_LST | USB_TRB_IOC;
++	usb_dc_clean(buffer, len);
++	usb_dc_clean(ep->trb, sizeof(*ep->trb));
++	ep->queued = 1;
++	if (ep->pending_nrdy) {
++		if (usb_bulk_start(ep) != 0) {
++			ep->queued = 0;
++			return USB_EFI_DEVICE_ERROR;
++		}
++	}
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_handle_event(uint32_t *event, uint64_t *size, usb_dev_event_data *data)
++{
++	if (event == NULL || size == NULL || data == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	if (!usb_started) {
++		*event = USB_EVT_NO_EVENT;
++		*size = 0;
++		return EFI_NOT_READY;
++	}
++	usb_poll_events();
++	if (usb_evq_head == usb_evq_tail) {
++		*event = USB_EVT_NO_EVENT;
++		*size = 0;
++		return EFI_SUCCESS;
++	}
++	*event = usb_evq[usb_evq_head].msg;
++	*data = usb_evq[usb_evq_head].data;
++	*size = sizeof(*data);
++	usb_evq_head = (usb_evq_head + 1) % USB_EVQ_SIZE;
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_start(void *descriptors)
++{
++	(void)descriptors;
++	return EFI_UNSUPPORTED;
++}
++
++static efi_status usb_duet_stop(void)
++{
++	if (!usb_started) {
++		return EFI_NOT_READY;
++	}
++	usb_configured = 0;
++	usb_bulk_disable();
++	usb_wr(DWC3_DEVTEN, 0);
++	usb_wr(DWC3_DCTL, (usb_rd(DWC3_DCTL) & ~((1u << 31) | (0xfu << 5))));
++	usb_started = 0;
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_abort_xfer(uint8_t endpoint)
++{
++	struct usb_bulk_ep *ep = usb_bulk_by_addr(endpoint);
++	usb_dev_event_data data;
++
++	if (ep == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	if (!ep->busy && !ep->queued) {
++		return EFI_SUCCESS;
++	}
++	if (ep->busy && ep->res_index != 0) {
++		(void)usb_dep_cmd(ep->phys, USB_DEPCMD_ENDTRANSFER | USB_DEPCMD_CMDIOC |
++		    USB_DEPCMD_PARAM(ep->res_index), 0, 0, 0);
++		usb_udelay(100);
++	}
++	memset(&data, 0, sizeof(data));
++	data.transfer.status = USB_XFER_STATUS_CANCELLED;
++	data.transfer.endpoint_index = ep->addr;
++	data.transfer.bytes_completed = 0;
++	data.transfer.data_buffer = ep->buf;
++	ep->busy = 0;
++	ep->queued = 0;
++	ep->res_index = 0;
++	usb_post_event(USB_EVT_TRANSFER_NOTIFICATION, &data);
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_set_stall(uint8_t endpoint, uint8_t state)
++{
++	struct usb_bulk_ep *ep = usb_bulk_by_addr(endpoint);
++
++	if (ep == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	if (usb_dep_cmd(ep->phys, state ? USB_DEPCMD_SETSTALL : USB_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
++		return USB_EFI_DEVICE_ERROR;
++	}
++	ep->stalled = state ? 1 : 0;
++	return EFI_SUCCESS;
++}
++
++static efi_status usb_duet_start_ex(usb_dev_desc_set *set)
++{
++	const uint8_t *cd;
++	uint32_t total;
++	int stage;
++
++	if (usb_started) {
++		return USB_EFI_ALREADY_STARTED;
++	}
++	if (set == NULL || set->device_descriptor == NULL || set->descriptors == NULL || set->descriptors[0] == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	cd = (const uint8_t *)set->descriptors[0];
++	if (cd[0] < 9 || cd[1] != 2) {
++		return EFI_INVALID_PARAMETER;
++	}
++	total = (uint32_t)cd[2] | ((uint32_t)cd[3] << 8);
++	if (total < 9 || total > sizeof(usb_config)) {
++		return EFI_INVALID_PARAMETER;
++	}
++	usb_set = *set;
++	memcpy(usb_config, cd, total);
++	usb_config_len = (uint8_t)total;
++	usb_config_value = cd[5];
++	usb_conf_valid = 1;
++	usb_configured = 0;
++	usb_dev_addr = 0;
++	usb_evq_head = usb_evq_tail = 0;
++	usb_ev_pos = 0;
++	usb_bulk_reset_state(&usb_ep_out);
++	usb_bulk_reset_state(&usb_ep_in);
++	stage = usb_hw_start();
++	if (stage != 0) {
++		return EFI_ERR(0x100 + (uint64_t)stage);
++	}
++	if (usb_dwc3_ep0_init() != 0) {
++		return EFI_ERR(0x100 + 6);
++	}
++	if (usb_dwc3_run() != 0) {
++		return EFI_ERR(0x100 + 7);
++	}
++	usb_started = 1;
++	return EFI_SUCCESS;
++}
++
++static usb_dev_proto usb_duet_proto = {
++	.revision = 0x00010001,
++	.start = usb_duet_start,
++	.send = usb_duet_send,
++	.handle_event = usb_duet_handle_event,
++	.allocate_transfer_buffer = usb_duet_allocate_transfer_buffer,
++	.free_transfer_buffer = usb_duet_free_transfer_buffer,
++	.stop = usb_duet_stop,
++	.abort_xfer = usb_duet_abort_xfer,
++	.set_endpoint_stall_state = usb_duet_set_stall,
++	.start_ex = usb_duet_start_ex,
++};
++
++/* HAKIOS_USB_DEVICE_GUID: arch/arm64/boot/efi.h in the loader */
++static const efi_guid usb_duet_guid = { 0x0ebd8a1f, 0x88b5, 0x4b1e,
++	{ 0xa6, 0x59, 0x8d, 0x79, 0xf2, 0x94, 0x2b, 0x31 } };
++
++static void usb_duet_register(void)
++{
++	(void)bs_install_protocol_interface(NULL, &usb_duet_guid, 0, &usb_duet_proto);
++}
+diff --git a/Platform/OpenDuet/DuetUsbHw.c b/Platform/OpenDuet/DuetUsbHw.c
+new file mode 100644
+index 0000000..8edcb19
+--- /dev/null
++++ b/Platform/OpenDuet/DuetUsbHw.c
+@@ -0,0 +1,494 @@
++/* Part of OpenDuet (included by OpenDuet.c, not compiled alone): the phone's USB device path.
++ *
++ * SM8750 does not wire USB2 straight into the SoC: the DWC3 controller talks UTMI to the M31 eUSB2 PHY
++ * (hsphy@88e3000), whose eUSB2 side ends in a repeater inside the PMIH010x PMIC (SPMI slave 7, peripheral
++ * 0xfd00, node pmih010x@7/eusb2-repeater@fd00). ABL runs fastboot over all three and switches the repeater
++ * off before jumping to us (H-64), so a controller-only driver sees a live DWC3 with no link events.
++ *
++ * This file brings that chain back up, in the order the mainline Linux drivers do:
++ *   - SPMI arbiter v7 (0x0c400000 / cnfg 0x0c42d000 / observer 0x0c440000 / channels 0x0c500000, EE 0):
++ *     the same bare-metal access K90's loader uses for its PMIC buttons (EVIDENCE.md H-64, H-88);
++ *   - PMIC eUSB2 repeater registers 0x46 (enable), 0x50..0x5b (tuning), 0x08 (status), from
++ *     drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c and the vendor repeater-qti-pmic-eusb2.c;
++ *   - M31 eUSB2 PHY registers, from mainline phy-qcom-m31-eusb2.c (the driver the haotian mainline tree uses);
++ *   - DWC3 core reset / device mode / event ring. Endpoint and protocol work is in DuetUsbGadget.c.
++ *
++ * What is touched besides the USB blocks: only the two clock/reset bits the M31 PHY needs (TCSR USB2 CLKREF
++ * enable and GCC QUSB2PHY_PRIM reset), read-modify-written from the mainline clk/reset tables. No other PMIC
++ * register, no GPIO, no flash, no partition.
++ */
++
++/* --- what the device tree fills in (defaults are haotian's own, H-64 / H-88) -------------------------------- */
++/* haotian's own DTB (H-147) has qcom,param-override-seq = 96 bytes = 24 u32 = 12 (value, register) pairs,
++ * covering the repeater's tuning registers 0x50..0x5b. The old 16-u32 buffer silently dropped the last
++ * four pairs (0x58..0x5b), so leave headroom and make the capacity a compile-time requirement. */
++#define USB_OVERRIDE_MAX 32
++typedef char usb_override_capacity_check[(USB_OVERRIDE_MAX >= 24) ? 1 : -1];
++
++struct usb_hw_cfg {
++	uint64_t dwc3_base;             /* snps,dwc3 reg */
++	uint64_t dwc3_size;
++	uint64_t hsphy_base;            /* qcom,usb-m31-eusb2-phy reg; 0: the haotian address (0x088e3000) */
++	uint16_t repeater_slave;        /* SPMI USID of the PMIC that holds the repeater (pmih010x@7 -> 7) */
++	uint16_t repeater_base;         /* the eusb2-repeater node's reg (0xfd00) */
++	uint8_t tune_preem, tune_amp, tune_res, tune_disc;
++	uint8_t tune_preem_set, tune_amp_set, tune_res_set, tune_disc_set;
++	int32_t squelch_bp;
++	uint8_t squelch_set;
++	uint32_t overrides[USB_OVERRIDE_MAX]; /* qcom,param-override-seq: (value, register) pairs, vendor order */
++	uint8_t override_count;
++};
++
++static struct usb_hw_cfg usb_hw = {
++	.repeater_slave = 7,
++	.repeater_base = 0xfd00,
++};
++
++/* --- small string helpers for the device tree walk (read_tree) ----------------------------------------------- */
++static int usb_name_is(const char *s, const char *name)
++{
++	size_t n = 0;
++
++	while (name[n]) {
++		if (s[n] != name[n]) {
++			return 0;
++		}
++		n++;
++	}
++	return s[n] == 0;
++}
++
++static int usb_name_ends(const char *s, const char *suffix)
++{
++	size_t ls = cstrlen(s), lf = cstrlen(suffix);
++
++	if (lf == 0 || ls < lf) {
++		return 0;
++	}
++	return bytes_same(s + ls - lf, suffix, lf);
++}
++
++/* --- registers and time --------------------------------------------------------------------------------------- */
++#ifndef DUET_USB_HW_TEST
++static inline uint32_t usb_rd32(uint64_t address)
++{
++	return *(volatile uint32_t *)(uintptr_t)address;
++}
++
++static inline void usb_wr32(uint64_t address, uint32_t value)
++{
++	*(volatile uint32_t *)(uintptr_t)address = value;
++}
++
++static void usb_udelay(uint32_t us)
++{
++	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), start = READ_SYSREG(CNTVCT_EL0), ticks;
++
++	if (freq == 0) {
++		for (volatile uint32_t i = 0; i < us * 1000u; i++) {
++		}
++		return;
++	}
++	ticks = (freq * (uint64_t)us) / 1000000ULL;
++	if (ticks == 0) {
++		ticks = 1;
++	}
++	while (READ_SYSREG(CNTVCT_EL0) - start < ticks) {
++	}
++}
++
++/* OpenDuet maps usable RAM write-back cached; the controller reads and writes RAM by DMA without looking at
++ * our cache. Clean what it must read, invalidate what it wrote, before and after every transfer (H-59). */
++static void usb_dc_clean(const void *p, size_t n)
++{
++	uintptr_t at = (uintptr_t)p & ~(uintptr_t)63, end = ((uintptr_t)p + n + 63) & ~(uintptr_t)63;
++
++	for (; at < end; at += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r"(at) : "memory");
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static void usb_dc_inv(void *p, size_t n)
++{
++	uintptr_t at = (uintptr_t)p & ~(uintptr_t)63, end = ((uintptr_t)p + n + 63) & ~(uintptr_t)63;
++
++	for (; at < end; at += 64) {
++		__asm__ volatile ("dc ivac, %0" : : "r"(at) : "memory");
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++#endif /* DUET_USB_HW_TEST */
++
++/* --- the SPMI arbiter, version 7 (two buses behind one arbiter) ---------------------------------------------- */
++#define USB_SPMI_CORE       0x0c400000ULL
++#define USB_SPMI_CNFG       0x0c42d000ULL
++#define USB_SPMI_OBSRVR     0x0c440000ULL
++#define USB_SPMI_CHNLS      0x0c500000ULL
++#define USB_SPMI_EE         0u
++#define USB_SPMI_MAX_CH     1024u
++
++static int usb_spmi_ready(uint64_t channel)
++{
++	/* status keeps the previous transfer's bits until the next command: wait only while it is busy */
++	for (uint32_t i = 0; i < 200; i++) {
++		uint32_t status = usb_rd32(channel + 0x08);
++
++		if (status == 0 || (status & 0xfu) != 0) {
++			return 0;
++		}
++		usb_udelay(1);
++	}
++	return -1;
++}
++
++static int usb_spmi_done(uint64_t channel)
++{
++	for (uint32_t i = 0; i < 2000; i++) {
++		uint32_t status = usb_rd32(channel + 0x08);
++
++		if (status & 0x1u) {                    /* DONE; FAILURE/DENIED/DROPPED are errors */
++			return (status & 0x0eu) != 0 ? -1 : 0;
++		}
++		usb_udelay(1);
++	}
++	return -1;
++}
++
++/* The arbiter channel of a peripheral (slave << 8 | function) that this system may write, or -1. */
++static int usb_spmi_find(uint16_t ppid, uint32_t *apid_out)
++{
++	uint32_t version = usb_rd32(USB_SPMI_CORE);
++
++	if (version < 0x70000000u || version >= 0x80000000u) {
++		return -1;                              /* only version 7's layout is known here */
++	}
++	uint32_t channels = usb_rd32(USB_SPMI_CORE + 0x04) & 0x7ffu;
++
++	if (channels == 0 || channels > USB_SPMI_MAX_CH) {
++		channels = USB_SPMI_MAX_CH;
++	}
++	for (uint32_t n = 0; n < channels; n++) {
++		uint32_t map = usb_rd32(USB_SPMI_CORE + 0x2000 + 4 * n);
++
++		if (((map >> 8) & 0xfffu) != ppid) {
++			continue;
++		}
++		if ((usb_rd32(USB_SPMI_CNFG + 4 * n) & 7u) == USB_SPMI_EE) {
++			*apid_out = n;
++			return 0;
++		}
++	}
++	return -1;
++}
++
++static int usb_spmi_read8(uint32_t apid, uint8_t reg, uint8_t *value)
++{
++	uint64_t channel = USB_SPMI_OBSRVR + 0x20ULL * apid;
++
++	if (usb_spmi_ready(channel) != 0) {
++		return -1;
++	}
++	usb_wr32(channel + 0x00, (13u << 27) | ((uint32_t)reg << 4));    /* extended register read, one byte */
++	if (usb_spmi_done(channel) != 0) {
++		return -1;
++	}
++	*value = (uint8_t)(usb_rd32(channel + 0x18) & 0xffu);
++	return 0;
++}
++
++static int usb_spmi_write8(uint32_t apid, uint8_t reg, uint8_t value)
++{
++	uint64_t channel = USB_SPMI_CHNLS + 0x1000ULL * apid;
++
++	if (usb_spmi_ready(channel) != 0) {
++		return -1;
++	}
++	usb_wr32(channel + 0x10, value);
++	usb_wr32(channel + 0x00, ((uint32_t)reg << 4));                 /* extended register write long, one byte */
++	return usb_spmi_done(channel);
++}
++
++/* --- the PMIC's eUSB2 repeater (PMIH010x, peripheral 0xfd00) -------------------------------------------------- */
++#define RPTR_STATUS            0x08
++#define RPTR_OK                0x80
++#define RPTR_EN_CTL1           0x46
++#define RPTR_EN                0x80
++#define TUNE_CROSSOVER         0x50
++#define TUNE_IUSB2             0x51
++#define TUNE_RES_FSDIF         0x52
++#define TUNE_HSDISC            0x53
++#define TUNE_SQUELCH_U         0x54
++#define TUNE_USB2_SLEW         0x55
++#define TUNE_USB2_EQU          0x56
++#define TUNE_USB2_PREEM        0x57
++#define FORCE_EN_5             0xe8
++#define FORCE_VAL_5            0xed
++
++static int usb_repeater_init(uint32_t *status_out)
++{
++	uint16_t ppid = (uint16_t)((usb_hw.repeater_slave << 8) | ((usb_hw.repeater_base >> 8) & 0xffu));
++	uint32_t apid = 0;
++	uint8_t status = 0;
++
++	if (usb_spmi_find(ppid, &apid) != 0) {
++		return -1;
++	}
++	/* mainline eusb2_repeater_init: enable, PMIC defaults (the pm8550b table), then board tuning */
++	if (usb_spmi_write8(apid, RPTR_EN_CTL1, RPTR_EN) != 0 ||
++	    usb_spmi_write8(apid, TUNE_IUSB2, 0x08) != 0 ||
++	    usb_spmi_write8(apid, TUNE_SQUELCH_U, 0x03) != 0 ||
++	    usb_spmi_write8(apid, TUNE_USB2_PREEM, 0x05) != 0) {
++		return -2;
++	}
++	/* the vendor's qcom,param-override-seq, if the phone's own tree has one: write value to register */
++	for (uint8_t i = 0; i + 1 < usb_hw.override_count && i < USB_OVERRIDE_MAX; i += 2) {
++		uint8_t value = (uint8_t)usb_hw.overrides[i], reg = (uint8_t)usb_hw.overrides[i + 1];
++
++		if (usb_spmi_write8(apid, reg, value) != 0) {
++			return -2;
++		}
++	}
++	/* mainline DT tuning; without any tuning in the tree, haotian's verified values
++	 * (sm8750-xiaomi-haotian.dts: preem 3, amplitude 0xa, squelch -2000 -> index 4) */
++	if (usb_hw.tune_amp_set || usb_hw.override_count == 0) {
++		if (usb_spmi_write8(apid, TUNE_IUSB2, usb_hw.tune_amp_set ? usb_hw.tune_amp : 0x0a) != 0) {
++			return -2;
++		}
++	}
++	if (usb_hw.tune_preem_set || usb_hw.override_count == 0) {
++		if (usb_spmi_write8(apid, TUNE_USB2_PREEM, usb_hw.tune_preem_set ? usb_hw.tune_preem : 0x03) != 0) {
++			return -2;
++		}
++	}
++	if (usb_hw.squelch_set || usb_hw.override_count == 0) {
++		static const int32_t steps[] = { -6000, -5000, -4000, -3000, -2000, -1000, 0, 1000 };
++		uint8_t index = 4;                      /* -2000 mV: haotian's value */
++
++		if (usb_hw.squelch_set) {
++			for (uint8_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
++				if (steps[i] == usb_hw.squelch_bp) {
++					index = i;
++					break;
++				}
++			}
++		}
++		if (usb_spmi_write8(apid, TUNE_SQUELCH_U, index) != 0) {
++			return -2;
++		}
++	}
++	if (usb_hw.tune_res_set && usb_spmi_write8(apid, TUNE_RES_FSDIF, usb_hw.tune_res) != 0) {
++		return -2;
++	}
++	if (usb_hw.tune_disc_set && usb_spmi_write8(apid, TUNE_HSDISC, usb_hw.tune_disc) != 0) {
++		return -2;
++	}
++	/* device mode clears the host-mode Lx workaround (mainline eusb2_repeater_set_mode) */
++	if (usb_spmi_write8(apid, FORCE_EN_5, 0) != 0 || usb_spmi_write8(apid, FORCE_VAL_5, 0) != 0) {
++		return -2;
++	}
++	/* wait for the repeater to say it is up (RPTR_OK), as the driver does: 5 x 10..20 ms */
++	for (uint32_t attempt = 0; attempt < 5; attempt++) {
++		if (usb_spmi_read8(apid, RPTR_STATUS, &status) == 0 && (status & RPTR_OK) != 0) {
++			break;
++		}
++		usb_udelay(20000);
++	}
++	*status_out = status;
++	return (status & RPTR_OK) != 0 ? 0 : -3;
++}
++
++/* --- the M31 eUSB2 PHY (hsphy@88e3000) ------------------------------------------------------------------------ */
++#define M31_UTMI_CTRL0         0x3c
++#define M31_UTMI_CTRL5         0x50
++#define M31_HS_PHY_CTRL_COMMON0 0x54
++#define M31_HS_PHY_CTRL2       0x64
++#define M31_PHY_CFG0           0x94
++#define M31_PHY_CFG1           0x154
++#define M31_FSEL_SEL           0xb8
++#define M31_XCFGI_7_0          0x15c
++#define M31_XCFGI_31_24        0x168
++#define M31_XCFGI_39_32        0x16c
++#define M31_XCFGI_71_64        0x17c
++
++static int usb_phy_rmw(uint64_t base, uint32_t offset, uint32_t mask, uint32_t value)
++{
++	uint32_t v = usb_rd32(base + offset);
++
++	v = (v & ~mask) | (value & mask);
++	usb_wr32(base + offset, v);
++	return (usb_rd32(base + offset) & mask) == (value & mask) ? 0 : -1;
++}
++
++static int usb_hsphy_init(void)
++{
++	uint64_t base = usb_hw.hsphy_base != 0 ? usb_hw.hsphy_base : 0x088e3000ULL;
++	uint32_t v;
++	int bad = 0;
++
++	/* TCSR_USB2_CLKREF_EN: tcsrcc-sm8750 has its gate at 0x0f204008 + 0x2000, bit 0 */
++	v = usb_rd32(0x0f204008ULL + 0x2000);
++	if ((v & 1u) == 0) {
++		usb_wr32(0x0f204008ULL + 0x2000, v | 1u);
++	}
++	/* GCC_QUSB2PHY_PRIM_BCR: gcc-sm8750 0x00100000 + 0x12000, bit 0: assert, then release */
++	v = usb_rd32(0x00100000ULL + 0x12000);
++	usb_wr32(0x00100000ULL + 0x12000, v | 1u);
++	usb_udelay(5);
++	usb_wr32(0x00100000ULL + 0x12000, v & ~1u);
++	usb_udelay(100);
++
++	/* phy-qcom-m31-eusb2.c: setup sequence (CFG0 override, POR, PHY enable, PLL off, FSEL select) */
++	bad |= usb_phy_rmw(base, M31_PHY_CFG0, 1u << 1, 1u << 1);
++	bad |= usb_phy_rmw(base, M31_UTMI_CTRL5, 1u << 1, 1u << 1);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL_COMMON0, 1u << 0, 1u << 0);
++	bad |= usb_phy_rmw(base, M31_PHY_CFG1, 1u << 0, 0);
++	bad |= usb_phy_rmw(base, M31_FSEL_SEL, 1u << 0, 1u << 0);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL_COMMON0, 7u << 4, 6u << 4);    /* FSEL = 38.4 MHz */
++	/* override sequence */
++	bad |= usb_phy_rmw(base, M31_XCFGI_39_32, 3u << 2, 0);
++	bad |= usb_phy_rmw(base, M31_XCFGI_71_64, 0xfu, 7);
++	bad |= usb_phy_rmw(base, M31_XCFGI_31_24, 7u, 0);
++	bad |= usb_phy_rmw(base, M31_XCFGI_7_0, 3u, 0);
++	/* reset sequence */
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL2, 1u << 3, 1u << 3);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL2, 1u << 2, 1u << 2);
++	bad |= usb_phy_rmw(base, M31_UTMI_CTRL0, 1u << 0, 1u << 0);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL_COMMON0, 1u << 1, 1u << 1);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL_COMMON0, 1u << 2, 0);
++	bad |= usb_phy_rmw(base, M31_UTMI_CTRL5, 1u << 1, 0);
++	bad |= usb_phy_rmw(base, M31_HS_PHY_CTRL2, 1u << 3, 0);
++	bad |= usb_phy_rmw(base, M31_PHY_CFG0, 1u << 1, 0);
++	return bad ? -1 : 0;
++}
++
++/* --- the DWC3 controller, core registers (offsets: U-Boot / Linux drivers/usb/dwc3/core.h) -------------------- */
++#define DWC3_GCTL               0xc110
++#define DWC3_GUSB2PHYCFG0       0xc200
++#define DWC3_GUSB3PIPECTL0      0xc2c0
++#define DWC3_GEVNTADRLO         0xc400
++#define DWC3_GEVNTADRHI         0xc404
++#define DWC3_GEVNTSIZ           0xc408
++#define DWC3_GEVNTCOUNT         0xc40c
++#define DWC3_DCFG               0xc700
++#define DWC3_DCTL               0xc704
++#define DWC3_DEVTEN             0xc708
++#define DWC3_DSTS               0xc70c
++#define DWC3_DALEPENA           0xc720
++#define DWC3_DEPCMDPAR2(n)      (0xc800 + (n) * 0x10)
++#define DWC3_DEPCMDPAR1(n)      (0xc804 + (n) * 0x10)
++#define DWC3_DEPCMDPAR0(n)      (0xc808 + (n) * 0x10)
++#define DWC3_DEPCMD(n)          (0xc80c + (n) * 0x10)
++
++#define USB_EVENT_RING_SIZE     4096u
++static uint8_t usb_events[USB_EVENT_RING_SIZE] __attribute__((aligned(4096)));
++
++static volatile uint32_t *usb_reg;
++
++static uint32_t usb_rd(uint32_t offset)
++{
++	return usb_reg[offset / 4];
++}
++
++static void usb_wr(uint32_t offset, uint32_t value)
++{
++	usb_reg[offset / 4] = value;
++}
++
++static int usb_dwc3_core_init(void)
++{
++	if (usb_hw.dwc3_base == 0) {
++		return -1;
++	}
++	usb_reg = (volatile uint32_t *)(uintptr_t)usb_hw.dwc3_base;
++
++	/* 1. device soft reset. Linux/U-Boot dwc3_core_soft_reset() sets CSftRst *and* clears RUN_STOP in
++	 * the same DCTL write (through dctl_write_safe, which also clears ULSTCHNGREQ). ABL leaves RUN_STOP=1
++	 * while its fastboot gadget is enumerated; keeping it set during CSftRst is out of databook spec, and
++	 * after A-17 removed the EP0-later stop it also makes usb_dwc3_run()'s |= RUN_STOP a no-op: the core
++	 * never sees the 0->1 soft-connect edge, so the host never sees a connection (H-151). */
++	uint32_t dctl = usb_rd(DWC3_DCTL);
++
++	usb_wr(DWC3_DCTL, (dctl | (1u << 30)) & ~((1u << 31) | (0xfu << 5)));
++	/* DWC_usb31 1.90a+ needs >50 ms for clock synchronization before CSftRst self-clears (mainline
++	 * dwc3_core_soft_reset polls 20 ms x 10); the old 100 us x 200 loop only covered 20 ms total. */
++	int done = 0;
++	for (int i = 0; i < 10; i++) {
++		usb_udelay(20000);
++		if ((usb_rd(DWC3_DCTL) & (1u << 30)) == 0) {
++			done = 1;
++			break;
++		}
++	}
++	if (!done) {
++		return -2;
++	}
++	/* 2. device mode, idle clock not gated */
++	uint32_t gctl = usb_rd(DWC3_GCTL);
++	usb_wr(DWC3_GCTL, (gctl & ~(3u << 12)) | (2u << 12) | 1u);
++	/* 3. high speed only (the M31 PHY and the loader's usb_cfg_desc are USB2), address zero so the host
++	 *    enumerates us from scratch, and no LPM promise (DCFG.LPMCap; the reference glue clears it too) */
++	usb_wr(DWC3_DCFG, usb_rd(DWC3_DCFG) & ~(0x7ffu | (1u << 22)));
++	/* UTMI as ABL left it (8-bit, USBTRDTIM = 9; restore the timing field if the soft reset cleared it), with
++	 * the PHY suspend and LPM bits clear */
++	{
++		uint32_t phycfg = usb_rd(DWC3_GUSB2PHYCFG0);
++
++		if (((phycfg >> 10) & 0xfu) == 0) {
++			phycfg |= 9u << 10;
++		}
++		phycfg &= ~((1u << 6) | (1u << 8));
++		usb_wr(DWC3_GUSB2PHYCFG0, phycfg);
++	}
++	usb_wr(DWC3_GUSB3PIPECTL0, usb_rd(DWC3_GUSB3PIPECTL0) & ~(1u << 17));
++	usb_udelay(2000);
++	/* 4. the event ring: zero it, write it back, then hand it to the controller */
++	memset(usb_events, 0, sizeof(usb_events));
++	usb_dc_clean(usb_events, sizeof(usb_events));
++	usb_wr(DWC3_GEVNTSIZ, 0);
++	usb_wr(DWC3_GEVNTADRLO, (uint32_t)(uintptr_t)usb_events);
++	usb_wr(DWC3_GEVNTADRHI, (uint32_t)((uint64_t)(uintptr_t)usb_events >> 32));
++	usb_wr(DWC3_GEVNTSIZ, (uint32_t)sizeof(usb_events) & 0xffffu);
++	usb_wr(DWC3_GEVNTCOUNT, 0);
++	usb_wr(DWC3_DEVTEN, 0);
++	/* Keep the bus quiet after CSftRst, before usb_dwc3_ep0_init() arms the EP0 setup TRB. The host was
++	 * enumerating ABL's fastboot when we took over, so it must see a full disconnect before we reconnect
++	 * (H-57). This is Linux dwc3_gadget_soft_connect()'s core soft reset -> __dwc3_gadget_start ->
++	 * run_stop(true) order; stopping the controller later would strand the armed EP0 transfer (databook
++	 * requires DEPENDXFER before clearing RunStop) and the host's GET_DESCRIPTOR would time out. */
++	usb_udelay(200000);
++	return 0;
++}
++
++/* Bring the whole chain up. 0 on success, or the stage that failed (shown by the loader as
++ * "usb: start failed 0x800000000000010<stage>"):
++ *   1 no DWC3 node in the device tree   2 SPMI channel for the repeater not found
++ *   3 repeater not up                   4 M31 PHY readback failed
++ *   5 DWC3 core reset timed out         6..7 see DuetUsbGadget.c */
++static int usb_hw_start(void)
++{
++	uint32_t rptr_status = 0;
++	int rc;
++
++	if (usb_hw.dwc3_base == 0) {
++		return 1;
++	}
++	rc = usb_repeater_init(&rptr_status);
++	if (rc == -1) {
++		return 2;
++	}
++	if (rc != 0) {
++		return 3;
++	}
++	if (usb_hsphy_init() != 0) {
++		return 4;
++	}
++	rc = usb_dwc3_core_init();
++	if (rc == -2) {
++		return 5;
++	}
++	if (rc != 0) {
++		return 1;
++	}
++	return 0;
++}
+diff --git a/Platform/OpenDuet/OpenDuet.c b/Platform/OpenDuet/OpenDuet.c
+index ce946e3..a11b8d1 100644
+--- a/Platform/OpenDuet/OpenDuet.c
++++ b/Platform/OpenDuet/OpenDuet.c
+@@ -352,6 +352,8 @@ static void fail(const char *why, uint64_t value)
+ 	}
+ }
+ 
++#include "DuetUsbHw.c"        /* USB hardware bring-up: SPMI, PMIC eUSB2 repeater, M31 PHY, DWC3 core */
++
+ void duet_fault(uint64_t vector, uint64_t esr, uint64_t elr, uint64_t far)
+ {
+ 	say("fault, vector", vector);
+@@ -411,8 +413,9 @@ static void read_tree(const uint8_t *dtb)
+ 	const uint8_t *p = dtb + off_struct, *strings = dtb + off_strings;
+ 	const char *names[16];
+ 	uint32_t addr_cells[16], size_cells[16];
+-	uint64_t node_reg[16];
+-	uint8_t node_pl011[16];
++	uint64_t node_reg[16], node_reg_size[16];
++	uint32_t node_reg_first[16];
++	uint8_t node_pl011[16], node_dwc3[16], node_hsphy[16], node_repeater[16];
+ 	int depth = -1;
+ 
+ 	const uint8_t *end = dtb + be32(dtb + 4);       /* (totalsize: nothing is read past it) */
+@@ -444,7 +447,12 @@ static void read_tree(const uint8_t *dtb)
+ 			}
+ 			names[depth] = name;
+ 			node_reg[depth] = 0;
++			node_reg_size[depth] = 0;
++			node_reg_first[depth] = 0;
+ 			node_pl011[depth] = 0;
++			node_dwc3[depth] = 0;
++			node_hsphy[depth] = 0;
++			node_repeater[depth] = 0;
+ 			/* a node's children are read with its own #cells; until it says, the defaults */
+ 			addr_cells[depth + 1] = 2;
+ 			size_cells[depth + 1] = 1;
+@@ -452,6 +460,21 @@ static void read_tree(const uint8_t *dtb)
+ 			if (depth >= 0 && node_pl011[depth] && duet_config.uart_base == 0) {
+ 				duet_config.uart_base = node_reg[depth];
+ 			}
++			if (depth >= 0 && node_dwc3[depth] && usb_hw.dwc3_base == 0) {
++				usb_hw.dwc3_base = node_reg[depth];
++				usb_hw.dwc3_size = node_reg_size[depth];
++			}
++			if (depth >= 0 && node_hsphy[depth] && usb_hw.hsphy_base == 0) {
++				usb_hw.hsphy_base = node_reg[depth];
++			}
++			if (depth >= 0 && node_repeater[depth]) {
++				/* the SPMI bus has two address cells (slave, USID) and the PMIC one (#address-cells = 1):
++				 * the first cell is the slave number on the bus and the repeater's peripheral base */
++				usb_hw.repeater_base = (uint16_t)(node_reg_first[depth] & 0xffffu);
++				if (depth > 0) {
++					usb_hw.repeater_slave = (uint16_t)(node_reg_first[depth - 1] & 0xffffu);
++				}
++			}
+ 			depth--;
+ 		} else if (token == FDT_PROP) {
+ 			uint32_t len = be32(p), nameoff = be32(p + 4);
+@@ -472,6 +495,10 @@ static void read_tree(const uint8_t *dtb)
+ 				uint32_t ac = addr_cells[depth], sc = size_cells[depth], step = 4 * (ac + sc);
+ 				if (len >= 4 * ac) {
+ 					node_reg[depth] = cells(value, ac);
++					node_reg_first[depth] = be32(value);
++				}
++				if (len >= 4 * (ac + sc)) {
++					node_reg_size[depth] = cells(value + 4 * ac, sc);
+ 				}
+ 				int is_memory = depth == 1 && starts(names[1], "memory");
+ 				int is_reserved = depth == 2 && starts(names[1], "reserved-memory");
+@@ -485,9 +512,40 @@ static void read_tree(const uint8_t *dtb)
+ 				}
+ 			} else if (bytes_same(prop, "compatible", 11) && depth >= 1) {
+ 				for (uint32_t at = 0; at < len; at += (uint32_t)cstrlen((const char *)value + at) + 1) {
++					const char *compat = (const char *)value + at;
++
+ 					if (bytes_same(value + at, "arm,pl011", 10)) {
+ 						node_pl011[depth] = 1;  /* (its reg is taken when the node ends) */
+ 					}
++					if (starts(compat, "snps,dwc3")) {
++						node_dwc3[depth] = 1;
++					}
++					if (usb_name_ends(compat, "m31-eusb2-phy")) {
++						node_hsphy[depth] = 1;
++					}
++					if (usb_name_ends(compat, "eusb2-repeater")) {
++						node_repeater[depth] = 1;
++					}
++				}
++			} else if (usb_name_is(prop, "qcom,tune-usb2-preem") && len >= 1) {
++				usb_hw.tune_preem = value[0];
++				usb_hw.tune_preem_set = 1;
++			} else if (usb_name_is(prop, "qcom,tune-usb2-amplitude") && len >= 1) {
++				usb_hw.tune_amp = value[0];
++				usb_hw.tune_amp_set = 1;
++			} else if (usb_name_is(prop, "qcom,tune-usb2-disc-thres") && len >= 1) {
++				usb_hw.tune_disc = value[0];
++				usb_hw.tune_disc_set = 1;
++			} else if (usb_name_is(prop, "qcom,tune-res-fsdif") && len >= 1) {
++				usb_hw.tune_res = value[0];
++				usb_hw.tune_res_set = 1;
++			} else if (usb_name_is(prop, "qcom,squelch-detector-bp") && len >= 4) {
++				usb_hw.squelch_bp = (int32_t)be32(value);
++				usb_hw.squelch_set = 1;
++			} else if (usb_name_is(prop, "qcom,param-override-seq") && depth >= 1) {
++				/* haotian's DTB carries 24 u32 = 12 (value, register) pairs (H-147): do not truncate them */
++				for (uint32_t at = 0; at + 4 <= len && usb_hw.override_count < USB_OVERRIDE_MAX; at += 4) {
++					usb_hw.overrides[usb_hw.override_count++] = be32(value + at);
+ 				}
+ 			} else if (bytes_same(prop, "method", 7) && depth == 1 && starts(names[1], "psci")) {
+ 				psci_hvc = bytes_same(value, "hvc", 4);
+@@ -1094,9 +1151,45 @@ static void bs_restore_tpl(uint64_t tpl)
+ 	(void)tpl;
+ }
+ 
++/* Protocols this UEFI publishes besides the GOP and the loaded image: a small table the installer adds to and
++ * the locator searches. Enough for the loader's locate_protocol(&usb_guid, NULL, ...) (H-52). */
++static int guid_is(const efi_guid *a, const efi_guid *b);
++
++#define MAX_PROTOCOLS 8
++static struct {
++	efi_guid guid;
++	void *iface;
++} protocols[MAX_PROTOCOLS];
++static unsigned protocol_count;
++
++static efi_status publish_protocol(const efi_guid *guid, void *iface)
++{
++	if (guid == NULL || iface == NULL) {
++		return EFI_INVALID_PARAMETER;
++	}
++	for (unsigned i = 0; i < protocol_count; i++) {
++		if (guid_is(guid, &protocols[i].guid)) {
++			protocols[i].iface = iface;
++			return EFI_SUCCESS;
++		}
++	}
++	if (protocol_count >= MAX_PROTOCOLS) {
++		return EFI_OUT_OF_RESOURCES;
++	}
++	protocols[protocol_count].guid = *guid;
++	protocols[protocol_count].iface = iface;
++	protocol_count++;
++	return EFI_SUCCESS;
++}
++
+ /* every service not given above answers that it is not there */
+ #define NOT_HERE(name, ...) static efi_status name(__VA_ARGS__) { return EFI_UNSUPPORTED; }
+-NOT_HERE(bs_install_protocol_interface, efi_handle *h, const efi_guid *g, int t, void *i)
++static efi_status bs_install_protocol_interface(efi_handle *h, const efi_guid *g, int t, void *i)
++{
++	(void)h;
++	(void)t;
++	return publish_protocol(g, i);
++}
+ NOT_HERE(bs_reinstall_protocol_interface, efi_handle h, const efi_guid *g, void *o, void *n)
+ NOT_HERE(bs_uninstall_protocol_interface, efi_handle h, const efi_guid *g, void *i)
+ NOT_HERE(bs_register_protocol_notify, const efi_guid *g, efi_event e, void **r)
+@@ -1176,6 +1269,12 @@ static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, v
+ 		*iface = &gop;
+ 		return EFI_SUCCESS;
+ 	}
++	for (unsigned i = 0; i < protocol_count; i++) {
++		if (guid_is(guid, &protocols[i].guid)) {
++			*iface = protocols[i].iface;
++			return EFI_SUCCESS;
++		}
++	}
+ 	*iface = NULL;
+ 	return EFI_NOT_FOUND;
+ }
+@@ -1965,6 +2064,8 @@ static uint64_t load_pe(const uint8_t *file, uint32_t size)
+ 	return at + entry;
+ }
+ 
++#include "DuetUsbGadget.c"      /* DWC3 gadget + the UEFI USB device protocol HakiOS's loader drives fastboot through */
++
+ /* --- the start ------------------------------------------------------------------------------------------------- */
+ void duet_main(const uint8_t *dtb, uint8_t *base)
+ {
+@@ -2061,6 +2162,7 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
+ 		}
+ 	}
+ 	say("loader.efi at", (uint64_t)(uintptr_t)loaded_image.image_base);
++	usb_duet_register();
+ 	stripe(3, 0xf0d020);
+ 	efi_status status = duet_call_image(&image_handle, &st, entry);
+ 	fail("the loader returned", status);

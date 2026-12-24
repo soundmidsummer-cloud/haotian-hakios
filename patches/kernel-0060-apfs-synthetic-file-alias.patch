@@ -1,0 +1,95 @@
+diff --git a/fs/apfs/apfs.h b/fs/apfs/apfs.h
+index e1cefb31..8787116e 100644
+--- a/fs/apfs/apfs.h
++++ b/fs/apfs/apfs.h
+@@ -43,7 +43,7 @@ struct apfs_node;
+ #define APFS_ROUND_SHARED  (128 * 1024)
+ #define APFS_IOBUF_KEEP    8
+ 
+-#define APFS_SYNTH_MAX     64
++#define APFS_SYNTH_MAX     512
+ #define APFS_SYNTH_NAMELEN 96
+ /*
+  * Object ids from here up are synthetic: the last few of the 60 bits an id has.  (Not
+@@ -53,8 +53,9 @@ struct apfs_node;
+ 
+ struct apfs_synth {
+ 	uint64_t parent;                /* the directory it is in (a real one, or synthetic) */
+-	uint64_t id;                    /* its own, or the directory it is another name for */
+-	bool     alias;                 /* another name for a directory of the volume */
++	uint64_t id;                    /* its own, or the directory/file it is another name for */
++	bool     alias;                 /* another name for a directory or regular file of the volume */
++	bool     is_file;               /* true when aliasing a VREG regular file (else VDIR) */
+ 	char     name[APFS_SYNTH_NAMELEN];
+ };
+ 
+diff --git a/fs/apfs/apfs_vfsops.c b/fs/apfs/apfs_vfsops.c
+index a4ae4004..d53125cf 100644
+--- a/fs/apfs/apfs_vfsops.c
++++ b/fs/apfs/apfs_vfsops.c
+@@ -544,7 +544,7 @@ apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
+ 			}
+ 			/* a directory with another name: ".." is where that name is */
+ 			for (i = 0; i < am->am_nsynth; i++) {
+-				if (am->am_synth[i].alias && am->am_synth[i].id == obj_id) {
++				if (am->am_synth[i].alias && !am->am_synth[i].is_file && am->am_synth[i].id == obj_id) {
+ 					ino.parent_id = am->am_synth[i].parent;
+ 				}
+ 			}
+@@ -649,8 +649,8 @@ apfs_synth_find(struct apfs_mount *am, uint64_t parent, const char *name, size_t
+ /*
+  * sysctl kern.apfs_synthetic=PATH: a synthetic directory at PATH, whose parent must be a
+  * directory of an APFS volume (real or synthetic) and which must not exist yet.
+- * PATH=TARGET: at PATH, another name for the directory TARGET of the same volume.  Root
+- * only; nothing ever takes one away again but unmounting.
++ * PATH=TARGET: at PATH, another name for the directory or regular file TARGET of the same volume.
++ * Root only; nothing ever takes one away again but unmounting.
+  */
+ static int
+ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+@@ -661,6 +661,7 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 	struct apfs_mount *am;
+ 	struct apfs_node *dn;
+ 	uint64_t target_id = 0;
++	bool target_is_file = false;
+ 	const char *slash;
+ 	size_t len;
+ 	int error;
+@@ -686,12 +687,14 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 		if (error) {
+ 			return error;
+ 		}
+-		if (vnode_vtype(tvp) != VDIR || vnode_mount(tvp) == NULL ||
++		enum vtype tv = vnode_vtype(tvp);
++		if ((tv != VDIR && tv != VREG) || vnode_mount(tvp) == NULL ||
+ 		    strcmp(vfs_statfs(vnode_mount(tvp))->f_fstypename, "apfs") != 0) {
+ 			vnode_put(tvp);
+ 			return ENOTDIR;
+ 		}
+ 		target_id = APFS_VP(tvp)->an_id;
++		target_is_file = (tv == VREG);
+ 	}
+ 	while ((len = strlen(path)) > 1 && path[len - 1] == '/') {
+ 		path[len - 1] = '\0';
+@@ -755,6 +758,7 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 
+ 			sy->parent = dn->an_id;
+ 			sy->alias = (tvp != NULLVP);
++			sy->is_file = target_is_file;
+ 			sy->id = id;
+ 			strlcpy(sy->name, name, sizeof(sy->name));
+ 			am->am_nsynth++;
+diff --git a/fs/apfs/apfs_vnops.c b/fs/apfs/apfs_vnops.c
+index 24663a48..be81fb07 100644
+--- a/fs/apfs/apfs_vnops.c
++++ b/fs/apfs/apfs_vnops.c
+@@ -922,7 +922,8 @@ apfs_vnop_readdir(struct vnop_readdir_args *ap)
+ 		for (i = 0; error == 0 && i < am->am_nsynth; i++) {
+ 			if (am->am_synth[i].parent == an->an_id) {
+ 				error = apfs_vnop_readdir_one(&rc, am->am_synth[i].name,
+-				    strlen(am->am_synth[i].name), am->am_synth[i].id, DT_DIR);
++				    strlen(am->am_synth[i].name), am->am_synth[i].id,
++				    am->am_synth[i].is_file ? DT_REG : DT_DIR);
+ 			}
+ 		}
+ 		apfs_unlock(am);

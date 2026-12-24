@@ -1,0 +1,956 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 50b4df8..d075375 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -1963,6 +1963,7 @@ bool adreno8_gpu_recover(void);
+ void adreno8_gpu_stop(void);
+ 
+ extern uint32_t hakios_thermal_step(uint32_t *of);
++extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ 
+ /* Shared SM8750 OPP table (levels 1..10: 160..832 MHz) and verified DDR BW indices. */
+ #define ADRENO8_OPP_COUNT           10u
+@@ -1972,6 +1973,8 @@ extern uint32_t hakios_thermal_step(uint32_t *of);
+ #define ADRENO8_DCVS_TARGET_PERMILLE 350u         /* target < 35% load at chosen OPP */
+ #define ADRENO8_DCVS_DOWN_PERMILLE  100u          /* < 10% at 160 MHz -> scale down */
+ #define ADRENO8_DCVS_DRAIN_US       20000u        /* max 20 ms wait for idle ring before HFI msg 30 */
++#define ADRENO8_DCVS_BOOST_MS_DEF   1500u         /* hold touch-boosted OPP for 1500 ms after last touch */
++#define ADRENO8_DCVS_BOOST_LVL_DEF  8u            /* OPP 8 = 660 MHz (DDR bus idx 6) */
+ 
+ static const uint32_t adreno8_opp_hz[ADRENO8_OPP_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+@@ -2024,6 +2027,8 @@ static struct {
+ 	uint64_t total_ticks;        /* monotonic retired 19.2 MHz ticks (never reset by worked) */
+ 	uint32_t dcvs_max;           /* boot-arg adreno8_speed=N (default 10 = 832 MHz, 1 = locked 160 MHz) */
+ 	uint32_t dcvs_floor;         /* boot-arg adreno8_floor=M (default 1 = 160 MHz) */
++	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
++	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 8 = 660 MHz) */
+ 	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..10) */
+ 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
+ 	uint64_t dcvs_ticked;        /* mach_absolute_time of last evaluation */
+@@ -2041,6 +2046,40 @@ static struct {
+ 	uint32_t va_refused;
+ } g_a8;
+ 
++static void
++adreno8_dcvs_parse_args(void)
++{
++	uint32_t arg_speed = 0, arg_floor = 0, arg_boost_ms = 0, arg_boost_lvl = 0;
++
++	g_a8.dcvs_now = 1u;
++	g_a8.dcvs_max = ADRENO8_OPP_COUNT;
++	g_a8.dcvs_floor = 1u;
++	g_a8.dcvs_boost_ms = ADRENO8_DCVS_BOOST_MS_DEF;
++	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
++	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
++		if (arg_speed < 1u) { arg_speed = 1u; }
++		if (arg_speed > ADRENO8_OPP_COUNT) { arg_speed = ADRENO8_OPP_COUNT; }
++		g_a8.dcvs_max = arg_speed;
++	}
++	if (PE_parse_boot_argn("adreno8_floor", &arg_floor, sizeof(arg_floor))) {
++		if (arg_floor < 1u) { arg_floor = 1u; }
++		if (arg_floor > g_a8.dcvs_max) { arg_floor = g_a8.dcvs_max; }
++		g_a8.dcvs_floor = arg_floor;
++	}
++	if (PE_parse_boot_argn("adreno8_boost_ms", &arg_boost_ms, sizeof(arg_boost_ms))) {
++		if (arg_boost_ms > 10000u) { arg_boost_ms = 10000u; }
++		g_a8.dcvs_boost_ms = arg_boost_ms;
++	}
++	if (PE_parse_boot_argn("adreno8_boost_lvl", &arg_boost_lvl, sizeof(arg_boost_lvl))) {
++		if (arg_boost_lvl < 1u) { arg_boost_lvl = 1u; }
++		if (arg_boost_lvl > ADRENO8_OPP_COUNT) { arg_boost_lvl = ADRENO8_OPP_COUNT; }
++		g_a8.dcvs_boost_lvl = arg_boost_lvl;
++	}
++	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
++		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
++	}
++}
++
+ static inline uint32_t
+ adreno8_hwctx_encode(uint32_t slot, uint32_t ts)
+ {
+@@ -2170,25 +2209,66 @@ adreno8_gpu_times_add(void)
+ /*
+  * Dynamic GMU DCVS governor (HFI msg 30 PERF_VOTE across SM8750 160..832 MHz OPP + DDR BW).
+  * Called under BoardGPU's gGPULock from adreno8_gpu_submit* and adreno8_gpu_worked().
++ * Incorporates Touch Boost (hakios_touch_last, adreno8_boost_ms / adreno8_boost_lvl) so the very
++ * first swipe/scroll frame runs at 660+ MHz instead of waiting 100 ms at 160 MHz, while still
++ * strictly respecting thermal throttling caps.
+  * Drains the active pipeline cleanly before switching GX clock/voltage/DDR bandwidth.
+  */
+ static void
+ adreno8_gpu_dcvs_tick(void)
+ {
+-	uint64_t now, since = 0, light = 0, busy_ns, permille;
++	uint64_t now, since = 0, light = 0, busy_ns, permille = 0;
+ 	uint32_t want, load_want, floor, step_floor, cap, th_step, th_most = 0;
++	uint32_t boost_target = 1u;
++	bool touch_active = false;
++	bool fast_boost = false;
+ 
+ 	if (!g_a8.ready || g_a8.hfi.view == 0 || g_a8.dcvs_max <= 1u || g_a8.dcvs_max > ADRENO8_OPP_COUNT) {
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
++
++	cap = g_a8.dcvs_max;
++	th_step = hakios_thermal_step(&th_most);
++	if (th_most != 0 && th_step != 0) {
++		if (th_step >= th_most) {
++			cap = 1u;
++		} else {
++			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
++			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
++		}
++	}
++	if (g_a8.dcvs_boost_ms > 0u && g_a8.dcvs_boost_lvl > 1u) {
++		uint64_t tlast = hakios_touch_last;
++		if (tlast != 0 && now >= tlast) {
++			uint64_t age_ns = 0;
++			absolutetime_to_nanoseconds(now - tlast, &age_ns);
++			if (age_ns < (uint64_t)g_a8.dcvs_boost_ms * 1000000ULL) {
++				touch_active = true;
++				boost_target = g_a8.dcvs_boost_lvl <= cap ? g_a8.dcvs_boost_lvl : cap;
++			}
++		}
++	}
++
+ 	if (g_a8.dcvs_ticked == 0) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++		if (touch_active && g_a8.dcvs_now < boost_target) {
++			want = boost_target;
++			fast_boost = true;
++			g_a8.dcvs_light_since = 0;
++			goto do_vote;
++		}
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - g_a8.dcvs_ticked, &since);
+ 	if (since < ADRENO8_DCVS_TICK_NS) {
++		if (touch_active && g_a8.dcvs_now < boost_target) {
++			want = boost_target;
++			fast_boost = true;
++			g_a8.dcvs_light_since = 0;
++			goto do_vote;
++		}
+ 		return;
+ 	}
+ 	busy_ns = (g_a8.total_ticks - g_a8.dcvs_ticks_seen) * 10000ULL / 192ULL;
+@@ -2197,17 +2277,10 @@ adreno8_gpu_dcvs_tick(void)
+ 	g_a8.dcvs_ticked = now;
+ 	g_a8.dcvs_ticks_seen = g_a8.total_ticks;
+ 
+-	cap = g_a8.dcvs_max;
+-	th_step = hakios_thermal_step(&th_most);
+-	if (th_most != 0 && th_step != 0) {
+-		if (th_step >= th_most) {
+-			cap = 1u;
+-		} else {
+-			uint32_t drop = ((g_a8.dcvs_max - 1u) * th_step) / th_most;
+-			cap = (drop >= g_a8.dcvs_max - 1u) ? 1u : (g_a8.dcvs_max - drop);
+-		}
+-	}
+ 	floor = g_a8.dcvs_floor < 1u ? 1u : (g_a8.dcvs_floor > g_a8.dcvs_max ? g_a8.dcvs_max : g_a8.dcvs_floor);
++	if (touch_active && boost_target > floor) {
++		floor = boost_target;
++	}
+ 	step_floor = (floor > 3u ? floor : 3u);
+ 	if (step_floor > g_a8.dcvs_max) {
+ 		step_floor = g_a8.dcvs_max;
+@@ -2251,6 +2324,7 @@ adreno8_gpu_dcvs_tick(void)
+ 		return;
+ 	}
+ 
++do_vote:
+ 	/* Wait briefly until the GPU pipeline is idle before asking GMU to switch GX clock/voltage/DDR. */
+ 	bool idle = false;
+ 	for (uint32_t waited = 0; waited <= ADRENO8_DCVS_DRAIN_US; waited += 100u) {
+@@ -2291,9 +2365,13 @@ adreno8_gpu_dcvs_tick(void)
+ 	uint32_t prev = g_a8.dcvs_now;
+ 	g_a8.dcvs_now = want;
+ 	g_a8.dcvs_changes++;
+-	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000, changes=%u)\n",
++	if (fast_boost) {
++		g_a8.dcvs_ticked = now;
++		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
++	}
++	printf("adreno8: dcvs: %u -> %u MHz (lvl %u, bus %u, load=%llu/1000%s, changes=%u)\n",
+ 	    adreno8_opp_hz[prev] / 1000000u, adreno8_opp_hz[want] / 1000000u,
+-	    want, adreno8_opp_bus[want], permille, g_a8.dcvs_changes);
++	    want, adreno8_opp_bus[want], permille, touch_active ? ", touch-boost" : "", g_a8.dcvs_changes);
+ }
+ 
+ bool
+@@ -3291,20 +3369,7 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	g_a8.scratch_va = scratch_va;
+ 	g_a8.scratch_iova = scratch_iova;
+ 	g_a8.ring_at = 24u;
+-	g_a8.dcvs_now = 1u; /* Step 9 voted OPP level 1 (160 MHz, DDR bus idx 2) */
+-	g_a8.dcvs_max = ADRENO8_OPP_COUNT;
+-	g_a8.dcvs_floor = 1u;
+-	uint32_t arg_speed = 0, arg_floor = 0;
+-	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+-		if (arg_speed < 1u) { arg_speed = 1u; }
+-		if (arg_speed > ADRENO8_OPP_COUNT) { arg_speed = ADRENO8_OPP_COUNT; }
+-		g_a8.dcvs_max = arg_speed;
+-	}
+-	if (PE_parse_boot_argn("adreno8_floor", &arg_floor, sizeof(arg_floor))) {
+-		if (arg_floor < 1u) { arg_floor = 1u; }
+-		if (arg_floor > g_a8.dcvs_max) { arg_floor = g_a8.dcvs_max; }
+-		g_a8.dcvs_floor = arg_floor;
+-	}
++	adreno8_dcvs_parse_args();
+ 	g_a8.va_free[0].start = ADRENO8_VA_START;
+ 	g_a8.va_free[0].size = ADRENO8_VA_SIZE;
+ 	g_a8.va_free_count = 1u;
+@@ -3314,9 +3379,10 @@ adreno8_step11_gpu_cp(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	memset((void *)(scratch_va + ADRENO8_TIMES_AT), 0, ADRENO8_TIMES * 16u);
+ 	adreno8_flush_mem(scratch_va, PAGE_SIZE);
+ 	g_a8.ready = true;
+-	printf("adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=%#llx gmem=12MiB ring=8192dw va=%#llx+%#llx dcvs=%u..%uMHz)\n",
++	printf("adreno8: step 13: starting HakiosGPU (BoardGPU) service (Adreno 830 chip=%#llx gmem=12MiB ring=8192dw va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums)\n",
+ 	    ADRENO8_CHIP_ID, ADRENO8_VA_START, ADRENO8_VA_SIZE,
+-	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u);
++	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u,
++	    adreno8_opp_hz[g_a8.dcvs_boost_lvl] / 1000000u, g_a8.dcvs_boost_ms);
+ 	HakiosGPUStart();
+ }
+ 
+@@ -4210,20 +4276,7 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 		    i, i, s->id, s->flags, s->queue_gmu_va, s->ts_gpu_va, s->user_rec_gpu_va);
+ 	}
+ 
+-	g_a8.dcvs_now = 1u;
+-	g_a8.dcvs_max = ADRENO8_OPP_COUNT;
+-	g_a8.dcvs_floor = 1u;
+-	uint32_t arg_speed = 0, arg_floor = 0;
+-	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+-		if (arg_speed < 1u) { arg_speed = 1u; }
+-		if (arg_speed > ADRENO8_OPP_COUNT) { arg_speed = ADRENO8_OPP_COUNT; }
+-		g_a8.dcvs_max = arg_speed;
+-	}
+-	if (PE_parse_boot_argn("adreno8_floor", &arg_floor, sizeof(arg_floor))) {
+-		if (arg_floor < 1u) { arg_floor = 1u; }
+-		if (arg_floor > g_a8.dcvs_max) { arg_floor = g_a8.dcvs_max; }
+-		g_a8.dcvs_floor = arg_floor;
+-	}
++	adreno8_dcvs_parse_args();
+ 	g_a8.va_free[0].start = ADRENO8_VA_START;
+ 	g_a8.va_free[0].size = ADRENO8_VA_SIZE_HWSCHED;
+ 	g_a8.va_free_count = 1u;
+@@ -4271,9 +4324,10 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 		}
+ 	}
+ 
+-	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz)\n",
++	printf("adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=%u preempt=%u cb3=%u va=%#llx+%#llx dcvs=%u..%uMHz boost=%uMHz/%ums)\n",
+ 	    nslots, preempt ? 1u : 0u, mctx.sec_cb3_on ? 1u : 0u, ADRENO8_VA_START, ADRENO8_VA_SIZE_HWSCHED,
+-	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u);
++	    adreno8_opp_hz[g_a8.dcvs_floor] / 1000000u, adreno8_opp_hz[g_a8.dcvs_max] / 1000000u,
++	    adreno8_opp_hz[g_a8.dcvs_boost_lvl] / 1000000u, g_a8.dcvs_boost_ms);
+ 	HakiosGPUStart();
+ }
+ 
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+new file mode 100644
+index 0000000..55e2585
+--- /dev/null
++++ b/drivers/board/dpu_sm8750.c
+@@ -0,0 +1,536 @@
++/*
++ * SM8750 (Snapdragon 8 Elite, DPU 12.0) hardware double-buffer page flip for Xiaomi 15 Pro (haotian)
++ * and sibling SM8750 boards.
++ *
++ * Why this exists:
++ *   Writing every frame directly into the single boot framebuffer (0xFC800000) while the DPU scans
++ *   it out produces visible horizontal tearing waves during Home Screen swipes and vertical scrolling.
++ *   On SM8750, the Qualcomm hypervisor restricts the display SMMU stream (0x800) to the DT
++ *   continuous-splash reservation (splash_region: 0xFC800000, size 0x2B00000 = 43 MiB). On haotian
++ *   (1440x3200x4 = 17.58 MiB, 1 MiB aligned = 18 MiB), two full panel buffers fit inside
++ *   splash_region (0xFC800000 and 0xFDA00000, total 36 MiB <= 43 MiB, 7 MiB spare).
++ *
++ * Design:
++ *   1. Before touching any MDSS register, enable GCC_DISP_AHB_CBCR (0x127004), verify DISPCC
++ *      MDSS_GDSCR (0x0AF09000 / CFG_GDSCR +4) is powered on, and enable the DISPCC MDSS AHB/MDP/VSYNC
++ *      branches (reading MDSS with clocks off causes an unlogged reset).
++ *   2. Discover whichever SSPP pipes (vig0..3, dma0..5) currently fetch the boot framebuffer and which
++ *      CTL drives the active DSI interface (INTF1/INTF2). Keep ABL's exact geometry, dual-pipe split,
++ *      format, stride, and offset intact; only swap SSPP_SRC0_ADDR (+ each pipe's original delta from
++ *      fb) and kick CTL_FLUSH (+ CTL_START if command mode requires it).
++ *   3. Buffer 0 uses the boot framebuffer (already mapped write-combining by XNU); buffer 1 is mapped
++ *      with ml_io_map_wcomb() after verifying !pmap_valid_address() across every 1 MiB chunk.
++ *   4. Test one CTL_FLUSH during init; if hardware does not latch and clear it within 50 ms, fall back
++ *      cleanly to single-buffer CPU drawing.
++ *
++ * Boot-args:
++ *   dpu_flip=0   off (default; zero registers touched)
++ *   dpu_flip=1   enable SM8750 DPU 12.0 hardware double-buffer page flip (with look() dump)
++ *   dpu_flip=2   read-only DPU register dump (look()) only, no pipe writes or flips
++ *   dpu_flip=3   clocks/GDSC check only, do not map MDSS
++ *   dpu_async=1  return immediately after kicking CTL_FLUSH (default 1); wait before reusing buffer
++ *   dpu_async=0  wait synchronously for CTL_FLUSH to clear on every flip
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++
++#include "kernel.h"
++#include "log.h"
++
++#define dpu_say(...) hakios_say("dpu_sm8750: " __VA_ARGS__)
++
++extern boolean_t pmap_valid_address(uint64_t pa);
++
++/* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
++#define MDSS_PHYS               0x0ae00000UL
++#define MDSS_SIZE               0x94000UL
++#define MDP                     0x1000u
++#define CTL(n)                  (MDP + 0x15000u + 0x1000u * (n))
++#define CTL_LAYER(n)            (4u * (n))
++#define CTL_TOP                 0x014u
++#define CTL_FLUSH               0x018u
++#define CTL_START               0x01cu
++#define CTL_INTF_ACTIVE         0x0f4u
++#define CTL_FETCH_PIPE_ACTIVE   0x0fcu
++#define CTL_FLUSH_CTL           (1u << 17)
++#define LM(n)                   (MDP + 0x44000u + 0x1000u * (n))
++#define INTF(n)                 (MDP + 0x34000u + 0x1000u * (n))
++
++#define SSPP_SRC_SIZE           0x00u
++#define SSPP_SRC_XY             0x08u
++#define SSPP_OUT_SIZE           0x0cu
++#define SSPP_OUT_XY             0x10u
++#define SSPP_SRC0_ADDR          0x14u
++#define SSPP_YSTRIDE0           0x24u
++#define SSPP_SRC_FORMAT         0x30u
++#define SSPP_UNPACK             0x34u
++#define SSPP_OP_MODE            0x38u
++#define SSPP_FETCH_CONFIG       0x48u
++
++/* SM8750 GCC / DISPCC register clocks (gcc-sm8750.c, dispcc-sm8750.c, verified H-65/H-110) */
++#define GCC_DISP_AHB_CBCR       0x00127004UL
++#define DISPCC_PHYS             0x0af00000UL
++#define DISPCC_SIZE             0x10000UL
++#define MDSS_GDSCR              0x9000u
++#define MDSS_CFG_GDSCR          0x9004u
++#define GDSC_POWER_ON           (1u << 31)
++#define GDSC_SW_COLLAPSE        (1u << 1)
++#define GDSC_CFG_PWR_UP_DONE    (1u << 16)
++#define CBCR_ENABLE             (1u << 0)
++#define CBCR_HW_CTRL            (1u << 1)
++#define CBCR_OFF                (1u << 31)
++
++/* SM8750 DT reserved-memory splash_region (hypervisor display SMMU stream 0x800 window) */
++#define SPLASH_PHYS             0xfc800000UL
++#define SPLASH_SIZE             0x2b00000UL
++#define DPU_BUFFERS             2u
++#define DPU_PIPES               10u
++
++static const struct {
++	const char *name;
++	uint32_t base;
++	uint32_t flush;
++} sspp_pipes[DPU_PIPES] = {
++	{ "vig0", 0x04000u, 1u << 0 },
++	{ "vig1", 0x06000u, 1u << 1 },
++	{ "vig2", 0x08000u, 1u << 2 },
++	{ "vig3", 0x0a000u, 1u << 18 },
++	{ "dma0", 0x24000u, 1u << 11 },
++	{ "dma1", 0x26000u, 1u << 12 },
++	{ "dma2", 0x28000u, 1u << 24 },
++	{ "dma3", 0x2a000u, 1u << 25 },
++	{ "dma4", 0x2c000u, 1u << 13 },
++	{ "dma5", 0x2e000u, 1u << 14 },
++};
++
++static struct {
++	bool ready;
++	bool need_start;
++	bool pending;
++	uint32_t async;                 /* boot-arg dpu_async (default 1) */
++	vm_offset_t mdss;
++	uint32_t ctl;
++	uint32_t pipes;
++	uint32_t flush;
++	uint32_t saved_addr[DPU_PIPES];
++	uint32_t pipe_off[DPU_PIPES];
++	uint32_t panel_w;
++	uint32_t panel_h;
++	uint32_t row_bytes;
++	uint32_t buffer_pa[DPU_BUFFERS];
++	uint32_t buffer_bytes;
++	uint8_t *buffer[DPU_BUFFERS];
++	unsigned shown;                 /* 0 or 1: buffer currently scanned out by DPU */
++	uint64_t shows;
++	uint64_t waits_long;
++} g_dpu;
++
++int hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes);
++uint8_t *hakios_dpu_sm8750_backbuffer(void);
++void hakios_dpu_sm8750_copy_front_to_back(void);
++bool hakios_dpu_sm8750_flip(void);
++void hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *slow);
++void hakios_dpu_sm8750_quiesce(void);
++
++static inline uint32_t
++dpu_rd(vm_offset_t a)
++{
++	return *(volatile uint32_t *)a;
++}
++
++static inline void
++dpu_wr(vm_offset_t a, uint32_t v)
++{
++	*(volatile uint32_t *)a = v;
++	__builtin_arm_dsb(0xf);
++}
++
++static inline uint32_t
++dpu_reg(uint32_t off)
++{
++	return dpu_rd(g_dpu.mdss + off);
++}
++
++static bool
++dpu_branch_on(vm_offset_t cbcr, const char *name)
++{
++	uint32_t was = dpu_rd(cbcr);
++
++	if ((was & CBCR_ENABLE) == 0) {
++		dpu_wr(cbcr, was | CBCR_ENABLE);
++	}
++	for (unsigned i = 0; i < 200u && (dpu_rd(cbcr) & CBCR_OFF) != 0; i++) {
++		delay(5);
++	}
++	uint32_t now = dpu_rd(cbcr);
++	dpu_say("%s %08x -> %08x\n", name, was, now);
++	return (now & CBCR_OFF) == 0 || (now & CBCR_HW_CTRL) != 0;
++}
++
++static bool
++dpu_clocks_on(void)
++{
++	static const struct {
++		uint32_t off;
++		const char *name;
++		bool needed;
++	} branches[] = {
++		{ 0x80b0u, "disp_cc_mdss_ahb_clk", true },
++		{ 0xc004u, "disp_cc_mdss_non_gdsc_ahb_clk", false },
++		{ 0xa028u, "disp_cc_mdss_ahb1_clk", false },
++		{ 0x8010u, "disp_cc_mdss_mdp_clk", true },
++		{ 0x8030u, "disp_cc_mdss_vsync_clk", false },
++	};
++	vm_offset_t gcc = ml_io_map(GCC_DISP_AHB_CBCR & ~0xfffUL, 0x1000UL);
++	vm_offset_t dispcc;
++	uint32_t gdscr, cfg;
++	bool powered;
++
++	if (gcc == 0 || !dpu_branch_on(gcc + (GCC_DISP_AHB_CBCR & 0xfffUL), "gcc_disp_ahb_clk")) {
++		return false;
++	}
++	dispcc = ml_io_map(DISPCC_PHYS, DISPCC_SIZE);
++	if (dispcc == 0) {
++		return false;
++	}
++	gdscr = dpu_rd(dispcc + MDSS_GDSCR);
++	cfg = dpu_rd(dispcc + MDSS_CFG_GDSCR);
++	powered = (gdscr & GDSC_POWER_ON) != 0 ||
++	    ((gdscr & GDSC_SW_COLLAPSE) == 0 && (cfg & GDSC_CFG_PWR_UP_DONE) != 0);
++	dpu_say("mdss_gdsc %08x cfg %08x (%s)\n", gdscr, cfg, powered ? "on" : "OFF");
++	if (!powered) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
++		if (!dpu_branch_on(dispcc + branches[i].off, branches[i].name) && branches[i].needed) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++dpu_look(uint64_t fb_phys)
++{
++	dpu_say("MDSS %08x, DPU %08x; boot fb at %#llx\n", dpu_reg(0u), dpu_reg(MDP), (unsigned long long)fb_phys);
++	for (unsigned n = 0; n < 6u; n++) {
++		uint32_t c = CTL(n);
++		uint32_t intf = dpu_reg(c + CTL_INTF_ACTIVE);
++		uint32_t fetch = dpu_reg(c + CTL_FETCH_PIPE_ACTIVE);
++
++		if (intf == 0 && fetch == 0 && dpu_reg(c + CTL_LAYER(0)) == 0) {
++			continue;
++		}
++		dpu_say("ctl%u: layers %08x %08x %08x %08x top %08x flush %08x start %08x intf %08x fetch %08x\n",
++		    n, dpu_reg(c + CTL_LAYER(0)), dpu_reg(c + CTL_LAYER(1)), dpu_reg(c + CTL_LAYER(2)),
++		    dpu_reg(c + CTL_LAYER(3)), dpu_reg(c + CTL_TOP), dpu_reg(c + CTL_FLUSH),
++		    dpu_reg(c + CTL_START), intf, fetch);
++	}
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		uint32_t b = MDP + sspp_pipes[p].base;
++
++		if (dpu_reg(b + SSPP_SRC0_ADDR) == 0 && dpu_reg(b + SSPP_SRC_SIZE) == 0) {
++			continue;
++		}
++		dpu_say("%s: src %08x at %08x, out %08x at %08x, addr %08x stride %08x fmt %08x unpack %08x op %08x fetch %08x\n",
++		    sspp_pipes[p].name, dpu_reg(b + SSPP_SRC_SIZE), dpu_reg(b + SSPP_SRC_XY),
++		    dpu_reg(b + SSPP_OUT_SIZE), dpu_reg(b + SSPP_OUT_XY), dpu_reg(b + SSPP_SRC0_ADDR),
++		    dpu_reg(b + SSPP_YSTRIDE0), dpu_reg(b + SSPP_SRC_FORMAT), dpu_reg(b + SSPP_UNPACK),
++		    dpu_reg(b + SSPP_OP_MODE), dpu_reg(b + SSPP_FETCH_CONFIG));
++	}
++	for (unsigned n = 0; n < 4u; n++) {
++		uint32_t m = LM(n);
++
++		if (dpu_reg(m + 0x0u) == 0 && dpu_reg(m + 0x4u) == 0) {
++			continue;
++		}
++		dpu_say("lm%u: op %08x out %08x border %08x %08x\n",
++		    n, dpu_reg(m + 0x0u), dpu_reg(m + 0x4u), dpu_reg(m + 0x8u), dpu_reg(m + 0xcu));
++	}
++	for (unsigned n = 1u; n <= 2u; n++) {
++		uint32_t i = INTF(n);
++		uint32_t frame = dpu_reg(i + 0xacu);
++		uint32_t line = dpu_reg(i + 0xb0u);
++
++		delay_for_interval(20, NSEC_PER_MSEC);
++		dpu_say("intf%u: timing %08x cfg %08x frame %u line %u; +20ms: frame %u\n",
++		    n, dpu_reg(i + 0x0u), dpu_reg(i + 0x4u), frame, line, dpu_reg(i + 0xacu));
++	}
++}
++
++static bool
++dpu_flush_taken(uint32_t limit_us, bool may_sleep)
++{
++	for (unsigned i = 0; i < 4u; i++) {
++		if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++			return true;
++		}
++		delay(50);
++	}
++	for (uint32_t waited = 200u; waited < limit_us; waited += (may_sleep ? 500u : 50u)) {
++		if (may_sleep) {
++			delay_for_interval(500, NSEC_PER_USEC);
++		} else {
++			delay(50);
++		}
++		if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++			return true;
++		}
++	}
++	return (dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0;
++}
++
++static void
++dpu_kick(void)
++{
++	__builtin_arm_dsb(0xf);
++	dpu_wr(g_dpu.mdss + CTL(g_dpu.ctl) + CTL_FLUSH, g_dpu.flush);
++	if (g_dpu.need_start) {
++		dpu_wr(g_dpu.mdss + CTL(g_dpu.ctl) + CTL_START, 1u);
++	}
++}
++
++static void
++dpu_copy_frame(uint8_t *dst, const uint8_t *src, uint32_t height, uint32_t row_bytes, uint32_t width)
++{
++	const uint32_t words64 = width / 2u;
++	const bool odd = (width & 1u) != 0;
++
++	for (uint32_t y = 0; y < height; y++) {
++		const volatile uint64_t *from = (const volatile uint64_t *)(src + (size_t)y * row_bytes);
++		volatile uint64_t *to = (volatile uint64_t *)(dst + (size_t)y * row_bytes);
++
++		for (uint32_t x = 0; x < words64; x++) {
++			to[x] = from[x];
++		}
++		if (odd) {
++			const volatile uint32_t *from32 = (const volatile uint32_t *)(src + (size_t)y * row_bytes);
++			volatile uint32_t *to32 = (volatile uint32_t *)(dst + (size_t)y * row_bytes);
++			to32[width - 1u] = from32[width - 1u];
++		}
++	}
++}
++
++int
++hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes)
++{
++	uint32_t mode = 0;
++	uint64_t fb_bytes;
++	uint32_t buf_bytes, pa1;
++
++	if (!PE_parse_boot_argn("dpu_flip", &mode, sizeof(mode)) || mode == 0) {
++		return -1;
++	}
++	if (fb_phys == 0 || fb_virt == NULL || panel_w == 0 || panel_h == 0 || row_bytes < panel_w * 4u) {
++		dpu_say("invalid framebuffer geometry (fb=%#llx %ux%u row=%u): off\n",
++		    (unsigned long long)fb_phys, panel_w, panel_h, row_bytes);
++		return -1;
++	}
++	bzero(&g_dpu, sizeof(g_dpu));
++	g_dpu.async = 1u;
++	(void)PE_parse_boot_argn("dpu_async", &g_dpu.async, sizeof(g_dpu.async));
++
++	if (!dpu_clocks_on()) {
++		dpu_say("display clocks/GDSC unavailable: left alone, single-buffer CPU draw\n");
++		return -1;
++	}
++	if (mode == 3u) {
++		dpu_say("dpu_flip=3 clocks-only probe done\n");
++		return -1;
++	}
++	g_dpu.mdss = ml_io_map(MDSS_PHYS, MDSS_SIZE);
++	if (g_dpu.mdss == 0) {
++		dpu_say("MDSS %#lx not mapped\n", MDSS_PHYS);
++		return -1;
++	}
++	dpu_look(fb_phys);
++	if (mode == 2u) {
++		dpu_say("dpu_flip=2 read-only look() done\n");
++		return -1;
++	}
++
++	fb_bytes = (uint64_t)row_bytes * panel_h;
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		uint32_t b = MDP + sspp_pipes[p].base;
++		uint32_t addr = dpu_reg(b + SSPP_SRC0_ADDR);
++		uint32_t sz = dpu_reg(b + SSPP_SRC_SIZE);
++
++		if (addr != 0 && sz != 0 && (uint64_t)addr >= fb_phys && (uint64_t)addr < fb_phys + fb_bytes) {
++			g_dpu.pipes |= 1u << p;
++			g_dpu.flush |= sspp_pipes[p].flush;
++			g_dpu.saved_addr[p] = addr;
++			g_dpu.pipe_off[p] = (uint32_t)((uint64_t)addr - fb_phys);
++		}
++	}
++	if (g_dpu.pipes == 0) {
++		dpu_say("no SSPP pipe fetches boot fb %#llx: single-buffer CPU draw\n", (unsigned long long)fb_phys);
++		return -1;
++	}
++
++	g_dpu.ctl = ~0u;
++	for (unsigned n = 0; n < 6u && g_dpu.ctl == ~0u; n++) {
++		if ((dpu_reg(CTL(n) + CTL_INTF_ACTIVE) & 0x6u) != 0) {
++			g_dpu.ctl = n;
++		}
++	}
++	if (g_dpu.ctl == ~0u) {
++		dpu_say("no CTL drives INTF1/INTF2 (DSI): single-buffer CPU draw\n");
++		return -1;
++	}
++	g_dpu.flush |= CTL_FLUSH_CTL;
++	g_dpu.panel_w = panel_w;
++	g_dpu.panel_h = panel_h;
++	g_dpu.row_bytes = row_bytes;
++
++	buf_bytes = (uint32_t)((fb_bytes + 0xfffffULL) & ~0xfffffULL);
++	pa1 = (uint32_t)((fb_phys + fb_bytes + 0xfffffULL) & ~0xfffffULL);
++	if (fb_phys < SPLASH_PHYS || (uint64_t)pa1 + buf_bytes > SPLASH_PHYS + SPLASH_SIZE) {
++		dpu_say("splash_region %#lx+%#lx cannot fit 2x %u B buffers (pa1=%#x): off\n",
++		    SPLASH_PHYS, SPLASH_SIZE, buf_bytes, pa1);
++		return -1;
++	}
++	for (uint32_t off = 0; off < buf_bytes; off += 0x100000u) {
++		if (pmap_valid_address((uint64_t)pa1 + off)) {
++			dpu_say("pa %#x is kernel-managed RAM: refusing splash buffer\n", pa1 + off);
++			return -1;
++		}
++	}
++
++	g_dpu.buffer_bytes = buf_bytes;
++	g_dpu.buffer_pa[0] = (uint32_t)fb_phys;
++	g_dpu.buffer_pa[1] = pa1;
++	g_dpu.buffer[0] = fb_virt;
++	g_dpu.buffer[1] = (uint8_t *)ml_io_map_wcomb(pa1, buf_bytes);
++	if (g_dpu.buffer[1] == NULL) {
++		dpu_say("ml_io_map_wcomb(%#x, %#x) failed\n", pa1, buf_bytes);
++		return -1;
++	}
++
++	/* Verify CTL latches our flush mask before enabling live flipping. */
++	dpu_kick();
++	if (!dpu_flush_taken(50000u, true)) {
++		g_dpu.need_start = true;
++		dpu_kick();
++		if (!dpu_flush_taken(50000u, true)) {
++			dpu_say("ctl%u did not latch flush %#x (reg=%08x): single-buffer CPU draw\n",
++			    g_dpu.ctl, g_dpu.flush, dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH));
++			return -1;
++		}
++	}
++
++	/* Seed backbuffer with current screen contents so partial updates never show garbage. */
++	dpu_copy_frame(g_dpu.buffer[1], g_dpu.buffer[0], panel_h, row_bytes, panel_w);
++	__builtin_arm_dsb(0xf);
++
++	g_dpu.shown = 0u;
++	g_dpu.pending = false;
++	g_dpu.ready = true;
++	dpu_say("ACTIVE ctl%u pipes=%#x flush=%#x%s async=%u buf0=%#x buf1=%#x (%u KiB each)\n",
++	    g_dpu.ctl, g_dpu.pipes, g_dpu.flush, g_dpu.need_start ? " +CTL_START" : "",
++	    g_dpu.async ? 1u : 0u, g_dpu.buffer_pa[0], g_dpu.buffer_pa[1], g_dpu.buffer_bytes >> 10);
++	return 0;
++}
++
++uint8_t *
++hakios_dpu_sm8750_backbuffer(void)
++{
++	if (!g_dpu.ready) {
++		return NULL;
++	}
++	if (g_dpu.pending) {
++		if (!dpu_flush_taken(40000u, true)) {
++			g_dpu.waits_long++;
++		}
++		g_dpu.pending = false;
++	}
++	return g_dpu.buffer[g_dpu.shown ^ 1u];
++}
++
++void
++hakios_dpu_sm8750_copy_front_to_back(void)
++{
++	if (!g_dpu.ready) {
++		return;
++	}
++	dpu_copy_frame(g_dpu.buffer[g_dpu.shown ^ 1u], g_dpu.buffer[g_dpu.shown],
++	    g_dpu.panel_h, g_dpu.row_bytes, g_dpu.panel_w);
++}
++
++bool
++hakios_dpu_sm8750_flip(void)
++{
++	unsigned next;
++
++	if (!g_dpu.ready) {
++		return false;
++	}
++	if (!dpu_flush_taken(20000u, true)) {
++		g_dpu.waits_long++;
++		return false;
++	}
++	__builtin_arm_dsb(0xf);
++	next = g_dpu.shown ^ 1u;
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		if ((g_dpu.pipes & (1u << p)) != 0) {
++			vm_offset_t b = g_dpu.mdss + MDP + sspp_pipes[p].base;
++			dpu_wr(b + SSPP_SRC0_ADDR, g_dpu.buffer_pa[next] + g_dpu.pipe_off[p]);
++		}
++	}
++	dpu_kick();
++	g_dpu.shown = next;
++	g_dpu.shows++;
++	if (g_dpu.async != 0) {
++		g_dpu.pending = true;
++	} else if (!dpu_flush_taken(40000u, true)) {
++		g_dpu.waits_long++;
++	}
++	if (g_dpu.shows == 1ULL || (g_dpu.shows % 1024ULL) == 0ULL) {
++		dpu_say("%llu frames flipped (%llu slow waits)\n",
++		    (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.waits_long);
++	}
++	return true;
++}
++
++void
++hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *slow)
++{
++	if (flips != NULL) {
++		*flips = g_dpu.shows;
++	}
++	if (slow != NULL) {
++		*slow = g_dpu.waits_long;
++	}
++}
++
++/* Called on loader return / reboot with preemption disabled: never sleep here. */
++void
++hakios_dpu_sm8750_quiesce(void)
++{
++	if (!g_dpu.ready) {
++		return;
++	}
++	(void)dpu_flush_taken(20000u, false);
++	if (g_dpu.shown != 0u && g_dpu.buffer[0] != NULL && g_dpu.buffer[g_dpu.shown] != NULL) {
++		dpu_copy_frame(g_dpu.buffer[0], g_dpu.buffer[g_dpu.shown],
++		    g_dpu.panel_h, g_dpu.row_bytes, g_dpu.panel_w);
++		__builtin_arm_dsb(0xf);
++	}
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		if ((g_dpu.pipes & (1u << p)) != 0) {
++			vm_offset_t b = g_dpu.mdss + MDP + sspp_pipes[p].base;
++			dpu_wr(b + SSPP_SRC0_ADDR, g_dpu.saved_addr[p]);
++		}
++	}
++	dpu_kick();
++	(void)dpu_flush_taken(20000u, false);
++	g_dpu.shown = 0u;
++	g_dpu.pending = false;
++	g_dpu.ready = false;
++	dpu_say("quiesced back to boot fb %#x (%llu frames flipped)\n",
++	    g_dpu.buffer_pa[0], (unsigned long long)g_dpu.shows);
++}
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index f108e87..fc85c83 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -285,6 +285,12 @@ extern "C" void loader_screen_shown(uint64_t phys);
+ extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
+ extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
+ extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
++extern "C" int hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t * fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes);
++extern "C" uint8_t * hakios_dpu_sm8750_backbuffer(void);
++extern "C" void hakios_dpu_sm8750_copy_front_to_back(void);
++extern "C" bool hakios_dpu_sm8750_flip(void);
++extern "C" void hakios_dpu_sm8750_stats(uint64_t * flips, uint64_t * slow);
++extern "C" void hakios_dpu_sm8750_quiesce(void);
+ #define CTL_INTF_FLUSH          0x110
+ #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
+ class IOMobileFramebuffer;
+@@ -491,6 +497,8 @@ public:
+ 	IOLock *        fFlipLock;
+ 	bool            fFlipQuiescing;
+ 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
++	uint8_t *       fBootBase;              /* vinfo.v_baseaddr, kept while fBase targets an offscreen flip buffer */
++	bool            fSm8750Dpu;             /* SM8750 DPU 12.0 double-buffer hardware page flip (dpu_flip=1) */
+ 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
+ 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
+ 	/*
+@@ -907,7 +915,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		thread_set_thread_name(thread, "frames to the panel: a helper");
+ 		thread_deallocate(thread);
+ 	}
+-	fBase = (uint8_t *) vinfo.v_baseaddr;
++	fBase = fBootBase = (uint8_t *) vinfo.v_baseaddr;
+ 	fPanelWidth = vinfo.v_width;
+ 	fPanelHeight = vinfo.v_height;
+ 	fRowBytes = vinfo.v_rowbytes;
+@@ -960,6 +968,8 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	flipStart();
+ 	if (fFlipCount != 0) {
+ 		gFlipping = this;
++	} else {
++		fSm8750Dpu = hakios_dpu_sm8750_init(vinfo.v_physaddr, fBootBase, fPanelWidth, fPanelHeight, fRowBytes) == 0;
+ 	}
+ 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
+ 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
+@@ -1516,6 +1526,7 @@ hakios_display_quiesce(void)
+ 	if (gFlipping != NULL) {
+ 		gFlipping->flipQuiesce();
+ 	}
++	hakios_dpu_sm8750_quiesce();
+ }
+ 
+ void
+@@ -2476,7 +2487,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	uint64_t unusedAddress;
+ 	const bool intoShown = fFlipCount == 1 && fFrontSurface == NULL && fPendingSurface == NULL &&
+ 	    (fPending == FLIP_NONE || fPending == 0) && scanoutOf(swap, surfaces, &unusedAddress) == NULL;
+-	if (gPanel.ok && fGraphics && (fFlipCount == 0 || intoShown)) {
++	if (gPanel.ok && fGraphics && !fSm8750Dpu && (fFlipCount == 0 || intoShown)) {
+ 		scanObserve();
+ 		if (gPanel.ok) {
+ 			uint64_t target = scanNextStart(began + fScanLead);
+@@ -2551,6 +2562,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	unsigned flipTo = FLIP_NONE;
+ 	MiniIOSurface * scanned = NULL;
+ 	uint64_t scannedAt = 0;
++	uint8_t * sm8750Back = NULL;
++	bool sm8750Drew = false;
+ 	if (fFlipCount != 0 && fGraphics) {
+ 		flipSettle();
+ 		if (fFlipCount != 0) {
+@@ -2560,6 +2573,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 				fBase = fFlipVirt[flipTo];
+ 			}
+ 		}
++	} else if (fFlipCount == 0 && fSm8750Dpu) {
++		sm8750Back = hakios_dpu_sm8750_backbuffer();
++		if (sm8750Back != NULL) {
++			fBase = sm8750Back;
++		}
+ 	}
+ 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
+ 	fComposing = false;
+@@ -2601,6 +2619,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 				/* (no layer covers the screen: what none covers is black, not the frame before) */
+ 				bzero(fComposeBuffer, (size_t) fPanelHeight * fRowBytes);
+ 			}
++		} else if (sm8750Back != NULL && drawn > 0 && !whole) {
++			hakios_dpu_sm8750_copy_front_to_back();
+ 		}
+ 	}
+ 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
+@@ -2616,6 +2636,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+ 		if (drawYUV(s, src, dst)) {
+ 			fOver = true;
++			sm8750Drew = true;
+ 		}
+ 		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+ 	}
+@@ -2650,6 +2671,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 						}
+ 					}
+ 				}
++				sm8750Drew = true;
+ 			}
+ 			continue;
+ 		}
+@@ -2703,6 +2725,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+ 			drawLayer(s, src, dst);
+ 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
++			sm8750Drew = true;
+ 			/*
+ 			 * Every layer above goes over this one by its alpha (premultiplied), as the display's planes do: the window
+ 			 * server leaves a hole in its frame where the layer below shows through. Copied as it was, the frame put
+@@ -2727,6 +2750,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		flipShowSurface(scanned, scannedAt);
+ 	} else if (flipTo != FLIP_NONE) {
+ 		flipShow(flipTo);
++	} else if (sm8750Back != NULL) {
++		if (sm8750Drew) {
++			hakios_dpu_sm8750_flip();
++		}
++		fBase = fBootBase;
+ 	}
+ 	}       /* (gKeepConsole == 0) */
+ 	if (fScanTarget != 0) {
+@@ -2795,6 +2823,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
+ 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
+ 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
++		} else if (fSm8750Dpu) {
++			uint64_t dpuFlips = 0, dpuSlow = 0;
++			hakios_dpu_sm8750_stats(&dpuFlips, &dpuSlow);
++			IOLog("MiniIOMobileFramebuffer: dpu_sm8750: %llu total hardware flips (%llu slow waits)\n",
++			    (unsigned long long) dpuFlips, (unsigned long long) dpuSlow);
+ 		}
+ 		if (surfaces[0] != NULL) {
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index d4445bc..fea6aeb 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,64 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,65 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -102,6 +102,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/ft5x06.c	standard
+ +bsd/dev/board/synaptics.c	standard
+ +bsd/dev/board/adreno_gen8.c	standard
+++bsd/dev/board/dpu_sm8750.c	standard
+ +bsd/dev/board/cs35l43.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard

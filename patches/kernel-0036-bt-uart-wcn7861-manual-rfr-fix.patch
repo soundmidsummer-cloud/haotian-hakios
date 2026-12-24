@@ -1,8 +1,8 @@
 diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
-index 3f23b77..b370a0e 100644
+index 184fd7eb..32b50fb9 100644
 --- a/drivers/board/bt_uart.c
 +++ b/drivers/board/bt_uart.c
-@@ -577,7 +577,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
+@@ -580,7 +580,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
  	wr(SE(0x20), 1);
  	wr(SE(0x258), rd(SE(0x258)) & ~1u);
  	wr(SE(0x810), rx_depth - 3);
@@ -11,7 +11,7 @@ index 3f23b77..b370a0e 100644
  	wr(SE(0x80c), 0);                 /* TX watermark */
  	wr(SE(0xe1c), 0xf);
  	wr(SE(0x614), 0x7fc0007f);
-@@ -588,7 +588,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
+@@ -591,7 +591,7 @@ uart_init(unsigned sampling, bool flow, bool peri)
  	wr(SE(0x26c), 0);
  	wr(SE(0x280), 0);
  	wr(SE(0x28c), 8);
@@ -20,7 +20,7 @@ index 3f23b77..b370a0e 100644
  	wr(SE(0x2a4), 0);
  	wr(SE(0x2a8), 0);
  	wr(SE(0x2ac), 0);
-@@ -1351,7 +1351,8 @@ uart_set_baud_8m(void)
+@@ -1353,7 +1353,8 @@ uart_set_baud_8m(void)
  	wr(SE(0x48), (1u << 4) | 1u);
  	wr(SE(0x4c), (1u << 4) | 1u);
  	wr(SE(0x630), START);
@@ -30,7 +30,7 @@ index 3f23b77..b370a0e 100644
  	return true;
  }
  
-@@ -1727,8 +1728,8 @@ wcn_peri_bringup(bool full)
+@@ -1729,8 +1730,8 @@ wcn_peri_bringup(bool full)
  		return true;
  	}
  
@@ -41,7 +41,7 @@ index 3f23b77..b370a0e 100644
  	if (!transmit(baud_cmd, sizeof(baud_cmd))) {
  		return false;
  	}
-@@ -1736,9 +1737,10 @@ wcn_peri_bringup(bool full)
+@@ -1738,9 +1739,10 @@ wcn_peri_bringup(bool full)
  	if (!uart_set_baud_8m()) {
  		return false;
  	}

@@ -1,0 +1,1426 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] stageB: SM8750 ADSP FastRPC sensors/ALS, PSCI CL5 bootcpu fix, and idle backoff
+
+- drivers/board/adsp_sm8750.c:
+  * Request remote TX intents on fastrpcglink-apps-dsp via GLINK_RX_INTENT_REQ
+    (required by SM8750 ADSP before it posts FastRPC TX intents), raise reasm
+    cap to 4096 B and intent size to 1024 B, wait up to 2 s in a8750_ch_send()
+    for FastRPC intents, and export hakios_adsp_sm8750_sns_online() (QMI 400).
+- drivers/board/fastrpc.c:
+  * Configure SM8750 compute-cb@2 dual SMRs (0x1004/0x80 and 0x1044/0x20,
+    SID 4, haotian android.dts L13790-13799) with first_s1/CBAR bank checks.
+  * Wait for SNS_CLIENT (400) online, retry INIT_ATTACH up to 8x with bounded
+    timeouts, open SM8750 adsp_default_listener1 file:// URI, register via
+    method 2, parse dynamic out_sizes from next2 in_packed, support full URI
+    matching in remotectl_open + adspmsgd_apps stub, handle 0-byte manifest
+    files, and add a RAM writable overlay for /mnt/vendor/persist/
+    (fwrite/fremove/frename/ftell/flen/etc.) so sns_registry_parser.c DIR
+    write-probe succeeds and loads TCS3720/LSM6DSV.
+- drivers/board/ssc.c:
+  * Report real SSC light sensor name to hakios_als_report(), log first 5 lux
+    samples, and enable proximity in default wanted mask.
+- arch/arm64/kernel/psci_smp.{c,h} + drivers/board/thermal.c + scmi_perf.c:
+  * Mark boot CPU 0 running so psci_c1_expected_mask() enables cluster1 CL5
+    when bootcpu is on cluster 1 (bootcpu=7) and allow 1- or 2-core masks.
+  * Route psci_smp_init/error logs through loader_log_line(), export
+    psci_smp_idle_stats() to diag: lines (c4/cl5), and log per-CPU busy% in
+    scmi-gov summary.
+- drivers/board/wifi_sm8750.c + drivers/board/modem_sm8750.c:
+  * Back off idle polling from 2 ms -> 15 ms (Wi-Fi) and 4 ms -> 16 ms (modem)
+    when quiet, eliminating constant 67% Prime cluster load and unlocking CL5.
+
+---
+diff --git a/arch/arm64/kernel/psci_smp.c b/arch/arm64/kernel/psci_smp.c
+index 76c966a..28ea931 100644
+--- a/arch/arm64/kernel/psci_smp.c
++++ b/arch/arm64/kernel/psci_smp.c
+@@ -152,6 +152,13 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+ 
+ static const char *psci_error(int64_t status);
+ 
++#define psci_log(...) do { \
++	char _psci_line[160]; \
++	snprintf(_psci_line, sizeof(_psci_line), __VA_ARGS__); \
++	loader_log_line(_psci_line); \
++	printf("%s", _psci_line); \
++} while (0)
++
+ /*
+  * The whole phone restarted by its firmware: it comes up as it does from the power key, in Android. The
+  * way out when the loader is no longer there to return to (its USB gone while the kernel runs on), which
+@@ -201,6 +208,8 @@ psci_smp_init(void)
+ 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
+ 		loader_log_line(line);
+ 	}
++	/* Mark boot CPU 0 running so psci_c1_expected_mask() recognizes cluster 1 when bootcpu is on cluster 1 (e.g. bootcpu=7). */
++	os_atomic_store(&psci_smp_cpu_stage[0], PSCI_SMP_CPU_RUNNING, release);
+ 	{
+ 		uint32_t idle_arg = 0, cl5_arg = 0;
+ 		bool want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg != 0;
+@@ -209,7 +218,7 @@ psci_smp_init(void)
+ 		if (want_idle) {
+ 			int64_t ver = psci_call(PSCI_VERSION, 0, 0, 0);
+ 			if ((int32_t)ver < 0) {
+-				printf("psci: method=%s version=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
++				psci_log("psci: method=%s version=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
+ 				    psci_smp_hvc ? "hvc" : "smc", (long long)(int32_t)ver,
+ 				    psci_error((int32_t)ver));
+ 			} else {
+@@ -218,7 +227,7 @@ psci_smp_init(void)
+ 				if (major >= 1) {
+ 					int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+ 					if ((int32_t)feat < 0) {
+-						printf("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
++						psci_log("psci: method=%s version=%u.%u cpu_suspend=err(%lld:%s) psci_idle=0 psci_cl5=0\n",
+ 						    psci_smp_hvc ? "hvc" : "smc", major, minor,
+ 						    (long long)(int32_t)feat, psci_error((int32_t)feat));
+ 					} else {
+@@ -231,7 +240,7 @@ psci_smp_init(void)
+ 						if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
+ 							int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
+ 							int64_t mode_ret = (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
+-							printf("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
++							psci_log("psci: set_suspend_mode feat=%lld (%s) ret=%lld (%s)\n",
+ 							    (long long)mode_feat, mode_feat >= 0 ? "supported" : psci_error(mode_feat),
+ 							    (long long)mode_ret, psci_error(mode_ret));
+ 							if (mode_ret == 0) {
+@@ -242,16 +251,16 @@ psci_smp_init(void)
+ 								os_atomic_store(&psci_cl5_ready_abs, mach_absolute_time() + grace_ticks, release);
+ 								os_atomic_store(&psci_cl5_enabled, true, release);
+ 							} else {
+-								printf("psci: SET_SUSPEND_MODE(OSI) failed: %lld (%s); psci_cl5=0\n",
++								psci_log("psci: SET_SUSPEND_MODE(OSI) failed: %lld (%s); psci_cl5=0\n",
+ 								    (long long)mode_ret, psci_error(mode_ret));
+ 							}
+ 						}
+-						printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=1 psci_cl5=%u\n",
++						psci_log("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=1 psci_cl5=%u\n",
+ 						    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
+ 						    os_atomic_load(&psci_cl5_enabled, relaxed) ? 1u : 0u);
+ 					}
+ 				} else {
+-					printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
++					psci_log("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
+ 					    psci_smp_hvc ? "hvc" : "smc", major, minor);
+ 				}
+ 			}
+@@ -282,13 +291,34 @@ psci_c1_expected_mask(void)
+ 		cpu_data_t *c = cpu_datap(i);
+ 
+ 		if (c != NULL && (c->cpu_phys_id & 0x10000u) != 0u) {
+-			if (os_atomic_load(&psci_smp_cpu_stage[i], acquire) != PSCI_SMP_CPU_RUNNING) {
++			if (i != 0 && os_atomic_load(&psci_smp_cpu_stage[i], acquire) != PSCI_SMP_CPU_RUNNING) {
+ 				return 0u;
+ 			}
+ 			mask |= 1u << ((c->cpu_phys_id >> 8) & 1u);
+ 		}
+ 	}
+-	return mask == 0x3u ? mask : 0u;
++	return mask;
++}
++
++void
++psci_smp_idle_stats(uint64_t *c4_out, uint64_t *cl5_out, uint64_t *cl5_den_out)
++{
++	uint64_t c4 = 0, cl5 = 0, den = 0;
++
++	for (int i = 0; i < MAX_CPUS; i++) {
++		c4 += psci_c4_count[i];
++		cl5 += psci_cl5_count[i];
++		den += psci_cl5_denied_count[i];
++	}
++	if (c4_out != NULL) {
++		*c4_out = c4;
++	}
++	if (cl5_out != NULL) {
++		*cl5_out = cl5;
++	}
++	if (cl5_den_out != NULL) {
++		*cl5_den_out = den;
++	}
+ }
+ 
+ /*
+@@ -361,7 +391,7 @@ psci_smp_cpu_idle(void)
+ 				psci_cl5_err_count[cpu]++;
+ 			}
+ 			if (!os_atomic_xchg(&psci_cl5_disabled, true, acq_rel)) {
+-				printf("psci: cpu %d CL5 suspend failed: %lld (%s); falling back to C4\n",
++				psci_log("psci: cpu %d CL5 suspend failed: %lld (%s); falling back to C4\n",
+ 				    cpu, status, psci_error(status));
+ 			}
+ 		}
+@@ -393,7 +423,7 @@ psci_smp_cpu_idle(void)
+ 			psci_c4_err_count[cpu]++;
+ 		}
+ 		if (status != PSCI_RET_DENIED && !os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
+-			printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
++			psci_log("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
+ 			    cpu, status, psci_error(status));
+ 		}
+ 		__builtin_arm_wfi();
+diff --git a/arch/arm64/kernel/psci_smp.h b/arch/arm64/kernel/psci_smp.h
+index 98cfaab..98d9d64 100644
+--- a/arch/arm64/kernel/psci_smp.h
++++ b/arch/arm64/kernel/psci_smp.h
+@@ -20,6 +20,7 @@ extern kern_return_t    psci_smp_start_cpu(int cpu);
+ extern void             psci_smp_cpu_reached(uint32_t stage);
+ extern void             psci_smp_cpu_running(void);
+ extern void             psci_smp_cpu_idle(void);
++extern void             psci_smp_idle_stats(uint64_t *c4_out, uint64_t *cl5_out, uint64_t *cl5_den_out);
+ extern void             psci_smp_cpu_off(void) __dead2;
+ 
+ extern void             psci_smp_stop_others(void);
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 7d83232..4f9bc7d 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -242,9 +242,17 @@ struct a8750_glink_ch {
+ };
+ static struct a8750_glink_ch a8750_ch[A8750_CH_COUNT] = {
+ 	[A8750_CH_IPCRTR] = { .name = "IPCRTR", .reasm_cap = A8750_IPCRTR_REASM_MAX },
+-	[A8750_CH_FRPC]   = { .name = "fastrpcglink-apps-dsp", .reasm_cap = 2048u },
++	[A8750_CH_FRPC]   = { .name = "fastrpcglink-apps-dsp", .reasm_cap = 4096u },
+ 	[A8750_CH_PMIC]   = { .name = "PMIC_RTR_ADSP_APPS", .reasm_cap = 2048u },
+ };
++static volatile bool a8750_sns_online;
++static uint32_t a8750_frpc_intent_logs;
++
++bool
++hakios_adsp_sm8750_sns_online(void)
++{
++	return a8750_sns_online;
++}
+ 
+ /* Minimal QRTR layer for board/ssc.c on SM8750 ADSP IPCRTR */
+ struct hakios_qrtr_port {
+@@ -1084,10 +1092,12 @@ a8750_ch_queue_intents(unsigned idx)
+ 			(void)glink_q_write(pkt, sizeof(pkt));
+ 		}
+ 	} else if (idx == A8750_CH_FRPC) {
+-		for (uint32_t i = 0; i < 16u; i++) {
+-			uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)c->our_cid << 16), 1u, 0x200u, i + 1u };
++		for (uint32_t i = 0; i < 8u; i++) {
++			uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)c->our_cid << 16), 1u, 0x400u, i + 1u };
+ 			(void)glink_q_write(pkt, sizeof(pkt));
+ 		}
++		/* SM8750 ADSP fastrpcglink-apps-dsp queues remote TX intents only after GLINK_RX_INTENT_REQ. */
++		glink_cmd2(GLINK_RX_INTENT_REQ, c->our_cid, 512u);
+ 	} else if (idx == A8750_CH_PMIC) {
+ 		static const uint32_t sizes[8] = { 0x200u, 0x200u, 0x200u, 0x200u, 0x200u, 0x200u, 0x1000u, 0x1000u };
+ 		for (uint32_t i = 0; i < 8u; i++) {
+@@ -1127,9 +1137,20 @@ a8750_ch_send(unsigned idx, const void *data, uint32_t len)
+ 		return EMSGSIZE;
+ 	}
+ 	bool got = false;
+-	for (unsigned t = 0; t < 25u && !got; t++) {
++	uint32_t req_sz = len < 512u ? 512u : len;
++	unsigned wait_steps = (idx == A8750_CH_FRPC) ? 400u : 25u;
++	for (unsigned t = 0; t < wait_steps && !got && !adsp_leaving; t++) {
+ 		got = a8750_ch_take_intent(idx, len, &iid);
+-		if (!got) sleep_us(200);
++		if (!got) {
++			if (idx == A8750_CH_FRPC && (t % 40u) == 0u) {
++				glink_cmd2(GLINK_RX_INTENT_REQ, c->our_cid, req_sz);
++			}
++			if (idx == A8750_CH_FRPC) {
++				sleep_ms(5);
++			} else {
++				sleep_us(200);
++			}
++		}
+ 	}
+ 	if (!got) {
+ 		return EAGAIN;
+@@ -1280,6 +1301,7 @@ a8750_qrtr_input(const uint8_t *data, uint32_t len)
+ 			}
+ 			lck_mtx_unlock(&a8750_qrtr_mtx);
+ 			if (c.words[0] == 400u) {
++				a8750_sns_online = true;
+ 				say("IPCRTR QRTR: SNS_CLIENT (400) online at node %u port %u\n", c.words[2], c.words[3]);
+ 			}
+ 			a8750_qrtr_tell(c.words[0], c.words[1], c.words[2], c.words[3], true);
+@@ -1295,7 +1317,10 @@ a8750_qrtr_input(const uint8_t *data, uint32_t len)
+ 				nd = a8750_qrtr_servers[i].node; pt = a8750_qrtr_servers[i].port;
+ 				if (gone) a8750_qrtr_servers[i].there = false;
+ 				lck_mtx_unlock(&a8750_qrtr_mtx);
+-				if (gone) a8750_qrtr_tell(sv, inst, nd, pt, false);
++				if (gone) {
++					if (sv == 400u) a8750_sns_online = false;
++					a8750_qrtr_tell(sv, inst, nd, pt, false);
++				}
+ 			}
+ 		}
+ 		return;
+@@ -1673,6 +1698,11 @@ glink_poll_rx(void)
+ 						uint32_t sz = glink_rd32(g_their_q, g_their_qsz, r + 8u + 8u * i);
+ 						uint32_t iid = glink_rd32(g_their_q, g_their_qsz, r + 12u + 8u * i);
+ 						glink_add_intent_pool(a8750_ch[ci].intents, iid, sz);
++						if (ci == A8750_CH_FRPC && a8750_frpc_intent_logs < 4u) {
++							a8750_frpc_intent_logs++;
++							say("fastrpcglink remote intent #%u id=%u size=%u\n",
++							    a8750_frpc_intent_logs, iid, sz);
++						}
+ 					}
+ 				}
+ 			}
+diff --git a/drivers/board/fastrpc.c b/drivers/board/fastrpc.c
+index 6df55c9..e7ef550 100644
+--- a/drivers/board/fastrpc.c
++++ b/drivers/board/fastrpc.c
+@@ -54,6 +54,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);
+ extern lck_mtx_t hakios_smmu_lock;
+ extern void loader_log_putc(char c);
++extern bool hakios_adsp_sm8750_sns_online(void) __attribute__((weak));
+ 
+ static LCK_GRP_DECLARE(frpc_lock_group, "hakios-fastrpc");
+ static LCK_MTX_DECLARE(tell_lock, &frpc_lock_group);
+@@ -155,19 +156,32 @@ put(struct block *b, uint32_t offset, uint32_t value)
+ #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
+ 
+ #define FRPC_STREAM_DEFAULT     0x1803u
+-#define FRPC_STREAM_SM8750      0x1005u         /* haotian android.dts compute-cb@3 (pd-type=2 sensorspd, iommus=<0x7c 0x1005 0x80>) */
++/* haotian android.dts qcom,fastrpc compute-cb@2 (pd-type=3, reg=4, iommus=<0x7c 0x1004 0x80 0x7c 0x1044 0x20>) */
++#define FRPC_STREAM_SM8750      0x1004u
++#define FRPC_MASK_SM8750        0x0080u
++#define FRPC_STREAM2_SM8750     0x1044u
++#define FRPC_MASK2_SM8750       0x0020u
+ #define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
+ #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
+ #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
+ 
++static bool
++frpc_is_sm8750(void)
++{
++	const struct hakios_board *b = hakios_board();
++	return b != NULL && b->name != NULL && strcmp(b->name, "haotian") == 0;
++}
++
+ static uint32_t
+ frpc_stream_id(void)
+ {
+-	const struct hakios_board *b = hakios_board();
+-	if (b != NULL && b->name != NULL && strcmp(b->name, "haotian") == 0) {
+-		return FRPC_STREAM_SM8750;
+-	}
+-	return FRPC_STREAM_DEFAULT;
++	return frpc_is_sm8750() ? FRPC_STREAM_SM8750 : FRPC_STREAM_DEFAULT;
++}
++
++static uint32_t
++frpc_stream_mask(void)
++{
++	return frpc_is_sm8750() ? FRPC_MASK_SM8750 : 0u;
+ }
+ 
+ static uint64_t
+@@ -178,7 +192,7 @@ frpc_stream_bits(void)
+ 
+ static struct {
+ 	bool found, on;
+-	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
++	uint32_t page, pages, match, match2, context, old_smr, old_s2cr, old_smr2, old_s2cr2, old_sctlr;
+ 	vm_offset_t tables;             /* the root, one of the second level, POOL_PAGES / 512 of the third */
+ } space;
+ static vm_offset_t pool;                /* POOL_PAGES of ours */
+@@ -189,7 +203,8 @@ space_find(void)
+ {
+ 	bool used[256] = { false };
+ 	uint32_t scr0 = get(&apps_smmu, SMMU_SCR0), idr0 = get(&apps_smmu, SMMU_IDR0), idr1 = get(&apps_smmu, SMMU_IDR1);
+-	uint32_t matches = idr0 & 0xff, contexts = idr1 & 0xff;
++	uint32_t matches = idr0 & 0xff, contexts = idr1 & 0xff, first_s1 = (idr1 >> 16) & 0xff;
++	bool sm8750 = frpc_is_sm8750();
+ 
+ 	if (scr0 & 1u << 3) {
+ 		tell("fastrpc: this SMMU numbers its streams with 16 bits, which nothing here is written for\n");
+@@ -201,15 +216,26 @@ space_find(void)
+ 		tell("fastrpc: the SMMU's layout is not a megabyte: its contexts are not looked for\n");
+ 		return false;
+ 	}
+-	uint32_t want_stream = frpc_stream_id();
++	apps_smmu_second.phys = apps_smmu.phys + space.page;
++	if (sm8750) {
++		for (uint32_t b = 0; b < contexts && b < 256u; b++) {
++			if (b < first_s1 || get(&apps_smmu_second, SMMU_CBAR(b)) != 0 ||
++			    get(&apps_smmu_second, SMMU_CBA2R(b)) != 0) {
++				used[b] = true;
++			}
++		}
++	}
++	uint32_t want_stream = frpc_stream_id(), want_mask = frpc_stream_mask();
+ 	space.match = ~0u;
++	space.match2 = ~0u;
+ 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
+ 		uint32_t smr = get(&apps_smmu, SMMU_SMR(n)), s2cr = get(&apps_smmu, SMMU_S2CR(n));
+ 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
+ 
+ 		if (smr >> 31) {
+ 			used[s2cr & 0xff] = true;
+-			if (((stream ^ want_stream) & ~mask) == 0) {
++			if (((stream ^ want_stream) & ~(mask | want_mask)) == 0 ||
++			    (sm8750 && ((stream ^ FRPC_STREAM2_SM8750) & ~(mask | FRPC_MASK2_SM8750)) == 0)) {
+ 				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
+ 				    "somebody's, and is left alone\n", n, want_stream, stream, mask, s2cr);
+ 				return false;
+@@ -218,15 +244,18 @@ space_find(void)
+ 			space.match = n;
+ 			space.old_smr = smr;
+ 			space.old_s2cr = s2cr;
++		} else if (sm8750 && space.match2 == ~0u) {
++			space.match2 = n;
++			space.old_smr2 = smr;
++			space.old_s2cr2 = s2cr;
+ 		}
+ 	}
+-	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
++	for (space.context = sm8750 ? first_s1 : 0u; space.context < contexts && used[space.context]; space.context++) {
+ 	}
+-	if (space.match == ~0u || space.context >= contexts) {
++	if (space.match == ~0u || (sm8750 && space.match2 == ~0u) || space.context >= contexts) {
+ 		tell("fastrpc: the SMMU has no match register or no context left\n");
+ 		return false;
+ 	}
+-	apps_smmu_second.phys = apps_smmu.phys + space.page;
+ 	apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
+ 	space.old_sctlr = get(&apps_smmu_context, SMMU_CB_SCTLR);
+ 	if (space.old_sctlr & 1) {
+@@ -285,19 +314,27 @@ space_on(void)
+ 		}
+ 		sleep_ms(1);
+ 	}
+-	uint32_t want_stream = frpc_stream_id();
++	uint32_t want_stream = frpc_stream_id(), want_mask = frpc_stream_mask();
++	uint32_t smr_val = (1u << 31) | ((want_mask & 0x7fffu) << 16) | (want_stream & 0x7fffu);
+ 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+ 	space.on = true;
+ 	put(&apps_smmu, s2cr, space.context);
+-	put(&apps_smmu, smr, 1u << 31 | want_stream);
+-	if (get(&apps_smmu, smr) != (1u << 31 | want_stream) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
++	put(&apps_smmu, smr, smr_val);
++	if (get(&apps_smmu, smr) != smr_val || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+ 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
+ 		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", want_stream,
+ 		    space.context);
+ 		return false;
+ 	}
+-	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
+-	    want_stream, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
++	if (space.match2 != ~0u) {
++		uint32_t smr2 = SMMU_SMR(space.match2), s2cr2 = SMMU_S2CR(space.match2);
++		uint32_t smr2_val = (1u << 31) | ((FRPC_MASK2_SM8750 & 0x7fffu) << 16) | (FRPC_STREAM2_SM8750 & 0x7fffu);
++		put(&apps_smmu, s2cr2, space.context);
++		put(&apps_smmu, smr2, smr2_val);
++	}
++	tell("fastrpc: stream %#x/%#x goes through context %u of the SMMU (match %u/%u): %u KB of ours at %#llx for the DSP\n",
++	    want_stream, want_mask, space.context, space.match, space.match2 == ~0u ? space.match : space.match2,
++	    POOL_PAGES * 4, FRPC_ADDRESSES);
+ 	return true;
+ }
+ 
+@@ -328,6 +365,10 @@ space_off(void)
+ 	space_faults("at the end");
+ 	put(&apps_smmu, SMMU_SMR(space.match), space.old_smr);
+ 	put(&apps_smmu, SMMU_S2CR(space.match), space.old_s2cr);
++	if (space.match2 != ~0u) {
++		put(&apps_smmu, SMMU_SMR(space.match2), space.old_smr2);
++		put(&apps_smmu, SMMU_S2CR(space.match2), space.old_s2cr2);
++	}
+ 	put(&apps_smmu_context, SMMU_CB_SCTLR, space.old_sctlr);
+ 	space.on = false;
+ }
+@@ -419,7 +460,7 @@ hakios_fastrpc_input(const uint8_t *data, uint32_t length)
+  * answered in *VALUE. 0, or an errno for a call that was not made or not answered.
+  */
+ static int
+-frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel, int32_t *value)
++frpc_call_timeout(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel, int32_t *value, uint32_t timeout_ms)
+ {
+ 	uint32_t n = SCALARS_IN(scalars) + SCALARS_OUT(scalars);
+ 	size_t meta = (16 + 8 + 16) * (size_t)n + 8 * 16 + 4 * 64 + 4;
+@@ -461,7 +502,8 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
+ 	}
+ 	flush(pool, at);
+ 	frpc.sequence = frpc.sequence >= 255 ? 1 : frpc.sequence + 1;
+-	frpc.context = (uint64_t)frpc.sequence << 4 | SENSORS_PD;
++	frpc.context = frpc_is_sm8750() ? ((uint64_t)frpc.sequence << 16 | 0x0100ULL | SENSORS_PD) :
++	    ((uint64_t)frpc.sequence << 4 | SENSORS_PD);
+ 	frpc.answered = false;
+ 	message = (struct frpc_message){
+ 		.process = kernel ? 0 : OUR_PROCESS, .thread = OUR_PROCESS + 1, .context = frpc.context, .handle = handle,
+@@ -472,11 +514,16 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
+ 	if (error != 0) {
+ 		return error;
+ 	}
++	uint32_t waited = 0;
+ 	while (!frpc.answered) {
+ 		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+ 			return ECANCELED;
+ 		}
++		if (timeout_ms != 0 && waited >= timeout_ms) {
++			return ETIMEDOUT;
++		}
+ 		sleep_ms(1);
++		waited++;
+ 	}
+ 	flush(pool, at);
+ 	for (uint32_t i = SCALARS_IN(scalars); i < n; i++) {
+@@ -490,19 +537,81 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
+ 	return 0;
+ }
+ 
+-/* ---- the files: /fw/sensors/ at Android's paths ----------------------------------------------------------- */
++static int
++frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel, int32_t *value)
++{
++	return frpc_call_timeout(handle, scalars, args, kernel, value, 0);
++}
++
++/* ---- the files: /fw/sensors/ at Android's paths + RAM writable overlay for /mnt/vendor/persist/ ----------- */
+ 
+ #define FILES                   16
++#define OVL_MAX                 32
++#define OVL_MAX_BYTES           (128u * 1024u)
+ static char *manifest;                  /* /fw/sensors/manifest: a path a line, relative to /fw/sensors/ */
+ static uint64_t manifest_size;
+ 
+ static struct {
+-	bool used, dir;
+-	const uint8_t *data;            /* a file's bytes, whole */
++	bool used, deleted;
++	char path[200];
++	uint8_t *data;
++	uint64_t size, cap;
++} ovl[OVL_MAX];
++
++static struct {
++	bool used, dir, writable, eof;
++	int ovl_idx;
++	const uint8_t *data;            /* a file's bytes, whole (for read-only image files) */
+ 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
+ 	char path[160];                 /* a directory's, with its slash */
+ } files[FILES];
+ 
++static int
++ovl_find(const char *ours)
++{
++	for (int i = 0; i < OVL_MAX; i++) {
++		if (ovl[i].used && strcmp(ovl[i].path, ours) == 0) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static int
++ovl_get_or_alloc(const char *ours)
++{
++	int idx = ovl_find(ours);
++	if (idx >= 0) {
++		return idx;
++	}
++	for (int i = 0; i < OVL_MAX; i++) {
++		if (!ovl[i].used) {
++			ovl[i].used = true;
++			ovl[i].deleted = false;
++			strlcpy(ovl[i].path, ours, sizeof(ovl[i].path));
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void
++ovl_clear_all(void)
++{
++	for (int i = 0; i < OVL_MAX; i++) {
++		if (ovl[i].data != NULL && ovl[i].cap > 0) {
++			kfree_data(ovl[i].data, (size_t)ovl[i].cap);
++		}
++		bzero(&ovl[i], sizeof(ovl[i]));
++	}
++}
++
++static bool
++ovl_is_writable_path(const char *ours)
++{
++	return strncmp(ours, "mnt/vendor/persist/", 19) == 0;
++}
++
+ /* The DSP's path as ours: relative to /fw/sensors/, Android's names for the same places taken to one. */
+ static bool
+ our_path(const char *theirs, char *ours, size_t room)
+@@ -536,13 +645,30 @@ file_slot(void)
+ static const uint8_t *
+ file_bytes(const char *path, uint64_t *size)
+ {
+-	char name[200];
++	char name[224];
+ 
+ 	snprintf(name, sizeof(name), "sensors/%s", path);
+ 	return hakios_adsp_fw_file(name, size);
+ }
+ 
+-/* Whether a directory of that name (with its slash) has anything in the manifest. */
++/* Whether an exact file path is listed in /fw/sensors/manifest (covers 0-byte marker files like sensors_registry). */
++static bool
++in_manifest(const char *path)
++{
++	size_t n = strlen(path);
++
++	for (const char *line = manifest; line != NULL && line < manifest + manifest_size;) {
++		const char *end = memchr(line, '\n', (size_t)(manifest + manifest_size - line));
++		size_t len = (size_t)((end != NULL ? end : manifest + manifest_size) - line);
++		if (len == n && memcmp(line, path, n) == 0) {
++			return true;
++		}
++		line = end != NULL ? end + 1 : NULL;
++	}
++	return false;
++}
++
++/* Whether a directory of that name (with its slash) has anything in the manifest or overlay. */
+ static bool
+ is_dir(const char *dir)
+ {
+@@ -555,6 +681,11 @@ is_dir(const char *dir)
+ 		line = memchr(line, '\n', (size_t)(manifest + manifest_size - line));
+ 		line = line != NULL ? line + 1 : NULL;
+ 	}
++	for (int i = 0; i < OVL_MAX; i++) {
++		if (ovl[i].used && !ovl[i].deleted && strncmp(ovl[i].path, dir, n) == 0) {
++			return true;
++		}
++	}
+ 	return false;
+ }
+ 
+@@ -564,7 +695,7 @@ file_close(uint32_t fd)
+ 	if (fd >= FILES || !files[fd].used) {
+ 		return;
+ 	}
+-	if (files[fd].data != NULL) {
++	if (files[fd].data != NULL && files[fd].ovl_idx < 0) {
+ 		hakios_adsp_fw_free(files[fd].data, files[fd].size);
+ 	}
+ 	bzero(&files[fd], sizeof(files[fd]));
+@@ -604,11 +735,11 @@ string_arg(const struct buffers *in, uint32_t n, char *to, size_t room)
+ 	return true;
+ }
+ 
+-/* remotectl: open (method 0) a local interface by name, close (1). */
++/* remotectl: open (method 0) a local interface by name or URI, close (1). */
+ static uint32_t
+ remotectl(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
+ {
+-	char name[64];
++	char name[192];
+ 	uint32_t handle = 0;
+ 	int32_t error = 0;
+ 
+@@ -621,10 +752,13 @@ remotectl(uint32_t method, const struct buffers *in, uint8_t **out, const uint32
+ 	if (method != 0 || !string_arg(in, 1, name, sizeof(name)) || out_length[0] < 8) {
+ 		return AEE_EBADPARM;
+ 	}
+-	if (strcmp(name, "apps_std") == 0) {
++	size_t nlen = strlen(name);
++	if (strnstr(name, "apps_std", nlen) != NULL) {
+ 		handle = 1;
+-	} else if (strcmp(name, "apps_mem") == 0) {
++	} else if (strnstr(name, "apps_mem", nlen) != NULL) {
+ 		handle = 2;
++	} else if (strnstr(name, "adspmsgd_apps", nlen) != NULL) {
++		handle = 3;
+ 	} else {
+ 		error = -5;
+ 	}
+@@ -634,6 +768,150 @@ remotectl(uint32_t method, const struct buffers *in, uint8_t **out, const uint32
+ 	return error == 0 ? 0 : (uint32_t)error;
+ }
+ 
++static bool
++apps_std_resolve_read(const char *theirs, const char *variable, char *ours, size_t room,
++    const uint8_t **data_out, uint64_t *size_out, int *ovl_out)
++{
++	static const char *const prefixes[] = {
++		"", "/odm/etc/sensors/config/", "/vendor/etc/sensors/config/", "/vendor/etc/sensors/",
++		"/vendor/lib/rfsa/adsp/", "/vendor/dsp/", "/usr/lib/qcom/adsp/",
++	};
++	char cand[224];
++
++	*data_out = NULL;
++	*size_out = 0;
++	*ovl_out = -1;
++	for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
++		if (theirs[0] == '/' && i > 0) {
++			break;
++		}
++		if (i == 0) {
++			if (theirs[0] != '/' && variable != NULL && strcmp(variable, "ADSP_AVS_CFG_PATH") == 0) {
++				snprintf(cand, sizeof(cand), "/vendor/etc/acdbdata/%s", theirs);
++			} else {
++				strlcpy(cand, theirs, sizeof(cand));
++			}
++		} else {
++			snprintf(cand, sizeof(cand), "%s%s", prefixes[i], theirs);
++		}
++		if (!our_path(cand, ours, room)) {
++			continue;
++		}
++		int oi = ovl_find(ours);
++		if (oi >= 0) {
++			if (ovl[oi].deleted) {
++				return false;
++			}
++			*data_out = ovl[oi].data;
++			*size_out = ovl[oi].size;
++			*ovl_out = oi;
++			return true;
++		}
++		const uint8_t *d = file_bytes(ours, size_out);
++		if (d != NULL) {
++			*data_out = d;
++			*ovl_out = -1;
++			return true;
++		}
++		if (in_manifest(ours)) {
++			*data_out = NULL;
++			*size_out = 0;
++			*ovl_out = -1;
++			return true;
++		}
++	}
++	return false;
++}
++
++static uint32_t
++apps_std_open_common(const char *variable, const char *theirs, const char *mode, uint8_t **out, const uint32_t *out_length)
++{
++	char ours[200];
++	int slot;
++	uint32_t fd;
++
++	if (out_length[0] < 4) {
++		return AEE_EBADPARM;
++	}
++	opens++;
++	bool wr = (mode[0] == 'w' || mode[0] == 'a');
++	if (wr || strchr(mode, '+') != NULL) {
++		if (!our_path(theirs, ours, sizeof(ours))) {
++			return AEE_EFAILED;
++		}
++		if (!ovl_is_writable_path(ours)) {
++			refusals++;
++			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused (read only)\n", theirs, mode);
++			return EROFS;
++		}
++		if ((slot = file_slot()) < 0) {
++			return EMFILE;
++		}
++		int oi = ovl_get_or_alloc(ours);
++		if (oi < 0) {
++			return ENOMEM;
++		}
++		if (mode[0] == 'w') {
++			ovl[oi].size = 0;
++		} else if (ovl[oi].deleted) {
++			ovl[oi].size = 0;
++		} else if (ovl[oi].size == 0) {
++			uint64_t fsz = 0;
++			const uint8_t *orig = file_bytes(ours, &fsz);
++			if (orig != NULL) {
++				if (fsz <= OVL_MAX_BYTES) {
++					uint8_t *nb = (uint8_t *)kalloc_data((size_t)(fsz ? fsz : 64u), Z_WAITOK);
++					if (nb != NULL) {
++						memcpy(nb, orig, (size_t)fsz);
++						if (ovl[oi].data != NULL && ovl[oi].cap > 0) {
++							kfree_data(ovl[oi].data, (size_t)ovl[oi].cap);
++						}
++						ovl[oi].data = nb;
++						ovl[oi].size = fsz;
++						ovl[oi].cap = fsz ? fsz : 64u;
++					}
++				}
++				hakios_adsp_fw_free(orig, fsz);
++			}
++		}
++		ovl[oi].deleted = false;
++		files[slot].used = true;
++		files[slot].dir = false;
++		files[slot].writable = true;
++		files[slot].eof = false;
++		files[slot].ovl_idx = oi;
++		files[slot].data = NULL;
++		files[slot].size = ovl[oi].size;
++		files[slot].at = (mode[0] == 'a') ? ovl[oi].size : 0;
++		fd = (uint32_t)slot;
++		memcpy(out[0], &fd, 4);
++		return 0;
++	}
++	if ((slot = file_slot()) < 0) {
++		return EMFILE;
++	}
++	const uint8_t *data = NULL;
++	uint64_t size = 0;
++	int oi = -1;
++	if (!apps_std_resolve_read(theirs, variable, ours, sizeof(ours), &data, &size, &oi)) {
++		if (missing++ < 24) {
++			tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
++		}
++		return ENOENT;
++	}
++	files[slot].used = true;
++	files[slot].dir = false;
++	files[slot].writable = false;
++	files[slot].eof = false;
++	files[slot].ovl_idx = oi;
++	files[slot].data = data;
++	files[slot].size = size;
++	files[slot].at = 0;
++	fd = (uint32_t)slot;
++	memcpy(out[0], &fd, 4);
++	return 0;
++}
++
+ static uint32_t
+ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_t *out_length)
+ {
+@@ -642,7 +920,14 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 	int slot;
+ 
+ 	switch (method) {
++	case 0: {       /* fopen: path, mode -> fd */
++		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, mode, sizeof(mode))) {
++			return AEE_EBADPARM;
++		}
++		return apps_std_open_common("", theirs, mode, out, out_length);
++	}
+ 	case 2:         /* fflush */
++	case 23:        /* fsync */
+ 		return 0;
+ 	case 3:         /* fclose */
+ 		file_close(word(in, 0));
+@@ -654,15 +939,77 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8 || out_length[1] < size) {
+ 			return AEE_EBADPARM;
+ 		}
+-		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
+-		memcpy(out[1], files[fd].data + files[fd].at, n);
++		const uint8_t *src = files[fd].ovl_idx >= 0 ? ovl[files[fd].ovl_idx].data : files[fd].data;
++		uint64_t fsz = files[fd].ovl_idx >= 0 ? ovl[files[fd].ovl_idx].size : files[fd].size;
++		n = (src == NULL || files[fd].at >= fsz) ? 0 : (uint32_t)MIN((uint64_t)size, fsz - files[fd].at);
++		if (n > 0) {
++			memcpy(out[1], src + files[fd].at, n);
++		}
+ 		files[fd].at += n;
++		files[fd].eof = n < size;
+ 		memcpy(out[0], &n, 4);
+-		n = n < size;
+-		memcpy(out[0] + 4, &n, 4);
++		uint32_t eof = files[fd].eof ? 1u : 0u;
++		memcpy(out[0] + 4, &eof, 4);
+ 		reads++;
+ 		return 0;
+ 	}
++	case 5: {       /* fwrite: {fd, len}, buf -> {written, err} */
++		uint32_t len = word(in, 4);
++		fd = word(in, 0);
++		if (fd >= FILES || !files[fd].used || files[fd].dir || !files[fd].writable || files[fd].ovl_idx < 0 ||
++		    in->n < 2 || len > in->b[1].length || out_length[0] < 8) {
++			return AEE_EBADPARM;
++		}
++		int oi = files[fd].ovl_idx;
++		uint64_t end = files[fd].at + len;
++		if (end > OVL_MAX_BYTES) {
++			return EFBIG;
++		}
++		if (end > ovl[oi].cap) {
++			uint64_t ncap = ovl[oi].cap ? ovl[oi].cap : 256u;
++			while (ncap < end) {
++				ncap *= 2u;
++			}
++			if (ncap > OVL_MAX_BYTES) {
++				ncap = OVL_MAX_BYTES;
++			}
++			uint8_t *nb = (uint8_t *)kalloc_data((size_t)ncap, Z_WAITOK | Z_ZERO);
++			if (nb == NULL) {
++				return ENOMEM;
++			}
++			if (ovl[oi].data != NULL && ovl[oi].size > 0) {
++				memcpy(nb, ovl[oi].data, (size_t)ovl[oi].size);
++			}
++			if (ovl[oi].data != NULL && ovl[oi].cap > 0) {
++				kfree_data(ovl[oi].data, (size_t)ovl[oi].cap);
++			}
++			ovl[oi].data = nb;
++			ovl[oi].cap = ncap;
++		}
++		if (len > 0) {
++			memcpy(ovl[oi].data + files[fd].at, in->b[1].data, len);
++		}
++		files[fd].at = end;
++		if (end > ovl[oi].size) {
++			ovl[oi].size = end;
++		}
++		files[fd].size = ovl[oi].size;
++		uint32_t z = 0;
++		memcpy(out[0], &len, 4);
++		memcpy(out[0] + 4, &z, 4);
++		return 0;
++	}
++	case 8:         /* ftell */
++	case 12:        /* feof */
++	case 13: {      /* ferror */
++		fd = word(in, 0);
++		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 4) {
++			return AEE_EBADPARM;
++		}
++		uint32_t v = method == 8 ? (uint32_t)files[fd].at : (method == 12 ? (files[fd].eof ? 1u : 0u) : 0u);
++		memcpy(out[0], &v, 4);
++		return 0;
++	}
+ 	case 9: {       /* fseek: {fd, offset, whence} */
+ 		int32_t offset = (int32_t)word(in, 4);
+ 		uint32_t whence = word(in, 8);
+@@ -672,50 +1019,92 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 		if (fd >= FILES || !files[fd].used || files[fd].dir) {
+ 			return AEE_EBADPARM;
+ 		}
+-		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)files[fd].at : (int64_t)files[fd].size) + offset;
++		uint64_t fsz = files[fd].ovl_idx >= 0 ? ovl[files[fd].ovl_idx].size : files[fd].size;
++		to = (whence == 0 ? 0 : whence == 1 ? (int64_t)files[fd].at : (int64_t)fsz) + offset;
+ 		if (to < 0 || whence > 2) {
+ 			return AEE_EBADPARM;
+ 		}
+ 		files[fd].at = (uint64_t)to;
++		files[fd].eof = false;
++		return 0;
++	}
++	case 10: {      /* flen */
++		fd = word(in, 0);
++		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8) {
++			return AEE_EBADPARM;
++		}
++		uint64_t fsz = files[fd].ovl_idx >= 0 ? ovl[files[fd].ovl_idx].size : files[fd].size;
++		memcpy(out[0], &fsz, 8);
+ 		return 0;
+ 	}
++	case 11:        /* rewind */
++	case 14: {      /* clearerr */
++		fd = word(in, 0);
++		if (fd >= FILES || !files[fd].used || files[fd].dir) {
++			return AEE_EBADPARM;
++		}
++		if (method == 11) {
++			files[fd].at = 0;
++		}
++		files[fd].eof = false;
++		return 0;
++	}
++	case 15: {      /* print_string */
++		if (string_arg(in, 1, theirs, sizeof(theirs))) {
++			tell("fastrpc: dsp: %.160s\n", theirs);
++		}
++		return 0;
++	}
++	case 16:        /* getenv: not set */
++		return (uint32_t)-1;
+ 	case 19: {      /* fopen_with_env: the variable, the delimiter, the name, the mode -> fd */
+ 		char variable[32];
+ 
+ 		if (!string_arg(in, 1, variable, sizeof(variable)) || !string_arg(in, 3, theirs, sizeof(theirs)) ||
+-		    !string_arg(in, 4, mode, sizeof(mode)) || out_length[0] < 4) {
++		    !string_arg(in, 4, mode, sizeof(mode))) {
+ 			return AEE_EBADPARM;
+ 		}
+-		opens++;
+-		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
+-			refusals++;
+-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
+-			return AEE_EUNSUPPORTED;
++		return apps_std_open_common(variable, theirs, mode, out, out_length);
++	}
++	case 22: {      /* file_exists */
++		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 1) {
++			return AEE_EBADPARM;
+ 		}
+-		if (theirs[0] != '/') {
+-			/* (a name on a search path: the DSP's libraries, ADSP_LIBRARY_PATH, or the audio's, ADSP_AVS_CFG_PATH) */
+-			char joined[200];
+-
+-			snprintf(joined, sizeof(joined), "%s%s", strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata/" :
+-			    "/usr/lib/qcom/adsp/", theirs);
+-			strlcpy(theirs, joined, sizeof(theirs));
++		const uint8_t *data = NULL;
++		uint64_t size = 0;
++		int oi = -1;
++		bool ex = apps_std_resolve_read(theirs, "", ours, sizeof(ours), &data, &size, &oi);
++		if (ex && data != NULL && oi < 0) {
++			hakios_adsp_fw_free(data, size);
+ 		}
+-		if (!our_path(theirs, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
+-			return AEE_EFAILED;
++		if (!ex && our_path(theirs, ours, sizeof(ours) - 1)) {
++			strlcat(ours, "/", sizeof(ours));
++			ex = is_dir(ours);
+ 		}
+-		files[slot].data = file_bytes(ours, &files[slot].size);
+-		if (files[slot].data == NULL) {
+-			if (missing++ < 24) {
+-				tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+-			}
+-			return AEE_EFAILED;
++		out[0][0] = ex ? 1u : 0u;
++		return 0;
++	}
++	case 24: {      /* fremove */
++		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !our_path(theirs, ours, sizeof(ours))) {
++			return AEE_EBADPARM;
++		}
++		if (!ovl_is_writable_path(ours)) {
++			return EROFS;
++		}
++		int oi = ovl_get_or_alloc(ours);
++		if (oi >= 0) {
++			ovl[oi].deleted = true;
++			ovl[oi].size = 0;
+ 		}
+-		files[slot].used = true;
+-		files[slot].at = 0;
+-		fd = (uint32_t)slot;
+-		memcpy(out[0], &fd, 4);
+ 		return 0;
+ 	}
++	case 29: {      /* mkdir */
++		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !our_path(theirs, ours, sizeof(ours) - 1)) {
++			return AEE_EBADPARM;
++		}
++		strlcat(ours, "/", sizeof(ours));
++		return is_dir(ours) ? EEXIST : 0;
++	}
+ 	case 26: {      /* opendir: the name -> a directory (u64) */
+ 		uint64_t dir;
+ 
+@@ -729,10 +1118,11 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 			if (missing++ < 24) {
+ 				tell("fastrpc: the DSP opens the directory \"%s\": not here\n", theirs);
+ 			}
+-			return AEE_EFAILED;
++			return ENOENT;
+ 		}
+ 		files[slot].used = true;
+ 		files[slot].dir = true;
++		files[slot].ovl_idx = -1;
+ 		files[slot].at = 0;
+ 		strlcpy(files[slot].path, ours, sizeof(files[slot].path));
+ 		dir = (uint64_t)slot;
+@@ -805,34 +1195,31 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 	}
+ 	case 31: {      /* stat (an extended method: its number first): the name -> {..., mode at 24, size at 40, ...} */
+ 		uint64_t size = 0;
+-		const uint8_t *data;
++		const uint8_t *data = NULL;
++		int oi = -1;
+ 		uint32_t mode_bits;
+ 
+ 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 96) {
+ 			return AEE_EBADPARM;
+ 		}
+-		if (theirs[0] != '/') {
+-			char joined[200];
+-
+-			snprintf(joined, sizeof(joined), "/usr/lib/qcom/adsp/%s", theirs);
+-			strlcpy(theirs, joined, sizeof(theirs));
+-		}
+-		if (!our_path(theirs, ours, sizeof(ours))) {
+-			return AEE_EFAILED;
+-		}
+ 		bzero(out[0], 96);
+-		if ((data = file_bytes(ours, &size)) != NULL) {
+-			hakios_adsp_fw_free(data, size);
+-			mode_bits = 0100444;
++		if (apps_std_resolve_read(theirs, "", ours, sizeof(ours), &data, &size, &oi)) {
++			if (data != NULL && oi < 0) {
++				hakios_adsp_fw_free(data, size);
++			}
++			mode_bits = 0100644;
+ 		} else {
++			if (!our_path(theirs, ours, sizeof(ours) - 1)) {
++				return ENOENT;
++			}
+ 			strlcat(ours, "/", sizeof(ours));
+ 			if (!is_dir(ours)) {
+ 				if (missing++ < 24) {
+ 					tell("fastrpc: the DSP asks after \"%s\": not here\n", theirs);
+ 				}
+-				return AEE_EFAILED;
++				return ENOENT;
+ 			}
+-			mode_bits = 040555;
++			mode_bits = 040755;
+ 		}
+ 		memcpy(out[0] + 24, &mode_bits, 4);
+ 		mode_bits = 1;
+@@ -840,6 +1227,44 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 		memcpy(out[0] + 40, &size, 8);
+ 		return 0;
+ 	}
++	case 33: {      /* frename (ext 33): old, new */
++		char dst_theirs[200], dst_ours[200];
++		if (!string_arg(in, 1, theirs, sizeof(theirs)) || !string_arg(in, 2, dst_theirs, sizeof(dst_theirs)) ||
++		    !our_path(theirs, ours, sizeof(ours)) || !our_path(dst_theirs, dst_ours, sizeof(dst_ours))) {
++			return AEE_EBADPARM;
++		}
++		if (!ovl_is_writable_path(ours) || !ovl_is_writable_path(dst_ours)) {
++			return EROFS;
++		}
++		int src_i = ovl_find(ours);
++		if (src_i >= 0 && !ovl[src_i].deleted) {
++			int dst_i = ovl_find(dst_ours);
++			if (dst_i >= 0 && dst_i != src_i) {
++				if (ovl[dst_i].data != NULL && ovl[dst_i].cap > 0) {
++					kfree_data(ovl[dst_i].data, (size_t)ovl[dst_i].cap);
++				}
++				bzero(&ovl[dst_i], sizeof(ovl[dst_i]));
++			}
++			strlcpy(ovl[src_i].path, dst_ours, sizeof(ovl[src_i].path));
++			return 0;
++		}
++		return ENOENT;
++	}
++	case 36: {      /* fopen_with_env_fd (ext 36) */
++		if (!string_arg(in, 3, theirs, sizeof(theirs))) {
++			return AEE_EBADPARM;
++		}
++		const uint8_t *data = NULL;
++		uint64_t size = 0;
++		int oi = -1;
++		if (apps_std_resolve_read(theirs, "", ours, sizeof(ours), &data, &size, &oi)) {
++			if (data != NULL && oi < 0) {
++				hakios_adsp_fw_free(data, size);
++			}
++			return ENOSYS;
++		}
++		return ENOENT;
++	}
+ 	default:
+ 		if (refusals++ < 16) {
+ 			tell("fastrpc: the DSP asks apps_std for method %u: not served\n", method);
+@@ -905,14 +1330,17 @@ apps_mem(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
+ 	return 0;
+ }
+ 
+-/* The DSP's call: its input buffers as next2 packed them {length, to 8, the bytes} each. */
++/* The DSP's call: its input buffers as next2 packed them {length, to 8, the bytes} each,
++ * optionally followed by count_out 4-byte output buffer lengths (SM8750 adsp_listener_next2). */
+ static bool
+-unpack(const uint8_t *data, uint32_t length, uint32_t count, struct buffers *in)
++unpack(const uint8_t *data, uint32_t length, uint32_t count_in, uint32_t count_out,
++    struct buffers *in, uint32_t *out_lens, bool *have_out_lens)
+ {
+ 	uint32_t at = 0;
+ 
+ 	in->n = 0;
+-	for (uint32_t i = 0; i < count; i++) {
++	*have_out_lens = false;
++	for (uint32_t i = 0; i < count_in; i++) {
+ 		uint32_t n;
+ 
+ 		if (i >= MAX_ARGS || at + 4 > length) {
+@@ -931,6 +1359,21 @@ unpack(const uint8_t *data, uint32_t length, uint32_t count, struct buffers *in)
+ 		at += n;
+ 		in->n++;
+ 	}
++	if (count_out <= MAX_ARGS && at + 4u * count_out <= length) {
++		bool ok = true;
++		for (uint32_t i = 0; i < count_out; i++) {
++			uint32_t ol = 0;
++			memcpy(&ol, data + at + 4u * i, 4);
++			if (ol > 64u * 1024u) {
++				ok = false;
++				break;
++			}
++			out_lens[i] = ol;
++		}
++		if (ok) {
++			*have_out_lens = true;
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -1039,44 +1482,67 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
+ 		goto out;
+ 	}
+ 
++	bool sm8750 = frpc_is_sm8750();
++	if (sm8750 && hakios_adsp_sm8750_sns_online != NULL) {
++		/* SM8750 sensors PD (qsh_process) only accepts INIT_ATTACH once SNS_CLIENT (400) is online. */
++		for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_sm8750_sns_online(); waited += 50) {
++			sleep_ms(50);
++		}
++		tell("fastrpc: sensors PD SNS_CLIENT %s after %u ms\n",
++		    hakios_adsp_sm8750_sns_online() ? "online" : "not seen yet (trying attach anyway)", waited);
++	}
++
+ 	/* attach to the sensors' domain: {our process} */
+ 	{
+ 		int32_t process = OUR_PROCESS;
+-
+-		args[0] = (struct frpc_arg){ &process, sizeof(process) };
+-		error = frpc_call(HANDLE_PROCESS, SCALARS(0, 1, 0), args, true, &value);
+-		tell("fastrpc: attach to the sensors' domain: %s (the DSP says %d)\n", error ? "NOT ANSWERED" : value ? "REFUSED" : "done",
+-		    value);
+-		space_faults("after the attach");
++		unsigned tries = sm8750 ? 8u : 1u;
++
++		for (unsigned t = 1; t <= tries && frpc.wanted; t++) {
++			args[0] = (struct frpc_arg){ &process, sizeof(process) };
++			error = frpc_call_timeout(HANDLE_PROCESS, SCALARS(0, 1, 0), args, true, &value, sm8750 ? 3000u : 0u);
++			tell("fastrpc: attach to the sensors' domain (try %u/%u): %s (err=%d, DSP=%d)\n", t, tries,
++			    error ? "NOT ANSWERED" : value ? "REFUSED" : "done", error, value);
++			space_faults("after the attach");
++			if (error == 0 && value == 0) {
++				break;
++			}
++			if (t < tries) {
++				sleep_ms(1500);
++			}
++		}
+ 		if (error != 0 || value != 0) {
+ 			goto out;
+ 		}
+ 	}
+-	/* remotectl open "adsp_default_listener": {name's length, error's room}, the name -> {handle, dl error}, the error */
++	/* remotectl open listener: SM8750 requires full file:// URI and method 2 for register */
+ 	{
+-		static const char name[] = "adsp_default_listener";
+-		uint32_t prim_in[2] = { sizeof(name), sizeof(error_text) }, prim_out[2] = { 0, 0 };
++		static const char name_def[] = "adsp_default_listener";
++		static const char name_sm8750[] =
++		    "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0";
++		const char *name = sm8750 ? name_sm8750 : name_def;
++		uint32_t nlen = (uint32_t)(strlen(name) + 1u);
++		uint32_t prim_in[2] = { nlen, sizeof(error_text) }, prim_out[2] = { 0, 0 };
+ 
+ 		bzero(error_text, sizeof(error_text));
+ 		args[0] = (struct frpc_arg){ prim_in, sizeof(prim_in) };
+-		args[1] = (struct frpc_arg){ (void *)(uintptr_t)name, sizeof(name) };
++		args[1] = (struct frpc_arg){ (void *)(uintptr_t)name, nlen };
+ 		args[2] = (struct frpc_arg){ prim_out, sizeof(prim_out) };
+ 		args[3] = (struct frpc_arg){ error_text, sizeof(error_text) };
+-		error = frpc_call(HANDLE_REMOTECTL, SCALARS(0, 2, 2), args, false, &value);
++		error = frpc_call_timeout(HANDLE_REMOTECTL, SCALARS(0, 2, 2), args, false, &value, sm8750 ? 3000u : 0u);
+ 		error_text[sizeof(error_text) - 1] = 0;
+ 		tell("fastrpc: open \"%s\": %s (the DSP says %d, handle %u, error %u \"%s\")\n", name, error ? "NOT ANSWERED" : "answered",
+ 		    value, prim_out[0], prim_out[1], error_text);
+-		if (error != 0 || value != 0 || prim_out[1] != 0) {
++		if (error != 0 || value != 0 || prim_out[1] != 0 || prim_out[0] == 0) {
+ 			goto out;
+ 		}
+ 		listener = prim_out[0];
+ 	}
+-	error = frpc_call(listener, SCALARS(0, 0, 0), args, false, &value);
++	error = frpc_call_timeout(listener, SCALARS(sm8750 ? 2 : 0, 0, 0), args, false, &value, sm8750 ? 3000u : 0u);
+ 	tell("fastrpc: our listener registered: %s (the DSP says %d)\n", error ? "NOT ANSWERED" : "answered", value);
+ 	if (error != 0 || value != 0) {
+ 		goto out;
+ 	}
+-	error = frpc_call(HANDLE_LISTENER, SCALARS(3, 0, 0), args, false, &value);
++	error = frpc_call_timeout(HANDLE_LISTENER, SCALARS(3, 0, 0), args, false, &value, sm8750 ? 3000u : 0u);
+ 	tell("fastrpc: the listener's init2: %s (the DSP says %d); now serving the sensors' domain\n", error ? "NOT ANSWERED" : "answered",
+ 	    value);
+ 	if (error != 0 || value != 0) {
+@@ -1086,6 +1552,7 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
+ 	while (frpc.wanted) {
+ 		uint32_t prim_in[4] = { prev_context, prev_result, packed_length, NEXT_IN }, prim_out[4] = { 0, 0, 0, 0 };
+ 		uint32_t sc, method, count_out, sizes[MAX_ARGS];
++		bool have_out_lens = false;
+ 		struct buffers in;
+ 
+ 		args[0] = (struct frpc_arg){ prim_in, sizeof(prim_in) };
+@@ -1105,7 +1572,9 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
+ 		count_out = SCALARS_OUT(sc);
+ 		packed_length = 0;
+ 		calls++;
+-		if (!unpack(in_packed, MIN(prim_out[3], NEXT_IN), SCALARS_IN(sc), &in) || SCALARS_HANDLES(sc) != 0) {
++		bzero(sizes, sizeof(sizes));
++		if (!unpack(in_packed, MIN(prim_out[3], NEXT_IN), SCALARS_IN(sc), count_out, &in, sizes, &have_out_lens) ||
++		    SCALARS_HANDLES(sc) != 0) {
+ 			prev_result = AEE_EBADPARM;
+ 			continue;
+ 		}
+@@ -1114,7 +1583,7 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			in.b[0].data += 4;              /* (the method's own words after its number) */
+ 			in.b[0].length -= 4;
+ 		}
+-		if (!out_sizes(handle_out, method, &in, count_out, sizes)) {
++		if (!have_out_lens && !out_sizes(handle_out, method, &in, count_out, sizes)) {
+ 			if (refusals++ < 16) {
+ 				tell("fastrpc: the DSP calls our handle %u method %u (scalars %#x): not served\n", handle_out, method, sc);
+ 			}
+@@ -1127,7 +1596,8 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
+ 		}
+ 		prev_result = handle_out == 0 ? remotectl(method, &in, out, out_length) :
+ 		    handle_out == 1 ? apps_std(method, &in, out, out_length) :
+-		    handle_out == 2 ? apps_mem(method, &in, out, out_length) : AEE_EUNSUPPORTED;
++		    handle_out == 2 ? apps_mem(method, &in, out, out_length) :
++		    handle_out == 3 ? 0u : AEE_EUNSUPPORTED;
+ 		packed_length = pack(out_packed, NEXT_OUT, out, out_length, count_out);
+ 		if (calls == 1 || calls % 200 == 0) {
+ 			tell("fastrpc: %u calls of the DSP's served: %u files opened, %u reads, %u not here, %u refused\n", calls, opens, reads,
+@@ -1140,6 +1610,7 @@ out:
+ 	for (unsigned i = 0; i < FILES; i++) {
+ 		file_close(i);
+ 	}
++	ovl_clear_all();
+ 	for (unsigned i = 0; i < MAX_ARGS; i++) {
+ 		if (out[i] != NULL) {
+ 			kfree_data(out[i], 64 * 1024 + 264);
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index e26a423..195df77 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -6507,9 +6507,21 @@ summary:
+ 		goto out;
+ 	}
+ 	/* Keep the link alive: answer RMTFS, the QMI clients' questions, and the modem's QRTR traffic. */
+-	while (!modem_leaving) {
+-		qrtr_service();
+-		sleep_ms(4);
++	{
++		unsigned quiet = 0;
++		uint32_t last_rx = qrtr_in, last_tx = qrtr_out;
++
++		while (!modem_leaving) {
++			qrtr_service();
++			if (qrtr_in != last_rx || qrtr_out != last_tx) {
++				last_rx = qrtr_in;
++				last_tx = qrtr_out;
++				quiet = 0;
++			} else {
++				quiet++;
++			}
++			sleep_ms(quiet < 50u ? 4u : 16u);
++		}
+ 	}
+ out:
+ 	if (!modem_leaving) {
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index e454b52..34fa93f 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -528,6 +528,7 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	while (!__atomic_load_n(&scmi_gov_leaving, __ATOMIC_ACQUIRE)) {
+ 		uint32_t busy_max[SCMI_DOMAINS_MAX] = { 0 };
++		uint32_t cpu_busy[SCMI_GOV_MAX_CPUS] = { 0 };
+ 		uint64_t now, span;
+ 
+ 		assert_wait_timeout((event_t)&scmi_gov_poke, THREAD_UNINT, SCMI_GOV_TICK_MS, NSEC_PER_MSEC);
+@@ -553,6 +554,7 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			idle_prev[c] = idle_now;
+ 			dbusy = (didle < span) ? (span - didle) : 0ULL;
+ 			permille = (uint32_t)((dbusy * 1000ULL) / span);
++			cpu_busy[c] = permille;
+ 			if (permille > busy_max[dom]) {
+ 				busy_max[dom] = permille;
+ 			}
+@@ -625,13 +627,20 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 		absolutetime_to_nanoseconds(now - report_at, &report_ns);
+ 		if (report_ns >= 30ULL * NSEC_PER_SEC) {
+ 			report_at = now;
++			char cpus_s[128];
++			size_t cp = 0;
++			cpus_s[0] = '\0';
++			for (unsigned c = 0; c < ncpus && cp + 12 < sizeof(cpus_s); c++) {
++				cp += (size_t)snprintf(cpus_s + cp, sizeof(cpus_s) - cp, "%s%u:%u%%",
++				    c == 0 ? "" : " ", c, cpu_busy[c] / 10u);
++			}
+ 			if (scmi_handed >= 2) {
+-				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) dom1=%u/%u(cap=%u busy=%u%%) changes=%u\n",
++				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) dom1=%u/%u(cap=%u busy=%u%%) changes=%u cpus=[%s]\n",
+ 				    scmi_now[0], scmi_top[0], scmi_cap[0], busy_max[0] / 10u,
+-				    scmi_now[1], scmi_top[1], scmi_cap[1], busy_max[1] / 10u, changes);
++				    scmi_now[1], scmi_top[1], scmi_cap[1], busy_max[1] / 10u, changes, cpus_s);
+ 			} else {
+-				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) changes=%u\n",
+-				    scmi_now[0], scmi_top[0], scmi_cap[0], busy_max[0] / 10u, changes);
++				hakios_say("scmi-gov: dom0=%u/%u(cap=%u busy=%u%%) changes=%u cpus=[%s]\n",
++				    scmi_now[0], scmi_top[0], scmi_cap[0], busy_max[0] / 10u, changes, cpus_s);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 455cb31..3dfaacd 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -82,9 +82,9 @@ static const struct {
+ 	[HAKIOS_MOTION_PICKUP] = { "pickup", "pick-up gesture", true },
+ };
+ 
+-/* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
+-static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_STEPS |
+-    1u << HAKIOS_MOTION_PICKUP;
++/* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation, brightness and proximity at the start */
++static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT |
++    1u << HAKIOS_MOTION_PROXIMITY | 1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP;
+ static uint32_t active;                 /* what streams now (follow_wanted()); a single-shot sensor's bit is cleared when it fires */
+ static uint32_t single_shot;            /* the sensors whose stream type (attribute 16) is 2: one event, then off */
+ 
+@@ -668,11 +668,14 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
+ 	lck_mtx_unlock(&ssc_lock);
+ 	if (s == HAKIOS_MOTION_LIGHT) {
+ 		long long millilux = milli(v[0]);
++		const char *als_src = ssc.sensor[HAKIOS_MOTION_LIGHT].name[0] ? ssc.sensor[HAKIOS_MOTION_LIGHT].name : "ssc-als";
+ 
+-		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, "stk3a5x");
++		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, als_src);
+ 	}
+ 	if (count <= 2 && s == HAKIOS_MOTION_PROXIMITY) {
+ 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
++	} else if (count <= 5 && s == HAKIOS_MOTION_LIGHT) {
++		tell("ssc: ambient_light sample %u: %s%lld.%03d lux (accuracy %d)\n", count, MILLI(v[0]), accuracy);
+ 	} else if (count <= 2) {
+ 		tell("ssc: %s sample %u: %s%lld.%03d %s%lld.%03d %s%lld.%03d, accuracy %d (hub time %llu, ours %llu)\n", kinds[s].name, count,
+ 		    MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), accuracy, hub_time, mach_absolute_time());
+diff --git a/drivers/board/thermal.c b/drivers/board/thermal.c
+index 95e70f0..2f5af94 100644
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -73,6 +73,7 @@ extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *t
+ extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+ extern unsigned hakios_scmi_perf_status(unsigned domain, uint32_t *cur, uint32_t *top, uint32_t *cap, uint32_t *busy);
+ extern uint32_t hakios_fb_swaps_shown(void);
++extern void psci_smp_idle_stats(uint64_t *c4_out, uint64_t *cl5_out, uint64_t *cl5_den_out) __attribute__((weak));
+ 
+ #define say hakios_say
+ 
+@@ -437,6 +438,13 @@ diag_thread(__unused void *arg, __unused wait_result_t wr)
+ 			at += (size_t)snprintf(line + at, sizeof(line) - at, " scmi%u=%u/%u(cap=%u,busy=%u%%)", dom, c, t, cap,
+ 			    busy / 10u);
+ 		}
++		if (psci_smp_idle_stats != NULL && at < sizeof(line) - 40) {
++			uint64_t c4 = 0, cl5 = 0, den = 0;
++
++			psci_smp_idle_stats(&c4, &cl5, &den);
++			at += (size_t)snprintf(line + at, sizeof(line) - at, " c4=%llu cl5=%llu",
++			    (unsigned long long)c4, (unsigned long long)cl5);
++		}
+ 		say("%s\n", line);
+ 		if (elapsed_ns >= (uint64_t)secs * NSEC_PER_SEC) {
+ 			break;
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index 738ca1b..f2b0ec5 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -1386,7 +1386,8 @@ w_run_driver(void)
+ 			w_rddm_scan();
+ 		}
+ 		if (!moved) {
+-			sleep_ms(2);
++			/* Back off polling when idle so Prime cores can drop frequency and enter PSCI CL5 (>= 9.14 ms). */
++			sleep_ms(quiet < 20u ? 2u : quiet < 100u ? 6u : 15u);
+ 			quiet++;
+ 		} else {
+ 			quiet = 0;

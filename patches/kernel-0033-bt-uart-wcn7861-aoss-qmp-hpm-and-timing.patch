@@ -1,19 +1,8 @@
-From a6d0ee8d7a57031c5cdf7d74bbfc5d6b5ec185a0 Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 01:33:41 +0000
-Subject: [PATCH] bt-uart: add SM8750 AOSS QMP wlan_pdc (s5f), SMPS HPM mode=7,
- 150ms BT_EN discharge/settle, RCG ROOT_EN & UART pulls (kernel-0033)
-
----
- drivers/board/bt_uart.c | 164 ++++++++++++++++++++++++++++++++++++----
- 1 file changed, 148 insertions(+), 16 deletions(-)
-
 diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
-index dc2e1ef..774c5d9 100644
+index ffe1f069..abb6c2b8 100644
 --- a/drivers/board/bt_uart.c
 +++ b/drivers/board/bt_uart.c
-@@ -218,17 +218,137 @@ inspect(void)
+@@ -221,17 +221,137 @@ inspect(void)
  	return resources();
  }
  
@@ -153,7 +142,7 @@ index dc2e1ef..774c5d9 100644
  			return false;
  		}
  	}
-@@ -249,11 +369,18 @@ power_on(bool peri)
+@@ -252,11 +372,18 @@ power_on(bool peri)
  		}
  		vin_changed = true;
  	}
@@ -174,7 +163,7 @@ index dc2e1ef..774c5d9 100644
  	if (!pmic_write(0x44, 0x80)) {
  		return false;
  	}
-@@ -264,7 +391,7 @@ power_on(bool peri)
+@@ -267,7 +394,7 @@ power_on(bool peri)
  		sleep_ms(1);
  	}
  	hakios_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
@@ -183,7 +172,7 @@ index dc2e1ef..774c5d9 100644
  	return true;
  }
  
-@@ -281,7 +408,7 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
+@@ -284,7 +411,7 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
  }
  
  static bool
@@ -192,7 +181,7 @@ index dc2e1ef..774c5d9 100644
  {
  	uint32_t mask = 0;
  
-@@ -304,6 +431,9 @@ clocks_on(void)
+@@ -307,6 +434,9 @@ clocks_on(void)
  		saved_rcg[i] = rd(RCG(4 * i));
  	}
  	rcg_changed = true;
@@ -202,7 +191,7 @@ index dc2e1ef..774c5d9 100644
  	/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
  	wr(RCG(8), 384);
  	wr(RCG(12), (~(15625u - 384)) & 0xffff);
-@@ -314,12 +444,13 @@ clocks_on(void)
+@@ -317,12 +447,13 @@ clocks_on(void)
  		hakios_say("bt-uart: RCG update timed out\n");
  		return false;
  	}
@@ -218,7 +207,7 @@ index dc2e1ef..774c5d9 100644
  {
  	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;
  	unsigned div = 7372800 / (115200 * sampling);
-@@ -335,7 +466,8 @@ uart_init(unsigned sampling, bool flow)
+@@ -338,7 +469,8 @@ uart_init(unsigned sampling, bool flow)
  		return false;
  	}
  	for (unsigned i = 0; i < 4; i++) {
@@ -228,7 +217,7 @@ index dc2e1ef..774c5d9 100644
  	}
  	uart_changed = true;
  	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
-@@ -511,9 +643,9 @@ receive_byte(uint8_t *byte, uint64_t deadline)
+@@ -514,9 +646,9 @@ receive_byte(uint8_t *byte, uint64_t deadline)
  static void
  uart_state(const char *when)
  {
@@ -240,7 +229,7 @@ index dc2e1ef..774c5d9 100644
  	    gpio_get(W->uart_pins[1]), gpio_get(W->uart_pins[2]), gpio_get(W->uart_pins[3]));
  }
  
-@@ -889,11 +1021,11 @@ peri_wake(void)
+@@ -891,11 +1023,11 @@ peri_wake(void)
  	static const uint8_t wake[] = { 0xfd };
  	uint8_t byte = 0;
  
@@ -254,7 +243,7 @@ index dc2e1ef..774c5d9 100644
  		while (receive_byte(&byte, deadline)) {
  			hakios_say("bt-uart: PERI wake rx byte %#x (attempt %u)\n", byte, attempt + 1);
  			if (byte == 0xfc) {
-@@ -972,7 +1104,7 @@ peri_probe(void)
+@@ -974,7 +1106,7 @@ peri_probe(void)
  		if (w > 0) {
  			uart_stop_rx();
  		}
@@ -263,7 +252,7 @@ index dc2e1ef..774c5d9 100644
  			return false;
  		}
  		uart_state("after setup");
-@@ -1025,7 +1157,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+@@ -1027,7 +1159,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
  	if (!inspect() || mode == -1) {
  		goto done;
  	}
@@ -272,7 +261,7 @@ index dc2e1ef..774c5d9 100644
  		goto failed;
  	}
  	if (peri != 0) {
-@@ -1046,7 +1178,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+@@ -1048,7 +1180,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
  			if (w > 0) {
  				uart_stop_rx();
  			}
@@ -281,6 +270,3 @@ index dc2e1ef..774c5d9 100644
  				goto failed;
  			}
  			uart_state("after setup");
--- 
-2.56.1
-

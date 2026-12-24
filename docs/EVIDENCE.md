@@ -1742,7 +1742,7 @@ buttons: stopping here (buttons_steps=2)
 
 判读：
 
-- v7 的 `ARB_V7_CHANNEL(n)`（core + 0x2000 + 4n）表在真机读对了：**501 = PON（`0x013`）、502 = PM8550 GPIO6（`0x18d`）**，
+- v7 的 `ARB_V7_CHANNEL(n)`（core + 0x2000 + 4n）表在真机读对了：**501 = PON（`0x013`）、618 = PM8550 GPIO6（`0x18d`）**，
   与 `board.dts` 的 `buttons { pon = <0x013>; volume-up = <0x18d>; }` 完全对上。
 - 两个通道的 owner 都是 **system 0**（本系统），中断也归我们——这就是「只读」能成立的前提。
 - 同一份 dmesg 还给出两条 Phase 2 的线索：`MiniIOMobileFramebuffer: display 1125x2436 on a panel of 1440x3200`
@@ -2805,3 +2805,265 @@ dmesg 逐字：
     - **`RB A2D + GMU DCVS + KSHOW OK`**
 
 
+## H-146 真机验收 Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 硬件抢占（2026-12-07）
+
+- **补丁、排障与 CI 构建**：
+  1. `patches/kernel-0041-adreno-gen8-hwsched-preempt.patch`（commit `1f39e93`，`check` Run `47826734159` GREEN，macOS 15 ARM64e `kernel` Run `47826734200` GREEN）：
+     - 受控于 `adreno8=14 adreno8_preempt=1`（`adreno8=13` 保持零回归）：在释放 GMU CM3 复位前配置 HWSCHED 17-header HFI 表、VRB（`0x60100000`, `4 KiB`）与 Trace（`0x60101000`, `16 KiB`）、`GMU_GENERAL_11` 与 `GMU_AHB_FENCE_RANGE_0=0x8a0`。
+     - 实现 `HFI MEM_ALLOC (msg 20)` 回调与 `SCM_MP_ASSIGN` 安全内存移交至 `CB3 / SID 2`、HWCG + `powerup_list`、`RAW131` CP 初始化 + `PAS 13 ZAP`、双硬件上下文注册（`RB0 id=1 prio=0` 高优 + `RB1 id=2 prio=1` 普通）及 `BoardGPU.cpp` 多优先级 submitqueue / 跨环栅栏编码路由（`RB0` 跳过 `gGPUFairMs` 排队等待）。
+     - **实机排障修复**：初版 `3ae21ef` 跑通前 10 次 `MEM_ALLOC` 后在第 11 次 `kind=5`（`flags=0x1007`, `sz=0x20e0000` = `32.875 MiB` 安全 CB3 抢占上下文）报 `HFI START request 20 failed (11 words)`；定位为 `SEC_MAX_PT_PAGES=16u` 不足以映射需要 **23 页** CB3 页表的 `0x20e0000` 空间，提升 `SEC_MAX_PT_PAGES` 与 `GMU_MAX_PT_PAGES` 至 `128u` 并补齐诊断打印后一次全通。
+  2. 升级 `tools/gpu_render.c`（`/sbin/gpu_render`）：在原生 `1440×3200` OLED 硬件渲染 + 活体 GMU 动态 DCVS 之外，新增双连接重负载 `RB1`（普通优先级）vs 高优先级 `RB0` 硬件抢占实测，严格核验 `RB0` 在 `RB1` 仍在途时率先完成且双环 DRAM 像素与 marker 写入均 100% 命中。
+- **小米 15 Pro 真机验收镜像**：
+  - 内核 Step 14 日志实拍镜像：`boot-p7c-hwsched-cb3fix.img`（`sha256: 0566b323d93b098d...`）
+  - ARM64e 全栈 OLED 实拍验收镜像：`haotian-phase7c-hwsched-v2.img`（`8,155,136 B` = `7.78 MiB`，`sha256: 63fd4383c09088e34bcdb353408732990c8bda917e8d9a280447aab1afadf6fd`，基于 CI `47826734200` ARM64e 产物打包，`Platform.OpenCore info` 校验通过）
+- **真机实拍内核 Step 14 逐行实证**：
+  - `adreno8: step 14: SCM_MP_ASSIGN + CB3 READY! iova=0xf0000000 size=0x20e0000 (23 pt, 163 data regs, s2cr2=0x303 fsr=0)`
+  - `adreno8: step 14: MEM_ALLOC kind=5 h=0x5 flags=0x1007 sz=0x20e0000 -> gpu=0xf0000000 gmu=0 [SECURE CB3]`
+  - `adreno8: step 14: HWSCHED START ACKed! (13 MEM_ALLOCs, cb3_on=1, pwr_clk=0x3)`
+  - `adreno8: step 14: powerup list iova=0x10030000 (1592 B, ifpc=81 pre=26 dyn=60)`
+  - `adreno8: step 14: RAW131 CP_INIT ACKed & IDLE! cb0_fsr=0x400 cb3_fsr=0x400`
+  - `step 12: PAS 13 gen80000_zap.mbn AUTHENTICATED at 0x9b09a000 (+0x1000, meta=0xfcc) in 16978 us!`
+  - `adreno8: step 14: RAW131 post-ZAP scratch=0x600dc0de (want 0x600dc0de) -> PASSED!`
+  - `adreno8: step 14: hwctx slot0 (RB0, id=1, flags=0x101072) REGISTERED! q=0x62a1d000 ts=0x12a09000 urec=0`
+  - `adreno8: step 14: hwctx slot1 (RB1, id=2, flags=0x104072) REGISTERED! q=0x62a1e000 ts=0x12a0a000 urec=0x12a0b000`
+  - `adreno8: step 14: RB0 smoke test fence=0x1 done=1 val=0x11110001 (want 0x11110001) -> PASSED!`
+  - `adreno8: step 14: RB1 smoke test fence=0x8000001 done=1 val=0x22220002 (want 0x22220002) -> PASSED!`
+  - `adreno8: step 14: starting HakiosGPU (BoardGPU) HWSCHED service (Adreno 830 rings=2 preempt=1 cb3=1 va=0x20000000+0xc0000000 dcvs=160..832MHz)`
+- **真机实拍 ARM64e 用户态 + OLED 硬件渲染 & 抢占遥测验收结果**：
+  - `sysctl` 实证 `hw.board.name: haotian`、`hw.ncpu: 8`、`hw.optional.arm.FEAT_PAuth: 1`、`hw.optional.arm.FEAT_PAuth2: 1`、`hw.optional.arm.FEAT_FPAC: 1`；`/sbin/pac_check` 全部 4 项 ARM64e 硬件 PAC 测试通过。
+  - `/sbin/gpu_render` 运行态实拍：`XIAOMI 15 PRO / ADRENO 830 RENDER / HAKIOS XNU ARM64E 1440X3200`、`RENDERING LIVE...`、`CHIP: 0X44050001  12MB GMEM`、`VERIFYING 1440X3200 DRAM...`、`TESTING HWSCHED + GMU DCVS`、`HWSCHED RB0+RB1 + CB3 + DCVS OK`。
+  - `/sbin/gpu_render` 最终定格 OLED 遥测实拍：
+    - **`HWSCHED PREEMPT: PASS`**（绿色验收横幅）
+    - **`RB0 6645US < RB1 34915US OK`**（高优先级 `RB0` 仅用 **`6,645 µs`** 硬件抢占重负载在途 `RB1`（`34,915 µs`），延时低 **`5.25×`**，证明 GMU HWSCHED + `SCM_MP_ASSIGN` CB3 上下文保存/恢复与双环硬件抢占在小米 15 Pro 真机全链路工作！）
+    - **`DCVS: 160->342 MHZ (1 VOTES)`**（HWSCHED 模式下 GMU 动态 DCVS 调频同样工作）
+    - **`GPU: 4080->1912 US (2.1X)`**（原生 `1440×3200` `18 MiB` 帧缓冲实测 `2.134×` 加速，达 **`523.0 FPS`** 硬件渲染速率）
+    - **`HWSCHED RB0+RB1 + CB3 + DCVS OK`**
+
+
+
+
+---
+
+## 附录 · 2026-12-16 审计 / 视频取证（A-00..A-09）
+
+本轮未做真机实测；以下为审计与视频取证的入口，原始细节见对应文档：
+
+- **A-00** 全仓基线、补丁栈（72 kernel + 7 opencore，`kernel-0071` 重号改 `0072`）、CI 溯源（最新 kernel 成功 run `49694649749`=`6ee9ace`；HEAD `2990efb` 未触发 kernel）→ `docs/HAOTIAN_FULL_PORT_AUDIT.md`
+- **A-01** 视频 `IMG_3299.MOV`（`sha256: 4376fd59…`，199.8 s，完整下载抽帧+音轨频谱）：`metal=1 cs35l43=5 fb_console_keep=1`；`cs40l26: LIVE Darwin haptics active` + `AHSFirmwareReadyNotifier registered` 已出现；**无**用户态 `/dev/hakios-haptic` 打开/写入日志；gpu2-metal 122×122 纹理 69,632 B 在 131,072 B 堆 OOM；SpringBoard 线程采样；mobileactivationd `signal 5`；无 panic → `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` + `docs/assets/video-2026-12-16/`
+- **A-02** 触觉链路 10 层审计 + `patches/kernel-0073-haptics-audio-plugin-actuator-open-log.patch`（只加日志）→ `docs/HAPTICS_BRINGUP.md`
+- **A-03** 构建完整性：`scripts/build_manifest.py`、`scripts/verify-build-gates.sh --static/--built`、workflow 更新 → `docs/BUILD_INTEGRITY.md`
+- **A-04..A-08** 音频 / ALS / 电池充电 / Wi-Fi / 基带审计 → `docs/{AUDIO,ALS,BATTERY_CHARGING,WIFI,MODEM}_BRINGUP.md`
+- **A-09** 回归矩阵 → `docs/REGRESSION_MATRIX.md`
+- 下一条真机实测证据编号从 **H-147** 开始。
+
+---
+
+## H-153 真机首次：提供 OpenDuet.fd + 统一载荷经 `fastboot boot` 启动到 Darwin `#` Shell（2026-12-19，A-22）
+
+> 仅 RAM 引导，未 flash/erase/改分区。设备 `c6968f99`（haotian/2410DPN6CC，slot a，已解锁，4271 mV）。
+> 详细分项见 `EVIDENCE_LEDGER.md` H-153.1–H-153.4；照片 `docs/assets/ram-boot-2026-12-19/00_opendu-fd-unified-shell.jpg`
+> （2,422,791 B，sha256 `8a4dd322a5dd203647d9c3663669018a06076fc33c0ff1c429b179ff637258eb`，用户 21:14 提供）。
+
+发送镜像 `work/realdevice/boot-xnuuefi-unified.img`（100,663,296 B，sha256
+`b72a56b8873a50b8568b5046b5945ff9c9026ed67a289009dd5a84de8cfa7772`）= 提供 UEFI `OpenDuet.fd 856f10dd…`
++ `haotian-unified.xnup 8007e204…`（`loader.efi fa280676…`、`kernel fedc1444…`、`ramdisk a77c94d6…`），
+`header v4` / `payload_base=0xB9000000` / fb `0xFC800000×1440×3200` / 原厂 AVB footer。命令输出：
+
+```
+Sending 'boot.img' (98304 KB)                      OKAY [  2.068s]
+Booting                                            OKAY [  0.157s]
+Finished. Total time: 2.274s
+```
+
+屏幕实拍转写（节选）：
+
+```
+OC: OpenCore HakiOS 0.7.5
+OC: Booting HakiOS (RAM disk)
+Board: Xiaomi 15 Pro
+OC: Date 2026-12-19 13:12:52
+Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026; runner:XNU-12377
+/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+release 12377.121.6
+board haotian (Xiaomi 15 Pro)
+processors 8
+memory 7935 MB
+machine arm64
+OC: Running OC/Tools/startup.sh
+--- opencore: begin ---
+hw.board.name: haotian
+hw.board.soc: sm8750
+hw.board.description: Xiaomi 15 Pro
+hw.board.features: buttons-pmic cpufreq-scal bluetooth-wcn-uart touch-synaptics
+hw.ncpu: 8
+up 0 min 5 s
+...
+PID PPID UID NAME
+1   0    0   launchd
+0   0    0   kernel_task
+--- opencore: end ---
+OC: Handing over to the shell
+a shell on the console; help lists what it can do
+thermal: hottest sensor 33.0 C
+buttons: so far 0 presses of power, 0 of volume up, 0 of volume down: now none held: 1256 reads of the bus, 10 us each (the longest 18), 0 failed
+thermal: hottest sensor 33.0 C
+scmi-gov: dom0=0/15(cap=15 busy=0%) dom1=0/13(cap=13 busy=0%) changes=23
+thermal: hottest sensor 32.6 C
+#
+```
+
+结论：提供 UEFI → 主仓 XNULoader → XNU 12377 arm64e → OpenLaunchd 在真机首次端到端成立（RAM 启动）；
+边界：未验证 USB3/Type-C、GPU/Metal 用户态、触觉/音频/蓝牙，未刷写/未改分区，重启回 Android。
+
+---
+
+## H-154 / A-23：补回 `usb-driver` 配方，恢复提供 UEFI 的 USB 枚举与 ADB（2026-12-19，真机 RAM）
+
+> 仅 `fastboot boot`，未 flash/erase/写分区；设备 `c6968f99`。详细见 `EVIDENCE_LEDGER.md` H-154、A-23。
+
+- **现象**：21:24 引导首版 `boot-xnuuefi-adb.img`（统一载荷缺 `usb-driver` 条目）屏幕显示 `no USB driver for this phone`、`adb devices` 空。
+- **根因**：提供 OpenDuet 的 SM8750 USB 驱动代码在 `OpenDuet.fd` 内，但 232 B 机型配方必须作为载荷条目 `usb-driver` 传入
+  （`OpenDuet.c payload_entry(payload,"usb-driver")` → `usb_find`；`OcUsbLib.ENTRY='usb-driver'`）。A-21 统一载荷打包遗漏该条目。
+- **修复**：`scripts/pack_boot_payload.py` 新增由 `OcUsbLib.entry(config.plist UEFI>Usb)` 生成的 232 B 配方
+  （sha256 `667461ae4396191c71f54bfb1860497e1cdc5af5de883d04981fdb9dd39f5fd5`，与 `uefi/logs/real_dtb_recipe.txt` 一致）写入
+  `haotian-unified.xnup` 的 `usb-driver` 条目；`test-boot-interface.py` 断言其存在/哈希。
+- **真机验证（21:29）**：`work/realdevice/boot-xnuuefi-adb.img`（100,663,296 B，sha256
+  `7b676005945912a72c617e49ded9c22ddc4bb6464ff47ea68791aa177e4c4c61`；提供 `OpenDuet.fd 856f10dd…` + 提供 loader
+  `cccfe6fa…` 257,536 B + `usb-driver 667461ae…`）`fastboot boot` →
+
+```
+Sending 'boot.img' (98304 KB)                      OKAY [  2.069s]
+Booting                                            OKAY [  0.157s]
+```
+
+  `adb devices -l`：`UEFI000001             device product:UEFI model:UEFI device:UEFI transport_id:5`
+
+  `adb -s UEFI000001 shell info`：`OpenDuet (Darwin OpenCore), a UEFI with no kernel in its image` / `processor  MIDR 514f0014, EL1` /
+  `screen     1440 x 3200 at fc800000, 5760 bytes a line`。
+
+  `adb -s UEFI000001 shell log`（60 行，节选）：`USB: an SM8750 DWC3 controller at 0x000000000a600000` →
+  `SM8750 USB: GCC 0x0000000000100000` / `TCSRCC 0x000000000f204008` / `M31 eUSB2 PHY 0x00000000088e3000` / `DWC3 0x000000000a600000` →
+  `powering the USB LDOs over RPMh, drv 0x0000000016520000` + 5×`RPMh LDO on` → `SPMI repeater PPID, APID 0x000007fd0000028b` →
+  `eUSB2 repeater already enabled and OK … EN_CTL1|STATUS 0x0000000000008080` → `DWC3 wrapper on UTMI PIPE clock, session forced valid 0xa6f8800` →
+  `USB: on the bus. DSTS 0x0000000000820001` → `USB: a computer has chosen it, bytes a packet 0x0000000000000200` →
+  `adb: a computer, version 1000001`。
+
+- **附加（未作为验收）**：`adb push haotian-unified.xnup /ram/` 成功（Windows 需 `MSYS_NO_PATHCONV=1`）；`adb shell start`
+  默认 `bootcpu=7` 在 haotian Aff2 大核（MPIDR 0x10100）上报 `PSCI error 6`（提供 loader v0.8.0 无 Aff2 探测）；`start bootcpu=0`
+  内核运行但出现 `Panicked thread … Nested panic detected`，未继续。自动启动 Darwin 仍用 `boot-xnuuefi-unified.img`（H-153）。
+  随后 `adb -s UEFI000001 shell reboot` 正常回 Android（`c6968f99`）。
+
+---
+
+## H-155 / A-24：提供 loader 的 haotian Aff2/PAC 兼容修复，`adb shell start` 打通（2026-12-20，真机 RAM）
+
+> 仅 `fastboot boot`，未 flash/erase/写分区；设备 `c6968f99`。原始终端日志在 `work/realdevice/adb/`（含随机 identity/ECID，不入库）。
+
+- 复现（旧 loader）：`bootcpu=0` → `hakios: psci_smp_init: secondary-entry not found, size 0, 0x0` → `panic(cpu 1 …): PAC failure from kernel with IB key while returning at pc 0xfffffff007546a7c, lr 0x23e604b00755a138`；默认 `start` → `core 700 did not start: PSCI error 6`。
+- 修复：`boot/uefi-loader/haotian-multicore.patch`（109 行，`9d2a2986…`）+ `boot/uefi-loader/build.sh` → `loader.efi` 258,048 B `8504f428…`；
+  新 ADB 镜像 `work/realdevice/boot-xnuuefi-adb.img` 100,663,296 B `78af295c…`（`OpenDuet.fd 856f10dd…` + 本 loader + `usb-driver 667461ae…`）。
+- 真机（08:51）：`UEFI000001 device` → `adb push haotian-unified.xnup /ram/`（26,484,664 B）→ `adb -s UEFI000001 shell start` → `starting: bootcpu=7. adb shell log says how it goes`。
+  `adb shell log`（运行中可读）节选：
+
+```
+cores for the kernel, in the order it takes them: 10100 10000 500 400 300 200 100
+the kernel will run on core 10100 (this is core 0)
+core 10100: the firmware answers 0 to the request to start it
+secondary probe: pacib fffffff007004000 ib d606a277c544925 cpacr 300000 | after fp: cpacr 300000 pacib fffffff007004000 ib d606a277c544925 | rewritten: pacib fffffff007004000
+hakios: psci_smp_init: secondary-entry found, size 8, 0xbfeff1240
+hakios: psci CPU_ON cpu 1 (MPIDR 0x10000) at 0xbfeff1240, kernel entry 0x8c3565000
+hakios: psci CPU_ON cpu 2 (MPIDR 0x500) at 0xbfeff1240, kernel entry 0x8c3565000
+... cpu 3..6 (0x400/0x300/0x200/0x100)
+GenericARMPE: all 7 processors are running (RRRRRRR): the scheduler is told
+board: haotian (Xiaomi 15 Pro, sm8750): buttons-pmic cpufreq-scmi bluetooth-wcn-uart touch-synaptics
+...
+OpenCore Boot Menu (HakiOS OpenCore 0.7.5)* 1. HakiOS (RAM disk)
+...
+OC: OpenCore HakiOS 0.7.5
+kernel     Darwin Kernel Version 12377.121.6: Sat Dec 19 12:59:07 UTC 2026; runner:xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+OC: Running OC/Tools/startup.sh
+...
+    1     0     0  launchd
+# ...
+```
+
+- 期间 `UEFI000001 device` 保持在线；`adb shell log` 从 283 行增长到 297 行（实时 `tl: h … hottest … °C` 输出）。内核在 core 10100（大核 Aff2=1），loader 留 core 0，故 7 个处理器；自动启动 8 核镜像不变。早期 `hakios: user exception … ia key set` 若干条非致命，系统继续到 `#`。
+
+## H-156 — Phase 8 载荷 + 提供 UEFI ADB 模式（2026-12-20，真机 RAM；ADB 全程在线，UFS 交接阻塞桌面）
+
+- 文件：`work/realdevice/p8-adb/boot-p8-adb.img` 100,663,296 B `dcaa5d90f7e18f24c8108856e12db4e97c0f339dab9ca2e9076eed4e6532b5e9`；`work/realdevice/p8-adb/p8-adb.xnup` 26,650,216 B `058915412f9fc220076c0e4990d7fdc06dae1541969936d15cc4c58fe00a6b73`（构造脚本 `work/realdevice/build_p8_adb.py`，ramdisk 由 `scripts/pack-darwin26-boot.sh --metal 0 --fb-console-keep 0 --ramdisk-only` 本地生成，4,194,304 B `01795e173a0f0de6…`）。
+- 真机流程（09:09–09:11，仅 RAM，未写分区）：`fastboot boot boot-p8-adb.img` → `UEFI000001` → `adb push p8-adb.xnup /ram/` → `adb shell start`（`starting: bootcpu=7`）→ 内核 7 核、`Darwin 12377.121.6`、`init: process 1, started as /sbin/launchd`、驱动/触控/触觉/热控/SCMI 正常 → 约 39.9 s PowerOff；**ADB 全程在线**（`adb shell log` 实时 902 行，内核停机后 `info/images/stop` 仍应答）→ `adb shell reboot` 回 Android。
+- 关键日志：`work/realdevice/p8-adb/log_t20.txt`
+  - `cores for the kernel, in the order it takes them: 10100 10000 500 400 300 200 100`
+  - `init: mount /dev/ufs_darwin2: No such file or directory` / `[FAIL] mount the Darwin volume read only` / `=== 36 checks, 1 failed ===`
+  - `[35.665466]: ufs_probe: stage2: controller not ready/idle (hce=0x1 hcs=0x10f dbr=0x1 is=0x400)`（`UTRLA=0:ff7f0000` 为提供 OpenDuet 的 UFS 列表）
+  - `$ exec /hakios/bin/mkxpc` / `/hakios/bin/mkxpc: No such file or directory`（切根失败后 `/hakios` 未挂）
+- 结论：默认 Phase 8（稳定 `OpenDuet.bin` + 主仓 XNULoader）无 ADB；ADB 调试需走提供的 UEFI + ADB loader 模式（7 核），并先解决 UFS 控制器交接。完整记录见 `EVIDENCE_LEDGER.md` H-156 / A-25。
+
+## H-157 — OpenDuet 带载荷不初始化 UFS + XNUP identity → Phase 8 iOS 26 桌面用户态真机运行（2026-12-20，仅 RAM，ADB 在线）
+
+- **修复**：`uefi/repo/.../OpenDuet.c` `duet_main`: `if (payload == NULL) { ufs_start(); }`；`uefi/patches/0002-opendu-hand-ufs-to-the-os.patch` sha256 `8701cf23…`；本地 `OpenDuet.fd` 1,708,032 B `b99abba0ae7ee4dea551a88fc41da3a6f9278668dcc9ad9174dc6d0d7e33cb73`（旧 `856f10dd…`）。
+- **测试文件**：`work/realdevice/p8-adb2/boot-p8-adb.img` 100,663,296 B `cc34fa9f…`（提供 OpenDuet 新构建 + ADB loader `8504f428…` + `usb-driver`）；`p8-adb.xnup` 26,657,440 B `9a6456d4…`（+ `identity` 7,192 B `52b8a19b…`，来自 IPSW `DeviceTree.d93ap.im4p` 经 `mkidentity.py --blob`）。
+- **日志要点**（`work/realdevice/p8-adb2/log_identity_cold4.txt`、`log_desktop_stable.txt` 2042 行）：
+  - `ufs_probe: UFSHC UTRLBA=0:d7534000 RSR=0x1 DBR=0` / `ufs_probe: stage3: abl_upiu=02d00001 00000000 00000000 00000000 0000001b 00000030`
+  - `ufs_sm8750: REGISTERED 39 LUN0 parts -> /dev/ufs_darwin READY (16384 MiB, lba=97178624, magic=NXSB, 128 KiB RO DMA @ 0xbd000000)`
+  - `=== 40 checks, 0 failed ===` / `[ ok ] mount the Darwin volume read only` / `apfs: volume 0 "Root" of container 0 (at 0 MB): 244629 files, 232670 directories`
+  - `identity: from the payload (t8140, 1206x2622)` / `libignition: 1:   hardware target     : d93ap` / `libignition: 1:      goodbye: ignition sequence complete`
+  - `com.apple.xpc.launchd|... <Notice>: hello, launchd UUID: 162D1085-1171-34C7-A7AC-F2805371BFAB` … `FIPSPOST_USER ... all tests PASSED (984 ms)`
+  - `hakios26: PosterBoard: the hero poster as the default lock screen: yes` / `hakios26: SpringBoard: metal=0 plain vibrancy enabled (white lock screen clock)` / `fps: 137.937: 39 frames, 42.2 a second while moving`
+  - `hakios26: input: DOWN finger 0 at …` / `UP finger 0 at …`（47+ 次，真机触控）
+- **边界**：仅 RAM；7 核（loader 留 1 核）；`metal=0` 软件渲染；`mobileactivationd signal 5` 仍在；重复 `start` 不冷启动会因 UFS 残留状态被 stage2 拒绝（需重启）。完整记录见 `EVIDENCE_LEDGER.md` H-157 / A-26。
+
+- **CI（commit `845e2b5`）**：`check` `50564966325` success；`kernel` `50564966337` success（4 job）；`uefi` job 应用 `0001`+`0002`、75 tests、接口 `190/190`，CI `OpenDuet.fd` 1,708,032 B `a7066062…`。
+
+
+## H-158 / A-27 — SM8750（haotian）基带 Phase 1：TrustZone PAS 38/4 + SMP2P/GLINK/QRTR 真机 RAM 通过（2026-12-21）
+
+- **提交**：`5178bf9`（`patches/kernel-0090-modem-sm8750-mpss-bringup.patch`，5 文件：`drivers/board/modem_sm8750.c` 新文件 2,150 行、`drivers/board/drivers.c`、`kernel/patches/0001-build.patch`、`workbench/modem_sm8750_test.c`、`workbench/run.sh`）；`check` `50706134939` success、`kernel` `50706135006` success（uefi/xnuloader/xnu/boot-payload）。
+- **本机输入**：内核 `mach.development.bcm2837` `73686414a038c9e0b90bb962891ca1b429b357be9d71a27c18c2d3bf3fedad82`（22,989,176 B，含 `modem8750: SUMMARY`、`SM8750 MPSS bring-up`）；载荷 `p1-modem-v2.xnup` `1c04e660a70d0dfa4be785fbd993553b09413e3218b2bb11508fcc7449403a21`（27,449,536 B，Phase 8 cmdline + `modem_sm8750=1 modem_sm8750_listen=8`）；ADB 镜像 `work/realdevice/p8-adb2/boot-p8-adb.img` `cc34fa9fa773e04039bd6eba88857331542f5beef1891a6d1ab56b9483c7144e`（OpenDuet `b99abba0…` + ADB loader `8504f428…` + `usb-driver 667461ae…`）。
+- **命令（只 RAM，无 flash/dd）**：`adb -s c6968f99 reboot bootloader` → `fastboot boot boot-p8-adb.img`（09:17:5x，`Booting OKAY [0.158s]`）→ `adb -s UEFI000001 push p1-modem-v2.xnup /ram/` → `adb -s UEFI000001 shell start` → `adb shell log` → `adb shell reboot` 回 Android `c6968f99`（09:19:01）。
+- **首轮（内核 `ef4dbfbb…`，载荷 `905e6cbc…`）的失败**：
+  - step 1–4 已通过（`HYP_ASSIGN 0x84a00000/0x4900000 to vmid 15 (exclusive) ok`、`0x89300000/0xa80000 ... ok`、`step 4: AOSS QMP modem on: sent`、`RPMh cx.lvl >= 384: voted`、`mss.lvl >= 320: voted`）。
+  - step 5：`TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x26 0x8c7804000 ... returned -3145797`；alt `arginfo 0x22` `returned -10`；`SUMMARY: BRING-UP STOPPED at step 5 ... dtb=0`。原因：`kmem_alloc_contig` 头页落在 4 GiB 以上，SM8750 TZ 拒收。
+- **修正（`5178bf9`）**：`low4g_ensure()` 映射 FDT 保留且未启用的 `cdsp_region@9d200000`（25 MiB）`VM_WIMG_DEFAULT` 窗口：dtb 头 `0x9d200000`、modem 头 `0x9d210000`、`HYP_ASSIGN` 页 `0x9d220000`。
+- **第二轮真机日志（`work/realdevice/mod-p1/log2_t25.txt` 815 行、`log2_final.txt` 972 行，`sha256 351d9248…`）关键行**：
+  - `modem8750: step 1: partition at 0x81de7000 size 0x7c000 ... 2 items` / `items present: 428=no 435=no 478=yes 479=yes 480=no 421=no`；
+  - `modem8750: HYP_ASSIGN 0x84a00000/0x4900000 to vmid 15 (exclusive) ok` / `0x89300000/0xa80000 ... ok`；
+  - `modem8750: TrustZone to give memory to the modem: smc 0x42000c16 args 0x9d220000 0x10 0x9d220040 0x9d2200f0 ... returned 0, answer 0`；
+  - `modem8750: smp2p: item 428 made at 0xeb070 (340 bytes)`；`GLINK: descriptor item 478 at 0xe7030, our queue item 479 at 0xe7060 (16384 bytes)`；
+  - `modem8750: step 4: AOSS QMP modem on: sent`、`RPMh cx.lvl >= 384: voted`、`RPMh mss.lvl >= 320: voted`；
+  - `modem8750: modem_dtb.mdt: 5396 bytes, 1 segments (113976 bytes of files), span 0x1c000, base relocatable, 0x9b000000`；
+  - `TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x26 0x9d200000 ... returned 0, answer 0`；`PAS_MEM_SETUP: smc 0x42000202 args 0x26 0x9b000000 0x80000 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET: smc 0x42000205 args 0x26 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET(modem_dtb, pas 38) ok`；
+  - `modem8750: modem.mdt: 9016 bytes, 41 segments (74162892 bytes of files), span 0xe400000, base relocatable, 0x8ba00000`；`TrustZone PAS_INIT_IMAGE: smc 0x42000201 args 0x4 0x9d210000 ... returned 0, answer 0`；`PAS_MEM_SETUP: args 0x4 0x8ba00000 0xf600000 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET: args 0x4 ... returned 0, answer 0`；`PAS_AUTH_AND_RESET(modem, pas 4) ok`；
+  - `modem8750: SMP2P slave-kernel: value 0x4 flags 0 (+734 ms)`；`value 0x6 flags 0 (+745 ms)`；`SMP2P: THE MODEM SAYS IT IS UP (slave-kernel value 0x6) after 745 ms`；
+  - `modem8750: GLINK: the modem's queue item 480 at 0xeb208, 16384 bytes`；`versions agreed (1, features 0x1)`；`the modem opens "IPCRTR" as its channel 1`；`the modem acknowledged our open of "IPCRTR"`；`"IPCRTR" is OPEN both ways (ours 1, the modem's 1)`；`offered 10 intents (5x 2048, 3x 8192, 2x 17408 bytes)`；
+  - `modem8750: QRTR: HELLO from node 0 (opening 1, answered 0)`；`QRTR: service 66 (0x42), version 1 instance 180, at node 0 port 1`；`QRTR: service 43 (0x2b), version 2 instance 18, at node 0 port 4`；`GLINK: the modem opens "SSM_RTR_MODEM_APPS" as its channel 2`；
+  - `modem8750: SUMMARY: BRING-UP OK at step 9; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=2 lookups=0 rx=3 tx=1`。
+- **主机测试**：`workbench/modem_sm8750_test.c` 场景 `smem`（TOC/分区/项/分配幂等）与 `glink_qrtr`（VERSION/OPEN/INTENT/TX_DATA/HELLO 应答/NEW_SERVER 登记）在 WSL gcc + fakekernel 均 ok；已加入 `workbench/run.sh`。
+- **边界**：仅 RAM；无存储写入/SIM/数据/VoLTE/VoNR；modem 仅有 SSCTL(66)+注册表(43)服务，下一步 Phase 2 RMTFS + QMI UIM/DMS/NAS；随后 IPA 数据、VoLTE/VoNR。
+
+## H-165 / A-31 — SM8750（haotian）基带 Phase 2：RMTFS + QRTR TFTP + QMI DMS/NAS/UIM 真机 RAM 通过（2026-12-21）
+
+> 仅 RAM：`adb reboot bootloader` → `fastboot boot work/realdevice/p8-adb2/boot-p8-adb.img`（`cc34fa9f…`）→ `adb push p2-adb-v8.xnup /ram/` → `adb shell start` → `adb shell log`；**无 `fastboot flash` / `dd` / 分区写入**（modemst1/2、fsg、fsc 只读进 RAM 影子，写只落内存；UFS LUN4/LUN5 只读）。原始日志 `work/realdevice/p2-adb/log_v*.txt`（不入库）。
+
+### 1. 最终轮（v8，commit `c8d0bdb`，内核 `4622acf223d114b5d987b7c3a8fba66aa0d422e665804ad49ef4974aedf9a032`，23,047,712 B，CI `kernel` run `50725280585` / artifact `17406725469`；载荷 `p2-adb-v8.xnup` `df7bbe079e0ce119c6c9a32b1ebf5b52ab5aaa5947bc0f836b5c33f216637862`，27,508,192 B；ramdisk `rc-pre-cmd "/hakios/bin/rwtouch wait 105 open com.apple.Preferences"`）
+
+- **TFTP 与上线**（`log_v8_t65.txt`）：
+  - `modem8750: tftp: service 4096 (version 1, instance 0) is offered on port 16389; /readonly/firmware/image from UFS, /readwrite in memory`
+  - `modem8750: tftp: WRQ /readwrite/server_check.txt (0 bytes) blksize 512 wsize 10 rsize 0 seek 0 -> OACK`
+  - `modem8750: tftp: RRQ /readonly/firmware/image/modem_pr/mcfg/configs/mcfg_ddr/rf/rf_config_1024_0_0.mbn (68008 bytes) blksize 512 wsize 10 rsize 68008 seek 0 -> OACK`
+  - `modem8750: QMI DMS: operating mode is 5 (0 online, 1 low power, 3 offline, 6 persistent low power), offline reason 0xffffffff, hardware restriction 4294967295; result 0 error 0`
+  - `modem8750: QMI UIM: SLOT 1: THE CARD IS PRESENT (1), UPIN state 0, error 0, 1 applications` / `application 0: type 2, state 7 (READY), PIN1 state 3, retries 3`；`SLOT 2 ... application 0: type 2, state 1 (detected) ...` → `QMI UIM: SIM STATE 2 (READY)`
+  - `modem8750: QMI DMS: set operating mode: result 0, error 0 (transaction 2)` → `QMI DMS: THE MODEM IS ONLINE`
+  - `nas: current PLMN 460-1 "" (TLV 0x12, 5 bytes: cc 01 01 00 00 )`（首次）→ `nas: current PLMN 460-1 "中国联通" (TLV 0x12, 13 bytes: cc 01 01 00 08 2d 4e fd 56 54 80 1a 90 )`
+  - `modem8750: NAS: REGISTERED WITH A NETWORK, network 中国联通 (460-1), signal -93 dBm (NR), 4 bars`
+  - `modem8750: SUMMARY: BRING-UP OK at step 10; dsm=1 aoss=1 rails=1 dtb=1 fw=1 smp2p=0x6 glink_agreed=1 ipcrtr_open=1 qrtr_peer=0 hellos=1 services=59 lookups=0 rx=527 tx=2157 rmtfs=1 tftp=1 qmi=1 dms_online=1 sim=2 nas=there registered=1 bars=0`
+  - `modem8750: rmtfs: 9 requests, 3 reads (8192 sectors), 3 writes (24576 sectors), 0 refused; tftp: 67 requests (66 RRQ, 1 WRQ), 1003828 bytes out, 5 bytes in; NAS polls 1 changes 3`
+  - `hakios-cell: SpringBoard[31]: kernel state: sim=2 up=1 registered=1 bars=4 data=0 operator=…`（`/dev/console` 回显截 7-bit；`hakios_say` 与 sysctl 为 UTF-8 `中国联通`）
+- **根因与修复链**：
+  - 仅有 RMTFS（v2/v3）时 modem 已打开 `/boot/modem_fs1|2` 并读 8/8/1/8 MiB，但 DMS 模式为 offline，`SET online` 与 `SET low power` 均 QMI error 60 `InvalidTransition`；加 QRTR TFTP（`0x1000` v1 i0，v4 起）后 modem 先取 `modem_pr/mcfg/...` 配置（`mbn_hw.dig`/`mbn_sw.dig`、`rf_config_1024_0_0.mbn`、`rffe_pid*.mbn` 等）与 `/readwrite/mcfg.tmp`，随后 `SET online` result 0 成功。
+  - v5（`09a3c1b2…`，CI `50722727584`）：`SIM STATE` 修正为各槽最大值（槽 2 detected 不再覆盖槽 1 READY 的 2）。
+  - v7（`7d5e55f7…`，CI `50724503091`）：发现 `board/nas.c` 未在 `gen_patch_0091.py` 清单中、内核一直用旧 TLV `0x10`；补入补丁后 `(460-1)` 生效但名称乱码。
+  - v8（`4622acf2…`，CI `50725280585`）：TLV 原始字节确认为 UTF-16LE（`2d 4e fd 56 54 80 1a 90` = 中国联通），`nas_plmn_name()` 转 UTF-8；`nas:` 诊断改用 `hakios_say`。
+- **主机测试**：`workbench/modem_sm8750_test.c` 5 场景 `smem`/`glink_qrtr`/`rmtfs`/`qmi`/`tftp` 全 `ok`（新增双槽 SIM、PLMN TLV `0x12`、UTF-16LE→UTF-8、TFTP stat/读/写/错误码）；`scripts/verify-build-gates.sh --static` PASS。
+- **边界**：`data=0`（IPA/WDS 未做，Phase 3）；无 VoLTE/VoNR（Phase 4/5）；v5（~123 s）与 v7（~130 s）各见一次 `NAS: not registered (460-1)` + `LTE service 3 (LIMITED_REGIONAL)`（v6 至 160 s、v8 至 190 s 未复现），已加 `nas: registration …` 诊断待复现定位；Settings Cellular **可视**行未取证：v6 中 `Preferences[305]` 已加载并挂钩 `PSCapabilityManager` 3 方法、`kernel state: sim=2 up=1 registered=1 bars=4`，但 `metal=0` 下 `backboardd` 崩溃（`crash backboardd[41] signal 6 … QuartzCore`）使 runningboardd 批量杀进程，`rwtouch open com.apple.Preferences` 报 `FAILED`（notify_post 不可靠，Preferences 偶被拉起）。

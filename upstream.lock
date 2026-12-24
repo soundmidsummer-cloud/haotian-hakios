@@ -8,7 +8,7 @@
 # Main line: the XNU kernel, the loader, the drivers, the board tooling.
 repo = https://github.com/oosexgang/hakios-xnu-kernel.git
 ref  = common
-sha  = d07af09f92ab284d73f00969803dbda04d59b796
+sha  = f6255b626910bede2f147b91f763af359119fd9f
 role = main
 
 [bootloader]
@@ -18,6 +18,31 @@ repo = https://github.com/oosexgang/xnu-opencore.git
 ref  = main
 sha  = 4a434f86b9c651ad4da0dcd67a363463f96af5a2
 role = main
+
+[xnuloader]
+# XNULoader is not a separate repository: it is the loader at arch/arm64/boot/ of the kernel checkout
+# pinned above ([kernel] f6255b62). CHANGELOG.md "Repository layout" records it as HakiOS's former
+# base/xnuloader/; NOTICE.md keeps it under APSL-2.0. `source = kernel` names the checkout it lives in,
+# so scripts/sync-upstream.sh fetches nothing extra and scripts/test-boot-interface.py checks that
+# `sha` still equals [kernel].sha and that `path` exists in that checkout.
+# The build adapter is boot/xnuloader/build.sh (module manifest: boot/xnuloader/module.json).
+source = kernel
+path   = arch/arm64/boot
+ref    = common
+sha    = f6255b626910bede2f147b91f763af359119fd9f
+role   = module
+license = APSL-2.0
+
+[uefi]
+# OpenDuet UEFI provided as the completed, device-verified USB/recovery work (xnu-uefi v0.8.0):
+# boot/opencore of this pin, with the local SM8750 M31 eUSB2 / SPMI repeater / RPMh LDO / OpenPick
+# dual-boot / diagnostic patch series in uefi/patches/. This is the source snapshot in uefi/repo;
+# upstream ref is the annotated tag v0.8.0 (commit 34f62f9b). scripts/sync-upstream.sh understands
+# both branches and tags for `ref`. The existing stable boot path keeps using [bootloader] below.
+repo = https://github.com/oosexgang/xnu-uefi.git
+ref  = v0.8.0
+sha  = 34f62f9b00028eab92c50f7224890354f31160e0
+role = uefi
 
 [reference.sm8750-sibling]
 # Reference only: Xiaomi 15 (dada) -- same SM8750, different board. Source of SM8750 register

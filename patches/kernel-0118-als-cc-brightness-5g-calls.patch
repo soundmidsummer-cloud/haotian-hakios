@@ -1,0 +1,442 @@
+diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
+index d19c26b..0e22dfa 100644
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -30,6 +30,7 @@
+ #include <objc/runtime.h>
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+@@ -329,6 +330,77 @@ typedef void (*sb_set_br_fn)(id, SEL, float, int, int, int, int);
+ static sb_set_br_fn orig_sb_set_br;
+ typedef void (*cc_slider_fn)(id, SEL, id);
+ static cc_slider_fn orig_cc_slider;
++typedef void (*uiscreen_br_fn)(id, SEL, double);
++static uiscreen_br_fn orig_uiscreen_br;
++typedef void (*dyn_br_f_fn)(id, SEL, float);
++typedef void (*dyn_br_d_fn)(id, SEL, double);
++static dyn_br_f_fn orig_dyn_f[4];
++static SEL orig_dyn_f_sel[4];
++static unsigned orig_dyn_f_n;
++static dyn_br_d_fn orig_dyn_d[4];
++static SEL orig_dyn_d_sel[4];
++static unsigned orig_dyn_d_n;
++
++static void
++my_uiscreen_br(id self, SEL _cmd, double level)
++{
++	static int hits;
++	double clamped = level < 0.0 ? 0.0 : level > 1.0 ? 1.0 : level;
++	int lvl = (int)(clamped * 1000.0 + 0.5);
++	bool ok = write_value("hw.backlight.level", lvl);
++	if (hits < 10 || (hits % 8) == 0) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: UIScreen setBrightness -> level %d (%s)\n",
++		    process, lvl, ok ? "ok" : "err");
++		say(line);
++	}
++	hits++;
++	orig_uiscreen_br(self, _cmd, level);
++}
++
++static void
++my_dyn_br_f(id self, SEL _cmd, float level)
++{
++	static int hits;
++	float clamped = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
++	int lvl = (int)(clamped * 1000.0f + 0.5f);
++	bool ok = write_value("hw.backlight.level", lvl);
++	if (hits < 10 || (hits % 8) == 0) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: dyn-f %s %s -> level %d (%s)\n",
++		    process, object_getClassName(self), sel_getName(_cmd), lvl, ok ? "ok" : "err");
++		say(line);
++	}
++	hits++;
++	for (unsigned i = 0; i < orig_dyn_f_n; i++) {
++		if (orig_dyn_f_sel[i] == _cmd && orig_dyn_f[i] != NULL) {
++			orig_dyn_f[i](self, _cmd, level);
++			return;
++		}
++	}
++}
++
++static void
++my_dyn_br_d(id self, SEL _cmd, double level)
++{
++	static int hits;
++	double clamped = level < 0.0 ? 0.0 : level > 1.0 ? 1.0 : level;
++	int lvl = (int)(clamped * 1000.0 + 0.5);
++	bool ok = write_value("hw.backlight.level", lvl);
++	if (hits < 10 || (hits % 8) == 0) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: dyn-d %s %s -> level %d (%s)\n",
++		    process, object_getClassName(self), sel_getName(_cmd), lvl, ok ? "ok" : "err");
++		say(line);
++	}
++	hits++;
++	for (unsigned i = 0; i < orig_dyn_d_n; i++) {
++		if (orig_dyn_d_sel[i] == _cmd && orig_dyn_d[i] != NULL) {
++			orig_dyn_d[i](self, _cmd, level);
++			return;
++		}
++	}
++}
+ 
+ static void
+ my_sb_set_br(id self, SEL _cmd, float level, int a, int b, int c, int d)
+@@ -370,12 +442,92 @@ my_cc_slider(id self, SEL _cmd, id slider)
+ 	}
+ }
+ 
++static void
++scan_brightness_classes(void *ctx __attribute__((unused)))
++{
++	unsigned int ncls = 0, shown = 0;
++	Class *cls = objc_copyClassList(&ncls);
++	if (cls == NULL) {
++		return;
++	}
++	for (unsigned int i = 0; i < ncls && shown < 20; i++) {
++		const char *cn = class_getName(cls[i]);
++		if (cn == NULL) continue;
++		if (strcmp(cn, "BrightnessSystem") == 0 || strcmp(cn, "BrightnessSystemClient") == 0) continue;
++		if (strstr(cn, "Brightness") == NULL && strstr(cn, "DisplayModule") == NULL) continue;
++		char line[256];
++		unsigned int nm = 0;
++		Method *ms = class_copyMethodList(cls[i], &nm);
++		int printed = 0;
++		for (unsigned int j = 0; ms != NULL && j < nm; j++) {
++			SEL sel = method_getName(ms[j]);
++			const char *sn = sel_getName(sel);
++			const char *enc = method_getTypeEncoding(ms[j]);
++			if (sn == NULL || enc == NULL) continue;
++			if (strstr(sn, "setBrightness") != NULL || strstr(sn, "BrightnessLevel") != NULL ||
++			    strstr(sn, "sliderValue") != NULL || strstr(sn, "SliderValue") != NULL) {
++				if (printed < 4) {
++					snprintf(line, sizeof(line), "hakios-brightness: %s: found %s -[%s] (%s)\n",
++					    process, cn, sn, enc);
++					say(line);
++					printed++;
++				}
++				if (orig_cc_slider == NULL &&
++				    (strcmp(sn, "_sliderValueDidChange:") == 0 || strcmp(sn, "sliderValueDidChange:") == 0) &&
++				    strncmp(enc, "v24@0:8@16", 10) == 0) {
++					orig_cc_slider = (cc_slider_fn)method_setImplementation(ms[j], (IMP)my_cc_slider);
++					snprintf(line, sizeof(line), "hakios-brightness: %s: auto-hooked %s %s\n", process, cn, sn);
++					say(line);
++				} else if (orig_dyn_f_n < 4 &&
++				    (strcmp(sn, "setBrightness:") == 0 || strcmp(sn, "setBrightnessLevel:") == 0 ||
++				     strcmp(sn, "_setBrightnessLevel:") == 0) &&
++				    strncmp(enc, "v20@0:8f16", 10) == 0) {
++					orig_dyn_f_sel[orig_dyn_f_n] = sel;
++					orig_dyn_f[orig_dyn_f_n] = (dyn_br_f_fn)method_setImplementation(ms[j], (IMP)my_dyn_br_f);
++					orig_dyn_f_n++;
++					snprintf(line, sizeof(line), "hakios-brightness: %s: auto-hooked-f %s %s\n", process, cn, sn);
++					say(line);
++				} else if (orig_dyn_d_n < 4 &&
++				    (strcmp(sn, "setBrightness:") == 0 || strcmp(sn, "setBrightnessLevel:") == 0 ||
++				     strcmp(sn, "_setBrightnessLevel:") == 0) &&
++				    strncmp(enc, "v24@0:8d16", 10) == 0) {
++					orig_dyn_d_sel[orig_dyn_d_n] = sel;
++					orig_dyn_d[orig_dyn_d_n] = (dyn_br_d_fn)method_setImplementation(ms[j], (IMP)my_dyn_br_d);
++					orig_dyn_d_n++;
++					snprintf(line, sizeof(line), "hakios-brightness: %s: auto-hooked-d %s %s\n", process, cn, sn);
++					say(line);
++				}
++			}
++		}
++		if (printed == 0) {
++			snprintf(line, sizeof(line), "hakios-brightness: %s: class %s (%u methods)\n", process, cn, nm);
++			say(line);
++		}
++		free(ms);
++		shown++;
++	}
++	free(cls);
++}
++
+ static void
+ hook_cc_brightness(void)
+ {
+-	if (sb_bc_hooked || strcmp(process, "SpringBoard") != 0) {
++	if (sb_bc_hooked || (strcmp(process, "SpringBoard") != 0 && strcmp(process, "ControlCenterControlsExtension") != 0)) {
+ 		return;
+ 	}
++	Class us = objc_getClass("UIScreen");
++	if (us != NULL && orig_uiscreen_br == NULL) {
++		Method m = class_getInstanceMethod(us, sel_registerName("setBrightness:"));
++		if (m != NULL) {
++			const char *enc = method_getTypeEncoding(m);
++			if (enc != NULL && strncmp(enc, "v24@0:8d16", 10) == 0) {
++				orig_uiscreen_br = (uiscreen_br_fn)method_setImplementation(m, (IMP)my_uiscreen_br);
++				char line[160];
++				snprintf(line, sizeof(line), "hakios-brightness: %s: hooked -[UIScreen setBrightness:]\n", process);
++				say(line);
++			}
++		}
++	}
+ 	Class sb = objc_getClass("SBDisplayBrightnessController");
+ 	if (sb != NULL && orig_sb_set_br == NULL) {
+ 		Method m = class_getInstanceMethod(sb, sel_registerName("_setBrightnessLevel:animated:scale:cancelTransaction:commit:"));
+@@ -465,5 +617,10 @@ brightness_init(void)
+ 		hook(which);
+ 	}
+ 	hook_cc_brightness();
++	if (strcmp(process, "SpringBoard") == 0 || strcmp(process, "backboardd") == 0 ||
++	    strcmp(process, "ControlCenterControlsExtension") == 0) {
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 4ull * NSEC_PER_SEC),
++		    dispatch_get_main_queue(), NULL, scan_brightness_classes);
++	}
+ 	objc_addLoadImageFunc(image_loaded);
+ }
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 96de0d0..d4046a6 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -110,6 +110,11 @@ static struct {
+ 		uint32_t count;
+ 		char name[40], vendor[40];
+ 	} aux_light;
++	struct {
++		uint64_t low, high;
++		bool asked, told;
++	} probe[64];
++	unsigned probe_count;
+ 	struct hakios_motion motion;
+ 	struct hakios_motion_ring ring;
+ } ssc;
+@@ -407,7 +412,7 @@ ask_lookup(const char *type, bool updates)
+ {
+ 	uint8_t body[48];
+ 	struct pb p = { body, sizeof(body), 0, false };
+-	bool default_only = strcmp(type, "ambient_light") != 0;
++	bool default_only = strcmp(type, "ambient_light") != 0 && type[0] != '\0';
+ 
+ 	pb_bytes(&p, 1, type, strlen(type));
+ 	pb_tag(&p, 2, 0);
+@@ -471,14 +476,37 @@ lookup_event(const uint8_t *data, size_t length)
+ 			type = bytes;
+ 			type_length = n;
+ 		} else if (field == 2 && wire == 2) {
++			uint64_t pl = 0, ph = 0;
++			pr_id(bytes, n, &pl, &ph);
+ 			if (ids == 0) {
+-				pr_id(bytes, n, &low, &high);
++				low = pl;
++				high = ph;
+ 			} else if (ids == 1) {
+-				pr_id(bytes, n, &low2, &high2);
++				low2 = pl;
++				high2 = ph;
+ 			}
+ 			ids++;
++			if (type_length == 0 && ssc.probe_count < 64 && (pl != 0 || ph != 0)) {
++				bool dup = false;
++				for (unsigned i = 0; i < ssc.probe_count; i++) {
++					if (ssc.probe[i].low == pl && ssc.probe[i].high == ph) {
++						dup = true;
++						break;
++					}
++				}
++				if (!dup) {
++					ssc.probe[ssc.probe_count].low = pl;
++					ssc.probe[ssc.probe_count].high = ph;
++					ssc.probe[ssc.probe_count].asked = false;
++					ssc.probe[ssc.probe_count].told = false;
++					ssc.probe_count++;
++				}
++			}
+ 		}
+ 	}
++	if (type_length == 0) {
++		return;
++	}
+ 	{
+ 		/* (every answer said once per type and count: the probes of other types as well as ours) */
+ 		static struct { char type[24]; unsigned ids; } said[16];
+@@ -524,16 +552,9 @@ lookup_event(const uint8_t *data, size_t length)
+ 			}
+ 		}
+ 	}
+-	/* Also capture unobstructed rear/color ALS (e.g. TCS3408 on haotian). */
++	/* Also capture unobstructed rear ALS if exposed under ambient_light_rear (never bind flicker/rgb frequency). */
+ 	if (type != NULL && ids != 0 && !ssc.aux_light.found &&
+-	    ((type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0) ||
+-	     (type_length == 3 && memcmp(type, "rgb", 3) == 0) ||
+-	     (type_length == 3 && memcmp(type, "cct", 3) == 0) ||
+-	     (type_length == 7 && memcmp(type, "flicker", 7) == 0) ||
+-	     (type_length == 5 && memcmp(type, "color", 5) == 0) ||
+-	     (type_length == 8 && memcmp(type, "rear_als", 8) == 0) ||
+-	     (type_length == 8 && memcmp(type, "als_rear", 8) == 0) ||
+-	     (type_length == 15 && memcmp(type, "ambient_light_2", 15) == 0))) {
++	    type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0) {
+ 		ssc.aux_light.low = low;
+ 		ssc.aux_light.high = high;
+ 		ssc.aux_light.found = true;
+@@ -843,7 +864,10 @@ report(const uint8_t *data, size_t length)
+ 					config_event((unsigned)s, body, body_length);
+ 				} else if (s == HAKIOS_MOTION_STEPS || s == HAKIOS_MOTION_PICKUP) {
+ 					say_raw((unsigned)s, (uint32_t)message, body, body_length);
+-				} else if (ssc.aux_light.found && low == ssc.aux_light.low && high == ssc.aux_light.high && body != NULL) {
++				} else if (ssc.events <= 200) {
++					tell("ssc: the %s says event %llu (%zu bytes)\n", kinds[s].name, message, body_length);
++				}
++			} else if (ssc.aux_light.found && low == ssc.aux_light.low && high == ssc.aux_light.high && body != NULL) {
+ 				if (message == EVENT_ATTRIBUTES && !ssc.aux_light.told) {
+ 					struct pr ra = { body, body + body_length };
+ 					unsigned fa, wa;
+@@ -904,68 +928,56 @@ report(const uint8_t *data, size_t length)
+ 						}
+ 					}
+ 				}
+-			} else if (ssc.events <= 200) {
+-					tell("ssc: the %s says event %llu (%zu bytes)\n", kinds[s].name, message, body_length);
+-				}
+-			} else if (ssc.aux_light.found && low == ssc.aux_light.low && high == ssc.aux_light.high && body != NULL) {
+-				if (message == EVENT_ATTRIBUTES && !ssc.aux_light.told) {
+-					struct pr ra = { body, body + body_length };
+-					unsigned fa, wa;
+-					uint64_t xa;
+-					const uint8_t *ba;
+-					size_t na;
+-
+-					while (pr_field(&ra, &fa, &wa, &xa, &ba, &na)) {
+-						if (fa != 1 || wa != 2) continue;
+-						struct pr aa = { ba, ba + na };
+-						unsigned f2, w2;
+-						uint64_t x2, aid = ~0ull;
+-						const uint8_t *b2, *vals = NULL;
+-						size_t m2, vlen = 0;
+-
+-						while (pr_field(&aa, &f2, &w2, &x2, &b2, &m2)) {
+-							if (f2 == 1 && w2 == 0) aid = x2;
+-							else if (f2 == 2 && w2 == 2) { vals = b2; vlen = m2; }
+-						}
+-						if (aid == 0 && vals != NULL) attribute_string(vals, vlen, ssc.aux_light.name, sizeof(ssc.aux_light.name));
+-						else if (aid == 1 && vals != NULL) attribute_string(vals, vlen, ssc.aux_light.vendor, sizeof(ssc.aux_light.vendor));
+-					}
+-					ssc.aux_light.told = true;
+-					tell("ssc: secondary light sensor is \"%s\" of \"%s\"\n", ssc.aux_light.name, ssc.aux_light.vendor);
+-				} else if (message == EVENT_SAMPLE) {
+-					struct pr rs = { body, body + body_length };
+-					unsigned fs, ws, ks = 0;
+-					uint64_t xs;
+-					const uint8_t *bs;
+-					size_t ns;
+-					uint32_t vv[6] = { 0, 0, 0, 0, 0, 0 };
+-
+-					while (pr_field(&rs, &fs, &ws, &xs, &bs, &ns)) {
+-						if (fs == 1 && ws == 5 && ks < 6) {
+-							vv[ks++] = (uint32_t)xs;
+-						} else if (fs == 1 && ws == 2) {
+-							for (size_t i = 0; i + 4 <= ns && ks < 6; i += 4) {
+-								vv[ks++] = (uint32_t)bs[i] | (uint32_t)bs[i + 1] << 8 |
+-								    (uint32_t)bs[i + 2] << 16 | (uint32_t)bs[i + 3] << 24;
++			} else if (message == EVENT_ATTRIBUTES && body != NULL) {
++				for (unsigned pi = 0; pi < ssc.probe_count; pi++) {
++					if (ssc.probe[pi].low == low && ssc.probe[pi].high == high && !ssc.probe[pi].told) {
++						char pname[40] = "", pvend[40] = "", ptype[40] = "";
++						struct pr ra = { body, body + body_length };
++						unsigned fa, wa;
++						uint64_t xa;
++						const uint8_t *ba;
++						size_t na;
++
++						ssc.probe[pi].told = true;
++						while (pr_field(&ra, &fa, &wa, &xa, &ba, &na)) {
++							if (fa != 1 || wa != 2) continue;
++							struct pr aa = { ba, ba + na };
++							unsigned f2, w2;
++							uint64_t x2, aid = ~0ull;
++							const uint8_t *b2, *vals = NULL;
++							size_t m2, vlen = 0;
++
++							while (pr_field(&aa, &f2, &w2, &x2, &b2, &m2)) {
++								if (f2 == 1 && w2 == 0) aid = x2;
++								else if (f2 == 2 && w2 == 2) { vals = b2; vlen = m2; }
+ 							}
++							if (aid == 0 && vals != NULL) attribute_string(vals, vlen, pname, sizeof(pname));
++							else if (aid == 1 && vals != NULL) attribute_string(vals, vlen, pvend, sizeof(pvend));
++							else if (aid == 2 && vals != NULL) attribute_string(vals, vlen, ptype, sizeof(ptype));
+ 						}
+-					}
+-					if (ks >= 1) {
+-						long long mlx = milli(vv[0]);
+-						if (mlx <= 0 && ks >= 2) {
+-							long long raw = milli(vv[1]);
+-							if (raw > 0) mlx = raw;
+-						}
+-						if (++ssc.aux_light.count <= 8) {
+-							tell("ssc: aux_light (%s) sample %u (k=%u): d0=%s%lld.%03d d1=%s%lld.%03d d2=%s%lld.%03d d3=%s%lld.%03d\n",
+-							    ssc.aux_light.name[0] ? ssc.aux_light.name : "aux-als", ssc.aux_light.count, ks,
+-							    MILLI(vv[0]), MILLI(vv[1]), MILLI(vv[2]), MILLI(vv[3]));
+-						}
+-						if (mlx > 0) {
+-							ssc.aux_light.has_lux = true;
+-							const char *src = ssc.aux_light.name[0] ? ssc.aux_light.name : "ssc-aux-als";
+-							hakios_als_report(mlx > 0xffffffffll ? 0xffffffffu : (uint32_t)mlx, src);
++						if (strnstr(pname, "tcs", sizeof(pname)) != NULL || strnstr(pname, "TCS", sizeof(pname)) != NULL ||
++						    strnstr(ptype, "light", sizeof(ptype)) != NULL || strnstr(ptype, "als", sizeof(ptype)) != NULL ||
++						    strnstr(ptype, "rgb", sizeof(ptype)) != NULL || strnstr(ptype, "cct", sizeof(ptype)) != NULL ||
++						    strnstr(ptype, "flicker", sizeof(ptype)) != NULL) {
++							tell("ssc: catalog[%u]: type=\"%s\" name=\"%s\" vendor=\"%s\" id=%#llx %#llx\n",
++							    pi, ptype, pname, pvend, low, high);
++							if (!ssc.aux_light.found &&
++							    strcmp(ptype, "flicker") != 0 &&
++							    (strnstr(ptype, "light", sizeof(ptype)) != NULL || strnstr(ptype, "als", sizeof(ptype)) != NULL) &&
++							    (!ssc.sensor[HAKIOS_MOTION_LIGHT].found ||
++							     low != ssc.sensor[HAKIOS_MOTION_LIGHT].low ||
++							     high != ssc.sensor[HAKIOS_MOTION_LIGHT].high)) {
++								ssc.aux_light.low = low;
++								ssc.aux_light.high = high;
++								ssc.aux_light.found = true;
++								strlcpy(ssc.aux_light.name, pname, sizeof(ssc.aux_light.name));
++								strlcpy(ssc.aux_light.vendor, pvend, sizeof(ssc.aux_light.vendor));
++								ssc.aux_light.told = true;
++								tell("ssc: auto-bound rear/aux ALS \"%s\" (type=\"%s\") id=%#llx %#llx\n",
++								    pname, ptype, low, high);
++							}
+ 						}
++						break;
+ 					}
+ 				}
+ 			} else if (ssc.events <= 200) {
+@@ -1147,21 +1159,27 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			}
+ 			if (!ssc.aux_light.found) {
+ 				ask_lookup("ambient_light_rear", true);
+-				ask_lookup("rgb", true);
+ 			}
+ 		}
+ 		{
+ 			static bool aux_probed;
+ 			if (!aux_probed && !ssc.aux_light.found && (round >= 2 || found >= HAKIOS_MOTION_SENSORS)) {
+ 				aux_probed = true;
+-				ask_lookup("cct", false);
+-				ask_lookup("flicker", false);
+-				ask_lookup("color", false);
+-				ask_lookup("rear_als", false);
+-				ask_lookup("als_rear", false);
+-				ask_lookup("ambient_light_2", false);
+ 				ask_lookup("", false);
+ 			}
++			for (unsigned pi = 0; pi < ssc.probe_count && !ssc.aux_light.found; pi++) {
++				if (!ssc.probe[pi].asked) {
++					ssc.probe[pi].asked = true;
++					if (sensor_of(ssc.probe[pi].low, ssc.probe[pi].high) < 0) {
++						uint8_t abody[4];
++						struct pb ap = { abody, sizeof(abody), 0, false };
++						pb_tag(&ap, 2, 0);
++						pb_varint(&ap, 0);
++						(void)ssc_request(ssc.probe[pi].low, ssc.probe[pi].high, MSG_ATTRIBUTES, abody, ap.length);
++					}
++					break;
++				}
++			}
+ 		}
+ 		found = 0;
+ 		for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {

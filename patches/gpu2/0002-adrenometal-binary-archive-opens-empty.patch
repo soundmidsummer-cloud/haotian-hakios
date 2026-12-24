@@ -1,0 +1,36 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] AdrenoMetal: a binary archive that cannot be read opens empty
+
+The 15 Dec on-device log (gpu2 stack) had SpringBoard's first Metal problem as
+BinaryArchive(InvalidFile { path: "/System/Library/PrivateFrameworks/SiriUICore.framework/archives,metal(lib)" })
+(and the IconRenderer and ReplayKit ones): the runtime's archive reader parses only its own container,
+while an app's archive is Apple's own file. An archive is a cache: nmb_binary_archive_new() now falls
+back to an empty archive (no entry hits, every pipeline compiles from source) when the named file
+cannot be read, instead of returning null and refusing the creation.
+
+Applies on AdrenoMetal c6d29ca after dada's gpu2/patches/nativemetal-dada.patch.
+
+---
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 3a80c08..6a81acf 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1416,7 +1416,17 @@ pub unsafe extern "C" fn nmb_binary_archive_new(device: *mut NmbDevice, path: *c
+     guard(std::ptr::null_mut(), || {
+         // SAFETY: the caller's contract.
+         let url = (!path.is_null()).then(|| PathBuf::from(unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()));
+-        let archive = get(device)?.0.new_binary_archive(&BinaryArchiveDescriptor::new(url)).map_err(e("binary archive"))?;
++        // haotian: an app's archive is Apple's own file (SiriUICore, IconRenderer and ReplayKit
++        // each ship one), which this runtime's reader does not parse. The archive is a cache: an
++        // unreadable file opens as an empty archive (no entry hits, every pipeline compiles from
++        // source) instead of refusing the creation, which the render server logged as its first
++        // Metal problem. A descriptor without a url is the empty archive already.
++        let archive = match get(device)?.0.new_binary_archive(&BinaryArchiveDescriptor::new(url)) {
++            Ok(archive) => Ok(archive),
++            Err(_) if !path.is_null() => get(device)?.0.new_binary_archive(&BinaryArchiveDescriptor::new(None)),
++            Err(error) => Err(error),
++        }
++        .map_err(e("binary archive"))?;
+         Ok(boxed(NmbBinaryArchive(archive)))
+     })
+ }

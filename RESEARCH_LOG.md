@@ -150,4 +150,80 @@
    - 保留 Step 9 活体 HFI 队列并在 `adreno8_gpu_submit()` / `adreno8_gpu_worked()` 中以 `100 ms` 周期采样 `CP_ALWAYS_ON_COUNTER` 忙时负载，排空直连环后发 HFI msg `30` 在 SM8750 10 档 OPP（`160..832 MHz`, `bus 2..10`）间按需升降频并联动 `hakios_thermal_step()` 温控封顶；同时路由 `hakios_adreno_core_mhz()` 与 `kern.hakios.gpu_mhz` / `gpu_dcvs_changes`。
    - 小米 15 Pro 真机实拍（`haotian-phase7c-dcvs.img`, CI `47812686305`, `IMG_3008..3009.JPG`）**一次全绿**：**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4077 -> 1911 US/F`（`523.3 FPS`）**、**`SPEEDUP: 2.1X`**（实测加速比 `2.133×` vs 频率比 `342/160 = 2.1375×` 吻合度 **99.8%**），动画中实时刷新 `LIVE GPU CLOCK: 342 MHZ`。
 
+---
 
+## 2026-12-07 · Phase 7C Step 2B Adreno 830 GMU HWSCHED + `SCM_MP_ASSIGN` 安全 CB3 + 双硬件环 `RB0`/`RB1` 硬件抢占真机验收（H-146）
+
+1. **GMU HWSCHED 架构与 CB3 `SEC_MAX_PT_PAGES` 关键定位（`patches/kernel-0041`）**：
+   - 新增受控路径 `adreno8=14 adreno8_preempt=1`（`adreno8=13` 零回归）：在释放 GMU CM3 复位前写入 HWSCHED 17-header HFI 表、VRB（`0x60100000`）与 Trace（`0x60101000`）、`GMU_GENERAL_11` 与 `GMU_AHB_FENCE_RANGE_0=0x8a0`；实现 `HFI MEM_ALLOC (msg 20)` 回调分配器与 `SCM_MP_ASSIGN` 安全内存移交（`CB3 / SID 2`）、HWCG + `powerup_list`、`RAW131` CP 初始化 + `PAS 13 ZAP`、`REGISTER_CONTEXT (msg 128)` 双硬件上下文（`RB0 id=1 prio=0` / `RB1 id=2 prio=1`）及 `BoardGPU.cpp` 多优先级 submitqueue / 跨环栅栏路由。
+   - 首测 `3ae21ef` 跑通前 10 个 `MEM_ALLOC` 后在第 11 个 `kind=5`（`flags=0x1007`, `sz=0x20e0000` = `32.875 MiB` 安全 CB3 抢占上下文记录）静默失败；定位为 `SEC_MAX_PT_PAGES=16u` 而映射 `0x20e0000` 实际需 **23 页** CB3 页表。将 `SEC_MAX_PT_PAGES` 与 `GMU_MAX_PT_PAGES` 提至 `128u` 并补齐所有错误路径日志（commit `1f39e93`, CI `47826734200`）后真机一次全通。
+2. **小米 15 Pro 真机全栈验收（H-146）**：
+   - 内核实拍：`SCM_MP_ASSIGN + CB3 READY! iova=0xf0000000 size=0x20e0000 (23 pt, 163 data regs, s2cr2=0x303 fsr=0)`、`HWSCHED START ACKed! (13 MEM_ALLOCs, cb3_on=1)`、`RAW131 CP_INIT ACKed & IDLE!`、`PAS 13 gen80000_zap.mbn` (`16978 us`)、`RAW131 post-ZAP scratch=0x600dc0de -> PASSED!`、`RB0/RB1` 双环冒烟全部 PASSED。
+   - 用户态 `arm64e` `/sbin/gpu_render`（`haotian-phase7c-hwsched-v2.img`）OLED 实拍全绿：**`HWSCHED PREEMPT: PASS`**、**`RB0 6645US < RB1 34915US OK`**（`prio=0` RB0 在重负载 `prio=1` RB1 在途期间借 CB3 安全抢占在 `6.65 ms` 率先完成，快 **`5.25×`** 且双环 DRAM 像素与 marker 全部核验通过）、**`DCVS: 160->342 MHZ (1 VOTES)`**、**`GPU: 4080->1912 US (2.1X)`**（`523.0 FPS`）、**`HWSCHED RB0+RB1 + CB3 + DCVS OK`**。
+
+
+
+
+---
+
+## 2026-12-16 审计/视频轮次记录（证据 A-00..A-09）
+
+- 目标分支 `haotian/phase1-shell-bringup` HEAD `2990efb` 检出；补丁栈实际为 72 kernel + 7 opencore（文档旧值 55 已过时）；`kernel-0071` 重号发现并改 `0072`。
+- `upstream.lock --check`：`kernel@common` 已由 `f6255b62` 前进到 `e0a081ab`（3 提交：BoardGPU spare buffers/hang blame/4 GiB 限制、ArcturusEngineCA CAMetalLayer drawable 解卡、mescal Weather 签名），`k90-port` 前进；本仓**不自动跟随**（D-18），需人工评审后更新 lock 并重跑全套门禁。
+- CI：run `49694649749`（`6ee9ace`，macos-15，14 步 success）是视频对应的最后一次 kernel 构建；HEAD `2990efb` 未触发 kernel（paths 缺 pack 脚本，已修）。
+- 视频 `IMG_3299.MOV`：`metal=1`、`cs35l43=5`、`fb_console_keep=1`；`cs40l26` 服务与 `AHSFirmwareReadyNotifier` 已启动；gpu2-metal heap 131072 B（已用 69632）拒绝 69632 B 的 122×122 纹理（客户端自选堆；查询==分配 69,632@4096；拒绝后有独立纹理兜底；A-12 `docs/GPU_HEAP_BRINGUP.md`）；同录屏 SpringBoard 被反复采样（swap 仍持续到 195 s `swap 4901 (#4900)`，但 `fb_console_keep=1` 未呈现用户态帧；因果未证）；无 haptic 用户态 I/O 日志；音轨无 130 Hz 谱。
+- 结论：触觉断点在用户态/音频路由侧，非内核驱动；gpu2-metal 堆不足为桌面可用性首要缺陷。
+- 新增 `kernel-0073`（HAL Actuator `start_io` 打开 `/dev/hakios-haptic` 结果日志）仅诊断；未编译（历史快照；后由 CI run `49750434097` 编译，见 A-10；0076 与 haptic_check 由 `49772375219` 编译，见 A-12）。
+- `build_manifest.py` 的 `ALLOWED_GAPS` 记录 `('kernel', 5)`（0005 已并入上游 0bec4f51/f6255b62，编号永不复用）。
+
+---
+
+## 2026-12-17 收尾复核：上游 `e0a081ab` diff 人工审阅与 schedule 失败归因（证据 A-12.1.8）
+
+1. **状态复核**：HEAD `89f4c2e`（`haotian/phase1-shell-bringup`，worktree clean），75 kernel + 7 opencore + 3 gpu2 补丁；`--static` PASS、`--built work/tmp/art6/x` PASS；最新 `check` run `49947511419` success；`adb devices`/`fastboot devices` 为空，**无 H-147**。
+2. **漂移实测**：`git ls-remote` 得 `common=e0a081abc507…`（pin `f6255b62`）、`k90-port=c8102945b3dd…`（pin `aca2995634`）、`xnu-opencore main=4a434f86b9…`（same）、`hakios-arm64e-dada main=f1ae906fcc4…`（same）；本分支 `sync-upstream.sh --check` 报 `kernel MOVED`、`sm8750-k90 MOVED`（exit 1）。`ref` 与 `role` 是不同字段：日志末尾 `(main)`/`(reference)` 为 role，比较本身用的是 `refs/heads/common` 与 `refs/heads/k90-port`，无误判。
+3. **上游 3 提交逐项审阅**（`609 insertions / 53 deletions`，3 文件）：`ca471628` mescal Weather 同步签名（提交说明自述 "Not run on the phone yet"）；`2d101f8c` `ArcturusEngineCA.m` 的 `CAMetalLayer` drawable 解卡（`-nextDrawable` ≥400 ms 切 `textureUsage` 强制 flush，防 `0x8badf00d`/黑帧）+ 客户端 gating 重构（`HM_POSTERS`、`metal_not=`/`arcturus_not=`、`metal_apps=0`、`hm_owner_app`）；`e0a081ab` `BoardGPU.cpp` 的 `GPU_BUFFER_MAX (4ull << 30)`（原 256 MiB）、`hang blame`（重复 hang 的 pid 归责/终止）、`gpu_spare` 预分配 spare buffers（1..32 MiB 后台线程）。
+4. **与 A-12 结论的关系**：`e0a081ab` 改的是内核 `HakiosGPU::gemNew` GEM buffer 上限与 hang 归责，A-12 的 `OutOfMemory(Heap)` 是 nativemetal/Metal heap（客户端 `MTLHeapDescriptor.size=131072`、`69,632 B @4096` 查询==分配、`0003` 诊断）。层次不同，吸收该提交不修 A-12 根因，`docs/GPU_HEAP_BRINGUP.md` 结论不变。
+5. **兼容性实测（不吸收的量化依据）**：`git archive e0a081ab` 导出 1412 文件，按顺序 `git apply --check` 当前 75 个内核补丁 → **62 通过 / 13 拒绝**；首个 `kernel-0041-adreno-gen8-hwsched-preempt.patch`（H-146 真机验收项），其余为 `0045`/`0056`/`0059`/`0064`/`0065`/`0066`/`0067`/`0068`/`0069`/`0071`/`0074`/`0076`。`BoardGPU.cpp` 被上游改动 402 行，与本仓 8 个补丁改同一文件。结论：维持 `KERNEL_SHA=f6255b62` / `BOOTLOADER_SHA=4a434f86`，不开变基轮次（D-18 补充）。
+6. **schedule `49818071333` 归因**：定时事件检出默认分支 `main` `4a961ba`（env `KERNEL_SHA=d07af09f92`，与本分支不同 pin 集）；`pins` job 报两项 MOVED，另一个 job 的 `apply-patches.sh --check` 在 `d07af09` 上于 `kernel-0067` 失败（4 个文件 `patch does not apply`）。**均非目标分支回归**（D-19）；判定健康度以本分支 push/dispatch runs 和本地三类门禁为准。
+
+
+---
+
+## 2026-12-18 a12.8（证据 A-13）：冷启动卡死链、缓存进镜像、开机温控宽限、后台编译 QoS、5 分钟 diag
+
+- 用户复核视频 100–115 s：按电源键/点屏无反应 = 系统卡住（非熄屏）；`memorystatus_perform_idle_demotion() timed out stuck process` 涉及 appstored/networkserviceproxy/eligibilityd/frauddefensed/localizationswitcherd/aonsensed；SpringBoard 阻塞在 `xpc_connection_send_message_with_reply_sync`；`scmi-gov` dom1 busy=95%，93–95 °C、`held back 2~3 of 13`；GPU 正常（backboardd 0 错误、持续换帧、SpringBoard 继续建管线）。推断：冷缓存下每开机会全部重编译着色器（`/private/var` 每次为 RAM 空盘，K90 的 `/private/var/db/annibale-*` 缓存不跨开机）→ CPU 满载 + 过热压频 → 后台服务卡死。未真机验证。
+- 代码事实：K90 `annibalemetal_prewarm.inc`（`annibale-pipeharvest/<prog>.harvest` 输入记录 + 首 device 后台线程重建，magic `ANNHARV1`）、`annibalemetal_stitch.inc`（`annibale-aircache/*.air`）、Mesa `0015-ir3-disk-cache-darwin-uuid.patch`（`annibale-ir3cache/<LC_UUID>/mesa_shader_cache`）与 `annibale-nircache`；K90 `var.skel.extra` 声明四目录 0777；K90 ir3 缓存实测第二次开机 backboardd 95.3%、iconservicesagent 100% 命中。haotian `init.c` 每次 RAM `/private/var` + `var.skel` 的 `f` 行从镜像复制；`var_apfs`/`var_store` 需写 flash，被只读 `ufs_probe=4` 阻断。K90 pin `c8102945` 的 `annibalemetal.m` 已 include prewarm/pipecache；`build-annibale-metal.sh` 已 `-Dshader-cache=enabled`。
+- 实现：`kernel-0081`（`th_boot_grace=180` 默认，`th_boot_policy`：850/780/1020→1000/970/1020；`diag=1` 300 s/5 s 采样线程；`hakios_thermal_status`、`hakios_scmi_perf_status` + `scmi_gov_busy[]`、`hakios_fb_swaps_shown` + `gSwapsShownTotal`；`init.c` 补 `annibale-nircache`/`annibale-pipeharvest`）；`patches/annibale/0001`（prewarm `QOS_CLASS_BACKGROUND`）、`0002`（Mesa ir3 compile queue `QOS_CLASS_BACKGROUND`）；`build-annibale-metal.sh` 套用+grep；`pack-darwin26-boot.sh --shader-cache-dir`（stage `etc/hakios-varcache` + var.skel `d`/`f` 行，32 MiB 上限）、`--diag`（`diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1`，默认 keep=1）；`scripts/collect-annibale-cache.sh`；`pack_record.py` `shader_cache` 段（selftest 30/30）；`verify-build-gates.sh` 新断言；shellcheck SC2054 修复（`"-Dgallium-drivers=softpipe,freedreno"`）。
+- 验证：`apply-patches --check` 87 补丁 PASS；`--static` PASS；本地夹具打包（3 文件 126 B、var.skel 7099 B/119 行、boot-args 含 diag 串）`pack_record verify` + `--pack` PASS；CI：`check` `50218839009` success，`kernel` `50218838966` success（artifact `17191658702`，manifest `f6c02ea4…`，80 kernel + 7 opencore，`--built art7` PASS），`annibale-metal` `50218839072` success（artifact `17192457215`，`AnnibaleMetal` `75b833f3…` 含 `annibale-pipeharvest`）；`pack-darwin26-macos` `50218838989` 因默认 kernel_run_id 指向旧产物在新门禁失败（已更新默认至 `50218838966`）。**无真实缓存样本、无真机、无 H-147。**
+
+- 2026-12-18 K90 缓存导出准备：K90 HakiOS 无 adbd，只能走 K90 `k90auto` 的 `rsh.py`/`fetch.py`（fastboot `oem sh` + annsh），或 `--adb`（仅当设备 shell 可读 `/private/var/db/annibale-*`）。K90 repo/release/GitHub code search/web 均无公开缓存样本。新增 `scripts/export-k90-cache.sh`，用 mock K90 仓库与 mock adb 端到端演练导出 5 文件 → collect → 打进 haotian 镜像（`var.skel 7462 B/121 行`）；当前无任何连接设备（adb/fastboot 空），真实导出与 haotian 上机验证被设备阻塞，未新增 H-*。
+
+
+---
+
+## 2026-12-18 A-13.8（无 K90）：haotian 自举缓存 outbox 导出链路
+
+- K90 仓库核对：`hackios-xnu-kernel@c8102945`（`k90-port` 头）与 `hackios-xnu-userland@3b33f37` 之后仅 2 个 media 提交；K90 repo/Release 无缓存样本；K90 缓存跨开机靠 `/private/var` 挂在持久 `darwin_var` APFS（`init_mount.inc` `/dev/disk1s2` + `annibale_ufs.c` 原生写），并经自带 USB 的 UEFI/loader `oem recording`/`get_staged` 取回。
+- haotian 现状：`/private/var` 每次为 RAM fs；UFS 只读（D-13/D-20）；OpenDuet 无 USB（H-48/H-62/H-64、D-02）；但内核已有 `/dev/hakios-out`（`out_mb=N` → `loader_sound`）与 loader `oem sound`/`get_staged`/resident-run 协议（`arch/arm64/boot/src/{commands.c,run.c,othercore_start.c}`）。
+- 移植实现：`tools/cache_dump.c`（libmini 静态 arm64；等待 SECS → 遍历四目录 → `HTCACHE1` 流 → `/dev/hakios-out`；`main(argc, argv, envp)` 匹配 libmini）；`scripts/cache_archive.py`（verify/unpack/selftest 22/22）；`scripts/pack-darwin26-boot.sh`（`--cache-export/--outbox-mb/--emit-run-files/--run-secs`；`/etc/rc` 首行 `/hakios/bin/cache_dump SECS &`；`out_mb=`；`resident.img` loader+usb=1；`run.payload` + `loader_return_after=N`）；`scripts/export-haotian-cache.sh`（`boot resident.img`→`getvar board`→`stage run.payload`→`oem run`→`getvar result`→`oem sound`→`get_staged`→`oem log`→`reboot`→unpack→collect）；CI 编 `cache_dump`、selftest、static/`--built` 断言、pack workflow 默认 run。
+- 验证：CI `kernel` 首跑 `50229892695` 失败于 `cache_dump.c:247` `conflicting types for 'main'`，修正 `18e0af5` 后 `50230612340` success（artifact `17197253809`，`cache_dump` `5dc7537d…` 53,824 B，manifest `2a397ec2…`，kernel `65f1e9d0…`，`--built art8` PASS）；`check` `50231712027` success；`pack-darwin26-macos` `50231711937` success（`boot.img` 20,037,632 B `57fc8a83…`）；本地 mock/真实 artifact 端到端 5 文件/253 B → 回填 `--pack` PASS。
+- 未做：真机（无设备，无 H-147）；`cache_dump` 真机运行；OpenDuet 下取回不可用（需路径 A 带 USB DXE 的 UEFI，或路径 B 经授权的持久 var/自有分区写）；缓存仅对 `--metal 2`（AnnibaleMetal）有效，`--metal 1`（HakiosMetal/gpu2）不适用。
+
+---
+
+## 2026-12-18 A-14：OpenDuet USB2 设备栈（`opencore-0008`，按 K90/主线移植，未上机）
+
+- 来源核对：MPHY/USB 链路由主线 `drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c`、`phy-qcom-m31-eusb2.c`、`drivers/clk/qcom/{gcc,tcsrcc}-sm8750.c`、`drivers/usb/dwc3/{core,gadget,ep0}.c`（U-Boot 同名实现），haotian 主线化 DTS（`sm8750-xiaomi-haotian.dts`：`maximum-speed="high-speed"`、`preem=3/amplitude=0xa/squelch=-2000`、`pmih0108_eusb2_repeater`），厂商 `repeater-qti-pmic-eusb2.c`/`phy-msm-m31-eusb2.c` 与 K90 裸机 SPMI（`loader_06a_screen_ui.inc` 的 `spmi_obsrv_read`、`loader_spmi_reboot_private.h` 写窗口 `0c500000+1000*n`、`annibale_haptic.c` v7 通道查找）核对；SPMI 基址/EE 与 H-88 真机记录一致。
+- 实现：`DuetUsbHw.c`（SPMI v7 读写、PMIH010x `0xfd00` 中继器 init/tuning、M31 PHY setup/override/reset + tcsrcc/gcc 两个位、DWC3 软复位/设备模式/高速 DCFG/4 KiB 事件环）、`DuetUsbGadget.c`（EP0 状态机、物理 EP2/3 bulk 0x01/0x81、`HAKIOS_USB_DEVICE_GUID` 协议、DMA 缓冲 <4 GiB + `dc cvac/ivac`）、`OpenDuet.c`（DTB 解析 + 协议注册表 + `usb_duet_register()`）；`patches/opencore-0008`（1702 行 diff，三文件）。
+- 关键纠正（相对归档实验）：`DEVTEN` 位定义按 U-Boot/Linux（disconnect bit0/reset bit1/connectdone bit2/link bit3 = 0x0F，归档为偏移一位的 0x0E）；`DCFG` 强制 HS（清速度位与 `LPMCap`）；SPMI 总线 `#address-cells=2` 需取 reg 首格作 slave。
+- 验证：本机 clang `-Werror` 编译 OpenDuet + ld.lld/objcopy 链接（`ARMd`/`ODCF`）；`tools/duet_usb_selftest.c` 模拟 DWC3 驱动真实 `DuetUsbGadget.c`，`scripts/test-duet-usb.sh`（wasm32+node）PASS；`--static` §4b PASS；`apply-patches --check` 88 补丁 PASS。
+- 未做：无真机（adb/fastboot 空），未运行 resident loader/导出；无 H-147；stage 1..7 与上机步骤见 `docs/USB_DEVICE_STACK.md`。
+
+
+## 2026-12-18 A-15 / H-147：真机只读取证核对 USB 设备树
+
+- 真机 `c6968f99`（`haotian`/`2410DPN6CC`，Android 17，`6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`，root `u:r:ksu:s0`）adb 在线；`fastboot devices` 为空。只读 `/sys/firmware/devicetree/base`、`/proc/iomem`、`/sys/bus/spmi/devices`、`getprop`，快照 `work/tmp/h147/device-evidence.txt`。
+- 核对结论：`opencore-0008` 的 SPMI 基址/`ppid=0x7fd`/slave 7/`0xfd00`/`dwc3`/`hsphy`/TCSR/GCC 位与 `(value, register)` 顺序全部与真机一致；`qcom,param-override-seq` 真机 96 B/24 u32/12 对，`overrides[16]` 截断 → A-15 修复 + 硬件层主机自测（负例验证）。详见 `EVIDENCE_LEDGER.md` H-147 / A-15、`docs/USB_DEVICE_STACK.md` §2.1、`DECISIONS.md` D-27。
+- CI（HEAD `d34a06d`）：`check` `50244533314` success（step 11 新硬件层自测、shellcheck、`-Werror`）；`kernel` `50244533124` success（artifact `17203576552`，manifest `4b325d73…`，`OpenDuet.bin` `77f424d0…`），本地 `--built` PASS。
+- 边界：未写寄存器/未 flash/未重启/未启动 HakiOS；USB 枚举与缓存取回仍未验收，真机从 H-148 起记。

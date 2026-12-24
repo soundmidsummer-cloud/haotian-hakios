@@ -1,19 +1,5 @@
-From ad83a285eeaf1e47c463482f80d3a250af78b5c7 Mon Sep 17 00:00:00 2001
-From: haotian-hakios <soundmidsummer@gmail.com>
-Date: Sun, 6 Dec 2026 09:01:38 +0800
-Subject: [PATCH] gpu: add Adreno 8xx Step 5 GMU DTCM/ITCM write-read test &
- ramdisk fw check (adreno8=5)
-
-Extend drivers/board/adreno_gen8.c with Step 5 (strictly within CX
-domain, zero TrustZone SMC): verify CM3 reset, test GMU DTCM (0x3d71000)
-and ITCM (0x3d6d000) write/read/restore, and confirm fw-gpu/gen80000_*
-firmware images are readable from md0. Verified on Xiaomi 15 Pro (H-121).
----
- drivers/board/adreno_gen8.c | 69 ++++++++++++++++++++++++++++++++++++-
- 1 file changed, 68 insertions(+), 1 deletion(-)
-
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 3625148..53a8fc6 100644
+index 36251480..53a8fc6b 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -21,6 +21,8 @@
@@ -120,6 +106,3 @@ index 3625148..53a8fc6 100644
  	if (!PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) || steps == 0) {
  		return;
  	}
--- 
-2.43.0
-

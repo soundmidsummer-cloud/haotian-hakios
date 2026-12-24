@@ -1,35 +1,23 @@
-From e62e5426866c01d25dda65bcbb15cb3f67fca40c Mon Sep 17 00:00:00 2001
-From: soundmidsummer-cloud
- <267212817+soundmidsummer-cloud@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 04:41:50 +0000
-Subject: [PATCH] bt-uart: enable PMK8550 GPIO3 (0x0ba) 32.768 kHz sleep_clk,
- TLMM gpio18/19 wcn_sw func1 & skip loopback in WCN7861 PERI mode
- (kernel-0034)
-
----
- drivers/board/bt_uart.c | 127 ++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 121 insertions(+), 6 deletions(-)
-
 diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
-index 774c5d9..8c354f1 100644
+index abb6c2b8..42d2ec95 100644
 --- a/drivers/board/bt_uart.c
 +++ b/drivers/board/bt_uart.c
-@@ -25,10 +25,10 @@
- #include "bt_hci.h"
+@@ -26,10 +26,10 @@
  #include "bt_qca.h"
+ #include "qcom_cc.h"
  
 -static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
 -static bool returning, enable_changed, vin_changed, uart_changed, pins_changed, rcg_changed;
--static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5];
+-static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5];
 -static uint8_t saved_vin;
 +static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write, sleep_clk_write;
 +static bool returning, enable_changed, vin_changed, pull_changed, sleep_clk_changed, gpio19_changed, uart_changed, pins_changed, rcg_changed;
-+static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_gpio19;
++static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_gpio19;
 +static uint8_t saved_vin, saved_pull, saved_sleep_clk[5];
+ static struct hakios_cc gcc_cc = { .name = "gcc" };
+ static struct hakios_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
  static unsigned rails_added;
- static bool rf_added;
- #define W (&hakios_board()->bluetooth)
-@@ -208,6 +208,8 @@ inspect(void)
+@@ -211,6 +211,8 @@ inspect(void)
  		hakios_say("bt-uart: enable GPIO reg %#x = %#x\n", regs[i], value);
  		if (regs[i] == 0x41) {
  			saved_vin = value;
@@ -38,7 +26,7 @@ index 774c5d9..8c354f1 100644
  		}
  		/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x13. */
  		if (i == 0 && (value < 0x10 || value > 0x13)) {
-@@ -218,6 +220,89 @@ inspect(void)
+@@ -221,6 +223,89 @@ inspect(void)
  	return resources();
  }
  
@@ -128,7 +116,7 @@ index 774c5d9..8c354f1 100644
  /*
   * SM8750 AOSS QMP mailbox (0x0c300000, 0x400 B) + IPCC_MPROC doorbell (0x00406000, SEND_ID +0x0c = 0).
   * Sends the 4 WCN7861 wlan_pdc messages (s5f.m / s5f.v upval/dwnval 876) required before BT_EN.
-@@ -337,6 +422,7 @@ static bool
+@@ -340,6 +425,7 @@ static bool
  power_on(bool peri)
  {
  	if (peri) {
@@ -136,7 +124,7 @@ index 774c5d9..8c354f1 100644
  		(void)aoss_qmp_init_wlan_pdc();
  	}
  	for (unsigned i = 0; i < W->supply_count; i++) {
-@@ -362,6 +448,12 @@ power_on(bool peri)
+@@ -365,6 +451,12 @@ power_on(bool peri)
  	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
  	sleep_ms(5);
  	enable_changed = true;
@@ -149,7 +137,7 @@ index 774c5d9..8c354f1 100644
  	if (peri && saved_vin != 1) {
  		hakios_say("bt-uart: BT_EN VIN %u -> 1\n", saved_vin);
  		if (!pmic_write(0x41, 1)) {
-@@ -386,7 +478,9 @@ power_on(bool peri)
+@@ -389,7 +481,9 @@ power_on(bool peri)
  	}
  	hakios_say("bt-uart: BT_EN high\n");
  	pins_changed = true;
@@ -160,7 +148,7 @@ index 774c5d9..8c354f1 100644
  	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
  		sleep_ms(1);
  	}
-@@ -870,9 +964,27 @@ bt_cleanup(void)
+@@ -873,9 +967,27 @@ bt_cleanup(void)
  			(void)pmic_write(0x41, saved_vin);
  			vin_changed = false;
  		}
@@ -188,7 +176,7 @@ index 774c5d9..8c354f1 100644
  	if (uart_changed) {
  		wr(SE(0x604), 2);            /* abort M and S commands; bounded acknowledgement wait */
  		wr(SE(0x634), 2);
-@@ -900,6 +1012,10 @@ bt_cleanup(void)
+@@ -903,6 +1015,10 @@ bt_cleanup(void)
  		for (unsigned i = 0; i < 5; i++) {
  			wr(GPIO_CFG(i == 4 ? W->sw_ctrl : W->uart_pins[i]), saved_pins[i]);
  		}
@@ -198,8 +186,8 @@ index 774c5d9..8c354f1 100644
 +		}
  		pins_changed = false;
  	}
- 	if (added_votes) {
-@@ -1108,7 +1224,6 @@ peri_probe(void)
+ 	if (gcc_votes.count != 0) {
+@@ -1110,7 +1226,6 @@ peri_probe(void)
  			return false;
  		}
  		uart_state("after setup");
@@ -207,6 +195,3 @@ index 774c5d9..8c354f1 100644
  		bool woke = peri_wake();
  		hakios_say("bt-uart: PERI wake=%u; sending GET_VERSION (io_macro=%#x)\n", woke ? 1u : 0u, rd(SE(0x240)));
  		int n = peri_cmd("getver", ver_cmd, sizeof(ver_cmd), ev, sizeof(ev));
--- 
-2.56.1
-

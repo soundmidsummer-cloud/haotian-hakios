@@ -11,7 +11,23 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LOCK="$ROOT/upstream.lock"
 DEST="$ROOT/upstream"
 CHECK=0
-[ "${1:-}" = "--check" ] && CHECK=1
+case "${1:-}" in
+	"") ;;
+	--check) CHECK=1 ;;
+	-h|--help)
+		echo "usage: $0 [--check]" >&2
+		exit 0
+		;;
+	*)
+		echo "sync-upstream.sh: unknown option: $1" >&2
+		echo "usage: $0 [--check]" >&2
+		exit 2
+		;;
+esac
+if [ $# -gt 1 ]; then
+	echo "sync-upstream.sh: unexpected extra argument: $2" >&2
+	exit 2
+fi
 
 # Read the lock without tomllib-only dependencies (bash 3.2 on macOS included).
 entry() { # entry <section> <key>
@@ -34,7 +50,15 @@ for sec in $(grep -oE '^\[[^]]+\]' "$LOCK" | tr -d '[]'); do
 	dir="$DEST/$name"
 
 	if [ "$CHECK" = 1 ]; then
-		have=$(git ls-remote "$repo" "$ref" 2>/dev/null | awk '{print $1}')
+		# A ref is a branch head (refs/heads/REF) or an annotated/lightweight tag (refs/tags/REF,
+		# peeled to its commit when annotated, as xnu-uefi's v0.8.0 is).
+		have=$(git ls-remote "$repo" "refs/heads/$ref" 2>/dev/null | awk 'NR==1 {print $1}')
+		if [ -z "$have" ]; then
+			have=$(git ls-remote "$repo" "refs/tags/$ref^{}" 2>/dev/null | awk 'NR==1 {print $1}')
+		fi
+		if [ -z "$have" ]; then
+			have=$(git ls-remote "$repo" "refs/tags/$ref" 2>/dev/null | awk 'NR==1 {print $1}')
+		fi
 		if [ "$have" = "$sha" ]; then
 			printf '%-22s %-6s %s (%s)\n' "$name" "same" "${sha:0:10}" "$role"
 		else
@@ -46,17 +70,21 @@ for sec in $(grep -oE '^\[[^]]+\]' "$LOCK" | tr -d '[]'); do
 	fi
 
 	if [ -d "$dir/.git" ]; then
-		git -C "$dir" fetch --quiet --depth 1 origin "$sha" 2>/dev/null || git -C "$dir" fetch --quiet origin
+		if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+			echo "$name: working tree at $dir has local modifications; clean or reset it before syncing" >&2
+			exit 1
+		fi
+		git -C "$dir" fetch --quiet --depth 1 origin "$sha" 2>/dev/null || git -C "$dir" fetch --quiet origin "$ref"
 	else
 		git init -q "$dir"
 		git -C "$dir" remote add origin "$repo"
-		git -C "$dir" fetch --quiet --depth 1 origin "$sha" 2>/dev/null || git -C "$dir" fetch --quiet origin
+		git -C "$dir" fetch --quiet --depth 1 origin "$sha" 2>/dev/null || git -C "$dir" fetch --quiet origin "$ref"
 	fi
-	git -C "$dir" checkout -q --detach "$sha" 2>/dev/null || {
-		echo "$name: $sha not reachable; fetching $ref" >&2
-		git -C "$dir" fetch --quiet origin "$ref"
-		git -C "$dir" checkout -q --detach FETCH_HEAD
-	}
+	if ! git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+		echo "$name: pinned SHA $sha not found on $repo ($ref)" >&2
+		exit 1
+	fi
+	git -C "$dir" checkout -q --detach "$sha"
 	printf '%-22s %-8s %s (%s)\n' "$name" "ready" "$(git -C "$dir" rev-parse --short HEAD)" "$role"
 done
 

@@ -1,0 +1,113 @@
+--- a/src/nw_sta.c
++++ b/src/nw_sta.c
+@@ -45,6 +45,11 @@
+   u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;
+ } C;
+ static struct delayed_work g_timer; static struct delayed_work g_scan_timer;
++/* Dada V97i: allow one delayed first scan while HTC returns credits. */
++static u64 retry_at;
++static bool retried;
++static u8 retry_ssid[32], retry_len;
++bool nw_sta_retry_pending(void) { return retry_at != 0; }
+ static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;
+ 
+ static void tx_frame(struct sk_buff *skb);
+@@ -97,10 +102,25 @@
+   g_scan_running = 1; nw_wifi_stats.stage = 5;
+   lx_log(6, "wifi: scan starts on %d channels", k);
+   int r = g_ops->hw_scan(g_hw, g_vif, rq);
+-  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (g_ev.scan_done) g_ev.scan_done(); }
++  if (r) {
++    nw_wifi_stats.last_err = r;
++    g_scan_running = 0;
++    if (r == -EAGAIN && C.state == NW_STA_IDLE && !nw_wifi_stats.scans && !retried) {
++      retried = true;
++      retry_at = lx_now_ms() + 1500;
++      retry_len = len;
++      if (len) memcpy(retry_ssid, ssid, len);
++      lx_log(6, "wifi: first scan waiting for WMI credits");
++    } else {
++      lx_log(3, "wifi: scan request failed: %d", r);
++      if (g_ev.scan_done) g_ev.scan_done();
++    }
++  }
+   lx_free(rq); }
+ void nw_sta_scan_done(bool aborted) {
+-  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;
++  retry_at = 0;
++  if (!aborted) nw_wifi_stats.last_err = 0;
++  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = C.state == NW_STA_UP ? 8 : 6;
+   lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);
+   if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;
+   if (g_ev.scan_done) g_ev.scan_done(); }
+@@ -690,6 +710,14 @@
+   } else g_req.kind = REQ_NONE;
+   unlock();
+   if (g_vif) {
++    if (retry_at && (leave || kind != REQ_NONE)) {
++      retry_at = 0;
++      if (kind != REQ_SCAN && g_ev.scan_done) g_ev.scan_done();
++    }
++    if (retry_at && lx_now_ms() >= retry_at && !g_scan_running && !g_connect_waits) {
++      retry_at = 0;
++      do_scan(retry_len ? retry_ssid : NULL, retry_len);
++    }
+     if (leave || kind == REQ_CONNECT) {
+       g_connect_waits = 0;
+       if (C.state >= NW_STA_AUTH) {
+@@ -729,9 +757,10 @@
+ void nw_sta_restart(struct ieee80211_hw *hw) {
+   int r, was = C.state;
+   lx_cancel_delayed(&g_timer);
+-  int scanning = g_scan_running, joining = g_connect_waits;
++  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;
+   memset(&active_join, 0, sizeof active_join);
+   flush_tx();
++  retry_at = 0;
+   g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;
+   if (scanning && g_ev.scan_done) g_ev.scan_done();
+   if (was == NW_STA_UP && g_ev.link_lost) g_ev.link_lost(0);
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -98,7 +98,7 @@
+   }
+   lx_log(3, "stuck: no aer capability");
+ }
+-#define NW_RESTARTS_MOST 12
++#define NW_RESTARTS_MOST 2
+ static int g_restarts;
+ void haotian_wifi_cycle(void);
+ void haotian_wifi_diag(void);
+@@ -266,7 +266,11 @@
+       ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &available, 64);
+     }
+   }
+-  nw_sta_run(); wmi_stuck();
++  extern bool nw_sta_retry_pending(void);
++  /* Defer a recovery caused by this first scan. A second timeout re-arms it. */
++  nw_sta_run();
++  if (nw_sta_retry_pending() && g_wmi_stuck == 1) g_wmi_stuck = 0;
++  wmi_stuck();
+   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
+   return moved || nw_sta_tx_pending(); }
+ void nw_wifi_stop(void) { ath12k_wifi7_pci_exit(); }
+--- a/ath12k-src/wmi.c
++++ b/ath12k-src/wmi.c
+@@ -360,8 +360,15 @@
+ 		(ret != -EAGAIN);
+ 	}), WMI_SEND_TIMEOUT_HZ);
+ 
+-	if (ret == -EAGAIN)
+-		ath12k_warn(wmi_ab->ab, "wmi command %d timeout\n", cmd_id);
++	if (ret == -EAGAIN) {
++		struct ath12k_htc *htc = &wmi_ab->ab->htc;
++		int credits;
++		spin_lock_bh(&htc->tx_lock);
++		credits = htc->endpoint[wmi->eid].tx_credits;
++		spin_unlock_bh(&htc->tx_lock);
++		ath12k_warn(wmi_ab->ab, "wmi command %d timeout: HTC ep %d credits %d\n",
++			    cmd_id, wmi->eid, credits);
++	}
+ 
+ 	return ret;
+ }

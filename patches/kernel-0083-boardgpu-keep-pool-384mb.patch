@@ -1,0 +1,21 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] BoardGPU: raise GPU_KEPT_BYTES from 192 MiB to 384 MiB to reduce backboardd heap churn
+
+Live ADB logs on Xiaomi 15 Pro (H-158, metal=1 HakiosMetal) showed backboardd
+creating 165-230 new GPU buffers every 5 s (6-12 ms each, up to 7.95 s/10 s in
+nmb_heap_new) once kept buffers hit the 192 MiB ceiling. Raising GPU_KEPT_BYTES
+to 384 MiB keeps multi-buffer automatic heaps resident in fKept for microsecond
+reuse while remaining well within haotian's 16 GiB RAM budget.
+---
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -682,7 +682,7 @@
+ 	uint32_t                        flags;
+ };
+ #define GPU_KEPT                512
+-#define GPU_KEPT_BYTES          (192ull << 20)
++#define GPU_KEPT_BYTES          (384ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+ #define GPU_KEEP_FROM           (4u << 10)      /* keep 4 KiB+ buffers like K90 b5r29 to cut gemNew/SMMU churn */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */

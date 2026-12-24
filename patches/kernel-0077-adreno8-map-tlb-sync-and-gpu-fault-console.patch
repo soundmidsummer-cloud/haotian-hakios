@@ -1,0 +1,211 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] adreno8/display/touch: sync CB0 TLB on map, reveal console on GPU hang, K90 HWSCHED defaults
+
+Fixes verified against K90 (iola1999/hackios-xnu-kernel@k90-port) and haotian
+on-device freeze/no-touch observations:
+
+  - drivers/board/adreno_gen8.c:
+    1. adreno8_gpu_mapped(): add adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off,
+       GPU_CONTEXT) after adreno8_pt_commit(g_a8.pt), matching K90
+       adreno8_bo_commit() (adreno8_bo.c) and our own adreno8_gpu_unmap() so
+       newly allocated L1/L2 page tables and PTEs are coherent with KGSL-SMMU
+       CB0 walk/TLB caches before the GPU reads them.
+    2. Default adreno8_preempt=0 (was 1) and adreno8_dcvs_drain=1 (was
+       !hwsched), matching K90 SM8750 HWSCHED stability rules (still
+       overridable via boot-args).
+    3. adreno8_gpu_report(): append PT pool usage, VA space usage/holes/refused,
+       and current DCVS frequency/change count.
+
+  - drivers/iokit/MiniIOMobileFramebuffer.cpp & BoardGPU.cpp:
+    Add hakios_display_reveal_console() (lock-free w.r.t. fLock; uses a
+    writable gConsoleRevealed atomic rather than read-only TUNABLE
+    gKeepConsole). On a fatal unreported GPU timeout ("no answer" or "the ring
+    is full"), quiesce DPU 12.0 back to the boot framebuffer, re-enable
+    video_console text mode (kPETextMode + kPEAcquireScreen), and print both
+    adreno8_gpu_report() and gpuSayWhose() via printf so any future GPU fault
+    immediately displays exact hardware fault registers on screen instead of
+    silently freezing behind the frozen GUI.
+
+  - drivers/board/synaptics.c:
+    Increase bring-up retry count from 3 to 5 with a 200 ms power-cycle settle.
+---
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index ae5d017..b216637 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2178,7 +2178,7 @@ adreno8_dcvs_parse_args(void)
+ 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
+ 	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
+ 	g_a8.dcvs_frame_us = ADRENO8_DCVS_FRAME_US_DEF;
+-	g_a8.dcvs_drain = !g_a8.hwsched;
++	g_a8.dcvs_drain = true;
+ 	g_a8.dcvs_longest_ticks = 0;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+ 		if (arg_speed < 1u) { arg_speed = 1u; }
+@@ -2736,6 +2736,9 @@ adreno8_gpu_mapped(void)
+ 	if (g_a8.pt != NULL) {
+ 		adreno8_pt_commit(g_a8.pt);
+ 	}
++	if (g_a8.ready && g_a8.smmu != 0) {
++		(void)adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT);
++	}
+ }
+ 
+ bool
+@@ -3138,6 +3141,14 @@ adreno8_gpu_report(const char *why)
+ 		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_REM_SIZE));
+ 		(void)adreno8_gpu_aperture(g_a8.gpu, 0u);
+ 	}
++	if (g_a8.pt != NULL) {
++		printf("adreno8: gpu:   pt=%u/%u va_used=%lluMB live=%u holes=%u(max=%u) lost=%lluKB refused=%u dcvs=%uMHz(%u)\n",
++		    g_a8.pt->count, g_a8.pt->cap,
++		    (unsigned long long)(g_a8.va_used >> 20), g_a8.va_live,
++		    g_a8.va_free_count, g_a8.va_holes_most,
++		    (unsigned long long)(g_a8.va_lost >> 10), g_a8.va_refused,
++		    adreno8_gpu_core_mhz(), g_a8.dcvs_changes);
++	}
+ }
+ 
+ bool
+@@ -4105,7 +4116,7 @@ adreno8_step14_hwsched(vm_offset_t gpu, vm_offset_t gmu, vm_offset_t smmu,
+ 	const uint8_t *aqe_img = hakios_image_file("fw-gpu", "gen80000_aqe.fw", &aqe_sz, &disk);
+ 	uint32_t cb0_off = (pages + GPU_CONTEXT) * page_sz;
+ 	uint32_t cb3_off = (pages + SECURE_CONTEXT) * page_sz;
+-	uint32_t preempt = 1u;
++	uint32_t preempt = 0u;
+ 
+ 	(void)PE_parse_boot_argn("adreno8_preempt", &preempt, sizeof(preempt));
+ 	if (sqe_img == NULL || sqe_sz < 8u || (sqe_sz & 3u) != 0 ||
+diff --git a/drivers/board/synaptics.c b/drivers/board/synaptics.c
+index 457a7d3..81cf965 100644
+--- a/drivers/board/synaptics.c
++++ b/drivers/board/synaptics.c
+@@ -962,7 +962,7 @@ syna_thread(void *arg __unused, wait_result_t w __unused)
+ 	}
+ 	bool ready = false;
+ 	if (tlmm && gcc && se && rsc && cmd_db) {
+-		unsigned max_attempts = stop_after_step == 0 ? 3u : 1u;
++		unsigned max_attempts = stop_after_step == 0 ? 5u : 1u;
+ 		for (unsigned attempt = 1; attempt <= max_attempts && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); attempt++) {
+ 			if (syna_bring_up()) {
+ 				ready = true;
+@@ -972,7 +972,7 @@ syna_thread(void *arg __unused, wait_result_t w __unused)
+ 				printf("synaptics: bring-up attempt %u/%u failed; power-cycling and retrying\n",
+ 				    attempt, max_attempts);
+ 				syna_power_off();
+-				syna_sleep_ms(150);
++				syna_sleep_ms(200);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 157745b..d37562d 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -82,6 +82,7 @@ void HakiosGPUStart(void);
+ void HakiosGPUStop(void);
+ void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
+ void MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height);
++void hakios_display_reveal_console(void);
+ }
+ 
+ /* Linux's include/uapi/drm/msm_drm.h and drm.h: the requests' numbers and structures. */
+@@ -331,6 +332,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 	 * wait has failed, and says so: the submission did not finish.
+ 	 */
+ 	if (milliseconds >= 1000 && !gGPUReported) {
++		hakios_display_reveal_console();
+ 		hakios_gpu_report("no answer");
+ 		gpuSayWhose();
+ 		gGPUReported = !hakios_gpu_recover();
+@@ -922,6 +924,9 @@ HakiosGPUUserClient::says(uint64_t address, const char * which)
+ 			hakios_tl("HakiosGPU: %s at %#llx is %s's (pid %d): its buffer %u of %llu KB, %#llx into it%s; its submissions %u, the last %u\n",
+ 			    which, (unsigned long long) address, fName, fPid, i + 1, (unsigned long long) (b->size >> 10),
+ 			    (unsigned long long) (address - b->address), b->surface != NULL ? ", a surface's" : "", fSubmits, fLastFence);
++			printf("HakiosGPU: %s at %#llx is %s's (pid %d): buf %u of %llu KB +%#llx%s; submits %u last %u\n",
++			    which, (unsigned long long) address, fName, fPid, i + 1, (unsigned long long) (b->size >> 10),
++			    (unsigned long long) (address - b->address), b->surface != NULL ? " (surface)" : "", fSubmits, fLastFence);
+ 			return true;
+ 		}
+ 	}
+@@ -943,6 +948,7 @@ gpuSayWhose(void)
+ 		}
+ 		if (!said && ib[k] != 0) {
+ 			hakios_tl("HakiosGPU: %s at %#llx is in no client's buffers\n", which[k], (unsigned long long) ib[k]);
++			printf("HakiosGPU: %s at %#llx is in no client's buffers\n", which[k], (unsigned long long) ib[k]);
+ 		}
+ 	}
+ }
+@@ -2037,6 +2043,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 	 * for a program that submits without waiting.)
+ 	 */
+ 	if (request->fence == 0 && !gGPUReported) {
++		hakios_display_reveal_console();
+ 		hakios_gpu_report("the ring is full");
+ 		gpuSayWhose();
+ 		gGPUReported = !hakios_gpu_recover();
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index a42c53e..2fbcb41 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -127,6 +127,8 @@ static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+ /* Boot-arg fb_console_keep=1: keep text console visible instead of drawing swaps to the panel (diagnostic). */
+ static TUNABLE(uint32_t, gKeepConsole, "fb_console_keep", 0);
++/* Runtime flag set by hakios_display_reveal_console() on fatal GPU hang (TUNABLE gKeepConsole is read-only after boot). */
++static volatile uint32_t gConsoleRevealed = 0;
+ 
+ /*
+  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
+@@ -1532,6 +1534,21 @@ hakios_display_quiesce(void)
+ 	hakios_dpu_sm8750_quiesce();
+ }
+ 
++extern "C" void
++hakios_display_reveal_console(void)
++{
++	if (__atomic_exchange_n(&gConsoleRevealed, 1u, __ATOMIC_SEQ_CST) != 0u) {
++		return;
++	}
++	if (gKeepConsole != 0u) {
++		return;
++	}
++	hakios_display_quiesce();
++	PE_initialize_console(NULL, kPETextMode);
++	PE_initialize_console(NULL, kPEAcquireScreen);
++	printf("\n=== HakiOS: GPU fault - text console revealed ===\n");
++}
++
+ void
+ IOMobileFramebuffer::record(MiniIOSurface * s)
+ {
+@@ -2576,7 +2593,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+ 	fOver = false;
+-	if (gKeepConsole != 0) {
++	if (gKeepConsole != 0 || __atomic_load_n(&gConsoleRevealed, __ATOMIC_ACQUIRE) != 0) {
+ 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 			if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+ 				layers |= 1u << layer;
+@@ -2584,7 +2601,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		if (!fGraphics) {
+ 			fGraphics = true;
+-			printf("MiniIOMobileFramebuffer: first graphical frame (fb_console_keep=1: keeping text console visible)\n");
++			if (gKeepConsole != 0) {
++				printf("MiniIOMobileFramebuffer: first graphical frame (fb_console_keep=1: keeping text console visible)\n");
++			}
+ 		}
+ 		composed = mach_absolute_time();
+ 	} else {
+@@ -3683,7 +3702,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+ 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
+ 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
+ 
+-	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
++	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32 ||
++	    gKeepConsole != 0 || __atomic_load_n(&gConsoleRevealed, __ATOMIC_ACQUIRE) != 0) {
+ 		return;
+ 	}
+ 	if (!graphics) {

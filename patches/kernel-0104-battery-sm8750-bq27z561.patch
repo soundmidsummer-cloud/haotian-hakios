@@ -1,0 +1,352 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] battery_sm8750: add read-only TI BQ27Z561@0x55 fuel gauge poller for haotian (QUP1 SE5 GPIO52/53)
+
+Verified strictly against Xiaomi 15 Pro (haotian) android.dts:
+- Bus:    QUP1 SE5 (i2c@a94000), SDA=GPIO52 (0x2ac), SCL=GPIO53 (0x2ad)
+- Slave:  ti,bq27z561_master @ 0x55 (single-cell; NOT OnePlus BQ28Z610)
+- Design: bq,charge-full-design = 0x14b4 (6100 mAh pack)
+- Strictly read-only standard TI BQ27Z561 SBS registers; restores GPIO52/53
+  TLMM mux immediately after every transfer.
+- Reports into hakios_battery_report() -> BoardBattery.cpp (IOPMPowerSource)
+  when boot-arg battery_sm8750=1 is passed.
+
+---
+diff --git a/drivers/board/battery_sm8750.c b/drivers/board/battery_sm8750.c
+new file mode 100644
+index 0000000..c2fc270
+--- /dev/null
++++ b/drivers/board/battery_sm8750.c
+@@ -0,0 +1,292 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) read-only TI BQ27Z561 battery fuel gauge driver.
++ *
++ * Strictly verified against Xiaomi 15 Pro (haotian) android.dts:
++ *   - Bus:    QUP1 SE5 (i2c@a94000), SDA = TLMM gpio52, SCL = TLMM gpio53 (phandles 0x2ac/0x2ad)
++ *   - Slave:  bq27z561_standlone@55, compatible = "ti,bq27z561_master", reg = <0x55>
++ *   - Design: bq,charge-full-design = <0x14b4> (5300/6100 mAh single-cell pack; NOT dual-cell BQ28Z610)
++ *
++ * Strictly read-only: only issues standard TI BQ27Z561 (SLUUBO7) SBS read commands
++ * (0x06 Temp 0.1K, 0x08 Voltage mV, 0x0c Current mA, 0x10 RemCap mAh, 0x12 FullCap mAh,
++ *  0x2a CycleCount, 0x2c RelativeSOC %, 0x3c DesignCap mAh). Never unseals or writes flash.
++ * Restores GPIO52/53 TLMM mux configuration immediately after every transaction.
++ *
++ * Feeds hakios_battery_report() (drivers/board/battery.c -> BoardBattery.cpp IOPMPowerSource)
++ * so iOS status bar battery percentage, charging icon, and Settings > Battery show live telemetry.
++ *
++ * Boot-arg:
++ *   battery_sm8750=0  off (default)
++ *   battery_sm8750=1  poll TI BQ27Z561 @ 0x55 every 5 s and report to Darwin IOPMPowerSource
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/input.h>
++#include <sys/systm.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++
++#define say(...) hakios_say("batt8750: " __VA_ARGS__)
++
++void hakios_battery_sm8750_init(void);
++
++static vm_offset_t batt_tlmm;
++#define HAKIOS_TLMM batt_tlmm
++#include "tlmm.h"
++
++#define BATT_PIN_SDA        52u     /* haotian android.dts qupv3_se5_i2c_sda_active */
++#define BATT_PIN_SCL        53u     /* haotian android.dts qupv3_se5_i2c_scl_active */
++#define BATT_BQ_ADDR        0x55u   /* haotian android.dts bq27z561_standlone@55 */
++
++/* Standard TI BQ27Z561 SBS read-only register addresses (SLUUBO7) */
++#define BQ_REG_TEMP         0x06u   /* 0.1 Kelvin */
++#define BQ_REG_VOLT         0x08u   /* mV */
++#define BQ_REG_CURR         0x0cu   /* signed mA (+ charging, - discharging) */
++#define BQ_REG_REM_CAP      0x10u   /* mAh */
++#define BQ_REG_FULL_CAP     0x12u   /* mAh */
++#define BQ_REG_CYCLES       0x2au   /* count */
++#define BQ_REG_SOC          0x2cu   /* 0..100 % */
++#define BQ_REG_DESIGN_CAP   0x3cu   /* mAh */
++
++#define BATT_I2C_HALF_US    10u     /* ~50 kHz for reliable TI BQ27Z561 clock stretching */
++
++static LCK_GRP_DECLARE(batt_grp, "batt-sm8750");
++static LCK_MTX_DECLARE(batt_mtx, &batt_grp);
++
++static void
++batt_line(unsigned pin, bool high, uint32_t egpio)
++{
++	wr(GPIO_IO(pin), 0);
++	wr(GPIO_CFG(pin), CFG_PULL_UP | egpio | (high ? 0u : CFG_OUTPUT));
++}
++
++static bool
++batt_read_pin(unsigned pin)
++{
++	return (rd(GPIO_IO(pin)) & 1u) != 0;
++}
++
++static void
++batt_scl_wait_high(uint32_t egpio_scl)
++{
++	batt_line(BATT_PIN_SCL, true, egpio_scl);
++	for (unsigned i = 0; i < 400u; i++) {
++		if (batt_read_pin(BATT_PIN_SCL)) {
++			break;
++		}
++		sleep_us(2);
++	}
++	sleep_us(BATT_I2C_HALF_US);
++}
++
++static bool
++batt_i2c_tx_byte(uint8_t byte, uint32_t egpio_sda, uint32_t egpio_scl)
++{
++	for (int bit = 7; bit >= 0; bit--) {
++		batt_line(BATT_PIN_SDA, ((byte >> bit) & 1u) != 0, egpio_sda);
++		sleep_us(BATT_I2C_HALF_US);
++		batt_scl_wait_high(egpio_scl);
++		batt_line(BATT_PIN_SCL, false, egpio_scl);
++		sleep_us(BATT_I2C_HALF_US);
++	}
++	batt_line(BATT_PIN_SDA, true, egpio_sda);
++	sleep_us(BATT_I2C_HALF_US);
++	batt_scl_wait_high(egpio_scl);
++	bool ack = !batt_read_pin(BATT_PIN_SDA);
++	batt_line(BATT_PIN_SCL, false, egpio_scl);
++	sleep_us(BATT_I2C_HALF_US);
++	return ack;
++}
++
++static uint8_t
++batt_i2c_rx_byte(bool ack, uint32_t egpio_sda, uint32_t egpio_scl)
++{
++	uint8_t byte = 0;
++	batt_line(BATT_PIN_SDA, true, egpio_sda);
++	for (int bit = 7; bit >= 0; bit--) {
++		sleep_us(BATT_I2C_HALF_US);
++		batt_scl_wait_high(egpio_scl);
++		if (batt_read_pin(BATT_PIN_SDA)) {
++			byte |= (uint8_t)(1u << bit);
++		}
++		batt_line(BATT_PIN_SCL, false, egpio_scl);
++		sleep_us(BATT_I2C_HALF_US);
++	}
++	batt_line(BATT_PIN_SDA, !ack, egpio_sda);
++	sleep_us(BATT_I2C_HALF_US);
++	batt_scl_wait_high(egpio_scl);
++	batt_line(BATT_PIN_SCL, false, egpio_scl);
++	sleep_us(BATT_I2C_HALF_US);
++	batt_line(BATT_PIN_SDA, true, egpio_sda);
++	return byte;
++}
++
++/* Read one little-endian 16-bit SBS register from TI BQ27Z561 @ 0x55. */
++static bool
++bq_read_u16(uint8_t reg, uint16_t *out)
++{
++	lck_mtx_lock(&batt_mtx);
++	uint32_t saved_sda = rd(GPIO_CFG(BATT_PIN_SDA));
++	uint32_t saved_scl = rd(GPIO_CFG(BATT_PIN_SCL));
++	uint32_t egpio_sda = (saved_sda & CFG_EGPIO_PRESENT) ? CFG_EGPIO_APPS : 0u;
++	uint32_t egpio_scl = (saved_scl & CFG_EGPIO_PRESENT) ? CFG_EGPIO_APPS : 0u;
++	bool ok = false;
++
++	batt_line(BATT_PIN_SDA, true, egpio_sda);
++	batt_line(BATT_PIN_SCL, true, egpio_scl);
++	sleep_us(BATT_I2C_HALF_US);
++
++	/* START + write reg */
++	batt_line(BATT_PIN_SDA, false, egpio_sda);
++	sleep_us(BATT_I2C_HALF_US);
++	batt_line(BATT_PIN_SCL, false, egpio_scl);
++	sleep_us(BATT_I2C_HALF_US);
++
++	if (batt_i2c_tx_byte((uint8_t)(BATT_BQ_ADDR << 1), egpio_sda, egpio_scl) &&
++	    batt_i2c_tx_byte(reg, egpio_sda, egpio_scl)) {
++		/* Repeated START + read 2 bytes LE */
++		batt_line(BATT_PIN_SDA, true, egpio_sda);
++		sleep_us(BATT_I2C_HALF_US);
++		batt_scl_wait_high(egpio_scl);
++		batt_line(BATT_PIN_SDA, false, egpio_sda);
++		sleep_us(BATT_I2C_HALF_US);
++		batt_line(BATT_PIN_SCL, false, egpio_scl);
++		sleep_us(BATT_I2C_HALF_US);
++		if (batt_i2c_tx_byte((uint8_t)((BATT_BQ_ADDR << 1) | 1u), egpio_sda, egpio_scl)) {
++			uint8_t lo = batt_i2c_rx_byte(true, egpio_sda, egpio_scl);
++			uint8_t hi = batt_i2c_rx_byte(false, egpio_sda, egpio_scl);
++			*out = (uint16_t)((uint16_t)hi << 8 | lo);
++			ok = true;
++		}
++	}
++
++	/* STOP */
++	batt_line(BATT_PIN_SDA, false, egpio_sda);
++	sleep_us(BATT_I2C_HALF_US);
++	batt_scl_wait_high(egpio_scl);
++	batt_line(BATT_PIN_SDA, true, egpio_sda);
++	sleep_us(BATT_I2C_HALF_US);
++
++	/* Always restore original TLMM QUP1 SE5 mux */
++	wr(GPIO_CFG(BATT_PIN_SDA), saved_sda);
++	wr(GPIO_CFG(BATT_PIN_SCL), saved_scl);
++	lck_mtx_unlock(&batt_mtx);
++	return ok;
++}
++
++static bool
++bq_read_u16_retry(uint8_t reg, uint16_t *out)
++{
++	if (bq_read_u16(reg, out) && *out != 0xffffu) {
++		return true;
++	}
++	sleep_us(200);
++	return bq_read_u16(reg, out) && *out != 0xffffu;
++}
++
++static void
++battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t fails = 0;
++	uint16_t last_design = 6100u, last_cycles = 0u;
++	int16_t last_curr_ma = 0;
++
++	/* Let early boot settle */
++	sleep_ms(3000);
++	for (unsigned round = 0;; round++) {
++		uint16_t soc = 0, mv = 0, temp_dk = 0, curr_raw = 0;
++		uint16_t rem = 0, full = 0, design = 0, cycles = 0;
++
++		bool ok = bq_read_u16_retry(BQ_REG_SOC, &soc) &&
++		    bq_read_u16_retry(BQ_REG_VOLT, &mv) &&
++		    bq_read_u16_retry(BQ_REG_TEMP, &temp_dk) &&
++		    bq_read_u16_retry(BQ_REG_CURR, &curr_raw);
++
++		if (ok && soc <= 100u && mv >= 2500u && mv <= 5000u && temp_dk >= 2400u && temp_dk <= 3600u) {
++			int16_t curr_ma = (int16_t)curr_raw;
++			if (curr_ma > 15000 || curr_ma < -15000) {
++				curr_ma = last_curr_ma;
++			} else {
++				last_curr_ma = curr_ma;
++			}
++			int32_t temp_c100 = ((int32_t)temp_dk - 2731) * 10;
++			bool charging = curr_ma > 20;
++			struct hakios_battery_state b = { .size = sizeof(b) };
++
++			(void)bq_read_u16_retry(BQ_REG_REM_CAP, &rem);
++			(void)bq_read_u16_retry(BQ_REG_FULL_CAP, &full);
++			if (rem > 10000u) rem = 0u;
++			if (full > 10000u) full = 0u;
++			if (round == 0 || round % 30u == 0) {
++				if (bq_read_u16_retry(BQ_REG_DESIGN_CAP, &design) && design >= 2000u && design <= 10000u) {
++					last_design = design;
++				}
++				if (bq_read_u16_retry(BQ_REG_CYCLES, &cycles) && cycles <= 5000u) {
++					last_cycles = cycles;
++				}
++			}
++			b.percent_hundredths = (int32_t)soc * 100;
++			b.voltage_uv = (int32_t)mv * 1000;
++			b.current_ua = (int32_t)curr_ma * 1000;
++			b.temperature_hundredths = temp_c100;
++			b.present = 1;
++			b.external = charging ? 1 : 0;
++			b.status = charging ? (soc >= 100u ? 4 : 1) : 2;
++			b.charge_uah = (int32_t)rem * 1000;
++			b.full_uah = (int32_t)full * 1000;
++			b.design_uah = (int32_t)last_design * 1000;
++			b.cycles = (int32_t)last_cycles;
++			hakios_battery_report(&b);
++			fails = 0;
++			if (round < 2u || round % 12u == 0) {
++				say("BQ27Z561@0x55: SOC=%u%% V=%umV I=%dmA T=%d.%02dC rem=%u full=%u cyc=%u\n",
++				    soc, mv, (int)curr_ma, temp_c100 / 100,
++				    (temp_c100 < 0 ? -temp_c100 : temp_c100) % 100, rem, full, last_cycles);
++			}
++		} else {
++			if (fails < 4u) {
++				say("BQ27Z561@0x55 read failed (ok=%u soc=%u mv=%u)\n", ok ? 1u : 0u, soc, mv);
++			}
++			fails++;
++			if (fails >= 8u) {
++				say("BQ27Z561@0x55 unreachable after %u attempts; stopping poller\n", fails);
++				break;
++			}
++		}
++		sleep_ms(5000);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_battery_sm8750_init(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("battery_sm8750", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		return;
++	}
++	if (b->pins.tlmm == 0) {
++		return;
++	}
++	batt_tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
++	if (batt_tlmm == 0) {
++		return;
++	}
++	say("starting read-only TI BQ27Z561@0x55 poller on QUP1 SE5 (GPIO52/53)\n");
++	thread_t th;
++	if (kernel_thread_start(battery_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "batt-sm8750");
++		thread_deallocate(th);
++	}
++}
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 7124d93..4ae7327 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -39,6 +39,7 @@ extern void hakios_adsp_sm8750_init(void);
+ extern void hakios_audio_sm8750_init(void);
+ extern void hakios_wifi_sm8750_init(void);
+ extern void hakios_modem_sm8750_init(void);
++extern void hakios_battery_sm8750_init(void);
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -150,6 +151,7 @@ hakios_drivers_init(void)
+ 	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
+ 	hakios_wifi_sm8750_init();     /* boot-arg wifi_sm8750=1/2/4: WCN7861 PCIe0 + ath12k Wi-Fi */
+ 	hakios_modem_sm8750_init();    /* boot-arg modem_sm8750=1: SM8750 MPSS PAS/SMP2P/GLINK/QRTR (phase 1) */
++	hakios_battery_sm8750_init();  /* boot-arg battery_sm8750=1: haotian TI BQ27Z561@0x55 fuel gauge */
+ 	if (CONFIG_VIRTIO_SOUND) {
+ 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
+ 	}
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 4ea1fd4..57065c2 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,70 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,71 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -109,6 +109,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/wifi_sm8750.c	standard
+ +bsd/dev/board/wifi_sm8750_wlan.c	standard
+ +bsd/dev/board/modem_sm8750.c	standard
+++bsd/dev/board/battery_sm8750.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard

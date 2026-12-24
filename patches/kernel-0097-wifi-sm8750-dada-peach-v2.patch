@@ -1,0 +1,277 @@
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -80,6 +80,12 @@
+ int haotian_wifi_just_cycled(void);
+ uint64_t haotian_wifi_features(uint64_t own);
+ int haotian_wifi_no_cbc(void);
++void haotian_wifi_delay_us(unsigned int n);
++void haotian_wifi_post_hot_rst(void);
++int haotian_wifi_skip_sta_ps(void);
++int haotian_wifi_htt_stats(void);
++uint32_t haotian_wifi_tx_pace_ms(void);
++int haotian_wifi_max_bw40(void);
+ 
+ #define GCC_PHYS                0x00100000UL
+ #define GCC_SIZE                0x00200000UL
+@@ -185,7 +191,7 @@
+ };
+ 
+ static vm_offset_t w_gcc, w_tlmm, w_parf, w_phy, w_dbi, w_atu, w_conf, w_clkref, w_mhi;
+-static uint64_t w_bar_size, w_msi_sink_pa;
++static uint64_t w_bar_pa, w_bar_size, w_msi_sink_pa;
+ static uint16_t w_cfg_pcie, w_msi_cap;
+ static uint32_t w_fw_rev = 2;
+ static volatile bool w_leaving;
+@@ -359,8 +365,8 @@
+ {
+ 	static const struct { const char *name; uint32_t mv, mode, top; } rails[] = {
+ 		{ "ldof3", 1800, 7, 1800 }, { "ldof2", 1200, 7, 1200 },
+-		{ "smpd4",  876, 0, 1036 }, { "smpf5",  876, 0, 1000 },
+-		{ "smpg3", 1860, 0, 2000 }, { "smpi7", 1312, 0, 1340 },
++		{ "smpd4",  960, 0, 1036 }, { "smpf5",  920, 0, 1000 },
++		{ "smpg3", 1900, 0, 2000 }, { "smpi7", 1328, 0, 1340 },
+ 		{ "ldok6", 1800, 7, 1860 },
+ 	};
+ 	uint32_t top = 1, more = 1, antshare = 1;
+@@ -374,17 +380,17 @@
+ 			say("rails: %s vote failed\n", rails[i].name);
+ 		}
+ 	}
+-	/* AOSS QMP WLAN PDC: default 1 = exact haotian Android DT (876 mV; no 814 mV undervolt) */
++	/* AOSS QMP WLAN PDC: default 3 = safe 4-rail Peach v2 floor/ceiling (no 814 mV undervolt) */
+ 	static bool pdc_sent;
+-	uint32_t pdc = 1, swctrl = 1;
++	uint32_t pdc = 3, swctrl = 1;
+ 	(void)PE_parse_boot_argn("wifi_pdc", &pdc, sizeof(pdc));
+ 	(void)PE_parse_boot_argn("wifi_swctrl", &swctrl, sizeof(swctrl));
+ 	if ((pdc | swctrl) && !pdc_sent) {
+ 		static const char *const msgs[] = {
+ 			"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
+ 			"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
+-			"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",
+-			"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",
++			"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 920}",
++			"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 880}",
+ 		};
+ 		unsigned ok = 0;
+ 		for (unsigned i = 0; i < 4u; i++) {
+@@ -400,13 +406,16 @@
+ 			for (unsigned i = 0; i < 4u; i++) (void)hakios_aoss_qmp_send(up[i]);
+ 		} else if (pdc >= 3u) {
+ 			static const char *const up3[] = {
+-				"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 876}",
+-				"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
+-				"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
++				"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 920}",
++				"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 880}",
++				"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1328}",
++				"{class: wlan_pdc, ss: rf, res: s7i.v, dwnval: 1312}",
++				"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1900}",
++				"{class: wlan_pdc, ss: rf, res: s3g.v, dwnval: 1860}",
+ 			};
+-			for (unsigned i = 0; i < 3u; i++) (void)hakios_aoss_qmp_send(up3[i]);
+-		}
+-		say("WLAN PDC QMP: %u/4 messages taken\n", ok);
++			for (unsigned i = 0; i < 6u; i++) (void)hakios_aoss_qmp_send(up3[i]);
++		}
++		say("WLAN PDC QMP (mode %u): %u/4 base messages taken\n", pdc, ok);
+ 		pdc_sent = true;
+ 	}
+ 	/* Crystal clocks: haotian cmd_db uses rfclka1 (try clka1 fallback) */
+@@ -568,7 +577,7 @@
+ 
+ 	w_wr(w_dbi + DBI_BUS_NUMBERS, 0x00010100u);
+ 	w_wr(w_dbi + DBI_COMMAND, w_rd(w_dbi + DBI_COMMAND) | 6u);
+-	uint32_t gen = 0;
++	uint32_t gen = 2;
+ 	(void)PE_parse_boot_argn("wifi_gen", &gen, sizeof(gen));
+ 	if (gen >= 1u && gen <= 3u) {
+ 		w_wr(w_dbi + DBI_MISC_CONTROL_1, w_rd(w_dbi + DBI_MISC_CONTROL_1) | 1u);
+@@ -654,6 +663,7 @@
+ 
+ 	uint64_t map_sz = (sz > 0x100000ULL) ? 0x100000ULL : sz;
+ 	if (w_mhi == 0) w_mhi = ml_io_map((vm_offset_t)bar, (vm_size_t)map_sz);
++	w_bar_pa = bar;
+ 	w_bar_size = map_sz;
+ 	if (w_mhi == 0) return;
+ 	uint32_t bhi = w_rd(w_mhi + 0x28u);
+@@ -780,6 +790,7 @@
+ 	}
+ 	hp.live++;
+ 	bzero((void *)(hp.base_va + off), (size_t)block);
++	__builtin_arm_dsb(0xf);
+ 	if (pa != NULL) *pa = hp.base_pa + off;
+ 	return (void *)(hp.base_va + off);
+ }
+@@ -941,6 +952,7 @@
+ plat_dma_map(void *p, __unused size_t n, __unused int dir)
+ {
+ 	if ((vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) return 0;
++	__builtin_arm_dsb(0xf);
+ 	return hp.base_pa + (uint64_t)((vm_offset_t)p - hp.base_va);
+ }
+ static void plat_dma_sync(__unused uint64_t bus, __unused size_t n, __unused int dir) { __builtin_arm_dsb(0xf); }
+@@ -1016,11 +1028,29 @@
+ 	return 0;
+ }
+ 
++static uint32_t
++w_mrrs_opt(void)
++{
++	static int32_t cached = -1;
++	if (cached < 0) {
++		uint32_t m = 2; /* 512B MRRS (matches Peach v2 Android / dada stability) */
++		(void)PE_parse_boot_argn("wifi_mrrs", &m, sizeof(m));
++		cached = (int32_t)(m & 7u);
++	}
++	return (uint32_t)cached;
++}
++
+ static int
+ w_cfg_write(int off, int size, uint32_t v)
+ {
+ 	uint32_t uoff = (uint32_t)off;
+ 	uint32_t real = (uoff & 0x80000000u) ? (uint32_t)w_cfg_pcie + (uoff & 0xffffu) : uoff;
++	if (off == (int)0x80000008u && size == 2) {
++		uint32_t m = w_mrrs_opt();
++		if (m != 0) {
++			v = (v & ~0x7000u) | (m << 12) | 0x1fu;
++		}
++	}
+ 	if (w_conf == 0 || real + 4u > 0x1000u) return 1;
+ 	if (size >= 4) {
+ 		w_wr(w_conf + (real & ~3u), v);
+@@ -1030,6 +1060,90 @@
+ 		w_wr(w_conf + (real & ~3u), (w_rd(w_conf + (real & ~3u)) & ~mask) | ((v << shift) & mask));
+ 	}
+ 	return 0;
++}
++
++/* Non-reentrant microsecond wait for ath12k udelay() (must not pump lx_pump inside RX/CE handlers). */
++void
++haotian_wifi_delay_us(unsigned int n)
++{
++	if (n != 0) {
++		delay_for_interval(n, NSEC_PER_USEC);
++	}
++}
++
++/*
++ * Verify and restore endpoint PCIe config registers (BAR0, Command, MRRS/RC DevCtl, LTR/L1SS, MSI)
++ * right after ath12k_pci_enable_ltssm() pulses GCC_GCC_PCIE_HOT_RST.
++ */
++void
++haotian_wifi_post_hot_rst(void)
++{
++	uint32_t d0 = 0, d1 = 0, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before, ltr = 1;
++	unsigned waited;
++
++	if (w_dbi == 0 || w_conf == 0 || w_bar_pa == 0) {
++		return;
++	}
++	for (waited = 0; waited < 50u; waited++) {
++		d0 = w_rd(w_dbi + DBI_PORT_DEBUG0);
++		d1 = w_rd(w_dbi + DBI_PORT_DEBUG1);
++		if ((d1 & (1u << 4)) && (d0 & 0x3fu) == 0x11u) {
++			break;
++		}
++		sleep_ms(1);
++	}
++	if ((w_rd(w_conf) & 0xffffu) != 0x17cbu) {
++		say("post-hot-rst: endpoint ID %#x not ready (LTSSM %#x debug1 %#x)\n", w_rd(w_conf), d0 & 0x3fu, d1);
++		return;
++	}
++	cmd_before = w_rd(w_conf + 0x04u);
++	bar0_before = w_rd(w_conf + 0x10u);
++	devctl2_before = w_rd(w_conf + 0x98u);
++	l1ss_before = w_rd(w_conf + 0x204u);
++	if ((bar0_before & ~0xfu) != (uint32_t)w_bar_pa) {
++		w_wr(w_conf + 0x10u, (uint32_t)w_bar_pa | 4u);
++		w_wr(w_conf + 0x14u, (uint32_t)(w_bar_pa >> 32));
++		sleep_us(50);
++	}
++	if ((cmd_before & 6u) != 6u) {
++		w_wr(w_conf + 0x04u, cmd_before | 6u);
++		sleep_us(50);
++	}
++	if (w_cfg_read((int)0x80000008u, 2, &devctl) == 0) {
++		uint32_t m = w_mrrs_opt();
++		if (m != 0) {
++			(void)w_cfg_write((int)0x80000008u, 2, (devctl & ~0x7000u) | (m << 12) | 0x1fu);
++			/* Match Android msm_pcie_config_controller RC DevCtl (MRRS=4096B + RO/NoSnoop/ErrRpt: 0x581f) */
++			uint32_t rc = w_rd(w_dbi + 0x78u);
++			w_wr(w_dbi + 0x78u, (rc & ~0x7000u) | (5u << 12) | 0x81fu);
++		} else if ((devctl & 0x7000u) != 0) {
++			(void)w_cfg_write((int)0x80000008u, 2, devctl & ~0x7000u);
++		}
++		(void)w_cfg_read((int)0x80000008u, 2, &devctl);
++	}
++	(void)PE_parse_boot_argn("wifi_ltr", &ltr, sizeof(ltr));
++	if (ltr != 0) {
++		w_wr(w_dbi + 0x98u, w_rd(w_dbi + 0x98u) | (1u << 10));
++		w_wr(w_conf + 0x98u, w_rd(w_conf + 0x98u) | (1u << 10));
++		w_wr(w_dbi + 0x184u, (w_rd(w_dbi + 0x184u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++		w_wr(w_conf + 0x204u, (w_rd(w_conf + 0x204u) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2u ? 0xfu : 0u));
++	}
++	if (w_msi_cap != 0 && w_msi_sink_pa != 0 && w_rd(w_conf + w_msi_cap + 4u) == 0) {
++		uint32_t mctl = w_rd(w_conf + w_msi_cap);
++		int is64 = (int)((mctl >> 23) & 1u);
++		w_wr(w_conf + w_msi_cap + 4u, (uint32_t)w_msi_sink_pa);
++		if (is64) {
++			w_wr(w_conf + w_msi_cap + 8u, (uint32_t)(w_msi_sink_pa >> 32));
++			w_wr(w_conf + w_msi_cap + 12u, 0);
++		} else {
++			w_wr(w_conf + w_msi_cap + 8u, 0);
++		}
++		mctl = (mctl & 0xff8fffffu) | (4u << 20);
++		w_wr(w_conf + w_msi_cap, mctl);
++	}
++	say("post-hot-rst (%ums): lnk %#x; ep cmd %#x->%#x bar0 %#x devctl %#x devctl2 %#x->%#x l1ss %#x->%#x\n",
++	    waited, w_rd(w_dbi + DBI_LINK_CONTROL), cmd_before & 0xffffu, w_rd(w_conf + 0x04u) & 0xffffu, bar0_before,
++	    devctl, devctl2_before, w_rd(w_conf + 0x98u), l1ss_before, w_rd(w_conf + 0x204u));
+ }
+ 
+ static int
+@@ -1074,14 +1188,18 @@
+ int haotian_wifi_rddm_seen(uint64_t since) { return w_rddm_at != 0 && w_rddm_at >= since; }
+ int haotian_wifi_cbc_cold(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_cbccold", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_coex(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_coex", &v, sizeof(v)); return v != 0; }
+-uint32_t haotian_wifi_vcmode(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_vcmode", &v, sizeof(v)); return v; }
++uint32_t haotian_wifi_vcmode(void) { uint32_t v = 5; (void)PE_parse_boot_argn("wifi_vcmode", &v, sizeof(v)); return v; }
+ int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_skip_sta_ps(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_skip_staps", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
+-int haotian_wifi_hw_mode(void) { uint32_t m = 1; (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
+-int haotian_wifi_sar(void) { uint32_t v = 20; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
++int haotian_wifi_hw_mode(void) { uint32_t m = 255; (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
++int haotian_wifi_sar(void) { uint32_t v = 24; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_no_cbc(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_htt_stats(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_httstats", &v, sizeof(v)); return v != 0; }
++uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 2; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }
++int haotian_wifi_max_bw40(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_bw40", &v, sizeof(v)); return v != 0; }
+ 
+ uint32_t
+ haotian_wifi_credits(uint32_t offered)
+@@ -1176,7 +1294,9 @@
+ 		return;
+ 	}
+ 	if (w_cfg_read((int)0x80000008u, 2, &ctl) == 0) {
+-		(void)w_cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
++		uint32_t m = w_mrrs_opt();
++		(void)w_cfg_write((int)0x80000008u, 2, m != 0 ? ((ctl & ~0x7000u) | (m << 12) | 0x1fu) : (ctl & ~0x7000u));
++		(void)w_cfg_read((int)0x80000008u, 2, &ctl);
+ 	}
+ 	if (have_msi && w_msi_cap != 0) {
+ 		(void)w_cfg_write(w_msi_cap + 4, 4, msi[1]);
+@@ -1185,7 +1305,7 @@
+ 		(void)w_cfg_write(w_msi_cap + 0, 4, msi[0]);
+ 	}
+ 	say("cycle complete: MHI status=%#x devctl=%#x msi=%s(%#x@%#x)\n",
+-	    w_rd(w_mhi + 0x48u), ctl & ~0x7000u, have_msi ? "restored" : "none", msi[0], msi[1]);
++	    w_rd(w_mhi + 0x48u), ctl, have_msi ? "restored" : "none", msi[0], msi[1]);
+ }
+ 
+ static void

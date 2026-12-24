@@ -13,3 +13,9 @@
 *.efi   binary
 *.img   binary
 *.dtb   binary
+*.fd    binary
+*.bin   binary
+*.zip   binary
+*.xnup  binary
+*.gz    binary
+*.tar   binary

@@ -1,0 +1,159 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] apfs/init/audio: reparent synthetic aliases, include synth nlink, unify HAL mount, log audio to console
+
+1. fs/apfs/apfs_vfsops.c: apfs_sysctl_synthetic looked up TARGET before adding
+   the alias, leaving tvp parented under /private/var/staged_system_apps. Once
+   ramfs covered /private/var, ATTR_CMN_FULLPATH and F_GETPATH returned the
+   covered /private/var/staged_system_apps/*.app path and lsd failed with ENOENT
+   on all 50 staged apps. Reparent tvp via vnode_update_identity (and refresh in
+   apfs_node_vnode) so canonical paths resolve under /Applications.
+2. fs/apfs/apfs_vnops.c: count synthetic children in directory va_nlink and size
+   so BSD fts leaf optimization never stops before synthetic subdirectories.
+3. init/init.c: on raw merged-cryptex IPSW volumes (!has_launchd_darwin), defer
+   /System/Library/Audio/Plug-Ins/HAL mounting to mkxpc so HAL is bind-mounted
+   as a single unified directory without child mountpoints that getattrlistbulk
+   skips.
+4. components/audio/audio_plugin.c: mirror rate-limited say() lifecycle lines to
+   /dev/console so HakiosAudio.driver init and Actuator playback are visible.
+
+---
+diff --git a/fs/apfs/apfs_vfsops.c b/fs/apfs/apfs_vfsops.c
+--- a/fs/apfs/apfs_vfsops.c
++++ b/fs/apfs/apfs_vfsops.c
+@@ -500,9 +500,16 @@
+ 				 * adding one purges its directory's entries.)  The name cache keeps
+ 				 * one name per vnode and leaves one that has a name already as it is.
+ 				 */
+-				if (dvp != NULLVP && cnp != NULL && (cnp->cn_flags & MAKEENTRY)) {
+-					cache_enter(dvp, vp, cnp);
+-					os_atomic_inc(&am->am_node_named, relaxed);
++				if (dvp != NULLVP && cnp != NULL) {
++					if (an->an_parent == APFS_VP(dvp)->an_id && vnode_parent(vp) != dvp) {
++						vnode_update_identity(vp, dvp, cnp->cn_nameptr,
++						    cnp->cn_namelen, cnp->cn_hash,
++						    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME | VNODE_UPDATE_CACHE);
++					}
++					if (cnp->cn_flags & MAKEENTRY) {
++						cache_enter(dvp, vp, cnp);
++						os_atomic_inc(&am->am_node_named, relaxed);
++					}
+ 				}
+ 				*vpp = vp;
+ 				return 0;
+@@ -542,9 +549,9 @@
+ 				size = ino.size;       /* the stream's size is still better than nothing */
+ 				error = 0;
+ 			}
+-			/* a directory with another name: ".." is where that name is */
++			/* an object with another name: ".." and va_parentid are where that name is */
+ 			for (i = 0; i < am->am_nsynth; i++) {
+-				if (am->am_synth[i].alias && !am->am_synth[i].is_file && am->am_synth[i].id == obj_id) {
++				if (am->am_synth[i].alias && am->am_synth[i].id == obj_id) {
+ 					ino.parent_id = am->am_synth[i].parent;
+ 				}
+ 			}
+@@ -761,11 +768,26 @@
+ 			sy->is_file = target_is_file;
+ 			sy->id = id;
+ 			strlcpy(sy->name, name, sizeof(sy->name));
++			if (tvp != NULLVP) {
++				struct apfs_node *tn = APFS_VP(tvp);
++
++				tn->an_parent = dn->an_id;
++				tn->an_ino.parent_id = dn->an_id;
++			}
+ 			am->am_nsynth++;
+ 			error = 0;
+ 		}
+ 	}
+ 	apfs_unlock(am);
++	if (error == 0 && tvp != NULLVP) {
++		/*
++		 * Target lookup attached tvp under its backing directory; move its
++		 * VFS identity to the synthetic parent so F_GETPATH and ATTR_CMN_FULLPATH
++		 * resolve through the alias after /private/var is covered by ramfs.
++		 */
++		vnode_update_identity(tvp, dvp, name, (int)len, 0,
++		    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME | VNODE_UPDATE_CACHE);
++	}
+ 	/* the parent's entries changed: what the name cache has of it is stale */
+ 	cache_purge(dvp);
+ 	cache_purge_negatives(dvp);     /* (the new name was known not to be there) */
+diff --git a/fs/apfs/apfs_vnops.c b/fs/apfs/apfs_vnops.c
+--- a/fs/apfs/apfs_vnops.c
++++ b/fs/apfs/apfs_vnops.c
+@@ -360,21 +360,32 @@
+ 	struct apfs_node *an = APFS_VP(vp);
+ 	struct apfs_inode ino;
+ 	uint64_t size = 0;
+-	int error;
++	uint32_t dir_children;
+ 
+ 	ino = an->an_ino;
+ 	size = an->an_size;
++	dir_children = (uint32_t)ino.nchildren;
+ 	/*
+-	 * A directory's count is of its entries (j_inode_val's nchildren): Apple's APFS says that and
+-	 * "." and ".." as its links, and 32 bytes for each as its size. (Not 2 links: fts would take
+-	 * that for a directory without subdirectories.)
++	 * A directory's count is of its entries (j_inode_val's nchildren plus any synthetic
++	 * entries added via kern.apfs_synthetic): Apple's APFS says that and "." and ".." as
++	 * its links, and 32 bytes for each as its size. (Not 2 links, and not omitting synthetic
++	 * entries: fts leaf optimization would stop stat'ing subdirs after nlink - 2!)
+ 	 */
+ 	if (vnode_isdir(vp)) {
+-		size = ((uint64_t)ino.nchildren + 2) * 32;
++		if (am->am_nsynth > 0) {
++			apfs_lock(am);
++			for (uint32_t i = 0; i < am->am_nsynth; i++) {
++				if (am->am_synth[i].parent == an->an_id) {
++					dir_children++;
++				}
++			}
++			apfs_unlock(am);
++		}
++		size = ((uint64_t)dir_children + 2) * 32;
+ 	}
+ 
+ 	VATTR_RETURN(vap, va_rdev, (dev_t)ino.rdev);
+-	VATTR_RETURN(vap, va_nlink, vnode_isdir(vp) ? (uint32_t)ino.nchildren + 2 : (uint32_t)(ino.nchildren > 0
++	VATTR_RETURN(vap, va_nlink, vnode_isdir(vp) ? dir_children + 2 : (uint32_t)(ino.nchildren > 0
+ 	    ? ino.nchildren : 1));
+ 	VATTR_RETURN(vap, va_data_size, size);
+ 	VATTR_RETURN(vap, va_total_size, size);
+diff --git a/init/init.c b/init/init.c
+--- a/init/init.c
++++ b/init/init.c
+@@ -312,13 +312,13 @@
+ 		 */
+ 		check(stat("/flash/hakios", &fw_st) == 0 || synthetic_dir("/flash/hakios"),
+ 		    "a synthetic /hakios on it, for this image");
+-		if (stat(in_image("/lib/HakiosAudio.driver"), &fw_st) == 0 &&
++		if (has_launchd_darwin && stat(in_image("/lib/HakiosAudio.driver"), &fw_st) == 0 &&
+ 		    stat("/flash/System/Library/Audio/Plug-Ins/HAL", &fw_st) == 0) {
+ 			check((stat("/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", &fw_st) == 0 ||
+ 			    synthetic_dir("/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver")) &&
+ 			    bind_dir(in_image("/lib/HakiosAudio.driver"), "/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver"),
+ 			    "HakiosAudio.driver on the system image HAL");
+-		} else if (stat(in_image("/hal"), &fw_st) == 0 &&
++		} else if (has_launchd_darwin && stat(in_image("/hal"), &fw_st) == 0 &&
+ 		    stat("/flash/System/Library/Audio/Plug-Ins/HAL", &fw_st) == 0) {
+ 			check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 			    "our audio HAL on the system image");
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -290,6 +290,13 @@
+ 		n = sizeof(line) - 1;
+ 	}
+ 	write(2, line, (size_t)n);
++	if (n > 0) {
++		int cfd = open("/dev/console", O_WRONLY | O_NOCTTY);
++		if (cfd >= 0) {
++			(void)write(cfd, line, (size_t)n);
++			close(cfd);
++		}
++	}
+ }
+ 
+ /*

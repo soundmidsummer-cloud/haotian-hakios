@@ -1,35 +1,5 @@
-From 8a7b935268515d422ef1bb54b462197b56a51db0 Mon Sep 17 00:00:00 2001
-From: haotian-hakios <soundmidsummer@gmail.com>
-Date: Sun, 6 Dec 2026 08:49:28 +0800
-Subject: [PATCH] gpu: add Adreno 8xx Stage 2 CX GDSC, clocks and
- CX_MISC/RSCC/SMMU/GMU probe (adreno8=3/4)
-
-Extend drivers/board/adreno_gen8.c with step 3 (GPUCC CX GDSC power-on
-and CX/GMU/AHB/SMMU/HUB/MEMNOC branch clocks) and step 4 (read-only
-inspection of cx_misc, rscc, kgsl-smmu IDR0..7, and GMU status), with
-guaranteed reverse-order clock/GDSC rollback. Verified on real Xiaomi
-15 Pro (SM8750 / Adreno 830v2): CX GDSC up in 132 us, SMMUv2.4 21 CB /
-24 SMRG, GMU cold reset 0x1, clean rollback to cx_gdscr=0x222f001.
----
- Documentation/boot-args.md  |   2 +-
- drivers/board/adreno_gen8.c | 213 +++++++++++++++++++++++++++++++++---
- 2 files changed, 200 insertions(+), 15 deletions(-)
-
-diff --git a/Documentation/boot-args.md b/Documentation/boot-args.md
-index 6b31fa2..1a4cf49 100644
---- a/Documentation/boot-args.md
-+++ b/Documentation/boot-args.md
-@@ -43,7 +43,7 @@ beside the code, so the file named in each heading has the full explanation.
- 
- | Argument | What the source says |
- | --- | --- |
--| `adreno8` | adreno8=1 read QFPROM GPU speed-bin fuse (+0x138), GCC GPU clocks (0x71010/0x71150/0x52000), and RPMh cmd-db ARC rails (gfx.lvl, cx.lvl, mx.lvl, gmxc.lvl) + DDR/CNOC BCMs. |
-+| `adreno8` | Strictly step-gated via boot-arg adreno8=N (default 0: off): |
- 
- ### `bsd/dev/board/backlight.c`
- 
 diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
-index 1b539b4..3625148 100644
+index 1b539b4f..36251480 100644
 --- a/drivers/board/adreno_gen8.c
 +++ b/drivers/board/adreno_gen8.c
 @@ -1,16 +1,16 @@
@@ -305,6 +275,3 @@ index 1b539b4..3625148 100644
 -	printf("adreno8: read-only inspection complete (adreno8=%u, zero registers written)\n", steps);
 +	adreno8_step3_and_4(gpucc, steps);
  }
--- 
-2.43.0
-

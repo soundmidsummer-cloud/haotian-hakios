@@ -1,0 +1,3196 @@
+/*
+ * libhakios-cellular.dylib: makes the cellular settings of iOS visible and working on haotian, where the
+ * baseband stack is this kernel's SM8750 modem driver (drivers/board/modem_sm8750.c) and not
+ * Apple's CommCenter + AppleBaseband.
+ *
+ * iOS's Settings app (Preferences) builds its list from PreferencesUI.framework/Settings.plist.
+ * The "Cellular" row there carries requiredCapabilities ["cellular-data"], and Preferences.framework
+ * asks PSCapabilityManager about every such key:
+ *     -capabilityBoolAnswer:   (BOOL)
+ *     -capabilityAnswer:       (id / NSNumber)
+ *     -hasCapabilities:        (NSArray of keys or dictionaries)
+ * With no Apple modem in the device tree (MobileGestalt says nothing), those answers are NO and
+ * the row is never shown. This library answers YES for "cellular-data" only (and only those keys:
+ * every other key is handed to the original method), so Settings shows its own Cellular pane.
+ *
+ * The pane itself asks CoreTelephony (CommCenter, which does not run here) for the SIM's
+ * subscription and status; without an answer it is empty. CoreTelephonyClient's proxies are
+ * wrapped and those requests answered here: one subscription in slot 1, SIM present and good,
+ * Ready. The pane's Cellular Data switch (PSCellularDataSettingsDetail, PSCellularDataSpecifier /
+ * PSUICellularDataSpecifier, PSListController / PSSpecifier) is answered from the kernel's
+ * kern.hakios.cellular_mode and its flips write that sysctl: bit 0 mobile data off, bit 1 airplane
+ * mode (drivers/board/modem_sm8750.c stops / restarts the WDS data session, puts the modem in low
+ * power for airplane mode). The kernel publishes its state as kern.hakios.cellular_* (sim, up,
+ * registered, bars, dbm, radio, operator, data, mode, mode_applied).
+ *
+ * Everything it does is logged to /dev/console as "hakios-cell: ...".
+ */
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <ptrauth.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static int cell_fd = -1;
+static int cell_logs;
+
+static void
+cell_log(const char *format, ...)
+{
+	char line[512];
+	int n;
+
+	if (cell_fd < 0 || cell_logs > 12000) {
+		return;
+	}
+	cell_logs++;
+	n = snprintf(line, sizeof(line), "hakios-cell: %s[%d]: ", getprogname(), getpid());
+	if (n < 0 || (size_t)n >= sizeof(line) - 2) {
+		return;
+	}
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line + n, sizeof(line) - (size_t)n - 2, format, ap);
+	va_end(ap);
+	size_t len = strlen(line);
+
+	if (len == 0 || line[len - 1] != '\n') {
+		line[len++] = '\n';
+		line[len] = '\0';
+	}
+	(void)write(cell_fd, line, len);
+}
+
+/* ---- the rows: PSCapabilityManager ------------------------------------------------------------- */
+
+/* The capabilities this phone has but MobileGestalt does not tell Settings. */
+static const char *const cell_capabilities[] = {
+	"cellular-data",
+	"telephony",
+	"CellularTelephonyCapability",
+	"any-telephony",
+	"HasBaseband",
+	"Supports5G",
+	"cellular-plan",
+	"green-tea",
+	"sms",
+	"mms",
+	"voip",
+	"DeviceSupportsCellularData",
+	"CellularData",
+	"baseband",
+};
+
+static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef key, void *opts, int *error);
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef key, void *opts);
+static bool (*orig_MGGetBoolAnswer)(CFStringRef key);
+
+static NSMutableSet *mg_seen;
+static int mg_log_count;
+static BOOL mg_log_all;
+
+static BOOL
+mg_key_is_ours(CFStringRef key, char *buf, size_t cap)
+{
+	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID()) {
+		return NO;
+	}
+	if (!CFStringGetCString(key, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+		buf[0] = '\0';
+		return NO;
+	}
+	for (size_t i = 0; i < sizeof(cell_capabilities) / sizeof(cell_capabilities[0]); i++) {
+		if (strcmp(buf, cell_capabilities[i]) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static void
+mg_note(const char *fn, const char *key, BOOL ours, CFTypeRef ans)
+{
+	if (!mg_log_all && !ours) {
+		return;
+	}
+	if (key[0] == '\0' || mg_seen == nil) {
+		return;
+	}
+	if (!ours && mg_log_count >= 180) {
+		return;
+	}
+	@synchronized (mg_seen) {
+		NSString *k = [NSString stringWithUTF8String:key];
+		if (k == nil || [mg_seen containsObject:k]) {
+			return;
+		}
+		[mg_seen addObject:k];
+		mg_log_count++;
+	}
+	const char *val = "nil";
+	if (ours) {
+		val = "YES (ours)";
+	} else if (ans == kCFBooleanTrue) {
+		val = "TRUE";
+	} else if (ans == kCFBooleanFalse) {
+		val = "FALSE";
+	} else if (ans != NULL) {
+		val = "non-nil";
+	}
+	cell_log("MG %s(\"%s\") -> %s", fn, key, val);
+}
+
+static CFTypeRef
+our_MGCopyAnswerWithError(CFStringRef key, void *opts, int *error)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		if (error != NULL) {
+			*error = 0;
+		}
+		mg_note("CopyWithError", buf, YES, kCFBooleanTrue);
+		return kCFBooleanTrue;
+	}
+	CFTypeRef ans = orig_MGCopyAnswerWithError != NULL ? orig_MGCopyAnswerWithError(key, opts, error) : NULL;
+	mg_note("CopyWithError", buf, NO, ans);
+	return ans;
+}
+
+static bool
+our_MGGetBoolAnswer(CFStringRef key)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		mg_note("GetBool", buf, YES, kCFBooleanTrue);
+		return true;
+	}
+	bool yes = orig_MGGetBoolAnswer != NULL ? orig_MGGetBoolAnswer(key) : false;
+	mg_note("GetBool", buf, NO, yes ? kCFBooleanTrue : kCFBooleanFalse);
+	return yes;
+}
+
+static CFTypeRef
+our_MGCopyAnswer(CFStringRef key, void *opts)
+{
+	char buf[128];
+
+	if (mg_key_is_ours(key, buf, sizeof(buf))) {
+		mg_note("Copy", buf, YES, kCFBooleanTrue);
+		return kCFBooleanTrue;
+	}
+	CFTypeRef ans = orig_MGCopyAnswer != NULL ? orig_MGCopyAnswer(key, opts) : NULL;
+	mg_note("Copy", buf, NO, ans);
+	return ans;
+}
+
+/* Reject PC-relative instructions and control-flow instructions when relocating a 4-word prologue. */
+static BOOL
+mg_word_relocatable(uint32_t w)
+{
+	if ((w & 0x7c000000u) == 0x14000000u) return NO; /* b / bl */
+	if ((w & 0xff000010u) == 0x54000000u) return NO; /* b.cond */
+	if ((w & 0x7e000000u) == 0x34000000u) return NO; /* cbz / cbnz */
+	if ((w & 0x7e000000u) == 0x36000000u) return NO; /* tbz / tbnz */
+	if ((w & 0x1f000000u) == 0x10000000u) return NO; /* adr / adrp */
+	if ((w & 0x3b000000u) == 0x18000000u) return NO; /* ldr (literal) */
+	if ((w & 0xfe000000u) == 0xd6000000u) return NO; /* br / blr / ret / retaa / retab */
+	return YES;
+}
+
+static BOOL
+mg_probe_16(const char *name, BOOL need_reloc, uint64_t *where_out, uint32_t orig_out[4])
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	if (at == NULL) {
+		cell_log("MG: %s missing", name);
+		return NO;
+	}
+	uint64_t where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	Dl_info d0 = { 0 }, d1 = { 0 };
+	int ok0 = dladdr((const void *)(uintptr_t)where, &d0);
+	int ok1 = dladdr((const void *)(uintptr_t)(where + 15), &d1);
+	uint32_t w[4];
+	memcpy(w, (const void *)(uintptr_t)where, sizeof(w));
+	cell_log("MG: probe %s @%#llx w=[%08x %08x %08x %08x] sym=%s/%s", name,
+	    (unsigned long long)where, w[0], w[1], w[2], w[3],
+	    (ok0 && d0.dli_sname) ? d0.dli_sname : "?",
+	    (ok1 && d1.dli_sname) ? d1.dli_sname : "?");
+	void *s0 = ok0 && d0.dli_saddr != NULL ? ptrauth_strip(d0.dli_saddr, ptrauth_key_function_pointer) : NULL;
+	void *s1 = ok1 && d1.dli_saddr != NULL ? ptrauth_strip(d1.dli_saddr, ptrauth_key_function_pointer) : NULL;
+	if (!ok0 || !ok1 || s0 == NULL || s0 != (void *)(uintptr_t)where || s1 != s0) {
+		cell_log("MG: %s < 16 bytes (overlaps next symbol %s), skipping patch", name,
+		    (ok1 && d1.dli_sname) ? d1.dli_sname : "?");
+		return NO;
+	}
+	if (need_reloc) {
+		for (int i = 0; i < 4; i++) {
+			if (!mg_word_relocatable(w[i])) {
+				cell_log("MG: %s word[%d]=%08x not relocatable, skipping patch", name, i, w[i]);
+				return NO;
+			}
+		}
+	} else {
+		for (int i = 0; i < 3; i++) {
+			if ((w[i] & 0xfc000000u) == 0x14000000u || (w[i] & 0xfe000000u) == 0xd6000000u) {
+				cell_log("MG: %s ends early at word[%d]=%08x, skipping patch", name, i, w[i]);
+				return NO;
+			}
+		}
+	}
+	*where_out = where;
+	memcpy(orig_out, w, sizeof(w));
+	return YES;
+}
+
+static BOOL
+mg_patch_jump16(const char *name, uint64_t where, uint64_t target)
+{
+	uint32_t words[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)target, (uint32_t)(target >> 32) };
+	vm_address_t page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	vm_size_t len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		cell_log("MG: %s vm_protect RW|COPY failed", name);
+		return NO;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return YES;
+}
+
+static BOOL
+mg_branch(const char *name, const void *to)
+{
+	uint64_t where = 0;
+	uint32_t orig[4];
+	if (!mg_probe_16(name, NO, &where, orig)) {
+		return NO;
+	}
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	return mg_patch_jump16(name, where, target);
+}
+
+static BOOL
+mg_hook_trampoline(const char *name, const void *to, void **orig_fn_out)
+{
+	uint64_t where = 0;
+	uint32_t orig[4];
+	if (!mg_probe_16(name, YES, &where, orig)) {
+		return NO;
+	}
+	vm_address_t tramp = 0;
+	if (vm_allocate(mach_task_self(), &tramp, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+		cell_log("MG: %s trampoline vm_allocate failed", name);
+		return NO;
+	}
+	uint64_t resume = where + 16;
+	uint32_t stub[8] = {
+		orig[0], orig[1], orig[2], orig[3],
+		0x58000050u, 0xd61f0200u, (uint32_t)resume, (uint32_t)(resume >> 32)
+	};
+	memcpy((void *)(uintptr_t)tramp, stub, sizeof(stub));
+	if (vm_protect(mach_task_self(), tramp, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+		cell_log("MG: %s trampoline vm_protect RX failed", name);
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return NO;
+	}
+	sys_icache_invalidate((void *)(uintptr_t)tramp, sizeof(stub));
+	*orig_fn_out = ptrauth_sign_unauthenticated((void *)(uintptr_t)tramp, ptrauth_key_function_pointer, 0);
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	if (!mg_patch_jump16(name, where, target)) {
+		*orig_fn_out = NULL;
+		return NO;
+	}
+	return YES;
+}
+
+static CFStringRef
+our_IDSCopyLocalDeviceUniqueID(void)
+{
+	static int told;
+	if (!told++) {
+		cell_log("IDS: IDSCopyLocalDeviceUniqueID() -> local UUID (unblocking identityservicesd)");
+	}
+	return (CFStringRef)CFRetain(CFSTR("00000000-0000-4000-8000-000000000001"));
+}
+
+static void
+ids_noop(id self, SEL _cmd)
+{
+	static int told;
+	if (told++ < 4) {
+		cell_log("IDS: -[%s %s] bypassed (no identityservicesd deadlock)", object_getClassName(self), sel_getName(_cmd));
+	}
+}
+
+static BOOL
+ids_ret_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static BOOL
+ids_ret_no4(id self, SEL _cmd, BOOL a, id b, id c, unsigned int d)
+{
+	static int told;
+	(void)a;
+	(void)b;
+	(void)c;
+	(void)d;
+	if (told++ < 4) {
+		cell_log("IDS: -[%s %s] -> NO (bypassed)", object_getClassName(self), sel_getName(_cmd));
+	}
+	return NO;
+}
+
+static void
+install_ids_unblock(void)
+{
+	static BOOL done_fn, done_cls;
+
+	if (!done_fn) {
+		void *sym = dlsym(RTLD_DEFAULT, "IDSCopyLocalDeviceUniqueID");
+		if (sym != NULL && mg_branch("IDSCopyLocalDeviceUniqueID", (const void *)our_IDSCopyLocalDeviceUniqueID)) {
+			done_fn = YES;
+			cell_log("IDS: inline hook IDSCopyLocalDeviceUniqueID installed");
+		}
+	}
+	if (!done_cls) {
+		Class cls = objc_getClass("IDSDaemonController");
+		if (cls != Nil) {
+			done_cls = YES;
+			Method m;
+			if ((m = class_getInstanceMethod(cls, sel_registerName("blockUntilConnected"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_noop);
+				cell_log("IDS: -[IDSDaemonController blockUntilConnected] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("_blockUntilSendQueueIsEmpty"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_noop);
+				cell_log("IDS: -[IDSDaemonController _blockUntilSendQueueIsEmpty] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("connectToDaemonWithLaunch:services:commands:capabilities:"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_ret_no4);
+				cell_log("IDS: -[IDSDaemonController connectToDaemonWithLaunch:...] bypassed");
+			}
+			if ((m = class_getInstanceMethod(cls, sel_registerName("connectToDaemon"))) != NULL) {
+				method_setImplementation(m, (IMP)ids_ret_no);
+				cell_log("IDS: -[IDSDaemonController connectToDaemon] bypassed");
+			}
+		}
+	}
+}
+
+static void
+install_mg_hooks(BOOL log_all)
+{
+	mg_log_all = log_all;
+	mg_seen = [[NSMutableSet alloc] init];
+	BOOL ok_err = mg_hook_trampoline("MGCopyAnswerWithError", (const void *)our_MGCopyAnswerWithError,
+	    (void **)&orig_MGCopyAnswerWithError);
+	BOOL ok_copy = mg_hook_trampoline("MGCopyAnswer", (const void *)our_MGCopyAnswer,
+	    (void **)&orig_MGCopyAnswer);
+	BOOL ok_bool = mg_hook_trampoline("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer,
+	    (void **)&orig_MGGetBoolAnswer);
+	cell_log("MG: trampoline hooks CopyWithError=%d Copy=%d GetBool=%d (log_all=%d)",
+	    ok_err ? 1 : 0, ok_copy ? 1 : 0, ok_bool ? 1 : 0, log_all ? 1 : 0);
+}
+
+static BOOL
+cell_ours(id key)
+{
+	if (![key isKindOfClass:[NSString class]]) {
+		return NO;
+	}
+	const char *s = [(NSString *)key UTF8String];
+
+	if (s == NULL) {
+		return NO;
+	}
+	for (size_t i = 0; i < sizeof(cell_capabilities) / sizeof(cell_capabilities[0]); i++) {
+		if (strcmp(s, cell_capabilities[i]) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static NSMutableSet *cell_asked;
+
+static void
+cell_note(id key, const char *how, BOOL answer)
+{
+	if (![key isKindOfClass:[NSString class]]) {
+		return;
+	}
+	@synchronized (cell_asked) {
+		if ([cell_asked containsObject:key]) {
+			return;
+		}
+		[cell_asked addObject:key];
+	}
+	cell_log("capability %s %s -> %s%s", [(NSString *)key UTF8String], how, answer ? "YES" : "NO",
+	    cell_ours(key) ? " (ours)" : "");
+}
+
+static BOOL (*orig_bool_answer)(id, SEL, id);
+static id (*orig_answer)(id, SEL, id);
+static BOOL (*orig_has_caps)(id, SEL, id);
+
+static BOOL
+cell_bool_answer(id self, SEL cmd, id key)
+{
+	if (cell_ours(key)) {
+		cell_note(key, "bool", YES);
+		return YES;
+	}
+	BOOL answer = orig_bool_answer != NULL ? orig_bool_answer(self, cmd, key) : NO;
+
+	cell_note(key, "bool", answer);
+	return answer;
+}
+
+static id
+cell_answer(id self, SEL cmd, id key)
+{
+	if (cell_ours(key)) {
+		cell_note(key, "answer", YES);
+		return [NSNumber numberWithBool:YES];
+	}
+	id answer = orig_answer != NULL ? orig_answer(self, cmd, key) : nil;
+	BOOL yes = answer != nil && (![answer respondsToSelector:@selector(boolValue)] || [answer boolValue]);
+
+	cell_note(key, "answer", yes);
+	return answer;
+}
+
+static BOOL
+cell_has_caps(id self, SEL cmd, id caps)
+{
+	if (![caps isKindOfClass:[NSArray class]]) {
+		return orig_has_caps != NULL ? orig_has_caps(self, cmd, caps) : NO;
+	}
+	NSMutableArray *rest = [NSMutableArray array];
+	BOOL dropped = NO;
+
+	for (id c in (NSArray *)caps) {
+		if (cell_ours(c)) {
+			dropped = YES;
+		} else {
+			[rest addObject:c];
+		}
+	}
+	if (!dropped) {
+		return orig_has_caps != NULL ? orig_has_caps(self, cmd, caps) : NO;
+	}
+	BOOL answer = rest.count == 0 ? YES : (orig_has_caps != NULL ? orig_has_caps(self, cmd, rest) : NO);
+
+	cell_log("hasCapabilities: %s -> %s", [[caps description] UTF8String], answer ? "YES" : "NO");
+	return answer;
+}
+
+/* Hook an instance method: only when the method exists and its type encoding is the expected one. */
+static void
+cell_hook(Class cls, const char *name, const char *want, IMP mine, IMP *orig)
+{
+	if (cls == Nil) {
+		return;
+	}
+	SEL sel = sel_registerName(name);
+	Method m = class_getInstanceMethod(cls, sel);
+	const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (m == NULL) {
+		cell_log("-[%s %s] missing", class_getName(cls), name);
+		return;
+	}
+	if (types == NULL || strcmp(types, want) != 0) {
+		cell_log("-[%s %s] is %s, not %s: left alone", class_getName(cls), name, types != NULL ? types : "?", want);
+		return;
+	}
+	if (orig != NULL) {
+		*orig = method_getImplementation(m);
+	}
+	method_setImplementation(m, mine);
+	cell_log("-[%s %s] hooked (%s)", class_getName(cls), name, types);
+}
+
+/* Hook a class method (the method lives on the metaclass). */
+static void
+cell_hook_meta(Class cls, const char *name, const char *want, IMP mine, IMP *orig)
+{
+	if (cls == Nil) {
+		return;
+	}
+	SEL sel = sel_registerName(name);
+	Method m = class_getInstanceMethod(object_getClass(cls), sel);
+	const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (m == NULL) {
+		cell_log("+[%s %s] missing", class_getName(cls), name);
+		return;
+	}
+	if (types == NULL || strcmp(types, want) != 0) {
+		cell_log("+[%s %s] is %s, not %s: left alone", class_getName(cls), name, types != NULL ? types : "?", want);
+		return;
+	}
+	if (orig != NULL) {
+		*orig = method_getImplementation(m);
+	}
+	method_setImplementation(m, mine);
+	cell_log("+[%s %s] hooked (%s)", class_getName(cls), name, types);
+}
+
+/* ---- kern.hakios.cellular_mode: the cellular data switch --------------------------------------- */
+
+#define MODE_DATA_OFF   1
+#define MODE_AIRPLANE   2
+
+static int
+kernel_int(const char *name)
+{
+	int v = 0;
+	size_t n = sizeof(v);
+
+	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : 0;
+}
+
+static int
+kernel_mode(void)
+{
+	return kernel_int("kern.hakios.cellular_mode");
+}
+
+/* What the Cellular Data switches show: the setting (on unless mobile data was turned off or airplane mode is on). */
+static BOOL
+data_switch_on(void)
+{
+	return (kernel_mode() & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0;
+}
+
+static void
+data_switch_set(BOOL on, const char *how)
+{
+	int was = kernel_mode();
+	int now = on ? (was & ~MODE_DATA_OFF) : (was | MODE_DATA_OFF);
+
+	if (now == was) {
+		cell_log("%s: cellular_mode stays %d", how, was);
+		return;
+	}
+	if (sysctlbyname("kern.hakios.cellular_mode", NULL, NULL, &now, sizeof(now)) != 0) {
+		cell_log("%s: cellular_mode %d -> %d NOT SET (%s)", how, was, now, strerror(errno));
+	} else {
+		cell_log("%s: cellular_mode %d -> %d (mobile data %s, airplane mode %s)", how, was, now,
+		    (now & MODE_DATA_OFF) ? "off" : "on", (now & MODE_AIRPLANE) ? "on" : "off");
+	}
+}
+
+/* ---- a stand-in for CommCenter inside CoreTelephonyClient --------------------------------------- */
+
+static id the_context;       /* CTXPCServiceSubscriptionContext, slot 1 */
+static id the_info;          /* CTXPCServiceSubscriptionInfo holding it */
+static id the_active;        /* CTXPCContexts holding it */
+static NSMutableSet *ct_seen;
+static BOOL ct_hooked;
+
+static void
+kvc_try(id obj, NSString *key, id value)
+{
+	@try {
+		[obj setValue:value forKey:key];
+	} @catch (NSException *e) {
+		cell_log("  %s.%s: %s", object_getClassName(obj), key.UTF8String, e.name.UTF8String);
+	}
+}
+
+static void
+set_typed(id obj, const char *ivar_name, NSString *key, id value)
+{
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+	const char *type = iv != NULL ? ivar_getTypeEncoding(iv) : NULL;
+	const char *want = [value isKindOfClass:[NSUUID class]] ? "NSUUID" : [value isKindOfClass:[NSArray class]] ? "NSArray" :
+	    object_getClassName(value);
+
+	if (type == NULL || strstr(type, want) == NULL) {
+		cell_log("  %s.%s is %s, not %s: left out", object_getClassName(obj), ivar_name, type ?: "missing", want);
+		return;
+	}
+	kvc_try(obj, key, value);
+}
+
+static void
+make_active_contexts(void)
+{
+	Class cx = objc_getClass("CTXPCContexts"), ci = objc_getClass("CTXPCContextInfo");
+	SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
+
+	if (the_active != nil || cx == Nil || ci == Nil || the_context == nil) {
+		return;
+	}
+	id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+	if (![uuid isKindOfClass:[NSUUID class]] || ![ci instancesRespondToSelector:init3]) {
+		cell_log("active contexts: no UUID or no initializer: not answered");
+		return;
+	}
+	id info = ((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid, @"hakios-sim-1", 1);
+	if (info == nil) {
+		return;
+	}
+	if ([info respondsToSelector:@selector(setLabelID:)]) {
+		kvc_try(info, @"labelID", @"hakios-sim-1");
+	}
+	if ([info respondsToSelector:@selector(setLabel:)]) {
+		kvc_try(info, @"label", @"Primary");
+	}
+	the_active = [[cx alloc] init];
+	set_typed(the_active, "_subscriptions", @"subscriptions", [NSArray arrayWithObject:info]);
+	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", [NSArray arrayWithObject:info]);
+	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid);
+	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid);
+	cell_log("active contexts: made (slot 1, preferred for voice and data)");
+}
+
+static void
+make_subscription(void)
+{
+	Class ctx_cls = objc_getClass("CTXPCServiceSubscriptionContext");
+	Class info_cls = objc_getClass("CTXPCServiceSubscriptionInfo");
+
+	if (the_info != nil || ctx_cls == Nil || info_cls == Nil) {
+		return;
+	}
+	if (![ctx_cls respondsToSelector:@selector(contextWithSlot:)]) {
+		cell_log("no +[CTXPCServiceSubscriptionContext contextWithSlot:]");
+		return;
+	}
+	the_context = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 1) retain];
+	if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
+	}
+	if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
+	}
+	if ([the_context respondsToSelector:@selector(setLabelID:)]) {
+		kvc_try(the_context, @"labelID", @"hakios-sim-1");
+	}
+	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
+		kvc_try(the_context, @"userDataPreferred", @YES);
+	}
+	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) {
+		kvc_try(the_context, @"userDefaultVoice", @YES);
+	}
+	if ([the_context respondsToSelector:@selector(setLabel:)]) {
+		kvc_try(the_context, @"label", @"Primary");
+	}
+	the_info = [[info_cls alloc] init];
+	kvc_try(the_info, @"subscriptions", [NSArray arrayWithObject:the_context]);
+	kvc_try(the_info, @"subscriptionsInUse", [NSArray arrayWithObject:the_context]);
+	kvc_try(the_info, @"subscriptionsValid", [NSArray arrayWithObject:the_context]);
+	cell_log("subscription: slot 1 context and info made (SIM present and good)");
+	make_active_contexts();
+}
+
+/* The last argument is a completion block taking (value, NSError *): call it with (value, nil). */
+static BOOL
+answer_with(NSInvocation *inv, id value, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (value == nil || last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(id, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(value, nil);
+	} else {
+		void (^later)(id, id) = [done copy];
+		id kept = [value retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(kept, nil);
+			[later release];
+			[kept release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 3-arg completion block taking (BOOL, id, NSError *). */
+static BOOL
+answer_bool_obj_err(NSInvocation *inv, BOOL flag, id value, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL, id, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(flag, value, nil);
+	} else {
+		void (^later)(BOOL, id, id) = [done copy];
+		id kept = [value retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(flag, kept, nil);
+			[later release];
+			[kept release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 1-arg completion block taking (BOOL). */
+static BOOL
+answer_bool(NSInvocation *inv, BOOL flag, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(flag);
+	} else {
+		void (^later)(BOOL) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(flag);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 2-arg completion block taking (BOOL, NSError *). */
+static BOOL
+answer_bool_err(NSInvocation *inv, BOOL flag, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(flag, nil);
+	} else {
+		void (^later)(BOOL, id) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(flag, nil);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 3-arg completion block taking (BOOL, BOOL, NSError *). */
+static BOOL
+answer_bool_bool_err(NSInvocation *inv, BOOL a, BOOL b, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(BOOL, BOOL, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(a, b, nil);
+	} else {
+		void (^later)(BOOL, BOOL, id) = [done copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(a, b, nil);
+			[later release];
+		});
+	}
+	return YES;
+}
+
+/* Answer a 1-arg completion block taking (NSError *). */
+static BOOL
+answer_only_err(NSInvocation *inv, NSError *err, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(err);
+	} else {
+		void (^later)(id) = [done copy];
+		NSError *kept = [err retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(kept);
+			[later release];
+			[kept release];
+		});
+	}
+	return YES;
+}
+
+static BOOL g_roaming_on;
+static BOOL g_low_data_on;
+static id the_data_status;
+
+/* Complete a 2-arg completion block (value, NSError *) with an explicit error so sync callers never deadlock. */
+static BOOL
+answer_err(NSInvocation *inv, NSError *err, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+
+	if (last < 2 || strncmp([sig getArgumentTypeAtIndex:last], "@?", 2) != 0) {
+		return NO;
+	}
+	void (^done)(id, id) = nil;
+	[inv getArgument:&done atIndex:(NSInteger)last];
+	if (done == nil) {
+		return YES;
+	}
+	if (sync) {
+		done(nil, err);
+	} else {
+		void (^later)(id, id) = [done copy];
+		NSError *kept = [err retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			later(nil, kept);
+			[later release];
+			[kept release];
+		});
+	}
+	return YES;
+}
+
+static NSString *
+valid_operator_name(void)
+{
+	char op[64] = "";
+	size_t on = sizeof(op) - 1;
+	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) == 0 && op[0] != '\0') {
+		BOOL clean = YES;
+		for (size_t i = 0; op[i] != '\0' && i < sizeof(op) - 1; i++) {
+			unsigned char c = (unsigned char)op[i];
+			if (c < 0x20 || c == 0x7f) {
+				clean = NO;
+				break;
+			}
+		}
+		if (clean) {
+			NSString *s = [NSString stringWithUTF8String:op];
+			if (s != nil && s.length >= 2) {
+				return s;
+			}
+		}
+	}
+	return @"中国联通";
+}
+
+static id
+make_string_xpc_resp(Class rc, NSString *val)
+{
+	if (rc == Nil || val == nil) {
+		return nil;
+	}
+	id obj = nil;
+	@try {
+		static const char *const inits[] = {
+			"initWithResult:", "initWithMcc:", "initWithStatus:",
+			"initWithSimStatus:", "initWithSIMStatus:", "initWithString:",
+		};
+		for (size_t i = 0; i < sizeof(inits) / sizeof(inits[0]); i++) {
+			SEL s = sel_registerName(inits[i]);
+			if ([rc instancesRespondToSelector:s]) {
+				obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], s, val) autorelease];
+				if (obj != nil) return obj;
+			}
+		}
+		SEL initDict = sel_registerName("initWithMessageBody:");
+		if ([rc instancesRespondToSelector:initDict]) {
+			NSDictionary *body = @{
+				@"kCTSimStatus": val,
+				@"simStatus": val,
+				@"status": val,
+				@"result": val,
+			};
+			obj = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], initDict, body) autorelease];
+			if (obj != nil) return obj;
+		}
+		obj = [[[rc alloc] init] autorelease];
+		if (obj != nil) {
+			if ([obj respondsToSelector:sel_registerName("setStatus:")]) kvc_try(obj, @"status", val);
+			if ([obj respondsToSelector:sel_registerName("setSimStatus:")]) kvc_try(obj, @"simStatus", val);
+			if ([obj respondsToSelector:sel_registerName("setResult:")]) kvc_try(obj, @"result", val);
+		}
+	} @catch (NSException *e) {
+		cell_log("CommCenter build %s exception: %s", class_getName(rc), e.name.UTF8String);
+		obj = nil;
+	}
+	return obj;
+}
+
+/* Build a CoreTelephony CTXPCResponseMessage subclass for known sendRequest: classes, or nil on unknown.
+ * Uses direct objc_getClass() lookups (never objc_copyClassList(), which stalls Preferences/imagent 20-60s). */
+static id
+build_xpc_response(id req, const char *rcls)
+{
+	(void)req;
+	if (strcmp(rcls, "CTXPCSimStatusRequest") == 0) {
+		Class rc = objc_getClass("CTXPCSimCommonResultResponse") ?:
+		    objc_getClass("CTXPCResponseMessage");
+		id obj = make_string_xpc_resp(rc, @"kCTSIMSupportSIMStatusReady");
+		if (obj != nil) {
+			return obj;
+		}
+	} else if (strcmp(rcls, "CTXPCMobileSubscriberCountryCodeRequest") == 0) {
+		Class rc = objc_getClass("CTXPCGetMobileCountryCodeResponse") ?:
+		    objc_getClass("CTXPCSimCommonResultResponse") ?:
+		    objc_getClass("CTXPCResponseMessage");
+		id obj = make_string_xpc_resp(rc, @"460");
+		if (obj != nil) {
+			return obj;
+		}
+	}
+	return nil;
+}
+
+@interface HakiosFakeCommCenter : NSProxy {
+@public
+	id real;
+	BOOL sync;           /* from a synchronous proxy getter: the caller waits for the completion inline */
+}
+@end
+
+@implementation HakiosFakeCommCenter
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	return [real methodSignatureForSelector:sel];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	const char *name = sel_getName(inv.selector);
+	BOOL answered = NO;
+
+	make_subscription();
+	if (strcmp(name, "getSubscriptionInfo:") == 0) {
+		answered = answer_with(inv, the_info, sync);
+	} else if (strcmp(name, "getCurrentDataSubscriptionContext:") == 0 ||
+	    strcmp(name, "getPreferredDataSubscriptionContext:") == 0 ||
+	    strcmp(name, "getUserDefaultVoiceSubscriptionContext:") == 0 ||
+	    strcmp(name, "getPreferredVoiceSubscriptionContext:") == 0) {
+		answered = answer_with(inv, the_context, sync);
+	} else if (strcmp(name, "getActiveContexts:") == 0) {
+		answered = the_active != nil && answer_with(inv, the_active, sync);
+	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
+		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
+		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
+	} else if (strcmp(name, "getSupports5G:completion:") == 0 ||
+	    strcmp(name, "getDualSimCapability:") == 0) {
+		answered = answer_with(inv, [NSNumber numberWithBool:YES], sync);
+	} else if (strcmp(name, "isDataEnabled:") == 0 ||
+	    strcmp(name, "getCellularDataIsEnabled:") == 0) {
+		answered = answer_with(inv, [NSNumber numberWithBool:data_switch_on()], sync);
+	} else if (strcmp(name, "copyMobileSubscriberCountryCode:completion:") == 0 ||
+	    strcmp(name, "getLastKnownMobileCountryCode:completion:") == 0) {
+		answered = answer_with(inv, @"460", sync);
+	} else if (strcmp(name, "copyMobileSubscriberNetworkCode:completion:") == 0) {
+		answered = answer_with(inv, @"01", sync);
+	} else if (strcmp(name, "copyRegistrationStatus:completion:") == 0 ||
+	    strcmp(name, "getRegistrationStatus:completion:") == 0) {
+		answered = answer_with(inv, @"kCTRegistrationStatusRegisteredHome", sync);
+	} else if (strcmp(name, "copyCarrierName:completion:") == 0 ||
+	    strcmp(name, "copyLocalizedOperatorName:completion:") == 0) {
+		answered = answer_with(inv, valid_operator_name(), sync);
+	} else if (strcmp(name, "getPhoneServicesDeviceInfo:") == 0) {
+		answered = answer_with(inv, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "getCallCapabilities:completion:") == 0) {
+		Class cc = objc_getClass("CTCallCapabilities");
+		id obj = nil;
+		if (cc != Nil) {
+			static BOOL cc_dumped;
+			if (!cc_dumped) {
+				cc_dumped = YES;
+				unsigned cnt = 0;
+				Method *ms = class_copyMethodList(cc, &cnt);
+				NSMutableArray *names = [NSMutableArray array];
+				for (unsigned i = 0; ms != NULL && i < cnt && i < 24; i++) {
+					[names addObject:@(sel_getName(method_getName(ms[i])))];
+				}
+				free(ms);
+				cell_log("CTCallCapabilities methods (%u): %s", cnt, [[names componentsJoinedByString:@" "] UTF8String]);
+			}
+			@try {
+				obj = [[[cc alloc] init] autorelease];
+				if (obj != nil) {
+					static const struct { const char *sel; BOOL val; } setters[] = {
+						{ "setIsCSCallingAvailable:", YES },
+						{ "setCSCallingAvailable:", YES },
+						{ "setIsVoLTECallingAvailable:", YES },
+						{ "setVoLTECallingAvailable:", YES },
+						{ "setIsWifiCallingAvailable:", NO },
+						{ "setWifiCallingAvailable:", NO },
+						{ "setIsEmergencyCallingOnWifiAllowed:", NO },
+						{ "setEmergencyCallingOnWifiAllowed:", NO },
+						{ "setIsCarrierSupportsEmergencyCallOnWifiNoLimit:", NO },
+						{ "setCarrierSupportsEmergencyCallOnWifiNoLimit:", NO },
+					};
+					for (size_t i = 0; i < sizeof(setters) / sizeof(setters[0]); i++) {
+						SEL s = sel_registerName(setters[i].sel);
+						if ([obj respondsToSelector:s]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(obj, s, setters[i].val);
+						}
+					}
+				}
+			} @catch (NSException *e) {
+				obj = nil;
+			}
+		}
+		if (obj != nil) {
+			answered = answer_with(inv, obj, sync);
+		} else {
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+	} else if (strcmp(name, "context:getSystemCapabilities:") == 0) {
+		answered = answer_with(inv, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "context:getCapability:completion:") == 0) {
+		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "context:canSetCapability:completion:") == 0) {
+		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "isHighDataModeSupported:completion:") == 0) {
+		answered = answer_bool(inv, YES, sync);
+	} else if (strcmp(name, "privacyProxy:completion:") == 0) {
+		answered = answer_bool_bool_err(inv, NO, NO, sync);
+	} else if (strcmp(name, "getSupportsTARandomization:completion:") == 0 ||
+	    strcmp(name, "usageCollectionEnabled:") == 0) {
+		answered = answer_with(inv, @NO, sync);
+	} else if (strcmp(name, "getInternationalDataAccess:completion:") == 0) {
+		answered = answer_bool_err(inv, g_roaming_on, sync);
+	} else if (strcmp(name, "setInternationalDataAccess:status:completion:") == 0 ||
+	    strcmp(name, "setInternationalDataAccessStatus:status:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 5) {
+			BOOL st = NO;
+			[inv getArgument:&st atIndex:3];
+			g_roaming_on = st;
+			if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+				kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+			}
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "lowDataMode:completion:") == 0) {
+		answered = answer_bool_err(inv, g_low_data_on, sync);
+	} else if (strcmp(name, "interfaceCostExpensive:completion:") == 0) {
+		answered = answer_bool_err(inv, NO, sync);
+	} else if (strcmp(name, "setLowDataMode:enable:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 5) {
+			BOOL en = NO;
+			[inv getArgument:&en atIndex:3];
+			g_low_data_on = en;
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "setCellularDataEnabled:completion:") == 0 ||
+	    strcmp(name, "setCellularDataIsEnabled:completion:") == 0 ||
+	    strcmp(name, "setDataEnabled:completion:") == 0) {
+		if (inv.methodSignature.numberOfArguments >= 4) {
+			BOOL on = NO;
+			[inv getArgument:&on atIndex:2];
+			data_switch_set(on, name);
+		}
+		answered = answer_only_err(inv, nil, sync);
+	} else if (strcmp(name, "getPrivateNetworkCapabilitiesForContext:completion:") == 0 ||
+	    strcmp(name, "getSIMToolkitMenuForContext:completion:") == 0 ||
+	    strcmp(name, "getCellularUsageWorkspaceInfo:") == 0) {
+		answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+	} else if (strcmp(name, "getPNRSupportStatus:completion:") == 0) {
+		Class pnr = objc_getClass("CTPNRSupportStatus");
+		id obj = nil;
+		if (pnr != Nil) {
+			@try {
+				obj = [[[pnr alloc] init] autorelease];
+			} @catch (NSException *e) {
+				obj = nil;
+			}
+		}
+		if (obj != nil) {
+			answered = answer_with(inv, obj, sync);
+		} else {
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+	} else if (strcmp(name, "dataUsageForLastPeriods:completion:") == 0) {
+		Class du = objc_getClass("CTDeviceDataUsage");
+		id obj = nil;
+		if (du != Nil) {
+			@try {
+				obj = [[[du alloc] init] autorelease];
+			} @catch (NSException *e) {
+				obj = nil;
+			}
+		}
+		if (obj != nil) {
+			answered = answer_with(inv, obj, sync);
+		} else {
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+	} else if (strcmp(name, "checkCellularDiagnosticsStatus:") == 0) {
+		NSMethodSignature *msig = inv.methodSignature;
+		NSUInteger last = msig.numberOfArguments - 1;
+		if (last >= 2 && strncmp([msig getArgumentTypeAtIndex:last], "@?", 2) == 0) {
+			void (^done)(long, long) = nil;
+			[inv getArgument:&done atIndex:(NSInteger)last];
+			if (done != nil) {
+				if (sync) {
+					done(0L, 0L);
+				} else {
+					void (^later)(long, long) = [done copy];
+					dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+						later(0L, 0L);
+						[later release];
+					});
+				}
+			}
+			answered = YES;
+		}
+	} else if (strcmp(name, "checkBasebandConfigUpdateInfo:") == 0) {
+		answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+	} else if (strcmp(name, "sendRequest:completionHandler:") == 0 && inv.methodSignature.numberOfArguments >= 4) {
+		id req = nil;
+		[inv getArgument:&req atIndex:2];
+		const char *rcls = req != nil ? object_getClassName(req) : "nil";
+		id resp = build_xpc_response(req, rcls);
+		if (resp != nil) {
+			answered = answer_with(inv, resp, sync);
+		} else {
+			/* Never let sync sendRequest deadlock on a non-running CommCenter daemon */
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+		NSString *rkey = [NSString stringWithFormat:@"sendRequest:%s", rcls];
+		@synchronized (ct_seen) {
+			if (rkey != nil && ![ct_seen containsObject:rkey]) {
+				[ct_seen addObject:rkey];
+				cell_log("CommCenter sendRequest class=%s -> %s", rcls,
+				    resp != nil ? object_getClassName(resp) : "ENOTSUP (unblocked)");
+			}
+		}
+	}
+	@synchronized (ct_seen) {
+		NSString *key = [NSString stringWithUTF8String:name];
+		if (key != nil && ![ct_seen containsObject:key]) {
+			[ct_seen addObject:key];
+			const char *bsig = "";
+			if (!answered) {
+				NSMethodSignature *msig = inv.methodSignature;
+				NSUInteger last = msig.numberOfArguments - 1;
+				if (last >= 2 && strncmp([msig getArgumentTypeAtIndex:last], "@?", 2) == 0) {
+					void *blk = NULL;
+					[inv getArgument:&blk atIndex:(NSInteger)last];
+					if (blk != NULL) {
+						struct { void *isa; int flags; int reserved; void *invoke; struct { unsigned long reserved; unsigned long size; void *a; void *b; const char *sig; } *desc; } *bl = blk;
+						if ((bl->flags & (1 << 30)) != 0 && bl->desc != NULL) {
+							const char *s = (bl->flags & (1 << 25)) ? bl->desc->sig : (const char *)bl->desc->a;
+							if (s != NULL) bsig = s;
+						}
+					}
+				}
+			}
+			cell_log("CommCenter asked %s%s%s%s", name, answered ? ": ANSWERED here" : "",
+			    bsig[0] ? " block_sig=" : "", bsig);
+		}
+	}
+	if (!answered) {
+		[inv invokeWithTarget:real];
+	}
+}
+
+- (BOOL)respondsToSelector:(SEL)sel
+{
+	return [real respondsToSelector:sel];
+}
+
+- (void)dealloc
+{
+	[real release];
+	[super dealloc];
+}
+
+@end
+
+static id
+wrap_proxy(id proxy, BOOL synchronous)
+{
+	if (proxy == nil) {
+		return nil;
+	}
+	HakiosFakeCommCenter *f = [HakiosFakeCommCenter alloc];
+
+	f->real = [proxy retain];
+	f->sync = synchronous;
+	return [f autorelease];
+}
+
+static id (*orig_proxy1)(id, SEL, id);
+static id my_proxy1(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy1(self, _cmd, handler), NO); }
+static id (*orig_proxy2)(id, SEL, id);
+static id my_proxy2(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy2(self, _cmd, handler), YES); }
+static id (*orig_proxy3)(id, SEL, id);
+static id my_proxy3(id self, SEL _cmd, id handler) { return wrap_proxy(orig_proxy3(self, _cmd, handler), YES); }
+static id (*orig_proxy4)(id, SEL, id, id);
+static id my_proxy4(id self, SEL _cmd, id queue, id handler) { return wrap_proxy(orig_proxy4(self, _cmd, queue, handler), NO); }
+
+static void
+cell_hook_ct(void)
+{
+	Class cls;
+
+	if (ct_hooked) {
+		return;
+	}
+	cls = objc_getClass("CoreTelephonyClient");
+	if (cls == Nil) {
+		return;
+	}
+	ct_hooked = YES;
+	cell_hook(cls, "proxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_proxy1, (IMP *)&orig_proxy1);
+	cell_hook(cls, "synchronousProxyWithErrorHandler:", "@24@0:8@?16", (IMP)my_proxy2, (IMP *)&orig_proxy2);
+	cell_hook(cls, "proxyWithErrorHandler_sync:", "@24@0:8@?16", (IMP)my_proxy3, (IMP *)&orig_proxy3);
+	cell_hook(cls, "proxyWithQueue:errorHandler:", "@32@0:8@16@?24", (IMP)my_proxy4, (IMP *)&orig_proxy4);
+}
+
+/* ---- the panes: Cellular Data switch and SIM status -------------------------------------------- */
+
+static BOOL (*orig_data_enabled_cache)(id, SEL);
+static BOOL
+my_data_enabled_cache(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return data_switch_on();
+}
+
+static BOOL (*orig_data_enabled_list)(id, SEL);
+static BOOL
+my_data_enabled_list(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return data_switch_on();
+}
+
+static id (*orig_sim_status)(id, SEL, id);
+static id
+my_sim_status(id self, SEL _cmd, id context)
+{
+	(void)self;
+	(void)_cmd;
+	(void)context;
+	return @"kCTSIMSupportSIMStatusReady";
+}
+
+static BOOL
+ret_yes(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static BOOL
+ret_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static id (*orig_subs_in_use)(id, SEL);
+static id
+my_subs_in_use(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	return the_context != nil ? [NSArray arrayWithObject:the_context] : @[];
+}
+
+static id (*orig_sub_contexts)(id, SEL);
+static id
+my_sub_contexts(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	return the_context != nil ? [NSArray arrayWithObject:the_context] : @[];
+}
+
+static id (*orig_active_data_ctx)(id, SEL);
+static id
+my_active_data_ctx(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	return the_context;
+}
+
+static id the_plan_item;
+
+static id
+make_plan_item(void)
+{
+	if (the_plan_item != nil) {
+		return the_plan_item;
+	}
+	make_subscription();
+	Class item_cls = objc_getClass("CTCellularPlanItem");
+	if (item_cls == Nil) {
+		return nil;
+	}
+	@try {
+		id plan = nil;
+		Class plan_cls = objc_getClass("CTCellularPlan");
+		if (plan_cls != Nil) {
+			plan = [[[plan_cls alloc] init] autorelease];
+		}
+		NSString *op = valid_operator_name();
+		NSString *uuid_str = @"00000000-0000-0000-0000-000000000001";
+		if (the_context != nil && [the_context respondsToSelector:@selector(uuid)]) {
+			id u = [the_context performSelector:@selector(uuid)];
+			if ([u respondsToSelector:@selector(UUIDString)]) {
+				uuid_str = [u performSelector:@selector(UUIDString)];
+			}
+		}
+		id label = nil;
+		Class lbl_cls = objc_getClass("CTUserLabel");
+		if (lbl_cls != Nil) {
+			SEL initLbl = sel_registerName("initWithKey:label:labelId:");
+			SEL initLbl2 = sel_registerName("initWithLabel:");
+			if ([lbl_cls instancesRespondToSelector:initLbl]) {
+				label = [((id (*)(id, SEL, id, id, id))objc_msgSend)([lbl_cls alloc], initLbl,
+				    @"_$!<Primary>!$_", @"Primary", @"hakios-sim-1") autorelease];
+			} else if ([lbl_cls instancesRespondToSelector:initLbl2]) {
+				label = [((id (*)(id, SEL, id))objc_msgSend)([lbl_cls alloc], initLbl2, @"Primary") autorelease];
+			}
+		}
+		id item = nil;
+		/* Exact iOS 26.6.2 (23G90) initializers discovered from CTCellularPlanItem method dump */
+		SEL init14 = sel_registerName(
+		    "initWithCellularPlan:uuid:iccid:name:type:phoneNumber:cachedPhoneNumber:label:"
+		    "isLocalTransferToeSIMSupported:isTransferred:transferredStatus:"
+		    "transferredToDeviceDisplayName:supportedTransferOption:settingsMode:");
+		SEL init12 = sel_registerName(
+		    "initWithIccid:uuid:name:phoneNumber:cachedPhoneNumber:label:"
+		    "isLocalTransferToeSIMSupported:isTransferred:transferredStatus:"
+		    "transferredToDeviceDisplayName:supportedTransferOption:settingsMode:");
+		SEL init6 = sel_registerName("initWithCellularPlan:uuid:iccid:name:type:phoneNumber:label:");
+		SEL init5 = sel_registerName("initWithCellularPlan:uuid:type:phoneNumber:label:");
+		if ([item_cls instancesRespondToSelector:init14]) {
+			item = ((id (*)(id, SEL, id, id, id, id, long, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
+			    [item_cls alloc], init14,
+			    plan, uuid_str, @"89860100000000000001", op, 0L, @"", @"", label,
+			    NO, NO, 0L, nil, 0UL, 0L);
+		} else if ([item_cls instancesRespondToSelector:init12]) {
+			item = ((id (*)(id, SEL, id, id, id, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
+			    [item_cls alloc], init12,
+			    @"89860100000000000001", uuid_str, op, @"", @"", label,
+			    NO, NO, 0L, nil, 0UL, 0L);
+		} else if ([item_cls instancesRespondToSelector:init6]) {
+			item = ((id (*)(id, SEL, id, id, id, id, long, id, id))objc_msgSend)([item_cls alloc], init6,
+			    plan, uuid_str, @"89860100000000000001", op, 0L, @"", label);
+		} else if ([item_cls instancesRespondToSelector:init5]) {
+			item = ((id (*)(id, SEL, id, id, long, id, id))objc_msgSend)([item_cls alloc], init5,
+			    plan, uuid_str, 0L, @"", label);
+		} else {
+			item = [[item_cls alloc] init];
+		}
+		if (item != nil) {
+			if ([item respondsToSelector:sel_registerName("setIsSelected:")]) kvc_try(item, @"isSelected", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsSimStateValid:")]) kvc_try(item, @"isSimStateValid", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsActiveDataPlan:")]) kvc_try(item, @"isActiveDataPlan", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsDefaultVoice:")]) kvc_try(item, @"isDefaultVoice", @YES);
+			if ([item respondsToSelector:sel_registerName("setUserLabel:")]) kvc_try(item, @"userLabel", label);
+			/* Fallback ivar writes for read-only properties on CTCellularPlanItem */
+			Ivar iv;
+			if ((iv = class_getInstanceVariable(item_cls, "_isSelected")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isSimStateValid")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isActiveDataPlan")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isDefaultVoice")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			the_plan_item = [item retain];
+			cell_log("plan: synthetic CTCellularPlanItem ready (op=%s uuid=%s)", op.UTF8String, uuid_str.UTF8String);
+		}
+	} @catch (NSException *e) {
+		cell_log("plan: make_plan_item EXCEPTION: %s (%s)", e.name.UTF8String, e.reason.UTF8String);
+	}
+	return the_plan_item;
+}
+
+static id
+make_data_status(void)
+{
+	if (the_data_status != nil) {
+		if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+			kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+		}
+		return the_data_status;
+	}
+	Class cls = objc_getClass("CTDataStatus");
+	if (cls == Nil) {
+		return nil;
+	}
+	@try {
+		id ds = [[cls alloc] init];
+		if (ds != nil) {
+			if ([ds respondsToSelector:sel_registerName("setAttached:")]) kvc_try(ds, @"attached", @YES);
+			if ([ds respondsToSelector:sel_registerName("setCellularDataPossible:")]) kvc_try(ds, @"cellularDataPossible", @YES);
+			if ([ds respondsToSelector:sel_registerName("setInHomeCountry:")]) kvc_try(ds, @"inHomeCountry", @YES);
+			if ([ds respondsToSelector:sel_registerName("setRoamAllowed:")]) kvc_try(ds, @"roamAllowed", @(g_roaming_on));
+			if ([ds respondsToSelector:sel_registerName("setIndicator:")]) kvc_try(ds, @"indicator", @10);
+			if ([ds respondsToSelector:sel_registerName("setRadioTechnology:")]) kvc_try(ds, @"radioTechnology", @10);
+			the_data_status = [ds retain];
+		}
+	} @catch (NSException *e) {
+		cell_log("plan: make_data_status EXCEPTION: %s", e.name.UTF8String);
+	}
+	return the_data_status;
+}
+
+static id
+my_sim_status_dict(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	if (the_context != nil) {
+		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+		if (uuid != nil) {
+			return @{ @1: @"kCTSIMSupportSIMStatusReady", uuid: @"kCTSIMSupportSIMStatusReady" };
+		}
+	}
+	return @{ @1: @"kCTSIMSupportSIMStatusReady" };
+}
+
+static id
+my_sub_info(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	return the_info;
+}
+
+static BOOL
+my_slot_active(id self, SEL _cmd, long slot)
+{
+	(void)self;
+	(void)_cmd;
+	return slot == 1;
+}
+
+static void
+noop0(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+}
+
+static void
+noop_bool(id self, SEL _cmd, BOOL flag)
+{
+	(void)self;
+	(void)_cmd;
+	(void)flag;
+}
+
+static id (*orig_plan_items)(id, SEL);
+static id
+my_plan_items(id self, SEL _cmd)
+{
+	static int hits;
+	(void)self;
+	(void)_cmd;
+	/* Never call orig_plan_items: acquiring PSUICellularPlanManagerCache's os_unfair_lock
+	 * while already inside a cache getter triggers _os_unfair_lock_recursive_abort (esr f200b001). */
+	id item = make_plan_item();
+	if (hits++ < 3) {
+		cell_log("Settings: -[PSUICellularPlanManagerCache planItems] -> %s", item ? "1 synthetic plan" : "empty");
+	}
+	return item != nil ? @[ item ] : @[];
+}
+
+static id (*orig_selected_plan)(id, SEL);
+static id
+my_selected_plan(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return make_plan_item();
+}
+
+static id
+my_empty_array(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @[];
+}
+
+static id
+my_sub_ctx_for_plan(id self, SEL _cmd, id plan, id cached)
+{
+	(void)self;
+	(void)_cmd;
+	(void)plan;
+	(void)cached;
+	make_subscription();
+	return the_context;
+}
+
+static id
+my_get_data_status(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	return make_data_status();
+}
+
+static void
+my_cpm_plan_items_async(id self, SEL _cmd, BOOL update, id completion)
+{
+	static int hits;
+	(void)self;
+	(void)_cmd;
+	(void)update;
+	id item = make_plan_item();
+	NSArray *arr = item != nil ? @[ item ] : @[];
+	if (hits++ < 3) {
+		cell_log("Settings: -[CTCellularPlanManager planItemsShouldUpdate:completion:] -> %lu item(s)", (unsigned long)arr.count);
+	}
+	if (completion != nil) {
+		void (^blk)(id, id) = completion;
+		blk(arr, nil);
+	}
+}
+
+static id
+my_cpm_plan_items_sync(id self, SEL _cmd, id *err_out)
+{
+	(void)self;
+	(void)_cmd;
+	if (err_out != NULL) *err_out = nil;
+	id item = make_plan_item();
+	return item != nil ? @[ item ] : @[];
+}
+
+static void
+my_cpm_dangling_async(id self, SEL _cmd, BOOL update, id completion)
+{
+	(void)self;
+	(void)_cmd;
+	(void)update;
+	if (completion != nil) {
+		void (^blk)(id, id) = completion;
+		blk(@[], nil);
+	}
+}
+
+static long
+my_sim_hw_info(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	return 1; /* CTSimHardwareTypePhysical */
+}
+
+static id
+my_carrier_name(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return valid_operator_name();
+}
+
+static id
+my_plan_label(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @"Primary";
+}
+
+static NSHashTable *g_cell_ctrls;
+
+static void
+track_cell_ctrl(id ctrl)
+{
+	if (ctrl == nil) {
+		return;
+	}
+	if (g_cell_ctrls == nil) {
+		g_cell_ctrls = [[NSHashTable weakObjectsHashTable] retain];
+	}
+	[g_cell_ctrls addObject:ctrl];
+}
+
+static void
+sync_data_status_fields(void)
+{
+	if (the_data_status == nil) {
+		return;
+	}
+	BOOL data_on = data_switch_on();
+	if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
+		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setAttached:")]) {
+		kvc_try(the_data_status, @"attached", @(data_on));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setCellularDataPossible:")]) {
+		kvc_try(the_data_status, @"cellularDataPossible", @(data_on));
+	}
+}
+
+static void
+notify_cell_controllers(void)
+{
+	sync_data_status_fields();
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"PSUICellularDataOptionsChangedNotification" object:nil];
+		if (g_cell_ctrls == nil) {
+			return;
+		}
+		for (id ctrl in [g_cell_ctrls allObjects]) {
+			@try {
+				if ([ctrl respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+					((void (*)(id, SEL))objc_msgSend)(ctrl, sel_registerName("reloadSpecifiers"));
+				}
+			} @catch (NSException *e) {
+				cell_log("Settings: reloadSpecifiers EXCEPTION: %s", e.name.UTF8String);
+			}
+		}
+	});
+}
+
+static id (*orig_data_options_detail)(id, SEL, id);
+static id
+my_data_options_detail(id self, SEL _cmd, id spec)
+{
+	static int hits;
+	track_cell_ctrl(self);
+	id res = orig_data_options_detail != NULL ? orig_data_options_detail(self, _cmd, spec) : nil;
+	if (hits++ < 8) {
+		cell_log("Settings: cellularDataOptionsDetailText -> \"%s\" (roam=%d data=%d)",
+		    [res isKindOfClass:[NSString class]] ? [(NSString *)res UTF8String] : "(nil)",
+		    g_roaming_on ? 1 : 0, data_switch_on() ? 1 : 0);
+	}
+	if ([res isKindOfClass:[NSString class]]) {
+		NSString *s = (NSString *)res;
+		BOOL is_zh = ([s rangeOfString:@"漫游"].location != NSNotFound ||
+		    [s rangeOfString:@"关闭"].location != NSNotFound ||
+		    [s rangeOfString:@"打开"].location != NSNotFound);
+		if (g_roaming_on && ([s rangeOfString:@"已关闭"].location != NSNotFound ||
+		    [s rangeOfString:@"Off"].location != NSNotFound)) {
+			return is_zh ? @"漫游已打开" : @"Roaming On";
+		}
+		if (!g_roaming_on && ([s rangeOfString:@"已打开"].location != NSNotFound ||
+		    [s rangeOfString:@"已开启"].location != NSNotFound ||
+		    [s rangeOfString:@"On"].location != NSNotFound)) {
+			return is_zh ? @"漫游已关闭" : @"Roaming Off";
+		}
+	}
+	return res;
+}
+
+static void
+my_ct_data_set(id self, SEL _cmd, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	cell_log("Settings: ignored internal -[PSUICoreTelephonyDataCache setCellularDataEnabled:%d] (preserving kernel cellular_mode)",
+	    on ? 1 : 0);
+}
+
+static BOOL
+my_roaming_get(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return g_roaming_on;
+}
+
+static BOOL
+my_roaming_get_ctx(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	return g_roaming_on;
+}
+
+static id
+my_intl_data_access_dict(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	make_subscription();
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	NSNumber *val = @(g_roaming_on);
+	[d setObject:val forKey:@1];
+	if (the_context != nil) {
+		[d setObject:val forKey:the_context];
+		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+		if (uuid != nil) {
+			[d setObject:val forKey:uuid];
+		}
+	}
+	return d;
+}
+
+static void
+my_roaming_set(id self, SEL _cmd, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	g_roaming_on = on;
+	cell_log("Settings: Data Roaming -> %s", on ? "on" : "off");
+	notify_cell_controllers();
+}
+
+static void
+my_roaming_set_ctx(id self, SEL _cmd, id ctx, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	g_roaming_on = on;
+	cell_log("Settings: Data Roaming (ctx) -> %s", on ? "on" : "off");
+	notify_cell_controllers();
+}
+
+static BOOL
+my_airplane_enabled(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return (kernel_mode() & MODE_AIRPLANE) != 0;
+}
+
+static void
+probe_cell_methods(const char *cname)
+{
+	Class cls = objc_getClass(cname);
+	if (cls == Nil) {
+		return;
+	}
+	unsigned n = 0;
+	Method *ms = class_copyMethodList(cls, &n);
+	if (ms == NULL) {
+		return;
+	}
+	char buf[384];
+	size_t off = (size_t)snprintf(buf, sizeof(buf), "cell-methods %s (%u):", cname, n);
+	unsigned shown = 0;
+	for (unsigned i = 0; i < n; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (sn == NULL) continue;
+		if (strstr(sn, "SIM") == NULL && strstr(sn, "Sim") == NULL && strstr(sn, "sim") == NULL &&
+		    strstr(sn, "Plan") == NULL && strstr(sn, "plan") == NULL && strstr(sn, "Data") == NULL &&
+		    strstr(sn, "Sub") == NULL && strstr(sn, "Missing") == NULL && strstr(sn, "Cellular") == NULL) {
+			continue;
+		}
+		int need = snprintf(NULL, 0, " %s(%s)", sn, method_getTypeEncoding(ms[i]) ?: "?");
+		if (off + (size_t)need + 2 >= sizeof(buf)) {
+			cell_log("%s", buf);
+			off = (size_t)snprintf(buf, sizeof(buf), "cell-methods %s+:", cname);
+			if (++shown >= 5) break;
+		}
+		off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s(%s)", sn, method_getTypeEncoding(ms[i]) ?: "?");
+	}
+	if (off > 0) {
+		cell_log("%s", buf);
+	}
+	free(ms);
+}
+
+static void
+noop_arg(id self, SEL _cmd, id arg)
+{
+	(void)self;
+	(void)_cmd;
+	(void)arg;
+}
+
+static BOOL
+my_supports(id self, SEL _cmd)
+{
+	static int told;
+	if (told++ < 4) {
+		cell_log("+[%s %s] -> YES (ours)", class_getName(self), sel_getName(_cmd));
+	}
+	return YES;
+}
+
+static BOOL
+my_detail_enabled(id self, SEL _cmd)
+{
+	static int hits;
+	BOOL on = data_switch_on();
+	(void)self;
+	(void)_cmd;
+	if (hits++ < 4) {
+		cell_log("+[PSCellularDataSettingsDetail isEnabled] -> %d", on ? 1 : 0);
+	}
+	return on;
+}
+
+static void
+my_detail_set(id self, SEL _cmd, BOOL on)
+{
+	(void)self;
+	(void)_cmd;
+	data_switch_set(on, "+[PSCellularDataSettingsDetail setEnabled:]");
+}
+
+static id
+my_spec_enabled(id self, SEL _cmd, id specifier)
+{
+	static int hits;
+	BOOL on = data_switch_on();
+	(void)self;
+	(void)_cmd;
+	(void)specifier;
+	if (hits++ < 4) {
+		cell_log("-[PSUICellularDataSpecifier %s] -> %d", sel_getName(_cmd), on ? 1 : 0);
+	}
+	return [NSNumber numberWithBool:on];
+}
+
+static Boolean
+our_CTCellularDataPlanGetIsEnabled(void)
+{
+	static int hits;
+	Boolean on = data_switch_on() ? true : false;
+	if (hits++ < 4) {
+		cell_log("CT C: CTCellularDataPlanGetIsEnabled() -> %d", on ? 1 : 0);
+	}
+	return on;
+}
+
+static uint64_t
+our_CTServerConnectionGetCellularDataIsEnabled(void *conn, Boolean *isEnabled)
+{
+	static int hits;
+	Boolean on = data_switch_on() ? true : false;
+	(void)conn;
+	if (isEnabled != NULL) {
+		*isEnabled = on;
+	}
+	if (hits++ < 4) {
+		cell_log("CT C: _CTServerConnectionGetCellularDataIsEnabled() -> %d", on ? 1 : 0);
+	}
+	return 0ULL; /* CTError { domain=0, error=0 } */
+}
+
+static uint64_t
+our_CTServerConnectionSetCellularDataIsEnabled(void *conn, Boolean enabled)
+{
+	(void)conn;
+	data_switch_set(enabled ? YES : NO, "_CTServerConnectionSetCellularDataIsEnabled");
+	return 0ULL;
+}
+
+static void
+install_ct_c_hooks(void)
+{
+	static BOOL done_get, done_sget, done_sset;
+	if (!done_get && dlsym(RTLD_DEFAULT, "CTCellularDataPlanGetIsEnabled") != NULL &&
+	    mg_branch("CTCellularDataPlanGetIsEnabled", (const void *)our_CTCellularDataPlanGetIsEnabled)) {
+		done_get = YES;
+		cell_log("CT C: hooked CTCellularDataPlanGetIsEnabled");
+	}
+	if (!done_sget && dlsym(RTLD_DEFAULT, "_CTServerConnectionGetCellularDataIsEnabled") != NULL &&
+	    mg_branch("_CTServerConnectionGetCellularDataIsEnabled", (const void *)our_CTServerConnectionGetCellularDataIsEnabled)) {
+		done_sget = YES;
+		cell_log("CT C: hooked _CTServerConnectionGetCellularDataIsEnabled");
+	}
+	if (!done_sset && dlsym(RTLD_DEFAULT, "_CTServerConnectionSetCellularDataIsEnabled") != NULL &&
+	    mg_branch("_CTServerConnectionSetCellularDataIsEnabled", (const void *)our_CTServerConnectionSetCellularDataIsEnabled)) {
+		done_sset = YES;
+		cell_log("CT C: hooked _CTServerConnectionSetCellularDataIsEnabled");
+	}
+}
+
+static void
+my_spec_set(id self, SEL _cmd, id value, id specifier)
+{
+	(void)specifier;
+	if (![value respondsToSelector:@selector(boolValue)]) {
+		cell_log("Cellular Data switch: flipped to %s: not a yes or no, nothing changed",
+		    [[value description] UTF8String] ?: "nil");
+	} else {
+		BOOL on = [value boolValue];
+		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+	}
+	id host = [self respondsToSelector:sel_registerName("hostController")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("hostController")) : nil;
+	if (host != nil) {
+		track_cell_ctrl(host);
+	}
+	notify_cell_controllers();
+	if (host != nil && [host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), self);
+		});
+	}
+}
+
+static SEL
+spec_selector(id specifier, const char *name)
+{
+	Ivar iv;
+	SEL sel = NULL;
+	char under[32];
+
+	if (specifier == nil) {
+		return NULL;
+	}
+	snprintf(under, sizeof(under), "_%s", name);
+	if ((iv = class_getInstanceVariable(object_getClass(specifier), name)) == NULL &&
+	    (iv = class_getInstanceVariable(object_getClass(specifier), under)) == NULL) {
+		return NULL;
+	}
+	memcpy(&sel, (char *)(void *)specifier + ivar_getOffset(iv), sizeof(sel));
+	return sel;
+}
+
+static BOOL
+is_data_switch(SEL sel)
+{
+	const char *name = sel != NULL ? sel_getName(sel) : NULL;
+
+	return name != NULL && strstr(name, "CellularDataEnabled") != NULL && strstr(name, "App") == NULL &&
+	    strstr(name, "Bundle") == NULL;
+}
+
+static void (*orig_set_pref)(id, SEL, id, id);
+static void
+my_set_pref(id self, SEL _cmd, id value, id specifier)
+{
+	SEL setter = spec_selector(specifier, "setter");
+
+	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+		BOOL on = [value boolValue];
+
+		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+		track_cell_ctrl(self);
+		notify_cell_controllers();
+		return;
+	}
+	orig_set_pref(self, _cmd, value, specifier);
+}
+
+static id (*orig_read_pref)(id, SEL, id);
+static id
+my_read_pref(id self, SEL _cmd, id specifier)
+{
+	if (is_data_switch(spec_selector(specifier, "getter"))) {
+		return [NSNumber numberWithBool:data_switch_on()];
+	}
+	return orig_read_pref(self, _cmd, specifier);
+}
+
+static void (*orig_perform_setter)(id, SEL, id);
+static void
+my_perform_setter(id self, SEL _cmd, id value)
+{
+	SEL setter = spec_selector(self, "setter");
+
+	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+		BOOL on = [value boolValue];
+
+		data_switch_set(on, on ? "Settings' Cellular Data switch (specifier): on" :
+		    "Settings' Cellular Data switch (specifier): off");
+		notify_cell_controllers();
+		return;
+	}
+	orig_perform_setter(self, _cmd, value);
+}
+
+static id (*orig_perform_getter)(id, SEL);
+static id
+my_perform_getter(id self, SEL _cmd)
+{
+	if (is_data_switch(spec_selector(self, "getter"))) {
+		return [NSNumber numberWithBool:data_switch_on()];
+	}
+	return orig_perform_getter(self, _cmd);
+}
+
+static BOOL
+sender_on(id sender, BOOL *known)
+{
+	*known = YES;
+	if ([sender respondsToSelector:sel_registerName("isOn")]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(sender, sel_registerName("isOn"));
+	}
+	if ([sender respondsToSelector:@selector(boolValue)]) {
+		return [sender boolValue];
+	}
+	*known = NO;
+	return NO;
+}
+
+static void
+my_cell_set_spec(id self, SEL _cmd, id value, id specifier)
+{
+	BOOL known, on = sender_on(value, &known);
+	(void)specifier;
+
+	if (!known) {
+		return;
+	}
+	cell_log("Settings: -[%s %s]: %s", class_getName(object_getClass(self)), sel_getName(_cmd), on ? "on" : "off");
+	data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
+}
+
+/* A row turned off (its specifier's enabled property or its cell): for our two rows turned back on. */
+static BOOL
+ours_row(id specifier)
+{
+	id ident = [specifier respondsToSelector:@selector(identifier)] ? [specifier performSelector:@selector(identifier)] : nil;
+
+	return [ident isKindOfClass:[NSString class]] &&
+	    ([ident isEqualToString:@"CELLULAR"] || [ident isEqualToString:@"PERSONAL_HOTSPOT"] ||
+	     [ident isEqualToString:@"MOBILE_DATA_SETTINGS_ID"] || [ident isEqualToString:@"CELLULAR_DATA"] ||
+	     [ident isEqualToString:@"CELLULAR_DATA_OPTIONS"] || [ident isEqualToString:@"DATA_ROAMING"] ||
+	     [ident isEqualToString:@"CELLULAR_DATA_SWITCH"]);
+}
+
+static void (*orig_set_property)(id, SEL, id, id);
+static void
+my_set_property(id self, SEL _cmd, id value, id key)
+{
+	if ([key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"enabled"] &&
+	    [value respondsToSelector:@selector(boolValue)] && ![value boolValue] && ours_row(self)) {
+		value = [NSNumber numberWithBool:YES];
+	}
+	orig_set_property(self, _cmd, value, key);
+}
+
+static void (*orig_cell_enabled)(id, SEL, BOOL);
+static void
+my_cell_enabled(id self, SEL _cmd, BOOL enabled)
+{
+	if (!enabled) {
+		id spec = [self respondsToSelector:@selector(specifier)] ? [self performSelector:@selector(specifier)] : nil;
+
+		if (spec != nil && ours_row(spec)) {
+			enabled = YES;
+		}
+	}
+	orig_cell_enabled(self, _cmd, enabled);
+}
+
+static BOOL cells_scanned;
+static BOOL allow_class_scan;
+
+static void
+hook_cellular_classes(void)
+{
+	static const char *const names[] = {
+		"PSCellularDataSpecifier",
+		"PSUICellularController",
+		"PSUICellularDataListItemsController",
+	};
+	if (cells_scanned || !allow_class_scan) {
+		return;
+	}
+	unsigned hooked = 0;
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Class c = objc_getClass(names[i]);
+		if (c == Nil) {
+			continue;
+		}
+		Method m = class_getInstanceMethod(c, sel_registerName("setCellularDataEnabled:specifier:"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)my_cell_set_spec);
+			hooked++;
+			cell_log("Settings: -[%s setCellularDataEnabled:specifier:] answered here", names[i]);
+		}
+	}
+	if (hooked > 0) {
+		cells_scanned = YES;
+	}
+}
+
+static BOOL
+my_dual_sim_capable(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return kernel_int("kern.hakios.cellular_sim2") > 0;
+}
+
+static BOOL pane_hooked, sim_cache_hooked, detail_hooked, data_cache_hooked, ct_data_cache_hooked, plan_cache_probed,
+    cpm_hooked, spec_cls_hooked, list_cls_hooked, netrb_hooked, ctrl_hooked, spec_hooked, list_hooked;
+
+static void
+cell_hook_panes(void)
+{
+	Class cls;
+
+	if (!pane_hooked && (cls = objc_getClass("PSSimStatusCache")) != Nil) {
+		pane_hooked = YES;
+		probe_cell_methods("PSSimStatusCache");
+		cell_hook(cls, "simStatus:", "@24@0:8@16", (IMP)my_sim_status, (IMP *)&orig_sim_status);
+		cell_hook(cls, "simStatusDict", "@16@0:8", (IMP)my_sim_status_dict, NULL);
+		cell_hook(cls, "subscriptionInfo", "@16@0:8", (IMP)my_sub_info, NULL);
+		cell_hook(cls, "isSIMMissing", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "isAnySimPresent", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "isDualSimCapable", "B16@0:8", (IMP)my_dual_sim_capable, NULL);
+		cell_hook(cls, "isSlotActiveDataSlot:", "B24@0:8q16", (IMP)my_slot_active, NULL);
+		cell_hook(cls, "simHardwareInfo:", "q24@0:8@16", (IMP)my_sim_hw_info, NULL);
+		cell_hook(cls, "subscriptionsInUse", "@16@0:8", (IMP)my_subs_in_use, (IMP *)&orig_subs_in_use);
+		cell_hook(cls, "subscriptionContexts", "@16@0:8", (IMP)my_sub_contexts, (IMP *)&orig_sub_contexts);
+		cell_hook(cls, "activeDataSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, (IMP *)&orig_active_data_ctx);
+		cell_hook(cls, "currentDataSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
+		cell_hook(cls, "userDefaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
+		cell_hook(cls, "defaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
+		cell_hook(cls, "fetchSubscriptionContextsHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
+		cell_hook(cls, "fetchSimStatusHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
+		cell_hook(cls, "fetchSimHardwareInfoHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
+	}
+	if (!detail_hooked && (cls = objc_getClass("PSCellularDataSettingsDetail")) != Nil) {
+		detail_hooked = YES;
+		cell_hook_meta(cls, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+		cell_hook_meta(cls, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+		cell_hook_meta(cls, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+	}
+	if (!data_cache_hooked && (cls = objc_getClass("PSUICellularDataCache")) != Nil) {
+		data_cache_hooked = YES;
+		cell_hook(cls, "isCellularDataEnabled", "B16@0:8", (IMP)my_data_enabled_cache, (IMP *)&orig_data_enabled_cache);
+	}
+	if (!ct_data_cache_hooked && (cls = objc_getClass("PSUICoreTelephonyDataCache")) != Nil) {
+		ct_data_cache_hooked = YES;
+		probe_cell_methods("PSUICoreTelephonyDataCache");
+		cell_hook(cls, "isCellularDataEnabled", "B16@0:8", (IMP)my_data_enabled_cache, (IMP *)&orig_data_enabled_cache);
+		cell_hook(cls, "cellularDataSetting", "B16@0:8", (IMP)my_data_enabled_cache, NULL);
+		cell_hook(cls, "cellularDataSettingInitialized", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "setCellularDataEnabled:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
+		cell_hook(cls, "setCellularDataSetting:", "v20@0:8B16", (IMP)my_ct_data_set, NULL);
+		cell_hook(cls, "isAirplaneModeEnabled", "B16@0:8", (IMP)my_airplane_enabled, NULL);
+		cell_hook(cls, "getDataStatus:", "@24@0:8@16", (IMP)my_get_data_status, NULL);
+		cell_hook(cls, "getInternationalDataAccessStatus", "B16@0:8", (IMP)my_roaming_get, NULL);
+		cell_hook(cls, "getInternationalDataAccessStatus:", "B24@0:8@16", (IMP)my_roaming_get_ctx, NULL);
+		cell_hook(cls, "intlDataAccessStatus", "@16@0:8", (IMP)my_intl_data_access_dict, NULL);
+		cell_hook(cls, "setIntlDataAccessStatus:", "v24@0:8@16", (IMP)noop_arg, NULL);
+		cell_hook(cls, "hideDataRoaming:", "B24@0:8@16", (IMP)ret_no, NULL);
+		cell_hook(cls, "setInternationalDataAccessStatus:", "v20@0:8B16", (IMP)my_roaming_set, NULL);
+		cell_hook(cls, "setInternationalDataAccessStatus:status:", "v28@0:8@16B24", (IMP)my_roaming_set_ctx, NULL);
+		cell_hook(cls, "fetchInternationalDataAccessStatus:", "v24@0:8@16", (IMP)noop_arg, NULL);
+		cell_hook(cls, "fetchCellularDataEnabled", "v16@0:8", (IMP)noop0, NULL);
+		cell_hook(cls, "fetchDataStatus", "v16@0:8", (IMP)noop0, NULL);
+	}
+	if (!plan_cache_probed && (cls = objc_getClass("PSUICellularPlanManagerCache")) != Nil) {
+		plan_cache_probed = YES;
+		probe_cell_methods("PSUICellularPlanManagerCache");
+		probe_cell_methods("CTCellularPlanItem");
+		cell_hook(cls, "hasSubscriptions", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "isCellularDisabled", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "isAnyPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "isSelectedPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "shouldShowAddPlan", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "shouldShowPlanSelector", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "planItems", "@16@0:8", (IMP)my_plan_items, (IMP *)&orig_plan_items);
+		cell_hook(cls, "selectedPlanItem", "@16@0:8", (IMP)my_selected_plan, (IMP *)&orig_selected_plan);
+		cell_hook(cls, "embeddedPlanItems", "@16@0:8", (IMP)my_empty_array, NULL);
+		cell_hook(cls, "danglingPlanItems", "@16@0:8", (IMP)my_empty_array, NULL);
+		cell_hook(cls, "subscriptionContextForPlanItem:cachedSubscriptionContexts:", "@32@0:8@16@24",
+		    (IMP)my_sub_ctx_for_plan, NULL);
+		cell_hook(cls, "_fetchPlanItemsIfNeeded", "v16@0:8", (IMP)noop0, NULL);
+	}
+	if (!cpm_hooked && (cls = objc_getClass("CTCellularPlanManager")) != Nil) {
+		cpm_hooked = YES;
+		cell_hook(cls, "planItemsShouldUpdate:completion:", "v28@0:8B16@?20", (IMP)my_cpm_plan_items_async, NULL);
+		cell_hook(cls, "planItemsWithError:", "@24@0:8^@16", (IMP)my_cpm_plan_items_sync, NULL);
+		cell_hook(cls, "danglingPlanItemsShouldUpdate:completion:", "v28@0:8B16@?20", (IMP)my_cpm_dangling_async, NULL);
+	}
+	if (!spec_cls_hooked && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
+		spec_cls_hooked = YES;
+		probe_cell_methods("PSUICellularDataSpecifier");
+		cell_hook(cls, "_isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
+		cell_hook(cls, "isCellularDataEnabled:", "@24@0:8@16", (IMP)my_spec_enabled, NULL);
+		cell_hook(cls, "_setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
+		cell_hook(cls, "setCellularDataEnabled:specifier:", "v32@0:8@16@24", (IMP)my_spec_set, NULL);
+	}
+	if (!sim_cache_hooked && (cls = objc_getClass("PSUIPrefsListController")) != Nil) {
+		sim_cache_hooked = YES;
+		cell_hook(cls, "isCellularDataEnabled", "B16@0:8", (IMP)my_data_enabled_list, (IMP *)&orig_data_enabled_list);
+	}
+	if (!netrb_hooked && (cls = objc_getClass("PSSystemConfigurationDynamicStoreNETRBWatcher")) != Nil) {
+		netrb_hooked = YES;
+		cell_hook(cls, "shouldShowTethering", "B16@0:8", (IMP)ret_yes, NULL);
+	}
+	if (!ctrl_hooked && (cls = objc_getClass("PSUICellularController")) != Nil) {
+		ctrl_hooked = YES;
+		probe_cell_methods("PSUICellularController");
+		cell_hook(cls, "isCellularDisabled", "B16@0:8", (IMP)ret_no, NULL);
+		cell_hook(cls, "activeDataPlanCarrierName", "@16@0:8", (IMP)my_carrier_name, NULL);
+		cell_hook(cls, "activeDataPlanLabel", "@16@0:8", (IMP)my_plan_label, NULL);
+		cell_hook(cls, "cellularDataOptionsDetailText:", "@24@0:8@16", (IMP)my_data_options_detail,
+		    (IMP *)&orig_data_options_detail);
+		cell_hook(cls, "setUpAppUsageGroup:", "v24@0:8@16", (IMP)noop_arg, NULL);
+	}
+	if (!spec_hooked && (cls = objc_getClass("PSSpecifier")) != Nil) {
+		spec_hooked = YES;
+		cell_hook(cls, "setProperty:forKey:", "v32@0:8@16@24", (IMP)my_set_property, (IMP *)&orig_set_property);
+		cell_hook(cls, "performSetterWithValue:", "v24@0:8@16", (IMP)my_perform_setter, (IMP *)&orig_perform_setter);
+		cell_hook(cls, "performGetter", "@16@0:8", (IMP)my_perform_getter, (IMP *)&orig_perform_getter);
+		if ((cls = objc_getClass("PSTableCell")) != Nil) {
+			cell_hook(cls, "setCellEnabled:", "v20@0:8B16", (IMP)my_cell_enabled, (IMP *)&orig_cell_enabled);
+		}
+	}
+	if (!list_hooked && (cls = objc_getClass("PSListController")) != Nil) {
+		list_hooked = YES;
+		cell_hook(cls, "setPreferenceValue:specifier:", "v32@0:8@16@24", (IMP)my_set_pref, (IMP *)&orig_set_pref);
+		cell_hook(cls, "readPreferenceValue:", "@24@0:8@16", (IMP)my_read_pref, (IMP *)&orig_read_pref);
+	}
+	hook_cellular_classes();
+}
+
+static BOOL cell_caps_hooked;
+
+static void
+cell_hook_caps(void)
+{
+	Class cls;
+
+	if (cell_caps_hooked) {
+		return;
+	}
+	cls = objc_getClass("PSCapabilityManager");
+	if (cls == Nil) {
+		return;
+	}
+	cell_hook(cls, "capabilityBoolAnswer:", "B24@0:8@16", (IMP)cell_bool_answer, (IMP *)&orig_bool_answer);
+	cell_hook(cls, "capabilityAnswer:", "@24@0:8@16", (IMP)cell_answer, (IMP *)&orig_answer);
+	cell_hook(cls, "hasCapabilities:", "B24@0:8@16", (IMP)cell_has_caps, (IMP *)&orig_has_caps);
+	cell_caps_hooked = YES;
+}
+
+static void
+cell_log_state(void)
+{
+	int sim = kernel_int("kern.hakios.cellular_sim");
+	int up = kernel_int("kern.hakios.cellular_up");
+	int registered = kernel_int("kern.hakios.cellular_registered");
+	int bars = kernel_int("kern.hakios.cellular_bars");
+	int data = kernel_int("kern.hakios.cellular_data");
+	int mode = kernel_int("kern.hakios.cellular_mode");
+	char op[64] = "?";
+	size_t on = sizeof(op) - 1;
+
+	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) != 0) {
+		snprintf(op, sizeof(op), "?");
+	}
+	op[sizeof(op) - 1] = '\0';
+	cell_log("kernel state: sim=%d up=%d registered=%d bars=%d data=%d mode=%d operator=\"%s\"", sim, up, registered, bars,
+	    data, mode, op);
+}
+
+/* ---- runtime probes (diagnostics for the Settings row and the status bar) ----------------------- */
+
+static void
+probe_log_dict(const char *what, id obj)
+{
+	NSString *s = [obj description];
+
+	if (![s isKindOfClass:[NSString class]]) {
+		return;
+	}
+	if (s.length > 700) {
+		s = [[s substringToIndex:700] stringByAppendingString:@"..."];
+	}
+	cell_log("probe: %s: %s", what, s.UTF8String);
+}
+
+static void
+probe_walk_specs(id obj, int depth, int *found)
+{
+	NSString *ident, *name, *caps_text;
+	BOOL hit = NO;
+
+	if (depth > 7 || *found >= 24) {
+		return;
+	}
+	if ([obj isKindOfClass:[NSArray class]]) {
+		for (id item in (NSArray *)obj) {
+			probe_walk_specs(item, depth + 1, found);
+		}
+		return;
+	}
+	if (![obj isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	NSDictionary *d = (NSDictionary *)obj;
+
+	ident = [d objectForKey:@"id"] ?: [d objectForKey:@"identifier"];
+	name = [d objectForKey:@"name"];
+	caps_text = [d objectForKey:@"requiredCapabilities"];
+	if ([ident isKindOfClass:[NSString class]] && strstr([(NSString *)ident UTF8String], "CELLULAR") != NULL) {
+		hit = YES;
+	}
+	if ([name isKindOfClass:[NSString class]] &&
+	    (strstr([(NSString *)name UTF8String], "蜂窝") != NULL || strstr([(NSString *)name UTF8String], "Cellular") != NULL)) {
+		hit = YES;
+	}
+	if (caps_text != nil && [[caps_text description] rangeOfString:@"cellular-data"].location != NSNotFound) {
+		hit = YES;
+	}
+	if (hit) {
+		(*found)++;
+		probe_log_dict("specifier", d);
+	}
+	for (id k in d) {
+		id v = [d objectForKey:k];
+
+		if ([v isKindOfClass:[NSArray class]] || [v isKindOfClass:[NSDictionary class]]) {
+			probe_walk_specs(v, depth + 1, found);
+		}
+	}
+}
+
+static void probe_dump_class(const char *name);
+
+static BOOL
+probe_has(const void *hay, size_t n, const char *needle)
+{
+	size_t m = strlen(needle);
+	const char *p = hay;
+
+	if (m == 0 || n < m) {
+		return NO;
+	}
+	for (size_t i = 0; i + m <= n; i++) {
+		if (p[i] == needle[0] && memcmp(p + i, needle, m) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static void
+probe_scan_bundle(const char *path)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = [NSString stringWithUTF8String:path];
+	NSArray *items;
+	static const char *const subs[] = { "", "Resources", "CellularSettings.bundle", "Settings.bundle", "en.lproj", "Base.lproj" };
+
+	if (![fm fileExistsAtPath:root]) {
+		cell_log("probe: %s absent", path);
+		return;
+	}
+	items = [fm contentsOfDirectoryAtPath:root error:NULL];
+	NSString *listing = [[items componentsJoinedByString:@" "] description];
+	if (listing.length > 700) {
+		listing = [[listing substringToIndex:700] stringByAppendingString:@"..."];
+	}
+	cell_log("probe: %s: %s", path, listing.UTF8String);
+	for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+		NSString *dir = subs[i][0] != 0 ? [root stringByAppendingPathComponent:[NSString stringWithUTF8String:subs[i]]] : root;
+		NSArray *list = [fm contentsOfDirectoryAtPath:dir error:NULL];
+
+		if (list == nil) {
+			continue;
+		}
+		if (subs[i][0] != 0) {
+			NSString *sub_listing = [[list componentsJoinedByString:@" "] description];
+			if (sub_listing.length > 500) {
+				sub_listing = [[sub_listing substringToIndex:500] stringByAppendingString:@"..."];
+			}
+			cell_log("probe:  %s/%s: %s", path, subs[i], sub_listing.UTF8String);
+		}
+		for (NSString *name in list) {
+			if (![name hasSuffix:@".plist"] && ![name hasSuffix:@".strings"] && ![name hasSuffix:@".json"]) {
+				continue;
+			}
+			NSString *full = [dir stringByAppendingPathComponent:name];
+			NSData *data = [NSData dataWithContentsOfFile:full];
+
+			if (data.length == 0 || data.length > 4u * 1024u * 1024u) {
+				continue;
+			}
+			const char *bytes = (const char *)data.bytes;
+			size_t len = (size_t)data.length;
+			BOOL hit = probe_has(bytes, len, "cellular-data") || probe_has(bytes, len, "CELLULAR") ||
+			    probe_has(bytes, len, "Cellular") || probe_has(bytes, len, "cellularData");
+			if (hit) {
+				cell_log("probe:  MATCH %s/%s (%lu B)", path, name.UTF8String, (unsigned long)len);
+			}
+		}
+	}
+}
+
+static void
+probe_scan_tree(const char *path, int depth)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = [NSString stringWithUTF8String:path];
+	NSArray *items;
+
+	if (depth < 0 || ![fm fileExistsAtPath:root]) {
+		return;
+	}
+	items = [fm contentsOfDirectoryAtPath:root error:NULL];
+	for (NSString *name in items) {
+		NSString *full = [root stringByAppendingPathComponent:name];
+		BOOL is_dir = NO;
+		[fm fileExistsAtPath:full isDirectory:&is_dir];
+		if (is_dir) {
+			probe_scan_tree([full UTF8String], depth - 1);
+			continue;
+		}
+		if (![name hasSuffix:@".plist"] && ![name hasSuffix:@".json"] && ![name hasSuffix:@".strings"] &&
+		    ![name hasSuffix:@".bundle"]) {
+			continue;
+		}
+		NSData *data = [NSData dataWithContentsOfFile:full];
+		if (data.length == 0 || data.length > 4u * 1024u * 1024u) {
+			continue;
+		}
+		const char *bytes = (const char *)data.bytes;
+		size_t len = (size_t)data.length;
+		BOOL hit = probe_has(bytes, len, "cellular-data") || probe_has(bytes, len, "CELLULAR") ||
+		    probe_has(bytes, len, "Cellular") || probe_has(bytes, len, "cellularData");
+		if (hit) {
+			cell_log("probe:  TREE MATCH %s (%lu B)", [full UTF8String], (unsigned long)len);
+		}
+	}
+}
+
+static void
+probe_dump_chain(const char *name)
+{
+	Class cls = objc_getClass(name);
+	int depth = 0;
+
+	if (cls == Nil) {
+		cell_log("probe: class %s absent", name);
+		return;
+	}
+	while (cls != Nil && depth < 4 && strcmp(class_getName(cls), "NSObject") != 0 &&
+	    strcmp(class_getName(cls), "_TtCs12_SwiftObject") != 0) {
+		cell_log("probe: chain %s super=%s", class_getName(cls), class_getSuperclass(cls) != Nil ?
+		    class_getName(class_getSuperclass(cls)) : "nil");
+		probe_dump_class(class_getName(cls));
+		if (depth == 0) {
+			unsigned np = 0;
+			Protocol *__unsafe_unretained *protos = class_copyProtocolList(cls, &np);
+			for (unsigned i = 0; protos != NULL && i < np; i++) {
+				cell_log("probe: proto %s", protocol_getName(protos[i]));
+			}
+			free(protos);
+		}
+		cls = class_getSuperclass(cls);
+		depth++;
+	}
+}
+
+static void
+probe_preferences(void)
+{
+	static const char *const bundles[] = {
+		"/Applications/Preferences.app",
+		"/System/Library/PrivateFrameworks/SettingsCellularUI.framework",
+		"/System/Library/PrivateFrameworks/SettingsCellular.framework",
+		"/System/Library/PrivateFrameworks/Preferences.framework",
+		"/System/Library/PrivateFrameworks/PreferencesExtended.framework",
+		"/System/Library/PrivateFrameworks/TelephonyUI.framework",
+	};
+	uint32_t n = _dyld_image_count();
+
+	for (uint32_t i = 0; i < n; i++) {
+		const char *nm = _dyld_get_image_name(i);
+
+		if (nm != NULL && (strstr(nm, "Preferences") != NULL || strstr(nm, "Cellular") != NULL ||
+		    strstr(nm, "Telephony") != NULL || strstr(nm, "Settings") != NULL)) {
+			cell_log("probe: image %s", nm);
+		}
+	}
+	for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
+		probe_scan_bundle(bundles[i]);
+	}
+	probe_scan_tree("/System/Library/PrivateFrameworks/Settings.framework", 3);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsHost.framework", 3);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsHostUI.framework", 3);
+	probe_scan_tree("/Applications/Preferences.app/Library", 4);
+	probe_scan_tree("/System/Library/PrivateFrameworks/SettingsCellularUI.framework", 2);
+	probe_dump_class("PSCapabilityManager");
+	probe_dump_class("PSUICellularController");
+	probe_dump_class("PSUIAppController");
+	probe_dump_chain("SettingsApp.CellularDataListItemProvider");
+	probe_dump_chain("SettingsApp.SingleItemCellularTelephonyStateProvider");
+	probe_dump_chain("SettingsApp.CellularTelephonyStateProvider");
+}
+
+static void
+probe_vc(id vc, int depth)
+{
+	if (vc == nil || depth > 4) {
+		return;
+	}
+	Class cls = object_getClass(vc);
+	SEL sspec = sel_registerName("specifiers");
+
+	if ([vc respondsToSelector:sspec]) {
+		id specs = ((id (*)(id, SEL))objc_msgSend)(vc, sspec);
+
+		if ([specs isKindOfClass:[NSArray class]]) {
+			unsigned shown = 0;
+
+			cell_log("probe: %s has %lu specifiers", class_getName(cls), (unsigned long)[(NSArray *)specs count]);
+			for (id sp in (NSArray *)specs) {
+				NSString *ident = [sp respondsToSelector:@selector(identifier)] ?
+				    [sp performSelector:@selector(identifier)] : nil;
+				NSString *name = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
+
+				cell_log("probe:   %s id=%s name=%s %s", class_getName(object_getClass(sp)),
+				    [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : "(nil)",
+				    [name isKindOfClass:[NSString class]] ? [(NSString *)name UTF8String] : "(nil)",
+				    ours_row(sp) ? "(ours)" : "");
+				if (++shown >= 80) {
+					break;
+				}
+			}
+		}
+	}
+	id tops = nil, vcs = nil;
+
+	@try {
+		tops = [vc valueForKey:@"topViewController"];
+	} @catch (NSException *e) {
+		tops = nil;
+	}
+	@try {
+		vcs = [vc valueForKey:@"viewControllers"];
+	} @catch (NSException *e) {
+		vcs = nil;
+	}
+	if (tops != nil && tops != vc) {
+		probe_vc(tops, depth + 1);
+	}
+	if ([vcs isKindOfClass:[NSArray class]]) {
+		for (id v in (NSArray *)vcs) {
+			if (v != vc) {
+				probe_vc(v, depth + 1);
+			}
+		}
+	}
+}
+
+static void
+probe_ui(void)
+{
+	Class uiapp = objc_getClass("UIApplication");
+	SEL shared = sel_registerName("sharedApplication"), swindows = sel_registerName("windows");
+	id app, windows;
+
+	if (uiapp == Nil) {
+		return;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)(uiapp, shared);
+	if (app == nil) {
+		return;
+	}
+	windows = ((id (*)(id, SEL))objc_msgSend)(app, swindows);
+	if (![windows isKindOfClass:[NSArray class]]) {
+		return;
+	}
+	cell_log("probe: UIApplication windows %lu", (unsigned long)[(NSArray *)windows count]);
+	for (id w in (NSArray *)windows) {
+		id vc = nil;
+
+		@try {
+			vc = [w valueForKey:@"rootViewController"];
+		} @catch (NSException *e) {
+			vc = nil;
+		}
+		cell_log("probe: window %s root=%s", class_getName(object_getClass(w)),
+		    vc != nil ? class_getName(object_getClass(vc)) : "nil");
+		probe_vc(vc, 0);
+	}
+}
+
+static void
+probe_dump_class(const char *name)
+{
+	Class cls = objc_getClass(name);
+	unsigned n = 0, shown = 0;
+
+	if (cls == Nil) {
+		cell_log("probe: class %s absent", name);
+		return;
+	}
+	Method *ms = class_copyMethodList(cls, &n);
+
+	cell_log("probe: class %s methods %u", name, n);
+	for (unsigned i = 0; ms != NULL && i < n && shown < 120; i++) {
+		cell_log("probe: -[%s %s] %s", name, sel_getName(method_getName(ms[i])),
+		    method_getTypeEncoding(ms[i]) ?: "?");
+		shown++;
+	}
+	free(ms);
+	unsigned ni = 0;
+	Ivar *ivs = class_copyIvarList(cls, &ni);
+
+	for (unsigned i = 0; ivs != NULL && i < ni && i < 60; i++) {
+		cell_log("probe: ivar %s.%s %s", name, ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i]) ?: "?");
+	}
+	free(ivs);
+}
+
+static void (*orig_stbar_update)(id, SEL, id);
+static void (*orig_stbar_update_c)(id, SEL, id, id);
+static void (*orig_agg_update)(id, SEL, id);
+static int sb_data_logs;
+static int sb_agg_logs;
+static int sb_tick;
+static unsigned sb_applied_bars = 0xffffffff, sb_applied_data = 0xffffffff, sb_applied_reg = 0xffffffff;
+static int sb_applied_count;
+
+static void
+log_status_data(const char *who, id self, id data)
+{
+	@try {
+		NSString *desc = data != nil ? [data description] : @"(nil)";
+		if (desc.length > 1200) {
+			desc = [[desc substringToIndex:1200] stringByAppendingString:@"..."];
+		}
+		cell_log("sbdata %s(%s): %s", who, self != nil ? object_getClassName(self) : "nil",
+		    desc != nil ? desc.UTF8String : "(nil)");
+		if (data != nil && [data respondsToSelector:sel_registerName("existingEntryKeys")]) {
+			id keys = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("existingEntryKeys"));
+			cell_log("sbdata keys: %s", keys != nil ? [[keys description] UTF8String] : "(nil)");
+		}
+	} @catch (NSException *e) {
+		cell_log("sbdata %s EXCEPTION: %s", who, e.name.UTF8String);
+	}
+}
+
+/* the cellular entry of the status bar, from kern.hakios.cellular_* (signal bars, data session) */
+static id
+make_cell_entry(void)
+{
+	static Class ce_cls;
+	int sim = kernel_int("kern.hakios.cellular_sim");
+	int reg = kernel_int("kern.hakios.cellular_registered");
+	int bars = kernel_int("kern.hakios.cellular_bars");
+	int data = kernel_int("kern.hakios.cellular_data");
+	int mode = kernel_int("kern.hakios.cellular_mode");
+	int radio = kernel_int("kern.hakios.cellular_radio");
+	char op[64] = "";
+	size_t on = sizeof(op) - 1;
+	id entry;
+
+	if (ce_cls == Nil) {
+		ce_cls = objc_getClass("STStatusBarDataCellularEntry");
+	}
+	if (ce_cls == Nil) {
+		return nil;
+	}
+	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) != 0) {
+		op[0] = '\0';
+	}
+	op[sizeof(op) - 1] = '\0';
+	if ((mode & MODE_AIRPLANE) != 0) {
+		bars = 0;
+		data = 0;
+	}
+	if (bars < 0) {
+		bars = 0;
+	}
+	if (bars > 4) {
+		bars = 4;
+	}
+	if (bars == 0 && (sim == 2 || reg)) {
+		bars = 1;
+	}
+	/* STStatusBarDataCellularType: 0=none, 4=3G, 6=LTE, 10=5G; status: 5=Connected, 2=Searching */
+	int st_type = 0;
+	if (data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
+	}
+	int st_status = (reg || bars > 0) ? 5 : 2;
+	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:(bars > 0 || data || reg)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
+		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:st_status] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
+		if (op[0] != '\0') {
+			NSString *opStr = [NSString stringWithUTF8String:op];
+			if (opStr != nil) {
+				[entry setValue:opStr forKey:@"string"];
+			}
+		}
+	} @catch (NSException *e) {
+		cell_log("statusbar: cellular entry KVC failed: %s", e.name.UTF8String);
+	}
+	return entry;
+}
+
+/* Secondary SIM status bar entry: only populated when QMI UIM reports a real card in slot 2. */
+static id
+make_secondary_cell_entry(void)
+{
+	static Class ce_cls;
+	int sim2 = kernel_int("kern.hakios.cellular_sim2");
+	int mode = kernel_int("kern.hakios.cellular_mode");
+	int bars = kernel_int("kern.hakios.cellular_bars");
+	id entry;
+
+	if (sim2 < 2) {
+		return nil;
+	}
+	if (ce_cls == Nil) {
+		ce_cls = objc_getClass("STStatusBarDataCellularEntry");
+	}
+	if (ce_cls == Nil) {
+		return nil;
+	}
+	if ((mode & MODE_AIRPLANE) != 0) {
+		bars = 0;
+	} else {
+		if (bars < 0) {
+			bars = 0;
+		}
+		if (bars > 4) {
+			bars = 4;
+		}
+		if (bars == 0 && sim2 == 2) {
+			bars = 1;
+		}
+	}
+	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:((mode & MODE_AIRPLANE) == 0)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
+		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
+		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:(sim2 == 2 ? 5 : 2)] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+	} @catch (NSException *e) {
+		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
+	}
+	return [entry autorelease];
+}
+
+static id
+augment_status_data(id data)
+{
+	if (data == nil) {
+		return nil;
+	}
+	@try {
+		id entry = make_cell_entry();
+		id sec = make_secondary_cell_entry();
+		id mut;
+
+		if (entry == nil) {
+			return data;
+		}
+		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
+			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
+			}
+			return data;
+		}
+		mut = [data mutableCopy];
+		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
+			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setSecondaryCellularEntry:"), sec);
+			}
+			return [mut autorelease];
+		}
+	} @catch (NSException *e) {
+		cell_log("statusbar: augment_status_data EXCEPTION: %s", e.name.UTF8String);
+	}
+	return data;
+}
+
+static void
+my_stbar_update(id self, SEL _cmd, id data)
+{
+	if (sb_data_logs++ < 3) {
+		log_status_data("STUIStatusBar", self, data);
+	}
+	orig_stbar_update(self, _cmd, augment_status_data(data));
+}
+
+static void
+my_stbar_update_c(id self, SEL _cmd, id data, id completion)
+{
+	if (sb_data_logs++ < 3) {
+		log_status_data("STUIStatusBarC", self, data);
+	}
+	orig_stbar_update_c(self, _cmd, augment_status_data(data), completion);
+}
+
+static void
+my_agg_update(id self, SEL _cmd, id data)
+{
+	if (sb_agg_logs++ < 3) {
+		log_status_data("Aggregator", self, data);
+	}
+	orig_agg_update(self, _cmd, augment_status_data(data));
+}
+
+static int sb_bar_logs;
+static const char *
+desc_of(id o)
+{
+	NSString *s;
+
+	if (o == nil) {
+		return "(nil)";
+	}
+	s = [o description];
+	return [s isKindOfClass:[NSString class]] ? [s UTF8String] : "?";
+}
+
+static void
+apply_statusbar_view(id v, int depth)
+{
+	if (v == nil || depth > 12) {
+		return;
+	}
+	Class bar_cls = objc_getClass("STUIStatusBar");
+	if (bar_cls != Nil && [v isKindOfClass:bar_cls]) {
+		id cur = nil;
+		@try {
+			cur = [v valueForKey:@"currentData"];
+		} @catch (NSException *e) {
+			cur = nil;
+		}
+		if (sb_bar_logs++ < 4) {
+			id entry = make_cell_entry();
+			id ce = nil;
+			if (cur != nil) {
+				@try {
+					ce = ((id (*)(id, SEL))objc_msgSend)(cur, sel_registerName("cellularEntry"));
+				} @catch (NSException *e) {
+					ce = nil;
+				}
+			}
+			cell_log("statusbar: found %s currentData=%s", class_getName(object_getClass(v)), desc_of(cur));
+			cell_log("statusbar: made entry: %s", desc_of(entry));
+			cell_log("statusbar: current cellularEntry: %s", desc_of(ce));
+		}
+	}
+	@try {
+		NSArray *subs = [v valueForKey:@"subviews"];
+		if ([subs isKindOfClass:[NSArray class]]) {
+			for (id sv in (NSArray *)subs) {
+				apply_statusbar_view(sv, depth + 1);
+			}
+		}
+	} @catch (NSException *e) {
+	}
+}
+
+static void
+apply_statusbar(void)
+{
+	Class uiapp = objc_getClass("UIApplication");
+	id app, windows;
+
+	if (uiapp == Nil) {
+		return;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)(uiapp, sel_registerName("sharedApplication"));
+	if (app == nil) {
+		return;
+	}
+	windows = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+	if (![windows isKindOfClass:[NSArray class]]) {
+		return;
+	}
+	sb_applied_count = 0;
+	for (id w in (NSArray *)windows) {
+		apply_statusbar_view(w, 0);
+	}
+}
+
+static void
+hakios_sb_try_hooks(void)
+{
+	static BOOL h1, h2, h3;
+	Class cls;
+
+	if (!h1 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
+		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_stbar_update, (IMP *)&orig_stbar_update);
+		h1 = YES;
+	}
+	if (!h2 && (cls = objc_getClass("STUIStatusBar")) != Nil) {
+		cell_hook(cls, "_updateWithData:completionHandler:", "v32@0:8@16@?24", (IMP)my_stbar_update_c,
+		    (IMP *)&orig_stbar_update_c);
+		h2 = YES;
+	}
+	if (!h3 && (cls = objc_getClass("STUIStatusBarDataAggregator")) != Nil) {
+		cell_hook(cls, "updateWithData:", "v24@0:8@16", (IMP)my_agg_update, (IMP *)&orig_agg_update);
+		h3 = YES;
+	}
+}
+
+static void
+probe_statusbar(void)
+{
+	static const char *const names[] = {
+		"SBStatusBarStateAggregator", "SBStatusBarDataManager", "SBStatusBarManager",
+		"SBSystemStatusBarManager", "SBStatusBarDataAggregator",
+		"STUIStatusBarData", "STUIStatusBarDataAggregator", "STUIStatusBarStateAggregator",
+		"STUIStatusBar", "STUIStatusBarCellularItem", "STUIStatusBarCellularDataEntry",
+		"STUIStatusBarDataEntry", "STUIStatusBarSignalStrengthItemView", "STUIStatusBarCellularNetworkTypeView",
+		"STUIStatusBarCellularSignalView", "STUIStatusBarBatteryItem", "STUIStatusBarTimeItem",
+		"STStatusBarData", "STStatusBarDataCellularEntry", "STStatusBarDataAggregator",
+		"SBStatusBarSignalStrengthItem", "SBStatusBarCellularItem",
+		"STMutableStatusBarData", "STMutableStatusBarDataCellularEntry", "STStatusBarDataEntry",
+		"STStatusBarDataStringEntry", "STStatusBarDataImageEntry", "STStatusBarDataSignalStrengthEntry",
+		"STStatusBarDataBoolEntry", "STUIStatusBarCellularItemTypeStringProvider", "STUIStatusBarCellularSignalView",
+		"STTelephonyStatusDomainDataProvider", "STTelephonyStatusDomainData", "STTelephonyStatusDomainPublisher",
+		"STTelephonyStatusDomain", "STStatusDomainData", "STStatusDomainPublisher", "STSystemStatusDomainData",
+	};
+	uint32_t n = _dyld_image_count();
+	int present = 0;
+
+	for (uint32_t i = 0; i < n; i++) {
+		const char *nm = _dyld_get_image_name(i);
+
+		if (nm != NULL && (strstr(nm, "Status") != NULL || strstr(nm, "Telephony") != NULL ||
+		    strstr(nm, "SpringBoard") != NULL || strstr(nm, "FrontBoard") != NULL)) {
+			cell_log("probe: image %s", nm);
+		}
+	}
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (objc_getClass(names[i]) != Nil) {
+			present++;
+			cell_log("probe: %s present", names[i]);
+			probe_dump_class(names[i]);
+		}
+	}
+	cell_log("probe: statusbar classes present %d of %zu", present, sizeof(names) / sizeof(names[0]));
+}
+
+static void hakios_cell_try_hooks(void);
+
+__attribute__((constructor))
+static void
+hakios_cellular_init(void)
+{
+	const char *proc = getprogname();
+	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
+	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
+	BOOL cc_ext = proc != NULL && (strcmp(proc, "ToggleCellularDataModeExtension") == 0 ||
+	    strcmp(proc, "ControlCenterControlsExtension") == 0);
+	BOOL phone_or_sms = proc != NULL && (strcmp(proc, "MobilePhone") == 0 || strcmp(proc, "MobileSMS") == 0);
+	BOOL daemon_ct = proc != NULL && (strcmp(proc, "callservicesd") == 0 || strcmp(proc, "imagent") == 0 ||
+	    strcmp(proc, "IMDPersistenceAgent") == 0);
+
+	cell_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (cell_fd < 0) {
+		return;
+	}
+	cell_asked = [[NSMutableSet alloc] init];
+	ct_seen = [[NSMutableSet alloc] init];
+	cell_log("loaded (Preferences=%d phone_or_sms=%d daemon_ct=%d cc_ext=%d)", prefs ? 1 : 0, phone_or_sms ? 1 : 0,
+	    daemon_ct ? 1 : 0, cc_ext ? 1 : 0);
+	cell_log_state();
+	if (springboard) {
+		hakios_sb_try_hooks();
+		/* Hook ONLY PSCellularDataSettingsDetail & CoreTelephony C data-enabled helpers in SpringBoard
+		 * (never cell_hook_ct() or MG hooks, preserving the 5G status bar 100%). */
+		install_ct_c_hooks();
+		dispatch_source_t sb_det = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+		if (sb_det != NULL) {
+			__block int sb_ticks = 0;
+			__block BOOL det_hooked = NO, cc_logged = NO;
+			dispatch_source_set_timer(sb_det, dispatch_time(DISPATCH_TIME_NOW, 1ull * NSEC_PER_SEC),
+			    2ull * NSEC_PER_SEC, 200ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(sb_det, ^{
+				install_ct_c_hooks();
+				if (!det_hooked) {
+					Class det = objc_getClass("PSCellularDataSettingsDetail");
+					if (det != Nil) {
+						det_hooked = YES;
+						cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+						cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+						cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+					}
+				}
+				if (!cc_logged && sb_ticks >= 2) {
+					cc_logged = YES;
+					cell_log("SpringBoard CC classes: CellularDataVC=%d Detail=%d",
+					    objc_getClass("CCUIConnectivityCellularDataViewController") != Nil ? 1 : 0,
+					    objc_getClass("PSCellularDataSettingsDetail") != Nil ? 1 : 0);
+				}
+				if (++sb_ticks >= 15) {
+					dispatch_source_cancel(sb_det);
+				}
+			});
+			dispatch_resume(sb_det);
+		}
+		return;
+	}
+	if (cc_ext) {
+		install_mg_hooks(YES);
+		install_ct_c_hooks();
+		cell_hook_ct();
+		dispatch_source_t sb_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+		if (sb_timer != NULL) {
+			__block int sb_ticks = 0;
+			__block BOOL det_hooked = NO;
+			dispatch_source_set_timer(sb_timer, dispatch_time(DISPATCH_TIME_NOW, 300ull * NSEC_PER_MSEC),
+			    500ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(sb_timer, ^{
+				cell_hook_ct();
+				if (!det_hooked) {
+					Class det = objc_getClass("PSCellularDataSettingsDetail");
+					if (det != Nil) {
+						det_hooked = YES;
+						cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+						cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+						cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+					}
+				}
+				if (++sb_ticks >= 20) {
+					dispatch_source_cancel(sb_timer);
+				}
+			});
+			dispatch_resume(sb_timer);
+		}
+		return;
+	}
+	if (prefs || phone_or_sms || daemon_ct) {
+		install_mg_hooks(prefs);
+	}
+	if (phone_or_sms || daemon_ct) {
+		cell_hook_ct();
+		install_ids_unblock();
+		dispatch_source_t ct_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+		if (ct_timer != NULL) {
+			__block int ct_ticks = 0;
+			dispatch_source_set_timer(ct_timer, dispatch_time(DISPATCH_TIME_NOW, 100ull * NSEC_PER_MSEC),
+			    300ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(ct_timer, ^{
+				cell_hook_ct();
+				install_ids_unblock();
+				if (++ct_ticks >= 30) {
+					dispatch_source_cancel(ct_timer);
+				}
+			});
+			dispatch_resume(ct_timer);
+		}
+		return;
+	}
+	if (!prefs) {
+		return;
+	}
+	install_ct_c_hooks();
+	hakios_cell_try_hooks();
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		cell_log("probe: Preferences UI (2 s)");
+		probe_ui();
+	});
+	/*
+	 * Classes of the settings bundles and CoreTelephony come in with later images: look again every half second on the
+	 * main queue (each hook is made once; a class not there yet is simply tried again).
+	 */
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+
+	if (timer != NULL) {
+		dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(timer, ^{
+			allow_class_scan = YES;
+			hakios_cell_try_hooks();
+		});
+		dispatch_resume(timer);
+	}
+}
+
+static void
+hakios_cell_try_hooks(void)
+{
+	cell_hook_caps();
+	cell_hook_ct();
+	cell_hook_panes();
+}

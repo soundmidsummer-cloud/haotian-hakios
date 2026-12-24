@@ -1,0 +1,4 @@
+OpenDuet (Darwin OpenCore), a UEFI with no kernel in its image
+processor  MIDR 514f0014, EL1
+screen     1440 x 3200 at fc800000, 5760 bytes a line
+log        2919 bytes of OpenDuet's, 265 of the loader's

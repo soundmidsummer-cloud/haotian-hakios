@@ -1,0 +1,10 @@
+=== building /mnt/e/uefi/build/Darwin-OpenCore-TWRP-sm8750-install-boot.zip (diag=0) ===
+/usr/bin/llvm-strip: warning: can't process non-object and non-archive file: /tmp/tmpo8l5npwc/python/install/bin/python3.12
+opencore-kit: no kernel (kernel/build.sh, or --kernel FILE): this ZIP makes the UEFI alone
+/mnt/e/uefi/build/Darwin-OpenCore-TWRP-sm8750-install-boot.zip: 25 MiB, 297 files and the built loader, OpenDuet, launchd
+19:#define SM8750_USB_DIAG 1
+=== building /mnt/e/uefi/build/Darwin-OpenCore-TWRP-sm8750-install-diag.zip (diag=1) ===
+/usr/bin/llvm-strip: warning: can't process non-object and non-archive file: /tmp/tmpdsyc05lx/python/install/bin/python3.12
+opencore-kit: no kernel (kernel/build.sh, or --kernel FILE): this ZIP makes the UEFI alone
+/mnt/e/uefi/build/Darwin-OpenCore-TWRP-sm8750-install-diag.zip: 25 MiB, 297 files and the built loader, OpenDuet, launchd
+ALL_DONE

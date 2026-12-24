@@ -1,0 +1,110 @@
+{
+  "schema": "hakios.boot-module/1",
+  "name": "uefi-opendu",
+  "version": "HackiOS UEFI 0.8.0 (xnu-uefi v0.8.0) + SM8750 USB/SPMI/RPMh/OpenPick patch series",
+  "description": "Provided, completed and device-verified OpenDuet UEFI (xnu-uefi v0.8.0): OpenDuet + OpenPick + SM8750 M31 eUSB2 / SPMI repeater / RPMh USB LDO / recovery boot support, plus uefi/patches/0002 handing UFS untouched to the OS when a payload is present. Preserved as delivered; build adapter only verifies and invokes its own OcDuetLib.build.",
+  "upstream": {
+    "lock_section": "uefi",
+    "repo": "https://github.com/oosexgang/xnu-uefi.git",
+    "ref": "v0.8.0",
+    "sha": "34f62f9b00028eab92c50f7224890354f31160e0",
+    "subdir": "boot/opencore",
+    "provided_snapshot": "uefi/repo",
+    "provided_snapshot_note": "Working tree of xnu-uefi v0.8.0 as delivered in uefi/repo (its original .git kept locally as .git-upstream-provided, ignored).",
+    "patch_series": {
+      "files": [
+        {
+          "file": "uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch",
+          "sha256": "0d756f540b90dcc2844534cac6d735686a0f94d6e64fcbc19956835d10ae50e2",
+          "files_changed": 17,
+          "applies_to_sha": "34f62f9b00028eab92c50f7224890354f31160e0",
+          "note": "provided snapshot changes: SM8750 USB/SPMI/RPMh + OpenPick dual-boot + diagnostic tuning"
+        },
+        {
+          "file": "uefi/patches/0002-opendu-hand-ufs-to-the-os.patch",
+          "sha256": "8701cf2372776101cedcf5118ae15fefce5dbd7ee50dea32cf2eb094b2f6f023",
+          "files_changed": 1,
+          "applies_to_sha": "34f62f9b00028eab92c50f7224890354f31160e0",
+          "note": "UFS handoff: duet_main calls ufs_start() only when payload == NULL; with a payload (loader + OS) the controller is left as ABL left it (UFS-PowerDown) so the kernel ufs_sm8750 probe wakes it and registers /dev/ufs_darwin* (haotian: OpenDuet old path timed out 10 s and left HCS/IS busy)"
+        }
+      ],
+      "files_changed": 17,
+      "verified": "git apply --check (0001 then 0002) on clean v0.8.0 checkout; patched files equal uefi/repo byte-for-byte after CRLF normalisation; local LLVM build b99abba0ae7ee4de... == snapshot build",
+      "note": "17 distinct files: 0001 touches 17 (including Platform/OpenDuet/OpenDuet.c); 0002 touches only OpenDuet.c"
+    }
+  },
+  "license": {
+    "project": "APSL-2.0 for arch/arm64/boot/ (loader) and kernel-derived parts; MIT for tools/ and documentation; OFL-1.1 for Lato-derived font data",
+    "notice": "uefi/repo/NOTICE.md",
+    "license_files": [
+      "uefi/repo/LICENSES/other/APSL-2.0",
+      "uefi/repo/LICENSES/other/OFL-1.1",
+      "uefi/repo/LICENSES/preferred/MIT"
+    ]
+  },
+  "build": {
+    "adapter": "uefi/build.sh",
+    "upstream_script": "boot/opencore/Library/OcDuetLib.py (OcDuetLib.build)",
+    "toolchain": [
+      "clang (aarch64-none-elf compile)",
+      "ld.lld -pie",
+      "llvm-objcopy -O binary"
+    ],
+    "inputs": [
+      "OpenDuet.S",
+      "OpenDuet.c",
+      "Board.S",
+      "OpenDuet.ld"
+    ],
+    "tests": "boot/opencore/Utilities/tests (unittest) + sm8750 host C harness",
+    "outputs": [
+      "OpenDuet.fd",
+      "uefi.sha256",
+      "uefi.build.json"
+    ]
+  },
+  "preserved_outputs": {
+    "logs/OpenDuet.fd": {
+      "bytes": 1703936,
+      "sha256": "5a354f89454a34d638f9318d680cf36742e8aa8f425e525308598173652e4ede",
+      "note": "SPMI repeater build (2026-12-19 09:05)"
+    },
+    "logs/OpenDuet_rpmh.fd": {
+      "bytes": 1708032,
+      "sha256": "e034f7da19079c54bdbea2a6c5887e229cd00d1fa463268c8b03e6172ababbf2",
+      "note": "RPMh USB LDO build, device-verified cold/warm recovery (2026-12-19 18:47)"
+    },
+    "logs/install_run/EFI/OC/UEFI/OpenDuet.bin": {
+      "sha256": "5734db718871a8157d4f7dc9e234b4fea09142cc0175653ff6ea8a89166ec9f5",
+      "note": "DIAG build used by diagnostic kit"
+    },
+    "logs/install_run/OpenPick.new": {
+      "sha256": "a940f2949bbd05d4751073a75d6dc42959dd8bf81d359ea825dd9d7e34f81a22",
+      "note": "OpenPick dual-boot stub (bootmonitor.bootmode=normal|recovery)"
+    },
+    "build/Darwin-OpenCore-TWRP-sm8750-install-boot.zip": {
+      "bytes": 26771347,
+      "sha256": "e26f61c7daafc970861718728ee00f6da7113142a8572d9b6dbdf5431ed07a12",
+      "note": "TWRP install kit, normal (BUILD_VERIFIED, awaiting device install per DEVICE_VERIFICATION.md §12)"
+    },
+    "build/Darwin-OpenCore-TWRP-sm8750-install-diag.zip": {
+      "bytes": 26771642,
+      "sha256": "358c782df386891f6997bcb965badb1dc2bb1d9d0e8befe8524e4b5721606bd1",
+      "note": "TWRP install kit, SM8750_USB_DIAG=1 (BUILD_VERIFIED, awaiting device install)"
+    }
+  },
+  "device_verification_docs": {
+    "summary": "uefi/PORT_STATUS.md",
+    "evidence": [
+      "uefi/DEVICE_VERIFICATION.md",
+      "uefi/EVIDENCE_LEDGER.md",
+      "uefi/HARDWARE_EVIDENCE.md",
+      "uefi/BUILD_RECORD.md"
+    ],
+    "scope_note": "USB 2 High-Speed Device Mode + ADB confirmed on Xiaomi 15 Pro under fastboot boot and boot_a recovery dual boot; USB3/Type-C/RPMh CX not implemented."
+  },
+  "integration": {
+    "role": "Provided UEFI module of the unified boot chain (OpenDuet UEFI -> XNULoader -> XNU -> Darwin). Built as OpenDuet.fd and exercised with XNULoader in QEMU by kernel-macos.yml.",
+    "stable_path_note": "The already-accepted device boot path keeps using upstream/bootloader (xnu-opencore + patches/opencore-*.patch) building OpenDuet.bin; the provided UEFI is not swapped into boot.img without explicit device authorization."
+  }
+}

@@ -1,0 +1,224 @@
+diff --git a/components/apple-id/src/inject_mad.c b/components/apple-id/src/inject_mad.c
+index 90a72a6..180687b 100644
+--- a/components/apple-id/src/inject_mad.c
++++ b/components/apple-id/src/inject_mad.c
+@@ -131,7 +131,31 @@ new_get_state(id self, SEL _cmd, void (^block)(id, id))
+ 	void (^wrapped)(id, id) = ^(id state, id err) {
+ 		char s[128] = "(nil)";
+ 
+-		if (state != NULL) {
++		if (state != NULL && CFGetTypeID((CFTypeRef)state) == CFDictionaryGetTypeID()) {
++			CFDictionaryRef dict = (CFDictionaryRef)state;
++			CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("ActivationState"));
++			if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
++				CFStringGetCString((CFStringRef)val, s, sizeof(s), kCFStringEncodingUTF8);
++			} else {
++				snprintf(s, sizeof(s), "(dict)");
++			}
++			say("hakios: mad: getActivationState(dict) -> \"%s\" (err %p); ensuring \"Activated\"\n",
++			    s, (void *)err);
++			if (strcmp(s, "Activated") == 0 && err == NULL) {
++				block(state, NULL);
++			} else {
++				CFMutableDictionaryRef out = CFDictionaryCreateMutableCopy(NULL, 0, dict);
++				if (out != NULL) {
++					CFDictionarySetValue(out, CFSTR("ActivationState"), CFSTR("Activated"));
++					block((id)out, NULL);
++					CFRelease(out);
++				} else {
++					block(state, NULL);
++				}
++			}
++			return;
++		}
++		if (state != NULL && CFGetTypeID((CFTypeRef)state) == CFStringGetTypeID()) {
+ 			CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
+ 		}
+ 		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index ffb1b1a..ae5d017 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -1985,14 +1985,14 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ #define ADRENO8_OPP_MAX_COUNT        14u
+ #define ADRENO8_DCVS_TICK_MS_DEF     16u          /* 16 ms (1 frame @ 60 Hz) evaluation interval */
+ #define ADRENO8_DCVS_DOWN_NS         300000000ULL /* 300 ms light-load hysteresis before stepping down */
+-#define ADRENO8_DCVS_UP_PERMILLE     200u         /* >= 20% at 160 MHz -> scale up */
+-#define ADRENO8_DCVS_TARGET_PERMILLE 250u         /* target < 25% load at chosen OPP */
+-#define ADRENO8_DCVS_DOWN_PERMILLE   100u         /* < 10% at 160 MHz -> scale down */
++#define ADRENO8_DCVS_UP_PERMILLE     450u         /* >= 45% at 160 MHz -> scale up */
++#define ADRENO8_DCVS_TARGET_PERMILLE 550u         /* target < 55% load at chosen OPP (keeps thermals cool) */
++#define ADRENO8_DCVS_DOWN_PERMILLE   200u         /* < 20% at 160 MHz -> scale down */
+ #define ADRENO8_DCVS_DRAIN_US        20000u       /* max 20 ms wait for idle ring when drain is enabled */
+-#define ADRENO8_DCVS_BOOST_MS_DEF    1500u        /* hold touch-boosted OPP for 1500 ms after last touch */
+-#define ADRENO8_DCVS_BOOST_LVL_DEF   11u          /* OPP 11 = 900 MHz (DDR bus idx 10; clamped to dcvs_max) */
+-#define ADRENO8_DCVS_FRAME_US_DEF    3000u        /* boost immediately if any single submit exceeds 3 ms */
+-#define ADRENO8_DCVS_THERMAL_MIN     4u           /* OPP 4 = 389 MHz floor under non-critical thermal step */
++#define ADRENO8_DCVS_BOOST_MS_DEF    500u         /* hold touch-boosted OPP for 500 ms after last touch */
++#define ADRENO8_DCVS_BOOST_LVL_DEF   7u           /* OPP 7 = 607 MHz (DDR bus idx 6; fast & cool for 60 Hz UI) */
++#define ADRENO8_DCVS_FRAME_US_DEF    7500u        /* boost only if a single submit exceeds 7.5 ms (risks 60 fps) */
++#define ADRENO8_DCVS_THERMAL_MIN     2u           /* OPP 2 = 222 MHz floor under non-critical thermal step */
+ 
+ static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index cf9ad93..a44b66f 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -108,7 +108,7 @@ static LCK_MTX_DECLARE(cs35_bus_mtx, &cs35_bus_grp);
+ #define CS40_HAPTIC_MAX_MS    1000u
+ #define CS40_GUARD_MS         (CS40_HAPTIC_MAX_MS + 250u)
+ #define CS40_ACTIVE_US        30000ull
+-#define CS40_SILENT_BELOW     256u
++#define CS40_SILENT_BELOW     64u
+ #define CS40_TAP_US           60000ull
+ #define CS40_SETTLE_US        4000ull
+ #define CS40_BUZZ_RENEW_US    180000ull
+@@ -123,7 +123,9 @@ static uint8_t cs40_saved_mode;
+ static uint8_t cs40_saved_out;
+ static uint8_t cs40_saved_en;
+ static uint32_t cs40_tap_effect;
+-static bool cs40_tap_buzz;
++static bool cs40_tap_buzz = true;       /* H-137 verified 130 Hz ROM buzz pulse (haptic_tap_buzz=0 for ROM bank) */
++static bool cs40_opened_logged;
++static bool cs40_wrote_logged;
+ static thread_call_t cs40_guard_call;
+ static volatile uint64_t cs40_guarded_us;
+ static volatile uint64_t cs40_heard_us;
+@@ -449,6 +451,16 @@ cs40_healthy(const char *when)
+ 
+ static int
+ cs40_haptic_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	if (!cs40_opened_logged) {
++		cs40_opened_logged = true;
++		hakios_say("cs40l26: /dev/hakios-haptic opened by userland\n");
++	}
++	return 0;
++}
++
++static int
++cs40_haptic_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+ 	return 0;
+ }
+@@ -478,6 +490,11 @@ cs40_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 			}
+ 		}
+ 		cs40_written_frames += (uint64_t)(bytes / 2);
++		if (peak > 0 && !cs40_wrote_logged) {
++			cs40_wrote_logged = true;
++			hakios_say("cs40l26: first non-zero actuator waveform (peak=%u, frames=%llu)\n",
++			    peak, (unsigned long long)cs40_written_frames);
++		}
+ 		if (peak > CS40_SILENT_BELOW) {
+ 			uint64_t now = cs40_now_us();
+ 			if (cs40_heard_us == 0 || cs40_quiet_us > cs40_heard_us || now - cs40_heard_us >= CS40_ACTIVE_US) {
+@@ -496,7 +513,7 @@ cs40_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ }
+ 
+ static const struct cdevsw cs40_haptic_cdevsw = {
+-	.d_open = cs40_haptic_open, .d_close = cs40_haptic_open, .d_read = eno_rdwrt, .d_write = cs40_haptic_write,
++	.d_open = cs40_haptic_open, .d_close = cs40_haptic_close, .d_read = eno_rdwrt, .d_write = cs40_haptic_write,
+ 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+ 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+ };
+@@ -505,7 +522,7 @@ static bool
+ cs40_play_tap(void)
+ {
+ 	if (cs40_tap_buzz) {
+-		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 5u); /* 20 ms crisp 130 Hz pulse */
++		(void)cs35_i2c_write32(CS40_ADDR_HAP, CS40_REG_BUZZ_DUR, 8u); /* 32 ms crisp 130 Hz pulse */
+ 		return cs40_mbox_send(CS40_MBOX_BUZ_PLAY, "tap-buzz", false);
+ 	}
+ 	return cs40_mbox_send(CS40_MBOX_ROM(cs40_tap_effect), "rom-tap", false);
+@@ -532,7 +549,7 @@ cs40_serve_thread(__unused void *param, __unused wait_result_t result)
+ 		thread_terminate(current_thread());
+ 	}
+ 	hakios_say("cs40l26: LIVE Darwin haptics active (/dev/hakios-haptic, tap=%s%u, buzz=130Hz/0x48)\n",
+-	    cs40_tap_buzz ? "buzz20ms/" : "rom#", cs40_tap_effect);
++	    cs40_tap_buzz ? "buzz32ms/" : "rom#", cs40_tap_effect);
+ 	HakiosHapticsReady();
+ 
+ 	while (!cs40_broken && !cs40_leaving) {
+diff --git a/init/init.c b/init/init.c
+index d81ca1e..4c2d196 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -312,7 +312,13 @@ flash_root(const char *dev)
+ 		 */
+ 		check(stat("/flash/hakios", &fw_st) == 0 || synthetic_dir("/flash/hakios"),
+ 		    "a synthetic /hakios on it, for this image");
+-		if (stat(in_image("/hal"), &fw_st) == 0 &&
++		if (stat(in_image("/lib/HakiosAudio.driver"), &fw_st) == 0 &&
++		    stat("/flash/System/Library/Audio/Plug-Ins/HAL", &fw_st) == 0) {
++			check((stat("/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver")) &&
++			    bind_dir(in_image("/lib/HakiosAudio.driver"), "/flash/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver"),
++			    "HakiosAudio.driver on the system image HAL");
++		} else if (stat(in_image("/hal"), &fw_st) == 0 &&
+ 		    stat("/flash/System/Library/Audio/Plug-Ins/HAL", &fw_st) == 0) {
+ 			check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
+ 			    "our audio HAL on the system image");
+@@ -329,6 +335,48 @@ flash_root(const char *dev)
+ 			check((stat("/flash/fw", &fw_st) == 0 || synthetic_dir("/flash/fw")) &&
+ 			    bind_dir(in_image("/fw"), "/flash/fw"), "our firmware on /fw");
+ 		}
++		/*
++		 * Stock iOS 26.6.2 volumes with merged Cryptexes (has_launchd_darwin == 0) still keep
++		 * built-in apps (Safari, Photos, Messages, Camera, Clock, Notes, Calculator, etc.) under
++		 * /private/var/staged_system_apps/*.app. Expose them into /Applications via synthetic
++		 * same-volume aliases before switch_root so lsd indexes all Home Screen icons, not only
++		 * Settings and Phone.
++		 */
++		if (!has_launchd_darwin) {
++			fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
++			if (fd >= 0) {
++				while ((n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
++					for (char *p = buf; p < buf + n;) {
++						struct dirent *de = (struct dirent *)(void *)p;
++						size_t len = de->d_namlen;
++
++						if (de->d_reclen == 0) {
++							break;
++						}
++						p += de->d_reclen;
++						if (len < 5 || len >= sizeof(name) ||
++						    strncmp(de->d_name + len - 4, ".app", 4) != 0) {
++							continue;
++						}
++						memcpy(name, de->d_name, len);
++						name[len] = 0;
++						apps++;
++						if (stat(join("/flash/Applications/", name, ""), &fw_st) == 0) {
++							bound++;
++							continue;
++						}
++						strcpy(to, join("/flash/Applications/", name, "="));
++						strcpy(from, join(to, "/flash/private/var/staged_system_apps/", name));
++						if (synthetic_dir(from)) {
++							bound++;
++						}
++					}
++				}
++				close(fd);
++				printf("  %d staged system apps, %d present in /Applications\n", apps, bound);
++				check(apps == 0 || bound > 0, "staged system apps in /Applications");
++			}
++		}
+ 		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
+ 		if (!ok) {
+ 			printf("  switching the root: %s\n", strerror(errno));
+diff --git a/kernel/overlay/bsd/kern/kern_minimac.c b/kernel/overlay/bsd/kern/kern_minimac.c
+index d0bd079..aeebcdd 100644
+--- a/kernel/overlay/bsd/kern/kern_minimac.c
++++ b/kernel/overlay/bsd/kern/kern_minimac.c
+@@ -613,7 +613,7 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
+ 	static unsigned seen_count;
+ 	proc_t proc = current_proc();
+ 
+-	if (priv == PRIV_WORK_INTERVAL) {
++	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_PROC_CPUMON_OVERRIDE || priv == PRIV_GLOBAL_PROC_INFO) {
+ 		return 0;
+ 	}
+ 	/* (the entitlements are the current process's: only for a question about its own credential) */

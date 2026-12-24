@@ -1,0 +1,71 @@
+# Build the SM8750 / Adreno 830 arm64e Metal GPU bundle (HakiosMetal.bundle + libvulkan_freedreno.dylib)
+# on macOS 15: Mesa 85fda3b Turnip Gen8 + steelbrain/metal2vulkan 720ef1c + UniXNU/AdrenoMetal c6d29ca.
+name: gpu2-metal
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, haotian-dev, 'haotian/**']
+    paths:
+      - 'scripts/build-gpu2-metal.sh'
+      - '.github/workflows/gpu2-metal-macos.yml'
+      - 'patches/gpu2/*.patch'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  gpu2-metal:
+    name: Adreno 830 Metal Bundle (Turnip Gen8 + metal2vulkan + NativeMetal, arm64e)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Xcode and iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          echo "selected: $(xcode-select -p)"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools (meson, ninja, bison, flex, glslang, spirv-tools, llvm, Python venv)
+        run: |
+          set -euo pipefail
+          brew install ninja bison flex glslang spirv-tools llvm
+          python3 -m venv "$HOME/gpu2-venv"
+          "$HOME/gpu2-venv/bin/pip" install --upgrade pip meson mako pyyaml packaging
+          echo "$HOME/gpu2-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust nightly with rust-src (arm64e PAC -Zpointer-authentication)
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustc +nightly --version
+          cargo +nightly --version
+
+      - name: Build HakiosMetal.bundle and libvulkan_freedreno.dylib
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-gpu2-metal.sh
+          GPU2_OUT="$PWD/out-gpu2" ./scripts/build-gpu2-metal.sh
+          mkdir -p "$PWD/out-gpu2-stage"
+          cp -R "$PWD/out-gpu2/HakiosMetal.bundle" "$PWD/out-gpu2-stage/"
+          cp "$PWD/out-gpu2/NativeAdrenoMetal.clients" "$PWD/out-gpu2-stage/"
+          (cd "$PWD/out-gpu2-stage" && shasum -a 256 HakiosMetal.bundle/HakiosMetal HakiosMetal.bundle/libvulkan_freedreno.dylib HakiosMetal.bundle/Info.plist NativeAdrenoMetal.clients > SHA256SUMS.txt)
+          cat "$PWD/out-gpu2-stage/SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haotian-gpu2-metal-arm64e-${{ github.sha }}
+          path: out-gpu2-stage
+          retention-days: 30

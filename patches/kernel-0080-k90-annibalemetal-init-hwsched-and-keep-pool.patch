@@ -1,0 +1,338 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] K90 AnnibaleMetal init mounts, HWSCHED stability, TLBIVA range sync, and 512-entry BO keep pool
+
+Brings haotian's kernel GPU & init path in line with K90 (hackios-redmi-k90-annibale)
+for native AnnibaleMetal + libannibaleair.dylib (Mesa 26.2.5 Gallium Freedreno) on
+SM8750 Adreno 830 HWSCHED:
+
+  1. init/init.c:
+     - Bind-mount /lib/AnnibaleMetal.bundle into /System/Library/Extensions/AnnibaleMetal.bundle
+       across all root-mount paths alongside HakiosMetal.bundle.
+     - Mount /annibale whenever /lib/libannibaleair.dylib or /lib/AnnibaleMetal.bundle exists.
+     - Create world-writable /private/var/db/annibale-aircache and annibale-ir3cache (0777)
+       after var.skel so AIR and ir3 shader disk caches work across processes.
+
+  2. drivers/board/adreno_gen8.c:
+     - Default adreno8_ifpc to 0 (matching K90; opt-in via adreno8_ifpc=1) after on-device
+       testing showed IFPC GX collapse conflicting with runtime HFI 30 dynamic DCVS.
+     - Upgrade HWSCHED depth wait in adreno8_hwctx_submit_slot() to K90 g1a's 30 s
+       EOP-progress stall check instead of a fixed 2 s timeout.
+     - Add per-range SMMU TLBIVA invalidation (adreno8_smmu_cb_sync_range, <= 64 pages)
+       for adreno8_gpu_unmap(), matching K90 adreno8_smmu_tlb_invalidate_range().
+     - Dump BV pipe (A8_PIPE_BV) status alongside BR in adreno8_gpu_report().
+
+  3. drivers/iokit/BoardGPU.cpp:
+     - Expand GPU_KEPT pool from 96 to 512 entries (allocated dynamically with fBuffers)
+       and lower GPU_KEEP_FROM from 16 KiB to 4 KiB (matching K90 b5r29) to eliminate
+       small-buffer gemNew/SMMU churn.
+     - Upgrade gpuWait() to K90 g1a's progress-aware 10 s stall threshold so transient
+       multi-second shader compilations do not permanently latch gGPUReported.
+---
+--- a/init/init.c
++++ b/init/init.c
+@@ -261,6 +261,13 @@
+ 			    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
+ 			    "HakiosMetal.bundle on sda35 /System/Library/Extensions");
+ 		}
++		if (stat(in_image("/lib/AnnibaleMetal.bundle"), &fw_st) == 0 &&
++		    stat("/flash/System/Library/Extensions", &fw_st) == 0) {
++			check((stat("/flash/System/Library/Extensions/AnnibaleMetal.bundle", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions/AnnibaleMetal.bundle")) &&
++			    bind_dir(in_image("/lib/AnnibaleMetal.bundle"), "/flash/System/Library/Extensions/AnnibaleMetal.bundle"),
++			    "AnnibaleMetal.bundle on sda35 /System/Library/Extensions");
++		}
+ 		if (stat(in_image("/fw"), &fw_st) == 0) {
+ 			check((stat("/flash/fw", &fw_st) == 0 || synthetic_dir("/flash/fw")) &&
+ 			    bind_dir(in_image("/fw"), "/flash/fw"), "our firmware on /fw");
+@@ -277,7 +284,8 @@
+ 			chdir("/");
+ 			check(bind_dir(preboot_img, "/hakios"), "RAM boot image on /hakios");
+ 			if (stat("/annibale", &fw_st) == 0 ||
+-			    (stat(join(preboot_img, "/lib/libannibaleair.dylib", ""), &fw_st) == 0 &&
++			    ((stat(join(preboot_img, "/lib/libannibaleair.dylib", ""), &fw_st) == 0 ||
++			      stat(join(preboot_img, "/lib/AnnibaleMetal.bundle", ""), &fw_st) == 0) &&
+ 			     synthetic_dir("/annibale"))) {
+ 				(void)bind_dir(preboot_img, "/annibale");
+ 			}
+@@ -331,6 +339,14 @@
+ 			    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
+ 			    "HakiosMetal.bundle on the system image");
+ 		}
++		if (stat(in_image("/lib/AnnibaleMetal.bundle"), &fw_st) == 0) {
++			check((stat("/flash/System/Library/Extensions", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions")) &&
++			    (stat("/flash/System/Library/Extensions/AnnibaleMetal.bundle", &fw_st) == 0 ||
++			    synthetic_dir("/flash/System/Library/Extensions/AnnibaleMetal.bundle")) &&
++			    bind_dir(in_image("/lib/AnnibaleMetal.bundle"), "/flash/System/Library/Extensions/AnnibaleMetal.bundle"),
++			    "AnnibaleMetal.bundle on the system image");
++		}
+ 		if (stat(in_image("/fw"), &fw_st) == 0) {
+ 			check((stat("/flash/fw", &fw_st) == 0 || synthetic_dir("/flash/fw")) &&
+ 			    bind_dir(in_image("/fw"), "/flash/fw"), "our firmware on /fw");
+@@ -389,7 +405,8 @@
+ 			chdir("/");
+ 			check(bind_dir(preboot_img, "/hakios"), "this image back on /hakios");
+ 			if (stat("/annibale", &fw_st) == 0 ||
+-			    (stat(join(preboot_img, "/lib/libannibaleair.dylib", ""), &fw_st) == 0 &&
++			    ((stat(join(preboot_img, "/lib/libannibaleair.dylib", ""), &fw_st) == 0 ||
++			      stat(join(preboot_img, "/lib/AnnibaleMetal.bundle", ""), &fw_st) == 0) &&
+ 			     synthetic_dir("/annibale"))) {
+ 				(void)bind_dir(preboot_img, "/annibale");
+ 			}
+@@ -414,6 +431,13 @@
+ 		    bind_dir(in_image("/lib/HakiosMetal.bundle"), "/flash/System/Library/Extensions/HakiosMetal.bundle"),
+ 		    "HakiosMetal.bundle on /System/Library/Extensions");
+ 	}
++	if (stat(in_image("/lib/AnnibaleMetal.bundle"), &fw_st) == 0 &&
++	    stat("/flash/System/Library/Extensions", &fw_st) == 0) {
++		check((stat("/flash/System/Library/Extensions/AnnibaleMetal.bundle", &fw_st) == 0 ||
++		    synthetic_dir("/flash/System/Library/Extensions/AnnibaleMetal.bundle")) &&
++		    bind_dir(in_image("/lib/AnnibaleMetal.bundle"), "/flash/System/Library/Extensions/AnnibaleMetal.bundle"),
++		    "AnnibaleMetal.bundle on /System/Library/Extensions");
++	}
+ 	if (stat("/fw", &fw_st) == 0) {
+ 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
+ 		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
+@@ -1452,6 +1476,10 @@
+ 	}
+ 	printf("  %d directories, %d files\n", made, files);
+ 	check(ok && made > 50, "create the directories of the data volume");
++	(void)mkdir("/private/var/db/annibale-aircache", 0777);
++	(void)chmod("/private/var/db/annibale-aircache", 0777);
++	(void)mkdir("/private/var/db/annibale-ir3cache", 0777);
++	(void)chmod("/private/var/db/annibale-ir3cache", 0777);
+ 
+ 	/*
+ 	 * the wall clock: without a time of day the lock screen's wallpaper (Mercury, which follows it)
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -752,6 +752,8 @@
+ 	    disk, sz_gmu, sz_sqe, sz_zap);
+ }
+ 
++#define SMMU_CB_TLBIVA          0x600UL
++
+ static bool
+ adreno8_smmu_cb_sync(vm_offset_t smmu, vm_offset_t cb, uint32_t asid)
+ {
+@@ -766,6 +768,32 @@
+ 	return true;
+ }
+ 
++static bool
++adreno8_smmu_cb_sync_range(vm_offset_t smmu, vm_offset_t cb, uint32_t asid, uint64_t va, uint64_t size)
++{
++	if (size == 0) {
++		return true;
++	}
++	uint64_t start = va & ~((uint64_t)SMMU_GRANULE - 1ULL);
++	uint64_t end = (va + size + SMMU_GRANULE - 1ULL) & ~((uint64_t)SMMU_GRANULE - 1ULL);
++	if (end <= start || (end - start) / SMMU_GRANULE > 64ULL) {
++		return adreno8_smmu_cb_sync(smmu, cb, asid);
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	for (uint64_t addr = start; addr < end; addr += SMMU_GRANULE) {
++		uint64_t tlbiva = (((uint64_t)asid & 0xffULL) << 48) | ((addr >> 12) & 0xfffffffffULL);
++		*(volatile uint64_t *)(smmu + cb + SMMU_CB_TLBIVA) = tlbiva;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	wr(smmu + cb + SMMU_CB_TLBSYNC, 1u);
++	if (!adreno8_wait_reg(smmu, cb + SMMU_CB_TLBSTATUS, 1u, 0u, 100u)) {
++		printf("adreno8: step 6: SMMU CB%u TLB range sync timed out\n", asid);
++		return false;
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++	return true;
++}
++
+ static void
+ adreno8_hfi_init_ordinary(uint32_t *tbl, uint32_t iova_base)
+ {
+@@ -2755,7 +2783,7 @@
+ 	if (!g_a8.ready) {
+ 		return true;
+ 	}
+-	return adreno8_smmu_cb_sync(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT);
++	return adreno8_smmu_cb_sync_range(g_a8.smmu, g_a8.cb0_off, GPU_CONTEXT, address, size);
+ }
+ 
+ void
+@@ -2876,13 +2904,19 @@
+ 		adreno8_gpu_dcvs_tick();
+ 	}
+ 
+-	/* Bound outstanding submissions per slot to ADRENO8_HWCTX_DEPTH. */
++	/* Bound outstanding submissions per slot to ADRENO8_HWCTX_DEPTH (K90 g1a: fail only after 30 s with no EOP progress). */
+ 	if (s->last >= ADRENO8_HWCTX_DEPTH) {
+ 		uint32_t wait_fence = adreno8_hwctx_encode(slot, s->last - ADRENO8_HWCTX_DEPTH + 1u);
++		uint32_t last_eop = rd(s->ts_view + ADRENO8_HWCTX_EOP_OFF);
+ 		uint64_t t0 = mach_absolute_time(), ns = 0;
+ 		while (!adreno8_gpu_done(wait_fence)) {
++			uint32_t cur_eop = rd(s->ts_view + ADRENO8_HWCTX_EOP_OFF);
++			if (cur_eop != last_eop) {
++				last_eop = cur_eop;
++				t0 = mach_absolute_time();
++			}
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-			if (ns >= 2000000000ULL) {
++			if (ns >= 30000000000ULL) {
+ 				return 0u;
+ 			}
+ 			delay_for_interval(100, NSEC_PER_USEC);
+@@ -3142,6 +3176,18 @@
+ 		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_REM_SIZE));
+ 		(void)adreno8_gpu_aperture(g_a8.gpu, 0u);
+ 	}
++	if (gx_on && adreno8_gpu_aperture(g_a8.gpu, A8_PIPE_BV)) {
++		printf("adreno8: gpu:   BV hw_fault=%#x int=%#x pipe=%#x sqe=%#x prot=%#x ib1=%#x:%08x(%u)\n",
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_HW_FAULT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_INT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_PIPE_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_SQE_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_PROTECT_STATUS_PIPE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE + 1u),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_BASE),
++		    adreno8_gpu_rd(g_a8.gpu, GEN8_CP_IB1_REM_SIZE));
++		(void)adreno8_gpu_aperture(g_a8.gpu, 0u);
++	}
+ 	if (g_a8.pt != NULL) {
+ 		printf("adreno8: gpu:   pt=%u/%u va_used=%lluMB live=%u holes=%u(max=%u) lost=%lluKB refused=%u dcvs=%uMHz(%u)\n",
+ 		    g_a8.pt->count, g_a8.pt->cap,
+@@ -4118,7 +4164,7 @@
+ 	uint32_t cb0_off = (pages + GPU_CONTEXT) * page_sz;
+ 	uint32_t cb3_off = (pages + SECURE_CONTEXT) * page_sz;
+ 	uint32_t preempt = 0u;
+-	uint32_t ifpc = 1u;
++	uint32_t ifpc = 0u;
+ 
+ 	(void)PE_parse_boot_argn("adreno8_preempt", &preempt, sizeof(preempt));
+ 	(void)PE_parse_boot_argn("adreno8_ifpc", &ifpc, sizeof(ifpc));
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -292,6 +292,9 @@
+ 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
+ } gGPUStat;
+ 
++/* K90 g1a: only declare the core hung after 10 s with no completed fence, not on a single 1 s wait. */
++static uint64_t gGPUStallSince;
++
+ /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
+ static bool
+ gpuWait(uint32_t fence, uint64_t milliseconds)
+@@ -302,6 +305,7 @@
+ 	for (uint32_t iter = 0;; iter++) {
+ 		uint32_t irqSeen = hakios_gpu_irq_count();
+ 		if (hakios_gpu_done(fence)) {
++			gGPUStallSince = 0;
+ 			if (iter != 0) {
+ 				gGPUStat.waits++;
+ 				gGPUStat.waiting += mach_absolute_time() - began;
+@@ -324,18 +328,21 @@
+ 		IOLockLock(gGPULock);
+ 	}
+ 	/*
+-	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
+-	 * and its SMMU context say is put down, and then, with boot-arg gpu_recover=1, the core is
+-	 * reset and started again, which gives up the submission that hung and leaves later ones
+-	 * the core's own. Without that -- or if it does not work -- nothing is waited for again in
+-	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
+-	 * wait has failed, and says so: the submission did not finish.
++	 * A wait of a second or more that came to nothing: record the stall start and only declare the core
++	 * permanently stopped once 10 seconds pass with no fence completing (matching K90 g1a).
+ 	 */
+ 	if (milliseconds >= 1000 && !gGPUReported) {
+-		hakios_display_reveal_console();
+-		hakios_gpu_report("no answer");
+-		gpuSayWhose();
+-		gGPUReported = !hakios_gpu_recover();
++		uint64_t now = mach_absolute_time(), stallNs = 0;
++		if (gGPUStallSince == 0) {
++			gGPUStallSince = began;
++		}
++		absolutetime_to_nanoseconds(now - gGPUStallSince, &stallNs);
++		if (stallNs >= 10ULL * NSEC_PER_SEC) {
++			hakios_display_reveal_console();
++			hakios_gpu_report("no answer");
++			gpuSayWhose();
++			gGPUReported = !hakios_gpu_recover();
++		}
+ 	}
+ 	return false;
+ }
+@@ -674,10 +681,10 @@
+ 	uint64_t                        address, size, since;
+ 	uint32_t                        flags;
+ };
+-#define GPU_KEPT                96
++#define GPU_KEPT                512
+ #define GPU_KEPT_BYTES          (192ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+-#define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
++#define GPU_KEEP_FROM           (4u << 10)      /* keep 4 KiB+ buffers like K90 b5r29 to cut gemNew/SMMU churn */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ 
+ class HakiosGPUUserClient : public IOUserClient
+@@ -706,7 +713,7 @@
+ 	int                     fPid;
+ 	struct gpu_left *       fLeft;                  /* fLeftRoom of them (GPU_LEFT, grown up to GPU_LEFT_MOST) */
+ 	uint32_t                fLeftCount, fLeftRoom;
+-	struct gpu_kept         fKept[GPU_KEPT];
++	struct gpu_kept *       fKept;                  /* GPU_KEPT entries allocated dynamically with fBuffers */
+ 	uint64_t                fKeptBytes;
+ 
+ 	uint32_t queuePrio(uint32_t queueId) const
+@@ -790,7 +797,7 @@
+ {
+ 	uint64_t freed = 0;
+ 
+-	for (uint32_t i = 0; i < GPU_KEPT; i++) {
++	for (uint32_t i = 0; fKept != NULL && i < GPU_KEPT; i++) {
+ 		if (fKept[i].memory != NULL && (age == 0 || now - fKept[i].since > age)) {
+ 			freed += fKept[i].size;
+ 			dropKept(&fKept[i]);
+@@ -980,6 +987,7 @@
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+ 	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
+ 	fLeftRoom = fLeft != NULL ? GPU_LEFT : 0;
++	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
+ 	fPid = proc_selfpid();
+ 	proc_name(fPid, fName, sizeof(fName));
+ 	fYields = strcmp(fName, "backboardd") != 0;
+@@ -1149,7 +1157,7 @@
+ 		}
+ 	}
+ 	reap();
+-	for (uint32_t i = 0; i < GPU_KEPT; i++) {
++	for (uint32_t i = 0; fKept != NULL && i < GPU_KEPT; i++) {
+ 		dropKept(&fKept[i]);
+ 	}
+ }
+@@ -1218,6 +1226,10 @@
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+ 	}
++	if (fKept != NULL) {
++		IODelete(fKept, struct gpu_kept, GPU_KEPT);
++		fKept = NULL;
++	}
+ 	if (fTask != NULL) {
+ 		task_deallocate(fTask);
+ 		fTask = NULL;
+@@ -1350,7 +1362,7 @@
+ 	if (flags & GPU_BUFFER_HOST) {
+ 		return false;                   /* the program's own pages: never another's */
+ 	}
+-	if (fClosed) {
++	if (fClosed || fKept == NULL) {
+ 		return false;                   /* (the kept ones were given back as the client closed: none is kept after) */
+ 	}
+ 	struct gpu_kept * place = NULL;
+@@ -1405,7 +1417,7 @@
+ 	uint64_t old;
+ 
+ 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
+-	for (uint32_t i = 0; i < GPU_KEPT; i++) {
++	for (uint32_t i = 0; fKept != NULL && i < GPU_KEPT; i++) {
+ 		struct gpu_kept * k = &fKept[i];
+ 
+ 		if (k->memory != NULL && began - k->since > old) {

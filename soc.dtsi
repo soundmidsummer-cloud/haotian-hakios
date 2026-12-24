@@ -56,12 +56,12 @@
 		channels = <0x0c500000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
 	};
 
-	// The Adreno's blocks, for the feature "gpu-a660". Key names are the ones the kernel reads from this
-	// section (arch/arm64/boot/dts/_template/soc.dtsi); the addresses are this phone's own, from
-	// /soc/qcom,kgsl-3d0@3d00000 and its siblings -- NOT Linux's sm8750.dtsi, which numbers the GPU
-	// differently (Linux puts the management unit on its own node at 0x3d6c000, the vendor keeps it as the
-	// second reg of kgsl-3d0 at 0x3d50000). A port that drives the vendor's hardware takes the vendor's
-	// numbering. docs/EVIDENCE.md, H-67.
+	// The Adreno 830's blocks, for drivers/board/adreno_gen8.c. Key names are the ones the kernel reads
+	// from this section (arch/arm64/boot/dts/_template/soc.dtsi); the addresses are this phone's own,
+	// from /soc/qcom,kgsl-3d0@3d00000 and /soc/qcom,gmu@3d37000 -- NOT Linux's sm8750.dtsi, which places
+	// the GMU at 0x3d6c000 (here the vendor tree splits kgsl-3d0 reg[1] as rscc@0x3d50000 and puts the
+	// Gen8 GMU on its own node at 0x3d37000). A port that drives the vendor's hardware takes the vendor's
+	// numbering. docs/EVIDENCE.md, H-67/H-68.
 	adreno {
 		// kgsl-3d0's regs are matched to names by order (its reg-names list is
 		// "kgsl_3d0_reg_memory rscc cx_dbgc cx_misc qdss_gfx qdss_etr qdss_tmc"), and the management unit is

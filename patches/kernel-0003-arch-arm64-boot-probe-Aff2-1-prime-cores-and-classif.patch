@@ -1,24 +1,8 @@
-From 3f9efcc04df217e17902953d9d497214b6861602 Mon Sep 17 00:00:00 2001
-From: HackiOS 15 Pro Port <noreply@localhost>
-Date: Fri, 4 Dec 2026 03:26:32 +0000
-Subject: [PATCH 3/4] arch/arm64/boot: probe Aff2=1 prime cores and classify
- them as P-cores
-
-SM8750 (Oryon 6+2) numbers its six efficiency/mid cores at MPIDR 0x000..0x500
-(small_cores = 0x3f) and its two prime cores at 0x10000 and 0x10100 (Aff2 = 1).
-When PSCI_AFFINITY_INFO rejects (core << core_shift) for cores past a contiguous
-low-cluster small_cores mask, probe 0x10000 | ((core - low_cluster) << core_shift),
-and keep Aff2 != 0 cores out of the small_cores bitmask so XNU tags them 'P'
-instead of 'E'.
----
- arch/arm64/boot/src/run.c | 51 +++++++++++++++++++++++++++++++++++----
- 1 file changed, 46 insertions(+), 5 deletions(-)
-
 diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
-index 35dae2d..422f34e 100644
+index 04becf67..f94088e8 100644
 --- a/arch/arm64/boot/src/run.c
 +++ b/arch/arm64/boot/src/run.c
-@@ -164,7 +164,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -213,7 +213,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	hc_requested = 0;
  	for (const char *c = pi.cmdline; *c; c++) {
  		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
@@ -44,7 +28,7 @@ index 35dae2d..422f34e 100644
  		}
  		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
  		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
-@@ -590,20 +607,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -652,20 +669,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	 * 6, 5, 4, then the small ones 3, 2, 1). Only cores that are off are listed: the one
  	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
  	 */
@@ -91,7 +75,7 @@ index 35dae2d..422f34e 100644
  				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
  					cpu_mpidr[cpu_count++] = mpidr;
  				} else if (state >= 0) {
-@@ -635,7 +675,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -697,7 +737,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
  		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
  		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
@@ -101,6 +85,3 @@ index 35dae2d..422f34e 100644
  			dt_prop_u32(&w, "small-core", 1);
  			dt_prop_u32(&w, "cluster-type", 'E');
  		} else {
--- 
-2.56.1
-

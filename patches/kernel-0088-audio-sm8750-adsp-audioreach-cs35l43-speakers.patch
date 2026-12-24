@@ -1,0 +1,2899 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] audio: SM8750 LPASS ADSP + AudioReach + dual CS35L43-A1 stereo speakers (haotian)
+
+Brings up end-to-end stereo speaker playback on Xiaomi 15 Pro (haotian / SM8750)
+under /dev/hakios-audio with zero regression when disabled (adsp_sm8750=0, audio_sm8750=0):
+
+  1. drivers/board/ufs.c:
+     - Parameterize ufs_probe_exec_ro_lun() for strictly read-only READ(10) on LUN 0 or LUN 4.
+     - Add hakios_ufs_modem_fw_stream()/read() to stream adsp_dtb.mdt/.b* and adsp.mdt/.b*
+       directly from the phone's own UFS LUN 4 (sdd) modem_a/b FAT16/FAT32 partition
+       (zero bytes added to the 64 MiB XNUP payload; zero flash writes).
+
+  2. drivers/board/cs35l43.c:
+     - Add hakios_cs35l43_spk_setup()/power()/status() sharing cs35_bus_mtx with CS40L26A
+       haptics on hub_i2c0 (GPIO64/65). Drives GPIO67 LOW (rcv_gpio_low -> top speaker),
+       pulses GPIO107/108 reset, configures both CS35L43-A1 amps (0x40 bottom slot 0,
+       0x42 top slot 1) in 48 kHz 16-bit I2S DSP-bypass mode (1.536 MHz BCLK, 4 A boost peak,
+       VPBR, 4 ms soft ramp, configurable safe gain spk_gain_db=15 default, max 18 dB),
+       and powers down + restores pins cleanly in hakios_cs35l43_quiesce().
+
+  3. drivers/board/adsp_sm8750.c (new, boot-arg adsp_sm8750=1):
+     - Loads adsp_dtb (PAS 0x24 @ 0x9ed80000) and adsp (PAS 1 @ 0x9ee00000) from UFS LUN 4,
+       votes RPMh ARC lcx.lvl/lmx.lvl (0x180) + AOSS QMP adsp load_state, authenticates &
+       resets ADSP, waits for SMP2P slave-kernel READY, opens GLINK SMEM adsp_apps GPR channel,
+       and cleanly calls PAS_SHUTDOWN on quiesce.
+
+  4. drivers/board/audio_sm8750.c (new, boot-arg audio_sm8750=1/2):
+     - Configures Apps SMMU 0x1001/0x1081/0x1061 bypass + 64 KiB lowdma buffer, TLMM
+       GPIO121..124 Secondary MI2S (i2s1 func 1), AudioReach SG_SPEAKER (MOD_I2S_SINK SD1)
+       + SG_PLAY (WR_SHMEM -> PCM_DEC -> PCM_CNV), optional -26 dBFS 0.5 s boot verification
+       tone (audio_sm8750=2), real-time software volume + guard.c 200 Hz HPF/excursion limiter,
+       auto amp power-off after 5 s silence, and registers /dev/hakios-audio sink.
+---
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+new file mode 100644
+index 0000000..f0806b7
+--- /dev/null
++++ b/drivers/board/adsp_sm8750.c
+@@ -0,0 +1,1340 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) LPASS ADSP loader & GLINK/GPR transport.
++ *
++ * Verified against haotian live android.dts:
++ *   - SMEM:        0x81d00000 (size 0x00200000), remote PID 2 (SMEM_ADSP)
++ *                  SMP2P items: 429 (ours, "master-kernel"), 443 (theirs, "slave-kernel")
++ *                  GLINK items: 478 (desc), 479 (our tx queue), 480 (their rx queue)
++ *   - CMD DB:      0x81c60000 (size 0x00020000), Apps RSC 0x16520000 (v3 TCS)
++ *   - AOSS QMP:    0x0c300000 (size 0x00000400)
++ *   - IPCC:        0x00406000 (client 0 = AOP, client 3 = LPASS: sig 0 GLINK, sig 2 SMP2P)
++ *   - ADSP DTB:    0x9ed80000 (size 0x00080000), PAS ID 0x24 (adsp_dtb.mdt + .b00..b02)
++ *   - ADSP Image:  0x9ee00000 (size 0x04580000), PAS ID 1 (adsp.mdt + .b00..b56)
++ *
++ * Firmware is streamed strictly read-only from the phone's own UFS LUN 4 modem_a/b FAT volume
++ * (hakios_ufs_modem_fw_stream): zero bytes added to the 64 MiB XNUP payload.
++ * Boot-arg: adsp_sm8750=1 (default 0: off).
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++
++#include "board.h"
++#include "cmd_db.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++#include "rpmh.h"
++
++extern bool adreno8_gpu_ready(void);
++extern bool hakios_ufs_sm8750_ready(void);
++extern bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
++    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
++extern bool hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap);
++
++typedef void (*hakios_adsp_sm8750_event_fn)(uint32_t opcode, uint32_t token,
++    const uint32_t *words, uint32_t byte_len);
++
++void hakios_adsp_sm8750_init(void);
++void hakios_adsp_sm8750_quiesce(void);
++bool hakios_adsp_sm8750_gpr_ready(void);
++bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
++    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
++void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
++void hakios_adsp_sm8750_set_active(bool active);
++
++#define say(...) hakios_say("adsp8750: " __VA_ARGS__)
++
++#define SMEM_PHYS                 0x81d00000UL
++#define SMEM_SIZE                 0x00200000u
++#define SMEM_US                   0u
++#define SMEM_ADSP                 2u
++#define SMEM_GLOBAL               0xfffeu
++#define SMEM_CANARY               0xa5a5u
++#define ITEM_SMP2P_OURS           429u
++#define ITEM_SMP2P_THEIRS         443u
++#define ITEM_GLINK_DESC           478u
++#define ITEM_GLINK_OUR_Q          479u
++#define ITEM_GLINK_THEIR_Q        480u
++#define SMP2P_MAGIC               0x504d5324u
++#define SMP2P_VERSION             1u
++#define SMP2P_SSR_ACK             (1u << 0)
++#define DSP_READY                 (1u << 1)
++
++#define AOSS_PHYS                 0x0c300000UL
++#define AOSS_SIZE                 0x00000400UL
++#define QMP_MAGIC_VALUE           0x4d41494cu
++#define QMP_UP                    0x0000ffffu
++#define QMP_OUR_LINK              0x14u
++#define QMP_OUR_LINK_ACK          0x1cu
++#define QMP_OUR_CHANNEL           0x24u
++#define QMP_OUR_CHANNEL_ACK       0x2cu
++#define QMP_THEIR_CHANNEL         0x28u
++#define QMP_THEIR_CHANNEL_ACK     0x30u
++#define QMP_OUR_BOX               0x38u
++#define QMP_OUR_BOX_SIZE          0x3cu
++#define QMP_MESSAGE               96u
++
++#define IPCC_PHYS                 0x00406000UL
++#define IPCC_SIZE                 0x00001000UL
++#define IPCC_SEND                 0x000cu
++#define IPCC_CLIENT_AOP           0u
++#define IPCC_CLIENT_LPASS         3u
++#define IPCC_SIGNAL_GLINK         0u
++#define IPCC_SIGNAL_SMP2P         2u
++
++#define ADSP_DTB_BASE             0x9ed80000u
++#define ADSP_DTB_SIZE             0x00080000u
++#define PAS_ADSP_DTB              0x24u
++#define ADSP_IMG_BASE             0x9ee00000u
++#define ADSP_IMG_SIZE             0x04580000u
++#define PAS_ADSP                  1u
++
++#define SCM_PAS_INIT_IMAGE        0x42000201UL
++#define SCM_PAS_MEM_SETUP         0x42000202UL
++#define SCM_PAS_AUTH_AND_RESET    0x42000205UL
++#define SCM_PAS_SHUTDOWN          0x42000206UL
++
++#define MDT_HASH(flags)           ((((flags) >> 24) & 7u) == 2u)
++#define MDT_RELOCATABLE(flags)    (((flags) & (1u << 27)) != 0)
++#define MAX_SEGMENTS              64u
++
++#define GLINK_QUEUE_SIZE          0x4000u
++#define GLINK_VERSION             0u
++#define GLINK_VERSION_ACK         1u
++#define GLINK_OPEN                2u
++#define GLINK_CLOSE               3u
++#define GLINK_OPEN_ACK            4u
++#define GLINK_INTENT              5u
++#define GLINK_RX_DONE             6u
++#define GLINK_RX_INTENT_REQ       7u
++#define GLINK_RX_INTENT_REQ_ACK   8u
++#define GLINK_TX_DATA             9u
++#define GLINK_CLOSE_ACK           11u
++#define GLINK_TX_DATA_CONT        12u
++#define GLINK_DONE_REUSE          14u
++#define GLINK_MAX_INTENTS         32u
++#define GLINK_REASM_MAX           2048u
++
++#define APM_CMD_GET_SPF_STATE     0x01001021u
++#define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
++#define GPR_BASIC_RSP_RESULT      0x02001005u
++#define OP_MEM_MAP                0x0100100cu
++#define OP_MEM_MAP_DONE           0x02001001u
++
++struct smem_table_entry {
++	uint32_t offset, size, flags;
++	uint16_t host0, host1;
++	uint32_t cacheline, reserved[7];
++};
++struct smem_table {
++	uint8_t magic[4];
++	uint32_t version, count, reserved[5];
++};
++struct smem_partition {
++	uint8_t magic[4];
++	uint16_t host0, host1;
++	uint32_t size, free_uncached, free_cached, reserved[3];
++};
++struct smem_entry {
++	uint16_t canary, item;
++	uint32_t size;
++	uint16_t padding_data, padding_header;
++	uint32_t reserved;
++};
++struct smp2p_item {
++	uint32_t magic, version;
++	uint16_t local, remote, total, valid;
++	uint32_t flags;
++	struct { char name[16]; uint32_t value; } entry[16];
++};
++struct elf_seg32 {
++	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
++};
++struct fw_seg_info {
++	uint32_t at, file_size, memory_size, seg_idx;
++};
++struct fw_mdt {
++	uint8_t *hdr;
++	uint64_t hdr_size;
++	struct fw_seg_info seg[MAX_SEGMENTS];
++	unsigned nseg;
++	uint32_t span;
++};
++struct glink_intent_slot {
++	uint32_t id;
++	uint32_t size;
++	bool valid;
++	bool free;
++};
++
++static LCK_GRP_DECLARE(a8750_grp, "adsp-sm8750");
++static LCK_MTX_DECLARE(a8750_tx_mtx, &a8750_grp);
++static LCK_MTX_DECLARE(a8750_rx_mtx, &a8750_grp);
++static LCK_MTX_DECLARE(a8750_gpr_mtx, &a8750_grp);
++static LCK_MTX_DECLARE(a8750_qmp_mtx, &a8750_grp);
++
++static volatile uint8_t *smem_base;
++static vm_offset_t aoss_base, ipcc_base;
++static uint32_t aoss_our_box;
++static volatile bool adsp_hw_up, adsp_leaving, adsp_audio_active;
++static bool adsp_started_by_us;
++
++static uint16_t gpr_our_cid, gpr_their_cid;
++static struct glink_intent_slot gpr_intents[GLINK_MAX_INTENTS];
++static uint32_t g_our_r, g_our_w, g_their_r, g_their_w;
++static uint32_t g_our_q, g_their_q, g_our_qsz, g_their_qsz, g_tx_pos;
++static uint32_t smp2p_our_val;
++
++static uint8_t g_reasm_buf[GLINK_REASM_MAX];
++static uint32_t g_reasm_total, g_reasm_got;
++static bool g_reasm_on, g_reasm_over;
++
++static hakios_adsp_sm8750_event_fn g_event_fn;
++static uint32_t g_wait_tok, g_wait_op, g_wait_words[16], g_wait_nwords;
++static uint32_t g_wait_src, g_wait_dst;
++static bool g_wait_done;
++
++static inline uint32_t
++m_rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__builtin_arm_dsb(0xf);
++	return v;
++}
++
++static inline void
++m_wr(vm_offset_t a, uint32_t v)
++{
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)a = v;
++	__builtin_arm_dsb(0xf);
++}
++
++static void
++ipcc_ring(uint32_t client, uint32_t signal)
++{
++	if (ipcc_base == 0) {
++		ipcc_base = ml_io_map(IPCC_PHYS, IPCC_SIZE);
++	}
++	if (ipcc_base != 0) {
++		m_wr(ipcc_base + IPCC_SEND, (client << 16) | signal);
++	}
++}
++
++static bool
++smem_ensure(void)
++{
++	if (smem_base == NULL) {
++		smem_base = (volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
++	}
++	return smem_base != NULL;
++}
++
++static bool
++smem_peek(uint32_t off, void *to, uint32_t len)
++{
++	if (!smem_ensure() || (uint64_t)off + (uint64_t)len > SMEM_SIZE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		((uint8_t *)to)[i] = smem_base[off + i];
++	}
++	return true;
++}
++
++static void
++smem_poke(uint32_t off, uint32_t val)
++{
++	if (smem_ensure() && (uint64_t)off + 4ULL <= SMEM_SIZE) {
++		m_wr((vm_offset_t)(smem_base + off), val);
++	}
++}
++
++static uint32_t
++smem_part_find(uint16_t h0, uint16_t h1, uint32_t *psz, uint32_t *cline)
++{
++	struct smem_table tbl;
++	struct smem_table_entry ent;
++	struct smem_partition part;
++	uint32_t toc = SMEM_SIZE - 0x1000u;
++
++	if (!smem_peek(toc, &tbl, sizeof(tbl)) || memcmp(tbl.magic, "$TOC", 4) != 0) {
++		toc = 0;
++		if (!smem_peek(toc, &tbl, sizeof(tbl)) || memcmp(tbl.magic, "$TOC", 4) != 0) {
++			return 0;
++		}
++	}
++	for (uint32_t i = 0; i < tbl.count && i < 64u; i++) {
++		if (!smem_peek(toc + (uint32_t)sizeof(tbl) + i * (uint32_t)sizeof(ent), &ent, sizeof(ent))) {
++			return 0;
++		}
++		if (ent.offset == 0 || ent.size == 0 || ent.offset + ent.size > SMEM_SIZE) {
++			continue;
++		}
++		if (!((ent.host0 == h0 && ent.host1 == h1) || (ent.host0 == h1 && ent.host1 == h0))) {
++			continue;
++		}
++		if (!smem_peek(ent.offset, &part, sizeof(part)) || memcmp(part.magic, "$PRT", 4) != 0) {
++			return 0;
++		}
++		if (psz != NULL) *psz = part.size;
++		if (cline != NULL) *cline = ent.cacheline;
++		return ent.offset;
++	}
++	return 0;
++}
++
++static uint32_t
++smem_item_in(uint16_t h0, uint16_t h1, uint32_t wanted, uint32_t *sz_out)
++{
++	uint32_t poff, psz = 0, cline = 0;
++	struct smem_partition part;
++	struct smem_entry e;
++
++	poff = smem_part_find(h0, h1, &psz, &cline);
++	if (poff == 0 || !smem_peek(poff, &part, sizeof(part)) ||
++	    part.free_uncached > psz || part.free_cached > psz ||
++	    part.free_uncached > part.free_cached || (uint64_t)poff + (uint64_t)psz > SMEM_SIZE) {
++		return 0;
++	}
++	for (uint32_t at = (uint32_t)sizeof(part); (uint64_t)at + sizeof(e) <= part.free_uncached; ) {
++		if (!smem_peek(poff + at, &e, sizeof(e)) || e.canary != SMEM_CANARY ||
++		    e.padding_data > e.size || (uint64_t)e.size > psz) {
++			break;
++		}
++		uint64_t data = (uint64_t)poff + at + sizeof(e) + e.padding_header;
++		if (data + e.size > (uint64_t)poff + part.free_uncached || data + e.size > SMEM_SIZE) {
++			break;
++		}
++		if (e.item == wanted) {
++			if (sz_out != NULL) *sz_out = e.size - e.padding_data;
++			return (uint32_t)data;
++		}
++		uint64_t step = sizeof(e) + (uint64_t)e.padding_header + e.size;
++		if ((uint64_t)at + step > part.free_uncached) break;
++		at = (uint32_t)(at + step);
++	}
++	if (cline != 0 && cline <= psz) {
++		for (uint32_t at = psz - cline; at >= part.free_cached && at < psz; ) {
++			if (!smem_peek(poff + at, &e, sizeof(e)) || e.canary != SMEM_CANARY ||
++			    e.padding_data > e.size || (uint64_t)e.size > at - part.free_cached) {
++				break;
++			}
++			uint64_t sub = (uint64_t)e.padding_header + e.size;
++			if (at < sub) break;
++			uint64_t data = (uint64_t)poff + (at - sub);
++			if (data < (uint64_t)poff + part.free_cached || data + e.size > (uint64_t)poff + psz) {
++				break;
++			}
++			if (e.item == wanted) {
++				if (sz_out != NULL) *sz_out = e.size - e.padding_data;
++				return (uint32_t)data;
++			}
++			uint64_t decr = sub + cline;
++			if (at < decr) break;
++			at = (uint32_t)(at - decr);
++		}
++	}
++	return 0;
++}
++
++static uint32_t
++smem_item(uint32_t wanted, uint32_t *sz_out)
++{
++	uint32_t at = smem_item_in(SMEM_US, SMEM_ADSP, wanted, sz_out);
++	return at != 0 ? at : smem_item_in(SMEM_GLOBAL, SMEM_GLOBAL, wanted, sz_out);
++}
++
++static uint32_t
++smem_alloc_item(uint32_t item, uint32_t size)
++{
++	uint32_t esz = 0, at = smem_item(item, &esz);
++	if (at != 0) {
++		return esz >= size ? at : 0;
++	}
++	uint32_t poff = smem_part_find(SMEM_US, SMEM_ADSP, NULL, NULL);
++	struct smem_partition part;
++	uint32_t padded = (size + 7u) & ~7u;
++	if (poff == 0 || !smem_peek(poff, &part, sizeof(part)) ||
++	    part.free_uncached + (uint32_t)sizeof(struct smem_entry) + padded > part.free_cached) {
++		return 0;
++	}
++	uint32_t hdr = poff + part.free_uncached;
++	uint32_t data = hdr + (uint32_t)sizeof(struct smem_entry);
++	for (uint32_t i = 0; i < padded; i += 4u) {
++		smem_poke(data + i, 0);
++	}
++	smem_poke(hdr + 0, SMEM_CANARY | (item << 16));
++	smem_poke(hdr + 4, padded);
++	smem_poke(hdr + 8, (uint16_t)(padded - size));
++	smem_poke(hdr + 12, 0);
++	__builtin_arm_dmb(0xf);
++	smem_poke(poff + 12, part.free_uncached + (uint32_t)sizeof(struct smem_entry) + padded);
++	return data;
++}
++
++/* ---- RPMh ARC Rail Voter (lcx.lvl / lmx.lvl via board cmd_db + rpmh.h) --------------------- */
++static bool
++vote_adsp_arc_rails(uint32_t min_level)
++{
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->rpmh.cmd_db == 0 || b->rpmh.rsc == 0) {
++		return false;
++	}
++	vm_offset_t cdb_va = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
++	vm_offset_t rsc_va = ml_io_map(b->rpmh.rsc, 0x10000);
++	if (cdb_va == 0 || rsc_va == 0) {
++		return false;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)cdb_va;
++	static const char *const names[2] = { "lcx.lvl", "lmx.lvl" };
++	uint32_t addrs[2] = { 0, 0 }, vals[2] = { 0, 0 };
++	unsigned n = 0;
++	for (unsigned k = 0; k < 2u; k++) {
++		unsigned slave = 0, dlen = 0;
++		const struct cmd_db_entry *e = hakios_cmd_db_find(db, b->rpmh.cmd_db_size, names[k], CMD_DB_ARC, &slave);
++		if (e == NULL) {
++			continue;
++		}
++		const uint8_t *aux = hakios_cmd_db_data(db, b->rpmh.cmd_db_size, slave, e, &dlen);
++		uint32_t sel = 0;
++		bool matched = (min_level == 0);
++		for (unsigned i = 0; min_level != 0 && aux != NULL && i < dlen / 2u && i < 16u; i++) {
++			uint32_t lv = (uint32_t)(aux[2u * i] | ((uint32_t)aux[2u * i + 1u] << 8));
++			if (lv >= min_level) {
++				sel = i;
++				matched = true;
++				break;
++			}
++		}
++		if (matched) {
++			addrs[n] = e->address;
++			vals[n] = sel;
++			n++;
++		}
++	}
++	if (n == 0) {
++		return false;
++	}
++	const char *err = hakios_rpmh_send_shared(rsc_va, b->rpmh.tcs_offset, addrs, vals, n, false);
++	if (err != NULL) {
++		say("RPMh ARC vote failed: %s\n", err);
++		return false;
++	}
++	return true;
++}
++
++static bool
++aoss_qmp_send(const char *msg)
++{
++	uint32_t words[QMP_MESSAGE / 4] = { 0 };
++	bool ok = false;
++
++	lck_mtx_lock(&a8750_qmp_mtx);
++	if (aoss_base == 0) {
++		aoss_base = ml_io_map(AOSS_PHYS, AOSS_SIZE);
++		if (aoss_base == 0) {
++			lck_mtx_unlock(&a8750_qmp_mtx);
++			return false;
++		}
++	}
++	if (aoss_our_box == 0) {
++		if (m_rd(aoss_base) != QMP_MAGIC_VALUE) {
++			lck_mtx_unlock(&a8750_qmp_mtx);
++			return false;
++		}
++		m_wr(aoss_base + QMP_OUR_LINK, QMP_UP);
++		ipcc_ring(IPCC_CLIENT_AOP, 0);
++		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_LINK_ACK) != QMP_UP; i++) {
++			sleep_ms(1);
++		}
++		m_wr(aoss_base + QMP_OUR_CHANNEL, QMP_UP);
++		if (m_rd(aoss_base + QMP_THEIR_CHANNEL) == QMP_UP) {
++			m_wr(aoss_base + QMP_THEIR_CHANNEL_ACK, QMP_UP);
++		}
++		ipcc_ring(IPCC_CLIENT_AOP, 0);
++		for (unsigned i = 0; i < 200u && m_rd(aoss_base + QMP_OUR_CHANNEL_ACK) != QMP_UP; i++) {
++			sleep_ms(1);
++		}
++		uint32_t box = m_rd(aoss_base + QMP_OUR_BOX), bsz = m_rd(aoss_base + QMP_OUR_BOX_SIZE);
++		if (box >= AOSS_SIZE || bsz < QMP_MESSAGE) {
++			lck_mtx_unlock(&a8750_qmp_mtx);
++			return false;
++		}
++		aoss_our_box = box;
++	}
++	if (m_rd(aoss_base + aoss_our_box) == 0) {
++		strlcpy((char *)words, msg, sizeof(words));
++		for (unsigned i = 0; i < QMP_MESSAGE / 4u; i++) {
++			m_wr(aoss_base + aoss_our_box + 4u + 4u * i, words[i]);
++		}
++		m_wr(aoss_base + aoss_our_box, QMP_MESSAGE);
++		ipcc_ring(IPCC_CLIENT_AOP, 0);
++		for (unsigned i = 0; i < 500u; i++) {
++			if (m_rd(aoss_base + aoss_our_box) == 0) {
++				ok = true;
++				break;
++			}
++			sleep_ms(2);
++		}
++		if (!ok) {
++			m_wr(aoss_base + aoss_our_box, 0);
++		}
++	}
++	lck_mtx_unlock(&a8750_qmp_mtx);
++	return ok;
++}
++
++/* ---- TrustZone PAS SMC & Streaming Carveout Loader ----------------------------------------- */
++static int
++scm_pas_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res1, bool can_sleep)
++{
++	uint64_t x0 = fn, x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x6 = 0, r1 = 0;
++	unsigned ebusy = 0;
++	for (unsigned tries = 0; tries < 2000u; tries++) {
++		register uint64_t rx0 __asm__("x0") = x0, rx1 __asm__("x1") = x1;
++		register uint64_t rx2 __asm__("x2") = x2, rx3 __asm__("x3") = x3, rx4 __asm__("x4") = x4;
++		register uint64_t rx6 __asm__("x6") = x6;
++		__asm__ volatile("smc #0"
++		    : "+r"(rx0), "+r"(rx1), "+r"(rx2), "+r"(rx3), "+r"(rx4), "+r"(rx6)
++		    : : "x5", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		if (rx0 == 1) {
++			x0 = rx0; x1 = rx1; x2 = rx2; x3 = rx3; x4 = rx4; x6 = rx6;
++			if (can_sleep) sleep_ms(1);
++			continue;
++		}
++		if (rx0 == 2 || rx0 == 6) {
++			x0 = fn; x1 = arginfo; x2 = a0; x3 = a1; x4 = a2; x6 = 0;
++			if (can_sleep) sleep_ms(1);
++			continue;
++		}
++		if ((int64_t)rx0 == -12 && can_sleep && ebusy < 120u) {
++			ebusy++;
++			x0 = fn; x1 = arginfo; x2 = a0; x3 = a1; x4 = a2; x6 = 0;
++			sleep_ms(30);
++			continue;
++		}
++		r1 = rx1;
++		x0 = rx0;
++		break;
++	}
++	if (res1 != NULL) *res1 = r1;
++	return (int)(int64_t)x0;
++}
++
++#define CARVEOUT_WIN_SIZE 0x200000ULL /* 2 MiB sliding unmappable window */
++
++struct carveout_stream {
++	uint64_t base_pa;
++	uint64_t win_pa;
++	vm_offset_t win_va;
++};
++
++static void
++carveout_close(struct carveout_stream *st)
++{
++	if (st->win_va != 0) {
++		__builtin_arm_dsb(0xf);
++		ml_io_unmap(st->win_va, CARVEOUT_WIN_SIZE);
++		st->win_va = 0;
++	}
++}
++
++static bool
++carveout_ensure_win(struct carveout_stream *st, uint64_t pa)
++{
++	uint64_t aligned = pa & ~(CARVEOUT_WIN_SIZE - 1ULL);
++	if (st->win_va != 0 && st->win_pa == aligned) {
++		return true;
++	}
++	carveout_close(st);
++	st->win_va = ml_io_map_unmappable(aligned, CARVEOUT_WIN_SIZE, VM_WIMG_WCOMB);
++	if (st->win_va == 0) {
++		return false;
++	}
++	st->win_pa = aligned;
++	return true;
++}
++
++static bool
++carveout_write_sink(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len)
++{
++	struct carveout_stream *st = (struct carveout_stream *)ctx;
++	uint32_t done = 0;
++	while (done < len) {
++		uint64_t pa = st->base_pa + offset + done;
++		if (!carveout_ensure_win(st, pa)) {
++			return false;
++		}
++		uint64_t in_win = pa - st->win_pa;
++		uint64_t room = CARVEOUT_WIN_SIZE - in_win;
++		uint32_t take = (len - done > room) ? (uint32_t)room : (len - done);
++		volatile uint8_t *dst = (volatile uint8_t *)(st->win_va + in_win);
++		const uint8_t *src = data + done;
++		uint32_t i = 0;
++		for (; i + 8u <= take && (((uintptr_t)(dst + i) | (uintptr_t)(src + i)) & 7u) == 0; i += 8u) {
++			uint64_t w;
++			memcpy(&w, src + i, 8);
++			*(volatile uint64_t *)(dst + i) = w;
++		}
++		for (; i < take; i++) {
++			dst[i] = src[i];
++		}
++		done += take;
++	}
++	return true;
++}
++
++static bool
++carveout_zero(uint64_t base_pa, uint64_t len)
++{
++	struct carveout_stream st = { base_pa, 0, 0 };
++	uint64_t done = 0;
++	while (done < len) {
++		uint64_t pa = base_pa + done;
++		if (!carveout_ensure_win(&st, pa)) {
++			carveout_close(&st);
++			return false;
++		}
++		uint64_t in_win = pa - st.win_pa;
++		uint64_t room = CARVEOUT_WIN_SIZE - in_win;
++		uint64_t take = (len - done > room) ? room : (len - done);
++		volatile uint8_t *dst = (volatile uint8_t *)(st.win_va + in_win);
++		uint64_t i = 0;
++		for (; i + 8ULL <= take && (((uintptr_t)(dst + i)) & 7u) == 0; i += 8ULL) {
++			*(volatile uint64_t *)(dst + i) = 0ULL;
++		}
++		for (; i < take; i++) {
++			dst[i] = 0;
++		}
++		done += take;
++	}
++	carveout_close(&st);
++	return true;
++}
++
++static bool
++fw_parse_mdt(const char *stem, uint32_t region_base, uint32_t region_size, struct fw_mdt *fw)
++{
++	char mdt_name[32];
++	uint64_t sz = 0;
++
++	bzero(fw, sizeof(*fw));
++	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", stem);
++	if (!hakios_ufs_modem_fw_read(mdt_name, &sz, NULL, 0) || sz < 116 || sz > PAGE_SIZE) {
++		return false;
++	}
++	fw->hdr = (uint8_t *)kalloc_data(sz, Z_WAITOK);
++	if (fw->hdr == NULL) {
++		return false;
++	}
++	if (!hakios_ufs_modem_fw_read(mdt_name, &sz, fw->hdr, sz)) {
++		kfree_data(fw->hdr, sz);
++		fw->hdr = NULL;
++		return false;
++	}
++	fw->hdr_size = sz;
++
++	uint32_t count = (uint32_t)(fw->hdr[44] | ((uint32_t)fw->hdr[45] << 8));
++	if (memcmp(fw->hdr, "\177ELF\1", 5) != 0 || count < 3u || count > MAX_SEGMENTS || 52u + 32u * count > sz) {
++		kfree_data(fw->hdr, sz);
++		fw->hdr = NULL;
++		return false;
++	}
++	uint32_t min_pa = ~0u;
++	bool reloc = false;
++	for (uint32_t i = 0; i < count; i++) {
++		struct elf_seg32 s;
++		memcpy(&s, fw->hdr + 52u + 32u * i, sizeof(s));
++		if (s.type != 1u || MDT_HASH(s.flags) || s.memory_size == 0) continue;
++		if (MDT_RELOCATABLE(s.flags)) reloc = true;
++		if (s.paddr < min_pa) min_pa = s.paddr;
++	}
++	uint32_t base_pa = reloc ? min_pa : region_base, highest = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		struct elf_seg32 s;
++		memcpy(&s, fw->hdr + 52u + 32u * i, sizeof(s));
++		if (s.type != 1u || MDT_HASH(s.flags) || s.memory_size == 0) continue;
++		if (s.paddr < base_pa || s.file_size > s.memory_size ||
++		    (uint64_t)(s.paddr - base_pa) + s.memory_size > region_size) {
++			kfree_data(fw->hdr, sz);
++			fw->hdr = NULL;
++			return false;
++		}
++		uint32_t at = s.paddr - base_pa;
++		fw->seg[fw->nseg].at = at;
++		fw->seg[fw->nseg].file_size = s.file_size;
++		fw->seg[fw->nseg].memory_size = s.memory_size;
++		fw->seg[fw->nseg].seg_idx = i;
++		if (at + s.memory_size > highest) highest = at + s.memory_size;
++		fw->nseg++;
++	}
++	fw->span = (highest + 0xfffu) & ~0xfffu;
++	return fw->nseg > 0;
++}
++
++static bool
++pas_load_and_setup(const char *stem, uint32_t pas_id, uint32_t region_base, const struct fw_mdt *fw)
++{
++	if (fw->hdr_size > PAGE_SIZE) {
++		return false;
++	}
++	vm_offset_t page = 0;
++	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	bzero((void *)page, PAGE_SIZE);
++	memcpy((void *)page, fw->hdr, (size_t)fw->hdr_size);
++	for (uint32_t off = 0; off < PAGE_SIZE; off += 64u) {
++		uintptr_t line = page + off;
++		__asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
++	}
++	__builtin_arm_dsb(0xf);
++
++	uint64_t r1 = 0;
++	int rc = scm_pas_call(SCM_PAS_INIT_IMAGE, 2u | (2u << 6), pas_id, kvtophys(page), 0, &r1, true);
++	if (rc != 0 || r1 != 0) {
++		rc = scm_pas_call(SCM_PAS_INIT_IMAGE, 2u | (2u << 4), pas_id, kvtophys(page), 0, &r1, true);
++	}
++	kmem_free(kernel_map, page, PAGE_SIZE);
++	if (rc != 0 || r1 != 0) {
++		say("PAS_INIT_IMAGE(%s pas=%#x) failed rc=%d r1=%#llx\n", stem, pas_id, rc, (unsigned long long)r1);
++		return false;
++	}
++	rc = scm_pas_call(SCM_PAS_MEM_SETUP, 3u, pas_id, region_base, fw->span, &r1, true);
++	if (rc != 0 || r1 != 0) {
++		say("PAS_MEM_SETUP(%s pas=%#x base=%#x sz=%#x) failed rc=%d r1=%#llx\n",
++		    stem, pas_id, region_base, fw->span, rc, (unsigned long long)r1);
++		return false;
++	}
++	for (unsigned i = 0; i < fw->nseg; i++) {
++		uint32_t at = fw->seg[i].at, fsz = fw->seg[i].file_size, msz = fw->seg[i].memory_size;
++		if (fsz != 0) {
++			char bname[32];
++			uint64_t bsz = 0;
++			struct carveout_stream st = { (uint64_t)region_base + at, 0, 0 };
++			snprintf(bname, sizeof(bname), "%s.b%02u", stem, fw->seg[i].seg_idx);
++			bool ok = hakios_ufs_modem_fw_stream(bname, &bsz, fsz, carveout_write_sink, &st);
++			carveout_close(&st);
++			if (!ok || bsz != fsz) {
++				say("segment %s stream failed (ok=%u bsz=%llu want=%u)\n",
++				    bname, ok ? 1u : 0u, (unsigned long long)bsz, fsz);
++				return false;
++			}
++		}
++		if (msz > fsz) {
++			if (!carveout_zero((uint64_t)region_base + at + fsz, (uint64_t)(msz - fsz))) {
++				return false;
++			}
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	return true;
++}
++
++/* ---- GLINK SMEM + GPR Transport ------------------------------------------------------------ */
++static uint32_t
++glink_rd32(uint32_t q, uint32_t qsz, uint32_t at)
++{
++	uint32_t v = 0;
++	smem_peek(q + (at % qsz), &v, 4);
++	return v;
++}
++
++static bool
++glink_q_write(const void *buf, uint32_t len)
++{
++	const uint8_t *bytes = (const uint8_t *)buf;
++	uint32_t aligned = (len + 7u) & ~7u;
++	if (g_our_q == 0 || g_our_qsz < 8u || aligned >= g_our_qsz - 8u) return false;
++	lck_mtx_lock(&a8750_tx_mtx);
++	uint32_t pos = g_tx_pos;
++	for (unsigned wait = 0; wait < 200u; wait++) {
++		uint32_t r = 0;
++		smem_peek(g_our_r, &r, 4);
++		uint32_t used = (pos >= r) ? (pos - r) : (g_our_qsz - r + pos);
++		if (used + aligned + 8u < g_our_qsz) break;
++		if (wait == 199u) {
++			lck_mtx_unlock(&a8750_tx_mtx);
++			return false;
++		}
++		sleep_us(100);
++	}
++	for (uint32_t i = 0; i < aligned; i += 4u) {
++		uint32_t w = 0;
++		for (uint32_t b = 0; b < 4u && (i + b) < len; b++) {
++			w |= (uint32_t)bytes[i + b] << (8u * b);
++		}
++		smem_poke(g_our_q + (pos % g_our_qsz), w);
++		pos = (pos + 4u) % g_our_qsz;
++	}
++	__builtin_arm_dmb(0xf);
++	g_tx_pos = pos;
++	smem_poke(g_our_w, pos);
++	ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
++	lck_mtx_unlock(&a8750_tx_mtx);
++	return true;
++}
++
++static void
++glink_cmd2(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	uint32_t w[2] = { (uint32_t)cmd | ((uint32_t)p1 << 16), p2 };
++	(void)glink_q_write(w, sizeof(w));
++}
++
++static void
++glink_send_open(uint16_t cid, const char *name)
++{
++	uint8_t pkt[32] = { 0 };
++	uint16_t nlen = (uint16_t)(strlen(name) + 1u), cmd = GLINK_OPEN;
++	memcpy(pkt + 0, &cmd, 2);
++	memcpy(pkt + 2, &cid, 2);
++	memcpy(pkt + 4, &nlen, 2);
++	memcpy(pkt + 8, name, nlen);
++	(void)glink_q_write(pkt, 8u + nlen);
++}
++
++static void
++glink_queue_our_intents(uint16_t cid)
++{
++	for (uint32_t id = 1u; id <= 8u; id++) {
++		uint32_t pkt[4] = { GLINK_INTENT | ((uint32_t)cid << 16), 1u, 2048u, id };
++		(void)glink_q_write(pkt, sizeof(pkt));
++	}
++}
++
++static void
++glink_add_their_intent(uint32_t id, uint32_t sz)
++{
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (gpr_intents[i].valid && gpr_intents[i].id == id) {
++			gpr_intents[i].size = sz;
++			gpr_intents[i].free = true;
++			return;
++		}
++	}
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (!gpr_intents[i].valid) {
++			gpr_intents[i].id = id;
++			gpr_intents[i].size = sz;
++			gpr_intents[i].valid = true;
++			gpr_intents[i].free = true;
++			return;
++		}
++	}
++}
++
++static void
++glink_done_their_intent(uint32_t id, bool reuse)
++{
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (gpr_intents[i].valid && gpr_intents[i].id == id) {
++			if (reuse) {
++				gpr_intents[i].free = true;
++			} else {
++				gpr_intents[i].valid = false;
++				gpr_intents[i].free = false;
++			}
++			return;
++		}
++	}
++}
++
++static bool
++glink_take_their_intent(uint32_t need, uint32_t *id_out)
++{
++	lck_mtx_lock(&a8750_rx_mtx);
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (gpr_intents[i].valid && gpr_intents[i].free && gpr_intents[i].size >= need) {
++			gpr_intents[i].free = false;
++			*id_out = gpr_intents[i].id;
++			lck_mtx_unlock(&a8750_rx_mtx);
++			return true;
++		}
++	}
++	lck_mtx_unlock(&a8750_rx_mtx);
++	return false;
++}
++
++static void
++handle_gpr_rx(const uint8_t *data, uint32_t len)
++{
++	if (len < 24u) return;
++	uint32_t src, dst, tok, op;
++	memcpy(&src, data + 8, 4);
++	memcpy(&dst, data + 12, 4);
++	memcpy(&tok, data + 16, 4);
++	memcpy(&op, data + 20, 4);
++	const uint8_t *pay = data + 24;
++	uint32_t plen = len - 24u;
++
++	lck_mtx_lock(&a8750_gpr_mtx);
++	if (g_wait_tok != 0 && tok == g_wait_tok && src == g_wait_src && dst == g_wait_dst) {
++		g_wait_op = op;
++		g_wait_nwords = MIN(plen / 4u, 16u);
++		if (g_wait_nwords > 0) {
++			memcpy(g_wait_words, pay, g_wait_nwords * 4u);
++		}
++		g_wait_done = true;
++		lck_mtx_unlock(&a8750_gpr_mtx);
++		return;
++	}
++	hakios_adsp_sm8750_event_fn fn = g_event_fn;
++	lck_mtx_unlock(&a8750_gpr_mtx);
++	if (fn != NULL) {
++		uint32_t w[16] = { 0 };
++		uint32_t copy = MIN(plen, (uint32_t)sizeof(w));
++		if (copy > 0) memcpy(w, pay, copy);
++		fn(op, tok, w, plen);
++	}
++}
++
++static void
++glink_poll_rx(void)
++{
++	lck_mtx_lock(&a8750_rx_mtx);
++	if (g_their_q == 0) {
++		g_their_q = smem_item(ITEM_GLINK_THEIR_Q, &g_their_qsz);
++		if (g_their_q == 0 || g_their_qsz == 0) {
++			lck_mtx_unlock(&a8750_rx_mtx);
++			return;
++		}
++	}
++	uint32_t r = 0, w = 0;
++	smem_peek(g_their_r, &r, 4);
++	smem_peek(g_their_w, &w, 4);
++	if (r >= g_their_qsz || w >= g_their_qsz) {
++		if (w < g_their_qsz) smem_poke(g_their_r, w);
++		lck_mtx_unlock(&a8750_rx_mtx);
++		return;
++	}
++	while (r != w && r < g_their_qsz && w < g_their_qsz) {
++		uint32_t w0 = glink_rd32(g_their_q, g_their_qsz, r);
++		uint32_t w1 = glink_rd32(g_their_q, g_their_qsz, r + 4u);
++		uint16_t cmd = (uint16_t)(w0 & 0xffffu), param = (uint16_t)(w0 >> 16);
++		uint64_t step = 8u;
++		bool bad = false;
++
++		if (cmd == GLINK_VERSION) {
++			glink_cmd2(GLINK_VERSION_ACK, param, w1 & 1u);
++		} else if (cmd == GLINK_VERSION_ACK || cmd == GLINK_CLOSE_ACK || cmd == GLINK_RX_INTENT_REQ_ACK) {
++			/* fixed 8B */
++		} else if (cmd == GLINK_OPEN) {
++			char name[32] = { 0 };
++			uint16_t nlen = (uint16_t)(w1 & 0xffffu);
++			step = (8ULL + nlen + 7ULL) & ~7ULL;
++			if (nlen > 256u || step > g_their_qsz) {
++				bad = true;
++			} else {
++				for (uint16_t i = 0; i < nlen && i < sizeof(name) - 1u; i++) {
++					smem_peek(g_their_q + (((uint64_t)r + 8ULL + i) % g_their_qsz), &name[i], 1);
++				}
++				glink_cmd2(GLINK_OPEN_ACK, param, 0);
++				if (strcmp(name, "adsp_apps") == 0 || strcmp(name, "apr_audio_svc") == 0) {
++					gpr_their_cid = param;
++					if (gpr_our_cid == 0) {
++						gpr_our_cid = 2u;
++						glink_send_open(gpr_our_cid, name);
++					} else {
++						glink_queue_our_intents(gpr_our_cid);
++					}
++					say("GLINK channel '%s' opened (rcid=%u lcid=%u)\n", name, gpr_their_cid, gpr_our_cid);
++				}
++			}
++		} else if (cmd == GLINK_OPEN_ACK) {
++			if (param == gpr_our_cid && gpr_their_cid != 0) {
++				glink_queue_our_intents(gpr_our_cid);
++			}
++		} else if (cmd == GLINK_CLOSE) {
++			glink_cmd2(GLINK_CLOSE_ACK, param, 0);
++		} else if (cmd == GLINK_RX_INTENT_REQ) {
++			glink_cmd2(GLINK_RX_INTENT_REQ_ACK, param, 1);
++			if (param == gpr_their_cid && gpr_our_cid != 0) {
++				glink_queue_our_intents(gpr_our_cid);
++			}
++		} else if (cmd == GLINK_INTENT) {
++			uint32_t cnt = w1;
++			step = (8ULL + 8ULL * cnt + 7ULL) & ~7ULL;
++			if (cnt > 64u || step > g_their_qsz) {
++				bad = true;
++			} else if (param == gpr_their_cid && gpr_their_cid != 0) {
++				for (uint32_t i = 0; i < cnt; i++) {
++					uint32_t sz = glink_rd32(g_their_q, g_their_qsz, r + 8u + 8u * i);
++					uint32_t iid = glink_rd32(g_their_q, g_their_qsz, r + 12u + 8u * i);
++					glink_add_their_intent(iid, sz);
++				}
++			}
++		} else if (cmd == GLINK_RX_DONE || cmd == GLINK_DONE_REUSE) {
++			if (param == gpr_their_cid && gpr_their_cid != 0) {
++				glink_done_their_intent(w1, cmd == GLINK_DONE_REUSE);
++			}
++		} else if (cmd == GLINK_TX_DATA || cmd == GLINK_TX_DATA_CONT) {
++			uint32_t chunk = glink_rd32(g_their_q, g_their_qsz, r + 8u);
++			uint32_t left = glink_rd32(g_their_q, g_their_qsz, r + 12u);
++			step = (16ULL + chunk + 7ULL) & ~7ULL;
++			if (chunk > g_their_qsz || step > g_their_qsz) {
++				bad = true;
++			} else if (param == gpr_their_cid && gpr_their_cid != 0) {
++				if (cmd == GLINK_TX_DATA) {
++					uint64_t total = (uint64_t)chunk + left;
++					if (total == 0 || total > GLINK_REASM_MAX) {
++						g_reasm_on = true; g_reasm_over = true; g_reasm_got = 0; g_reasm_total = 0;
++					} else {
++						g_reasm_on = true; g_reasm_over = false; g_reasm_total = (uint32_t)total;
++						for (uint32_t i = 0; i < chunk; i++) {
++							smem_peek(g_their_q + (((uint64_t)r + 16ULL + i) % g_their_qsz), &g_reasm_buf[i], 1);
++						}
++						g_reasm_got = chunk;
++						if (left == 0) {
++							handle_gpr_rx(g_reasm_buf, g_reasm_got);
++							g_reasm_on = false;
++						}
++					}
++				} else if (g_reasm_on) {
++					if (!g_reasm_over && (uint64_t)g_reasm_got + chunk <= g_reasm_total &&
++					    (uint64_t)g_reasm_got + chunk <= GLINK_REASM_MAX) {
++						for (uint32_t i = 0; i < chunk; i++) {
++							smem_peek(g_their_q + (((uint64_t)r + 16ULL + i) % g_their_qsz), &g_reasm_buf[g_reasm_got + i], 1);
++						}
++						g_reasm_got += chunk;
++						if (left == 0 && g_reasm_got == g_reasm_total) {
++							handle_gpr_rx(g_reasm_buf, g_reasm_got);
++						}
++					} else {
++						g_reasm_over = true;
++					}
++					if (left == 0) { g_reasm_on = false; g_reasm_over = false; }
++				}
++				if (left == 0 && gpr_our_cid != 0) {
++					glink_cmd2(GLINK_DONE_REUSE, gpr_our_cid, w1);
++				}
++			}
++		} else {
++			bad = true;
++		}
++		if (bad || step == 0 || step > g_their_qsz) {
++			r = w;
++			smem_poke(g_their_r, r);
++			break;
++		}
++		r = (uint32_t)(((uint64_t)r + step) % g_their_qsz);
++		smem_poke(g_their_r, r);
++		smem_peek(g_their_w, &w, 4);
++	}
++	lck_mtx_unlock(&a8750_rx_mtx);
++}
++
++static bool
++glink_init_queues(bool cold_boot)
++{
++	uint32_t desc = smem_alloc_item(ITEM_GLINK_DESC, 32);
++	uint32_t our_q = smem_alloc_item(ITEM_GLINK_OUR_Q, GLINK_QUEUE_SIZE);
++	if (desc == 0 || our_q == 0) return false;
++	g_our_r = desc + 0;
++	g_our_w = desc + 4;
++	g_their_r = desc + 8;
++	g_their_w = desc + 12;
++	g_our_q = our_q;
++	g_our_qsz = GLINK_QUEUE_SIZE;
++	if (cold_boot) {
++		smem_poke(g_our_w, 0);
++		smem_poke(g_their_r, 0);
++		g_tx_pos = 0;
++	} else {
++		g_tx_pos = 0;
++		smem_peek(g_our_w, &g_tx_pos, 4);
++	}
++	g_their_q = smem_item(ITEM_GLINK_THEIR_Q, &g_their_qsz);
++	bzero(gpr_intents, sizeof(gpr_intents));
++	glink_cmd2(GLINK_VERSION, 1, 1);
++	return true;
++}
++
++static void
++smp2p_init_ours(void)
++{
++	uint32_t at = smem_alloc_item(ITEM_SMP2P_OURS, sizeof(struct smp2p_item));
++	if (at == 0) return;
++	struct smp2p_item ours;
++	if (!smem_peek(at, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC) {
++		smem_poke(at + 0, SMP2P_MAGIC);
++		smem_poke(at + 4, SMP2P_VERSION);
++		smem_poke(at + 8, (uint32_t)SMEM_US | ((uint32_t)SMEM_ADSP << 16));
++		smem_poke(at + 12, 16u | (1u << 16));
++		smem_poke(at + 16, SMP2P_SSR_ACK);
++		char name[16] = "master-kernel";
++		for (unsigned w = 0; w < 4u; w++) {
++			uint32_t nw = 0;
++			memcpy(&nw, name + 4u * w, 4);
++			smem_poke(at + 20u + 4u * w, nw);
++		}
++		smem_poke(at + 36, 0);
++		smp2p_our_val = 0;
++		__builtin_arm_dmb(0xf);
++		ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P);
++	}
++}
++
++static bool
++check_smp2p_ready(void)
++{
++	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz);
++	struct smp2p_item item;
++	if (at == 0 || sz < sizeof(item) || !smem_peek(at, &item, sizeof(item)) || item.magic != SMP2P_MAGIC) {
++		return false;
++	}
++	for (unsigned i = 0; i < item.valid && i < 16u; i++) {
++		if (strncmp(item.entry[i].name, "slave-kernel", 16) == 0) {
++			uint32_t val = item.entry[i].value;
++			if (((val ^ smp2p_our_val) & SMP2P_SSR_ACK) != 0) {
++				smp2p_our_val ^= SMP2P_SSR_ACK;
++				uint32_t our_sz = 0, our_at = smem_item(ITEM_SMP2P_OURS, &our_sz);
++				if (our_at != 0) {
++					smem_poke(our_at + 36, smp2p_our_val);
++					__builtin_arm_dmb(0xf);
++					ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P);
++				}
++			}
++			return (val & DSP_READY) != 0;
++		}
++	}
++	return false;
++}
++
++bool
++hakios_adsp_sm8750_gpr_ready(void)
++{
++	if (!adsp_hw_up || g_our_q == 0 || gpr_our_cid == 0 || gpr_their_cid == 0) {
++		return false;
++	}
++	bool has = false;
++	lck_mtx_lock(&a8750_rx_mtx);
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (gpr_intents[i].valid) { has = true; break; }
++	}
++	lck_mtx_unlock(&a8750_rx_mtx);
++	return has;
++}
++
++void
++hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn)
++{
++	lck_mtx_lock(&a8750_gpr_mtx);
++	g_event_fn = fn;
++	lck_mtx_unlock(&a8750_gpr_mtx);
++}
++
++void
++hakios_adsp_sm8750_set_active(bool active)
++{
++	adsp_audio_active = active;
++}
++
++bool
++hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
++    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
++{
++	if (pkt == NULL || len < 24u || len > 544u || !adsp_hw_up || gpr_our_cid == 0 || gpr_their_cid == 0) {
++		return false;
++	}
++	const uint8_t *b = (const uint8_t *)pkt;
++	uint32_t src = 0, dst = 0, tok = 0, op = 0;
++	memcpy(&src, b + 8, 4);
++	memcpy(&dst, b + 12, 4);
++	memcpy(&tok, b + 16, 4);
++	memcpy(&op, b + 20, 4);
++
++	if (wait_ms > 0) {
++		lck_mtx_lock(&a8750_gpr_mtx);
++		g_wait_tok = tok;
++		g_wait_src = dst;
++		g_wait_dst = src;
++		g_wait_done = false;
++		g_wait_op = 0;
++		g_wait_nwords = 0;
++		lck_mtx_unlock(&a8750_gpr_mtx);
++	}
++
++	uint32_t iid = 0;
++	bool got = false;
++	for (unsigned t = 0; t < 20u && !got; t++) {
++		glink_poll_rx();
++		got = glink_take_their_intent(len, &iid);
++		if (!got) sleep_us(200);
++	}
++	if (!got) {
++		if (wait_ms > 0) {
++			lck_mtx_lock(&a8750_gpr_mtx);
++			g_wait_tok = 0;
++			lck_mtx_unlock(&a8750_gpr_mtx);
++		}
++		return false;
++	}
++
++	uint8_t tx[560];
++	uint32_t w0 = GLINK_TX_DATA | ((uint32_t)gpr_our_cid << 16), left = 0;
++	memcpy(tx + 0, &w0, 4);
++	memcpy(tx + 4, &iid, 4);
++	memcpy(tx + 8, &len, 4);
++	memcpy(tx + 12, &left, 4);
++	memcpy(tx + 16, b, len);
++	if (!glink_q_write(tx, 16u + len)) {
++		lck_mtx_lock(&a8750_rx_mtx);
++		glink_done_their_intent(iid, true);
++		lck_mtx_unlock(&a8750_rx_mtx);
++		if (wait_ms > 0) {
++			lck_mtx_lock(&a8750_gpr_mtx);
++			g_wait_tok = 0;
++			lck_mtx_unlock(&a8750_gpr_mtx);
++		}
++		return false;
++	}
++	if (wait_ms == 0) {
++		return true;
++	}
++
++	uint64_t t0 = now_us();
++	bool ok = false;
++	while (now_us() - t0 < (uint64_t)wait_ms * 1000ULL) {
++		glink_poll_rx();
++		lck_mtx_lock(&a8750_gpr_mtx);
++		if (g_wait_done) {
++			if (rsp_opcode != NULL) *rsp_opcode = g_wait_op;
++			if (rsp_words != NULL && max_words > 0) {
++				memcpy(rsp_words, g_wait_words, MIN(g_wait_nwords, max_words) * 4u);
++			}
++			g_wait_tok = 0;
++			ok = (g_wait_op == GPR_BASIC_RSP_RESULT && g_wait_nwords >= 2u &&
++			      g_wait_words[0] == op && g_wait_words[1] == 0);
++			if (op == APM_CMD_GET_SPF_STATE) {
++				ok = (g_wait_op == APM_CMD_RSP_GET_SPF_STATE && g_wait_nwords >= 1u);
++			} else if (op == OP_MEM_MAP) {
++				ok = (g_wait_op == OP_MEM_MAP_DONE && g_wait_nwords >= 1u);
++			}
++			lck_mtx_unlock(&a8750_gpr_mtx);
++			return ok;
++		}
++		lck_mtx_unlock(&a8750_gpr_mtx);
++		sleep_us(200);
++	}
++	lck_mtx_lock(&a8750_gpr_mtx);
++	g_wait_tok = 0;
++	lck_mtx_unlock(&a8750_gpr_mtx);
++	return false;
++}
++
++static void
++adsp_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* Wait for Adreno 830 PAS 13 zap & UFS LUN4 reader to come up first (zero TZ SMC contention). */
++	for (unsigned w = 0; w < 80u && (!hakios_ufs_sm8750_ready() || !adreno8_gpu_ready()); w++) {
++		sleep_ms(100);
++	}
++	if (!hakios_ufs_sm8750_ready()) {
++		say("UFS not ready; skipping ADSP boot\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	smp2p_init_ours();
++	if (check_smp2p_ready()) {
++		say("LPASS ADSP already running in SMEM (SMP2P READY)\n");
++		(void)glink_init_queues(false);
++		adsp_hw_up = true;
++	} else {
++		struct fw_mdt dtb_fw, main_fw;
++		if (!fw_parse_mdt("adsp_dtb", ADSP_DTB_BASE, ADSP_DTB_SIZE, &dtb_fw)) {
++			say("failed to read adsp_dtb.mdt from UFS LUN4 modem\n");
++			thread_terminate(current_thread());
++			return;
++		}
++		if (!fw_parse_mdt("adsp", ADSP_IMG_BASE, ADSP_IMG_SIZE, &main_fw)) {
++			say("failed to read adsp.mdt from UFS LUN4 modem\n");
++			kfree_data(dtb_fw.hdr, dtb_fw.hdr_size);
++			thread_terminate(current_thread());
++			return;
++		}
++		say("parsed adsp_dtb (%u segs, %#x B) and adsp (%u segs, %#x B) from UFS LUN4\n",
++		    dtb_fw.nseg, dtb_fw.span, main_fw.nseg, main_fw.span);
++
++		(void)vote_adsp_arc_rails(0x180u);
++		(void)aoss_qmp_send("{class: image, res: load_state, name: adsp, val: on}");
++
++		if (pas_load_and_setup("adsp_dtb", PAS_ADSP_DTB, ADSP_DTB_BASE, &dtb_fw) &&
++		    pas_load_and_setup("adsp", PAS_ADSP, ADSP_IMG_BASE, &main_fw)) {
++			uint64_t r1 = 0;
++			(void)glink_init_queues(true);
++			int rc_dtb = scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP_DTB, 0, 0, &r1, true);
++			int rc_main = scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP, 0, 0, &r1, true);
++			say("PAS_AUTH_AND_RESET dtb=%d main=%d r1=%#llx\n", rc_dtb, rc_main, (unsigned long long)r1);
++			if (rc_main == 0 && r1 == 0) {
++				adsp_started_by_us = true;
++				for (unsigned ms = 0; ms < 4000u; ms += 20u) {
++					if (check_smp2p_ready()) {
++						adsp_hw_up = true;
++						say("SM8750 LPASS ADSP READY in %u ms!\n", ms);
++						break;
++					}
++					sleep_ms(20);
++				}
++			}
++		}
++		kfree_data(dtb_fw.hdr, dtb_fw.hdr_size);
++		kfree_data(main_fw.hdr, main_fw.hdr_size);
++	}
++	if (!adsp_hw_up) {
++		say("ADSP did not reach SMP2P READY\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	while (!adsp_leaving) {
++		glink_poll_rx();
++		sleep_ms(adsp_audio_active ? 2u : (gpr_our_cid == 0 ? 5u : 20u));
++	}
++	thread_terminate(current_thread());
++}
++
++void
++hakios_adsp_sm8750_init(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("adsp_sm8750", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		return;
++	}
++	thread_t th;
++	if (kernel_thread_start(adsp_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "adsp-sm8750");
++		thread_deallocate(th);
++	}
++}
++
++void
++hakios_adsp_sm8750_quiesce(void)
++{
++	adsp_leaving = true;
++	if (!adsp_started_by_us) {
++		return;
++	}
++	adsp_started_by_us = false;
++	adsp_hw_up = false;
++	uint64_t r1 = 0;
++	(void)scm_pas_call(SCM_PAS_SHUTDOWN, 1u, PAS_ADSP, 0, 0, &r1, false);
++	(void)scm_pas_call(SCM_PAS_SHUTDOWN, 1u, PAS_ADSP_DTB, 0, 0, &r1, false);
++	say("quiesced (PAS_SHUTDOWN sent)\n");
++}
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+new file mode 100644
+index 0000000..7b88175
+--- /dev/null
++++ b/drivers/board/audio_sm8750.c
+@@ -0,0 +1,701 @@
++/*
++ * SM8750 (haotian / Xiaomi 15 Pro) AudioReach stereo speaker driver:
++ *   /dev/hakios-audio -> software volume + guard.c (200 Hz HPF + thermal/excursion limiter)
++ *   -> 64 KiB lowdma ring -> Apps SMMU bypass (0x1001/0x1081/0x1061)
++ *   -> AudioReach GPR (SG_PLAY -> SG_SPEAKER MOD_I2S_SINK on Secondary MI2S SD1 GPIO121..124)
++ *   -> Dual CS35L43-A1 smart amps (0x40 bottom / 0x42 top, DSP bypass, auto power-off on silence).
++ *
++ * Boot-arg:
++ *   audio_sm8750=0  off (default)
++ *   audio_sm8750=1  bring up AudioReach + dual CS35L43 and register /dev/hakios-audio sink
++ *   audio_sm8750=2  same + play a quiet 0.5 s 1 kHz (-26 dBFS) stereo verification tone at boot
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/board/audio.h>
++#include <sys/systm.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++#include "mmio.h"
++#include "time.h"
++
++typedef void (*hakios_adsp_sm8750_event_fn)(uint32_t opcode, uint32_t token,
++    const uint32_t *words, uint32_t byte_len);
++
++extern bool hakios_adsp_sm8750_gpr_ready(void);
++extern bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
++    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
++extern void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
++extern void hakios_adsp_sm8750_set_active(bool active);
++extern bool hakios_cs35l43_spk_setup(void);
++extern void hakios_cs35l43_spk_power(bool on);
++extern void hakios_cs35l43_spk_status(const char *when);
++
++void hakios_audio_sm8750_init(void);
++
++#define say(...) hakios_say("audio8750: " __VA_ARGS__)
++
++#define APPS_SMMU_PHYS          0x15000000UL
++#define APPS_SMMU_SIZE          0x00100000UL
++#define SMMU_IDR0               0x020u
++#define SMMU_IDR1               0x024u
++#define SMMU_SMR(n)             (0x800u + 4u * (n))
++#define SMMU_S2CR(n)            (0xc00u + 4u * (n))
++#define SMMU_CBAR(n)            (0x1000u + 4u * (n))
++#define SMMU_CBA2R(n)           (0x1800u + 4u * (n))
++#define SMMU_SMR_VALID          (1u << 31)
++#define TLMM_PHYS               0x0f100000UL
++
++#define GPR_DOMAIN_ADSP         2u
++#define GPR_DOMAIN_APPS         3u
++#define OUR_PORT                0x2001u
++#define APM_IID                 1u
++#define APM_CMD_GET_SPF_STATE   0x01001021u
++#define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
++#define GPR_BASIC_RSP_RESULT    0x02001005u
++#define OP_GRAPH_OPEN           0x01001000u
++#define OP_GRAPH_PREPARE        0x01001001u
++#define OP_GRAPH_START          0x01001002u
++#define OP_SET_CFG              0x01001006u
++#define OP_MEM_MAP              0x0100100cu
++#define OP_MEM_MAP_DONE         0x02001001u
++#define OP_WRITE                0x0400100au
++#define OP_WRITE_DONE           0x05001004u
++
++#define MOD_WR_SHMEM            0x07001000u
++#define MOD_PCM_CNV             0x07001003u
++#define MOD_PCM_DEC             0x07001005u
++#define MOD_I2S_SINK            0x0700100au
++#define SG_PLAY                 0x4001u
++#define SG_SPEAKER              0x4005u
++#define IID_PLAY_SHMEM          0x6001u
++#define IID_PLAY_DEC            0x6002u
++#define IID_PLAY_CNV            0x6003u
++#define IID_SPEAKER_I2S         0x6051u
++
++#define AUDIO_RATE              48000u
++#define AUDIO_CHANNELS          2u
++#define PERIOD_FRAMES           960u            /* 20 ms */
++#define PERIOD_BYTES            (PERIOD_FRAMES * AUDIO_CHANNELS * 2u)
++#define SLOTS                   8u
++#define BUFFER_BYTES            0x10000u        /* 64 KiB */
++#define CMD_OFFSET              0xc000u         /* OOB GPR payload region */
++#define IN_FLIGHT               4u
++#define RING_FRAMES             (AUDIO_RATE / 2u)
++#define QUIET_PERIODS           (5u * AUDIO_RATE / PERIOD_FRAMES)
++
++static uint32_t g_audio_mode;
++static vm_offset_t g_smmu;
++static uint64_t g_buf_pa, g_dsp_addr;
++static volatile uint8_t *g_buf;
++static uint32_t g_map_handle, g_token = 100u;
++
++static volatile uint32_t g_done_cnt, g_done_bad, g_last_bad;
++static uint32_t g_sent_cnt;
++static int g_done_ev;
++
++static int16_t *g_ring;
++static uint32_t g_ring_head, g_ring_tail;
++static LCK_GRP_DECLARE(au8750_grp, "audio-sm8750");
++static LCK_SPIN_DECLARE(au8750_ring_lock, &au8750_grp);
++
++static const char *
++smmu_bypass_stream(uint32_t stream)
++{
++	uint32_t idr0 = rd(g_smmu + SMMU_IDR0), idr1 = rd(g_smmu + SMMU_IDR1);
++	uint32_t count = MIN(idr0 & 0xffu, 128u), banks = idr1 & 0xffu;
++	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if ((idr1 >> 31) || banks < 2u || pages > 128u) {
++		return "unexpected SMMU layout";
++	}
++	uint32_t bank = banks - 1u, slot = ~0u, cb = (pages + bank) * 0x1000u;
++	bool have = false;
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t smr = rd(g_smmu + SMMU_SMR(i));
++		if (!(smr & SMMU_SMR_VALID)) {
++			if (slot == ~0u) slot = i;
++			continue;
++		}
++		uint32_t s2cr = rd(g_smmu + SMMU_S2CR(i));
++		uint32_t mask = (smr >> 16) & 0x7fffu;
++		if (((smr ^ stream) & 0xffffu & ~mask) == 0) {
++			if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) == bank) {
++				have = true; slot = i; break;
++			}
++			return "stream already taken";
++		}
++	}
++	if ((rd(g_smmu + cb) & 1u) != 0) {
++		return "last context bank active";
++	}
++	if (rd(g_smmu + cb) != 0 || rd(g_smmu + SMMU_CBAR(bank)) != 0x10000u || rd(g_smmu + SMMU_CBA2R(bank)) != 1u) {
++		wr(g_smmu + cb, 0);
++		wr(g_smmu + SMMU_CBA2R(bank), 1u);
++		wr(g_smmu + SMMU_CBAR(bank), 0x10000u);
++	}
++	if (slot == ~0u) return "no free SMR";
++	if (!have) {
++		wr(g_smmu + SMMU_S2CR(slot), bank);
++		wr(g_smmu + SMMU_SMR(slot), SMMU_SMR_VALID | stream);
++	}
++	if (rd(g_smmu + SMMU_SMR(slot)) != (SMMU_SMR_VALID | stream) || rd(g_smmu + SMMU_S2CR(slot)) != bank) {
++		return "SMR/S2CR write rejected";
++	}
++	say("SMMU stream %#x -> bypass CB%u (SMR %u%s)\n", stream, bank, slot, have ? ", kept" : "");
++	return NULL;
++}
++
++/* ---- GPR packet builder -------------------------------------------------------------------- */
++struct gpr_pkt { uint8_t b[1024]; uint32_t n; };
++struct gpr_mod { uint32_t module, iid, ins, outs; };
++struct gpr_lnk { uint32_t from, to; };
++
++static void p_u32(struct gpr_pkt *p, uint32_t v) { if (p->n + 4u <= sizeof(p->b)) { memcpy(p->b + p->n, &v, 4); p->n += 4u; } }
++static void p_u16(struct gpr_pkt *p, uint32_t v) { if (p->n + 2u <= sizeof(p->b)) { p->b[p->n] = (uint8_t)v; p->b[p->n + 1] = (uint8_t)(v >> 8); p->n += 2u; } }
++static void p_u8(struct gpr_pkt *p, uint32_t v) { if (p->n < sizeof(p->b)) p->b[p->n++] = (uint8_t)v; }
++static void p_set32(struct gpr_pkt *p, uint32_t at, uint32_t v) { memcpy(p->b + at, &v, 4); }
++static void p_pad(struct gpr_pkt *p, uint32_t end) { while (p->n < end && p->n < sizeof(p->b)) p->b[p->n++] = 0; }
++
++static void
++p_begin(struct gpr_pkt *p, uint32_t src, uint32_t dst, uint32_t op)
++{
++	p->n = 0;
++	p_u32(p, 0);
++	p_u32(p, GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8));
++	p_u32(p, src);
++	p_u32(p, dst);
++	p_u32(p, ++g_token);
++	p_u32(p, op);
++}
++
++static void
++p_finish(struct gpr_pkt *p)
++{
++	p_set32(p, 0, (6u << 4) | (p->n << 8));
++}
++
++static uint32_t
++p_cmd_begin(struct gpr_pkt *p)
++{
++	uint32_t at = p->n;
++	p_u32(p, 0); p_u32(p, 0); p_u32(p, 0); p_u32(p, 0);
++	return at;
++}
++
++static void p_cmd_end(struct gpr_pkt *p, uint32_t at) { p_set32(p, at + 12u, p->n - at - 16u); }
++
++static uint32_t
++p_param_begin(struct gpr_pkt *p, uint32_t iid, uint32_t id)
++{
++	uint32_t at = p->n;
++	p_u32(p, iid); p_u32(p, id); p_u32(p, 0); p_u32(p, 0);
++	return at;
++}
++
++static void
++p_param_end(struct gpr_pkt *p, uint32_t at)
++{
++	p_pad(p, at + ((p->n - at + 7u) & ~7u));
++	p_set32(p, at + 8u, p->n - at - 16u);
++}
++
++static bool
++gpr_cmd(struct gpr_pkt *p, const char *what)
++{
++	uint32_t op = 0, words[4] = { 0 }, sent = 0;
++	memcpy(&sent, p->b + 20, 4);
++	if (p->n > 128u) {
++		uint32_t sz = p->n - 40u, hdr[4];
++		uint64_t at = g_dsp_addr + CMD_OFFSET;
++		if (g_map_handle == 0 || sz > BUFFER_BYTES - CMD_OFFSET) {
++			say("%s: OOB too big (%u)\n", what, p->n);
++			return false;
++		}
++		for (uint32_t i = 0; i < sz; i++) {
++			g_buf[CMD_OFFSET + i] = p->b[40u + i];
++		}
++		__builtin_arm_dsb(0xf);
++		hdr[0] = (uint32_t)at;
++		hdr[1] = (uint32_t)(at >> 32);
++		hdr[2] = g_map_handle;
++		hdr[3] = sz;
++		memcpy(p->b + 24, hdr, sizeof(hdr));
++		p->n = 40u;
++		p_finish(p);
++	}
++	if (!hakios_adsp_sm8750_gpr_send(p->b, p->n, 2000u, &op, words, 4u)) {
++		say("%s: failed (rsp=%#x w0=%#x w1=%#x)\n", what, op, words[0], words[1]);
++		return false;
++	}
++	if (op == OP_MEM_MAP_DONE) {
++		g_map_handle = words[0];
++		say("%s: handle=%#x\n", what, g_map_handle);
++		return true;
++	}
++	return (op == GPR_BASIC_RSP_RESULT && words[0] == sent && words[1] == 0);
++}
++
++static void
++p_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir,
++    const struct gpr_mod *m, unsigned nm, const struct gpr_lnk *l, unsigned nl)
++{
++	p_begin(p, OUR_PORT, APM_IID, OP_GRAPH_OPEN);
++	uint32_t cmd = p_cmd_begin(p);
++	uint32_t at = p_param_begin(p, APM_IID, 0x08001001u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 3);
++	p_u32(p, 0x0800100eu); p_u32(p, 4); p_u32(p, 2);
++	p_u32(p, 0x0800100fu); p_u32(p, 4); p_u32(p, dir);
++	p_u32(p, 0x08001010u); p_u32(p, 4); p_u32(p, 1);
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001000u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 4);
++	p_u32(p, 0x08001011u); p_u32(p, 8); p_u32(p, 1); p_u32(p, 0x0b001001u);
++	p_u32(p, 0x08001012u); p_u32(p, 4); p_u32(p, 1);
++	p_u32(p, 0x08001013u); p_u32(p, 4); p_u32(p, 8192);
++	p_u32(p, 0x08001014u); p_u32(p, 4); p_u32(p, 2);
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001002u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, sg); p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) { p_u32(p, m[i].module); p_u32(p, m[i].iid); }
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001003u);
++	p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) {
++		p_u32(p, m[i].iid); p_u32(p, 1); p_u32(p, 0x08001015u); p_u32(p, 8);
++		p_u32(p, m[i].ins); p_u32(p, m[i].outs);
++	}
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001004u);
++	p_u32(p, nl);
++	for (unsigned i = 0; i < nl; i++) {
++		p_u32(p, l[i].from); p_u32(p, 1); p_u32(p, l[i].to); p_u32(p, 2);
++	}
++	p_param_end(p, at);
++
++	p_cmd_end(p, cmd);
++	p_finish(p);
++}
++
++static bool
++graph_ctrl(uint32_t op, uint32_t sg, const char *what)
++{
++	struct gpr_pkt p;
++	p_begin(&p, OUR_PORT, APM_IID, op);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, APM_IID, 0x08001005u);
++	p_u32(&p, 1); p_u32(&p, sg);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return gpr_cmd(&p, what);
++}
++
++static void
++p_pcm_out(struct gpr_pkt *p, uint32_t iid, uint32_t interleave)
++{
++	uint32_t at = p_param_begin(p, iid, 0x08001008u);
++	p_u32(p, 1); p_u32(p, 0x09001000u); p_u32(p, (16u + AUDIO_CHANNELS + 3u) & ~3u);
++	p_u16(p, 16); p_u16(p, 1); p_u16(p, 16); p_u16(p, 15);
++	p_u16(p, 1); p_u16(p, interleave); p_u16(p, 0); p_u16(p, AUDIO_CHANNELS);
++	p_u8(p, 1); p_u8(p, 2);
++	p_param_end(p, at);
++}
++
++static bool
++setup_graphs(void)
++{
++	static const struct gpr_mod spk_m[] = { { MOD_I2S_SINK, IID_SPEAKER_I2S, 1, 0 } };
++	static const struct gpr_mod play_m[] = {
++		{ MOD_WR_SHMEM, IID_PLAY_SHMEM, 0, 1 },
++		{ MOD_PCM_DEC,  IID_PLAY_DEC,   1, 1 },
++		{ MOD_PCM_CNV,  IID_PLAY_CNV,   1, 1 },
++	};
++	static const struct gpr_lnk play_l[] = {
++		{ IID_PLAY_SHMEM, IID_PLAY_DEC },
++		{ IID_PLAY_DEC,   IID_PLAY_CNV },
++		{ IID_PLAY_CNV,   IID_SPEAKER_I2S },
++	};
++	struct gpr_pkt p;
++	uint32_t cmd, at;
++
++	p_begin(&p, OUR_PORT, APM_IID, OP_MEM_MAP);
++	p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
++	p_u32(&p, (uint32_t)g_dsp_addr); p_u32(&p, (uint32_t)(g_dsp_addr >> 32)); p_u32(&p, BUFFER_BYTES);
++	p_pad(&p, p.n + 16u);
++	p_finish(&p);
++	if (!gpr_cmd(&p, "MEM_MAP")) return false;
++
++	p_graph_open(&p, SG_SPEAKER, 1, spk_m, 1, NULL, 0);
++	if (!gpr_cmd(&p, "OPEN SG_SPEAKER")) return false;
++
++	p_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	at = p_param_begin(&p, IID_SPEAKER_I2S, 0x08001019u); /* LPAIF, secondary MI2S, SD1 (GPIO124), LPASS master */
++	p_u32(&p, 0); p_u32(&p, 1); p_u16(&p, 2); p_u16(&p, 1);
++	p_param_end(&p, at);
++	at = p_param_begin(&p, IID_SPEAKER_I2S, 0x08001017u); /* 48 kHz, 16-bit, 2 ch, fixed point -> 1.536 MHz BCLK */
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16); p_u16(&p, AUDIO_CHANNELS); p_u32(&p, 1);
++	p_param_end(&p, at);
++	at = p_param_begin(&p, IID_SPEAKER_I2S, 0x08001018u); /* frame size factor 1 */
++	p_u32(&p, 1);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	if (!gpr_cmd(&p, "CFG I2S_SINK")) return false;
++
++	p_graph_open(&p, SG_PLAY, 2, play_m, 3, play_l, 3);
++	if (!gpr_cmd(&p, "OPEN SG_PLAY")) return false;
++
++	p_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	p_pcm_out(&p, IID_PLAY_DEC, 1);
++	p_pcm_out(&p, IID_PLAY_CNV, 3);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	if (!gpr_cmd(&p, "CFG DEC/CNV")) return false;
++
++	p_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	at = p_param_begin(&p, IID_PLAY_SHMEM, 0x0800100cu);
++	uint32_t body = (12u + 16u + AUDIO_CHANNELS + 7u) & ~7u;
++	p_u32(&p, 1); p_u32(&p, 0x09001000u); p_u32(&p, body + 4u);
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16); p_u16(&p, 1); p_u16(&p, 16); p_u16(&p, 15);
++	p_u16(&p, 1); p_u16(&p, AUDIO_CHANNELS); p_u8(&p, 1); p_u8(&p, 2);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return gpr_cmd(&p, "CFG WR_SHMEM");
++}
++
++static void
++on_gpr_event(uint32_t opcode, __unused uint32_t tok, const uint32_t *words, uint32_t byte_len)
++{
++	if (opcode == OP_WRITE_DONE) {
++		if (byte_len >= 16u && words[3] != 0) {
++			g_done_bad++;
++			g_last_bad = words[3];
++		}
++		g_done_cnt++;
++		thread_wakeup((event_t)&g_done_ev);
++	}
++}
++
++static bool
++send_period(uint32_t slot)
++{
++	struct gpr_pkt p;
++	uint64_t addr = g_dsp_addr + (uint64_t)slot * PERIOD_BYTES;
++	__builtin_arm_dsb(0xf);
++	p_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_WRITE);
++	p_u32(&p, (uint32_t)addr); p_u32(&p, (uint32_t)(addr >> 32)); p_u32(&p, g_map_handle); p_u32(&p, PERIOD_BYTES);
++	p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0);
++	p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0);
++	p_finish(&p);
++	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0)) {
++		return false;
++	}
++	g_sent_cnt++;
++	return true;
++}
++
++static void
++wait_done_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&g_done_ev, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Exact Q15 gain for 0..64 dB attenuation (1 dB step = 10^(-dB/20) * 32768). */
++static uint32_t
++db_to_q15(uint32_t below_eighths)
++{
++	static const uint16_t tbl[65] = {
++		32768, 29205, 26029, 23198, 20675, 18427, 16423, 14637,
++		13045, 11627, 10362,  9235,  8231,  7336,  6538,  5827,
++		 5193,  4628,  4125,  3677,  3277,  2920,  2603,  2320,
++		 2068,  1843,  1642,  1464,  1305,  1163,  1036,   924,
++		  823,   734,   654,   583,   519,   463,   413,   368,
++		  328,   292,   260,   232,   207,   184,   164,   146,
++		  130,   116,   104,    92,    82,    73,    65,    58,
++		   52,    46,    41,    37,    33,    29,    26,    23, 21
++	};
++	uint32_t db = below_eighths / 8u;
++	return (db >= 64u) ? 0u : tbl[db];
++}
++
++static uint32_t
++audio_sm8750_sink(const int16_t *frames, uint32_t count)
++{
++	uint32_t taken = 0;
++	lck_spin_lock(&au8750_ring_lock);
++	while (taken < count && g_ring_head - g_ring_tail < RING_FRAMES) {
++		uint32_t at = g_ring_head % RING_FRAMES;
++		g_ring[2u * at] = frames[2u * taken];
++		g_ring[2u * at + 1u] = frames[2u * taken + 1u];
++		g_ring_head++;
++		taken++;
++	}
++	lck_spin_unlock(&au8750_ring_lock);
++	return taken;
++}
++
++static bool
++fill_period(uint32_t slot, uint32_t vol_q15, bool muted)
++{
++	static int16_t tmp[PERIOD_FRAMES * AUDIO_CHANNELS];
++	bool loud = false;
++
++	lck_spin_lock(&au8750_ring_lock);
++	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
++		int16_t l = 0, r = 0;
++		if (g_ring_tail != g_ring_head) {
++			uint32_t at = g_ring_tail % RING_FRAMES;
++			l = g_ring[2u * at];
++			r = g_ring[2u * at + 1u];
++			g_ring_tail++;
++		}
++		if (muted || vol_q15 == 0) {
++			l = 0; r = 0;
++		} else if (vol_q15 < 32768u) {
++			l = (int16_t)(((int32_t)l * (int32_t)vol_q15) >> 15);
++			r = (int16_t)(((int32_t)r * (int32_t)vol_q15) >> 15);
++		}
++		tmp[2u * i] = l;
++		tmp[2u * i + 1u] = r;
++		if (l > 8 || l < -8 || r > 8 || r < -8) {
++			loud = true;
++		}
++	}
++	lck_spin_unlock(&au8750_ring_lock);
++
++	/* Speaker protection: 200 Hz HPF + thermal/excursion limiter (drivers/board/guard.c). */
++	hakios_guard_process(tmp, PERIOD_FRAMES);
++
++	volatile int16_t *out = (volatile int16_t *)(g_buf + slot * PERIOD_BYTES);
++	for (uint32_t i = 0; i < PERIOD_FRAMES * AUDIO_CHANNELS; i++) {
++		out[i] = tmp[i];
++	}
++	return loud;
++}
++
++static void
++fill_boot_tone(uint32_t slot)
++{
++	/* 1 kHz sine at ~-26 dBFS (clearly audible, completely gentle on speakers). */
++	static const int16_t sine48[48] = {
++		    0,  214,  424,  627,  820,  998, 1160, 1301, 1420, 1515, 1583, 1625,
++		 1638, 1625, 1583, 1515, 1420, 1301, 1160,  998,  820,  627,  424,  214,
++		    0, -214, -424, -627, -820, -998,-1160,-1301,-1420,-1515,-1583,-1625,
++		-1638,-1625,-1583,-1515,-1420,-1301,-1160, -998, -820, -627, -424, -214
++	};
++	volatile int16_t *out = (volatile int16_t *)(g_buf + slot * PERIOD_BYTES);
++	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
++		int16_t s = sine48[i % 48u];
++		out[2u * i] = s;
++		out[2u * i + 1u] = s;
++	}
++}
++
++static void
++setup_i2s1_pins(void)
++{
++	vm_offset_t base = ml_io_map(TLMM_PHYS + 0x1000UL * 121u, 0x4000u);
++	if (base == 0) {
++		return;
++	}
++	for (unsigned i = 0; i < 4u; i++) {
++		vm_offset_t cfg = base + 0x1000UL * i;
++		uint32_t old = rd(cfg);
++		/* func 1 (i2s1_*), 8 mA, no pull; preserve EGPIO_PRESENT/APPS bits */
++		uint32_t val = (old & (1u << 11)) | ((old & (1u << 11)) ? (1u << 12) : 0u) | (1u << 2) | (3u << 6);
++		wr(cfg, val);
++	}
++	say("TLMM GPIO121..124 configured for Secondary MI2S (i2s1, func 1)\n");
++}
++
++static bool
++wait_spf_ready(void)
++{
++	for (unsigned t = 0; t < 120u; t++) {
++		if (!hakios_adsp_sm8750_gpr_ready()) {
++			sleep_ms(250);
++			continue;
++		}
++		struct gpr_pkt p;
++		p_begin(&p, OUR_PORT, APM_IID, APM_CMD_GET_SPF_STATE);
++		p_finish(&p);
++		uint32_t op = 0, w[2] = { 0 };
++		if (hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 2u) &&
++		    op == APM_CMD_RSP_GET_SPF_STATE && w[0] == 1u) {
++			say("SPF audio framework READY (try %u)\n", t);
++			return true;
++		}
++		sleep_ms(500);
++	}
++	say("SPF audio framework never became ready\n");
++	return false;
++}
++
++static void
++audio_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	if (!wait_spf_ready()) {
++		thread_terminate(current_thread());
++		return;
++	}
++	const char *err = smmu_bypass_stream(0x1001u);
++	if (err != NULL) {
++		say("SMMU 0x1001 bypass failed: %s\n", err);
++		thread_terminate(current_thread());
++		return;
++	}
++	(void)smmu_bypass_stream(0x1081u);
++	(void)smmu_bypass_stream(0x1061u);
++
++	setup_i2s1_pins();
++	if (!hakios_cs35l43_spk_setup()) {
++		say("no CS35L43 speaker amps ready\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	hakios_adsp_sm8750_set_event(on_gpr_event);
++	if (!setup_graphs() ||
++	    !graph_ctrl(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER") ||
++	    !graph_ctrl(OP_GRAPH_PREPARE, SG_PLAY, "PREPARE SG_PLAY") ||
++	    !graph_ctrl(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER") ||
++	    !graph_ctrl(OP_GRAPH_START, SG_PLAY, "START SG_PLAY")) {
++		say("AudioReach graph bring-up failed\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	say("AudioReach SG_PLAY + SG_SPEAKER RUNNING!\n");
++
++	/* Optional quiet 0.5 s stereo verification tone (audio_sm8750=2) to verify PLL lock & speakers. */
++	if (g_audio_mode >= 2u) {
++		hakios_adsp_sm8750_set_active(true);
++		hakios_cs35l43_spk_status("before-tone");
++		hakios_cs35l43_spk_power(true);
++		uint32_t next = 0, total = AUDIO_RATE / 2u / PERIOD_FRAMES;
++		while (next < total) {
++			while (next < total && g_sent_cnt - g_done_cnt < IN_FLIGHT) {
++				fill_boot_tone(next % SLOTS);
++				if (!send_period(next % SLOTS)) break;
++				next++;
++			}
++			wait_done_ms(100);
++		}
++		for (unsigned i = 0; i < 20u && g_done_cnt < g_sent_cnt; i++) {
++			wait_done_ms(50);
++		}
++		say("boot tone done: sent=%u done=%u bad=%u last=%#x\n", g_sent_cnt, g_done_cnt, g_done_bad, g_last_bad);
++		hakios_cs35l43_spk_status("with-tone");
++		hakios_cs35l43_spk_power(false);
++		hakios_adsp_sm8750_set_active(false);
++	}
++
++	g_ring = (int16_t *)kalloc_data(RING_FRAMES * AUDIO_CHANNELS * 2u, Z_WAITOK | Z_ZERO);
++	if (g_ring == NULL) {
++		thread_terminate(current_thread());
++		return;
++	}
++	uint32_t sgain = 0;
++	(void)PE_parse_boot_argn("sound_gain", &sgain, sizeof(sgain));
++	if (sgain > 12u) sgain = 12u;
++	hakios_guard_configure(true, sgain * 8u);
++	hakios_guard_attenuation(0);
++	hakios_audio_set_sink("haotian-cs35l43", audio_sm8750_sink);
++	say("registered /dev/hakios-audio sink -> haotian dual CS35L43 speakers!\n");
++
++	uint32_t next = g_sent_cnt, quiet = QUIET_PERIODS, vol_gen = 0, below = 0, vol_q15 = 32768u;
++	bool amps_on = false, muted = false;
++	for (;;) {
++		uint32_t ngen = 0;
++		hakios_audio_volume(&below, &muted, &ngen);
++		if (ngen != vol_gen) {
++			vol_gen = ngen;
++			vol_q15 = muted ? 0u : db_to_q15(below);
++			say("volume updated: below=%u/8dB muted=%u q15=%u\n", below, muted ? 1u : 0u, vol_q15);
++		}
++		bool has_data = false;
++		lck_spin_lock(&au8750_ring_lock);
++		has_data = (g_ring_head != g_ring_tail);
++		lck_spin_unlock(&au8750_ring_lock);
++
++		if (has_data || amps_on) {
++			hakios_adsp_sm8750_set_active(true);
++			while (g_sent_cnt - g_done_cnt < IN_FLIGHT) {
++				bool loud = fill_period(next % SLOTS, vol_q15, muted);
++				quiet = loud ? 0u : quiet + 1u;
++				if (loud && !amps_on) {
++					hakios_cs35l43_spk_power(true);
++					amps_on = true;
++					say("speakers ON\n");
++				}
++				if (!send_period(next % SLOTS)) {
++					break;
++				}
++				next++;
++			}
++			if (amps_on && quiet >= QUIET_PERIODS && !has_data) {
++				hakios_cs35l43_spk_power(false);
++				amps_on = false;
++				hakios_adsp_sm8750_set_active(false);
++				say("speakers OFF (idle)\n");
++			}
++			wait_done_ms(20);
++		} else {
++			hakios_adsp_sm8750_set_active(false);
++			wait_done_ms(50);
++		}
++	}
++}
++
++void
++hakios_audio_sm8750_init(void)
++{
++	uint64_t low = 0;
++	if (!PE_parse_boot_argn("audio_sm8750", &g_audio_mode, sizeof(g_audio_mode)) || g_audio_mode == 0) {
++		return;
++	}
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
++		return;
++	}
++	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0 || (low & 0xfffULL) != 0 ||
++	    low + BUFFER_BYTES > 0x100000000ULL) {
++		say("no lowdma= below 4 GB; speaker audio disabled\n");
++		return;
++	}
++	g_smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
++	if (g_smmu == 0) {
++		return;
++	}
++	g_buf_pa = low;
++	g_dsp_addr = low | (1ULL << 32);
++	g_buf = (volatile uint8_t *)ml_io_map_wcomb(low, BUFFER_BYTES);
++	if (g_buf == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < BUFFER_BYTES; i += 4u) {
++		*(volatile uint32_t *)(g_buf + i) = 0;
++	}
++	say("DMA buffer %#llx (DSP %#llx), mode=%u\n",
++	    (unsigned long long)g_buf_pa, (unsigned long long)g_dsp_addr, g_audio_mode);
++	thread_t th;
++	if (kernel_thread_start(audio_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_set_thread_name(th, "audio-sm8750");
++		thread_deallocate(th);
++	}
++}
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index 29fea9d..ba7305d 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -952,9 +952,218 @@ hakios_cs35l43_init(void)
+ }
+ 
+ /* Called on loader return / panic with preemption disabled: restore PM8550 GPIO1 reset without sleeping. */
++
++/* ---- Dual CS35L43-A1 Smart Speaker Amplifiers (DSP-bypass 48 kHz 16-bit I2S) ---------------- */
++#define CS35_PIN_SPKSW          67u     /* Top amp speaker/earpiece switch: LOW = speaker ("rcv_gpio_low") */
++#define CS35_GLOBAL_ENABLES     0x2014u
++#define CS35_BLOCK_ENABLES      0x2018u
++#define CS35_BLOCK_ENABLES2     0x201cu
++#define CS35_GPIO_PAD_CONTROL   0x242cu
++#define CS35_REFCLK_INPUT       0x2c04u
++#define CS35_GLOBAL_SAMPLE_RATE 0x2c0cu
++#define CS35_FS_MON_0           0x2d10u
++#define CS35_BST_IPK_CTL        0x3808u
++#define CS35_BST_RSVD_1         0x3850u
++#define CS35_ASP_ENABLES1       0x4800u
++#define CS35_ASP_CONTROL2       0x4808u
++#define CS35_ASP_CONTROL3       0x480cu
++#define CS35_ASP_FRAME_CONTROL5 0x4820u
++#define CS35_ASP_DATA_CONTROL5  0x4840u
++#define CS35_DACPCM1_INPUT      0x4c00u
++#define CS35_AMP_CTRL           0x6000u
++#define CS35_VPBR_CONFIG        0x6404u
++#define CS35_AMP_GAIN           0x6c04u
++#define CS35_TST_DAC_MSM_CONFIG 0x7404u
++#define CS35_ALIVE_DCIN_WD      0x7424u
++#define CS35_IRQ1_EINT_1        0x10010u
++#define CS35_IRQ1_EINT_2        0x10014u
++#define CS35_IRQ1_MASK_1        0x10110u
++#define CS35_IRQ1_MASK_2        0x10114u
++#define CS35_IRQ1_MASK_3        0x10118u
++#define CS35_TEST_KEY           0x40u
++
++static uint32_t cs35_spk_ready_mask;
++static bool cs35_spk_pins_saved;
++static uint32_t cs35_saved_cfg_rb, cs35_saved_io_rb;
++static uint32_t cs35_saved_cfg_rt, cs35_saved_io_rt;
++static uint32_t cs35_saved_cfg_sw, cs35_saved_io_sw;
++
++bool hakios_cs35l43_spk_setup(void);
++void hakios_cs35l43_spk_power(bool on);
++void hakios_cs35l43_spk_status(const char *when);
++extern void hakios_adsp_sm8750_quiesce(void);
++
++static bool
++cs35_spk_update32(uint8_t addr7, uint32_t reg32, uint32_t mask, uint32_t val)
++{
++	uint32_t old = 0;
++	if (!cs35_i2c_read32(addr7, reg32, &old)) {
++		return false;
++	}
++	uint32_t next = (old & ~mask) | (val & mask);
++	return (next == old) || cs35_i2c_write32(addr7, reg32, next);
++}
++
++bool
++hakios_cs35l43_spk_setup(void)
++{
++	static const struct { const char *name; uint8_t addr; unsigned slot; } amps[2] = {
++		{ "bottom", CS35_ADDR_BOT, 0u },
++		{ "top",    CS35_ADDR_TOP, 1u },
++	};
++	const struct hakios_board *b = hakios_board();
++	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0 || b->pins.tlmm == 0) {
++		return false;
++	}
++	if (cs35_tlmm == 0) {
++		cs35_tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
++		if (cs35_tlmm == 0) {
++			return false;
++		}
++	}
++	if (!cs35_spk_pins_saved) {
++		cs35_saved_cfg_rb = rd(GPIO_CFG(CS35_PIN_RST_BOT));
++		cs35_saved_io_rb  = rd(GPIO_IO(CS35_PIN_RST_BOT));
++		cs35_saved_cfg_rt = rd(GPIO_CFG(CS35_PIN_RST_TOP));
++		cs35_saved_io_rt  = rd(GPIO_IO(CS35_PIN_RST_TOP));
++		cs35_saved_cfg_sw = rd(GPIO_CFG(CS35_PIN_SPKSW));
++		cs35_saved_io_sw  = rd(GPIO_IO(CS35_PIN_SPKSW));
++		cs35_spk_pins_saved = true;
++	}
++	/* Route top amp output to speaker rather than earpiece (haotian android.dts rcv_gpio_low: gpio67 LOW). */
++	gpio_output(CS35_PIN_SPKSW, false, PULL_NONE, 2);
++	/* Clean hardware reset pulse on Bottom (gpio107) and Top (gpio108), then 50 ms settle. */
++	gpio_output(CS35_PIN_RST_BOT, false, PULL_NONE, 2);
++	gpio_output(CS35_PIN_RST_TOP, false, PULL_NONE, 2);
++	delay_for_interval(2, NSEC_PER_MSEC);
++	gpio_output(CS35_PIN_RST_BOT, true, PULL_NONE, 2);
++	gpio_output(CS35_PIN_RST_TOP, true, PULL_NONE, 2);
++	delay_for_interval(50, NSEC_PER_MSEC);
++
++	uint32_t gain_db = 15u; /* conservative safe default; boot-arg spk_gain_db=0..18 */
++	(void)PE_parse_boot_argn("spk_gain_db", &gain_db, sizeof(gain_db));
++	if (gain_db > 18u) {
++		gain_db = 18u;
++	}
++
++	cs35_spk_ready_mask = 0;
++	for (unsigned i = 0; i < 2u; i++) {
++		uint8_t a = amps[i].addr;
++		uint32_t devid = 0, revid = 0;
++		/* A freshly woken CS35L43 may NACK its first wake transaction. */
++		for (unsigned w = 0; w < 3u; w++) {
++			if (cs35_i2c_read32(a, CIRRUS_REG_DEVID, &devid)) {
++				break;
++			}
++			delay_for_interval(2, NSEC_PER_MSEC);
++		}
++		(void)cs35_i2c_read32(a, CIRRUS_REG_REVID, &revid);
++		bool ok = (devid == 0x00035a42u || devid == 0x00035a43u) &&
++		    cs35_i2c_write32(a, CS35_TST_DAC_MSM_CONFIG, 0x11330000u) &&
++		    cs35_i2c_write32(a, CS35_BST_RSVD_1, 0x50000802u) &&
++		    cs35_i2c_write32(a, CS35_IRQ1_MASK_1, 0xffffffffu) &&
++		    cs35_i2c_write32(a, CS35_IRQ1_MASK_2, 0xffffffffu) &&
++		    cs35_i2c_write32(a, CS35_IRQ1_MASK_3, 0xffffffffu) &&
++		    cs35_spk_update32(a, CS35_ALIVE_DCIN_WD, 0x7fu, (1u << 1) | 1u) &&
++		    cs35_spk_update32(a, CS35_BST_IPK_CTL, 0x7fu, (4000u - 1600u) / 50u + 0x10u) &&
++		    cs35_spk_update32(a, CS35_ASP_CONTROL3, 0x3u, 0x3u) &&
++		    cs35_spk_update32(a, CS35_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24) &&
++		    cs35_spk_update32(a, CS35_VPBR_CONFIG, 0x00ffff1fu, (5u << 12) | (3u << 8) | 8u) &&
++		    cs35_spk_update32(a, CS35_BLOCK_ENABLES2, 0x1000u, 0x1000u) &&
++		    /* Serial port: I2S slave, 16-bit slots & words, 48 kHz (1.536 MHz BCLK). */
++		    cs35_spk_update32(a, CS35_ASP_CONTROL2, 0xff000000u | 0x700u | 0x40u | 0x10u | 0x4u | 0x1u,
++		        (16u << 24) | (2u << 8)) &&
++		    cs35_spk_update32(a, CS35_ASP_DATA_CONTROL5, 0x3fu, 16u) &&
++		    cs35_spk_update32(a, CS35_GLOBAL_SAMPLE_RATE, 0x1fu, 0x03u) &&
++		    /* Lock PLL to 1.536 MHz BCLK. */
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x800u, 0x800u) &&
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x7e0u, 0x1bu << 5) &&
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x10u, 0u) &&
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x7u, 0u) &&
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x800u, 0u) &&
++		    cs35_spk_update32(a, CS35_REFCLK_INPUT, 0x10u, 0x10u) &&
++		    cs35_i2c_write32(a, CS35_FS_MON_0, 71u | (115u << 12)) &&
++		    /* Bypass internal DSP: DACPCM1 <- ASPRX1 (0x08), slot, safe gain, 4 ms soft ramp. */
++		    cs35_spk_update32(a, CS35_DACPCM1_INPUT, 0x3fu, 0x08u) &&
++		    cs35_spk_update32(a, CS35_ASP_FRAME_CONTROL5, 0x3fu, amps[i].slot) &&
++		    cs35_spk_update32(a, CS35_AMP_GAIN, 0x3e0u, gain_db << 5) &&
++		    cs35_spk_update32(a, CS35_AMP_CTRL, 0x7u, 4u);
++		if (ok) {
++			cs35_spk_ready_mask |= 1u << i;
++		}
++		hakios_say("cs35l43-spk: %s @0x%02x (dev=%#x rev=%#x slot=%u gain=%udB): %s\n",
++		    amps[i].name, a, devid, revid, amps[i].slot, gain_db, ok ? "READY" : "FAILED");
++	}
++	return cs35_spk_ready_mask != 0;
++}
++
++void
++hakios_cs35l43_spk_power(bool on)
++{
++	static const uint8_t addrs[2] = { CS35_ADDR_BOT, CS35_ADDR_TOP };
++	for (unsigned i = 0; i < 2u; i++) {
++		if (!(cs35_spk_ready_mask & (1u << i))) {
++			continue;
++		}
++		uint8_t a = addrs[i];
++		if (on) {
++			(void)(cs35_spk_update32(a, CS35_ASP_ENABLES1, 1u << 16, 1u << 16) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0x55u) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0xaau) &&
++			    cs35_i2c_write32(a, 0x2084u, 0x000f1aa0u) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0xccu) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0x33u) &&
++			    cs35_i2c_write32(a, CS35_GLOBAL_ENABLES, 1u) &&
++			    cs35_spk_update32(a, CS35_BLOCK_ENABLES, 1u, 1u));
++		} else {
++			(void)(cs35_spk_update32(a, CS35_BLOCK_ENABLES, 1u, 0u) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0x55u) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0xaau) &&
++			    cs35_i2c_write32(a, 0x2084u, 0x000f1aa3u) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0xccu) &&
++			    cs35_i2c_write32(a, CS35_TEST_KEY, 0x33u));
++			delay_for_interval(2, NSEC_PER_MSEC);
++			(void)(cs35_i2c_write32(a, CS35_GLOBAL_ENABLES, 0u) &&
++			    cs35_spk_update32(a, CS35_ASP_ENABLES1, 1u << 16, 0u));
++		}
++	}
++}
++
++void
++hakios_cs35l43_spk_status(const char *when)
++{
++	static const struct { const char *name; uint8_t addr; } amps[2] = {
++		{ "bottom", CS35_ADDR_BOT }, { "top", CS35_ADDR_TOP },
++	};
++	for (unsigned i = 0; i < 2u; i++) {
++		if (!(cs35_spk_ready_mask & (1u << i))) continue;
++		uint32_t e1 = 0, e2 = 0;
++		(void)cs35_i2c_read32(amps[i].addr, CS35_IRQ1_EINT_1, &e1);
++		(void)cs35_i2c_read32(amps[i].addr, CS35_IRQ1_EINT_2, &e2);
++		(void)cs35_i2c_write32(amps[i].addr, CS35_IRQ1_EINT_1, 0xffffffffu);
++		(void)cs35_i2c_write32(amps[i].addr, CS35_IRQ1_EINT_2, 0xffffffffu);
++		hakios_say("cs35l43-spk: %s %s: EINT1=%#x%s EINT2=%#x (PLL %s)\n",
++		    when, amps[i].name, e1, (e1 & 0x1c400000u) ? " ERR" : "",
++		    e2, (e2 & 1u) ? "LOCKED" : ((e2 & 8u) ? "UNLOCKED" : "-"));
++	}
++}
++
+ void
+ hakios_cs35l43_quiesce(void)
+ {
++	if (cs35_spk_pins_saved && cs35_tlmm != 0) {
++		/* Drive both speaker amp resets low without sleeping before restoring pins. */
++		gpio_output(CS35_PIN_RST_BOT, false, PULL_NONE, 2);
++		gpio_output(CS35_PIN_RST_TOP, false, PULL_NONE, 2);
++		wr(GPIO_IO(CS35_PIN_RST_BOT), cs35_saved_io_rb & 2u);
++		wr(GPIO_IO(CS35_PIN_RST_TOP), cs35_saved_io_rt & 2u);
++		wr(GPIO_IO(CS35_PIN_SPKSW), cs35_saved_io_sw & 2u);
++		wr(GPIO_CFG(CS35_PIN_RST_BOT), cs35_saved_cfg_rb);
++		wr(GPIO_CFG(CS35_PIN_RST_TOP), cs35_saved_cfg_rt);
++		wr(GPIO_CFG(CS35_PIN_SPKSW), cs35_saved_cfg_sw);
++		cs35_spk_ready_mask = 0;
++	}
++	hakios_adsp_sm8750_quiesce();
+ 	if (!cs40_released) {
+ 		return;
+ 	}
+diff --git a/drivers/board/drivers.c b/drivers/board/drivers.c
+index 3b0f550..957a787 100644
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -34,7 +34,9 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
+ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
+ extern void hakios_rtc_init(void);
+ extern void hakios_adreno8_init(void);
+-extern void hakios_cs35l43_init(void);          /* bsd/dev/board/adreno_gen8.c */              /* bsd/dev/board/rtc.c */
++extern void hakios_cs35l43_init(void);
++extern void hakios_adsp_sm8750_init(void);
++extern void hakios_audio_sm8750_init(void);
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -142,6 +144,8 @@ hakios_drivers_init(void)
+ 
+ 	/* sound, and the parts that are looked at or switched by hand */
+ 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
++	hakios_adsp_sm8750_init();     /* boot-arg adsp_sm8750=1: SM8750 LPASS ADSP + GLINK/GPR */
++	hakios_audio_sm8750_init();    /* boot-arg audio_sm8750=1/2: AudioReach + dual CS35L43 speakers */
+ 	if (CONFIG_VIRTIO_SOUND) {
+ 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
+ 	}
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+index 0041fd3..4e790db 100644
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -55,6 +55,7 @@
+ #if !defined(FAKEKERNEL_H)
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>
++#include "log.h"
+ #endif
+ #include <vm/memory_types.h>
+ #include "kernel.h"
+@@ -2117,8 +2118,8 @@ ufs_dma_read32(void *dst, vm_offset_t src, uint32_t bytes)
+ }
+ 
+ static int
+-ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
+-    uint64_t ucd_pa, uint64_t data_pa,
++ufs_probe_exec_ro_lun(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
++    uint64_t ucd_pa, uint64_t data_pa, uint8_t lun,
+     const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
+     uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
+ {
+@@ -2137,7 +2138,10 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	bzero(cmd_upiu, sizeof(cmd_upiu));
+ 	cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
+ 	cmd_upiu[1] = flags;
+-	cmd_upiu[2] = 0x00u; /* LUN 0 strictly */
++	if (lun != 0u && lun != 4u) {
++		return -3;
++	}
++	cmd_upiu[2] = lun; /* LUN 0 (userdata/darwin) or LUN 4 (modem RO firmware) strictly */
+ 	cmd_upiu[3] = 0x00u; /* task tag 0 */
+ 	cmd_upiu[12] = (uint8_t)(data_len >> 24);
+ 	cmd_upiu[13] = (uint8_t)(data_len >> 16);
+@@ -2146,7 +2150,7 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	memcpy(cmd_upiu + 16, cdb, 16);
+ 
+ 	/* Final belt-and-suspenders read-only invariant check */
+-	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || cmd_upiu[2] != 0u) {
++	if ((dw0 & (3u << 25)) == (1u << 25) || (cmd_upiu[1] & 0x20u) != 0 || (cmd_upiu[2] != 0u && cmd_upiu[2] != 4u)) {
+ 		return -3;
+ 	}
+ 
+@@ -2223,6 +2227,16 @@ ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_of
+ 	return (ocs == 0u && status == 0u) ? 0 : -6;
+ }
+ 
++static int
++ufs_probe_exec_ro(vm_offset_t hc, vm_offset_t utrl_va, vm_offset_t ucd_va, vm_offset_t data_va,
++    uint64_t ucd_pa, uint64_t data_pa,
++    const uint8_t cdb[16], uint32_t data_len, uint8_t *out_data,
++    uint32_t *out_ocs, uint8_t *out_status, uint32_t *out_us)
++{
++	return ufs_probe_exec_ro_lun(hc, utrl_va, ucd_va, data_va, ucd_pa, data_pa,
++	    0u, cdb, data_len, out_data, out_ocs, out_status, out_us);
++}
++
+ static int
+ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
+@@ -2295,6 +2309,455 @@ ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ 	return error;
+ }
+ 
++/*
++ * Strictly read-only UFS LUN 4 (/dev/block/sdd -> modem_a/modem_b) FAT16/FAT32 firmware reader
++ * for SM8750 ADSP (adsp.mdt, adsp.b00..b56, adsp_dtb.mdt, adsp_dtb.b00..b02).
++ * Zero bytes added to the 64 MiB XNUP RAM payload; zero flash writes.
++ */
++struct ufs_modem_part {
++	char name[36];
++	uint64_t start_lba;
++	uint64_t blocks;
++};
++
++static bool ufs_lun4_scanned;
++static struct ufs_modem_part ufs_modem_parts[4];
++static unsigned ufs_modem_part_count;
++
++bool hakios_ufs_sm8750_ready(void);
++bool hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
++    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx);
++bool hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap);
++
++bool
++hakios_ufs_sm8750_ready(void)
++{
++	return ufs_sm8750_active;
++}
++
++static void
++ufs_sm8750_lun4_clear_ua_locked(void)
++{
++	uint8_t cdb[16], sense[20];
++	uint32_t ocs = 0, us = 0;
++	uint8_t st = 0;
++	int rc = -1;
++	for (unsigned t = 0; t < 5u; t++) {
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x00u; /* TEST UNIT READY */
++		rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++		    4u, cdb, 0u, NULL, &ocs, &st, &us);
++		if (rc == 0) {
++			break;
++		}
++		if (ocs == 0u && st == 0x02u) {
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x03u; /* REQUEST SENSE (20B) */
++			cdb[4] = 20u;
++			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, cdb, 20u, sense, NULL, NULL, NULL);
++		}
++		delay(1000);
++	}
++	hakios_say("ufs_sm8750: LUN4 TUR rc=%d ocs=%#x st=%#x (%u us)\n", rc, ocs, st, us);
++}
++
++static int
++ufs_sm8750_lun4_read_raw(uint64_t start_lba, uint64_t part_bytes, uint64_t offset, uint8_t *dst, uint64_t len)
++{
++	if (!ufs_sm8750_active || dst == NULL || offset > part_bytes || len > part_bytes - offset) {
++		return EINVAL;
++	}
++	int error = 0;
++	lck_mtx_lock(&ufs_lock);
++	while (len > 0 && error == 0) {
++		uint64_t first_blk = offset / 4096ULL;
++		uint64_t skip = offset % 4096ULL;
++		uint64_t nblks = (skip + len + 4095ULL) / 4096ULL;
++		if (nblks > (UFS_SM8750_DMA_MAX / 4096u)) {
++			nblks = UFS_SM8750_DMA_MAX / 4096u;
++		}
++		uint64_t take = nblks * 4096ULL - skip;
++		if (take > len) {
++			take = len;
++		}
++		uint64_t abs_lba = start_lba + first_blk;
++		if (abs_lba > 0xffffffffULL) {
++			error = EIO;
++			break;
++		}
++		uint8_t cdb[16];
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x28u; /* READ(10) strictly read-only */
++		cdb[2] = (uint8_t)(abs_lba >> 24);
++		cdb[3] = (uint8_t)(abs_lba >> 16);
++		cdb[4] = (uint8_t)(abs_lba >> 8);
++		cdb[5] = (uint8_t)abs_lba;
++		cdb[7] = (uint8_t)(nblks >> 8);
++		cdb[8] = (uint8_t)nblks;
++
++		uint32_t xfer_len = (uint32_t)(nblks * 4096ULL);
++		bool direct = (skip == 0ULL && take == (uint64_t)xfer_len);
++		if (!direct && ufs_sm8750_bounce == NULL) {
++			error = ENXIO;
++			break;
++		}
++		uint32_t ocs = 0;
++		uint8_t st = 0;
++		int rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++		    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++		    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++		if (rc == -6 && ocs == 0u && st == 0x02u) {
++			uint8_t scdb[16], sense[20];
++			bzero(scdb, sizeof(scdb));
++			scdb[0] = 0x03u;
++			scdb[4] = 20u;
++			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, scdb, 20u, sense, NULL, NULL, NULL);
++			rc = ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, cdb, xfer_len, direct ? dst : ufs_sm8750_bounce, &ocs, &st, NULL);
++		}
++		if (rc != 0) {
++			hakios_say("ufs_sm8750: LUN4 READ(10) lba=%llu failed rc=%d ocs=%#x st=%#x\n",
++			    (unsigned long long)abs_lba, rc, ocs, st);
++			error = EIO;
++			break;
++		}
++		if (!direct) {
++			memcpy(dst, ufs_sm8750_bounce + skip, (size_t)take);
++		}
++		offset += take;
++		dst += take;
++		len -= take;
++	}
++	lck_mtx_unlock(&ufs_lock);
++	return error;
++}
++
++static void
++ufs_lun4_scan_modem_gpt(void)
++{
++	static const char *const wanted[4] = { "modem_a", "modemfirmware_a", "modem_b", "modemfirmware_b" };
++	if (ufs_lun4_scanned || !ufs_sm8750_active) {
++		return;
++	}
++	ufs_lun4_scanned = true;
++	lck_mtx_lock(&ufs_lock);
++	ufs_sm8750_lun4_clear_ua_locked();
++	lck_mtx_unlock(&ufs_lock);
++	uint8_t *blk = (uint8_t *)kalloc_data(4096, Z_WAITOK);
++	if (blk == NULL) {
++		return;
++	}
++	if (ufs_sm8750_lun4_read_raw(1ULL, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
++		hakios_say("ufs_sm8750: LUN4 GPT LBA1 read failed\n");
++		kfree_data(blk, 4096);
++		return;
++	}
++	uint64_t sig = 0, part_lba = 0;
++	uint32_t num_parts = 0, ent_sz = 0;
++	memcpy(&sig, blk + 0, 8);
++	memcpy(&part_lba, blk + 72, 8);
++	memcpy(&num_parts, blk + 80, 4);
++	memcpy(&ent_sz, blk + 84, 4);
++	if (sig != 0x5452415020494645ULL || ent_sz != 128u || part_lba < 2u || part_lba >= 64u) {
++		hakios_say("ufs_sm8750: LUN4 invalid GPT sig=%#llx ent=%u lba=%llu\n",
++		    (unsigned long long)sig, ent_sz, (unsigned long long)part_lba);
++		kfree_data(blk, 4096);
++		return;
++	}
++	uint32_t gpt_blks = (num_parts + 31u) / 32u;
++	if (gpt_blks > 8u) {
++		gpt_blks = 8u;
++	}
++	struct ufs_modem_part found[4];
++	bool have[4] = { false, false, false, false };
++	bzero(found, sizeof(found));
++	for (uint32_t b = 0; b < gpt_blks; b++) {
++		if (ufs_sm8750_lun4_read_raw(part_lba + b, 4096ULL, 0ULL, blk, 4096ULL) != 0) {
++			break;
++		}
++		for (unsigned e = 0; e < 32u; e++) {
++			const uint8_t *ent = blk + e * 128u;
++			uint64_t s_lba = 0, e_lba = 0;
++			memcpy(&s_lba, ent + 32, 8);
++			memcpy(&e_lba, ent + 40, 8);
++			if (s_lba == 0 || e_lba < s_lba) {
++				continue;
++			}
++			char pname[37];
++			unsigned k = 0;
++			for (; k < 36u; k++) {
++				uint16_t ch = (uint16_t)(ent[56 + 2 * k] | ((uint16_t)ent[57 + 2 * k] << 8));
++				if (ch == 0) {
++					break;
++				}
++				pname[k] = (ch < 128u) ? (char)ch : '_';
++			}
++			pname[k] = '\0';
++			for (unsigned w = 0; w < 4u; w++) {
++				if (!have[w] && strcmp(pname, wanted[w]) == 0) {
++					strlcpy(found[w].name, pname, sizeof(found[w].name));
++					found[w].start_lba = s_lba;
++					found[w].blocks = e_lba - s_lba + 1ULL;
++					have[w] = true;
++				}
++			}
++		}
++	}
++	ufs_modem_part_count = 0;
++	for (unsigned w = 0; w < 4u; w++) {
++		if (have[w]) {
++			ufs_modem_parts[ufs_modem_part_count++] = found[w];
++			hakios_say("ufs_sm8750: LUN4 RO firmware part %s lba=%llu (%llu MiB)\n",
++			    found[w].name, (unsigned long long)found[w].start_lba,
++			    (unsigned long long)((found[w].blocks * 4096ULL) >> 20));
++		}
++	}
++	if (ufs_modem_part_count == 0) {
++		hakios_say("ufs_sm8750: LUN4 GPT had 0 modem parts (num_parts=%u)\n", num_parts);
++	}
++	kfree_data(blk, 4096);
++}
++
++static bool
++ufs_fat_make_83(const char *name, char out11[11])
++{
++	memset(out11, ' ', 11);
++	unsigned i = 0, pos = 0;
++	bool in_ext = false;
++	while (name[i] != '\0') {
++		char c = name[i++];
++		if (c == '.') {
++			if (in_ext || pos == 0) return false;
++			in_ext = true;
++			pos = 8;
++			continue;
++		}
++		if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
++		if ((!in_ext && pos >= 8) || (in_ext && pos >= 11)) return false;
++		out11[pos++] = c;
++	}
++	return pos > 0;
++}
++
++static bool
++ufs_fat_ieq(const char *a, const char *b)
++{
++	while (*a != '\0' && *b != '\0') {
++		char ca = (*a >= 'a' && *a <= 'z') ? (char)(*a - 'a' + 'A') : *a;
++		char cb = (*b >= 'a' && *b <= 'z') ? (char)(*b - 'a' + 'A') : *b;
++		if (ca != cb) return false;
++		a++; b++;
++	}
++	return *a == '\0' && *b == '\0';
++}
++
++static void
++ufs_fat_lfn_feed(const uint8_t *e, char lfn[256])
++{
++	static const uint8_t off[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	unsigned seq = e[0] & 0x1fu;
++	if (seq == 0 || seq > 19u) return;
++	if ((e[0] & 0x40u) != 0) bzero(lfn, 256);
++	unsigned base = (seq - 1u) * 13u;
++	for (unsigned k = 0; k < 13u && base + k < 255u; k++) {
++		uint16_t ch = (uint16_t)(e[off[k]] | ((uint16_t)e[off[k] + 1u] << 8));
++		if (ch == 0 || ch == 0xffffu) {
++			lfn[base + k] = '\0';
++			break;
++		}
++		lfn[base + k] = (ch < 128u) ? (char)ch : '_';
++	}
++}
++
++static uint32_t
++ufs_fat_next_cluster(const struct ufs_modem_part *mp, uint64_t part_bytes, bool fat32,
++    uint64_t fat_off, uint32_t cur, uint8_t *scratch)
++{
++	uint64_t ent_off = fat_off + (uint64_t)cur * (fat32 ? 4ULL : 2ULL);
++	uint64_t blk_off = ent_off & ~4095ULL;
++	uint32_t in_blk = (uint32_t)(ent_off & 4095ULL);
++	if (ufs_sm8750_lun4_read_raw(mp->start_lba, part_bytes, blk_off, scratch, 4096ULL) != 0) {
++		return 0x0fffffffu;
++	}
++	if (fat32) {
++		uint32_t v = 0;
++		memcpy(&v, scratch + in_blk, 4);
++		return v & 0x0fffffffu;
++	} else {
++		uint16_t v = 0;
++		memcpy(&v, scratch + in_blk, 2);
++		return (v >= 0xfff8u) ? 0x0fffffffu : (uint32_t)v;
++	}
++}
++
++static bool
++ufs_fat_lookup(const struct ufs_modem_part *mp, uint64_t part_bytes, bool fat32,
++    uint64_t fat_off, uint64_t root_off, uint32_t root_sz, uint64_t data_off, uint32_t csize,
++    uint8_t *sec, uint32_t dir_clus, const char *name, bool want_dir, uint32_t *clus_out, uint32_t *size_out)
++{
++	char target11[11], lfn[256];
++	bool has83 = ufs_fat_make_83(name, target11);
++	uint32_t cur = dir_clus;
++	bzero(lfn, sizeof(lfn));
++
++	for (unsigned hop = 0; hop < 4096u; hop++) {
++		uint64_t base = (!fat32 && dir_clus == 0) ? root_off : (data_off + (uint64_t)(cur - 2u) * (uint64_t)csize);
++		uint32_t span = (!fat32 && dir_clus == 0) ? root_sz : csize;
++		for (uint32_t off = 0; off < span; off += 4096u) {
++			uint32_t ask = (span - off > 4096u) ? 4096u : (span - off);
++			if (ufs_sm8750_lun4_read_raw(mp->start_lba, part_bytes, base + off, sec, ask) != 0) {
++				return false;
++			}
++			for (uint32_t e = 0; e + 32u <= ask; e += 32u) {
++				if (sec[e] == 0x00u) return false;
++				if (sec[e] == 0xe5u) { lfn[0] = '\0'; continue; }
++				if (sec[e + 11] == 0x0fu) { ufs_fat_lfn_feed(sec + e, lfn); continue; }
++				bool is_dir = (sec[e + 11] & 0x10u) != 0;
++				if ((sec[e + 11] & 0x08u) == 0 && is_dir == want_dir &&
++				    ((has83 && memcmp(sec + e, target11, 11) == 0) ||
++				     (lfn[0] != '\0' && ufs_fat_ieq(lfn, name)))) {
++					uint16_t lo = (uint16_t)(sec[e + 26] | ((uint16_t)sec[e + 27] << 8));
++					uint16_t hi = fat32 ? (uint16_t)(sec[e + 20] | ((uint16_t)sec[e + 21] << 8)) : 0u;
++					*clus_out = ((uint32_t)hi << 16) | lo;
++					memcpy(size_out, sec + e + 28, 4);
++					return true;
++				}
++				lfn[0] = '\0';
++			}
++		}
++		if (!fat32 && dir_clus == 0) return false;
++		cur = ufs_fat_next_cluster(mp, part_bytes, fat32, fat_off, cur, sec);
++		if (cur < 2u || cur >= 0x0ffffff8u) return false;
++	}
++	return false;
++}
++
++bool
++hakios_ufs_modem_fw_stream(const char *name, uint64_t *size_out, uint64_t cap,
++    bool (*sink)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len), void *ctx)
++{
++	if (name == NULL || name[0] == '\0' || !ufs_sm8750_active) {
++		return false;
++	}
++	ufs_lun4_scan_modem_gpt();
++	if (ufs_modem_part_count == 0) {
++		return false;
++	}
++	uint8_t *buf = (uint8_t *)kalloc_data(16384, Z_WAITOK);
++	uint8_t *fat_sec = (uint8_t *)kalloc_data(4096, Z_WAITOK);
++	if (buf == NULL || fat_sec == NULL) {
++		if (buf != NULL) kfree_data(buf, 16384);
++		if (fat_sec != NULL) kfree_data(fat_sec, 4096);
++		return false;
++	}
++	bool ok = false;
++	for (unsigned p = 0; p < ufs_modem_part_count && !ok; p++) {
++		const struct ufs_modem_part *mp = &ufs_modem_parts[p];
++		uint64_t pbytes = mp->blocks * 4096ULL;
++		if (ufs_sm8750_lun4_read_raw(mp->start_lba, pbytes, 0ULL, fat_sec, 4096ULL) != 0) {
++			continue;
++		}
++		uint16_t bps = (uint16_t)(fat_sec[11] | ((uint16_t)fat_sec[12] << 8));
++		uint8_t spc = fat_sec[13];
++		uint16_t rsvd = (uint16_t)(fat_sec[14] | ((uint16_t)fat_sec[15] << 8));
++		uint8_t nfats = fat_sec[16];
++		uint16_t root_ents = (uint16_t)(fat_sec[17] | ((uint16_t)fat_sec[18] << 8));
++		uint16_t spf16 = (uint16_t)(fat_sec[22] | ((uint16_t)fat_sec[23] << 8));
++		uint32_t spf32 = 0, root_clus = 0;
++		memcpy(&spf32, fat_sec + 36, 4);
++		memcpy(&root_clus, fat_sec + 44, 4);
++		if (bps == 0 || (bps & (bps - 1u)) != 0 || spc == 0 || nfats == 0) {
++			continue;
++		}
++		bool fat32 = (spf16 == 0 && root_ents == 0);
++		uint32_t spf = fat32 ? spf32 : (uint32_t)spf16;
++		if (spf == 0) continue;
++		uint32_t csize = (uint32_t)bps * (uint32_t)spc;
++		uint64_t fat_off = (uint64_t)rsvd * (uint64_t)bps;
++		uint64_t root_off = fat_off + (uint64_t)nfats * (uint64_t)spf * (uint64_t)bps;
++		uint32_t root_sz = (uint32_t)root_ents * 32u;
++		uint64_t data_off = root_off + (fat32 ? 0ULL : (uint64_t)root_sz);
++
++		uint32_t dir_c = fat32 ? root_clus : 0u, dir_sz = 0;
++		if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
++		    fat_sec, dir_c, "image", true, &dir_c, &dir_sz)) {
++			hakios_say("ufs_sm8750: %s no /image dir (bps=%u spc=%u fat32=%u root=%u)\n",
++			    mp->name, bps, spc, fat32 ? 1u : 0u, root_ents);
++			continue;
++		}
++		uint32_t f_clus = 0, f_size = 0;
++		if (!ufs_fat_lookup(mp, pbytes, fat32, fat_off, root_off, root_sz, data_off, csize,
++		    fat_sec, dir_c, name, false, &f_clus, &f_size)) {
++			hakios_say("ufs_sm8750: %s /image/%s not found (dir_c=%u)\n", mp->name, name, dir_c);
++			continue;
++		}
++		if (size_out != NULL) *size_out = f_size;
++		if (sink == NULL) {
++			ok = true;
++			break;
++		}
++		if (f_size > cap) {
++			break;
++		}
++		uint32_t cur = f_clus;
++		uint64_t done = 0;
++		bool stream_ok = true;
++		while (done < f_size && cur >= 2u && cur < 0x0ffffff8u) {
++			uint64_t c_off = data_off + (uint64_t)(cur - 2u) * (uint64_t)csize;
++			uint32_t c_rem = (f_size - done > csize) ? csize : (uint32_t)(f_size - done);
++			uint32_t pos = 0;
++			while (pos < c_rem) {
++				uint32_t chunk = (c_rem - pos > 16384u) ? 16384u : (c_rem - pos);
++				if (ufs_sm8750_lun4_read_raw(mp->start_lba, pbytes, c_off + pos, buf, chunk) != 0 ||
++				    !sink(ctx, done, buf, chunk)) {
++					stream_ok = false;
++					break;
++				}
++				done += chunk;
++				pos += chunk;
++			}
++			if (!stream_ok) break;
++			if (done < f_size) {
++				cur = ufs_fat_next_cluster(mp, pbytes, fat32, fat_off, cur, fat_sec);
++			}
++		}
++		ok = stream_ok && (done == f_size);
++	}
++	kfree_data(fat_sec, 4096);
++	kfree_data(buf, 16384);
++	return ok;
++}
++
++struct ufs_buf_sink_ctx {
++	uint8_t *dst;
++	uint64_t cap;
++};
++
++static bool
++ufs_buf_sink(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len)
++{
++	struct ufs_buf_sink_ctx *c = (struct ufs_buf_sink_ctx *)ctx;
++	if (offset + len > c->cap) return false;
++	memcpy(c->dst + offset, data, len);
++	return true;
++}
++
++bool
++hakios_ufs_modem_fw_read(const char *name, uint64_t *size_out, void *dst, uint64_t cap)
++{
++	if (dst == NULL) {
++		return hakios_ufs_modem_fw_stream(name, size_out, 0, NULL, NULL);
++	}
++	struct ufs_buf_sink_ctx c = { (uint8_t *)dst, cap };
++	return hakios_ufs_modem_fw_stream(name, size_out, cap, ufs_buf_sink, &c);
++}
++
+ 
+ 
+ static uint32_t __attribute__((unused))
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index fea6aeb..fa97d79 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,65 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,67 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -104,6 +104,8 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/adreno_gen8.c	standard
+ +bsd/dev/board/dpu_sm8750.c	standard
+ +bsd/dev/board/cs35l43.c	standard
+++bsd/dev/board/adsp_sm8750.c	standard
+++bsd/dev/board/audio_sm8750.c	standard
+ +bsd/dev/board/cputop.c	standard
+ +bsd/dev/board/buttons.c	standard
+ +bsd/dev/board/rtc.c	standard
+@@ -148,7 +150,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +212,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -168,7 +170,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +450,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -176,7 +178,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +474,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard

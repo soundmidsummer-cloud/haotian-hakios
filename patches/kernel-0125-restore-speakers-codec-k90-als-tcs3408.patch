@@ -1,0 +1,197 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0125: align AudioHAL Speaker/Codec to K90 reference and fix rear TCS3408 ALS binding
+
+- components/audio/audio_plugin.c:
+  * Align OBJECT_SPEAKER & OBJECT_CODEC to verified K90 audio_plugin.c:
+    TIMESTAMP_PERIOD=16384, ClockDomain=0, Latency/SafetyOffset/StreamLatency=0,
+    Speaker input_channels=2 (drop experimental OBJECT_SPEAKER_TAP/12ch),
+    drop PreferredChannelLayout/cust/clk#/MG GOT hooks in audiomxd that muted
+    Speaker WriteMix and stalled VoiceMemos.
+  * Track speaker_peak in WriteMix and log it in stop_io().
+- drivers/board/ssc.c:
+  * Exclude "flight_mode" / "cct" / "_strm" when auto-binding aux ALS so
+    catalog[54] ambient_light_back ("tcs3408 back ambient") binds cleanly.
+
+---
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+index 6e808bf..ba19a78 100644
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -272,8 +272,7 @@ static CFDictionaryRef codec_mcc_dict = NULL;
+ 
+ static struct device devices[] = {
+ 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
+-	  .tap = OBJECT_SPEAKER_TAP, .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 12,
+-	  .tap_channels = HAKIOS_AUDIO_CHANNELS },
++	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
+ 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
+ 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 2 },
+ 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
+@@ -290,7 +289,7 @@ static struct device devices[] = {
+  */
+ #define MANUFACTURER            CFSTR("HakiOS")
+ /* how often a device says where its clock is, in frames (40 ms @ 48 kHz for VoiceMemos/VirtualAudio capture) */
+-#define TIMESTAMP_PERIOD        1920
++#define TIMESTAMP_PERIOD        16384
+ 
+ static AudioServerPlugInHostRef host;
+ /*
+@@ -307,6 +306,7 @@ static int sink = -1;                   /* /dev/hakios-audio */
+ static bool sink_failed_said;           /* its failing to open has been said (it is tried again when the speaker starts) */
+ static Float64 ticks_per_frame;
+ static UInt64 written, refused;         /* frames since the speaker's I/O started */
++static int speaker_peak;
+ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+ static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
+ 
+@@ -777,15 +777,13 @@ hakios_mg_image_added(const struct mach_header *h, intptr_t slide)
+ 	}
+ }
+ 
+-__attribute__((constructor)) static void
+-hakios_audio_mg_init(void)
++__attribute__((unused)) static void
++hakios_audio_mg_init_disabled(void)
+ {
+-	g_mg_orig_copy_err = (mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+-	if (g_mg_orig_copy_err != NULL) {
+-		bool b = hakios_mg_branch("MGGetBoolAnswer", (const void *)hakios_mg_bool_tramp);
+-		say("hakios: audio: mg exclaves hook active (bool=%d)\n", b ? 1 : 0);
+-	}
+-	_dyld_register_func_for_add_image(hakios_mg_image_added);
++	(void)hakios_mg_branch;
++	(void)hakios_mg_bool_tramp;
++	(void)hakios_mg_image_added;
++	(void)g_mg_orig_copy_err;
+ }
+ #endif
+ 
+@@ -993,17 +991,6 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 	struct value v;
+ 
+ 	memset(&v, 0, sizeof(v));
+-#ifdef HAKIOS_IOS27
+-	/* custom property list: empty on every object but the codec (volume/source controls included) */
+-	if (selector == 'cust' && object != OBJECT_CODEC && object >= OBJECT_PLUGIN && object <= OBJECT_LAST) {
+-		v.empty = true;
+-		return v;
+-	}
+-	if (selector == 'clk#' && object == OBJECT_PLUGIN) {
+-		v.empty = true;         /* kAudioPlugInPropertyClockDeviceList */
+-		return v;
+-	}
+-#endif
+ #define WORD(x)         (v.u.words[0] = (x), v.size = sizeof(UInt32))
+ #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
+ #define STRING(x)       (v.u.string = (x), v.string = true, v.size = sizeof(CFStringRef))
+@@ -1166,33 +1153,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			WORD(d->object);
+ 			break;
+ 		case kAudioDevicePropertyClockDomain:
+-			WORD(1);                /* one shared system clock domain (as the reference HAL) */
+-			break;
+-		case kAudioDevicePropertyIsHidden:
+-			WORD(0);
+-			break;
+ 		case kAudioDevicePropertyLatency:
+-			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
+-				WORD(LATENCY_SPK_DEV);
+-			} else if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
+-				WORD(LATENCY_MIC_DEV);
+-			} else {
+-				WORD(0);
+-			}
+-			break;
+ 		case kAudioDevicePropertySafetyOffset:
+-			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
+-				WORD(SAFETY_SPK);
+-			} else if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
+-				WORD(SAFETY_MIC);
+-			} else {
+-				WORD(0);
+-			}
+-			break;
+-		case kAudioDevicePropertyVoiceProcessingSupported:
+-			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
+-				WORD(1);
+-			}
++		case kAudioDevicePropertyIsHidden:
++			WORD(0);
+ 			break;
+ 		case kAudioDevicePropertyDeviceIsAlive:
+ 			WORD(1);
+@@ -1326,8 +1290,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			}
+ 			break;
+ 		case kAudioStreamPropertyLatency:
+-			WORD(object == OBJECT_SPEAKER_OUTPUT ? LATENCY_SPK_STR :
+-			    object == OBJECT_CODEC_INPUT ? LATENCY_MIC_STR : 0);
++			WORD(0);
+ 			break;
+ 		case kAudioStreamPropertyVirtualFormat:
+ 		case kAudioStreamPropertyPhysicalFormat:
+@@ -1406,7 +1369,7 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
+ 			UInt32 ch = address->mScope == kAudioObjectPropertyScopeInput ? d->input_channels :
+ 			    address->mScope == kAudioObjectPropertyScopeOutput ? d->output_channels :
+ 			    (d->output_channels ? d->output_channels : d->input_channels);
+-			if (ch != 0 && (d->object == OBJECT_CODEC || d->object == OBJECT_SPEAKER)) {
++			if (false && ch != 0 && (d->object == OBJECT_CODEC || d->object == OBJECT_SPEAKER)) {
+ 				return true;
+ 			}
+ 		}
+@@ -1778,6 +1741,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
+ 		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
+ 		if (d->object == OBJECT_SPEAKER) {
+ 			written = refused = 0;
++			speaker_peak = 0;
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&lock);
+@@ -1818,8 +1782,8 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
+ 		} else if (d->object == OBJECT_ACTUATOR) {
+ 			haptic_stopped();
+ 		} else if (d->output != 0) {
+-			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
+-			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused, HAKIOS_AUDIO_DEVICE);
++			say("hakios: audio: stopped after %llu.%02llu s (peak %d, %llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
++			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, speaker_peak, refused, HAKIOS_AUDIO_DEVICE);
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&io_lock);
+@@ -1985,6 +1949,13 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+ 		actuator_write(buffer, frames);
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
++		const int16_t *pcm = (const int16_t *)buffer;
++		int pk = speaker_peak;
++		for (UInt32 i = 0; i < frames * HAKIOS_AUDIO_CHANNELS; i++) {
++			int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
++			if (v > pk) pk = v;
++		}
++		speaker_peak = pk;
+ 		/* the kernel takes it all or leaves it: this thread must not wait */
+ 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
+ 			refused += frames;
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 7864c01..9b3dc88 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -1029,11 +1029,14 @@ report(const uint8_t *data, size_t length)
+ 							    strnstr(pname, "TCS3720", sizeof(pname)) == NULL &&
+ 							    strnstr(pname, "tcs3720", sizeof(pname)) == NULL &&
+ 							    strcmp(ptype, "flicker") != 0 &&
++							    strnstr(ptype, "flight", sizeof(ptype)) == NULL &&
++							    strnstr(ptype, "cct", sizeof(ptype)) == NULL &&
++							    strnstr(ptype, "_strm", sizeof(ptype)) == NULL &&
+ 							    strnstr(ptype, "prox", sizeof(ptype)) == NULL &&
+-							    (strnstr(ptype, "light", sizeof(ptype)) != NULL ||
+-							     strnstr(ptype, "als", sizeof(ptype)) != NULL ||
+-							     strnstr(pname, "tcs3408", sizeof(pname)) != NULL ||
+-							     strnstr(pname, "TCS3408", sizeof(pname)) != NULL) &&
++							    (strcmp(ptype, "ambient_light_back") == 0 ||
++							     strcmp(ptype, "ambient_light_rear") == 0 ||
++							     strnstr(ptype, "ambient_light", sizeof(ptype)) != NULL ||
++							     strnstr(ptype, "als", sizeof(ptype)) != NULL) &&
+ 							    (!ssc.sensor[HAKIOS_MOTION_LIGHT].found ||
+ 							     low != ssc.sensor[HAKIOS_MOTION_LIGHT].low ||
+ 							     high != ssc.sensor[HAKIOS_MOTION_LIGHT].high)) {

@@ -1,0 +1,3 @@
+List of devices attached
+UEFI000001             device product:UEFI model:UEFI device:UEFI transport_id:16
+

@@ -1,0 +1,742 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index a48d744..ec1cf7c 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -40,6 +40,9 @@
+ #include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
++#include <miscfs/devfs/devfs.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
+ #include <sys/board/input.h>
+ #include <sys/board/nas.h>
+ #include <sys/board/ipa.h>
+@@ -3944,6 +3947,525 @@ data_wanted(void)
+ 	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0;
+ }
+ 
++
++/* ---- text messages (QMI WMS, service 5): /dev/hakios-sms ---------------------------------------- */
++
++/*
++ * Texts go to and from the modem's WMS service (QMI 0x05), not through Apple's CommCenter:
++ *   - receive: new-message notices are asked for (Set Event Report 0x01, TLV 0x10 = 1), the stored
++ *     messages are listed (List Messages 0x31, storage 0 = SIM and 1 = modem) and read (Raw Read
++ *     0x22); each received TPDU (no SMSC address) is queued for /dev/hakios-sms. A message passed on
++ *     with "ack wanted" is acknowledged (Send Ack 0x37), or the network repeats it.
++ *   - send: /dev/hakios-sms write "S <TPDU hex>\n" (an SMS-SUBMIT without SMSC address) is Raw Send
++ *     (0x20); the answer is logged and a temporary refusal is retried once, as HyperOS's RIL does.
++ *   - /dev/hakios-sms (0666): read returns the received messages one line each,
++ *     "R <unix time> <TPDU in hex>\n" (GSM 03.40 SMS-DELIVER), and nothing when there is none.
++ * Boot-arg modem_sms_off=1 leaves WMS and /dev/hakios-sms off. No storage is written.
++ */
++#define QMI_WMS_SVC             0x05u
++#define WMS_SET_EVENT_REPORT    0x0001u
++#define WMS_RAW_SEND            0x0020u
++#define WMS_RAW_READ            0x0022u
++#define WMS_LIST_MESSAGES       0x0031u
++#define WMS_SET_ROUTES          0x0032u
++#define WMS_SEND_ACK            0x0037u
++#define WMS_INDICATION_REGISTER 0x0047u
++#define WMS_TRANSPORT_LAYER     0x0048u
++#define WMS_TRANSPORT_LAYER_IND 0x0049u
++#define WMS_TRANSPORT_NW        0x004au
++#define WMS_TRANSPORT_NW_IND    0x004bu
++#define WMS_BIND_SUBSCRIPTION   0x004cu
++#define WMS_SERVICE_READY       0x005cu
++#define WMS_SERVICE_READY_IND   0x005du
++#define WMS_ERROR_DELIVERY      56u
++
++#define SMS_QUEUE               32
++#define SMS_PDU_MAX             184
++#define SMS_PENDING             8
++
++static struct qrtr_local_port *wms_port;
++static uint32_t wms_node, wms_port_number;
++static uint16_t wms_transaction = 0x200;
++static bool sms_off;                            /* modem_sms_off=1 */
++static int sms_major = -1;
++static LCK_GRP_DECLARE(sms_lock_grp, "modem-sms");
++static LCK_MTX_DECLARE(sms_lock, &sms_lock_grp);
++
++static struct sms_entry {
++	uint32_t time;
++	uint16_t size;
++	uint8_t pdu[SMS_PDU_MAX];
++} sms_queue[SMS_QUEUE];
++static unsigned sms_head, sms_tail;             /* next to write / next to read; equal: empty */
++static uint32_t sms_received, sms_sent, sms_send_failed, sms_reference, sms_received_total;
++
++SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_received, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_received_total, 0,
++    "text messages received by the modem");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_sent, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_sent, 0,
++    "text messages the network took");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_reference, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_reference, 0,
++    "the reference (TP-MR) of the last text the network took");
++SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_send_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_send_failed, 0,
++    "text messages the modem or the network refused");
++
++static struct sms_out {
++	bool used, again;
++	uint16_t transaction;
++	uint8_t size;
++	uint64_t sent;
++	uint8_t tpdu[SMS_PDU_MAX];
++} sms_out[SMS_PENDING];
++static uint8_t wms_ims_layer = 0xff;            /* the modem's IMS transport for texts: 0 none, 1 there */
++static uint8_t wms_ims_state = 0xff;            /* its registration: 0 none, 1 starting, 2 failed, 3 limited, 4 full */
++
++static bool
++ims_option(void)
++{
++	return false;                          /* IMS is not brought up here; texts take LTE signalling */
++}
++
++static void
++wms_request(uint16_t message, const uint8_t *tlvs, size_t length)
++{
++	uint8_t q[7 + 64];
++
++	if (wms_port == NULL || wms_port_number == 0 || length > sizeof(q) - 7) {
++		return;
++	}
++	wms_transaction++;
++	q[0] = 0;
++	q[1] = (uint8_t)wms_transaction;
++	q[2] = (uint8_t)(wms_transaction >> 8);
++	q[3] = (uint8_t)(message & 0xffu);
++	q[4] = (uint8_t)(message >> 8);
++	q[5] = (uint8_t)length;
++	q[6] = (uint8_t)(length >> 8);
++	if (length != 0) {
++		memcpy(q + 7, tlvs, length);
++	}
++	if (port_send(wms_port, wms_node, wms_port_number, q, 7 + length) != 0) {
++		say("wms: request %#x NOT sent\n", message);
++	}
++}
++
++static void
++wms_read(uint8_t storage, uint32_t index)
++{
++	uint8_t t[3 + 5 + 3 + 1] = { 0x01, 5, 0, storage, (uint8_t)index, (uint8_t)(index >> 8), (uint8_t)(index >> 16),
++				     (uint8_t)(index >> 24), 0x10, 1, 0, 1 };
++	wms_request(WMS_RAW_READ, t, sizeof(t));
++}
++
++static void
++sms_keep(const uint8_t *tpdu, unsigned size)
++{
++	clock_sec_t secs;
++	clock_usec_t usecs;
++
++	if (size == 0 || size > SMS_PDU_MAX) {
++		return;
++	}
++	clock_get_calendar_microtime(&secs, &usecs);
++	lck_mtx_lock(&sms_lock);
++	sms_queue[sms_head].time = (uint32_t)secs;
++	sms_queue[sms_head].size = (uint16_t)size;
++	memcpy(sms_queue[sms_head].pdu, tpdu, size);
++	sms_head = (sms_head + 1) % SMS_QUEUE;
++	if (sms_head == sms_tail) {
++		sms_tail = (sms_tail + 1) % SMS_QUEUE;
++	}
++	sms_received++;
++	sms_received_total++;
++	lck_mtx_unlock(&sms_lock);
++}
++
++static void
++wms_ack(uint32_t transaction, bool on_ims)
++{
++	uint8_t t[3 + 6 + 4] = { 0x01, 6, 0, (uint8_t)transaction, (uint8_t)(transaction >> 8), (uint8_t)(transaction >> 16),
++				 (uint8_t)(transaction >> 24), 1, 1, 0x12, 1, 0, 1 };
++
++	wms_request(WMS_SEND_ACK, t, on_ims ? sizeof(t) : sizeof(t) - 4);
++}
++
++static int
++sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
++{
++	uint8_t q[7 + 3 + 3 + 1 + SMS_PDU_MAX + 4];
++	struct sms_out *o = NULL;
++	unsigned n = 7;
++	uint16_t transaction;
++
++	if (wms_port == NULL || wms_port_number == 0 || size == 0 || size > SMS_PDU_MAX) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sms_lock);
++	transaction = ++wms_transaction;
++	for (unsigned i = 0; i < SMS_PENDING; i++) {
++		if (!sms_out[i].used) {
++			o = &sms_out[i];
++			break;
++		}
++		if (o == NULL || sms_out[i].sent < o->sent) {
++			o = &sms_out[i];
++		}
++	}
++	bzero(o, sizeof(*o));
++	o->used = true;
++	o->again = again;
++	o->transaction = transaction;
++	o->size = (uint8_t)size;
++	o->sent = now_us();
++	memcpy(o->tpdu, tpdu, size);
++	lck_mtx_unlock(&sms_lock);
++
++	q[0] = 0;
++	q[1] = (uint8_t)transaction;
++	q[2] = (uint8_t)(transaction >> 8);
++	q[3] = (uint8_t)(WMS_RAW_SEND & 0xffu);
++	q[4] = (uint8_t)(WMS_RAW_SEND >> 8);
++	q[n++] = 0x01;
++	q[n++] = (uint8_t)(3 + 1 + size);
++	q[n++] = (uint8_t)((3 + 1 + size) >> 8);
++	q[n++] = 6;                             /* GSM/WCDMA point-to-point */
++	q[n++] = (uint8_t)(1 + size);
++	q[n++] = (uint8_t)((1 + size) >> 8);
++	q[n++] = 0;                             /* no SMSC address: the SIM's is used */
++	memcpy(q + n, tpdu, size);
++	n += size;
++	if (route >= 0) {
++		q[n++] = 0x13;
++		q[n++] = 1;
++		q[n++] = 0;
++		q[n++] = (uint8_t)route;
++	}
++	q[5] = (uint8_t)(n - 7);
++	q[6] = (uint8_t)((n - 7) >> 8);
++	say("wms: sending a text of %u bytes (TPDU %u)%s, transaction %u, %s; IMS %s, registration %d\n", size + 1, size,
++	    again ? " again" : "", transaction, route > 0 ? "over IMS" : route == 0 ? "not over IMS" : "the modem's way",
++	    ims_option() ? "on" : "off", wms_ims_state == 0xff ? -1 : (int)wms_ims_state);
++	if (port_send(wms_port, wms_node, wms_port_number, q, n) != 0) {
++		lck_mtx_lock(&sms_lock);
++		for (unsigned i = 0; i < SMS_PENDING; i++) {
++			if (sms_out[i].used && sms_out[i].transaction == transaction) {
++				sms_out[i].used = false;
++			}
++		}
++		lck_mtx_unlock(&sms_lock);
++		return EIO;
++	}
++	return 0;
++}
++
++static void
++sms_answer(const uint8_t *m, size_t length)
++{
++	uint16_t size = 0, transaction = (uint16_t)(m[1] | m[2] << 8);
++	uint32_t result = ~0u, error = ~0u, id = ~0u, rp = ~0u, tp = ~0u, type = ~0u, waited = 0;
++	const uint8_t *v;
++	struct sms_out o;
++
++	bzero(&o, sizeof(o));
++	if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
++		result = (uint32_t)(v[0] | v[1] << 8);
++		error = (uint32_t)(v[2] | v[3] << 8);
++	}
++	if ((v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 2) {
++		id = (uint32_t)(v[0] | v[1] << 8);
++	}
++	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 3) {
++		rp = (uint32_t)(v[0] | v[1] << 8);
++		tp = v[2];
++	}
++	if ((v = qmi_tlv(m, length, 0x13, &size)) != NULL && size >= 1) {
++		type = v[0];
++	}
++	lck_mtx_lock(&sms_lock);
++	for (unsigned i = 0; i < SMS_PENDING; i++) {
++		if (sms_out[i].used && sms_out[i].transaction == transaction) {
++			o = sms_out[i];
++			sms_out[i].used = false;
++			break;
++		}
++	}
++	lck_mtx_unlock(&sms_lock);
++	if (o.used) {
++		waited = (uint32_t)((now_us() - o.sent) / 1000);
++	}
++	if (result != 0 && o.again && tp == 0xc5) {
++		result = 0;                     /* the first try had arrived */
++	}
++	say("wms: sent: %s (result %u, error %u, RP cause %d, TP cause %d, failure type %d, message id %d, after %u ms%s)\n",
++	    result == 0 ? "took it" : rp != ~0u ? "REFUSED" : "NO WORD FROM THE NETWORK", result, error, (int)rp, (int)tp,
++	    (int)type, (int)id, waited, o.again ? ", the second try" : "");
++	if (result == 0) {
++		sms_reference = id & 0xff;
++		sms_sent++;
++		return;
++	}
++	if (o.used && !o.again && rp != ~0u && (o.tpdu[0] & 0x20) != 0) {
++		o.tpdu[0] &= (uint8_t)~0x20;
++		if (sms_transmit(o.tpdu, o.size, -1, true) == 0) {
++			return;
++		}
++	}
++	if (o.used && !o.again && error == WMS_ERROR_DELIVERY && rp == ~0u && type != 1 && o.size >= 2) {
++		static const uint8_t bind[] = { 0x01, 1, 0, 0 };
++
++		o.tpdu[0] |= 0x04;              /* TP-RD, and the same TP-MR, as HyperOS's RIL retries */
++		if (id != ~0u) {
++			o.tpdu[1] = (uint8_t)id;
++		}
++		wms_request(WMS_BIND_SUBSCRIPTION, bind, sizeof(bind));
++		if (sms_transmit(o.tpdu, o.size, 0, true) == 0) {
++			return;
++		}
++	}
++	sms_send_failed++;
++}
++
++static void
++wms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data;
++	uint16_t size = 0, message;
++	const uint8_t *v;
++
++	if (length < 7) {
++		return;
++	}
++	message = (uint16_t)(m[3] | m[4] << 8);
++	if (message == WMS_SET_EVENT_REPORT && m[0] == 1) {
++		say("wms: event report asked\n");
++	} else if (message == WMS_SET_EVENT_REPORT && m[0] == 4) {
++		/* a new message: where it is stored, or (route "transfer") the TPDU itself */
++		if ((v = qmi_tlv(m, length, 0x10, &size)) != NULL && size >= 5) {
++			uint32_t index = (uint32_t)(v[1] | v[2] << 8 | v[3] << 16 | v[4] << 24);
++
++			say("wms: a new text in %s at %u: read\n", v[0] == 0 ? "the SIM" : "the modem", index);
++			wms_read(v[0], index);
++		}
++		if ((v = qmi_tlv(m, length, 0x11, &size)) != NULL && size >= 8) {
++			unsigned n = (unsigned)(v[6] | v[7] << 8);
++			uint32_t transaction = (uint32_t)(v[1] | v[2] << 8 | v[3] << 16 | v[4] << 24);
++			uint16_t ims_size = 0;
++			const uint8_t *ims = qmi_tlv(m, length, 0x1a, &ims_size);
++
++			if (8 + n <= size) {
++				say("wms: a text passed on (%u bytes, format %u)\n", n, v[5]);
++				sms_keep(v + 8, n);
++			}
++			if (v[0] == 0) {
++				wms_ack(transaction, ims != NULL && ims_size >= 1 && ims[0] != 0);
++			}
++		}
++	} else if (message == WMS_SET_EVENT_REPORT) {
++		say("wms: the event report is set\n");
++	} else if (message == WMS_SET_ROUTES) {
++		say("wms: routes set\n");
++	} else if (message == WMS_LIST_MESSAGES && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
++		uint32_t count = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24);
++		uint8_t storage = (uint8_t)(((m[1] | m[2] << 8) & 0xff) == 0x11);
++
++		say("wms: %u stored text(s) in %s\n", count, storage == 0 ? "the SIM" : "the modem");
++		for (uint32_t i = 0; i < count && 4 + 5 * i + 5 <= size && i < 64; i++) {
++			const uint8_t *e = v + 4 + 5 * i;
++
++			wms_read(storage, (uint32_t)(e[0] | e[1] << 8 | e[2] << 16 | e[3] << 24));
++		}
++	} else if (message == WMS_RAW_READ && (v = qmi_tlv(m, length, 0x01, &size)) != NULL && size >= 4) {
++		unsigned n = (unsigned)(v[2] | v[3] << 8);
++
++		if (4 + n <= size) {
++			if (v[0] <= 1 && n > 0 && 1u + v[4] < n) {
++				/* drop the SMSC address: its length (v[4]) and bytes precede the TPDU */
++				sms_keep(v + 4 + 1 + v[4], n - 1 - v[4]);
++			}
++		}
++	} else if (message == WMS_RAW_SEND && m[0] == 2) {
++		sms_answer(m, length);
++	} else if (message == WMS_TRANSPORT_LAYER || message == WMS_TRANSPORT_LAYER_IND) {
++		if ((v = qmi_tlv(m, length, message == WMS_TRANSPORT_LAYER ? 0x10 : 0x01, &size)) != NULL && size >= 1) {
++			wms_ims_layer = v[0];
++			say("wms: the IMS way for texts is %s\n", v[0] ? "there" : "not there");
++		}
++	} else if (message == WMS_TRANSPORT_NW || message == WMS_TRANSPORT_NW_IND) {
++		if ((v = qmi_tlv(m, length, message == WMS_TRANSPORT_NW ? 0x10 : 0x01, &size)) != NULL && size >= 1) {
++			wms_ims_state = v[0];
++			say("wms: the IMS way's registration: %u\n", v[0]);
++		}
++	} else if (message == WMS_SERVICE_READY || message == WMS_SERVICE_READY_IND) {
++		if ((v = qmi_tlv(m, length, message == WMS_SERVICE_READY ? 0x11 : 0x01, &size)) != NULL && size >= 4) {
++			say("wms: text service ready: %u (0 none, 1 GSM/LTE)\n", v[0]);
++		}
++	} else if (message == WMS_SEND_ACK) {
++		say("wms: the modem answers the acknowledgement\n");
++	}
++}
++
++/* /dev/hakios-sms */
++static int
++sms_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	static const char digits[] = "0123456789abcdef";
++	char line[2 + 11 + 1 + 2 * SMS_PDU_MAX + 2];
++	int error = 0;
++
++	for (;;) {
++		unsigned n;
++
++		lck_mtx_lock(&sms_lock);
++		if (sms_tail == sms_head) {
++			lck_mtx_unlock(&sms_lock);
++			break;
++		}
++		n = (unsigned)snprintf(line, sizeof(line), "R %u ", sms_queue[sms_tail].time);
++		for (unsigned i = 0; i < sms_queue[sms_tail].size; i++) {
++			line[n++] = digits[sms_queue[sms_tail].pdu[i] >> 4];
++			line[n++] = digits[sms_queue[sms_tail].pdu[i] & 15];
++		}
++		line[n++] = '\n';
++		if (uio_resid(uio) < (user_ssize_t)n) {
++			lck_mtx_unlock(&sms_lock);
++			break;
++		}
++		sms_tail = (sms_tail + 1) % SMS_QUEUE;
++		lck_mtx_unlock(&sms_lock);
++		if ((error = uiomove(line, (int)n, uio)) != 0) {
++			break;
++		}
++	}
++	return error;
++}
++
++static int
++sms_hex(char c)
++{
++	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++}
++
++static int
++sms_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char text[4 + 2 * SMS_PDU_MAX + 4];
++	uint8_t tpdu[SMS_PDU_MAX];
++	user_ssize_t want = uio_resid(uio);
++	unsigned size = 0;
++	int error;
++
++	if (want <= 0 || want >= (user_ssize_t)sizeof(text)) {
++		return EINVAL;
++	}
++	if ((error = uiomove(text, (int)want, uio)) != 0) {
++		return error;
++	}
++	text[want] = 0;
++	if (text[0] != 'S' || text[1] != ' ') {
++		return EINVAL;
++	}
++	for (const char *c = text + 2; sms_hex(c[0]) >= 0 && sms_hex(c[1]) >= 0 && size < SMS_PDU_MAX - 1; c += 2) {
++		tpdu[size++] = (uint8_t)(sms_hex(c[0]) << 4 | sms_hex(c[1]));
++	}
++	if (size < 7) {
++		return EINVAL;
++	}
++	return sms_transmit(tpdu, size, -1, false);
++}
++
++static int
++sms_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static const struct cdevsw sms_cdevsw = {
++	.d_open = sms_open, .d_close = sms_open, .d_read = sms_read, .d_write = sms_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++sms_device(void)
++{
++	if (sms_off || sms_major >= 0) {
++		return;
++	}
++	sms_major = cdevsw_add(-1, &sms_cdevsw);
++	if (sms_major < 0 || devfs_make_node(makedev((uint32_t)sms_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
++	    "hakios-sms") == NULL) {
++		say("wms: /dev/hakios-sms cannot be made\n");
++		sms_major = -1;
++		return;
++	}
++	say("wms: /dev/hakios-sms ready\n");
++}
++
++static void
++wms_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	static const uint8_t report[] = { 0x10, 1, 0, 1 };
++
++	if (service != QMI_WMS_SVC) {
++		return;
++	}
++	if (!arrived) {
++		if (node == wms_node && port == wms_port_number) {
++			wms_node = wms_port_number = 0;
++		}
++		return;
++	}
++	wms_node = node;
++	wms_port_number = port;
++	say("wms: the text message service is at node %u port %u\n", node, port);
++	wms_request(WMS_SET_EVENT_REPORT, report, sizeof(report));
++	/* routes: received texts kept in the SIM and announced, and delivery reports passed on */
++	static const uint8_t routes[] = { 0x01, 26, 0, 6, 0, 0, 0, 0xff, 2, 0, 1, 0xff, 2, 0, 2, 0, 1, 0, 3, 0xff, 2, 0, 4, 0xff,
++		2, 0, 5, 0xff, 2, 0x10, 1, 0, 1 };
++	wms_request(WMS_SET_ROUTES, routes, sizeof(routes));
++	for (uint8_t storage = 0; storage < 2; storage++) {
++		uint8_t list[] = { 0x01, 1, 0, storage, 0x12, 1, 0, 1 };
++
++		wms_transaction = (uint16_t)((wms_transaction & 0xff00) + 0x100 + 0x0f + storage);
++		wms_request(WMS_LIST_MESSAGES, list, sizeof(list));
++	}
++	static const uint8_t changes[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1, 0x13, 1, 0, 1, 0x15, 1, 0, 1 };
++	static const uint8_t none[1] = { 0 };
++
++	wms_ims_layer = wms_ims_state = 0xff;
++	wms_request(WMS_INDICATION_REGISTER, changes, sizeof(changes));
++	wms_request(0x0040, none, 0);
++	wms_request(WMS_TRANSPORT_LAYER, none, 0);
++	wms_request(WMS_TRANSPORT_NW, none, 0);
++	wms_request(WMS_SERVICE_READY, none, 0);
++}
++
++static void
++wms_open(void)
++{
++	if (wms_port != NULL || sms_off) {
++		return;
++	}
++	wms_port = port_open(wms_receive, wms_server, NULL);
++	if (wms_port != NULL) {
++		(void)port_lookup(wms_port, QMI_WMS_SVC, 0, 0);
++	}
++	sms_device();
++}
++
++static void
++wms_close(void)
++{
++	if (wms_port != NULL) {
++		port_close(wms_port);
++		wms_port = NULL;
++	}
++	wms_node = wms_port_number = 0;
++	lck_mtx_lock(&sms_lock);
++	sms_head = sms_tail = 0;
++	lck_mtx_unlock(&sms_lock);
++}
++
+ #define QMI_WDS_SVC                     0x01u
+ #define QMI_WDA_SVC                     0x1au
+ #define QMI_DPM_SVC                     0x2fu
+@@ -5008,6 +5530,7 @@ qmi_prepare(void)
+ 			(void)port_lookup(dpm_port, QMI_DPM_SVC, 0, 0);
+ 		}
+ 	}
++	wms_open();
+ 	if (ipa_host_port == NULL) {
+ 		ipa_host_port = port_open(ipa_host_receive, NULL, NULL);
+ 		if (ipa_host_port != NULL) {
+@@ -5025,10 +5548,11 @@ qmi_prepare(void)
+ 			(void)port_lookup(ipa_client_port, QMI_IPA_SVC, IPA_QMI_MODEM_VERSION, IPA_QMI_MODEM_INSTANCE);
+ 		}
+ 	}
+-	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s, IPA host %s, IPA client %s\n",
++	say("QMI clients opened: DMS %s, UIM %s, NAS control %s, NAS report %s, WDS %s, WDA %s, DPM %s, WMS %s, IPA host %s, IPA client %s\n",
+ 	    dms_port != NULL ? "yes" : "no", uim_port != NULL ? "yes" : "no", nas_ctl_port != NULL ? "yes" : "no",
+ 	    nas_opened ? "yes" : "no", wds_port != NULL ? "yes" : "no", wda_port != NULL ? "yes" : "no",
+-	    dpm_port != NULL ? "yes" : "no", ipa_host_port != NULL ? "yes" : "no", ipa_client_port != NULL ? "yes" : "no");
++	    dpm_port != NULL ? "yes" : "no", sms_off ? "off" : wms_port != NULL ? "yes" : "no",
++	    ipa_host_port != NULL ? "yes" : "no", ipa_client_port != NULL ? "yes" : "no");
+ 	return dms_port != NULL && uim_port != NULL && nas_ctl_port != NULL && nas_opened && wds_port != NULL &&
+ 	    wda_port != NULL && dpm_port != NULL && ipa_host_port != NULL && ipa_client_port != NULL;
+ }
+@@ -5131,6 +5655,7 @@ qmi_stop(void)
+ 		port_close(dpm_port);
+ 		dpm_port = NULL;
+ 	}
++	wms_close();
+ 	if (ipa_host_port != NULL) {
+ 		port_close(ipa_host_port);
+ 		ipa_host_port = NULL;
+@@ -5439,6 +5964,9 @@ summary:
+ 		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
+ 		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
+ 		    tftp_requests, tftp_reads, tftp_writes, tftp_bytes_out, tftp_bytes_in, nas_polls, nas_changes);
++		say("modem8750: wms: port=%d queued=%u received=%u sent=%u failed=%u reference=%u; /dev/hakios-sms %s\n",
++		    wms_port_number != 0 ? 1 : 0, sms_received, sms_received_total, sms_sent, sms_send_failed, sms_reference,
++		    sms_major >= 0 ? "ready" : sms_off ? "off (modem_sms_off=1)" : "missing");
+ 		if (services != 0) {
+ 			say("modem8750: services seen:");
+ 			for (unsigned i = 0; i < QRTR_MAX_SERVICES; i++) {
+@@ -5484,6 +6012,14 @@ hakios_modem_sm8750_init(void)
+ 		say("modem_sm8750=%u is for the haotian board only\n", on);
+ 		return;
+ 	}
++	{
++		uint32_t off = 0;
++
++		if (PE_parse_boot_argn("modem_sms_off", &off, sizeof(off)) && off != 0) {
++			sms_off = true;
++		}
++		sms_device();
++	}
+ 	if (kernel_thread_start(modem_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_set_thread_name(th, "modem-sm8750");
+ 		thread_deallocate(th);
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+index 93c4d00..700b12c 100644
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -1591,6 +1591,134 @@ ipa_qmi_scenario(void)
+ 	}
+ }
+ 
++/* ---- phase 3b: text messages (WMS, /dev/hakios-sms) ----------------------------------------------- */
++
++static uint32_t
++qmi_indication_begin(uint8_t *m, uint16_t txn, uint16_t msg)
++{
++	memset(m, 0, 14);
++	m[0] = 4;
++	m[1] = (uint8_t)txn;
++	m[2] = (uint8_t)(txn >> 8);
++	m[3] = (uint8_t)msg;
++	m[4] = (uint8_t)(msg >> 8);
++	return 7;
++}
++
++static void
++wms_scenario(void)
++{
++	uint8_t packet[1024], m[256], data[128];
++	char line[600];
++	uint32_t at, n;
++	int got, saw_report = 0, saw_routes = 0, saw_list = 0, saw_ind = 0, saw_read = 0, saw_send = 0;
++	uint16_t txn = 0;
++	static const uint8_t tpdu[7] = { 0x00, 0x04, 0x0b, 0x91, 0x21, 0x43, 0x00 };
++	char hex[64], cmd[128];
++
++	(void)n;
++	shared_memory();
++	gl.openings = 1;
++	tx_clear();
++	CHECK(qmi_prepare(), "qmi_prepare opens the clients incl. WMS");
++	CHECK(wms_port != NULL && sms_major >= 0, "WMS port and /dev/hakios-sms made");
++	CHECK(fake_dev_write("hakios-sms", "x", 1) != 0, "a bad /dev/hakios-sms write is refused");
++
++	new_server_to(packet, QMI_WMS_SVC, 1, 0, 0x70);
++	CHECK(wms_port_number == 0x70, "WMS server recorded at port 0x70");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		uint16_t msg;
++
++		if (h->type != QRTR_DATA || h->to_port != 0x70) {
++			continue;
++		}
++		msg = (uint16_t)(pl[3] | pl[4] << 8);
++		if (msg == WMS_SET_EVENT_REPORT) saw_report++;
++		if (msg == WMS_SET_ROUTES) saw_routes++;
++		if (msg == WMS_LIST_MESSAGES) saw_list++;
++		if (msg == WMS_INDICATION_REGISTER) saw_ind++;
++	}
++	CHECK(saw_report >= 1 && saw_routes == 1 && saw_list == 2 && saw_ind == 1,
++	    "WMS init: report %d routes %d list %d indications %d", saw_report, saw_routes, saw_list, saw_ind);
++	tx_clear();
++
++	/* a new message stored in the SIM at index 1: the driver asks Raw Read */
++	at = qmi_indication_begin(m, 0x301, WMS_SET_EVENT_REPORT);
++	{
++		uint8_t newmsg[5] = { 0 /* SIM */, 1, 0, 0, 0 };
++
++		at = qmi_append(m, at, 0x10, newmsg, sizeof(newmsg));
++	}
++	to_our_port(packet, 0x70, wms_port->number, m, at);
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++
++		if (h->type == QRTR_DATA && h->to_port == 0x70 && (uint16_t)(pl[3] | pl[4] << 8) == WMS_RAW_READ) {
++			saw_read++;
++			txn = (uint16_t)(pl[1] | pl[2] << 8);
++		}
++	}
++	CHECK(saw_read == 1 && txn != 0, "Raw Read asked for the stored text (txn %#x)", txn);
++	tx_clear();
++
++	/* the Raw Read answer: tag 0, format 6, length, SMSC length 0, the TPDU */
++	at = qmi_result_begin(m, 2, txn, WMS_RAW_READ, 0, 0);
++	memset(data, 0, sizeof(data));
++	data[0] = 0;
++	data[1] = 6;
++	data[2] = (uint8_t)(1 + sizeof(tpdu));
++	data[3] = 0;
++	data[4] = 0;                    /* SMSC address length */
++	memcpy(data + 5, tpdu, sizeof(tpdu));
++	at = qmi_append(m, at, 0x01, data, 5 + sizeof(tpdu));
++	to_our_port(packet, 0x70, wms_port->number, m, at);
++	CHECK(sms_received == 1 && sms_received_total == 1, "the received text queued (%u/%u)", sms_received, sms_received_total);
++	{
++		size_t done = 0;
++
++		got = fake_dev_pread("hakios-sms", line, sizeof(line) - 1, 0, &done);
++		line[done] = 0;
++		for (unsigned i = 0; i < sizeof(tpdu); i++) {
++			snprintf(hex + 2 * i, 3, "%02x", tpdu[i]);
++		}
++		CHECK(got == 0 && done > 0 && strstr(line, " ") != NULL && strstr(line, hex) != NULL,
++		    "read: R <time> <TPDU> (%s)", done > 0 ? line : "(nothing)");
++		got = fake_dev_pread("hakios-sms", line, sizeof(line), 0, &done);
++		CHECK(got == 0 && done == 0, "read drains the queue");
++	}
++
++	/* send: S <TPDU hex> -> Raw Send; a successful answer counts one sent */
++	snprintf(cmd, sizeof(cmd), "S %02x%02x%02x%02x%02x%02x%02x", tpdu[0], tpdu[1], tpdu[2], tpdu[3], tpdu[4], tpdu[5], tpdu[6]);
++	CHECK(fake_dev_write("hakios-sms", cmd, strlen(cmd)) == 0, "S write accepted");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++
++		if (h->type == QRTR_DATA && h->to_port == 0x70 && (uint16_t)(pl[3] | pl[4] << 8) == WMS_RAW_SEND) {
++			saw_send++;
++			txn = (uint16_t)(pl[1] | pl[2] << 8);
++			CHECK(pl[5] >= 8 && memcmp(pl + 14, tpdu, sizeof(tpdu)) == 0, "Raw Send carries the TPDU");
++		}
++	}
++	CHECK(saw_send == 1, "Raw Send sent (%d)", saw_send);
++	tx_clear();
++	at = qmi_result_begin(m, 2, txn, WMS_RAW_SEND, 0, 0);
++	{
++		uint8_t mid[2] = { 7, 0 };
++
++		at = qmi_append(m, at, 0x01, mid, sizeof(mid));
++	}
++	to_our_port(packet, 0x70, wms_port->number, m, at);
++	CHECK(sms_sent == 1 && sms_reference == 7, "answer counted: sent %u reference %u", sms_sent, sms_reference);
++	tx_clear();
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
+ static const struct {
+ 	const char *name;
+ 	void (*run)(void);
+@@ -1602,6 +1730,7 @@ static const struct {
+ 	{ "tftp", tftp_scenario },
+ 	{ "wds", wds_scenario },
+ 	{ "ipa_qmi", ipa_qmi_scenario },
++	{ "wms", wms_scenario },
+ };
+ 
+ int
