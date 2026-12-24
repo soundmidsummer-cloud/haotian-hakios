@@ -2284,21 +2284,6 @@ calls_mg_patch_cf(CFStringRef key, CFTypeRef res, int *err)
 	return res;
 }
 
-static CFTypeRef
-calls_mg_copy_tramp(CFStringRef key)
-{
-	unsigned bit = 0;
-
-	if (calls_mg_is_false_key(key, &bit)) {
-		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
-		    bit == 2u ? "ExclaveCapability -> NO" :
-		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
-		return kCFBooleanFalse;
-	}
-	CFTypeRef res = calls_mg_orig_copy_err ? calls_mg_orig_copy_err(key, NULL, NULL) : NULL;
-	return calls_mg_patch_cf(key, res, NULL);
-}
-
 static Boolean
 calls_mg_bool_tramp(CFStringRef key)
 {
@@ -2386,6 +2371,15 @@ calls_mg_branch(const char *name, const void *to)
 	if (((const volatile uint32_t *)(uintptr_t)where)[0] == 0x58000050u &&
 	    ((const volatile uint32_t *)(uintptr_t)where)[1] == 0xd61f0200u) {
 		return true;
+	}
+	{
+		Dl_info i0, i1;
+		if (dladdr((void *)(uintptr_t)where, &i0) && dladdr((void *)(uintptr_t)(where + 12u), &i1) &&
+		    i0.dli_saddr != i1.dli_saddr) {
+			say("%s: MG skip %s (<16 bytes, overlaps %s)", calls_mg_tag, name,
+			    i1.dli_sname ? i1.dli_sname : "?");
+			return false;
+		}
 	}
 	words[0] = 0x58000050u;
 	words[1] = 0xd61f0200u;
@@ -2515,8 +2509,7 @@ install_exclaves_mg_hooks(const char *tag)
 	calls_mg_orig_copy_err = (calls_mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
 	if (calls_mg_orig_copy_err != NULL) {
 		bool b = calls_mg_branch("MGGetBoolAnswer", (const void *)calls_mg_bool_tramp);
-		bool c = calls_mg_branch("MGCopyAnswer", (const void *)calls_mg_copy_tramp);
-		say("%s: MG Exclaves mic disable active (bool=%d copy=%d)", tag, b ? 1 : 0, c ? 1 : 0);
+		say("%s: MG Exclaves mic disable active (bool=%d)", tag, b ? 1 : 0);
 	}
 	_dyld_register_func_for_add_image(calls_mg_image_added);
 }

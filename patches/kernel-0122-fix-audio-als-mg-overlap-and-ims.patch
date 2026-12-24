@@ -1,0 +1,84 @@
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -559,21 +559,6 @@
+ 	return res;
+ }
+ 
+-static CFTypeRef
+-hakios_mg_copy_tramp(CFStringRef key)
+-{
+-	unsigned bit = 0;
+-
+-	if (mg_is_false_key(key, &bit)) {
+-		mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability=NO" :
+-		    bit == 2u ? "ExclaveCapability=NO" :
+-		    bit == 4u ? "DeviceSupportsAOP=NO" : "IsVirtualDevice=NO");
+-		return kCFBooleanFalse;
+-	}
+-	CFTypeRef res = g_mg_orig_copy_err ? g_mg_orig_copy_err(key, NULL, NULL) : NULL;
+-	return mg_patch_cf(key, res, NULL);
+-}
+-
+ static Boolean
+ hakios_mg_bool_tramp(CFStringRef key)
+ {
+@@ -660,7 +645,17 @@
+ #endif
+ 	if (((const volatile uint32_t *)(uintptr_t)where)[0] == 0x58000050u &&
+ 	    ((const volatile uint32_t *)(uintptr_t)where)[1] == 0xd61f0200u) {
+-		return true; /* already patched by libhakios-calls.dylib */
++		return true; /* already patched */
++	}
++	/* Verify >= 16 bytes belong to this symbol (on iOS 26.6.2 MGCopyAnswer is only 8 bytes before MGGetBoolAnswer). */
++	{
++		Dl_info i0, i1;
++		if (dladdr((void *)(uintptr_t)where, &i0) && dladdr((void *)(uintptr_t)(where + 12u), &i1) &&
++		    i0.dli_saddr != i1.dli_saddr) {
++			say("hakios: audio: mg skip %s (<16 bytes, overlaps %s)\n", name,
++			    i1.dli_sname ? i1.dli_sname : "?");
++			return false;
++		}
+ 	}
+ 	words[0] = 0x58000050u; /* ldr x16, #8 */
+ 	words[1] = 0xd61f0200u; /* br x16 */
+@@ -788,8 +783,7 @@
+ 	g_mg_orig_copy_err = (mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+ 	if (g_mg_orig_copy_err != NULL) {
+ 		bool b = hakios_mg_branch("MGGetBoolAnswer", (const void *)hakios_mg_bool_tramp);
+-		bool c = hakios_mg_branch("MGCopyAnswer", (const void *)hakios_mg_copy_tramp);
+-		say("hakios: audio: mg exclaves hook active (bool=%d copy=%d)\n", b ? 1 : 0, c ? 1 : 0);
++		say("hakios: audio: mg exclaves hook active (bool=%d)\n", b ? 1 : 0);
+ 	}
+ 	_dyld_register_func_for_add_image(hakios_mg_image_added);
+ }
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -1247,9 +1247,6 @@
+ 			if (!ssc.aux_light.found) {
+ 				ask_lookup("ambient_light_back", true);
+ 			}
+-			if (!ssc.front_raw.found) {
+-				ask_lookup("ambient_light_raw", true);
+-			}
+ 		}
+ 		{
+ 			static bool aux_probed;
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -7029,9 +7029,13 @@
+ 		}
+ 	}
+ 	if (ims_wds_port == NULL) {
+-		ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
+-		if (ims_wds_port != NULL) {
+-			(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++		uint32_t ims_pdn = 0;
++		(void)PE_parse_boot_argn("ims_pdn", &ims_pdn, sizeof(ims_pdn));
++		if (ims_pdn != 0) {
++			ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
++			if (ims_wds_port != NULL) {
++				(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++			}
+ 		}
+ 	}
+ 	if (wda_port == NULL) {
