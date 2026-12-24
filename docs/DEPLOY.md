@@ -75,7 +75,7 @@ gh run download "$mrun" -n "haotian-annibale-metal-arm64e-$rev" -D "$stage/metal
 | 手机 `/dev/ufs_darwin2` | 已部署且匹配的 Darwin 系统卷。CI 的 `root.img` 用于 OpenLaunchd 测试，不能替代此卷 |
 | `upstream/bootloader/out/haotian/EFI/` | 如使用已有的本机 EFI 采集，核对配置和 DTB。缺少时脚本会提示使用默认 GOP 参数，无法据此确认该机固件兼容 |
 
-没有准备系统卷的用户请勿创建、格式化或覆盖任何分区。本指南不涉及分区部署。若缺少固件或身份文件，请停在电脑校验阶段。
+首次部署先按[手机端分区准备](PARTITIONS.md)检查实际布局。已有可用的 `darwin2` 卷可直接复用。缺少系统卷时请先完成容量检查、备份及部署验证。打包命令不会创建分区或安装系统卷。缺少固件或身份文件时请停在电脑校验阶段。
 
 先打包关闭 Wi-Fi 和蜂窝的桌面基线，保持温控开启。这个例子生成包含载荷的单一 boot 镜像。
 
@@ -91,6 +91,7 @@ python3 scripts/pack_record.py verify --img "$img"
 
 保留镜像、同目录的 `.sha256` 和 `.build.json`。检查 `manifest_head`、启动参数和载荷大小。XNUP 上限为 `0x03fff000` 字节，超过时先移除可选缓存，保持 UFS DMA 预留区不变。切换模式时给 `img` 换一个文件名再打包，脚本会清理同名旧输出。
 
+<a id="boot"></a>
 ## 4. 临时启动单镜像
 
 先备份用户数据，确认已解锁、本机恢复路径可用、系统卷匹配。安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。在 Android 已授权调试时运行 `adb shell getprop ro.product.device`，应得到 `haotian`。手动进入 bootloader 后，确认只有一台目标设备，且当前终端可见 USB。WSL 无法识别设备时不要继续发送命令。
@@ -111,7 +112,7 @@ bash scripts/boot-now.sh --in-fastboot --img "$img"
 <a id="windows"></a>
 ## 5. 已有 Windows P8 测试包时
 
-**先看目录内容。** 完整包需要配套的 `boot-p8-adb.img`、五份 `.xnup`、校验文件、`READY`、`revision.txt` 和启动脚本。将官方 `platform-tools` 放在包内，安装 USB 驱动，解压到新的可写目录。现成包直接运行 `8-Verify.cmd`，无需 gh 或 WSL。
+先按[手机端只读检查](PARTITIONS.md)确认目标系统卷。**再看目录内容。** 完整包需要配套的 `boot-p8-adb.img`、五份 `.xnup`、校验文件、`READY`、`revision.txt` 和启动脚本。将官方 `platform-tools` 放在包内，安装 USB 驱动，解压到新的可写目录。现成包直接运行 `8-Verify.cmd`，无需 gh 或 WSL。
 
 单独下载 [scripts/device-test](../scripts/device-test/) 得到的是脚本源码。其 `0-Prepare.cmd` 依赖已有私有 build 目录、gh.exe 和 WSL，且 [Prepare.ps1](../scripts/device-test/Prepare.ps1) 只接受网络分支的同次构建。不要用它下载 main 产物，也不要把第 3 步的镜像改名充当 P8 驻留引导。
 

@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [English](../README_EN.md)
 
-新部署按[部署指南](DEPLOY.md)执行。遇到异常先看[故障排查](TROUBLESHOOTING.md)。更换硬件或修改驱动前，先看[移植手册](PORTING.md)。
+先看[手机端分区准备](PARTITIONS.md)，确认能否复用现有系统卷。新部署按[部署指南](DEPLOY.md)执行。遇到异常先看[故障排查](TROUBLESHOOTING.md)。更换硬件或修改驱动前，先看[移植手册](PORTING.md)。
 
 ## 按问题查找
 

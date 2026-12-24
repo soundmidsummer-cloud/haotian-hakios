@@ -10,6 +10,7 @@
 |---|---|---|
 | fastboot 返回 OKAY | 镜像已发送，启动请求已接受 | 核对镜像类型。使用 P8 驻留包时等待 UEFI ADB 并发送 XNUP |
 | `jumping to` | loader 准备交接 | 找内核心跳、CPU 初始化或 panic。检查日志传输是否中断 |
+| `mount /dev/ufs_darwin2: No such file or directory` | 启动环境未找到目标节点 | 对照[分区指南](PARTITIONS.md)检查 PARTNAME、LUN 0 枚举和实际启动参数。先排除 UFS 初始化失败，避免重复建分区 |
 | `mount the Darwin volume read only` 前的成功标记 | 目标卷已挂载 | 查看 init 自检、dyld、mkxpc 和 launchd，核对系统 build |
 | `Early boot complete` | launchd 早期阶段结束 | 查 SpringBoard、backboardd 是否退出或重复启动 |
 | `created surface` | 已分配图形缓冲区 | 检查首帧呈现、背光及 `fb_console_keep`。该参数为 1 时会保留控制台 |
