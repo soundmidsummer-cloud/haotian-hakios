@@ -1,0 +1,568 @@
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -61,9 +61,22 @@
+ #include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <stdarg.h>
++#include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
++#if defined(__APPLE__) && defined(HAKIOS_IOS27)
++#include <dlfcn.h>
++#include <libkern/OSCacheControl.h>
++#include <mach/mach.h>
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
++#include <mach-o/nlist.h>
++#include <sys/mman.h>
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
++#endif
+ 
+ #include "../../userland/userland/src/board/audio.h"
+ 
+@@ -163,8 +176,11 @@
+ 	kAudioDevicePropertySafetyOffset = 'saft', kAudioDevicePropertyNominalSampleRate = 'nsrt',
+ 	kAudioDevicePropertyAvailableNominalSampleRates = 'nsr#', kAudioDevicePropertyIsHidden = 'hidn',
+ 	kAudioDevicePropertyPreferredChannelsForStereo = 'dch2', kAudioDevicePropertyZeroTimeStampPeriod = 'ring',
++	kAudioDevicePropertyPreferredChannelLayout = 'srnd',
+ 	kAudioDevicePropertyVoiceProcessingSupported = 'pvpr',
+ 	kAudioDevicePropertyDataSource = 'ssrc', kAudioDevicePropertyDataSources = 'ssc#',
++	kVirtualAudioDevicePropertyDataSources = 'ssa#',
++	kAppleEmbeddedAudioDevicePropertyInputEnableDevice = 'iend',
+ 	kAudioDevicePropertyMute = 'mute', kAudioDevicePropertyVolumeDecibels = 'vold',
+ 	kAudioDevicePropertyClockAlgorithm = 'clok', kAudioDevicePropertyClockIsStable = 'cstb',
+ 	kAudioDeviceClockAlgorithmRaw = 'raww', PORT_TYPE_ACTUATOR = 'pact',
+@@ -243,6 +259,7 @@
+ #define MIC_SOURCES             (sizeof(mic_sources) / sizeof(mic_sources[0]))
+ static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
+ static UInt32 mic_selected_count = 1;
++static UInt32 codec_input_enable = 0;
+ static CFDictionaryRef codec_mcc_dict = NULL;
+ #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
+ #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
+@@ -466,6 +483,318 @@
+ 	return 0;
+ }
+ 
++#if defined(__APPLE__) && defined(HAKIOS_IOS27)
++/*
++ * iOS 26/27 Exclaves mic disable inside audiomxd/mediaserverd:
++ * VirtualAudio.plugin and MediaExperience.framework query MobileGestalt for
++ * AudioExclaveMicInputCapability / ExclaveCapability / DeviceSupportsAOP.
++ * If true, iOS routes built-in mic capture through Apple Exclaves (absent on
++ * SM8750), so Codec never receives StartIO and VoiceMemos stops immediately.
++ * Dynamically hook MGGetBoolAnswer/MGCopyAnswer (entry trampoline, skipping if
++ * already installed by libhakios-calls.dylib) and GOT-rebind VirtualAudio &
++ * MediaExperience with zero hardcoded OS offsets.
++ */
++typedef CFTypeRef (*mg_copy_fn)(CFStringRef, void *);
++typedef CFTypeRef (*mg_copy_err_fn)(CFStringRef, void *, int *);
++typedef Boolean (*mg_bool_fn)(CFStringRef);
++typedef int32_t (*mg_s32_fn)(CFStringRef, int32_t);
++typedef Boolean (*mg_valid_fn)(CFStringRef);
++
++static mg_copy_err_fn g_mg_orig_copy_err;
++static mg_copy_fn g_mg_got_copy;
++static mg_copy_err_fn g_mg_got_copy_err;
++static mg_bool_fn g_mg_got_bool;
++static mg_s32_fn g_mg_got_s32;
++static mg_valid_fn g_mg_got_valid;
++static unsigned g_mg_logged_mask;
++
++static bool
++mg_is_key(CFStringRef key, CFStringRef want)
++{
++	return key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && CFEqual(key, want);
++}
++
++static bool
++mg_is_false_key(CFStringRef key, unsigned *bit_out)
++{
++	if (mg_is_key(key, CFSTR("AudioExclaveMicInputCapability"))) { *bit_out = 1u << 0; return true; }
++	if (mg_is_key(key, CFSTR("ExclaveCapability"))) { *bit_out = 1u << 1; return true; }
++	if (mg_is_key(key, CFSTR("DeviceSupportsAOP"))) { *bit_out = 1u << 2; return true; }
++	if (mg_is_key(key, CFSTR("IsVirtualDevice"))) { *bit_out = 1u << 3; return true; }
++	return false;
++}
++
++static void
++mg_log_once(unsigned bit, const char *what)
++{
++	if ((__atomic_fetch_or(&g_mg_logged_mask, bit, __ATOMIC_RELAXED) & bit) == 0) {
++		say("hakios: audio: mg hook %s\n", what);
++	}
++}
++
++static CFTypeRef
++mg_patch_cf(CFStringRef key, CFTypeRef res, int *err)
++{
++	unsigned bit = 0;
++
++	if (mg_is_false_key(key, &bit)) {
++		mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability=NO" :
++		    bit == 2u ? "ExclaveCapability=NO" :
++		    bit == 4u ? "DeviceSupportsAOP=NO" : "IsVirtualDevice=NO");
++		if (res != NULL) CFRelease(res);
++		if (err != NULL) *err = 0;
++		return CFRetain(kCFBooleanFalse);
++	}
++	if (mg_is_key(key, CFSTR("MicrophoneCount"))) {
++		int32_t cur = 0;
++		if (res == NULL || CFGetTypeID(res) != CFNumberGetTypeID() ||
++		    !CFNumberGetValue((CFNumberRef)res, kCFNumberSInt32Type, &cur) || cur <= 0) {
++			const int32_t v = CODEC_CHANNELS;
++			mg_log_once(1u << 4, "MicrophoneCount=4");
++			if (res != NULL) CFRelease(res);
++			if (err != NULL) *err = 0;
++			return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
++		}
++	}
++	return res;
++}
++
++static CFTypeRef
++hakios_mg_copy_tramp(CFStringRef key)
++{
++	unsigned bit = 0;
++
++	if (mg_is_false_key(key, &bit)) {
++		mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability=NO" :
++		    bit == 2u ? "ExclaveCapability=NO" :
++		    bit == 4u ? "DeviceSupportsAOP=NO" : "IsVirtualDevice=NO");
++		return kCFBooleanFalse;
++	}
++	CFTypeRef res = g_mg_orig_copy_err ? g_mg_orig_copy_err(key, NULL, NULL) : NULL;
++	return mg_patch_cf(key, res, NULL);
++}
++
++static Boolean
++hakios_mg_bool_tramp(CFStringRef key)
++{
++	unsigned bit = 0;
++
++	if (mg_is_false_key(key, &bit)) {
++		mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability=NO" :
++		    bit == 2u ? "ExclaveCapability=NO" :
++		    bit == 4u ? "DeviceSupportsAOP=NO" : "IsVirtualDevice=NO");
++		return 0;
++	}
++	CFTypeRef res = g_mg_orig_copy_err ? g_mg_orig_copy_err(key, NULL, NULL) : NULL;
++	Boolean yes = (res != NULL && res == kCFBooleanTrue);
++	if (res != NULL) CFRelease(res);
++	return yes;
++}
++
++static CFTypeRef
++hakios_mg_got_copy(CFStringRef key, void *arg1)
++{
++	CFTypeRef res = g_mg_got_copy ? g_mg_got_copy(key, arg1) : NULL;
++	return mg_patch_cf(key, res, NULL);
++}
++
++static CFTypeRef
++hakios_mg_got_copy_err(CFStringRef key, void *arg1, int *err)
++{
++	CFTypeRef res = g_mg_got_copy_err ? g_mg_got_copy_err(key, arg1, err) : NULL;
++	return mg_patch_cf(key, res, err);
++}
++
++static Boolean
++hakios_mg_got_bool(CFStringRef key)
++{
++	unsigned bit = 0;
++
++	if (mg_is_false_key(key, &bit)) {
++		mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability=NO" :
++		    bit == 2u ? "ExclaveCapability=NO" :
++		    bit == 4u ? "DeviceSupportsAOP=NO" : "IsVirtualDevice=NO");
++		return 0;
++	}
++	return g_mg_got_bool ? g_mg_got_bool(key) : 0;
++}
++
++static int32_t
++hakios_mg_got_s32(CFStringRef key, int32_t def)
++{
++	int32_t res = g_mg_got_s32 ? g_mg_got_s32(key, def) : def;
++	if (mg_is_key(key, CFSTR("MicrophoneCount")) && res <= 0) {
++		mg_log_once(1u << 4, "MicrophoneCount=4");
++		return CODEC_CHANNELS;
++	}
++	return res;
++}
++
++static Boolean
++hakios_mg_got_valid(CFStringRef key)
++{
++	unsigned bit = 0;
++
++	if (mg_is_false_key(key, &bit) || mg_is_key(key, CFSTR("MicrophoneCount"))) {
++		return 1;
++	}
++	return g_mg_got_valid ? g_mg_got_valid(key) : 0;
++}
++
++static bool
++hakios_mg_branch(const char *name, const void *to)
++{
++	void *at = dlsym(RTLD_DEFAULT, name);
++	uint64_t where, target;
++	uint32_t words[4];
++	vm_address_t page;
++	vm_size_t len;
++
++	if (at == NULL) return false;
++#if __has_feature(ptrauth_calls)
++	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
++	target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
++#else
++	where = (uint64_t)(uintptr_t)at;
++	target = (uint64_t)(uintptr_t)to;
++#endif
++	if (((const volatile uint32_t *)(uintptr_t)where)[0] == 0x58000050u &&
++	    ((const volatile uint32_t *)(uintptr_t)where)[1] == 0xd61f0200u) {
++		return true; /* already patched by libhakios-calls.dylib */
++	}
++	words[0] = 0x58000050u; /* ldr x16, #8 */
++	words[1] = 0xd61f0200u; /* br x16 */
++	words[2] = (uint32_t)target;
++	words[3] = (uint32_t)(target >> 32);
++	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
++	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
++	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
++		return false;
++	}
++	memcpy((void *)(uintptr_t)where, words, sizeof(words));
++	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
++	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
++	return true;
++}
++
++static unsigned
++hakios_mg_rebind_image(const struct mach_header_64 *h, intptr_t slide)
++{
++	const struct load_command *lc = (const void *)(h + 1);
++	const struct segment_command_64 *linkedit = NULL;
++	const struct symtab_command *symtab = NULL;
++	const struct dysymtab_command *dysymtab = NULL;
++	unsigned rebound = 0;
++
++	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
++		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
++			linkedit = (const void *)lc;
++		} else if (lc->cmd == LC_SYMTAB) {
++			symtab = (const void *)lc;
++		} else if (lc->cmd == LC_DYSYMTAB) {
++			dysymtab = (const void *)lc;
++		}
++	}
++	if (!linkedit || !symtab || !dysymtab) return 0;
++
++	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
++	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
++	const char *strs = (const char *)(base + symtab->stroff);
++	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
++	static const char *const names[5] = {
++		"_MGCopyAnswer", "_MGCopyAnswerWithError", "_MGGetBoolAnswer",
++		"_MGGetSInt32Answer", "_MGIsQuestionValid",
++	};
++	void *const hooks[5] = {
++		(void *)hakios_mg_got_copy, (void *)hakios_mg_got_copy_err, (void *)hakios_mg_got_bool,
++		(void *)hakios_mg_got_s32, (void *)hakios_mg_got_valid,
++	};
++	void **const reals[5] = {
++		(void **)&g_mg_got_copy, (void **)&g_mg_got_copy_err, (void **)&g_mg_got_bool,
++		(void **)&g_mg_got_s32, (void **)&g_mg_got_valid,
++	};
++	const size_t ps = (size_t)getpagesize();
++
++	lc = (const void *)(h + 1);
++	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
++		if (lc->cmd != LC_SEGMENT_64) continue;
++		const struct segment_command_64 *seg = (const void *)lc;
++		const struct section_64 *sect = (const void *)(seg + 1);
++		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
++			const uint32_t type = sect->flags & SECTION_TYPE;
++			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
++			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
++			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
++			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
++				const uint32_t idx = indirect[sect->reserved1 + k];
++				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
++				const char *sym = strs + syms[idx].n_un.n_strx;
++				for (unsigned n = 0; n < 5; ++n) {
++					if (strcmp(sym, names[n]) != 0) continue;
++#if __has_feature(ptrauth_calls)
++					void *signed_hook = is_auth_got
++					    ? ptrauth_auth_and_resign(hooks[n], ptrauth_key_function_pointer, 0,
++					        ptrauth_key_asia, &slots[k])
++					    : hooks[n];
++#else
++					void *signed_hook = hooks[n];
++#endif
++					if (slots[k] == signed_hook) continue;
++					const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
++					if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
++					    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
++					        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
++						continue;
++					}
++					if (*reals[n] == NULL) {
++#if __has_feature(ptrauth_calls)
++						*reals[n] = is_auth_got
++						    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
++						        ptrauth_key_function_pointer, 0)
++						    : slots[k];
++#else
++						*reals[n] = slots[k];
++#endif
++					}
++					slots[k] = signed_hook;
++					rebound++;
++				}
++			}
++		}
++	}
++	return rebound;
++}
++
++static void
++hakios_mg_image_added(const struct mach_header *h, intptr_t slide)
++{
++	Dl_info info;
++
++	if (h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
++		return;
++	}
++	if (strstr(info.dli_fname, "VirtualAudio.plugin/") != NULL ||
++	    strstr(info.dli_fname, "MediaExperience.framework/") != NULL) {
++		unsigned n = hakios_mg_rebind_image((const struct mach_header_64 *)h, slide);
++		if (n > 0) {
++			say("hakios: audio: mg GOT rebound %u slot(s) in %s\n", n, info.dli_fname);
++		}
++	}
++}
++
++__attribute__((constructor)) static void
++hakios_audio_mg_init(void)
++{
++	g_mg_orig_copy_err = (mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
++	if (g_mg_orig_copy_err != NULL) {
++		bool b = hakios_mg_branch("MGGetBoolAnswer", (const void *)hakios_mg_bool_tramp);
++		bool c = hakios_mg_branch("MGCopyAnswer", (const void *)hakios_mg_copy_tramp);
++		say("hakios: audio: mg exclaves hook active (bool=%d copy=%d)\n", b ? 1 : 0, c ? 1 : 0);
++	}
++	_dyld_register_func_for_add_image(hakios_mg_image_added);
++}
++#endif
++
+ static OSStatus
+ create_device(__unused AudioServerPlugInDriverRef driver, __unused CFDictionaryRef description,
+     __unused const AudioServerPlugInClientInfo *client, __unused AudioObjectID *object)
+@@ -860,12 +1189,19 @@
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyDataSources:
++		case kVirtualAudioDevicePropertyDataSources:
+ 			if (d->object == OBJECT_CODEC) {
+ 				for (UInt32 i = 0; i < MIC_SOURCES; i++) {
+ 					LIST(mic_sources[i]);
+ 				}
+ 			}
+ 			break;
++		case kAppleEmbeddedAudioDevicePropertyInputEnableDevice:
++			if (d->object == OBJECT_CODEC &&
++			    (scope == kAudioObjectPropertyScopeInput || scope == kAudioObjectPropertyScopeGlobal)) {
++				WORD(codec_input_enable);
++			}
++			break;
+ 		case kAudioDevicePropertyDeviceIsRunning:
+ 			WORD(d->running != 0);
+ 			break;
+@@ -1053,6 +1389,19 @@
+ 	if (address == NULL) {
+ 		return false;
+ 	}
++#ifdef HAKIOS_IOS27
++	if (address->mSelector == kAudioDevicePropertyPreferredChannelLayout) {
++		const struct device *d = device_of(object);
++		if (d != NULL && object == d->object) {
++			UInt32 ch = address->mScope == kAudioObjectPropertyScopeInput ? d->input_channels :
++			    address->mScope == kAudioObjectPropertyScopeOutput ? d->output_channels :
++			    (d->output_channels ? d->output_channels : d->input_channels);
++			if (ch != 0 && (d->object == OBJECT_CODEC || d->object == OBJECT_SPEAKER)) {
++				return true;
++			}
++		}
++	}
++#endif
+ 	v = property(object, address, 0, NULL);
+ 	if (v.size == 0 && !v.empty) {
+ 		unknown(object, address);
+@@ -1080,7 +1429,9 @@
+ 	} else if (object == d->object) {
+ 		if (!actuator_is_property_settable(object, address, settable)) {
+ 			*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate ||
+-			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
++			    (d->object == OBJECT_CODEC &&
++			    (address->mSelector == kAudioDevicePropertyDataSource ||
++			    address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice));
+ 		}
+ 	} else {
+ 		*settable = address->mSelector == kAudioStreamPropertyIsActive ||
+@@ -1096,6 +1447,16 @@
+ 	if (address == NULL || size == NULL || !has_property(driver, object, client, address)) {
+ 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
+ 	}
++#ifdef HAKIOS_IOS27
++	if (address->mSelector == kAudioDevicePropertyPreferredChannelLayout) {
++		const struct device *d = device_of(object);
++		UInt32 ch = address->mScope == kAudioObjectPropertyScopeInput ? d->input_channels :
++		    address->mScope == kAudioObjectPropertyScopeOutput ? d->output_channels :
++		    (d->output_channels ? d->output_channels : d->input_channels);
++		*size = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + ch * sizeof(AudioChannelDescription));
++		return 0;
++	}
++#endif
+ 	*size = property(object, address, qualifier_size, qualifier).size;
+ 	return 0;
+ }
+@@ -1110,6 +1471,37 @@
+ 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
+ 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
+ 	}
++#ifdef HAKIOS_IOS27
++	if (address->mSelector == kAudioDevicePropertyPreferredChannelLayout) {
++		const struct device *d = device_of(object);
++		UInt32 ch = address->mScope == kAudioObjectPropertyScopeInput ? d->input_channels :
++		    address->mScope == kAudioObjectPropertyScopeOutput ? d->output_channels :
++		    (d->output_channels ? d->output_channels : d->input_channels);
++		UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + ch * sizeof(AudioChannelDescription));
++		AudioChannelLayout *layout = (AudioChannelLayout *)data;
++		if (room < bytes) {
++			return kAudioHardwareBadPropertySizeError;
++		}
++		memset(layout, 0, bytes);
++		layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
++		layout->mNumberChannelDescriptions = ch;
++		if (d->object == OBJECT_CODEC) {
++			for (UInt32 i = 0; i < ch; i++) {
++				layout->mChannelDescriptions[i].mChannelLabel = kAudioChannelLabel_Discrete_0 + i;
++			}
++		} else {
++			layout->mChannelDescriptions[0].mChannelLabel = ch == 1 ? kAudioChannelLabel_Mono : kAudioChannelLabel_Left;
++			if (ch >= 2) {
++				layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
++			}
++			for (UInt32 i = 2; i < ch; i++) {
++				layout->mChannelDescriptions[i].mChannelLabel = kAudioChannelLabel_Discrete_0 + i;
++			}
++		}
++		*size = bytes;
++		return 0;
++	}
++#endif
+ 	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+ 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
+ 		/* what is in the buffer, converted where it is */
+@@ -1191,13 +1583,33 @@
+ 		    (unsigned)object, (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff),
+ 		    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)size);
+ 	}
++	if (object == OBJECT_CODEC && address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice) {
++		AudioObjectPropertyAddress changed[2] = {
++			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeInput, 0 },
++			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeGlobal, 0 },
++		};
++		if (size != sizeof(UInt32)) {
++			return kAudioHardwareBadPropertySizeError;
++		}
++		UInt32 en = *(const UInt32 *)data != 0 ? 1u : 0u;
++		pthread_mutex_lock(&lock);
++		codec_input_enable = en;
++		pthread_mutex_unlock(&lock);
++		say("hakios: audio: Codec InputEnableDevice ('iend') -> %u\n", (unsigned)en);
++		/* HALPropertySynchronizer waits for PropertiesChanged even when value stays unchanged. */
++		if (host != NULL) {
++			host->PropertiesChanged(host, OBJECT_CODEC, 2, changed);
++		}
++		return 0;
++	}
+ 	if (object == OBJECT_CODEC_SOURCE ||
+ 	    (object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource)) {
+ 		/* one or more of the microphones listed (VirtualAudio sets all of a port's at once); all of them are the one there is */
+ 		const UInt32 *items = data, count = size / sizeof(UInt32);
+-		AudioObjectPropertyAddress changed[2] = {
++		AudioObjectPropertyAddress changed[3] = {
+ 			{ kAudioSelectorControlPropertyCurrentItem, kAudioObjectPropertyScopeGlobal, 0 },
+ 			{ kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 },
++			{ kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeGlobal, 0 },
+ 		};
+ 
+ 		if (size == 0 || size % sizeof(UInt32) != 0 || count > MIC_SOURCES) {
+@@ -1222,17 +1634,23 @@
+ 		pthread_mutex_unlock(&lock);
+ 		if (host != NULL) {
+ 			host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &changed[0]);
+-			host->PropertiesChanged(host, OBJECT_CODEC, 1, &changed[1]);
++			host->PropertiesChanged(host, OBJECT_CODEC, 2, &changed[1]);
+ 		}
+ 		return 0;
+ 	}
+ 	if (address->mSelector == kAudioStreamPropertyIsActive) {
++		Boolean was, now;
+ 		if (size != sizeof(UInt32)) {
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
++		now = *(const UInt32 *)data == 0;
+ 		pthread_mutex_lock(&lock);
+-		inactive[object] = *(const UInt32 *)data == 0;
++		was = inactive[object];
++		inactive[object] = now;
+ 		pthread_mutex_unlock(&lock);
++		if (was != now && host != NULL) {
++			host->PropertiesChanged(host, object, 1, address);
++		}
+ 		return 0;
+ 	}
+ 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -264,7 +264,7 @@
+ 	if (nw_wifi_scan == NULL) return ENXIO;
+ 	if (nw_wifi_scan((what != NULL && what->ssid_length) ? what->ssid : NULL,
+ 	    what != NULL ? what->ssid_length : 0) != 0) return EIO;
+-	if (!wait_flag(&g_ev_scan, 15000u)) {
++	if (!wait_flag(&g_ev_scan, 25000u)) {
+ 		say("scan timeout\n");
+ 		return ETIMEDOUT;
+ 	}
+@@ -278,7 +278,11 @@
+ sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
+ {
+ 	static struct nw_bss_info b;
++	static unsigned g_heard_logs;
+ 	int n = (nw_wifi_bss_count != NULL) ? nw_wifi_bss_count() : 0;
++	unsigned logged_5g = 0;
++	bool do_log = (g_heard_logs < 3u);
++	if (do_log && n > 0) g_heard_logs++;
+ 	for (int i = 0; i < n; i++) {
+ 		if (nw_wifi_bss_get == NULL || nw_wifi_bss_get(i, &b) != 0) continue;
+ 		bzero(&g_heard_one, sizeof(g_heard_one));
+@@ -293,6 +297,13 @@
+ 		size_t max_ie = sizeof(b.ie) < sizeof(g_heard_one.elements) ? sizeof(b.ie) : sizeof(g_heard_one.elements);
+ 		g_heard_one.elements_length = b.ie_len > max_ie ? (uint16_t)max_ie : b.ie_len;
+ 		memcpy(g_heard_one.elements, b.ie, g_heard_one.elements_length);
++		if (do_log && g_heard_one.frequency >= 4900u && logged_5g < 12u) {
++			logged_5g++;
++			say("5G bss[%d]: %u MHz %d dBm caps=0x%x ie=%u ssid='%.*s'\n",
++			    i, (unsigned)g_heard_one.frequency, (int)g_heard_one.rssi,
++			    (unsigned)g_heard_one.capability, (unsigned)g_heard_one.elements_length,
++			    (int)g_heard_one.ssid_length, (const char *)g_heard_one.ssid);
++		}
+ 		each(&g_heard_one, context);
+ 	}
+ }

@@ -133,7 +133,15 @@ sub('\t\tif (!ab->hw_params->supports_shadow_regs) {\n\t\t\tsrng->u.dst_ring.tp_
     '\t\tif (!ab->hw_params->supports_shadow_regs || !({ extern int haotian_wifi_shadow(void); haotian_wifi_shadow(); })) {\n\t\t\tsrng->u.dst_ring.tp_addr =')$PY_TAIL"
 edit ath12k-src/wifi7/dp_tx.c "$PY_HEAD
 sub('\tu32 iova_mask = dp->hw_params->iova_mask;\n',
-    '\tu32 iova_mask = ({ extern int haotian_wifi_iova(void); haotian_wifi_iova() ? (ATH12K_PCIE_MAX_PAYLOAD_SIZE - 1) : dp->hw_params->iova_mask; });\n')$PY_TAIL"
+    '\tu32 iova_mask = ({ extern int haotian_wifi_iova(void); haotian_wifi_iova() ? (ATH12K_PCIE_MAX_PAYLOAD_SIZE - 1) : dp->hw_params->iova_mask; });\n')
+sub('\tbank_config |= u32_encode_bits(0, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);\n\n\treturn bank_config;\n',
+    '\tbank_config |= u32_encode_bits(0, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);\n\n'
+    '\tif (ab->hw_rev == ATH12K_HW_QCC2072_HW10 && ahvif->vdev_type == WMI_VDEV_TYPE_STA) {\n'
+    '\t\tbank_config &= ~(HAL_TX_BANK_CONFIG_ADDRX_EN |\n'
+    '\t\t\t\t HAL_TX_BANK_CONFIG_ADDRY_EN |\n'
+    '\t\t\t\t HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN);\n'
+    '\t}\n\n'
+    '\treturn bank_config;\n')$PY_TAIL"
 
 # 3c. dp_peer.c & dp.c: peer_id==0 lookup fix and bank_profiles NULL guards on firmware restart
 edit ath12k-src/dp_peer.c "$PY_HEAD
@@ -215,6 +223,12 @@ sub('\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[a
     '\t}\n')
 sub('\tif (req->n_ssids) {\n\t\targ->num_ssids = req->n_ssids;\n',
     '\tif (req->n_ssids && !({ extern int haotian_wifi_passive(void); haotian_wifi_passive(); })) {\n\t\targ->num_ssids = req->n_ssids;\n')
+sub('\t} else {\n\t\targ->scan_f_passive = 1;\n\t}\n\n\tif (n_channels) {\n',
+    '\t} else {\n'
+    '\t\targ->scan_f_passive = 1;\n'
+    '\t\targ->scan_f_promisc_mode = 1;\n'
+    '\t\targ->dwell_time_passive = 220;\n'
+    '\t}\n\n\tif (n_channels) {\n')
 sub('\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(u32, ar->min_tx_power, txpower),\n\t\t\tar->max_tx_power) * 2;\n',
     '\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(u32, ar->min_tx_power, txpower),\n\t\t\tar->max_tx_power) * 2;\n'
     '\t{ extern int haotian_wifi_sar(void); int sar = haotian_wifi_sar();\n'

@@ -21,13 +21,20 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <notify.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 
 /* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
 @interface NSObject (HKCallKit)
@@ -2209,10 +2216,320 @@ voicememos_install_hooks(void)
 	say("VoiceMemos audio/permission hooks installed (%u)", hooked);
 }
 
+/* ---- audiomxd / VoiceMemos MobileGestalt Exclaves mic disable (no hardcoded OS offsets) ---- */
+
+typedef CFTypeRef (*calls_mg_copy_fn)(CFStringRef, void *);
+typedef CFTypeRef (*calls_mg_copy_err_fn)(CFStringRef, void *, int *);
+typedef Boolean (*calls_mg_bool_fn)(CFStringRef);
+typedef int32_t (*calls_mg_s32_fn)(CFStringRef, int32_t);
+typedef Boolean (*calls_mg_valid_fn)(CFStringRef);
+
+static calls_mg_copy_err_fn calls_mg_orig_copy_err;
+static calls_mg_copy_fn calls_mg_got_copy;
+static calls_mg_copy_err_fn calls_mg_got_copy_err;
+static calls_mg_bool_fn calls_mg_got_bool;
+static calls_mg_s32_fn calls_mg_got_s32;
+static calls_mg_valid_fn calls_mg_got_valid;
+static unsigned calls_mg_logged;
+static const char *calls_mg_tag = "audiomxd";
+
+static bool
+calls_mg_key_eq(CFStringRef key, CFStringRef want)
+{
+	return key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && CFEqual(key, want);
+}
+
+static bool
+calls_mg_is_false_key(CFStringRef key, unsigned *bit_out)
+{
+	if (calls_mg_key_eq(key, CFSTR("AudioExclaveMicInputCapability"))) { *bit_out = 1u << 0; return true; }
+	if (calls_mg_key_eq(key, CFSTR("ExclaveCapability"))) { *bit_out = 1u << 1; return true; }
+	if (calls_mg_key_eq(key, CFSTR("DeviceSupportsAOP"))) { *bit_out = 1u << 2; return true; }
+	if (calls_mg_key_eq(key, CFSTR("IsVirtualDevice"))) { *bit_out = 1u << 3; return true; }
+	return false;
+}
+
+static void
+calls_mg_log_once(unsigned bit, const char *what)
+{
+	if ((__atomic_fetch_or(&calls_mg_logged, bit, __ATOMIC_RELAXED) & bit) == 0) {
+		say("%s: MG %s", calls_mg_tag, what);
+	}
+}
+
+static CFTypeRef
+calls_mg_patch_cf(CFStringRef key, CFTypeRef res, int *err)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		if (res != NULL) CFRelease(res);
+		if (err != NULL) *err = 0;
+		return CFRetain(kCFBooleanFalse);
+	}
+	if (calls_mg_key_eq(key, CFSTR("MicrophoneCount"))) {
+		int32_t cur = 0;
+		if (res == NULL || CFGetTypeID(res) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue((CFNumberRef)res, kCFNumberSInt32Type, &cur) || cur <= 0) {
+			const int32_t v = 4;
+			calls_mg_log_once(1u << 4, "MicrophoneCount -> 4");
+			if (res != NULL) CFRelease(res);
+			if (err != NULL) *err = 0;
+			return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+		}
+	}
+	return res;
+}
+
+static CFTypeRef
+calls_mg_copy_tramp(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		return kCFBooleanFalse;
+	}
+	CFTypeRef res = calls_mg_orig_copy_err ? calls_mg_orig_copy_err(key, NULL, NULL) : NULL;
+	return calls_mg_patch_cf(key, res, NULL);
+}
+
+static Boolean
+calls_mg_bool_tramp(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		return 0;
+	}
+	CFTypeRef res = calls_mg_orig_copy_err ? calls_mg_orig_copy_err(key, NULL, NULL) : NULL;
+	Boolean yes = (res != NULL && res == kCFBooleanTrue);
+	if (res != NULL) CFRelease(res);
+	return yes;
+}
+
+static CFTypeRef
+calls_mg_got_copy_fn(CFStringRef key, void *arg1)
+{
+	CFTypeRef res = calls_mg_got_copy ? calls_mg_got_copy(key, arg1) : NULL;
+	return calls_mg_patch_cf(key, res, NULL);
+}
+
+static CFTypeRef
+calls_mg_got_copy_err_fn(CFStringRef key, void *arg1, int *err)
+{
+	CFTypeRef res = calls_mg_got_copy_err ? calls_mg_got_copy_err(key, arg1, err) : NULL;
+	return calls_mg_patch_cf(key, res, err);
+}
+
+static Boolean
+calls_mg_got_bool_fn(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit)) {
+		calls_mg_log_once(bit, bit == 1u ? "AudioExclaveMicInputCapability -> NO" :
+		    bit == 2u ? "ExclaveCapability -> NO" :
+		    bit == 4u ? "DeviceSupportsAOP -> NO" : "IsVirtualDevice -> NO");
+		return 0;
+	}
+	return calls_mg_got_bool ? calls_mg_got_bool(key) : 0;
+}
+
+static int32_t
+calls_mg_got_s32_fn(CFStringRef key, int32_t def)
+{
+	int32_t res = calls_mg_got_s32 ? calls_mg_got_s32(key, def) : def;
+	if (calls_mg_key_eq(key, CFSTR("MicrophoneCount")) && res <= 0) {
+		calls_mg_log_once(1u << 4, "MicrophoneCount -> 4");
+		return 4;
+	}
+	return res;
+}
+
+static Boolean
+calls_mg_got_valid_fn(CFStringRef key)
+{
+	unsigned bit = 0;
+
+	if (calls_mg_is_false_key(key, &bit) || calls_mg_key_eq(key, CFSTR("MicrophoneCount"))) {
+		return 1;
+	}
+	return calls_mg_got_valid ? calls_mg_got_valid(key) : 0;
+}
+
+static bool
+calls_mg_branch(const char *name, const void *to)
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	uint64_t where, target;
+	uint32_t words[4];
+	vm_address_t page;
+	vm_size_t len;
+
+	if (at == NULL) return false;
+#if __has_feature(ptrauth_calls)
+	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+#else
+	where = (uint64_t)(uintptr_t)at;
+	target = (uint64_t)(uintptr_t)to;
+#endif
+	if (((const volatile uint32_t *)(uintptr_t)where)[0] == 0x58000050u &&
+	    ((const volatile uint32_t *)(uintptr_t)where)[1] == 0xd61f0200u) {
+		return true;
+	}
+	words[0] = 0x58000050u;
+	words[1] = 0xd61f0200u;
+	words[2] = (uint32_t)target;
+	words[3] = (uint32_t)(target >> 32);
+	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return true;
+}
+
+static unsigned
+calls_mg_rebind_image(const struct mach_header_64 *h, intptr_t slide)
+{
+	const struct load_command *lc = (const void *)(h + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	unsigned rebound = 0;
+
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
+			linkedit = (const void *)lc;
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const void *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)lc;
+		}
+	}
+	if (!linkedit || !symtab || !dysymtab) return 0;
+
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
+	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+	static const char *const names[5] = {
+		"_MGCopyAnswer", "_MGCopyAnswerWithError", "_MGGetBoolAnswer",
+		"_MGGetSInt32Answer", "_MGIsQuestionValid",
+	};
+	void *const hooks[5] = {
+		(void *)calls_mg_got_copy_fn, (void *)calls_mg_got_copy_err_fn, (void *)calls_mg_got_bool_fn,
+		(void *)calls_mg_got_s32_fn, (void *)calls_mg_got_valid_fn,
+	};
+	void **const reals[5] = {
+		(void **)&calls_mg_got_copy, (void **)&calls_mg_got_copy_err, (void **)&calls_mg_got_bool,
+		(void **)&calls_mg_got_s32, (void **)&calls_mg_got_valid,
+	};
+	const size_t ps = (size_t)getpagesize();
+
+	lc = (const void *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const void *)lc;
+		const struct section_64 *sect = (const void *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t type = sect->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+				const char *sym = strs + syms[idx].n_un.n_strx;
+				for (unsigned n = 0; n < 5; ++n) {
+					if (strcmp(sym, names[n]) != 0) continue;
+#if __has_feature(ptrauth_calls)
+					void *signed_hook = is_auth_got
+					    ? ptrauth_auth_and_resign(hooks[n], ptrauth_key_function_pointer, 0,
+					        ptrauth_key_asia, &slots[k])
+					    : hooks[n];
+#else
+					void *signed_hook = hooks[n];
+#endif
+					if (slots[k] == signed_hook) continue;
+					const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
+					if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
+					    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
+					        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+						continue;
+					}
+					if (*reals[n] == NULL) {
+#if __has_feature(ptrauth_calls)
+						*reals[n] = is_auth_got
+						    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
+						        ptrauth_key_function_pointer, 0)
+						    : slots[k];
+#else
+						*reals[n] = slots[k];
+#endif
+					}
+					slots[k] = signed_hook;
+					rebound++;
+				}
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+calls_mg_image_added(const struct mach_header *h, intptr_t slide)
+{
+	Dl_info info;
+
+	if (h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
+		return;
+	}
+	if (strstr(info.dli_fname, "VirtualAudio.plugin/") != NULL ||
+	    strstr(info.dli_fname, "MediaExperience.framework/") != NULL ||
+	    strstr(info.dli_fname, "AudioSession") != NULL) {
+		unsigned n = calls_mg_rebind_image((const struct mach_header_64 *)h, slide);
+		if (n > 0) {
+			say("%s: MG GOT rebound %u slot(s) in %s", calls_mg_tag, n, info.dli_fname);
+		}
+	}
+}
+
+static void
+install_exclaves_mg_hooks(const char *tag)
+{
+	calls_mg_tag = tag;
+	calls_mg_orig_copy_err = (calls_mg_copy_err_fn)dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+	if (calls_mg_orig_copy_err != NULL) {
+		bool b = calls_mg_branch("MGGetBoolAnswer", (const void *)calls_mg_bool_tramp);
+		bool c = calls_mg_branch("MGCopyAnswer", (const void *)calls_mg_copy_tramp);
+		say("%s: MG Exclaves mic disable active (bool=%d copy=%d)", tag, b ? 1 : 0, c ? 1 : 0);
+	}
+	_dyld_register_func_for_add_image(calls_mg_image_added);
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
+	if (strcmp(getprogname(), "audiomxd") == 0) {
+		install_exclaves_mg_hooks("audiomxd");
+		return;
+	}
 	if (strcmp(getprogname(), "VoiceMemos") == 0) {
+		install_exclaves_mg_hooks("VoiceMemos");
 		voicememos_install_hooks();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			voicememos_install_hooks();
