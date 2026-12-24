@@ -1982,11 +1982,15 @@ vm_scan_rc_classes(void)
 	unsigned int ncls = 0, shown = 0;
 	Class *cls = objc_copyClassList(&ncls);
 	if (cls == NULL) return;
-	for (unsigned int i = 0; i < ncls && shown < 16; i++) {
+	for (unsigned int i = 0; i < ncls && shown < 24; i++) {
 		const char *cn = class_getName(cls[i]);
-		if (cn == NULL) continue;
+		if (cn == NULL || strncmp(cn, "_TtG", 4) == 0 || strstr(cn, "KeyPath") != NULL ||
+		    strstr(cn, "Combine") != NULL) {
+			continue;
+		}
 		if (strstr(cn, "RCRecord") == NULL && strstr(cn, "RCCapture") == NULL &&
-		    strstr(cn, "RCAudioSession") == NULL && strstr(cn, "VMRecord") == NULL) {
+		    strstr(cn, "RCAudio") == NULL && strstr(cn, "RCAsset") == NULL &&
+		    strstr(cn, "RCSavedRecording") == NULL && strstr(cn, "VMRecord") == NULL) {
 			continue;
 		}
 		unsigned int nm = 0, mshown = 0;
@@ -2001,7 +2005,8 @@ vm_scan_rc_classes(void)
 			    strstr(sn, "fail") != NULL || strstr(sn, "Fail") != NULL ||
 			    strstr(sn, "error") != NULL || strstr(sn, "Error") != NULL ||
 			    strstr(sn, "record") != NULL || strstr(sn, "Record") != NULL ||
-			    strstr(sn, "input") != NULL || strstr(sn, "Input") != NULL) {
+			    strstr(sn, "input") != NULL || strstr(sn, "Input") != NULL ||
+			    strstr(sn, "begin") != NULL || strstr(sn, "Begin") != NULL) {
 				off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s", sn);
 				mshown++;
 				if (off + 40 >= sizeof(buf)) break;
@@ -2012,6 +2017,51 @@ vm_scan_rc_classes(void)
 		shown++;
 	}
 	free(cls);
+}
+
+static NSInteger
+vm_avapp_rec_perm(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 1735552628; /* 'grnt' = AVAudioApplicationRecordPermissionGranted */
+}
+
+static void
+vm_avapp_req_perm(id self, SEL _cmd, void (^resp)(BOOL))
+{
+	(void)self;
+	(void)_cmd;
+	say("VoiceMemos AVAudioApplication requestRecordPermission -> YES");
+	if (resp != nil) {
+		resp(YES);
+	}
+}
+
+static IMP vm_avfile_w1_was, vm_avfile_w2_was;
+
+static id
+vm_avfile_w1_fn(id self, SEL _cmd, id url, id settings, NSError **err)
+{
+	NSError *local = nil;
+	id r = ((id (*)(id, SEL, id, id, NSError **))vm_avfile_w1_was)(self, _cmd, url, settings, &local);
+	say("VoiceMemos AVAudioFile initForWriting url=%s -> %p err=%s",
+	    url ? [url description].UTF8String : "nil", r, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return r;
+}
+
+static id
+vm_avfile_w2_fn(id self, SEL _cmd, id url, id settings, NSUInteger fmt, BOOL interleaved, NSError **err)
+{
+	NSError *local = nil;
+	id r = ((id (*)(id, SEL, id, id, NSUInteger, BOOL, NSError **))vm_avfile_w2_was)(
+	    self, _cmd, url, settings, fmt, interleaved, &local);
+	say("VoiceMemos AVAudioFile initForWriting2 url=%s fmt=%lu ilv=%d -> %p err=%s",
+	    url ? [url description].UTF8String : "nil", (unsigned long)fmt, interleaved ? 1 : 0,
+	    r, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return r;
 }
 
 static void
@@ -2094,10 +2144,14 @@ vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
 				id outs = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("outputs")) : nil;
 				BOOL avail = ((BOOL (*)(id, SEL))objc_msgSend)(sess, sel_registerName("isInputAvailable"));
 				id avin = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("availableInputs"));
+				id cat = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("category"));
+				id mode = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("mode"));
+				NSUInteger copts = ((NSUInteger (*)(id, SEL))objc_msgSend)(sess, sel_registerName("categoryOptions"));
 				double sr = ((double (*)(id, SEL))objc_msgSend)(sess, sel_registerName("sampleRate"));
 				long ich = ((long (*)(id, SEL))objc_msgSend)(sess, sel_registerName("inputNumberOfChannels"));
-				say("VoiceMemos route: inputAvailable=%d sr=%.0f inCh=%ld inputs=%s outputs=%s available=%s",
-				    avail ? 1 : 0, sr, ich, ins ? [ins description].UTF8String : "nil",
+				say("VoiceMemos route: cat=%s mode=%s opts=%#lx inputAvailable=%d sr=%.0f inCh=%ld inputs=%s outputs=%s available=%s",
+				    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
+				    (unsigned long)copts, avail ? 1 : 0, sr, ich, ins ? [ins description].UTF8String : "nil",
 				    outs ? [outs description].UTF8String : "nil", avin ? [avin description].UTF8String : "nil");
 			} @catch (id e) {
 				say("VoiceMemos route: exception %s", [[e description] UTF8String]);
@@ -2185,6 +2239,33 @@ voicememos_install_hooks(void)
 		if (vm_ov_port_was == NULL &&
 		    (m = class_getInstanceMethod(s, sel_registerName("overrideOutputAudioPort:error:"))) != NULL) {
 			vm_ov_port_was = method_setImplementation(m, (IMP)vm_ov_port_fn);
+			hooked++;
+		}
+	}
+	Class avapp = objc_getClass("AVAudioApplication");
+	if (avapp != Nil) {
+		Method m = class_getInstanceMethod(avapp, sel_registerName("recordPermission"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avapp_rec_perm);
+			hooked++;
+		}
+		m = class_getClassMethod(avapp, sel_registerName("requestRecordPermissionWithCompletionHandler:"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avapp_req_perm);
+			hooked++;
+		}
+	}
+	Class af = objc_getClass("AVAudioFile");
+	if (af != Nil) {
+		Method m;
+		if (vm_avfile_w1_was == NULL &&
+		    (m = class_getInstanceMethod(af, sel_registerName("initForWriting:settings:error:"))) != NULL) {
+			vm_avfile_w1_was = method_setImplementation(m, (IMP)vm_avfile_w1_fn);
+			hooked++;
+		}
+		if (vm_avfile_w2_was == NULL &&
+		    (m = class_getInstanceMethod(af, sel_registerName("initForWriting:settings:commonFormat:interleaved:error:"))) != NULL) {
+			vm_avfile_w2_was = method_setImplementation(m, (IMP)vm_avfile_w2_fn);
 			hooked++;
 		}
 	}

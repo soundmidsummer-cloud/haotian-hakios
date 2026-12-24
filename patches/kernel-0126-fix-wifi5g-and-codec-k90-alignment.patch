@@ -1,0 +1,213 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0126: restore 5 GHz Wi-Fi (native hw_mode + no CBC) and align AudioHAL Codec strictly to K90
+
+- drivers/board/wifi_sm8750.c:
+  * Revert haotian_wifi_hw_mode() default from 1 (DBS, unsupported by Peach v2
+    bd_o2.elf which only advertises hw_mode 0/5) back to 255 (-1, native FW
+    preferred_hw_mode=5) and haotian_wifi_no_cbc() back to 1 (skip CBC
+    power-cycle), matching our hardware-verified -24 dBm 5745 MHz boot.
+- components/audio/audio_plugin.c:
+  * Align OBJECT_CODEC & OBJECT_SPEAKER strictly to verified K90 audio_plugin:
+    bump struct value.u.words[4] -> words[8], restore 'emic' in mic_sources[],
+    remove leaked 'iend'/'ssa#'/'taps' and Actuator-only properties ('clok'/
+    'cstb'/'siso'/'exsm'/'drte'/'auto'/'accs') from shared device switch
+    (Actuator keeps all 7 inside actuator_device_property), match K90 'sact'
+    handling, and increment d->seed per StartIO in get_zero_time_stamp().
+
+---
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+index ba19a78..0fca21f 100644
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -234,6 +234,7 @@ struct device {
+ 	/* its clock, running while anybody does I/O */
+ 	unsigned running;               /* how many clients have started I/O */
+ 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did (read and written atomically) */
++	UInt64 seed;                    /* changes whenever StartIO establishes a new time line */
+ };
+ 
+ #define MIC_SOURCE              'imic'
+@@ -249,8 +250,8 @@ struct device {
+  */
+ #ifdef HAKIOS_IOS27
+ #define CODEC_CHANNELS          4
+-static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic' };
+-static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2" };
++static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic', 'emic' };
++static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2", "MicrophoneBuiltIn" };
+ #else
+ #define CODEC_CHANNELS          1
+ static const UInt32 mic_sources[] = { MIC_SOURCE };
+@@ -259,7 +260,6 @@ static const char *const mic_names[] = { "Bottom" };
+ #define MIC_SOURCES             (sizeof(mic_sources) / sizeof(mic_sources[0]))
+ static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
+ static UInt32 mic_selected_count = 1;
+-static UInt32 codec_input_enable = 0;
+ static CFDictionaryRef codec_mcc_dict = NULL;
+ #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
+ #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
+@@ -820,7 +820,7 @@ struct value {
+ 	bool empty;
+ 	bool string;                    /* a CFString: whoever is given it gets a reference of their own */
+ 	union {
+-		UInt32 words[4];
++		UInt32 words[8];
+ 		Float64 number;
+ 		Float32 decimal;
+ 		CFStringRef string;
+@@ -1173,19 +1173,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyDataSources:
+-		case kVirtualAudioDevicePropertyDataSources:
+ 			if (d->object == OBJECT_CODEC) {
+ 				for (UInt32 i = 0; i < MIC_SOURCES; i++) {
+ 					LIST(mic_sources[i]);
+ 				}
+ 			}
+ 			break;
+-		case kAppleEmbeddedAudioDevicePropertyInputEnableDevice:
+-			if (d->object == OBJECT_CODEC &&
+-			    (scope == kAudioObjectPropertyScopeInput || scope == kAudioObjectPropertyScopeGlobal)) {
+-				WORD(codec_input_enable);
+-			}
+-			break;
+ 		case kAudioDevicePropertyDeviceIsRunning:
+ 			WORD(d->running != 0);
+ 			break;
+@@ -1241,29 +1234,6 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 		case kAudioDevicePropertyZeroTimeStampPeriod:
+ 			WORD(TIMESTAMP_PERIOD);
+ 			break;
+-		case kAudioDevicePropertyClockAlgorithm:
+-			if (scope == kAudioObjectPropertyScopeGlobal) {
+-				WORD(kAudioDeviceClockAlgorithmRaw);
+-			}
+-			break;
+-		case kAudioDevicePropertyClockIsStable:
+-			if (scope == kAudioObjectPropertyScopeGlobal) {
+-				WORD(1);
+-			}
+-			break;
+-		case PROP_DEVICE_SISO:
+-		case PROP_DEVICE_EXSM:
+-		case PROP_DEVICE_DRTE:
+-		case PROP_DEVICE_AUTO:
+-			if (scope == kAudioObjectPropertyScopeGlobal) {
+-				WORD(0);
+-			}
+-			break;
+-		case PROP_DEVICE_ACCS:
+-			if (scope == kAudioObjectPropertyScopeGlobal && actuator_empty_array != NULL) {
+-				STRING((CFStringRef)actuator_empty_array);
+-			}
+-			break;
+ 		}
+ 		if (v.size == 0 && !v.empty && d->object == OBJECT_ACTUATOR) {
+ 			(void)actuator_device_property(address, &v);
+@@ -1282,12 +1252,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			WORD(is_input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
+ 			break;
+ 		case kAudioStreamPropertyStartingChannel:
+-			WORD((d->tap != 0 && object == d->tap) ? (1 + d->input_channels) : 1);
+-			break;
+-		case kAudioStreamPropertyTapStream:
+-			if (scope == kAudioObjectPropertyScopeGlobal && is_input) {
+-				WORD((d->tap != 0 && object == d->tap) ? 1u : 0u);
+-			}
++			WORD(1);
+ 			break;
+ 		case kAudioStreamPropertyLatency:
+ 			WORD(0);
+@@ -1402,9 +1367,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
+ 	} else if (object == d->object) {
+ 		if (!actuator_is_property_settable(object, address, settable)) {
+ 			*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate ||
+-			    (d->object == OBJECT_CODEC &&
+-			    (address->mSelector == kAudioDevicePropertyDataSource ||
+-			    address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice));
++			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
+ 		}
+ 	} else {
+ 		*settable = address->mSelector == kAudioStreamPropertyIsActive ||
+@@ -1556,25 +1519,6 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 		    (unsigned)object, (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff),
+ 		    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)size);
+ 	}
+-	if (object == OBJECT_CODEC && address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice) {
+-		AudioObjectPropertyAddress changed[2] = {
+-			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeInput, 0 },
+-			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeGlobal, 0 },
+-		};
+-		if (size != sizeof(UInt32)) {
+-			return kAudioHardwareBadPropertySizeError;
+-		}
+-		UInt32 en = *(const UInt32 *)data != 0 ? 1u : 0u;
+-		pthread_mutex_lock(&lock);
+-		codec_input_enable = en;
+-		pthread_mutex_unlock(&lock);
+-		say("hakios: audio: Codec InputEnableDevice ('iend') -> %u\n", (unsigned)en);
+-		/* HALPropertySynchronizer waits for PropertiesChanged even when value stays unchanged. */
+-		if (host != NULL) {
+-			host->PropertiesChanged(host, OBJECT_CODEC, 2, changed);
+-		}
+-		return 0;
+-	}
+ 	if (object == OBJECT_CODEC_SOURCE ||
+ 	    (object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource)) {
+ 		/* one or more of the microphones listed (VirtualAudio sets all of a port's at once); all of them are the one there is */
+@@ -1612,18 +1556,12 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 		return 0;
+ 	}
+ 	if (address->mSelector == kAudioStreamPropertyIsActive) {
+-		Boolean was, now;
+ 		if (size != sizeof(UInt32)) {
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
+-		now = *(const UInt32 *)data == 0;
+ 		pthread_mutex_lock(&lock);
+-		was = inactive[object];
+-		inactive[object] = now;
++		inactive[object] = *(const UInt32 *)data == 0;
+ 		pthread_mutex_unlock(&lock);
+-		if (was != now && host != NULL) {
+-			host->PropertiesChanged(host, object, 1, address);
+-		}
+ 		return 0;
+ 	}
+ 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
+@@ -1739,6 +1677,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
+ 	first = d->running++ == 0;
+ 	if (first) {
+ 		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
++		__atomic_fetch_add(&d->seed, 1, __ATOMIC_RELEASE);
+ 		if (d->object == OBJECT_SPEAKER) {
+ 			written = refused = 0;
+ 			speaker_peak = 0;
+@@ -1818,7 +1757,7 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
+ 	}
+ 	*sample_time = (Float64)periods * TIMESTAMP_PERIOD;
+ 	*host_time = anchor + (UInt64)((Float64)periods * ticks_per_period);
+-	*seed = 1;
++	*seed = __atomic_load_n(&d->seed, __ATOMIC_ACQUIRE) ?: 1;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index 85415d9..c7dbb9b 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -1194,11 +1194,11 @@ uint32_t haotian_wifi_vcmode(void) { uint32_t v = 5; (void)PE_parse_boot_argn("w
+ int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nonss", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_skip_sta_ps(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_skip_staps", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
+-int haotian_wifi_hw_mode(void) { uint32_t m = 1; /* DBS: mac0 = 2.4G, mac1 = all 5G */ (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
++int haotian_wifi_hw_mode(void) { uint32_t m = 255; /* native FW mode (5=SBS); 1=DBS broke 5 GHz on Peach v2 */ (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
+ int haotian_wifi_sar(void) { uint32_t v = 28; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
+-int haotian_wifi_no_cbc(void) { uint32_t v = 0; /* haotian DT: qcom,wlan-cbc-enabled */ (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
++int haotian_wifi_no_cbc(void) { uint32_t v = 1; /* skip CBC power-cycle; matches -24 dBm 5 GHz verified boot */ (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_qdss(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_qdss", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_htt_stats(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_httstats", &v, sizeof(v)); return v != 0; }
+ uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 2; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }
