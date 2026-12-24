@@ -474,7 +474,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
-	libhakios-sms.dylib libhakios-calls.dylib
+	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib
 	liblocationd-silo.dylib
 )
 for item in "${REQ_D26[@]}"; do
@@ -850,6 +850,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos
+/hakios/lib/libhakios-audiomg.dylib audiomxd
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -876,6 +877,7 @@ else
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos
+/hakios/lib/libhakios-audiomg.dylib audiomxd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
@@ -1333,7 +1335,7 @@ if [ "$METAL_MODE" -ne 0 ]; then
 		*" th_trip="*) ;;
 		*)
 			if [ "$METAL_MODE" -eq 2 ]; then
-				CMDLINE="$CMDLINE th_trip=720"
+				CMDLINE="$CMDLINE th_trip=580"
 			else
 				CMDLINE="$CMDLINE th_trip=850"
 			fi
@@ -1343,7 +1345,7 @@ if [ "$METAL_MODE" -ne 0 ]; then
 		*" th_clear="*) ;;
 		*)
 			if [ "$METAL_MODE" -eq 2 ]; then
-				CMDLINE="$CMDLINE th_clear=640"
+				CMDLINE="$CMDLINE th_clear=500"
 			else
 				CMDLINE="$CMDLINE th_clear=780"
 			fi

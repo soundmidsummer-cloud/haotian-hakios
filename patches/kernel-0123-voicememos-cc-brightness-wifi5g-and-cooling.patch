@@ -1,0 +1,251 @@
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -1084,6 +1084,19 @@
+ 	if (object != OBJECT_PLUGIN && d == NULL) {
+ 		return v;
+ 	}
++#ifdef HAKIOS_IOS27
++	if (selector == 'cust') {
++		if (object == OBJECT_CODEC) {
++			v.u.words[0] = CUSTOM_MAX_INPUT_CHANNELS;
++			v.u.words[1] = CUSTOM_TYPE_PROPERTY_LIST;
++			v.u.words[2] = 0;       /* no qualifier */
++			v.size = 3 * sizeof(UInt32);
++		} else {
++			v.empty = true;
++		}
++		return v;
++	}
++#endif
+ 	switch (selector) {
+ 	case kAudioObjectPropertyBaseClass:
+ 		WORD(kAudioObjectClassID);
+@@ -1237,16 +1250,6 @@
+ 			v.size = sizeof(AudioValueRange);
+ 			break;
+ #ifdef HAKIOS_IOS27
+-		case 'cust':                    /* kAudioObjectPropertyCustomPropertyInfoList: the codec's 'MCCs' */
+-			if (d->object == OBJECT_CODEC) {
+-				v.u.words[0] = CUSTOM_MAX_INPUT_CHANNELS;
+-				v.u.words[1] = CUSTOM_TYPE_PROPERTY_LIST;
+-				v.u.words[2] = 0;       /* no qualifier */
+-				v.size = 3 * sizeof(UInt32);
+-			} else {
+-				v.empty = true;
+-			}
+-			break;
+ 		case CUSTOM_MAX_INPUT_CHANNELS:
+ 			if (d->object == OBJECT_CODEC && codec_mcc_dict != NULL) {
+ 				STRING((CFStringRef)codec_mcc_dict);  /* (a property list given with a reference of its own, as a string is) */
+@@ -1775,6 +1778,7 @@
+ 			haptic_open();
+ 		}
+ 		if (d->object == OBJECT_CODEC) {
++			say("hakios: audio: Codec StartIO (client=%u)\n", (unsigned)client);
+ 			codec_open();
+ 		}
+ 	}
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -389,6 +389,10 @@
+ static sb_set_br_fn orig_sb_set_br;
+ typedef void (*cc_slider_fn)(id, SEL, id);
+ static cc_slider_fn orig_cc_slider;
++typedef float (*cc_get_bl_fn)(id, SEL);
++static cc_get_bl_fn orig_cc_get_bl;
++typedef void (*cc_set_bl_fn)(id, SEL, float);
++static cc_set_bl_fn orig_cc_set_bl;
+ typedef void (*uiscreen_br_fn)(id, SEL, double);
+ static uiscreen_br_fn orig_uiscreen_br;
+ typedef void (*dyn_br_f_fn)(id, SEL, float);
+@@ -419,6 +423,37 @@
+ cc_ret_yes(id self __attribute__((unused)), SEL _cmd __attribute__((unused)))
+ {
+ 	return 1;
++}
++
++static float
++my_cc_get_bl(id self, SEL _cmd)
++{
++	int automatic = 0, value = 0;
++	if (read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
++	    &value)) {
++		float f = (float)value / 1000.0f;
++		return f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
++	}
++	return orig_cc_get_bl != NULL ? orig_cc_get_bl(self, _cmd) : 0.5f;
++}
++
++static void
++my_cc_set_bl(id self, SEL _cmd, float level)
++{
++	static int hits;
++	float clamped = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
++	int lvl = (int)(clamped * 1000.0f + 0.5f);
++	bool ok = write_value("hw.backlight.level", lvl);
++	if (hits < 10 || (hits % 8) == 0) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: CCUIDisplay _setBacklightLevel -> level %d (%s)\n",
++		    process, lvl, ok ? "ok" : "err");
++		say(line);
++	}
++	hits++;
++	if (orig_cc_set_bl != NULL) {
++		orig_cc_set_bl(self, _cmd, level);
++	}
+ }
+ 
+ static void
+@@ -635,29 +670,46 @@
+ 		"CCUIBrightnessViewController",
+ 		"CCUIBrightnessModuleViewController",
+ 	};
+-	for (unsigned i = 0; i < 4 && orig_cc_slider == NULL; i++) {
++	for (unsigned i = 0; i < 4 && !sb_bc_hooked; i++) {
+ 		Class cc = objc_getClass(cc_classes[i]);
+ 		if (cc == NULL) continue;
+-		unsigned int nm = 0;
+-		Method *ms = class_copyMethodList(cc, &nm);
+-		for (unsigned int j = 0; ms != NULL && j < nm && j < 32; j++) {
+-			char line[224];
+-			snprintf(line, sizeof(line), "hakios-brightness: %s: %s -[%s] (%s)\n",
+-			    process, cc_classes[i], sel_getName(method_getName(ms[j])),
+-			    method_getTypeEncoding(ms[j]) ?: "?");
+-			say(line);
+-		}
+-		free(ms);
++		unsigned cc_hooks = 0;
+ 		Method me = class_getInstanceMethod(cc, sel_registerName("isBrightnessControlEnabled"));
+ 		if (me != NULL) {
+ 			method_setImplementation(me, (IMP)cc_ret_yes);
++			cc_hooks++;
++		}
++		Method mcan = class_getInstanceMethod(cc, sel_registerName("_canAdjustBrightness"));
++		if (mcan != NULL) {
++			method_setImplementation(mcan, (IMP)cc_ret_yes);
++			cc_hooks++;
++		}
++		Method mget = class_getInstanceMethod(cc, sel_registerName("_backlightLevel"));
++		if (mget != NULL && orig_cc_get_bl == NULL) {
++			const char *enc = method_getTypeEncoding(mget);
++			if (enc != NULL && enc[0] == 'f') {
++				orig_cc_get_bl = (cc_get_bl_fn)method_setImplementation(mget, (IMP)my_cc_get_bl);
++				cc_hooks++;
++			}
++		}
++		Method mset = class_getInstanceMethod(cc, sel_registerName("_setBacklightLevel:"));
++		if (mset != NULL && orig_cc_set_bl == NULL) {
++			const char *enc = method_getTypeEncoding(mset);
++			if (enc != NULL && strncmp(enc, "v20@0:8f16", 10) == 0) {
++				orig_cc_set_bl = (cc_set_bl_fn)method_setImplementation(mset, (IMP)my_cc_set_bl);
++				cc_hooks++;
++			}
+ 		}
+ 		Method m = class_getInstanceMethod(cc, sel_registerName("_sliderValueDidChange:"));
+ 		if (m == NULL) m = class_getInstanceMethod(cc, sel_registerName("sliderValueDidChange:"));
+-		if (m != NULL) {
++		if (m == NULL) m = class_getInstanceMethod(cc, sel_registerName("_sliderPresentationValueDidChange:"));
++		if (m != NULL && orig_cc_slider == NULL) {
+ 			orig_cc_slider = (cc_slider_fn)method_setImplementation(m, (IMP)my_cc_slider);
++			cc_hooks++;
++		}
++		if (cc_hooks > 0) {
+ 			char line[160];
+-			snprintf(line, sizeof(line), "hakios-brightness: %s: hooked %s slider\n", process, cc_classes[i]);
++			snprintf(line, sizeof(line), "hakios-brightness: %s: hooked %s (%u methods)\n", process, cc_classes[i], cc_hooks);
+ 			say(line);
+ 			sb_bc_hooked = true;
+ 		}
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -248,6 +248,7 @@
+ static int
+ sta_scan(const struct hakios_sta_scan *what)
+ {
++	static uint64_t g_last_scan_us;
+ 	struct nw_wifi_status s;
+ 	if (nw_wifi_status_get != NULL) {
+ 		nw_wifi_status_get(&s);
+@@ -259,6 +260,17 @@
+ 			return 0;
+ 		}
+ 	}
++	/* Throttle rapid back-to-back undirected background scans from wifid to reduce SoC heat. */
++	if (what == NULL || what->ssid_length == 0) {
++		uint32_t cool_ms = 12000u;
++		(void)PE_parse_boot_argn("wifi_scan_cool_ms", &cool_ms, sizeof(cool_ms));
++		int cached = nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0;
++		uint64_t now = now_us();
++		if (cool_ms != 0 && cached > 0 && g_last_scan_us != 0 &&
++		    now > g_last_scan_us && (now - g_last_scan_us) < (uint64_t)cool_ms * 1000ULL) {
++			return 0;
++		}
++	}
+ 	__atomic_store_n(&g_ev_scan, 0, __ATOMIC_RELEASE);
+ 	say("sta_scan(ssid_len=%u)\n", what != NULL ? (unsigned)what->ssid_length : 0u);
+ 	if (nw_wifi_scan == NULL) return ENXIO;
+@@ -268,6 +280,7 @@
+ 		say("scan timeout\n");
+ 		return ETIMEDOUT;
+ 	}
++	g_last_scan_us = now_us();
+ 	say("sta_scan done (bss=%d)\n", nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
+ 	return 0;
+ }
+@@ -282,7 +295,6 @@
+ 	int n = (nw_wifi_bss_count != NULL) ? nw_wifi_bss_count() : 0;
+ 	unsigned logged_5g = 0;
+ 	bool do_log = (g_heard_logs < 3u);
+-	if (do_log && n > 0) g_heard_logs++;
+ 	for (int i = 0; i < n; i++) {
+ 		if (nw_wifi_bss_get == NULL || nw_wifi_bss_get(i, &b) != 0) continue;
+ 		bzero(&g_heard_one, sizeof(g_heard_one));
+@@ -306,6 +318,7 @@
+ 		}
+ 		each(&g_heard_one, context);
+ 	}
++	if (do_log && logged_5g > 0) g_heard_logs++;
+ }
+ 
+ static int
+@@ -428,9 +441,8 @@
+ 		c[n++].flags = 0;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(five) / sizeof(five[0]) && n < most; i++) {
+-		bool radar = (five[i] >= 5260u && five[i] <= 5720u);
+ 		c[n].frequency = five[i];
+-		c[n++].flags = radar ? (HAKIOS_STA_CHANNEL_PASSIVE | HAKIOS_STA_CHANNEL_RADAR) : 0;
++		c[n++].flags = 0;
+ 	}
+ 	return n;
+ }
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -559,7 +559,7 @@
+ 		struct {
+ 			uint32_t version;
+ 			int32_t least, most, threshold;
+-		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -80 };
++		} answer = { .version = 1, .least = -19, .most = 65, .threshold = -95 };
+ 		int32_t threshold = 0;
+ 
+ 		if (PE_parse_boot_argn("wifi_rssi_threshold", &threshold, sizeof(threshold)) && threshold >= -127 && threshold <= -1) {
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -590,13 +590,13 @@
+ 			if (load_want > hi) {
+ 				load_want = hi;
+ 			}
+-			if (busy_max[d] < 100u) {
++			if (busy_max[d] < 150u) {
+ 				load_want = lo;
+ 			}
+ 			want = load_want;
+ 			if (touch_active) {
+-				/* Modest touch boost: 45% on prime cluster (dom1), 35% on small cluster (dom0). */
+-				uint32_t pct = (d == 1u) ? 45u : 35u;
++				/* Modest touch boost: 30% on prime cluster (dom1), 25% on small cluster (dom0). */
++				uint32_t pct = (d == 1u) ? 30u : 25u;
+ 				uint32_t boost = lo + (span_lvl * pct) / 100u;
+ 				if (want < boost) {
+ 					want = boost;
