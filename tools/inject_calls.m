@@ -2542,7 +2542,6 @@ calls_init(void)
 		return;
 	}
 	if (strcmp(getprogname(), "VoiceMemos") == 0) {
-		install_exclaves_mg_hooks("VoiceMemos");
 		voicememos_install_hooks();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			voicememos_install_hooks();

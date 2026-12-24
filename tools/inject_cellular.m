@@ -2810,7 +2810,7 @@ make_secondary_cell_entry(void)
 	int bars = kernel_int("kern.hakios.cellular_bars");
 	id entry;
 
-	if (sim2 <= 0) {
+	if (sim2 < 2) {
 		return nil;
 	}
 	if (ce_cls == Nil) {
