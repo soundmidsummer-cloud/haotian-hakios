@@ -688,6 +688,12 @@ if tcs_cfg.is_file():
                 sec['display_brightness']['data'] = '0'
             if isinstance(sec.get('residuals_enabled'), dict):
                 sec['residuals_enabled']['data'] = '0'
+            # kernel-0124: without mi_disp VSYNC sync, a 1 ms gated window under the OLED sees ~no light:
+            # integrate 50 ms continuously (free-running mode 0), auto-gain kept.
+            if isinstance(sec.get('a_time_us'), dict):
+                sec['a_time_us']['data'] = '50000'
+            if isinstance(sec.get('a_mode_cfg'), dict):
+                sec['a_mode_cfg']['data'] = '0'
             tcs_cfg.write_text(json.dumps(doc, separators=(',', ':')), encoding='utf-8')
             print("   sensors   RAM-staged persist TCS3720 als.def_config: display_brightness=0, residuals_enabled=0")
     except Exception as exc:
@@ -702,6 +708,10 @@ if odm_tcs.is_file():
                 sec['display_brightness']['data'] = '0'
             if isinstance(sec.get('residuals_enabled'), dict):
                 sec['residuals_enabled']['data'] = '0.0'
+            if isinstance(sec.get('a_time_us'), dict):
+                sec['a_time_us']['data'] = '50000'
+            if isinstance(sec.get('a_mode_cfg'), dict):
+                sec['a_mode_cfg']['data'] = '0.0'
             odm_tcs.write_text(json.dumps(doc, indent=2), encoding='utf-8')
             print("   sensors   RAM-staged odm sm8750_tcs3720_fb.json: display_brightness=0, residuals_enabled=0.0")
     except Exception as exc:

@@ -2084,6 +2084,26 @@ vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
 	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
 	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
 	/* Never re-enter AVAudioSession synchronously inside setActive (deadlocks VoiceMemos 0x8badf00d). */
+	if (active && ok) {
+		__unsafe_unretained id sess = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			@try {
+				id route = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("currentRoute"));
+				id ins = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("inputs")) : nil;
+				id outs = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("outputs")) : nil;
+				BOOL avail = ((BOOL (*)(id, SEL))objc_msgSend)(sess, sel_registerName("isInputAvailable"));
+				id avin = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("availableInputs"));
+				double sr = ((double (*)(id, SEL))objc_msgSend)(sess, sel_registerName("sampleRate"));
+				long ich = ((long (*)(id, SEL))objc_msgSend)(sess, sel_registerName("inputNumberOfChannels"));
+				say("VoiceMemos route: inputAvailable=%d sr=%.0f inCh=%ld inputs=%s outputs=%s available=%s",
+				    avail ? 1 : 0, sr, ich, ins ? [ins description].UTF8String : "nil",
+				    outs ? [outs description].UTF8String : "nil", avin ? [avin description].UTF8String : "nil");
+			} @catch (id e) {
+				say("VoiceMemos route: exception %s", [[e description] UTF8String]);
+			}
+		});
+	}
 	if (err) *err = local;
 	return ok;
 }
