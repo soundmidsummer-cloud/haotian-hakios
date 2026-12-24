@@ -234,8 +234,25 @@ vs = vs.replace('\targ.min_power = 0;\n',
 assert vs.count('\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n') == 1
 vs = vs.replace('\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n',
     '\targ.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);\n'
-    '\tif (ahvif->vdev_type == WMI_VDEV_TYPE_STA)\n'
-    '\t\targ.passive = 0;\n', 1)
+    '\tif (ahvif->vdev_type == WMI_VDEV_TYPE_STA) {\n'
+    '\t\targ.passive = 0;\n'
+    '\t\targ.chan_radar = 0;\n'
+    '\t\tif (chandef->chan->center_freq >= 5470 && chandef->chan->center_freq <= 5725 &&\n'
+    '\t\t    ab->hw_params->current_cc_support &&\n'
+    '\t\t    (ar->alpha2[0] != \'U\' || ar->alpha2[1] != \'S\')) {\n'
+    '\t\t\tstruct wmi_set_current_country_arg cc_arg = {};\n'
+    '\t\t\tath12k_info(ab, \"5 GHz U-NII-2E (%u MHz) outside CN regd: switching country to US\\\\n\", chandef->chan->center_freq);\n'
+    '\t\t\tmemcpy(&cc_arg.alpha2, \"US\", 2);\n'
+    '\t\t\tmemcpy(&ar->alpha2, \"US\", 2);\n'
+    '\t\t\tath12k_mac_11d_scan_stop(ar);\n'
+    '\t\t\tar->regdom_set_by_user = true;\n'
+    '\t\t\treinit_completion(&ar->regd_update_completed);\n'
+    '\t\t\tif (ath12k_wmi_send_set_current_country_cmd(ar, &cc_arg) == 0) {\n'
+    '\t\t\t\twait_for_completion_timeout(&ar->regd_update_completed, msecs_to_jiffies(500));\n'
+    '\t\t\t\tath12k_reg_update_chan_list(ar, false);\n'
+    '\t\t\t}\n'
+    '\t\t}\n'
+    '\t}\n', 1)
 s = s[:vi] + vs + s[vj:]$PY_TAIL"
 
 # 5b. reg.c: keep 5 GHz in ar->freq_range on single_pdev_only 6 GHz-capable chips (WCN7861/QCC2072)
@@ -307,7 +324,16 @@ sub('\tif (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {\n'
     '\t\tfreq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_6ghz.end_freq);\n'
     '\n'
     '\t\tath12k_mac_update_freq_range(ar, freq_low, freq_high);\n'
-    '\t}\n')$PY_TAIL"
+    '\t}\n')
+if '\tch->dfs_set = !!(channel->flags & IEEE80211_CHAN_RADAR);\n' in s:
+    s = s.replace('\tch->dfs_set = !!(channel->flags & IEEE80211_CHAN_RADAR);\n',
+        '\tch->dfs_set = false;\n', 1)
+if '\tch->is_chan_passive = !!(channel->flags & IEEE80211_CHAN_NO_IR);\n' in s:
+    s = s.replace('\tch->is_chan_passive = !!(channel->flags & IEEE80211_CHAN_NO_IR);\n',
+        '\tch->is_chan_passive = false;\n', 1)
+if '\tch->is_chan_passive = !!(channel->flags & IEEE80211_CHAN_NO_IR) || ch->dfs_set;\n' in s:
+    s = s.replace('\tch->is_chan_passive = !!(channel->flags & IEEE80211_CHAN_NO_IR) || ch->dfs_set;\n',
+        '\tch->is_chan_passive = false;\n', 1)$PY_TAIL"
 
 # 6. wmi.c: coex config command + Peach v2 STA powersave skip (prevents WMI_STA_POWERSAVE_PARAM_CMDID credit timeout)
 edit ath12k-src/wmi.c "$PY_HEAD

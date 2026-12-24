@@ -1,0 +1,317 @@
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+index ae56c13..ef70415 100644
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -233,8 +233,8 @@ struct device {
+  */
+ #ifdef HAKIOS_IOS27
+ #define CODEC_CHANNELS          4
+-static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic' };
+-static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2" };
++static const UInt32 mic_sources[] = { 'imic', 'smic', 'fmic', 'lmic', 'emic' };
++static const char *const mic_names[] = { "Bottom", "Back", "Front", "Bottom 2", "MicrophoneBuiltIn" };
+ #else
+ #define CODEC_CHANNELS          1
+ static const UInt32 mic_sources[] = { MIC_SOURCE };
+@@ -246,6 +246,9 @@ static UInt32 mic_selected_count = 1;
+ static CFDictionaryRef codec_mcc_dict = NULL;
+ #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
+ #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
++#define LATENCY_SPK_DEV         3840u           /* 80 ms: 4 x 20 ms DSP in-flight */
++#define LATENCY_SPK_STR         960u            /* 20 ms prefill / guard */
++#define SAFETY_SPK              480u            /* 10 ms safety offset */
+ #define LATENCY_MIC_DEV         1920u           /* 40 ms capture ring buffer */
+ #define LATENCY_MIC_STR         480u            /* 10 ms capture period */
+ #define SAFETY_MIC              480u            /* 10 ms safety offset */
+@@ -820,10 +823,22 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			WORD(0);
+ 			break;
+ 		case kAudioDevicePropertyLatency:
+-			WORD(d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput ? LATENCY_MIC_DEV : 0);
++			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
++				WORD(LATENCY_SPK_DEV);
++			} else if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
++				WORD(LATENCY_MIC_DEV);
++			} else {
++				WORD(0);
++			}
+ 			break;
+ 		case kAudioDevicePropertySafetyOffset:
+-			WORD(d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput ? SAFETY_MIC : 0);
++			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
++				WORD(SAFETY_SPK);
++			} else if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
++				WORD(SAFETY_MIC);
++			} else {
++				WORD(0);
++			}
+ 			break;
+ 		case kAudioDevicePropertyVoiceProcessingSupported:
+ 			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
+@@ -965,7 +980,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			}
+ 			break;
+ 		case kAudioStreamPropertyLatency:
+-			WORD(object == OBJECT_CODEC_INPUT ? LATENCY_MIC_STR : 0);
++			WORD(object == OBJECT_SPEAKER_OUTPUT ? LATENCY_SPK_STR :
++			    object == OBJECT_CODEC_INPUT ? LATENCY_MIC_STR : 0);
+ 			break;
+ 		case kAudioStreamPropertyVirtualFormat:
+ 		case kAudioStreamPropertyPhysicalFormat:
+@@ -1169,6 +1185,12 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 		}
+ 		return 0;
+ 	}
++	if (object == OBJECT_CODEC || object == OBJECT_CODEC_INPUT || object == OBJECT_CODEC_SOURCE) {
++		UInt32 s = address->mSelector, c = address->mScope;
++		say("hakios: audio: Codec set_property obj=%u '%c%c%c%c' scope='%c%c%c%c' size=%u\n",
++		    (unsigned)object, (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff),
++		    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)size);
++	}
+ 	if (object == OBJECT_CODEC_SOURCE ||
+ 	    (object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource)) {
+ 		/* one or more of the microphones listed (VirtualAudio sets all of a port's at once); all of them are the one there is */
+@@ -1179,6 +1201,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 		};
+ 
+ 		if (size == 0 || size % sizeof(UInt32) != 0 || count > MIC_SOURCES) {
++			say("hakios: audio: Codec DataSource bad size=%u (max=%lu)\n", (unsigned)size, (unsigned long)(MIC_SOURCES * sizeof(UInt32)));
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
+ 		for (UInt32 i = 0; i < count; i++) {
+@@ -1188,7 +1211,9 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 				known = known || items[i] == mic_sources[j];
+ 			}
+ 			if (!known) {
+-				return kAudioHardwareIllegalOperationError;
++				UInt32 it = items[i];
++				say("hakios: audio: Codec DataSource unknown item '%c%c%c%c' (%#x) — accepting anyway\n",
++				    (int)(it >> 24 & 0xff), (int)(it >> 16 & 0xff), (int)(it >> 8 & 0xff), (int)(it & 0xff), (unsigned)it);
+ 			}
+ 		}
+ 		pthread_mutex_lock(&lock);
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 00298b6..3c73598 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -214,6 +214,7 @@ static LCK_GRP_DECLARE(a8750_grp, "adsp-sm8750");
+ static LCK_MTX_DECLARE(a8750_tx_mtx, &a8750_grp);
+ static LCK_MTX_DECLARE(a8750_rx_mtx, &a8750_grp);
+ static LCK_MTX_DECLARE(a8750_gpr_mtx, &a8750_grp);
++static LCK_MTX_DECLARE(a8750_gpr_call_mtx, &a8750_grp);
+ static LCK_MTX_DECLARE(a8750_qmp_mtx, &a8750_grp);
+ 
+ static volatile uint8_t *smem_base;
+@@ -1973,6 +1974,7 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 	memcpy(&op, b + 20, 4);
+ 
+ 	if (wait_ms > 0) {
++		lck_mtx_lock(&a8750_gpr_call_mtx);
+ 		lck_mtx_lock(&a8750_gpr_mtx);
+ 		g_wait_tok = tok;
+ 		g_wait_src = dst;
+@@ -1995,6 +1997,7 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 			lck_mtx_lock(&a8750_gpr_mtx);
+ 			g_wait_tok = 0;
+ 			lck_mtx_unlock(&a8750_gpr_mtx);
++			lck_mtx_unlock(&a8750_gpr_call_mtx);
+ 		}
+ 		return false;
+ 	}
+@@ -2014,6 +2017,7 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 			lck_mtx_lock(&a8750_gpr_mtx);
+ 			g_wait_tok = 0;
+ 			lck_mtx_unlock(&a8750_gpr_mtx);
++			lck_mtx_unlock(&a8750_gpr_call_mtx);
+ 		}
+ 		return false;
+ 	}
+@@ -2044,6 +2048,7 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 				ok = (g_wait_op == 0x02001003u);
+ 			}
+ 			lck_mtx_unlock(&a8750_gpr_mtx);
++			lck_mtx_unlock(&a8750_gpr_call_mtx);
+ 			return ok;
+ 		}
+ 		lck_mtx_unlock(&a8750_gpr_mtx);
+@@ -2052,6 +2057,7 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 	lck_mtx_lock(&a8750_gpr_mtx);
+ 	g_wait_tok = 0;
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
++	lck_mtx_unlock(&a8750_gpr_call_mtx);
+ 	return false;
+ }
+ 
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index d56fce8..85a6025 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4907,7 +4907,9 @@ wms_close(void)
+ #define IMSA_SVC_STATUS_IND             0x0024u
+ 
+ #define QMI_IMSS_SVC                    0x12u
++#define IMSS_SET_SVC_ENABLE             0x008fu
+ #define IMSS_GET_SVC_ENABLE             0x0090u
++#define IMSS_BIND_SUB                   0x0098u
+ 
+ #define VOICE_QUEUE                     32u
+ #define VOICE_LINE_MAX                  128u
+@@ -5525,6 +5527,34 @@ imsa_tick(uint64_t now)
+ 	}
+ }
+ 
++static void
++imss_send(uint16_t message, const uint8_t *tlvs, size_t tlv_len)
++{
++	uint8_t q[48];
++	uint16_t txn;
++
++	if (imss_port == NULL || imss_port_number == 0 || tlv_len > sizeof(q) - 7u) {
++		return;
++	}
++	txn = ++imss_transaction;
++	if (txn == 0) {
++		txn = imss_transaction = 1;
++	}
++	bzero(q, 7u);
++	q[1] = (uint8_t)txn;
++	q[2] = (uint8_t)(txn >> 8);
++	q[3] = (uint8_t)(message & 0xffu);
++	q[4] = (uint8_t)(message >> 8);
++	q[5] = (uint8_t)(tlv_len & 0xffu);
++	q[6] = (uint8_t)(tlv_len >> 8);
++	if (tlv_len > 0 && tlvs != NULL) {
++		memcpy(q + 7u, tlvs, tlv_len);
++	}
++	(void)port_send(imss_port, imss_node, imss_port_number, q, 7u + tlv_len);
++}
++
++static bool imss_enable_sent;
++
+ static void
+ imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+ {
+@@ -5536,8 +5566,16 @@ imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 		return;
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+-	if (message == IMSS_GET_SVC_ENABLE) {
+-		int volte = -1, sms = -1, vt = -1;
++	if (message == IMSS_BIND_SUB) {
++		uint16_t rres = 0xffff, rerr = 0xffff;
++		if ((v = qmi_tlv(m, length, 0x02u, &sz)) != NULL && sz >= 4u) {
++			rres = (uint16_t)(v[0] | (v[1] << 8));
++			rerr = (uint16_t)(v[2] | (v[3] << 8));
++		}
++		say("imss: BIND_SUB(0) res=%u err=%#x -> querying GET_SVC_ENABLE\n", rres, rerr);
++		imss_send(IMSS_GET_SVC_ENABLE, NULL, 0);
++	} else if (message == IMSS_GET_SVC_ENABLE) {
++		int volte = -1, sms = -1, vt = -1, ims = -1;
+ 
+ 		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 1u) {
+ 			volte = v[0];
+@@ -5548,7 +5586,28 @@ imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 		if ((v = qmi_tlv(m, length, 0x15u, &sz)) != NULL && sz >= 1u) {
+ 			sms = v[0];
+ 		}
+-		say("imss: IMS service config: volte=%d vt=%d sms=%d\n", volte, vt, sms);
++		if ((v = qmi_tlv(m, length, 0x18u, &sz)) != NULL && sz >= 1u) {
++			ims = v[0];
++		}
++		say("imss: IMS service config: volte=%d vt=%d sms=%d ims=%d (len=%zu)\n", volte, vt, sms, ims, length);
++		if (!imss_enable_sent && (volte != 1 || ims == 0)) {
++			/* Enable VoLTE/VoNR + SMS-over-IP + IMS service on sub 0 (RAM-only via rmtfs). */
++			static const uint8_t enable_tlvs[] = {
++				0x10u, 1u, 0u, 1u,      /* volte_enabled = 1 */
++				0x15u, 1u, 0u, 1u,      /* sms_service_status = 1 */
++				0x18u, 1u, 0u, 1u,      /* ims_service_status = 1 */
++			};
++			imss_enable_sent = true;
++			say("imss: sending SET_SVC_ENABLE(volte=1, sms=1, ims=1)\n");
++			imss_send(IMSS_SET_SVC_ENABLE, enable_tlvs, sizeof(enable_tlvs));
++		}
++	} else if (message == IMSS_SET_SVC_ENABLE) {
++		uint16_t rres = 0xffff, rerr = 0xffff;
++		if ((v = qmi_tlv(m, length, 0x02u, &sz)) != NULL && sz >= 4u) {
++			rres = (uint16_t)(v[0] | (v[1] << 8));
++			rerr = (uint16_t)(v[2] | (v[3] << 8));
++		}
++		say("imss: SET_SVC_ENABLE res=%u err=%#x\n", rres, rerr);
+ 	}
+ }
+ 
+@@ -5556,8 +5615,7 @@ static void
+ imss_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+     uint32_t node, uint32_t port)
+ {
+-	uint8_t q[7];
+-	uint16_t txn;
++	static const uint8_t bind0[7] = { 0x01u, 4u, 0u, 0u, 0u, 0u, 0u }; /* subscription_type = PRIMARY (0) */
+ 
+ 	if (service != QMI_IMSS_SVC) {
+ 		return;
+@@ -5565,22 +5623,15 @@ imss_server(__unused void *context, bool arrived, uint32_t service, __unused uin
+ 	if (!arrived) {
+ 		if (node == imss_node && port == imss_port_number) {
+ 			imss_node = imss_port_number = 0;
++			imss_enable_sent = false;
+ 		}
+ 		return;
+ 	}
+ 	imss_node = node;
+ 	imss_port_number = port;
++	imss_enable_sent = false;
+ 	say("imss: QMI IMSS (0x12) is at node %u port %u\n", node, port);
+-	txn = ++imss_transaction;
+-	if (txn == 0) {
+-		txn = imss_transaction = 1;
+-	}
+-	bzero(q, sizeof(q));
+-	q[1] = (uint8_t)txn;
+-	q[2] = (uint8_t)(txn >> 8);
+-	q[3] = (uint8_t)(IMSS_GET_SVC_ENABLE & 0xffu);
+-	q[4] = (uint8_t)(IMSS_GET_SVC_ENABLE >> 8);
+-	(void)port_send(imss_port, imss_node, imss_port_number, q, sizeof(q));
++	imss_send(IMSS_BIND_SUB, bind0, sizeof(bind0));
+ }
+ 
+ static void
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 68f5947..158400a 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -524,10 +524,16 @@ lookup_event(const uint8_t *data, size_t length)
+ 			}
+ 		}
+ 	}
+-	/* Also capture unobstructed rear ALS ("ambient_light_rear" / "rgb", e.g. TCS3408 on haotian). */
++	/* Also capture unobstructed rear/color ALS (e.g. TCS3408 on haotian). */
+ 	if (type != NULL && ids != 0 && !ssc.aux_light.found &&
+ 	    ((type_length == 18 && memcmp(type, "ambient_light_rear", 18) == 0) ||
+-	     (type_length == 3 && memcmp(type, "rgb", 3) == 0))) {
++	     (type_length == 3 && memcmp(type, "rgb", 3) == 0) ||
++	     (type_length == 3 && memcmp(type, "cct", 3) == 0) ||
++	     (type_length == 7 && memcmp(type, "flicker", 7) == 0) ||
++	     (type_length == 5 && memcmp(type, "color", 5) == 0) ||
++	     (type_length == 8 && memcmp(type, "rear_als", 8) == 0) ||
++	     (type_length == 8 && memcmp(type, "als_rear", 8) == 0) ||
++	     (type_length == 15 && memcmp(type, "ambient_light_2", 15) == 0))) {
+ 		ssc.aux_light.low = low;
+ 		ssc.aux_light.high = high;
+ 		ssc.aux_light.found = true;
+@@ -1142,6 +1148,15 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			if (!ssc.aux_light.found) {
+ 				ask_lookup("ambient_light_rear", true);
+ 				ask_lookup("rgb", true);
++				if (round == 3) {
++					ask_lookup("cct", false);
++					ask_lookup("flicker", false);
++					ask_lookup("color", false);
++					ask_lookup("rear_als", false);
++					ask_lookup("als_rear", false);
++					ask_lookup("ambient_light_2", false);
++					ask_lookup("", false);
++				}
+ 			}
+ 		}
+ 		found = 0;

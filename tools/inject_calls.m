@@ -1643,7 +1643,15 @@ tu_cap_yes(id self, SEL _cmd)
 	return YES;
 }
 
-static IMP tu_dial1_was, tu_dial2_was;
+static int
+tu_cap_direct(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 2; /* TUCallCapabilitiesSupportDirect */
+}
+
+static IMP tu_dial1_was, tu_dial2_was, tu_launch_was, ui_openurl_was, csd_dial1_was, csd_dial2_was;
 static id
 tu_dial1_fn(id self, SEL _cmd, id req)
 {
@@ -1655,6 +1663,31 @@ tu_dial2_fn(id self, SEL _cmd, id req, id comp)
 {
 	say("TUCallCenter dialWithRequest:completion: %s", req ? object_getClassName(req) : "nil");
 	((void (*)(id, SEL, id, id))tu_dial2_was)(self, _cmd, req, comp);
+}
+static void
+tu_launch_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("TUCallCenter launchAppForDialRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))tu_launch_was)(self, _cmd, req, comp);
+}
+static void
+ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
+{
+	NSString *scheme = [url respondsToSelector:@selector(scheme)] ? [url performSelector:@selector(scheme)] : nil;
+	say("UIApplication openURL scheme=%s", scheme ? scheme.UTF8String : "?");
+	((void (*)(id, SEL, id, id, id))ui_openurl_was)(self, _cmd, url, opts, comp);
+}
+static id
+csd_dial1_fn(id self, SEL _cmd, id req)
+{
+	say("CSDCallStateController dialWithRequest: %s", req ? object_getClassName(req) : "nil");
+	return ((id (*)(id, SEL, id))csd_dial1_was)(self, _cmd, req);
+}
+static void
+csd_dial2_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("CSDCallStateController dialWithRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))csd_dial2_was)(self, _cmd, req, comp);
 }
 
 static void
@@ -1668,6 +1701,8 @@ calls_enable_tu_capabilities(void)
 			"isDirectTelephonyCallingCurrentlyAvailable",
 			"canAttemptTelephonyCallsWithoutBringingUpAirplaneMode",
 			"supportsDisplayingTelephonyCalls",
+			"areCTCapabilitiesValid",
+			"supportsCellularData",
 		};
 		unsigned ok = 0;
 		for (unsigned i = 0; i < sizeof(cls_sels) / sizeof(cls_sels[0]); i++) {
@@ -1677,7 +1712,40 @@ calls_enable_tu_capabilities(void)
 				ok++;
 			}
 		}
-		say("TUCallCapabilities hooked %u class capability getters -> YES", ok);
+		Method md = class_getClassMethod(tc, sel_registerName("telephonyCallSupport"));
+		if (md != NULL) {
+			method_setImplementation(md, (IMP)tu_cap_direct);
+			ok++;
+		}
+		say("TUCallCapabilities hooked %u class capability getters", ok);
+	}
+	Class tcs = objc_getClass("TUCallCapabilitiesState");
+	if (tcs != Nil) {
+		static const char *const inst_sels[] = {
+			"supportsPrimaryCalling",
+			"supportsTelephonyCalls",
+			"isCTCapabilitiesValid",
+			"areCTCapabilitiesValid",
+			"isDirectTelephonyCallingCurrentlyAvailable",
+			"canAttemptTelephonyCallsWithoutBringingUpAirplaneMode",
+			"supportsDisplayingTelephonyCalls",
+			"supportsCellularData",
+			"supportsRelayCalling",
+		};
+		unsigned ok = 0;
+		for (unsigned i = 0; i < sizeof(inst_sels) / sizeof(inst_sels[0]); i++) {
+			Method m = class_getInstanceMethod(tcs, sel_registerName(inst_sels[i]));
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)tu_cap_yes);
+				ok++;
+			}
+		}
+		Method md = class_getInstanceMethod(tcs, sel_registerName("telephonyCallSupport"));
+		if (md != NULL) {
+			method_setImplementation(md, (IMP)tu_cap_direct);
+			ok++;
+		}
+		say("TUCallCapabilitiesState hooked %u instance getters", ok);
 	}
 	Class cc = objc_getClass("TUCallCenter");
 	if (cc != Nil) {
@@ -1691,6 +1759,61 @@ calls_enable_tu_capabilities(void)
 			tu_dial2_was = method_setImplementation(m2, (IMP)tu_dial2_fn);
 			say("hooked -[TUCallCenter dialWithRequest:completion:]");
 		}
+		Method m3 = class_getInstanceMethod(cc, sel_registerName("launchAppForDialRequest:completion:"));
+		if (m3 != NULL && tu_launch_was == NULL) {
+			tu_launch_was = method_setImplementation(m3, (IMP)tu_launch_fn);
+			say("hooked -[TUCallCenter launchAppForDialRequest:completion:]");
+		}
+	}
+	Class ua = objc_getClass("UIApplication");
+	if (ua != Nil && ui_openurl_was == NULL) {
+		Method mu = class_getInstanceMethod(ua, sel_registerName("openURL:options:completionHandler:"));
+		if (mu != NULL) {
+			ui_openurl_was = method_setImplementation(mu, (IMP)ui_openurl_fn);
+			say("hooked -[UIApplication openURL:options:completionHandler:]");
+		}
+	}
+	Class csd = objc_getClass("CSDCallStateController");
+	if (csd != Nil) {
+		Method m1 = class_getInstanceMethod(csd, sel_registerName("dialWithRequest:"));
+		if (m1 != NULL && csd_dial1_was == NULL) {
+			csd_dial1_was = method_setImplementation(m1, (IMP)csd_dial1_fn);
+			say("hooked -[CSDCallStateController dialWithRequest:]");
+		}
+		Method m2 = class_getInstanceMethod(csd, sel_registerName("dialWithRequest:completion:"));
+		if (m2 != NULL && csd_dial2_was == NULL) {
+			csd_dial2_was = method_setImplementation(m2, (IMP)csd_dial2_fn);
+			say("hooked -[CSDCallStateController dialWithRequest:completion:]");
+		}
+	}
+}
+
+static void
+calls_dump_phone_state(void)
+{
+	@try {
+		Class pm_cls = objc_getClass("TUCallProviderManager");
+		if (pm_cls != Nil) {
+			id pm = [[pm_cls alloc] init];
+			id tp = [pm respondsToSelector:sel_registerName("telephonyProvider")] ?
+			    ((id (*)(id, SEL))objc_msgSend)(pm, sel_registerName("telephonyProvider")) : nil;
+			say("MobilePhone probe: telephonyProvider=%s", tp ? [tp description].UTF8String : "nil");
+		}
+		Class cc = objc_getClass("TUCallCenter");
+		if (cc != Nil) {
+			unsigned n = 0, shown = 0;
+			Method *ms = class_copyMethodList(cc, &n);
+			for (unsigned i = 0; ms != NULL && i < n && shown < 20; i++) {
+				const char *sn = sel_getName(method_getName(ms[i]));
+				if (strstr(sn, "dial") != NULL || strstr(sn, "Dial") != NULL || strstr(sn, "Call") != NULL) {
+					say("MobilePhone TUCallCenter sel: %s", sn);
+					shown++;
+				}
+			}
+			free(ms);
+		}
+	} @catch (NSException *e) {
+		say("MobilePhone probe exception: %s", e.reason.UTF8String ?: "?");
 	}
 }
 
@@ -1709,6 +1832,7 @@ calls_init(void)
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			phone_main_ticked = 1;
 			calls_enable_tu_capabilities();
+			calls_dump_phone_state();
 			say("MobilePhone main queue ticked at 1s!");
 		});
 		if (pthread_create(&th, NULL, watchdog_thread, (void *)"MobilePhone") == 0) {

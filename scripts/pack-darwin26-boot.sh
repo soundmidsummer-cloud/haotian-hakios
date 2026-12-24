@@ -677,7 +677,7 @@ import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 # RAM-only staged override for Xiaomi 15 Pro under-OLED TCS3720 ALS: without Android mi_disp
 # brightness feedback, the stock default display_brightness=255 + residuals_enabled=1 subtracts
-# phantom max-brightness OLED leakage and clamps indoor lux to 0. Zero only the RAM copy.
+# phantom max-brightness OLED leakage and clamps indoor lux to 0. Zero both persist & odm RAM copies.
 tcs_cfg = root / 'mnt/vendor/persist/sensors/registry/registry/sm8750_tcs3720_fb.json.tcs3720_fb_platform.als.def_config'
 if tcs_cfg.is_file():
     try:
@@ -689,9 +689,23 @@ if tcs_cfg.is_file():
             if isinstance(sec.get('residuals_enabled'), dict):
                 sec['residuals_enabled']['data'] = '0'
             tcs_cfg.write_text(json.dumps(doc, separators=(',', ':')), encoding='utf-8')
-            print("   sensors   RAM-staged TCS3720 als.def_config: display_brightness=0, residuals_enabled=0")
+            print("   sensors   RAM-staged persist TCS3720 als.def_config: display_brightness=0, residuals_enabled=0")
     except Exception as exc:
-        print(f"   sensors   WARN: could not adjust staged TCS3720 def_config: {exc}")
+        print(f"   sensors   WARN: could not adjust staged persist TCS3720 def_config: {exc}")
+odm_tcs = root / 'odm/etc/sensors/config/sm8750_tcs3720_fb.json'
+if odm_tcs.is_file():
+    try:
+        doc = json.loads(odm_tcs.read_text(encoding='utf-8'))
+        sec = doc.get('tcs3720_fb_platform', {}).get('.als', {}).get('.def_config')
+        if isinstance(sec, dict):
+            if isinstance(sec.get('display_brightness'), dict):
+                sec['display_brightness']['data'] = '0'
+            if isinstance(sec.get('residuals_enabled'), dict):
+                sec['residuals_enabled']['data'] = '0.0'
+            odm_tcs.write_text(json.dumps(doc, indent=2), encoding='utf-8')
+            print("   sensors   RAM-staged odm sm8750_tcs3720_fb.json: display_brightness=0, residuals_enabled=0.0")
+    except Exception as exc:
+        print(f"   sensors   WARN: could not adjust staged odm TCS3720 config: {exc}")
 rels = sorted(
     p.relative_to(root).as_posix()
     for p in root.rglob('*')
