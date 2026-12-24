@@ -1635,6 +1635,65 @@ calls_image_added(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
+static BOOL
+tu_cap_yes(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static IMP tu_dial1_was, tu_dial2_was;
+static id
+tu_dial1_fn(id self, SEL _cmd, id req)
+{
+	say("TUCallCenter dialWithRequest: %s", req ? object_getClassName(req) : "nil");
+	return ((id (*)(id, SEL, id))tu_dial1_was)(self, _cmd, req);
+}
+static void
+tu_dial2_fn(id self, SEL _cmd, id req, id comp)
+{
+	say("TUCallCenter dialWithRequest:completion: %s", req ? object_getClassName(req) : "nil");
+	((void (*)(id, SEL, id, id))tu_dial2_was)(self, _cmd, req, comp);
+}
+
+static void
+calls_enable_tu_capabilities(void)
+{
+	Class tc = objc_getClass("TUCallCapabilities");
+	if (tc != Nil) {
+		static const char *const cls_sels[] = {
+			"supportsTelephonyCalls",
+			"supportsPrimaryCalling",
+			"isDirectTelephonyCallingCurrentlyAvailable",
+			"canAttemptTelephonyCallsWithoutBringingUpAirplaneMode",
+			"supportsDisplayingTelephonyCalls",
+		};
+		unsigned ok = 0;
+		for (unsigned i = 0; i < sizeof(cls_sels) / sizeof(cls_sels[0]); i++) {
+			Method m = class_getClassMethod(tc, sel_registerName(cls_sels[i]));
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)tu_cap_yes);
+				ok++;
+			}
+		}
+		say("TUCallCapabilities hooked %u class capability getters -> YES", ok);
+	}
+	Class cc = objc_getClass("TUCallCenter");
+	if (cc != Nil) {
+		Method m1 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:"));
+		if (m1 != NULL && tu_dial1_was == NULL) {
+			tu_dial1_was = method_setImplementation(m1, (IMP)tu_dial1_fn);
+			say("hooked -[TUCallCenter dialWithRequest:]");
+		}
+		Method m2 = class_getInstanceMethod(cc, sel_registerName("dialWithRequest:completion:"));
+		if (m2 != NULL && tu_dial2_was == NULL) {
+			tu_dial2_was = method_setImplementation(m2, (IMP)tu_dial2_fn);
+			say("hooked -[TUCallCenter dialWithRequest:completion:]");
+		}
+	}
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -1645,9 +1704,11 @@ calls_init(void)
 	if (strcmp(getprogname(), "MobilePhone") == 0) {
 		pthread_t th;
 
-		say("MobilePhone loaded (installing main-queue heartbeat + 6s hang sampler)");
+		say("MobilePhone loaded (installing main-queue heartbeat + TUCallCapabilities + 6s hang sampler)");
+		calls_enable_tu_capabilities();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			phone_main_ticked = 1;
+			calls_enable_tu_capabilities();
 			say("MobilePhone main queue ticked at 1s!");
 		});
 		if (pthread_create(&th, NULL, watchdog_thread, (void *)"MobilePhone") == 0) {
@@ -1660,6 +1721,7 @@ calls_init(void)
 		return;
 	}
 	calls_install_aps_bypass();
+	calls_enable_tu_capabilities();
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{
 		pthread_t th;

@@ -104,7 +104,8 @@ s = s[:i] + s[i:j].replace('wait_event_timeout(', 'wait_event_timeout_once(') + 
 sub('\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n',
     '\t\tath12k_dbg(ab, ATH12K_DBG_WMI, \"Unknown eventid: 0x%x\\\\n\", id);\n'
     '\t\tath12k_dbg_dump(ab, ATH12K_DBG_WMI, NULL, \"\", skb->data, skb->len);\n')
-sub('\targ->dwell_time_active = 50;\n', '\targ->dwell_time_active = 60;\n')
+sub('\targ->dwell_time_active = 50;\n', '\targ->dwell_time_active = 110;\n')
+sub('\targ->dwell_time_active_2g = 0;\n', '\targ->dwell_time_active_2g = 50;\n')
 if 'MODE_11AC_VHT160' not in s and 'arg->mode == MODE_11AX_HE160)' in s:
     s = s.replace('arg->mode == MODE_11AX_HE160)', 'arg->mode == MODE_11AX_HE160 ||\n\t\t   arg->mode == MODE_11AC_VHT160)', 1)$PY_TAIL"
 

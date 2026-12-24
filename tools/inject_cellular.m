@@ -1055,19 +1055,39 @@ build_xpc_response(id req, const char *rcls)
 		Class cc = objc_getClass("CTCallCapabilities");
 		id obj = nil;
 		if (cc != Nil) {
+			static BOOL cc_dumped;
+			if (!cc_dumped) {
+				cc_dumped = YES;
+				unsigned cnt = 0;
+				Method *ms = class_copyMethodList(cc, &cnt);
+				NSMutableArray *names = [NSMutableArray array];
+				for (unsigned i = 0; ms != NULL && i < cnt && i < 24; i++) {
+					[names addObject:@(sel_getName(method_getName(ms[i])))];
+				}
+				free(ms);
+				cell_log("CTCallCapabilities methods (%u): %s", cnt, [[names componentsJoinedByString:@" "] UTF8String]);
+			}
 			@try {
 				obj = [[[cc alloc] init] autorelease];
 				if (obj != nil) {
-					if ([obj respondsToSelector:sel_registerName("setIsCSCallingAvailable:")])
-						kvc_try(obj, @"isCSCallingAvailable", @YES);
-					if ([obj respondsToSelector:sel_registerName("setIsVoLTECallingAvailable:")])
-						kvc_try(obj, @"isVoLTECallingAvailable", @YES);
-					if ([obj respondsToSelector:sel_registerName("setIsWifiCallingAvailable:")])
-						kvc_try(obj, @"isWifiCallingAvailable", @NO);
-					if ([obj respondsToSelector:sel_registerName("setIsEmergencyCallingOnWifiAllowed:")])
-						kvc_try(obj, @"isEmergencyCallingOnWifiAllowed", @NO);
-					if ([obj respondsToSelector:sel_registerName("setIsCarrierSupportsEmergencyCallOnWifiNoLimit:")])
-						kvc_try(obj, @"isCarrierSupportsEmergencyCallOnWifiNoLimit", @NO);
+					static const struct { const char *sel; BOOL val; } setters[] = {
+						{ "setIsCSCallingAvailable:", YES },
+						{ "setCSCallingAvailable:", YES },
+						{ "setIsVoLTECallingAvailable:", YES },
+						{ "setVoLTECallingAvailable:", YES },
+						{ "setIsWifiCallingAvailable:", NO },
+						{ "setWifiCallingAvailable:", NO },
+						{ "setIsEmergencyCallingOnWifiAllowed:", NO },
+						{ "setEmergencyCallingOnWifiAllowed:", NO },
+						{ "setIsCarrierSupportsEmergencyCallOnWifiNoLimit:", NO },
+						{ "setCarrierSupportsEmergencyCallOnWifiNoLimit:", NO },
+					};
+					for (size_t i = 0; i < sizeof(setters) / sizeof(setters[0]); i++) {
+						SEL s = sel_registerName(setters[i].sel);
+						if ([obj respondsToSelector:s]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(obj, s, setters[i].val);
+						}
+					}
 				}
 			} @catch (NSException *e) {
 				obj = nil;
