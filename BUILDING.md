@@ -1,4 +1,6 @@
-# 构建
+# 构建记录与底层工具
+
+> 首次部署请从 [main 部署指南](docs/DEPLOY.md) 开始。下文保留不同阶段的主机环境与实验步骤。OpenLaunchd、Darwin 26 单镜像和 P8 驻留载荷各有用途，请勿串用。
 
 上游 `Documentation/building.md` 是权威；这里只补本机（Windows 11 + WSL Ubuntu 24.04）的实际情况。
 
@@ -89,13 +91,11 @@ bash scripts/fetch-ci-and-pack.sh
 
 直接由本机 `scripts/pack-darwin26-boot.sh` 打包（`--artifact-dir` 或 `--run-id`）时同样先做 artifact 信任检查（`mach.development.bcm2837`/`loader.efi`/`OpenDuet.bin` 必须等于 manifest `build.artifact_file_sha256`，`git.head != repo HEAD` 默认中止、`--allow-different-head` 才放行并记录），打包前删除旧镜像与旧 sidecar，打包后写同样的 `.sha256`/`.build.json`。新增选项 `--fb-console-keep 1`：在 `--extra-args` 未设置 `fb_console_keep=` 时追加 `fb_console_keep=1`（诊断用：保持内核控制台留在屏上——`keep=1` 时 `show()` 跳过用户态帧的绘制/翻转，用户态画面不被呈现，并非盖在 UI 之上；默认 0 不改变原 boot-args）。Darwin 26 载荷新增必需文件 `darwin26-arm64e/haptic_check`（复制到 `/hakios/bin/haptic_check`），缺少它的旧 CI 产物会在预检阶段明确失败。
 
-## 6. 上机（纯 RAM 运行，不写手机闪存）
+## 6. 临时加载已经校验的镜像
 
 ```sh
 bash scripts/boot-now.sh                     # 默认镜像 upstream/bootloader/out/haotian/boot.img
 bash scripts/boot-now.sh --img /path/boot.img  # 指定其它已记录镜像
-# 若启动失败触发 ABL slot dirty 停在 fastboot，执行以下一行立即恢复 Android：
-# fastboot --set-active=a && fastboot continue
 ```
 
 `boot-now.sh` 在接触 `adb`/`fastboot` **之前**校验构建记录：`<img>.sha256` 与 `<img>.build.json` 缺失 → 拒绝启动（exit 1）；存在则必须通过 `python3 scripts/pack_record.py verify --img <img>`（镜像实际 SHA256 同时等于 `.sha256` 与 `build.json boot_img.sha256`，输入与 artifact manifest 一致），否则中止；通过后打印 `boot.img sha256`、`manifest_head`、`ci_run_id`、`recorded_at`。仅在调试时用 `--allow-unrecorded` 跳过该门禁（打印 WARNING；任何真机首启都不应使用）。
