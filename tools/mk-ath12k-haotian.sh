@@ -684,7 +684,7 @@ sub('  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_
     '        if (ch->flags & IEEE80211_CHAN_DISABLED) continue;\n'
     '        int f = ch->center_freq;\n'
     '        int unii_act = (f >= 5180 && f <= 5240) || (f >= 5745 && f <= 5825);\n'
-    '        if (unii_act && !(ch->flags & IEEE80211_CHAN_RADAR)) ch->flags &= ~IEEE80211_CHAN_NO_IR;\n'
+    '        if (f >= 5180 && f <= 5825) ch->flags &= ~(IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR);\n'
     '        int pri = (f >= 2412 && f <= 2472) || unii_act;\n'
     '        if ((pass == 0) == (pri != 0)) rq->req.channels[k++] = ch; } } }\n')
 sub('  lx_log(6, \"wifi: scan %u finished%s, %u networks\", nw_wifi_stats.scans, aborted ? \" (aborted)\" : \"\", nw_wifi_stats.bss_seen);\n',

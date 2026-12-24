@@ -855,7 +855,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
-/hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt
+/hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
@@ -872,7 +872,7 @@ else
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
-/hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt
+/hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos
@@ -1028,7 +1028,6 @@ d	755	501	501	/private/var/mobile/tmp
 d	755	501	501	/private/var/mobile/Documents
 d	755	501	501	/private/var/mobile/Media
 d	755	501	501	/private/var/mobile/Media/Recordings
-d	755	501	501	/private/var/mobile/Library/Recordings
 d	755	501	501	/private/var/mobile/Containers
 d	755	501	501	/private/var/mobile/Containers/Data
 d	755	501	501	/private/var/mobile/Containers/Data/Application
@@ -1037,6 +1036,7 @@ d	755	501	501	/private/var/mobile/Containers/Data/PluginKitPlugin
 d	755	501	501	/private/var/mobile/Containers/Shared
 d	755	501	501	/private/var/mobile/Containers/Shared/AppGroup
 d	755	501	501	/private/var/mobile/Library
+d	755	501	501	/private/var/mobile/Library/Recordings
 d	755	501	501	/private/var/mobile/Library/Application Support
 d	755	501	501	/private/var/mobile/Library/Audio
 d	755	501	501	/private/var/mobile/Library/BackBoard

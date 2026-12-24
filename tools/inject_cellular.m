@@ -3008,28 +3008,30 @@ hakios_cellular_init(void)
 	cell_log("loaded (Preferences=%d phone_or_sms=%d daemon_ct=%d cc_ext=%d)", prefs ? 1 : 0, phone_or_sms ? 1 : 0,
 	    daemon_ct ? 1 : 0, cc_ext ? 1 : 0);
 	cell_log_state();
-	if (springboard || cc_ext) {
-		if (springboard) {
-			hakios_sb_try_hooks();
-		}
+	if (springboard) {
+		hakios_sb_try_hooks();
+		return;
+	}
+	if (cc_ext) {
 		install_mg_hooks(NO);
 		cell_hook_ct();
 		dispatch_source_t sb_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
 		if (sb_timer != NULL) {
 			__block int sb_ticks = 0;
+			__block BOOL det_hooked = NO;
 			dispatch_source_set_timer(sb_timer, dispatch_time(DISPATCH_TIME_NOW, 300ull * NSEC_PER_MSEC),
 			    500ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(sb_timer, ^{
-				if (springboard) {
-					hakios_sb_try_hooks();
-				}
 				cell_hook_ct();
-				Class det = objc_getClass("PSCellularDataSettingsDetail");
-				if (det != Nil) {
-					cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
-					cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
-					cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+				if (!det_hooked) {
+					Class det = objc_getClass("PSCellularDataSettingsDetail");
+					if (det != Nil) {
+						det_hooked = YES;
+						cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+						cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+						cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+					}
 				}
 				if (++sb_ticks >= 20) {
 					dispatch_source_cancel(sb_timer);
