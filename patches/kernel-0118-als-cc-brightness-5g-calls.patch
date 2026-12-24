@@ -1,5 +1,5 @@
 diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
-index d19c26b..dcae627 100644
+index d19c26b..0e22dfa 100644
 --- a/components/brightness/inject_brightness.c
 +++ b/components/brightness/inject_brightness.c
 @@ -30,6 +30,7 @@
@@ -10,7 +10,7 @@ index d19c26b..dcae627 100644
  #include <string.h>
  #include <sys/sysctl.h>
  #include <unistd.h>
-@@ -329,6 +330,79 @@ typedef void (*sb_set_br_fn)(id, SEL, float, int, int, int, int);
+@@ -329,6 +330,77 @@ typedef void (*sb_set_br_fn)(id, SEL, float, int, int, int, int);
  static sb_set_br_fn orig_sb_set_br;
  typedef void (*cc_slider_fn)(id, SEL, id);
  static cc_slider_fn orig_cc_slider;
@@ -20,11 +20,9 @@ index d19c26b..dcae627 100644
 +typedef void (*dyn_br_d_fn)(id, SEL, double);
 +static dyn_br_f_fn orig_dyn_f[4];
 +static SEL orig_dyn_f_sel[4];
-+static Class orig_dyn_f_cls[4];
 +static unsigned orig_dyn_f_n;
 +static dyn_br_d_fn orig_dyn_d[4];
 +static SEL orig_dyn_d_sel[4];
-+static Class orig_dyn_d_cls[4];
 +static unsigned orig_dyn_d_n;
 +
 +static void
@@ -90,7 +88,7 @@ index d19c26b..dcae627 100644
  
  static void
  my_sb_set_br(id self, SEL _cmd, float level, int a, int b, int c, int d)
-@@ -370,12 +444,94 @@ my_cc_slider(id self, SEL _cmd, id slider)
+@@ -370,12 +442,92 @@ my_cc_slider(id self, SEL _cmd, id slider)
  	}
  }
  
@@ -134,7 +132,6 @@ index d19c26b..dcae627 100644
 +				    (strcmp(sn, "setBrightness:") == 0 || strcmp(sn, "setBrightnessLevel:") == 0 ||
 +				     strcmp(sn, "_setBrightnessLevel:") == 0) &&
 +				    strncmp(enc, "v20@0:8f16", 10) == 0) {
-+					orig_dyn_f_cls[orig_dyn_f_n] = cls[i];
 +					orig_dyn_f_sel[orig_dyn_f_n] = sel;
 +					orig_dyn_f[orig_dyn_f_n] = (dyn_br_f_fn)method_setImplementation(ms[j], (IMP)my_dyn_br_f);
 +					orig_dyn_f_n++;
@@ -144,7 +141,6 @@ index d19c26b..dcae627 100644
 +				    (strcmp(sn, "setBrightness:") == 0 || strcmp(sn, "setBrightnessLevel:") == 0 ||
 +				     strcmp(sn, "_setBrightnessLevel:") == 0) &&
 +				    strncmp(enc, "v24@0:8d16", 10) == 0) {
-+					orig_dyn_d_cls[orig_dyn_d_n] = cls[i];
 +					orig_dyn_d_sel[orig_dyn_d_n] = sel;
 +					orig_dyn_d[orig_dyn_d_n] = (dyn_br_d_fn)method_setImplementation(ms[j], (IMP)my_dyn_br_d);
 +					orig_dyn_d_n++;
@@ -186,7 +182,7 @@ index d19c26b..dcae627 100644
  	Class sb = objc_getClass("SBDisplayBrightnessController");
  	if (sb != NULL && orig_sb_set_br == NULL) {
  		Method m = class_getInstanceMethod(sb, sel_registerName("_setBrightnessLevel:animated:scale:cancelTransaction:commit:"));
-@@ -465,5 +621,10 @@ brightness_init(void)
+@@ -465,5 +617,10 @@ brightness_init(void)
  		hook(which);
  	}
  	hook_cc_brightness();
@@ -198,7 +194,7 @@ index d19c26b..dcae627 100644
  	objc_addLoadImageFunc(image_loaded);
  }
 diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
-index 96de0d0..cd2c981 100644
+index 96de0d0..d4046a6 100644
 --- a/drivers/board/ssc.c
 +++ b/drivers/board/ssc.c
 @@ -110,6 +110,11 @@ static struct {
@@ -383,15 +379,15 @@ index 96de0d0..cd2c981 100644
 -							ssc.aux_light.has_lux = true;
 -							const char *src = ssc.aux_light.name[0] ? ssc.aux_light.name : "ssc-aux-als";
 -							hakios_als_report(mlx > 0xffffffffll ? 0xffffffffu : (uint32_t)mlx, src);
-+						if (strstr(pname, "tcs") != NULL || strstr(pname, "TCS") != NULL ||
-+						    strstr(ptype, "light") != NULL || strstr(ptype, "als") != NULL ||
-+						    strstr(ptype, "rgb") != NULL || strstr(ptype, "cct") != NULL ||
-+						    strstr(ptype, "flicker") != NULL) {
++						if (strnstr(pname, "tcs", sizeof(pname)) != NULL || strnstr(pname, "TCS", sizeof(pname)) != NULL ||
++						    strnstr(ptype, "light", sizeof(ptype)) != NULL || strnstr(ptype, "als", sizeof(ptype)) != NULL ||
++						    strnstr(ptype, "rgb", sizeof(ptype)) != NULL || strnstr(ptype, "cct", sizeof(ptype)) != NULL ||
++						    strnstr(ptype, "flicker", sizeof(ptype)) != NULL) {
 +							tell("ssc: catalog[%u]: type=\"%s\" name=\"%s\" vendor=\"%s\" id=%#llx %#llx\n",
 +							    pi, ptype, pname, pvend, low, high);
 +							if (!ssc.aux_light.found &&
 +							    strcmp(ptype, "flicker") != 0 &&
-+							    (strstr(ptype, "light") != NULL || strstr(ptype, "als") != NULL) &&
++							    (strnstr(ptype, "light", sizeof(ptype)) != NULL || strnstr(ptype, "als", sizeof(ptype)) != NULL) &&
 +							    (!ssc.sensor[HAKIOS_MOTION_LIGHT].found ||
 +							     low != ssc.sensor[HAKIOS_MOTION_LIGHT].low ||
 +							     high != ssc.sensor[HAKIOS_MOTION_LIGHT].high)) {
