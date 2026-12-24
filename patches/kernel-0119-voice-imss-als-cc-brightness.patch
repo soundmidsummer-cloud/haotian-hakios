@@ -1,0 +1,171 @@
+diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
+index 0e22dfa..d463d85 100644
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -187,8 +187,7 @@ to_kernel(CFTypeRef key, CFTypeRef value)
+ 
+ 	log_bright_key_once(key, value);
+ 	if (key_is(key, CFSTR("DisplayBrightness")) || key_is(key, CFSTR("DisplayBrightness2")) ||
+-	    key_is(key, CFSTR("Brightness")) || key_is(key, CFSTR("DisplayBrightnessFactor")) ||
+-	    key_is(key, CFSTR("BrightnessFactor")) || key_is(key, CFSTR("UserBrightness"))) {
++	    key_is(key, CFSTR("Brightness")) || key_is(key, CFSTR("UserBrightness"))) {
+ 		if (!brightness_of(value, &number) || !(number == number)) {
+ 			if (log_count++ < 25) {
+ 				char k[64] = "?", line[192];
+@@ -224,7 +223,7 @@ from_kernel(CFTypeRef key)
+ {
+ 	int value;
+ 
+-	if (key_is(key, CFSTR("DisplayBrightness"))) {
++	if (key_is(key, CFSTR("DisplayBrightness")) || key_is(key, CFSTR("DisplayBrightness2"))) {
+ 		int automatic = 0;
+ 		float level;
+ 
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 85a6025..634fe09 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5063,6 +5063,7 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+ 	if (m[0] == 4u) {
++		say("voice: ind msg=%#x len=%zu\n", (unsigned)message, length);
+ 		if (message == VOICE_ALL_CALL_STATUS_IND) {
+ 			voice_parse_calls(m, length, 0x01u, 0x10u);
+ 		} else if (message == VOICE_SPEECH_CODEC_IND && (v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 5u) {
+@@ -5075,6 +5076,7 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 		return;
+ 	}
+ 	if (message == VOICE_GET_ALL_CALL_INFO) {
++		say("voice: GET_ALL_CALL_INFO rsp len=%zu\n", length);
+ 		voice_parse_calls(m, length, 0x10u, 0x11u);
+ 		return;
+ 	}
+@@ -5094,6 +5096,9 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 		snprintf(line, sizeof(line), "R %x %u %u %s\n", (unsigned)message, result, error, id_text);
+ 		voice_enqueue(line);
+ 		say("voice: response %#x result=%u error=%u call=%s\n", (unsigned)message, result, error, id_text);
++		if (message == VOICE_DIAL_CALL && result == 0) {
++			(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++		}
+ 	} else if (message == VOICE_INDICATION_REGISTER) {
+ 		uint32_t result = 1u, error = 0u;
+ 
+@@ -5206,6 +5211,14 @@ voice_handle_cmd(const char *cmd)
+ 		}
+ 		return voice_request(VOICE_STOP_CONT_DTMF, tlv, sizeof(tlv));
+ 	}
++	if (op == 'S') {
++		unsigned spk = 0;
++		if (!voice_parse_uint(cmd + 2, &spk, NULL)) {
++			return EINVAL;
++		}
++		say("voice: audio route -> %s\n", spk ? "SPEAKER" : "EARPIECE");
++		return 0;
++	}
+ 	if (op == 'T') {
+ 		unsigned cid = 0;
+ 		const char *rest = NULL;
+@@ -5422,6 +5435,7 @@ imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+ 	if ((message == IMSA_GET_REG_STATUS && m[0] == 2u) || (message == IMSA_REG_STATUS_IND && m[0] == 4u)) {
++		static bool reg_logged;
+ 		uint32_t reg = ims_registered;
+ 
+ 		if (message == IMSA_GET_REG_STATUS) {
+@@ -5437,11 +5451,14 @@ imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 				reg = v[0] != 0 ? 2u : 0u;
+ 			}
+ 		}
+-		if (reg != ims_registered) {
++		if (!reg_logged || reg != ims_registered) {
++			reg_logged = true;
+ 			ims_registered = reg;
+-			say("imsa: IMS registration status=%u (0=none 1=registering 2=registered 3=limited)\n", ims_registered);
++			say("imsa: IMS registration status=%u (0=none 1=registering 2=registered 3=limited, msg=%#x len=%zu)\n",
++			    ims_registered, (unsigned)message, length);
+ 		}
+ 	} else if ((message == IMSA_GET_SVC_STATUS && m[0] == 2u) || (message == IMSA_SVC_STATUS_IND && m[0] == 4u)) {
++		static bool svc_logged;
+ 		uint32_t sms = ims_sms, voip = ims_voice;
+ 
+ 		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 4u) {
+@@ -5450,10 +5467,12 @@ imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 		if ((v = qmi_tlv(m, length, 0x11u, &sz)) != NULL && sz >= 4u) {
+ 			voip = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+ 		}
+-		if (sms != ims_sms || voip != ims_voice) {
++		if (!svc_logged || sms != ims_sms || voip != ims_voice) {
++			svc_logged = true;
+ 			ims_sms = sms;
+ 			ims_voice = voip;
+-			say("imsa: IMS services: voice=%u sms=%u (0=none 1=limited 2=full)\n", ims_voice, ims_sms);
++			say("imsa: IMS services: voice=%u sms=%u (0=none 1=limited 2=full, msg=%#x len=%zu)\n",
++			    ims_voice, ims_sms, (unsigned)message, length);
+ 		}
+ 	}
+ }
+@@ -5590,15 +5609,30 @@ imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 			ims = v[0];
+ 		}
+ 		say("imss: IMS service config: volte=%d vt=%d sms=%d ims=%d (len=%zu)\n", volte, vt, sms, ims, length);
++		/* Dump all TLV tags, lengths, and first byte in GET_SVC_ENABLE (0x0090) so SM8750 0x008F IDs are exact. */
++		{
++			char tbuf[220];
++			size_t pos = 0, off = 7u;
++			while (off + 3u <= length && pos + 16u < sizeof(tbuf)) {
++				uint8_t tag = m[off];
++				uint16_t tlen = (uint16_t)(m[off + 1u] | (m[off + 2u] << 8));
++				off += 3u;
++				if (off + tlen > length) break;
++				pos += (size_t)snprintf(tbuf + pos, sizeof(tbuf) - pos, "%02x(%u)=%02x ",
++				    tag, (unsigned)tlen, tlen > 0 ? m[off] : 0u);
++				off += tlen;
++			}
++			say("imss: 0x0090 TLVs: %s\n", tbuf);
++		}
+ 		if (!imss_enable_sent && (volte != 1 || ims == 0)) {
+ 			/* Enable VoLTE/VoNR + SMS-over-IP + IMS service on sub 0 (RAM-only via rmtfs). */
+ 			static const uint8_t enable_tlvs[] = {
+-				0x10u, 1u, 0u, 1u,      /* volte_enabled = 1 */
++				0x11u, 1u, 0u, 1u,      /* vt/volte = 1 */
++				0x12u, 1u, 0u, 1u,      /* volte_enabled = 1 */
+ 				0x15u, 1u, 0u, 1u,      /* sms_service_status = 1 */
+-				0x18u, 1u, 0u, 1u,      /* ims_service_status = 1 */
+ 			};
+ 			imss_enable_sent = true;
+-			say("imss: sending SET_SVC_ENABLE(volte=1, sms=1, ims=1)\n");
++			say("imss: sending SET_SVC_ENABLE(0x11=1, 0x12=1, 0x15=1)\n");
+ 			imss_send(IMSS_SET_SVC_ENABLE, enable_tlvs, sizeof(enable_tlvs));
+ 		}
+ 	} else if (message == IMSS_SET_SVC_ENABLE) {
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index d4046a6..ef957b2 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -962,8 +962,14 @@ report(const uint8_t *data, size_t length)
+ 							tell("ssc: catalog[%u]: type=\"%s\" name=\"%s\" vendor=\"%s\" id=%#llx %#llx\n",
+ 							    pi, ptype, pname, pvend, low, high);
+ 							if (!ssc.aux_light.found &&
++							    strnstr(pname, "TCS3720", sizeof(pname)) == NULL &&
++							    strnstr(pname, "tcs3720", sizeof(pname)) == NULL &&
+ 							    strcmp(ptype, "flicker") != 0 &&
+-							    (strnstr(ptype, "light", sizeof(ptype)) != NULL || strnstr(ptype, "als", sizeof(ptype)) != NULL) &&
++							    strnstr(ptype, "prox", sizeof(ptype)) == NULL &&
++							    (strnstr(ptype, "light", sizeof(ptype)) != NULL ||
++							     strnstr(ptype, "als", sizeof(ptype)) != NULL ||
++							     strnstr(pname, "tcs3408", sizeof(pname)) != NULL ||
++							     strnstr(pname, "TCS3408", sizeof(pname)) != NULL) &&
+ 							    (!ssc.sensor[HAKIOS_MOTION_LIGHT].found ||
+ 							     low != ssc.sensor[HAKIOS_MOTION_LIGHT].low ||
+ 							     high != ssc.sensor[HAKIOS_MOTION_LIGHT].high)) {
+@@ -1167,7 +1173,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 				aux_probed = true;
+ 				ask_lookup("", false);
+ 			}
+-			for (unsigned pi = 0; pi < ssc.probe_count && !ssc.aux_light.found; pi++) {
++			for (unsigned pi = 0; pi < ssc.probe_count; pi++) {
+ 				if (!ssc.probe[pi].asked) {
+ 					ssc.probe[pi].asked = true;
+ 					if (sensor_of(ssc.probe[pi].low, ssc.probe[pi].high) < 0) {

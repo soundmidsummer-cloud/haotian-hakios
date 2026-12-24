@@ -267,6 +267,16 @@ static void
 answer_line(unsigned message, unsigned result, unsigned error, const char *id_text)
 {
 	say("the modem answers %#x: result %u, error %u, call %s", message, result, error, id_text);
+	if (message == 0x20 && result == 0 && id_text != NULL && id_text[0] >= '1' && id_text[0] <= '9') {
+		unsigned cid = (unsigned)strtoul(id_text, NULL, 10);
+		for (int i = 0; i < MAX_CALLS; i++) {
+			if (calls[i].used && calls[i].id == 0 && calls[i].direction == 1) {
+				calls[i].id = cid;
+				say("assigned call id %u from 0x20 dial response", cid);
+				break;
+			}
+		}
+	}
 	if (message == 0x20 && result != 0) {
 		/* the dial was refused: the outgoing call the modem never numbered fails */
 		for (int i = 0; i < MAX_CALLS; i++) {
@@ -1901,6 +1911,49 @@ vm_avcap_auth(id self, SEL _cmd, id mediaType)
 }
 
 static IMP vm_setcat_was, vm_setcat2_was, vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
+static IMP vm_cap_start_was, vm_aw_start_was;
+
+static void
+vm_cap_start_fn(id self, SEL _cmd)
+{
+	say("VoiceMemos AVCaptureSession startRunning");
+	((void (*)(id, SEL))vm_cap_start_was)(self, _cmd);
+}
+
+static BOOL
+vm_aw_start_fn(id self, SEL _cmd)
+{
+	BOOL ok = ((BOOL (*)(id, SEL))vm_aw_start_was)(self, _cmd);
+	id err = [self respondsToSelector:sel_registerName("error")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
+	say("VoiceMemos AVAssetWriter startWriting -> %d err=%s", ok ? 1 : 0, err ? [err description].UTF8String : "nil");
+	return ok;
+}
+
+static void
+vm_dump_audio_session(const char *tag)
+{
+	@try {
+		Class s = objc_getClass("AVAudioSession");
+		if (s == Nil) return;
+		id sh = ((id (*)(id, SEL))objc_msgSend)(s, sel_registerName("sharedInstance"));
+		if (sh == nil) return;
+		BOOL avail = [sh respondsToSelector:sel_registerName("isInputAvailable")] ?
+		    ((BOOL (*)(id, SEL))objc_msgSend)(sh, sel_registerName("isInputAvailable")) : NO;
+		NSInteger ch = [sh respondsToSelector:sel_registerName("inputNumberOfChannels")] ?
+		    ((NSInteger (*)(id, SEL))objc_msgSend)(sh, sel_registerName("inputNumberOfChannels")) : -1;
+		id inputs = [sh respondsToSelector:sel_registerName("availableInputs")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(sh, sel_registerName("availableInputs")) : nil;
+		id route = [sh respondsToSelector:sel_registerName("currentRoute")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(sh, sel_registerName("currentRoute")) : nil;
+		say("VoiceMemos session(%s): inputAvail=%d inCh=%ld availInputs=%s route=%s",
+		    tag, avail ? 1 : 0, (long)ch,
+		    inputs ? [inputs description].UTF8String : "nil",
+		    route ? [route description].UTF8String : "nil");
+	} @catch (NSException *e) {
+		say("VoiceMemos session(%s) exc: %s", tag, e.reason.UTF8String ?: "?");
+	}
+}
 
 static BOOL
 vm_setcat2_fn(id self, SEL _cmd, id cat, NSError **err)
@@ -1954,6 +2007,9 @@ vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
 	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))vm_setact_was)(self, _cmd, active, opts, &local);
 	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
 	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (active) {
+		vm_dump_audio_session("after-setActive1");
+	}
 	if (err) *err = local;
 	return ok;
 }
@@ -2039,6 +2095,22 @@ voicememos_install_hooks(void)
 		Method m = class_getInstanceMethod(ae, sel_registerName("startAndReturnError:"));
 		if (m != NULL) {
 			vm_eng_was = method_setImplementation(m, (IMP)vm_eng_fn);
+			hooked++;
+		}
+	}
+	Class cs = objc_getClass("AVCaptureSession");
+	if (cs != Nil && vm_cap_start_was == NULL) {
+		Method m = class_getInstanceMethod(cs, sel_registerName("startRunning"));
+		if (m != NULL) {
+			vm_cap_start_was = method_setImplementation(m, (IMP)vm_cap_start_fn);
+			hooked++;
+		}
+	}
+	Class aw = objc_getClass("AVAssetWriter");
+	if (aw != Nil && vm_aw_start_was == NULL) {
+		Method m = class_getInstanceMethod(aw, sel_registerName("startWriting"));
+		if (m != NULL) {
+			vm_aw_start_was = method_setImplementation(m, (IMP)vm_aw_start_fn);
 			hooked++;
 		}
 	}

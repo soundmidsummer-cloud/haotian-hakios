@@ -1760,8 +1760,8 @@ my_ct_data_set(id self, SEL _cmd, BOOL on)
 {
 	(void)self;
 	(void)_cmd;
-	data_switch_set(on, "-[PSUICoreTelephonyDataCache setCellularDataEnabled:]");
-	notify_cell_controllers();
+	cell_log("Settings: ignored internal -[PSUICoreTelephonyDataCache setCellularDataEnabled:%d] (preserving kernel cellular_mode)",
+	    on ? 1 : 0);
 }
 
 static BOOL
@@ -3013,7 +3013,7 @@ hakios_cellular_init(void)
 		return;
 	}
 	if (cc_ext) {
-		install_mg_hooks(NO);
+		install_mg_hooks(YES);
 		cell_hook_ct();
 		dispatch_source_t sb_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
