@@ -847,9 +847,9 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
-/hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent
+/hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -873,9 +873,9 @@ else
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt
-/hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent
+/hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
@@ -1027,6 +1027,8 @@ d	755	501	501	/private/var/mobile
 d	755	501	501	/private/var/mobile/tmp
 d	755	501	501	/private/var/mobile/Documents
 d	755	501	501	/private/var/mobile/Media
+d	755	501	501	/private/var/mobile/Media/Recordings
+d	755	501	501	/private/var/mobile/Library/Recordings
 d	755	501	501	/private/var/mobile/Containers
 d	755	501	501	/private/var/mobile/Containers/Data
 d	755	501	501	/private/var/mobile/Containers/Data/Application

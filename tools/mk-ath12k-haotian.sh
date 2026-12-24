@@ -200,7 +200,19 @@ sub('\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[a
     '\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (1u << 8) | (u32)sar, pdev->pdev_id);\n'
     '\t\tar->txpower_limit_2g = ar->txpower_limit_5g = (1u << 8) | (u32)sar;\n'
     '\t  } }\n'
-    '\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[ar->pdev_idx]);\n')
+    '\trcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],\n\t\t\t   &ab->pdevs[ar->pdev_idx]);\n'
+    '\tif (ab->hw_params->current_cc_support && (ar->alpha2[0] != \'U\' || ar->alpha2[1] != \'S\')) {\n'
+    '\t\tstruct wmi_set_current_country_arg cc_arg = {};\n'
+    '\t\tath12k_info(ab, \"boot regd: switching country to US for full 5 GHz U-NII-2E (5470-5725 MHz)\\\\n\");\n'
+    '\t\tmemcpy(&cc_arg.alpha2, \"US\", 2);\n'
+    '\t\tmemcpy(&ar->alpha2, \"US\", 2);\n'
+    '\t\tar->regdom_set_by_user = true;\n'
+    '\t\treinit_completion(&ar->regd_update_completed);\n'
+    '\t\tif (ath12k_wmi_send_set_current_country_cmd(ar, &cc_arg) == 0) {\n'
+    '\t\t\twait_for_completion_timeout(&ar->regd_update_completed, msecs_to_jiffies(500));\n'
+    '\t\t\tath12k_reg_update_chan_list(ar, false);\n'
+    '\t\t}\n'
+    '\t}\n')
 sub('\tif (req->n_ssids) {\n\t\targ->num_ssids = req->n_ssids;\n',
     '\tif (req->n_ssids && !({ extern int haotian_wifi_passive(void); haotian_wifi_passive(); })) {\n\t\targ->num_ssids = req->n_ssids;\n')
 sub('\t/* txpwr is set as 2 units per dBm in FW*/\n\ttxpower = min_t(u32, max_t(u32, ar->min_tx_power, txpower),\n\t\t\tar->max_tx_power) * 2;\n',

@@ -328,10 +328,10 @@ echo "== 6. Verification =="
 lipo -info "$AIR_OUT" "$BUNDLE/AnnibaleMetal"
 otool -hv "$AIR_OUT" "$BUNDLE/AnnibaleMetal"
 otool -L "$AIR_OUT" "$BUNDLE/AnnibaleMetal"
-strings "$BUNDLE/AnnibaleMetal" | grep -q "AnnibaleMetalDevice" || {
+if ! strings "$BUNDLE/AnnibaleMetal" | grep "AnnibaleMetalDevice" >/dev/null; then
 	echo "FAIL: AnnibaleMetalDevice class marker missing from AnnibaleMetal" >&2
 	exit 1
-}
+fi
 codesign -dv "$AIR_OUT" 2>&1 | grep -q "Signature=adhoc" || {
 	echo "FAIL: libannibaleair.dylib is not adhoc-signed" >&2
 	exit 1

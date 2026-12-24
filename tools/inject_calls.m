@@ -1675,6 +1675,64 @@ ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
 {
 	NSString *scheme = [url respondsToSelector:@selector(scheme)] ? [url performSelector:@selector(scheme)] : nil;
 	say("UIApplication openURL scheme=%s", scheme ? scheme.UTF8String : "?");
+	if (scheme != nil && ([scheme caseInsensitiveCompare:@"tel"] == NSOrderedSame ||
+	    [scheme caseInsensitiveCompare:@"telprompt"] == NSOrderedSame)) {
+		@try {
+			Class dr_cls = objc_getClass("TUDialRequest");
+			Class cc_cls = objc_getClass("TUCallCenter");
+			id req = nil;
+			if (dr_cls != Nil && [dr_cls instancesRespondToSelector:sel_registerName("initWithURL:")]) {
+				req = ((id (*)(id, SEL, id))objc_msgSend)([dr_cls alloc], sel_registerName("initWithURL:"), url);
+			}
+			if (req == nil && dr_cls != Nil) {
+				Class pm_cls = objc_getClass("TUCallProviderManager");
+				Class h_cls = objc_getClass("TUHandle");
+				id pm = pm_cls != Nil ? [[pm_cls alloc] init] : nil;
+				id tp = (pm != nil && [pm respondsToSelector:sel_registerName("telephonyProvider")]) ?
+				    ((id (*)(id, SEL))objc_msgSend)(pm, sel_registerName("telephonyProvider")) : nil;
+				NSString *raw = [url respondsToSelector:@selector(resourceSpecifier)] ?
+				    [url performSelector:@selector(resourceSpecifier)] : nil;
+				if (tp != nil && raw != nil) {
+					req = ((id (*)(id, SEL, id))objc_msgSend)([dr_cls alloc], sel_registerName("initWithProvider:"), tp);
+					if (req != nil && h_cls != Nil) {
+						id h = ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([h_cls alloc],
+						    sel_registerName("initWithType:value:"), (NSInteger)2, raw);
+						if ([req respondsToSelector:sel_registerName("setHandle:")]) {
+							((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setHandle:"), h);
+						}
+					}
+				}
+			}
+			if (req != nil && cc_cls != Nil && [cc_cls respondsToSelector:sel_registerName("sharedInstance")]) {
+				if ([req respondsToSelector:sel_registerName("setShowUIPrompt:")]) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShowUIPrompt:"), NO);
+				}
+				id cc = ((id (*)(id, SEL))objc_msgSend)(cc_cls, sel_registerName("sharedInstance"));
+				say("MobilePhone direct-dialing via TUCallCenter (req=%s valid=%d)",
+				    object_getClassName(req),
+				    [req respondsToSelector:sel_registerName("isValid")] ?
+				        (int)((BOOL (*)(id, SEL))objc_msgSend)(req, sel_registerName("isValid")) : -1);
+				if ([cc respondsToSelector:sel_registerName("dialWithRequest:completion:")]) {
+					void (^done)(id, NSError *) = ^(id call, NSError *err) {
+						say("MobilePhone direct-dial completion: call=%s err=%s",
+						    call ? object_getClassName(call) : "nil",
+						    err ? err.description.UTF8String : "nil");
+					};
+					((void (*)(id, SEL, id, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:completion:"), req, done);
+				} else if ([cc respondsToSelector:sel_registerName("dialWithRequest:")]) {
+					id c = ((id (*)(id, SEL, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:"), req);
+					say("MobilePhone direct-dial returned call=%s", c ? object_getClassName(c) : "nil");
+				}
+				if (comp != nil) {
+					void (^cblk)(BOOL) = comp;
+					cblk(YES);
+				}
+				return;
+			}
+		} @catch (NSException *e) {
+			say("MobilePhone direct-dial exception: %s", e.reason.UTF8String ?: "?");
+		}
+	}
 	((void (*)(id, SEL, id, id, id))ui_openurl_was)(self, _cmd, url, opts, comp);
 }
 static id
@@ -1817,9 +1875,148 @@ calls_dump_phone_state(void)
 	}
 }
 
+static NSUInteger
+vm_rec_perm_granted(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 1735552628u; /* 'gran' = AVAudioSessionRecordPermissionGranted */
+}
+
+static void
+vm_req_rec_perm(id self, SEL _cmd, void (^resp)(BOOL))
+{
+	(void)self;
+	(void)_cmd;
+	say("VoiceMemos requestRecordPermission -> YES");
+	if (resp != nil) {
+		resp(YES);
+	}
+}
+
+static long
+vm_avcap_auth(id self, SEL _cmd, id mediaType)
+{
+	(void)self;
+	(void)_cmd;
+	(void)mediaType;
+	return 3; /* AVAuthorizationStatusAuthorized */
+}
+
+static IMP vm_setcat_was, vm_setact_was, vm_rec_was, vm_eng_was;
+
+static BOOL
+vm_setcat_fn(id self, SEL _cmd, id cat, id mode, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(self, _cmd, cat, mode, opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s opts=%#lx -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
+	    (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))vm_setact_was)(self, _cmd, active, opts, &local);
+	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
+	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_rec_fn(id self, SEL _cmd)
+{
+	BOOL ok = ((BOOL (*)(id, SEL))vm_rec_was)(self, _cmd);
+	say("VoiceMemos AVAudioRecorder record -> %d", ok ? 1 : 0);
+	return ok;
+}
+
+static BOOL
+vm_eng_fn(id self, SEL _cmd, NSError **err)
+{
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, NSError **))vm_eng_was)(self, _cmd, &local);
+	say("VoiceMemos AVAudioEngine startAndReturnError -> %d err=%s",
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static void
+voicememos_install_hooks(void)
+{
+	unsigned hooked = 0;
+	Class s = objc_getClass("AVAudioSession");
+	if (s != Nil) {
+		Method m;
+		if ((m = class_getInstanceMethod(s, sel_registerName("recordPermission"))) != NULL) {
+			method_setImplementation(m, (IMP)vm_rec_perm_granted);
+			hooked++;
+		}
+		if ((m = class_getInstanceMethod(s, sel_registerName("requestRecordPermission:"))) != NULL) {
+			method_setImplementation(m, (IMP)vm_req_rec_perm);
+			hooked++;
+		}
+		if (vm_setcat_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:mode:options:error:"))) != NULL) {
+			vm_setcat_was = method_setImplementation(m, (IMP)vm_setcat_fn);
+			hooked++;
+		}
+		if (vm_setact_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setActive:withOptions:error:"))) != NULL) {
+			vm_setact_was = method_setImplementation(m, (IMP)vm_setact_fn);
+			hooked++;
+		}
+	}
+	Class ac = objc_getClass("AVCaptureDevice");
+	if (ac != Nil) {
+		Method m = class_getClassMethod(ac, sel_registerName("authorizationStatusForMediaType:"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_avcap_auth);
+			hooked++;
+		}
+	}
+	Class ar = objc_getClass("AVAudioRecorder");
+	if (ar != Nil && vm_rec_was == NULL) {
+		Method m = class_getInstanceMethod(ar, sel_registerName("record"));
+		if (m != NULL) {
+			vm_rec_was = method_setImplementation(m, (IMP)vm_rec_fn);
+			hooked++;
+		}
+	}
+	Class ae = objc_getClass("AVAudioEngine");
+	if (ae != Nil && vm_eng_was == NULL) {
+		Method m = class_getInstanceMethod(ae, sel_registerName("startAndReturnError:"));
+		if (m != NULL) {
+			vm_eng_was = method_setImplementation(m, (IMP)vm_eng_fn);
+			hooked++;
+		}
+	}
+	say("VoiceMemos audio/permission hooks installed (%u)", hooked);
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
+	if (strcmp(getprogname(), "VoiceMemos") == 0) {
+		voicememos_install_hooks();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			voicememos_install_hooks();
+		});
+		return;
+	}
+	if (strcmp(getprogname(), "SpringBoard") == 0) {
+		calls_enable_tu_capabilities();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			calls_enable_tu_capabilities();
+		});
+		return;
+	}
 	if (strcmp(getprogname(), "InCallService") == 0) {
 		ics_init();
 		return;

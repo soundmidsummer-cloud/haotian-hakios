@@ -1,0 +1,272 @@
+diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
+index 35e0b06..d19c26b 100644
+--- a/components/brightness/inject_brightness.c
++++ b/components/brightness/inject_brightness.c
+@@ -118,18 +118,20 @@ brightness_of(CFTypeRef value, double *out)
+ 	}
+ 	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+ 		CFDictionaryRef d = (CFDictionaryRef)value;
+-		static CFStringRef keys[4];
++		static CFStringRef keys[6];
+ 		if (keys[0] == NULL) {
+ 			keys[0] = CFSTR("Brightness");
+ 			keys[1] = CFSTR("DisplayBrightness");
+-			keys[2] = CFSTR("Nits");
+-			keys[3] = CFSTR("NitsPhysical");
++			keys[2] = CFSTR("BrightnessLevel");
++			keys[3] = CFSTR("Value");
++			keys[4] = CFSTR("Nits");
++			keys[5] = CFSTR("NitsPhysical");
+ 		}
+-		for (int i = 0; i < 4; i++) {
++		for (int i = 0; i < 6; i++) {
+ 			CFTypeRef v = CFDictionaryGetValue(d, keys[i]);
+ 			double n = 0;
+ 			if (number_of(v, &n)) {
+-				if (i >= 2 && n > 1.0) {
++				if (i >= 4 && n > 1.0) {
+ 					/* nits (5..400) -> 0..1 */
+ 					n = (n - 5.0) / 395.0;
+ 				}
+@@ -141,6 +143,40 @@ brightness_of(CFTypeRef value, double *out)
+ 	return false;
+ }
+ 
++static void
++log_bright_key_once(CFTypeRef key, CFTypeRef value)
++{
++	static char seen[20][64];
++	static int seen_n;
++	char k[64] = "";
++
++	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID()) {
++		return;
++	}
++	CFStringGetCString((CFStringRef)key, k, sizeof(k), kCFStringEncodingUTF8);
++	if (strstr(k, "Bright") == NULL && strstr(k, "bright") == NULL && strstr(k, "Nits") == NULL) {
++		return;
++	}
++	for (int i = 0; i < seen_n; i++) {
++		if (strcmp(seen[i], k) == 0) {
++			return;
++		}
++	}
++	if (seen_n < 20) {
++		strlcpy(seen[seen_n++], k, sizeof(seen[0]));
++		char line[256];
++		double num = 0;
++		if (brightness_of(value, &num)) {
++			snprintf(line, sizeof(line), "hakios-brightness: %s: key \"%s\" = %.4f (type=%lu)\n",
++			    process, k, num, value ? (unsigned long)CFGetTypeID(value) : 0ul);
++		} else {
++			snprintf(line, sizeof(line), "hakios-brightness: %s: key \"%s\" (unparsed type=%lu)\n",
++			    process, k, value ? (unsigned long)CFGetTypeID(value) : 0ul);
++		}
++		say(line);
++	}
++}
++
+ /* What the kernel is told, for a property of ours (any other is not looked at). */
+ static void
+ to_kernel(CFTypeRef key, CFTypeRef value)
+@@ -148,8 +184,10 @@ to_kernel(CFTypeRef key, CFTypeRef value)
+ 	static int log_count;
+ 	double number;
+ 
++	log_bright_key_once(key, value);
+ 	if (key_is(key, CFSTR("DisplayBrightness")) || key_is(key, CFSTR("DisplayBrightness2")) ||
+-	    key_is(key, CFSTR("Brightness"))) {
++	    key_is(key, CFSTR("Brightness")) || key_is(key, CFSTR("DisplayBrightnessFactor")) ||
++	    key_is(key, CFSTR("BrightnessFactor")) || key_is(key, CFSTR("UserBrightness"))) {
+ 		if (!brightness_of(value, &number) || !(number == number)) {
+ 			if (log_count++ < 25) {
+ 				char k[64] = "?", line[192];
+@@ -163,13 +201,14 @@ to_kernel(CFTypeRef key, CFTypeRef value)
+ 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
+ 		int lvl = (int)(number * 1000.0 + 0.5);
+ 		bool ok = write_value("hw.backlight.level", lvl);
+-		if (log_count++ < 25) {
++		if (log_count < 15 || (log_count % 8) == 0) {
+ 			char k[64] = "?", line[192];
+ 			CFStringGetCString((CFStringRef)key, k, sizeof(k), kCFStringEncodingUTF8);
+ 			snprintf(line, sizeof(line), "hakios-brightness: %s: set %s -> level %d (%s)\n",
+ 			    process, k, lvl, ok ? "ok" : "err");
+ 			say(line);
+ 		}
++		log_count++;
+ 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+ 		if (!number_of(value, &number)) {
+ 			return;
+@@ -285,6 +324,86 @@ hook(int which)
+ 
+ static bool hook_queued;                /* a look on the main queue is asked for and has not begun */
+ 
++static bool sb_bc_hooked;
++typedef void (*sb_set_br_fn)(id, SEL, float, int, int, int, int);
++static sb_set_br_fn orig_sb_set_br;
++typedef void (*cc_slider_fn)(id, SEL, id);
++static cc_slider_fn orig_cc_slider;
++
++static void
++my_sb_set_br(id self, SEL _cmd, float level, int a, int b, int c, int d)
++{
++	static int hits;
++	float clamped = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
++	int lvl = (int)(clamped * 1000.0f + 0.5f);
++	bool ok = write_value("hw.backlight.level", lvl);
++	if (hits < 10 || (hits % 8) == 0) {
++		char line[160];
++		snprintf(line, sizeof(line), "hakios-brightness: %s: SBDisplayBrightnessController -> level %d (%s)\n",
++		    process, lvl, ok ? "ok" : "err");
++		say(line);
++	}
++	hits++;
++	orig_sb_set_br(self, _cmd, level, a, b, c, d);
++}
++
++static void
++my_cc_slider(id self, SEL _cmd, id slider)
++{
++	orig_cc_slider(self, _cmd, slider);
++	if (slider != NULL) {
++		SEL val_sel = sel_registerName("value");
++		if (((signed char (*)(id, SEL, SEL))objc_msgSend)(slider, sel_registerName("respondsToSelector:"), val_sel)) {
++			float v = ((float (*)(id, SEL))objc_msgSend)(slider, val_sel);
++			float clamped = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
++			int lvl = (int)(clamped * 1000.0f + 0.5f);
++			bool ok = write_value("hw.backlight.level", lvl);
++			static int hits;
++			if (hits < 10 || (hits % 8) == 0) {
++				char line[160];
++				snprintf(line, sizeof(line), "hakios-brightness: %s: CCDisplayModule slider -> level %d (%s)\n",
++				    process, lvl, ok ? "ok" : "err");
++				say(line);
++			}
++			hits++;
++		}
++	}
++}
++
++static void
++hook_cc_brightness(void)
++{
++	if (sb_bc_hooked || strcmp(process, "SpringBoard") != 0) {
++		return;
++	}
++	Class sb = objc_getClass("SBDisplayBrightnessController");
++	if (sb != NULL && orig_sb_set_br == NULL) {
++		Method m = class_getInstanceMethod(sb, sel_registerName("_setBrightnessLevel:animated:scale:cancelTransaction:commit:"));
++		if (m != NULL) {
++			orig_sb_set_br = (sb_set_br_fn)method_setImplementation(m, (IMP)my_sb_set_br);
++			say("hakios-brightness: SpringBoard: hooked SBDisplayBrightnessController _setBrightnessLevel\n");
++		}
++	}
++	static const char *const cc_classes[] = {
++		"CCUIDisplayModuleViewController",
++		"CCUIDisplayBackgroundViewController",
++		"CCUIBrightnessViewController",
++	};
++	for (unsigned i = 0; i < 3 && orig_cc_slider == NULL; i++) {
++		Class cc = objc_getClass(cc_classes[i]);
++		if (cc == NULL) continue;
++		Method m = class_getInstanceMethod(cc, sel_registerName("_sliderValueDidChange:"));
++		if (m == NULL) m = class_getInstanceMethod(cc, sel_registerName("sliderValueDidChange:"));
++		if (m != NULL) {
++			orig_cc_slider = (cc_slider_fn)method_setImplementation(m, (IMP)my_cc_slider);
++			char line[160];
++			snprintf(line, sizeof(line), "hakios-brightness: SpringBoard: hooked %s slider\n", cc_classes[i]);
++			say(line);
++			sb_bc_hooked = true;
++		}
++	}
++}
++
+ static void
+ hook_late(void *context __attribute__((unused)))
+ {
+@@ -292,6 +411,7 @@ hook_late(void *context __attribute__((unused)))
+ 	for (int which = 0; which < CLASSES; which++) {
+ 		hook(which);
+ 	}
++	hook_cc_brightness();
+ }
+ 
+ /*
+@@ -302,7 +422,7 @@ hook_late(void *context __attribute__((unused)))
+ static void
+ image_loaded(const struct mach_header *header __attribute__((unused)))
+ {
+-	bool wanted = false;
++	bool wanted = !sb_bc_hooked && strcmp(process, "SpringBoard") == 0;
+ 
+ 	for (int which = 0; which < CLASSES; which++) {
+ 		wanted = wanted || !__atomic_load_n(&looked[which], __ATOMIC_ACQUIRE);
+@@ -344,5 +464,6 @@ brightness_init(void)
+ 	for (int which = 0; which < CLASSES; which++) {
+ 		hook(which);
+ 	}
++	hook_cc_brightness();
+ 	objc_addLoadImageFunc(image_loaded);
+ }
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 3b0dffb..b4b3ef0 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -692,9 +692,10 @@ sysctl_level SYSCTL_HANDLER_ARGS
+ 			/* by hand while automatic: the curve moves by the difference */
+ 			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+ 		}
+-		if (lvl_logs++ < 12u) {
++		if (lvl_logs < 12u || (lvl_logs < 80u && (lvl_logs % 6u) == 0u)) {
+ 			say("backlight: sysctl level -> %u (auto=%u offset=%d)\n", value, automatic, auto_offset);
+ 		}
++		lvl_logs++;
+ 	} else if (arg1 == &automatic) {
+ 		value = value != 0;
+ 		if (value != automatic) {
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+index 91fa3f1..f80448f 100644
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -704,7 +704,7 @@ program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, uint32_t
+ 	regs[(tx + 0x18u) / 4] = 0u;
+ 	regs[(tx + 0x18u) / 4] = 1u;
+ 	sleep_ms(6);
+-	regs[(tx + 0x0cu) / 4] = is_tx ? 12u : 0u;      /* +12 dB digital gain on TX (mixer_paths TX_DEC2 Volume=98) */
++	regs[(tx + 0x0cu) / 4] = 0u;                    /* 0 dB digital gain on TX (avoid full-scale clipping) */
+ 	if (!is_tx) {
+ 		regs[adpt / 4] &= ~0xffu;
+ 	}
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 158400a..96de0d0 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -1148,15 +1148,19 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			if (!ssc.aux_light.found) {
+ 				ask_lookup("ambient_light_rear", true);
+ 				ask_lookup("rgb", true);
+-				if (round == 3) {
+-					ask_lookup("cct", false);
+-					ask_lookup("flicker", false);
+-					ask_lookup("color", false);
+-					ask_lookup("rear_als", false);
+-					ask_lookup("als_rear", false);
+-					ask_lookup("ambient_light_2", false);
+-					ask_lookup("", false);
+-				}
++			}
++		}
++		{
++			static bool aux_probed;
++			if (!aux_probed && !ssc.aux_light.found && (round >= 2 || found >= HAKIOS_MOTION_SENSORS)) {
++				aux_probed = true;
++				ask_lookup("cct", false);
++				ask_lookup("flicker", false);
++				ask_lookup("color", false);
++				ask_lookup("rear_als", false);
++				ask_lookup("als_rear", false);
++				ask_lookup("ambient_light_2", false);
++				ask_lookup("", false);
+ 			}
+ 		}
+ 		found = 0;
