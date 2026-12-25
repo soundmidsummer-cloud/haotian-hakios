@@ -534,3 +534,19 @@
 | H-166.4 | **主机测试**：`workbench/modem_sm8750_test.c` 新增 `wms` 场景（WMS 初始化请求、通知→Raw Read、应答→`/dev/hakios-sms` 队列、读空、写入→Raw Send、成功应答计数/reference）；WSL `gcc -std=gnu11 -Wall -Wextra -Werror` 8/8 场景通过。`scripts/verify-build-gates.sh --static` PASS。 | 本机运行记录（`workbench`）；见 `docs/DADA_NETWORK.md` |
 | H-166.5 | **CI 编译**：`cellular-dylib` run `51054430925`（提交 `4594b95`，含 CallKit 延迟加载钩子与清理）唯一 `macos-15-intel` job 成功（步骤 3 `Build libhakios-cellular / -sms / -calls .dylibs (arm64e)` success、artifact 上传 success），三个 dylib arm64e 签名与 SHA256 输出；此前 run `51053014837` 的 `macos-15-intel` job 也成功。`kernel` 工作流对 `4594b95` 的运行 `51054431186` 已排队/待结果（`xnu` 用户态编译、`uefi`/`xnuloader`/`boot-payload` 门禁）。 | GitHub Actions run `51054430925`、`51053014837`、`51054431186`；分支 `haotian/dada-network` |
 | A-32 | 结论：**短信（QMI WMS + `/dev/hakios-sms`）与 Phone UI（CallKit provider）已实现并通过主机测试与 macOS CI 编译（BUILD_VERIFIED）；真机未验证**。下一步按 `docs/DADA_NETWORK.md` 在 `fastboot boot` RAM 镜像上验证短信收发且 Phone.app 不再空白，并回归振动/声音/触控/GPU/Wi-Fi/移动数据；VoLTE/IMS、`/dev/hakios-voice`、VoNR 仍未实现。 | H-166.1–H-166.5、`docs/MODEM_BRINGUP.md` §8 |
+
+
+---
+
+## 2026-12-25 H-167 / A-33：`main` 主线收口、跨分支打包脚本修复与真机 RAM 全项复测
+
+> 本轮仅在 `main` 上执行，真机仅使用 `fastboot boot` + `adb push /ram/` RAM 启动，无任何闪存/分区写入；本地原始日志未入库。
+
+| 编号 | 内容 | 证据位置 |
+| --- | --- | --- |
+| H-167.1 | **分支收口与硬编码修复**：核实 `origin/haotian/dada-network`（`3a1cf60`，含 `kernel-0120..0126`）已 100% 合并至 `main`（`25e035f`），所有内核补丁、`tools/`、`board.dts`/`soc.dtsi` 零差异；提交 `864f2ff` 移除 `scripts/device-test/Prepare.ps1` 硬编码分支过滤（按 `revision.txt` 匹配 `kernel-macos.yml` 成功运行、优先 `main`、支持 `-Branch`/`branch.txt` 与 PowerShell 5.1 数组拆包），同时修复 `scripts/build-annibale-metal.sh` 第 129 行 `shellcheck SC2155`；清理远端全部已退役旧分支（`haotian/dada-network`、`haotian/dada-network-uim-als`、`haotian/evidence-h83-h85`、`haotian/legacy-patches`、`haotian/phase1-shell-bringup`），仓库仅保留 `main`。 | commit `864f2ff`；`scripts/device-test/{Prepare.ps1,0-Prepare.cmd,README.txt}`、`scripts/build-annibale-metal.sh`、`docs/DEPLOY.md` |
+| H-167.2 | **主线 CI 全绿**：`main` `864f2ff` 的 `check` run `51695561672` 全绿（含 `Lint port scripts`）；`kernel` run `51695561790` 全部 6 个 Job 均 `success`：`uefi`、`xnu`、`xnuloader`、`device-metal (AnnibaleMetal + Mesa 26.2.5 arm64e)`、`boot-payload (QEMU)` 与 `device-pack (Pack & verify boot.img)`。 | GitHub Actions run `51695561672`、`51695561790` |
+| H-167.3 | **真机 RAM 启动与交互复测（`Full-864f2ff.xnup`，30.60 MiB，`sha256=34901466c654d3f6…`）**：`SpringBoard[30]` + `AnnibaleMetal` 正常启动，0 panic / 0 crash；双 `CS35L43` 外放、`CS40L26` 震动、`tcs3408` 自动亮度与控制中心下拉亮度滑块均正常；`wlan8750` 国家码 `US`（`num_reg_rules 7`），2.4 GHz 与 5 GHz Wi-Fi 扫描/连接/浏览正常；双 SIM `READY`、中国联通 `460-1` 5G NR 注册、`en1` 纯 5G（MTU 1400）浏览网页正常，`qteels` TrustZone 交互 `rc=0`；`BQ27Z561` 电量可读，SoC 热点 `54.6–55.7°C`。 | 本地 `work/boot-864f2ff/boot-{live,posttest}-utf8.log`（脱敏摘要，不入库）；机主实测确认 |
+| H-167.4 | **已知遗留项（真机复核确认）**：① **语音备忘录**点击红色录制按钮立刻停止（内核 `WCD9395` `chip_id=00 01 0e 01` 自检 94080 帧 `bad=0`，`audiomxd` 已设置 `Codec` 4 通道数据源 `obj=13 'scci' size=16`，但未持续录音）；② **电话通话（VoNR / VoLTE）**拨号可弹出呼叫界面并触发 `modem8750: voice: call 1 state=1 dir=1 type=2 mode=4` 与扬声器路由切换，但持续 `Calling` 无法接通、作为被叫提示无法接通，基带 VoNR/VoLTE 语音与 IMS 链路待后续移植。 | 本地 `work/boot-864f2ff/boot-posttest-utf8.log`（第 11852–12021 行）；机主实测确认 |
+| A-33 | 结论：**`main` 单主线收口完成，编译打包与真机核心功能（桌面/GPU、外放、震动、自动与手动亮度、双频 Wi-Fi、纯 5G 上网、QTEE）全线通过实机复测**；后续迭代聚焦于语音备忘录持续录音与基带 VoNR/VoLTE 通话链路。 | H-167.1–H-167.4、`README.md`、`PORT_STATUS.md` |
+

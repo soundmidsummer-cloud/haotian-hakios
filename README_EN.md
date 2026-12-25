@@ -16,14 +16,12 @@ This research port targets the **Xiaomi 15 Pro** (haotian, 2410DPN6CC), Snapdrag
 
 ## Xiaomi 15 Pro hardware results
 
-See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for the scope of each observation. These results span multiple builds.
+The repository now uses **`main` as its sole active branch** (legacy and feature branches including `haotian/dada-network` have been merged and retired). See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for full details.
 
-| Status | Observed on haotian |
+| Status | Observed on haotian (`main` `864f2ff`, CI `51695561790`, H-167) |
 |---|---|
-| ✅ Device tested | SpringBoard, touch, physical buttons, stereo speakers, native haptics, manual backlight, battery display and Safari over Wi-Fi |
-| ✅ Device tested in H-163 | Metal 2 rendered the desktop at 60.0 FPS in a steady interval. Later builds need fresh frame-time measurements |
-| 🟡 Partial | H-165 recorded one ready USIM, a second detected card and NR registration with `data=0`. Mobile browsing and dual-SIM UI still need verification |
-| Pending | Automatic brightness, microphone recording, voice calls, SMS delivery and launch responsiveness in Settings and Messages |
+| ✅ Device tested | SpringBoard desktop scrolling (Metal 2, 0 panics), touch, physical buttons, dual `CS35L43` speakers, `CS40L26` native haptics, auto-brightness (`tcs3408`) and Control Center manual brightness slider, `BQ27Z561` battery & thermal (`54.6–55.7°C`), 2.4 GHz & 5 GHz Wi-Fi scan/connect/browsing, dual-SIM 5G NR registration & pure 5G Safari browsing, and SMS sending |
+| ⚠️ Known issues | **VoiceMemos** stops immediately when tapping Record (kernel `WCD9395` self-capture passes, recording HAL/routing still under investigation); **Phone calls (VoNR/VoLTE)** open the calling UI and remain stuck on "Calling" outbound while inbound calls report unreachable (IMS/VoNR voice path pending) |
 
 The [reference projects](README.md#references) report results for Xiaomi 15, REDMI K90, OnePlus Ace 5 Pro and RedMagic 10 Pro. Their results apply only to those devices.
 
