@@ -18,10 +18,11 @@ This research port targets the **Xiaomi 15 Pro** (haotian, 2410DPN6CC), Snapdrag
 
 The repository now uses **`main` as its sole active branch** (legacy and feature branches including `haotian/dada-network` have been merged and retired). See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for full details.
 
-| Status | Observed on haotian (`main` `864f2ff`, CI `51695561790`, H-167) |
+| Status | Observed on haotian (`main` `1f83aaf`, CI `51714903562`, H-168) |
 |---|---|
-| ✅ Device tested | SpringBoard desktop scrolling (Metal 2, 0 panics), touch, physical buttons, dual `CS35L43` speakers, `CS40L26` native haptics, auto-brightness (`tcs3408`) and Control Center manual brightness slider, `BQ27Z561` battery & thermal (`54.6–55.7°C`), 2.4 GHz & 5 GHz Wi-Fi scan/connect/browsing, dual-SIM 5G NR registration & pure 5G Safari browsing, and SMS sending |
-| ⚠️ Known issues | **VoiceMemos** stops immediately when tapping Record (kernel `WCD9395` self-capture passes, recording HAL/routing still under investigation); **Phone calls (VoNR/VoLTE)** open the calling UI and remain stuck on "Calling" outbound while inbound calls report unreachable (IMS/VoNR voice path pending) |
+| ✅ Device tested | SpringBoard desktop scrolling (Metal 2, 0 panics), touch, physical buttons, dual `CS35L43` speakers (ringtone routing still pending), `CS40L26` native haptics, ADSP GLINK runtime stability (`32,620+` SSC reports, 0 freezes), auto-brightness and Control Center manual brightness slider, `BQ27Z561` battery & thermal (`52.3–54.9°C`), 2.4 GHz & 5 GHz Wi-Fi (H-167), dual-SIM 5G NR registration & fast pure 5G data (~`80.2 MB`, 0 IPA/GSI errors, 0 MPSS crashes; status bar `5G` badge can hide while data stays active) |
+| 🟡 Partially working | **Phone calls (VoNR/VoLTE)** connect outbound and inbound signaling (`mode=8`, `state=3`) without dropping signal or crashing the modem; call UI collapses to Dynamic Island / `InCallService` is killed, ringtone is silent, and ADSP modem-voice audio path is not yet bridged |
+| ⚠️ Known issues | **Messages (`MobileSMS`)** opens white because `imagent` receives SMS via `/dev/hakios-sms` and then deadlocks on a synchronous `ApplePushService` XPC call toward absent `apsd`; **VoiceMemos** stops immediately after `AVAssetWriter` without `Codec StartIO`, and kernel `mic8750` 6-ch self-capture remains full-scale saturated (`32768`) |
 
 The [reference projects](README.md#references) report results for Xiaomi 15, REDMI K90, OnePlus Ace 5 Pro and RedMagic 10 Pro. Their results apply only to those devices.
 

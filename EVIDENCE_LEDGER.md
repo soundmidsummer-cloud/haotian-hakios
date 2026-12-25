@@ -550,3 +550,18 @@
 | H-167.4 | **已知遗留项（真机复核确认）**：① **语音备忘录**点击红色录制按钮立刻停止（内核 `WCD9395` `chip_id=00 01 0e 01` 自检 94080 帧 `bad=0`，`audiomxd` 已设置 `Codec` 4 通道数据源 `obj=13 'scci' size=16`，但未持续录音）；② **电话通话（VoNR / VoLTE）**拨号可弹出呼叫界面并触发 `modem8750: voice: call 1 state=1 dir=1 type=2 mode=4` 与扬声器路由切换，但持续 `Calling` 无法接通、作为被叫提示无法接通，基带 VoNR/VoLTE 语音与 IMS 链路待后续移植。 | 本地 `work/boot-864f2ff/boot-posttest-utf8.log`（第 11852–12021 行）；机主实测确认 |
 | A-33 | 结论：**`main` 单主线收口完成，编译打包与真机核心功能（桌面/GPU、外放、震动、自动与手动亮度、双频 Wi-Fi、纯 5G 上网、QTEE）全线通过实机复测**；后续迭代聚焦于语音备忘录持续录音与基带 VoNR/VoLTE 通话链路。 | H-167.1–H-167.4、`README.md`、`PORT_STATUS.md` |
 
+---
+
+## 2026-12-25 H-168 / A-34：`kernel-0129`（`1f83aaf`）ADSP GLINK / IPA 稳定化与 VoNR 呼通真机取证
+
+> 全程仅在 `main` 上执行，真机仅使用 `fastboot boot` + `adb push /ram/` RAM 启动，**零分区写入**；所有个人号码与原始日志均已脱敏且未入库。
+
+| 编号 | 内容 | 证据位置 |
+| --- | --- | --- |
+| H-168.1 | **补丁与 CI（`main` `1f83aaf`）**：`patches/kernel-0129-fix-adsp-glink-mic-and-ipa-gsi-ev-ring.patch` 修复 ADSP `GLINK_READ_NOTIFY (13)`/`GLINK_SIGNALS (15)` 与 `smem_rd32()` `dmb sy`、SMMU bypass 串行化与 `mic_ring_flush()` 预热、IPA `channel_events()` 先敲 `event_doorbell()` 再敲 `channel_doorbell()` 及 `ims_wds` 启动时 bitmap 修正。CI `check` run `51714903581` = PASS，`kernel` run `51714903562` = PASS。 | commit `1f83aaf`；`patches/kernel-0129-*.patch`；CI `51714903581`、`51714903562` |
+| H-168.2 | **ADSP GLINK 与基础子系统回归通过（`Full-1f83aaf.xnup`，30.62 MiB，`32,110,272 B`，`sha256=3c9d6a8ff9c9d283…`）**：`adsp8750: SMP2P slave-kernel runtime change: 0x2 -> 0x6`，0 次 `GLINK RX unknown`、0 次 ADSP 崩溃，`ssc` 持续流式上报 **32,620+ 条**报告；双 `CS35L43` 外放、`CS40L26` 震动、自动亮度、Metal 2 桌面、`BQ27Z561` 电量及温控（SoC 热点约 `52.3–54.9°C`）均实测正常。 | 本地脱敏分析记录（不入库）；机主真机确认 |
+| H-168.3 | **MPSS 稳定性与高速 5G 数据验证**：全程约 19 分钟 **0 次 `SMP2P 0x106`、0 次 MPSS `ERR_FATAL`、0 次 `gsi-err-poll`**，双卡持续驻留中国联通 `460-1` 5G NR（`-87..-107 dBm`，3–4 格）；`en1` 累计收发 **10,289 TX / 57,432 RX 帧（约 80.2 MB）**，0 IPA/GSI 错误，机主确认纯 5G 上网速度快。 | 本地脱敏分析记录（不入库）；机主真机确认 |
+| H-168.4 | **VoNR / VoLTE（`mode=8`、`type=2`）双向呼叫信令接通**：3 次被叫（`dir=2`）均触发 `state=2 (INCOMING) mode=8` → `callservicesd[124]: iOS took the incoming call (ringing)`；2 次主叫（`dir=1`）均完成 `state=4 -> 1 -> 5 -> 3 (CONNECTED)`，通话期间蜂窝信号不再消失且基带未重启。 | 本地脱敏分析记录（不入库）；机主真机确认 |
+| H-168.5 | **5 项遗留问题根因定位**：① **短信全白**：`imagent[140]` 经 `/dev/hakios-sms` 收到 `10010`（95 字符）后，`IDSFoundation`（`IDSAWDSubmitBlockAsync`）在 `ApplePushService` 内绕过 ObjC mock 向缺失的 `apsd` 发起同步 XPC 死锁主队列（`STALLED at tick=51`），导致 `MobileSMS[495]` 的 `requestSetupXPCObjectWithClientID:...` 永久阻塞；② **通话 UI 缩入灵动岛**：`callservicesd[124]` 报 `CXStartCallAction (CallKit sees delegate nil)`，且 `runningboardd[29]` 强杀 `InCallService[401]`（`SIGKILL namespace 15 code 0x2182baad`），通话中重复拨号返回 `call=nil`；③ **来电无铃声 + 通话无语音**：3 次来电未触发 `audio8750: speakers ON`，且 VoNR 缺 ADSP AudioReach Modem Voice 语音桥接；④ **语音备忘录立刻停止 + 麦克风饱和**：`VoiceMemos[485]` 通过 `AVAssetWriter startWriting -> 1` 但未触发 `Codec StartIO`（伴随 `Codec` 缺 `'dsOr'`/`'aerE'`/`'cfsz'`/`'evAd'`/`'evAS'`/`'dsHS'`/`'srnd'`），内核 `mic8750` 预热 125 ms 后 6 通道仍满量程饱和（`32767/32768`）；⑤ **状态栏 `5G` 图标消失**：内核全程保持 `NR 3–4 bars`、`data=1` 与 80.2 MB 正常收发，系 UI 层 `STUIStatusBar` / 灵动岛挤占问题（另有 `ims_wds` 辅 PDN 停用日志，不影响 MPSS IMS 呼叫）。 | 本地脱敏分析记录（不入库）；`tools/inject_cellular.m` |
+| A-34 | 结论：**`kernel-0129`（`1f83aaf`）彻底消除 ADSP GLINK 冻结与 MPSS `ERR_FATAL`/GSI `0x03035000`，实现 ~80.2 MB 0 错 5G 与 VoNR/VoLTE 双向信令呼通（`state=3`）**；下一轮（`kernel-0130`）按收益与依赖顺序推进：① `imagent` `ApplePushService` XPC 死锁；② `InCallService` / CallKit UI、来电铃声与状态栏 `5G` 标志；③ `VoiceMemos` `Codec` 属性与 `mic8750` PCM 饱和；④ SM8750 ADSP Modem Voice 双向语音通路。 | H-168.1–H-168.5、`README.md`、`PORT_STATUS.md` |
+
