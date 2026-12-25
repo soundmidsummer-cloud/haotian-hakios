@@ -71,7 +71,13 @@ cell_log(const char *format, ...)
 		line[len++] = '\n';
 		line[len] = '\0';
 	}
-	(void)write(cell_fd, line, len);
+	if (write(cell_fd, line, len) < 0 && errno == EBADF) {
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fd >= 0) {
+			cell_fd = fd;
+			(void)write(cell_fd, line, len);
+		}
+	}
 }
 
 /* ---- the rows: PSCapabilityManager ------------------------------------------------------------- */
@@ -2797,7 +2803,7 @@ make_cell_entry(void)
 	} @catch (NSException *e) {
 		cell_log("statusbar: cellular entry KVC failed: %s", e.name.UTF8String);
 	}
-	return entry;
+	return [entry autorelease];
 }
 
 /* Secondary SIM status bar entry: only populated when QMI UIM reports a real card in slot 2. */
@@ -2939,19 +2945,12 @@ apply_statusbar_view(id v, int depth)
 		} @catch (NSException *e) {
 			cur = nil;
 		}
-		if (sb_bar_logs++ < 4) {
-			id entry = make_cell_entry();
-			id ce = nil;
-			if (cur != nil) {
-				@try {
-					ce = ((id (*)(id, SEL))objc_msgSend)(cur, sel_registerName("cellularEntry"));
-				} @catch (NSException *e) {
-					ce = nil;
-				}
+		if (cur != nil && orig_stbar_update != NULL) {
+			id aug = augment_status_data(cur);
+			if (aug != nil) {
+				orig_stbar_update(v, sel_registerName("updateWithData:"), aug);
+				sb_applied_count++;
 			}
-			cell_log("statusbar: found %s currentData=%s", class_getName(object_getClass(v)), desc_of(cur));
-			cell_log("statusbar: made entry: %s", desc_of(entry));
-			cell_log("statusbar: current cellularEntry: %s", desc_of(ce));
 		}
 	}
 	@try {
@@ -3106,6 +3105,44 @@ hakios_cellular_init(void)
 				}
 			});
 			dispatch_resume(sb_det);
+		}
+		static dispatch_source_t sb_refresh_timer;
+		sb_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+		if (sb_refresh_timer != NULL) {
+			__block int last_radio = -1;
+			__block unsigned last_mode = 0xffffffffu;
+			__block int refresh_logs = 0;
+			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 6ull * NSEC_PER_SEC),
+			    5ull * NSEC_PER_SEC, 1ull * NSEC_PER_SEC);
+			dispatch_source_set_event_handler(sb_refresh_timer, ^{
+				@autoreleasepool {
+					int bars = kernel_int("kern.hakios.cellular_bars");
+					int data = kernel_int("kern.hakios.cellular_data");
+					int reg = kernel_int("kern.hakios.cellular_registered");
+					int radio = kernel_int("kern.hakios.cellular_radio");
+					unsigned mode = (unsigned)kernel_int("kern.hakios.cellular_mode");
+					BOOL changed = ((unsigned)bars != sb_applied_bars ||
+					    (unsigned)data != sb_applied_data ||
+					    (unsigned)reg != sb_applied_reg ||
+					    radio != last_radio ||
+					    mode != last_mode);
+					BOOL keep_5g = (data == 1 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0 && (++sb_tick % 3) == 0);
+					if (changed || keep_5g) {
+						apply_statusbar();
+						sb_applied_bars = (unsigned)bars;
+						sb_applied_data = (unsigned)data;
+						sb_applied_reg = (unsigned)reg;
+						last_radio = radio;
+						last_mode = mode;
+						if (refresh_logs < 3) {
+							refresh_logs++;
+							cell_log("statusbar: refreshed %d bar(s) (bars=%d data=%d reg=%d radio=%d mode=%u)",
+							    sb_applied_count, bars, data, reg, radio, mode);
+						}
+					}
+				}
+			});
+			dispatch_resume(sb_refresh_timer);
 		}
 		return;
 	}

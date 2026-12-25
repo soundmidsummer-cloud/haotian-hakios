@@ -26,6 +26,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <math.h>
 #include <notify.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -121,6 +122,226 @@ static struct hk_call {
 static dispatch_queue_t queue;          /* everything of ours, and the provider's delegate, on this one */
 static id manager, source, provider;    /* callservicesd's CXCallSourceManager; our CXInProcessCallSource, CXInProcessProvider */
 static int voice = -1;                  /* /dev/hakios-voice */
+static id g_ring_player;                /* AVAudioPlayer playing incoming ringtone (callservicesd queue) */
+
+@interface NSObject (HKCallsExtras)
++ (id)defaultWorkspace;
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
+- (void)setShouldSuppressInCallUI:(BOOL)suppress;
+- (BOOL)setCategory:(id)category withOptions:(NSUInteger)options error:(NSError **)error;
+- (BOOL)setActive:(BOOL)active error:(NSError **)error;
+- (id)initWithContentsOfURL:(NSURL *)url error:(NSError **)error;
+- (id)initWithData:(NSData *)data error:(NSError **)error;
+- (void)setNumberOfLoops:(NSInteger)loops;
+- (void)setVolume:(float)volume;
+- (BOOL)prepareToPlay;
+- (BOOL)play;
+- (void)stop;
+- (BOOL)setVolumeTo:(float)volume forCategory:(NSString *)category;
+@end
+
+static void
+calls_open_incall_ui(const char *reason)
+{
+	@try {
+		Class ws_cls = objc_getClass("LSApplicationWorkspace");
+		id ws = (ws_cls != Nil && [ws_cls respondsToSelector:sel_registerName("defaultWorkspace")]) ?
+		    ((id (*)(id, SEL))objc_msgSend)(ws_cls, sel_registerName("defaultWorkspace")) : nil;
+		BOOL ok = NO;
+		if (ws != nil && [ws respondsToSelector:sel_registerName("openApplicationWithBundleID:")]) {
+			ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"),
+			    @"com.apple.InCallService");
+		}
+		say("open InCallService (%s) -> %d", reason, ok ? 1 : 0);
+	} @catch (NSException *e) {
+		say("open InCallService (%s) exception: %s", reason, e.reason.UTF8String ?: "?");
+	}
+}
+
+static NSInteger
+calls_fullscreen_style_ret(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return 1; /* Full Screen */
+}
+
+static void
+calls_prefer_fullscreen_incoming(void)
+{
+	CFNumberRef one = (__bridge CFNumberRef)@(1);
+	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.InCallService"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.InCallService"));
+	CFPreferencesSetAppValue(CFSTR("SBIncomingCallDisplayStyle"), one, CFSTR("com.apple.springboard"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
+
+	static const char *const cls_names[] = {
+		"TUUserConfiguration", "ICSPreferences", "TUCallDisplayContext",
+	};
+	for (size_t i = 0; i < sizeof(cls_names) / sizeof(cls_names[0]); i++) {
+		Class c = objc_getClass(cls_names[i]);
+		if (c == Nil) continue;
+		Method m = class_getInstanceMethod(c, sel_registerName("incomingCallDisplayStyle"));
+		const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
+		if (m != NULL && enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
+			method_setImplementation(m, (IMP)calls_fullscreen_style_ret);
+			say("hooked -[%s incomingCallDisplayStyle] -> 1 (full screen, enc=%s)", cls_names[i], enc);
+		}
+	}
+}
+
+static NSData *
+ringtone_make_wav(void)
+{
+	const uint32_t rate = 48000u;
+	const uint32_t total_frames = rate * 3u;     /* 1.0 s ring + 2.0 s silence */
+	const uint32_t active_frames = rate;
+	const uint32_t fade_frames = rate / 50u;     /* 20 ms fade-in/out */
+	const uint32_t data_bytes = total_frames * 2u;
+	const uint32_t riff_size = 36u + data_bytes;
+	NSMutableData *wav = [NSMutableData dataWithLength:44u + data_bytes];
+	uint8_t *b = wav.mutableBytes;
+
+	memcpy(b + 0, "RIFF", 4);
+	memcpy(b + 4, &riff_size, 4);
+	memcpy(b + 8, "WAVEfmt ", 8);
+	const uint32_t fmt_sz = 16u;
+	const uint16_t audio_fmt = 1u, ch = 1u, align = 2u, bps = 16u;
+	const uint32_t byte_rate = rate * 2u;
+	memcpy(b + 16, &fmt_sz, 4);
+	memcpy(b + 20, &audio_fmt, 2);
+	memcpy(b + 22, &ch, 2);
+	memcpy(b + 24, &rate, 4);
+	memcpy(b + 28, &byte_rate, 4);
+	memcpy(b + 32, &align, 2);
+	memcpy(b + 34, &bps, 2);
+	memcpy(b + 36, "data", 4);
+	memcpy(b + 40, &data_bytes, 4);
+
+	int16_t *pcm = (int16_t *)(b + 44);
+	const double two_pi = 6.28318530717958647692;
+	for (uint32_t i = 0; i < active_frames; i++) {
+		double t = (double)i / (double)rate;
+		double env = 1.0;
+		if (i < fade_frames) {
+			env = (double)i / (double)fade_frames;
+		} else if (i > active_frames - fade_frames) {
+			env = (double)(active_frames - i) / (double)fade_frames;
+		}
+		double s = 0.5 * (sin(two_pi * 440.0 * t) + sin(two_pi * 480.0 * t));
+		long v = lrint(s * env * 14745.0); /* ~45% full scale */
+		pcm[i] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+	}
+	return wav;
+}
+
+static bool
+calls_any_incoming_ringing(void)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used && calls[i].direction == 2 && !calls[i].connected &&
+		    (calls[i].state == 2 || calls[i].state == 7)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+ringtone_stop(void)
+{
+	if (g_ring_player == nil) {
+		return;
+	}
+	@try {
+		((void (*)(id, SEL))objc_msgSend)(g_ring_player, sel_registerName("stop"));
+		g_ring_player = nil;
+		say("ringtone: STOPPED");
+	} @catch (NSException *e) {
+		g_ring_player = nil;
+		say("ringtone: stop exception: %s", e.reason.UTF8String ?: "?");
+	}
+}
+
+static void
+ringtone_start(void)
+{
+	static bool avf_loaded, vol_raised;
+	if (g_ring_player != nil) {
+		return;
+	}
+	if (!avf_loaded) {
+		avf_loaded = true;
+		dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_NOW);
+	}
+	@try {
+		if (!vol_raised) {
+			vol_raised = true;
+			Class avsc = objc_getClass("AVSystemController");
+			id ctrl = (avsc != Nil && [avsc respondsToSelector:sel_registerName("sharedAVSystemController")]) ?
+			    ((id (*)(id, SEL))objc_msgSend)(avsc, sel_registerName("sharedAVSystemController")) : nil;
+			if (ctrl != nil && [ctrl respondsToSelector:sel_registerName("setVolumeTo:forCategory:")]) {
+				BOOL vok = ((BOOL (*)(id, SEL, float, id))objc_msgSend)(ctrl,
+				    sel_registerName("setVolumeTo:forCategory:"), 0.85f, @"Ringtone");
+				say("ringtone: set AVSystemController Ringtone volume=0.85 -> %d", vok ? 1 : 0);
+			}
+		}
+		Class sess_cls = objc_getClass("AVAudioSession");
+		id sess = (sess_cls != Nil && [sess_cls respondsToSelector:sel_registerName("sharedInstance")]) ?
+		    ((id (*)(id, SEL))objc_msgSend)(sess_cls, sel_registerName("sharedInstance")) : nil;
+		if (sess != nil) {
+			NSError *err = nil;
+			if ([sess respondsToSelector:sel_registerName("setCategory:withOptions:error:")]) {
+				((BOOL (*)(id, SEL, id, NSUInteger, NSError **))objc_msgSend)(sess,
+				    sel_registerName("setCategory:withOptions:error:"),
+				    @"AVAudioSessionCategoryPlayback", (NSUInteger)1 /* MixWithOthers */, &err);
+			}
+			if ([sess respondsToSelector:sel_registerName("setActive:error:")]) {
+				((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(sess,
+				    sel_registerName("setActive:error:"), YES, &err);
+			}
+		}
+		Class player_cls = objc_getClass("AVAudioPlayer");
+		if (player_cls == Nil) {
+			say("ringtone: AVAudioPlayer class missing");
+			return;
+		}
+		id player = nil;
+		const char *src = "synth-wav";
+		static const char *const paths[] = {
+			"/Library/Ringtones/Reflection.m4r",
+			"/System/Library/Audio/UISounds/nano/Ringtone_UK_Haptic.caf",
+		};
+		for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && player == nil; i++) {
+			if (access(paths[i], R_OK) == 0) {
+				NSError *err = nil;
+				NSURL *url = [NSURL fileURLWithPath:@(paths[i])];
+				player = ((id (*)(id, SEL, id, NSError **))objc_msgSend)([player_cls alloc],
+				    sel_registerName("initWithContentsOfURL:error:"), url, &err);
+				if (player != nil) {
+					src = paths[i];
+				}
+			}
+		}
+		if (player == nil) {
+			NSError *err = nil;
+			NSData *wav = ringtone_make_wav();
+			player = ((id (*)(id, SEL, id, NSError **))objc_msgSend)([player_cls alloc],
+			    sel_registerName("initWithData:error:"), wav, &err);
+		}
+		if (player == nil) {
+			say("ringtone: failed to create AVAudioPlayer");
+			return;
+		}
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(player, sel_registerName("setNumberOfLoops:"), (NSInteger)-1);
+		((void (*)(id, SEL, float))objc_msgSend)(player, sel_registerName("setVolume:"), 1.0f);
+		((BOOL (*)(id, SEL))objc_msgSend)(player, sel_registerName("prepareToPlay"));
+		BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(player, sel_registerName("play"));
+		g_ring_player = player;
+		say("ringtone: STARTED (%s, play=%d)", src, ok ? 1 : 0);
+	} @catch (NSException *e) {
+		say("ringtone: start exception: %s", e.reason.UTF8String ?: "?");
+	}
+}
 
 static struct hk_call *
 call_by_id(unsigned id)
@@ -235,6 +456,16 @@ call_line(unsigned cid, int state, int direction, const char *number)
 				});
 			} else {
 				say("call %u: iOS took the incoming call (ringing)", cid);
+				dispatch_async(queue, ^{
+					struct hk_call *cur = call_by_id(cid);
+					if (cur != NULL && cur->used && cur->direction == 2 && !cur->connected &&
+					    (cur->state == 2 || cur->state == 7)) {
+						ringtone_start();
+					}
+				});
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+					calls_open_incall_ui("incoming-call");
+				});
 			}
 		}];
 	}
@@ -252,6 +483,7 @@ call_line(unsigned cid, int state, int direction, const char *number)
 	}
 	if (state == 3 && !c->connected) {
 		c->connected = true;
+		ringtone_stop();
 		if (c->direction == 1) {
 			[provider reportOutgoingCallWithUUID:c->uuid connectedAtDate:[NSDate date]];
 		}
@@ -267,6 +499,9 @@ call_line(unsigned cid, int state, int direction, const char *number)
 			say("call %u: ended (as iOS asked)", cid);
 		}
 		call_forget(c);
+		if (!calls_any_incoming_ringing()) {
+			ringtone_stop();
+		}
 	}
 }
 
@@ -354,6 +589,7 @@ voice_poll(void)
 - (void)providerDidReset:(id)p
 {
 	say("iOS reset the provider: every call forgotten");
+	ringtone_stop();
 	for (int i = 0; i < MAX_CALLS; i++) {
 		if (calls[i].used && calls[i].id != 0) {
 			voice_write("E %u", calls[i].id);
@@ -398,6 +634,7 @@ voice_poll(void)
 {
 	struct hk_call *c = call_by_uuid([action callUUID]);
 
+	ringtone_stop();
 	if (c == NULL || c->id == 0 || !voice_write("A %u", c->id)) {
 		say("iOS answers a call that is not there");
 		[action fail];
@@ -411,6 +648,7 @@ voice_poll(void)
 {
 	struct hk_call *c = call_by_uuid([action callUUID]);
 
+	ringtone_stop();
 	if (c == NULL) {
 		say("iOS ends a call that is not there");
 		[action fulfill];
@@ -1011,6 +1249,222 @@ calls_install_aps_bypass(void)
 	bool d = calls_replace_sel(aps, "initWithEnvironmentName:namedDelegatePort:", (IMP)calls_aps_init2, NULL);
 	bool e = calls_replace_sel(aps, "initWithEnvironmentName:", (IMP)calls_aps_init1, NULL);
 	say("APSConnection bypass installed (5=%d 4=%d 2q=%d 2p=%d 1=%d)", a, b, c, d, e);
+}
+
+/* ---- apsd sync-XPC guard for callservicesd (belt-and-suspenders) ---- */
+
+typedef void *(*calls_xpc_send_sync_fn)(void *conn, void *msg);
+typedef const char *(*calls_xpc_get_name_fn)(void *conn);
+typedef void *(*calls_xpc_dict_create_fn)(const char *const *keys, const void *const *vals, size_t count);
+
+static calls_xpc_send_sync_fn calls_orig_xpc_send_sync;
+static calls_xpc_get_name_fn calls_real_xpc_get_name;
+static void *calls_real_xpc_err_invalid;
+static calls_xpc_dict_create_fn calls_real_xpc_dict_create;
+static int calls_apsd_blocked_logs;
+static int calls_xpc_inline_ok;
+
+static void *
+calls_our_xpc_send_sync(void *conn, void *msg)
+{
+	const char *name = (conn != NULL && calls_real_xpc_get_name != NULL) ? calls_real_xpc_get_name(conn) : NULL;
+
+	if (name != NULL && strstr(name, "apsd") != NULL) {
+		if (__atomic_fetch_add(&calls_apsd_blocked_logs, 1, __ATOMIC_RELAXED) < 8) {
+			say("blocked sync XPC to %s (no apsd) -> XPC_ERROR_CONNECTION_INVALID", name);
+		}
+		if (calls_real_xpc_err_invalid != NULL) {
+			return calls_real_xpc_err_invalid;
+		}
+		return calls_real_xpc_dict_create != NULL ? calls_real_xpc_dict_create(NULL, NULL, 0) : NULL;
+	}
+	return calls_orig_xpc_send_sync != NULL ? calls_orig_xpc_send_sync(conn, msg) : NULL;
+}
+
+static bool
+calls_word_relocatable(uint32_t w)
+{
+	if ((w & 0x7c000000u) == 0x14000000u) return false;
+	if ((w & 0xff000010u) == 0x54000000u) return false;
+	if ((w & 0x7e000000u) == 0x34000000u) return false;
+	if ((w & 0x7e000000u) == 0x36000000u) return false;
+	if ((w & 0x1f000000u) == 0x10000000u) return false;
+	if ((w & 0x3b000000u) == 0x18000000u) return false;
+	if ((w & 0xfe000000u) == 0xd6000000u) return false;
+	return true;
+}
+
+static bool
+calls_hook_xpc_inline(void)
+{
+	void *at = dlsym(RTLD_DEFAULT, "xpc_connection_send_message_with_reply_sync");
+	if (at == NULL) return false;
+#if __has_feature(ptrauth_calls)
+	uint64_t where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip((const void *)calls_our_xpc_send_sync, ptrauth_key_function_pointer);
+#else
+	uint64_t where = (uint64_t)(uintptr_t)at;
+	uint64_t target = (uint64_t)(uintptr_t)(const void *)calls_our_xpc_send_sync;
+#endif
+	Dl_info d0 = { 0 }, d1 = { 0 };
+	int ok0 = dladdr((const void *)(uintptr_t)where, &d0);
+	int ok1 = dladdr((const void *)(uintptr_t)(where + 15u), &d1);
+	void *s0 = (ok0 && d0.dli_saddr != NULL) ?
+#if __has_feature(ptrauth_calls)
+	    ptrauth_strip(d0.dli_saddr, ptrauth_key_function_pointer)
+#else
+	    d0.dli_saddr
+#endif
+	    : NULL;
+	void *s1 = (ok1 && d1.dli_saddr != NULL) ?
+#if __has_feature(ptrauth_calls)
+	    ptrauth_strip(d1.dli_saddr, ptrauth_key_function_pointer)
+#else
+	    d1.dli_saddr
+#endif
+	    : NULL;
+	if (!ok0 || !ok1 || s0 == NULL || s0 != (void *)(uintptr_t)where || s1 != s0) {
+		return false;
+	}
+	uint32_t orig[4];
+	memcpy(orig, (const void *)(uintptr_t)where, sizeof(orig));
+	for (int i = 0; i < 4; i++) {
+		if (!calls_word_relocatable(orig[i])) return false;
+	}
+	vm_address_t tramp = 0;
+	if (vm_allocate(mach_task_self(), &tramp, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return false;
+	uint64_t resume = where + 16u;
+	uint32_t stub[8] = {
+		orig[0], orig[1], orig[2], orig[3],
+		0x58000050u, 0xd61f0200u, (uint32_t)resume, (uint32_t)(resume >> 32)
+	};
+	memcpy((void *)(uintptr_t)tramp, stub, sizeof(stub));
+	if (vm_protect(mach_task_self(), tramp, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return false;
+	}
+	sys_icache_invalidate((void *)(uintptr_t)tramp, sizeof(stub));
+#if __has_feature(ptrauth_calls)
+	calls_orig_xpc_send_sync = (calls_xpc_send_sync_fn)ptrauth_sign_unauthenticated(
+	    (void *)(uintptr_t)tramp, ptrauth_key_function_pointer, 0);
+#else
+	calls_orig_xpc_send_sync = (calls_xpc_send_sync_fn)(uintptr_t)tramp;
+#endif
+	uint32_t jump[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)target, (uint32_t)(target >> 32) };
+	vm_address_t page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	vm_size_t len = (vm_size_t)(((where + sizeof(jump) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		calls_orig_xpc_send_sync = NULL;
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return false;
+	}
+	memcpy((void *)(uintptr_t)where, jump, sizeof(jump));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(jump));
+	return true;
+}
+
+static unsigned
+calls_rebind_xpc_image(const struct mach_header_64 *h, intptr_t slide)
+{
+	const struct load_command *lc = (const void *)(h + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	unsigned rebound = 0;
+
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
+			linkedit = (const void *)lc;
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const void *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)lc;
+		}
+	}
+	if (!linkedit || !symtab || !dysymtab) return 0;
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
+	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+	const size_t ps = (size_t)getpagesize();
+
+	lc = (const void *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const void *)lc;
+		const struct section_64 *sect = (const void *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t type = sect->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+				const char *sym = strs + syms[idx].n_un.n_strx;
+				if (strcmp(sym, "_xpc_connection_send_message_with_reply_sync") != 0) continue;
+#if __has_feature(ptrauth_calls)
+				void *signed_hook = is_auth_got
+				    ? ptrauth_auth_and_resign((void *)calls_our_xpc_send_sync, ptrauth_key_function_pointer, 0,
+				        ptrauth_key_asia, &slots[k])
+				    : (void *)calls_our_xpc_send_sync;
+#else
+				void *signed_hook = (void *)calls_our_xpc_send_sync;
+#endif
+				if (slots[k] == signed_hook) continue;
+				const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
+				if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
+				    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
+				        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+					continue;
+				}
+				if (calls_orig_xpc_send_sync == NULL) {
+#if __has_feature(ptrauth_calls)
+					calls_orig_xpc_send_sync = (calls_xpc_send_sync_fn)(is_auth_got
+					    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
+					        ptrauth_key_function_pointer, 0)
+					    : slots[k]);
+#else
+					calls_orig_xpc_send_sync = (calls_xpc_send_sync_fn)slots[k];
+#endif
+				}
+				slots[k] = signed_hook;
+				rebound++;
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+calls_xpc_image_added(const struct mach_header *h, intptr_t slide)
+{
+	Dl_info info;
+	if (calls_xpc_inline_ok || h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
+		return;
+	}
+	if (strstr(info.dli_fname, "ApplePushService") != NULL ||
+	    strstr(info.dli_fname, "IDSFoundation") != NULL) {
+		unsigned n = calls_rebind_xpc_image((const struct mach_header_64 *)h, slide);
+		if (n > 0) {
+			say("apsd XPC GOT rebound %u slot(s) in %s", n, info.dli_fname);
+		}
+	}
+}
+
+static void
+calls_install_apsd_xpc_guard(void)
+{
+	calls_real_xpc_get_name = (calls_xpc_get_name_fn)dlsym(RTLD_DEFAULT, "xpc_connection_get_name");
+	calls_real_xpc_err_invalid = dlsym(RTLD_DEFAULT, "_xpc_error_connection_invalid");
+	calls_real_xpc_dict_create = (calls_xpc_dict_create_fn)dlsym(RTLD_DEFAULT, "xpc_dictionary_create");
+	calls_xpc_inline_ok = calls_hook_xpc_inline() ? 1 : 0;
+	if (!calls_xpc_inline_ok) {
+		_dyld_register_func_for_add_image(calls_xpc_image_added);
+	}
+	say("apsd sync-XPC guard installed (inline=%d got_watch=%d err_sym=%d)",
+	    calls_xpc_inline_ok, !calls_xpc_inline_ok, calls_real_xpc_err_invalid != NULL);
 }
 
 /* callservicesd's CXCallSourceManager, caught as it is made (its delegate: CSDProviderCallDataSource) */
@@ -1724,6 +2178,9 @@ ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
 				if ([req respondsToSelector:sel_registerName("setShowUIPrompt:")]) {
 					((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShowUIPrompt:"), NO);
 				}
+				if ([req respondsToSelector:sel_registerName("setShouldSuppressInCallUI:")]) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setShouldSuppressInCallUI:"), NO);
+				}
 				id cc = ((id (*)(id, SEL))objc_msgSend)(cc_cls, sel_registerName("sharedInstance"));
 				say("MobilePhone direct-dialing via TUCallCenter (req=%s valid=%d desc=%s)",
 				    object_getClassName(req),
@@ -1737,6 +2194,9 @@ ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
 					((void (*)(id, SEL, id, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:completion:"), req, nil);
 					say("MobilePhone direct-dial sent with nil completion");
 				}
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+					calls_open_incall_ui("mobilephone-dial");
+				});
 				if (comp != nil) {
 					void (^cblk)(BOOL) = comp;
 					cblk(YES);
@@ -2025,7 +2485,7 @@ vm_ov_port_fn(id self, SEL _cmd, NSUInteger port, NSError **err)
 	return ok;
 }
 
-static void
+static void __attribute__((unused))
 vm_scan_rc_classes(void)
 {
 	unsigned int ncls = 0, shown = 0;
@@ -2120,19 +2580,35 @@ vm_cap_start_fn(id self, SEL _cmd)
 	((void (*)(id, SEL))vm_cap_start_was)(self, _cmd);
 }
 
+static volatile int vm_engine_entered;
+static volatile int vm_writer_done;
+
 static BOOL
 vm_aw_start_fn(id self, SEL _cmd)
 {
+	__atomic_store_n(&vm_engine_entered, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&vm_writer_done, 0, __ATOMIC_RELEASE);
 	BOOL ok = ((BOOL (*)(id, SEL))vm_aw_start_was)(self, _cmd);
 	id err = [self respondsToSelector:sel_registerName("error")] ?
 	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
 	say("VoiceMemos AVAssetWriter startWriting -> %d err=%s", ok ? 1 : 0, err ? [err description].UTF8String : "nil");
+	if (ok) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			if (!__atomic_load_n(&vm_engine_entered, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&vm_writer_done, __ATOMIC_ACQUIRE)) {
+				say("VoiceMemos: AVAudioEngine NOT entered 4s after startWriting; sampling threads");
+				hk_sample_threads("VoiceMemos-4s");
+			}
+		});
+	}
 	return ok;
 }
 
 static void
 vm_aw_cancel_fn(id self, SEL _cmd)
 {
+	__atomic_store_n(&vm_writer_done, 1, __ATOMIC_RELEASE);
 	long st = [self respondsToSelector:sel_registerName("status")] ?
 	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("status")) : -1;
 	id err = [self respondsToSelector:sel_registerName("error")] ?
@@ -2144,6 +2620,7 @@ vm_aw_cancel_fn(id self, SEL _cmd)
 static void
 vm_aw_finish_fn(id self, SEL _cmd, void (^handler)(void))
 {
+	__atomic_store_n(&vm_writer_done, 1, __ATOMIC_RELEASE);
 	long st = [self respondsToSelector:sel_registerName("status")] ?
 	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("status")) : -1;
 	id err = [self respondsToSelector:sel_registerName("error")] ?
@@ -2208,31 +2685,6 @@ vm_setact_fn(id self, SEL _cmd, BOOL active, NSUInteger opts, NSError **err)
 	BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))vm_setact_was)(self, _cmd, active, opts, &local);
 	say("VoiceMemos AVAudioSession setActive=%d opts=%#lx -> %d err=%s",
 	    active ? 1 : 0, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
-	/* Never re-enter AVAudioSession synchronously inside setActive (deadlocks VoiceMemos 0x8badf00d). */
-	if (active && ok) {
-		__unsafe_unretained id sess = self;
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
-		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			@try {
-				id route = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("currentRoute"));
-				id ins = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("inputs")) : nil;
-				id outs = route ? ((id (*)(id, SEL))objc_msgSend)(route, sel_registerName("outputs")) : nil;
-				BOOL avail = ((BOOL (*)(id, SEL))objc_msgSend)(sess, sel_registerName("isInputAvailable"));
-				id avin = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("availableInputs"));
-				id cat = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("category"));
-				id mode = ((id (*)(id, SEL))objc_msgSend)(sess, sel_registerName("mode"));
-				NSUInteger copts = ((NSUInteger (*)(id, SEL))objc_msgSend)(sess, sel_registerName("categoryOptions"));
-				double sr = ((double (*)(id, SEL))objc_msgSend)(sess, sel_registerName("sampleRate"));
-				long ich = ((long (*)(id, SEL))objc_msgSend)(sess, sel_registerName("inputNumberOfChannels"));
-				say("VoiceMemos route: cat=%s mode=%s opts=%#lx inputAvailable=%d sr=%.0f inCh=%ld inputs=%s outputs=%s available=%s",
-				    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
-				    (unsigned long)copts, avail ? 1 : 0, sr, ich, ins ? [ins description].UTF8String : "nil",
-				    outs ? [outs description].UTF8String : "nil", avin ? [avin description].UTF8String : "nil");
-			} @catch (id e) {
-				say("VoiceMemos route: exception %s", [[e description] UTF8String]);
-			}
-		});
-	}
 	if (err) *err = local;
 	return ok;
 }
@@ -2249,6 +2701,8 @@ static BOOL
 vm_eng_fn(id self, SEL _cmd, NSError **err)
 {
 	NSError *local = nil;
+	__atomic_store_n(&vm_engine_entered, 1, __ATOMIC_RELEASE);
+	say("VoiceMemos AVAudioEngine startAndReturnError ENTER");
 	BOOL ok = ((BOOL (*)(id, SEL, NSError **))vm_eng_was)(self, _cmd, &local);
 	say("VoiceMemos AVAudioEngine startAndReturnError -> %d err=%s",
 	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
@@ -2990,21 +3444,20 @@ calls_init(void)
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			voicememos_install_hooks();
 		});
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			vm_scan_rc_classes();
-		});
 		return;
 	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		calls_enable_tu_capabilities();
+		calls_prefer_fullscreen_incoming();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			calls_enable_tu_capabilities();
+			calls_prefer_fullscreen_incoming();
 		});
 		return;
 	}
 	if (strcmp(getprogname(), "InCallService") == 0) {
 		ics_init();
+		calls_prefer_fullscreen_incoming();
 		return;
 	}
 	if (strcmp(getprogname(), "MobilePhone") == 0) {
@@ -3028,6 +3481,7 @@ calls_init(void)
 		return;
 	}
 	calls_install_aps_bypass();
+	calls_install_apsd_xpc_guard();
 	calls_enable_tu_capabilities();
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{

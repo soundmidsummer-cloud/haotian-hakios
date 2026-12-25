@@ -1,0 +1,146 @@
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+index 61c424d..911c460 100644
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -159,6 +159,9 @@ static uint8_t g_wcd_dev;
+ static uint8_t g_swr_wid = 1u, g_swr_rid = 1u;
+ static uint8_t g_wcd_cid[4];
+ static uint32_t g_mic_captured_frames, g_mic_peak, g_mic_done_cnt, g_mic_done_bad;
++static int32_t g_mic_min = 32767, g_mic_max = -32768;
++static int16_t g_mic_s0;
++static bool g_mic_have_s0;
+ static volatile uint32_t g_mic_slot_done_mask;
+ static int g_mic_ev, g_mic_ctrl_ev;
+ static int g_mic_major = -1;
+@@ -899,10 +902,10 @@ mic_setup_graphs(void)
+ 		static const uint32_t iids[2] = { IID_CAP_CNV, IID_CAP_ENC };
+ 		for (unsigned i = 0; i < 2u; i++) {
+ 			at = mp_param_begin(&p, iids[i], 0x08001008u);
+-			mp_u32(&p, 1u); mp_u32(&p, 0x09001000u); mp_u32(&p, 17u);
++			mp_u32(&p, 1u); mp_u32(&p, 0x09001000u); mp_u32(&p, 20u);
+ 			mp_u16(&p, 16u); mp_u16(&p, 1u); mp_u16(&p, 16u); mp_u16(&p, 15u);
+ 			mp_u16(&p, 1u); mp_u16(&p, 1u); mp_u16(&p, 0u); mp_u16(&p, 1u);
+-			mp_u8(&p, 1u);
++			mp_u8(&p, 1u); mp_u8(&p, 0u); mp_u8(&p, 0u); mp_u8(&p, 0u);
+ 			mp_param_end(&p, at);
+ 		}
+ 		mp_cmd_end(&p, cmd);
+@@ -975,6 +978,16 @@ on_mic_gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t
+ 		for (uint32_t i = 0; i < MIC_PERIOD_FRAMES; i++) {
+ 			int16_t s = src[i];
+ 			uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
++			if (!g_mic_have_s0) {
++				g_mic_s0 = s;
++				g_mic_have_s0 = true;
++			}
++			if ((int32_t)s < g_mic_min) {
++				g_mic_min = (int32_t)s;
++			}
++			if ((int32_t)s > g_mic_max) {
++				g_mic_max = (int32_t)s;
++			}
+ 			if (a > peak) {
+ 				peak = a;
+ 			}
+@@ -1111,21 +1124,27 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 
+ 	/* Optional boot self-capture verification (mic_sm8750=2).
+-	 * Probes Xiaomi 15 Pro (haotian) real mixer_paths_sun_mtp.xml paths on TX DEC2:
+-	 *   DMIC2 (handset-mic dmic3), DMIC0 (speaker-mic dmic1), DMIC1, DMIC3, SWR_MIC4 (AMIC1), SWR_MIC5 (AMIC2)
+-	 * and locks onto the candidate with the highest live non-zero peak. */
++	 * Probes WCD9395 DP1/DP2 (SWR_MIC0..3), DMIC2/DMIC0, and SWR_MIC4..5 on TX DEC2,
++	 * preferring a live non-railed channel (spread >= 16, peak < 32700) over DC-stuck rails. */
+ 	if (g_mic_mode >= 2u) {
+ 		if (mic_hw_bringup() && mic_setup_graphs()) {
+-			static const struct { uint32_t sel, swr; const char *name; } cands[6] = {
++			static const struct { uint32_t sel, swr; const char *name; } cands[8] = {
++				{ 1u, 1u, "swr_mic0(amic1)" },
++				{ 2u, 1u, "swr_mic1(amic2)" },
++				{ 3u, 1u, "swr_mic2(amic3)" },
++				{ 4u, 1u, "swr_mic3(amic4)" },
+ 				{ 3u, 0u, "dmic2(handset)" },
+ 				{ 1u, 0u, "dmic0(speaker)" },
+-				{ 2u, 0u, "dmic1" },
+-				{ 4u, 0u, "dmic3" },
+-				{ 5u, 1u, "swr_mic4(amic1)" },
+-				{ 6u, 1u, "swr_mic5(amic2)" },
++				{ 5u, 1u, "swr_mic4" },
++				{ 6u, 1u, "swr_mic5" },
+ 			};
+-			uint32_t peaks[6] = { 0 };
++			uint32_t peaks[8] = { 0 };
++			int32_t mins[8] = { 0 }, maxs[8] = { 0 };
++			int16_t s0s[8] = { 0 };
++			uint32_t spreads[8] = { 0 };
+ 			unsigned best = 0;
++			bool best_live = false;
++			uint32_t best_spread = 0;
+ 			uint32_t best_peak = 0;
+ 
+ 			g_mic_running = true;
+@@ -1134,7 +1153,7 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 			for (uint32_t s = 0; s < MIC_SLOTS; s++) {
+ 				(void)mic_post_read(s);
+ 			}
+-			unsigned n_cands = g_mic_adc_explicit ? 1u : 6u;
++			unsigned n_cands = g_mic_adc_explicit ? 1u : 8u;
+ 			for (unsigned ci = 0; ci < n_cands; ci++) {
+ 				uint32_t sel = g_mic_adc_explicit ? g_mic_adc : cands[ci].sel;
+ 				uint32_t swr = g_mic_adc_explicit ? g_mic_swr_mode : cands[ci].swr;
+@@ -1155,6 +1174,10 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 					}
+ 				}
+ 				g_mic_peak = 0;
++				g_mic_min = 32767;
++				g_mic_max = -32768;
++				g_mic_s0 = 0;
++				g_mic_have_s0 = false;
+ 				for (unsigned tick = 0; tick < 10u; tick++) {
+ 					assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
+ 					thread_block(THREAD_CONTINUE_NULL);
+@@ -1165,10 +1188,21 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 						}
+ 					}
+ 				}
++				uint32_t spread = (g_mic_max >= g_mic_min) ? (uint32_t)(g_mic_max - g_mic_min) : 0u;
++				bool live = (spread >= 16u && g_mic_peak < 32700u);
+ 				peaks[ci] = g_mic_peak;
+-				if (g_mic_peak > best_peak) {
+-					best_peak = g_mic_peak;
++				mins[ci] = g_mic_have_s0 ? g_mic_min : 0;
++				maxs[ci] = g_mic_have_s0 ? g_mic_max : 0;
++				s0s[ci] = g_mic_have_s0 ? g_mic_s0 : 0;
++				spreads[ci] = spread;
++				if (ci == 0 ||
++				    (live && !best_live) ||
++				    (live == best_live && spread > best_spread) ||
++				    (live == best_live && spread == best_spread && g_mic_peak > best_peak)) {
+ 					best = ci;
++					best_live = live;
++					best_spread = spread;
++					best_peak = g_mic_peak;
+ 				}
+ 			}
+ 			if (!g_mic_adc_explicit && g_tx_regs != NULL) {
+@@ -1177,11 +1211,18 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 				program_decimator(g_tx_regs, 2u, g_mic_adc, g_mic_swr_mode, true);
+ 			}
+ 			g_mic_peak = best_peak;
+-			say("boot self-capture: frames=%u done=%u bad=%u peak=%u peaks=[d2:%u d0:%u d1:%u d3:%u s4:%u s5:%u] picked=%s wcd=%d cid=%02x%02x%02x%02x\n",
++			say("boot self-capture: frames=%u done=%u bad=%u peak=%u picked=%s(live=%d min=%d max=%d s0=%d) wcd=%d cid=%02x%02x%02x%02x\n",
+ 			    g_mic_captured_frames, g_mic_done_cnt, g_mic_done_bad, best_peak,
+-			    peaks[0], peaks[1], peaks[2], peaks[3], peaks[4], peaks[5],
+ 			    g_mic_adc_explicit ? "explicit" : cands[best].name,
++			    best_live ? 1 : 0, (int)mins[best], (int)maxs[best], (int)s0s[best],
+ 			    g_mic_wcd_ok ? 1 : 0, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3]);
++			say("boot self-capture probes: s0=[%d..%d] s1=[%d..%d] s2=[%d..%d] s3=[%d..%d] d2=[%d..%d] d0=[%d..%d] s4=[%d..%d] s5=[%d..%d]\n",
++			    (int)mins[0], (int)maxs[0], (int)mins[1], (int)maxs[1],
++			    (int)mins[2], (int)maxs[2], (int)mins[3], (int)maxs[3],
++			    (int)mins[4], (int)maxs[4], (int)mins[5], (int)maxs[5],
++			    (int)mins[6], (int)maxs[6], (int)mins[7], (int)maxs[7]);
++			(void)peaks;
++			(void)spreads;
+ 			mic_stop_graphs();
+ 		}
+ 	}

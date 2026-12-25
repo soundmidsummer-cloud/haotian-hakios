@@ -24,11 +24,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 
 @interface NSObject (HKSMSPrivate)
 + (id)sharedAccountController;
@@ -1221,6 +1229,265 @@ our_aps_init1(__attribute__((ns_consumed)) id self, SEL _cmd, id env)
 	return our_aps_init5(self, _cmd, env, nil, NO, nil);
 }
 
+static BOOL
+sms_aps_is_valid_env(id self, SEL _cmd, id env)
+{
+	(void)self; (void)_cmd; (void)env;
+	return YES;
+}
+
+static double
+sms_aps_server_time(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return 0.0;
+}
+
+static id
+sms_aps_debug_state(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return @{};
+}
+
+static BOOL
+sms_replace_class_sel(Class cls, const char *name, const char *want_prefix, IMP mine)
+{
+	Method m = cls != Nil ? class_getClassMethod(cls, sel_registerName(name)) : NULL;
+	const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+	if (m == NULL || enc == NULL || (want_prefix != NULL && strncmp(enc, want_prefix, strlen(want_prefix)) != 0)) {
+		return NO;
+	}
+	method_setImplementation(m, mine);
+	return YES;
+}
+
+/* ---- apsd sync-XPC guard for imagent (blocks IDSFoundation/ApplePushService xpc_send_sync deadlocks) ---- */
+
+typedef void *(*sms_xpc_send_sync_fn)(void *conn, void *msg);
+typedef const char *(*sms_xpc_get_name_fn)(void *conn);
+typedef void *(*sms_xpc_dict_create_fn)(const char *const *keys, const void *const *vals, size_t count);
+
+static sms_xpc_send_sync_fn sms_orig_xpc_send_sync;
+static sms_xpc_get_name_fn sms_real_xpc_get_name;
+static void *sms_real_xpc_err_invalid;
+static sms_xpc_dict_create_fn sms_real_xpc_dict_create;
+static int sms_apsd_blocked_logs;
+static int sms_xpc_inline_ok;
+
+static void *
+sms_our_xpc_send_sync(void *conn, void *msg)
+{
+	const char *name = (conn != NULL && sms_real_xpc_get_name != NULL) ? sms_real_xpc_get_name(conn) : NULL;
+
+	if (name != NULL && strstr(name, "apsd") != NULL) {
+		if (__atomic_fetch_add(&sms_apsd_blocked_logs, 1, __ATOMIC_RELAXED) < 8) {
+			say("blocked sync XPC to %s (no apsd) -> XPC_ERROR_CONNECTION_INVALID", name);
+		}
+		if (sms_real_xpc_err_invalid != NULL) {
+			return sms_real_xpc_err_invalid;
+		}
+		return sms_real_xpc_dict_create != NULL ? sms_real_xpc_dict_create(NULL, NULL, 0) : NULL;
+	}
+	return sms_orig_xpc_send_sync != NULL ? sms_orig_xpc_send_sync(conn, msg) : NULL;
+}
+
+static BOOL
+sms_word_relocatable(uint32_t w)
+{
+	if ((w & 0x7c000000u) == 0x14000000u) return NO; /* b / bl */
+	if ((w & 0xff000010u) == 0x54000000u) return NO; /* b.cond */
+	if ((w & 0x7e000000u) == 0x34000000u) return NO; /* cbz / cbnz */
+	if ((w & 0x7e000000u) == 0x36000000u) return NO; /* tbz / tbnz */
+	if ((w & 0x1f000000u) == 0x10000000u) return NO; /* adr / adrp */
+	if ((w & 0x3b000000u) == 0x18000000u) return NO; /* ldr (literal) */
+	if ((w & 0xfe000000u) == 0xd6000000u) return NO; /* br / blr / ret / retaa / retab */
+	return YES;
+}
+
+static BOOL
+sms_hook_xpc_inline(void)
+{
+	void *at = dlsym(RTLD_DEFAULT, "xpc_connection_send_message_with_reply_sync");
+	if (at == NULL) {
+		return NO;
+	}
+#if __has_feature(ptrauth_calls)
+	uint64_t where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	uint64_t target = (uint64_t)(uintptr_t)ptrauth_strip((const void *)sms_our_xpc_send_sync, ptrauth_key_function_pointer);
+#else
+	uint64_t where = (uint64_t)(uintptr_t)at;
+	uint64_t target = (uint64_t)(uintptr_t)(const void *)sms_our_xpc_send_sync;
+#endif
+	Dl_info d0 = { 0 }, d1 = { 0 };
+	int ok0 = dladdr((const void *)(uintptr_t)where, &d0);
+	int ok1 = dladdr((const void *)(uintptr_t)(where + 15u), &d1);
+	void *s0 = (ok0 && d0.dli_saddr != NULL) ?
+#if __has_feature(ptrauth_calls)
+	    ptrauth_strip(d0.dli_saddr, ptrauth_key_function_pointer)
+#else
+	    d0.dli_saddr
+#endif
+	    : NULL;
+	void *s1 = (ok1 && d1.dli_saddr != NULL) ?
+#if __has_feature(ptrauth_calls)
+	    ptrauth_strip(d1.dli_saddr, ptrauth_key_function_pointer)
+#else
+	    d1.dli_saddr
+#endif
+	    : NULL;
+	if (!ok0 || !ok1 || s0 == NULL || s0 != (void *)(uintptr_t)where || s1 != s0) {
+		return NO;
+	}
+	uint32_t orig[4];
+	memcpy(orig, (const void *)(uintptr_t)where, sizeof(orig));
+	for (int i = 0; i < 4; i++) {
+		if (!sms_word_relocatable(orig[i])) {
+			return NO;
+		}
+	}
+	vm_address_t tramp = 0;
+	if (vm_allocate(mach_task_self(), &tramp, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+		return NO;
+	}
+	uint64_t resume = where + 16u;
+	uint32_t stub[8] = {
+		orig[0], orig[1], orig[2], orig[3],
+		0x58000050u, 0xd61f0200u, (uint32_t)resume, (uint32_t)(resume >> 32)
+	};
+	memcpy((void *)(uintptr_t)tramp, stub, sizeof(stub));
+	if (vm_protect(mach_task_self(), tramp, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return NO;
+	}
+	sys_icache_invalidate((void *)(uintptr_t)tramp, sizeof(stub));
+#if __has_feature(ptrauth_calls)
+	sms_orig_xpc_send_sync = (sms_xpc_send_sync_fn)ptrauth_sign_unauthenticated(
+	    (void *)(uintptr_t)tramp, ptrauth_key_function_pointer, 0);
+#else
+	sms_orig_xpc_send_sync = (sms_xpc_send_sync_fn)(uintptr_t)tramp;
+#endif
+	uint32_t jump[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)target, (uint32_t)(target >> 32) };
+	vm_address_t page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	vm_size_t len = (vm_size_t)(((where + sizeof(jump) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		sms_orig_xpc_send_sync = NULL;
+		vm_deallocate(mach_task_self(), tramp, vm_page_size);
+		return NO;
+	}
+	memcpy((void *)(uintptr_t)where, jump, sizeof(jump));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(jump));
+	return YES;
+}
+
+static unsigned
+sms_rebind_xpc_image(const struct mach_header_64 *h, intptr_t slide)
+{
+	const struct load_command *lc = (const void *)(h + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	unsigned rebound = 0;
+
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
+			linkedit = (const void *)lc;
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const void *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)lc;
+		}
+	}
+	if (!linkedit || !symtab || !dysymtab) {
+		return 0;
+	}
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
+	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+	const size_t ps = (size_t)getpagesize();
+
+	lc = (const void *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const void *)lc;
+		const struct section_64 *sect = (const void *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t type = sect->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+				const char *sym = strs + syms[idx].n_un.n_strx;
+				if (strcmp(sym, "_xpc_connection_send_message_with_reply_sync") != 0) continue;
+#if __has_feature(ptrauth_calls)
+				void *signed_hook = is_auth_got
+				    ? ptrauth_auth_and_resign((void *)sms_our_xpc_send_sync, ptrauth_key_function_pointer, 0,
+				        ptrauth_key_asia, &slots[k])
+				    : (void *)sms_our_xpc_send_sync;
+#else
+				void *signed_hook = (void *)sms_our_xpc_send_sync;
+#endif
+				if (slots[k] == signed_hook) continue;
+				const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
+				if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
+				    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
+				        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+					continue;
+				}
+				if (sms_orig_xpc_send_sync == NULL) {
+#if __has_feature(ptrauth_calls)
+					sms_orig_xpc_send_sync = (sms_xpc_send_sync_fn)(is_auth_got
+					    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
+					        ptrauth_key_function_pointer, 0)
+					    : slots[k]);
+#else
+					sms_orig_xpc_send_sync = (sms_xpc_send_sync_fn)slots[k];
+#endif
+				}
+				slots[k] = signed_hook;
+				rebound++;
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+sms_xpc_image_added(const struct mach_header *h, intptr_t slide)
+{
+	Dl_info info;
+
+	if (sms_xpc_inline_ok || h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
+		return;
+	}
+	if (strstr(info.dli_fname, "ApplePushService") != NULL ||
+	    strstr(info.dli_fname, "IDSFoundation") != NULL) {
+		unsigned n = sms_rebind_xpc_image((const struct mach_header_64 *)h, slide);
+		if (n > 0) {
+			say("apsd XPC GOT rebound %u slot(s) in %s", n, info.dli_fname);
+		}
+	}
+}
+
+static void
+install_apsd_xpc_guard(void)
+{
+	sms_real_xpc_get_name = (sms_xpc_get_name_fn)dlsym(RTLD_DEFAULT, "xpc_connection_get_name");
+	sms_real_xpc_err_invalid = dlsym(RTLD_DEFAULT, "_xpc_error_connection_invalid");
+	sms_real_xpc_dict_create = (sms_xpc_dict_create_fn)dlsym(RTLD_DEFAULT, "xpc_dictionary_create");
+	sms_xpc_inline_ok = sms_hook_xpc_inline() ? 1 : 0;
+	if (!sms_xpc_inline_ok) {
+		_dyld_register_func_for_add_image(sms_xpc_image_added);
+	}
+	say("apsd sync-XPC guard installed (inline=%d got_watch=%d err_sym=%d)",
+	    sms_xpc_inline_ok, !sms_xpc_inline_ok, sms_real_xpc_err_invalid != NULL);
+}
+
 static void
 install_aps_bypass(void)
 {
@@ -1233,10 +1500,15 @@ install_aps_bypass(void)
 	IMP unused = NULL;
 	BOOL a = replace(aps, "initWithEnvironmentName:namedDelegatePort:enablePushDuringSleep:queue:", (IMP)our_aps_init5, &unused);
 	BOOL b = replace(aps, "initWithEnvironmentName:namedDelegatePort:queue:", (IMP)our_aps_init4, &unused);
+	BOOL b2 = replace(aps, "initWithEnvironmentName:namedDelegatePort:queue:user:", (IMP)our_aps_init4, &unused);
 	BOOL c = replace(aps, "initWithEnvironmentName:queue:", (IMP)our_aps_init2, &unused);
 	BOOL d = replace(aps, "initWithEnvironmentName:namedDelegatePort:", (IMP)our_aps_init2, &unused);
 	BOOL e = replace(aps, "initWithEnvironmentName:", (IMP)our_aps_init1, &unused);
-	say("APSConnection bypass installed (5=%d 4=%d 2q=%d 2p=%d 1=%d)", a, b, c, d, e);
+	BOOL cv = sms_replace_class_sel(aps, "isValidEnvironment:", "B", (IMP)sms_aps_is_valid_env);
+	BOOL cs = sms_replace_class_sel(aps, "serverTime", "d", (IMP)sms_aps_server_time);
+	BOOL cd = sms_replace_class_sel(aps, "connectionsDebuggingState", "@", (IMP)sms_aps_debug_state);
+	say("APSConnection bypass installed (5=%d 4=%d 4u=%d 2q=%d 2p=%d 1=%d cls=%d/%d/%d)",
+	    a, b, b2, c, d, e, cv, cs, cd);
 }
 
 static void
@@ -1331,6 +1603,7 @@ hakios_sms_init(void)
 		return;
 	}
 	install_aps_bypass();
+	install_apsd_xpc_guard();
 	install_xpc_tracer();
 	pending = [NSMutableDictionary dictionary];
 	carry = [NSMutableData data];
