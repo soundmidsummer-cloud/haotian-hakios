@@ -164,7 +164,7 @@ mg_note(const char *fn, const char *key, BOOL ours, CFTypeRef ans)
 static NSString *
 baseband_version_string(void)
 {
-	char bb[64] = "";
+	char bb[128] = "";
 	size_t blen = sizeof(bb) - 1;
 	if (sysctlbyname("kern.hakios.cellular_baseband", bb, &blen, NULL, 0) == 0 && bb[0] != '\0') {
 		BOOL clean = YES;
@@ -181,11 +181,6 @@ baseband_version_string(void)
 				return s;
 			}
 		}
-	}
-	int up = 0;
-	size_t ulen = sizeof(up);
-	if (sysctlbyname("kern.hakios.cellular_up", &up, &ulen, NULL, 0) == 0 && up != 0) {
-		return @"SM8750-MPSS";
 	}
 	return nil;
 }
@@ -1211,29 +1206,8 @@ derive_mcc_mnc(NSString **mcc_out, NSString **mnc_out)
 	if (sysctlbyname("kern.hakios.cellular_mnc", mnc_buf, &mn, NULL, 0) == 0 && mnc_buf[0] != '\0') {
 		mnc = [NSString stringWithUTF8String:mnc_buf];
 	}
-	if (mcc == nil || mnc == nil) {
-		NSString *op = valid_operator_name();
-		if (op != nil && ([op rangeOfString:@"中国联通"].location != NSNotFound ||
-		    [op rangeOfString:@"Unicom" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-			if (mcc == nil) mcc = @"460";
-			if (mnc == nil) mnc = @"01";
-		} else if (op != nil && ([op rangeOfString:@"中国移动"].location != NSNotFound ||
-		    [op rangeOfString:@"Mobile" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-			if (mcc == nil) mcc = @"460";
-			if (mnc == nil) mnc = @"00";
-		} else if (op != nil && ([op rangeOfString:@"中国电信"].location != NSNotFound ||
-		    [op rangeOfString:@"Telecom" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-			if (mcc == nil) mcc = @"460";
-			if (mnc == nil) mnc = @"11";
-		} else if (op != nil && ([op rangeOfString:@"中国广电"].location != NSNotFound ||
-		    [op rangeOfString:@"CBN" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-			if (mcc == nil) mcc = @"460";
-			if (mnc == nil) mnc = @"15";
-		} else {
-			if (mcc == nil) mcc = @"000";
-			if (mnc == nil) mnc = @"00";
-		}
-	}
+	if (mcc == nil) mcc = @"";
+	if (mnc == nil) mnc = @"";
 	if (mcc_out != NULL) *mcc_out = mcc;
 	if (mnc_out != NULL) *mnc_out = mnc;
 }
@@ -1777,11 +1751,14 @@ cap_is_disable_cellular(NSString *capStr)
 			@try {
 				obj = [[[cc alloc] init] autorelease];
 				if (obj != nil) {
-					static const struct { const char *sel; BOOL val; } setters[] = {
-						{ "setIsCSCallingAvailable:", YES },
-						{ "setCSCallingAvailable:", YES },
-						{ "setIsVoLTECallingAvailable:", YES },
-						{ "setVoLTECallingAvailable:", YES },
+					BOOL cs_avail = (kernel_int("kern.hakios.cellular_registered") > 0);
+					BOOL volte_avail = (kernel_int("kern.hakios.ims_registered") == 2 &&
+					    kernel_int("kern.hakios.ims_voice") >= 1);
+					const struct { const char *sel; BOOL val; } setters[] = {
+						{ "setIsCSCallingAvailable:", cs_avail },
+						{ "setCSCallingAvailable:", cs_avail },
+						{ "setIsVoLTECallingAvailable:", volte_avail },
+						{ "setVoLTECallingAvailable:", volte_avail },
 						{ "setIsWifiCallingAvailable:", NO },
 						{ "setWifiCallingAvailable:", NO },
 						{ "setIsEmergencyCallingOnWifiAllowed:", NO },

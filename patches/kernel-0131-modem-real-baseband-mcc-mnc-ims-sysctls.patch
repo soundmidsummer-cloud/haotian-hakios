@@ -1,0 +1,251 @@
+diff --git a/include/board/nas.h b/include/board/nas.h
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -49,6 +49,8 @@
+ void hakios_cellular_publish_sim_slots(int slot1, int slot2);
+ /* The data session (QMI WDS): its IPv4 address, gateway, DNS servers and MTU, or down. */
+ void hakios_cellular_publish_data(bool up, uint32_t ip, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
++/* The modem's firmware revision string (QMI DMS Get Device Rev ID 0x0023), or "" when unknown. */
++void hakios_cellular_publish_baseband(const char *rev);
+ 
+ /* GNSS (QMI LOC 0x10) sharing board/mpss.c's kern.hakios.gnss* sysctls and board/loc.c client. */
+ bool hakios_gnss_open(const struct hakios_qrtr_ops *ops);
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -5473,6 +5473,8 @@
+ static uint32_t dms_waited_message;      /* the message whose answer dms_set_mode() waits for */
+ static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+ static char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
++static char cellular_mcc[8], cellular_mnc[8];
++static char cellular_baseband[128];
+ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
+ static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+ static uint32_t nas_polls, nas_changes;
+@@ -5488,6 +5490,12 @@
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
+ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
+     "the serving network: its name as the modem gives it; empty when none");
++SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_mcc, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_mcc, 0,
++    "the serving network MCC (QMI NAS); empty when none");
++SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_mnc, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_mnc, 0,
++    "the serving network MNC (QMI NAS); empty when none");
++SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_baseband, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_baseband, 0,
++    "the modem firmware revision (QMI DMS); empty when unknown");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_data, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_data, 0, "1: the data session is up");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mtu, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_mtu, 0, "the data session's MTU");
+ SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_ip, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_ip, 0, "the data session's IPv4 address");
+@@ -5509,6 +5517,12 @@
+ 	cellular_up = up ? 1 : 0;
+ 	cellular_registered = state->registered ? 1 : 0;
+ 	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
++	if (state->registered && state->mcc != 0) {
++		snprintf(cellular_mcc, sizeof(cellular_mcc), "%03u", (unsigned)state->mcc);
++		snprintf(cellular_mnc, sizeof(cellular_mnc), "%02u", (unsigned)state->mnc);
++	} else {
++		cellular_mcc[0] = cellular_mnc[0] = '\0';
++	}
+ 	cellular_bars = state->bars;
+ 	cellular_dbm = state->has_signal ? state->dbm : 0;
+ 	cellular_radio = state->has_signal ? state->radio_interface : 0;
+@@ -5562,6 +5576,26 @@
+ 	}
+ }
+ 
++void
++hakios_cellular_publish_baseband(const char *rev)
++{
++	size_t n = 0;
++
++	if (rev == NULL) {
++		cellular_baseband[0] = '\0';
++		return;
++	}
++	while (rev[n] != '\0' && n < sizeof(cellular_baseband) - 1) {
++		unsigned char c = (unsigned char)rev[n];
++		if (c < 0x20 || c >= 0x7f) {
++			break;
++		}
++		cellular_baseband[n] = (char)c;
++		n++;
++	}
++	cellular_baseband[n] = '\0';
++}
++
+ static const char *
+ radio_name(uint8_t radio)
+ {
+@@ -5579,6 +5613,12 @@
+ 	nas_changes++;
+ 	cellular_registered = state->registered;
+ 	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
++	if (state->registered && state->mcc != 0) {
++		snprintf(cellular_mcc, sizeof(cellular_mcc), "%03u", (unsigned)state->mcc);
++		snprintf(cellular_mnc, sizeof(cellular_mnc), "%02u", (unsigned)state->mnc);
++	} else {
++		cellular_mcc[0] = cellular_mnc[0] = '\0';
++	}
+ 	cellular_bars = state->bars;
+ 	cellular_dbm = state->has_signal ? state->dbm : 0;
+ 	cellular_radio = state->has_signal ? state->radio_interface : 0;
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -3829,6 +3829,7 @@
+ #define QMI_SVC_DMS                     2u
+ #define QMI_SVC_NAS                     3u
+ #define QMI_SVC_UIM                     0x0bu
++#define DMS_GET_DEVICE_REV_ID           0x0023u
+ #define DMS_GET_OPERATING_MODE          0x002du
+ #define DMS_SET_OPERATING_MODE          0x002eu
+ #define DMS_ONLINE                      0u
+@@ -3843,7 +3844,7 @@
+ static struct qrtr_local_port *dms_port, *uim_port, *nas_ctl_port;
+ static uint32_t dms_node, dms_port_number, uim_node, uim_port_number, nas_ctl_node, nas_ctl_port_number;
+ static uint16_t dms_transaction, uim_transaction, dms_online_txn;
+-static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, nas_ctl_asked;
++static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, dms_rev_asked, dms_rev_got, nas_ctl_asked;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
+ static uint16_t airplane_txn;                   /* the DMS Set Operating Mode (low power) in flight, 0: none */
+@@ -3935,6 +3936,28 @@
+ 		}
+ 		say("QMI DMS: operating mode is %u (0 online, 1 low power, 3 offline, 6 persistent low power), offline reason %#x, "
+ 		    "hardware restriction %u; result %u error %u\n", dms_last_mode, reason, hw, result, error);
++	} else if (message == DMS_GET_DEVICE_REV_ID) {
++		char rev[128];
++		size_t n = 0;
++
++		rev[0] = '\0';
++		if (result == 0 && (v = qmi_tlv(m, length, 1, &size)) != NULL && size > 0) {
++			for (uint16_t i = 0; i < size && n < sizeof(rev) - 1; i++) {
++				unsigned char c = v[i];
++				if (c == '\0') {
++					break;
++				}
++				if (c >= 0x20 && c < 0x7f) {
++					rev[n++] = (char)c;
++				}
++			}
++			rev[n] = '\0';
++		}
++		if (rev[0] != '\0') {
++			dms_rev_got = true;
++			hakios_cellular_publish_baseband(rev);
++		}
++		say("QMI DMS: device rev \"%s\" (result %u error %u)\n", rev, result, error);
+ 	} else if (message == DMS_SET_OPERATING_MODE) {
+ 		say("QMI DMS: set operating mode: result %u, error %u (transaction %u)\n", result, error, txn);
+ 		if (airplane_txn != 0 && txn == airplane_txn) {
+@@ -3977,6 +4000,8 @@
+ 	} else if (node == dms_node && port == dms_port_number) {
+ 		dms_node = dms_port_number = 0;
+ 		dms_online = false;
++		dms_rev_asked = dms_rev_got = false;
++		hakios_cellular_publish_baseband("");
+ 		say("QMI DMS has gone\n");
+ 	}
+ }
+@@ -7529,6 +7554,11 @@
+ {
+ 	uint64_t now = now_us();
+ 
++	if (dms_port_number != 0 && !dms_rev_asked) {
++		if (dms_request(DMS_GET_DEVICE_REV_ID, 0, NULL)) {
++			dms_rev_asked = true;
++		}
++	}
+ 	if (dms_port_number != 0 && !dms_online && (dms_next_us == 0 || now >= dms_next_us) && dms_tries < 12) {
+ 		uint32_t mode = DMS_ONLINE;
+ 
+@@ -7662,6 +7692,7 @@
+ 	ipa_init_tries = 0;
+ 	ipa_client_datagrams = 0;
+ 	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
++	dms_rev_asked = dms_rev_got = false;
+ 	wds_node = wds_port_number = ims_wds_node = ims_wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+ 	data_reset();
+ 	{
+@@ -7672,6 +7703,7 @@
+ 		sim_slot_state[0] = sim_slot_state[1] = 0;
+ 		hakios_cellular_publish(false, &zero);
+ 		hakios_cellular_publish_sim_slots(0, 0);
++		hakios_cellular_publish_baseband("");
+ 	}
+ }
+ 
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -93,6 +93,7 @@
+ static uint8_t fake_modemst1[4096], fake_modemst2[4096], fake_fsg[1024], fake_fsc[512];
+ static int fake_partitions_made;
+ static int published_up, published_registered, published_bars, published_sim, published_sim2, published_calls;
++static char published_baseband[128];
+ static bool stub_gnss_opened;
+ static unsigned stub_gnss_ticks;
+ 
+@@ -162,6 +163,12 @@
+ {
+ 	published_sim = slot1 >= slot2 ? slot1 : slot2;
+ 	published_sim2 = slot2;
++}
++
++void
++hakios_cellular_publish_baseband(const char *rev)
++{
++	snprintf(published_baseband, sizeof(published_baseband), "%s", rev != NULL ? rev : "");
+ }
+ 
+ bool
+@@ -800,6 +807,7 @@
+ 	shared_memory();
+ 	gl.openings = 1;
+ 	published_calls = published_sim = 0;
++	published_baseband[0] = '\0';
+ 	CHECK(qmi_prepare(), "qmi_prepare opens the clients");
+ 	CHECK(nas_opened && nas_client.port != NULL, "NAS report client opened");
+ 
+@@ -814,13 +822,16 @@
+ 	tx_clear();
+ 	qmi_tick();
+ 	{
+-		int saw_dms = 0, saw_dms_get = 0, saw_uim = 0, saw_nas24 = 0, saw_nas4f = 0, saw_sel = 0, saw_reg = 0;
++		int saw_dms = 0, saw_dms_get = 0, saw_dms_rev = 0, saw_uim = 0, saw_nas24 = 0, saw_nas4f = 0, saw_sel = 0, saw_reg = 0;
+ 
+ 		for (uint32_t i = 0; i < tx_count; i++) {
+ 			const uint8_t *pl = queued_payload(i);
+ 
+ 			if (queued(i)->type != QRTR_DATA) {
+ 				continue;
++			}
++			if (queued(i)->to_port == 0x40 && pl[3] == (DMS_GET_DEVICE_REV_ID & 0xff) && pl[4] == 0) {
++				saw_dms_rev++;
+ 			}
+ 			if (queued(i)->to_port == 0x40 && pl[3] == (DMS_GET_OPERATING_MODE & 0xff) && pl[4] == 0) {
+ 				saw_dms_get++;
+@@ -845,6 +856,7 @@
+ 				saw_nas4f++;
+ 			}
+ 		}
++		CHECK(saw_dms_rev == 1, "DMS GET DEVICE REV ID asked (%d)", saw_dms_rev);
+ 		CHECK(saw_dms_get == 1, "DMS GET OPERATING MODE asked (%d)", saw_dms_get);
+ 		CHECK(saw_dms == 1, "DMS SET OPERATING MODE online sent (%d)", saw_dms);
+ 		CHECK(saw_uim == 1, "UIM card status asked on the first tick (%d)", saw_uim);
+@@ -860,6 +872,16 @@
+ 	to_our_port(packet, 0x40, dms_port->number, m, n);
+ 	CHECK(dms_online, "DMS online after the answer");
+ 	CHECK(dms_replies == 1, "one DMS answer counted");
++
++	{
++		static const char rev[] = "MPSS.DE.7.0-00123-TEST";
++
++		n = qmi_result_begin(m, 2, (uint16_t)(txn + 1), DMS_GET_DEVICE_REV_ID, 0, 0);
++		n = qmi_append(m, n, 1, rev, (uint16_t)(sizeof(rev) - 1));
++		to_our_port(packet, 0x40, dms_port->number, m, n);
++		CHECK(dms_rev_got && strcmp(published_baseband, rev) == 0,
++		    "DMS device rev published (%s)", published_baseband);
++	}
+ 
+ 	/* no duplicate UIM/NAS-control questions on the very next tick */
+ 	tx_clear();
