@@ -2816,7 +2816,7 @@ make_secondary_cell_entry(void)
 	int bars = kernel_int("kern.hakios.cellular_bars");
 	id entry;
 
-	if (sim2 < 2) {
+	if (sim2 < 1) {
 		return nil;
 	}
 	if (ce_cls == Nil) {
@@ -2834,7 +2834,7 @@ make_secondary_cell_entry(void)
 		if (bars > 4) {
 			bars = 4;
 		}
-		if (bars == 0 && sim2 == 2) {
+		if (bars == 0 && sim2 >= 1) {
 			bars = 1;
 		}
 	}
@@ -2848,7 +2848,7 @@ make_secondary_cell_entry(void)
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
-		[entry setValue:[NSNumber numberWithInt:(sim2 == 2 ? 5 : 2)] forKey:@"status"];
+		[entry setValue:[NSNumber numberWithInt:(sim2 >= 1 ? 5 : 2)] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
 	} @catch (NSException *e) {
 		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);

@@ -130,6 +130,7 @@ static id g_ring_player;                /* AVAudioPlayer playing incoming ringto
 - (void)setShouldSuppressInCallUI:(BOOL)suppress;
 - (BOOL)setCategory:(id)category withOptions:(NSUInteger)options error:(NSError **)error;
 - (BOOL)setActive:(BOOL)active error:(NSError **)error;
+- (BOOL)setActive:(BOOL)active withOptions:(NSUInteger)options error:(NSError **)error;
 - (id)initWithContentsOfURL:(NSURL *)url error:(NSError **)error;
 - (id)initWithData:(NSData *)data error:(NSError **)error;
 - (void)setNumberOfLoops:(NSInteger)loops;
@@ -170,21 +171,33 @@ calls_prefer_fullscreen_incoming(void)
 {
 	CFNumberRef one = (__bridge CFNumberRef)@(1);
 	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.InCallService"));
+	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.InCallService"));
 	CFPreferencesAppSynchronize(CFSTR("com.apple.InCallService"));
 	CFPreferencesSetAppValue(CFSTR("SBIncomingCallDisplayStyle"), one, CFSTR("com.apple.springboard"));
 	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
+	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.TelephonyUtilities"));
+	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.TelephonyUtilities"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.TelephonyUtilities"));
+	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.mobilephone"));
+	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.mobilephone"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.mobilephone"));
 
 	static const char *const cls_names[] = {
 		"TUUserConfiguration", "ICSPreferences", "TUCallDisplayContext",
 	};
+	static const char *const sel_names[] = {
+		"incomingCallDisplayStyle", "callDisplayStyle",
+	};
 	for (size_t i = 0; i < sizeof(cls_names) / sizeof(cls_names[0]); i++) {
 		Class c = objc_getClass(cls_names[i]);
 		if (c == Nil) continue;
-		Method m = class_getInstanceMethod(c, sel_registerName("incomingCallDisplayStyle"));
-		const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
-		if (m != NULL && enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
-			method_setImplementation(m, (IMP)calls_fullscreen_style_ret);
-			say("hooked -[%s incomingCallDisplayStyle] -> 1 (full screen, enc=%s)", cls_names[i], enc);
+		for (size_t j = 0; j < sizeof(sel_names) / sizeof(sel_names[0]); j++) {
+			Method m = class_getInstanceMethod(c, sel_registerName(sel_names[j]));
+			const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
+			if (m != NULL && enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
+				method_setImplementation(m, (IMP)calls_fullscreen_style_ret);
+				say("hooked -[%s %s] -> 1 (full screen, enc=%s)", cls_names[i], sel_names[j], enc);
+			}
 		}
 	}
 }
@@ -246,6 +259,36 @@ calls_any_incoming_ringing(void)
 	return false;
 }
 
+static BOOL
+ringtone_deactivate_session(void)
+{
+	@try {
+		Class sess_cls = objc_getClass("AVAudioSession");
+		id sess = (sess_cls != Nil && [sess_cls respondsToSelector:sel_registerName("sharedInstance")]) ?
+		    ((id (*)(id, SEL))objc_msgSend)(sess_cls, sel_registerName("sharedInstance")) : nil;
+		if (sess == nil) {
+			return NO;
+		}
+		NSError *err = nil;
+		BOOL ok = NO;
+		if ([sess respondsToSelector:sel_registerName("setActive:withOptions:error:")]) {
+			ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))objc_msgSend)(sess,
+			    sel_registerName("setActive:withOptions:error:"), NO,
+			    (NSUInteger)1 /* AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation */, &err);
+		} else if ([sess respondsToSelector:sel_registerName("setActive:error:")]) {
+			ok = ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(sess,
+			    sel_registerName("setActive:error:"), NO, &err);
+		}
+		if (!ok && err != nil) {
+			say("ringtone: session deactivate failed: %s", err.description.UTF8String ?: "?");
+		}
+		return ok;
+	} @catch (NSException *e) {
+		say("ringtone: session deactivate exception: %s", e.reason.UTF8String ?: "?");
+		return NO;
+	}
+}
+
 static void
 ringtone_stop(void)
 {
@@ -255,9 +298,11 @@ ringtone_stop(void)
 	@try {
 		((void (*)(id, SEL))objc_msgSend)(g_ring_player, sel_registerName("stop"));
 		g_ring_player = nil;
-		say("ringtone: STOPPED");
+		BOOL deact = ringtone_deactivate_session();
+		say("ringtone: STOPPED (session deactivated=%d)", deact ? 1 : 0);
 	} @catch (NSException *e) {
 		g_ring_player = nil;
+		(void)ringtone_deactivate_session();
 		say("ringtone: stop exception: %s", e.reason.UTF8String ?: "?");
 	}
 }
@@ -302,6 +347,7 @@ ringtone_start(void)
 		}
 		Class player_cls = objc_getClass("AVAudioPlayer");
 		if (player_cls == Nil) {
+			(void)ringtone_deactivate_session();
 			say("ringtone: AVAudioPlayer class missing");
 			return;
 		}
@@ -329,6 +375,7 @@ ringtone_start(void)
 			    sel_registerName("initWithData:error:"), wav, &err);
 		}
 		if (player == nil) {
+			(void)ringtone_deactivate_session();
 			say("ringtone: failed to create AVAudioPlayer");
 			return;
 		}
@@ -336,9 +383,15 @@ ringtone_start(void)
 		((void (*)(id, SEL, float))objc_msgSend)(player, sel_registerName("setVolume:"), 1.0f);
 		((BOOL (*)(id, SEL))objc_msgSend)(player, sel_registerName("prepareToPlay"));
 		BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(player, sel_registerName("play"));
+		if (!ok) {
+			(void)ringtone_deactivate_session();
+			say("ringtone: play failed (%s), session deactivated", src);
+			return;
+		}
 		g_ring_player = player;
-		say("ringtone: STARTED (%s, play=%d)", src, ok ? 1 : 0);
+		say("ringtone: STARTED (%s, play=1)", src);
 	} @catch (NSException *e) {
+		(void)ringtone_deactivate_session();
 		say("ringtone: start exception: %s", e.reason.UTF8String ?: "?");
 	}
 }
