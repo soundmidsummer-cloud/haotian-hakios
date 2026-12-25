@@ -1917,17 +1917,66 @@ vm_avcap_auth(id self, SEL _cmd, id mediaType)
 	return 3; /* AVAuthorizationStatusAuthorized */
 }
 
-static IMP vm_setcat_was, vm_setcat2_was, vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
+static IMP vm_setcat_was, vm_setcat2_was, vm_setcat_pol_was, vm_setmode_was;
+static IMP vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
 static IMP vm_cap_start_was, vm_aw_start_was;
 static IMP vm_pref_ch_was, vm_pref_sr_was, vm_pref_ds_was, vm_pref_in_was, vm_ov_port_was;
+
+static id
+vm_sanitize_mode(id mode)
+{
+	if (mode != nil) {
+		const char *s = [mode description].UTF8String;
+		if (s != NULL && strstr(s, "Spatial") != NULL) {
+			say("VoiceMemos: rewriting mode %s -> AVAudioSessionModeDefault", s);
+			return @"AVAudioSessionModeDefault";
+		}
+	}
+	return mode;
+}
 
 static BOOL
 vm_pref_ch_fn(id self, SEL _cmd, NSInteger ch, NSError **err)
 {
 	NSError *local = nil;
-	BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError **))vm_pref_ch_was)(self, _cmd, ch, &local);
-	say("VoiceMemos setPreferredInputNumberOfChannels=%ld -> %d err=%s",
-	    (long)ch, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	NSInteger use_ch = ch;
+	if (use_ch > 2) {
+		say("VoiceMemos: clamping preferredInputNumberOfChannels %ld -> 1", (long)ch);
+		use_ch = 1;
+	}
+	BOOL ok = ((BOOL (*)(id, SEL, NSInteger, NSError **))vm_pref_ch_was)(self, _cmd, use_ch, &local);
+	say("VoiceMemos setPreferredInputNumberOfChannels=%ld (req=%ld) -> %d err=%s",
+	    (long)use_ch, (long)ch, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setmode_fn(id self, SEL _cmd, id mode, NSError **err)
+{
+	NSError *local = nil;
+	id use_mode = vm_sanitize_mode(mode);
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_setmode_was)(self, _cmd, use_mode, &local);
+	say("VoiceMemos AVAudioSession setMode=%s (req=%s) -> %d err=%s",
+	    use_mode ? [use_mode description].UTF8String : "nil",
+	    mode ? [mode description].UTF8String : "nil",
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setcat_pol_fn(id self, SEL _cmd, id cat, id mode, NSUInteger policy, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	id use_mode = vm_sanitize_mode(mode);
+	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSUInteger, NSError **))vm_setcat_pol_was)(
+	    self, _cmd, cat, use_mode, policy, opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) policy=%lu opts=%#lx -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil",
+	    use_mode ? [use_mode description].UTF8String : "nil",
+	    mode ? [mode description].UTF8String : "nil",
+	    (unsigned long)policy, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
 	if (err) *err = local;
 	return ok;
 }
@@ -2118,9 +2167,12 @@ static BOOL
 vm_setcat_fn(id self, SEL _cmd, id cat, id mode, NSUInteger opts, NSError **err)
 {
 	NSError *local = nil;
-	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(self, _cmd, cat, mode, opts, &local);
-	say("VoiceMemos AVAudioSession setCategory=%s mode=%s opts=%#lx -> %d err=%s",
-	    cat ? [cat description].UTF8String : "nil", mode ? [mode description].UTF8String : "nil",
+	id use_mode = vm_sanitize_mode(mode);
+	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(self, _cmd, cat, use_mode, opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) opts=%#lx -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil",
+	    use_mode ? [use_mode description].UTF8String : "nil",
+	    mode ? [mode description].UTF8String : "nil",
 	    (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
 	if (err) *err = local;
 	return ok;
@@ -2199,6 +2251,16 @@ voicememos_install_hooks(void)
 		if (vm_setcat_was == NULL &&
 		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:mode:options:error:"))) != NULL) {
 			vm_setcat_was = method_setImplementation(m, (IMP)vm_setcat_fn);
+			hooked++;
+		}
+		if (vm_setcat_pol_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:mode:routeSharingPolicy:options:error:"))) != NULL) {
+			vm_setcat_pol_was = method_setImplementation(m, (IMP)vm_setcat_pol_fn);
+			hooked++;
+		}
+		if (vm_setmode_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setMode:error:"))) != NULL) {
+			vm_setmode_was = method_setImplementation(m, (IMP)vm_setmode_fn);
 			hooked++;
 		}
 		if (vm_setcat2_was == NULL &&
@@ -2615,6 +2677,183 @@ install_exclaves_mg_hooks(const char *tag)
 	_dyld_register_func_for_add_image(calls_mg_image_added);
 }
 
+/* ---- VoiceMemos-only C-level AudioQueue/AudioUnit/ExtAudioFile GOT diagnostics ---- */
+
+typedef int32_t (*vm_aq_new_fn)(const void *, void *, void *, void *, void *, uint32_t, void *);
+typedef int32_t (*vm_aq_start_fn)(void *, const void *);
+typedef int32_t (*vm_au_init_fn)(void *);
+typedef int32_t (*vm_au_start_fn)(void *);
+typedef int32_t (*vm_ext_create_fn)(const void *, uint32_t, const void *, const void *, uint32_t, void *);
+
+static vm_aq_new_fn vm_orig_aq_new;
+static vm_aq_start_fn vm_orig_aq_start;
+static vm_au_init_fn vm_orig_au_init;
+static vm_au_start_fn vm_orig_au_start;
+static vm_ext_create_fn vm_orig_ext_create;
+static unsigned vm_cnt_aq_new, vm_cnt_aq_start, vm_cnt_au_init, vm_cnt_au_start, vm_cnt_ext_create;
+
+static int32_t
+vm_got_aq_new(const void *fmt, void *cb, void *ud, void *rl, void *rlm, uint32_t flags, void *out)
+{
+	int32_t rc = vm_orig_aq_new ? vm_orig_aq_new(fmt, cb, ud, rl, rlm, flags, out) : -1;
+	unsigned n = __atomic_fetch_add(&vm_cnt_aq_new, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		say("VoiceMemos AudioQueueNewInput #%u flags=%#x -> %d", n + 1u, flags, rc);
+	}
+	return rc;
+}
+
+static int32_t
+vm_got_aq_start(void *aq, const void *ts)
+{
+	int32_t rc = vm_orig_aq_start ? vm_orig_aq_start(aq, ts) : -1;
+	unsigned n = __atomic_fetch_add(&vm_cnt_aq_start, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		say("VoiceMemos AudioQueueStart #%u -> %d", n + 1u, rc);
+	}
+	return rc;
+}
+
+static int32_t
+vm_got_au_init(void *au)
+{
+	int32_t rc = vm_orig_au_init ? vm_orig_au_init(au) : -1;
+	unsigned n = __atomic_fetch_add(&vm_cnt_au_init, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		say("VoiceMemos AudioUnitInitialize #%u -> %d", n + 1u, rc);
+	}
+	return rc;
+}
+
+static int32_t
+vm_got_au_start(void *au)
+{
+	int32_t rc = vm_orig_au_start ? vm_orig_au_start(au) : -1;
+	unsigned n = __atomic_fetch_add(&vm_cnt_au_start, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		say("VoiceMemos AudioOutputUnitStart #%u -> %d", n + 1u, rc);
+	}
+	return rc;
+}
+
+static int32_t
+vm_got_ext_create(const void *url, uint32_t ftype, const void *sdesc, const void *clayout, uint32_t flags, void *out)
+{
+	int32_t rc = vm_orig_ext_create ? vm_orig_ext_create(url, ftype, sdesc, clayout, flags, out) : -1;
+	unsigned n = __atomic_fetch_add(&vm_cnt_ext_create, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		say("VoiceMemos ExtAudioFileCreateWithURL #%u type=%#x flags=%#x -> %d", n + 1u, ftype, flags, rc);
+	}
+	return rc;
+}
+
+static unsigned
+vm_cap_rebind_image(const struct mach_header_64 *h, intptr_t slide)
+{
+	const struct load_command *lc = (const void *)(h + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	unsigned rebound = 0;
+
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT)) {
+			linkedit = (const void *)lc;
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const void *)lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)lc;
+		}
+	}
+	if (!linkedit || !symtab || !dysymtab) return 0;
+
+	const uintptr_t base = (uintptr_t)slide + (uintptr_t)(linkedit->vmaddr - linkedit->fileoff);
+	const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+	const char *strs = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+	static const char *const names[5] = {
+		"_AudioQueueNewInput", "_AudioQueueStart", "_AudioUnitInitialize",
+		"_AudioOutputUnitStart", "_ExtAudioFileCreateWithURL",
+	};
+	void *const hooks[5] = {
+		(void *)vm_got_aq_new, (void *)vm_got_aq_start, (void *)vm_got_au_init,
+		(void *)vm_got_au_start, (void *)vm_got_ext_create,
+	};
+	void **const reals[5] = {
+		(void **)&vm_orig_aq_new, (void **)&vm_orig_aq_start, (void **)&vm_orig_au_init,
+		(void **)&vm_orig_au_start, (void **)&vm_orig_ext_create,
+	};
+	const size_t ps = (size_t)getpagesize();
+
+	lc = (const void *)(h + 1);
+	for (uint32_t i = 0; i < h->ncmds; ++i, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) continue;
+		const struct segment_command_64 *seg = (const void *)lc;
+		const struct section_64 *sect = (const void *)(seg + 1);
+		for (uint32_t s = 0; s < seg->nsects; ++s, ++sect) {
+			const uint32_t type = sect->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) continue;
+			const bool is_auth_got = strcmp(sect->sectname, "__auth_got") == 0;
+			void **slots = (void **)((uintptr_t)slide + (uintptr_t)sect->addr);
+			for (uint64_t k = 0; k < sect->size / sizeof(void *); ++k) {
+				const uint32_t idx = indirect[sect->reserved1 + k];
+				if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+				const char *sym = strs + syms[idx].n_un.n_strx;
+				for (unsigned n = 0; n < 5; ++n) {
+					if (strcmp(sym, names[n]) != 0) continue;
+#if __has_feature(ptrauth_calls)
+					void *signed_hook = is_auth_got
+					    ? ptrauth_auth_and_resign(hooks[n], ptrauth_key_function_pointer, 0,
+					        ptrauth_key_asia, &slots[k])
+					    : hooks[n];
+#else
+					void *signed_hook = hooks[n];
+#endif
+					if (slots[k] == signed_hook) continue;
+					const uintptr_t page = (uintptr_t)&slots[k] & ~(uintptr_t)(ps - 1);
+					if (mprotect((void *)page, ps, PROT_READ | PROT_WRITE) != 0 &&
+					    vm_protect(mach_task_self(), page, (vm_size_t)ps, false,
+					        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+						continue;
+					}
+					if (*reals[n] == NULL) {
+#if __has_feature(ptrauth_calls)
+						*reals[n] = is_auth_got
+						    ? ptrauth_auth_and_resign(slots[k], ptrauth_key_asia, &slots[k],
+						        ptrauth_key_function_pointer, 0)
+						    : slots[k];
+#else
+						*reals[n] = slots[k];
+#endif
+					}
+					slots[k] = signed_hook;
+					rebound++;
+				}
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+vm_cap_image_added(const struct mach_header *h, intptr_t slide)
+{
+	Dl_info info;
+
+	if (h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
+		return;
+	}
+	if (strstr(info.dli_fname, "VoiceMemos") != NULL ||
+	    strstr(info.dli_fname, "AVFAudio") != NULL ||
+	    strstr(info.dli_fname, "AudioToolbox") != NULL ||
+	    strstr(info.dli_fname, "AVFCapture") != NULL) {
+		unsigned n = vm_cap_rebind_image((const struct mach_header_64 *)h, slide);
+		if (n > 0) {
+			say("VoiceMemos: capture GOT rebound %u slot(s) in %s", n, info.dli_fname);
+		}
+	}
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -2623,6 +2862,8 @@ calls_init(void)
 		return;
 	}
 	if (strcmp(getprogname(), "VoiceMemos") == 0) {
+		install_exclaves_mg_hooks("VoiceMemos");
+		_dyld_register_func_for_add_image(vm_cap_image_added);
 		voicememos_install_hooks();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			voicememos_install_hooks();
