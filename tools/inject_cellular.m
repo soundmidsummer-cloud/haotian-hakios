@@ -1111,11 +1111,11 @@ build_xpc_response(id req, const char *rcls)
 						kvc_try(mi, @"slotId", @(slots[si]));
 					}
 					if (bb != nil) {
-						SEL sBB = sel_registerName("setBasebandVersion:");
+						SEL sBB = sel_registerName("setBaseVersion:");
 						if ([mi respondsToSelector:sBB]) {
 							((void (*)(id, SEL, id))objc_msgSend)(mi, sBB, bb);
 						} else {
-							kvc_try(mi, @"basebandVersion", bb);
+							kvc_try(mi, @"baseVersion", bb);
 						}
 					}
 					[items addObject:mi];
@@ -1160,6 +1160,115 @@ build_xpc_response(id req, const char *rcls)
 			}
 		} @catch (NSException *e) {
 			cell_log("MEI build exception: %s", e.name.UTF8String);
+		}
+	} else if (strcmp(rcls, "CTXPCSimHardwareInfoRequest") == 0) {
+		@try {
+			Class resp_cls = objc_getClass("CTXPCSimHardwareInfoResponse") ?:
+			    objc_getClass("CTXPCGetSimHardwareInfoResponse");
+			Class hw_cls = objc_getClass("CTSimHardwareInfo");
+			static BOOL shw_dumped;
+			if (!shw_dumped) {
+				shw_dumped = YES;
+				Class dump_classes[2] = { resp_cls, hw_cls };
+				const char *dump_names[2] = {
+					"CTXPCSimHardwareInfoResponse",
+					"CTSimHardwareInfo",
+				};
+				for (int ci = 0; ci < 2; ci++) {
+					if (dump_classes[ci] == Nil) {
+						cell_log("SHW probe: %s absent", dump_names[ci]);
+						continue;
+					}
+					unsigned cnt = 0;
+					Method *ms = class_copyMethodList(dump_classes[ci], &cnt);
+					NSMutableArray *names = [NSMutableArray array];
+					for (unsigned i = 0; ms != NULL && i < cnt && i < 40; i++) {
+						[names addObject:@(sel_getName(method_getName(ms[i])))];
+					}
+					free(ms);
+					cell_log("SHW probe: %s (%u): %s", dump_names[ci], cnt,
+					    [[names componentsJoinedByString:@" "] UTF8String]);
+				}
+			}
+			id hw = nil;
+			if (hw_cls != Nil) {
+				SEL iHW = sel_registerName("initWithHardwareType:simLocation:");
+				if ([hw_cls instancesRespondToSelector:iHW]) {
+					hw = [((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)([hw_cls alloc], iHW, (NSInteger)1, (NSInteger)1) autorelease];
+				} else {
+					hw = [[[hw_cls alloc] init] autorelease];
+					if (hw != nil) {
+						SEL sType = sel_registerName("setHardwareType:");
+						if ([hw respondsToSelector:sType]) {
+							((void (*)(id, SEL, NSInteger))objc_msgSend)(hw, sType, (NSInteger)1);
+						} else {
+							kvc_try(hw, @"hardwareType", @1);
+						}
+						SEL sLoc = sel_registerName("setSimLocation:");
+						if ([hw respondsToSelector:sLoc]) {
+							((void (*)(id, SEL, NSInteger))objc_msgSend)(hw, sLoc, (NSInteger)1);
+						} else {
+							kvc_try(hw, @"simLocation", @1);
+						}
+					}
+				}
+			}
+			if (resp_cls != Nil && hw != nil) {
+				id resp = nil;
+				SEL r1 = sel_registerName("initWithHardwareInfo:");
+				SEL r2 = sel_registerName("initWithSimHardwareInfo:");
+				SEL r3 = sel_registerName("initWithMessageBody:");
+				if ([resp_cls instancesRespondToSelector:r1]) {
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], r1, hw) autorelease];
+				} else if ([resp_cls instancesRespondToSelector:r2]) {
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], r2, hw) autorelease];
+				} else if ([resp_cls instancesRespondToSelector:r3]) {
+					NSDictionary *body = @{
+						@"hardware-info": hw,
+						@"simHardwareInfo": hw,
+						@"hardwareInfo": hw,
+					};
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], r3, body) autorelease];
+				} else {
+					resp = [[[resp_cls alloc] init] autorelease];
+					if (resp != nil) {
+						if ([resp respondsToSelector:sel_registerName("setHardwareInfo:")]) {
+							kvc_try(resp, @"hardwareInfo", hw);
+						} else if ([resp respondsToSelector:sel_registerName("setSimHardwareInfo:")]) {
+							kvc_try(resp, @"simHardwareInfo", hw);
+						}
+					}
+				}
+				if (resp != nil) {
+					return resp;
+				}
+			}
+		} @catch (NSException *e) {
+			cell_log("SHW build exception: %s", e.name.UTF8String);
+		}
+	} else if (strcmp(rcls, "CTXPCGetOperatorNameRequest") == 0) {
+		@try {
+			Class rc = objc_getClass("CTXPCGetOperatorNameResponse") ?:
+			    objc_getClass("CTXPCSimCommonResultResponse") ?:
+			    objc_getClass("CTXPCResponseMessage");
+			NSString *op = valid_operator_name();
+			id resp = nil;
+			if (rc != Nil && op != nil) {
+				SEL iOp = sel_registerName("initWithOperatorName:");
+				if ([rc instancesRespondToSelector:iOp]) {
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], iOp, op) autorelease];
+				} else {
+					resp = make_string_xpc_resp(rc, op);
+					if (resp != nil && [resp respondsToSelector:sel_registerName("setOperatorName:")]) {
+						kvc_try(resp, @"operatorName", op);
+					}
+				}
+			}
+			if (resp != nil) {
+				return resp;
+			}
+		} @catch (NSException *e) {
+			cell_log("OPNAME build exception: %s", e.name.UTF8String);
 		}
 	}
 	return nil;
