@@ -3619,8 +3619,29 @@ static IMP ss_ph_changes_was;
 static IMP ss_ph_changes_wait_was;
 static IMP ss_create_shot_was;
 static IMP ss_reg_persist_was;
+static IMP ss_vc_preheat_was;
+static IMP ss_vc_reg_alert_was;
 static bool ss_diag_dumped;
 static bool ss_extra_probed;
+
+static void
+ss_vc_preheat_fn(id self, SEL _cmd, NSUInteger mode)
+{
+	say("SSSViewControllerManager preheatWithPresentationMode:%lu", (unsigned long)mode);
+	if (ss_vc_preheat_was != NULL) {
+		((void (*)(id, SEL, NSUInteger))ss_vc_preheat_was)(self, _cmd, mode);
+	}
+}
+
+static void
+ss_vc_reg_alert_fn(id self, SEL _cmd, id vc)
+{
+	say("SSSViewControllerManager registerRemoteAlertViewController:%s",
+	    vc != nil ? object_getClassName(vc) : "nil");
+	if (ss_vc_reg_alert_was != NULL) {
+		((void (*)(id, SEL, id))ss_vc_reg_alert_was)(self, _cmd, vc);
+	}
+}
 
 static void
 ss_probe_cls(const char *cname, const char *const *keys, size_t nkeys)
@@ -3780,6 +3801,21 @@ screenshot_install_diag_hooks(void)
 		if (mr != NULL && er != NULL && strcmp(er, "v40@0:8@16@24@?32") == 0) {
 			ss_reg_persist_was = method_setImplementation(mr, (IMP)ss_reg_persist_fn);
 			say("hooked -[SSSScreenshotAssetManager registerImageForPersistable:options:withRegistrationBlock:]");
+		}
+	}
+	Class vm = objc_getClass("SSSViewControllerManager");
+	if (vm != Nil) {
+		Method mp = class_getInstanceMethod(vm, sel_registerName("preheatWithPresentationMode:"));
+		const char *ep = mp != NULL ? method_getTypeEncoding(mp) : NULL;
+		if (mp != NULL && ss_vc_preheat_was == NULL && ep != NULL && strcmp(ep, "v24@0:8Q16") == 0) {
+			ss_vc_preheat_was = method_setImplementation(mp, (IMP)ss_vc_preheat_fn);
+			say("hooked -[SSSViewControllerManager preheatWithPresentationMode:]");
+		}
+		Method ma = class_getInstanceMethod(vm, sel_registerName("registerRemoteAlertViewController:"));
+		const char *ea = ma != NULL ? method_getTypeEncoding(ma) : NULL;
+		if (ma != NULL && ss_vc_reg_alert_was == NULL && ea != NULL && strcmp(ea, "v24@0:8@16") == 0) {
+			ss_vc_reg_alert_was = method_setImplementation(ma, (IMP)ss_vc_reg_alert_fn);
+			say("hooked -[SSSViewControllerManager registerRemoteAlertViewController:]");
 		}
 	}
 	if (!ss_extra_probed) {
@@ -4092,7 +4128,45 @@ sb_probe_pd_class(const char *cname)
 
 static IMP sb_cap_send_was;
 static IMP sb_cap_take_was;
+static IMP sb_cap_send_env_was;
+static IMP sb_snap_take_was;
 static bool sb_ss_probed;
+
+static id
+sb_snap_take_fn(id self, SEL _cmd)
+{
+	id res = sb_snap_take_was != NULL ? ((id (*)(id, SEL))sb_snap_take_was)(self, _cmd) : nil;
+	id sz = nil;
+	if (res != nil) {
+		@try { sz = [res valueForKey:@"size"]; } @catch (NSException *e) { (void)e; }
+	}
+	say("SpringBoard: -[SSMainScreenSnapshotter takeScreenshot] -> %s size=%s",
+	    res != nil ? object_getClassName(res) : "NIL",
+	    [sz description].UTF8String ?: "?");
+	return res;
+}
+
+static void
+sb_cap_send_env_fn(id self, SEL _cmd, id envDesc, id savingObj, void (^completion)(void))
+{
+	ss_log_env_desc("SpringBoard _sendEnvironmentDescription", envDesc);
+	id sz = nil;
+	if (savingObj != nil) {
+		@try { sz = [savingObj valueForKey:@"size"]; } @catch (NSException *e) { (void)e; }
+	}
+	say("SpringBoard: _sendEnvironmentDescription savingImageToPhotos=%s size=%s",
+	    savingObj != nil ? object_getClassName(savingObj) : "nil",
+	    [sz description].UTF8String ?: "?");
+	void (^wrapped)(void) = ^{
+		say("SpringBoard: _sendEnvironmentDescription completion fired");
+		if (completion != nil) {
+			completion();
+		}
+	};
+	if (sb_cap_send_env_was != NULL) {
+		((void (*)(id, SEL, id, id, id))sb_cap_send_env_was)(self, _cmd, envDesc, savingObj, wrapped);
+	}
+}
 
 static void
 sb_cap_send_fn(id self, SEL _cmd, id opts)
@@ -4143,6 +4217,22 @@ sb_install_screenshot_trace_hooks(void)
 		if (m2 != NULL && sb_cap_take_was == NULL && e2 != NULL && strcmp(e2, "v32@0:8@16@24") == 0) {
 			sb_cap_take_was = method_setImplementation(m2, (IMP)sb_cap_take_fn);
 			say("SpringBoard: hooked -[SSScreenCapturer takeScreenshotWithOptionsCollection:presentationOptions:]");
+		}
+		Method m3 = class_getInstanceMethod(cap,
+		    sel_registerName("_sendEnvironmentDescription:savingImageToPhotos:withCompletion:"));
+		const char *e3 = m3 != NULL ? method_getTypeEncoding(m3) : NULL;
+		if (m3 != NULL && sb_cap_send_env_was == NULL && e3 != NULL && strcmp(e3, "v40@0:8@16@24@?32") == 0) {
+			sb_cap_send_env_was = method_setImplementation(m3, (IMP)sb_cap_send_env_fn);
+			say("SpringBoard: hooked -[SSScreenCapturer _sendEnvironmentDescription:savingImageToPhotos:withCompletion:]");
+		}
+	}
+	Class snap = objc_getClass("SSMainScreenSnapshotter");
+	if (snap != Nil && sb_snap_take_was == NULL) {
+		Method ms = class_getInstanceMethod(snap, sel_registerName("takeScreenshot"));
+		const char *es = ms != NULL ? method_getTypeEncoding(ms) : NULL;
+		if (ms != NULL && es != NULL && strcmp(es, "@16@0:8") == 0) {
+			sb_snap_take_was = method_setImplementation(ms, (IMP)sb_snap_take_fn);
+			say("SpringBoard: hooked -[SSMainScreenSnapshotter takeScreenshot]");
 		}
 	}
 }

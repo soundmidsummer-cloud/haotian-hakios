@@ -710,11 +710,16 @@ set_typed(id obj, const char *ivar_name, NSString *key, id value)
 	kvc_try(obj, key, value);
 }
 
+static BOOL pref_is_zh(void);
+
 static void
 make_active_contexts(void)
 {
 	Class cx = objc_getClass("CTXPCContexts"), ci = objc_getClass("CTXPCContextInfo");
 	SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
+	BOOL zh = pref_is_zh();
+	NSString *p_lbl = zh ? @"主号" : @"Primary";
+	NSString *s_lbl = zh ? @"副号" : @"Secondary";
 
 	if (the_active != nil || cx == Nil || ci == Nil || the_context == nil) {
 		return;
@@ -732,7 +737,7 @@ make_active_contexts(void)
 		kvc_try(info1, @"labelID", @"hakios-sim-1");
 	}
 	if ([info1 respondsToSelector:@selector(setLabel:)]) {
-		kvc_try(info1, @"label", @"Primary");
+		kvc_try(info1, @"label", p_lbl);
 	}
 	id info2 = nil;
 	if (the_context2 != nil) {
@@ -744,7 +749,7 @@ make_active_contexts(void)
 					kvc_try(info2, @"labelID", @"hakios-sim-2");
 				}
 				if ([info2 respondsToSelector:@selector(setLabel:)]) {
-					kvc_try(info2, @"label", @"Secondary");
+					kvc_try(info2, @"label", s_lbl);
 				}
 			}
 		}
@@ -793,7 +798,7 @@ make_subscription(void)
 			kvc_try(the_context, @"userDefaultVoice", @YES);
 		}
 		if ([the_context respondsToSelector:@selector(setLabel:)]) {
-			kvc_try(the_context, @"label", @"Primary");
+			kvc_try(the_context, @"label", pref_is_zh() ? @"主号" : @"Primary");
 		}
 	}
 	if (the_context2 == nil && want_sim2) {
@@ -815,7 +820,7 @@ make_subscription(void)
 				kvc_try(the_context2, @"userDefaultVoice", @NO);
 			}
 			if ([the_context2 respondsToSelector:@selector(setLabel:)]) {
-				kvc_try(the_context2, @"label", @"Secondary");
+				kvc_try(the_context2, @"label", pref_is_zh() ? @"副号" : @"Secondary");
 			}
 		}
 	}
@@ -1367,6 +1372,55 @@ build_xpc_response(id req, const char *rcls)
 		} @catch (NSException *e) {
 			cell_log("OPNAME build exception: %s", e.name.UTF8String);
 		}
+	} else if (strcmp(rcls, "CTXPCShortLabelRequest") == 0) {
+		@try {
+			Class rc = objc_getClass("CTXPCShortLabelResponse") ?:
+			    objc_getClass("CTXPCSimCommonResultResponse") ?:
+			    objc_getClass("CTXPCResponseMessage");
+			static BOOL shl_dumped;
+			if (!shl_dumped) {
+				shl_dumped = YES;
+				if (rc != Nil) {
+					unsigned cnt = 0;
+					Method *ms = class_copyMethodList(rc, &cnt);
+					NSMutableArray *names = [NSMutableArray array];
+					for (unsigned i = 0; ms != NULL && i < cnt && i < 40; i++) {
+						[names addObject:@(sel_getName(method_getName(ms[i])))];
+					}
+					free(ms);
+					cell_log("SHL probe: %s (%u): %s", class_getName(rc), cnt,
+					    [[names componentsJoinedByString:@" "] UTF8String]);
+				} else {
+					cell_log("SHL probe: CTXPCShortLabelResponse absent");
+				}
+			}
+			long slot = 1;
+			if (req != nil && [req respondsToSelector:@selector(context)]) {
+				id ctx = [req performSelector:@selector(context)];
+				if (ctx != nil && [ctx respondsToSelector:@selector(slotID)]) {
+					slot = ((long (*)(id, SEL))objc_msgSend)(ctx, @selector(slotID));
+				}
+			}
+			BOOL zh = pref_is_zh();
+			NSString *sl = (slot == 2) ? (zh ? @"副" : @"S") : (zh ? @"主" : @"P");
+			id resp = nil;
+			if (rc != Nil && sl != nil) {
+				SEL iSL = sel_registerName("initWithShortLabel:");
+				SEL iRes = sel_registerName("initWithResult:");
+				if ([rc instancesRespondToSelector:iSL]) {
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], iSL, sl) autorelease];
+				} else if ([rc instancesRespondToSelector:iRes]) {
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], iRes, sl) autorelease];
+				} else {
+					resp = make_string_xpc_resp(rc, sl);
+				}
+			}
+			if (resp != nil) {
+				return resp;
+			}
+		} @catch (NSException *e) {
+			cell_log("SHL build exception: %s", e.name.UTF8String);
+		}
 	}
 	return nil;
 }
@@ -1503,6 +1557,8 @@ build_xpc_response(id req, const char *rcls)
 		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "isHighDataModeSupported:completion:") == 0) {
 		answered = answer_bool(inv, YES, sync);
+	} else if (strcmp(name, "getSupportDynamicDataSimSwitch:") == 0) {
+		answered = answer_bool_err(inv, YES, sync);
 	} else if (strcmp(name, "privacyProxy:completion:") == 0) {
 		answered = answer_bool_bool_err(inv, NO, NO, sync);
 	} else if (strcmp(name, "getSupportsTARandomization:completion:") == 0 ||
@@ -1825,8 +1881,9 @@ make_plan_item_for_slot(int slot)
 	}
 	BOOL is_primary = (slot != 2);
 	id ctx = is_primary ? the_context : the_context2;
+	BOOL zh = pref_is_zh();
 	NSString *lbl_key = is_primary ? @"_$!<Primary>!$_" : @"_$!<Secondary>!$_";
-	NSString *lbl_name = is_primary ? @"Primary" : @"Secondary";
+	NSString *lbl_name = is_primary ? (zh ? @"主号" : @"Primary") : (zh ? @"副号" : @"Secondary");
 	NSString *lbl_id = is_primary ? @"hakios-sim-1" : @"hakios-sim-2";
 	NSString *plan_key = is_primary ? @"hakios-sim-1" : @"hakios-sim-2";
 	NSString *uuid_str = is_primary ? @"00000000-0000-0000-0000-000000000001" : @"00000000-0000-0000-0000-000000000002";
@@ -1906,7 +1963,8 @@ make_plan_item_for_slot(int slot)
 					BOOL is_priv = ([tail rangeOfString:@"Private"].location != NSNotFound ||
 					    [tail rangeOfString:@"NonPublic"].location != NSNotFound ||
 					    [tail rangeOfString:@"NPN"].location != NSNotFound);
-					BOOL is_good = ([tail rangeOfString:@"Regular"].location != NSNotFound ||
+					BOOL is_good = ([tail rangeOfString:@"Standard"].location != NSNotFound ||
+					    [tail rangeOfString:@"Regular"].location != NSNotFound ||
 					    [tail rangeOfString:@"Public"].location != NSNotFound ||
 					    [tail rangeOfString:@"Default"].location != NSNotFound);
 					if (is_priv) any_priv = YES;
@@ -2020,6 +2078,53 @@ make_plan_item_for_slot(int slot)
 			}
 			if ((iv = class_getInstanceVariable(item_cls, "_isDefaultVoice")) != NULL) {
 				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = is_primary;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isSelectedOverride")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				if (enc != NULL && enc[0] == '@') {
+					id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+					id yes_n = @YES;
+					if (*optr != yes_n) {
+						[*optr release];
+						*optr = [yes_n retain];
+					}
+				}
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_label")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				if (enc != NULL && (strstr(enc, "NSString") != NULL || enc[0] == '@')) {
+					id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+					if (*optr != lbl_name) {
+						[*optr release];
+						*optr = [lbl_name copy];
+					}
+				}
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_shouldDisplay")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_shouldAppearDisabled")) != NULL) {
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = NO;
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_companionSlotUuid")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				if (enc != NULL && strstr(enc, "NSUUID") != NULL && [ctx_uuid isKindOfClass:[NSUUID class]]) {
+					id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+					if (*optr != ctx_uuid) {
+						[*optr release];
+						*optr = [ctx_uuid retain];
+					}
+				}
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_companionSimLabelId")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				if (enc != NULL && (strstr(enc, "NSString") != NULL || enc[0] == '@')) {
+					id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+					if (*optr != lbl_id) {
+						[*optr release];
+						*optr = [lbl_id copy];
+					}
+				}
 			}
 			if ((iv = class_getInstanceVariable(item_cls, "_slotUuid")) != NULL) {
 				const char *enc = ivar_getTypeEncoding(iv);
@@ -2335,7 +2440,7 @@ my_plan_label(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	return @"Primary";
+	return pref_is_zh() ? @"主号" : @"Primary";
 }
 
 static NSHashTable *g_cell_ctrls;
