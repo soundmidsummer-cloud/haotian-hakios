@@ -3708,6 +3708,16 @@ static id
 ss_create_shot_fn(id self, SEL _cmd, id envDesc)
 {
 	ss_log_env_desc("SSSScreenshotManager createScreenshot", envDesc);
+	static bool ss_shot_dumped;
+	if (!ss_shot_dumped) {
+		ss_shot_dumped = true;
+		static const char *const keys[] = {
+			"save", "Save", "persist", "Persist", "photo", "Photo",
+			"register", "Register", "image", "Image"
+		};
+		ss_probe_cls("SSSScreenshotAssetManager", keys, sizeof(keys) / sizeof(keys[0]));
+		ss_probe_cls("SSSScreenshot", keys, sizeof(keys) / sizeof(keys[0]));
+	}
 	id res = ss_create_shot_was != NULL ?
 	    ((id (*)(id, SEL, id))ss_create_shot_was)(self, _cmd, envDesc) : nil;
 	say("SSSScreenshotManager createScreenshot -> %s",
@@ -4348,12 +4358,95 @@ sb_capture_fb_uiimage(void)
 	return img;
 }
 
+@interface HakiosPhotoSaveTarget : NSObject
+- (void)image:(id)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
+@end
+
+@implementation HakiosPhotoSaveTarget
+- (void)image:(id)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo
+{
+	(void)image;
+	(void)contextInfo;
+	say("SpringBoard: UIImageWriteToSavedPhotosAlbum -> ok=%d err=%s",
+	    error == nil ? 1 : 0, error != nil ? [[error description] UTF8String] : "nil");
+}
+@end
+
+static HakiosPhotoSaveTarget *g_photo_save_target;
+
+static void
+sb_fallback_uiimage_write(id img)
+{
+	typedef void (*ui_write_fn)(id, id, SEL, void *);
+	static ui_write_fn pWrite;
+	if (pWrite == NULL) {
+		pWrite = (ui_write_fn)dlsym(RTLD_DEFAULT, "UIImageWriteToSavedPhotosAlbum");
+	}
+	if (pWrite == NULL) {
+		say("SpringBoard: UIImageWriteToSavedPhotosAlbum symbol missing");
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (g_photo_save_target == nil) {
+			g_photo_save_target = [[HakiosPhotoSaveTarget alloc] init];
+		}
+		pWrite(img, g_photo_save_target,
+		    @selector(image:didFinishSavingWithError:contextInfo:), NULL);
+	});
+}
+
+static void
+sb_save_screenshot_to_photos(id img)
+{
+	if (img == nil) {
+		return;
+	}
+	id kept = img;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		(void)dlopen("/System/Library/Frameworks/Photos.framework/Photos", RTLD_LAZY);
+		Class phLibCls = objc_getClass("PHPhotoLibrary");
+		Class reqCls = objc_getClass("PHAssetChangeRequest");
+		if (phLibCls != Nil && reqCls != Nil &&
+		    [phLibCls respondsToSelector:sel_registerName("sharedPhotoLibrary")]) {
+			@try {
+				id lib = ((id (*)(id, SEL))objc_msgSend)(phLibCls, sel_registerName("sharedPhotoLibrary"));
+				SEL selPerf = sel_registerName("performChanges:completionHandler:");
+				if (lib != nil && [lib respondsToSelector:selPerf]) {
+					void (^chg)(void) = ^{
+						SEL selReq = sel_registerName("creationRequestForAssetFromImage:");
+						if ([reqCls respondsToSelector:selReq]) {
+							((id (*)(id, SEL, id))objc_msgSend)(reqCls, selReq, kept);
+						}
+					};
+					void (^done)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+						say("SpringBoard: direct PHPhotoLibrary save -> ok=%d err=%s",
+						    ok ? 1 : 0, err != nil ? [[err description] UTF8String] : "nil");
+						if (!ok) {
+							sb_fallback_uiimage_write(kept);
+						}
+					};
+					((void (*)(id, SEL, id, id))objc_msgSend)(lib, selPerf, chg, done);
+					return;
+				}
+			} @catch (NSException *e) {
+				say("SpringBoard: direct PHPhotoLibrary save EXCEPTION: %s (%s)",
+				    e.name.UTF8String ?: "?", e.reason.UTF8String ?: "?");
+			}
+		}
+		sb_fallback_uiimage_write(kept);
+	});
+}
+
 static id
 sb_snap_take_fn(id self, SEL _cmd)
 {
 	id res = sb_snap_take_was != NULL ? ((id (*)(id, SEL))sb_snap_take_was)(self, _cmd) : nil;
 	if (res == nil) {
 		res = sb_capture_fb_uiimage();
+		if (res != nil) {
+			sb_save_screenshot_to_photos(res);
+		}
 	}
 	id sz = nil;
 	if (res != nil) {
