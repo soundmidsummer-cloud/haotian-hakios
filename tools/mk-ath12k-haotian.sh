@@ -487,6 +487,7 @@ sub(old, '\tbd_api = 1;\n\t{\n\t\tchar peach[24];\n\t\tu32 id = ab->qmi.target.b
     '\t\t    !ath12k_core_fetch_board_data_api_1(ab, bd, \"bdwlan.elf\"))\n\t\t\tgoto success;\n\t}\n'
     + old.replace('\tbd_api = 1;\n', ''))
 sub('\t\tret = ath12k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);\n',
+    '\t\tif (ab->hw_rev == ATH12K_HW_QCC2072_HW10)\n\t\t\tath12k_wmi_disable_async_sbs(ab);\n'
     '\t\t{ extern int haotian_wifi_hw_mode(void); int m = haotian_wifi_hw_mode();\n'
     '\t\tret = m < 0 ? 0 : ath12k_wmi_set_hw_mode(ab, (enum wmi_host_hw_mode_config_type)m); }\n')$PY_TAIL"
 edit ath12k-src/htc.c "$PY_HEAD
@@ -715,7 +716,159 @@ sub('  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now
 sub('if (n % 10) return; nw_wifi_htt_stats(37); }',
     'if (n % 10) return; { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) nw_wifi_htt_stats(37); } }')
 sub('  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n',
-    '  if (C.hb_quiet == 1) { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }\n')$PY_TAIL"
+    '  if (C.hb_quiet == 1) { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }\n')
+sub('#define IE_MAX 384\n', '#define IE_MAX 768\n')
+sub('o->ie_len = b->ie_len; memcpy(o->ie, b->ie, b->ie_len); r = 0; }',
+    'o->ie_len = b->ie_len < sizeof(o->ie) ? b->ie_len : sizeof(o->ie);\n    memcpy(o->ie, b->ie, o->ie_len); r = 0; }')
+sub('o->ver = 2;', 'o->ver = k->ver;', 3)
+sub('static void start_connect(void) {\n',
+    'static int bss_score(const struct bss *b) {\n'
+    '  return b->signal + (b->freq >= 4900 && b->freq < 5925 ? 18 : 0);\n'
+    '}\n'
+    'static void start_connect(void) {\n')
+sub('if (active_join.has_bssid && memcmp(b->bssid, active_join.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }',
+    'if (active_join.has_bssid && memcmp(b->bssid, active_join.bssid, 6)) continue; if (!best || bss_score(b) > bss_score(best)) best = b; }')$PY_TAIL"
+
+# QCC2072 / WCN7861 5 GHz & Wi-Fi 7 RX/BA/scan/regd fixes (ported from dada_wifi7.patch, applied after -F 0 patches)
+edit ath12k-src/wifi7/hal_rx_desc.h "$PY_HEAD
+sub('\t__le32 res0;\n\t__le32 res1;\n} __packed;\n\n#define QCN9274_MPDU_START_SELECT_MPDU_START_TAG',
+    '\t__le32 res0;\n\t__le32 res1;\n} __packed;\n\n'
+    'struct rx_mpdu_start_qcc2072 {\n'
+    '\t__le32 info0;\n\t__le32 info2;\n\t__le32 reo_queue_desc_lo;\n\t__le32 info1;\n'
+    '\t__le32 pn[4];\n\t__le32 info4;\n\t__le32 peer_meta_data;\n\t__le16 ast_index;\n'
+    '\t__le16 sw_peer_id;\n\t__le16 info3;\n\t__le16 phy_ppdu_id;\n\t__le32 info5;\n'
+    '\t__le32 info6;\n\t__le16 frame_ctrl;\n\t__le16 duration;\n\tu8 addr1[ETH_ALEN];\n'
+    '\tu8 addr2[ETH_ALEN];\n\tu8 addr3[ETH_ALEN];\n\t__le16 seq_ctrl;\n\tu8 addr4[ETH_ALEN];\n'
+    '\t__le16 qos_ctrl;\n\t__le32 ht_ctrl;\n\t__le32 info7;\n\t__le32 res0;\n\t__le32 res1;\n'
+    '\t__le32 res2;\n\t__le32 info8;\n\t__le32 res3;\n\t__le32 res4;\n} __packed;\n\n'
+    '#define QCN9274_MPDU_START_SELECT_MPDU_START_TAG')
+sub('\tstruct rx_mpdu_start_qcn9274 mpdu_start;\n\tstruct rx_pkt_hdr_tlv_qcc2072 pkt_hdr_tlv;',
+    '\tstruct rx_mpdu_start_qcc2072 mpdu_start;\n\tstruct rx_pkt_hdr_tlv_qcc2072 pkt_hdr_tlv;')$PY_TAIL"
+
+edit ath12k-src/dp_rx.c "$PY_HEAD
+sub('\tif (rxcb->peer_id)\n\t\tpeer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, rxcb->peer_id);\n',
+    '\tpeer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, rxcb->peer_id);\n')$PY_TAIL"
+
+edit ath12k-src/wmi.h "$PY_HEAD
+sub('int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n',
+    'int ath12k_wmi_disable_async_sbs(struct ath12k_base *ab);\n'
+    'void ath12k_wmi_reoq3_vdev_started(struct ath12k *ar, int vdev_id);\n'
+    'int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n')$PY_TAIL"
+
+edit ath12k-src/wmi.c "$PY_HEAD
+sub('int ath12k_wmi_vdev_stop(struct ath12k *ar, u8 vdev_id)\n',
+    '#define HAKIOS_REOQ3_MAX 24\n'
+    'static struct {\n'
+    '\tbool used;\n\tstruct ath12k *ar;\n\tint vdev_id;\n\tu8 addr[ETH_ALEN];\n'
+    '\tdma_addr_t paddr;\n\tu8 tid, valid;\n\tu32 win;\n'
+    '} hakios_reoq3[HAKIOS_REOQ3_MAX];\n'
+    'static unsigned long long hakios_reoq3_started_map;\n\n'
+    'static bool hakios_reoq3_started(int vdev_id)\n{\n'
+    '\treturn vdev_id >= 0 && vdev_id < 64 && ((hakios_reoq3_started_map >> vdev_id) & 1);\n}\n\n'
+    'static bool hakios_reoq3_hold(struct ath12k *ar, int vdev_id, const u8 *addr, dma_addr_t paddr, u8 tid, u8 valid, u32 win)\n{\n'
+    '\tint i;\n'
+    '\tif (vdev_id < 0 || vdev_id >= 64 || hakios_reoq3_started(vdev_id)) return false;\n'
+    '\tfor (i = 0; i < HAKIOS_REOQ3_MAX; i++)\n'
+    '\t\tif (hakios_reoq3[i].used && hakios_reoq3[i].vdev_id == vdev_id && hakios_reoq3[i].tid == tid && ether_addr_equal(hakios_reoq3[i].addr, addr)) break;\n'
+    '\tif (i == HAKIOS_REOQ3_MAX)\n'
+    '\t\tfor (i = 0; i < HAKIOS_REOQ3_MAX && hakios_reoq3[i].used; i++) ;\n'
+    '\tif (i == HAKIOS_REOQ3_MAX) return false;\n'
+    '\thakios_reoq3[i].used = true; hakios_reoq3[i].ar = ar; hakios_reoq3[i].vdev_id = vdev_id;\n'
+    '\tether_addr_copy(hakios_reoq3[i].addr, addr); hakios_reoq3[i].paddr = paddr;\n'
+    '\thakios_reoq3[i].tid = tid; hakios_reoq3[i].valid = valid; hakios_reoq3[i].win = win;\n'
+    '\treturn true;\n}\n\n'
+    'void ath12k_wmi_reoq3_vdev_started(struct ath12k *ar, int vdev_id)\n{\n'
+    '\tstatic const u8 first[2] = { 16, 0 };\n\tint i, k, sent = 0;\n'
+    '\tif (vdev_id < 0 || vdev_id >= 64) return;\n'
+    '\thakios_reoq3_started_map |= 1ULL << vdev_id;\n'
+    '\tfor (k = 0; k < 3; k++) {\n'
+    '\t\tfor (i = 0; i < HAKIOS_REOQ3_MAX; i++) {\n'
+    '\t\t\tif (!hakios_reoq3[i].used || hakios_reoq3[i].vdev_id != vdev_id) continue;\n'
+    '\t\t\tif (k < 2 && hakios_reoq3[i].tid != first[k]) continue;\n'
+    '\t\t\thakios_reoq3[i].used = false;\n'
+    '\t\t\tif (!ath12k_wmi_peer_rx_reorder_queue_setup(hakios_reoq3[i].ar, vdev_id, hakios_reoq3[i].addr, hakios_reoq3[i].paddr, hakios_reoq3[i].tid, hakios_reoq3[i].valid, hakios_reoq3[i].win)) sent++;\n'
+    '\t\t}\n'
+    '\t}\n'
+    '\tath12k_info(ar->ab, \"reoq3: vdev %d started, flushed %d held queue(s) as 0x6026\\\\n\", vdev_id, sent);\n}\n\n'
+    'static void hakios_reoq3_drop(int vdev_id, const u8 *addr, bool stopped)\n{\n'
+    '\tint i;\n'
+    '\tif (stopped && vdev_id >= 0 && vdev_id < 64) hakios_reoq3_started_map &= ~(1ULL << vdev_id);\n'
+    '\tfor (i = 0; i < HAKIOS_REOQ3_MAX; i++)\n'
+    '\t\tif (hakios_reoq3[i].used && hakios_reoq3[i].vdev_id == vdev_id && (addr == NULL || ether_addr_equal(hakios_reoq3[i].addr, addr)))\n'
+    '\t\t\thakios_reoq3[i].used = false;\n}\n\n'
+    'int ath12k_wmi_vdev_stop(struct ath12k *ar, u8 vdev_id)\n')
+sub('\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_VDEV_STOP_CMDID);\n',
+    '\thakios_reoq3_drop(vdev_id, NULL, true);\n'
+    '\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_VDEV_STOP_CMDID);\n')
+sub('\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_PEER_DELETE_CMDID);\n',
+    '\thakios_reoq3_drop(vdev_id, peer_addr, false);\n'
+    '\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_PEER_DELETE_CMDID);\n')
+sub('\tstruct wmi_peer_reorder_queue_setup_cmd *cmd;\n\tstruct sk_buff *skb;\n\tint ret;\n',
+    '\tstruct wmi_peer_reorder_queue_setup_cmd *cmd;\n\tstruct sk_buff *skb;\n\tint ret;\n\n'
+    '\tif (ar->ab->hw_rev == ATH12K_HW_QCC2072_HW10) {\n'
+    '\t\t__le32 *w;\n'
+    '\t\tif (hakios_reoq3_hold(ar, vdev_id, addr, paddr, tid, ba_window_size_valid, ba_window_size)) return 0;\n'
+    '\t\tskb = ath12k_wmi_alloc_skb(ar->wmi->wmi_ab, 48);\n'
+    '\t\tif (!skb) return -ENOMEM;\n'
+    '\t\tw = (__le32 *)skb->data; memset(w, 0, 48);\n'
+    '\t\tw[0] = cpu_to_le32(0x04c5000c); w[1] = cpu_to_le32(vdev_id);\n'
+    '\t\tether_addr_copy((u8 *)&w[2], addr);\n'
+    '\t\tw[4] = cpu_to_le32(0x0012001c); w[5] = cpu_to_le32(0x04c60018);\n'
+    '\t\tw[6] = cpu_to_le32(tid); w[7] = cpu_to_le32(lower_32_bits(paddr));\n'
+    '\t\tw[8] = cpu_to_le32(upper_32_bits(paddr)); w[9] = cpu_to_le32(tid);\n'
+    '\t\tw[10] = cpu_to_le32(ba_window_size_valid); w[11] = cpu_to_le32(ba_window_size);\n'
+    '\t\tath12k_info(ar->ab, \"wmi rx reorder queue setup (0x6026) vdev_id %d tid %d window %u\\\\n\", vdev_id, tid, ba_window_size);\n'
+    '\t\tret = ath12k_wmi_cmd_send(ar->wmi, skb, 0x6026);\n'
+    '\t\tif (ret) { ath12k_warn(ar->ab, \"failed to send reorder queue setup (0x6026)\\\\n\"); dev_kfree_skb(skb); }\n'
+    '\t\treturn ret;\n'
+    '\t}\n')
+sub('\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);\n',
+    '\tcmd->scan_priority = cpu_to_le32(arg->scan_priority);\n'
+    '\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);\n')
+sub('int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n',
+    'static int ath12k_wmi_mac_config42(struct ath12k_base *ab, u32 scan_cfg, u32 fw_cfg)\n{\n'
+    '\tstruct ath12k_wmi_base *wmi_ab = &ab->wmi_ab;\n'
+    '\tstruct sk_buff *skb = ath12k_wmi_alloc_skb(wmi_ab, 4 * sizeof(__le32));\n'
+    '\t__le32 *cmd; int ret;\n'
+    '\tif (!skb) return -ENOMEM;\n'
+    '\tcmd = (__le32 *)skb->data;\n'
+    '\tcmd[0] = ath12k_wmi_tlv_cmd_hdr(0x204, 4 * sizeof(__le32));\n'
+    '\tcmd[1] = 0; cmd[2] = cpu_to_le32(scan_cfg); cmd[3] = cpu_to_le32(fw_cfg);\n'
+    '\tret = ath12k_wmi_cmd_send(&wmi_ab->wmi[0], skb, 0x401f);\n'
+    '\tif (ret) dev_kfree_skb(skb);\n'
+    '\treturn ret;\n}\n\n'
+    'int ath12k_wmi_disable_async_sbs(struct ath12k_base *ab)\n{\n'
+    '\tint ret = ath12k_wmi_mac_config42(ab, 0, 0);\n'
+    '\tath12k_info(ab, \"mac_config scan=0 fw=0 ret=%d\\\\n\", ret);\n'
+    '\treturn ret;\n}\n\n'
+    'int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n')
+sub('\tdp->peer_metadata_ver = arg.res_cfg.peer_metadata_ver;\n',
+    '\thakios_reoq3_started_map = 0;\n\tmemset(hakios_reoq3, 0, sizeof(hakios_reoq3));\n'
+    '\tdp->peer_metadata_ver = arg.res_cfg.peer_metadata_ver;\n')$PY_TAIL"
+
+edit ath12k-src/mac.c "$PY_HEAD
+sub('\tarvif->is_up = true;\n\tarvif->rekey_data.enable_offload = false;\n',
+    '\tarvif->is_up = true;\n\tarvif->rekey_data.enable_offload = false;\n'
+    '\tif (ar->ab->hw_rev == ATH12K_HW_QCC2072_HW10 && bss_conf->he_support) {\n'
+    '\t\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, WMI_VDEV_PARAM_BA_MODE, WMI_BA_MODE_BUFFER_SIZE_256);\n'
+    '\t\tif (ret) ap_sta->max_rx_aggregation_subframes = 64;\n'
+    '\t\tath12k_info(ar->ab, \"HE BA window=%u ret=%d\\\\n\", ap_sta->max_rx_aggregation_subframes, ret);\n'
+    '\t\tif (bss_conf->he_oper.params) {\n'
+    '\t\t\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, WMI_VDEV_PARAM_HEOPS_0_31, bss_conf->he_oper.params);\n'
+    '\t\t\tif (ret) ath12k_warn(ar->ab, \"HE operation failed: %d\\\\n\", ret);\n'
+    '\t\t}\n'
+    '\t}\n')
+sub('\tif (ar->regdom_set_by_user)\n\t\tgoto fin;\n',
+    '\tif (ar->ab->hw_rev == ATH12K_HW_QCC2072_HW10 || ar->regdom_set_by_user)\n\t\tgoto fin;\n')
+vi = s.index('ath12k_mac_vdev_start_restart('); vj = s.index('\n}\n', vi)
+vs = s[vi:vj]
+assert vs.count('\tar->num_started_vdevs++;\n') == 1
+vs = vs.replace('\tar->num_started_vdevs++;\n',
+    '\tif (!restart && ab->hw_rev == ATH12K_HW_QCC2072_HW10)\n'
+    '\t\tath12k_wmi_reoq3_vdev_started(ar, arg.vdev_id);\n'
+    '\tif (!restart)\n'
+    '\t\tar->num_started_vdevs++;\n', 1)
+s = s[:vi] + vs + s[vj:]$PY_TAIL"
 
 edit src/nw_qrtr.c "$PY_HEAD
 sub('  switch (le32_to_cpu(p->cmd)) {\n  case QRTR_TYPE_HELLO:',

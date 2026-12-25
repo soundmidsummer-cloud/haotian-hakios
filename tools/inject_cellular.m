@@ -777,6 +777,19 @@ static void make_subscription(void);
 static void set_data_slot(int slot, const char *how);
 static void set_voice_slot(int slot, const char *how);
 
+static void
+sync_dsds_sysctls(const char *how)
+{
+	int mask = (g_sim_enabled[0] ? 1 : 0) | ((has_sim2() && g_sim_enabled[1]) ? 2 : 0);
+	int dslot = (g_data_slot == 2 && has_sim2()) ? 2 : 1;
+	int vslot = (g_voice_slot == 2 && has_sim2()) ? 2 : 1;
+	int r1 = sysctlbyname("kern.hakios.cellular_sim_mask", NULL, NULL, &mask, sizeof(mask));
+	int r2 = sysctlbyname("kern.hakios.cellular_data_slot", NULL, NULL, &dslot, sizeof(dslot));
+	int r3 = sysctlbyname("kern.hakios.cellular_voice_slot", NULL, NULL, &vslot, sizeof(vslot));
+	cell_log("dsds sysctl sync (%s): mask=%#x(rc=%d) data=%d(rc=%d) voice=%d(rc=%d)",
+	    how ?: "?", mask, r1 == 0 ? 0 : errno, dslot, r2 == 0 ? 0 : errno, vslot, r3 == 0 ? 0 : errno);
+}
+
 static id
 context_for_slot(int slot)
 {
@@ -2223,6 +2236,7 @@ set_data_slot(int slot, const char *how)
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_data_slot = next;
 	prefs_save();
+	sync_dsds_sysctls(how);
 	sync_data_voice_prefs();
 	cell_log("Settings: data slot -> %d (%s)", next, how);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -2237,6 +2251,7 @@ set_voice_slot(int slot, const char *how)
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_voice_slot = next;
 	prefs_save();
+	sync_dsds_sysctls(how);
 	sync_data_voice_prefs();
 	cell_log("Settings: voice slot -> %d (%s)", next, how);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -3089,6 +3104,10 @@ sim_line_set_enabled(int slot, BOOL enabled, const char *how)
 {
 	int idx = (slot == 2) ? 1 : 0;
 	g_sim_enabled[idx] = enabled;
+	if (!enabled && g_voice_slot == slot) {
+		int alt = (slot == 1 && has_sim2() && g_sim_enabled[1]) ? 2 : (g_sim_enabled[0] ? 1 : g_voice_slot);
+		g_voice_slot = alt;
+	}
 	if (!g_sim_enabled[0] && !g_sim_enabled[1]) {
 		prefs_save();
 		data_switch_set(NO, "both SIM lines disabled");
@@ -3101,6 +3120,7 @@ sim_line_set_enabled(int slot, BOOL enabled, const char *how)
 	} else {
 		prefs_save();
 	}
+	sync_dsds_sysctls(how);
 	sync_data_voice_prefs();
 	if (idx == 0) {
 		set_plan_selected_ivar(the_plan_item, enabled);

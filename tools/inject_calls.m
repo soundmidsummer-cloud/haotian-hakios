@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -659,11 +660,57 @@ voice_poll(void)
 	say("the provider has begun");
 }
 
+static int
+calls_sysctl_int(const char *name, int fallback)
+{
+	int v = fallback;
+	size_t n = sizeof(v);
+	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : fallback;
+}
+
+static int
+calls_pick_dial_slot(id action)
+{
+	int sim_mask = calls_sysctl_int("kern.hakios.cellular_sim_mask", 3) & 3;
+	int slot = calls_sysctl_int("kern.hakios.cellular_voice_slot", 1);
+	if (slot != 2) {
+		slot = 1;
+	}
+	@try {
+		static const char *const sels[] = { "localSenderIdentityUUID", "senderIdentityUUID" };
+		for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+			SEL sel = sel_registerName(sels[i]);
+			if ([action respondsToSelector:sel]) {
+				id u = ((id (*)(id, SEL))objc_msgSend)(action, sel);
+				NSString *s = [u respondsToSelector:@selector(UUIDString)] ? [u UUIDString] : [u description];
+				if (s != nil && [s rangeOfString:@"000000000002"].location != NSNotFound) {
+					slot = 2;
+					break;
+				}
+				if (s != nil && [s rangeOfString:@"000000000001"].location != NSNotFound) {
+					slot = 1;
+					break;
+				}
+			}
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	if (sim_mask == 0) {
+		return 0;
+	}
+	if ((sim_mask & (1 << (slot - 1))) == 0) {
+		slot = (sim_mask & 1) ? 1 : 2;
+	}
+	return slot;
+}
+
 - (void)provider:(id)p performStartCallAction:(id)action
 {
 	NSString *value = [[action handle] value];
 	char number[49];
 	size_t n = 0;
+	int slot = calls_pick_dial_slot(action);
 
 	for (NSUInteger i = 0; i < value.length && n < sizeof(number) - 1; i++) {
 		unichar ch = [value characterAtIndex:i];
@@ -673,8 +720,13 @@ voice_poll(void)
 		}
 	}
 	number[n] = 0;
-	say("iOS DIALS (%zu digits)", n);
-	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D %s", number)) {
+	if (slot == 0) {
+		say("iOS DIALS refused: all SIM lines disabled");
+		[action fail];
+		return;
+	}
+	say("iOS DIALS on SIM slot %d (%zu digits)", slot, n);
+	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D%d %s", slot, number)) {
 		struct hk_call *c = call_by_uuid([action callUUID]);
 
 		if (c != NULL) {

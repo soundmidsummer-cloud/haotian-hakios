@@ -1,0 +1,1327 @@
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -983,12 +983,15 @@
+ #define CS35_TEST_KEY           0x40u
+ 
+ static uint32_t cs35_spk_ready_mask;
++static uint32_t cs35_spk_gain_db = 15u;
++static bool cs35_receiver_only;
+ static bool cs35_spk_pins_saved;
+ static uint32_t cs35_saved_cfg_rb, cs35_saved_io_rb;
+ static uint32_t cs35_saved_cfg_rt, cs35_saved_io_rt;
+ static uint32_t cs35_saved_cfg_sw, cs35_saved_io_sw;
+ 
+ bool hakios_cs35l43_spk_setup(void);
++bool hakios_cs35l43_spk_set_route(bool receiver);
+ void hakios_cs35l43_spk_power(bool on);
+ void hakios_cs35l43_spk_status(const char *when);
+ extern void hakios_adsp_sm8750_quiesce(void);
+@@ -1046,6 +1049,8 @@
+ 	if (gain_db > 18u) {
+ 		gain_db = 18u;
+ 	}
++	cs35_spk_gain_db = gain_db;
++	cs35_receiver_only = false;
+ 
+ 	cs35_spk_ready_mask = 0;
+ 	for (unsigned i = 0; i < 2u; i++) {
+@@ -1098,6 +1103,45 @@
+ 	return cs35_spk_ready_mask != 0;
+ }
+ 
++bool
++hakios_cs35l43_spk_set_route(bool receiver)
++{
++	static const uint8_t addrs[2] = { CS35_ADDR_BOT, CS35_ADDR_TOP };
++	uint32_t gain = receiver ? 6u : cs35_spk_gain_db;
++	uint32_t val = 0;
++
++	if (cs35_tlmm == 0) {
++		return false;
++	}
++	if (receiver && !(cs35_spk_ready_mask & 2u)) {
++		return false;
++	}
++	/* Ensure both amplifiers are powered off before toggling the speaker/earpiece switch. */
++	for (unsigned i = 0; i < 2u; i++) {
++		if ((cs35_spk_ready_mask & (1u << i)) != 0 &&
++		    cs35_i2c_read32(addrs[i], CS35_GLOBAL_ENABLES, &val) && (val & 1u) != 0) {
++			hakios_cs35l43_spk_power(false);
++			break;
++		}
++	}
++	if ((cs35_spk_ready_mask & 2u) != 0) {
++		if (!cs35_spk_update32(CS35_ADDR_TOP, CS35_AMP_GAIN, 0x3e0u, gain << 5) ||
++		    !cs35_i2c_read32(CS35_ADDR_TOP, CS35_AMP_GAIN, &val) ||
++		    (val & 0x3e0u) != (gain << 5)) {
++			hakios_say("cs35l43-spk: route -> %s FAILED (top gain update)\n",
++			    receiver ? "EARPIECE" : "SPEAKER");
++			return false;
++		}
++	}
++	/* haotian android.dts rcv_gpio_low: gpio67 LOW = speaker, HIGH = earpiece. */
++	gpio_output(CS35_PIN_SPKSW, receiver, PULL_NONE, 2);
++	delay_for_interval(2, NSEC_PER_MSEC);
++	cs35_receiver_only = receiver;
++	hakios_say("cs35l43-spk: route -> %s (top_gain=%udB bottom=%s)\n",
++	    receiver ? "EARPIECE" : "SPEAKER", gain, receiver ? "off" : "on");
++	return true;
++}
++
+ void
+ hakios_cs35l43_spk_power(bool on)
+ {
+@@ -1106,6 +1150,9 @@
+ 		if (!(cs35_spk_ready_mask & (1u << i))) {
+ 			continue;
+ 		}
++		if (on && cs35_receiver_only && i == 0u) {
++			continue;
++		}
+ 		uint8_t a = addrs[i];
+ 		if (on) {
+ 			(void)(cs35_spk_update32(a, CS35_ASP_ENABLES1, 1u << 16, 1u << 16) &&
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -36,11 +36,17 @@
+ extern void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
+ extern void hakios_adsp_sm8750_set_active(bool active);
+ extern bool hakios_cs35l43_spk_setup(void);
++extern bool hakios_cs35l43_spk_set_route(bool receiver);
+ extern void hakios_cs35l43_spk_power(bool on);
+ extern void hakios_cs35l43_spk_status(const char *when);
++extern void hakios_mic_sm8750_set_speaker_active(bool on) __attribute__((weak));
+ extern lck_mtx_t hakios_smmu_lock;
+ 
+ void hakios_audio_sm8750_init(void);
++void hakios_audio_sm8750_set_route(bool receiver);
++
++static volatile bool g_req_receiver;
++static bool g_cur_receiver;
+ 
+ #define say(...) hakios_say("audio8750: " __VA_ARGS__)
+ 
+@@ -461,8 +467,20 @@
+ 	return taken;
+ }
+ 
++void
++hakios_audio_sm8750_set_route(bool receiver)
++{
++	bool prev = __atomic_exchange_n(&g_req_receiver, receiver, __ATOMIC_ACQ_REL);
++	if (prev != receiver) {
++		lck_spin_lock(&au8750_ring_lock);
++		g_ring_tail = g_ring_head;
++		lck_spin_unlock(&au8750_ring_lock);
++		say("route requested -> %s\n", receiver ? "EARPIECE" : "SPEAKER");
++	}
++}
++
+ static bool
+-fill_period(uint32_t slot, uint32_t vol_q15, bool muted)
++fill_period(uint32_t slot, uint32_t vol_q15, bool muted, bool receiver)
+ {
+ 	static int16_t tmp[PERIOD_FRAMES * AUDIO_CHANNELS];
+ 	bool loud = false;
+@@ -482,6 +500,12 @@
+ 			l = (int16_t)(((int32_t)l * (int32_t)vol_q15) >> 15);
+ 			r = (int16_t)(((int32_t)r * (int32_t)vol_q15) >> 15);
+ 		}
++		if (receiver) {
++			/* Right I2S slot feeds the top amp; attenuate mono mix by -12 dB for earpiece safety. */
++			int16_t mono = (int16_t)(((int32_t)l + (int32_t)r) / 8);
++			l = 0;
++			r = mono;
++		}
+ 		tmp[2u * i] = l;
+ 		tmp[2u * i + 1u] = r;
+ 		if (l > 8 || l < -8 || r > 8 || r < -8) {
+@@ -638,6 +662,24 @@
+ 			vol_q15 = muted ? 0u : db_to_q15(below);
+ 			say("volume updated: below=%u/8dB muted=%u q15=%u\n", below, muted ? 1u : 0u, vol_q15);
+ 		}
++		bool req_rcv = __atomic_load_n(&g_req_receiver, __ATOMIC_ACQUIRE);
++		if (req_rcv != g_cur_receiver) {
++			if (amps_on) {
++				hakios_cs35l43_spk_power(false);
++				amps_on = false;
++				if (hakios_mic_sm8750_set_speaker_active != NULL) {
++					hakios_mic_sm8750_set_speaker_active(false);
++				}
++			}
++			for (unsigned w = 0; w < 5u && g_sent_cnt != g_done_cnt; w++) {
++				wait_done_ms(20);
++			}
++			if (hakios_cs35l43_spk_set_route(req_rcv)) {
++				g_cur_receiver = req_rcv;
++				quiet = QUIET_PERIODS;
++			}
++		}
++
+ 		bool has_data = false;
+ 		lck_spin_lock(&au8750_ring_lock);
+ 		has_data = (g_ring_head != g_ring_tail);
+@@ -646,12 +688,15 @@
+ 		if (has_data || amps_on) {
+ 			hakios_adsp_sm8750_set_active(true);
+ 			while (g_sent_cnt - g_done_cnt < IN_FLIGHT) {
+-				bool loud = fill_period(next % SLOTS, vol_q15, muted);
++				bool loud = fill_period(next % SLOTS, vol_q15, muted, g_cur_receiver);
+ 				quiet = loud ? 0u : quiet + 1u;
+ 				if (loud && !amps_on) {
+ 					hakios_cs35l43_spk_power(true);
+ 					amps_on = true;
+-					say("speakers ON\n");
++					if (hakios_mic_sm8750_set_speaker_active != NULL) {
++						hakios_mic_sm8750_set_speaker_active(!g_cur_receiver);
++					}
++					say("%s ON\n", g_cur_receiver ? "earpiece" : "speakers");
+ 				}
+ 				if (!send_period(next % SLOTS)) {
+ 					break;
+@@ -661,8 +706,11 @@
+ 			if (amps_on && quiet >= QUIET_PERIODS && !has_data) {
+ 				hakios_cs35l43_spk_power(false);
+ 				amps_on = false;
++				if (hakios_mic_sm8750_set_speaker_active != NULL) {
++					hakios_mic_sm8750_set_speaker_active(false);
++				}
+ 				hakios_adsp_sm8750_set_active(false);
+-				say("speakers OFF (idle)\n");
++				say("%s OFF (idle)\n", g_cur_receiver ? "earpiece" : "speakers");
+ 			}
+ 			wait_done_ms(20);
+ 		} else {
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -148,6 +148,34 @@
+ static uint32_t g_mic_swr_mode;         /* 0 = MSM_DMIC (haotian handset/speaker mic), 1 = SWR_MIC */
+ static bool g_mic_adc_explicit;
+ static volatile uint32_t *g_tx_regs;
++static volatile bool g_mic_speaker_active;
++static uint32_t g_mic_cur_db;
++
++void hakios_mic_sm8750_set_speaker_active(bool on);
++
++void
++hakios_mic_sm8750_set_speaker_active(bool on)
++{
++	__atomic_store_n(&g_mic_speaker_active, on, __ATOMIC_RELEASE);
++}
++
++static void
++mic_update_speaker_gain(void)
++{
++	if (g_tx_regs == NULL || !g_mic_running) {
++		return;
++	}
++	bool spk = __atomic_load_n(&g_mic_speaker_active, __ATOMIC_ACQUIRE);
++	/* Keep VoiceMemos/normal TX gain at 0 dB; attenuate slightly (-6 dB) only while loudspeaker active. */
++	uint32_t want = spk ? 0xfau : 0u;
++	if (g_mic_cur_db == want) {
++		return;
++	}
++	g_tx_regs[(0x0400u + 2u * 0x80u + 0x0cu) / 4] = want;
++	__builtin_arm_dsb(0xf);
++	g_mic_cur_db = want;
++	say("TX mic gain -> %d dB (speaker=%u)\n", spk ? -6 : 0, spk ? 1u : 0u);
++}
+ static uint64_t g_mic_pa, g_mic_dsp_addr;
+ static volatile uint8_t *g_mic_buf;
+ static uint32_t g_mic_map_handle, g_mic_token = 500u;
+@@ -714,7 +742,9 @@
+ 	regs[(tx + 0x18u) / 4] = 1u;
+ 	sleep_ms(6);
+ 	regs[(tx + 0x0cu) / 4] = 0u;                    /* 0 dB digital gain on TX (avoid full-scale clipping) */
+-	if (!is_tx) {
++	if (is_tx) {
++		g_mic_cur_db = 0u;
++	} else {
+ 		regs[adpt / 4] &= ~0xffu;
+ 	}
+ }
+@@ -1257,6 +1287,7 @@
+ 		}
+ 
+ 		if (g_mic_running) {
++			mic_update_speaker_gain();
+ 			assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 			uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1295,10 +1295,23 @@
+ };
+ 
+ #define GLINK_OURS_CID          1u
++#define GLINK_MODEM_APPS_CID    2u
+ #define GLINK_MAX_THEIR         64u
+ #define GLINK_MAX_OUR           16u
++#define GLINK_MAPPS_MAX_THEIR   16u
++#define GLINK_MAPPS_MAX_OUR     4u
++#define GLINK_MAPPS_INTENT_BASE 101u
++#define GLINK_MAPPS_INTENT_SIZE 0x1000u
+ #define GLINK_CHANNEL_NAME      "IPCRTR"
+ #define GLINK_CHANNEL_LEN       6u      /* "IPCRTR" without the zero, as the modem's channel opens name it */
++#define GLINK_MODEM_APPS_NAME   "modem_apps"
++#define GLINK_MODEM_APPS_LEN    10u
++
++#define GPR_DOMAIN_MODEM        1u
++#define GPR_DOMAIN_APPS         3u
++#define GPR_MAPPS_SRC_PORT      0x2001u
++#define GPR_MAPPS_APM_IID       0x02001001u
++#define GPR_APM_CMD_GET_SPF_ST  0x01001021u
+ 
+ static struct {
+ 	uint32_t descriptor;            /* SMEM offset of the descriptor item (478) */
+@@ -1319,6 +1332,21 @@
+ 		bool dropping;
+ 	} our_intents[GLINK_MAX_OUR];
+ 	uint32_t our_intent_count;
++	/* Secondary GLINK channel "modem_apps" (MPSS AudioReach GPR Domain 1). */
++	bool mapps_asked, mapps_ack, mapps_open, mapps_probe_sent;
++	uint32_t mapps_theirs_cid;
++	uint32_t mapps_rx_logged;
++	uint32_t mapps_token;
++	struct {
++		uint32_t id, size;
++		bool there, in_use;
++	} mapps_their_intents[GLINK_MAPPS_MAX_THEIR];
++	struct {
++		uint32_t id, size, fill;
++		uint8_t *data;
++		bool dropping;
++	} mapps_our_intents[GLINK_MAPPS_MAX_OUR];
++	uint32_t mapps_our_count;
+ 	char others[4][33];
+ 	struct {
+ 		uint8_t data[64];
+@@ -1512,16 +1540,160 @@
+ 	say("GLINK: offered %u intents (5x 2048, 3x 8192, 2x 17408 bytes)\n", gl.our_intent_count);
+ }
+ 
++static void
++glink_mapps_offer_all(void)
++{
++	for (unsigned i = 0; i < GLINK_MAPPS_MAX_OUR; i++) {
++		uint32_t words[2];
++		if (gl.mapps_our_intents[i].data == NULL) {
++			gl.mapps_our_intents[i].data = kalloc_data(GLINK_MAPPS_INTENT_SIZE, Z_WAITOK | Z_ZERO);
++			if (gl.mapps_our_intents[i].data == NULL) {
++				break;
++			}
++		}
++		gl.mapps_our_intents[i].id = GLINK_MAPPS_INTENT_BASE + i;
++		gl.mapps_our_intents[i].size = GLINK_MAPPS_INTENT_SIZE;
++		gl.mapps_our_intents[i].fill = 0;
++		gl.mapps_our_intents[i].dropping = false;
++		gl.mapps_our_count = i + 1u;
++		words[0] = GLINK_MAPPS_INTENT_SIZE;
++		words[1] = gl.mapps_our_intents[i].id;
++		glink_say(GLINK_INTENT, GLINK_MODEM_APPS_CID, 1, words, sizeof(words));
++	}
++	say("GLINK: modem_apps offered %u intents (%ux %u bytes)\n", gl.mapps_our_count, gl.mapps_our_count,
++	    GLINK_MAPPS_INTENT_SIZE);
++}
++
++static void
++modem_gpr_rx(const uint8_t *data, uint32_t len)
++{
++	uint32_t hdr = 0, dom = 0, src = 0, dst = 0, tok = 0, op = 0;
++	uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
++
++	if (gl.mapps_rx_logged >= 64u) {
++		return;
++	}
++	gl.mapps_rx_logged++;
++	if (len >= 24u) {
++		memcpy(&hdr, data + 0, 4);
++		memcpy(&dom, data + 4, 4);
++		memcpy(&src, data + 8, 4);
++		memcpy(&dst, data + 12, 4);
++		memcpy(&tok, data + 16, 4);
++		memcpy(&op, data + 20, 4);
++	}
++	if (len >= 28u) memcpy(&w0, data + 24, 4);
++	if (len >= 32u) memcpy(&w1, data + 28, 4);
++	if (len >= 36u) memcpy(&w2, data + 32, 4);
++	if (len >= 40u) memcpy(&w3, data + 36, 4);
++	say("modem_apps GPR rx len=%u dst_dom=%u src_dom=%u src=%#x dst=%#x tok=%#x op=%#x w0=%#x w1=%#x w2=%#x w3=%#x\n",
++	    len, dom & 0xffu, (dom >> 8) & 0xffu, src, dst, tok, op, w0, w1, w2, w3);
++}
++
++static bool
++modem_apps_send(const void *data, uint32_t len)
++{
++	int found = -1;
++
++	if (!gl.up || !gl.mapps_open || len == 0) {
++		return false;
++	}
++	glink_say_pending();
++	for (unsigned n = 0; n < GLINK_MAPPS_MAX_THEIR; n++) {
++		if (!gl.mapps_their_intents[n].there || gl.mapps_their_intents[n].in_use ||
++		    gl.mapps_their_intents[n].size < len) {
++			continue;
++		}
++		if (found < 0 || gl.mapps_their_intents[n].size < gl.mapps_their_intents[(unsigned)found].size) {
++			found = (int)n;
++		}
++	}
++	if (found < 0) {
++		glink_say(GLINK_INTENT_REQUEST, GLINK_MODEM_APPS_CID, len, NULL, 0);
++		return false;
++	}
++	if (gl.pending_count != 0 || glink_room() < ((len + 24u + 7u) & ~7u)) {
++		return false;
++	}
++	{
++		uint8_t prefix[16];
++		uint16_t cmd = GLINK_DATA;
++		uint32_t p1 = GLINK_MODEM_APPS_CID, iid = gl.mapps_their_intents[found].id, zero = 0;
++
++		memcpy(prefix + 0, &cmd, 2);
++		memcpy(prefix + 2, &p1, 2);
++		memcpy(prefix + 4, &iid, 4);
++		memcpy(prefix + 8, &len, 4);
++		memcpy(prefix + 12, &zero, 4);
++		gl.mapps_their_intents[found].in_use = true;
++		if (!glink_put(prefix, 16, data, len)) {
++			gl.mapps_their_intents[found].in_use = false;
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++modem_apps_tick(void)
++{
++	uint32_t pkt[6];
++
++	if (!gl.up || !gl.mapps_open || gl.mapps_probe_sent) {
++		return;
++	}
++	pkt[0] = (6u << 4) | (24u << 8);
++	pkt[1] = GPR_DOMAIN_MODEM | (GPR_DOMAIN_APPS << 8);
++	pkt[2] = GPR_MAPPS_SRC_PORT;
++	pkt[3] = GPR_MAPPS_APM_IID;
++	pkt[4] = ++gl.mapps_token;
++	pkt[5] = GPR_APM_CMD_GET_SPF_ST;
++	if (modem_apps_send(pkt, sizeof(pkt))) {
++		gl.mapps_probe_sent = true;
++		say("modem_apps GPR probe sent: APM_CMD_GET_SPF_STATE (dst_dom=%u tok=%#x)\n",
++		    GPR_DOMAIN_MODEM, pkt[4]);
++	}
++}
++
+ /* The modem's QRTR receive (phase 1: log registry / answer hello; QMI follows in later phases). */
+ static void qrtr_input(const uint8_t *data, uint32_t length);
+ 
+ static void
+ glink_handle_data(uint32_t p1, uint32_t p2, uint32_t chunk, uint32_t left, uint32_t tail_offset)
+ {
+-	uint32_t idx = p2 - 1;
+ 	uint32_t head = smem_word(gl.descriptor + GLINK_THEIR_TAIL);
+ 	volatile uint8_t *q = (volatile uint8_t *)smem + gl.theirs;
+ 
++	if (gl.mapps_theirs_cid != 0 && p1 == gl.mapps_theirs_cid) {
++		uint32_t idx = p2 >= GLINK_MAPPS_INTENT_BASE ? p2 - GLINK_MAPPS_INTENT_BASE : GLINK_MAPPS_MAX_OUR;
++		if (idx >= gl.mapps_our_count || gl.mapps_our_intents[idx].data == NULL) {
++			say("GLINK: modem_apps data %u bytes for intent %u: dropped\n", chunk, p2);
++			return;
++		}
++		if (gl.mapps_our_intents[idx].dropping ||
++		    chunk > gl.mapps_our_intents[idx].size - gl.mapps_our_intents[idx].fill) {
++			gl.mapps_our_intents[idx].dropping = left != 0;
++			gl.mapps_our_intents[idx].fill = 0;
++			if (left == 0) {
++				glink_say(GLINK_DONE_REUSE, GLINK_MODEM_APPS_CID, p2, NULL, 0);
++			}
++			return;
++		}
++		uint32_t at = (head + tail_offset) % gl.theirs_size;
++		for (uint32_t i = 0; i < chunk; i++) {
++			gl.mapps_our_intents[idx].data[gl.mapps_our_intents[idx].fill + i] = q[(at + i) % gl.theirs_size];
++		}
++		gl.mapps_our_intents[idx].fill += chunk;
++		if (left == 0) {
++			uint32_t len = gl.mapps_our_intents[idx].fill;
++			uint8_t *buf = gl.mapps_our_intents[idx].data;
++			gl.mapps_our_intents[idx].fill = 0;
++			modem_gpr_rx(buf, len);
++			glink_say(GLINK_DONE_REUSE, GLINK_MODEM_APPS_CID, p2, NULL, 0);
++		}
++		return;
++	}
++	uint32_t idx = p2 - 1;
+ 	if (p1 != gl.theirs_cid || idx >= gl.our_intent_count || gl.our_intents[idx].data == NULL) {
+ 		say("GLINK: data %u bytes for intent %u on channel %u: not ours, dropped\n", chunk, p2, p1);
+ 		return;
+@@ -1643,6 +1815,15 @@
+ 					glink_say(GLINK_OPEN, GLINK_OURS_CID, GLINK_CHANNEL_LEN + 1u, nm, 8);
+ 					gl.asked = true;
+ 				}
++			} else if (strcmp(name, GLINK_MODEM_APPS_NAME) == 0) {
++				gl.mapps_theirs_cid = param1;
++				glink_say(GLINK_OPEN_ACK, gl.mapps_theirs_cid, 0, NULL, 0);
++				if (!gl.mapps_asked) {
++					uint8_t nm[16] = { 0 };
++					memcpy(nm, GLINK_MODEM_APPS_NAME, GLINK_MODEM_APPS_LEN);
++					glink_say(GLINK_OPEN, GLINK_MODEM_APPS_CID, GLINK_MODEM_APPS_LEN + 1u, nm, 16);
++					gl.mapps_asked = true;
++				}
+ 			} else {
+ 				for (unsigned i = 0; i < 4; i++) {
+ 					if (gl.others[i][0] == 0) {
+@@ -1657,11 +1838,15 @@
+ 			if (param1 == GLINK_OURS_CID) {
+ 				gl.acknowledged = true;
+ 				say("GLINK: the modem acknowledged our open of \"%s\"\n", GLINK_CHANNEL_NAME);
++			} else if (param1 == GLINK_MODEM_APPS_CID) {
++				gl.mapps_ack = true;
++				say("GLINK: the modem acknowledged our open of \"%s\"\n", GLINK_MODEM_APPS_NAME);
+ 			}
+ 			break;
+ 		case GLINK_INTENT: {
+ 			uint8_t pairs[8];
+ 			uint32_t num = param2 < 64 ? param2 : 64;
++			bool is_mapps = (gl.mapps_theirs_cid != 0 && param1 == gl.mapps_theirs_cid);
+ 			for (uint32_t i = 0; i < num; i++) {
+ 				uint32_t sz, id;
+ 				glink_peek(pairs, 8 + 8 * i, 8);
+@@ -1670,6 +1855,25 @@
+ 				if (id == 0 || sz == 0) {
+ 					continue;
+ 				}
++				if (is_mapps) {
++					int place = -1;
++					for (unsigned n = 0; n < GLINK_MAPPS_MAX_THEIR; n++) {
++						if (gl.mapps_their_intents[n].there && gl.mapps_their_intents[n].id == id) {
++							place = (int)n;
++							break;
++						}
++						if (!gl.mapps_their_intents[n].there && place < 0) {
++							place = (int)n;
++						}
++					}
++					if (place >= 0) {
++						gl.mapps_their_intents[place].there = true;
++						gl.mapps_their_intents[place].in_use = false;
++						gl.mapps_their_intents[place].size = sz;
++						gl.mapps_their_intents[place].id = id;
++					}
++					continue;
++				}
+ 				int place = -1;
+ 				for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
+ 					if (gl.their_intents[n].there && gl.their_intents[n].id == id) {
+@@ -1690,7 +1894,9 @@
+ 			{
+ 				static bool intent_sizes_said;
+ 
+-				if (!intent_sizes_said) {
++				if (is_mapps) {
++					say("GLINK: modem_apps remote RX intents: %u in this offer\n", num);
++				} else if (!intent_sizes_said) {
+ 					uint32_t smallest = 0xffffffffu, largest = 0;
+ 
+ 					for (uint32_t i = 0; i < num; i++) {
+@@ -1720,6 +1926,17 @@
+ 		}
+ 		case GLINK_DONE:
+ 		case GLINK_DONE_REUSE:
++			if (gl.mapps_theirs_cid != 0 && param1 == gl.mapps_theirs_cid) {
++				for (unsigned n = 0; n < GLINK_MAPPS_MAX_THEIR; n++) {
++					if (gl.mapps_their_intents[n].there && gl.mapps_their_intents[n].id == param2) {
++						gl.mapps_their_intents[n].in_use = false;
++						if (cmd == GLINK_DONE) {
++							gl.mapps_their_intents[n].there = false;
++						}
++					}
++				}
++				break;
++			}
+ 			for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
+ 				if (gl.their_intents[n].there && gl.their_intents[n].id == param2) {
+ 					gl.their_intents[n].in_use = false;
+@@ -1759,6 +1976,18 @@
+ 				gl.theirs_cid = 0;
+ 				gl.our_intent_count = 0;
+ 				bzero(gl.their_intents, sizeof(gl.their_intents));
++			} else if (gl.mapps_theirs_cid != 0 && param1 == gl.mapps_theirs_cid) {
++				say("GLINK: the modem closed \"%s\"\n", GLINK_MODEM_APPS_NAME);
++				if (gl.mapps_asked) {
++					glink_say(GLINK_CLOSE, GLINK_MODEM_APPS_CID, 0, NULL, 0);
++				}
++				gl.mapps_open = false;
++				gl.mapps_asked = false;
++				gl.mapps_ack = false;
++				gl.mapps_probe_sent = false;
++				gl.mapps_theirs_cid = 0;
++				gl.mapps_our_count = 0;
++				bzero(gl.mapps_their_intents, sizeof(gl.mapps_their_intents));
+ 			}
+ 			break;
+ 		case GLINK_READ_NOTIFY:
+@@ -1781,6 +2010,12 @@
+ 			    gl.theirs_cid);
+ 			glink_offer_all();
+ 		}
++		if (gl.mapps_theirs_cid != 0 && gl.mapps_ack && !gl.mapps_open) {
++			gl.mapps_open = true;
++			say("GLINK: \"%s\" is OPEN both ways (ours %u, the modem's %u)\n", GLINK_MODEM_APPS_NAME,
++			    GLINK_MODEM_APPS_CID, gl.mapps_theirs_cid);
++			glink_mapps_offer_all();
++		}
+ 	}
+ }
+ 
+@@ -3837,6 +4072,8 @@
+ #define UIM_GET_CARD_STATUS             0x002fu
+ #define UIM_SWITCH_SLOT                 0x0046u
+ #define UIM_CHANGE_PROVISIONING_SESSION 0x0038u
++#define UIM_SESSION_PRIMARY_GW          0u
++#define UIM_SESSION_SECONDARY_GW        2u
+ #define NAS_INITIATE_NETWORK_REGISTER   0x0022u
+ #define NAS_GET_SYSTEM_SELECTION_PREFERENCE 0x0034u
+ #define NAS_GET_SYSTEM_INFO             0x004du
+@@ -3852,8 +4089,20 @@
+ static uint64_t mode_retry_at;
+ static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
+ static uint32_t sim_slot_state[2];              /* per-slot UIM state: 0 none, 1 present, 2 READY */
++static uint8_t sim_slot_aid[2][1 + 32];         /* per-slot USIM/SIM AID for provisioning enable/disable */
++static bool sim_slot_gw_active[2];              /* primary/secondary GW active per GET_CARD_STATUS */
++static bool sim_slot_prov_sent[2];              /* initial auto-provision sent */
+ static uint32_t sim_ready_slot;                 /* the physical slot whose card has a READY app; 0: none */
+ static bool sim_switched, sim_provisioned;
++static int sim_mask_applied = 3;                /* bit 0 = slot 1, bit 1 = slot 2 */
++static int voice_bound_sub = -1;                /* -1 unset, 0 primary, 1 secondary */
++static uint32_t wds_active_sub;                 /* 0 unset, 1 primary, 2 secondary */
++
++static bool uim_provision_slot(unsigned slot_idx, bool activate);
++static void voice_bind_subscription(uint8_t sub);
++static int dsds_want_data_sub(void);
++static int dsds_want_voice_sub(void);
++extern void hakios_audio_sm8750_set_route(bool receiver) __attribute__((weak));
+ static struct hakios_nas_client nas_client;
+ static bool nas_opened;
+ static uint32_t nas_polls, nas_changes, nas_logged_answers;
+@@ -4026,6 +4275,58 @@
+ 	return port_send(uim_port, uim_node, uim_port_number, request, sizeof(request)) == 0;
+ }
+ 
++static bool
++uim_provision_slot(unsigned slot_idx, bool activate)
++{
++	uint8_t pr[7 + 5 + 3 + 2 + 32];
++	unsigned n = 0;
++	uint16_t txn;
++	uint32_t msg = UIM_CHANGE_PROVISIONING_SESSION;
++	uint8_t session_type = (slot_idx == 1u) ? UIM_SESSION_SECONDARY_GW : UIM_SESSION_PRIMARY_GW;
++	uint8_t aid_len;
++
++	if (slot_idx >= 2u || uim_port == NULL || uim_port_number == 0) {
++		return false;
++	}
++	aid_len = sim_slot_aid[slot_idx][0];
++	if (activate && aid_len == 0) {
++		return false;
++	}
++	txn = ++uim_transaction;
++	if (txn == 0) {
++		txn = uim_transaction = 1;
++	}
++	bzero(pr, sizeof(pr));
++	pr[n++] = 0;
++	pr[n++] = (uint8_t)txn;
++	pr[n++] = (uint8_t)(txn >> 8);
++	pr[n++] = (uint8_t)(msg & 0xffu);
++	pr[n++] = (uint8_t)(msg >> 8);
++	pr[n++] = 0;
++	pr[n++] = 0;
++	pr[n++] = 0x01;
++	pr[n++] = 2;
++	pr[n++] = 0;
++	pr[n++] = session_type;
++	pr[n++] = activate ? 1u : 0u;
++	if (aid_len != 0 && aid_len <= 32u) {
++		pr[n++] = 0x10;
++		pr[n++] = (uint8_t)(2u + aid_len);
++		pr[n++] = 0;
++		pr[n++] = (uint8_t)(slot_idx + 1u);    /* logical slot 1 or 2 */
++		pr[n++] = aid_len;
++		memcpy(pr + n, sim_slot_aid[slot_idx] + 1, aid_len);
++		n += aid_len;
++	}
++	pr[5] = (uint8_t)(n - 7u);
++	pr[6] = (uint8_t)((n - 7u) >> 8);
++	say("QMI UIM: slot %u (%s GW) -> %s (%u byte AID)\n",
++	    slot_idx + 1u, slot_idx == 1u ? "secondary" : "primary",
++	    activate ? "ACTIVATE" : "DEACTIVATE", (unsigned)aid_len);
++	sim_reprobe_us = now_us() + 2000000ULL;
++	return port_send(uim_port, uim_node, uim_port_number, pr, n) == 0;
++}
++
+ static void
+ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+ {
+@@ -4041,7 +4342,12 @@
+ 		return;
+ 	}
+ 	if (message == UIM_CHANGE_PROVISIONING_SESSION) {
+-		say("QMI UIM: the modem answers the provisioning change; registration is asked for again\n");
++		uint32_t res = 1u, err = 0u;
++		if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
++			res = (uint32_t)(v[0] | (v[1] << 8));
++			err = (uint32_t)(v[2] | (v[3] << 8));
++		}
++		say("QMI UIM: provisioning change result=%u error=%u; registration re-asked\n", res, err);
+ 		nas_ctl_asked = false;
+ 		return;
+ 	}
+@@ -4052,13 +4358,17 @@
+ 		static const char *const card_states[] = { "ABSENT", "PRESENT", "ERROR" };
+ 		static const char *const app_states[] = { "unknown", "detected", "PIN1 WANTED", "PUK1 wanted", "personalization",
+ 		    "PIN1 blocked", "illegal", "READY" };
+-		unsigned at = 9, slots = v[8], first_card = ~0u, primary_gw = (unsigned)(v[0] | v[1] << 8);
+-		uint8_t ready_aid[1 + 32] = { 0 };
++		unsigned at = 9, slots = v[8], first_card = ~0u;
++		unsigned primary_gw = (unsigned)(v[0] | v[1] << 8);
++		unsigned secondary_gw = (unsigned)(v[4] | v[5] << 8);
+ 		uint32_t new_state = 0;
+ 		uint32_t slot_states[2] = { 0, 0 };
+ 
+-		say("QMI UIM: the primary GW application is slot %u application %u%s, %u slots\n", v[1], v[0],
+-		    primary_gw == 0xffff ? " (0xff: none)" : "", slots);
++		sim_slot_gw_active[0] = (primary_gw != 0xffffu);
++		sim_slot_gw_active[1] = (secondary_gw != 0xffffu);
++		say("QMI UIM: primary GW slot %u app %u%s, secondary GW slot %u app %u%s, %u slots\n",
++		    v[1], v[0], primary_gw == 0xffff ? " (none)" : "",
++		    v[5], v[4], secondary_gw == 0xffff ? " (none)" : "", slots);
+ 		for (unsigned slot = 0; slot < slots && at + 6 <= size; slot++) {
+ 			unsigned card = v[at], apps = v[at + 5];
+ 
+@@ -4089,10 +4399,10 @@
+ 						sim_ready_slot = slot + 1;
+ 					}
+ 				}
+-				if (slot == 0 && card == 1 && (state == 7 || state == 1) && (type == 2 || type == 1) && aid <= 32 &&
++				if (slot < 2 && card == 1 && (state == 7 || state == 1) && (type == 2 || type == 1) && aid <= 32 &&
+ 				    at + 7 + aid <= size) {
+-					ready_aid[0] = (uint8_t)aid;
+-					memcpy(ready_aid + 1, v + at + 7, aid);
++					sim_slot_aid[slot][0] = (uint8_t)aid;
++					memcpy(sim_slot_aid[slot] + 1, v + at + 7, aid);
+ 				}
+ 				at += 7 + aid + 7;
+ 			}
+@@ -4131,39 +4441,19 @@
+ 			(void)port_send(uim_port, uim_node, uim_port_number, sw, sizeof(sw));
+ 			sim_reprobe_us = now_us() + 6000000ULL;
+ 		}
+-		/* the READY USIM of logical slot 1 made the primary GW application, when the modem says there is none */
+-		if (primary_gw == 0xffff && ready_aid[0] != 0 && !sim_provisioned && uim_port != NULL) {
+-			uint8_t pr[7 + 5 + 3 + 2 + 32];
+-			unsigned n = 0;
+-			uint16_t txn = ++uim_transaction;
+-			uint32_t msg = UIM_CHANGE_PROVISIONING_SESSION;
+-
+-			bzero(pr, sizeof(pr));
+-			pr[n++] = 0;
+-			pr[n++] = (uint8_t)txn;
+-			pr[n++] = (uint8_t)(txn >> 8);
+-			pr[n++] = (uint8_t)(msg & 0xffu);
+-			pr[n++] = (uint8_t)(msg >> 8);
+-			pr[n++] = 0;
+-			pr[n++] = 0;
+-			pr[n++] = 0x01;
+-			pr[n++] = 2;
+-			pr[n++] = 0;
+-			pr[n++] = 0;
+-			pr[n++] = 1;                    /* primary GW, activate */
+-			pr[n++] = 0x10;
+-			pr[n++] = (uint8_t)(2 + ready_aid[0]);
+-			pr[n++] = 0;
+-			pr[n++] = 1;                    /* logical slot 1 */
+-			pr[n++] = ready_aid[0];
+-			memcpy(pr + n, ready_aid + 1, ready_aid[0]);
+-			n += ready_aid[0];
+-			pr[5] = (uint8_t)(n - 7);
+-			pr[6] = (uint8_t)((n - 7) >> 8);
+-			sim_provisioned = true;
+-			say("QMI UIM: the USIM of slot %u is made the primary GW application (%u byte AID)\n", sim_ready_slot,
+-			    ready_aid[0]);
+-			(void)port_send(uim_port, uim_node, uim_port_number, pr, n);
++		/* Auto-provision primary GW (slot 1) and secondary GW (slot 2) if enabled and not yet active. */
++		if (primary_gw == 0xffffu && sim_slot_aid[0][0] != 0 && !sim_slot_prov_sent[0] &&
++		    (sim_mask_applied & 1) != 0 && uim_port != NULL) {
++			if (uim_provision_slot(0u, true)) {
++				sim_slot_prov_sent[0] = true;
++				sim_provisioned = true;
++			}
++		}
++		if (secondary_gw == 0xffffu && sim_slot_aid[1][0] != 0 && !sim_slot_prov_sent[1] &&
++		    (sim_mask_applied & 2) != 0 && uim_port != NULL) {
++			if (uim_provision_slot(1u, true)) {
++				sim_slot_prov_sent[1] = true;
++			}
+ 		}
+ 	}
+ }
+@@ -4335,12 +4625,110 @@
+ #define MODE_AIRPLANE                   2
+ static volatile int cellular_mode;              /* what iOS asks (bits above) */
+ static volatile int cellular_mode_applied;      /* what the modem's thread has done: 0, 1 (data off) or 2 (airplane) */
++static volatile int cellular_sim_mask = 3;      /* bit 0 = slot 1 enabled, bit 1 = slot 2 enabled */
++static volatile int cellular_data_slot = 1;     /* 1 = Primary, 2 = Secondary */
++static volatile int cellular_voice_slot = 1;    /* 1 = Primary, 2 = Secondary */
++static volatile int cellular_data_slot_applied; /* 0 = none, 1 = Primary, 2 = Secondary */
++static volatile int cellular_voice_slot_applied;/* 0 = none, 1 = Primary, 2 = Secondary */
+ static int sysctl_cellular_mode SYSCTL_HANDLER_ARGS;
++static int sysctl_cellular_dsds SYSCTL_HANDLER_ARGS;
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     NULL, 0, sysctl_cellular_mode, "I", "iOS's switches: bit 0 mobile data off, bit 1 airplane mode");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mode_applied, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular_mode_applied, 0,
+     "what the modem was told: 0 normal, 1 mobile data off, 2 airplane mode (low power)");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_sim_mask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_cellular_dsds, "I", "enabled SIM slot mask: bit 0 slot 1, bit 1 slot 2");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_data_slot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 1, sysctl_cellular_dsds, "I", "preferred cellular data SIM slot (1 or 2)");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_voice_slot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 2, sysctl_cellular_dsds, "I", "preferred default voice SIM slot (1 or 2)");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_data_slot_applied, CTLFLAG_RD | CTLFLAG_LOCKED,
++    (int *)&cellular_data_slot_applied, 0, "active WDS data subscription slot (0 none, 1 primary, 2 secondary)");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_voice_slot_applied, CTLFLAG_RD | CTLFLAG_LOCKED,
++    (int *)&cellular_voice_slot_applied, 0, "active Voice/IMS subscription slot (0 none, 1 primary, 2 secondary)");
++
++static bool
++cellular_caller_allowed(char who[32])
++{
++	proc_selfname(who, 32);
++	return suser(kauth_cred_get(), NULL) == 0 ||
++	    strcmp(who, "SpringBoard") == 0 ||
++	    strcmp(who, "Preferences") == 0 ||
++	    strcmp(who, "callservicesd") == 0;
++}
++
++static int
++sysctl_cellular_dsds SYSCTL_HANDLER_ARGS
++{
++	int which = arg2;
++	int value = (which == 0) ? cellular_sim_mask : (which == 1) ? cellular_data_slot : cellular_voice_slot;
++	int minv = (which == 0) ? 0 : 1;
++	int maxv = (which == 0) ? 3 : 2;
++	char who[32] = "";
++	int error;
++
++	error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (value < minv || value > maxv) {
++		return EINVAL;
++	}
++	if (!cellular_caller_allowed(who)) {
++		say("modem8750: dsds[%d]: %d asked by %s: REFUSED\n", which, value, who);
++		return EPERM;
++	}
++	if (which == 0) {
++		if (value != cellular_sim_mask) {
++			say("modem8750: dsds: %s sets sim_mask %#x -> %#x\n", who, cellular_sim_mask, value);
++		}
++		cellular_sim_mask = value;
++	} else if (which == 1) {
++		if (value != cellular_data_slot) {
++			say("modem8750: dsds: %s sets data_slot %d -> %d\n", who, cellular_data_slot, value);
++		}
++		cellular_data_slot = value;
++	} else {
++		if (value != cellular_voice_slot) {
++			say("modem8750: dsds: %s sets voice_slot %d -> %d\n", who, cellular_voice_slot, value);
++		}
++		cellular_voice_slot = value;
++	}
++	return 0;
++}
++
++static int
++dsds_want_data_sub(void)
++{
++	int mask = cellular_sim_mask & 3;
++	if (mask == 0) {
++		return 0;
++	}
++	if (cellular_data_slot == 2 && (mask & 2) != 0 && sim_slot_state[1] >= 1u) {
++		return 2;
++	}
++	if ((mask & 1) != 0) {
++		return 1;
++	}
++	return (mask & 2) != 0 ? 2 : 0;
++}
++
++static int
++dsds_want_voice_sub(void)
++{
++	int mask = cellular_sim_mask & 3;
++	if (mask == 0) {
++		return -1;
++	}
++	if (cellular_voice_slot == 2 && (mask & 2) != 0 && sim_slot_state[1] >= 1u) {
++		return 1;
++	}
++	if ((mask & 1) != 0) {
++		return 0;
++	}
++	return (mask & 2) != 0 ? 1 : -1;
++}
+ 
+ static int
+ cellular_mode_effective(int bits)
+@@ -4374,11 +4762,11 @@
+ 	return 0;
+ }
+ 
+-/* a data session may be started (or kept): nothing asks it off, and the modem's thread has done what was asked */
++/* a data session may be started (or kept): nothing asks it off, a SIM is enabled, and the modem's thread has done what was asked */
+ static bool
+ data_wanted(void)
+ {
+-	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0;
++	return cellular_mode_effective(cellular_mode) == 0 && cellular_mode_applied == 0 && dsds_want_data_sub() != 0;
+ }
+ 
+ 
+@@ -4928,6 +5316,7 @@
+ #define VOICE_ALL_CALL_STATUS_IND       0x002eu
+ #define VOICE_GET_ALL_CALL_INFO         0x002fu
+ #define VOICE_SPEECH_CODEC_IND          0x0037u
++#define VOICE_BIND_SUBSCRIPTION         0x0044u
+ 
+ #define QMI_IMSA_SVC                    0x21u
+ #define IMSA_GET_REG_STATUS             0x0020u
+@@ -5099,6 +5488,9 @@
+ 		if (count > 0 && sz < 8u) {
+ 			say("voice: info_tlv %#x count=%u short sz=%u\n", (unsigned)info_tlv, count, (unsigned)sz);
+ 		}
++		if (active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
++			hakios_audio_sm8750_set_route(false);
++		}
+ 		voice_calls = active;
+ 	}
+ 	/* Log call_end_reason_list (TLV 0x16 in 0x2E) if present. */
+@@ -5159,6 +5551,14 @@
+ 		if (message == VOICE_DIAL_CALL && result == 0) {
+ 			(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
+ 		}
++	} else if (message == VOICE_BIND_SUBSCRIPTION) {
++		uint32_t result = 1u, error = 0u;
++
++		if ((v = qmi_tlv(m, length, 0x02u, &sz)) != NULL && sz >= 4u) {
++			result = (uint32_t)(v[0] | v[1] << 8);
++			error = (uint32_t)(v[2] | v[3] << 8);
++		}
++		say("voice: BIND_SUBSCRIPTION(sub=%d) result=%u error=%u\n", voice_bound_sub, result, error);
+ 	} else if (message == VOICE_INDICATION_REGISTER) {
+ 		uint32_t result = 1u, error = 0u;
+ 
+@@ -5215,14 +5615,20 @@
+ 		}
+ 		return voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
+ 	}
+-	if (cmd[1] != ' ') {
+-		return EINVAL;
+-	}
+ 	if (op == 'D') {
+ 		uint8_t tlvs[3 + 48 + 4];
+-		const char *p = cmd + 2;
++		const char *p = cmd + 1;
++		int req_slot = 0;
++		int target_sub;
+ 		unsigned n = 0;
+ 
++		if (*p == '1' || *p == '2') {
++			req_slot = *p - '0';
++			p++;
++		}
++		if (*p != ' ') {
++			return EINVAL;
++		}
+ 		while (*p == ' ') {
+ 			p++;
+ 		}
+@@ -5237,6 +5643,22 @@
+ 		if (n == 0) {
+ 			return EINVAL;
+ 		}
++		if (req_slot == 1 || req_slot == 2) {
++			if ((cellular_sim_mask & (1 << (req_slot - 1))) == 0) {
++				say("voice: dial refused (slot %d disabled in sim_mask=%#x)\n", req_slot, cellular_sim_mask);
++				return ENETDOWN;
++			}
++			target_sub = req_slot - 1;
++		} else {
++			target_sub = dsds_want_voice_sub();
++			if (target_sub < 0) {
++				say("voice: dial refused (all SIM lines disabled, sim_mask=%#x)\n", cellular_sim_mask);
++				return ENETDOWN;
++			}
++		}
++		if (target_sub != voice_bound_sub) {
++			voice_bind_subscription((uint8_t)target_sub);
++		}
+ 		tlvs[0] = 0x01u;
+ 		tlvs[1] = (uint8_t)n;
+ 		tlvs[2] = 0;
+@@ -5245,9 +5667,12 @@
+ 		tlvs[5u + n] = 0;
+ 		tlvs[6u + n] = 0x00u;           /* voice call */
+ 		voice_dials++;
+-		say("voice: dial (%u digits)\n", n);
++		say("voice: dial on slot %d / sub %d (%u digits)\n", target_sub + 1, target_sub, n);
+ 		return voice_request(VOICE_DIAL_CALL, tlvs, 7u + n);
+ 	}
++	if (cmd[1] != ' ') {
++		return EINVAL;
++	}
+ 	if (op == 'A' || op == 'E' || op == 'U') {
+ 		unsigned cid = 0;
+ 		uint8_t tlv[4];
+@@ -5277,6 +5702,9 @@
+ 			return EINVAL;
+ 		}
+ 		say("voice: audio route -> %s\n", spk ? "SPEAKER" : "EARPIECE");
++		if (hakios_audio_sm8750_set_route != NULL) {
++			hakios_audio_sm8750_set_route(spk == 0);
++		}
+ 		return 0;
+ 	}
+ 	if (op == 'T') {
+@@ -5425,7 +5853,18 @@
+ 	}
+ 	voice_node = node;
+ 	voice_port_number = port;
++	voice_bound_sub = -1;
+ 	say("voice: QMI Voice (0x09) is at node %u port %u\n", node, port);
++	{
++		int sub = dsds_want_voice_sub();
++		if (sub >= 0) {
++			uint8_t bind_tlv[4] = { 0x01u, 1u, 0u, (uint8_t)sub };
++			if (voice_request(VOICE_BIND_SUBSCRIPTION, bind_tlv, sizeof(bind_tlv)) == 0) {
++				voice_bound_sub = sub;
++				cellular_voice_slot_applied = sub + 1;
++			}
++		}
++	}
+ 	(void)voice_request(VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
+ 	(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
+ }
+@@ -5620,8 +6059,13 @@
+ 	imsa_bound = false;
+ 	imsa_next_us = 0;
+ 	imsa_polls = 0;
+-	say("imsa: QMI IMSA (0x21) is at node %u port %u -> BIND_SUB(0)\n", node, port);
+-	imsa_request(IMSA_BIND_SUB, bind0, sizeof(bind0));
++	say("imsa: QMI IMSA (0x21) is at node %u port %u -> BIND_SUB(%u)\n", node, port,
++	    (unsigned)(dsds_want_voice_sub() >= 0 ? dsds_want_voice_sub() : 0));
++	{
++		uint8_t bind_sub[7] = { 0x10u, 4u, 0u, (uint8_t)(dsds_want_voice_sub() >= 0 ? dsds_want_voice_sub() : 0), 0u, 0u, 0u };
++		(void)bind0;
++		imsa_request(IMSA_BIND_SUB, bind_sub, sizeof(bind_sub));
++	}
+ }
+ 
+ static void
+@@ -5781,7 +6225,11 @@
+ 	imss_port_number = port;
+ 	imss_enable_sent = false;
+ 	say("imss: QMI IMSS (0x12) is at node %u port %u\n", node, port);
+-	imss_send(IMSS_BIND_SUB, bind0, sizeof(bind0));
++	{
++		uint8_t bind_sub[7] = { 0x01u, 4u, 0u, (uint8_t)(dsds_want_voice_sub() >= 0 ? dsds_want_voice_sub() : 0), 0u, 0u, 0u };
++		(void)bind0;
++		imss_send(IMSS_BIND_SUB, bind_sub, sizeof(bind_sub));
++	}
+ }
+ 
+ static void
+@@ -5886,6 +6334,39 @@
+ }
+ 
+ static void
++voice_bind_subscription(uint8_t sub)
++{
++	uint8_t v_tlv[4] = { 0x01u, 1u, 0u, sub };
++	uint8_t imsa_tlv[7] = { 0x10u, 4u, 0u, sub, 0u, 0u, 0u };
++	uint8_t imss_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
++	uint8_t wms_tlv[4] = { 0x01u, 1u, 0u, sub };
++
++	if (voice_port != NULL && voice_port_number != 0) {
++		(void)voice_request(VOICE_BIND_SUBSCRIPTION, v_tlv, sizeof(v_tlv));
++	}
++	voice_bound_sub = (int)sub;
++	cellular_voice_slot_applied = (int)sub + 1;
++	if (imsa_port != NULL && imsa_port_number != 0) {
++		imsa_bound = false;
++		ims_registered = ims_voice = ims_sms = 0;
++		imsa_polls = 0;
++		imsa_next_us = 0;
++		imsa_request(IMSA_BIND_SUB, imsa_tlv, sizeof(imsa_tlv));
++	}
++	if (imss_port != NULL && imss_port_number != 0) {
++		imss_enable_sent = false;
++		imss_send(IMSS_BIND_SUB, imss_tlv, sizeof(imss_tlv));
++	}
++	if (wms_port != NULL && wms_port_number != 0) {
++		wms_request(WMS_BIND_SUBSCRIPTION, wms_tlv, sizeof(wms_tlv));
++	}
++	if (ims_wds_bound || ims_wds_up) {
++		ims_wds_reset();
++	}
++	say("dsds: voice/IMS/SMS bound to sub %u (slot %u)\n", (unsigned)sub, (unsigned)sub + 1u);
++}
++
++static void
+ data_reset(void)
+ {
+ 	if (wds_up) {
+@@ -5905,6 +6386,8 @@
+ 	wds_wda_asked = wds_wda_done = wds_wda_set = false;
+ 	wds_bind_asked = wds_bound = wds_family_asked = false;
+ 	wds_start_asked = wds_subs_sent = wds_profiles_asked = wds_profiles_done = false;
++	wds_active_sub = 0;
++	cellular_data_slot_applied = 0;
+ 	wds_profile_count = wds_profile_read = wds_start_turn = 0;
+ 	bzero(wds_profile_apn, sizeof(wds_profile_apn));
+ }
+@@ -6145,7 +6628,7 @@
+ 		say("wds: the client %s to mux %u of the embedded port (result %u error %u)\n",
+ 		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error);
+ 	} else if (message == WDS_BIND_SUBSCRIPTION) {
+-		say("wds: binding the client to the primary subscription: result %u error %u\n", result, error);
++		say("wds: binding the client to subscription %u: result %u error %u\n", wds_active_sub, result, error);
+ 	} else if (message == WDS_SET_IP_FAMILY) {
+ 		say("wds: the IP family (IPv4) %s (result %u error %u)\n", result == 0 ? "is set" : "is not set", result, error);
+ 	} else if (message == WDS_GET_PROFILE_LIST) {
+@@ -6500,8 +6983,8 @@
+ 		0x11, 1, 0, DATA_MUX,
+ 	};
+ 	static const uint8_t family_tlv[] = { 0x01, 1, 0, WDS_IP_FAMILY_IPV4 };
+-	static const uint8_t sub_tlv[] = { 0x01, 4, 0, 1, 0, 0, 0 };     /* the primary subscription */
+ 	static const uint8_t list_tlv[] = { 0x10, 1, 0, 0 };            /* 3GPP profiles */
++	int want_sub = dsds_want_data_sub();
+ 
+ 	if (!ipa_data_ok || !hakios_ipa_data_ready()) {
+ 		return;
+@@ -6554,9 +7037,13 @@
+ 	 * Interface with CALL_FAILED / GENERIC_NO_SERVICE (QMI error 14, call end reason 3).
+ 	 */
+ 	if (!wds_subs_sent) {
++		uint8_t sub = (uint8_t)(want_sub > 0 ? want_sub : 1);
++		uint8_t sub_tlv[7] = { 0x01, 4, 0, sub, 0, 0, 0 };
+ 		wds_subs_sent = qmi_ask(wds_port, wds_node, wds_port_number, WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
+ 		if (wds_subs_sent) {
+-			say("wds: asked to bind the client to the primary subscription (WDS 0xaf)\n");
++			wds_active_sub = sub;
++			cellular_data_slot_applied = (int)sub;
++			say("wds: asked to bind the client to subscription %u (WDS 0xaf)\n", (unsigned)sub);
+ 		}
+ 		return;
+ 	}
+@@ -7074,7 +7561,9 @@
+ 		return;
+ 	}
+ 	if (!ims_wds_subs_sent) {
+-		static const uint8_t sub_tlv[] = { 0x01u, 4u, 0u, 1u, 0u, 0u, 0u };
++		int vsub = dsds_want_voice_sub();
++		uint8_t sub = (uint8_t)(vsub >= 0 ? vsub + 1 : 1);
++		uint8_t sub_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
+ 		ims_wds_subs_sent = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
+ 		    WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
+ 		return;
+@@ -7548,6 +8037,62 @@
+ 	    wda_port != NULL && dpm_port != NULL && ipa_host_port != NULL && ipa_client_port != NULL;
+ }
+ 
++static void
++cellular_dsds_tick(void)
++{
++	int want_mask = cellular_sim_mask & 3;
++	int want_data = dsds_want_data_sub();
++	int want_voice = dsds_want_voice_sub();
++
++	/* 1. Per-slot UIM provisioning session activation / deactivation. */
++	if (uim_port_number != 0) {
++		for (unsigned s = 0; s < 2u; s++) {
++			int bit = 1 << s;
++			bool want_on = (want_mask & bit) != 0;
++			bool was_on = (sim_mask_applied & bit) != 0;
++			if (want_on == was_on) {
++				continue;
++			}
++			if (sim_slot_state[s] == 0u && !sim_slot_gw_active[s] && sim_slot_aid[s][0] == 0) {
++				sim_mask_applied = (sim_mask_applied & ~bit) | (want_on ? bit : 0);
++				continue;
++			}
++			if (uim_provision_slot(s, want_on)) {
++				sim_mask_applied = (sim_mask_applied & ~bit) | (want_on ? bit : 0);
++				say("dsds: SIM slot %u provisioning -> %s (mask=%#x)\n", s + 1u,
++				    want_on ? "ENABLED" : "DISABLED", sim_mask_applied);
++			}
++		}
++	}
++
++	/* 2. Dynamic WDS data subscription switching (or stop when both SIMs disabled). */
++	if (want_data == 0) {
++		if (wds_up || wds_handle != 0 || wds_start_asked) {
++			data_session_stop("all SIM lines disabled");
++		}
++		cellular_data_slot_applied = 0;
++	} else if (wds_active_sub != 0 && (uint32_t)want_data != wds_active_sub) {
++		data_session_stop("data slot switch");
++		wds_subs_sent = false;
++		wds_profiles_asked = false;
++		wds_profiles_done = false;
++		wds_profile_count = 0;
++		wds_profile_read = 0;
++		wds_start_turn = 0;
++		wds_start_at = 0;
++		wds_active_sub = (uint32_t)want_data;
++		cellular_data_slot_applied = want_data;
++		say("dsds: switching WDS data subscription -> slot %d\n", want_data);
++	}
++
++	/* 3. Dynamic Voice / IMS / SMS subscription binding. */
++	if (want_voice < 0) {
++		cellular_voice_slot_applied = 0;
++	} else if (voice_port_number != 0 && want_voice != voice_bound_sub) {
++		voice_bind_subscription((uint8_t)want_voice);
++	}
++}
++
+ /* Each pass of the service loop: the questions that are due and the answers' consequences. */
+ static void
+ qmi_tick(void)
+@@ -7617,6 +8162,8 @@
+ 		}
+ 	}
+ 	cellular_mode_tick(now);
++	cellular_dsds_tick();
++	modem_apps_tick();
+ 	wds_advance();
+ 	ims_wds_advance();
+ 	imsa_tick(now);
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -1896,6 +1896,101 @@
+ 	}
+ }
+ 
++static void
++dsds_scenario(void)
++{
++	uint8_t packet[1024], m[256], card[128];
++	uint32_t at = 0, c = 0;
++	int saw_prov_sec = 0, saw_deact_pri = 0, saw_voice_sub1 = 0, saw_imsa_sub1 = 0, saw_imss_sub1 = 0, saw_wms_sub1 = 0, saw_dial = 0;
++	static const uint8_t aid1[7] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x01 };
++	static const uint8_t aid2[7] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02 };
++
++	shared_memory();
++	gl.openings = 1;
++	cellular_sim_mask = 3;
++	sim_mask_applied = 3;
++	cellular_data_slot = 1;
++	cellular_voice_slot = 1;
++	voice_bound_sub = -1;
++	wds_active_sub = 0;
++	sim_slot_prov_sent[0] = sim_slot_prov_sent[1] = false;
++	tx_clear();
++	CHECK(qmi_prepare(), "qmi_prepare opens DSDS services");
++
++	new_server_to(packet, QMI_SVC_UIM, 1, 0, 0x60);
++	new_server_to(packet, QMI_VOICE_SVC, 1, 0, 0x80);
++	new_server_to(packet, QMI_IMSA_SVC, 1, 0, 0x81);
++	new_server_to(packet, QMI_IMSS_SVC, 1, 0, 0x82);
++	new_server_to(packet, QMI_WMS_SVC, 1, 0, 0x83);
++	tx_clear();
++
++	/* Build UIM_GET_CARD_STATUS with primary GW active on slot 0, secondary GW absent (0xffff), 2 READY USIM slots. */
++	card[c++] = 0; card[c++] = 0;           /* primary GW: app 0 slot 0 */
++	card[c++] = 0xff; card[c++] = 0xff;     /* primary 1x: none */
++	card[c++] = 0xff; card[c++] = 0xff;     /* secondary GW: none -> auto-provision */
++	card[c++] = 0xff; card[c++] = 0xff;     /* secondary 1x: none */
++	card[c++] = 2;                          /* 2 slots */
++	for (unsigned s = 0; s < 2u; s++) {
++		const uint8_t *aid = (s == 0u) ? aid1 : aid2;
++		card[c++] = 1; card[c++] = 0; card[c++] = 0; card[c++] = 0; card[c++] = 0; card[c++] = 1;
++		card[c++] = 2; card[c++] = 7; card[c++] = 0; card[c++] = 0; card[c++] = 0; card[c++] = 0; card[c++] = 7;
++		memcpy(card + c, aid, 7); c += 7;
++		memset(card + c, 0, 7); c += 7;
++	}
++	at = qmi_result_begin(m, 2, 1, UIM_GET_CARD_STATUS, 0, 0);
++	at = qmi_append(m, at, 0x10, card, c);
++	to_our_port(packet, 0x60, uim_port->number, m, at);
++	CHECK(sim_slot_state[0] == 2 && sim_slot_state[1] == 2, "both SIM slots READY");
++	CHECK(sim_slot_aid[0][0] == 7 && sim_slot_aid[1][0] == 7, "both slot AIDs captured");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		if (h->type == QRTR_DATA && h->to_port == 0x60 && (uint16_t)(pl[3] | pl[4] << 8) == UIM_CHANGE_PROVISIONING_SESSION &&
++		    pl[7] == 0x01 && pl[10] == UIM_SESSION_SECONDARY_GW && pl[11] == 1u) {
++			saw_prov_sec++;
++		}
++	}
++	CHECK(saw_prov_sec == 1, "secondary GW auto-provisioned (%d)", saw_prov_sec);
++
++	/* Disable primary SIM (sim_mask 3 -> 2): deactivate primary GW, rebind Voice/IMSA/IMSS/WMS to sub 1. */
++	tx_clear();
++	cellular_sim_mask = 2;
++	cellular_dsds_tick();
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		uint16_t msg = (uint16_t)(pl[3] | pl[4] << 8);
++		if (h->type != QRTR_DATA) continue;
++		if (h->to_port == 0x60 && msg == UIM_CHANGE_PROVISIONING_SESSION && pl[10] == UIM_SESSION_PRIMARY_GW && pl[11] == 0u) saw_deact_pri++;
++		if (h->to_port == 0x80 && msg == VOICE_BIND_SUBSCRIPTION && pl[10] == 1u) saw_voice_sub1++;
++		if (h->to_port == 0x81 && msg == IMSA_BIND_SUB && pl[10] == 1u) saw_imsa_sub1++;
++		if (h->to_port == 0x82 && msg == IMSS_BIND_SUB && pl[10] == 1u) saw_imss_sub1++;
++		if (h->to_port == 0x83 && msg == WMS_BIND_SUBSCRIPTION && pl[10] == 1u) saw_wms_sub1++;
++	}
++	CHECK(saw_deact_pri == 1 && saw_voice_sub1 == 1 && saw_imsa_sub1 == 1 && saw_imss_sub1 == 1 && saw_wms_sub1 == 1,
++	    "DSDS disable slot1: deact=%d v=%d imsa=%d imss=%d wms=%d",
++	    saw_deact_pri, saw_voice_sub1, saw_imsa_sub1, saw_imss_sub1, saw_wms_sub1);
++
++	/* Explicit dial on disabled slot 1 fails; dial on default or slot 2 succeeds on sub 1. */
++	CHECK(fake_dev_write("hakios-voice", "D1 10010\n", 9) == ENETDOWN, "D1 refused when slot 1 disabled");
++	tx_clear();
++	CHECK(fake_dev_write("hakios-voice", "D2 10010\n", 9) == 0, "D2 accepted on slot 2");
++	for (uint32_t i = 0; i < tx_count; i++) {
++		const struct qrtr_header *h = queued(i);
++		const uint8_t *pl = queued_payload(i);
++		if (h->type == QRTR_DATA && h->to_port == 0x80 && (uint16_t)(pl[3] | pl[4] << 8) == VOICE_DIAL_CALL) saw_dial++;
++	}
++	CHECK(saw_dial == 1, "D2 sent VOICE_DIAL_CALL (%d)", saw_dial);
++	CHECK(fake_dev_write("hakios-voice", "S 0\nS 1\n", 8) == 0, "S 0 / S 1 route commands accepted");
++
++	/* Reset globals for cleanliness */
++	cellular_sim_mask = 3;
++	sim_mask_applied = 3;
++	if (failures) {
++		fprintf(stderr, "---- log ----\n%s\n", log_text);
++	}
++}
++
+ static const struct {
+ 	const char *name;
+ 	void (*run)(void);
+@@ -1909,6 +2004,7 @@
+ 	{ "ipa_qmi", ipa_qmi_scenario },
+ 	{ "wms", wms_scenario },
+ 	{ "voice_ims", voice_ims_scenario },
++	{ "dsds", dsds_scenario },
+ };
+ 
+ int
