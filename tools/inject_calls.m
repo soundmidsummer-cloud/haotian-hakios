@@ -1335,7 +1335,9 @@ calls_str_matches_blocked(const char *s, bool include_activity)
 		return true;
 	}
 	if (include_activity) {
-		if (strstr(s, "chrono") != NULL ||
+		if (strstr(s, "com.apple.chrono") != NULL ||
+		    strstr(s, "chronod") != NULL ||
+		    strstr(s, "chronoservices") != NULL ||
 		    strstr(s, "activitykit") != NULL ||
 		    strstr(s, "ActivityKit") != NULL ||
 		    strstr(s, "liveactivit") != NULL ||
@@ -3504,7 +3506,9 @@ vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
 		for (int i = 0; i < 3; i++) {
 			const char *p = parts[i];
 			if (p == NULL) continue;
-			if (strstr(p, "chrono") != NULL ||
+			if (strstr(p, "com.apple.chrono") != NULL ||
+			    strstr(p, "chronod") != NULL ||
+			    strstr(p, "chronoservices") != NULL ||
 			    strstr(p, "activitykit") != NULL ||
 			    strstr(p, "ActivityKit") != NULL ||
 			    strstr(p, "liveactivit") != NULL ||

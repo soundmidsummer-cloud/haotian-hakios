@@ -89,6 +89,7 @@ static const char *const cell_capabilities[] = {
 	"CellularTelephonyCapability",
 	"any-telephony",
 	"HasBaseband",
+	"AJFQheZDyUbvI6RmBMT9Cg", /* obfuscated HasBaseband */
 	"Supports5G",
 	"cellular-plan",
 	"green-tea",
@@ -191,7 +192,10 @@ baseband_version_string(void)
 static BOOL
 mg_key_is_baseband_ver(const char *buf)
 {
-	return strcmp(buf, "BasebandVersion") == 0 || strcmp(buf, "BasebandFirmwareVersion") == 0;
+	return strcmp(buf, "BasebandVersion") == 0 ||
+	    strcmp(buf, "BasebandFirmwareVersion") == 0 ||
+	    strcmp(buf, "TKCGjYZ469LPAKBt0pYAfA") == 0 || /* obfuscated BasebandVersion */
+	    strcmp(buf, "PQzmRjKVMistuIVsqs6QXA") == 0;   /* obfuscated BasebandFirmwareVersion */
 }
 
 static CFTypeRef
@@ -669,10 +673,17 @@ data_switch_set(BOOL on, const char *how)
 /* ---- a stand-in for CommCenter inside CoreTelephonyClient --------------------------------------- */
 
 static id the_context;       /* CTXPCServiceSubscriptionContext, slot 1 */
-static id the_info;          /* CTXPCServiceSubscriptionInfo holding it */
-static id the_active;        /* CTXPCContexts holding it */
+static id the_context2;      /* CTXPCServiceSubscriptionContext, slot 2 */
+static id the_info;          /* CTXPCServiceSubscriptionInfo holding slot 1 (+ slot 2) */
+static id the_active;        /* CTXPCContexts holding slot 1 (+ slot 2) */
 static NSMutableSet *ct_seen;
 static BOOL ct_hooked;
+
+static BOOL
+has_sim2(void)
+{
+	return kernel_int("kern.hakios.cellular_sim2") >= 1;
+}
 
 static void
 kvc_try(id obj, NSString *key, id value)
@@ -708,27 +719,43 @@ make_active_contexts(void)
 	if (the_active != nil || cx == Nil || ci == Nil || the_context == nil) {
 		return;
 	}
-	id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
-	if (![uuid isKindOfClass:[NSUUID class]] || ![ci instancesRespondToSelector:init3]) {
+	id uuid1 = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+	if (![uuid1 isKindOfClass:[NSUUID class]] || ![ci instancesRespondToSelector:init3]) {
 		cell_log("active contexts: no UUID or no initializer: not answered");
 		return;
 	}
-	id info = ((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid, @"hakios-sim-1", 1);
-	if (info == nil) {
+	id info1 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid1, @"hakios-sim-1", 1) autorelease];
+	if (info1 == nil) {
 		return;
 	}
-	if ([info respondsToSelector:@selector(setLabelID:)]) {
-		kvc_try(info, @"labelID", @"hakios-sim-1");
+	if ([info1 respondsToSelector:@selector(setLabelID:)]) {
+		kvc_try(info1, @"labelID", @"hakios-sim-1");
 	}
-	if ([info respondsToSelector:@selector(setLabel:)]) {
-		kvc_try(info, @"label", @"Primary");
+	if ([info1 respondsToSelector:@selector(setLabel:)]) {
+		kvc_try(info1, @"label", @"Primary");
 	}
+	id info2 = nil;
+	if (the_context2 != nil) {
+		id uuid2 = [the_context2 respondsToSelector:@selector(uuid)] ? [the_context2 performSelector:@selector(uuid)] : nil;
+		if ([uuid2 isKindOfClass:[NSUUID class]]) {
+			info2 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid2, @"hakios-sim-2", 2) autorelease];
+			if (info2 != nil) {
+				if ([info2 respondsToSelector:@selector(setLabelID:)]) {
+					kvc_try(info2, @"labelID", @"hakios-sim-2");
+				}
+				if ([info2 respondsToSelector:@selector(setLabel:)]) {
+					kvc_try(info2, @"label", @"Secondary");
+				}
+			}
+		}
+	}
+	NSArray *arr = info2 != nil ? @[ info1, info2 ] : @[ info1 ];
 	the_active = [[cx alloc] init];
-	set_typed(the_active, "_subscriptions", @"subscriptions", [NSArray arrayWithObject:info]);
-	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", [NSArray arrayWithObject:info]);
-	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid);
-	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid);
-	cell_log("active contexts: made (slot 1, preferred for voice and data)");
+	set_typed(the_active, "_subscriptions", @"subscriptions", arr);
+	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", arr);
+	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid1);
+	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid1);
+	cell_log("active contexts: made (%lu slot(s), slot 1 preferred for voice and data)", (unsigned long)arr.count);
 }
 
 static void
@@ -737,37 +764,70 @@ make_subscription(void)
 	Class ctx_cls = objc_getClass("CTXPCServiceSubscriptionContext");
 	Class info_cls = objc_getClass("CTXPCServiceSubscriptionInfo");
 
-	if (the_info != nil || ctx_cls == Nil || info_cls == Nil) {
+	if (ctx_cls == Nil || info_cls == Nil) {
+		return;
+	}
+	BOOL want_sim2 = has_sim2();
+	if (the_info != nil && (the_context2 != nil || !want_sim2)) {
 		return;
 	}
 	if (![ctx_cls respondsToSelector:@selector(contextWithSlot:)]) {
 		cell_log("no +[CTXPCServiceSubscriptionContext contextWithSlot:]");
 		return;
 	}
-	the_context = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 1) retain];
-	if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
+	if (the_context == nil) {
+		the_context = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 1) retain];
+		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
+		}
+		if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
+		}
+		if ([the_context respondsToSelector:@selector(setLabelID:)]) {
+			kvc_try(the_context, @"labelID", @"hakios-sim-1");
+		}
+		if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
+			kvc_try(the_context, @"userDataPreferred", @YES);
+		}
+		if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) {
+			kvc_try(the_context, @"userDefaultVoice", @YES);
+		}
+		if ([the_context respondsToSelector:@selector(setLabel:)]) {
+			kvc_try(the_context, @"label", @"Primary");
+		}
 	}
-	if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
+	if (the_context2 == nil && want_sim2) {
+		the_context2 = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 2) retain];
+		if (the_context2 != nil) {
+			if ([the_context2 respondsToSelector:@selector(setIsSimPresent:)]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), YES);
+			}
+			if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), YES);
+			}
+			if ([the_context2 respondsToSelector:@selector(setLabelID:)]) {
+				kvc_try(the_context2, @"labelID", @"hakios-sim-2");
+			}
+			if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
+				kvc_try(the_context2, @"userDataPreferred", @NO);
+			}
+			if ([the_context2 respondsToSelector:@selector(setUserDefaultVoice:)]) {
+				kvc_try(the_context2, @"userDefaultVoice", @NO);
+			}
+			if ([the_context2 respondsToSelector:@selector(setLabel:)]) {
+				kvc_try(the_context2, @"label", @"Secondary");
+			}
+		}
 	}
-	if ([the_context respondsToSelector:@selector(setLabelID:)]) {
-		kvc_try(the_context, @"labelID", @"hakios-sim-1");
-	}
-	if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
-		kvc_try(the_context, @"userDataPreferred", @YES);
-	}
-	if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) {
-		kvc_try(the_context, @"userDefaultVoice", @YES);
-	}
-	if ([the_context respondsToSelector:@selector(setLabel:)]) {
-		kvc_try(the_context, @"label", @"Primary");
-	}
+	NSArray *subs = the_context2 != nil ? @[ the_context, the_context2 ] : @[ the_context ];
+	[the_info release];
 	the_info = [[info_cls alloc] init];
-	kvc_try(the_info, @"subscriptions", [NSArray arrayWithObject:the_context]);
-	kvc_try(the_info, @"subscriptionsInUse", [NSArray arrayWithObject:the_context]);
-	kvc_try(the_info, @"subscriptionsValid", [NSArray arrayWithObject:the_context]);
-	cell_log("subscription: slot 1 context and info made (SIM present and good)");
+	kvc_try(the_info, @"subscriptions", subs);
+	kvc_try(the_info, @"subscriptionsInUse", subs);
+	kvc_try(the_info, @"subscriptionsValid", subs);
+	[the_active release];
+	the_active = nil;
+	cell_log("subscription: %lu slot(s) context and info made (sim2=%d)", (unsigned long)subs.count, want_sim2 ? 1 : 0);
 	make_active_contexts();
 }
 
@@ -1190,11 +1250,22 @@ build_xpc_response(id req, const char *rcls)
 					    [[names componentsJoinedByString:@" "] UTF8String]);
 				}
 			}
+			long slot = 1;
+			if (req != nil && [req respondsToSelector:@selector(context)]) {
+				id ctx = [req performSelector:@selector(context)];
+				if (ctx != nil && [ctx respondsToSelector:@selector(slotID)]) {
+					slot = ((long (*)(id, SEL))objc_msgSend)(ctx, @selector(slotID));
+				}
+			}
+			NSInteger sim_loc = (slot == 2) ? 2 : 1;
 			id hw = nil;
 			if (hw_cls != Nil) {
-				SEL iHW = sel_registerName("initWithHardwareType:simLocation:");
+				SEL iHW = sel_registerName("initWithHardwareInfo:simLocation:");
+				SEL iHW2 = sel_registerName("initWithHardwareType:simLocation:");
 				if ([hw_cls instancesRespondToSelector:iHW]) {
-					hw = [((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)([hw_cls alloc], iHW, (NSInteger)1, (NSInteger)1) autorelease];
+					hw = [((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)([hw_cls alloc], iHW, (NSInteger)1, sim_loc) autorelease];
+				} else if ([hw_cls instancesRespondToSelector:iHW2]) {
+					hw = [((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)([hw_cls alloc], iHW2, (NSInteger)1, sim_loc) autorelease];
 				} else {
 					hw = [[[hw_cls alloc] init] autorelease];
 					if (hw != nil) {
@@ -1206,9 +1277,9 @@ build_xpc_response(id req, const char *rcls)
 						}
 						SEL sLoc = sel_registerName("setSimLocation:");
 						if ([hw respondsToSelector:sLoc]) {
-							((void (*)(id, SEL, NSInteger))objc_msgSend)(hw, sLoc, (NSInteger)1);
+							((void (*)(id, SEL, NSInteger))objc_msgSend)(hw, sLoc, sim_loc);
 						} else {
-							kvc_try(hw, @"simLocation", @1);
+							kvc_try(hw, @"simLocation", @(sim_loc));
 						}
 					}
 				}
@@ -1251,12 +1322,38 @@ build_xpc_response(id req, const char *rcls)
 			Class rc = objc_getClass("CTXPCGetOperatorNameResponse") ?:
 			    objc_getClass("CTXPCSimCommonResultResponse") ?:
 			    objc_getClass("CTXPCResponseMessage");
+			static BOOL opn_dumped;
+			if (!opn_dumped) {
+				opn_dumped = YES;
+				if (rc != Nil) {
+					unsigned cnt = 0;
+					Method *ms = class_copyMethodList(rc, &cnt);
+					NSMutableArray *names = [NSMutableArray array];
+					for (unsigned i = 0; ms != NULL && i < cnt && i < 40; i++) {
+						[names addObject:@(sel_getName(method_getName(ms[i])))];
+					}
+					free(ms);
+					cell_log("OPN probe: %s (%u): %s", class_getName(rc), cnt,
+					    [[names componentsJoinedByString:@" "] UTF8String]);
+				} else {
+					cell_log("OPN probe: CTXPCGetOperatorNameResponse absent");
+				}
+			}
 			NSString *op = valid_operator_name();
 			id resp = nil;
 			if (rc != Nil && op != nil) {
 				SEL iOp = sel_registerName("initWithOperatorName:");
+				SEL iBody = sel_registerName("initWithMessageBody:");
 				if ([rc instancesRespondToSelector:iOp]) {
 					resp = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], iOp, op) autorelease];
+				} else if ([rc instancesRespondToSelector:iBody]) {
+					NSDictionary *body = @{
+						@"operator-name": op,
+						@"operatorName": op,
+						@"name": op,
+						@"result": op,
+					};
+					resp = [((id (*)(id, SEL, id))objc_msgSend)([rc alloc], iBody, body) autorelease];
 				} else {
 					resp = make_string_xpc_resp(rc, op);
 					if (resp != nil && [resp respondsToSelector:sel_registerName("setOperatorName:")]) {
@@ -1650,6 +1747,9 @@ my_subs_in_use(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
+	if (the_context2 != nil) {
+		return @[ the_context, the_context2 ];
+	}
 	return the_context != nil ? [NSArray arrayWithObject:the_context] : @[];
 }
 
@@ -1660,6 +1760,9 @@ my_sub_contexts(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
+	if (the_context2 != nil) {
+		return @[ the_context, the_context2 ];
+	}
 	return the_context != nil ? [NSArray arrayWithObject:the_context] : @[];
 }
 
@@ -1674,18 +1777,33 @@ my_active_data_ctx(id self, SEL _cmd)
 }
 
 static id the_plan_item;
+static id the_plan_item2;
 
 static id
-make_plan_item(void)
+make_plan_item_for_slot(int slot)
 {
-	if (the_plan_item != nil) {
+	make_subscription();
+	if (slot == 2) {
+		if (the_context2 == nil) {
+			return nil;
+		}
+		if (the_plan_item2 != nil) {
+			return the_plan_item2;
+		}
+	} else if (the_plan_item != nil) {
 		return the_plan_item;
 	}
-	make_subscription();
 	Class item_cls = objc_getClass("CTCellularPlanItem");
 	if (item_cls == Nil) {
 		return nil;
 	}
+	BOOL is_primary = (slot != 2);
+	id ctx = is_primary ? the_context : the_context2;
+	NSString *lbl_key = is_primary ? @"_$!<Primary>!$_" : @"_$!<Secondary>!$_";
+	NSString *lbl_name = is_primary ? @"Primary" : @"Secondary";
+	NSString *lbl_id = is_primary ? @"hakios-sim-1" : @"hakios-sim-2";
+	NSString *plan_key = is_primary ? @"89860100000000000001" : @"89860100000000000002";
+	NSString *uuid_str = is_primary ? @"00000000-0000-0000-0000-000000000001" : @"00000000-0000-0000-0000-000000000002";
 	@try {
 		id plan = nil;
 		Class plan_cls = objc_getClass("CTCellularPlan");
@@ -1693,9 +1811,8 @@ make_plan_item(void)
 			plan = [[[plan_cls alloc] init] autorelease];
 		}
 		NSString *op = valid_operator_name();
-		NSString *uuid_str = @"00000000-0000-0000-0000-000000000001";
-		if (the_context != nil && [the_context respondsToSelector:@selector(uuid)]) {
-			id u = [the_context performSelector:@selector(uuid)];
+		if (ctx != nil && [ctx respondsToSelector:@selector(uuid)]) {
+			id u = [ctx performSelector:@selector(uuid)];
 			if ([u respondsToSelector:@selector(UUIDString)]) {
 				uuid_str = [u performSelector:@selector(UUIDString)];
 			}
@@ -1707,9 +1824,9 @@ make_plan_item(void)
 			SEL initLbl2 = sel_registerName("initWithLabel:");
 			if ([lbl_cls instancesRespondToSelector:initLbl]) {
 				label = [((id (*)(id, SEL, id, id, id))objc_msgSend)([lbl_cls alloc], initLbl,
-				    @"_$!<Primary>!$_", @"Primary", @"hakios-sim-1") autorelease];
+				    lbl_key, lbl_name, lbl_id) autorelease];
 			} else if ([lbl_cls instancesRespondToSelector:initLbl2]) {
-				label = [((id (*)(id, SEL, id))objc_msgSend)([lbl_cls alloc], initLbl2, @"Primary") autorelease];
+				label = [((id (*)(id, SEL, id))objc_msgSend)([lbl_cls alloc], initLbl2, lbl_name) autorelease];
 			}
 		}
 		id item = nil;
@@ -1727,16 +1844,16 @@ make_plan_item(void)
 		if ([item_cls instancesRespondToSelector:init14]) {
 			item = ((id (*)(id, SEL, id, id, id, id, long, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
 			    [item_cls alloc], init14,
-			    plan, uuid_str, @"89860100000000000001", op, 0L, @"", @"", label,
+			    plan, uuid_str, plan_key, op, 0L, @"", @"", label,
 			    NO, NO, 0L, nil, 0UL, 0L);
 		} else if ([item_cls instancesRespondToSelector:init12]) {
 			item = ((id (*)(id, SEL, id, id, id, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
 			    [item_cls alloc], init12,
-			    @"89860100000000000001", uuid_str, op, @"", @"", label,
+			    plan_key, uuid_str, op, @"", @"", label,
 			    NO, NO, 0L, nil, 0UL, 0L);
 		} else if ([item_cls instancesRespondToSelector:init6]) {
 			item = ((id (*)(id, SEL, id, id, id, id, long, id, id))objc_msgSend)([item_cls alloc], init6,
-			    plan, uuid_str, @"89860100000000000001", op, 0L, @"", label);
+			    plan, uuid_str, plan_key, op, 0L, @"", label);
 		} else if ([item_cls instancesRespondToSelector:init5]) {
 			item = ((id (*)(id, SEL, id, id, long, id, id))objc_msgSend)([item_cls alloc], init5,
 			    plan, uuid_str, 0L, @"", label);
@@ -1746,8 +1863,8 @@ make_plan_item(void)
 		if (item != nil) {
 			if ([item respondsToSelector:sel_registerName("setIsSelected:")]) kvc_try(item, @"isSelected", @YES);
 			if ([item respondsToSelector:sel_registerName("setIsSimStateValid:")]) kvc_try(item, @"isSimStateValid", @YES);
-			if ([item respondsToSelector:sel_registerName("setIsActiveDataPlan:")]) kvc_try(item, @"isActiveDataPlan", @YES);
-			if ([item respondsToSelector:sel_registerName("setIsDefaultVoice:")]) kvc_try(item, @"isDefaultVoice", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsActiveDataPlan:")]) kvc_try(item, @"isActiveDataPlan", @(is_primary));
+			if ([item respondsToSelector:sel_registerName("setIsDefaultVoice:")]) kvc_try(item, @"isDefaultVoice", @(is_primary));
 			if ([item respondsToSelector:sel_registerName("setUserLabel:")]) kvc_try(item, @"userLabel", label);
 			/* Fallback ivar writes for read-only properties on CTCellularPlanItem */
 			Ivar iv;
@@ -1758,18 +1875,48 @@ make_plan_item(void)
 				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
 			}
 			if ((iv = class_getInstanceVariable(item_cls, "_isActiveDataPlan")) != NULL) {
-				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = is_primary;
 			}
 			if ((iv = class_getInstanceVariable(item_cls, "_isDefaultVoice")) != NULL) {
-				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = is_primary;
 			}
-			the_plan_item = [item retain];
-			cell_log("plan: synthetic CTCellularPlanItem ready (op=%s uuid=%s)", op.UTF8String, uuid_str.UTF8String);
+			if (is_primary) {
+				[the_plan_item release];
+				the_plan_item = item;
+			} else {
+				[the_plan_item2 release];
+				the_plan_item2 = item;
+			}
+			cell_log("plan: synthetic CTCellularPlanItem slot %d ready (op=%s uuid=%s)",
+			    slot, op.UTF8String, uuid_str.UTF8String);
 		}
 	} @catch (NSException *e) {
-		cell_log("plan: make_plan_item EXCEPTION: %s (%s)", e.name.UTF8String, e.reason.UTF8String);
+		cell_log("plan: make_plan_item_for_slot(%d) EXCEPTION: %s (%s)",
+		    slot, e.name.UTF8String, e.reason.UTF8String);
 	}
-	return the_plan_item;
+	return is_primary ? the_plan_item : the_plan_item2;
+}
+
+static id
+make_plan_item(void)
+{
+	return make_plan_item_for_slot(1);
+}
+
+static NSArray *
+make_plan_items(void)
+{
+	id item1 = make_plan_item_for_slot(1);
+	if (item1 == nil) {
+		return @[];
+	}
+	if (has_sim2()) {
+		id item2 = make_plan_item_for_slot(2);
+		if (item2 != nil) {
+			return @[ item1, item2 ];
+		}
+	}
+	return @[ item1 ];
 }
 
 static id
@@ -1808,13 +1955,22 @@ my_sim_status_dict(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:@1];
 	if (the_context != nil) {
 		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
 		if (uuid != nil) {
-			return @{ @1: @"kCTSIMSupportSIMStatusReady", uuid: @"kCTSIMSupportSIMStatusReady" };
+			[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:uuid];
 		}
 	}
-	return @{ @1: @"kCTSIMSupportSIMStatusReady" };
+	if (the_context2 != nil) {
+		[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:@2];
+		id uuid2 = [the_context2 respondsToSelector:@selector(uuid)] ? [the_context2 performSelector:@selector(uuid)] : nil;
+		if (uuid2 != nil) {
+			[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:uuid2];
+		}
+	}
+	return d;
 }
 
 static id
@@ -1858,11 +2014,12 @@ my_plan_items(id self, SEL _cmd)
 	(void)_cmd;
 	/* Never call orig_plan_items: acquiring PSUICellularPlanManagerCache's os_unfair_lock
 	 * while already inside a cache getter triggers _os_unfair_lock_recursive_abort (esr f200b001). */
-	id item = make_plan_item();
+	NSArray *items = make_plan_items();
 	if (hits++ < 3) {
-		cell_log("Settings: -[PSUICellularPlanManagerCache planItems] -> %s", item ? "1 synthetic plan" : "empty");
+		cell_log("Settings: -[PSUICellularPlanManagerCache planItems] -> %lu synthetic plan(s)",
+		    (unsigned long)items.count);
 	}
-	return item != nil ? @[ item ] : @[];
+	return items;
 }
 
 static id (*orig_selected_plan)(id, SEL);
@@ -1887,9 +2044,11 @@ my_sub_ctx_for_plan(id self, SEL _cmd, id plan, id cached)
 {
 	(void)self;
 	(void)_cmd;
-	(void)plan;
 	(void)cached;
 	make_subscription();
+	if (plan != nil && the_plan_item2 != nil && plan == the_plan_item2 && the_context2 != nil) {
+		return the_context2;
+	}
 	return the_context;
 }
 
@@ -1909,8 +2068,7 @@ my_cpm_plan_items_async(id self, SEL _cmd, BOOL update, id completion)
 	(void)self;
 	(void)_cmd;
 	(void)update;
-	id item = make_plan_item();
-	NSArray *arr = item != nil ? @[ item ] : @[];
+	NSArray *arr = make_plan_items();
 	if (hits++ < 3) {
 		cell_log("Settings: -[CTCellularPlanManager planItemsShouldUpdate:completion:] -> %lu item(s)", (unsigned long)arr.count);
 	}
@@ -1926,8 +2084,7 @@ my_cpm_plan_items_sync(id self, SEL _cmd, id *err_out)
 	(void)self;
 	(void)_cmd;
 	if (err_out != NULL) *err_out = nil;
-	id item = make_plan_item();
-	return item != nil ? @[ item ] : @[];
+	return make_plan_items();
 }
 
 static void
@@ -2090,6 +2247,14 @@ my_intl_data_access_dict(id self, SEL _cmd)
 		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
 		if (uuid != nil) {
 			[d setObject:val forKey:uuid];
+		}
+	}
+	if (the_context2 != nil) {
+		[d setObject:val forKey:@2];
+		[d setObject:val forKey:the_context2];
+		id uuid2 = [the_context2 respondsToSelector:@selector(uuid)] ? [the_context2 performSelector:@selector(uuid)] : nil;
+		if (uuid2 != nil) {
+			[d setObject:val forKey:uuid2];
 		}
 	}
 	return d;
