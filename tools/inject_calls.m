@@ -516,7 +516,8 @@ call_line(unsigned cid, int state, int direction, const char *number)
 						ringtone_start();
 					}
 				});
-				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+				    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 					calls_open_incall_ui("incoming-call");
 				});
 			}
@@ -1308,28 +1309,69 @@ calls_install_aps_bypass(void)
 
 typedef void *(*calls_xpc_send_sync_fn)(void *conn, void *msg);
 typedef const char *(*calls_xpc_get_name_fn)(void *conn);
+typedef const char *(*calls_xpc_dict_get_str_fn)(void *dict, const char *key);
 typedef void *(*calls_xpc_dict_create_fn)(const char *const *keys, const void *const *vals, size_t count);
 
 static calls_xpc_send_sync_fn calls_orig_xpc_send_sync;
 static calls_xpc_get_name_fn calls_real_xpc_get_name;
+static calls_xpc_dict_get_str_fn calls_real_xpc_dict_get_str;
 static void *calls_real_xpc_err_invalid;
 static calls_xpc_dict_create_fn calls_real_xpc_dict_create;
+static bool calls_xpc_block_activitykit;
 static int calls_apsd_blocked_logs;
+static int calls_vm_pass_logs;
 static int calls_xpc_inline_ok;
+
+static bool
+calls_str_matches_blocked(const char *s, bool include_activity)
+{
+	if (s == NULL) {
+		return false;
+	}
+	if (strstr(s, "apsd") != NULL) {
+		return true;
+	}
+	if (include_activity) {
+		if (strstr(s, "chrono") != NULL ||
+		    strstr(s, "activity") != NULL ||
+		    strstr(s, "Activity") != NULL ||
+		    strstr(s, "liveactivit") != NULL ||
+		    strstr(s, "sessionkit") != NULL ||
+		    strstr(s, "SessionKit") != NULL ||
+		    strstr(s, "passd") != NULL ||
+		    strstr(s, "StatusKit") != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void *
 calls_our_xpc_send_sync(void *conn, void *msg)
 {
 	const char *name = (conn != NULL && calls_real_xpc_get_name != NULL) ? calls_real_xpc_get_name(conn) : NULL;
+	const char *bsx = NULL;
 
-	if (name != NULL && strstr(name, "apsd") != NULL) {
-		if (__atomic_fetch_add(&calls_apsd_blocked_logs, 1, __ATOMIC_RELAXED) < 8) {
-			say("blocked sync XPC to %s (no apsd) -> XPC_ERROR_CONNECTION_INVALID", name);
+	if (calls_xpc_block_activitykit && msg != NULL && calls_real_xpc_dict_get_str != NULL) {
+		bsx = calls_real_xpc_dict_get_str(msg, "bsx_service");
+		if (bsx == NULL) {
+			bsx = calls_real_xpc_dict_get_str(msg, "BSService");
+		}
+	}
+	if (calls_str_matches_blocked(name, calls_xpc_block_activitykit) ||
+	    (calls_xpc_block_activitykit && calls_str_matches_blocked(bsx, true))) {
+		if (__atomic_fetch_add(&calls_apsd_blocked_logs, 1, __ATOMIC_RELAXED) < 16) {
+			say("blocked sync XPC (name=%s bsx=%s) -> XPC_ERROR_CONNECTION_INVALID",
+			    name ?: "?", bsx ?: "-");
 		}
 		if (calls_real_xpc_err_invalid != NULL) {
 			return calls_real_xpc_err_invalid;
 		}
 		return calls_real_xpc_dict_create != NULL ? calls_real_xpc_dict_create(NULL, NULL, 0) : NULL;
+	}
+	if (calls_xpc_block_activitykit &&
+	    __atomic_fetch_add(&calls_vm_pass_logs, 1, __ATOMIC_RELAXED) < 24) {
+		say("VoiceMemos sync XPC pass: name=%s bsx=%s", name ?: "(anon)", bsx ?: "-");
 	}
 	return calls_orig_xpc_send_sync != NULL ? calls_orig_xpc_send_sync(conn, msg) : NULL;
 }
@@ -1498,26 +1540,32 @@ calls_xpc_image_added(const struct mach_header *h, intptr_t slide)
 		return;
 	}
 	if (strstr(info.dli_fname, "ApplePushService") != NULL ||
-	    strstr(info.dli_fname, "IDSFoundation") != NULL) {
+	    strstr(info.dli_fname, "IDSFoundation") != NULL ||
+	    (calls_xpc_block_activitykit &&
+	     (strstr(info.dli_fname, "BoardServices") != NULL ||
+	      strstr(info.dli_fname, "ActivityKit") != NULL))) {
 		unsigned n = calls_rebind_xpc_image((const struct mach_header_64 *)h, slide);
 		if (n > 0) {
-			say("apsd XPC GOT rebound %u slot(s) in %s", n, info.dli_fname);
+			say("sync-XPC GOT rebound %u slot(s) in %s", n, info.dli_fname);
 		}
 	}
 }
 
 static void
-calls_install_apsd_xpc_guard(void)
+calls_install_xpc_guard(bool is_voicememos)
 {
+	calls_xpc_block_activitykit = is_voicememos;
 	calls_real_xpc_get_name = (calls_xpc_get_name_fn)dlsym(RTLD_DEFAULT, "xpc_connection_get_name");
+	calls_real_xpc_dict_get_str = (calls_xpc_dict_get_str_fn)dlsym(RTLD_DEFAULT, "xpc_dictionary_get_string");
 	calls_real_xpc_err_invalid = dlsym(RTLD_DEFAULT, "_xpc_error_connection_invalid");
 	calls_real_xpc_dict_create = (calls_xpc_dict_create_fn)dlsym(RTLD_DEFAULT, "xpc_dictionary_create");
 	calls_xpc_inline_ok = calls_hook_xpc_inline() ? 1 : 0;
 	if (!calls_xpc_inline_ok) {
 		_dyld_register_func_for_add_image(calls_xpc_image_added);
 	}
-	say("apsd sync-XPC guard installed (inline=%d got_watch=%d err_sym=%d)",
-	    calls_xpc_inline_ok, !calls_xpc_inline_ok, calls_real_xpc_err_invalid != NULL);
+	say("sync-XPC guard installed (inline=%d got_watch=%d err_sym=%d activity=%d)",
+	    calls_xpc_inline_ok, !calls_xpc_inline_ok, calls_real_xpc_err_invalid != NULL,
+	    is_voicememos ? 1 : 0);
 }
 
 /* callservicesd's CXCallSourceManager, caught as it is made (its delegate: CSDProviderCallDataSource) */
@@ -2247,7 +2295,8 @@ ui_openurl_fn(id self, SEL _cmd, id url, id opts, id comp)
 					((void (*)(id, SEL, id, id))objc_msgSend)(cc, sel_registerName("dialWithRequest:completion:"), req, nil);
 					say("MobilePhone direct-dial sent with nil completion");
 				}
-				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+				    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 					calls_open_incall_ui("mobilephone-dial");
 				});
 				if (comp != nil) {
@@ -3376,6 +3425,155 @@ vm_cap_rebind_image(const struct mach_header_64 *h, intptr_t slide)
 	return rebound;
 }
 
+static BOOL
+vm_activity_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static BOOL
+vm_activity_no1(id self, SEL _cmd, id arg)
+{
+	(void)self;
+	(void)_cmd;
+	(void)arg;
+	return NO;
+}
+
+static IMP vm_bs_conn1_was, vm_bs_conn2_was;
+static int vm_bs_block_logs, vm_bs_pass_logs;
+
+static bool
+vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
+{
+	if (desc_out != NULL && cap > 0) {
+		desc_out[0] = '\0';
+	}
+	if (ep == nil) {
+		return false;
+	}
+	bool blocked = false;
+	@try {
+		NSString *svc = [ep respondsToSelector:sel_registerName("service")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("service")) : nil;
+		NSString *tgt = [ep respondsToSelector:sel_registerName("targetDescription")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(ep, sel_registerName("targetDescription")) : nil;
+		NSString *desc = [ep description];
+		const char *s_svc = [svc isKindOfClass:[NSString class]] ? svc.UTF8String : "";
+		const char *s_tgt = [tgt isKindOfClass:[NSString class]] ? tgt.UTF8String : "";
+		const char *s_desc = [desc isKindOfClass:[NSString class]] ? desc.UTF8String : "";
+		if (desc_out != NULL && cap > 0) {
+			snprintf(desc_out, cap, "svc=%s tgt=%s desc=%.120s",
+			    s_svc ?: "", s_tgt ?: "", s_desc ?: "");
+		}
+		const char *parts[3] = { s_svc, s_tgt, s_desc };
+		for (int i = 0; i < 3; i++) {
+			const char *p = parts[i];
+			if (p == NULL) continue;
+			if (strstr(p, "chrono") != NULL ||
+			    strstr(p, "activity") != NULL ||
+			    strstr(p, "Activity") != NULL ||
+			    strstr(p, "liveactivit") != NULL ||
+			    strstr(p, "SessionKit") != NULL ||
+			    strstr(p, "ACActivity") != NULL) {
+				blocked = true;
+				break;
+			}
+		}
+	} @catch (NSException *e) {
+		if (desc_out != NULL && cap > 0) {
+			snprintf(desc_out, cap, "exc=%s", e.name.UTF8String ?: "?");
+		}
+	}
+	return blocked;
+}
+
+static id
+vm_bs_conn1_fn(id self, SEL _cmd, id ep)
+{
+	char desc[240];
+	if (vm_endpoint_is_activity(ep, desc, sizeof(desc))) {
+		if (__atomic_fetch_add(&vm_bs_block_logs, 1, __ATOMIC_RELAXED) < 16) {
+			say("VoiceMemos: blocked BSServiceConnection endpoint=%s", desc);
+		}
+		return nil;
+	}
+	if (__atomic_fetch_add(&vm_bs_pass_logs, 1, __ATOMIC_RELAXED) < 12) {
+		say("VoiceMemos: BSServiceConnection pass endpoint=%s", desc);
+	}
+	return ((id (*)(id, SEL, id))vm_bs_conn1_was)(self, _cmd, ep);
+}
+
+static id
+vm_bs_conn2_fn(id self, SEL _cmd, id ep, id builder)
+{
+	char desc[240];
+	if (vm_endpoint_is_activity(ep, desc, sizeof(desc))) {
+		if (__atomic_fetch_add(&vm_bs_block_logs, 1, __ATOMIC_RELAXED) < 16) {
+			say("VoiceMemos: blocked BSServiceConnection endpoint=%s", desc);
+		}
+		return nil;
+	}
+	if (__atomic_fetch_add(&vm_bs_pass_logs, 1, __ATOMIC_RELAXED) < 12) {
+		say("VoiceMemos: BSServiceConnection pass endpoint=%s", desc);
+	}
+	return ((id (*)(id, SEL, id, id))vm_bs_conn2_was)(self, _cmd, ep, builder);
+}
+
+static void
+vm_install_activity_hooks(void)
+{
+	static int ac_auth_mask;
+	static bool ac_center_hooked;
+	unsigned hooked = 0;
+
+	Class auth_cls = objc_getClass("ACActivityAuthorization");
+	if (auth_cls != Nil) {
+		static const struct { const char *sel; IMP fn; int bit; } auth_hooks[] = {
+			{ "areActivitiesEnabled", (IMP)vm_activity_no, 1 << 0 },
+			{ "areActivitiesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 1 },
+			{ "areFrequentPushesEnabled", (IMP)vm_activity_no, 1 << 2 },
+			{ "areFrequentPushesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 3 },
+		};
+		for (size_t i = 0; i < sizeof(auth_hooks) / sizeof(auth_hooks[0]); i++) {
+			if ((ac_auth_mask & auth_hooks[i].bit) != 0) continue;
+			Method m = class_getInstanceMethod(auth_cls, sel_registerName(auth_hooks[i].sel));
+			if (m != NULL) {
+				method_setImplementation(m, auth_hooks[i].fn);
+				ac_auth_mask |= auth_hooks[i].bit;
+				hooked++;
+			}
+		}
+	}
+	Class center_cls = objc_getClass("ACActivityCenter");
+	if (center_cls != Nil && !ac_center_hooked) {
+		Method m = class_getInstanceMethod(center_cls, sel_registerName("areActivitiesEnabled"));
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)vm_activity_no);
+			ac_center_hooked = true;
+			hooked++;
+		}
+	}
+	Class bs_cls = objc_getClass("BSServiceConnection");
+	if (bs_cls != Nil) {
+		Method m1 = class_getClassMethod(bs_cls, sel_registerName("connectionWithEndpoint:"));
+		if (m1 != NULL && vm_bs_conn1_was == NULL) {
+			vm_bs_conn1_was = method_setImplementation(m1, (IMP)vm_bs_conn1_fn);
+			hooked++;
+		}
+		Method m2 = class_getClassMethod(bs_cls, sel_registerName("connectionWithEndpoint:clientContextBuilder:"));
+		if (m2 != NULL && vm_bs_conn2_was == NULL) {
+			vm_bs_conn2_was = method_setImplementation(m2, (IMP)vm_bs_conn2_fn);
+			hooked++;
+		}
+	}
+	if (hooked > 0) {
+		say("VoiceMemos: ActivityKit/BoardServices hooks installed (%u)", hooked);
+	}
+}
+
 static void
 vm_cap_image_added(const struct mach_header *h, intptr_t slide)
 {
@@ -3383,6 +3581,10 @@ vm_cap_image_added(const struct mach_header *h, intptr_t slide)
 
 	if (h == NULL || h->magic != MH_MAGIC_64 || !dladdr(h, &info) || info.dli_fname == NULL) {
 		return;
+	}
+	if (strstr(info.dli_fname, "ActivityKit") != NULL ||
+	    strstr(info.dli_fname, "BoardServices") != NULL) {
+		vm_install_activity_hooks();
 	}
 	if (strstr(info.dli_fname, "VoiceMemos") != NULL ||
 	    strstr(info.dli_fname, "AVFAudio") != NULL ||
@@ -3492,9 +3694,12 @@ calls_init(void)
 	}
 	if (strcmp(getprogname(), "VoiceMemos") == 0) {
 		install_exclaves_mg_hooks("VoiceMemos");
+		calls_install_xpc_guard(true);
 		_dyld_register_func_for_add_image(vm_cap_image_added);
+		vm_install_activity_hooks();
 		voicememos_install_hooks();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			vm_install_activity_hooks();
 			voicememos_install_hooks();
 		});
 		return;
@@ -3534,7 +3739,7 @@ calls_init(void)
 		return;
 	}
 	calls_install_aps_bypass();
-	calls_install_apsd_xpc_guard();
+	calls_install_xpc_guard(false);
 	calls_enable_tu_capabilities();
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{

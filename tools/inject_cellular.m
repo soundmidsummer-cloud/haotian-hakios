@@ -159,6 +159,41 @@ mg_note(const char *fn, const char *key, BOOL ours, CFTypeRef ans)
 	cell_log("MG %s(\"%s\") -> %s", fn, key, val);
 }
 
+static NSString *
+baseband_version_string(void)
+{
+	char bb[64] = "";
+	size_t blen = sizeof(bb) - 1;
+	if (sysctlbyname("kern.hakios.cellular_baseband", bb, &blen, NULL, 0) == 0 && bb[0] != '\0') {
+		BOOL clean = YES;
+		for (size_t i = 0; bb[i] != '\0' && i < sizeof(bb) - 1; i++) {
+			unsigned char c = (unsigned char)bb[i];
+			if (c < 0x20 || c == 0x7f) {
+				clean = NO;
+				break;
+			}
+		}
+		if (clean) {
+			NSString *s = [NSString stringWithUTF8String:bb];
+			if (s != nil && s.length > 0) {
+				return s;
+			}
+		}
+	}
+	int up = 0;
+	size_t ulen = sizeof(up);
+	if (sysctlbyname("kern.hakios.cellular_up", &up, &ulen, NULL, 0) == 0 && up != 0) {
+		return @"SM8750-MPSS";
+	}
+	return nil;
+}
+
+static BOOL
+mg_key_is_baseband_ver(const char *buf)
+{
+	return strcmp(buf, "BasebandVersion") == 0 || strcmp(buf, "BasebandFirmwareVersion") == 0;
+}
+
 static CFTypeRef
 our_MGCopyAnswerWithError(CFStringRef key, void *opts, int *error)
 {
@@ -172,6 +207,19 @@ our_MGCopyAnswerWithError(CFStringRef key, void *opts, int *error)
 		return kCFBooleanTrue;
 	}
 	CFTypeRef ans = orig_MGCopyAnswerWithError != NULL ? orig_MGCopyAnswerWithError(key, opts, error) : NULL;
+	if (ans == NULL && mg_key_is_baseband_ver(buf)) {
+		NSString *ver = baseband_version_string();
+		if (ver != nil) {
+			CFStringRef copy = CFStringCreateCopy(kCFAllocatorDefault, (CFStringRef)ver);
+			if (copy != NULL) {
+				if (error != NULL) {
+					*error = 0;
+				}
+				mg_note("CopyWithError", buf, YES, copy);
+				return copy;
+			}
+		}
+	}
 	mg_note("CopyWithError", buf, NO, ans);
 	return ans;
 }
@@ -200,6 +248,16 @@ our_MGCopyAnswer(CFStringRef key, void *opts)
 		return kCFBooleanTrue;
 	}
 	CFTypeRef ans = orig_MGCopyAnswer != NULL ? orig_MGCopyAnswer(key, opts) : NULL;
+	if (ans == NULL && mg_key_is_baseband_ver(buf)) {
+		NSString *ver = baseband_version_string();
+		if (ver != nil) {
+			CFStringRef copy = CFStringCreateCopy(kCFAllocatorDefault, (CFStringRef)ver);
+			if (copy != NULL) {
+				mg_note("Copy", buf, YES, copy);
+				return copy;
+			}
+		}
+	}
 	mg_note("Copy", buf, NO, ans);
 	return ans;
 }
@@ -1002,6 +1060,107 @@ build_xpc_response(id req, const char *rcls)
 		if (obj != nil) {
 			return obj;
 		}
+	} else if (strcmp(rcls, "CTXPCMobileEquipmentInfoRequest") == 0) {
+		@try {
+			Class resp_cls = objc_getClass("CTXPCMobileEquipmentInfoResponse");
+			Class list_cls = objc_getClass("CTMobileEquipmentInfoList");
+			Class info_cls = objc_getClass("CTMobileEquipmentInfo");
+			static BOOL mei_dumped;
+			if (!mei_dumped) {
+				mei_dumped = YES;
+				Class dump_classes[3] = { resp_cls, list_cls, info_cls };
+				const char *dump_names[3] = {
+					"CTXPCMobileEquipmentInfoResponse",
+					"CTMobileEquipmentInfoList",
+					"CTMobileEquipmentInfo",
+				};
+				for (int ci = 0; ci < 3; ci++) {
+					if (dump_classes[ci] == Nil) {
+						cell_log("MEI probe: %s absent", dump_names[ci]);
+						continue;
+					}
+					unsigned cnt = 0;
+					Method *ms = class_copyMethodList(dump_classes[ci], &cnt);
+					NSMutableArray *names = [NSMutableArray array];
+					for (unsigned i = 0; ms != NULL && i < cnt && i < 40; i++) {
+						[names addObject:@(sel_getName(method_getName(ms[i])))];
+					}
+					free(ms);
+					cell_log("MEI probe: %s (%u): %s", dump_names[ci], cnt,
+					    [[names componentsJoinedByString:@" "] UTF8String]);
+				}
+			}
+			NSString *bb = baseband_version_string();
+			int sim1 = 0, sim2 = 0;
+			size_t slen = sizeof(sim1);
+			(void)sysctlbyname("kern.hakios.cellular_sim", &sim1, &slen, NULL, 0);
+			slen = sizeof(sim2);
+			(void)sysctlbyname("kern.hakios.cellular_sim2", &sim2, &slen, NULL, 0);
+			if (info_cls != Nil && list_cls != Nil && resp_cls != Nil) {
+				NSMutableArray *items = [NSMutableArray array];
+				int slots[2] = { 1, 2 };
+				BOOL include[2] = { (bb != nil || sim1 >= 1), (sim2 >= 1) };
+				for (int si = 0; si < 2; si++) {
+					if (!include[si]) continue;
+					id mi = [[[info_cls alloc] init] autorelease];
+					if (mi == nil) continue;
+					SEL sSlot = sel_registerName("setSlotId:");
+					if ([mi respondsToSelector:sSlot]) {
+						((void (*)(id, SEL, NSInteger))objc_msgSend)(mi, sSlot, (NSInteger)slots[si]);
+					} else {
+						kvc_try(mi, @"slotId", @(slots[si]));
+					}
+					if (bb != nil) {
+						SEL sBB = sel_registerName("setBasebandVersion:");
+						if ([mi respondsToSelector:sBB]) {
+							((void (*)(id, SEL, id))objc_msgSend)(mi, sBB, bb);
+						} else {
+							kvc_try(mi, @"basebandVersion", bb);
+						}
+					}
+					[items addObject:mi];
+				}
+				id list = [[[list_cls alloc] init] autorelease];
+				if (list != nil) {
+					SEL sList = sel_registerName("setMeInfoList:");
+					if ([list respondsToSelector:sList]) {
+						((void (*)(id, SEL, id))objc_msgSend)(list, sList, items);
+					} else {
+						kvc_try(list, @"meInfoList", items);
+					}
+					id resp = nil;
+					SEL i1 = sel_registerName("initWithEquipmentInfoList:");
+					SEL i2 = sel_registerName("initWithMeInfoList:");
+					SEL i3 = sel_registerName("initWithMessageBody:");
+					if ([resp_cls instancesRespondToSelector:i1]) {
+						resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], i1, list) autorelease];
+					} else if ([resp_cls instancesRespondToSelector:i2]) {
+						resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], i2, list) autorelease];
+					} else if ([resp_cls instancesRespondToSelector:i3]) {
+						NSDictionary *body = @{
+							@"equipment-info-list": list,
+							@"meInfoList": list,
+							@"kCTMobileEquipmentInfoList": list,
+						};
+						resp = [((id (*)(id, SEL, id))objc_msgSend)([resp_cls alloc], i3, body) autorelease];
+					} else {
+						resp = [[[resp_cls alloc] init] autorelease];
+						if (resp != nil) {
+							if ([resp respondsToSelector:sel_registerName("setMeInfoList:")]) {
+								kvc_try(resp, @"meInfoList", list);
+							} else if ([resp respondsToSelector:sel_registerName("setEquipmentInfoList:")]) {
+								kvc_try(resp, @"equipmentInfoList", list);
+							}
+						}
+					}
+					if (resp != nil) {
+						return resp;
+					}
+				}
+			}
+		} @catch (NSException *e) {
+			cell_log("MEI build exception: %s", e.name.UTF8String);
+		}
 	}
 	return nil;
 }
@@ -1203,6 +1362,27 @@ build_xpc_response(id req, const char *rcls)
 			}
 			answered = YES;
 		}
+	} else if (strcmp(name, "getActivationPolicyState:") == 0) {
+		Class aps = objc_getClass("CTActivationPolicyState");
+		id obj = nil;
+		if (aps != Nil) {
+			@try {
+				obj = [[[aps alloc] init] autorelease];
+				if (obj != nil && [obj respondsToSelector:sel_registerName("setCarrierLock:")]) {
+					((void (*)(id, SEL, NSInteger))objc_msgSend)(obj, sel_registerName("setCarrierLock:"), (NSInteger)1);
+				}
+			} @catch (NSException *e) {
+				obj = nil;
+			}
+		}
+		if (obj != nil) {
+			answered = answer_with(inv, obj, sync);
+		} else {
+			answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
+		}
+	} else if (strcmp(name, "isEmergencyNumberWithWhitelistIncluded:number:completion:") == 0 ||
+	    strcmp(name, "isEmergencyNumber:number:completion:") == 0) {
+		answered = answer_bool_err(inv, NO, sync);
 	} else if (strcmp(name, "checkBasebandConfigUpdateInfo:") == 0) {
 		answered = answer_err(inv, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil], sync);
 	} else if (strcmp(name, "sendRequest:completionHandler:") == 0 && inv.methodSignature.numberOfArguments >= 4) {
