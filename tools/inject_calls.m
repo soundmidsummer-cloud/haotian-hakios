@@ -1919,7 +1919,7 @@ vm_avcap_auth(id self, SEL _cmd, id mediaType)
 
 static IMP vm_setcat_was, vm_setcat2_was, vm_setcat_pol_was, vm_setmode_was;
 static IMP vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
-static IMP vm_cap_start_was, vm_aw_start_was;
+static IMP vm_cap_start_was, vm_aw_start_was, vm_aw_cancel_was, vm_aw_finish_was;
 static IMP vm_pref_ch_was, vm_pref_sr_was, vm_pref_ds_was, vm_pref_in_was, vm_ov_port_was;
 
 static id
@@ -2128,6 +2128,29 @@ vm_aw_start_fn(id self, SEL _cmd)
 	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
 	say("VoiceMemos AVAssetWriter startWriting -> %d err=%s", ok ? 1 : 0, err ? [err description].UTF8String : "nil");
 	return ok;
+}
+
+static void
+vm_aw_cancel_fn(id self, SEL _cmd)
+{
+	long st = [self respondsToSelector:sel_registerName("status")] ?
+	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("status")) : -1;
+	id err = [self respondsToSelector:sel_registerName("error")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
+	say("VoiceMemos AVAssetWriter cancelWriting (status=%ld err=%s)", st, err ? [err description].UTF8String : "nil");
+	((void (*)(id, SEL))vm_aw_cancel_was)(self, _cmd);
+}
+
+static void
+vm_aw_finish_fn(id self, SEL _cmd, void (^handler)(void))
+{
+	long st = [self respondsToSelector:sel_registerName("status")] ?
+	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("status")) : -1;
+	id err = [self respondsToSelector:sel_registerName("error")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error")) : nil;
+	say("VoiceMemos AVAssetWriter finishWritingWithCompletionHandler: (status=%ld err=%s)",
+	    st, err ? [err description].UTF8String : "nil");
+	((void (*)(id, SEL, void (^)(void)))vm_aw_finish_was)(self, _cmd, handler);
 }
 
 static BOOL
@@ -2369,10 +2392,21 @@ voicememos_install_hooks(void)
 		}
 	}
 	Class aw = objc_getClass("AVAssetWriter");
-	if (aw != Nil && vm_aw_start_was == NULL) {
-		Method m = class_getInstanceMethod(aw, sel_registerName("startWriting"));
-		if (m != NULL) {
+	if (aw != Nil) {
+		Method m;
+		if (vm_aw_start_was == NULL &&
+		    (m = class_getInstanceMethod(aw, sel_registerName("startWriting"))) != NULL) {
 			vm_aw_start_was = method_setImplementation(m, (IMP)vm_aw_start_fn);
+			hooked++;
+		}
+		if (vm_aw_cancel_was == NULL &&
+		    (m = class_getInstanceMethod(aw, sel_registerName("cancelWriting"))) != NULL) {
+			vm_aw_cancel_was = method_setImplementation(m, (IMP)vm_aw_cancel_fn);
+			hooked++;
+		}
+		if (vm_aw_finish_was == NULL &&
+		    (m = class_getInstanceMethod(aw, sel_registerName("finishWritingWithCompletionHandler:"))) != NULL) {
+			vm_aw_finish_was = method_setImplementation(m, (IMP)vm_aw_finish_fn);
 			hooked++;
 		}
 	}
@@ -2854,9 +2888,97 @@ vm_cap_image_added(const struct mach_header *h, intptr_t slide)
 	}
 }
 
+/* ---- cameracaptured: defer re-entrant AudioRemixSubscriber completion (iOS 26.6.2 VoiceMemos) ---- */
+
+static int camcap_hooked;
+static __thread int camcap_in_activate;
+static uintptr_t (*camcap_orig_activate)(id, SEL);
+static uintptr_t (*camcap_orig_handle)(id, SEL, uintptr_t);
+static int camcap_arg_is_obj;
+static char camcap_handle_enc[64];
+static int camcap_defer_logs;
+
+static uintptr_t
+camcap_hook_activate(id self, SEL _cmd)
+{
+	camcap_in_activate++;
+	uintptr_t r = camcap_orig_activate(self, _cmd);
+	camcap_in_activate--;
+	return r;
+}
+
+static uintptr_t
+camcap_hook_handle(id self, SEL _cmd, uintptr_t arg)
+{
+	if (camcap_in_activate == 0) {
+		return camcap_orig_handle(self, _cmd, arg);
+	}
+	if (__atomic_fetch_add(&camcap_defer_logs, 1, __ATOMIC_RELAXED) < 8) {
+		say("cameracaptured: deferring re-entrant -[AudioRemixSubscriber handleReceiveCompletion:] (enc=%s)",
+		    camcap_handle_enc);
+	}
+	__strong id strongSelf = self;
+	__strong id strongArg = (camcap_arg_is_obj && arg != 0) ? (__bridge id)(void *)arg : nil;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		uintptr_t a = camcap_arg_is_obj ? (uintptr_t)(__bridge void *)strongArg : arg;
+		camcap_orig_handle(strongSelf, _cmd, a);
+	});
+	return 0;
+}
+
+static void
+camcap_try_install(void)
+{
+	if (__atomic_load_n(&camcap_hooked, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	Class cls = objc_getClass("AudioRemixSubscriber");
+	if (cls == Nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&camcap_hooked, 1, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	SEL selAct = sel_registerName("activate");
+	SEL selHandle = sel_registerName("handleReceiveCompletion:");
+	Method mAct = class_getInstanceMethod(cls, selAct);
+	Method mHandle = class_getInstanceMethod(cls, selHandle);
+	const char *actEnc = mAct ? method_getTypeEncoding(mAct) : "none";
+	const char *hEnc = mHandle ? method_getTypeEncoding(mHandle) : "none";
+	snprintf(camcap_handle_enc, sizeof(camcap_handle_enc), "%s", hEnc ? hEnc : "none");
+	if (mHandle != NULL) {
+		char argType[32] = "";
+		method_getArgumentType(mHandle, 2, argType, sizeof(argType));
+		camcap_arg_is_obj = (argType[0] == '@') ? 1 : 0;
+	}
+	if (mAct != NULL && mHandle != NULL) {
+		camcap_orig_activate = (uintptr_t (*)(id, SEL))method_setImplementation(mAct, (IMP)camcap_hook_activate);
+		camcap_orig_handle = (uintptr_t (*)(id, SEL, uintptr_t))method_setImplementation(mHandle, (IMP)camcap_hook_handle);
+	}
+	say("cameracaptured: hooked AudioRemixSubscriber (act=%s, handle=%s, arg_obj=%d)",
+	    actEnc ? actEnc : "none", camcap_handle_enc, camcap_arg_is_obj);
+}
+
+static void
+camcap_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (!__atomic_load_n(&camcap_hooked, __ATOMIC_ACQUIRE)) {
+		camcap_try_install();
+	}
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
+	if (strcmp(getprogname(), "cameracaptured") == 0) {
+		camcap_try_install();
+		if (!__atomic_load_n(&camcap_hooked, __ATOMIC_ACQUIRE)) {
+			_dyld_register_func_for_add_image(camcap_image_added);
+		}
+		return;
+	}
 	if (strcmp(getprogname(), "audiomxd") == 0) {
 		install_exclaves_mg_hooks("audiomxd");
 		return;

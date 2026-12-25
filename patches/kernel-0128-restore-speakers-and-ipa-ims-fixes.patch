@@ -1,0 +1,230 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0128: restore K90 audio_plugin.c speakers, fix IPA v5.5 QSB writes/reads, reject secondary IMSDCM sub, and add MPSS ERR_FATAL IPA dump
+
+- components/audio/audio_plugin.c:
+  * Revert kernel-0127 OBJECT_CODEC iend/ssa#/pvpr additions so audio_plugin.c matches
+    864f2ff (verified loud dual CS35L43 speakers) byte-for-byte.
+- include/board/ipa.h, drivers/board/ipa.c:
+  * Fix swapped IPA v5.5 QSB limits in ipa5_hardware_config(): write 0x70 = (8<<4)|12
+    (IPA_QSB_MAX_WRITES = 0x8c) and preserve upper bits of 0x74 (IPA_QSB_MAX_READS).
+  * Add lockless hakios_ipa_err_dump(const char *when) printing GSI status/ERROR_LOG/IRQs,
+    channel states, uC SRAM 0x1000..0x1014, and apps_smmu context bank FSR/FAR/FSYNR0.
+- drivers/board/modem_sm8750.c:
+  * Call hakios_ipa_err_dump("mpss-err-fatal") in smp2p_monitor_runtime() before PAS_SHUTDOWN.
+  * Reject secondary IMSDCM PDP_ACTIVATE_REQ (sub != 0) cleanly with QMI_ERR_NO_EFFECT (0x1a)
+    instead of overwriting primary sub 0 state.
+  * Check SMEM 0x1f1 and uC SRAM 0x1000/0x100c in ipa_init_driver() (emitting TLV 0x18
+    is_uc_loaded=1 when uC ready) and dump 0x1000..0x1014 in summary.
+
+---
+diff --git a/components/audio/audio_plugin.c b/components/audio/audio_plugin.c
+index d3afaba..0fca21f 100644
+--- a/components/audio/audio_plugin.c
++++ b/components/audio/audio_plugin.c
+@@ -260,7 +260,6 @@ static const char *const mic_names[] = { "Bottom" };
+ #define MIC_SOURCES             (sizeof(mic_sources) / sizeof(mic_sources[0]))
+ static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
+ static UInt32 mic_selected_count = 1;
+-static UInt32 codec_input_enable = 0;
+ static CFDictionaryRef codec_mcc_dict = NULL;
+ #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
+ #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
+@@ -1174,24 +1173,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
+ 			}
+ 			break;
+ 		case kAudioDevicePropertyDataSources:
+-		case kVirtualAudioDevicePropertyDataSources:
+ 			if (d->object == OBJECT_CODEC) {
+ 				for (UInt32 i = 0; i < MIC_SOURCES; i++) {
+ 					LIST(mic_sources[i]);
+ 				}
+ 			}
+ 			break;
+-		case kAppleEmbeddedAudioDevicePropertyInputEnableDevice:
+-			if (d->object == OBJECT_CODEC &&
+-			    (scope == kAudioObjectPropertyScopeInput || scope == kAudioObjectPropertyScopeGlobal)) {
+-				WORD(codec_input_enable);
+-			}
+-			break;
+-		case kAudioDevicePropertyVoiceProcessingSupported:
+-			if (d->object == OBJECT_CODEC) {
+-				WORD(1);
+-			}
+-			break;
+ 		case kAudioDevicePropertyDeviceIsRunning:
+ 			WORD(d->running != 0);
+ 			break;
+@@ -1380,9 +1367,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
+ 	} else if (object == d->object) {
+ 		if (!actuator_is_property_settable(object, address, settable)) {
+ 			*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate ||
+-			    (d->object == OBJECT_CODEC &&
+-			    (address->mSelector == kAudioDevicePropertyDataSource ||
+-			    address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice));
++			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
+ 		}
+ 	} else {
+ 		*settable = address->mSelector == kAudioStreamPropertyIsActive ||
+@@ -1534,25 +1519,6 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
+ 		    (unsigned)object, (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff),
+ 		    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)size);
+ 	}
+-	if (object == OBJECT_CODEC && address->mSelector == kAppleEmbeddedAudioDevicePropertyInputEnableDevice) {
+-		AudioObjectPropertyAddress changed[2] = {
+-			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeInput, 0 },
+-			{ kAppleEmbeddedAudioDevicePropertyInputEnableDevice, kAudioObjectPropertyScopeGlobal, 0 },
+-		};
+-		if (size != sizeof(UInt32)) {
+-			return kAudioHardwareBadPropertySizeError;
+-		}
+-		UInt32 en = *(const UInt32 *)data != 0 ? 1u : 0u;
+-		pthread_mutex_lock(&lock);
+-		codec_input_enable = en;
+-		pthread_mutex_unlock(&lock);
+-		say("hakios: audio: Codec InputEnableDevice ('iend') -> %u\n", (unsigned)en);
+-		/* HALPropertySynchronizer waits for PropertiesChanged even when value stays unchanged. */
+-		if (host != NULL) {
+-			host->PropertiesChanged(host, OBJECT_CODEC, 2, changed);
+-		}
+-		return 0;
+-	}
+ 	if (object == OBJECT_CODEC_SOURCE ||
+ 	    (object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource)) {
+ 		/* one or more of the microphones listed (VirtualAudio sets all of a port's at once); all of them are the one there is */
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+index 7e90bda..0ad7035 100644
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -1320,8 +1320,8 @@ ipa5_hardware_config(void)
+ 
+ 	v = ipa_rd(0x48);                                        /* COMP_CFG */
+ 	ipa_wr(0x48, v | 1u << 7 | 1u << 8);                     /* GSI_MULTI_INORDER_RD_DIS, WR_DIS */
+-	ipa_wr(0x70, 0);                                         /* QSB max writes: DDR 0, PCIe 0 (unlimited) */
+-	ipa_wr(0x74, 12u | 8u << 4);                             /* QSB max reads: DDR 12, PCIe 8; no read beats */
++	ipa_wr(0x70, (8u << 4) | 12u);                           /* IPA_QSB_MAX_WRITES = 0x8c */
++	ipa_wr(0x74, ipa_rd(0x74) & ~0x00ff00ffu);               /* IPA_QSB_MAX_READS: preserve upper hardware bits */
+ 	ipa_wr(0x4b0, 0);                                        /* the timer clock's divider off while changed */
+ 	ipa_wr(0x4ac, 14u << 8 | 24u << 16);                     /* Qtime timestamp shifts: tag 14, NAT 24 */
+ 	ipa_wr(0x4b4, 3u | 4u << 3 | 5u << 6 | 5u << 9);         /* pulse generators: 100 us, 1 ms, 10 ms, 10 ms */
+@@ -1832,3 +1832,33 @@ hakios_ipa_data_setup_v55(void)
+ 	}
+ 	return hakios_ipa_data_setup();
+ }
++
++/* Lockless diagnostic dump of IPA v5.5 GSI, uC SRAM, channel and SMMU state (safe from ERR_FATAL monitor). */
++void
++hakios_ipa_err_dump(const char *when)
++{
++	uint32_t log, fsr = 0, syn = 0;
++	uint64_t far = 0;
++
++	if (!sm8750 || gsi_regs == 0 || ipa_regs == 0) {
++		return;
++	}
++	log = gsi_rd(ERROR_LOG);
++	printf("ipa: %s: gsi status=%#x err=%#x (code %u type %u ee %u idx %u args %#x) glob=%#x gen=%#x type_irq=%#x "
++	    "ch=%u/%u/%u/%u\n",
++	    when, gsi_rd(GSI_STATUS), log, (log >> 12) & 0xfu, (log >> 24) & 0xfu, log >> 28,
++	    (log >> 19) & 0x1fu, log & 0xfffu, gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS),
++	    gsi_rd(CNTXT_TYPE_IRQ), channel_state(&command), channel_state(&lan_rx),
++	    channel_state(&modem_tx), channel_state(&modem_rx));
++	printf("ipa: %s: uc@0x1000..0x1014: %#x %#x %#x %#x %#x %#x\n",
++	    when, hakios_ipa_uc_word(0x1000u), hakios_ipa_uc_word(0x1004u), hakios_ipa_uc_word(0x1008u),
++	    hakios_ipa_uc_word(0x100cu), hakios_ipa_uc_word(0x1010u), hakios_ipa_uc_word(0x1014u));
++	if (ipa5_space.on && ipa5_space.base != 0) {
++		vm_offset_t cb = ipa5_space.base + (ipa5_space.pages + ipa5_space.context) * 0x1000u;
++		fsr = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FSR);
++		far = (uint64_t)ipa5_smmu_rd(cb + IPA5_SMMU_CB_FAR + 4) << 32 | ipa5_smmu_rd(cb + IPA5_SMMU_CB_FAR);
++		syn = ipa5_smmu_rd(cb + IPA5_SMMU_CB_FSYNR0);
++		printf("ipa: %s: apps_smmu ctx%u fsr=%#x far=%#llx fsynr0=%#x\n",
++		    when, ipa5_space.context, fsr, (unsigned long long)far, syn);
++	}
++}
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 2ef2156..60a5846 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1219,6 +1219,7 @@ smp2p_monitor_runtime(void)
+ 		fatal_logged = true;
+ 		say("SMP2P: MODEM ERR_FATAL AT RUNTIME (slave-kernel=%#x flags=%#x)\n", v, f);
+ 		show_crash_reason();
++		hakios_ipa_err_dump("mpss-err-fatal");
+ 		modem_fatal_seen = true;
+ 	}
+ }
+@@ -6771,6 +6772,19 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 		if ((v = qmi_tlv(m, length, 0x13u, &sz)) != NULL && sz >= 4u) inst_id = le32_at(v);
+ 		say("imsdcm: PDP_ACTIVATE_REQ apn=\"%s\" type=%u rat=%u fam=%u prof=%u/%u seq=%u sub=%u slot=%u inst=%u\n",
+ 		    apn, apn_type, rat, ip_fam, (unsigned)prof3gpp, (unsigned)prof3gpp2, seq, sub, slot, inst_id);
++		if (sub != 0u) {
++			uint8_t rsp[48];
++			unsigned n = 0;
++
++			say("imsdcm: rejecting secondary sub=%u slot=%u inst=%u (primary sub 0 only)\n",
++			    sub, slot, inst_id);
++			n += imsdcm_tlv_res(rsp + n, 1u, 0x001au); /* QMI_ERR_NO_EFFECT */
++			n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xffu);
++			n += imsdcm_tlv_u32(rsp + n, 0x11u, seq);
++			n += imsdcm_tlv_u32(rsp + n, 0x12u, inst_id);
++			imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_ACTIVATE, rsp, n);
++			return;
++		}
+ 
+ 		imsdcm_req_txn = txn;
+ 		imsdcm_ip_family = ip_fam;
+@@ -7319,10 +7333,17 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
+ static void
+ ipa_init_driver(void)
+ {
+-	uint8_t tlv[192];
++	uint8_t tlv[224];
+ 	unsigned at = 0;
+ 	uint32_t o = hakios_ipa_mem_offset();
+ 	uint32_t routes = 11;                   /* Linux's ipa_data-v5.5.c modem_route_count: route indices 0..10 */
++	uint32_t smem_497_sz = 0;
++	uint32_t smem_497_at = smem_item(0x1f1u, &smem_497_sz);
++	uint32_t uc0 = hakios_ipa_uc_word(0x1000u);
++	uint32_t uc3 = hakios_ipa_uc_word(0x100cu);
++
++	say("ipa: pre-INIT_DRIVER: smem_0x1f1=%#x(sz=%#x) uc@0x1000=%#x uc@0x100c=%#x\n",
++	    smem_497_at, smem_497_sz, uc0, uc3);
+ 
+ 	at += ipa_put_u32(tlv + at, 0x10, 3);                                   /* platform: MSM Android */
+ 	at += ipa_put_pair(tlv + at, 0x11, o + 0x888, o + 0x888 + 0x240 - 1);   /* the modem's headers */
+@@ -7332,6 +7353,9 @@ ipa_init_driver(void)
+ 	at += ipa_put_u32(tlv + at, 0x15, o + 0x588);                           /* IPv6 filters */
+ 	at += ipa_put_pair(tlv + at, 0x16, o + 0x2e78, 0xd48);                  /* the modem's own region */
+ 	at += ipa_put_u32(tlv + at, 0x17, hakios_ipa_endpoint(1));              /* our endpoint for its control messages */
++	if ((uc3 & 0xffu) == 1u) {
++		tlv[at++] = 0x18u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = 1u; /* is_uc_loaded */
++	}
+ 	at += ipa_put_pair(tlv + at, 0x19, o + 0xcc0, o + 0xcc0 + 0xb20 - 1);   /* its processing contexts */
+ 	at += ipa_put_pair(tlv + at, 0x1b, o + 0x608, routes - 1);              /* hashed IPv4 routes */
+ 	at += ipa_put_pair(tlv + at, 0x1c, o + 0x748, routes - 1);              /* hashed IPv6 routes */
+@@ -7980,10 +8004,9 @@ summary:
+ 		say("modem8750: ipa-qmi: host=%d client=%d modem service %u/%u driver_ready=%d uc_ready=%d indication_sent=%d\n",
+ 		    ipa_host_port != NULL ? 1 : 0, ipa_client_port != NULL ? 1 : 0, ipa_modem_node, ipa_modem_port_number,
+ 		    ipa_drv_ready ? 1 : 0, ipa_uc_ready ? 1 : 0, ipa_ind_sent ? 1 : 0);
+-		say("modem8750: ipa-uc shared words at 0x300..0x324: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
+-		    hakios_ipa_uc_word(0x300), hakios_ipa_uc_word(0x304), hakios_ipa_uc_word(0x308), hakios_ipa_uc_word(0x30c),
+-		    hakios_ipa_uc_word(0x310), hakios_ipa_uc_word(0x314), hakios_ipa_uc_word(0x318), hakios_ipa_uc_word(0x31c),
+-		    hakios_ipa_uc_word(0x320), hakios_ipa_uc_word(0x324));
++		say("modem8750: ipa-uc shared words at 0x1000..0x1014: %#x %#x %#x %#x %#x %#x\n",
++		    hakios_ipa_uc_word(0x1000u), hakios_ipa_uc_word(0x1004u), hakios_ipa_uc_word(0x1008u),
++		    hakios_ipa_uc_word(0x100cu), hakios_ipa_uc_word(0x1010u), hakios_ipa_uc_word(0x1014u));
+ 		say("modem8750: rmtfs: %u requests, %u reads (%u sectors), %u writes (%u sectors), %u refused; tftp: %u requests "
+ 		    "(%u RRQ, %u WRQ), %u bytes out, %u bytes in; NAS polls %u changes %u\n",
+ 		    rmtfs_requests, rmtfs_reads, rmtfs_sectors_read, rmtfs_writes, rmtfs_sectors_written, rmtfs_refused,
+diff --git a/include/board/ipa.h b/include/board/ipa.h
+index f99a734..a6d950b 100644
+--- a/include/board/ipa.h
++++ b/include/board/ipa.h
+@@ -32,6 +32,8 @@ bool hakios_ipa_data_ready(void);
+ uint32_t hakios_ipa_mem_offset(void);    /* the IPA local memory's base offset (8-byte units of SHARED_MEM_SIZE) */
+ uint32_t hakios_ipa_endpoint(uint32_t which);   /* 0 to the modem, 1 from it, 2 LAN receive, 3 commands */
+ uint32_t hakios_ipa_uc_word(uint32_t offset);    /* a word of IPA v5.5's local memory (the uC's mailbox at its start) */
++/* Dump IPA v5.5 GSI error/IRQ state, apps_smmu FSR/FAR, uC SRAM words, and channel states (e.g. on MPSS ERR_FATAL). */
++void hakios_ipa_err_dump(const char *when);
+ /* IPA v5.5's filter/route tables in its local memory, for the log and to put the filter bitmap back. */
+ void hakios_ipa55_dump_tables(const char *when);
+ void hakios_ipa55_fix_bitmap(void);
