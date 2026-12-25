@@ -387,3 +387,21 @@
     3. **来电无铃声 + VoNR 接通后无双向语音（对方听不到声音）**：3 次来电均未触发 `audio8750: speakers ON`；VoNR `state=3` 仅完成 QMI Voice / IMS 信令，SM8750 尚缺 ADSP AudioReach Modem Voice 语音通路（`MVM/CVS/CVP` 或 MPSS vocoder 与 ADSP 扬声器/麦克风桥接），且麦克风硬件自采仍满量程饱和。
     4. **语音备忘录点击录制立刻停止 + `mic8750` 满量程饱和**：`VoiceMemos[485]` 通过 `AVAudioSession setActive=1`、权限与 `AVAssetWriter startWriting -> 1`，但未触发 `Codec StartIO`（伴随 `Codec` 缺少 `'dsOr'`/`'aerE'`/`'cfsz'`/`'evAd'`/`'evAS'`/`'dsHS'`/`'srnd'` 属性）；内核 `mic8750` 在 125 ms 预热后 6 通道仍饱和于 `32767/32768`。
     5. **状态栏 `5G` 图标偶发消失（实际 5G 仍可上网）**：内核全时段保持 `NR 3–4 bars`、`data=1` 与 `en1` 正常流量（累计 80.2 MB），问题位于 UI 层（`STUIStatusBar` 局部更新或灵动岛 pill 挤占，同时 `ims_wds` 在运行中停止了辅 PDN 但 MPSS 仍保持 IMS 呼叫可用）。详见 `EVIDENCE_LEDGER.md` H-168 / A-34。
+
+## 2026-12-25 H-169 / A-35：语音备忘录真实录音、短信修复、全屏拨号/回拨、原生铃声与语言重启防死锁真机验收（`kernel-0130`，`07e8be4`..`990ffe9`）
+
+- **代码与 CI（`main`）**：
+  - `07e8be4`（`kernel-0130`，CI `kernel` `51736687941` / `check` `51736687938` / `cellular-dylib` `51736687994` = PASS）：[tools/inject_sms.m](tools/inject_sms.m) 内联 + GOT `apsd sync-XPC guard`；[tools/inject_calls.m](tools/inject_calls.m) `InCallService` 全屏拉起与原生 `Reflection.m4r` 来电铃声；[tools/inject_cellular.m](tools/inject_cellular.m) 状态栏 `5G` 刷新；[patches/kernel-0130-fix-mic-sm8750-capture-and-probe.patch](patches/kernel-0130-fix-mic-sm8750-capture-and-probe.patch) 扩展 `mic8750` 8 通道探针并自动选择非饱和模拟麦（`SWR_MIC0..3`）。
+  - `85b0d93`（CI `kernel` `51740965130` / `check` `51740964990` / `cellular-dylib` `51740965048` = PASS）：`ringtone_deactivate_session()` 在挂断后释放 `callservicesd` 音频会话（修复 VoiceMemos `561017449 '!pri'`）；状态栏次卡阈值放宽至 `sim2 >= 1`。
+  - `b338c14`（CI `kernel` `51745950446` / `check` `51745950326` / `cellular-dylib` `51745950524` = PASS）：`VoiceMemos` 侧 `ActivityKit`/`BoardServices` 同步 XPC 与 `BSServiceConnection` 拦截，`CTXPCMobileEquipmentInfoRequest` 与 `getActivationPolicyState:` 应答。
+  - `5a89b16`（CI `kernel` `51755896400` 5/5 编译 Job PASS / `check` `51755896346` / `cellular-dylib` `51755896325` = PASS）：将 `ActivityKit`/`ChronoServices`/`sessionservices` 同步 XPC 与 `BSServiceConnection` 防护扩展至 `SpringBoard`/`InCallService`/`MobilePhone`（解决更改语言重启黑屏死锁）；`tu_launch_fn` 直拨修复「最近通话」历史号码回拨；主队列强化去电全屏 `InCallService` 拉起；修正 `CTMobileEquipmentInfo.setBaseVersion:`。
+  - `990ffe9`（CI `kernel` `51760837471` 5/5 编译 Job PASS / `check` `51760837414` / `cellular-dylib` `51760837364` = PASS）：收紧 `com.apple.chrono`/`chronod`/`chronoservices` 匹配消除 `locationd.synchronous` 误拦截；补充 `HasBaseband`/`BasebandVersion` 混淆键及双卡 `CTXPCServiceSubscriptionContext`/`CTCellularPlanItem` 暴露。
+- **真机 RAM 实测通过（全部仅 `fastboot boot` + `/ram/*.xnup`，零分区写入）**：
+  1. **语音备忘录真实录音与回放（✅ 已完成验收）**：`mic8750` 稳定选中 `swr_mic2/3`（`live=1 bad=0`，告别 `32768` 死值），`b338c14` 起实测录制 **`1,256,640` 帧**、波形随人声跳动、停止后回放有声，且 `990ffe9` 回归正常。
+  2. **短信（`MobileSMS` + `imagent`，✅ 已完成验收）**：`07e8be4` 起彻底消除白屏卡死并实测收发短信，`990ffe9` 回归正常。
+  3. **全屏拨号 UI + 最近通话历史回拨 + 原生来电铃声（✅ 信令与 UI 通过）**：拨号盘拨打 `10010` 与「最近通话」回拨均稳定弹出全屏 `InCallService` UI，来电正常播放原生 `/Library/Ringtones/Reflection.m4r` 并在挂断后停止释放会话。
+  4. **状态栏双卡 + `5G` 图标常驻（✅ 已完成验收）**及**更改语言注销重启恢复亮屏（✅ 已通过）**；桌面/Metal 2、双 `CS35L43` 外放、`CS40L26` 震动、自动与手动亮度、双频 Wi-Fi、纯 5G 高速上网均无回归，全程 0 panic / 0 `ERR_FATAL` / 0 `gsi-err-poll`。
+- **遗留待办项**：
+  1. **通话接通后双向语音**（VoNR/VoLTE `state=3` 仍无通话声音）：待在已验证可用的 `swr_mic2/3` + 双 `CS35L43` 基础上桥接 SM8750 **ADSP AudioReach Modem Voice** 通路。
+  2. **设置 → 关于本机 / 蜂窝网络双卡详情明细**：已显示 `Front SIM`/`Back SIM`/`No SIM restrictions`，但区块内部明细与调制解调器固件栏仍为空白，且蜂窝网络页面尚未正确渲染双卡卡片。
+  3. **截图保存与长按组合键关机 GUI**：短按电源 + 音量上键可触发快门音并唤醒 `ScreenshotServicesService`，但未落盘至相册；长按组合键（`buttons:` 已正常上报 1.5–6.7 s）未弹出关机滑块界面。详见 `EVIDENCE_LEDGER.md` H-169 / A-35。
