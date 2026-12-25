@@ -3633,12 +3633,13 @@ ss_ph_changes_fn(id self, SEL _cmd, void (^changeBlock)(void), void (^completion
 }
 
 static BOOL
-ss_ph_changes_wait_fn(id self, SEL _cmd, void (^changeBlock)(void), NSError **error)
+ss_ph_changes_wait_fn(id self, SEL _cmd, void (^changeBlock)(void), NSError * __autoreleasing *error)
 {
-	NSError *localErr = nil;
-	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))ss_ph_changes_wait_was)(self, _cmd, changeBlock,
-	    error != NULL ? error : &localErr);
-	NSError *reported = error != NULL ? *error : localErr;
+	NSError * __autoreleasing localErr = nil;
+	NSError * __autoreleasing *errPtr = (error != NULL) ? error : &localErr;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError * __autoreleasing *))ss_ph_changes_wait_was)(self, _cmd, changeBlock,
+	    errPtr);
+	NSError *reported = *errPtr;
 	say("PHPhotoLibrary performChangesAndWait -> ok=%d err=%s",
 	    ok ? 1 : 0, reported != nil ? [[reported description] UTF8String] : "nil");
 	return ok;
