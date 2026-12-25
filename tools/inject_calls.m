@@ -2141,12 +2141,14 @@ watchdog_thread(void *arg)
 	const char *who = (const char *)arg;
 
 	sleep(6);
-	if (strcmp(who, "MobilePhone") == 0) {
+	if (strcmp(who, "MobilePhone") == 0 || strcmp(who, "ScreenshotServicesService") == 0) {
 		if (!phone_main_ticked) {
-			say("MobilePhone main queue STILL BLOCKED after 6s!");
-			hk_sample_threads("MobilePhone-6s");
+			char tag[64];
+			snprintf(tag, sizeof(tag), "%s-6s", who);
+			say("%s main queue STILL BLOCKED after 6s!", who);
+			hk_sample_threads(tag);
 		} else {
-			say("MobilePhone main queue alive after 6s");
+			say("%s main queue alive after 6s", who);
 		}
 	} else if (manager == nil) {
 		say("callservicesd manager still nil after 6s; sampling threads");
@@ -3611,6 +3613,462 @@ vm_install_activity_hooks(void)
 	}
 }
 
+/* ---- ScreenshotServicesService diagnostic hooks ---- */
+
+static IMP ss_ph_changes_was;
+static IMP ss_ph_changes_wait_was;
+static bool ss_diag_dumped;
+
+static void
+ss_ph_changes_fn(id self, SEL _cmd, void (^changeBlock)(void), void (^completion)(BOOL, NSError *))
+{
+	void (^wrapped)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		say("PHPhotoLibrary performChanges -> ok=%d err=%s",
+		    ok ? 1 : 0, err != nil ? [[err description] UTF8String] : "nil");
+		if (completion != nil) {
+			completion(ok, err);
+		}
+	};
+	((void (*)(id, SEL, id, id))ss_ph_changes_was)(self, _cmd, changeBlock, wrapped);
+}
+
+static BOOL
+ss_ph_changes_wait_fn(id self, SEL _cmd, void (^changeBlock)(void), NSError **error)
+{
+	NSError *localErr = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))ss_ph_changes_wait_was)(self, _cmd, changeBlock,
+	    error != NULL ? error : &localErr);
+	NSError *reported = error != NULL ? *error : localErr;
+	say("PHPhotoLibrary performChangesAndWait -> ok=%d err=%s",
+	    ok ? 1 : 0, reported != nil ? [[reported description] UTF8String] : "nil");
+	return ok;
+}
+
+static void
+screenshot_install_diag_hooks(void)
+{
+	Class ph = objc_getClass("PHPhotoLibrary");
+	if (ph != Nil) {
+		Method m1 = class_getInstanceMethod(ph, sel_registerName("performChanges:completionHandler:"));
+		const char *e1 = m1 != NULL ? method_getTypeEncoding(m1) : NULL;
+		if (m1 != NULL && ss_ph_changes_was == NULL && e1 != NULL && strcmp(e1, "v32@0:8@?16@?24") == 0) {
+			ss_ph_changes_was = method_setImplementation(m1, (IMP)ss_ph_changes_fn);
+			say("hooked -[PHPhotoLibrary performChanges:completionHandler:]");
+		}
+		Method m2 = class_getInstanceMethod(ph, sel_registerName("performChangesAndWait:error:"));
+		const char *e2 = m2 != NULL ? method_getTypeEncoding(m2) : NULL;
+		if (m2 != NULL && ss_ph_changes_wait_was == NULL && e2 != NULL && strcmp(e2, "B32@0:8@?16^@24") == 0) {
+			ss_ph_changes_wait_was = method_setImplementation(m2, (IMP)ss_ph_changes_wait_fn);
+			say("hooked -[PHPhotoLibrary performChangesAndWait:error:]");
+		}
+	}
+	if (!ss_diag_dumped) {
+		Class sm = objc_getClass("SSSScreenshotManager");
+		if (sm != Nil) {
+			ss_diag_dumped = true;
+			unsigned nm = 0;
+			Method *ms = class_copyMethodList(sm, &nm);
+			char buf[420];
+			size_t off = (size_t)snprintf(buf, sizeof(buf), "SSSScreenshotManager (%u):", nm);
+			for (unsigned i = 0; ms != NULL && i < nm; i++) {
+				const char *sn = sel_getName(method_getName(ms[i]));
+				if (sn == NULL) continue;
+				if (strstr(sn, "save") == NULL && strstr(sn, "Save") == NULL &&
+				    strstr(sn, "persist") == NULL && strstr(sn, "Persist") == NULL &&
+				    strstr(sn, "export") == NULL && strstr(sn, "Export") == NULL &&
+				    strstr(sn, "screenshot") == NULL && strstr(sn, "Screenshot") == NULL) {
+					continue;
+				}
+				int need = snprintf(NULL, 0, " %s", sn);
+				if (off + (size_t)need + 2 >= sizeof(buf)) {
+					break;
+				}
+				off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s", sn);
+			}
+			free(ms);
+			say("%s", buf);
+		}
+	}
+}
+
+/* ---- SpringBoard long-press combo (Volume Up/Down + Power) -> Slide-to-Power-Off GUI ---- */
+
+static int sb_lock_down;
+static int sb_vol_up_down;
+static int sb_vol_down_down;
+static uint64_t sb_combo_gen;
+static bool sb_combo_armed;
+static bool sb_powerdown_fired;
+static bool sb_pd_probed;
+
+static IMP sb_claw_note_was;
+static IMP sb_lock_down_was;
+static IMP sb_lock_up_was;
+static IMP sb_lock_cancel_was;
+static IMP sb_vol_inc_was;
+static IMP sb_vol_dec_was;
+static int sb_claw_code_is_int;
+static __weak id sb_lock_btn_inst;
+
+static bool
+sb_lock_notify_released(void)
+{
+	static int tok = NOTIFY_TOKEN_INVALID;
+	uint64_t state = 0;
+	if (tok == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.button.lock", &tok) != NOTIFY_STATUS_OK) {
+		tok = NOTIFY_TOKEN_INVALID;
+		return false;
+	}
+	return notify_get_state(tok, &state) == NOTIFY_STATUS_OK && state == 1;
+}
+
+static void
+sb_present_powerdown_gui(void)
+{
+	const char *how = NULL;
+	@try {
+		Class mw_cls = objc_getClass("SBMainWorkspace");
+		SEL sel_shared = sel_registerName("sharedInstance");
+		SEL sel_present = sel_registerName("presentPowerDownTransientOverlay");
+		if (mw_cls != Nil && [mw_cls respondsToSelector:sel_shared]) {
+			id mw = ((id (*)(id, SEL))objc_msgSend)(mw_cls, sel_shared);
+			if (mw != nil && [mw respondsToSelector:sel_present]) {
+				((void (*)(id, SEL))objc_msgSend)(mw, sel_present);
+				how = "-[SBMainWorkspace presentPowerDownTransientOverlay]";
+			}
+		}
+		if (how == NULL) {
+			Class sb_cls = objc_getClass("SpringBoard");
+			SEL sel_app = sel_registerName("sharedApplication");
+			if (sb_cls != Nil && [sb_cls respondsToSelector:sel_app]) {
+				id app = ((id (*)(id, SEL))objc_msgSend)(sb_cls, sel_app);
+				if (app != nil && [app respondsToSelector:sel_present]) {
+					((void (*)(id, SEL))objc_msgSend)(app, sel_present);
+					how = "-[SpringBoard presentPowerDownTransientOverlay]";
+				}
+			}
+		}
+		if (how == NULL) {
+			id acts = nil;
+			id lb = sb_lock_btn_inst;
+			SEL sel_acts = sel_registerName("buttonActions");
+			SEL sel_show = sel_registerName("performShowPowerDownTransientOverlayAction");
+			if (lb != nil && [lb respondsToSelector:sel_acts]) {
+				acts = ((id (*)(id, SEL))objc_msgSend)(lb, sel_acts);
+			}
+			if (acts == nil) {
+				Class ac_cls = objc_getClass("SBLockHardwareButtonActions");
+				if (ac_cls != Nil && [ac_cls respondsToSelector:sel_shared]) {
+					acts = ((id (*)(id, SEL))objc_msgSend)(ac_cls, sel_shared);
+				}
+			}
+			if (acts != nil && [acts respondsToSelector:sel_show]) {
+				((void (*)(id, SEL))objc_msgSend)(acts, sel_show);
+				how = "-[SBLockHardwareButtonActions performShowPowerDownTransientOverlayAction]";
+			}
+		}
+		if (how == NULL) {
+			Class ws_cls = objc_getClass("SBWorkspace");
+			Class pd_cls = objc_getClass("SBPowerDownViewController");
+			SEL sel_main = sel_registerName("mainWorkspace");
+			SEL sel_topm = sel_registerName("transientOverlayPresentationManager");
+			SEL sel_pvc = sel_registerName("presentViewController:animated:completion:");
+			if (ws_cls != Nil && pd_cls != Nil && [ws_cls respondsToSelector:sel_main]) {
+				id ws = ((id (*)(id, SEL))objc_msgSend)(ws_cls, sel_main);
+				id mgr = (ws != nil && [ws respondsToSelector:sel_topm]) ?
+				    ((id (*)(id, SEL))objc_msgSend)(ws, sel_topm) : nil;
+				if (mgr != nil && [mgr respondsToSelector:sel_pvc]) {
+					id vc = [[pd_cls alloc] init];
+					if (vc != nil) {
+						((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(mgr, sel_pvc, vc, YES, nil);
+						how = "SBWorkspace transientOverlayPresentationManager -> SBPowerDownViewController";
+					}
+				}
+			}
+		}
+		say("SpringBoard: Vol+Power held 1.25s -> presenting native power-down GUI via %s",
+		    how != NULL ? how : "NONE (no presenter matched)");
+	} @catch (NSException *e) {
+		say("SpringBoard: power-down GUI EXCEPTION: %s (%s)",
+		    e.name.UTF8String ?: "?", e.reason.UTF8String ?: "?");
+	}
+}
+
+static void
+sb_update_combo_main(const char *src)
+{
+	if (sb_lock_down && (sb_vol_up_down || sb_vol_down_down)) {
+		if (sb_combo_armed || sb_powerdown_fired) {
+			return;
+		}
+		sb_combo_armed = true;
+		uint64_t gen = ++sb_combo_gen;
+		say("SpringBoard: combo armed (%s: lock=%d volUp=%d volDown=%d)",
+		    src, sb_lock_down, sb_vol_up_down, sb_vol_down_down);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1250ull * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if (gen != sb_combo_gen) {
+				return;
+			}
+			if (sb_lock_notify_released()) {
+				say("SpringBoard: combo cancelled at 1.25s (com.hakios.button.lock reports released)");
+				sb_lock_down = 0;
+				sb_combo_armed = false;
+				return;
+			}
+			if (sb_lock_down && (sb_vol_up_down || sb_vol_down_down)) {
+				sb_powerdown_fired = true;
+				sb_combo_armed = false;
+				sb_present_powerdown_gui();
+			} else {
+				sb_combo_armed = false;
+			}
+		});
+	} else {
+		if (sb_combo_armed || sb_powerdown_fired) {
+			say("SpringBoard: combo released (%s: lock=%d volUp=%d volDown=%d)",
+			    src, sb_lock_down, sb_vol_up_down, sb_vol_down_down);
+		}
+		sb_combo_gen++;
+		sb_combo_armed = false;
+		sb_powerdown_fired = false;
+	}
+}
+
+static void
+sb_update_combo(const char *src)
+{
+	if ([NSThread isMainThread]) {
+		sb_update_combo_main(src);
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			sb_update_combo_main(src);
+		});
+	}
+}
+
+static void
+sb_claw_note_q(id self, SEL _cmd, long button, BOOL isDown)
+{
+	if (sb_claw_note_was != NULL) {
+		((void (*)(id, SEL, long, BOOL))sb_claw_note_was)(self, _cmd, button, isDown);
+	}
+	int d = isDown ? 1 : 0;
+	if (button == 102) {
+		sb_vol_up_down = d;
+		sb_update_combo("claw-volUp");
+	} else if (button == 103) {
+		sb_vol_down_down = d;
+		sb_update_combo("claw-volDown");
+	} else if (button == 104) {
+		sb_lock_down = d;
+		sb_update_combo("claw-lock");
+	}
+}
+
+static void
+sb_claw_note_i(id self, SEL _cmd, int button, BOOL isDown)
+{
+	if (sb_claw_note_was != NULL) {
+		((void (*)(id, SEL, int, BOOL))sb_claw_note_was)(self, _cmd, button, isDown);
+	}
+	int d = isDown ? 1 : 0;
+	if (button == 102) {
+		sb_vol_up_down = d;
+		sb_update_combo("claw-volUp");
+	} else if (button == 103) {
+		sb_vol_down_down = d;
+		sb_update_combo("claw-volDown");
+	} else if (button == 104) {
+		sb_lock_down = d;
+		sb_update_combo("claw-lock");
+	}
+}
+
+static void
+sb_lock_down_fn(id self, SEL _cmd, id rec)
+{
+	sb_lock_btn_inst = self;
+	if (sb_lock_down_was != NULL) {
+		((void (*)(id, SEL, id))sb_lock_down_was)(self, _cmd, rec);
+	}
+	sb_lock_down = 1;
+	sb_update_combo("lock-down");
+}
+
+static void
+sb_lock_up_fn(id self, SEL _cmd, id rec)
+{
+	sb_lock_btn_inst = self;
+	if (sb_lock_up_was != NULL) {
+		((void (*)(id, SEL, id))sb_lock_up_was)(self, _cmd, rec);
+	}
+	sb_lock_down = 0;
+	sb_update_combo("lock-up");
+}
+
+static void
+sb_lock_cancel_fn(id self, SEL _cmd)
+{
+	sb_lock_btn_inst = self;
+	if (sb_lock_cancel_was != NULL) {
+		((void (*)(id, SEL))sb_lock_cancel_was)(self, _cmd);
+	}
+	sb_lock_down = 0;
+	sb_update_combo("lock-cancel");
+}
+
+static int
+sb_rec_is_down(id rec)
+{
+	if (rec == nil || ![rec respondsToSelector:sel_registerName("state")]) {
+		return -1;
+	}
+	long st = ((long (*)(id, SEL))objc_msgSend)(rec, sel_registerName("state"));
+	if (st == 1 || st == 2) return 1;
+	if (st >= 3) return 0;
+	return -1;
+}
+
+static void
+sb_vol_inc_fn(id self, SEL _cmd, id rec)
+{
+	if (sb_vol_inc_was != NULL) {
+		((void (*)(id, SEL, id))sb_vol_inc_was)(self, _cmd, rec);
+	}
+	int d = sb_rec_is_down(rec);
+	if (d >= 0) {
+		sb_vol_up_down = d;
+		sb_update_combo("volUp-rec");
+	}
+}
+
+static void
+sb_vol_dec_fn(id self, SEL _cmd, id rec)
+{
+	if (sb_vol_dec_was != NULL) {
+		((void (*)(id, SEL, id))sb_vol_dec_was)(self, _cmd, rec);
+	}
+	int d = sb_rec_is_down(rec);
+	if (d >= 0) {
+		sb_vol_down_down = d;
+		sb_update_combo("volDown-rec");
+	}
+}
+
+static void
+sb_probe_pd_class(const char *cname)
+{
+	Class cls = objc_getClass(cname);
+	if (cls == Nil) {
+		say("pd-probe %s: absent", cname);
+		return;
+	}
+	unsigned nm = 0;
+	Method *ms = class_copyMethodList(cls, &nm);
+	char buf[420];
+	size_t off = (size_t)snprintf(buf, sizeof(buf), "pd-probe %s (%u):", cname, nm);
+	for (unsigned i = 0; ms != NULL && i < nm; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (sn == NULL) continue;
+		if (strstr(sn, "powerDown") == NULL && strstr(sn, "PowerDown") == NULL &&
+		    strstr(sn, "Claw") == NULL && strstr(sn, "buttonDown") == NULL &&
+		    strstr(sn, "volumeIncrease") == NULL && strstr(sn, "volumeDecrease") == NULL &&
+		    strstr(sn, "longPress") == NULL && strstr(sn, "noteButton") == NULL) {
+			continue;
+		}
+		const char *enc = method_getTypeEncoding(ms[i]) ?: "?";
+		int need = snprintf(NULL, 0, " %s(%s)", sn, enc);
+		if (off + (size_t)need + 2 >= sizeof(buf)) {
+			break;
+		}
+		off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s(%s)", sn, enc);
+	}
+	free(ms);
+	say("%s", buf);
+}
+
+static void
+sb_install_powerdown_hooks(void)
+{
+	unsigned hooked = 0;
+	if (!sb_pd_probed) {
+		sb_pd_probed = true;
+		static const char *const classes[] = {
+			"SBMainWorkspace",
+			"SBLockHardwareButton",
+			"SBLockHardwareButtonActions",
+			"SBVolumeHardwareButton",
+			"SBSOSClawGestureObserver",
+			"SBPowerDownViewController",
+			"SpringBoard",
+		};
+		for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+			sb_probe_pd_class(classes[i]);
+		}
+	}
+	Class claw = objc_getClass("SBSOSClawGestureObserver");
+	if (claw != Nil && sb_claw_note_was == NULL) {
+		Method m = class_getInstanceMethod(claw, sel_registerName("noteButtonPress:isDown:"));
+		const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
+		if (m != NULL && enc != NULL) {
+			if (strcmp(enc, "v28@0:8q16B24") == 0) {
+				sb_claw_code_is_int = 0;
+				sb_claw_note_was = method_setImplementation(m, (IMP)sb_claw_note_q);
+				hooked++;
+			} else if (strcmp(enc, "v24@0:8i16B20") == 0 || strcmp(enc, "v28@0:8i16B24") == 0) {
+				sb_claw_code_is_int = 1;
+				sb_claw_note_was = method_setImplementation(m, (IMP)sb_claw_note_i);
+				hooked++;
+			} else {
+				say("SpringBoard: noteButtonPress:isDown: unexpected enc=%s (skipped)", enc);
+			}
+		}
+	}
+	Class lb = objc_getClass("SBLockHardwareButton");
+	if (lb != Nil) {
+		Method m;
+		const char *enc;
+		if (sb_lock_down_was == NULL &&
+		    (m = class_getInstanceMethod(lb, sel_registerName("buttonDown:"))) != NULL &&
+		    (enc = method_getTypeEncoding(m)) != NULL && strcmp(enc, "v24@0:8@16") == 0) {
+			sb_lock_down_was = method_setImplementation(m, (IMP)sb_lock_down_fn);
+			hooked++;
+		}
+		if (sb_lock_up_was == NULL &&
+		    (m = class_getInstanceMethod(lb, sel_registerName("singlePressUp:"))) != NULL &&
+		    (enc = method_getTypeEncoding(m)) != NULL && strcmp(enc, "v24@0:8@16") == 0) {
+			sb_lock_up_was = method_setImplementation(m, (IMP)sb_lock_up_fn);
+			hooked++;
+		}
+		if (sb_lock_cancel_was == NULL &&
+		    (m = class_getInstanceMethod(lb, sel_registerName("cancelLongPress"))) != NULL &&
+		    (enc = method_getTypeEncoding(m)) != NULL && strcmp(enc, "v16@0:8") == 0) {
+			sb_lock_cancel_was = method_setImplementation(m, (IMP)sb_lock_cancel_fn);
+			hooked++;
+		}
+	}
+	Class vb = objc_getClass("SBVolumeHardwareButton");
+	if (vb != Nil) {
+		Method m;
+		const char *enc;
+		if (sb_vol_inc_was == NULL &&
+		    (m = class_getInstanceMethod(vb, sel_registerName("volumeIncreasePress:"))) != NULL &&
+		    (enc = method_getTypeEncoding(m)) != NULL && strcmp(enc, "v24@0:8@16") == 0) {
+			sb_vol_inc_was = method_setImplementation(m, (IMP)sb_vol_inc_fn);
+			hooked++;
+		}
+		if (sb_vol_dec_was == NULL &&
+		    (m = class_getInstanceMethod(vb, sel_registerName("volumeDecreasePress:"))) != NULL &&
+		    (enc = method_getTypeEncoding(m)) != NULL && strcmp(enc, "v24@0:8@16") == 0) {
+			sb_vol_dec_was = method_setImplementation(m, (IMP)sb_vol_dec_fn);
+			hooked++;
+		}
+	}
+	if (hooked > 0) {
+		say("SpringBoard: power-down combo hooks installed (%u, claw_int=%d)", hooked, sb_claw_code_is_int);
+	}
+}
+
 static void
 calls_activity_image_added(const struct mach_header *h, intptr_t slide)
 {
@@ -3624,6 +4082,11 @@ calls_activity_image_added(const struct mach_header *h, intptr_t slide)
 	    strstr(info.dli_fname, "BoardServices") != NULL ||
 	    strstr(info.dli_fname, "ChronoServices") != NULL) {
 		vm_install_activity_hooks();
+	}
+	if (strcmp(getprogname(), "ScreenshotServicesService") == 0 &&
+	    (strstr(info.dli_fname, "Photos") != NULL ||
+	     strstr(info.dli_fname, "ScreenshotServices") != NULL)) {
+		screenshot_install_diag_hooks();
 	}
 }
 
@@ -3758,6 +4221,30 @@ calls_init(void)
 		});
 		return;
 	}
+	if (strcmp(getprogname(), "ScreenshotServicesService") == 0) {
+		pthread_t th;
+
+		calls_install_xpc_guard(true, true);
+		vm_install_activity_hooks();
+		_dyld_register_func_for_add_image(calls_activity_image_added);
+		screenshot_install_diag_hooks();
+		say("ScreenshotServicesService loaded (sync-XPC guard + ActivityKit hooks + PHPhotoLibrary diag)");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			phone_main_ticked = 1;
+			vm_install_activity_hooks();
+			screenshot_install_diag_hooks();
+			say("ScreenshotServicesService main queue ticked at 1s!");
+		});
+		if (pthread_create(&th, NULL, watchdog_thread, (void *)"ScreenshotServicesService") == 0) {
+			pthread_detach(th);
+		}
+		return;
+	}
+	if (strcmp(getprogname(), "assetsd") == 0) {
+		calls_install_xpc_guard(true, false);
+		say("assetsd loaded (sync-XPC guard active)");
+		return;
+	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		calls_install_xpc_guard(true, false);
 		vm_install_activity_hooks();
@@ -3768,6 +4255,7 @@ calls_init(void)
 			vm_install_activity_hooks();
 			calls_enable_tu_capabilities();
 			calls_prefer_fullscreen_incoming();
+			sb_install_powerdown_hooks();
 		});
 		return;
 	}
