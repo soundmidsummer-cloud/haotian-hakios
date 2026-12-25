@@ -126,7 +126,9 @@ RANLIB="$(xcrun --sdk iphoneos --find ranlib)"
 STRIP="$(xcrun --sdk iphoneos --find strip)"
 # Homebrew prefixes differ between Intel and Apple Silicon hosts.
 if command -v brew >/dev/null; then
-    export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+    BISON_PREFIX="$(brew --prefix bison)"
+    FLEX_PREFIX="$(brew --prefix flex)"
+    export PATH="$BISON_PREFIX/bin:$FLEX_PREFIX/bin:$PATH"
 fi
 BISON="$(command -v bison)"
 

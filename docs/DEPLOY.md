@@ -108,7 +108,7 @@ bash scripts/boot-now.sh --in-fastboot --img "$img"
 
 先按[手机端只读检查](PARTITIONS.md)确认目标系统卷。**再看目录内容。** 完整包需要配套的 `boot-p8-adb.img`、五份 `.xnup`、校验文件、`READY`、`revision.txt` 和启动脚本。将官方 `platform-tools` 放在包内，安装 USB 驱动，解压到新的可写目录。现成包直接运行 `8-Verify.cmd`，无需 gh 或 WSL。
 
-单独下载 [scripts/device-test](../scripts/device-test/) 得到的是脚本源码。其 `0-Prepare.cmd` 依赖已有私有 build 目录、gh.exe 和 WSL，且 [Prepare.ps1](../scripts/device-test/Prepare.ps1) 只接受 main 同一成功运行中与 revision.txt 匹配且未过期的内核和 Metal。不要把第 3 步的镜像改名充当 P8 驻留引导。
+单独下载 [scripts/device-test](../scripts/device-test/) 得到的是脚本源码。其 `0-Prepare.cmd` 依赖已有私有 build 目录、gh.exe 和 WSL，且 [Prepare.ps1](../scripts/device-test/Prepare.ps1) 按 `revision.txt` 匹配同一成功 kernel 运行中未过期的内核和 Metal（优先 `main`，不硬编码单一分支，亦支持 `-Branch` 或 `branch.txt` 限定分支）。不要把第 3 步的镜像改名充当 P8 驻留引导。
 
 每轮只连接一台 haotian，确认模式后键入 `YES`。驻留引导保留一个 CPU，载荷用七核。每换一种模式都先重启回 Android 并降温。
 
