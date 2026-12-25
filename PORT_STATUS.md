@@ -405,3 +405,16 @@
   1. **通话接通后双向语音**（VoNR/VoLTE `state=3` 仍无通话声音）：待在已验证可用的 `swr_mic2/3` + 双 `CS35L43` 基础上桥接 SM8750 **ADSP AudioReach Modem Voice** 通路。
   2. **设置 → 关于本机 / 蜂窝网络双卡详情明细**：已显示 `Front SIM`/`Back SIM`/`No SIM restrictions`，但区块内部明细与调制解调器固件栏仍为空白，且蜂窝网络页面尚未正确渲染双卡卡片。
   3. **截图保存与长按组合键关机 GUI**：短按电源 + 音量上键可触发快门音并唤醒 `ScreenshotServicesService`，但未落盘至相册；长按组合键（`buttons:` 已正常上报 1.5–6.7 s）未弹出关机滑块界面。详见 `EVIDENCE_LEDGER.md` H-169 / A-35。
+
+## 2026-12-25 H-170 / A-36：真实基带/MCC/MNC/IMS 合规透出、截图存相册、长按关机 GUI 与双卡单活根因分析（`kernel-0131`，`375583d`..`9bc46a1`）
+
+- **代码与 CI（`main`）**：
+  - `375583d`（`kernel-0131`，CI `kernel` `51797108620` 6/6 PASS / `check` `51797108448` PASS / `cellular-dylib` `51797108459` PASS）：[patches/kernel-0131-modem-real-baseband-mcc-mnc-ims-sysctls.patch](patches/kernel-0131-modem-real-baseband-mcc-mnc-ims-sysctls.patch) 新增 QMI `DMS_GET_DEVICE_REV_ID (0x0023)` 与 `mpss.c` sysctl `kern.hakios.cellular_baseband`、`cellular_mcc`、`cellular_mnc`；[tools/inject_cellular.m](tools/inject_cellular.m) 移除 `SM8750-MPSS` 回退、运营商 MCC/MNC 硬编码表及 VoLTE 写死 `YES`（改绑 `ims_registered == 2 && ims_voice >= 1`）。
+  - `9bc46a1`（CI `cellular-dylib` `51802813774` PASS / `check` `51802813677` PASS）：[tools/inject_calls.m](tools/inject_calls.m) `sb_capture_fb_uiimage()` 扫描活体 `backboardd` BGRA swapchain（`IOSurfaceGetSeed` 择优）并经 `PHPhotoLibrary performChanges` 直存相册；[tools/inject_cellular.m](tools/inject_cellular.m) 隐藏虚假「关闭蜂窝网络」、接入 `PSUITurnOnThisLineSpecifier`、`notify_post("com.hakios.cellular.prefs.changed")` 状态栏同步与 `PSUICellularController specifiers` 追踪。
+- **真机 RAM 实测通过（全部仅 `fastboot boot` + `/ram/*.xnup`，零分区写入）**：
+  1. **真实基带与关于本机（✅ 已完成验收）**：日志实证 `QMI DMS: device rev "MPSS.DE.7.0.c5-00042-PAKALA_GEN_PACK-1.119719.115.185927.3  1  [Nov 24 2026 13:04:42]" (result 0 error 0)`、`中国联通 (460-1), -76 dBm (NR), 4 bars`、`IMS registration status=2, voice=2 sms=2`；关于本机正确显示真实版本与正/背面双卡信息，零伪造 IMEI/MEID/ICCID/号码。
+  2. **短按截图真实画面并保存至相册（✅ 已完成验收）**：左下角缩略图显示真实屏幕画面，`SpringBoard: direct PHPhotoLibrary save -> ok=1 err=nil`，打开「照片」确认已保存。
+  3. **长按组合键关机 GUI（✅ 已完成验收）**及**切换地区不再卡死（✅ 已通过）**；桌面/Metal 2、双 `CS35L43` 外放、`CS40L26` 震动、自动/手动亮度、双频 Wi-Fi、纯 5G 上网、语音备忘录录音回放、短信、全屏拨号/历史回拨、原生铃声全部无回归，0 panic / 0 `ERR_FATAL`。
+- **遗留待办与根因定位**：
+  1. **通话接通后双向语音**（VoNR/VoLTE `state=3` 仍无通话声音）：待桥接 SM8750 **ADSP AudioReach Modem Voice** 通路。
+  2. **双卡启停 / 数据与默认语音切槽未达基带底层**：UI 与状态栏同步已生效（`SIM slot 1 enabled -> 0 (s1=0 s2=1 data=2)`、`statusbar: synced`），但关闭主号后拨号仍走主号——根因为内核 `modem_sm8750.c` 目前是单活 Sub 0 架构（UIM 仅激活首张卡为 Primary GW，`WDS`/`IMSA`/`IMSS`/`WMS` 均固定 `BIND_SUB(0)`，`VOICE_DIAL_CALL` 未发 `VOICE_BIND_SUBSCRIPTION`，且 `/dev/hakios-voice` 与 `kern.hakios.cellular_mode` 尚未传递目标卡槽/每卡启停）。详见 `EVIDENCE_LEDGER.md` H-170 / A-36。
