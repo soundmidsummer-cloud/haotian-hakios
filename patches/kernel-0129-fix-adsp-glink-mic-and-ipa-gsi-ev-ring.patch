@@ -1,0 +1,483 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0129: fix ADSP GLINK READ_NOTIFY/dmb freeze, mic ring flush/settle, and IPA GSI event doorbell order
+
+- drivers/board/adsp_sm8750.c:
+  * Handle GLINK_READ_NOTIFY (13) and GLINK_SIGNALS (15) instead of dropping the RX ring
+    as an unknown command, and log any truly unknown command.
+  * Add aligned 32-bit smem_rd32() with dmb sy and use it for GLINK FIFO headers/pointers.
+  * Ring IPCC_SIGNAL_GLINK after advancing g_their_r or receiving GLINK_READ_NOTIFY so
+    ADSP's GLINK TX worker wakes reliably instead of freezing SSC/audio/mic.
+  * Add rate-limited adsp_smp2p_monitor() logging runtime SMP2P slave-kernel transitions
+    and item 422 crash reason if DSP_FATAL fires.
+- drivers/board/audio_sm8750.c, drivers/board/mic_sm8750.c:
+  * Serialize apps_smmu bypass programming with hakios_smmu_lock.
+  * Flush g_mic_ring on stop and on-demand start so stale boot self-capture samples never
+    leak into VoiceMemos, and add 5 warmup ticks (125 ms) before measuring peak per channel.
+- drivers/board/ipa.c:
+  * In channel_events(), ring event_doorbell() BEFORE channel_doorbell() so free event
+    slots always stay >= posted RX TREs (prevents GSI_EVT_RING_EMPTY 0x03035000).
+  * Fix GSI 5.0 ERROR_LOG index shift (>> 16) in gsi_error() and hakios_ipa_err_dump(),
+    also dump uC SRAM 0x0..0x14, and add periodic CNTXT_GLOB_IRQ_STTS/ERROR_LOG polling.
+- drivers/board/modem_sm8750.c:
+  * Dump IPA/GSI/SRAM state immediately when SMP2P slave-kernel raises bit 8 (0x106).
+  * Re-apply hakios_ipa55_fix_bitmap() when IMS PDN starts (mux 2).
+
+---
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 3c73598..6cab80b 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -82,12 +82,14 @@ bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
+ #define SMEM_CANARY               0xa5a5u
+ #define ITEM_SMP2P_OURS           429u
+ #define ITEM_SMP2P_THEIRS         443u
++#define ITEM_ADSP_CRASH_REASON    422u
+ #define ITEM_GLINK_DESC           478u
+ #define ITEM_GLINK_OUR_Q          479u
+ #define ITEM_GLINK_THEIR_Q        480u
+ #define SMP2P_MAGIC               0x504d5324u
+ #define SMP2P_VERSION             1u
+ #define SMP2P_SSR_ACK             (1u << 0)
++#define DSP_FATAL                 (1u << 0)
+ #define DSP_READY                 (1u << 1)
+ 
+ #define AOSS_PHYS                 0x0c300000UL
+@@ -144,7 +146,9 @@ bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
+ #define GLINK_TX_DATA             9u
+ #define GLINK_CLOSE_ACK           11u
+ #define GLINK_TX_DATA_CONT        12u
++#define GLINK_READ_NOTIFY         13u
+ #define GLINK_DONE_REUSE          14u
++#define GLINK_SIGNALS             15u
+ #define GLINK_MAX_INTENTS         32u
+ #define GLINK_REASM_MAX           2048u
+ #define A8750_IPCRTR_LCID         4u
+@@ -342,6 +346,17 @@ smem_peek(uint32_t off, void *to, uint32_t len)
+ 	return true;
+ }
+ 
++static uint32_t
++smem_rd32(uint32_t off)
++{
++	if (!smem_ensure() || (uint64_t)off + 4ULL > SMEM_SIZE || (off & 3u) != 0) {
++		return 0;
++	}
++	uint32_t v = *(volatile uint32_t *)(smem_base + off);
++	__builtin_arm_dmb(0xf);
++	return v;
++}
++
+ static void
+ smem_poke(uint32_t off, uint32_t val)
+ {
+@@ -963,9 +978,7 @@ pas_load_and_setup(const char *stem, uint32_t pas_id, uint32_t region_base, cons
+ static uint32_t
+ glink_rd32(uint32_t q, uint32_t qsz, uint32_t at)
+ {
+-	uint32_t v = 0;
+-	smem_peek(q + (at % qsz), &v, 4);
+-	return v;
++	return smem_rd32(q + (at % qsz));
+ }
+ 
+ static bool
+@@ -1595,11 +1608,19 @@ glink_poll_rx(void)
+ 			return;
+ 		}
+ 	}
+-	uint32_t r = 0, w = 0;
+-	smem_peek(g_their_r, &r, 4);
+-	smem_peek(g_their_w, &w, 4);
++	uint32_t r = smem_rd32(g_their_r);
++	uint32_t w = smem_rd32(g_their_w);
++	bool advanced = false, need_notify = false;
++	static unsigned bad_cmd_logs;
+ 	if (r >= g_their_qsz || w >= g_their_qsz) {
+-		if (w < g_their_qsz) smem_poke(g_their_r, w);
++		if (w < g_their_qsz) {
++			smem_poke(g_their_r, w);
++			advanced = true;
++		}
++		if (advanced) {
++			__builtin_arm_dmb(0xf);
++			ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
++		}
+ 		lck_mtx_unlock(&a8750_rx_mtx);
+ 		return;
+ 	}
+@@ -1617,6 +1638,11 @@ glink_poll_rx(void)
+ 			glink_cmd2(GLINK_VERSION_ACK, param, w1 & 1u);
+ 		} else if (cmd == GLINK_VERSION_ACK || cmd == GLINK_CLOSE_ACK || cmd == GLINK_RX_INTENT_REQ_ACK) {
+ 			/* fixed 8B */
++		} else if (cmd == GLINK_READ_NOTIFY) {
++			step = 8u;
++			need_notify = true;
++		} else if (cmd == GLINK_SIGNALS) {
++			step = 8u;
+ 		} else if (cmd == GLINK_OPEN) {
+ 			char name[32] = { 0 };
+ 			uint16_t nlen = (uint16_t)(w1 & 0xffffu);
+@@ -1814,16 +1840,26 @@ glink_poll_rx(void)
+ 				}
+ 			}
+ 		} else {
++			if (bad_cmd_logs++ < 8u) {
++				say("GLINK RX unknown cmd=%u param=%u w1=%#x r=%#x w=%#x\n",
++				    cmd, param, w1, r, w);
++			}
+ 			bad = true;
+ 		}
+ 		if (bad || step == 0 || step > g_their_qsz) {
+ 			r = w;
+ 			smem_poke(g_their_r, r);
++			advanced = true;
+ 			break;
+ 		}
+ 		r = (uint32_t)(((uint64_t)r + step) % g_their_qsz);
+ 		smem_poke(g_their_r, r);
+-		smem_peek(g_their_w, &w, 4);
++		advanced = true;
++		w = smem_rd32(g_their_w);
++	}
++	if (advanced || need_notify) {
++		__builtin_arm_dmb(0xf);
++		ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
+ 	}
+ 	lck_mtx_unlock(&a8750_rx_mtx);
+ 
+@@ -1916,6 +1952,61 @@ check_smp2p_ready(void)
+ 	return false;
+ }
+ 
++static void
++adsp_smp2p_monitor(void)
++{
++	static uint64_t last_check_us;
++	static uint32_t last_val = ~0u;
++	static bool fatal_logged;
++	uint64_t now = now_us();
++
++	if (now - last_check_us < 500000ULL) {
++		return;
++	}
++	last_check_us = now;
++	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz);
++	struct smp2p_item item;
++	if (at == 0 || sz < sizeof(item) || !smem_peek(at, &item, sizeof(item)) || item.magic != SMP2P_MAGIC) {
++		return;
++	}
++	for (unsigned i = 0; i < item.valid && i < 16u; i++) {
++		if (strncmp(item.entry[i].name, "slave-kernel", 16) != 0) {
++			continue;
++		}
++		uint32_t val = item.entry[i].value;
++		if (val != last_val) {
++			if (last_val != ~0u) {
++				say("SMP2P slave-kernel runtime change: %#x -> %#x\n", last_val, val);
++			}
++			last_val = val;
++		}
++		if ((val & DSP_FATAL) != 0 && !fatal_logged) {
++			fatal_logged = true;
++			uint32_t rsz = 0, rat = smem_item_in(SMEM_US, SMEM_ADSP, ITEM_ADSP_CRASH_REASON, &rsz);
++			if (rat == 0 || rsz == 0) {
++				rat = smem_item_in(SMEM_GLOBAL, SMEM_GLOBAL, ITEM_ADSP_CRASH_REASON, &rsz);
++			}
++			if (rat != 0 && rsz > 0) {
++				char raw[257], clean[257];
++				uint32_t take = rsz < (uint32_t)(sizeof(raw) - 1u) ? rsz : (uint32_t)(sizeof(raw) - 1u);
++				unsigned oi = 0;
++				bzero(raw, sizeof(raw));
++				smem_peek(rat, raw, take);
++				for (uint32_t j = 0; j < take && oi + 1u < sizeof(clean); j++) {
++					unsigned char c = (unsigned char)raw[j];
++					if (c == 0) break;
++					clean[oi++] = (c >= 0x20u && c <= 0x7eu) ? (char)c : ' ';
++				}
++				clean[oi] = '\0';
++				say("ADSP CRASH REASON (item %u): \"%s\"\n", ITEM_ADSP_CRASH_REASON, clean);
++			} else {
++				say("ADSP CRASH REASON (item %u): empty\n", ITEM_ADSP_CRASH_REASON);
++			}
++		}
++		break;
++	}
++}
++
+ bool
+ hakios_adsp_sm8750_gpr_ready(void)
+ {
+@@ -2139,6 +2230,7 @@ adsp_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	while (!adsp_leaving) {
+ 		glink_poll_rx();
+ 		a8750_qrtr_fresh();
++		adsp_smp2p_monitor();
+ 		if (want_sensors != 0 && a8750_ch[A8750_CH_IPCRTR].open && !a8750_ssc_started) {
+ 			a8750_ssc_started = true;
+ 			hakios_ssc_dsp_up(&a8750_qrtr_ops);
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index 7b88175..51378e8 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -38,6 +38,7 @@ extern void hakios_adsp_sm8750_set_active(bool active);
+ extern bool hakios_cs35l43_spk_setup(void);
+ extern void hakios_cs35l43_spk_power(bool on);
+ extern void hakios_cs35l43_spk_status(const char *when);
++extern lck_mtx_t hakios_smmu_lock;
+ 
+ void hakios_audio_sm8750_init(void);
+ 
+@@ -110,10 +111,12 @@ static LCK_SPIN_DECLARE(au8750_ring_lock, &au8750_grp);
+ static const char *
+ smmu_bypass_stream(uint32_t stream)
+ {
++	lck_mtx_lock(&hakios_smmu_lock);
+ 	uint32_t idr0 = rd(g_smmu + SMMU_IDR0), idr1 = rd(g_smmu + SMMU_IDR1);
+ 	uint32_t count = MIN(idr0 & 0xffu, 128u), banks = idr1 & 0xffu;
+ 	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+ 	if ((idr1 >> 31) || banks < 2u || pages > 128u) {
++		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return "unexpected SMMU layout";
+ 	}
+ 	uint32_t bank = banks - 1u, slot = ~0u, cb = (pages + bank) * 0x1000u;
+@@ -130,10 +133,12 @@ smmu_bypass_stream(uint32_t stream)
+ 			if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) == bank) {
+ 				have = true; slot = i; break;
+ 			}
++			lck_mtx_unlock(&hakios_smmu_lock);
+ 			return "stream already taken";
+ 		}
+ 	}
+ 	if ((rd(g_smmu + cb) & 1u) != 0) {
++		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return "last context bank active";
+ 	}
+ 	if (rd(g_smmu + cb) != 0 || rd(g_smmu + SMMU_CBAR(bank)) != 0x10000u || rd(g_smmu + SMMU_CBA2R(bank)) != 1u) {
+@@ -141,14 +146,19 @@ smmu_bypass_stream(uint32_t stream)
+ 		wr(g_smmu + SMMU_CBA2R(bank), 1u);
+ 		wr(g_smmu + SMMU_CBAR(bank), 0x10000u);
+ 	}
+-	if (slot == ~0u) return "no free SMR";
++	if (slot == ~0u) {
++		lck_mtx_unlock(&hakios_smmu_lock);
++		return "no free SMR";
++	}
+ 	if (!have) {
+ 		wr(g_smmu + SMMU_S2CR(slot), bank);
+ 		wr(g_smmu + SMMU_SMR(slot), SMMU_SMR_VALID | stream);
+ 	}
+ 	if (rd(g_smmu + SMMU_SMR(slot)) != (SMMU_SMR_VALID | stream) || rd(g_smmu + SMMU_S2CR(slot)) != bank) {
++		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return "SMR/S2CR write rejected";
+ 	}
++	lck_mtx_unlock(&hakios_smmu_lock);
+ 	say("SMMU stream %#x -> bypass CB%u (SMR %u%s)\n", stream, bank, slot, have ? ", kept" : "");
+ 	return NULL;
+ }
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+index f80448f..61c424d 100644
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -58,6 +58,7 @@ extern bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t
+ extern void hakios_adsp_sm8750_set_event2(hakios_adsp_sm8750_event_fn fn);
+ extern void hakios_adsp_sm8750_set_mic_active(bool active);
+ extern bool hakios_rpmh_vrm_vote(const char *name, uint32_t mv, bool enable, uint32_t mode);
++extern lck_mtx_t hakios_smmu_lock;
+ 
+ void hakios_mic_sm8750_init(void);
+ 
+@@ -361,10 +362,12 @@ mic_smmu_ensure_bypass(uint32_t stream)
+ 	if (smmu == 0) {
+ 		return;
+ 	}
++	lck_mtx_lock(&hakios_smmu_lock);
+ 	uint32_t idr0 = rd(smmu + SMMU_IDR0), idr1 = rd(smmu + SMMU_IDR1);
+ 	uint32_t count = MIN(idr0 & 0xffu, 128u), banks = idr1 & 0xffu;
+ 	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+ 	if ((idr1 >> 31) || banks < 2u || pages > 128u) {
++		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return;
+ 	}
+ 	uint32_t bank = banks - 1u, slot = ~0u, cb = (pages + bank) * 0x1000u;
+@@ -376,10 +379,12 @@ mic_smmu_ensure_bypass(uint32_t stream)
+ 		}
+ 		uint32_t mask = (smr >> 16) & 0x7fffu;
+ 		if (((smr ^ stream) & 0xffffu & ~mask) == 0) {
++			lck_mtx_unlock(&hakios_smmu_lock);
+ 			return; /* already configured (e.g. by audio_sm8750) */
+ 		}
+ 	}
+ 	if (slot == ~0u || (rd(smmu + cb) & 1u) != 0) {
++		lck_mtx_unlock(&hakios_smmu_lock);
+ 		return;
+ 	}
+ 	wr(smmu + cb, 0);
+@@ -387,6 +392,7 @@ mic_smmu_ensure_bypass(uint32_t stream)
+ 	wr(smmu + SMMU_CBAR(bank), 0x10000u);
+ 	wr(smmu + SMMU_S2CR(slot), bank);
+ 	wr(smmu + SMMU_SMR(slot), SMMU_SMR_VALID | stream);
++	lck_mtx_unlock(&hakios_smmu_lock);
+ }
+ 
+ /* ---- WCD9395 power, reset, SoundWire v2.0 CMD_FIFO, and codec init ------------------------- */
+@@ -909,6 +915,15 @@ mic_setup_graphs(void)
+ 	    mic_graph_ctrl(OP_GRAPH_START, SG_MIC, "START SG_MIC");
+ }
+ 
++static void
++mic_ring_flush(void)
++{
++	lck_spin_lock(&mic8750_ring_lock);
++	g_mic_ring_head = 0;
++	g_mic_ring_tail = 0;
++	lck_spin_unlock(&mic8750_ring_lock);
++}
++
+ static void
+ mic_stop_graphs(void)
+ {
+@@ -918,6 +933,7 @@ mic_stop_graphs(void)
+ 	(void)mic_graph_ctrl(OP_GRAPH_STOP, SG_MIC, "STOP SG_MIC");
+ 	(void)mic_graph_ctrl(OP_GRAPH_STOP, SG_CAPTURE, "STOP SG_CAPTURE");
+ 	g_mic_running = false;
++	mic_ring_flush();
+ 	hakios_adsp_sm8750_set_mic_active(false);
+ }
+ 
+@@ -1127,8 +1143,19 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 					g_mic_adc = sel;
+ 					g_mic_swr_mode = swr;
+ 				}
++				/* Warmup ticks so TX decimator HPF reset transient settles before measuring peak. */
++				for (unsigned tick = 0; tick < 5u; tick++) {
++					assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
++					thread_block(THREAD_CONTINUE_NULL);
++					uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
++					for (uint32_t s = 0; s < MIC_SLOTS; s++) {
++						if ((done & (1u << s)) != 0) {
++							(void)mic_post_read(s);
++						}
++					}
++				}
+ 				g_mic_peak = 0;
+-				for (unsigned tick = 0; tick < 12u; tick++) {
++				for (unsigned tick = 0; tick < 10u; tick++) {
+ 					assert_wait_timeout((event_t)&g_mic_ev, THREAD_UNINT, 25u, NSEC_PER_MSEC);
+ 					thread_block(THREAD_CONTINUE_NULL);
+ 					uint32_t done = __atomic_exchange_n(&g_mic_slot_done_mask, 0, __ATOMIC_ACQ_REL);
+@@ -1166,6 +1193,7 @@ mic_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 		if (wanted && !g_mic_running) {
+ 			if (mic_hw_bringup() && mic_setup_graphs()) {
++				mic_ring_flush();
+ 				g_mic_running = true;
+ 				hakios_adsp_sm8750_set_mic_active(true);
+ 				g_mic_slot_done_mask = 0;
+diff --git a/drivers/board/ipa.c b/drivers/board/ipa.c
+index 0ad7035..1c50a4f 100644
+--- a/drivers/board/ipa.c
++++ b/drivers/board/ipa.c
+@@ -358,7 +358,8 @@ gsi_error(const char *what)
+ 	uint32_t log = gsi_rd(ERROR_LOG);
+ 
+ 	printf("ipa: %s: GSI status %#x, error log %#x (code %u, type %u, EE %u, index %u, args %#x), global %#x, general %#x\n", what,
+-	    gsi_rd(GSI_STATUS), log, (log >> 12) & 0xf, (log >> 24) & 0xf, log >> 28, (log >> 19) & 0x1f, log & 0xfff,
++	    gsi_rd(GSI_STATUS), log, (log >> 12) & 0xf, (log >> 24) & 0xf, log >> 28,
++	    sm8750 ? ((log >> 16) & 0x1fu) : ((log >> 19) & 0x1fu), log & 0xfff,
+ 	    gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS));
+ 	if (log != 0) {
+ 		gsi_wr(ERROR_LOG, 0);
+@@ -622,6 +623,7 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
+ 		return 0;
+ 	}
+ 	index = (wp - base) / ELEMENT_SIZE;
++	bool need_ev_db = false;
+ 	while (n < 64u && ch->events % ch->slots != index) {
+ 		struct event *e = (struct event *)(ch->event_ring.virt + (ch->events % ch->slots) * ELEMENT_SIZE);
+ 
+@@ -629,11 +631,15 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
+ 		each(ch, e, context);
+ 		ch->events++;
+ 		n++;
++		need_ev_db = true;
+ 		if (!ch->to_ipa && (n & 15u) == 0u) {
++			/* Free event ring slots BEFORE posting new RX TREs to prevent GSI_EVT_RING_EMPTY. */
++			event_doorbell(ch);
++			need_ev_db = false;
+ 			channel_doorbell(ch);
+ 		}
+ 	}
+-	if (n != 0) {
++	if (need_ev_db) {
+ 		event_doorbell(ch);
+ 	}
+ 	return n;
+@@ -1048,6 +1054,24 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
+ 		channel_doorbell(&lan_rx);
+ 	}
+ 	channel_events(&modem_tx, transmit_event, NULL);
++	if (sm8750) {
++		static uint32_t gsi_err_poll, gsi_err_logs;
++		if ((++gsi_err_poll & 63u) == 0u) {
++			uint32_t glob = gsi_rd(CNTXT_GLOB_IRQ_STTS);
++			uint32_t elog = gsi_rd(ERROR_LOG);
++			if ((glob & 1u) != 0u || elog != 0u) {
++				if (gsi_err_logs++ < 16u) {
++					printf("ipa: gsi-err-poll: err=%#x (code %u type %u ee %u idx %u args %#x) glob=%#x tx=%llu rx_ev=%u\n",
++					    elog, (elog >> 12) & 0xfu, (elog >> 24) & 0xfu, elog >> 28,
++					    (elog >> 16) & 0x1fu, elog & 0xfffu, glob,
++					    (unsigned long long)modem_tx.packets, modem_rx.events);
++				}
++				gsi_wr(ERROR_LOG, 0);
++				gsi_wr(ERROR_LOG_CLR, ~0u);
++				gsi_wr(CNTXT_GLOB_IRQ_CLR, 1u);
++			}
++		}
++	}
+ 	if (sm8750 && modem_rx.started) {
+ 		if (modem_rx.events != rx_guard_ev) {
+ 			rx_guard_ev = modem_rx.events;
+@@ -1847,9 +1871,13 @@ hakios_ipa_err_dump(const char *when)
+ 	printf("ipa: %s: gsi status=%#x err=%#x (code %u type %u ee %u idx %u args %#x) glob=%#x gen=%#x type_irq=%#x "
+ 	    "ch=%u/%u/%u/%u\n",
+ 	    when, gsi_rd(GSI_STATUS), log, (log >> 12) & 0xfu, (log >> 24) & 0xfu, log >> 28,
+-	    (log >> 19) & 0x1fu, log & 0xfffu, gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS),
++	    sm8750 ? ((log >> 16) & 0x1fu) : ((log >> 19) & 0x1fu), log & 0xfffu,
++	    gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS),
+ 	    gsi_rd(CNTXT_TYPE_IRQ), channel_state(&command), channel_state(&lan_rx),
+ 	    channel_state(&modem_tx), channel_state(&modem_rx));
++	printf("ipa: %s: uc@0x0..0x14: %#x %#x %#x %#x %#x %#x\n",
++	    when, hakios_ipa_uc_word(0x00u), hakios_ipa_uc_word(0x04u), hakios_ipa_uc_word(0x08u),
++	    hakios_ipa_uc_word(0x0cu), hakios_ipa_uc_word(0x10u), hakios_ipa_uc_word(0x14u));
+ 	printf("ipa: %s: uc@0x1000..0x1014: %#x %#x %#x %#x %#x %#x\n",
+ 	    when, hakios_ipa_uc_word(0x1000u), hakios_ipa_uc_word(0x1004u), hakios_ipa_uc_word(0x1008u),
+ 	    hakios_ipa_uc_word(0x100cu), hakios_ipa_uc_word(0x1010u), hakios_ipa_uc_word(0x1014u));
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 60a5846..00cb071 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1208,12 +1208,16 @@ smp2p_monitor_runtime(void)
+ 		return;
+ 	}
+ 	if (v != last_val || f != last_flags) {
++		uint32_t prev = last_val;
+ 		if (last_val != ~0u) {
+ 			say("SMP2P slave-kernel runtime change: %#x -> %#x (flags %#x -> %#x)\n",
+ 			    last_val, v, last_flags, f);
+ 		}
+ 		last_val = v;
+ 		last_flags = f;
++		if (prev != ~0u && (v & 0x100u) != 0u && (prev & 0x100u) == 0u) {
++			hakios_ipa_err_dump("mpss-smp2p-0x106");
++		}
+ 	}
+ 	if ((v & SMP2P_FATAL) != 0 && !fatal_logged) {
+ 		fatal_logged = true;
+@@ -6923,6 +6927,7 @@ ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 			ims_wds_up = true;
+ 			ims_wds_ip_str[0] = '\0';
+ 			ims_wds_ip_fam_have = 0;
++			hakios_ipa55_fix_bitmap();
+ 			say("ims_wds: IMS PDN STARTED (handle %#x, family %u, turn %u) -> querying settings & IMSA\n",
+ 			    ims_wds_handle, (unsigned)ims_wds_family_set, ims_wds_turn);
+ 			(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
