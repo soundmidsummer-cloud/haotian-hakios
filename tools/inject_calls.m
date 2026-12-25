@@ -4148,6 +4148,7 @@ sb_capture_fb_uiimage(void)
 	typedef size_t (*fn_IOSurfaceGetDim)(void *);
 	typedef void *(*fn_IOSurfaceGetBaseAddress)(void *);
 	typedef uint32_t (*fn_IOSurfaceGetPixelFormat)(void *);
+	typedef uint32_t (*fn_IOSurfaceGetSeed)(void *);
 	typedef void *(*fn_CGColorSpaceCreateDeviceRGB)(void);
 	typedef void (*fn_CGColorSpaceRelease)(void *);
 	typedef void *(*fn_CGDataProviderCreateWithCFData)(CFDataRef);
@@ -4171,6 +4172,7 @@ sb_capture_fb_uiimage(void)
 	static fn_IOSurfaceGetDim pIOSurfaceGetBytesPerRow;
 	static fn_IOSurfaceGetBaseAddress pIOSurfaceGetBaseAddress;
 	static fn_IOSurfaceGetPixelFormat pIOSurfaceGetPixelFormat;
+	static fn_IOSurfaceGetSeed pIOSurfaceGetSeed;
 	static fn_CGColorSpaceCreateDeviceRGB pCGColorSpaceCreateDeviceRGB;
 	static fn_CGColorSpaceRelease pCGColorSpaceRelease;
 	static fn_CGDataProviderCreateWithCFData pCGDataProviderCreateWithCFData;
@@ -4204,6 +4206,7 @@ sb_capture_fb_uiimage(void)
 			pIOSurfaceGetBytesPerRow = (fn_IOSurfaceGetDim)dlsym(iosurf, "IOSurfaceGetBytesPerRow");
 			pIOSurfaceGetBaseAddress = (fn_IOSurfaceGetBaseAddress)dlsym(iosurf, "IOSurfaceGetBaseAddress");
 			pIOSurfaceGetPixelFormat = (fn_IOSurfaceGetPixelFormat)dlsym(iosurf, "IOSurfaceGetPixelFormat");
+			pIOSurfaceGetSeed = (fn_IOSurfaceGetSeed)dlsym(iosurf, "IOSurfaceGetSeed");
 		}
 		if (cglib != NULL) {
 			pCGColorSpaceCreateDeviceRGB = (fn_CGColorSpaceCreateDeviceRGB)dlsym(cglib, "CGColorSpaceCreateDeviceRGB");
@@ -4218,7 +4221,7 @@ sb_capture_fb_uiimage(void)
 	if (pIOServiceMatching == NULL || pIOServiceGetMatchingService == NULL ||
 	    pIOServiceOpen == NULL || pIOConnectCallScalarMethod == NULL ||
 	    pIOServiceClose == NULL || pIOObjectRelease == NULL ||
-	    pIOSurfaceLookupFromMachPort == NULL || pIOSurfaceLock == NULL ||
+	    pIOSurfaceLookup == NULL || pIOSurfaceLock == NULL ||
 	    pIOSurfaceUnlock == NULL || pIOSurfaceGetWidth == NULL ||
 	    pIOSurfaceGetHeight == NULL || pIOSurfaceGetBytesPerRow == NULL ||
 	    pIOSurfaceGetBaseAddress == NULL || pIOSurfaceGetPixelFormat == NULL ||
@@ -4229,79 +4232,98 @@ sb_capture_fb_uiimage(void)
 		return nil;
 	}
 
-	void *surf = NULL;
+	(void)pIOSurfaceLookupFromMachPort;
+	size_t dispW = 1206, dispH = 2622;
 	void *match = pIOServiceMatching("IOMobileFramebuffer");
 	uint32_t svc = match != NULL ? pIOServiceGetMatchingService(0, match) : 0;
-	uint32_t conn = 0;
 	if (svc != 0) {
+		uint32_t conn = 0;
 		int kr = pIOServiceOpen(svc, mach_task_self(), 0, &conn);
 		if (kr == 0 && conn != 0) {
-			uint64_t out_port = 0;
-			uint32_t out_cnt = 1;
-			kr = pIOConnectCallScalarMethod(conn, 3 /* kFBMethodGetLayerDefaultSurface */,
-			    NULL, 0, &out_port, &out_cnt);
-			if (kr == 0 && out_cnt >= 1 && out_port != 0) {
-				surf = pIOSurfaceLookupFromMachPort((mach_port_t)out_port);
+			uint64_t dims[2] = { 0, 0 };
+			uint32_t cnt = 2;
+			kr = pIOConnectCallScalarMethod(conn, 8 /* kFBMethodGetDisplaySize */,
+			    NULL, 0, dims, &cnt);
+			if (kr == 0 && cnt >= 2 && dims[0] > 0 && dims[1] > 0 && dims[0] <= 8192 && dims[1] <= 8192) {
+				dispW = (size_t)dims[0];
+				dispH = (size_t)dims[1];
 			}
-			if (out_port != 0) {
-				mach_port_deallocate(mach_task_self(), (mach_port_t)out_port);
-			}
-		}
-		if (conn != 0) {
 			pIOServiceClose(conn);
 		}
 		pIOObjectRelease(svc);
 	}
-	if (surf == NULL && pIOSurfaceLookup != NULL) {
-		surf = pIOSurfaceLookup(1);
-	}
-	if (surf == NULL) {
-		say("SpringBoard: FB snapshot no surface (svc=%u conn=%u)", svc, conn);
-		return nil;
-	}
 
-	int lr = pIOSurfaceLock(surf, 1 /* kIOSurfaceLockReadOnly */, NULL);
-	if (lr != 0) {
-		say("SpringBoard: FB snapshot IOSurfaceLock failed (%d)", lr);
-		CFRelease((CFTypeRef)surf);
-		return nil;
-	}
-	size_t w = pIOSurfaceGetWidth(surf);
-	size_t h = pIOSurfaceGetHeight(surf);
-	size_t bpr = pIOSurfaceGetBytesPerRow(surf);
-	void *base = pIOSurfaceGetBaseAddress(surf);
-	uint32_t fmt = pIOSurfaceGetPixelFormat(surf);
-	if (w == 0 || h == 0 || w > 8192 || h > 8192 || bpr < w * 4 || bpr > 65536 || base == NULL) {
-		say("SpringBoard: FB snapshot invalid dims %zux%zu bpr=%zu fmt=0x%08x base=%p", w, h, bpr, fmt, base);
+	NSData *bestCopy = nil;
+	uint32_t bestSid = 0, bestFmt = 0, bestSeed = 0;
+	size_t bestW = 0, bestH = 0, bestBpr = 0;
+	unsigned bestNz = 0, matched = 0;
+
+	for (uint32_t sid = 1; sid <= 512; sid++) {
+		void *surf = pIOSurfaceLookup(sid);
+		if (surf == NULL) {
+			continue;
+		}
+		size_t w = pIOSurfaceGetWidth(surf);
+		size_t h = pIOSurfaceGetHeight(surf);
+		size_t bpr = pIOSurfaceGetBytesPerRow(surf);
+		uint32_t fmt = pIOSurfaceGetPixelFormat(surf);
+		if (w != dispW || h != dispH || fmt != 0x42475241u || bpr < w * 4 || bpr > 65536) {
+			CFRelease((CFTypeRef)surf);
+			continue;
+		}
+		matched++;
+		if (pIOSurfaceLock(surf, 1 /* kIOSurfaceLockReadOnly */, NULL) != 0) {
+			CFRelease((CFTypeRef)surf);
+			continue;
+		}
+		void *base = pIOSurfaceGetBaseAddress(surf);
+		uint32_t seed = pIOSurfaceGetSeed != NULL ? pIOSurfaceGetSeed(surf) : 0;
+		unsigned nz = 0;
+		if (base != NULL) {
+			const uint32_t *px = (const uint32_t *)base;
+			size_t stride_px = bpr / 4;
+			for (unsigned r = 0; r < 8; r++) {
+				size_t sy = (h * (r + 1)) / 9;
+				for (unsigned c = 0; c < 8; c++) {
+					size_t sx = (w * (c + 1)) / 9;
+					if ((px[sy * stride_px + sx] & 0x00ffffffu) != 0) {
+						nz++;
+					}
+				}
+			}
+			say("SpringBoard: FB cand sid=%u %zux%zu bpr=%zu seed=%u nz=%u/64", sid, w, h, bpr, seed, nz);
+			if (nz > 0 && (bestCopy == nil || seed > bestSeed || (seed == bestSeed && nz > bestNz))) {
+				bestCopy = [NSData dataWithBytes:base length:bpr * h];
+				bestSid = sid;
+				bestW = w;
+				bestH = h;
+				bestBpr = bpr;
+				bestFmt = fmt;
+				bestSeed = seed;
+				bestNz = nz;
+			}
+		}
 		pIOSurfaceUnlock(surf, 1, NULL);
 		CFRelease((CFTypeRef)surf);
+		if (matched >= 3 && bestCopy != nil && sid >= 256) {
+			break;
+		}
+	}
+
+	if (bestCopy == nil) {
+		say("SpringBoard: FB snapshot no non-zero %zux%zu BGRA surface found (matched=%u)", dispW, dispH, matched);
 		return nil;
 	}
 
-	size_t total_bytes = bpr * h;
-	NSData *copy = [NSData dataWithBytes:base length:total_bytes];
-	const uint32_t *px = (const uint32_t *)base;
-	size_t stride_px = bpr / 4;
-	unsigned nz = 0;
-	for (unsigned i = 0; i < 16; i++) {
-		size_t sy = (h * (i + 1)) / 17;
-		size_t sx = (w * ((i * 5) % 16 + 1)) / 17;
-		if ((px[sy * stride_px + sx] & 0x00ffffffu) != 0) {
-			nz++;
-		}
-	}
-	pIOSurfaceUnlock(surf, 1, NULL);
-	CFRelease((CFTypeRef)surf);
-
 	void *cs = pCGColorSpaceCreateDeviceRGB();
-	void *prov = cs != NULL ? pCGDataProviderCreateWithCFData((__bridge CFDataRef)copy) : NULL;
+	void *prov = cs != NULL ? pCGDataProviderCreateWithCFData((__bridge CFDataRef)bestCopy) : NULL;
 	uint32_t bitmapInfo = (2u << 12) | 6u; /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst ('BGRA') */
 	void *cg = (cs != NULL && prov != NULL) ?
-	    pCGImageCreate(w, h, 8, 32, bpr, cs, bitmapInfo, prov, NULL, false, 0) : NULL;
+	    pCGImageCreate(bestW, bestH, 8, 32, bestBpr, cs, bitmapInfo, prov, NULL, false, 0) : NULL;
 	if (prov != NULL) pCGDataProviderRelease(prov);
 	if (cs != NULL) pCGColorSpaceRelease(cs);
 	if (cg == NULL) {
-		say("SpringBoard: FB snapshot CGImageCreate failed (%zux%zu)", w, h);
+		say("SpringBoard: FB snapshot CGImageCreate failed (%zux%zu)", bestW, bestH);
 		return nil;
 	}
 
@@ -4321,8 +4343,8 @@ sb_capture_fb_uiimage(void)
 	    ((id (*)(id, SEL, void *, double, long))objc_msgSend)(uiImg,
 	        sel_registerName("imageWithCGImage:scale:orientation:"), cg, scale, 0L) : nil;
 	pCGImageRelease(cg);
-	say("SpringBoard: FB snapshot %zux%zu bpr=%zu fmt=0x%08x nz=%u/16 scale=%.1f -> %s",
-	    w, h, bpr, fmt, nz, scale, img != nil ? object_getClassName(img) : "NIL");
+	say("SpringBoard: FB snapshot picked sid=%u %zux%zu bpr=%zu fmt=0x%08x seed=%u nz=%u/64 scale=%.1f -> %s",
+	    bestSid, bestW, bestH, bestBpr, bestFmt, bestSeed, bestNz, scale, img != nil ? object_getClassName(img) : "NIL");
 	return img;
 }
 
