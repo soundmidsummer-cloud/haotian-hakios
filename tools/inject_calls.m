@@ -3617,7 +3617,100 @@ vm_install_activity_hooks(void)
 
 static IMP ss_ph_changes_was;
 static IMP ss_ph_changes_wait_was;
+static IMP ss_create_shot_was;
+static IMP ss_reg_persist_was;
 static bool ss_diag_dumped;
+static bool ss_extra_probed;
+
+static void
+ss_probe_cls(const char *cname, const char *const *keys, size_t nkeys)
+{
+	Class cls = objc_getClass(cname);
+	if (cls == Nil) {
+		say("ss-probe %s: absent", cname);
+		return;
+	}
+	unsigned nm = 0;
+	Method *ms = class_copyMethodList(cls, &nm);
+	char buf[420];
+	size_t off = (size_t)snprintf(buf, sizeof(buf), "ss-probe %s (%u):", cname, nm);
+	for (unsigned i = 0; ms != NULL && i < nm; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (sn == NULL) continue;
+		bool match = false;
+		for (size_t k = 0; k < nkeys; k++) {
+			if (strstr(sn, keys[k]) != NULL) {
+				match = true;
+				break;
+			}
+		}
+		if (!match) continue;
+		const char *enc = method_getTypeEncoding(ms[i]) ?: "?";
+		int need = snprintf(NULL, 0, " %s(%s)", sn, enc);
+		if (off + (size_t)need + 2 >= sizeof(buf)) {
+			break;
+		}
+		off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s(%s)", sn, enc);
+	}
+	free(ms);
+	say("%s", buf);
+}
+
+static void
+ss_log_env_desc(const char *who, id env)
+{
+	if (env == nil) {
+		say("%s: envDesc=nil", who);
+		return;
+	}
+	@try {
+		id surf = [env respondsToSelector:sel_registerName("imageSurface")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(env, sel_registerName("imageSurface")) : nil;
+		id ident = [env respondsToSelector:sel_registerName("identifier")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(env, sel_registerName("identifier")) : nil;
+		id scale_v = nil;
+		id size_v = nil;
+		@try { scale_v = [env valueForKey:@"imageScale"]; } @catch (NSException *e) { (void)e; }
+		@try { size_v = [env valueForKey:@"imagePixelSize"]; } @catch (NSException *e) { (void)e; }
+		say("%s: envDesc=%s id=%s surface=%s scale=%s pixelSize=%s",
+		    who, object_getClassName(env),
+		    [ident description].UTF8String ?: "(nil)",
+		    surf != nil ? "non-nil" : "NIL",
+		    [scale_v description].UTF8String ?: "?",
+		    [size_v description].UTF8String ?: "?");
+	} @catch (NSException *e) {
+		say("%s: envDesc inspect EXCEPTION: %s", who, e.name.UTF8String ?: "?");
+	}
+}
+
+static id
+ss_create_shot_fn(id self, SEL _cmd, id envDesc)
+{
+	ss_log_env_desc("SSSScreenshotManager createScreenshot", envDesc);
+	id res = ss_create_shot_was != NULL ?
+	    ((id (*)(id, SEL, id))ss_create_shot_was)(self, _cmd, envDesc) : nil;
+	say("SSSScreenshotManager createScreenshot -> %s",
+	    res != nil ? object_getClassName(res) : "NIL");
+	return res;
+}
+
+static void
+ss_reg_persist_fn(id self, SEL _cmd, id persistable, id opts, void (^regBlock)(id, id, NSError *))
+{
+	say("SSSScreenshotAssetManager registerImageForPersistable: persist=%s opts=%s",
+	    persistable != nil ? object_getClassName(persistable) : "nil",
+	    opts != nil ? object_getClassName(opts) : "nil");
+	void (^wrapped)(id, id, NSError *) = ^(id a, id b, NSError *err) {
+		say("SSSScreenshotAssetManager regBlock -> a=%s b=%s err=%s",
+		    a != nil ? object_getClassName(a) : "nil",
+		    b != nil ? object_getClassName(b) : "nil",
+		    err != nil ? [[err description] UTF8String] : "nil");
+		if (regBlock != nil) {
+			regBlock(a, b, err);
+		}
+	};
+	((void (*)(id, SEL, id, id, id))ss_reg_persist_was)(self, _cmd, persistable, opts, wrapped);
+}
 
 static void
 ss_ph_changes_fn(id self, SEL _cmd, void (^changeBlock)(void), void (^completion)(BOOL, NSError *))
@@ -3663,32 +3756,41 @@ screenshot_install_diag_hooks(void)
 			say("hooked -[PHPhotoLibrary performChangesAndWait:error:]");
 		}
 	}
-	if (!ss_diag_dumped) {
-		Class sm = objc_getClass("SSSScreenshotManager");
-		if (sm != Nil) {
-			ss_diag_dumped = true;
-			unsigned nm = 0;
-			Method *ms = class_copyMethodList(sm, &nm);
-			char buf[420];
-			size_t off = (size_t)snprintf(buf, sizeof(buf), "SSSScreenshotManager (%u):", nm);
-			for (unsigned i = 0; ms != NULL && i < nm; i++) {
-				const char *sn = sel_getName(method_getName(ms[i]));
-				if (sn == NULL) continue;
-				if (strstr(sn, "save") == NULL && strstr(sn, "Save") == NULL &&
-				    strstr(sn, "persist") == NULL && strstr(sn, "Persist") == NULL &&
-				    strstr(sn, "export") == NULL && strstr(sn, "Export") == NULL &&
-				    strstr(sn, "screenshot") == NULL && strstr(sn, "Screenshot") == NULL) {
-					continue;
-				}
-				int need = snprintf(NULL, 0, " %s", sn);
-				if (off + (size_t)need + 2 >= sizeof(buf)) {
-					break;
-				}
-				off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s", sn);
-			}
-			free(ms);
-			say("%s", buf);
+	Class sm = objc_getClass("SSSScreenshotManager");
+	if (sm != Nil) {
+		Method mc = class_getInstanceMethod(sm, sel_registerName("createScreenshotWithEnvironmentDescription:"));
+		const char *ec = mc != NULL ? method_getTypeEncoding(mc) : NULL;
+		if (mc != NULL && ss_create_shot_was == NULL && ec != NULL && strcmp(ec, "@24@0:8@16") == 0) {
+			ss_create_shot_was = method_setImplementation(mc, (IMP)ss_create_shot_fn);
+			say("hooked -[SSSScreenshotManager createScreenshotWithEnvironmentDescription:]");
 		}
+		if (!ss_diag_dumped) {
+			ss_diag_dumped = true;
+			static const char *const keys[] = {
+				"save", "Save", "persist", "Persist", "export", "Export", "screenshot", "Screenshot"
+			};
+			ss_probe_cls("SSSScreenshotManager", keys, sizeof(keys) / sizeof(keys[0]));
+		}
+	}
+	Class am = objc_getClass("SSSScreenshotAssetManager");
+	if (am != Nil && ss_reg_persist_was == NULL) {
+		Method mr = class_getInstanceMethod(am,
+		    sel_registerName("registerImageForPersistable:options:withRegistrationBlock:"));
+		const char *er = mr != NULL ? method_getTypeEncoding(mr) : NULL;
+		if (mr != NULL && er != NULL && strcmp(er, "v40@0:8@16@24@?32") == 0) {
+			ss_reg_persist_was = method_setImplementation(mr, (IMP)ss_reg_persist_fn);
+			say("hooked -[SSSScreenshotAssetManager registerImageForPersistable:options:withRegistrationBlock:]");
+		}
+	}
+	if (!ss_extra_probed) {
+		ss_extra_probed = true;
+		static const char *const keys[] = {
+			"screenshot", "Screenshot", "save", "Save", "persist", "Persist",
+			"present", "Present", "show", "Show", "image", "Image", "register", "Register"
+		};
+		ss_probe_cls("SSSScreenshotAssetManager", keys, sizeof(keys) / sizeof(keys[0]));
+		ss_probe_cls("SSSViewControllerManager", keys, sizeof(keys) / sizeof(keys[0]));
+		ss_probe_cls("SSScreenshotsViewController", keys, sizeof(keys) / sizeof(keys[0]));
 	}
 }
 
@@ -3988,9 +4090,67 @@ sb_probe_pd_class(const char *cname)
 	say("%s", buf);
 }
 
+static IMP sb_cap_send_was;
+static IMP sb_cap_take_was;
+static bool sb_ss_probed;
+
+static void
+sb_cap_send_fn(id self, SEL _cmd, id opts)
+{
+	say("SpringBoard: -[SSScreenCapturer _sendEnvironmentDescriptionsWithPresentationOptions:] opts=%s",
+	    opts != nil ? object_getClassName(opts) : "nil");
+	if (sb_cap_send_was != NULL) {
+		((void (*)(id, SEL, id))sb_cap_send_was)(self, _cmd, opts);
+	}
+}
+
+static void
+sb_cap_take_fn(id self, SEL _cmd, id optsColl, id presOpts)
+{
+	say("SpringBoard: -[SSScreenCapturer takeScreenshotWithOptionsCollection:presentationOptions:] opts=%s pres=%s",
+	    optsColl != nil ? object_getClassName(optsColl) : "nil",
+	    presOpts != nil ? object_getClassName(presOpts) : "nil");
+	if (sb_cap_take_was != NULL) {
+		((void (*)(id, SEL, id, id))sb_cap_take_was)(self, _cmd, optsColl, presOpts);
+	}
+}
+
+static void
+sb_install_screenshot_trace_hooks(void)
+{
+	if (!sb_ss_probed) {
+		sb_ss_probed = true;
+		static const char *const keys[] = {
+			"screenshot", "Screenshot", "capture", "Capture", "snapshot", "Snapshot",
+			"surface", "Surface", "environment", "Environment"
+		};
+		ss_probe_cls("SSScreenCapturer", keys, sizeof(keys) / sizeof(keys[0]));
+		ss_probe_cls("SSMainScreenSnapshotter", keys, sizeof(keys) / sizeof(keys[0]));
+		ss_probe_cls("SBScreenshotManager", keys, sizeof(keys) / sizeof(keys[0]));
+	}
+	Class cap = objc_getClass("SSScreenCapturer");
+	if (cap != Nil) {
+		Method m1 = class_getInstanceMethod(cap,
+		    sel_registerName("_sendEnvironmentDescriptionsWithPresentationOptions:"));
+		const char *e1 = m1 != NULL ? method_getTypeEncoding(m1) : NULL;
+		if (m1 != NULL && sb_cap_send_was == NULL && e1 != NULL && strcmp(e1, "v24@0:8@16") == 0) {
+			sb_cap_send_was = method_setImplementation(m1, (IMP)sb_cap_send_fn);
+			say("SpringBoard: hooked -[SSScreenCapturer _sendEnvironmentDescriptionsWithPresentationOptions:]");
+		}
+		Method m2 = class_getInstanceMethod(cap,
+		    sel_registerName("takeScreenshotWithOptionsCollection:presentationOptions:"));
+		const char *e2 = m2 != NULL ? method_getTypeEncoding(m2) : NULL;
+		if (m2 != NULL && sb_cap_take_was == NULL && e2 != NULL && strcmp(e2, "v32@0:8@16@24") == 0) {
+			sb_cap_take_was = method_setImplementation(m2, (IMP)sb_cap_take_fn);
+			say("SpringBoard: hooked -[SSScreenCapturer takeScreenshotWithOptionsCollection:presentationOptions:]");
+		}
+	}
+}
+
 static void
 sb_install_powerdown_hooks(void)
 {
+	sb_install_screenshot_trace_hooks();
 	unsigned hooked = 0;
 	if (!sb_pd_probed) {
 		sb_pd_probed = true;

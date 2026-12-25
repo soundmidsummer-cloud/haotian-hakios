@@ -2672,13 +2672,32 @@ is_data_switch(SEL sel)
 	    strstr(name, "Bundle") == NULL;
 }
 
+static BOOL
+spec_is_dual_sim_picker(id sp)
+{
+	if (sp == nil) {
+		return NO;
+	}
+	Class ds_cls = objc_getClass("PSUICellularDataSpecifier");
+	if (ds_cls != Nil && [sp isKindOfClass:ds_cls]) {
+		return YES;
+	}
+	if ([sp respondsToSelector:sel_registerName("values")]) {
+		id vals = ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("values"));
+		if ([vals isKindOfClass:[NSArray class]] && [(NSArray *)vals count] >= 2) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
 static void (*orig_set_pref)(id, SEL, id, id);
 static void
 my_set_pref(id self, SEL _cmd, id value, id specifier)
 {
 	SEL setter = spec_selector(specifier, "setter");
 
-	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+	if (!spec_is_dual_sim_picker(specifier) && is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
 		BOOL on = [value boolValue];
 
 		data_switch_set(on, on ? "Settings' Cellular Data switch: on" : "Settings' Cellular Data switch: off");
@@ -2693,7 +2712,7 @@ static id (*orig_read_pref)(id, SEL, id);
 static id
 my_read_pref(id self, SEL _cmd, id specifier)
 {
-	if (is_data_switch(spec_selector(specifier, "getter"))) {
+	if (!spec_is_dual_sim_picker(specifier) && is_data_switch(spec_selector(specifier, "getter"))) {
 		return [NSNumber numberWithBool:data_switch_on()];
 	}
 	return orig_read_pref(self, _cmd, specifier);
@@ -2705,7 +2724,7 @@ my_perform_setter(id self, SEL _cmd, id value)
 {
 	SEL setter = spec_selector(self, "setter");
 
-	if (is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
+	if (!spec_is_dual_sim_picker(self) && is_data_switch(setter) && [value respondsToSelector:@selector(boolValue)]) {
 		BOOL on = [value boolValue];
 
 		data_switch_set(on, on ? "Settings' Cellular Data switch (specifier): on" :
@@ -2720,7 +2739,7 @@ static id (*orig_perform_getter)(id, SEL);
 static id
 my_perform_getter(id self, SEL _cmd)
 {
-	if (is_data_switch(spec_selector(self, "getter"))) {
+	if (!spec_is_dual_sim_picker(self) && is_data_switch(spec_selector(self, "getter"))) {
 		return [NSNumber numberWithBool:data_switch_on()];
 	}
 	return orig_perform_getter(self, _cmd);
@@ -2833,7 +2852,7 @@ my_dual_sim_capable(id self, SEL _cmd)
 
 /* ---- Settings -> General -> About (PSGAboutDataSource): honest kernel-derived rows ---- */
 
-static id (*orig_about_specifiers)(id, SEL);
+static void (*orig_about_load_specifiers)(id, SEL);
 static BOOL about_hooked;
 
 static BOOL
@@ -2964,122 +2983,148 @@ spec_is_sim_group(id sp, int slot)
 	    [ident rangeOfString:@"BACK_SIM"].location != NSNotFound;
 }
 
-static id
-my_about_specifiers(id self, SEL _cmd)
+static void
+my_about_load_specifiers(id self, SEL _cmd)
 {
-	id orig = orig_about_specifiers != NULL ? orig_about_specifiers(self, _cmd) : nil;
-	if (![orig isKindOfClass:[NSArray class]]) {
-		return orig;
-	}
-	static BOOL dumped_about;
-	NSMutableArray *list = [NSMutableArray arrayWithArray:(NSArray *)orig];
-	if (!dumped_about) {
-		dumped_about = YES;
-		NSUInteger limit = list.count < 40 ? list.count : 40;
-		cell_log("About: PSGAboutDataSource specifiers (%lu total, showing %lu):",
-		    (unsigned long)list.count, (unsigned long)limit);
-		for (NSUInteger i = 0; i < limit; i++) {
+	@try {
+		if (orig_about_load_specifiers != NULL) {
+			orig_about_load_specifiers(self, _cmd);
+		}
+		id raw = [self respondsToSelector:sel_registerName("specifiers")] ?
+		    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("specifiers")) : nil;
+		if (raw == nil) {
+			Ivar iv = class_getInstanceVariable(object_getClass(self), "_specifiers");
+			if (iv != NULL) {
+				raw = *(id *)((char *)(void *)self + ivar_getOffset(iv));
+			}
+		}
+		if (![raw isKindOfClass:[NSMutableArray class]] || [(NSMutableArray *)raw count] == 0) {
+			cell_log("About: loadSpecifiers left _specifiers %s (count=%lu)",
+			    raw != nil ? object_getClassName(raw) : "nil",
+			    [raw respondsToSelector:@selector(count)] ?
+			        (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(raw, sel_registerName("count")) : 0UL);
+			return;
+		}
+		NSMutableArray *list = (NSMutableArray *)raw;
+		static BOOL dumped_about;
+		if (!dumped_about) {
+			dumped_about = YES;
+			NSUInteger limit = list.count < 40 ? list.count : 40;
+			cell_log("About: PSGAboutDataSource loadSpecifiers (%lu total, showing %lu):",
+			    (unsigned long)list.count, (unsigned long)limit);
+			for (NSUInteger i = 0; i < limit; i++) {
+				id sp = [list objectAtIndex:i];
+				NSString *id_s = spec_id_str(sp) ?: @"(nil)";
+				NSString *nm_s = spec_name_str(sp) ?: @"(nil)";
+				cell_log("About[%lu]: id=%s name=%s cell=%ld",
+				    (unsigned long)i, id_s.UTF8String, nm_s.UTF8String, spec_cell_type(sp));
+			}
+		}
+
+		BOOL zh = pref_is_zh();
+		NSString *bb = baseband_version_string();
+		int reg = kernel_int("kern.hakios.cellular_registered");
+		int sim1 = kernel_int("kern.hakios.cellular_sim");
+		int sim2 = kernel_int("kern.hakios.cellular_sim2");
+		NSString *op = valid_operator_name();
+		NSString *net_val = (reg != 0) ? op : (zh ? @"无服务" : @"No Service");
+		NSString *radio_val = about_radio_string(zh);
+		BOOL has_modem = NO;
+		BOOL has_hakios_sim1 = NO;
+		BOOL has_hakios_sim2 = NO;
+		NSUInteger carrier_lock_idx = NSNotFound;
+		NSUInteger front_idx = NSNotFound;
+		NSUInteger back_idx = NSNotFound;
+		NSUInteger cert_idx = NSNotFound;
+
+		for (NSUInteger i = 0; i < list.count; i++) {
 			id sp = [list objectAtIndex:i];
-			NSString *id_s = spec_id_str(sp) ?: @"(nil)";
-			NSString *nm_s = spec_name_str(sp) ?: @"(nil)";
-			cell_log("About[%lu]: id=%s name=%s cell=%ld",
-			    (unsigned long)i, id_s.UTF8String, nm_s.UTF8String, spec_cell_type(sp));
-		}
-	}
-
-	BOOL zh = pref_is_zh();
-	NSString *bb = baseband_version_string();
-	int reg = kernel_int("kern.hakios.cellular_registered");
-	int sim1 = kernel_int("kern.hakios.cellular_sim");
-	int sim2 = kernel_int("kern.hakios.cellular_sim2");
-	NSString *op = valid_operator_name();
-	NSString *net_val = (reg != 0) ? op : (zh ? @"无服务" : @"No Service");
-	NSString *radio_val = about_radio_string(zh);
-	BOOL has_modem = NO;
-	NSUInteger carrier_lock_idx = NSNotFound;
-	NSUInteger front_idx = NSNotFound;
-	NSUInteger back_idx = NSNotFound;
-	NSUInteger cert_idx = NSNotFound;
-
-	for (NSUInteger i = 0; i < list.count; i++) {
-		id sp = [list objectAtIndex:i];
-		NSString *id_s = spec_id_str(sp) ?: @"";
-		NSString *nm_s = spec_name_str(sp) ?: @"";
-		if ([id_s isEqualToString:@"MODEM_VERSION"] ||
-		    [nm_s isEqualToString:@"Modem Firmware"] ||
-		    [nm_s isEqualToString:@"调制解调器固件"]) {
-			has_modem = YES;
-			if (bb != nil && [sp respondsToSelector:sel_registerName("setProperty:forKey:")]) {
-				((void (*)(id, SEL, id, id))objc_msgSend)(sp, sel_registerName("setProperty:forKey:"), bb, @"value");
+			NSString *id_s = spec_id_str(sp) ?: @"";
+			NSString *nm_s = spec_name_str(sp) ?: @"";
+			if ([id_s isEqualToString:@"HAKIOS_SIM1_NETWORK"]) {
+				has_hakios_sim1 = YES;
+			}
+			if ([id_s isEqualToString:@"HAKIOS_SIM2_NETWORK"]) {
+				has_hakios_sim2 = YES;
+			}
+			if ([id_s isEqualToString:@"MODEM_VERSION"] ||
+			    [nm_s isEqualToString:@"Modem Firmware"] ||
+			    [nm_s isEqualToString:@"调制解调器固件"]) {
+				has_modem = YES;
+				if (bb != nil && [sp respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(sp, sel_registerName("setProperty:forKey:"), bb, @"value");
+				}
+			}
+			if ([id_s rangeOfString:@"CARRIER_LOCK"].location != NSNotFound ||
+			    [nm_s isEqualToString:@"Carrier Lock"] ||
+			    [nm_s isEqualToString:@"运营商锁"]) {
+				carrier_lock_idx = i;
+			}
+			if (front_idx == NSNotFound && spec_is_sim_group(sp, 1)) {
+				front_idx = i;
+			}
+			if (back_idx == NSNotFound && spec_is_sim_group(sp, 2)) {
+				back_idx = i;
+			}
+			if (cert_idx == NSNotFound && ([id_s rangeOfString:@"CERT_TRUST"].location != NSNotFound ||
+			    [nm_s isEqualToString:@"Certificate Trust Settings"] ||
+			    [nm_s isEqualToString:@"证书信任设置"])) {
+				cert_idx = i;
 			}
 		}
-		if ([id_s rangeOfString:@"CARRIER_LOCK"].location != NSNotFound ||
-		    [nm_s isEqualToString:@"Carrier Lock"] ||
-		    [nm_s isEqualToString:@"运营商锁"]) {
-			carrier_lock_idx = i;
-		}
-		if (front_idx == NSNotFound && spec_is_sim_group(sp, 1)) {
-			front_idx = i;
-		}
-		if (back_idx == NSNotFound && spec_is_sim_group(sp, 2)) {
-			back_idx = i;
-		}
-		if (cert_idx == NSNotFound && ([id_s rangeOfString:@"CERT_TRUST"].location != NSNotFound ||
-		    [nm_s isEqualToString:@"Certificate Trust Settings"] ||
-		    [nm_s isEqualToString:@"证书信任设置"])) {
-			cert_idx = i;
-		}
-	}
 
-	/* Ensure Back SIM rows are populated cleanly when sim2 >= 1 (reverse insert order). */
-	if (back_idx != NSNotFound && has_sim2()) {
-		BOOL has_child = (back_idx + 1 < list.count && spec_cell_type([list objectAtIndex:back_idx + 1]) != 0L);
-		if (!has_child) {
-			NSString *s2_status = (sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected");
-			id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", net_val);
-			id r2 = make_about_kv_spec(self, @"HAKIOS_SIM2_CARRIER", zh ? @"运营商" : @"Carrier", op);
-			id r3 = make_about_kv_spec(self, @"HAKIOS_SIM2_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s2_status);
-			NSUInteger ins = back_idx + 1;
-			if (r3 != nil) [list insertObject:r3 atIndex:ins];
-			if (r2 != nil) [list insertObject:r2 atIndex:ins];
-			if (r1 != nil) [list insertObject:r1 atIndex:ins];
-		}
-	}
-
-	/* Ensure Front SIM rows are populated cleanly (reverse insert order). */
-	if (front_idx != NSNotFound) {
-		BOOL has_child = (front_idx + 1 < list.count && spec_cell_type([list objectAtIndex:front_idx + 1]) != 0L);
-		if (!has_child) {
-			NSString *s1_status = (sim1 >= 2) ? (zh ? @"就绪" : @"Ready") :
-			    (sim1 == 1 ? (zh ? @"已检测到" : @"Detected") : (zh ? @"无 SIM 卡" : @"No SIM"));
-			id r1 = make_about_kv_spec(self, @"HAKIOS_SIM1_NETWORK", zh ? @"网络" : @"Network", net_val);
-			id r2 = make_about_kv_spec(self, @"HAKIOS_SIM1_CARRIER", zh ? @"运营商" : @"Carrier", op);
-			id r3 = make_about_kv_spec(self, @"HAKIOS_SIM1_RADIO", zh ? @"蜂窝网络技术" : @"Network Technology", radio_val);
-			id r4 = make_about_kv_spec(self, @"HAKIOS_SIM1_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s1_status);
-			NSUInteger ins = front_idx + 1;
-			if (r4 != nil) [list insertObject:r4 atIndex:ins];
-			if (r3 != nil) [list insertObject:r3 atIndex:ins];
-			if (r2 != nil) [list insertObject:r2 atIndex:ins];
-			if (r1 != nil) [list insertObject:r1 atIndex:ins];
-		}
-	}
-
-	/* Ensure Modem Firmware row is present with honest SM8750-MPSS value. */
-	if (!has_modem && bb != nil) {
-		id msp = make_about_kv_spec(self, @"MODEM_VERSION", zh ? @"调制解调器固件" : @"Modem Firmware", bb);
-		if (msp != nil) {
-			if (carrier_lock_idx != NSNotFound) {
-				[list insertObject:msp atIndex:carrier_lock_idx];
-			} else if (front_idx != NSNotFound) {
-				[list insertObject:msp atIndex:front_idx];
-			} else if (cert_idx != NSNotFound && cert_idx > 0) {
-				[list insertObject:msp atIndex:cert_idx - 1];
-			} else {
-				[list addObject:msp];
+		/* Ensure Back SIM rows are populated cleanly in place when sim2 >= 1 (reverse insert order). */
+		if (back_idx != NSNotFound && has_sim2() && !has_hakios_sim2) {
+			BOOL has_child = (back_idx + 1 < list.count && spec_cell_type([list objectAtIndex:back_idx + 1]) != 0L);
+			if (!has_child) {
+				NSString *s2_status = (sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected");
+				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", net_val);
+				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM2_CARRIER", zh ? @"运营商" : @"Carrier", op);
+				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM2_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s2_status);
+				NSUInteger ins = back_idx + 1;
+				if (r3 != nil) [list insertObject:r3 atIndex:ins];
+				if (r2 != nil) [list insertObject:r2 atIndex:ins];
+				if (r1 != nil) [list insertObject:r1 atIndex:ins];
 			}
 		}
+
+		/* Ensure Front SIM rows are populated cleanly in place (reverse insert order). */
+		if (front_idx != NSNotFound && !has_hakios_sim1) {
+			BOOL has_child = (front_idx + 1 < list.count && spec_cell_type([list objectAtIndex:front_idx + 1]) != 0L);
+			if (!has_child) {
+				NSString *s1_status = (sim1 >= 2) ? (zh ? @"就绪" : @"Ready") :
+				    (sim1 == 1 ? (zh ? @"已检测到" : @"Detected") : (zh ? @"无 SIM 卡" : @"No SIM"));
+				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM1_NETWORK", zh ? @"网络" : @"Network", net_val);
+				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM1_CARRIER", zh ? @"运营商" : @"Carrier", op);
+				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM1_RADIO", zh ? @"蜂窝网络技术" : @"Network Technology", radio_val);
+				id r4 = make_about_kv_spec(self, @"HAKIOS_SIM1_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s1_status);
+				NSUInteger ins = front_idx + 1;
+				if (r4 != nil) [list insertObject:r4 atIndex:ins];
+				if (r3 != nil) [list insertObject:r3 atIndex:ins];
+				if (r2 != nil) [list insertObject:r2 atIndex:ins];
+				if (r1 != nil) [list insertObject:r1 atIndex:ins];
+			}
+		}
+
+		/* Ensure Modem Firmware row is present with honest SM8750-MPSS value. */
+		if (!has_modem && bb != nil) {
+			id msp = make_about_kv_spec(self, @"MODEM_VERSION", zh ? @"调制解调器固件" : @"Modem Firmware", bb);
+			if (msp != nil) {
+				if (carrier_lock_idx != NSNotFound) {
+					[list insertObject:msp atIndex:carrier_lock_idx];
+				} else if (front_idx != NSNotFound) {
+					[list insertObject:msp atIndex:front_idx];
+				} else if (cert_idx != NSNotFound && cert_idx > 0) {
+					[list insertObject:msp atIndex:cert_idx - 1];
+				} else {
+					[list addObject:msp];
+				}
+			}
+		}
+	} @catch (NSException *e) {
+		cell_log("About: loadSpecifiers EXCEPTION: %s (%s)",
+		    e.name.UTF8String ?: "?", e.reason.UTF8String ?: "?");
 	}
-	return list;
 }
 
 static void
@@ -3198,6 +3243,10 @@ cell_hook_panes(void)
 		cell_hook(cls, "subscriptionContextForPlanItem:cachedSubscriptionContexts:", "@32@0:8@16@24",
 		    (IMP)my_sub_ctx_for_plan, NULL);
 		cell_hook(cls, "_fetchPlanItemsIfNeeded", "v16@0:8", (IMP)noop0, NULL);
+		Class pi_cls = objc_getClass("CTCellularPlanItem");
+		if (pi_cls != Nil) {
+			cell_hook(pi_cls, "isSelected", "B16@0:8", (IMP)ret_yes, NULL);
+		}
 	}
 	if (!cpm_hooked && (cls = objc_getClass("CTCellularPlanManager")) != Nil) {
 		cpm_hooked = YES;
@@ -3249,7 +3298,7 @@ cell_hook_panes(void)
 		about_hooked = YES;
 		probe_about_methods(cls);
 		class_addMethod(cls, sel_registerName("hakios_about_value:"), (IMP)hakios_about_spec_value, "@24@0:8@16");
-		cell_hook(cls, "specifiers", "@16@0:8", (IMP)my_about_specifiers, (IMP *)&orig_about_specifiers);
+		cell_hook(cls, "loadSpecifiers", "v16@0:8", (IMP)my_about_load_specifiers, (IMP *)&orig_about_load_specifiers);
 	}
 	hook_cellular_classes();
 }
