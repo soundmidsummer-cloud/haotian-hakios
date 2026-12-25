@@ -711,6 +711,8 @@ set_typed(id obj, const char *ivar_name, NSString *key, id value)
 }
 
 static BOOL pref_is_zh(void);
+static void notify_cell_controllers(void);
+static long spec_cell_type(id sp);
 
 static void
 make_active_contexts(void)
@@ -1432,6 +1434,30 @@ build_xpc_response(id req, const char *rcls)
 }
 @end
 
+static NSMutableDictionary *g_cap_state;
+
+static NSString *
+cap_state_key(id ctx, id cap, long *slot_out, NSString **cap_out)
+{
+	long slot = 1;
+	if (ctx != nil && [ctx respondsToSelector:@selector(slotID)]) {
+		slot = ((long (*)(id, SEL))objc_msgSend)(ctx, @selector(slotID));
+	}
+	NSString *capStr = cap != nil ? [cap description] : @"(nil)";
+	if (slot_out != NULL) *slot_out = slot;
+	if (cap_out != NULL) *cap_out = capStr;
+	return [NSString stringWithFormat:@"%ld:%@", slot, capStr];
+}
+
+static BOOL
+cap_is_disable_cellular(NSString *capStr)
+{
+	if (capStr == nil) return NO;
+	return [capStr rangeOfString:@"Disable" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+	    [capStr rangeOfString:@"TurnOff" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+	    [capStr rangeOfString:@"Off" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 @implementation HakiosFakeCommCenter
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
@@ -1552,9 +1578,53 @@ build_xpc_response(id req, const char *rcls)
 	} else if (strcmp(name, "context:getSystemCapabilities:") == 0) {
 		answered = answer_with(inv, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "context:getCapability:completion:") == 0) {
-		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+		id ctx_arg = nil, cap_arg = nil;
+		if (inv.methodSignature.numberOfArguments >= 4) [inv getArgument:&ctx_arg atIndex:2];
+		if (inv.methodSignature.numberOfArguments >= 5) [inv getArgument:&cap_arg atIndex:3];
+		long slot = 1;
+		NSString *capStr = nil;
+		NSString *key = cap_state_key(ctx_arg, cap_arg, &slot, &capStr);
+		NSNumber *stored = g_cap_state != nil ? [g_cap_state objectForKey:key] : nil;
+		BOOL val = stored != nil ? [stored boolValue] : (cap_is_disable_cellular(capStr) ? NO : YES);
+		static int gc_logs;
+		if (gc_logs++ < 16) {
+			cell_log("CommCenter getCapability slot=%ld cap=%s -> %d",
+			    slot, capStr.UTF8String ?: "(nil)", val ? 1 : 0);
+		}
+		answered = answer_bool_obj_err(inv, val, [NSDictionary dictionary], sync);
 	} else if (strcmp(name, "context:canSetCapability:completion:") == 0) {
+		id ctx_arg = nil, cap_arg = nil;
+		if (inv.methodSignature.numberOfArguments >= 4) [inv getArgument:&ctx_arg atIndex:2];
+		if (inv.methodSignature.numberOfArguments >= 5) [inv getArgument:&cap_arg atIndex:3];
+		long slot = 1;
+		NSString *capStr = nil;
+		(void)cap_state_key(ctx_arg, cap_arg, &slot, &capStr);
+		static int csc_logs;
+		if (csc_logs++ < 16) {
+			cell_log("CommCenter canSetCapability slot=%ld cap=%s -> 1",
+			    slot, capStr.UTF8String ?: "(nil)");
+		}
 		answered = answer_bool_obj_err(inv, YES, [NSDictionary dictionary], sync);
+	} else if (strcmp(name, "context:setCapability:enabled:info:completion:") == 0) {
+		id ctx_arg = nil, cap_arg = nil;
+		BOOL en = NO;
+		if (inv.methodSignature.numberOfArguments >= 4) [inv getArgument:&ctx_arg atIndex:2];
+		if (inv.methodSignature.numberOfArguments >= 5) [inv getArgument:&cap_arg atIndex:3];
+		if (inv.methodSignature.numberOfArguments >= 6) [inv getArgument:&en atIndex:4];
+		long slot = 1;
+		NSString *capStr = nil;
+		NSString *key = cap_state_key(ctx_arg, cap_arg, &slot, &capStr);
+		if (g_cap_state == nil) {
+			g_cap_state = [[NSMutableDictionary alloc] init];
+		}
+		[g_cap_state setObject:@(en) forKey:key];
+		cell_log("CommCenter setCapability slot=%ld cap=%s enabled=%d",
+		    slot, capStr.UTF8String ?: "(nil)", en ? 1 : 0);
+		if (cap_is_disable_cellular(capStr)) {
+			data_switch_set(!en, en ? "Settings SIM Turn Off Cellular: off" : "Settings SIM Turn Off Cellular: on");
+			notify_cell_controllers();
+		}
+		answered = answer_only_err(inv, nil, sync);
 	} else if (strcmp(name, "isHighDataModeSupported:completion:") == 0) {
 		answered = answer_bool(inv, YES, sync);
 	} else if (strcmp(name, "getSupportDynamicDataSimSwitch:") == 0) {
@@ -2358,6 +2428,77 @@ my_empty_array(id self, SEL _cmd)
 	return @[];
 }
 
+static int
+slot_from_plan_ref(id ref)
+{
+	if (ref == nil) {
+		return 1;
+	}
+	@try {
+		if ([ref respondsToSelector:sel_registerName("iccid")]) {
+			id ic = ((id (*)(id, SEL))objc_msgSend)(ref, sel_registerName("iccid"));
+			NSString *ics = [ic isKindOfClass:[NSString class]] ? (NSString *)ic : nil;
+			if (ics != nil && [ics rangeOfString:@"hakios-sim-2"].location != NSNotFound) {
+				return 2;
+			}
+		}
+		if ([ref respondsToSelector:sel_registerName("planId")]) {
+			id pid = ((id (*)(id, SEL))objc_msgSend)(ref, sel_registerName("planId"));
+			NSString *pids = [pid isKindOfClass:[NSString class]] ? (NSString *)pid : nil;
+			if (pids != nil && ([pids rangeOfString:@"hakios-sim-2"].location != NSNotFound ||
+			    [pids rangeOfString:@"000000000002"].location != NSNotFound)) {
+				return 2;
+			}
+		}
+		NSString *desc = [ref description];
+		if (desc != nil && ([desc rangeOfString:@"hakios-sim-2"].location != NSNotFound ||
+		    [desc rangeOfString:@"000000000002"].location != NSNotFound)) {
+			return 2;
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return 1;
+}
+
+static id
+my_plan_from_ref(id self, SEL _cmd, id ref)
+{
+	static int hits;
+	(void)self;
+	if (ref == nil) {
+		return nil;
+	}
+	NSArray *items = make_plan_items();
+	if (items.count == 0) {
+		return nil;
+	}
+	int slot = slot_from_plan_ref(ref);
+	id res = (slot == 2 && items.count >= 2) ? [items objectAtIndex:1] : [items objectAtIndex:0];
+	if (hits++ < 6) {
+		NSString *desc = [ref description] ?: @"(nil)";
+		if (desc.length > 140) desc = [desc substringToIndex:140];
+		cell_log("Settings: %s ref=%s -> slot %d", sel_getName(_cmd), desc.UTF8String ?: "(nil)", slot);
+	}
+	return res;
+}
+
+static id
+my_plan_for_sub_ctx(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	NSArray *items = make_plan_items();
+	if (items.count == 0) {
+		return nil;
+	}
+	long slot = 1;
+	if (ctx != nil && [ctx respondsToSelector:@selector(slotID)]) {
+		slot = ((long (*)(id, SEL))objc_msgSend)(ctx, @selector(slotID));
+	}
+	return (slot == 2 && items.count >= 2) ? [items objectAtIndex:1] : [items objectAtIndex:0];
+}
+
 static id
 my_sub_ctx_for_plan(id self, SEL _cmd, id plan, id cached)
 {
@@ -2369,6 +2510,179 @@ my_sub_ctx_for_plan(id self, SEL _cmd, id plan, id cached)
 		return the_context2;
 	}
 	return the_context;
+}
+
+static id
+my_sub_ctx_for_plan_1arg(id self, SEL _cmd, id plan)
+{
+	return my_sub_ctx_for_plan(self, _cmd, plan, nil);
+}
+
+static void
+probe_all_methods(const char *cname, unsigned limit)
+{
+	Class cls = objc_getClass(cname);
+	if (cls == Nil) {
+		return;
+	}
+	unsigned n = 0;
+	Method *ms = class_copyMethodList(cls, &n);
+	if (ms == NULL) {
+		return;
+	}
+	char buf[384];
+	size_t off = (size_t)snprintf(buf, sizeof(buf), "all-methods %s (%u):", cname, n);
+	unsigned shown = 0;
+	for (unsigned i = 0; i < n && i < limit; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (sn == NULL) continue;
+		int need = snprintf(NULL, 0, " %s(%s)", sn, method_getTypeEncoding(ms[i]) ?: "?");
+		if (off + (size_t)need + 2 >= sizeof(buf)) {
+			cell_log("%s", buf);
+			off = (size_t)snprintf(buf, sizeof(buf), "all-methods %s+:", cname);
+			if (++shown >= 6) break;
+		}
+		off += (size_t)snprintf(buf + off, sizeof(buf) - off, " %s(%s)", sn, method_getTypeEncoding(ms[i]) ?: "?");
+	}
+	if (off > 0) {
+		cell_log("%s", buf);
+	}
+	free(ms);
+}
+
+static id (*orig_plg_specifiers)(id, SEL);
+static id
+my_plg_specifiers(id self, SEL _cmd)
+{
+	static int hits;
+	id specs = orig_plg_specifiers != NULL ? orig_plg_specifiers(self, _cmd) : nil;
+	if (hits++ < 6) {
+		BOOL is_priv = NO;
+		@try {
+			id pv = [self valueForKey:@"isPrivateNetworkPlansList"];
+			if ([pv respondsToSelector:@selector(boolValue)]) is_priv = [pv boolValue];
+		} @catch (NSException *e) {
+			(void)e;
+		}
+		unsigned long cnt = [specs isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)specs count] : 0UL;
+		cell_log("PLG specifiers: isPrivate=%d count=%lu", is_priv ? 1 : 0, cnt);
+		if ([specs isKindOfClass:[NSArray class]]) {
+			for (id sp in (NSArray *)specs) {
+				id ident = [sp respondsToSelector:@selector(identifier)] ? [sp performSelector:@selector(identifier)] : nil;
+				id nm = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
+				long ct = spec_cell_type(sp);
+				cell_log("PLG   spec id=%s name=%s cellType=%ld",
+				    [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : "(nil)",
+				    [nm isKindOfClass:[NSString class]] ? [(NSString *)nm UTF8String] : "(nil)",
+				    ct);
+			}
+		}
+	}
+	return specs;
+}
+
+static NSString *
+label_text_of(id cell, const char *key)
+{
+	NSString *txt = nil;
+	@try {
+		id lbl = [cell valueForKey:[NSString stringWithUTF8String:key]];
+		if (lbl != nil && [lbl respondsToSelector:sel_registerName("text")]) {
+			id t = ((id (*)(id, SEL))objc_msgSend)(lbl, sel_registerName("text"));
+			if ([t isKindOfClass:[NSString class]]) txt = (NSString *)t;
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return txt;
+}
+
+static BOOL
+set_label_text_of(id cell, const char *key, NSString *val)
+{
+	if (val == nil) return NO;
+	@try {
+		id lbl = [cell valueForKey:[NSString stringWithUTF8String:key]];
+		if (lbl != nil && [lbl respondsToSelector:sel_registerName("setText:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(lbl, sel_registerName("setText:"), val);
+			return YES;
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return NO;
+}
+
+static void (*orig_plan_cell_refresh)(id, SEL, id);
+static void
+my_plan_cell_refresh(id self, SEL _cmd, id specifier)
+{
+	static int hits;
+	if (orig_plan_cell_refresh != NULL) {
+		orig_plan_cell_refresh(self, _cmd, specifier);
+	}
+	int slot = 1;
+	@try {
+		id ref = nil;
+		if (specifier != nil && [specifier respondsToSelector:sel_registerName("propertyForKey:")]) {
+			ref = ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"),
+			    @"PSUICellularPlanReference");
+		}
+		if (ref != nil) {
+			slot = slot_from_plan_ref(ref);
+		} else if (specifier != nil) {
+			NSString *ident = [specifier respondsToSelector:@selector(identifier)] ?
+			    [specifier performSelector:@selector(identifier)] : nil;
+			NSString *sdesc = [specifier description];
+			if ((ident != nil && [ident rangeOfString:@"hakios-sim-2"].location != NSNotFound) ||
+			    (sdesc != nil && ([sdesc rangeOfString:@"hakios-sim-2"].location != NSNotFound ||
+			    [sdesc rangeOfString:@"000000000002"].location != NSNotFound))) {
+				slot = 2;
+			}
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	BOOL zh = pref_is_zh();
+	NSString *want_badge = zh ? (slot == 2 ? @"副" : @"主") : (slot == 2 ? @"S" : @"P");
+	NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
+	NSString *want_on = zh ? @"打开" : @"On";
+
+	NSString *b_before = label_text_of(self, "_badgeView") ?: label_text_of(self, "_centeredBadgeView");
+	NSString *n_before = label_text_of(self, "_nameLabel") ?: label_text_of(self, "_centeredNameLabel") ?:
+	    label_text_of(self, "textLabel");
+	NSString *num_before = label_text_of(self, "_numberLabel");
+	NSString *st_before = label_text_of(self, "_statusLabel") ?: label_text_of(self, "detailTextLabel");
+
+	BOOL fixed = NO;
+	if (b_before == nil || b_before.length == 0) {
+		if (set_label_text_of(self, "_badgeView", want_badge)) fixed = YES;
+		if (set_label_text_of(self, "_centeredBadgeView", want_badge)) fixed = YES;
+	}
+	if (n_before == nil || n_before.length == 0 || [n_before rangeOfString:@"(null)"].location != NSNotFound) {
+		if (set_label_text_of(self, "_nameLabel", want_name)) fixed = YES;
+		if (set_label_text_of(self, "_centeredNameLabel", want_name)) fixed = YES;
+		if (set_label_text_of(self, "textLabel", want_name)) fixed = YES;
+	}
+	if (st_before != nil && ([st_before isEqualToString:@"Off"] || [st_before isEqualToString:@"关闭"] ||
+	    [st_before isEqualToString:@"已关闭"])) {
+		if (set_label_text_of(self, "_statusLabel", want_on)) fixed = YES;
+		if (set_label_text_of(self, "detailTextLabel", want_on)) fixed = YES;
+	}
+	if (num_before != nil && [num_before rangeOfString:@"(null)"].location != NSNotFound) {
+		NSString *op = valid_operator_name();
+		if (op != nil && set_label_text_of(self, "_numberLabel", op)) fixed = YES;
+	}
+
+	if (hits++ < 6) {
+		cell_log("PlanCell slot=%d before(badge=\"%s\" name=\"%s\" num=\"%s\" status=\"%s\") fixed=%d",
+		    slot,
+		    b_before.UTF8String ?: "(nil)",
+		    n_before.UTF8String ?: "(nil)",
+		    num_before.UTF8String ?: "(nil)",
+		    st_before.UTF8String ?: "(nil)",
+		    fixed ? 1 : 0);
+	}
 }
 
 static id
@@ -3471,6 +3785,12 @@ cell_hook_panes(void)
 		cell_hook(cls, "danglingPlanItems", "@16@0:8", (IMP)my_empty_array, NULL);
 		cell_hook(cls, "subscriptionContextForPlanItem:cachedSubscriptionContexts:", "@32@0:8@16@24",
 		    (IMP)my_sub_ctx_for_plan, NULL);
+		cell_hook(cls, "subscriptionContextForPlanItem:", "@24@0:8@16",
+		    (IMP)my_sub_ctx_for_plan_1arg, NULL);
+		cell_hook(cls, "planFromReference:", "@24@0:8@16", (IMP)my_plan_from_ref, NULL);
+		cell_hook(cls, "planFromReferenceSafe:", "@24@0:8@16", (IMP)my_plan_from_ref, NULL);
+		cell_hook(cls, "selectedPlanItems", "@16@0:8", (IMP)my_plan_items, NULL);
+		cell_hook(cls, "planItemForSubscriptionContext:", "@24@0:8@16", (IMP)my_plan_for_sub_ctx, NULL);
 		cell_hook(cls, "_fetchPlanItemsIfNeeded", "v16@0:8", (IMP)noop0, NULL);
 		Class pi_cls = objc_getClass("CTCellularPlanItem");
 		if (pi_cls != Nil) {
@@ -3478,6 +3798,17 @@ cell_hook_panes(void)
 		}
 		probe_cell_methods("PSUICellularPlanListGroup");
 		probe_cell_methods("PSUICellularPlanTableCell");
+		probe_all_methods("PSUICellularPlanListGroup", 32);
+		probe_all_methods("PSUICellularPlanTableCell", 32);
+		Class plg_cls = objc_getClass("PSUICellularPlanListGroup");
+		if (plg_cls != Nil) {
+			cell_hook(plg_cls, "specifiers", "@16@0:8", (IMP)my_plg_specifiers, (IMP *)&orig_plg_specifiers);
+		}
+		Class pc_cls = objc_getClass("PSUICellularPlanTableCell");
+		if (pc_cls != Nil) {
+			cell_hook(pc_cls, "refreshCellContentsWithSpecifier:", "v24@0:8@16",
+			    (IMP)my_plan_cell_refresh, (IMP *)&orig_plan_cell_refresh);
+		}
 	}
 	if (!cpm_hooked && (cls = objc_getClass("CTCellularPlanManager")) != Nil) {
 		cpm_hooked = YES;

@@ -4133,9 +4133,206 @@ static IMP sb_snap_take_was;
 static bool sb_ss_probed;
 
 static id
+sb_capture_fb_uiimage(void)
+{
+	typedef void *(*fn_IOServiceMatching)(const char *);
+	typedef uint32_t (*fn_IOServiceGetMatchingService)(uint32_t, void *);
+	typedef int (*fn_IOServiceOpen)(uint32_t, uint32_t, uint32_t, uint32_t *);
+	typedef int (*fn_IOConnectCallScalarMethod)(uint32_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+	typedef int (*fn_IOServiceClose)(uint32_t);
+	typedef int (*fn_IOObjectRelease)(uint32_t);
+	typedef void *(*fn_IOSurfaceLookupFromMachPort)(mach_port_t);
+	typedef void *(*fn_IOSurfaceLookup)(uint32_t);
+	typedef int (*fn_IOSurfaceLock)(void *, uint32_t, uint32_t *);
+	typedef int (*fn_IOSurfaceUnlock)(void *, uint32_t, uint32_t *);
+	typedef size_t (*fn_IOSurfaceGetDim)(void *);
+	typedef void *(*fn_IOSurfaceGetBaseAddress)(void *);
+	typedef uint32_t (*fn_IOSurfaceGetPixelFormat)(void *);
+	typedef void *(*fn_CGColorSpaceCreateDeviceRGB)(void);
+	typedef void (*fn_CGColorSpaceRelease)(void *);
+	typedef void *(*fn_CGDataProviderCreateWithCFData)(CFDataRef);
+	typedef void (*fn_CGDataProviderRelease)(void *);
+	typedef void *(*fn_CGImageCreate)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, int);
+	typedef void (*fn_CGImageRelease)(void *);
+
+	static bool resolved;
+	static fn_IOServiceMatching pIOServiceMatching;
+	static fn_IOServiceGetMatchingService pIOServiceGetMatchingService;
+	static fn_IOServiceOpen pIOServiceOpen;
+	static fn_IOConnectCallScalarMethod pIOConnectCallScalarMethod;
+	static fn_IOServiceClose pIOServiceClose;
+	static fn_IOObjectRelease pIOObjectRelease;
+	static fn_IOSurfaceLookupFromMachPort pIOSurfaceLookupFromMachPort;
+	static fn_IOSurfaceLookup pIOSurfaceLookup;
+	static fn_IOSurfaceLock pIOSurfaceLock;
+	static fn_IOSurfaceUnlock pIOSurfaceUnlock;
+	static fn_IOSurfaceGetDim pIOSurfaceGetWidth;
+	static fn_IOSurfaceGetDim pIOSurfaceGetHeight;
+	static fn_IOSurfaceGetDim pIOSurfaceGetBytesPerRow;
+	static fn_IOSurfaceGetBaseAddress pIOSurfaceGetBaseAddress;
+	static fn_IOSurfaceGetPixelFormat pIOSurfaceGetPixelFormat;
+	static fn_CGColorSpaceCreateDeviceRGB pCGColorSpaceCreateDeviceRGB;
+	static fn_CGColorSpaceRelease pCGColorSpaceRelease;
+	static fn_CGDataProviderCreateWithCFData pCGDataProviderCreateWithCFData;
+	static fn_CGDataProviderRelease pCGDataProviderRelease;
+	static fn_CGImageCreate pCGImageCreate;
+	static fn_CGImageRelease pCGImageRelease;
+
+	if (!resolved) {
+		resolved = true;
+		void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_NOLOAD);
+		if (iokit == NULL) iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+		void *iosurf = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY | RTLD_NOLOAD);
+		if (iosurf == NULL) iosurf = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
+		void *cglib = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_NOLOAD);
+		if (cglib == NULL) cglib = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+		if (iokit != NULL) {
+			pIOServiceMatching = (fn_IOServiceMatching)dlsym(iokit, "IOServiceMatching");
+			pIOServiceGetMatchingService = (fn_IOServiceGetMatchingService)dlsym(iokit, "IOServiceGetMatchingService");
+			pIOServiceOpen = (fn_IOServiceOpen)dlsym(iokit, "IOServiceOpen");
+			pIOConnectCallScalarMethod = (fn_IOConnectCallScalarMethod)dlsym(iokit, "IOConnectCallScalarMethod");
+			pIOServiceClose = (fn_IOServiceClose)dlsym(iokit, "IOServiceClose");
+			pIOObjectRelease = (fn_IOObjectRelease)dlsym(iokit, "IOObjectRelease");
+		}
+		if (iosurf != NULL) {
+			pIOSurfaceLookupFromMachPort = (fn_IOSurfaceLookupFromMachPort)dlsym(iosurf, "IOSurfaceLookupFromMachPort");
+			pIOSurfaceLookup = (fn_IOSurfaceLookup)dlsym(iosurf, "IOSurfaceLookup");
+			pIOSurfaceLock = (fn_IOSurfaceLock)dlsym(iosurf, "IOSurfaceLock");
+			pIOSurfaceUnlock = (fn_IOSurfaceUnlock)dlsym(iosurf, "IOSurfaceUnlock");
+			pIOSurfaceGetWidth = (fn_IOSurfaceGetDim)dlsym(iosurf, "IOSurfaceGetWidth");
+			pIOSurfaceGetHeight = (fn_IOSurfaceGetDim)dlsym(iosurf, "IOSurfaceGetHeight");
+			pIOSurfaceGetBytesPerRow = (fn_IOSurfaceGetDim)dlsym(iosurf, "IOSurfaceGetBytesPerRow");
+			pIOSurfaceGetBaseAddress = (fn_IOSurfaceGetBaseAddress)dlsym(iosurf, "IOSurfaceGetBaseAddress");
+			pIOSurfaceGetPixelFormat = (fn_IOSurfaceGetPixelFormat)dlsym(iosurf, "IOSurfaceGetPixelFormat");
+		}
+		if (cglib != NULL) {
+			pCGColorSpaceCreateDeviceRGB = (fn_CGColorSpaceCreateDeviceRGB)dlsym(cglib, "CGColorSpaceCreateDeviceRGB");
+			pCGColorSpaceRelease = (fn_CGColorSpaceRelease)dlsym(cglib, "CGColorSpaceRelease");
+			pCGDataProviderCreateWithCFData = (fn_CGDataProviderCreateWithCFData)dlsym(cglib, "CGDataProviderCreateWithCFData");
+			pCGDataProviderRelease = (fn_CGDataProviderRelease)dlsym(cglib, "CGDataProviderRelease");
+			pCGImageCreate = (fn_CGImageCreate)dlsym(cglib, "CGImageCreate");
+			pCGImageRelease = (fn_CGImageRelease)dlsym(cglib, "CGImageRelease");
+		}
+	}
+
+	if (pIOServiceMatching == NULL || pIOServiceGetMatchingService == NULL ||
+	    pIOServiceOpen == NULL || pIOConnectCallScalarMethod == NULL ||
+	    pIOServiceClose == NULL || pIOObjectRelease == NULL ||
+	    pIOSurfaceLookupFromMachPort == NULL || pIOSurfaceLock == NULL ||
+	    pIOSurfaceUnlock == NULL || pIOSurfaceGetWidth == NULL ||
+	    pIOSurfaceGetHeight == NULL || pIOSurfaceGetBytesPerRow == NULL ||
+	    pIOSurfaceGetBaseAddress == NULL || pIOSurfaceGetPixelFormat == NULL ||
+	    pCGColorSpaceCreateDeviceRGB == NULL || pCGColorSpaceRelease == NULL ||
+	    pCGDataProviderCreateWithCFData == NULL || pCGDataProviderRelease == NULL ||
+	    pCGImageCreate == NULL || pCGImageRelease == NULL) {
+		say("SpringBoard: FB snapshot missing symbols");
+		return nil;
+	}
+
+	void *surf = NULL;
+	void *match = pIOServiceMatching("IOMobileFramebuffer");
+	uint32_t svc = match != NULL ? pIOServiceGetMatchingService(0, match) : 0;
+	uint32_t conn = 0;
+	if (svc != 0) {
+		int kr = pIOServiceOpen(svc, mach_task_self(), 0, &conn);
+		if (kr == 0 && conn != 0) {
+			uint64_t out_port = 0;
+			uint32_t out_cnt = 1;
+			kr = pIOConnectCallScalarMethod(conn, 3 /* kFBMethodGetLayerDefaultSurface */,
+			    NULL, 0, &out_port, &out_cnt);
+			if (kr == 0 && out_cnt >= 1 && out_port != 0) {
+				surf = pIOSurfaceLookupFromMachPort((mach_port_t)out_port);
+			}
+			if (out_port != 0) {
+				mach_port_deallocate(mach_task_self(), (mach_port_t)out_port);
+			}
+		}
+		if (conn != 0) {
+			pIOServiceClose(conn);
+		}
+		pIOObjectRelease(svc);
+	}
+	if (surf == NULL && pIOSurfaceLookup != NULL) {
+		surf = pIOSurfaceLookup(1);
+	}
+	if (surf == NULL) {
+		say("SpringBoard: FB snapshot no surface (svc=%u conn=%u)", svc, conn);
+		return nil;
+	}
+
+	int lr = pIOSurfaceLock(surf, 1 /* kIOSurfaceLockReadOnly */, NULL);
+	if (lr != 0) {
+		say("SpringBoard: FB snapshot IOSurfaceLock failed (%d)", lr);
+		CFRelease((CFTypeRef)surf);
+		return nil;
+	}
+	size_t w = pIOSurfaceGetWidth(surf);
+	size_t h = pIOSurfaceGetHeight(surf);
+	size_t bpr = pIOSurfaceGetBytesPerRow(surf);
+	void *base = pIOSurfaceGetBaseAddress(surf);
+	uint32_t fmt = pIOSurfaceGetPixelFormat(surf);
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || bpr < w * 4 || bpr > 65536 || base == NULL) {
+		say("SpringBoard: FB snapshot invalid dims %zux%zu bpr=%zu fmt=0x%08x base=%p", w, h, bpr, fmt, base);
+		pIOSurfaceUnlock(surf, 1, NULL);
+		CFRelease((CFTypeRef)surf);
+		return nil;
+	}
+
+	size_t total_bytes = bpr * h;
+	NSData *copy = [NSData dataWithBytes:base length:total_bytes];
+	const uint32_t *px = (const uint32_t *)base;
+	size_t stride_px = bpr / 4;
+	unsigned nz = 0;
+	for (unsigned i = 0; i < 16; i++) {
+		size_t sy = (h * (i + 1)) / 17;
+		size_t sx = (w * ((i * 5) % 16 + 1)) / 17;
+		if ((px[sy * stride_px + sx] & 0x00ffffffu) != 0) {
+			nz++;
+		}
+	}
+	pIOSurfaceUnlock(surf, 1, NULL);
+	CFRelease((CFTypeRef)surf);
+
+	void *cs = pCGColorSpaceCreateDeviceRGB();
+	void *prov = cs != NULL ? pCGDataProviderCreateWithCFData((__bridge CFDataRef)copy) : NULL;
+	uint32_t bitmapInfo = (2u << 12) | 6u; /* kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst ('BGRA') */
+	void *cg = (cs != NULL && prov != NULL) ?
+	    pCGImageCreate(w, h, 8, 32, bpr, cs, bitmapInfo, prov, NULL, false, 0) : NULL;
+	if (prov != NULL) pCGDataProviderRelease(prov);
+	if (cs != NULL) pCGColorSpaceRelease(cs);
+	if (cg == NULL) {
+		say("SpringBoard: FB snapshot CGImageCreate failed (%zux%zu)", w, h);
+		return nil;
+	}
+
+	double scale = 3.0;
+	Class scr_cls = objc_getClass("UIScreen");
+	if (scr_cls != Nil) {
+		id scr = ((id (*)(id, SEL))objc_msgSend)(scr_cls, sel_registerName("mainScreen"));
+		if (scr != nil) {
+			double s = ((double (*)(id, SEL))objc_msgSend)(scr, sel_registerName("scale"));
+			if (s > 0.0 && s <= 4.0) {
+				scale = s;
+			}
+		}
+	}
+	Class uiImg = objc_getClass("UIImage");
+	id img = uiImg != Nil ?
+	    ((id (*)(id, SEL, void *, double, long))objc_msgSend)(uiImg,
+	        sel_registerName("imageWithCGImage:scale:orientation:"), cg, scale, 0L) : nil;
+	pCGImageRelease(cg);
+	say("SpringBoard: FB snapshot %zux%zu bpr=%zu fmt=0x%08x nz=%u/16 scale=%.1f -> %s",
+	    w, h, bpr, fmt, nz, scale, img != nil ? object_getClassName(img) : "NIL");
+	return img;
+}
+
+static id
 sb_snap_take_fn(id self, SEL _cmd)
 {
 	id res = sb_snap_take_was != NULL ? ((id (*)(id, SEL))sb_snap_take_was)(self, _cmd) : nil;
+	if (res == nil) {
+		res = sb_capture_fb_uiimage();
+	}
 	id sz = nil;
 	if (res != nil) {
 		@try { sz = [res valueForKey:@"size"]; } @catch (NSException *e) { (void)e; }
