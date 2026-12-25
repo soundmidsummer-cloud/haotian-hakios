@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -717,6 +718,59 @@ static int slot_from_plan_ref(id ref);
 static BOOL g_sim_enabled[2] = { YES, YES };
 static int g_data_slot = 1;  /* 1 = Primary, 2 = Secondary */
 static int g_voice_slot = 1; /* 1 = Primary, 2 = Secondary */
+static BOOL g_roaming_on;
+static BOOL g_low_data_on;
+
+#define HAKIOS_CELL_PREFS_PATH "/tmp/hakios-cellular-prefs.dat"
+
+static void
+prefs_load(void)
+{
+	int fd = open(HAKIOS_CELL_PREFS_PATH, O_RDONLY);
+	if (fd < 0) {
+		return;
+	}
+	char buf[128];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	buf[n] = '\0';
+	int ds = 1, vs = 1, s1 = 1, s2 = 1, rm = 0, ld = 0;
+	if (sscanf(buf, "data=%d voice=%d s1=%d s2=%d roam=%d low=%d",
+	    &ds, &vs, &s1, &s2, &rm, &ld) == 6) {
+		g_data_slot = (ds == 2) ? 2 : 1;
+		g_voice_slot = (vs == 2) ? 2 : 1;
+		g_sim_enabled[0] = (s1 != 0);
+		g_sim_enabled[1] = (s2 != 0);
+		g_roaming_on = (rm != 0);
+		g_low_data_on = (ld != 0);
+	}
+}
+
+static void
+prefs_save(void)
+{
+	char buf[128];
+	int len = snprintf(buf, sizeof(buf), "data=%d voice=%d s1=%d s2=%d roam=%d low=%d\n",
+	    g_data_slot == 2 ? 2 : 1,
+	    g_voice_slot == 2 ? 2 : 1,
+	    g_sim_enabled[0] ? 1 : 0,
+	    g_sim_enabled[1] ? 1 : 0,
+	    g_roaming_on ? 1 : 0,
+	    g_low_data_on ? 1 : 0);
+	if (len <= 0 || (size_t)len >= sizeof(buf)) {
+		return;
+	}
+	int fd = open(HAKIOS_CELL_PREFS_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+	if (fd < 0) {
+		return;
+	}
+	(void)fchmod(fd, 0666);
+	(void)write(fd, buf, (size_t)len);
+	close(fd);
+}
 
 static void make_subscription(void);
 static void set_data_slot(int slot, const char *how);
@@ -824,12 +878,17 @@ make_active_contexts(void)
 		}
 	}
 	NSArray *arr = info2 != nil ? @[ info1, info2 ] : @[ info1 ];
+	id v_ctx = context_for_slot(g_voice_slot);
+	id d_ctx = context_for_slot(g_data_slot);
+	id v_uuid = (v_ctx != nil && [v_ctx respondsToSelector:@selector(uuid)]) ? [v_ctx performSelector:@selector(uuid)] : uuid1;
+	id d_uuid = (d_ctx != nil && [d_ctx respondsToSelector:@selector(uuid)]) ? [d_ctx performSelector:@selector(uuid)] : uuid1;
 	the_active = [[cx alloc] init];
 	set_typed(the_active, "_subscriptions", @"subscriptions", arr);
 	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", arr);
-	set_typed(the_active, "_voicePreferred", @"voicePreferred", uuid1);
-	set_typed(the_active, "_dataPreferred", @"dataPreferred", uuid1);
-	cell_log("active contexts: made (%lu slot(s), slot 1 preferred for voice and data)", (unsigned long)arr.count);
+	set_typed(the_active, "_voicePreferred", @"voicePreferred", v_uuid ?: uuid1);
+	set_typed(the_active, "_dataPreferred", @"dataPreferred", d_uuid ?: uuid1);
+	cell_log("active contexts: made (%lu slot(s), data=%d voice=%d)",
+	    (unsigned long)arr.count, g_data_slot, g_voice_slot);
 }
 
 static void
@@ -841,7 +900,16 @@ make_subscription(void)
 	if (ctx_cls == Nil || info_cls == Nil) {
 		return;
 	}
+	static BOOL prefs_inited;
+	if (!prefs_inited) {
+		prefs_inited = YES;
+		prefs_load();
+	}
 	BOOL want_sim2 = has_sim2();
+	if (!want_sim2) {
+		g_data_slot = 1;
+		g_voice_slot = 1;
+	}
 	if (the_info != nil && (the_context2 != nil || !want_sim2)) {
 		return;
 	}
@@ -861,10 +929,10 @@ make_subscription(void)
 			kvc_try(the_context, @"labelID", @"hakios-sim-1");
 		}
 		if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
-			kvc_try(the_context, @"userDataPreferred", @YES);
+			kvc_try(the_context, @"userDataPreferred", @(g_data_slot == 1));
 		}
 		if ([the_context respondsToSelector:@selector(setUserDefaultVoice:)]) {
-			kvc_try(the_context, @"userDefaultVoice", @YES);
+			kvc_try(the_context, @"userDefaultVoice", @(g_voice_slot == 1));
 		}
 		if ([the_context respondsToSelector:@selector(setLabel:)]) {
 			kvc_try(the_context, @"label", pref_is_zh() ? @"主号" : @"Primary");
@@ -883,10 +951,10 @@ make_subscription(void)
 				kvc_try(the_context2, @"labelID", @"hakios-sim-2");
 			}
 			if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
-				kvc_try(the_context2, @"userDataPreferred", @NO);
+				kvc_try(the_context2, @"userDataPreferred", @(g_data_slot == 2));
 			}
 			if ([the_context2 respondsToSelector:@selector(setUserDefaultVoice:)]) {
-				kvc_try(the_context2, @"userDefaultVoice", @NO);
+				kvc_try(the_context2, @"userDefaultVoice", @(g_voice_slot == 2));
 			}
 			if ([the_context2 respondsToSelector:@selector(setLabel:)]) {
 				kvc_try(the_context2, @"label", pref_is_zh() ? @"副号" : @"Secondary");
@@ -1073,8 +1141,6 @@ answer_only_err(NSInvocation *inv, NSError *err, BOOL sync)
 	return YES;
 }
 
-static BOOL g_roaming_on;
-static BOOL g_low_data_on;
 static id the_data_status;
 
 /* Complete a 2-arg completion block (value, NSError *) with an explicit error so sync callers never deadlock. */
@@ -1127,7 +1193,72 @@ valid_operator_name(void)
 			}
 		}
 	}
-	return @"中国联通";
+	return kernel_int("kern.hakios.cellular_registered") > 0 ?
+	    (pref_is_zh() ? @"运营商" : @"Carrier") :
+	    (pref_is_zh() ? @"无服务" : @"No Service");
+}
+
+static void
+derive_mcc_mnc(NSString **mcc_out, NSString **mnc_out)
+{
+	char mcc_buf[16] = "", mnc_buf[16] = "";
+	size_t mn = sizeof(mcc_buf) - 1;
+	NSString *mcc = nil, *mnc = nil;
+	if (sysctlbyname("kern.hakios.cellular_mcc", mcc_buf, &mn, NULL, 0) == 0 && mcc_buf[0] != '\0') {
+		mcc = [NSString stringWithUTF8String:mcc_buf];
+	}
+	mn = sizeof(mnc_buf) - 1;
+	if (sysctlbyname("kern.hakios.cellular_mnc", mnc_buf, &mn, NULL, 0) == 0 && mnc_buf[0] != '\0') {
+		mnc = [NSString stringWithUTF8String:mnc_buf];
+	}
+	if (mcc == nil || mnc == nil) {
+		NSString *op = valid_operator_name();
+		if (op != nil && ([op rangeOfString:@"中国联通"].location != NSNotFound ||
+		    [op rangeOfString:@"Unicom" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+			if (mcc == nil) mcc = @"460";
+			if (mnc == nil) mnc = @"01";
+		} else if (op != nil && ([op rangeOfString:@"中国移动"].location != NSNotFound ||
+		    [op rangeOfString:@"Mobile" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+			if (mcc == nil) mcc = @"460";
+			if (mnc == nil) mnc = @"00";
+		} else if (op != nil && ([op rangeOfString:@"中国电信"].location != NSNotFound ||
+		    [op rangeOfString:@"Telecom" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+			if (mcc == nil) mcc = @"460";
+			if (mnc == nil) mnc = @"11";
+		} else if (op != nil && ([op rangeOfString:@"中国广电"].location != NSNotFound ||
+		    [op rangeOfString:@"CBN" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+			if (mcc == nil) mcc = @"460";
+			if (mnc == nil) mnc = @"15";
+		} else {
+			if (mcc == nil) mcc = @"000";
+			if (mnc == nil) mnc = @"00";
+		}
+	}
+	if (mcc_out != NULL) *mcc_out = mcc;
+	if (mnc_out != NULL) *mnc_out = mnc;
+}
+
+static NSString *
+sim_status_for_slot(long slot)
+{
+	int p = (slot == 2) ? kernel_int("kern.hakios.cellular_sim2") : kernel_int("kern.hakios.cellular_sim");
+	return p >= 1 ? @"kCTSIMSupportSIMStatusReady" : @"kCTSIMSupportSIMStatusNotInserted";
+}
+
+static NSString *
+registration_status_string(void)
+{
+	if ((kernel_mode() & MODE_AIRPLANE) != 0 || kernel_int("kern.hakios.cellular_registered") == 0) {
+		return @"kCTRegistrationStatusNotRegistered";
+	}
+	return @"kCTRegistrationStatusRegisteredHome";
+}
+
+static int
+data_status_radio_code(void)
+{
+	int r = kernel_int("kern.hakios.cellular_radio");
+	return (r == 12) ? 10 : (r == 8) ? 7 : (r == 5) ? 4 : 0;
 }
 
 static id
@@ -1182,7 +1313,11 @@ build_xpc_response(id req, const char *rcls)
 	if (strcmp(rcls, "CTXPCSimStatusRequest") == 0) {
 		Class rc = objc_getClass("CTXPCSimCommonResultResponse") ?:
 		    objc_getClass("CTXPCResponseMessage");
-		id obj = make_string_xpc_resp(rc, @"kCTSIMSupportSIMStatusReady");
+		long slot = 1;
+		if (req != nil && [req respondsToSelector:@selector(context)]) {
+			slot = slot_from_any([req performSelector:@selector(context)]);
+		}
+		id obj = make_string_xpc_resp(rc, sim_status_for_slot(slot));
 		if (obj != nil) {
 			return obj;
 		}
@@ -1190,7 +1325,9 @@ build_xpc_response(id req, const char *rcls)
 		Class rc = objc_getClass("CTXPCGetMobileCountryCodeResponse") ?:
 		    objc_getClass("CTXPCSimCommonResultResponse") ?:
 		    objc_getClass("CTXPCResponseMessage");
-		id obj = make_string_xpc_resp(rc, @"460");
+		NSString *mcc = nil;
+		derive_mcc_mnc(&mcc, NULL);
+		id obj = make_string_xpc_resp(rc, mcc);
 		if (obj != nil) {
 			return obj;
 		}
@@ -1567,8 +1704,11 @@ cap_is_disable_cellular(NSString *capStr)
 	} else if (strcmp(name, "getActiveContexts:") == 0) {
 		answered = the_active != nil && answer_with(inv, the_active, sync);
 	} else if (strcmp(name, "getSIMStatus:completion:") == 0) {
-		/* CoreTelephony's kCTSIMSupportSIMStatusReady is this very string */
-		answered = answer_with(inv, @"kCTSIMSupportSIMStatusReady", sync);
+		id ctx_arg = nil;
+		if (inv.methodSignature.numberOfArguments >= 4) {
+			[inv getArgument:&ctx_arg atIndex:2];
+		}
+		answered = answer_with(inv, sim_status_for_slot(slot_from_any(ctx_arg)), sync);
 	} else if (strcmp(name, "getSupports5G:completion:") == 0 ||
 	    strcmp(name, "getDualSimCapability:") == 0) {
 		answered = answer_with(inv, [NSNumber numberWithBool:YES], sync);
@@ -1577,12 +1717,16 @@ cap_is_disable_cellular(NSString *capStr)
 		answered = answer_with(inv, [NSNumber numberWithBool:data_switch_on()], sync);
 	} else if (strcmp(name, "copyMobileSubscriberCountryCode:completion:") == 0 ||
 	    strcmp(name, "getLastKnownMobileCountryCode:completion:") == 0) {
-		answered = answer_with(inv, @"460", sync);
+		NSString *mcc = nil;
+		derive_mcc_mnc(&mcc, NULL);
+		answered = answer_with(inv, mcc, sync);
 	} else if (strcmp(name, "copyMobileSubscriberNetworkCode:completion:") == 0) {
-		answered = answer_with(inv, @"01", sync);
+		NSString *mnc = nil;
+		derive_mcc_mnc(NULL, &mnc);
+		answered = answer_with(inv, mnc, sync);
 	} else if (strcmp(name, "copyRegistrationStatus:completion:") == 0 ||
 	    strcmp(name, "getRegistrationStatus:completion:") == 0) {
-		answered = answer_with(inv, @"kCTRegistrationStatusRegisteredHome", sync);
+		answered = answer_with(inv, registration_status_string(), sync);
 	} else if (strcmp(name, "copyCarrierName:completion:") == 0 ||
 	    strcmp(name, "copyLocalizedOperatorName:completion:") == 0) {
 		answered = answer_with(inv, valid_operator_name(), sync);
@@ -1734,6 +1878,7 @@ cap_is_disable_cellular(NSString *capStr)
 			BOOL st = NO;
 			[inv getArgument:&st atIndex:3];
 			g_roaming_on = st;
+			prefs_save();
 			if (the_data_status != nil && [the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
 				kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
 			}
@@ -1748,6 +1893,7 @@ cap_is_disable_cellular(NSString *capStr)
 			BOOL en = NO;
 			[inv getArgument:&en atIndex:3];
 			g_low_data_on = en;
+			prefs_save();
 		}
 		answered = answer_only_err(inv, nil, sync);
 	} else if (strcmp(name, "setCellularDataEnabled:completion:") == 0 ||
@@ -1964,8 +2110,23 @@ my_sim_status(id self, SEL _cmd, id context)
 {
 	(void)self;
 	(void)_cmd;
-	(void)context;
-	return @"kCTSIMSupportSIMStatusReady";
+	return sim_status_for_slot(slot_from_any(context));
+}
+
+static BOOL
+my_is_sim_missing(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return kernel_int("kern.hakios.cellular_sim") <= 0 && !has_sim2();
+}
+
+static BOOL
+my_is_any_sim_present(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return kernel_int("kern.hakios.cellular_sim") >= 1 || has_sim2();
 }
 
 static BOOL
@@ -2078,6 +2239,7 @@ set_data_slot(int slot, const char *how)
 {
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_data_slot = next;
+	prefs_save();
 	sync_data_voice_prefs();
 	cell_log("Settings: data slot -> %d (%s)", next, how);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -2091,6 +2253,7 @@ set_voice_slot(int slot, const char *how)
 {
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_voice_slot = next;
+	prefs_save();
 	sync_data_voice_prefs();
 	cell_log("Settings: voice slot -> %d (%s)", next, how);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -2454,9 +2617,23 @@ make_plan_items(void)
 static id
 make_data_status(void)
 {
+	BOOL attached = data_switch_on() && kernel_int("kern.hakios.cellular_registered") > 0;
+	int rcode = data_status_radio_code();
 	if (the_data_status != nil) {
 		if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
 			kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
+		}
+		if ([the_data_status respondsToSelector:sel_registerName("setAttached:")]) {
+			kvc_try(the_data_status, @"attached", @(attached));
+		}
+		if ([the_data_status respondsToSelector:sel_registerName("setCellularDataPossible:")]) {
+			kvc_try(the_data_status, @"cellularDataPossible", @(attached));
+		}
+		if ([the_data_status respondsToSelector:sel_registerName("setIndicator:")]) {
+			kvc_try(the_data_status, @"indicator", @(rcode));
+		}
+		if ([the_data_status respondsToSelector:sel_registerName("setRadioTechnology:")]) {
+			kvc_try(the_data_status, @"radioTechnology", @(rcode));
 		}
 		return the_data_status;
 	}
@@ -2467,12 +2644,12 @@ make_data_status(void)
 	@try {
 		id ds = [[cls alloc] init];
 		if (ds != nil) {
-			if ([ds respondsToSelector:sel_registerName("setAttached:")]) kvc_try(ds, @"attached", @YES);
-			if ([ds respondsToSelector:sel_registerName("setCellularDataPossible:")]) kvc_try(ds, @"cellularDataPossible", @YES);
+			if ([ds respondsToSelector:sel_registerName("setAttached:")]) kvc_try(ds, @"attached", @(attached));
+			if ([ds respondsToSelector:sel_registerName("setCellularDataPossible:")]) kvc_try(ds, @"cellularDataPossible", @(attached));
 			if ([ds respondsToSelector:sel_registerName("setInHomeCountry:")]) kvc_try(ds, @"inHomeCountry", @YES);
 			if ([ds respondsToSelector:sel_registerName("setRoamAllowed:")]) kvc_try(ds, @"roamAllowed", @(g_roaming_on));
-			if ([ds respondsToSelector:sel_registerName("setIndicator:")]) kvc_try(ds, @"indicator", @10);
-			if ([ds respondsToSelector:sel_registerName("setRadioTechnology:")]) kvc_try(ds, @"radioTechnology", @10);
+			if ([ds respondsToSelector:sel_registerName("setIndicator:")]) kvc_try(ds, @"indicator", @(rcode));
+			if ([ds respondsToSelector:sel_registerName("setRadioTechnology:")]) kvc_try(ds, @"radioTechnology", @(rcode));
 			the_data_status = [ds retain];
 		}
 	} @catch (NSException *e) {
@@ -2488,18 +2665,20 @@ my_sim_status_dict(id self, SEL _cmd)
 	(void)_cmd;
 	make_subscription();
 	NSMutableDictionary *d = [NSMutableDictionary dictionary];
-	[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:@1];
+	NSString *st1 = sim_status_for_slot(1);
+	[d setObject:st1 forKey:@1];
 	if (the_context != nil) {
 		id uuid = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
 		if (uuid != nil) {
-			[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:uuid];
+			[d setObject:st1 forKey:uuid];
 		}
 	}
-	if (the_context2 != nil) {
-		[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:@2];
+	if (has_sim2() && the_context2 != nil) {
+		NSString *st2 = sim_status_for_slot(2);
+		[d setObject:st2 forKey:@2];
 		id uuid2 = [the_context2 respondsToSelector:@selector(uuid)] ? [the_context2 performSelector:@selector(uuid)] : nil;
 		if (uuid2 != nil) {
-			[d setObject:@"kCTSIMSupportSIMStatusReady" forKey:uuid2];
+			[d setObject:st2 forKey:uuid2];
 		}
 	}
 	return d;
@@ -2805,28 +2984,47 @@ my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 		if (ref != nil) {
 			slot = slot_from_plan_ref(ref);
 		} else if (specifier != nil) {
-			NSString *ident = [specifier respondsToSelector:@selector(identifier)] ?
-			    [specifier performSelector:@selector(identifier)] : nil;
-			NSString *sdesc = [specifier description];
-			if ((ident != nil && [ident rangeOfString:@"hakios-sim-2"].location != NSNotFound) ||
-			    (sdesc != nil && ([sdesc rangeOfString:@"hakios-sim-2"].location != NSNotFound ||
-			    [sdesc rangeOfString:@"000000000002"].location != NSNotFound))) {
-				slot = 2;
+			if ([specifier respondsToSelector:sel_registerName("properties")]) {
+				id props = ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("properties"));
+				if ([props isKindOfClass:[NSDictionary class]]) {
+					for (id pk in (NSDictionary *)props) {
+						id pv = [(NSDictionary *)props objectForKey:pk];
+						if (slot_from_plan_ref(pv) == 2) {
+							slot = 2;
+							break;
+						}
+					}
+				}
+			}
+			if (slot != 2) {
+				NSString *ident = [specifier respondsToSelector:@selector(identifier)] ?
+				    [specifier performSelector:@selector(identifier)] : nil;
+				NSString *sdesc = [specifier description];
+				if ((ident != nil && [ident rangeOfString:@"hakios-sim-2"].location != NSNotFound) ||
+				    (sdesc != nil && ([sdesc rangeOfString:@"hakios-sim-2"].location != NSNotFound ||
+				    [sdesc rangeOfString:@"000000000002"].location != NSNotFound))) {
+					slot = 2;
+				}
 			}
 		}
 	} @catch (NSException *e) {
 		(void)e;
 	}
-	BOOL zh = pref_is_zh();
-	NSString *want_badge = zh ? (slot == 2 ? @"副" : @"主") : (slot == 2 ? @"S" : @"P");
-	NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
-	NSString *want_on = zh ? @"打开" : @"On";
-
 	NSString *b_before = label_text_of(self, "_badgeView") ?: label_text_of(self, "_centeredBadgeView");
 	NSString *n_before = label_text_of(self, "_nameLabel") ?: label_text_of(self, "_centeredNameLabel") ?:
 	    label_text_of(self, "textLabel");
 	NSString *num_before = label_text_of(self, "_numberLabel");
 	NSString *st_before = label_text_of(self, "_statusLabel") ?: label_text_of(self, "detailTextLabel");
+
+	if ((b_before != nil && ([b_before isEqualToString:@"副"] || [b_before isEqualToString:@"S"])) ||
+	    (n_before != nil && ([n_before rangeOfString:@"副号"].location != NSNotFound ||
+	    [n_before rangeOfString:@"Secondary"].location != NSNotFound))) {
+		slot = 2;
+	}
+	BOOL zh = pref_is_zh();
+	NSString *want_badge = zh ? (slot == 2 ? @"副" : @"主") : (slot == 2 ? @"S" : @"P");
+	NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
+	NSString *want_on = zh ? @"打开" : @"On";
 
 	BOOL fixed = NO;
 	if (b_before == nil || b_before.length == 0) {
@@ -2879,6 +3077,7 @@ sim_line_set_enabled(int slot, BOOL enabled, const char *how)
 {
 	int idx = (slot == 2) ? 1 : 0;
 	g_sim_enabled[idx] = enabled;
+	prefs_save();
 	if (idx == 0) {
 		set_plan_selected_ivar(the_plan_item, enabled);
 	} else {
@@ -3093,7 +3292,8 @@ sync_data_status_fields(void)
 	if (the_data_status == nil) {
 		return;
 	}
-	BOOL data_on = data_switch_on();
+	BOOL data_on = data_switch_on() && kernel_int("kern.hakios.cellular_registered") > 0;
+	int rcode = data_status_radio_code();
 	if ([the_data_status respondsToSelector:sel_registerName("setRoamAllowed:")]) {
 		kvc_try(the_data_status, @"roamAllowed", @(g_roaming_on));
 	}
@@ -3102,6 +3302,12 @@ sync_data_status_fields(void)
 	}
 	if ([the_data_status respondsToSelector:sel_registerName("setCellularDataPossible:")]) {
 		kvc_try(the_data_status, @"cellularDataPossible", @(data_on));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setIndicator:")]) {
+		kvc_try(the_data_status, @"indicator", @(rcode));
+	}
+	if ([the_data_status respondsToSelector:sel_registerName("setRadioTechnology:")]) {
+		kvc_try(the_data_status, @"radioTechnology", @(rcode));
 	}
 }
 
@@ -3215,6 +3421,7 @@ my_roaming_set(id self, SEL _cmd, BOOL on)
 	(void)self;
 	(void)_cmd;
 	g_roaming_on = on;
+	prefs_save();
 	cell_log("Settings: Data Roaming -> %s", on ? "on" : "off");
 	notify_cell_controllers();
 }
@@ -3226,6 +3433,7 @@ my_roaming_set_ctx(id self, SEL _cmd, id ctx, BOOL on)
 	(void)_cmd;
 	(void)ctx;
 	g_roaming_on = on;
+	prefs_save();
 	cell_log("Settings: Data Roaming (ctx) -> %s", on ? "on" : "off");
 	notify_cell_controllers();
 }
@@ -4044,6 +4252,90 @@ static BOOL pane_hooked, sim_cache_hooked, detail_hooked, data_cache_hooked, ct_
     cpm_hooked, spec_cls_hooked, list_cls_hooked, netrb_hooked, ctrl_hooked, spec_hooked, list_hooked;
 
 static void
+my_sim_cache_set_default_voice(id self, SEL _cmd, id ctx)
+{
+	(void)self;
+	(void)_cmd;
+	set_voice_slot(slot_from_any(ctx), "PSSimStatusCache setDefaultVoiceSubscriptionContext:");
+}
+
+static id
+my_voice_spec_get(id self, SEL _cmd, id specifier)
+{
+	(void)self;
+	(void)_cmd;
+	id values = (specifier != nil && [specifier respondsToSelector:sel_registerName("values")]) ?
+	    ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("values")) : nil;
+	id titles = (specifier != nil && [specifier respondsToSelector:sel_registerName("titleDictionary")]) ?
+	    ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("titleDictionary")) : nil;
+	if (![values isKindOfClass:[NSArray class]] || [(NSArray *)values count] == 0) {
+		return nil;
+	}
+	NSArray *arr = (NSArray *)values;
+	int target_slot = (g_voice_slot == 2 && has_sim2()) ? 2 : 1;
+	id target_plan = make_plan_item_for_slot(target_slot);
+	id target_ctx = context_for_slot(target_slot);
+	id target_uuid = (target_ctx != nil && [target_ctx respondsToSelector:@selector(uuid)]) ?
+	    [target_ctx performSelector:@selector(uuid)] : nil;
+	NSString *target_ustr = [target_uuid respondsToSelector:@selector(UUIDString)] ?
+	    [target_uuid performSelector:@selector(UUIDString)] : nil;
+	NSString *kw_en = (target_slot == 2) ? @"Secondary" : @"Primary";
+	NSString *kw_zh = (target_slot == 2) ? @"副号" : @"主号";
+	for (id v in arr) {
+		NSString *t = spec_title_for_value(titles, v);
+		if (t != nil && ([t rangeOfString:kw_en].location != NSNotFound ||
+		    [t rangeOfString:kw_zh].location != NSNotFound)) {
+			return v;
+		}
+	}
+	for (id v in arr) {
+		if ((target_plan != nil && v == target_plan) || (target_ustr != nil &&
+		    [[v description] rangeOfString:target_ustr].location != NSNotFound)) {
+			return v;
+		}
+	}
+	NSUInteger idx = (target_slot == 2 && arr.count >= 2) ? 1 : 0;
+	return [arr objectAtIndex:idx];
+}
+
+static void
+my_voice_spec_set(id self, SEL _cmd, id value, id specifier)
+{
+	(void)_cmd;
+	id values = (specifier != nil && [specifier respondsToSelector:sel_registerName("values")]) ?
+	    ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("values")) : nil;
+	id titles = (specifier != nil && [specifier respondsToSelector:sel_registerName("titleDictionary")]) ?
+	    ((id (*)(id, SEL))objc_msgSend)(specifier, sel_registerName("titleDictionary")) : nil;
+	NSString *t = spec_title_for_value(titles, value);
+	int picked_slot = 1;
+	if (t != nil && ([t rangeOfString:@"Secondary"].location != NSNotFound ||
+	    [t rangeOfString:@"副号"].location != NSNotFound)) {
+		picked_slot = 2;
+	} else if (t != nil && ([t rangeOfString:@"Primary"].location != NSNotFound ||
+	    [t rangeOfString:@"主号"].location != NSNotFound)) {
+		picked_slot = 1;
+	} else if ((the_plan_item2 != nil && value == the_plan_item2) || slot_from_any(value) == 2) {
+		picked_slot = 2;
+	} else if ([values isKindOfClass:[NSArray class]] && [(NSArray *)values count] >= 2 &&
+	    [value isEqual:[(NSArray *)values objectAtIndex:1]]) {
+		picked_slot = 2;
+	}
+	cell_log("Settings: Default Voice picker selected slot=%d val=%s title=%s",
+	    picked_slot, [[value description] UTF8String] ?: "(nil)", t.UTF8String ?: "(nil)");
+	set_voice_slot(picked_slot, "PSUIDefaultVoiceLineSpecifier");
+	id host = [self respondsToSelector:sel_registerName("hostController")] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("hostController")) : nil;
+	if (host != nil) {
+		track_cell_ctrl(host);
+		if ([host respondsToSelector:sel_registerName("reloadSpecifier:")]) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				((void (*)(id, SEL, id))objc_msgSend)(host, sel_registerName("reloadSpecifier:"), self);
+			});
+		}
+	}
+}
+
+static void
 cell_hook_panes(void)
 {
 	Class cls;
@@ -4054,8 +4346,8 @@ cell_hook_panes(void)
 		cell_hook(cls, "simStatus:", "@24@0:8@16", (IMP)my_sim_status, (IMP *)&orig_sim_status);
 		cell_hook(cls, "simStatusDict", "@16@0:8", (IMP)my_sim_status_dict, NULL);
 		cell_hook(cls, "subscriptionInfo", "@16@0:8", (IMP)my_sub_info, NULL);
-		cell_hook(cls, "isSIMMissing", "B16@0:8", (IMP)ret_no, NULL);
-		cell_hook(cls, "isAnySimPresent", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "isSIMMissing", "B16@0:8", (IMP)my_is_sim_missing, NULL);
+		cell_hook(cls, "isAnySimPresent", "B16@0:8", (IMP)my_is_any_sim_present, NULL);
 		cell_hook(cls, "isDualSimCapable", "B16@0:8", (IMP)my_dual_sim_capable, NULL);
 		cell_hook(cls, "isSlotActiveDataSlot:", "B24@0:8q16", (IMP)my_slot_active, NULL);
 		cell_hook(cls, "simHardwareInfo:", "q24@0:8@16", (IMP)my_sim_hw_info, NULL);
@@ -4065,6 +4357,7 @@ cell_hook_panes(void)
 		cell_hook(cls, "currentDataSubscriptionContext", "@16@0:8", (IMP)my_active_data_ctx, NULL);
 		cell_hook(cls, "userDefaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_default_voice_ctx, NULL);
 		cell_hook(cls, "defaultVoiceSubscriptionContext", "@16@0:8", (IMP)my_default_voice_ctx, NULL);
+		cell_hook(cls, "setDefaultVoiceSubscriptionContext:", "v24@0:8@16", (IMP)my_sim_cache_set_default_voice, NULL);
 		cell_hook(cls, "fetchSubscriptionContextsHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
 		cell_hook(cls, "fetchSimStatusHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
 		cell_hook(cls, "fetchSimHardwareInfoHasCacheLock:", "v20@0:8B16", (IMP)noop_bool, NULL);
@@ -4105,7 +4398,7 @@ cell_hook_panes(void)
 		plan_cache_probed = YES;
 		probe_cell_methods("PSUICellularPlanManagerCache");
 		probe_cell_methods("CTCellularPlanItem");
-		cell_hook(cls, "hasSubscriptions", "B16@0:8", (IMP)ret_yes, NULL);
+		cell_hook(cls, "hasSubscriptions", "B16@0:8", (IMP)my_is_any_sim_present, NULL);
 		cell_hook(cls, "isCellularDisabled", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isAnyPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
 		cell_hook(cls, "isSelectedPlanActivating", "B16@0:8", (IMP)ret_no, NULL);
@@ -4168,11 +4461,14 @@ cell_hook_panes(void)
 		cell_hook(cls, "didSelectPlanForIMessage:completion:", "v32@0:8@16@?24",
 		    (IMP)my_cpm_did_select_imessage, NULL);
 	}
-	if (objc_getClass("PSUIDefaultVoiceLineSpecifier") != Nil) {
+	if ((cls = objc_getClass("PSUIDefaultVoiceLineSpecifier")) != Nil) {
 		static BOOL dvl_probed;
 		if (!dvl_probed) {
 			dvl_probed = YES;
 			probe_all_methods("PSUIDefaultVoiceLineSpecifier", 24);
+			cell_hook(cls, "defaultVoiceLine:", "@24@0:8@16", (IMP)my_voice_spec_get, NULL);
+			cell_hook(cls, "getDefaultVoiceLine:", "@24@0:8@16", (IMP)my_voice_spec_get, NULL);
+			cell_hook(cls, "setDefaultVoiceLine:specifier:", "v32@0:8@16@24", (IMP)my_voice_spec_set, NULL);
 		}
 	}
 	if (!spec_cls_hooked && (cls = objc_getClass("PSUICellularDataSpecifier")) != Nil) {
@@ -4649,6 +4945,7 @@ static id
 make_cell_entry(void)
 {
 	static Class ce_cls;
+	prefs_load();
 	int sim = kernel_int("kern.hakios.cellular_sim");
 	int reg = kernel_int("kern.hakios.cellular_registered");
 	int bars = kernel_int("kern.hakios.cellular_bars");
@@ -4669,7 +4966,8 @@ make_cell_entry(void)
 		op[0] = '\0';
 	}
 	op[sizeof(op) - 1] = '\0';
-	if ((mode & MODE_AIRPLANE) != 0) {
+	BOOL line_on = (sim > 0) && g_sim_enabled[0] && ((mode & MODE_AIRPLANE) == 0);
+	if (!line_on) {
 		bars = 0;
 		data = 0;
 	}
@@ -4679,22 +4977,23 @@ make_cell_entry(void)
 	if (bars > 4) {
 		bars = 4;
 	}
-	if (bars == 0 && (sim == 2 || reg)) {
+	if (line_on && bars == 0 && (sim == 2 || reg)) {
 		bars = 1;
 	}
 	/* STStatusBarDataCellularType: 0=none, 4=3G, 6=LTE, 10=5G; status: 5=Connected, 2=Searching */
 	int st_type = 0;
-	if (data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+	BOOL slot1_is_data = (g_data_slot == 1 || !has_sim2() || !g_sim_enabled[1]);
+	if (line_on && slot1_is_data && data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
 		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
 	}
-	int st_status = (reg || bars > 0) ? 5 : 2;
+	int st_status = (line_on && (reg || bars > 0)) ? 5 : 2;
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
 	    sel_registerName("init"));
 	if (entry == nil) {
 		return nil;
 	}
 	@try {
-		[entry setValue:[NSNumber numberWithBool:(bars > 0 || data || reg)] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithBool:(line_on && (bars > 0 || data || reg))] forKey:@"enabled"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
@@ -4717,12 +5016,15 @@ static id
 make_secondary_cell_entry(void)
 {
 	static Class ce_cls;
+	prefs_load();
 	int sim2 = kernel_int("kern.hakios.cellular_sim2");
 	int mode = kernel_int("kern.hakios.cellular_mode");
 	int bars = kernel_int("kern.hakios.cellular_bars");
+	int data = kernel_int("kern.hakios.cellular_data");
+	int radio = kernel_int("kern.hakios.cellular_radio");
 	id entry;
 
-	if (sim2 < 1) {
+	if (sim2 < 1 || !g_sim_enabled[1]) {
 		return nil;
 	}
 	if (ce_cls == Nil) {
@@ -4744,6 +5046,10 @@ make_secondary_cell_entry(void)
 			bars = 1;
 		}
 	}
+	int st_type = 0;
+	if (data && g_data_slot == 2 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
+	}
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
 	    sel_registerName("init"));
 	if (entry == nil) {
@@ -4755,7 +5061,7 @@ make_secondary_cell_entry(void)
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
 		[entry setValue:[NSNumber numberWithInt:(sim2 >= 1 ? 5 : 2)] forKey:@"status"];
-		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
 	} @catch (NSException *e) {
 		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
 	}
