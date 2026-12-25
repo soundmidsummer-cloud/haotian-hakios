@@ -1832,11 +1832,34 @@ make_plan_item_for_slot(int slot)
 	NSString *uuid_str = is_primary ? @"00000000-0000-0000-0000-000000000001" : @"00000000-0000-0000-0000-000000000002";
 	@try {
 		NSString *op = valid_operator_name();
-		if (ctx != nil && [ctx respondsToSelector:@selector(uuid)]) {
-			id u = [ctx performSelector:@selector(uuid)];
-			if ([u respondsToSelector:@selector(UUIDString)]) {
-				uuid_str = [u performSelector:@selector(UUIDString)];
+		id ctx_uuid = (ctx != nil && [ctx respondsToSelector:@selector(uuid)]) ?
+		    [ctx performSelector:@selector(uuid)] : nil;
+		if ([ctx_uuid respondsToSelector:@selector(UUIDString)]) {
+			uuid_str = [ctx_uuid performSelector:@selector(UUIDString)];
+		}
+		static BOOL plan_ivars_dumped;
+		if (!plan_ivars_dumped) {
+			plan_ivars_dumped = YES;
+			unsigned niv = 0;
+			Ivar *ivs = class_copyIvarList(item_cls, &niv);
+			char ibuf[400];
+			size_t ioff = (size_t)snprintf(ibuf, sizeof(ibuf), "plan-ivars CTCellularPlanItem (%u):", niv);
+			unsigned iseg = 0;
+			for (unsigned i = 0; ivs != NULL && i < niv; i++) {
+				const char *inm = ivar_getName(ivs[i]) ?: "?";
+				const char *itp = ivar_getTypeEncoding(ivs[i]) ?: "?";
+				int need = snprintf(NULL, 0, " %s(%s)", inm, itp);
+				if (ioff + (size_t)need + 2 >= sizeof(ibuf)) {
+					cell_log("%s", ibuf);
+					ioff = (size_t)snprintf(ibuf, sizeof(ibuf), "plan-ivars CTCellularPlanItem+%u:", ++iseg);
+					if (iseg >= 6) break;
+				}
+				ioff += (size_t)snprintf(ibuf + ioff, sizeof(ibuf) - ioff, " %s(%s)", inm, itp);
 			}
+			if (ioff > 0) {
+				cell_log("%s", ibuf);
+			}
+			free(ivs);
 		}
 		id label = nil;
 		Class lbl_cls = objc_getClass("CTUserLabel");
@@ -1853,8 +1876,7 @@ make_plan_item_for_slot(int slot)
 		id item = nil;
 		/* Exact iOS 26.6.2 (23G90) initializers discovered from CTCellularPlanItem method dump.
 		 * Prefer init12 (physical SIM, plan == nil) so CTCellularPlanItem.name returns op instead of
-		 * delegating to a blank [[CTCellularPlan alloc] init] whose carrierName is nil.
-		 * settingsMode = 1L marks a regular public cellular plan (0L triggered Non-Public Networks). */
+		 * delegating to a blank [[CTCellularPlan alloc] init] whose carrierName is nil. */
 		SEL init14 = sel_registerName(
 		    "initWithCellularPlan:uuid:iccid:name:type:phoneNumber:cachedPhoneNumber:label:"
 		    "isLocalTransferToeSIMSupported:isTransferred:transferredStatus:"
@@ -1865,16 +1887,52 @@ make_plan_item_for_slot(int slot)
 		    "transferredToDeviceDisplayName:supportedTransferOption:settingsMode:");
 		SEL init6 = sel_registerName("initWithCellularPlan:uuid:iccid:name:type:phoneNumber:label:");
 		SEL init5 = sel_registerName("initWithCellularPlan:uuid:type:phoneNumber:label:");
+		static long chosen_settings_mode = -1L;
+		if (chosen_settings_mode < 0L) {
+			chosen_settings_mode = 1L;
+			if ([item_cls instancesRespondToSelector:init12]) {
+				long picked_good = -1L;
+				long picked_nonpriv = -1L;
+				BOOL any_priv = NO;
+				for (long sm_try = 0L; sm_try <= 2L; sm_try++) {
+					id tmp = [((id (*)(id, SEL, id, id, id, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
+					    [item_cls alloc], init12,
+					    plan_key, uuid_str, op, @"", @"", label,
+					    NO, NO, 0L, nil, 0UL, sm_try) autorelease];
+					NSString *td = tmp != nil ? [tmp description] : @"(nil)";
+					NSRange r = [td rangeOfString:@"labelId:"];
+					NSString *tail = (r.location != NSNotFound) ? [td substringFromIndex:r.location] : td;
+					cell_log("plan: settingsMode=%ld tail=%s", sm_try, tail.UTF8String ?: "(nil)");
+					BOOL is_priv = ([tail rangeOfString:@"Private"].location != NSNotFound ||
+					    [tail rangeOfString:@"NonPublic"].location != NSNotFound ||
+					    [tail rangeOfString:@"NPN"].location != NSNotFound);
+					BOOL is_good = ([tail rangeOfString:@"Regular"].location != NSNotFound ||
+					    [tail rangeOfString:@"Public"].location != NSNotFound ||
+					    [tail rangeOfString:@"Default"].location != NSNotFound);
+					if (is_priv) any_priv = YES;
+					if (picked_good < 0L && is_good && !is_priv) picked_good = sm_try;
+					if (picked_nonpriv < 0L && !is_priv) picked_nonpriv = sm_try;
+				}
+				if (picked_good >= 0L) {
+					chosen_settings_mode = picked_good;
+				} else if (picked_nonpriv >= 0L && !(any_priv && picked_nonpriv == 0L)) {
+					chosen_settings_mode = picked_nonpriv;
+				} else {
+					chosen_settings_mode = any_priv ? 2L : 1L;
+				}
+				cell_log("plan: chosen settingsMode=%ld", chosen_settings_mode);
+			}
+		}
 		if ([item_cls instancesRespondToSelector:init12]) {
 			item = ((id (*)(id, SEL, id, id, id, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
 			    [item_cls alloc], init12,
 			    plan_key, uuid_str, op, @"", @"", label,
-			    NO, NO, 0L, nil, 0UL, 1L);
+			    NO, NO, 0L, nil, 0UL, chosen_settings_mode);
 		} else if ([item_cls instancesRespondToSelector:init14]) {
 			item = ((id (*)(id, SEL, id, id, id, id, long, id, id, id, BOOL, BOOL, long, id, unsigned long, long))objc_msgSend)(
 			    [item_cls alloc], init14,
 			    nil, uuid_str, plan_key, op, 0L, @"", @"", label,
-			    NO, NO, 0L, nil, 0UL, 1L);
+			    NO, NO, 0L, nil, 0UL, chosen_settings_mode);
 		} else if ([item_cls instancesRespondToSelector:init6]) {
 			item = ((id (*)(id, SEL, id, id, id, id, long, id, id))objc_msgSend)([item_cls alloc], init6,
 			    nil, uuid_str, plan_key, op, 0L, @"", label);
@@ -1886,12 +1944,26 @@ make_plan_item_for_slot(int slot)
 		}
 		if (item != nil) {
 			if ([item respondsToSelector:sel_registerName("setIsSelected:")]) kvc_try(item, @"isSelected", @YES);
+			if ([item respondsToSelector:sel_registerName("setIsSelectedState:")]) kvc_try(item, @"isSelectedState", @YES);
+			if ([item respondsToSelector:sel_registerName("setSelected:")]) kvc_try(item, @"selected", @YES);
 			if ([item respondsToSelector:sel_registerName("setIsSimStateValid:")]) kvc_try(item, @"isSimStateValid", @YES);
 			if ([item respondsToSelector:sel_registerName("setIsActiveDataPlan:")]) kvc_try(item, @"isActiveDataPlan", @(is_primary));
 			if ([item respondsToSelector:sel_registerName("setIsDefaultVoice:")]) kvc_try(item, @"isDefaultVoice", @(is_primary));
 			if ([item respondsToSelector:sel_registerName("setUserLabel:")]) kvc_try(item, @"userLabel", label);
+			if ([item respondsToSelector:sel_registerName("setCompanionSimLabelId:")]) kvc_try(item, @"companionSimLabelId", lbl_id);
+			if ([item respondsToSelector:sel_registerName("setLabelId:")]) kvc_try(item, @"labelId", lbl_id);
 			if ([item respondsToSelector:sel_registerName("setSettingsMode:")]) {
-				((void (*)(id, SEL, long))objc_msgSend)(item, sel_registerName("setSettingsMode:"), 1L);
+				((void (*)(id, SEL, long))objc_msgSend)(item, sel_registerName("setSettingsMode:"), chosen_settings_mode);
+			}
+			Method m_su = class_getInstanceMethod(item_cls, sel_registerName("setSlotUuid:"));
+			if (m_su != NULL) {
+				char atype[32] = "";
+				method_getArgumentType(m_su, 2, atype, sizeof(atype));
+				if (strstr(atype, "NSUUID") != NULL && ctx_uuid != nil) {
+					((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setSlotUuid:"), ctx_uuid);
+				} else if (uuid_str != nil) {
+					((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setSlotUuid:"), uuid_str);
+				}
 			}
 			/* Ensure name is populated even if init left it nil */
 			id cur_name = [item respondsToSelector:sel_registerName("name")] ?
@@ -1913,7 +1985,32 @@ make_plan_item_for_slot(int slot)
 			/* Fallback ivar writes for read-only properties on CTCellularPlanItem */
 			Ivar iv;
 			if ((iv = class_getInstanceVariable(item_cls, "_isSelected")) != NULL) {
-				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
+				const char *enc = ivar_getTypeEncoding(iv);
+				char *p = (char *)(void *)item + ivar_getOffset(iv);
+				if (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) {
+					*(BOOL *)p = YES;
+				} else if (enc != NULL && enc[0] == '@') {
+					id *optr = (id *)p;
+					id yes_n = @YES;
+					if (*optr != yes_n) {
+						[*optr release];
+						*optr = [yes_n retain];
+					}
+				}
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_isSelectedState")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				char *p = (char *)(void *)item + ivar_getOffset(iv);
+				if (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) {
+					*(BOOL *)p = YES;
+				} else if (enc != NULL && enc[0] == '@') {
+					id *optr = (id *)p;
+					id yes_n = @YES;
+					if (*optr != yes_n) {
+						[*optr release];
+						*optr = [yes_n retain];
+					}
+				}
 			}
 			if ((iv = class_getInstanceVariable(item_cls, "_isSimStateValid")) != NULL) {
 				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = YES;
@@ -1924,10 +2021,35 @@ make_plan_item_for_slot(int slot)
 			if ((iv = class_getInstanceVariable(item_cls, "_isDefaultVoice")) != NULL) {
 				*(BOOL *)((char *)(void *)item + ivar_getOffset(iv)) = is_primary;
 			}
+			if ((iv = class_getInstanceVariable(item_cls, "_slotUuid")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+				if (enc != NULL && strstr(enc, "NSUUID") != NULL && [ctx_uuid isKindOfClass:[NSUUID class]]) {
+					if (*optr != ctx_uuid) {
+						[*optr release];
+						*optr = [ctx_uuid retain];
+					}
+				} else if (uuid_str != nil && (enc == NULL || strstr(enc, "NSString") != NULL || enc[0] == '@')) {
+					if (*optr != uuid_str) {
+						[*optr release];
+						*optr = [uuid_str copy];
+					}
+				}
+			}
+			if ((iv = class_getInstanceVariable(item_cls, "_labelId")) != NULL) {
+				const char *enc = ivar_getTypeEncoding(iv);
+				if (enc != NULL && (strstr(enc, "NSString") != NULL || enc[0] == '@')) {
+					id *optr = (id *)((char *)(void *)item + ivar_getOffset(iv));
+					if (*optr != lbl_id) {
+						[*optr release];
+						*optr = [lbl_id copy];
+					}
+				}
+			}
 			if ((iv = class_getInstanceVariable(item_cls, "_settingsMode")) != NULL) {
 				const char *enc = ivar_getTypeEncoding(iv);
 				if (enc != NULL && (enc[0] == 'q' || enc[0] == 'Q')) {
-					*(long *)((char *)(void *)item + ivar_getOffset(iv)) = 1L;
+					*(long *)((char *)(void *)item + ivar_getOffset(iv)) = chosen_settings_mode;
 				}
 			}
 			if (is_primary) {
@@ -1953,14 +2075,16 @@ make_plan_item_for_slot(int slot)
 				    ((BOOL (*)(id, SEL))objc_msgSend)(item, sel_registerName("isActiveDataPlan")) : NO;
 				BOOL bkd_v = [item respondsToSelector:sel_registerName("isBackedByCellularPlan")] ?
 				    ((BOOL (*)(id, SEL))objc_msgSend)(item, sel_registerName("isBackedByCellularPlan")) : NO;
-				NSString *desc = [item description];
-				if (desc.length > 260) {
-					desc = [[desc substringToIndex:260] stringByAppendingString:@"..."];
-				}
+				NSString *desc = [item description] ?: @"(nil)";
+				NSString *d1 = desc.length > 240 ? [desc substringToIndex:240] : desc;
+				NSString *d2 = desc.length > 240 ? [desc substringFromIndex:240] : @"";
 				cell_log("plan: slot %d diag name=\"%s\" settingsMode=%ld type=%ld selected=%d activeData=%d backed=%d desc=%s",
 				    slot, [nm isKindOfClass:[NSString class]] ? [(NSString *)nm UTF8String] : "(nil)",
-				    sm, ty, sel_v ? 1 : 0, act_v ? 1 : 0, bkd_v ? 1 : 0,
-				    desc != nil ? desc.UTF8String : "(nil)");
+				    sm, ty, sel_v ? 1 : 0, act_v ? 1 : 0, bkd_v ? 1 : 0, d1.UTF8String);
+				if (d2.length > 0) {
+					if (d2.length > 360) d2 = [d2 substringToIndex:360];
+					cell_log("plan: slot %d desc+=%s", slot, d2.UTF8String);
+				}
 			}
 		}
 	} @catch (NSException *e) {
@@ -3247,6 +3371,8 @@ cell_hook_panes(void)
 		if (pi_cls != Nil) {
 			cell_hook(pi_cls, "isSelected", "B16@0:8", (IMP)ret_yes, NULL);
 		}
+		probe_cell_methods("PSUICellularPlanListGroup");
+		probe_cell_methods("PSUICellularPlanTableCell");
 	}
 	if (!cpm_hooked && (cls = objc_getClass("CTCellularPlanManager")) != Nil) {
 		cpm_hooked = YES;
