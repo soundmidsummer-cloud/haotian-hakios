@@ -124,9 +124,11 @@ CXX="$(xcrun --sdk iphoneos --find clang++)"
 AR="$(xcrun --sdk iphoneos --find ar)"
 RANLIB="$(xcrun --sdk iphoneos --find ranlib)"
 STRIP="$(xcrun --sdk iphoneos --find strip)"
-BISON="/opt/homebrew/opt/bison/bin/bison"
-[ -x "$BISON" ] || BISON="$(command -v bison)"
-export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:$PATH"
+# Homebrew prefixes differ between Intel and Apple Silicon hosts.
+if command -v brew >/dev/null; then
+    export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+fi
+BISON="$(command -v bison)"
 
 echo "   iPhoneOS SDK: $SDK (version $SDK_VER, target arm64e-apple-ios$IOS_VER)"
 echo "   bison: $BISON ($("$BISON" --version | head -n 1))"

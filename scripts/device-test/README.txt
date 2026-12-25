@@ -5,7 +5,7 @@
 准备
 1. 解压完整 ZIP 到本地可写目录，例如 C:\Haotian。保留 build 和 revision.txt。确保至少 3 GB 可用空间。
 2. Windows 安装 GitHub CLI 和 WSL Ubuntu（需要 bash、Python 3.10+、sha256sum）。在 PowerShell 执行 gh auth login。需要有读取仓库 Actions 产物的权限。将 Google 官方 Android SDK Platform-Tools 解压到本目录的 platform-tools 子目录。安装手机 USB 驱动。
-3. 运行 0-Prepare.cmd。它不操作手机。它只下载 revision.txt 对应的同一次成功 kernel 构建中的 arm64e 内核和 AnnibaleMetal。下载及组装在本机进行。版本不符、任务仍排队、失败、产物过期或校验失败都会停止。不要手工替换旧内核。可在 https://github.com/soundmidsummer-cloud/haotian-hakios/actions 查询。构建通过后重新运行即可。若产物过期，需重新运行对应提交的 kernel 工作流。
+3. 运行 0-Prepare.cmd。它不操作手机。它只下载 main 分支上与 revision.txt 对应的同一次成功 kernel 构建中的 arm64e 内核和 AnnibaleMetal。下载及组装在本机进行。版本不符、任务仍排队、失败、产物过期或校验失败都会停止。不要手工替换旧内核。可在 https://github.com/soundmidsummer-cloud/haotian-hakios/actions 查询。构建通过后重新运行即可。若产物过期，需重新运行对应提交的 kernel 工作流。
 4. 8-Verify.cmd 可离线复查 5 份载荷。准备成功后无需再次下载。所有模式使用相同的 Metal 2、AIR、GPU 固件、双扬声器、触觉驱动和温控。ADB 常驻需要保留一个 CPU，系统使用七核。常驻引导和身份沿用此前 P8 诊断环境。新内核、用户态和 GPU 包从 CI 获取。
 
 测试

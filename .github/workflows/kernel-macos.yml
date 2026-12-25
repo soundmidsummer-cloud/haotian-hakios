@@ -1030,7 +1030,7 @@ jobs:
           retention-days: 14
 
   device-metal:
-    if: github.ref == 'refs/heads/haotian/dada-network' && github.event_name != 'pull_request' && inputs.xnu_arch != 'arm64'
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/haotian/dada-network') && github.event_name != 'pull_request' && inputs.xnu_arch != 'arm64'
     uses: ./.github/workflows/annibale-metal-macos.yml
 
   device-pack:

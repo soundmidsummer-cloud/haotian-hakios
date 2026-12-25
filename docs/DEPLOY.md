@@ -34,37 +34,31 @@ python3 upstream/kernel/tools/boards.py status haotian
 检查输出中应出现 `haotian: Xiaomi 15 Pro (sm8750)`。板级检查验证描述能被工具读取，无法验证实物接线。
 
 <a id="build"></a>
-## 2. 为同一提交构建两份产物
+## 2. 从主线同一次运行下载内核与 Metal
 
-在 [Actions](https://github.com/soundmidsummer-cloud/haotian-hakios/actions) 中检查 `main` 的完整提交号。已有成功产物就直接使用。缺少时，有运行权限的维护者可在对应工作流选择 **Run workflow → main**。
+在 [kernel 工作流](../.github/workflows/kernel-macos.yml) 中选择 `main`，核对完整提交号。已有成功产物时直接使用。缺少时，有权限的维护者可在 [Actions](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/workflows/kernel-macos.yml) 选择 **Run workflow → main → arm64e**。
 
-| 工作流 | 选项 | 下载名 |
-|---|---|---|
-| [kernel](../.github/workflows/kernel-macos.yml) | `xnu_arch=arm64e` | `haotian-kernel-<完整 SHA>` |
-| [annibale-metal](../.github/workflows/annibale-metal-macos.yml) | 同一提交 | `haotian-annibale-metal-arm64e-<完整 SHA>` |
-
-`main` 的内核任务不自动执行仅限 `haotian/dada-network` 的内嵌 Metal 任务。只改 README 也可能触发 kernel，而独立的 Metal 有自己的路径过滤。**两个运行 ID 可以不同，提交号必须一致。** 如果此时主线已经更新，重新选择一对相同提交的产物，并在对应源码检出中从第 1 步开始。
+推送和手动运行的主线 arm64e 构建会调用 [device-metal](../.github/workflows/annibale-metal-macos.yml)。[device-pack](../.github/workflows/pack-darwin26-macos.yml) 等待 boot-payload 和 device-metal 均成功后试打包并发布验证记录。私有固件和启动镜像不会随验证记录发布。PR 和普通 arm64 对照构建不生成这套联合产物。
 
 ```bash
 gh auth status
-gh run list --commit "$rev" --json databaseId,workflowName,headSha,status,conclusion
+gh run list --workflow kernel-macos.yml --branch main --commit "$rev" --json databaseId,headSha,event,status,conclusion
 ```
 
-在 Bash 中输入两次成功运行的数字 ID。使用空目录，避免混入上次打包文件。
+选择 `conclusion=success` 且包含以下两份产物的同一个运行 ID。使用新目录避免混入旧文件。
 
 ```bash
-read -rp 'kernel run ID > ' krun
-read -rp 'annibale-metal run ID > ' mrun
+read -rp 'main arm64e kernel run ID > ' run_id
 stage="$PWD/work/$rev"
 mkdir "$stage" &&
-gh run download "$krun" -n "haotian-kernel-$rev" -D "$stage/kernel" &&
-gh run download "$mrun" -n "haotian-annibale-metal-arm64e-$rev" -D "$stage/metal" &&
+gh run download "$run_id" -n "haotian-kernel-$rev" -D "$stage/kernel" &&
+gh run download "$run_id" -n "haotian-annibale-metal-arm64e-$rev" -D "$stage/metal" &&
 (cd "$stage/kernel" && sha256sum -c SHA256SUMS) &&
 (cd "$stage/kernel/darwin26-arm64e" && sha256sum -c SHA256SUMS) &&
 (cd "$stage/metal" && sha256sum -c SHA256SUMS.txt)
 ```
 
-所有文件都应返回 OK。清单验证文件完整性，来源仍需通过仓库、运行 ID 和提交号核实。QEMU 验证组件交接，不能验证手机上的无线、屏幕或音频。
+所有文件都应返回 OK。旧版本或单独运行 Metal 的产物无法满足 Windows 同次构建检查。QEMU 验证组件交接，不能验证手机上的无线、屏幕或音频。
 
 ## 3. 核对本机输入并生成镜像
 
@@ -114,7 +108,7 @@ bash scripts/boot-now.sh --in-fastboot --img "$img"
 
 先按[手机端只读检查](PARTITIONS.md)确认目标系统卷。**再看目录内容。** 完整包需要配套的 `boot-p8-adb.img`、五份 `.xnup`、校验文件、`READY`、`revision.txt` 和启动脚本。将官方 `platform-tools` 放在包内，安装 USB 驱动，解压到新的可写目录。现成包直接运行 `8-Verify.cmd`，无需 gh 或 WSL。
 
-单独下载 [scripts/device-test](../scripts/device-test/) 得到的是脚本源码。其 `0-Prepare.cmd` 依赖已有私有 build 目录、gh.exe 和 WSL，且 [Prepare.ps1](../scripts/device-test/Prepare.ps1) 只接受网络分支的同次构建。不要用它下载 main 产物，也不要把第 3 步的镜像改名充当 P8 驻留引导。
+单独下载 [scripts/device-test](../scripts/device-test/) 得到的是脚本源码。其 `0-Prepare.cmd` 依赖已有私有 build 目录、gh.exe 和 WSL，且 [Prepare.ps1](../scripts/device-test/Prepare.ps1) 只接受 main 同一成功运行中与 revision.txt 匹配且未过期的内核和 Metal。不要把第 3 步的镜像改名充当 P8 驻留引导。
 
 每轮只连接一台 haotian，确认模式后键入 `YES`。驻留引导保留一个 CPU，载荷用七核。每换一种模式都先重启回 Android 并降温。
 

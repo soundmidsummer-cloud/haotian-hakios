@@ -6,8 +6,8 @@ on:
   workflow_call:
   workflow_dispatch:
   push:
-    # The network branch builds this artifact inside the kernel run.
-    branches: [main, haotian-dev, 'haotian/**', '!haotian/dada-network']
+    # main and dada-network build Metal in the kernel run.
+    branches: [haotian-dev, 'haotian/**', '!haotian/dada-network']
     paths:
       - 'scripts/build-annibale-metal.sh'
       - 'patches/annibale/*.patch'
@@ -23,7 +23,7 @@ env:
 jobs:
   annibale-metal:
     name: K90 AnnibaleMetal + Mesa 26.2.5 Freedreno AIR (arm64e)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
