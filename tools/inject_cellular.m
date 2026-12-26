@@ -3398,6 +3398,7 @@ sim_line_set_enabled(int slot, BOOL enabled, const char *how)
 		return;
 	}
 	prefs_load();
+	if (g_sim_enabled[slot - 1] == enabled) return;
 	g_sim_enabled[slot - 1] = enabled;
 	commit_line_settings(how);
 }
@@ -4151,7 +4152,7 @@ slot_for_turn_on_spec(id sp)
 	if (!sp) return 0;
 	NSNumber *tag = objc_getAssociatedObject(sp, &plan_slot_key);
 	if (tag) return tag.intValue;
-	for (NSString *key in @[@"subscriptionContext", @"planItem", @"PSUICellularPlanReference",
+	for (NSString *key in @[@"subscriptionContext", @"planItem", @"planReference", @"PSUICellularPlanReference",
 	    @"specifier", @"parentSpecifier"]) {
 		@try {
 			if ([sp respondsToSelector:NSSelectorFromString(key)]) {
@@ -4277,6 +4278,15 @@ my_read_pref(id self, SEL _cmd, id specifier)
 	return orig_read_pref(self, _cmd, specifier);
 }
 
+/* Keep the Preferences switch cache consistent before the queued controller reload. */
+static void
+line_switch_cache(id sp, int slot)
+{
+	if (slot < 1 || slot > 2 || ![sp respondsToSelector:sel_registerName("setProperty:forKey:")]) return;
+	((void (*)(id, SEL, id, id))objc_msgSend)(sp, sel_registerName("setProperty:forKey:"),
+	    @(g_sim_enabled[slot - 1]), @"value");
+}
+
 static void (*orig_perform_setter)(id, SEL, id);
 static void
 my_perform_setter(id self, SEL _cmd, id value)
@@ -4284,6 +4294,7 @@ my_perform_setter(id self, SEL _cmd, id value)
 	if (spec_is_turn_on_line(self) && [value respondsToSelector:@selector(boolValue)]) {
 		int slot = slot_for_turn_on_spec(self);
 		sim_line_set_enabled(slot, [value boolValue], "TurnOnThisLine-spec");
+		line_switch_cache(self, slot);
 		return;
 	}
 	SEL setter = spec_selector(self, "setter");
@@ -4840,7 +4851,8 @@ my_turn_on_get(id self, SEL _cmd, id sp)
 {
 	(void)_cmd;
 	prefs_load();
-	int slot = slot_for_turn_on_spec(sp ?: self);
+	int slot = slot_for_turn_on_spec(sp);
+	if (!slot) slot = slot_for_turn_on_spec(self);
 	return @(slot != 0 && g_sim_enabled[slot - 1]);
 }
 
@@ -4851,8 +4863,10 @@ my_turn_on_set(id self, SEL _cmd, id val, id sp)
 	if (![val respondsToSelector:@selector(boolValue)]) {
 		return;
 	}
-	int slot = slot_for_turn_on_spec(sp ?: self);
+	int slot = slot_for_turn_on_spec(sp);
+	if (!slot) slot = slot_for_turn_on_spec(self);
 	sim_line_set_enabled(slot, [val boolValue], "PSUITurnOnThisLineSpecifier");
+	line_switch_cache(self, slot);
 }
 
 static id
@@ -5585,7 +5599,6 @@ static id
 make_cell_entry(void)
 {
 	static Class ce_cls;
-	prefs_load();
 	int sim = kernel_int("kern.hakios.cellular_sim");
 	int reg = kernel_int("kern.hakios.cellular_registered");
 	int bars = kernel_int("kern.hakios.cellular_bars");
@@ -5681,7 +5694,6 @@ static id
 make_secondary_cell_entry(void)
 {
 	static Class ce_cls;
-	prefs_load();
 	int sim2 = kernel_int("kern.hakios.cellular_sim2");
 	int mode = kernel_int("kern.hakios.cellular_mode");
 	int bars = kernel_int("kern.hakios.cellular_bars");
@@ -5740,21 +5752,22 @@ augment_status_data(id data)
 		return nil;
 	}
 	@try {
-		id entry = make_cell_entry();
-		id sec = make_secondary_cell_entry();
+		prefs_load();
+		BOOL lone_second = !g_sim_enabled[0] && g_sim_enabled[1] && has_sim2();
+		id entry = lone_second ? make_secondary_cell_entry() : make_cell_entry();
+		id sec = lone_second ? make_disabled_cell_entry() : make_secondary_cell_entry();
 		id mut;
 
 		if (entry == nil) {
 			return data;
 		}
-		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
-			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
-			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
-				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
-			}
-			return data;
+		/* Do not mutate currentData in place: the view diffs against that snapshot. */
+		mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
+		if (mut && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			[mut release];
+			mut = nil;
 		}
-		mut = [data mutableCopy];
+		if (!mut) mut = [data retain];
 		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
 			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
@@ -5762,6 +5775,7 @@ augment_status_data(id data)
 			}
 			return [mut autorelease];
 		}
+		[mut release];
 	} @catch (NSException *e) {
 		cell_log("statusbar: augment_status_data EXCEPTION: %s", e.name.UTF8String);
 	}
@@ -6014,6 +6028,7 @@ hakios_cellular_init(void)
 			});
 			dispatch_resume(sb_det);
 		}
+		static unsigned line_generation;
 		static int sb_prefs_tok = NOTIFY_TOKEN_INVALID;
 		if (sb_prefs_tok == NOTIFY_TOKEN_INVALID) {
 			notify_register_dispatch(HAKIOS_CELL_PREFS_NOTIFY, &sb_prefs_tok, dispatch_get_main_queue(), ^(int token) {
@@ -6021,6 +6036,11 @@ hakios_cellular_init(void)
 				@autoreleasepool {
 					prefs_load();
 					apply_statusbar();
+					unsigned generation = ++line_generation;
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
+					    dispatch_get_main_queue(), ^{
+						if (generation == line_generation) apply_statusbar();
+					});
 					cell_log("statusbar: synced from prefs notify (data=%d s1=%d s2=%d)",
 					    g_data_slot, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0);
 				}

@@ -1,0 +1,63 @@
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -174,21 +174,23 @@
+ 		return;
+ 	}
+ 	bool spk = __atomic_load_n(&g_mic_speaker_active, __ATOMIC_ACQUIRE);
+-	/* Keep VoiceMemos/normal TX gain at 0 dB; attenuate slightly (-6 dB) only while loudspeaker active. */
+-	uint32_t want = spk ? 0xfau : 0u;
++	/* Keep extra headroom on the SoundWire analog path during simultaneous playback. */
++	uint32_t attenuation = (g_mic_swr_mode ? 6u : 0u) + (spk ? 6u : 0u);
++	uint32_t want = (0u - attenuation) & 0xffu;
+ 	if (g_mic_cur_db == want) {
+ 		return;
+ 	}
+ 	g_tx_regs[(0x0400u + 2u * 0x80u + 0x0cu) / 4] = want;
+ 	__builtin_arm_dsb(0xf);
+ 	g_mic_cur_db = want;
+-	say("TX mic gain -> %d dB (speaker=%u)\n", spk ? -6 : 0, spk ? 1u : 0u);
++	say("TX mic gain -> %d dB (speaker=%u)\n", -(int)attenuation, spk ? 1u : 0u);
+ }
+ static uint32_t g_mic_graphs_opened;
+ static uint32_t g_mic_open_clients;
+ static uint8_t g_wcd_dev;
+ static uint8_t g_swr_wid = 1u, g_swr_rid = 1u;
+ static uint8_t g_wcd_cid[4];
++static uint32_t g_mic_rails;
+ static uint32_t g_mic_captured_frames, g_mic_peak, g_mic_done_cnt, g_mic_done_bad;
+ static int32_t g_mic_min = 32767, g_mic_max = -32768;
+ static int16_t g_mic_s0;
+@@ -1010,6 +1012,7 @@
+ 		lck_spin_lock(&mic8750_ring_lock);
+ 		for (uint32_t i = 0; i < MIC_PERIOD_FRAMES; i++) {
+ 			int16_t s = src[i];
++			if (s == -32768 || s == 32767) g_mic_rails++;
+ 			uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
+ 			if (!g_mic_have_s0) {
+ 				g_mic_s0 = s;
+@@ -1306,7 +1309,13 @@
+ 		if (wanted && !g_mic_running) {
+ 			if (mic_hw_bringup() && mic_setup_graphs()) {
+ 				mic_ring_flush();
++				g_mic_captured_frames = g_mic_done_cnt = g_mic_done_bad = 0;
++				g_mic_peak = g_mic_rails = 0;
++				g_mic_min = 32767;
++				g_mic_max = -32768;
++				g_mic_have_s0 = false;
+ 				g_mic_running = true;
++				mic_update_speaker_gain();
+ 				hakios_adsp_sm8750_set_mic_active(true);
+ 				g_mic_slot_done_mask = 0;
+ 				for (uint32_t s = 0; s < MIC_SLOTS; s++) {
+@@ -1323,8 +1332,8 @@
+ 			    "idle wcd=%d cid=%02x%02x%02x%02x frames=%u peak=%u bad=%u",
+ 			    g_mic_wcd_ok ? 1 : 0, g_wcd_cid[0], g_wcd_cid[1], g_wcd_cid[2], g_wcd_cid[3],
+ 			    g_mic_captured_frames, g_mic_peak, g_mic_done_bad);
+-			say("capture stopped (frames=%u peak=%u bad=%u)\n",
+-			    g_mic_captured_frames, g_mic_peak, g_mic_done_bad);
++			say("capture stopped (frames=%u peak=%u bad=%u rails=%u min=%d max=%d)\n",
++			    g_mic_captured_frames, g_mic_peak, g_mic_done_bad, g_mic_rails, g_mic_min, g_mic_max);
+ 		}
+ 
+ 		if (g_mic_running) {
