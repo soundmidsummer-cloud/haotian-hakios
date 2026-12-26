@@ -80,6 +80,18 @@
       "backlight": { "type": "dcs", "min": 15, "max": 16383, "restore": 614 },
       "source": "board.dts backlight/touch coordinates, docs/HARDWARE_PROFILE.md (real Xiaomi 15 Pro panel; never replaced by an Apple display size)"
     },
+    "memory": {
+      "ram_gb": null,
+      "ram_gb_source": "PENDING_DEVICE_TEST (D-01): sysctl hw.memsize decides whether this Xiaomi 15 Pro is the 12 GB or 16 GB model; both window tiers are parameterised and the default stays 7.75 GiB until the reading is back",
+      "window": {
+        "default": "0x1F0000000",
+        "tiers": { "12gb": "0x2C0000000", "16gb": "0x3C0000000" },
+        "hard_limit": "0x480000000",
+        "align": "0x02000000",
+        "bootstrap_table_pages": 40
+      },
+      "source": "Loader: arch/arm64/boot/src/conventions.h MAX_MEM_SIZE (0x1F0000000 = 7.75 GiB, off unless a payload's memsize entry asks otherwise) and MAX_MEM_SIZE_LIMIT (0x480000000 = 18 GiB, kernel-0144); XNU: osfmk/arm/pmap/pmap.h BOOTSTRAP_TABLE_SIZE 40 pages of 4K (kernel-0143) = 2 L1 + 2 L2 pages per GiB, so 18 GiB needs 38 of 40; tiers leave 1 GiB under each RAM class and the loader still takes min(largest free block, cap); physical RAM size is never faked (hw.memsize is XNU's own)."
+    },
     "os": {
       "darwin": 26,
       "ios": "26.6.2",

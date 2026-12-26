@@ -5,7 +5,7 @@
 | 层 | 内容 | 数据位置 | 校验 |
 |---|---|---|---|
 | L1 Apple 产品身份 | 名称、型号 `iPhone18,2`、`V54AP` / `t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3x` | `iphone17promax.json` → `products.<id>.apple_product` | 与脚本内固定的已批身份比对；`--identity` 时与 IDNT blob 比对 |
-| L2 物理板 | Xiaomi 15 Pro / `haotian` / `2410DPN6CC` / SM8750 | `device.board` | 与仓库根 `board.dts` 比对 |
+| L2 物理板 | Xiaomi 15 Pro / `haotian` / `2410DPN6CC` / SM8750；物理内存规格两档（12/16 GB，`ram_gb` 待真机 `sysctl hw.memsize`） | `device.board`、`device.memory` | 与仓库根 `board.dts` 比对；窗口档位与 loader `MAX_MEM_SIZE` / `MAX_MEM_SIZE_LIMIT`、kernel 引导页表预算交叉校验 |
 | L3 SoC | SM8750 (`sun`) | `device.soc` | 与 `soc.dtsi` 比对 |
 | L4 GPU | Adreno 830 `gen80000` | `device.gpu` | 只登记，不参与生成 |
 | L5 真实面板 | 1440×3200、DCS 背光 15..0x3fff/614 | `device.panel` | 与 `board.dts` 的 `touch.coordinates` / `backlight` 比对 |
@@ -22,7 +22,7 @@
 | 文件 | 作用 |
 |---|---|
 | `iphone17promax.json` | 唯一数据源：`active`、`target`、两个产品条目、`device` 五层 |
-| `../scripts/product_profile.py` | `show` / `check` / `gen` / `loader-args` / `selftest` |
+| `../scripts/product_profile.py` | `show` / `check` / `gen` / `loader-args` / `mem-window TIER` / `selftest` |
 | `../tools/hakios_product_profile.h` | **生成物**（勿手改）：`HAKIOS_PRODUCT_ACTIVE_*`、`HAKIOS_PRODUCT_UI_WIDTH/HEIGHT/SCALE`、`HAKIOS_PRODUCT_TUNINGS_*`、`HAKIOS_PRODUCT_EVENT_TIMING_PROFILE` |
 
 消费方（已收拢的硬编码）：
@@ -42,6 +42,35 @@ python3 scripts/product_profile.py check       # 全量一致性（CI check.yml 
 python3 scripts/product_profile.py selftest    # 纯函数自测（含合成 IDNT blob，不含任何 Apple 数据）
 python3 scripts/product_profile.py gen         # 改了 JSON 后重生成 tools/hakios_product_profile.h
 python3 scripts/product_profile.py loader-args # 打包脚本调用：打印当前 active 的 loader_strings（未设则为空）
+python3 scripts/product_profile.py mem-window 16gb   # 打印 payload "memsize" 值（off/default 无输出）
+python3 scripts/test-memory-window.py --repo .       # Phase 3 内存窗口主机回归（需先 apply-patches）
+```
+
+## 内存窗口档位（Phase 3，`device.memory.window`）
+
+`memory 7935 MB` 来自 loader 的 `MAX_MEM_SIZE`（7.75 GiB 窗口减去 1 MiB panic 日志区），不是总 RAM。
+默认**开关关闭**：payload 不带 `memsize` 条目，窗口与基线一致。扩窗由打包器的独立开关
+`--mem-window TIER` 写入 XNUP 的 `memsize` 条目（32 MiB 对齐文本），loader（`patches/kernel-0144`）取
+`min(最大空闲块, memsize)` 并卡在 `MAX_MEM_SIZE_LIMIT = 0x480000000`（18 GiB）；kernel
+（`patches/kernel-0143`）把 4K 引导页表从 20 页升到 40 页（2 L1 + 每 GiB 两条映射各 1 张 L2，18 GiB 用 38 页）。
+
+| 档位 | `memsize` | 窗口上限 | memSize（窗口 − 1 MiB） | 说明 |
+|---|---|---|---|---|
+| 关（`off` / 默认） | 不写条目 | `0x1F0000000`（7.75 GiB） | 7935 MB | 与基线逐字节一致 |
+| `12gb` | `0x2C0000000` | 11 GiB | 11263 MB | 12 GB 机型，留 1 GiB 顶边；空闲块更小时以空闲块为准 |
+| `16gb` | `0x3C0000000` | 15 GiB | 15359 MB | 16 GB 机型，同上；需 32/40 页 |
+| 硬上限 | — | `0x480000000`（18 GiB） | 18431 MB | 40 页引导页表；超过会被 loader 截断并打印 |
+
+不伪造 `hw.memsize`（它始终是 XNU 按窗口自己算的），不改 16 GiB 的 zone VA，不引入 `owned_memory_size` /
+`darwinboot-memory-size`。等真机 `sysctl hw.memsize`（D-01）回来后，把 `device.memory.ram_gb` 填为 12 或 16，
+再决定是否把默认档位锁定到对应档。
+
+使用示例：
+
+```sh
+# 真机读数确认 16 GB 后，临时打包（fastboot boot 只读试验）
+scripts/pack-darwin26-boot.sh ... --mem-window 16gb
+# 启动日志应出现：memsize 3c0000000: window capped to 3c0000000 / memory 15359 MB
 ```
 
 `check` 的退出码非 0 即失败；`verify-build-gates.sh --static` 会把每一行 `ok` / `fail` / `skip` 计入门禁。

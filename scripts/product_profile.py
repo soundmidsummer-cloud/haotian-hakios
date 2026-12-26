@@ -18,6 +18,8 @@ Commands:
   gen                        rewrite tools/hakios_product_profile.h from the active product
   loader-args                print the product_model_number / product_region / product_regulatory boot-args of
                              the active product's loader_strings (nothing when they are null)
+  mem-window TIER            print the payload "memsize" value for a memory window tier (off/default -> nothing,
+                             12gb / 16gb -> 0x..., or 0xHEX); used by the packers' --mem-window switch
   selftest                   pure-function tests, no repository state
 
 Only L1 is an Apple product identity. The identity IDNT blob is Apple's data and is never committed:
@@ -328,6 +330,120 @@ def expected_problems(product):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# memory window (Phase 3): the loader's default window stays MAX_MEM_SIZE (7.75 GiB); a payload's "memsize"
+# entry may raise it up to the 18 GiB the 40-page 4K bootstrap tables cover. Tiers are parameterised per
+# RAM class (Xiaomi 15 Pro: 12 GB or 16 GB) until sysctl hw.memsize on the device picks one.
+
+def _as_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        try:
+            return int(v, 0)
+        except ValueError:
+            return None
+    return None
+
+
+def memory_window(doc):
+    """device.memory.window as ints: default, tiers {name: bytes}, hard_limit, align, pages."""
+    win = (((doc.get("device") or {}).get("memory") or {}).get("window")) or {}
+    return {
+        "default": _as_int(win.get("default")),
+        "tiers": {str(k): _as_int(v) for k, v in (win.get("tiers") or {}).items()},
+        "hard_limit": _as_int(win.get("hard_limit")),
+        "align": _as_int(win.get("align")),
+        "pages": win.get("bootstrap_table_pages"),
+    }
+
+
+def bootstrap_pages_needed(window_bytes):
+    """4K-page bootstrap table pages for a window: 2 L1 pages plus one L2 page per GiB in each of the two
+    mappings start.s builds (V=P and KVA). 8 GiB -> 18 <= 20; 18 GiB -> 38 <= 40."""
+    gib = 1 << 30
+    return 2 + 2 * ((window_bytes + gib - 1) // gib)
+
+
+def resolve_mem_window(doc, tier):
+    """The payload 'memsize' value for TIER: None for off/default, bytes for a tier name or 0xHEX; ValueError."""
+    w = memory_window(doc)
+    t = str(tier).strip().lower()
+    if t in ("", "off", "none", "default"):
+        return None
+    if t in w["tiers"]:
+        v = w["tiers"][t]
+    elif t.startswith("0x"):
+        v = _as_int(t)
+    else:
+        v = None
+    if v is None:
+        raise ValueError("unknown memory window tier %r (use off/default, %s, or 0xHEX)"
+                         % (tier, ", ".join(sorted(w["tiers"]))))
+    return v
+
+
+def validate_mem_window_value(doc, value):
+    """Problems of a resolved memsize value (None is off: no problem)."""
+    if value is None:
+        return []
+    w = memory_window(doc)
+    probs = []
+    if not isinstance(value, int) or value <= 0:
+        probs.append("is not a positive number")
+    elif value % w["align"] != 0:
+        probs.append("is not a multiple of %#x" % w["align"])
+    elif value > w["hard_limit"]:
+        probs.append("is above the hard limit %#x" % w["hard_limit"])
+    return probs
+
+
+def mem_window_problems(doc):
+    """Problems of device.memory.window ([] when consistent with the bootstrap budget and RAM classes)."""
+    w = memory_window(doc)
+    probs = []
+    prog = "device.memory.window"
+    for key in ("default", "hard_limit", "align"):
+        if not isinstance(w[key], int) or w[key] <= 0:
+            probs.append("%s.%s is not a positive number" % (prog, key))
+    if not isinstance(w["pages"], int) or w["pages"] < 4:
+        probs.append("%s.bootstrap_table_pages is not an integer >= 4" % prog)
+    if probs:
+        return probs
+    if w["default"] % w["align"] != 0:
+        probs.append("%s.default is not a multiple of align %#x" % (prog, w["align"]))
+    if w["hard_limit"] % w["align"] != 0:
+        probs.append("%s.hard_limit is not a multiple of align %#x" % (prog, w["align"]))
+    if w["default"] > w["hard_limit"]:
+        probs.append("%s.default %#x is above hard_limit %#x" % (prog, w["default"], w["hard_limit"]))
+    need = bootstrap_pages_needed(w["hard_limit"])
+    if need > w["pages"]:
+        probs.append("%s.bootstrap_table_pages %d do not cover hard_limit %#x (needs %d)"
+                     % (prog, w["pages"], w["hard_limit"], need))
+    if not w["tiers"]:
+        probs.append("%s.tiers is empty" % prog)
+    for name, v in sorted(w["tiers"].items()):
+        m = re.match(r"^(\d+)gb$", name)
+        if not m:
+            probs.append("%s.tiers.%s is not named <ram>gb" % (prog, name))
+            continue
+        if not isinstance(v, int) or v <= 0:
+            probs.append("%s.tiers.%s is not a positive number" % (prog, name))
+            continue
+        if v % w["align"] != 0:
+            probs.append("%s.tiers.%s %#x is not a multiple of align %#x" % (prog, name, v, w["align"]))
+        if v > w["hard_limit"]:
+            probs.append("%s.tiers.%s %#x is above hard_limit %#x" % (prog, name, v, w["hard_limit"]))
+        ram = int(m.group(1)) << 30
+        if v > ram:
+            probs.append("%s.tiers.%s %#x asks for more than the %s GiB of that RAM class" % (prog, name, v, m.group(1)))
+        if v <= w["default"]:
+            probs.append("%s.tiers.%s %#x does not raise the default window %#x" % (prog, name, v, w["default"]))
+    return probs
+
+
+# ---------------------------------------------------------------------------------------------------------
 # generated header
 
 def render_header(doc):
@@ -448,6 +564,14 @@ def repo_checks(rep, doc):
     rep.check('ROOT_APFS="%s"' % os_layer["root_device"] in pack,
               "pack script ROOT_APFS default %s matches device.os.root_device" % os_layer["root_device"],
               "pack script ROOT_APFS default is not %s" % os_layer["root_device"])
+    rep.check("--mem-window" in pack and "MEMSIZE_HEX" in pack,
+              "pack-darwin26-boot.sh has the --mem-window switch (payload memsize entry, off by default)",
+              "pack-darwin26-boot.sh lacks the --mem-window switch")
+    pack_py_path = REPO / "scripts" / "pack_boot_payload.py"
+    pack_py = pack_py_path.read_text(encoding="utf-8") if pack_py_path.is_file() else ""
+    rep.check("--mem-window" in pack_py and '"memsize"' in pack_py,
+              "pack_boot_payload.py has the --mem-window switch and writes the memsize XNUP entry",
+              "pack_boot_payload.py lacks the --mem-window / memsize support")
     lock = (REPO / "upstream.lock").read_text(encoding="utf-8") if (REPO / "upstream.lock").is_file() else ""
     m = re.search(r"(?ms)^\[kernel\].*?^sha\s*=\s*([0-9a-f]{40})", lock)
     rep.check(m is not None and m.group(1) == os_layer["xnu_upstream_sha"],
@@ -506,6 +630,55 @@ def hardcode_checks(rep, doc, upstream_kernel=None):
         kept = [lit for lit in ('"MQAC2"', '"LL/A"', '"A1865"') if text.count(lit) > 1]
         rep.check(not kept, "loader product strings appear at most once each (defaults only)",
                   "loader run.c still repeats product string literals: %s" % ", ".join(kept))
+
+    # Memory window: the profile's default / hard limit / alignment / bootstrap pages against the loader
+    # (kernel-0144) and the kernel's bootstrap table (kernel-0143).
+    up = pathlib.Path(upstream_kernel) if upstream_kernel else None
+    conv_c = up / "arch/arm64/boot/src/conventions.h" if up else None
+    if conv_c is None or not conv_c.is_file():
+        rep.skip("upstream kernel loader sources not present (pass --upstream-kernel DIR to check the memory window)")
+    else:
+        w = memory_window(doc)
+        conv = conv_c.read_text(encoding="utf-8")
+        win_c = (up / "arch/arm64/boot/src/window.c").read_text(encoding="utf-8")
+        pay_c = (up / "arch/arm64/boot/src/payload.c").read_text(encoding="utf-8")
+        m = re.search(r"(?m)^#define\s+MAX_MEM_SIZE\s+(0x[0-9A-Fa-f]+)ULL", conv)
+        rep.check(m is not None and int(m.group(1), 16) == w["default"],
+                  "loader MAX_MEM_SIZE %s equals the profile window default %#x (off keeps it)"
+                  % (m.group(1) if m else "?", w["default"]),
+                  "loader MAX_MEM_SIZE %s != profile window default %#x" % (m.group(1) if m else "?", w["default"]))
+        m = re.search(r"(?m)^#define\s+MAX_MEM_SIZE_LIMIT\s+(0x[0-9A-Fa-f]+)ULL", conv)
+        rep.check(m is not None and int(m.group(1), 16) == w["hard_limit"],
+                  "loader MAX_MEM_SIZE_LIMIT %s equals the profile hard limit %#x"
+                  % (m.group(1) if m else "?", w["hard_limit"]),
+                  "loader MAX_MEM_SIZE_LIMIT %s != profile hard limit %#x" % (m.group(1) if m else "?", w["hard_limit"]))
+        m = re.search(r"(?m)^#define\s+BASE_ALIGN\s+(0x[0-9A-Fa-f]+)ULL", conv)
+        rep.check(m is not None and int(m.group(1), 16) == w["align"],
+                  "loader BASE_ALIGN %s equals the profile window alignment %#x"
+                  % (m.group(1) if m else "?", w["align"]),
+                  "loader BASE_ALIGN %s != profile window alignment %#x" % (m.group(1) if m else "?", w["align"]))
+        rep.check('str_eq(name, "memsize")' in pay_c and "MAX_MEM_SIZE_LIMIT" in pay_c and "BASE_ALIGN" in pay_c,
+                  "loader payload.c parses the memsize entry (32 MiB aligned, clamped to MAX_MEM_SIZE_LIMIT)",
+                  "loader payload.c lacks the memsize entry parsing (kernel-0144 patch not applied?)")
+        rep.check("pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE" in win_c and "best_size > max_mem" in win_c,
+                  "loader window.c takes min(largest free block, memsize cap) with MAX_MEM_SIZE as the default",
+                  "loader window.c lacks the memsize window cap (kernel-0144 patch not applied?)")
+        kp_path = up / "kernel/patches/0002-platform-arm64.patch"
+        if kp_path.is_file():
+            kp = kp_path.read_text(encoding="utf-8")
+            m = re.search(r"(?m)^\+#define BOOTSTRAP_TABLE_SIZE \(ARM_PGBYTES \* (\d+)\)", kp)
+            pages = int(m.group(1)) if m else 0
+            need = bootstrap_pages_needed(w["hard_limit"])
+            rep.check(pages == w["pages"] and pages >= need,
+                      "bootstrap tables: %d pages of 4K (kernel-0143) cover the %#x hard limit (needs %d)"
+                      % (pages, w["hard_limit"], need),
+                      "bootstrap tables: patch says %d pages, profile says %s, hard limit %#x needs %d"
+                      % (pages, w["pages"], w["hard_limit"], need))
+            rep.check("ARM_PGBYTES * 20" not in kp,
+                      "the old 20-page (8 GiB) bootstrap table is gone",
+                      "the 20-page bootstrap table is still in 0002-platform-arm64.patch (kernel-0143 not applied?)")
+        else:
+            rep.skip("upstream kernel/patches/0002-platform-arm64.patch not present")
 
 
 def identity_check(rep, doc, identity_path, product_id):
@@ -576,6 +749,23 @@ def run_check(args):
                 missing.append("device.%s.%s" % (layer, key))
     rep.check(not missing, "device layers board/SoC/GPU/panel/OS are filled in", "device layers missing: %s" % ", ".join(missing))
 
+    mem = dev.get("memory") or {}
+    w = memory_window(doc)
+    mprobs = mem_window_problems(doc)
+    if mprobs:
+        rep.bad("device.memory window: %s" % "; ".join(mprobs))
+    else:
+        tiers_txt = ", ".join("%s=%#x (%d GiB)" % (k, v, v >> 30) for k, v in sorted(w["tiers"].items()))
+        rep.good("device.memory window: default %#x (cap %d MiB, memSize %d MiB after the 1 MiB panic log; switch off) stays; tiers %s; hard limit %#x; %d bootstrap pages of 4K cover it"
+                 % (w["default"], w["default"] >> 20, (w["default"] >> 20) - 1, tiers_txt, w["hard_limit"], w["pages"]))
+    ram = mem.get("ram_gb")
+    if ram is None:
+        rep.skip("device.memory.ram_gb is PENDING_DEVICE_TEST (12 or 16 GB): default window stays %d MiB until D-01 sysctl hw.memsize"
+                 % ((w["default"] or 0) >> 20))
+    else:
+        rep.check(("%dgb" % ram) in w["tiers"], "device.memory.ram_gb %s has a window tier" % ram,
+                  "device.memory.ram_gb %r has no %dgb window tier" % (ram, ram))
+
     for pid in (doc["active"], doc["target"]):
         dis = products[pid].get("apple_product", {}).get("display") or {}
         differ = (dis.get("width"), dis.get("height")) != (dev["panel"]["width"], dev["panel"]["height"])
@@ -615,6 +805,27 @@ def run_show(doc):
              dev["soc"]["platform"], dev["gpu"]["marketing"], dev["gpu"]["gen"], dev["panel"]["width"], dev["panel"]["height"],
              dev["panel"]["fps"], dev["os"]["darwin"], dev["os"]["ios"], dev["os"]["build"], dev["os"]["xnu"],
              dev["os"]["arch"], dev["os"]["root_device"]))
+    w = memory_window(doc)
+    tiers = ", ".join("%s=%#x (%d GiB)" % (k, v, v >> 30) for k, v in sorted(w["tiers"].items()))
+    print("memory: ram_gb %s, window default %#x (cap %d MiB = memSize %d MiB, off), tiers %s, hard limit %#x (%d GiB), align %#x, bootstrap %s pages of 4K"
+          % ((dev.get("memory") or {}).get("ram_gb") or "pending", w["default"], w["default"] >> 20, (w["default"] >> 20) - 1,
+             tiers, w["hard_limit"], w["hard_limit"] >> 30, w["align"], w["pages"]))
+    return 0
+
+
+def run_mem_window(doc, tier):
+    """Print the payload memsize value for TIER, or nothing for off/default; 1 with the reason when rejected."""
+    try:
+        v = resolve_mem_window(doc, tier)
+    except ValueError as exc:
+        print("mem-window: %s" % exc, file=sys.stderr)
+        return 1
+    probs = validate_mem_window_value(doc, v)
+    if probs:
+        print("mem-window: %s: %s" % (tier, "; ".join(probs)), file=sys.stderr)
+        return 1
+    if v is not None:
+        print("0x%X" % v)
     return 0
 
 
@@ -709,6 +920,34 @@ def run_selftest():
                                                               "hardware_target": "h", "display": {"width": 1, "height": 1, "scale": 3}},
                                     "audio_tunings": None}, require_tunings=True)),
               "selftest: an active product without audio_tunings is refused")
+
+    w = memory_window(doc)
+    rep.check(not mem_window_problems(doc) and w["default"] == 0x1F0000000 and w["hard_limit"] == 0x480000000
+              and w["tiers"] == {"12gb": 0x2C0000000, "16gb": 0x3C0000000} and w["pages"] == 40,
+              "selftest: memory window default 7.75 GiB (0x1F0000000), tiers 12gb 11 GiB / 16gb 15 GiB, hard limit 18 GiB, 40 pages")
+    rep.check(resolve_mem_window(doc, "off") is None and resolve_mem_window(doc, "default") is None
+              and resolve_mem_window(doc, "12gb") == 0x2C0000000 and resolve_mem_window(doc, "16gb") == 0x3C0000000
+              and resolve_mem_window(doc, "0x200000000") == 0x200000000,
+              "selftest: mem-window resolves off/default (nothing), 12gb, 16gb and 0xHEX")
+    rep.check(bootstrap_pages_needed(0x1F0000000) == 18 and bootstrap_pages_needed(0x3C0000000) == 32
+              and bootstrap_pages_needed(0x480000000) == 38,
+              "selftest: bootstrap pages 18 (7.75 GiB), 32 (15 GiB), 38 (18 GiB) fit the 20-page default and 40-page switch")
+    for label, bad in (("unaligned 0x2C0000001", 0x2C0000001), ("above the hard limit", 0x500000000), ("zero", 0)):
+        rep.check(bool(validate_mem_window_value(doc, bad)), "selftest: memory window rejects a value that is %s" % label)
+    try:
+        resolve_mem_window(doc, "bogus")
+        rep.bad("selftest: an unknown memory window tier was accepted")
+    except ValueError:
+        rep.good("selftest: an unknown memory window tier is rejected")
+    for label, key, bad in (("a tier above its RAM class", "12gb", "0x340000000"),
+                            ("a tier above the hard limit", "16gb", "0x500000000"),
+                            ("an unaligned tier", "12gb", "0x2C0000001")):
+        d2 = json.loads(json.dumps(doc))
+        d2["device"]["memory"]["window"]["tiers"][key] = bad
+        rep.check(bool(mem_window_problems(d2)), "selftest: memory window rejects %s" % label)
+    d2 = json.loads(json.dumps(doc))
+    d2["device"]["memory"]["window"]["tiers"]["16gb"] = "0x400000000"
+    rep.check(not mem_window_problems(d2), "selftest: a tier of exactly the RAM class (16 GiB on 16 GB) is allowed")
     print("product profile selftest: %d ok, %d failed" % (rep.ok, rep.failed))
     return 0 if rep.failed == 0 else 1
 
@@ -720,6 +959,8 @@ def main(argv=None):
     sub.add_parser("show", help="print the active/target products and the device layers")
     sub.add_parser("gen", help="rewrite tools/hakios_product_profile.h from the active product")
     sub.add_parser("loader-args", help="print the active product's loader product boot-args (empty when unset)")
+    mw = sub.add_parser("mem-window", help="print the payload memsize value for a memory window tier (off/default prints nothing)")
+    mw.add_argument("tier", help="off|default, a tier name from device.memory.window.tiers, or 0xHEX")
     sub.add_parser("selftest", help="pure-function tests")
 
     c = sub.add_parser("check", help="consistency check")
@@ -743,6 +984,8 @@ def main(argv=None):
         return run_gen(doc)
     if args.cmd == "loader-args":
         return run_loader_args(doc)
+    if args.cmd == "mem-window":
+        return run_mem_window(doc, args.tier)
     if args.cmd == "check":
         return run_check(args)
     return 2
