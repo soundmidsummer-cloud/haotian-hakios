@@ -1,0 +1,175 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -538,7 +538,7 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define vsay(...) hakios_say("voice8750: " __VA_ARGS__)
+ 
+-static int g_voice_audio_enable = 1;
++static int g_voice_audio_enable = 0;
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, voice_audio_enable, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     &g_voice_audio_enable, 0, "enable SM8750 AudioReach VCPM voice call graphs (0/1)");
+@@ -1301,9 +1301,13 @@ void
+ hakios_audio_sm8750_init(void)
+ {
+ 	uint64_t low = 0;
++	uint32_t ven = 0;
+ 	if (!PE_parse_boot_argn("audio_sm8750", &g_audio_mode, sizeof(g_audio_mode)) || g_audio_mode == 0) {
+ 		return;
+ 	}
++	if (PE_parse_boot_argn("voice_audio", &ven, sizeof(ven))) {
++		g_voice_audio_enable = (ven != 0) ? 1 : 0;
++	}
+ 	const struct hakios_board *b = hakios_board();
+ 	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
+ 		return;
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4089,6 +4089,7 @@ static uint32_t dms_node, dms_port_number, uim_node, uim_port_number, nas_ctl_no
+ static uint32_t dsd_node, dsd_port_number, dsd_active_dds;
+ static uint16_t dms_transaction, uim_transaction, dms_online_txn, dsd_txn;
+ static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, dms_rev_asked, dms_rev_got, nas_ctl_asked;
++static uint8_t uim_prov_act_pending_mask, nas_ctl_pending_mask;
+ static int nas_bound_sub;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
+@@ -4337,7 +4338,13 @@ uim_provision_slot(unsigned slot_idx, bool activate)
+ 	    slot_idx + 1u, slot_idx == 1u ? "secondary" : "primary",
+ 	    activate ? "ACTIVATE" : "DEACTIVATE", (unsigned)aid_len);
+ 	sim_reprobe_us = now_us() + 2000000ULL;
+-	return port_send(uim_port, uim_node, uim_port_number, pr, n) == 0;
++	{
++		bool ok = (port_send(uim_port, uim_node, uim_port_number, pr, n) == 0);
++		if (ok && activate) {
++			uim_prov_act_pending_mask |= (uint8_t)(1u << slot_idx);
++		}
++		return ok;
++	}
+ }
+ 
+ static void
+@@ -4356,12 +4363,20 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 	}
+ 	if (message == UIM_CHANGE_PROVISIONING_SESSION) {
+ 		uint32_t res = 1u, err = 0u;
++		uint8_t act = uim_prov_act_pending_mask;
++
++		uim_prov_act_pending_mask = 0;
+ 		if ((v = qmi_tlv(m, length, 0x02, &size)) != NULL && size >= 4) {
+ 			res = (uint32_t)(v[0] | (v[1] << 8));
+ 			err = (uint32_t)(v[2] | (v[3] << 8));
+ 		}
+-		say("QMI UIM: provisioning change result=%u error=%u; registration re-asked\n", res, err);
+-		nas_ctl_asked = false;
++		if (res == 0 && act != 0) {
++			nas_ctl_pending_mask |= act;
++			say("QMI UIM: provisioning activate result=%u error=%u (mask=%#x); queuing NAS reg\n",
++			    res, err, (unsigned)act);
++		} else {
++			say("QMI UIM: provisioning change result=%u error=%u (leaving active slot registered)\n", res, err);
++		}
+ 		return;
+ 	}
+ 	if (message != UIM_GET_CARD_STATUS || (v = qmi_tlv(m, length, 0x10, &size)) == NULL || size < 9) {
+@@ -6085,7 +6100,8 @@ imsa_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 			rres = (uint16_t)(v[0] | (v[1] << 8));
+ 			rerr = (uint16_t)(v[2] | (v[3] << 8));
+ 		}
+-		say("imsa: BIND_SUB(0) res=%u err=%#x\n", rres, rerr);
++		say("imsa: BIND_SUB(%u) res=%u err=%#x\n",
++		    (unsigned)(voice_bound_sub >= 0 ? voice_bound_sub : 0), rres, rerr);
+ 		imsa_bound = true;
+ 		imsa_send_ind_and_queries();
+ 		return;
+@@ -6282,7 +6298,8 @@ imss_receive(__unused void *context, __unused uint32_t node, __unused uint32_t p
+ 			rres = (uint16_t)(v[0] | (v[1] << 8));
+ 			rerr = (uint16_t)(v[2] | (v[3] << 8));
+ 		}
+-		say("imss: BIND_SUB(0) res=%u err=%#x -> querying GET_SVC_ENABLE\n", rres, rerr);
++		say("imss: BIND_SUB(%u) res=%u err=%#x -> querying GET_SVC_ENABLE\n",
++		    (unsigned)(voice_bound_sub >= 0 ? voice_bound_sub : 0), rres, rerr);
+ 		imss_send(IMSS_GET_SVC_ENABLE, NULL, 0);
+ 	} else if (message == IMSS_GET_SVC_ENABLE) {
+ 		int volte = -1, sms = -1, vt = -1, ims = -1;
+@@ -8396,9 +8413,6 @@ cellular_dsds_tick(void)
+ 			}
+ 			if (uim_provision_slot(s, want_on)) {
+ 				sim_mask_applied = (sim_mask_applied & ~bit) | (want_on ? bit : 0);
+-				if (want_on) {
+-					nas_ctl_bind_and_ask((uint8_t)s);
+-				}
+ 				say("dsds: SIM slot %u provisioning -> %s (mask=%#x)\n", s + 1u,
+ 				    want_on ? "ENABLED" : "DISABLED", sim_mask_applied);
+ 			}
+@@ -8470,9 +8484,6 @@ qmi_tick(void)
+ 		if (uim_port_number != 0) {
+ 			(void)uim_card_request();
+ 		}
+-		if (nas_ctl_port_number != 0) {
+-			nas_ctl_asked = false;
+-		}
+ 	}
+ 	/* the card answers whether or not the modem has agreed to go online yet */
+ 	if (uim_port_number != 0 && (uim_next_us == 0 || now >= uim_next_us)) {
+@@ -8486,6 +8497,16 @@ qmi_tick(void)
+ 	if (nas_ctl_port_number != 0 && !nas_ctl_asked) {
+ 		nas_ctl_ask();
+ 	}
++	if (nas_ctl_port_number != 0 && nas_ctl_pending_mask != 0) {
++		uint8_t pending = nas_ctl_pending_mask;
++
++		nas_ctl_pending_mask = 0;
++		for (unsigned s = 0; s < 2u; s++) {
++			if ((pending & (1u << s)) != 0 && (dsds_sim_mask() & (1 << s)) != 0) {
++				nas_ctl_bind_and_ask((uint8_t)s);
++			}
++		}
++	}
+ 	if (nas_opened && nas_client.connected && (nas_next_us == 0 || now >= nas_next_us)) {
+ 		if (hakios_nas_client_poll(&nas_client) == 0) {
+ 			nas_polls++;
+@@ -8595,6 +8616,7 @@ qmi_stop(void)
+ 	ipa_init_tries = 0;
+ 	ipa_client_datagrams = 0;
+ 	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
++	uim_prov_act_pending_mask = nas_ctl_pending_mask = 0;
+ 	dsd_node = dsd_port_number = dsd_active_dds = 0;
+ 	nas_bound_sub = 0;
+ 	dms_rev_asked = dms_rev_got = false;
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -2070,6 +2070,31 @@ dsds_scenario(void)
+ 	}
+ 	CHECK(!ims_pdn[0].pending && ims_pdn[1].pending,
+ 	    "IMSDCM deactivate pdp=1 spares slot 1 (p0=%d p1=%d)", ims_pdn[0].pending, ims_pdn[1].pending);
++
++	/* Verify UIM provisioning deactivate does NOT clear nas_ctl_asked or queue NAS re-reg,
++	 * and UIM provisioning re-enable queues ONLY the re-enabled sub. */
++	nas_ctl_asked = true;
++	uim_prov_act_pending_mask = 0;
++	nas_ctl_pending_mask = 0;
++	cellular_sim_mask = 2;
++	sim_mask_applied = 3;
++	tx_clear();
++	cellular_dsds_tick();
++	at = qmi_result_begin(m, 2, 1, UIM_CHANGE_PROVISIONING_SESSION, 0, 0);
++	to_our_port(packet, 0x60, uim_port->number, m, at);
++	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 0,
++	    "UIM deactivate leaves nas_ctl_asked=true and pending=0 (asked=%d pend=%#x)",
++	    nas_ctl_asked, nas_ctl_pending_mask);
++	cellular_sim_mask = 3;
++	tx_clear();
++	cellular_dsds_tick();
++	at = qmi_result_begin(m, 2, 2, UIM_CHANGE_PROVISIONING_SESSION, 0, 0);
++	to_our_port(packet, 0x60, uim_port->number, m, at);
++	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 1u,
++	    "UIM re-enable slot 1 queues only sub 0 (asked=%d pend=%#x)",
++	    nas_ctl_asked, nas_ctl_pending_mask);
++	nas_ctl_pending_mask = 0;
++
+ 	ims_pdn[0].pending = ims_pdn[0].active = false;
+ 	ims_pdn[1].pending = ims_pdn[1].active = false;
+ 	cellular_sim_mask = 3;

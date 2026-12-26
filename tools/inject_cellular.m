@@ -3061,45 +3061,58 @@ my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 	} @catch (NSException *e) {
 		(void)e;
 	}
-	NSString *b_before = label_text_of(self, "_badgeView") ?: label_text_of(self, "_centeredBadgeView");
-	NSString *n_before = label_text_of(self, "_nameLabel") ?: label_text_of(self, "_centeredNameLabel") ?:
-	    label_text_of(self, "textLabel");
+	NSString *b_norm = label_text_of(self, "_badgeView");
+	NSString *b_cent = label_text_of(self, "_centeredBadgeView");
+	NSString *n_norm = label_text_of(self, "_nameLabel");
+	NSString *n_cent = label_text_of(self, "_centeredNameLabel");
+	NSString *n_txt = label_text_of(self, "textLabel");
 	NSString *num_before = label_text_of(self, "_numberLabel");
-	NSString *st_before = label_text_of(self, "_statusLabel") ?: label_text_of(self, "detailTextLabel");
+	NSString *st_lbl = label_text_of(self, "_statusLabel");
+	NSString *st_det = label_text_of(self, "detailTextLabel");
 
-	if ((b_before != nil && ([b_before isEqualToString:@"副"] || [b_before isEqualToString:@"S"])) ||
-	    (n_before != nil && ([n_before rangeOfString:@"副号"].location != NSNotFound ||
-	    [n_before rangeOfString:@"Secondary"].location != NSNotFound))) {
+	NSString *b_any = b_norm ?: b_cent;
+	NSString *n_any = n_norm ?: n_cent ?: n_txt;
+	if ((b_any != nil && ([b_any isEqualToString:@"副"] || [b_any isEqualToString:@"S"])) ||
+	    (n_any != nil && ([n_any rangeOfString:@"副号"].location != NSNotFound ||
+	    [n_any rangeOfString:@"Secondary"].location != NSNotFound))) {
 		slot = 2;
 	}
 	BOOL zh = pref_is_zh();
+	BOOL on_now = g_sim_enabled[(slot == 2) ? 1 : 0];
 	NSString *want_badge = zh ? (slot == 2 ? @"副" : @"主") : (slot == 2 ? @"S" : @"P");
 	NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
-	NSString *want_on = zh ? @"打开" : @"On";
+	NSString *want_st = on_now ? (zh ? @"打开" : @"On") : (zh ? @"关闭" : @"Off");
 
 	BOOL fixed = NO;
-	if (b_before == nil || b_before.length == 0) {
+	if (b_norm == nil || b_norm.length == 0 || [b_norm rangeOfString:@"(null)"].location != NSNotFound) {
 		if (set_label_text_of(self, "_badgeView", want_badge)) fixed = YES;
+	}
+	if (b_cent == nil || b_cent.length == 0 || [b_cent rangeOfString:@"(null)"].location != NSNotFound) {
 		if (set_label_text_of(self, "_centeredBadgeView", want_badge)) fixed = YES;
 	}
-	if (n_before == nil || n_before.length == 0 || [n_before rangeOfString:@"(null)"].location != NSNotFound) {
+	if (n_norm == nil || n_norm.length == 0 || [n_norm rangeOfString:@"(null)"].location != NSNotFound) {
 		if (set_label_text_of(self, "_nameLabel", want_name)) fixed = YES;
+	}
+	if (n_cent == nil || n_cent.length == 0 || [n_cent rangeOfString:@"(null)"].location != NSNotFound) {
 		if (set_label_text_of(self, "_centeredNameLabel", want_name)) fixed = YES;
+	}
+	if (n_txt == nil || n_txt.length == 0 || [n_txt rangeOfString:@"(null)"].location != NSNotFound) {
 		if (set_label_text_of(self, "textLabel", want_name)) fixed = YES;
 	}
-	if (st_before != nil) {
-		BOOL on_now = g_sim_enabled[(slot == 2) ? 1 : 0];
-		BOOL shows_off = ([st_before isEqualToString:@"Off"] || [st_before isEqualToString:@"关闭"] ||
-		    [st_before isEqualToString:@"已关闭"]);
-		BOOL shows_on = ([st_before isEqualToString:@"On"] || [st_before isEqualToString:@"打开"] ||
-		    [st_before isEqualToString:@"已打开"]);
-		if (on_now && shows_off) {
-			if (set_label_text_of(self, "_statusLabel", want_on)) fixed = YES;
-			if (set_label_text_of(self, "detailTextLabel", want_on)) fixed = YES;
-		} else if (!on_now && shows_on) {
-			NSString *want_off = zh ? @"关闭" : @"Off";
-			if (set_label_text_of(self, "_statusLabel", want_off)) fixed = YES;
-			if (set_label_text_of(self, "detailTextLabel", want_off)) fixed = YES;
+	{
+		BOOL st_lbl_off = (st_lbl != nil && ([st_lbl isEqualToString:@"Off"] ||
+		    [st_lbl isEqualToString:@"关闭"] || [st_lbl isEqualToString:@"已关闭"]));
+		BOOL st_lbl_on = (st_lbl != nil && ([st_lbl isEqualToString:@"On"] ||
+		    [st_lbl isEqualToString:@"打开"] || [st_lbl isEqualToString:@"已打开"]));
+		if (st_lbl == nil || st_lbl.length == 0 || (on_now && st_lbl_off) || (!on_now && st_lbl_on)) {
+			if (set_label_text_of(self, "_statusLabel", want_st)) fixed = YES;
+		}
+		BOOL st_det_off = (st_det != nil && ([st_det isEqualToString:@"Off"] ||
+		    [st_det isEqualToString:@"关闭"] || [st_det isEqualToString:@"已关闭"]));
+		BOOL st_det_on = (st_det != nil && ([st_det isEqualToString:@"On"] ||
+		    [st_det isEqualToString:@"打开"] || [st_det isEqualToString:@"已打开"]));
+		if (st_det == nil || st_det.length == 0 || (on_now && st_det_off) || (!on_now && st_det_on)) {
+			if (set_label_text_of(self, "detailTextLabel", want_st)) fixed = YES;
 		}
 	}
 	if (num_before != nil &&
@@ -3110,13 +3123,15 @@ my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 		if (set_label_text_of(self, "_numberLabel", op)) fixed = YES;
 	}
 
-	if (hits++ < 6) {
-		cell_log("PlanCell slot=%d before(badge=\"%s\" name=\"%s\" num=\"%s\" status=\"%s\") fixed=%d",
+	if (hits++ < 12) {
+		cell_log("PlanCell slot=%d on=%d before(badge=\"%s\" name=\"%s\" centName=\"%s\" num=\"%s\" status=\"%s\") fixed=%d",
 		    slot,
-		    b_before.UTF8String ?: "(nil)",
-		    n_before.UTF8String ?: "(nil)",
+		    on_now ? 1 : 0,
+		    b_any.UTF8String ?: "(nil)",
+		    n_norm.UTF8String ?: "(nil)",
+		    n_cent.UTF8String ?: "(nil)",
 		    num_before.UTF8String ?: "(nil)",
-		    st_before.UTF8String ?: "(nil)",
+		    (st_lbl ?: st_det).UTF8String ?: "(nil)",
 		    fixed ? 1 : 0);
 	}
 }
