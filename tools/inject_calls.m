@@ -38,6 +38,9 @@
 #include <ptrauth.h>
 #endif
 
+/* The active product's UI screen size (generated; see product/README.md). */
+#include "hakios_product_profile.h"
+
 /* CallKit's methods, as the library sends them (CallKit is in callservicesd already; nothing is linked) */
 @interface NSObject (HKCallKit)
 - (id)initWithIdentifier:(NSString *)identifier bundleIdentifier:(NSString *)bundleIdentifier;
@@ -4410,7 +4413,8 @@ sb_capture_fb_uiimage(void)
 	}
 
 	(void)pIOSurfaceLookupFromMachPort;
-	size_t dispW = 1206, dispH = 2622;
+	/* Fallback when kFBMethodGetDisplaySize cannot be asked: the active product's UI screen, not a literal. */
+	size_t dispW = HAKIOS_PRODUCT_UI_WIDTH, dispH = HAKIOS_PRODUCT_UI_HEIGHT;
 	void *match = pIOServiceMatching("IOMobileFramebuffer");
 	uint32_t svc = match != NULL ? pIOServiceGetMatchingService(0, match) : 0;
 	if (svc != 0) {

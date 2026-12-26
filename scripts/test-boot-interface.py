@@ -354,6 +354,7 @@ def check_xnuloader_module(root: pathlib.Path, gates: Gates) -> None:
     gates.contains(conv, "KERNEL_LINK_OFFSET  0x03000000ULL", "KERNEL_LINK_OFFSET 0x03000000")
     gates.contains(conv, "BASE_ALIGN          0x02000000ULL", "memory window alignment 32 MB")
     gates.contains(conv, "MAX_MEM_SIZE        0x1F0000000ULL", "MAX_MEM_SIZE 0x1F0000000")
+    gates.contains(conv, "#define MAX_MEM_SIZE_LIMIT  0x480000000ULL", "MAX_MEM_SIZE_LIMIT 0x480000000 (18 GiB window cap)")
     gates.contains(conv, "#define PAYLOAD_MAX_SIZE    0x04000000ULL", "default payload max 0x04000000")
     xnu = boot / "src/xnu.h"
     gates.contains(xnu, "#define BOOT_LINE_LENGTH 1024", "boot_args command line length 1024 (XNU 12377)")
@@ -396,6 +397,23 @@ def check_xnuloader_module(root: pathlib.Path, gates: Gates) -> None:
     gates.contains(payload, 'str_eq(name, "ramdisk")', "XNULoader reads XNUP entry 'ramdisk'")
     gates.contains(payload, 'str_eq(name, "cmdline")', "XNULoader reads XNUP entry 'cmdline'")
     gates.contains(payload, 'str_eq(name, "identity")', "XNULoader reads XNUP entry 'identity'")
+    gates.contains(payload, 'str_eq(name, "memsize")', "XNULoader reads XNUP entry 'memsize' (memory window ceiling)")
+    gates.contains(payload, "MAX_MEM_SIZE_LIMIT", "payload.c clamps memsize to MAX_MEM_SIZE_LIMIT")
+    gates.contains(payload, "pi->max_mem = parse_number(text, 16) & ~(BASE_ALIGN - 1);",
+                  "payload.c aligns memsize down to BASE_ALIGN (32 MiB)")
+    winc = boot / "src/window.c"
+    gates.contains(winc, "uint64_t max_mem = pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE;",
+                  "window.c defaults the window cap to MAX_MEM_SIZE when no memsize entry is present")
+    gates.contains(winc, "if (best_size > max_mem) {", "window.c caps the chosen window at the memsize ceiling")
+    gates.contains(winc, "best_size = max_mem;", "window.c honours the memsize ceiling for a forced physbase")
+    kp = root / "upstream/kernel/kernel/patches/0002-platform-arm64.patch"
+    if kp.is_file():
+        ktxt = kp.read_text(encoding="utf-8", errors="replace")
+        gates.contains(kp, "#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)",
+                      "XNU bootstrap page tables raised to 40 pages of 4K (covers the 18 GiB window cap)")
+        gates.check("ARM_PGBYTES * 20" not in ktxt, "the old 20-page bootstrap table (8 GiB) is gone")
+    else:
+        gates.fail("XNU 0002-platform-arm64.patch present for the bootstrap budget")
     gates.contains(payload, "MH_MAGIC_64", "kernel_layout validates 64-bit Mach-O")
     gates.contains(payload, "LC_SEGMENT_64", "kernel_layout walks LC_SEGMENT_64")
     gates.contains(payload, "LC_UNIXTHREAD", "kernel_layout takes entry from LC_UNIXTHREAD")

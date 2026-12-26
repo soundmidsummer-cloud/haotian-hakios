@@ -608,3 +608,49 @@
 | H-175.1 | `c4952e4` 增加独立轮次复读，真实低电量不设人为下限。32 项主机检查通过，包含 H-174 的异常序列。 | `scripts/test-sm8750-gauge.py` |
 | H-175.2 | `d3f6ada` 保留匹配的原生电池项，增加百分比文本回填及发布后诊断。 | `tools/inject_cellular.m` |
 | A-41 | `kernel-0145` 待真机确认。不得用构建成功替代电量、音质、定位或控制中心验收。 | [交接文档](docs/HANDOFF.md) |
+
+
+---
+
+## 2026-12-26 A-38：Phase 1 参考仓源码级审计 + Phase 2 六层产品 Profile（无真机）
+
+- **范围**：主仓 `origin/main` 审计（`7f975ea` → `35cee16` → `6d8ef39`）；10 个参考仓浅克隆定点审计（Chiron `1c69fbd`、K90 `18cfc99` + 子模块 `bcc3590`/`4b1cd7d`、xnu-k90-port `bcc3590`、PKR110 `523fd89`、ios-hyper `5d14990`、fuxi `915ac94`、AdrenoMetal `a28c12e`、NativeMetal `13fdbea`、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`）；产出 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`（用户已确认 25 项决策）。
+- **分支**：`port/iphone17promax` 自 `6d8ef39` 派生；**最近真机验收基线仍为 `dfa4c21`（kernel-0135 / H-171）**，`dfa4c21..6d8ef39` 的 8 个提交（kernel-0136..0141、`35cee16` 用户态、`6d8ef39` sensors/GNSS/NFC）未见真机验收记录。
+- **本机验证（Windows + Git Bash，沙盒 `.audit/sandbox/p2` = 分支工作树副本 + 干净上游 `f6255b62`/`4a434f86`）**：
+  - `bash scripts/apply-patches.sh --check` → PASS（141 kernel 含新增 `kernel-0143` + 8 opencore，顺序应用全部 clean）；
+  - `bash scripts/apply-patches.sh` 后 `bash scripts/verify-build-gates.sh --static` → **PASS**（含新增 §4d 产品 Profile 检查，0 FAIL）；
+  - `python scripts/build_manifest.py --repo . --numbering` → `patch series ok: 149 patches`；
+  - `pack_boot_payload.py --selftest` PASS；`pack_record.py selftest` 30/30；`cache_archive.py selftest` 22/22；`product_profile.py selftest` 14/14；
+  - `test-boot-interface.py --repo . --uefi-upstream uefi/repo` → 178/179（唯一 FAIL：`--uefi-upstream is a git checkout`，因仓内 `uefi/repo` 是快照而非 git 克隆，属环境限制）；
+  - PyYAML 解析 6 个 workflow 全部通过；`bash -n` 三个改动脚本通过；`python -m py_compile scripts/product_profile.py` 通过。
+- **关键实现**：`product/iphone17promax.json` + `scripts/product_profile.py`（`show/check/gen/loader-args/selftest`）+ `tools/hakios_product_profile.h`；`tools/mkxpc.c`（`AID8023`/`V57`/`v57`/`V57.Default.plist` → 宏）与 `tools/inject_calls.m`（`1206×2622` → 宏）；`patches/kernel-0143-product-identity-bootargs.patch`（loader `run.c` 三个产品字符串可被 cmdline 覆盖，默认值不变，由 `git diff` 生成）；`scripts/pack-darwin26-boot.sh` 追加 `loader-args`；`--identity` 三处帮助文案去 `V57AP`；门禁 §4d + `check.yml` 步骤 + `port/**`/`product/**`/`scripts/product_profile.py` 触发。
+- **未做 / 限制**：本机无 clang/macOS 工具链，未编译；未跑 shellcheck；GitHub REST API 匿名配额耗尽，**未查询 Actions 运行结果**；无任何真机数据（所有真机项仍 `PENDING_DEVICE_TEST`）。根因分析（`memory 7935 MB` = `MAX_MEM_SIZE 0x1F0000000 - 1 MiB`；`MiniIOSurface OOM` = `KMA_DATA_SHARED` 被 VMGO 切碎）为源码静态结论。
+- **已修正的文档不一致**：B-2（最新 main vs 验收基线口径）、B-3（补丁计数口径，`docs/HANDOFF.md` 顶部注）、B-4（`V57AP` 帮助文案）、B-7（mkxpc 四套命名收拢）；B-1（GitHub About 仍写 "Nothing boots yet"）需仓库所有者在网页更新，本轮未改。
+- **待用户确认后进入 Phase 3**：内存窗口（默认 7.75 GiB、独立开关扩窗、引导页表 20→40 页、KVA 复核）；真机 DRAM 12/16 GB 参数化待 `hw.memsize`。
+
+---
+
+## 2026-12-26 A-39：Phase 3 内存治理（窗口开关 + 40 页引导页表 + 两档参数化；主机回归，无真机）
+
+- **范围**：`memory 7935 MB` 与 `MiniIOSurface: no memory ...` 的源码级复核；实现一个默认关闭的独立扩窗开关（XNUP `memsize` 条目 + 打包器 `--mem-window TIER`），把 4 KiB 引导页表从 20 页升到 40 页（覆盖 18 GiB 硬上限），把 Xiaomi 15 Pro 的 12 GB / 16 GB 两档参数化进 `device.memory.window`，并补齐主机回归。真机 `hw.memsize` / `vm_stat` / 启动日志 / OOM 计数仍为 `PENDING_DEVICE_TEST`。
+- **分支与 CI 前提**：合并 `origin/main` 的 `8d357e4`（CI 修复）到 `port/iphone17promax`（`f412eb5`）后，`cellular-dylib` 恢复 success；Phase 2 的 `kernel` 工作流 `xnu` 作业在 `6d8ef39` 上第 16 步失败的根因是 `8d357e4` 修掉的既有 iOS SDK/xpc 与 IOHID 声明问题，不是 `mkxpc.c` / `inject_calls.m` 的 Phase 2 改动（Phase 3 的分支 CI 结果见 `phase3/PHASE3_REPORT.md`）。
+- **根因（源码级）**：`memory 7935 MB` = loader `MAX_MEM_SIZE 0x1F0000000`（7.75 GiB）− `PANIC_LOG_RESERVE`（1 MiB）；上限来自 XNU `start.s` 的 4 KiB 引导映射每 GiB 需 2 张 L2 + 2 张 L1（`2 + 2*ceil(memSize/1 GiB)`），0002 补丁的 20 页只够 8 GiB。`MiniIOSurface` OOM 是 `KMA_DATA_SHARED` 被 VMGO 守卫块切碎的 VA 问题，`kernel-0109` 已改，本阶段未动。
+- **关键实现**：`patches/kernel-0144-bootstrap-page-tables-40-for-window.patch`（改上游 0002 补丁 `BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)`，经上游工作树 `git diff` 生成）；`patches/kernel-0145-loader-memsize-window-cap.patch`（`conventions.h` `MAX_MEM_SIZE_LIMIT 0x480000000`；`payload.c` 解析 `memsize`、32 MiB 对齐、截断；`window.c` `max_mem = pi->max_mem ?: MAX_MEM_SIZE` 并用于空闲块/forced_base 截断，多打一行 `memsize ... window capped to ...`）；`product/iphone17promax.json` `device.memory`（`ram_gb=null`，`window.default=0x1F0000000`，`tiers 12gb=0x2C0000000 / 16gb=0x3C0000000`，`hard_limit=0x480000000`，`align=0x02000000`，`bootstrap_table_pages=40`）；`scripts/product_profile.py`（`memory_window` / `resolve_mem_window` / `validate_mem_window_value` / `mem_window_problems` / `mem-window TIER` 子命令，`check --upstream-kernel` 交叉校验 loader 常量、补丁源码与引导页表页数）；两个打包器的 `--mem-window`（`off` 默认不写条目，`12gb`/`16gb`/`0xHEX` 写入 NUL 结尾的 `memsize` 条目，`--emit-run-files` 的 `run.payload` 同步）；`product/README.md`。
+- **主机回归**：`scripts/test-memory-window.py` 36/36（profile 档位、loader 源码契约、40 页预算 38≤40 与 32≤40、合成内存图 off=7935 MB / 12gb=11263 MB / 16gb=15359 MB、空闲块更小服从空闲块、18 GiB 截断、32 MiB 对齐、KVA 静态估算 12gb≈4.39 GiB ≥4 GiB、16gb≈3.25 GiB ≥3 GiB、默认≈5.32 GiB）；`test-boot-interface.py` 187/188（+9 项新检查；唯一 FAIL 为 `uefi/repo` 快照非 git 的环境项）；`product_profile.py selftest` 25/25；`pack_boot_payload.py --selftest` PASS（含 off 无条目、`16gb` 写出 `0x3C0000000\0`、非法档位/未对齐/超限拒绝、篡改负例）；`pack_record.py` 30/30；`cache_archive.py` 22/22。
+- **沙盒验证**：`.audit/sandbox/p5`（分支工作树副本 + 干净上游）`apply-patches --check` PASS（151 个补丁 = 143 kernel 含 0143/0144 + 8 opencore）；应用后 `verify-build-gates.sh --static` PASS（含 §4d 新 Profile 窗口检查与 3 条新补丁/开关断言）；`build_manifest.py --numbering` 151。
+- **CI 发现并修复的一个问题**：push 首次运行 `kernel` 工作流时 `xnuloader` 成功（loader 改动编译通过），但 `xnu` 作业第 15 步 `Build XNU kernel` 失败：`kernel-0144` 改写上游 0002 补丁 `pmap.h` hunk 时多加了 1 行注释却未同步内层 `@@ -116,7 +116,13 @@` 的行数，haotian 外层补丁可应用而 XNU 内层补丁应用失败。已在工作树内改为等行数（2 行换 2 行）并重新 `git diff` 生成 0143；`test-memory-window.py` 新增 `hunk_mismatches()` 对 0002 补丁全部 106 个 hunk 做行数自洽断言（36/36），防止同类问题再漏。
+- **未做 / 限制**：本机无 clang/macOS 工具链，未编译 loader/XNU；macOS CI 结果以推送后的 `kernel` 工作流（`xnuloader` 编 loader、`xnu` 编 XNU 并跑 `test-boot-interface`/`test-memory-window`）与 `check` 工作流为准；无真机数据。
+- **文档**：本阶段同步更新 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3/§7/§8/§9、`DECISIONS.md` D-35..D-39、`RESEARCH_LOG.md`、`HAOTIAN_BASELINE_AUDIT.md` §7、`REFERENCE_AUDIT_AND_DECISIONS.md` §11、`product/README.md`；并去重 Phase 2 在 `DECISIONS.md`/`RESEARCH_LOG.md`/`EVIDENCE_LEDGER.md` 各重复追加一次的段落。
+
+---
+
+## 2026-12-26 A-40：Phase 4 GPU / Metal（缓存键、回收重试、256-IB、BO 池评估；主机回归 + CI，无真机）
+
+- **同步基线**：合并 `origin/main@02ae7da`（`423ff4b` = `kernel-0142` / H-172 为最近真机验收基线）；main 的 `kernel-0142-dsds-dual-voice-clients` 占用 0142，本分支三个补丁顺延为 `kernel-0143`（产品字符串 boot-arg）、`kernel-0144`（40 页引导页表）、`kernel-0145`（loader `memsize`）；新增 `kernel-0146`（回收重试）、`kernel-0147`（`gpu_ib256`）与 `patches/annibale/0003`（AIR 缓存键）。序列 **146 kernel + 8 opencore = 154**。
+- **缓存核查结论**：K90 钉版 `3b33f375` 的 Mesa 0015 已含跨 UID `0777`/`0666` + `fchmod`、libannibaleair UUID 命名空间、`renderer`（芯片）与命中日志；上游 `fs/ramfs/ramfs.c` 已含 `rn_mapped_write` + `ramfs_sync_mapping()`（`UBC_PUSHDIRTY | UBC_SYNC`）。缺口是 AIR 键没有 GPU Chip ID / 驱动 ABI / Driver Feature Bits。
+- **关键实现**：`patches/annibale/0003-air-cache-key-chip-abi-features.patch`（`annibalemetal_stitch.inc` + `annibalemetal_device_caps.inc`，`git diff` 自固定版 K90 `c8102945`，`-p1 --fuzz=0` 可干净应用）：AIR 键升级 `annibale-air-v3-chip-abi-features`，加入 `-annibaleChipId`（MSM PARAM 0x03 低 32 位）、AnnibaleMetal bundle LC_UUID、`RW_AIR_CACHE_DRIVER_FEATURES`，保留原 bitCodeHash / 常量字节 / 描述符输入；`scripts/build-annibale-metal.sh` 新增 0003 路由、应用标记检查与 step 2a（Mesa 0015 权限/UUID/renderer 标记缺失即失败）。`patches/kernel-0146-gpu-address-reclaim-retry-and-no-range.patch`（`BoardGPU.cpp`）：boot-arg `gpu_reclaim` 默认 1，`reclaimAddress()` 释放全部客户端 kept + reap 后重试，必要时等一个 pending fence ≤50 ms（`gpuWait` 放锁）并做最终扫描一次，失败时限频（1/s）打印 `HakiosGPU: NO_RANGE:` 诊断；`newBuffer()` 先取地址后选 handle 并重验 `fClosed`。`patches/kernel-0147-gpu-ib256-dynamic-submit.patch`：boot-arg `gpu_ib256` 默认 0（128 上限不变），`=1` 时上限 256、`addresses[]/words[]` 改 `IONew/IODelete`，复用后端 `ADRENO8_HWCTX_MAX_IBS`=64 分块（256 IB → 4 块，ring 需 1088/8192 words）。BO 池评估后保持 kept `256 MiB / 512 槽 / 60 s / gpu_keep=1`，不启用 PKR110 spare 池（D-44）。
+- **主机回归**：`scripts/test-gpu-phase4.py` 36/36（补丁契约、打补丁后的 `BoardGPU.cpp`/`adreno_gen8.c`/`ramfs.c` 契约、256-IB 分块与 ring 模型、回收策略模型、BO 池默认值不变、新增行无 Turnip/metal2vulkan）；`test-memory-window.py` 36/36；`test-boot-interface.py` 187/188（1 环境项）；`product_profile` 39 ok / selftest 25/25；`pack_boot_payload --selftest` PASS；`build_manifest --numbering` 154。
+- **沙盒验证（`.audit/sandbox/p8`）**：`apply-patches --check` PASS（154）；应用后 `verify-build-gates.sh --static` PASS（含 §4d 对新补丁、0003、构建脚本标记与 CI 步骤的断言）。
+- **CI（提交 `f90c142`）**：`check` run [`51931980573`](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931980573) ✅（含新步骤 `test-gpu-phase4.py`）；`kernel` run [`51931980546`](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931980546) 全部作业 ✅（`xnu` 编过 `BoardGPU.cpp` 新补丁、`xnuloader` ✅、`uefi` ✅、`boot-payload` ✅）；`annibale-metal` run [`51931980609`](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931980609) ✅（0003 ObjC 补丁编译通过、step 2a 校验通过）；`cellular-dylib` run [`51931980741`](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931980741) ✅。
+- **最终 HEAD 复跑**：文档提交 `46d959d`（分支 HEAD，代码与 `f90c142` 相同）的 `check` run `51935952380` ✅、`kernel` run `51935952387` 全部非 skip 作业 ✅（`uefi`/`xnu`/`xnuloader`/`boot-payload`）。中间文档提交 `a517f94` 的 `kernel` 运行在 step 8 `Host tools (prebuilt LLVM/LLD 19.1.7, autotools, gawk, Python 3.12)` 失败一次（补丁尚未应用，属 runner 环境步），同一代码在 `f90c142` 与 `46d959d` 均通过，已由 `46d959d` 重跑覆盖；`annibale-metal` 最近一次（`f90c142`）✅。
+- **未做 / PENDING_DEVICE_TEST**：`gpu_ib256=1` 实机对比、回收/`NO_RANGE` 实机日志、AIR v3 冷/热缓存命中、BO 池/内存压力数据均未上机（归 D-08/D-09）；NativeMetal / `xpool=2048` 未启动；K90 仍钉原版本。

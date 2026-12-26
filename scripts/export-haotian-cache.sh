@@ -67,7 +67,7 @@ Options:
   --fw-dir DIR           Adreno 830 firmware directory (pack H-84 gate; --metal 2)
   --annibale-dir DIR     AnnibaleMetal.bundle + libannibaleair.dylib (pack --metal 2)
   --gpu2-dir DIR         Optional HakiosMetal.bundle dir, forwarded to pack
-  --identity FILE        V57AP IDNT blob for the payload, forwarded to pack
+  --identity FILE        target product's IDNT blob (from its own IPSW) for the payload, forwarded to pack
   --metal MODE           Metal mode for the export boot (default 2 = AnnibaleMetal,
                          whose caches this tool exports; 0|1|2 accepted)
   --extra-args "ARGS"    Extra kernel boot-args forwarded to pack

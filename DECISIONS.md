@@ -182,3 +182,116 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
   2. 不引入动态分配、不改 DTB 解析的 `(value, register)` 语义、不改设备模式只用 `qcom,param-override-seq`（不用 host 序列）的既有决定；无调参属性时的 haotian 回退值保留但真机 DT 有 override 序列，不会触发。
   3. 新增 `DUET_USB_HW_TEST` 守卫（仅排除 5 个 MMIO/时延/cache 维护函数），让 `tools/duet_usb_hw_selftest.c` 以稀疏 SPMI v7 模型 include **真实** `DuetUsbHw.c`，断言 12 对全部写入；`scripts/test-duet-usb-hw.sh` 进 `check.yml` 与 `--static` §4b。**不得**用「模拟等价解析逻辑」替代真代码测试。
   4. H-147 只记真机只读取证（DTB/iomem/sysfs），**不**据此宣称 USB 枚举、HakiOS RAM 启动或缓存取回验收；`/dev/mem` 不存在，未直接读 SPMI 通道表/中继器寄存器当前值。真机证据下一次从 **H-148** 起，仍只做 RAM `fastboot boot`，零闪存写入。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 1/2 决策（A-38）
+
+用户确认 `REFERENCE_AUDIT_AND_DECISIONS.md` §9 全部 25 项照此执行；要点与新增决策如下（D-28 起）。
+
+### D-28 参考技术清单按 25 项结论锁定，不逐仓移植
+- **背景**：Phase 1 对 10 个参考仓做源码级审计（`REFERENCE_AUDIT_AND_DECISIONS.md`），PyPI/文档不能替代源码。
+- **决策**：`Adopt/Adapt` 仅进本仓并按 Phase 3–6 排期；`Prototype` 一律独立开关且默认关；`Reject` 不再讨论整仓迁移（UniXNU 框架、ios-hyper、Turnip/m2v、Chiron NativeAdreno、16K/4K 混合页表）。`AnnibaleMetal` 主线不动，K90 从 `c8102945/3b33f375` 到 `bcc3590/4b1cd7d` 的差异按项 backport，不整体升级。
+- **后果**：Phase 3 先做内存窗口；Phase 4 才动 GPU；Phase 5 才动显示/温控；NativeMetal 仅登记不启动。
+
+### D-29 内存窗口与 KVA：默认保持 7.75 GiB，扩窗只走独立开关
+- **背景**：`memory 7935 MB = MAX_MEM_SIZE 0x1F0000000 (7.75 GiB) - PANIC_LOG_RESERVE (1 MiB)`；4 KiB 引导页表 `ARM_PGBYTES*20` 只覆盖 8 GiB（上游 `kernel/patches/0002`）。`kernel-0109` 已有 K90 的 KVA 修复（`ZONE_MAP_VA_SIZE 16 GiB`、compressor ≤4 GiB、`VMGO_MAX_KDATA_SIZE=0`）。
+- **决策**：
+  1. 不把 `ZONE_MAP_VA_SIZE` 从 16 GiB 直改 12 GiB；Chiron 的 `vm_kern` 5/8 只作备选，需先量化；
+  2. 扩窗实现为 boot-arg / 打包选项（默认关），打开时同步引导页表 20→40 页并复核 KVA；
+  3. 不引入 UniXNU/ADT 的 `owned_memory_size` / `/chosen/darwinboot-memory-size` 字段（haotian 无 ADT，机制由 `boot_args.memSize` 表达）；
+  4. 真机 DRAM 规格先按 12 GB / 16 GB 两档参数化，等 `sysctl hw.memsize` 与 `oem memmap` 读数再定默认值；不伪造 `hw.memsize`。
+- **后果**：Phase 3 交付窗口开关 + 引导页表 + Host 不变量测试；真机 D-01..D-03。
+
+### D-30 身份六层分离：`product/iphone17promax.json` 单一数据源 + 生成头文件 + 一致性检查
+- **背景**：现有身份实际是 iPhone 16 Pro（IDNT `t8140/1206x2622 → d93ap`），而身份与物理板（`/chosen/darwin-board=haotian`、`board.dts`）本来就分层；散落硬编码 5 处（`run.c` 三个产品字符串、`mkxpc.c` 的 `AID8023/V57/v57` 与 `V57.Default.plist`、`inject_calls.m` 的 `1206/2622`、三处 `V57AP` 帮助文案）。
+- **决策**：
+  1. 数据：`product/iphone17promax.json` 的 `active`（当前 `iphone16pro`）与 `target`（`iphone17promax`，已按已批身份固定：`iPhone18,2`、`V54AP`/`t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3`）；`device` 五层为真实 haotian（板/SoC/GPU/面板/OS）。
+  2. 生成：`scripts/product_profile.py gen` → `tools/hakios_product_profile.h`（`HAKIOS_PRODUCT_UI_*`、`HAKIOS_PRODUCT_TUNINGS_*`、`HAKIOS_PRODUCT_EVENT_TIMING_PROFILE`）；生成物随仓提交并由 `check` 校验同步。
+  3. 目标产品缺 `audio_tunings`（其系统卷的目录名/plist 名未知）时 `active` 不可切换（`gen`/`check` 直接失败）；`loader_strings` 为 `null` 时 `loader-args` 输出为空（行为不变）。
+  4. Apple 专有数据（IPSW、IDNT blob）不入库；`check --identity FILE --product ID` 只做本地比对（解析规则与 loader `identity_given.c` 一致）。
+  5. L1 逻辑屏与 L5 真实面板必须不相等（校验项）；`1320×2868` 只用于身份/UI 布局，物理仍 `1440×3200`。
+- **后果**：切换 17 Pro Max 身份只剩“填 `audio_tunings`/`loader_strings` → 改 `active` → `gen` → 真机 D-04/D-05”；相关文档同为 `DECISIONS.md` D-30 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §2.1。
+
+### D-31 硬编码收拢方式：用户态宏 + loader cmdline 覆盖；默认值逐字节等价
+- **背景**：`mkxpc.c`、`inject_calls.m` 与 loader `run.c` 的产品名/尺寸散落且与 `active` 产品绑定。
+- **决策**：
+  1. `mkxpc.c` 的 `/Library/Audio/Tunings/<dir>` 与 `/System/Library/EventTimingProfiles/<name>.plist` 改由生成头文件宏拼接；`inject_calls.m` 的 `dispW/dispH` 回退值改 `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`；
+  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0143-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
+  3. `V57AP` 帮助文案在三处改为中性（`pack-darwin26-boot.sh`、`export-haotian-cache.sh`、`pack_record.py`）。
+- **后果**：`verify-build-gates.sh` §4d 以“去注释后的代码扫描”防止回潮；当前 active 的宏值与旧字面量相同，行为不变。
+
+### D-32 补丁编号顺延：`kernel-0143`
+- **背景**：Phase 2 期间 `origin/main` 前进到 `6d8ef39`，占用 `kernel-0140`（SSC sensors/barometer）与 `kernel-0141`（NFC）；本分支自 `6d8ef39` 派生。
+- **决策**：本分支 loader 补丁用 `kernel-0143-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
+- **后果**：后续 Phase 3+ 新补丁从 `kernel-0144` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
+
+### D-33 换行与编码：仓库 `.gitattributes` LF + 本工作区 `core.autocrlf=false`
+- **背景**：Windows 宿主系统级 `core.autocrlf=true`，但本仓 `.gitattributes` 为 `* text=auto eol=lf`（`.bat` 例外由上游快照自身 `eol=crlf` 属性控制）；本轮工作区已设 `core.autocrlf=false`、`core.eol=lf`。
+- **决策**：所有新文件（JSON/Python/C 头/补丁/Markdown/工作流）必须 LF + 无 BOM UTF-8；修改 `.sh` 保持可执行位；补丁必须由源码树 `git diff` 生成并 `git apply --check`/`apply-patches --check` 验证；本轮实测工作树中仅 `uefi/repo/boot/opencore/{Darwin,opencore}.bat` 按属性为 CRLF（索引内为 LF），不视为违规。
+
+### D-34 状态口径：每份文档同时写“最新 main/分支基线”与“最近真机验收基线”
+- **背景**：`dfa4c21`（H-171）后 main 已前进 8 个提交到 `6d8ef39`，旧 README/HANDOFF 只写单一“最新”，易把未验收提交当已验证；补丁计数也存在 142/143 的模糊表述。
+- **决策**：文档统一两行口径（最新基线 vs 最近真机验收基线）与补丁计数口径（`kernel-*` + `opencore-*`，当前 141 + 8 = 149）；`dfa4c21..6d8ef39` 未验收提交逐条列在 `HAOTIAN_BASELINE_AUDIT.md` §4；任何未真机项标 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 3 内存治理决策（A-39）
+
+### D-35 扩窗开关：payload `memsize` 条目（默认不写），由打包器 `--mem-window` 写入
+- **背景**：窗口必须在进入内核前由 loader 的 `choose_window()` 决定；haotian 的 XNUP 已有 `cmdline`/`physbase` 等条目，K90 用 `memsize` 条目让 payload 指定窗口上限（`loader_01_base_log_dt.inc` / `loader_04_fault_payload_nvram.inc`）。
+- **决策**：Adapt 该机制（不照搬数值）：`patches/kernel-0145` 让 loader 读取 XNUP `memsize`（十六进制文本，NUL 结尾），向下对齐 `BASE_ALIGN`（32 MiB），超过 `MAX_MEM_SIZE_LIMIT = 0x480000000`（18 GiB）截断并打印；`choose_window()` 取 `min(最大空闲块, memsize 上限)`，无条目时为 `MAX_MEM_SIZE`（`0x1F0000000`，7.75 GiB）。开关只在打包器：`pack-darwin26-boot.sh --mem-window TIER` / `pack_boot_payload.py --mem-window TIER`，默认 `off`（不写条目，payload 条目集与基线相同）。未用 cmdline boot-arg 携带窗口（那是内核 boot-args，窗口决定早于内核；且避免污染 `boot-args` 字符串）。
+- **后果**：默认构建行为逐字节不变；扩窗是一个 XNUP 条目 + 一个打包参数，可单独 revert 或去掉参数回退。
+
+### D-36 引导页表 20 → 40 页：无条件编译提升，仅扩窗时用到
+- **背景**：`osfmk/arm64/start.s` 为 V=P 与 KVA 各建 1 张 L1 + 每 GiB 1 张 L2（4 KiB 页），即 `2 + 2*ceil(memSize/1 GiB)` 页；上游 `pmap.h` 的 `BOOTSTRAP_TABLE_SIZE` 被 0002 补丁改为 20 页（只够 8 GiB）。K90 用 32 页覆盖 14 GB、Chiron 用 40 页覆盖 18 GiB，机制相同、数值随窗口上限重算。
+- **决策**：`patches/kernel-0144` 把 0002 补丁中该常量改为 `ARM_PGBYTES * 40`（+80 KiB 静态 BSS）：18 GiB 需 38 页、15 GiB 需 32 页、7.75 GiB 仍需 18 页（旧 20 页也够）。常量是编译期静态数组大小，无法运行期切换；因默认窗口不触达新增额度，提升本身不改变默认行为，扩窗仍由 D-35 的独立开关控制。`arm_vm_init.c` 的 `pages_used` 调试断言（`2*(l1_entries+1)`）远小于 40。
+- **后果**：默认关时无行为差异；若未来把窗口上限再抬高，必须先复核 40 页覆盖（`hard_limit ≤ 19 GiB − 安全余量`）。
+
+### D-37 两档窗口：`12gb`=11 GiB、`16gb`=15 GiB，硬上限 18 GiB；等 D-01 读数再锁默认
+- **背景**：Xiaomi 15 Pro 有 12 GB / 16 GB 两档，真机 `sysctl hw.memsize` 未回传；窗口实际值 = `min(最大空闲块, 档位上限)`，空闲块由 UEFI 内存图决定。
+- **决策**：`device.memory.window`：默认 `0x1F0000000`（开关关）；档位 `12gb = 0x2C0000000`（11 GiB）、`16gb = 0x3C0000000`（15 GiB），各留 1 GiB 顶边；硬上限 `0x480000000`（18 GiB）；对齐 `0x02000000`。校验：档位必须对齐、≤ 18 GiB、≤ 对应 RAM 档容量、> 默认值；18 GiB 所需页数 ≤ 40。`ram_gb` 保持 `null` 并标 `PENDING_DEVICE_TEST`，回传后填 12 或 16 再决定是否把默认档锁定到对应档（改动另立决策）。
+- **后果**：不伪造 `hw.memsize`（XNU 按 `memSize` 自算）；12 GB 机上误用 `16gb` 档也不会超过物理空闲块（`min` 兜底）。
+
+### D-38 保持 `ZONE_MAP_VA_SIZE = 16 GiB`、compressor ≤4 GiB；不启用 Chiron 12 GiB / 5-8 分配
+- **背景**：XNU 4 KiB `!ARM_LARGE_MEMORY` 内核 VA 约 47.94 GiB（`0xFFFFFFFBFFFFFFFF − 0xFFFFFFF004000000`）；物理映射随窗口增大占用更多 VA，剩余才分给 kmem 区（`vm_kern.c kmem_add_extra_claims`：3 个 ptr 区各 1/7、private/shared 对半分 → shared = 2/7）。
+- **决策**：按源码常量做静态估算（窗口 7.75/11/15/18 GiB → shared ≈5.32/4.39/3.25/2.39 GiB），15 GiB 档仍 >3 GiB，**不**改 16 GiB zone VA、**不**预设 Chiron 的 5/8 分配（其 12 GiB zone VA 是针对 16 GiB 窗口的取舍，需真机压力证据）。若真机扩窗后 `vm_stat` 或 `KMA_DATA_SHARED` OOM 显示压力，才把 5/8 与降 zone VA 作为独立备选提案（带真机数据、独立开关）。
+- **后果**：Phase 3 不触碰 `kernel-0109` 的既有 KVA 值；`test-memory-window.py` 把估算下界（12gb ≥4 GiB、16gb ≥3 GiB shared）写进回归。
+
+### D-39 `MiniIOSurface` OOM 只观测不改代码；Host 回归形态
+- **背景**：`kernel-0109` 已改 `VMGO_MAX_KDATA_SIZE=0` 并限流 OOM 日志；其效果需真机计数（D-02），本机无法验证。
+- **决策**：Phase 3 不再改 `MiniIOSurface.cpp` / `vm_map_store.c`；新增 `scripts/test-memory-window.py`（常量一致性 + 源码契约 + 合成内存图策略 + 引导页表算术 + KVA 下界），扩展 `test-boot-interface.py` 与 `pack_boot_payload.py --selftest`，接入 `verify-build-gates.sh` §4d 与 `check.yml`。
+- **后果**：窗口相关改动全部有主机回归；真机 OOM 归零仍为 `PENDING_DEVICE_TEST`。另：Phase 2 追加文档时 `DECISIONS.md` / `RESEARCH_LOG.md` / `EVIDENCE_LEDGER.md` 各出现一次重复段落，本阶段文档提交已去重。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 4 GPU / Metal 决策（A-40）
+
+### D-40 合并 main 到 `02ae7da`；本分支三个补丁顺延为 `kernel-0143..0145`
+- **背景**：`origin/main` 前进到 `02ae7da`（`kernel-0142-dsds-dual-voice-clients`、`a004c42` statusbar/cc、`423ff4b` thermal+freeze/xpc-sink/chronod、H-172 文档）；main 的 `kernel-0142` 与本分支的 `0142-product-identity-bootargs` 编号冲突；`README.md` / `README_EN.md` / `cellular-dylib.yml` 冲突，`pack-darwin26-boot.sh` / `mkxpc.c` / `inject_calls.m` 自动合并。
+- **决策**：合并 main；本分支三个补丁顺延：`kernel-0142-product-identity-bootargs` → `kernel-0143-product-identity-bootargs`，`kernel-0143-bootstrap-page-tables-40-for-window` → `kernel-0144-...`，`kernel-0144-loader-memsize-window-cap` → `kernel-0145-...`；全部引用同步更新；序列 146 kernel + 8 opencore = 154；最近真机验收基线更新为 main 的 `423ff4b`（`kernel-0142` / H-172），更早为 `dfa4c21`。
+- **后果**：编号保持唯一连续；Phase 2/3 期间引用旧编号的文档同步改为新编号。
+
+### D-41 缓存键加固：AIR v3（chip id + bundle UUID + feature bits）；Mesa IR3 既有覆盖
+- **背景**：核对 K90 钉版 `3b33f375`/`c8102945`（2026-12-16）：Mesa 0015 的跨 UID `0777`/`0666` + `fchmod`、Mach-O UUID 命名空间、`renderer` 与上游 ramfs `msync` 均已在钉版中；但 AnnibaleMetal AIR 缓存键只含基础 `bitCodeHash`、函数/特化名、常量字节、描述符 compiler inputs 与编译环境标志，缺 GPU Chip ID / 驱动 ABI / Driver Feature Bits。
+- **决策**：`patches/annibale/0003` 将 AIR 键升为 `annibale-air-v3-chip-abi-features`：加入 `-annibaleChipId`（内核 MSM PARAM 0x03 低 32 位）、AnnibaleMetal bundle LC_UUID、`RW_AIR_CACHE_DRIVER_FEATURES`，保留原全部输入。NIR 缓存为与芯片无关的纯 IR（路径带 libannibaleair UUID）；机器码只进 IR3 磁盘缓存（libannibaleair UUID + renderer + Mesa shader key + driver_flags）。`build-annibale-metal.sh` 新增 step 2a：校验 Mesa 0015 的权限/UUID/renderer 标记与 0003 应用标记，缺失即构建失败。
+- **后果**：旧 AIR v2 缓存自然失效；写缓存与读缓存的芯片/驱动 ABI 不一致时不命中；不改 Mesa 补丁与 K90 钉版。
+
+### D-42 GPU 地址空间回收重试 + `NO_RANGE` 诊断（默认开，boot-arg 可关）
+- **背景**：haotian `BoardGPU.cpp` 在 `hakios_gpu_address()` 失败即返回，不释放其它客户端 kept 缓冲，也不等待 given-back 缓冲被 GPU 用完；K90 `AnnibaleGPUMemory.inc reclaimSpace()` 有 finalRecheck 与 `adreno8_bo_report_final_no_range` 诊断。
+- **决策**：`patches/kernel-0146`：boot-arg `gpu_reclaim` 默认 1；`reclaimAddress()` 先释放所有客户端 kept 缓冲并 reap 已完成的 given-back 缓冲后重试；若仍有 pending fence，等一个 fence 至多 `GPU_RECLAIM_WAIT_MS` = 50 ms（`gpuWait` 放锁），第二遍最终扫描不再等待；失败打印限频（1 秒至多一行）`HakiosGPU: NO_RANGE:` 诊断（含 `hakios_gpu_space()` 状态）。`newBuffer()` 先取地址后选 handle，等待后重验 `fClosed`，无 handle 时释放地址。
+- **后果**：正常路径零变化；仅地址耗尽时多一轮释放与最长 50 ms 等待；`gpu_reclaim=0` 恢复旧行为。
+
+### D-43 256-IB 提交：boot-arg `gpu_ib256` 默认 0；开启时上限 256 + 动态数组
+- **背景**：haotian `GPU_SUBMIT_CMDS 128` 硬上限 + 栈数组；PKR110 stage 58e–58h 提到 256 并动态分配；haotian 后端 `adreno8_gpu_submit_prio()` 已把 >64 IB 按 `ADRENO8_HWCTX_MAX_IBS`(=64) 分块到同一 FIFO slot，ring 容量 8192 words 足够 256 IB（需 1088）。
+- **决策**：`patches/kernel-0147`：`gpu_ib256=0` 保持 128 上限（数组改为 `IONew` 但上限不变）；`=1` 时上限 256，`addresses[]`/`words[]` 按 `nr_cmds` 分配并在所有出口释放。不引入 Turnip/metal2vulkan 代码。
+- **后果**：默认行为不变；实验开关由真机 D-08 对比后再决定是否提升默认。
+
+### D-44 BO 池：评估后保持 kept 256 MiB / 512 槽 / 60 s，不启用 spare 池原型
+- **评估**：haotian 已有每客户端 kept 池（`GPU_KEPT 512`、`GPU_KEPT_BYTES 256 MiB`、单缓冲上限 64 MiB、`GPU_KEEP_FROM 4 KiB`、60 s、`gpu_keep=1/0/2`）与内存压力 `hakios_gpu_trim_all()`；PKR110 的 spare 池（8 尺寸×3、192 MiB、后台线程预分配 1–48 MiB）与 640 MiB kept 面向 12 GB 机 + m2v 路径，数值不能照搬；haotian 12/16 GB（D-01）与 wired/内存压力实测未回传，启用会增加 wired 内存与驱动复杂度。
+- **决策**：Phase 4 不新增 spare 池代码，保留 `kernel-0109` 的 256 MiB（D-24）；重访条件为 D-08 真机 `kern.hakios.gpu_memory` 与 kept 命中/裁剪计数；届时单独开关原型。
+- **后果**：BO 池行为零变化；`test-gpu-phase4.py` 锁定默认值（256 MiB / 512 / 60 s / `gpu_keep=1`，无 `gpu_spare`）。
+
+### D-45 真机与编译口径
+- 新开关默认保持原行为：`gpu_reclaim=1`（仅失败路径）、`gpu_ib256=0`（128 上限）、AIR v3 只影响缓存键（旧缓存自然不命中）、BO 池不变。
+- Phase 4 的编译由 `kernel` 工作流（BoardGPU 改动进 XNU 编译）与 `annibale-metal` 工作流（0003 ObjC 补丁进 AnnibaleMetal 构建）验证；真机验证项归入 D-08/D-09，全部 `PENDING_DEVICE_TEST`。

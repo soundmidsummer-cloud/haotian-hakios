@@ -1,0 +1,63 @@
+diff --git a/tools/userland-driver/annibalemetal_commandbuffer.inc b/tools/userland-driver/annibalemetal_commandbuffer.inc
+index 00cdffa..68b79c5 100644
+--- a/tools/userland-driver/annibalemetal_commandbuffer.inc
++++ b/tools/userland-driver/annibalemetal_commandbuffer.inc
+@@ -5,6 +5,8 @@
+ #include <pthread.h>
+ #include <ptrauth.h>
+ #include <time.h>
++#include <sys/sysctl.h>
++#include <string.h>
+ 
+ /* Where a command buffer's encode time goes, by kind of work. The draws and the copies are
+  * fixed in different places -- a draw is this library's state and the GPU driver's
+@@ -106,6 +108,17 @@ rw_ticks_us(uint64_t ticks)
+ static void *
+ rw_stall_watch(void *ignored)
+ {
++	/* Keep stall detection unchanged. Aggregate only heartbeat diagnostics. */
++	uint64_t interval = RW_HEARTBEAT_US;
++	char args[4096] = "";
++	size_t size = sizeof(args) - 1;
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++		const char *key = "metal_quiet=1";
++		const char *at = strstr(args, key);
++		if (at && (at == args || at[-1] == ' ') &&
++		    (at[strlen(key)] == 0 || at[strlen(key)] == ' '))
++			interval *= 10;
++	}
+ 	(void)ignored;
+ 	for (;;) {
+ 		/* The two readings taken whatever the commit is doing: the fence wait (a line after 2 s)
+@@ -140,7 +153,7 @@ rw_stall_watch(void *ignored)
+ 			uint64_t now = rw_now_us();
+ 
+ 			if (hb_due_us == 0)
+-				hb_due_us = now + RW_HEARTBEAT_US;
++				hb_due_us = now + interval;
+ 			if (now >= hb_due_us) {
+ 				rw_print("tl: cnt %u 0 %u %u 0 %llu\n",
+ 				    __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED),
+@@ -149,7 +162,7 @@ rw_stall_watch(void *ignored)
+ 				    (unsigned long long)now);
+ 				rw_timing_dump(now);
+ 				while (hb_due_us <= now)
+-					hb_due_us += RW_HEARTBEAT_US;
++					hb_due_us += interval;
+ 			}
+ 		}
+ 
+diff --git a/tools/userland-driver/annibalemetal_stitch.inc b/tools/userland-driver/annibalemetal_stitch.inc
+index 58270e3..2d5c439 100644
+--- a/tools/userland-driver/annibalemetal_stitch.inc
++++ b/tools/userland-driver/annibalemetal_stitch.inc
+@@ -444,6 +444,9 @@ rw_air_cache_key(id function, NSString *name, NSString *specialized, id constant
+ 		chip = ((uint64_t (*)(id, SEL))objc_msgSend)(device, chip_sel);
+ 		char driver_uuid[64] = { 0 };
+ 		rw_air_bundle_uuid(driver_uuid);
++		/* No shared key for an offline device or a bundle without LC_UUID. */
++		if (chip == 0 || strcmp(driver_uuid, "none") == 0)
++			return nil;
+ 		uint32_t features = RW_AIR_CACHE_DRIVER_FEATURES;
+ 		CC_SHA256_CTX ctx;
+ 		CC_SHA256_Init(&ctx);

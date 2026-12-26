@@ -65,3 +65,43 @@
 | Wi-Fi 子链路 | `pcie@1c00000` (`0000:01:00.0`, `0x110e`, `wlan_en=gpio16`)；WCN7861 与蓝牙同芯片（蓝牙侧 AOSS QMP/HPM/sleep_clk 已实证 H-140/H-141） | PCIe RC/PHY 基址、时钟/复位、MHI、WLAN 固件与校准文件清单（只读）、ath12k/Skywalk 对接 |
 | 基带（MPSS） | 无任何真机证据 | FDT `mpss`/SMEM/SMP2P/GLINK/QRTR 节点、固件清单、分区只读确认；禁止 NV/IMEI/校准写入 |
 | 视频观测到的用户态缺陷 | gpu2-metal 客户端 131,072 B 堆拒绝 122×122 纹理（`docs/GPU_HEAP_BRINGUP.md`）、SpringBoard 被反复采样（判定不响应；交互性未测）、mobileactivationd `signal 5`、`srnd` 等 HAL 属性缺失 | 见 `docs/DIAGNOSTIC_VIDEO_ANALYSIS.md` §5 修复线索 |
+
+---
+
+## 5. 六层产品 Profile（`port/iphone17promax`，2026-12-26）
+
+与 `product/iphone17promax.json` + `scripts/product_profile.py`（门禁 §4d）保持同步。**L1 可换，L2–L6 是本机真实硬件，永不被 Apple 值覆盖**。
+
+| 层 | 含义 | 当前 active（`iphone16pro`） | 目标（`iphone17promax`） | 校验来源 |
+|---|---|---|---|---|
+| L1 Apple 产品身份 | Darwin 被告知它是哪台 iPhone | iPhone 16 Pro / `iPhone17,1` / `t8140` / `d93ap` / 逻辑屏 `1206×2622@3` | iPhone 17 Pro Max / `iPhone18,2` / `V54AP` / `t8150` / CPID `0x8150` / BDID `0x0E` / 逻辑屏 `1320×2868@3` | `product/iphone17promax.json`；与脚本内已批身份及本地 IDNT blob 比对 |
+| L2 物理板 | 真实板级 | `haotian` / `2410DPN6CC` / Xiaomi 15 Pro / `sm8750` | 同左 | 根 `board.dts`、`docs/HARDWARE_PROFILE.md` |
+| L3 SoC | SM8750 (`sun`) | 同左 | 同左 | `soc.dtsi` |
+| L4 GPU | Adreno 830 `gen80000`（`0x44050001`，`speed_bin=232`，12 MiB GMEM） | 同左 | 同左 | 本文件 §1–§3、`HARDWARE_PROFILE.md` |
+| L5 真实面板 | 1440×3200，DCS 背光 `15..0x3fff` / restore `614` | 同左 | 同左 | `board.dts`（`touch.coordinates`、`backlight.*`） |
+| L6 OS | Darwin 26 / iOS 26.6.2 (`23G90`) / XNU 12377.121.6 arm64e / `ufs_darwin2` | 同左 | 同左（不升 iOS 27） | `scripts/pack-darwin26-boot.sh` 默认值、`upstream.lock [kernel]` |
+
+补充：
+
+- **DRAM 规格**：文档证据（`docs/HARDWARE_PROFILE.md` §4：`MemTotal 14.76 GiB`、`ddr_size 0x10`）指向 16 GB 档，但 Darwin 侧 `sysctl hw.memsize` 尚未读取；窗口参数化按 12 GB / 16 GB 两档处理，**`PENDING_DEVICE_TEST`**（见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3、§7 D-01）。
+- 现有身份由机主本地的 `identity` IDNT blob 决定（日志 `identity: from the payload (t8140, 1206x2622)` → `hardware target d93ap`），Apple 数据不入库；切换到 `iphone17promax` 需本地产出 `t8150 / 1320x2868` 的 IDNT。
+
+---
+
+## 5. 六层产品 Profile（`port/iphone17promax`，2026-12-26）
+
+与 `product/iphone17promax.json` + `scripts/product_profile.py`（门禁 §4d）保持同步。**L1 可换，L2–L6 是本机真实硬件，永不被 Apple 值覆盖**。
+
+| 层 | 含义 | 当前 active（`iphone16pro`） | 目标（`iphone17promax`） | 校验来源 |
+|---|---|---|---|---|
+| L1 Apple 产品身份 | Darwin 被告知它是哪台 iPhone | iPhone 16 Pro / `iPhone17,1` / `t8140` / `d93ap` / 逻辑屏 `1206×2622@3` | iPhone 17 Pro Max / `iPhone18,2` / `V54AP` / `t8150` / CPID `0x8150` / BDID `0x0E` / 逻辑屏 `1320×2868@3` | `product/iphone17promax.json`；与脚本内已批身份及本地 IDNT blob 比对 |
+| L2 物理板 | 真实板级 | `haotian` / `2410DPN6CC` / Xiaomi 15 Pro / `sm8750` | 同左 | 根 `board.dts`、`docs/HARDWARE_PROFILE.md` |
+| L3 SoC | SM8750 (`sun`) | 同左 | 同左 | `soc.dtsi` |
+| L4 GPU | Adreno 830 `gen80000`（`0x44050001`，`speed_bin=232`，12 MiB GMEM） | 同左 | 同左 | 本文件 §1–§3、`HARDWARE_PROFILE.md` |
+| L5 真实面板 | 1440×3200，DCS 背光 `15..0x3fff` / restore `614` | 同左 | 同左 | `board.dts`（`touch.coordinates`、`backlight.*`） |
+| L6 OS | Darwin 26 / iOS 26.6.2 (`23G90`) / XNU 12377.121.6 arm64e / `ufs_darwin2` | 同左 | 同左（不升 iOS 27） | `scripts/pack-darwin26-boot.sh` 默认值、`upstream.lock [kernel]` |
+
+补充：
+
+- **DRAM 规格**：文档证据（`docs/HARDWARE_PROFILE.md` §4：`MemTotal 14.76 GiB`、`ddr_size 0x10`）指向 16 GB 档，但 Darwin 侧 `sysctl hw.memsize` 尚未读取；窗口参数化按 12 GB / 16 GB 两档处理，**`PENDING_DEVICE_TEST`**（见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3、§7 D-01）。
+- 现有身份由机主本地的 `identity` IDNT blob 决定（日志 `identity: from the payload (t8140, 1206x2622)` → `hardware target d93ap`），Apple 数据不入库；切换到 `iphone17promax` 需本地产出 `t8150 / 1320x2868` 的 IDNT。

@@ -1,0 +1,170 @@
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 7d8d707..c5b5a1b 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -262,6 +262,8 @@ gpuRefusalSaid(void)
+ #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
+                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
+ #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
++#define GPU_RECLAIM_WAIT_MS     50              /* on an address-space refusal: how long a buffer waits for given-back ones to retire */
++static TUNABLE(uint32_t, gGPUReclaim, "gpu_reclaim", 1); /* boot-arg gpu_reclaim=0 (a test): no reclaim / wait on an address refusal */
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+ #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
+ 
+@@ -758,6 +760,7 @@ class HakiosGPUUserClient : public IOUserClient
+ 	IOReturn hostBuffer(struct hakios_host * request);
+ 	IOReturn userBuffer(struct hakios_user_memory * request);
+ 	void dropKept(struct gpu_kept * k);
++	uint64_t reclaimAddress(uint64_t size);
+ 	void reap(void);
+ 	IOReturn gemNew(struct msm_gem_new * request, uint64_t * iova = NULL);
+ 	IOReturn surfaceBuffer(struct hakios_surface * request);
+@@ -1305,6 +1308,15 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 	if (fClosed) {
+ 		return NULL;
+ 	}
++	uint64_t address = gGPUReclaim != 0 ? reclaimAddress(size) : hakios_gpu_address(size);
++
++	if (fClosed) {
++		/* (reclaimAddress() let go of the lock while waiting: the client may have closed) */
++		if (address != 0) {
++			hakios_gpu_address_free(address, size);
++		}
++		return NULL;
++	}
+ 	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
+ 		uint32_t i = (fNextBuffer + n) % GPU_BUFFERS;
+ 
+@@ -1315,12 +1327,16 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
+ 			break;
+ 		}
+ 	}
+-	if (b == NULL || (b->address = hakios_gpu_address(size)) == 0) {
+-		if (gpuRefusalSaid()) {
++	if (b == NULL || address == 0) {
++		if (address != 0) {
++			hakios_gpu_address_free(address, size);
++		}
++		if ((b == NULL || gGPUReclaim == 0) && gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		}
+ 		return NULL;
+ 	}
++	b->address = address;
+ 	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
+ 		IOByteCount got = 0;
+ 		addr64_t phys;
+@@ -1386,6 +1402,113 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+ 	fKeptBytes -= k->size;
+ }
+ 
++/*
++ * With the lock held (which it lets go of while waiting): a place in the GPU's address space for SIZE
++ * bytes. hakios_gpu_address() first; when it has none, every client's kept buffers and the buffers the
++ * GPU is done with are given back, the request is tried again, and -- if the GPU is still busy with
++ * buffers that were given back -- one pending fence is waited for, GPU_RECLAIM_WAIT_MS at most, before
++ * one last scan. gpu_reclaim=0 (a test) turns the reclaim off. 0 when there is no range, after a
++ * rate-limited NO_RANGE line that says what the space holds.
++ */
++uint64_t
++HakiosGPUUserClient::reclaimAddress(uint64_t size)
++{
++	uint64_t address = hakios_gpu_address(size);
++	static uint64_t saidAt;
++	static uint32_t unsaidFound, unsaidRefused;
++	uint64_t began = mach_absolute_time(), waited = 0, kept = 0, elapsed = 0;
++	uint32_t clients = 0, givenBack = 0, pending = 0;
++	bool waitedOnce = false;
++
++	if (address != 0 || gGPUReclaim == 0) {
++		return address;
++	}
++	for (int pass = 0; pass < 2; pass++) {
++		uint32_t pendingNow = 0;
++		bool selfListed = false;
++
++		kept = 0;
++		clients = 0;
++		givenBack = 0;
++		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
++			HakiosGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (selfListed ? NULL : this);
++
++			if (c == NULL) {
++				continue;
++			}
++			if (c == this) {
++				selfListed = true;
++			}
++			clients++;
++			givenBack += c->fLeftCount;
++			c->reap();
++			givenBack -= c->fLeftCount;
++			for (uint32_t k = 0; c->fKept != NULL && k < GPU_KEPT; k++) {
++				if (c->fKept[k].memory != NULL) {
++					kept += c->fKept[k].size;
++					c->dropKept(&c->fKept[k]);
++				}
++			}
++			for (uint32_t j = 0; pendingNow == 0 && j < c->fLeftCount; j++) {
++				for (uint32_t f = 0; f < 2; f++) {
++					uint32_t fence = c->fLeft[j].fence[f];
++
++					if (fence != 0 && !hakios_gpu_done(fence)) {
++						pendingNow = fence;
++						break;
++					}
++				}
++			}
++		}
++		address = hakios_gpu_address(size);
++		if (address != 0) {
++			break;
++		}
++		pending = pendingNow;
++		if (pass != 0 || pending == 0 || gGPUReported || !hakios_gpu_ready()) {
++			break;
++		}
++		/* One submission the GPU has been given that holds buffers given back: its retirement lets
++		 * the final scan's reap() return their addresses. */
++		uint64_t waitBegan = mach_absolute_time();
++
++		(void)gpuWait(pending, GPU_RECLAIM_WAIT_MS);
++		waited += mach_absolute_time() - waitBegan;
++		waitedOnce = true;
++		if (fClosed || gGPUReported || !hakios_gpu_ready()) {
++			break;
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
++	if (address != 0) {
++		if (kept != 0 || givenBack != 0 || waitedOnce) {
++			if (unsaidFound++ < 64 || (unsaidFound & (unsaidFound - 1)) == 0) {
++				IOLog("HakiosGPU: address reclaim for %llu KB found room: %llu MB kept and %u given-back buffers freed, %u clients, waited %llu ms\n",
++				    size >> 10, kept >> 20, givenBack, clients, waited / NSEC_PER_MSEC);
++			}
++		}
++		return address;
++	}
++	uint64_t since;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - saidAt, &since);
++	if (saidAt != 0 && since < NSEC_PER_SEC) {
++		unsaidRefused++;
++		return 0;
++	}
++	saidAt = mach_absolute_time();
++	uint64_t used = 0, largest = 0, lost = 0;
++	uint32_t live = 0, refusedAlloc = 0;
++	unsigned holes = 0, most = 0;
++
++	hakios_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refusedAlloc);
++	IOLog("HakiosGPU: NO_RANGE: no address range for %llu KB after giving back %llu MB kept and %u given-back buffers (%u clients, waited %llu ms): %llu MB in %u buffers, longest run free %llu MB, %u holes (%u most), %llu KB lost, %u allocations refused; %u refused and %u found room by reclaim since the last line\n",
++	    size >> 10, kept >> 20, givenBack, clients, waited / NSEC_PER_MSEC, used >> 20, live, largest >> 20, holes, most, lost >> 10,
++	    refusedAlloc, unsaidRefused, unsaidFound);
++	unsaidFound = unsaidRefused = 0;
++	return 0;
++}
++
+ /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
+ bool
+ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)

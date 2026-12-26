@@ -40,6 +40,8 @@ MACHO_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 REQUIRED = ("OpenDuet.bin", "OpenDuet.fd", "loader.efi", "mach.development.bcm2837", "launchd", "root.img")
 TOOLS = ("pac_check", "gpu_check", "gpu_render", "haptic_check")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import product_profile  # noqa: E402  (the memory window tiers and the 18 GiB hard limit live in the profile)
 # SM8750 USB recipe (232 B) the provided OpenDuet looks up as the XNUP entry `usb-driver`
 # (uefi/repo/boot/opencore/Library/OcUsbLib.py ENTRY). Generated from haotian's real UEFI config;
 # equals uefi/logs/real_dtb_recipe.txt. Without it provided OpenDuet says "no USB driver for this phone".
@@ -179,9 +181,23 @@ def tree_files(base: pathlib.Path) -> dict:
     return out
 
 
+def resolve_memsize(tier: str) -> str:
+    """The payload's memsize value for a --mem-window tier: "" for off/default, else 0xHEX (validated)."""
+    try:
+        doc = product_profile.load_profile(product_profile.PROFILE)
+        value = product_profile.resolve_mem_window(doc, tier)
+    except (product_profile.ProfileError, ValueError) as exc:
+        raise SystemExit(f"pack_boot_payload: --mem-window: {exc}")
+    probs = product_profile.validate_mem_window_value(doc, value)
+    if probs:
+        raise SystemExit(f"pack_boot_payload: --mem-window {tier}: {'; '.join(probs)}")
+    return "" if value is None else f"0x{value:X}"
+
+
 def pack(art: pathlib.Path, out: pathlib.Path, arch: str, ci_run_id: str, ci_workflow: str,
-         cmdline: str = "", created_at: str | None = None) -> dict:
+         cmdline: str = "", created_at: str | None = None, mem_window: str = "off") -> dict:
     check_inputs(art, arch)
+    memsize = resolve_memsize(mem_window)
     stage = out / "boot-payload"
     if stage.exists():
         shutil.rmtree(stage)
@@ -214,8 +230,10 @@ def pack(art: pathlib.Path, out: pathlib.Path, arch: str, ci_run_id: str, ci_wor
     kernel = (art / "mach.development.bcm2837").read_bytes()
     ramdisk = (art / "root.img").read_bytes()
     usb_recipe = haotian_usb_recipe()
-    xnup = xnup_pack([("loader.efi", loader), ("kernel", kernel), ("ramdisk", ramdisk),
-                      ("usb-driver", usb_recipe)], cmdline)
+    entries_in = [("loader.efi", loader), ("kernel", kernel), ("ramdisk", ramdisk), ("usb-driver", usb_recipe)]
+    if memsize:
+        entries_in.append(("memsize", memsize.encode("ascii") + b"\0"))
+    xnup = xnup_pack(entries_in, cmdline)
     (stage / "payload/haotian-unified.xnup").write_bytes(xnup)
     entries = [{"name": n, "bytes": len(d), "sha256": sha256_bytes(d)} for n, d in xnup_parse(xnup)]
 
@@ -265,6 +283,7 @@ def pack(art: pathlib.Path, out: pathlib.Path, arch: str, ci_run_id: str, ci_wor
                 **rec("payload/haotian-unified.xnup"),
                 "format": "XNUP (magic 0x50554E58, 16s name + u32 size + u32 reserved, 16-byte padded)",
                 "cmdline": cmdline,
+                "memsize": memsize or None,
                 "entries": entries,
             },
         },
@@ -411,6 +430,25 @@ def selftest() -> int:
         man = pack(art, out, "arm64e", "0", "selftest", cmdline="debug=0x8")
         verify(out / "boot-payload")
         assert man["stages"]["xnuloader"]["payload_base"] == "0xB9000000"
+        # off (default): the payload carries no memsize entry, the loader keeps MAX_MEM_SIZE (7.75 GiB)
+        assert man["stages"]["unified_payload"]["memsize"] is None
+        names0 = dict(xnup_parse((out / "boot-payload/payload/haotian-unified.xnup").read_bytes()))
+        assert "memsize" not in names0
+        # --mem-window 16gb: the payload carries memsize = 0x3C0000000 (15 GiB tier), NUL-terminated text
+        out2 = t / "out2"
+        out2.mkdir()
+        man2 = pack(art, out2, "arm64e", "0", "selftest", mem_window="16gb")
+        verify(out2 / "boot-payload")
+        names2 = dict(xnup_parse((out2 / "boot-payload/payload/haotian-unified.xnup").read_bytes()))
+        assert names2.get("memsize") == b"0x3C0000000\0", names2.get("memsize")
+        assert man2["stages"]["unified_payload"]["memsize"] == "0x3C0000000"
+        for bad in ("bogus", "0x2C0000001", "0x500000000"):
+            try:
+                pack(art, t / "badwin", "arm64e", "0", "selftest", mem_window=bad)
+            except SystemExit:
+                pass
+            else:
+                raise SystemExit(f"selftest: bad --mem-window {bad!r} was accepted")
         # negative: tamper with the payload -> verify must fail
         (out / "boot-payload/xnu/mach.development.bcm2837").write_bytes(b"tampered")
         try:
@@ -429,7 +467,7 @@ def selftest() -> int:
             pass
         else:
             raise SystemExit("selftest: bad OpenDuet.fd was not rejected")
-    print("pack_boot_payload selftest: PASS (pack + verify + tamper negative + bad input negative)")
+    print("pack_boot_payload selftest: PASS (pack + verify + memsize switch off/16gb + tamper + bad input negatives)")
     return 0
 
 
@@ -441,6 +479,9 @@ def main() -> int:
     ap.add_argument("--ci-run-id", default="")
     ap.add_argument("--ci-workflow", default="")
     ap.add_argument("--cmdline", default="", help="optional boot arguments stored in the unified XNUP payload")
+    ap.add_argument("--mem-window", default="off", metavar="TIER",
+                    help="memory window ceiling written as the memsize XNUP entry: off (default, 7.75 GiB), "
+                         "12gb (11 GiB), 16gb (15 GiB) or 0xHEX (32 MiB aligned, <= 18 GiB)")
     ap.add_argument("--verify", metavar="DIR", help="verify an existing boot-payload directory")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -454,7 +495,7 @@ def main() -> int:
     art = pathlib.Path(args.artifacts).resolve()
     out = pathlib.Path(args.out).resolve() if args.out else art
     out.mkdir(parents=True, exist_ok=True)
-    pack(art, out, args.arch, args.ci_run_id, args.ci_workflow, cmdline=args.cmdline)
+    pack(art, out, args.arch, args.ci_run_id, args.ci_workflow, cmdline=args.cmdline, mem_window=args.mem_window)
     return 0
 
 

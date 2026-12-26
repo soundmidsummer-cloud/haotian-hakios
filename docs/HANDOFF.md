@@ -7,6 +7,8 @@
 
 ---
 
+> **2026-12-26 注（`port/iphone17promax` 分支）**：`origin/main` 已前进到 `02ae7da`，本文所记的 **`423ff4b`（`kernel-0142` / `H-172`）仍是最近真机验收基线**（更早为 `dfa4c21` / `H-171`）；本分支已合并 main（含 `kernel-0142-dsds-dual-voice-clients`），自身三个补丁顺延为 `kernel-0143..0145`，并新增 Phase 4 的 `kernel-0146`（回收重试）、`kernel-0147`（`gpu_ib256`）与 `patches/annibale/0003`（AIR 缓存键）。当前补丁计数：`patches/kernel-*.patch` 146 + `patches/opencore-*.patch` 8 = 154（`patches/annibale/0001..0003` 不计入序列；计数口径见 `HAOTIAN_BASELINE_AUDIT.md` §2）。Phase 1–4 状态见 `IPHONE17PROMAX_MIGRATION_STATUS.md`。
+
 ## 1. 当前仓库与基线状态
 
 - **最新已真机验收基线（`H-172`）**：**`423ff4b`**（`kernel-0142`，**`149 patches`**）

@@ -7,12 +7,15 @@ name: cellular-dylib
 on:
   workflow_dispatch:
   push:
-    branches: [main, haotian-dev, 'haotian/**']
+    branches: [main, haotian-dev, 'haotian/**', 'port/**']
     paths:
       - 'tools/inject_cellular.m'
       - 'tools/inject_sms.m'
       - 'tools/inject_calls.m'
       - 'tools/inject_audiomxd.c'
+      - 'tools/hakios_product_profile.h'
+      - 'product/**'
+      - 'scripts/product_profile.py'
       - 'tools/inject_chrono26.c'
       - 'tools/inject_bb26.c'
       - 'tools/inject_bb26_cxx.cpp'

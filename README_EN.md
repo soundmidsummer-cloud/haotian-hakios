@@ -16,7 +16,7 @@ This research port targets the **Xiaomi 15 Pro** (haotian, 2410DPN6CC), Snapdrag
 
 ## Xiaomi 15 Pro hardware results
 
-The repository now uses **`main` as its sole active branch** (legacy and feature branches including `haotian/dada-network` have been merged and retired). See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for full details.
+The repository now uses **`main` as its sole active branch** (legacy and feature branches including `haotian/dada-network` have been merged and retired). The **latest device-verified baseline is `423ff4b`** (`kernel-0142`, H-172); `main` carries 141 `kernel-*.patch` + 8 `opencore-*.patch` = 149 patches. The `port/iphone17promax` branch (target Apple identity iPhone 17 Pro Max, real hardware still Xiaomi 15 Pro) keeps its layered product profile in [`product/iphone17promax.json`](product/iphone17promax.json) and its audit in [HAOTIAN_BASELINE_AUDIT.md](HAOTIAN_BASELINE_AUDIT.md), [REFERENCE_AUDIT_AND_DECISIONS.md](REFERENCE_AUDIT_AND_DECISIONS.md) and [IPHONE17PROMAX_MIGRATION_STATUS.md](IPHONE17PROMAX_MIGRATION_STATUS.md); its patch series is 146 kernel + 8 opencore = 154 (Phase 2 product profile, Phase 3 memory window switch off by default, Phase 4 GPU cache key / `gpu_reclaim` / `gpu_ib256` off by default). See the [device results](README.md#tested) and [test records](PORT_STATUS.md) for full details.
 
 | Status | Observed on haotian (H-172 baseline `423ff4b` with H-174 results from `5dc3ccb`) |
 |---|---|

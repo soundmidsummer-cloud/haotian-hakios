@@ -1,0 +1,56 @@
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index c5b5a1b..0b951c3 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -243,7 +243,9 @@ struct hakios_worked {
+ #define MSM_SUBMIT_BO_WRITE     0x0002          /* ... written by it */
+ #define GPU_BUFFERS             8192            /* a client's, at most */
+ #define GPU_BUFFER_MAX          (256u << 20)
+-#define GPU_SUBMIT_CMDS         128
++#define GPU_SUBMIT_CMDS         128             /* command buffers a submission may carry: the default limit */
++#define GPU_SUBMIT_CMDS_MAX     256             /* with boot-arg gpu_ib256=1: the backend splits >64 IBs per FIFO slot */
++static TUNABLE(uint32_t, gGPUIB256, "gpu_ib256", 0); /* boot-arg gpu_ib256=1: take up to 256 command buffers per submission */
+ #define GPU_IB_WORDS_MOST       0xfffffu        /* CP_INDIRECT_BUFFER's size field: 20 bits */
+ 
+ /*
+@@ -2098,12 +2100,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ {
+ 	struct msm_gem_submit_bo * bos = NULL;
+ 	struct msm_gem_submit_cmd * cmds = NULL;
+-	uint64_t addresses[GPU_SUBMIT_CMDS];
+-	uint32_t words[GPU_SUBMIT_CMDS], count = 0, submitPrio = 0, published = 0;
++	uint64_t * addresses = NULL;
++	uint32_t * words = NULL, count = 0, submitPrio = 0, published = 0;
+ 	uint64_t began, nanos, again, prioCount = 1;
++	uint32_t cmdLimit = gGPUIB256 != 0 ? GPU_SUBMIT_CMDS_MAX : GPU_SUBMIT_CMDS;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+-	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
++	if (request->nr_cmds == 0 || request->nr_cmds > cmdLimit || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+ 		if (gpuRefusalSaid()) {
+ 			IOLog("HakiosGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+ 		}
+@@ -2111,7 +2114,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 	}
+ 	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
+ 	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
+-	if (bos == NULL || cmds == NULL) {
++	addresses = IONew(uint64_t, request->nr_cmds);
++	words = IONew(uint32_t, request->nr_cmds);
++	if (bos == NULL || cmds == NULL || addresses == NULL || words == NULL) {
+ 		ret = kIOReturnNoMemory;
+ 		goto out;
+ 	}
+@@ -2407,6 +2412,12 @@ out:
+ 	if (cmds != NULL) {
+ 		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
+ 	}
++	if (addresses != NULL) {
++		IODelete(addresses, uint64_t, request->nr_cmds);
++	}
++	if (words != NULL) {
++		IODelete(words, uint32_t, request->nr_cmds);
++	}
+ 	return ret;
+ }
+ 

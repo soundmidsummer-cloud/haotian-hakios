@@ -227,3 +227,35 @@
 - 核对结论：`opencore-0008` 的 SPMI 基址/`ppid=0x7fd`/slave 7/`0xfd00`/`dwc3`/`hsphy`/TCSR/GCC 位与 `(value, register)` 顺序全部与真机一致；`qcom,param-override-seq` 真机 96 B/24 u32/12 对，`overrides[16]` 截断 → A-15 修复 + 硬件层主机自测（负例验证）。详见 `EVIDENCE_LEDGER.md` H-147 / A-15、`docs/USB_DEVICE_STACK.md` §2.1、`DECISIONS.md` D-27。
 - CI（HEAD `d34a06d`）：`check` `50244533314` success（step 11 新硬件层自测、shellcheck、`-Werror`）；`kernel` `50244533124` success（artifact `17203576552`，manifest `4b325d73…`，`OpenDuet.bin` `77f424d0…`），本地 `--built` PASS。
 - 边界：未写寄存器/未 flash/未重启/未启动 HakiOS；USB 枚举与缓存取回仍未验收，真机从 H-148 起记。
+
+---
+
+## 2026-12-26 · Phase 1/2：10 个参考仓源码级审计与六层产品 Profile
+
+- **参考仓审计（浅克隆，固定提交）**：Chiron `1c69fbd`（UniXNU + iOS 27.2 + NativeAdreno）、K90 `18cfc99`（含 `bcc3590`/`4b1cd7d` 子模块）、xnu-k90-port `bcc3590`、PKR110 `523fd89`（归档，Turnip/m2v）、ios-hyper `5d14990`（与 haotian 上游同源，`boards.py` 机制已具备）、fuxi `915ac94`（16 KiB CPU + 4 KiB GPU 混合页表，不适用 4 KiB 的 haotian）、AdrenoMetal `a28c12e`（弃用）、NativeMetal `13fdbea`（主线仅 A740/A750）、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`。逐仓结论与 25 项 `Adopt/Adapt/Prototype/Reject/Keep` 见 `REFERENCE_AUDIT_AND_DECISIONS.md`。
+- **基线要点**：上游 loader `conventions.h` `MAX_MEM_SIZE = 0x1F0000000`（7.75 GiB）+ 4K 引导页表 20 页（8 GiB）→ `memory 7935 MB`；K90 的 KVA 预算修复已由 `kernel-0109` 移植；`MiniIOSurface` 78 MB OOM 是 `KMA_DATA_SHARED` VA 碎片而非物理 RAM。K90 已前进到 `bcc3590/4b1cd7d`，haotian 钉 `c8102945/3b33f375`（约一个月差距），决策为按项 backport、不整体升级。
+- **本分支落地**：`port/iphone17promax`（自 `6d8ef39`）新增 `product/iphone17promax.json` + `scripts/product_profile.py` + `tools/hakios_product_profile.h`（六层 Profile，`check` 进入 `verify-build-gates.sh --static` §4d 与 `check.yml`）；`tools/mkxpc.c`、`tools/inject_calls.m` 改用 Profile 宏；`patches/kernel-0143-product-identity-bootargs.patch` 令 loader 的三个产品字符串可由 cmdline 覆盖（默认不变）；`port/**` 加入各 workflow 触发。
+- **未做**：Phase 3–6（内存/GPU/显示/温控/交付）；真机验证全部 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 · Phase 3：内存治理（窗口开关默认关，40 页引导页表，12gb/16gb 参数化）
+
+- **为什么不是 12 GiB zone VA / 不是 5/8**：读了 XNU 12377 源码（`osfmk/arm64/start.s`、`arm_vm_init.c`、`osfmk/vm/vm_kern.c kmem_add_extra_claims`、`vm_compressor.c`、`mach/arm/vm_param.h` 与 `osfmk/kern/zalloc.c`）：4 KiB `!ARM_LARGE_MEMORY` 内核 VA ≈47.94 GiB，窗口增大 7.25 GiB 会等量挤占 kmem 区，但 15 GiB 档在 zone VA 16 GiB + compressor 4 GiB + io 1 GiB 下仍有 ≈3.25 GiB shared（估算），故按用户口径保持 16 GiB、5/8 只留作有真机压力时的备选。
+- **机制来源**：窗口条目 `memsize` 的机制取自 K90 loader（`loader_01_base_log_dt.inc` 的 `MAX_MEM_SIZE_LIMIT`、`loader_04_fault_payload_nvram.inc` 的解析、`loader_05_layout_run_kernel.inc` 的 `min(free, max_mem)`），数值按 haotian 重算（默认 7.75 GiB 不动、硬上限 18 GiB 对应 40 页，而不是 K90 的 6 GiB / 14 GiB / 32 页）；引导页表 20→40 页与 Chiron Wave 80 的 `4k-bootstrap-16g` 机制相同、仅取值不同（Chiron 为 18 GiB 映射选 40 页，K90 为 14 GiB 选 32 页）。
+- **改动**：`kernel-0144`（上游 0002 补丁 `* 20` → `* 40`，由上游工作树 `git diff` 生成）、`kernel-0145`（loader `conventions.h`/`payload.c`/`window.c`）、`product/iphone17promax.json` `device.memory`、`scripts/product_profile.py`（`mem-window` 与 `check` 交叉校验）、`pack-darwin26-boot.sh` / `pack_boot_payload.py` 的 `--mem-window`、新增 `scripts/test-memory-window.py`、扩展 `test-boot-interface.py` 与 `verify-build-gates.sh` §4d、`check.yml` 新步骤、`product/README.md`。
+- **验证**：沙盒 `.audit/sandbox/p5` `apply-patches --check` PASS、`verify-build-gates --static` PASS；`test-memory-window` 36/36、`test-boot-interface` 187/188（1 环境项）、`product_profile selftest` 25/25、`pack_boot_payload --selftest` PASS、`pack_record` 30/30、`cache_archive` 22/22、`build_manifest --numbering` 151。
+- **CI 前提**：合并 `origin/main@8d357e4`（`f412eb5`）后 `cellular-dylib` 恢复 success；`kernel` 工作流在本阶段推送后复核（`xnuloader` 验证 loader 编译，`xnu` 验证 XNU 补丁与 C 工具编译）。
+- **未做**：`MiniIOSurface` OOM 归零计数（D-02）、真机 `hw.memsize`（D-01）与扩窗真机启动（D-03）；全部 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 · Phase 4：GPU / Metal（缓存键、回收重试、256-IB、BO 池评估）
+
+- **同步基线**：合并 `origin/main@02ae7da`（`423ff4b` H-172 为最近真机验收基线，含 `kernel-0142-dsds-dual-voice-clients`），本分支三个补丁顺延为 `kernel-0143..0145`；序列 154（146 kernel + 8 opencore）。
+- **缓存核查（钉版 `c8102945`/`3b33f375`）**：Mesa 0015 已含跨 UID `0777`/`0666` + `fchmod`、libannibaleair UUID 命名空间、renderer（芯片）与命中日志；上游 `fs/ramfs/ramfs.c` 已含 `rn_mapped_write` + `ramfs_sync_mapping()`（`UBC_PUSHDIRTY | UBC_SYNC`）；缺的是 AIR 键的芯片/驱动 ABI/feature bits → `patches/annibale/0003` 升为 `annibale-air-v3-chip-abi-features`（`-annibaleChipId` 读 MSM PARAM 0x03、bundle LC_UUID、`RW_AIR_CACHE_DRIVER_FEATURES`），`build-annibale-metal.sh` step 2a 对 Mesa 0015 与 0003 标记做失败即停校验。
+- **回收重试**：`patches/kernel-0146` 在 `BoardGPU.cpp` 增加 `reclaimAddress()`（boot-arg `gpu_reclaim` 默认 1）：释放所有客户端 kept + reap 已完成的 given-back → 重试 → 等一个 pending fence 至多 50 ms（`gpuWait` 放锁）→ 最终扫描一次（不再等待）→ 限频 `NO_RANGE` 诊断（`hakios_gpu_space` 状态）。`newBuffer()` 先取地址后选 handle，等待后重验 `fClosed`。
+- **256-IB**：`patches/kernel-0147`（boot-arg `gpu_ib256` 默认 0）：`=1` 时上限 256、`addresses[]`/`words[]` 改 `IONew`/`IODelete`；复用后端已存在的 `ADRENO8_HWCTX_MAX_IBS`=64 分块（256 IB → 4 块，ring 需 1088/8192 words）。
+- **BO 池评估**：保持每客户端 kept 池 256 MiB / 512 槽 / 60 s / `gpu_keep=1` 与内存压力 trim；不启用 PKR110 spare 池（8×3、192 MiB）与 640 MiB 数值（待 D-01/D-08 真机数据，D-44）。
+- **验证**：本机沙盒 `apply-patches --check` PASS（154）、应用后 `verify-build-gates --static` PASS；`scripts/test-gpu-phase4.py` 36/36、`test-memory-window.py` 36/36、`test-boot-interface.py` 187/188（1 环境项）、`product_profile` 39 ok / selftest 25/25、`pack_boot_payload --selftest` PASS、`build_manifest --numbering` 154；0003 补丁 `git apply --check` 可干净应用到固定版 K90 源码。CI 结果见 `phase4/PHASE4_REPORT.md`。
+- **未做 / PENDING_DEVICE_TEST**：`gpu_ib256=1` 对比、回收/NO_RANGE 实机日志、AIR v3 冷/热缓存命中、BO 池真机内存数据（D-08/D-09）。

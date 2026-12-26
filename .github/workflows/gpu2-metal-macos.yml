@@ -5,7 +5,7 @@ name: gpu2-metal
 on:
   workflow_dispatch:
   push:
-    branches: [main, haotian-dev, 'haotian/**']
+    branches: [main, haotian-dev, 'haotian/**', 'port/**']
     paths:
       - 'scripts/build-gpu2-metal.sh'
       - '.github/workflows/gpu2-metal-macos.yml'

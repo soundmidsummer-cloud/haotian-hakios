@@ -1,0 +1,62 @@
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index a0fdf88..c62642b 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -32,6 +32,33 @@ entropy(uint8_t *out, unsigned length)
+  */
+ static int starts_with(const char *s, const char *prefix);
+ 
++/*
++ * A word of the payload's cmdline: the text after "KEY=", copied into OUT (at most OUT_SIZE - 1
++ * characters, stopping at a space), or DEF when the key is not there. The product profile
++ * (product/iphone17promax.json) names the phone's own model-number, region and regulatory model
++ * as product_model_number=..., product_region=... and product_regulatory=...; the defaults are what
++ * this loader has always reported for payloads that do not name them.
++ */
++static void
++cmdline_word(const char *cmdline, const char *key, const char *def, char *out, size_t out_size)
++{
++	const char *value = def;
++	size_t klen = str_len(key);
++
++	for (const char *c = cmdline; c != NULL && *c; c++) {
++		if ((c == cmdline || c[-1] == ' ') && str_len(c) > klen && memcmp(c, key, klen) == 0 && c[klen] == '=') {
++			value = c + klen + 1;
++			break;
++		}
++	}
++	size_t i = 0;
++	while (value[i] != 0 && value[i] != ' ' && i + 1 < out_size) {
++		out[i] = value[i];
++		i++;
++	}
++	out[i] = 0;
++}
++
+ /*
+  * A core of the last kernel the firmware still says is on (the check at the end of run_kernel()): it runs that kernel's
+  * code in the window the next kernel would be copied into, and would run the new one's bytes as its own. No kernel is
+@@ -495,12 +522,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	 */
+ 	dt_identity(&w, id.root.props, id.root.count, id.root.data);
+ 	dt_prop_str(&w, "platform-name", id.platform);  /* the iPhone's SoC (identity.h or the payload's, from its /arm-io) */
+-	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
++	/* what iBoot takes from the factory configuration of a real phone; fixed size fields.
++	 * The three product strings default to this loader's old values; a payload names the phone's
++	 * own through its cmdline (product_model_number=, product_region=, product_regulatory=). */
++	char product_model_number[33], product_region[33], product_regulatory[33];
++
++	cmdline_word(pi.cmdline, "product_model_number", "MQAC2", product_model_number, sizeof(product_model_number));
++	cmdline_word(pi.cmdline, "product_region", "LL/A", product_region, sizeof(product_region));
++	cmdline_word(pi.cmdline, "product_regulatory", "A1865", product_regulatory, sizeof(product_regulatory));
+ 	dt_prop_padded(&w, "serial-number", unit.serial, 32);
+ 	dt_prop_padded(&w, "mlb-serial-number", unit.mlb, 32);
+-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
+-	dt_prop_padded(&w, "region-info", "LL/A", 32);
+-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
++	dt_prop_padded(&w, "model-number", product_model_number, 32);
++	dt_prop_padded(&w, "region-info", product_region, 32);
++	dt_prop_padded(&w, "regulatory-model-number", product_regulatory, 32);
+ 	dt_prop_u32(&w, "#address-cells", 2);
+ 	dt_prop_u32(&w, "#size-cells", 2);
+ 

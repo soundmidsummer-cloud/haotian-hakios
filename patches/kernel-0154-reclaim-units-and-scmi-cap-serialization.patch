@@ -1,0 +1,109 @@
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index bfacc57..06b88e7 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -369,6 +369,7 @@ hakios_scmi_perf_init(void)
+ 		}
+ 		have_limits = scmi_query(SCMI_PERF_LIMITS_GET, &domain, 1, limits, 2, &words) == 0 && words >= 2;
+ 		if (have_limits) {
++			scmi_min[domain] = limits[1];
+ 			hakios_say("scmi-perf: domain %u limits %u..%u\n", domain, limits[1], limits[0]);
+ 		} else {
+ 			uint32_t top_lvl = sustained;
+@@ -729,11 +730,13 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
+ 	}
+ 	if (scmi_gov_active) {
+ 		uint32_t cap = MIN(MAX(level, scmi_min[domain]), scmi_top[domain]);
++		/* Serialize publication with both LEVEL_SET and the FastChannel write.
++		 * An in-flight or failed transaction must not look like a successful clamp. */
++		lck_mtx_lock(&scmi_lock);
+ 		__atomic_store_n(&scmi_cap[domain], cap, __ATOMIC_RELEASE);
+-		if (scmi_now[domain] != UINT32_MAX && scmi_now[domain] > cap) {
+-			return scmi_set_level(domain, cap, scmi_min[domain]);
+-		}
+-		return 0;
++		bool clamp = scmi_now[domain] > cap;
++		lck_mtx_unlock(&scmi_lock);
++		return clamp ? scmi_set_level(domain, cap, scmi_min[domain]) : 0;
+ 	}
+ 	return scmi_set(domain, level);
+ }
+@@ -770,8 +773,12 @@ scmi_set_level(unsigned domain, uint32_t level, uint32_t floor_lvl)
+ 	/* (the top wins over a floor above it: a domain not raised has the level found for its top) */
+ 	level = MIN(MAX(level, floor_lvl), scmi_top[domain]);
+ 	in[0] = domain;
+-	in[1] = level;
+ 	lck_mtx_lock(&scmi_lock);
++	/* Governor may have sampled the old ceiling before thermal acquired the lock. */
++	if (scmi_gov_active) {
++		level = MIN(level, __atomic_load_n(&scmi_cap[domain], __ATOMIC_ACQUIRE));
++	}
++	in[1] = level;
+ 	was = scmi_now[domain];
+ 	/*
+ 	 * (not known from before the doorbell is rung until the answer is read: a core stopped in between -- the way back to
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 0b951c3..39a5408 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -1418,7 +1418,7 @@ HakiosGPUUserClient::reclaimAddress(uint64_t size)
+ 	uint64_t address = hakios_gpu_address(size);
+ 	static uint64_t saidAt;
+ 	static uint32_t unsaidFound, unsaidRefused;
+-	uint64_t began = mach_absolute_time(), waited = 0, kept = 0, elapsed = 0;
++	uint64_t waited = 0, kept = 0;
+ 	uint32_t clients = 0, givenBack = 0, pending = 0;
+ 	bool waitedOnce = false;
+ 
+@@ -1429,9 +1429,8 @@ HakiosGPUUserClient::reclaimAddress(uint64_t size)
+ 		uint32_t pendingNow = 0;
+ 		bool selfListed = false;
+ 
+-		kept = 0;
++		/* Freed bytes and buffers accumulate across both scans. Clients is the last snapshot. */
+ 		clients = 0;
+-		givenBack = 0;
+ 		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+ 			HakiosGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (selfListed ? NULL : this);
+ 
+@@ -1475,13 +1474,12 @@ HakiosGPUUserClient::reclaimAddress(uint64_t size)
+ 		uint64_t waitBegan = mach_absolute_time();
+ 
+ 		(void)gpuWait(pending, GPU_RECLAIM_WAIT_MS);
+-		waited += mach_absolute_time() - waitBegan;
++		absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan, &waited);
+ 		waitedOnce = true;
+ 		if (fClosed || gGPUReported || !hakios_gpu_ready()) {
+ 			break;
+ 		}
+ 	}
+-	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+ 	if (address != 0) {
+ 		if (kept != 0 || givenBack != 0 || waitedOnce) {
+ 			if (unsaidFound++ < 64 || (unsaidFound & (unsaidFound - 1)) == 0) {
+@@ -2154,6 +2152,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		hakios_display_poll_settle();
+ 		IOLockLock(gGPULock);
+ 	}
++	/* The display settle loop and gpuWait both drop gGPULock. */
++	if (fClosed || gGPUReported || !hakios_gpu_ready()) {
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnNotReady;
++		goto out;
++	}
+ 	submitPrio = queuePrio(request->queueid);
+ 	(void)hakios_gpu_parameter(0x07, &prioCount);
+ 	if (gGPUFairMs != 0 && fYields && !(prioCount >= 2 && submitPrio == 0) && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
+@@ -2163,6 +2167,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		gGPUFairWaits++;
+ 		gGPUFairWaited += mach_absolute_time() - waited;
+ 	}
++	/* The display settle loop and gpuWait both drop gGPULock. */
++	if (fClosed || gGPUReported || !hakios_gpu_ready()) {
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnNotReady;
++		goto out;
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to

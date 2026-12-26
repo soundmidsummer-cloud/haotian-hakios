@@ -1,0 +1,437 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index 9add2e7..b6cc97c 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2033,6 +2033,9 @@ void adreno8_gpu_report(const char *why);
+ bool adreno8_gpu_recover(void);
+ void adreno8_gpu_stop(void);
+ 
++/* Observer only: the SCMI thread never takes gGPULock or reads GX registers. */
++uint64_t hakios_gen8_retired_ticks;
++static uint32_t report_retired;
+ extern uint32_t hakios_thermal_step(uint32_t *of);
+ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ 
+@@ -2118,6 +2121,7 @@ static struct {
+ 	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
+ 	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
+ 	uint32_t dcvs_frame_us;      /* boot-arg adreno8_frame_us=US (default 3000 us, 0 = load-only) */
++	bool dcvs_early;
+ 	bool dcvs_drain;             /* boot-arg adreno8_dcvs_drain (default 0 on HWSCHED, 1 on legacy ring) */
+ 	uint32_t dcvs_now;           /* currently ACKed GMU OPP index (1..g_a8_opp_count) */
+ 	uint32_t dcvs_changes;       /* total ACKed dynamic HFI msg 30 transitions */
+@@ -2240,6 +2244,10 @@ adreno8_dcvs_parse_args(void)
+ 	g_a8.dcvs_boost_lvl = ADRENO8_DCVS_BOOST_LVL_DEF;
+ 	g_a8.dcvs_tick_ns = (uint64_t)ADRENO8_DCVS_TICK_MS_DEF * NSEC_PER_MSEC;
+ 	g_a8.dcvs_frame_us = ADRENO8_DCVS_FRAME_US_DEF;
++	uint32_t early = 0;
++	(void)PE_parse_boot_argn("scmi_scene", &report_retired, sizeof(report_retired));
++	(void)PE_parse_boot_argn("adreno8_early", &early, sizeof(early));
++	g_a8.dcvs_early = g_a8.hwsched && early == 1u;
+ 	g_a8.dcvs_drain = true;
+ 	g_a8.dcvs_longest_ticks = 0;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+@@ -2323,6 +2331,9 @@ adreno8_hwsched_note_retire(const uint32_t *msg)
+ 	g_a8.timed_by[by]++;
+ 	g_a8.timed_ticks += ticks;
+ 	g_a8.total_ticks += ticks;
++	if (report_retired == 1) {
++		__atomic_store_n(&hakios_gen8_retired_ticks, g_a8.total_ticks, __ATOMIC_RELAXED);
++	}
+ 	if (ticks > g_a8.dcvs_longest_ticks) {
+ 		g_a8.dcvs_longest_ticks = ticks;
+ 	}
+@@ -2486,6 +2497,12 @@ adreno8_gpu_dcvs_tick(void)
+ 		}
+ 	}
+ 
++	/* Do not defer a tighter thermal ceiling to the next load window. */
++	if (g_a8.dcvs_early && g_a8.dcvs_now > cap) {
++		want = cap;
++		g_a8.dcvs_light_since = 0;
++		goto do_vote;
++	}
+ 	if (g_a8.dcvs_ticked == 0) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
+@@ -2499,7 +2516,13 @@ adreno8_gpu_dcvs_tick(void)
+ 		return;
+ 	}
+ 	absolutetime_to_nanoseconds(now - g_a8.dcvs_ticked, &since);
+-	if (since < g_a8.dcvs_tick_ns) {
++	/* A retired long IB already supplies a latency sample. Evaluate at
++	 * most once per minimum supported tick (4 ms), never extrapolate
++	 * the entire busy window from a partial tick. */
++	bool early_frame = g_a8.dcvs_early && since >= 4ULL * NSEC_PER_MSEC &&
++	    since < g_a8.dcvs_tick_ns && g_a8.dcvs_now < cap && g_a8.dcvs_frame_us != 0 &&
++	    g_a8.dcvs_longest_ticks * 10ULL / 192ULL > g_a8.dcvs_frame_us;
++	if (since < g_a8.dcvs_tick_ns && !early_frame) {
+ 		if (touch_active && g_a8.dcvs_now < boost_target) {
+ 			want = boost_target;
+ 			fast_boost = true;
+@@ -2525,7 +2548,9 @@ adreno8_gpu_dcvs_tick(void)
+ 		step_floor = g_a8.dcvs_max;
+ 	}
+ 
+-	if (permille >= ADRENO8_DCVS_UP_PERMILLE) {
++	if (early_frame) {
++		load_want = g_a8.dcvs_now;
++	} else if (permille >= ADRENO8_DCVS_UP_PERMILLE) {
+ 		load_want = step_floor;
+ 		while (load_want < g_a8.dcvs_max &&
+ 		    (uint64_t)adreno8_opp_hz[load_want] * ADRENO8_DCVS_TARGET_PERMILLE < permille * adreno8_opp_hz[1]) {
+@@ -2560,7 +2585,7 @@ adreno8_gpu_dcvs_tick(void)
+ 			g_a8.dcvs_light_since = now;
+ 		}
+ 		absolutetime_to_nanoseconds(now - g_a8.dcvs_light_since, &light);
+-		if (light >= ADRENO8_DCVS_DOWN_NS) {
++		if (light >= (g_a8.dcvs_early ? ADRENO8_DCVS_DOWN_NS / 2 : ADRENO8_DCVS_DOWN_NS)) {
+ 			want = load_want;
+ 			g_a8.dcvs_light_since = 0;
+ 		}
+@@ -2625,7 +2650,8 @@ do_vote:
+ 	uint32_t prev = g_a8.dcvs_now;
+ 	g_a8.dcvs_now = want;
+ 	g_a8.dcvs_changes++;
+-	if (fast_boost) {
++	/* In early mode retain the pending sample and any retires pumped by the ACK. */
++	if (fast_boost && !g_a8.dcvs_early) {
+ 		g_a8.dcvs_ticked = now;
+ 		g_a8.dcvs_ticks_seen = g_a8.total_ticks;
+ 		g_a8.dcvs_longest_ticks = 0;
+diff --git a/drivers/board/haotian_power.h b/drivers/board/haotian_power.h
+new file mode 100644
+index 0000000..d604800
+--- /dev/null
++++ b/drivers/board/haotian_power.h
+@@ -0,0 +1,94 @@
++#ifndef HAKIOS_HAOTIAN_POWER_H
++#define HAKIOS_HAOTIAN_POWER_H
++
++#include "thermal_core.h"
++
++/* One governor. Scene is an input to its existing per-domain loop, never a clock writer. */
++enum ht_scene { HT_IDLE, HT_LIGHT, HT_TOUCH, HT_RENDER, HT_LIMITED };
++
++/* 19.2 MHz retirement counter, 45% as in ADRENO8_DCVS_UP_PERMILLE.
++ * Retirements may bunch up, so require swap cadence as independent evidence. */
++static inline bool
++ht_gpu_busy(uint64_t ticks, uint64_t previous, uint64_t ns)
++{
++	return ticks > previous && ns != 0 && ticks - previous >= (ns / 1000u * 192u * 450u) / 10000u;
++}
++
++static inline enum ht_scene
++ht_classify(uint32_t busy, bool touch, bool cadence, bool limited, bool gpu_busy)
++{
++	if (limited) return HT_LIMITED;
++	if (cadence && (gpu_busy || busy >= 450u)) return HT_RENDER;
++	if (touch) return HT_TOUCH;
++	return busy < 150u && !cadence ? HT_IDLE : HT_LIGHT;
++}
++
++/* Per-mille, same 750 target and 150 quiet threshold as scmi_gov. */
++static inline uint32_t
++ht_cpu(enum ht_scene scene, uint32_t busy, bool prime, uint32_t lo, uint32_t hi, uint32_t cap)
++{
++	uint64_t span = hi - lo;
++	uint32_t load = busy < 150u ? 0 : busy > 750u ? 750u : busy;
++	uint32_t floor_pct = 0;
++
++	if (scene == HT_TOUCH) floor_pct = prime ? 30u : 25u;
++	if (scene == HT_RENDER && !prime) floor_pct = 75u;
++	if (scene == HT_LIGHT && prime && load < 450u && load > 375u) load = 375u;
++	uint32_t want = lo + (uint32_t)((span * load + 375u) / 750u);
++	uint32_t floor = lo + (uint32_t)(span * floor_pct / 100u);
++	if (want < floor) want = floor;
++	return want > cap ? cap : want;
++}
++
++/* Fade the existing boot allowance, including after a live policy update.
++ * The critical point is never interpolated. */
++static inline struct th_policy
++ht_grace(struct th_policy p, uint64_t left, uint64_t duration)
++{
++	if (!duration || !left) return p;
++	if (left > duration) left = duration;
++	struct th_policy boot = th_boot_policy(p);
++	p.trip += (int32_t)((boot.trip - p.trip) * left / duration);
++	p.clear += (int32_t)((boot.clear - p.clear) * left / duration);
++	if (p.clear >= p.trip) p.clear = p.trip - 1;
++	return p;
++}
++
++/* At trip hold half, at trip + (trip-clear) hold all. Use the same curve
++ * on cooling shifted by 1/4 band, with two consecutive samples per release. */
++static inline uint32_t
++ht_step(uint32_t step, uint32_t most, int32_t t, const struct th_policy *p,
++    bool silent, uint32_t *cool)
++{
++	int32_t band = p->trip - p->clear;
++	if (t == TH_NONE || !most) {
++		*cool = 0;
++		return step;
++	}
++	if (t >= p->critical || t >= p->trip + band) {
++		*cool = 0;
++		return most;
++	}
++	uint32_t rise = t < p->trip ? 0 :
++	    (uint32_t)(((uint64_t)(t - p->clear) * most + 2 * band - 1) / (2 * band));
++	if (rise > step) {
++		*cool = 0;
++		return step + 1;
++	}
++	int32_t shifted = t - p->clear + (band + 3) / 4;
++	if (silent || !step || (t > p->clear &&
++	    (uint64_t)shifted * most > (uint64_t)(step - 1) * 2 * band)) {
++		*cool = 0;
++		return step;
++	}
++	if (++*cool < 2) return step;
++	*cool = 0;
++	return step - 1;
++}
++
++static inline uint32_t
++ht_row(uint32_t top, uint32_t floor, uint32_t step, uint32_t most)
++{
++	return most ? top - (uint32_t)((uint64_t)(top - floor) * step / most) : top;
++}
++#endif
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 683b7d5..3f4081d 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -15,6 +15,7 @@
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -336,6 +337,8 @@ net_thread(void *parameter, __unused wait_result_t result)
+ 	struct net_if *n = parameter;
+ 	uint64_t said = 0, total;
+ 	unsigned quiet = 0;
++	uint32_t net_idle = 0;
++	(void)PE_parse_boot_argn("net_idle", &net_idle, sizeof(net_idle));
+ 
+ 	for (unsigned tick = 1;; tick++) {
+ 		unsigned moved = 0;
+@@ -364,7 +367,15 @@ net_thread(void *parameter, __unused wait_result_t result)
+ 		 * Short active poll (50 us) and bounded idle backoff (500 us -> 2000 us) keep cellular
+ 		 * and Wi-Fi RTT low without burning CPU when idle.
+ 		 */
+-		delay_for_interval(quiet == 0 ? 50 : quiet < 100 ? 500 : 2000, NSEC_PER_USEC);
++		if (net_idle == 1 && quiet != 0) {
++			/* Park this thread instead of delaying in the poll loop. Keep the
++			 * active drain unchanged. After sustained silence match Wi-Fi idle. */
++			assert_wait_timeout((event_t)&quiet, THREAD_UNINT,
++			    quiet < 100 ? 500 : quiet < 200 ? 2000 : 15000, NSEC_PER_USEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		} else {
++			delay_for_interval(quiet == 0 ? 50 : quiet < 100 ? 500 : 2000, NSEC_PER_USEC);
++		}
+ 	}
+ }
+ 
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index 06b88e7..d6f8be4 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -25,6 +25,9 @@
+ #include "cache.h"
+ #include "board.h"
+ #include "log.h"
++#include "haotian_power.h"
++extern uint32_t hakios_fb_swaps_shown(void);
++extern uint64_t hakios_gen8_retired_ticks;
+ #include <sys/systm.h>
+ 
+ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+@@ -485,7 +488,14 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 	uint64_t idle_prev[SCMI_GOV_MAX_CPUS] = { 0 };
+ 	uint64_t then = mach_absolute_time(), report_at = then, touch_boost_abs = 0;
+ 	uint32_t light_ticks[SCMI_DOMAINS_MAX] = { 0 };
+-	uint32_t changes = 0;
++	uint32_t changes = 0, scenes = 0, frames = 0, active_windows = 0;
++	uint32_t counts[HT_LIMITED + 1] = { 0 };
++	(void)PE_parse_boot_argn("scmi_scene", &scenes, sizeof(scenes));
++	uint64_t retired = 0;
++	if (scenes == 1) {
++		frames = hakios_fb_swaps_shown();
++		retired = __atomic_load_n(&hakios_gen8_retired_ticks, __ATOMIC_RELAXED);
++	}
+ 
+ 	/*
+ 	 * Map each logical CPU to its real SCMI performance domain (0 = small/efficiency cluster,
+@@ -561,9 +571,32 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 
++		enum ht_scene scene = HT_LIGHT;
+ 		uint64_t touched = hakios_touch_last;
+ 		bool touch_active = (touched != 0 && now >= touched && (now - touched) < touch_boost_abs);
+ 
++		if (scenes == 1) {
++			uint32_t current = hakios_fb_swaps_shown(), peak = 0;
++			uint64_t ns = 0;
++			uint64_t ticks = __atomic_load_n(&hakios_gen8_retired_ticks, __ATOMIC_RELAXED);
++			bool limited = false;
++			absolutetime_to_nanoseconds(span, &ns);
++			/* Two successive windows of >= 1 swap per 33 ms, never a single burst. */
++			if (current != frames && ns <= (uint64_t)(current - frames) * 33 * NSEC_PER_MSEC) {
++				if (active_windows < 2) active_windows++;
++			} else {
++				active_windows = 0;
++			}
++			frames = current;
++			for (unsigned i = 0; i < scmi_handed; i++) {
++				peak = MAX(peak, busy_max[i]);
++				if (__atomic_load_n(&scmi_cap[i], __ATOMIC_ACQUIRE) < scmi_top[i]) limited = true;
++			}
++			scene = ht_classify(peak, touch_active, active_windows == 2, limited,
++			    ht_gpu_busy(ticks, retired, ns));
++			retired = ticks;
++			counts[scene]++;
++		}
+ 		for (unsigned d = 0; d < scmi_handed; d++) {
+ 			uint32_t lo = scmi_min[d];
+ 
+@@ -603,6 +636,14 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 					want = boost;
+ 				}
+ 			}
++			if (scenes == 1) {
++				want = ht_cpu(scene, busy_max[d], d == 1, lo, hi, cap);
++				if (scene == HT_IDLE && cur > want) {
++					light_ticks[d] = 0;
++					if (scmi_set_level(d, want, lo) == 0) changes++;
++					continue;
++				}
++			}
+ 			if (want > cap) {
+ 				want = cap;
+ 			}
+@@ -628,6 +669,10 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 		absolutetime_to_nanoseconds(now - report_at, &report_ns);
+ 		if (report_ns >= 30ULL * NSEC_PER_SEC) {
+ 			report_at = now;
++			if (scenes == 1) {
++				hakios_say("scmi-scene: idle=%u light=%u touch=%u render=%u limited=%u\n",
++				    counts[0], counts[1], counts[2], counts[3], counts[4]);
++			}
+ 			char cpus_s[128];
+ 			size_t cp = 0;
+ 			cpus_s[0] = '\0';
+diff --git a/drivers/board/thermal.c b/drivers/board/thermal.c
+index 2f5af94..11ea779 100644
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -63,7 +63,8 @@
+ #include "kernel.h"
+ #include "board.h"
+ #include "cpufreq_hw.h"
+-#include "thermal_core.h"
++#include "haotian_power.h"
++static uint32_t th_ladder;
+ #include "log.h"
+ 
+ extern void hakios_backlight_set_cap(uint32_t level);
+@@ -262,7 +263,8 @@ static void
+ apply(uint32_t s)
+ {
+ 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
+-		uint32_t row = th_row(top_row[d], floor_row[d], s);
++		uint32_t row = th_ladder == 1 && scmi ?
++		    ht_row(top_row[d], floor_row[d], s, most) : th_row(top_row[d], floor_row[d], s);
+ 
+ 		if (d < groups && scmi && row != row_now[d]) {
+ 			if (hakios_scmi_perf_set(d, row) == 0) {
+@@ -284,7 +286,7 @@ static int poke;
+ static void
+ th_thread(__unused void *argument, __unused wait_result_t result)
+ {
+-	uint32_t looks = 0, said_step = 0;
++	uint32_t looks = 0, said_step = 0, cool = 0;
+ 	bool held_for_silence = false;          /* (said once each time it begins) */
+ 
+ 	for (;;) {
+@@ -300,7 +302,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
+ 			 * out) is asked for again at the next look -- a step held at the critical temperature is not lost to
+ 			 * one failed call
+ 			 */
+-			struct th_policy now = policy;
++			struct th_policy now = policy, fading;
+ 			const struct th_policy *held = &in_force;
+ 			uint32_t next;
+ 
+@@ -312,6 +314,12 @@ th_thread(__unused void *argument, __unused wait_result_t result)
+ 
+ 				if (abs_now < boot_grace_until) {
+ 					held = &grace_policy;
++					if (th_ladder == 1 && scmi) {
++						uint64_t ns = 0;
++						absolutetime_to_nanoseconds(boot_grace_until - abs_now, &ns);
++						fading = ht_grace(in_force, ns, (uint64_t)boot_grace_s * NSEC_PER_SEC);
++						held = &fading;
++					}
+ 				} else if (!boot_grace_done) {
+ 					boot_grace_done = true;
+ 					say("thermal: boot grace over: trip %d.%d C, clear %d.%d C, critical %d.%d C\n",
+@@ -319,7 +327,8 @@ th_thread(__unused void *argument, __unused wait_result_t result)
+ 					    in_force.critical / 10, in_force.critical % 10);
+ 				}
+ 			}
+-			next = th_next_step(step, most, t, held);
++			next = th_ladder == 1 && scmi ?
++			    ht_step(step, most, t, held, silent != 0, &cool) : th_next_step(step, most, t, held);
+ 			/*
+ 			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
+ 			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
+@@ -552,6 +561,7 @@ hakios_thermal_init(void)
+ 		policy = (struct th_policy){ 700, 620, 950 };
+ 	}
+ 	in_force = policy;
++	(void)PE_parse_boot_argn("th_ladder", &th_ladder, sizeof(th_ladder));
+ 	grace_policy = th_boot_policy(policy);
+ 	{
+ 		uint32_t grace = TH_BOOT_GRACE_S;
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index c7dbb9b..c3d26bd 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -913,6 +913,8 @@ plat_sleep(unsigned int n)
+ static void plat_poll(void) { }
+ static void plat_halt(void) { say("ath12k halted\n"); }
+ 
++static uint32_t wifi_quiet;
++
+ static void
+ plat_log(__unused int level, const char *line)
+ {
+@@ -923,7 +925,13 @@ plat_log(__unused int level, const char *line)
+ 	for (size_t k = 0; k < sizeof(chatter) / sizeof(chatter[0]); k++) {
+ 		if (w_has(line, chatter[k])) return;
+ 	}
+-	hakios_say("wifi8750/ath12k: %s\n", line);
++	static uint32_t mgmt;
++	if (wifi_quiet == 1 && w_has(line, "mgmt rx")) {
++		uint32_t n = __atomic_add_fetch(&mgmt, 1u, __ATOMIC_RELAXED);
++		if (n <= 4 || !(n & (n - 1))) hakios_say("wifi8750/ath12k: [%u] %s\n", n, line);
++	} else {
++		hakios_say("wifi8750/ath12k: %s\n", line);
++	}
+ 	w_ol_cpr(line);
+ 	if (w_rddm_at == 0 && w_has(line, "MHI_CB_EE_RDDM")) w_rddm_at = w_now_ms();
+ }
+@@ -1427,6 +1435,7 @@ void
+ hakios_wifi_sm8750_init(void)
+ {
+ 	uint32_t stage = 0;
++	(void)PE_parse_boot_argn("wifi_quiet", &wifi_quiet, sizeof(wifi_quiet));
+ 	if (!PE_parse_boot_argn("wifi_sm8750", &stage, sizeof(stage)) || stage == 0) {
+ 		return;
+ 	}

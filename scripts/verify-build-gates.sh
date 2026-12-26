@@ -82,7 +82,8 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch \
          uefi/patches/0002-opendu-hand-ufs-to-the-os.patch \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
-         tools/duet_usb_hw_selftest.c \
+         tools/duet_usb_hw_selftest.c tools/hakios_product_profile.h \
+         product/iphone17promax.json product/README.md scripts/product_profile.py \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
@@ -429,6 +430,61 @@ else
 fi
 
 if [ "$MODE" = "static" ]; then
+	echo "== 4d. product profile (six layers: iPhone 17 Pro Max target on real haotian hardware) =="
+	if command -v python3 >/dev/null 2>&1; then
+		pp_rc=0
+		pp_out=$(python3 "$ROOT/scripts/product_profile.py" check --upstream-kernel "$K" 2>&1) || pp_rc=$?
+		while IFS= read -r line; do
+			case "$line" in
+				"ok "*)   ok "${line#ok }" ;;
+				"fail "*) fail "${line#fail }" ;;
+				"skip "*) skip "${line#skip }" ;;
+				"product profile: "*) ok "${line}" ;;
+				"") ;;
+				*) fail "product_profile.py: $line" ;;
+			esac
+		done <<< "$pp_out"
+		if [ "$pp_rc" -ne 0 ] && [ "$fails" -eq 0 ]; then
+			fail "product_profile.py check exited $pp_rc"
+		fi
+		if python3 "$ROOT/scripts/product_profile.py" selftest >/dev/null 2>&1; then
+			ok "product_profile.py selftest passes"
+		else
+			fail "product_profile.py selftest failed"
+		fi
+	else
+		fail "python3 not found for the product profile checks"
+	fi
+	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_UI_WIDTH' 'generated product profile header carries the UI screen size'
+	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR' 'generated product profile header carries the audio-tunings directory names'
+	has "$ROOT/tools/mkxpc.c" 'hakios_product_profile.h' 'mkxpc.c reads the generated product profile header'
+	has "$ROOT/tools/inject_calls.m" 'hakios_product_profile.h' 'inject_calls.m reads the generated product profile header'
+	has "$ROOT/patches/kernel-0149-product-identity-bootargs.patch" 'product_model_number' 'kernel-0149 lets a payload name the loader product strings'
+	has "$ROOT/patches/kernel-0150-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0150 raises the bootstrap page tables to 40 pages (18 GiB window)'
+	has "$ROOT/patches/kernel-0151-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0151 adds the loader memsize window cap'
+	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
+	has "$ROOT/scripts/pack-darwin26-boot.sh" '--mem-window' 'pack script has the --mem-window switch'
+	has "$ROOT/scripts/pack_boot_payload.py" '--mem-window' 'pack_boot_payload.py has the --mem-window switch'
+	has "$ROOT/patches/kernel-0152-gpu-address-reclaim-retry-and-no-range.patch" 'gpu_reclaim' 'kernel-0152 adds GPU address reclaim retry + NO_RANGE diagnostic'
+	has "$ROOT/patches/kernel-0153-gpu-ib256-dynamic-submit.patch" 'gpu_ib256' 'kernel-0153 adds the gpu_ib256 switch (128 -> 256 IBs, dynamic arrays)'
+	has "$ROOT/patches/annibale/0003-air-cache-key-chip-abi-features.patch" 'annibale-air-v3-chip-abi-features' 'annibale/0003 hardens the AIR cache key (chip id, bundle UUID, feature bits)'
+	has "$ROOT/scripts/build-annibale-metal.sh" 'annibale-air-v3-chip-abi-features' 'build-annibale-metal.sh verifies the 0003 AIR cache key patch applied'
+	if LC_ALL=C grep -q -F 'test-gpu-phase4.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the GPU Phase 4 host tests"
+	else
+		fail "check.yml missing the GPU Phase 4 host tests"
+	fi
+	if LC_ALL=C grep -q -F 'product_profile.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the product profile check"
+	else
+		fail "check.yml missing the product profile check"
+	fi
+	if LC_ALL=C grep -q -F 'test-memory-window.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the memory window host tests"
+	else
+		fail "check.yml missing the memory window host tests"
+	fi
+
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
 	[ "$fails" -eq 0 ]
 	exit $?

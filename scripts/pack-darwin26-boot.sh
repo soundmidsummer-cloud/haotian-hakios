@@ -35,6 +35,7 @@ XPC_DIR=""
 METAL_ARG="2"
 ROOT_APFS="ufs_darwin2"
 IDENTITY_BIN="${IDENTITY_BIN:-}"
+MEM_WINDOW="${MEM_WINDOW:-off}"
 EXTRA_ARGS=""
 WIFI_STAGE=""
 CELLULAR=""
@@ -72,7 +73,15 @@ Options:
   --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
                          (default for --metal 1: backboardd,SpringBoard,PosterBoard,CollectionsPoster)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
-  --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
+  --identity FILE        target product's IDNT blob (from its own IPSW) for the XNUP payload
+                         (required by Darwin 26 libignition; Apple data, never committed)
+  --mem-window TIER      Physical memory window ceiling, written as the XNUP payload's "memsize"
+                         entry (independent switch, off by default): off|default (loader MAX_MEM_SIZE
+                         = 7.75 GiB, 7935 MB after the 1 MiB panic log); 12gb (0x2C0000000 = 11 GiB);
+                         16gb (0x3C0000000 = 15 GiB); or 0xHEX (32 MiB aligned, <= 0x480000000 = 18 GiB,
+                         the most the 40-page 4K bootstrap tables of kernel-0144 cover). The window is
+                         still min(largest free block, cap): a 12 GB phone cannot give 16 GB. RAM size
+                         (hw.memsize) is never faked. Off leaves the payload byte-identical in entries.
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
   --ios-listing FILE     Optional `7z l -slt` listing of the 23G90 root filesystem: builds the real
                          data-volume skeleton with the kernel repo's mkvarskel.py (init wants >50
@@ -197,6 +206,7 @@ while [ $# -gt 0 ]; do
 		--rc-cmd) need_val "$1" $#; RC_CMD="$2"; shift 2 ;;
 		--rc-pre-cmd) need_val "$1" $#; RC_PRE_CMD="$2"; shift 2 ;;
 		--identity) need_val "$1" $#; IDENTITY_BIN="$2"; shift 2 ;;
+		--mem-window) need_val "$1" $#; MEM_WINDOW="$2"; shift 2 ;;
 		--launchdaemons) need_val "$1" $#; LAUNCHDAEMONS_DIR="$2"; shift 2 ;;
 		--xpc) need_val "$1" $#; XPC_DIR="$2"; shift 2 ;;
 		--root-apfs) need_val "$1" $#; ROOT_APFS="$2"; shift 2 ;;
@@ -1637,10 +1647,39 @@ fi
 if [ -n "$EXTRA_ARGS" ]; then
 	CMDLINE="$CMDLINE $EXTRA_ARGS"
 fi
+# Product profile: loader product strings (product_model_number=, product_region=, product_regulatory=)
+# only when the active product's loader_strings are set (product/iphone17promax.json); empty for the
+# shipped baseline, where the loader keeps its documented defaults. An --extra-args word earlier on
+# the cmdline wins, because the loader takes the first match.
+if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
+	PRODUCT_LOADER_ARGS=$("$PY" "$ROOT/scripts/product_profile.py" loader-args 2>/dev/null || true)
+	if [ -n "$PRODUCT_LOADER_ARGS" ]; then
+		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
+	fi
+fi
+# Memory window switch (Phase 3, kernel-0144/0145): off by default (no memsize entry -> loader keeps
+# MAX_MEM_SIZE 0x1F0000000 = 7.75 GiB). A tier name or 0xHEX is resolved through the profile
+# (device.memory.window: 12gb = 0x2C0000000, 16gb = 0x3C0000000, hard limit 0x480000000 = 18 GiB).
+MEMSIZE_HEX=""
+case "$MEM_WINDOW" in
+	off|default|"") ;;
+	*)
+		if [ -z "$PY" ] || [ ! -f "$ROOT/scripts/product_profile.py" ]; then
+			echo "pack-darwin26-boot.sh: --mem-window $MEM_WINDOW needs python3 and scripts/product_profile.py" >&2
+			exit 2
+		fi
+		if ! MEMSIZE_HEX=$("$PY" "$ROOT/scripts/product_profile.py" mem-window "$MEM_WINDOW"); then
+			echo "pack-darwin26-boot.sh: --mem-window $MEM_WINDOW rejected (see above)" >&2
+			exit 2
+		fi
+		[ -n "$MEMSIZE_HEX" ] || { echo "pack-darwin26-boot.sh: --mem-window $MEM_WINDOW resolved to nothing" >&2; exit 2; }
+		echo "   mem-window  $MEM_WINDOW -> payload memsize=$MEMSIZE_HEX"
+		;;
+esac
 
 echo "== 4. 64 MiB XNUP payload redline check (0xB9000000..0xBD000000; UFS DMA @ 0xBD000000) =="
 if [ "$RAMDISK_ONLY" -eq 1 ]; then
-	"$PY" - "$RAMDISK_OUT" "$KERNEL_BIN" "$LOADER_BIN" "$CMDLINE" "$OC_DIR" "$IDENTITY_BIN" <<'PY'
+	"$PY" - "$RAMDISK_OUT" "$KERNEL_BIN" "$LOADER_BIN" "$CMDLINE" "$OC_DIR" "$IDENTITY_BIN" "$MEMSIZE_HEX" <<'PY'
 import pathlib, sys
 ramdisk = pathlib.Path(sys.argv[1])
 kernel = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
@@ -1648,6 +1687,7 @@ loader = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
 cmdline = sys.argv[4]
 oc_dir = pathlib.Path(sys.argv[5])
 identity = pathlib.Path(sys.argv[6]) if sys.argv[6] else None
+memsize = sys.argv[7] if len(sys.argv) > 7 else ""
 PAYLOAD_ROOM = 0x04000000 - 0x1000  # 64 MiB - 4 KiB
 rd_sz = ramdisk.stat().st_size
 if kernel and kernel.is_file() and loader and loader.is_file() and (oc_dir / "Library").is_dir():
@@ -1657,7 +1697,8 @@ if kernel and kernel.is_file() and loader and loader.is_file() and (oc_dir / "Li
         [("loader.efi", loader.read_bytes()),
          ("kernel", kernel.read_bytes()),
          ("ramdisk", ramdisk.read_bytes())]
-        + ([("identity", identity.read_bytes())] if identity else []),
+        + ([("identity", identity.read_bytes())] if identity else [])
+        + ([("memsize", memsize.encode("ascii") + b"\0")] if memsize else []),
         cmdline,
     )
     total = len(pay)
@@ -1683,7 +1724,7 @@ OUT_IMG=${OUT_IMG:-$ROOT/work/darwin26/boot-darwin26-metal${METAL_MODE}.img}
 mkdir -p "$(dirname "$OUT_IMG")"
 
 EFI_DIR="$OC_DIR/out/haotian/EFI"
-"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" "$EMIT_RUN_FILES" "$RUN_SECS" <<'PY'
+"$PY" - "$OC_DIR" "$EFI_DIR" "$DUET_BIN" "$LOADER_BIN" "$KERNEL_BIN" "$RAMDISK_OUT" "$CMDLINE" "$OUT_IMG" "$IDENTITY_BIN" "$EMIT_RUN_FILES" "$RUN_SECS" "$MEMSIZE_HEX" <<'PY'
 import os, pathlib, sys
 oc_dir = pathlib.Path(sys.argv[1])
 efi_dir = pathlib.Path(sys.argv[2])
@@ -1696,6 +1737,7 @@ out_img = pathlib.Path(sys.argv[8])
 identity = pathlib.Path(sys.argv[9]) if sys.argv[9] else None
 run_dir = sys.argv[10] if len(sys.argv) > 10 else ""
 run_secs = sys.argv[11] if len(sys.argv) > 11 else "180"
+memsize = sys.argv[12] if len(sys.argv) > 12 else ""
 
 sys.path.insert(0, str(oc_dir))
 from Library import OcAvbLib, OcBootImageLib, OcConfigurationLib as C, OcDuetLib
@@ -1705,7 +1747,8 @@ pay = OcBootImageLib.payload(
     [("loader.efi", loader_bin.read_bytes()),
      ("kernel", kernel_bin.read_bytes()),
      ("ramdisk", ramdisk_bin.read_bytes())]
-    + ([("identity", identity.read_bytes())] if identity else []),
+    + ([("identity", identity.read_bytes())] if identity else [])
+    + ([("memsize", memsize.encode("ascii") + b"\0")] if memsize else []),
     cmdline,
 )
 total = len(pay)
@@ -1768,6 +1811,8 @@ if run_dir:
     entries = [("kernel", kernel_bin.read_bytes()), ("ramdisk", ramdisk_bin.read_bytes())]
     if identity:
         entries.append(("identity", identity.read_bytes()))
+    if memsize:
+        entries.append(("memsize", memsize.encode("ascii") + b"\0"))
     run_pay = OcBootImageLib.payload(entries, run_cmd)
     (rdir / "run.payload").write_bytes(run_pay)
     res_pay = OcBootImageLib.payload([("loader.efi", loader_bin.read_bytes())], usb=True)
@@ -1783,7 +1828,7 @@ if run_dir:
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -1802,6 +1847,7 @@ print(json.dumps({
     "cache_export_secs": int(a[12]),
     "outbox_mb": int(a[13]),
     "run_secs": int(a[14]),
+    "mem_size_hex": a[15] if len(a) > 15 else "",
 }, sort_keys=True))
 PY
 )
