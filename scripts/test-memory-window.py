@@ -90,6 +90,44 @@ def bootstrap_pages(kernel_dir):
     return (int(m.group(1)) if m else None), text
 
 
+def hunk_mismatches(text):
+    """Every @@ -a,b +c,d @@ hunk of a unified diff must have exactly the line counts its header says.
+    kernel-0143 edits the text of upstream's 0002 patch; a line added inside one of its hunks without
+    updating @@ would let haotian's patches apply while XNU's own patch then fails to apply."""
+    lines = text.splitlines()
+    bad = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+        if not m:
+            i += 1
+            continue
+        old_need = int(m.group(2) if m.group(2) is not None else 1)
+        new_need = int(m.group(4) if m.group(4) is not None else 1)
+        at = i + 1
+        i += 1
+        old = new = 0
+        while i < len(lines):
+            s = lines[i]
+            if s.startswith("@@ ") or s.startswith("diff --git "):
+                break
+            if s.startswith("-"):
+                old += 1
+            elif s.startswith("+"):
+                new += 1
+            elif s.startswith(" "):
+                old += 1
+                new += 1
+            elif s.startswith("\\"):
+                pass
+            else:
+                break
+            i += 1
+        if old != old_need or new != new_need:
+            bad.append("line %d: header says -%d/+%d, body has -%d/+%d" % (at, old_need, new_need, old, new))
+    return bad
+
+
 def pages_needed(window_bytes):
     return 2 + 2 * ((window_bytes + GIB - 1) // GIB)
 
@@ -188,6 +226,10 @@ def main(argv=None):
         g.check(pages_needed(w["tiers"]["16gb"]) <= pages, "15 GiB tier needs 32 pages <= 40")
         g.check(pages_needed(w["default"]) <= 20,
                 "7.75 GiB default still fits the old 20-page budget (18 <= 20)")
+        mism = hunk_mismatches(ktxt)
+        g.check(not mism,
+                "every hunk of 0002-platform-arm64.patch matches its @@ line counts (XNU's own patch still applies)",
+                "; ".join(mism[:3]))
 
     if not (boot_dir / "src/conventions.h").is_file():
         print("memory window: %d/%d checks passed, %d failed" % (g.passed, g.passed + g.failed, g.failed))
