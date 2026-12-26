@@ -1,0 +1,19 @@
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index ec5d267..38cbcd7 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -416,10 +416,11 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ +/*
+ + * With 4K pages every GB of DRAM costs one L2 page in each of the two
+ + * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
+-+ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
+-+ * several GB next to the kernel.
+++ * 2 GB device (8 pages); haotian raised it to 20 pages (8 GB) and then to
+++ * 40 pages (18 GB) so a payload's memsize window can be enlarged: 2 L1 and
+++ * 2 L2 pages per GB, with slack.
+ + */
+-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
+  #endif /* defined(ARM_LARGE_MEMORY) */
+  
+  typedef uint64_t tt_entry_t; /* translation table entry type */
