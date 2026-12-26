@@ -365,6 +365,8 @@ is_core_job(const char *filename)
 	}
 	if (g_native_bb && (
 	    strcmp(filename, "com.apple.CommCenter.plist") == 0 ||
+	    strcmp(filename, "com.apple.CommCenterMobileHelper.plist") == 0 ||
+	    strcmp(filename, "com.apple.CommCenterRootHelper.plist") == 0 ||
 	    strcmp(filename, "com.apple.abm-helper.plist") == 0 ||
 	    strcmp(filename, "com.apple.avconferenced.plist") == 0 ||
 	    strcmp(filename, "com.apple.nehelper-embedded.plist") == 0)) {
@@ -1980,7 +1982,8 @@ main(int argc, char **argv, char **envp)
 					if (strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0 ||
 					    strcmp(de->d_name, "usbaudiodxpc.driver") == 0 ||
 					    strcmp(de->d_name, "CarPlay.driver") == 0 ||
-					    strcmp(de->d_name, "CarPlayHalogen.driver") == 0) {
+					    strcmp(de->d_name, "CarPlayHalogen.driver") == 0 ||
+					    (g_native_bb && strcmp(de->d_name, "BasebandVoice.driver") == 0)) {
 						skipped_drivers++;
 						continue;
 					}

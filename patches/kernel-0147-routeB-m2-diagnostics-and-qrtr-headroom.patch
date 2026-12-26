@@ -1,0 +1,149 @@
+From: haotian-port <haotian@local>
+Subject: [PATCH] routeB(m2): redirect HakiosBaseband IOLog to hakios_tl, bump QRTR to 4 KiB, filter node 0, add bb-qrtr counters
+
+- Redirects HakiosBaseband.cpp IOLog(...) -> hakios_tl(...) (matching
+  MiniFairPlay.cpp:26) so all baseband bridge service, QMUX, QMI, and
+  error telemetry appears directly in `adb shell log`.
+- Bumps modem_sm8750.c QRTR_MAX_PACKET from 2048u to 4096u (matching
+  HAKIOS_BB_FRAME_MAX) and tx_queue from 32 to 64 entries.
+- Filters QRTR_NEW_SERVER / QRTR_DEL_SERVER forwarded to HakiosBaseband
+  to MPSS node 0 only (matching nx789j mpss_m2_bb_should_forward_server).
+- Logs exact hakios_bb_bridge_start() return value, retries bridge start
+  at step 9 in case early init raced IOResources, and adds rate-limited
+  `bb-qrtr: tx=%u rx=%u err=%u` heartbeat counters (strictly under
+  #if !defined(FAKEKERNEL_H)).
+
+---
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 4555270..f520229 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -2088,7 +2088,7 @@ glink_send(const void *data, uint32_t len, uint32_t wait_ms)
+ 
+ #define QRTR_US                 1u
+ #define QRTR_CONTROL            0xfffffffeu
+-#define QRTR_MAX_PACKET         2048u
++#define QRTR_MAX_PACKET         4096u
+ #define QRTR_FIRST_PORT         0x4000u
+ 
+ enum {
+@@ -2115,7 +2115,7 @@ static bool qrtr_peer_known;
+ static struct {
+ 	uint8_t *data;
+ 	uint32_t len;
+-} tx_queue[32];
++} tx_queue[64];
+ static uint32_t tx_count;
+ 
+ /* our own services, told to the modem on its hello and in answer to its lookups */
+@@ -2185,18 +2185,29 @@ qrtr_flush_tx(void)
+ 
+ 
+ #if !defined(FAKEKERNEL_H)
++static uint32_t bb_qrtr_tx_ok, bb_qrtr_tx_err, bb_qrtr_rx_ok;
++static uint32_t bb_qrtr_last_tx, bb_qrtr_last_rx, bb_qrtr_log_cnt;
++static uint64_t bb_qrtr_last_log_us;
++
+ static int
+ modem_bb_qrtr_tx(__unused void *ctx, uint32_t local_port, uint32_t dst_node,
+     uint32_t dst_port, const void *sdu, uint32_t len)
+ {
+ 	uint32_t padded = (len + 3u) & ~3u;
+ 	if (len == 0u) {
++		bb_qrtr_tx_err++;
+ 		return EINVAL;
+ 	}
+ 	if ((uint32_t)sizeof(struct qrtr_header) + padded > QRTR_MAX_PACKET) {
++		bb_qrtr_tx_err++;
+ 		return EMSGSIZE;
+ 	}
+-	return qrtr_queue(QRTR_DATA, local_port, dst_node, dst_port, sdu, len) ? 0 : EAGAIN;
++	if (!qrtr_queue(QRTR_DATA, local_port, dst_node, dst_port, sdu, len)) {
++		bb_qrtr_tx_err++;
++		return EAGAIN;
++	}
++	bb_qrtr_tx_ok++;
++	return 0;
+ }
+ 
+ static int
+@@ -2338,7 +2349,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 		    control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+ 		qrtr_port_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
+ #if !defined(FAKEKERNEL_H)
+-		if (hakios_bb_bridge_enabled()) {
++		if (hakios_bb_bridge_enabled() && control->words[2] == 0u) {
+ 			hakios_bb_bridge_server_new(control->words[0], control->words[1], control->words[2], control->words[3]);
+ 		}
+ #endif
+@@ -2357,7 +2368,7 @@ qrtr_control_handle(const struct qrtr_header *header, const struct qrtr_control
+ 				qrtr_port_tell(qrtr_services[i].service, qrtr_services[i].instance, qrtr_services[i].node,
+ 				    qrtr_services[i].port, false);
+ #if !defined(FAKEKERNEL_H)
+-				if (hakios_bb_bridge_enabled()) {
++				if (hakios_bb_bridge_enabled() && qrtr_services[i].node == 0u) {
+ 					hakios_bb_bridge_server_del(qrtr_services[i].service, qrtr_services[i].node, qrtr_services[i].port);
+ 				}
+ #endif
+@@ -2443,6 +2454,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
+ 	if (hakios_bb_bridge_enabled() && header.type == QRTR_DATA &&
+ 	    header.to_port >= HAKIOS_BB_QRTR_PORT_BASE &&
+ 	    header.to_port < HAKIOS_BB_QRTR_PORT_BASE + 0x1000u) {
++		bb_qrtr_rx_ok++;
+ 		(void)hakios_bb_bridge_qrtr_rx(header.to_port, header.from_node, header.from_port,
+ 		    data + at, header.size);
+ 		return;
+@@ -8942,6 +8954,17 @@ qrtr_service(void)
+ #if !defined(FAKEKERNEL_H)
+ 	if (hakios_bb_bridge_enabled()) {
+ 		hakios_bb_bridge_poll();
++		if (bb_qrtr_log_cnt < 24u &&
++		    (bb_qrtr_tx_ok != bb_qrtr_last_tx || bb_qrtr_rx_ok != bb_qrtr_last_rx)) {
++			uint64_t now = now_us();
++			if (bb_qrtr_last_log_us == 0u || now - bb_qrtr_last_log_us >= 10000000ULL) {
++				bb_qrtr_last_log_us = now;
++				bb_qrtr_last_tx = bb_qrtr_tx_ok;
++				bb_qrtr_last_rx = bb_qrtr_rx_ok;
++				bb_qrtr_log_cnt++;
++				say("bb-qrtr: tx=%u rx=%u err=%u\n", bb_qrtr_tx_ok, bb_qrtr_rx_ok, bb_qrtr_tx_err);
++			}
++		}
+ 	}
+ #endif
+ 	tftp_tick();
+@@ -9175,6 +9198,7 @@ modem_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 	qteels_ok = qteels_prepare();
+ #if !defined(FAKEKERNEL_H)
+ 	if (hakios_bb_bridge_enabled()) {
++		(void)hakios_bb_bridge_start();
+ 		hakios_bb_bridge_set_modem_ready(true);
+ 		say("HakiosBaseband: modem ready (GLINK IPCRTR open, RMTFS/TFTP/QTEELS/IPA active)\n");
+ 	}
+@@ -9305,9 +9329,9 @@ hakios_modem_sm8750_init(void)
+ 	}
+ #if !defined(FAKEKERNEL_H)
+ 	if (hakios_bb_bridge_enabled()) {
+-		(void)hakios_bb_bridge_start();
++		bool bb_ok = hakios_bb_bridge_start();
+ 		hakios_bb_bridge_bind_transport(modem_bb_qrtr_tx, modem_bb_qrtr_del, NULL);
+-		say("HakiosBaseband QMUX<->QRTR bridge started (bb=1)\n");
++		say("HakiosBaseband QMUX<->QRTR bridge start=%d (bb=1)\n", bb_ok ? 1 : 0);
+ 	}
+ #endif
+ 	if (kernel_thread_start(modem_sm8750_thread, NULL, &th) == KERN_SUCCESS) {
+diff --git a/drivers/iokit/HakiosBaseband.cpp b/drivers/iokit/HakiosBaseband.cpp
+index 59084f8..9cb8ca5 100644
+--- a/drivers/iokit/HakiosBaseband.cpp
++++ b/drivers/iokit/HakiosBaseband.cpp
+@@ -44,6 +44,11 @@ extern bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id,
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++extern "C" void hakios_tl(const char *format, ...) __printflike(1, 2);
++#ifdef IOLog
++#undef IOLog
++#endif
++#define IOLog(...) hakios_tl(__VA_ARGS__)
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOService.h>

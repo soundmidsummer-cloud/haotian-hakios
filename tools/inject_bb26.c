@@ -2252,6 +2252,17 @@ bb_log(const char *fmt, ...)
 		if (g_log_fd >= 0) {
 			(void)write(g_log_fd, line, (size_t)n);
 		}
+		{
+			static uint32_t g_console_lines;
+			if (g_console_lines < 64u) {
+				int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+				if (cfd >= 0) {
+					(void)write(cfd, line, (size_t)n);
+					close(cfd);
+					g_console_lines++;
+				}
+			}
+		}
 		g_log_bytes += (size_t)n;
 	} else if (__atomic_load_n(&g_log_capped, __ATOMIC_RELAXED) == 0) {
 		static const char k_cap_msg[] = "hakios-bb: log cap reached (64KB), further writes suppressed\n";

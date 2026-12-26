@@ -1098,7 +1098,7 @@ d	755	0	0	/private/var/protected
 d	755	0	0	/private/var/spool
 d	755	0	0	/private/var/staged_system_apps
 d	755	0	0	/private/var/vm
-d	755	0	0	/private/var/wireless
+d	755	25	25	/private/var/wireless
 d	755	0	0	/private/var/MobileAsset
 d	755	0	0	/private/var/MobileAsset/AssetsV2
 d	755	0	0	/private/var/MobileSoftwareUpdate
@@ -1280,6 +1280,13 @@ required_dirs = [
     ("755", "501", "501", "/private/var/mobile/Library/CallHistoryDB"),
     ("755", "501", "501", "/private/var/mobile/Library/Voicemail"),
     ("755", "501", "501", "/private/var/mobile/Library/AddressBook"),
+    ("755", "25", "25", "/private/var/wireless"),
+    ("755", "25", "25", "/private/var/wireless/Library"),
+    ("755", "25", "25", "/private/var/wireless/Library/Preferences"),
+    ("755", "25", "25", "/private/var/wireless/Library/Databases"),
+    ("755", "25", "25", "/private/var/wireless/Library/Logs"),
+    ("755", "25", "25", "/private/var/wireless/Library/CallHistory"),
+    ("755", "25", "25", "/private/var/wireless/Library/Carrier Bundles"),
     ("755", "0", "0", "/private/var/preferences"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
