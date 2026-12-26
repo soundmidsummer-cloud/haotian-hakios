@@ -340,7 +340,7 @@ index f8e2d6c..8aa0800 100644
  static IOHIDServiceClientRef
  make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display)
  {
-@@ -505,6 +550,405 @@ open_touch_device(void)
+@@ -505,6 +550,411 @@ open_touch_device(void)
  #ifdef __APPLE__
  static dispatch_queue_t hid_input_queue;
  
@@ -357,6 +357,12 @@ index f8e2d6c..8aa0800 100644
 +};
 +
 +extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
++    uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef allocator, uint64_t time, uint32_t page, uint32_t usage,
++    uint32_t version, const uint8_t *data, CFIndex length, uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
++    uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateGyroEvent(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
 +    uint32_t options);
 +extern IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
 +    uint32_t options);
@@ -746,7 +752,7 @@ index f8e2d6c..8aa0800 100644
  /*
   * If backboardd opened "HakiOS touch screen" during a boot race without attaching it as its main
   * screen digitizer, TouchDetectionMode stays 0. Re-register on a fresh USER_INTERACTIVE client so
-@@ -605,6 +1049,7 @@ input_thread(__unused void *arg)
+@@ -605,6 +1055,7 @@ input_thread(__unused void *arg)
  		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
  		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
  		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
