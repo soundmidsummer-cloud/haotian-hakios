@@ -109,7 +109,7 @@ for p in "$ROOT"/patches/annibale/*.patch; do
 	case "$(basename "$p")" in
 		0001-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		0002-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" ;;
-		0003-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
+		0003-*|0004-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		*) echo "FAIL: unknown annibale patch $p" >&2; exit 1 ;;
 	esac
 done
