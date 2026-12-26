@@ -36,6 +36,9 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/sockio.h>
+#include <sys/socket.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -1694,6 +1697,15 @@ cap_is_disable_cellular(NSString *capStr)
 	const char *name = sel_getName(inv.selector);
 	BOOL answered = NO;
 
+	/* In the Control Center host, serve only the subscription and data queries.
+	 * Do not replace unrelated SpringBoard telephony requests. */
+	if (strcmp(getprogname(), "SpringBoard") == 0 &&
+	    strcmp(name, "getSubscriptionInfo:") && strcmp(name, "getCurrentDataSubscriptionContext:") &&
+	    strcmp(name, "getPreferredDataSubscriptionContext:") && strcmp(name, "getDualSimCapability:") &&
+	    strcmp(name, "isDataEnabled:") && strcmp(name, "getCellularDataIsEnabled:")) {
+		[inv invokeWithTarget:real];
+		return;
+	}
 	make_subscription();
 	if (strcmp(name, "getSubscriptionInfo:") == 0) {
 		answered = answer_with(inv, the_info, sync);
@@ -5597,7 +5609,8 @@ log_status_data(const char *who, id self, id data)
 	}
 }
 
-static BOOL sb_wifi_synthesized;
+/* Darwin if_media.h is absent from the public iOS SDK. */
+enum { hak_media_valid = 1, hak_media_active = 2 };
 
 static BOOL
 wifi_en0_connected(void)
@@ -5626,6 +5639,16 @@ wifi_en0_connected(void)
 		break;
 	}
 	freeifaddrs(ifas);
+	if (connected) {
+		int fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd >= 0) {
+			struct ifmediareq req = {0};
+			strlcpy(req.ifm_name, "en0", sizeof(req.ifm_name));
+			if (ioctl(fd, SIOCGIFMEDIA, &req) == 0 && (req.ifm_status & hak_media_valid))
+				connected = (req.ifm_status & hak_media_active) != 0;
+			close(fd);
+		}
+	}
 	return connected;
 }
 
@@ -5847,7 +5870,7 @@ augment_status_data_ex(id data, BOOL force_copy)
 			(void)e;
 		}
 		BOOL en0_up = wifi_en0_connected();
-		BOOL wifi_active = en0_up || (native_wifi && !sb_wifi_synthesized);
+		BOOL wifi_active = en0_up;
 		int mode = kernel_int("kern.hakios.cellular_mode");
 		BOOL airplane_on = (mode & MODE_AIRPLANE) != 0;
 		BOOL lone_second = !g_sim_enabled[0] && g_sim_enabled[1] && has_sim2();
@@ -5861,9 +5884,9 @@ augment_status_data_ex(id data, BOOL force_copy)
 		if (entry == nil) {
 			return data;
 		}
-		if (en0_up && (!native_wifi || sb_wifi_synthesized)) {
+		if (en0_up && !native_wifi) {
 			wifi_entry = make_wifi_entry(YES);
-		} else if (!en0_up && sb_wifi_synthesized) {
+		} else if (!en0_up && native_wifi) {
 			wifi_entry = make_wifi_entry(NO);
 		}
 		if (airplane_on) {
@@ -5876,6 +5899,9 @@ augment_status_data_ex(id data, BOOL force_copy)
 			if (mut != nil && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 				[mut release];
 				mut = nil;
+			}
+			if (mut == nil && [data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+				mut = [data retain];
 			}
 			if (mut == nil) {
 				Class mcls = objc_getClass("STMutableStatusBarData");
@@ -5891,15 +5917,35 @@ augment_status_data_ex(id data, BOOL force_copy)
 				return data;
 			}
 		}
+		/* Preserve system entries even when STMutableStatusBarData was created empty. */
+		@try {
+			id battery = [data valueForKey:@"mainBatteryEntry"];
+			int soc = -1;
+			size_t size = sizeof(soc);
+			if (sysctlbyname("kern.hakios.battery_soc", &soc, &size, NULL, 0) == 0 &&
+			    soc >= 0 && soc <= 100 && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
+				Class cls = objc_getClass("STStatusBarDataBatteryEntry");
+				id b = [battery respondsToSelector:@selector(mutableCopyWithZone:)] ? [[battery mutableCopy] autorelease] : battery;
+				if (!b && cls) b = [[[cls alloc] init] autorelease];
+				if ([b respondsToSelector:sel_registerName("setCapacity:")]) {
+					[b setValue:@(soc) forKey:@"capacity"];
+					[b setValue:@(YES) forKey:@"enabled"];
+					if ([b respondsToSelector:sel_registerName("setDetailString:")])
+						[b setValue:[NSString stringWithFormat:@"%d%%", soc] forKey:@"detailString"];
+				}
+				if (b) [target setValue:b forKey:@"mainBatteryEntry"];
+				static int logs;
+				if (logs++ < 3) cell_log("battery: soc=%d source=%d entry=%d", soc, battery != nil, b != nil);
+			} else if (battery && target != data && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
+				[target setValue:battery forKey:@"mainBatteryEntry"];
+			}
+		} @catch (NSException *e) { (void)e; }
 		((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setCellularEntry:"), entry);
 		if (sec != nil && [target respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setSecondaryCellularEntry:"), sec);
 		}
 		if (wifi_entry != nil && [target respondsToSelector:sel_registerName("setWifiEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setWifiEntry:"), wifi_entry);
-			sb_wifi_synthesized = en0_up;
-		} else if (en0_up && native_wifi && !sb_wifi_synthesized) {
-			sb_wifi_synthesized = NO;
 		}
 		if (airplane_entry != nil && [target respondsToSelector:sel_registerName("setAirplaneModeEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setAirplaneModeEntry:"), airplane_entry);
@@ -6194,8 +6240,8 @@ hakios_cellular_init(void)
 	}
 	if (springboard) {
 		hakios_sb_try_hooks();
-		/* Hook ONLY PSCellularDataSettingsDetail & CoreTelephony C data-enabled helpers in SpringBoard
-		 * (never cell_hook_ct() or MG hooks, preserving the 5G status bar 100%). */
+		/* Connectivity controls can query CT directly in SpringBoard. */
+		cell_hook_ct();
 		install_ct_c_hooks();
 		dispatch_source_t sb_det = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -6206,6 +6252,7 @@ hakios_cellular_init(void)
 			    2ull * NSEC_PER_SEC, 200ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(sb_det, ^{
 				install_ct_c_hooks();
+				cell_hook_ct();
 				if (!det_hooked) {
 					Class det = objc_getClass("PSCellularDataSettingsDetail");
 					if (det != Nil) {
@@ -6234,6 +6281,7 @@ hakios_cellular_init(void)
 				(void)token;
 				@autoreleasepool {
 					prefs_load();
+					sync_data_voice_prefs();
 					apply_statusbar();
 					unsigned generation = ++line_generation;
 					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
@@ -6250,12 +6298,12 @@ hakios_cellular_init(void)
 		if (sb_refresh_timer != NULL) {
 			__block int last_radio = -1;
 			__block unsigned last_mode = 0xffffffffu;
-			__block int last_data_slot = -1;
+			__block int last_data_slot = -1, last_soc = -1;
 			__block BOOL last_s1 = YES, last_s2 = YES, last_wifi_up = NO;
 			__block int refresh_logs = 0;
 			__block BOOL zero_bar_logged = NO;
 			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
-			    5ull * NSEC_PER_SEC, 1ull * NSEC_PER_SEC);
+			    2ull * NSEC_PER_SEC, 250ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(sb_refresh_timer, ^{
 				@autoreleasepool {
 					prefs_load();
@@ -6267,6 +6315,7 @@ hakios_cellular_init(void)
 					int radio = kernel_int("kern.hakios.cellular_radio");
 					unsigned mode = (unsigned)kernel_int("kern.hakios.cellular_mode");
 					BOOL wifi_up = wifi_en0_connected();
+					int soc = kernel_int("kern.hakios.battery_soc");
 					BOOL changed = ((unsigned)bars != sb_applied_bars ||
 					    (unsigned)data != sb_applied_data ||
 					    (unsigned)reg != sb_applied_reg ||
@@ -6275,7 +6324,7 @@ hakios_cellular_init(void)
 					    g_data_slot != last_data_slot ||
 					    g_sim_enabled[0] != last_s1 ||
 					    g_sim_enabled[1] != last_s2 ||
-					    wifi_up != last_wifi_up);
+					    wifi_up != last_wifi_up || soc != last_soc);
 					BOOL keep_5g = (data == 1 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0 && (++sb_tick % 3) == 0);
 					if (changed || keep_5g || !sb_ever_applied) {
 						apply_statusbar();
@@ -6290,6 +6339,7 @@ hakios_cellular_init(void)
 							last_s1 = g_sim_enabled[0];
 							last_s2 = g_sim_enabled[1];
 							last_wifi_up = wifi_up;
+							last_soc = soc;
 							if (refresh_logs < 6) {
 								refresh_logs++;
 								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (wifi=%d bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",

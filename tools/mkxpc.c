@@ -1946,7 +1946,8 @@ main(int argc, char **argv, char **envp)
 					}
 					if (strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0 ||
 					    strcmp(de->d_name, "usbaudiodxpc.driver") == 0 ||
-					    strcmp(de->d_name, "CarPlay.driver") == 0) {
+					    strcmp(de->d_name, "CarPlay.driver") == 0 ||
+					    strcmp(de->d_name, "CarPlayHalogen.driver") == 0) {
 						skipped_drivers++;
 						continue;
 					}
