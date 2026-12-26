@@ -269,7 +269,25 @@ ends_with(const char *s, const char *suf)
 #endif
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
+static int g_native_bb;
 static int is_core_job(const char *filename);
+
+#ifndef HOST_TEST
+static int
+buf_contains(const uint8_t *buf, size_t len, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	if (nlen == 0 || nlen > len) {
+		return 0;
+	}
+	for (size_t i = 0; i + nlen <= len; i++) {
+		if (buf[i] == (uint8_t)needle[0] && memcmp(buf + i, needle, nlen) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+#endif
 
 static int
 is_denied(const char *filename)
@@ -345,6 +363,13 @@ is_core_job(const char *filename)
 			return 1;
 		}
 	}
+	if (g_native_bb && (
+	    strcmp(filename, "com.apple.CommCenter.plist") == 0 ||
+	    strcmp(filename, "com.apple.abm-helper.plist") == 0 ||
+	    strcmp(filename, "com.apple.avconferenced.plist") == 0 ||
+	    strcmp(filename, "com.apple.nehelper-embedded.plist") == 0)) {
+		return 1;
+	}
 	if (has_substr(filename, "haptic") || has_substr(filename, "Haptic")) {
 		return 1;
 	}
@@ -363,7 +388,8 @@ needs_console_io(const char *filename)
 {
 	return needs_disable_sil(filename) ||
 	       strcmp(filename, "com.apple.audiomxd.plist") == 0 ||
-	       strcmp(filename, "com.apple.wifid.plist") == 0;
+	       strcmp(filename, "com.apple.wifid.plist") == 0 ||
+	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
 }
 
 static int
@@ -1465,6 +1491,12 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 			}
 			close(fd);
 			if (r == 0 && got > 0 && got < ibuf_sz) {
+				if (g_native_bb && has_substr(de->d_name, "CommCenter") &&
+				    buf_contains(ibuf, got, "_LimitLoadFromDeviceTree")) {
+					printf("mkxpc: skipping %s (_LimitLoadFromDeviceTree)\n", de->d_name);
+					(*denied_out)++;
+					continue;
+				}
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
@@ -1615,9 +1647,10 @@ main(int argc, char **argv, char **envp)
 
 	char ba[1024];
 	int have_ba = read_bootargs(ba, sizeof(ba));
+	g_native_bb = have_ba && bootarg_has(ba, "bb=1");
 
-	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist\n",
-	    getpid());
+	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d)\n",
+	    getpid(), g_native_bb);
 
 	/* 1. Map /System/Library/Caches/com.apple.dyld -> OS Cryptex */
 	static const char dyld_alias[] =

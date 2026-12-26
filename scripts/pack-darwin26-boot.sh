@@ -474,6 +474,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
+	libhakios-bb26.dylib
 	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
 	xtra_fetch nfc_bridge
@@ -948,6 +949,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
+/hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
@@ -978,6 +980,7 @@ else
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
+/hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd

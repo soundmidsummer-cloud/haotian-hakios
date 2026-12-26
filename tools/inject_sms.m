@@ -869,6 +869,19 @@ boot_token_is(const char *args, const char *want)
 }
 
 static BOOL
+bb_native_this_boot(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return NO;
+	}
+	args[size] = 0;
+	return boot_token_is(args, "bb=1");
+}
+
+static BOOL
 modem_this_boot(void)
 {
 	char args[1024] = "";
@@ -1577,6 +1590,14 @@ hakios_sms_init(void)
 
 	if (strcmp(getprogname(), "MobileSMS") == 0) {
 		messages_app();
+		return;
+	}
+	if (bb_native_this_boot()) {
+		/* Route B (bb=1): stock CommCenter owns SMS; keep only the apsd deadlock guard in imagent. */
+		if (strcmp(getprogname(), "imagent") == 0) {
+			install_aps_bypass();
+			install_apsd_xpc_guard();
+		}
 		return;
 	}
 	if (!modem_this_boot()) {

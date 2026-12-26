@@ -734,6 +734,34 @@ jobs:
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-chrono.dylib \
             -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
             -o "$D26/libhakios-chrono.dylib" "$PWD/tools/inject_chrono26.c"
+          # Route B (bb=1): stock CommCenter + VoiceOnAP hook library (ported from nx789j)
+          BB_STUBS="${RUNNER_TEMP}/bb-stubs"
+          mkdir -p "$BB_STUBS"
+          cat > "$BB_STUBS/cb_stub.c" <<'STUB'
+          void _Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE(void) {}
+          void _Z28VerifyCarrierBundleSignatureRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType16SignatureKeyType(void) {}
+          void _Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType(void) {}
+          STUB
+          cat > "$BB_STUBS/ccb_stub.c" <<'STUB'
+          void _ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb(void) {}
+          STUB
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /usr/lib/CarrierBundleUtilities.dylib \
+            -o "$BB_STUBS/CarrierBundleUtilities.dylib" "$BB_STUBS/cb_stub.c"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib \
+            -o "$BB_STUBS/libCommCenterBase.dylib" "$BB_STUBS/ccb_stub.c"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -c \
+            -o "$BB_STUBS/inject_bb26.o" "$PWD/tools/inject_bb26.c"
+          xcrun --sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=17.0 -Os -std=c++17 \
+            -fno-exceptions -fno-rtti -c \
+            -o "$BB_STUBS/inject_bb26_cxx.o" "$PWD/tools/inject_bb26_cxx.cpp"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /hakios/lib/libhakios-bb26.dylib \
+            -framework CoreFoundation \
+            -Wl,-U,__os_feature_enabled_impl \
+            "$BB_STUBS/CarrierBundleUtilities.dylib" "$BB_STUBS/libCommCenterBase.dylib" \
+            -o "$D26/libhakios-bb26.dylib" "$BB_STUBS/inject_bb26.o" "$BB_STUBS/inject_bb26_cxx.o"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
@@ -799,7 +827,12 @@ jobs:
           chmod 755 "$D26/cache_dump"
           codesign --force --sign - "$D26/cache_dump"
           for f in "$D26"/*.dylib "$D26/HakiosAudio" "$D26/rwtouch" "$D26/pandora_sink"; do
-            codesign --force --sign - "$f"
+            if [ "$(basename "$f")" = "libhakios-bb26.dylib" ]; then
+              codesign --force --sign - -i com.hakios.bb26 "$f"
+              otool -l "$f" | grep -A3 'sectname __interpose'
+            else
+              codesign --force --sign - "$f"
+            fi
             file "$f" | grep -q 'arm64e'
           done
           codesign --force --sign - "$D26/haptic_check"

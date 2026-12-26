@@ -14,6 +14,8 @@ on:
       - 'tools/inject_calls.m'
       - 'tools/inject_audiomxd.c'
       - 'tools/inject_chrono26.c'
+      - 'tools/inject_bb26.c'
+      - 'tools/inject_bb26_cxx.cpp'
       - '.github/workflows/cellular-dylib.yml'
 
 jobs:
@@ -46,8 +48,41 @@ jobs:
             -dynamiclib -install_name /hakios/lib/libhakios-chrono.dylib \
             -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
             -o libhakios-chrono.dylib tools/inject_chrono26.c
-          for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib; do
-            codesign --force --sign - "$f"
+          # Route B (bb=1): stock CommCenter + VoiceOnAP hook library (libhakios-bb26.dylib)
+          BB_STUBS="${RUNNER_TEMP}/bb-stubs"
+          mkdir -p "$BB_STUBS"
+          cat > "$BB_STUBS/cb_stub.c" <<'STUB'
+          void _Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE(void) {}
+          void _Z28VerifyCarrierBundleSignatureRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType16SignatureKeyType(void) {}
+          void _Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType(void) {}
+          STUB
+          cat > "$BB_STUBS/ccb_stub.c" <<'STUB'
+          void _ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb(void) {}
+          STUB
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /usr/lib/CarrierBundleUtilities.dylib \
+            -o "$BB_STUBS/CarrierBundleUtilities.dylib" "$BB_STUBS/cb_stub.c"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib \
+            -o "$BB_STUBS/libCommCenterBase.dylib" "$BB_STUBS/ccb_stub.c"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -c \
+            -o "$BB_STUBS/inject_bb26.o" tools/inject_bb26.c
+          xcrun --sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=17.0 -Os -std=c++17 \
+            -fno-exceptions -fno-rtti -c \
+            -o "$BB_STUBS/inject_bb26_cxx.o" tools/inject_bb26_cxx.cpp
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dynamiclib \
+            -install_name /hakios/lib/libhakios-bb26.dylib \
+            -framework CoreFoundation \
+            -Wl,-U,__os_feature_enabled_impl \
+            "$BB_STUBS/CarrierBundleUtilities.dylib" "$BB_STUBS/libCommCenterBase.dylib" \
+            -o libhakios-bb26.dylib "$BB_STUBS/inject_bb26.o" "$BB_STUBS/inject_bb26_cxx.o"
+          for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib libhakios-bb26.dylib; do
+            if [ "$f" = "libhakios-bb26.dylib" ]; then
+              codesign --force --sign - -i com.hakios.bb26 "$f"
+              otool -l "$f" | grep -A3 'sectname __interpose'
+            else
+              codesign --force --sign - "$f"
+            fi
             lipo -archs "$f"
             shasum -a 256 "$f"
           done
@@ -60,5 +95,6 @@ jobs:
             libhakios-calls.dylib
             libhakios-audiomxd.dylib
             libhakios-chrono.dylib
+            libhakios-bb26.dylib
           if-no-files-found: error
           retention-days: 5

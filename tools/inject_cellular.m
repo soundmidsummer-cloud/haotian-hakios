@@ -6243,10 +6243,34 @@ cell_image_added(const struct mach_header *h, intptr_t slide)
 	}
 }
 
+static BOOL
+cell_bb_native_enabled(void)
+{
+	char ba[1024];
+	size_t len = sizeof(ba) - 1;
+	if (sysctlbyname("kern.bootargs", ba, &len, NULL, 0) != 0) {
+		return NO;
+	}
+	ba[len < sizeof(ba) ? len : sizeof(ba) - 1] = '\0';
+	const char *p = ba;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+		const char *s = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+		if ((size_t)(p - s) == 4 && memcmp(s, "bb=1", 4) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
 __attribute__((constructor))
 static void
 hakios_cellular_init(void)
 {
+	if (cell_bb_native_enabled()) {
+		return;
+	}
 	const char *proc = getprogname();
 	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
 	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
