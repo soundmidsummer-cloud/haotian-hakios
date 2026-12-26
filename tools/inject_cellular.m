@@ -960,7 +960,9 @@ make_subscription(void)
 		prior1 = uim1;
 		prior2 = uim2;
 	}
-	if (!want_sim2) {
+	if (want_sim2 && uim1 <= 0) {
+		g_data_slot = g_voice_slot = 2;
+	} else if (!want_sim2) {
 		g_data_slot = 1;
 		g_voice_slot = 1;
 	}
@@ -1401,13 +1403,13 @@ build_xpc_response(id req, const char *rcls)
 			NSString *bb = baseband_version_string();
 			int sim1 = 0, sim2 = 0;
 			size_t slen = sizeof(sim1);
-			(void)sysctlbyname("kern.hakios.cellular_sim", &sim1, &slen, NULL, 0);
+			(void)sysctlbyname("kern.hakios.cellular_sim1", &sim1, &slen, NULL, 0);
 			slen = sizeof(sim2);
 			(void)sysctlbyname("kern.hakios.cellular_sim2", &sim2, &slen, NULL, 0);
 			if (info_cls != Nil && list_cls != Nil && resp_cls != Nil) {
 				NSMutableArray *items = [NSMutableArray array];
 				int slots[2] = { 1, 2 };
-				BOOL include[2] = { (bb != nil || sim1 >= 1), (sim2 >= 1) };
+				BOOL include[2] = { (sim1 >= 1), (sim2 >= 1) };
 				for (int si = 0; si < 2; si++) {
 					if (!include[si]) continue;
 					id mi = [[[info_cls alloc] init] autorelease];
@@ -2219,6 +2221,9 @@ my_sub_contexts(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
+	if (!the_context || kernel_int("kern.hakios.cellular_sim1") <= 0) {
+		return the_context2 ? @[ the_context2 ] : @[];
+	}
 	if (the_context2 != nil) {
 		return @[ the_context, the_context2 ];
 	}
@@ -2271,7 +2276,7 @@ sync_data_voice_prefs(void)
 			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), has_sim2());
 		}
 		if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), has_sim2());
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), kernel_int("kern.hakios.cellular_sim2") == 2);
 		}
 		if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context2, @"userDataPreferred", @(g_data_slot == 2));
@@ -2293,7 +2298,7 @@ sync_data_voice_prefs(void)
 				if (info1 != nil) {
 					if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
 					if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", zh ? @"主号" : @"Primary");
-					[all_subs addObject:info1];
+					if (uim1 > 0) [all_subs addObject:info1];
 				}
 			}
 			id info2 = nil;
@@ -4504,7 +4509,7 @@ hakios_about_spec_value(id self, SEL _cmd, id specifier)
 		if ([key hasSuffix:@"_CARRIER"]) return valid_operator_name();
 		if ([key hasSuffix:@"_NETWORK"]) return kernel_int("kern.hakios.cellular_registered") ?
 		    valid_operator_name() : (zh ? @"无服务" : @"No Service");
-		int state = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim");
+		int state = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim1");
 		if (state >= 2) return zh ? @"就绪" : @"Ready";
 		if (state == 1) return zh ? @"已检测到" : @"Detected";
 		return zh ? @"无 SIM 卡" : @"No SIM";
@@ -4656,7 +4661,7 @@ my_about_load_specifiers(id self, SEL _cmd)
 		BOOL zh = pref_is_zh();
 		NSString *bb = baseband_version_string();
 		int reg = kernel_int("kern.hakios.cellular_registered");
-		int sim1 = kernel_int("kern.hakios.cellular_sim");
+		int sim1 = kernel_int("kern.hakios.cellular_sim1");
 		int sim2 = kernel_int("kern.hakios.cellular_sim2");
 		int sim_mask = 3;
 		{

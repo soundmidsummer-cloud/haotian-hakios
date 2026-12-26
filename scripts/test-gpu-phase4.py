@@ -5,7 +5,7 @@ Phase 4 items checked here:
 
   A. 256-IB dynamic submit (boot-arg gpu_ib256, default off): limit 128 -> 256, arrays allocated
      for nr_cmds, backend chunking (<= ADRENO8_HWCTX_MAX_IBS IBs per FIFO slot) and ring room math;
-  B. GPU address-space reclaim + NO_RANGE diagnostic (boot-arg gpu_reclaim, default on): one trim /
+  B. GPU address-space reclaim + NO_RANGE diagnostic (boot-arg gpu_reclaim, default off): one trim /
      reap pass, one bounded wait (GPU_RECLAIM_WAIT_MS) on a pending fence, one final scan, then a
      rate-limited NO_RANGE line with the space state;
   C. AIR shader-cache key hardening (patches/annibale/0003): GPU chip id, driver bundle UUID
@@ -100,7 +100,7 @@ def main(argv=None):
     print("== 1. patch contracts ==")
     t146, t147, t3 = read(p146), read(p147), read(p3)
     g.check(p146.is_file() and "GPU_RECLAIM_WAIT_MS" in t146 and '"gpu_reclaim", 1' in t146,
-            "kernel-0152: reclaim retry switch gpu_reclaim default on, GPU_RECLAIM_WAIT_MS present")
+            "kernel-0152: reclaim retry switch gpu_reclaim original switch, GPU_RECLAIM_WAIT_MS present")
     g.check(all(s in t146 for s in ("reclaimAddress", "gGPUClients", "dropKept", "hakios_gpu_space", "NO_RANGE")),
             "kernel-0152: trims every client's kept buffers, reaps, waits one fence, logs NO_RANGE state")
     g.check(p147.is_file() and '"gpu_ib256", 0' in t147 and "GPU_SUBMIT_CMDS_MAX     256" in t147,
@@ -128,8 +128,8 @@ def main(argv=None):
     else:
         g.check("HakiosGPUUserClient::reclaimAddress(uint64_t size)" in bg and "NO_RANGE: no address range" in bg,
                 "BoardGPU.cpp: reclaimAddress() and rate-limited NO_RANGE line applied")
-        g.check('TUNABLE(uint32_t, gGPUReclaim, "gpu_reclaim", 1)' in bg,
-                "BoardGPU.cpp: gpu_reclaim default 1 (boot-arg 0 restores old refusal)")
+        g.check('TUNABLE(uint32_t, gGPUReclaim, "gpu_reclaim", 0)' in bg,
+                "BoardGPU.cpp: gpu_reclaim default 0 (boot-arg 1 enables retry)")
         g.check("uint32_t cmdLimit = gGPUIB256 != 0 ? GPU_SUBMIT_CMDS_MAX : GPU_SUBMIT_CMDS;" in bg
                 and 'TUNABLE(uint32_t, gGPUIB256, "gpu_ib256", 0)' in bg,
                 "BoardGPU.cpp: gpu_ib256=0 keeps the 128-command limit; =1 raises it to 256")

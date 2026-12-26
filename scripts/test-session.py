@@ -33,11 +33,65 @@ assert 'bootarg_has(ba, "bb=1")' in Path('tools/mkxpc.c').read_text()
 assert 'test-session.py' in Path('.github/workflows/check.yml').read_text()
 patches = list(Path('patches').glob('kernel-*.patch'))
 assert len({p.name.split('-')[1] for p in patches}) == len(patches)
+import plistlib
+import re
+
+def check_sink(config):
+    services = set(config['MachServices'])
+    immediate = set(config['ImmediateRejectServices'])
+    protected = ('airplayd', 'endpointmanager.xpc', 'fairplayd', 'locationd', 'wifid',
+                 'audioanalyticsd', 'remindd', 'maps', 'commcenter', 'chronod', 'cloudd')
+    assert not any(token in name.lower() for token in protected for name in services)
+    assert immediate <= services
+    expected = """BTAudioHALPlugin.xpc BTServer.le BluetoothDOServer StatusKit.local
+        StatusKit.presence StatusKit.publish StatusKit.subscribe backupd bluetooth.classic.xpc
+        bluetooth.xpc server.bluetooth server.bluetooth.classic.xpc server.bluetooth.general.xpc
+        server.bluetooth.le.att.xpc usbaudiod wifianalyticsd wifianalyticsd.devicestore"""
+    assert services - immediate == {'com.apple.' + item for item in expected.split()}
+
+
+sink = plistlib.loads(pack.split("<<'XPCSINK'\n")[1].split('\nXPCSINK')[0].encode())
+check_sink(sink)
+for broken in (dict(sink, MachServices={**sink['MachServices'], 'com.apple.locationd': True}),
+               dict(sink, ImmediateRejectServices=sink['ImmediateRejectServices'] + ['com.apple.backupd'])):
+    try:
+        check_sink(broken)
+    except AssertionError:
+        continue
+    raise AssertionError('unsafe XPC sink')
+select = runpy.run_path('scripts/collect-location.py')['select']
+assert list(select('locationd pid=44 PC=0xabc private\nlocationd pos=1.23')) == ['locationd pid=44 PC=0xabc']
+assert list(select('#hklocd,patch,image slide=123,0')) == ['#hklocd,patch,image slide=123,0']
+sys.path.insert(0, str(root / 'scripts/device-test'))
+from variants import generate, variants, xnup_pack, xnup_parse
+from check import BASE
+with tempfile.TemporaryDirectory() as tmp:
+    dest = Path(tmp)
+    args = BASE + ' cpus=7 wifi_sm8750=4 modem_sm8750=1'
+    entries = [('kernel', b'kernel'), ('ramdisk', b'ramdisk')]
+    (dest / 'Full.xnup').write_bytes(xnup_pack(entries, args))
+    generate(dest)
+    for name, suffix in variants.items():
+        payload = xnup_parse((dest / (name + '.xnup')).read_bytes())
+        assert payload == entries + [('cmdline', (args + ' ' + suffix).encode() + b'\0')]
+    (dest / 'Full.xnup').write_bytes(xnup_pack(entries, args + ' bb=1'))
+    try:
+        generate(dest)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted two voice owners')
+
 if '--static' in sys.argv:
     sys.exit(0)
 
 k = root / 'upstream/kernel'
 board = k / 'drivers/board'
+pins = re.findall(r'^#define RWNFC_PIN_(\w+)\s+(\d+)u', (board / 'nfc_sm8750.h').read_text(), re.M)
+assert dict(pins) == dict(SDA='40', SCL='41', VEN='42', CLKREQ='99', ESE_NRESET='46', IRQ='75')
+assert not set(range(32, 36)).intersection(int(value) for _, value in pins)
+assert 'ST21NFC@0x08' in (board / 'nfc_sm8750.c').read_text()
+assert 'xuanyuan-schedd' not in (board / 'scmi_perf.c').read_text()
 audio = (board / 'audio_sm8750.c').read_text()
 modem = (board / 'modem_sm8750.c').read_text()
 mic = (board / 'mic_sm8750.c').read_text()
