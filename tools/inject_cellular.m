@@ -5617,6 +5617,10 @@ wifi_en0_connected(void)
 {
 	struct ifaddrs *ifas = NULL, *ifa;
 	BOOL connected = NO;
+	int carrier = -1;
+	size_t len = sizeof(carrier);
+	if (sysctlbyname("kern.hakios.en0_link_active", &carrier, &len, NULL, 0) != 0) carrier = -1;
+	if (carrier == 0) return NO;
 
 	if (getifaddrs(&ifas) != 0 || ifas == NULL) {
 		return NO;
@@ -5639,7 +5643,7 @@ wifi_en0_connected(void)
 		break;
 	}
 	freeifaddrs(ifas);
-	if (connected) {
+	if (connected && carrier < 0) {
 		int fd = socket(AF_INET, SOCK_DGRAM, 0);
 		if (fd >= 0) {
 			struct ifmediareq req = {0};
@@ -5843,6 +5847,9 @@ make_secondary_cell_entry(BOOL wifi_active)
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
 		[entry setValue:[NSNumber numberWithInt:(sim2 >= 1 ? 5 : 2)] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
+		/* The expanded carrier list needs a nonempty string for each line.
+		 * Use its existing local label, never attribute SIM 1's network to SIM 2. */
+		if (!(mode & MODE_AIRPLANE)) kvc_try(entry, @"string", pref_is_zh() ? @"副号" : @"Secondary");
 	} @catch (NSException *e) {
 		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
 	}
@@ -5886,7 +5893,7 @@ augment_status_data_ex(id data, BOOL force_copy)
 		}
 		if (en0_up && !native_wifi) {
 			wifi_entry = make_wifi_entry(YES);
-		} else if (!en0_up && native_wifi) {
+		} else if (!en0_up) {
 			wifi_entry = make_wifi_entry(NO);
 		}
 		if (airplane_on) {
@@ -5925,21 +5932,34 @@ augment_status_data_ex(id data, BOOL force_copy)
 			if (sysctlbyname("kern.hakios.battery_soc", &soc, &size, NULL, 0) == 0 &&
 			    soc >= 0 && soc <= 100 && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
 				Class cls = objc_getClass("STStatusBarDataBatteryEntry");
-				id b = [battery respondsToSelector:@selector(mutableCopyWithZone:)] ? [[battery mutableCopy] autorelease] : battery;
-				if (!b && cls) b = [[[cls alloc] init] autorelease];
-				if ([b respondsToSelector:sel_registerName("setCapacity:")]) {
+				/* A fresh entry keeps the previous diff snapshot independent. */
+				id b = cls ? [[[cls alloc] init] autorelease] : nil;
+				if (battery && b) {
+					for (NSString *key in @[@"state", @"saverModeActive", @"prominentlyShowsDetailString"]) {
+						@try { kvc_try(b, key, [battery valueForKey:key]); } @catch (NSException *e) { (void)e; }
+					}
+				}
+				if (b) {
 					[b setValue:@(soc) forKey:@"capacity"];
 					[b setValue:@(YES) forKey:@"enabled"];
 					if ([b respondsToSelector:sel_registerName("setDetailString:")])
 						[b setValue:[NSString stringWithFormat:@"%d%%", soc] forKey:@"detailString"];
 				}
-				if (b) [target setValue:b forKey:@"mainBatteryEntry"];
+				if (b || battery) [target setValue:(b ?: battery) forKey:@"mainBatteryEntry"];
 				static int logs;
-				if (logs++ < 3) cell_log("battery: soc=%d source=%d entry=%d", soc, battery != nil, b != nil);
+				static int prior_soc = -1;
+				if (logs++ < 3 || soc != prior_soc) {
+					prior_soc = soc;
+					cell_log("battery: soc=%d source=%d entry=%d published=%d", soc, battery != nil, b != nil,
+					    [[[target valueForKey:@"mainBatteryEntry"] valueForKey:@"capacity"] intValue]);
+				}
 			} else if (battery && target != data && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
 				[target setValue:battery forKey:@"mainBatteryEntry"];
 			}
-		} @catch (NSException *e) { (void)e; }
+		} @catch (NSException *e) {
+			static unsigned failures;
+			if (failures++ < 3) cell_log("battery: update failed %s", e.name.UTF8String);
+		}
 		((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setCellularEntry:"), entry);
 		if (sec != nil && [target respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setSecondaryCellularEntry:"), sec);
@@ -6338,6 +6358,9 @@ hakios_cellular_init(void)
 							last_data_slot = g_data_slot;
 							last_s1 = g_sim_enabled[0];
 							last_s2 = g_sim_enabled[1];
+							if (last_wifi_up != wifi_up || last_soc != soc)
+								cell_log("statusbar: en0=%d wifi=%d soc=%d views=%d", kernel_int("kern.hakios.en0_link_active"),
+								    wifi_up, soc, sb_applied_count);
 							last_wifi_up = wifi_up;
 							last_soc = soc;
 							if (refresh_logs < 6) {

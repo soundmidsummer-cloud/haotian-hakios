@@ -1,0 +1,91 @@
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -33,6 +33,12 @@
+ #include <sys/board/net.h>
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
++
++SYSCTL_DECL(_kern_hakios);
++static int en0_link_active = -1;
++SYSCTL_INT(_kern_hakios, OID_AUTO, en0_link_active, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &en0_link_active, 0, "en0 carrier (-1 before attach, 0 down, 1 up)");
+ #include "log.h"
+ #define printf(...) hakios_say(__VA_ARGS__)     /* the loader's log, where adb shell log can read it while the phone runs */
+ 
+@@ -299,6 +305,7 @@
+ 		return;
+ 	}
+ 	n->up = up;
++	if (n->unit == 0) __atomic_store_n(&en0_link_active, up ? 1 : 0, __ATOMIC_RELEASE);
+ 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
+ 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+ }
+@@ -443,6 +450,7 @@
+ 	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
+ 	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
+ 	n->ifp = ifp;
++	if (unit == 0) __atomic_store_n(&en0_link_active, n->up ? 1 : 0, __ATOMIC_RELEASE);
+ 	if (n->up) {
+ 		net_link_event(ifp, KEV_DL_LINK_ON);
+ 	}
+diff --git a/drivers/board/battery_sm8750.c b/drivers/board/battery_sm8750.c
+--- a/drivers/board/battery_sm8750.c
++++ b/drivers/board/battery_sm8750.c
+@@ -191,12 +191,32 @@
+ 	return bq_read_u16(reg, out) && *out != 0xffffu;
+ }
+ 
++/* Zero is a valid SOC, but is also returned by a failed bus transfer.
++ * Confirm discontinuities with independent reads; never floor low charge. */
++static bool
++bq_confirm_soc(uint16_t *soc, int previous)
++{
++	int delta = (int)*soc - previous;
++	if (previous >= 0 && delta >= -3 && delta <= 3) return true;
++	if (previous < 0 && *soc > 1u) return true;
++	uint16_t second = 0, third = 0;
++	sleep_us(500);
++	if (!bq_read_u16_retry(BQ_REG_SOC, &second) || second > 100u) return false;
++	if (second == *soc) return true;
++	sleep_us(500);
++	if (!bq_read_u16_retry(BQ_REG_SOC, &third) || third > 100u) return false;
++	if (third != second && third != *soc) return false;
++	*soc = third;
++	return true;
++}
++
+ static void
+ battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t fails = 0;
+ 	uint16_t last_design = 6100u, last_cycles = 0u, last_full = 0u;
+ 	unsigned capacity_errors = 0;
++	int last_soc = -1;
+ 	int16_t last_curr_ma = 0;
+ 
+ 	/* Let early boot settle */
+@@ -210,7 +230,9 @@
+ 		    bq_read_u16_retry(BQ_REG_TEMP, &temp_dk) &&
+ 		    bq_read_u16_retry(BQ_REG_CURR, &curr_raw);
+ 
+-		if (ok && soc <= 100u && mv >= 2500u && mv <= 5000u && temp_dk >= 2400u && temp_dk <= 3600u) {
++		if (ok && soc <= 100u && mv >= 2500u && mv <= 5000u && temp_dk >= 2400u && temp_dk <= 3600u &&
++		    bq_confirm_soc(&soc, last_soc)) {
++			last_soc = soc;
+ 			int16_t curr_ma = (int16_t)curr_raw;
+ 			if (curr_ma > 15000 || curr_ma < -15000) {
+ 				curr_ma = last_curr_ma;
+@@ -264,8 +286,9 @@
+ 			}
+ 			fails++;
+ 			if (fails >= 8u) {
+-				say("BQ27Z561@0x55 unreachable after %u attempts; stopping poller\n", fails);
+-				break;
++				say("BQ27Z561@0x55 unavailable after %u attempts; backing off\n", fails);
++				sleep_ms(15000);
++				fails = 0;
+ 			}
+ 		}
+ 		sleep_ms(5000);
