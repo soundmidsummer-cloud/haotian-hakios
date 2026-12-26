@@ -46,6 +46,11 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/test-power.py'
+      - 'scripts/power/**'
+      - 'scripts/collect-power.py'
+      - 'scripts/*power*.sh'
+      - 'scripts/test-port-boundaries.py'
       - 'scripts/test-boot-interface.py'
       - 'scripts/qemu_boot_test.py'
       - 'scripts/pack_boot_payload.py'
@@ -80,6 +85,11 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/test-power.py'
+      - 'scripts/power/**'
+      - 'scripts/collect-power.py'
+      - 'scripts/*power*.sh'
+      - 'scripts/test-port-boundaries.py'
       - 'scripts/test-boot-interface.py'
       - 'scripts/qemu_boot_test.py'
       - 'scripts/pack_boot_payload.py'
@@ -428,6 +438,10 @@ jobs:
       - name: Static build-integrity gates (patch series, build list, CI triggers, boot-args)
         working-directory: phone
         run: bash scripts/verify-build-gates.sh --static
+
+      - name: Compile post-series power and GPU host tests with Apple Clang
+        working-directory: phone
+        run: CC=clang CXX=clang++ python3 scripts/test-power.py
 
       - name: Stage haotian device package and check board tables
         working-directory: phone

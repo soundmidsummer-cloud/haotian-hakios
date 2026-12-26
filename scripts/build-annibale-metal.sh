@@ -129,6 +129,12 @@ grep -q 'annibaleChipId' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_de
 	echo "FAIL: annibale/0003 chip-id accessor did not apply" >&2
 	exit 1
 }
+grep -Fq 'chip == 0 || strcmp(driver_uuid, "none") == 0' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_stitch.inc" &&
+grep -Fq '"metal_quiet=1"' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_commandbuffer.inc" &&
+grep -Fq 'hb_due_us += interval' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_commandbuffer.inc" || {
+	echo "FAIL: annibale/0004 AIR identity guard or heartbeat interval missing" >&2
+	exit 1
+}
 REJECTS="$(find "$SRC/k90-kernel" "$MESA_SRC" -name '*.rej' 2>/dev/null | LC_ALL=C sort || true)"
 if [ -n "$REJECTS" ]; then
 	echo "FAIL: annibale patch rejects: $REJECTS" >&2

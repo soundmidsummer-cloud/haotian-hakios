@@ -83,7 +83,9 @@ jobs:
 
       - name: Host power policy, DCVS and GPU lifetime regression
         working-directory: phone
-        run: python3 scripts/test-power.py
+        run: |
+          CC=gcc CXX=g++ python3 scripts/test-power.py
+          CC=clang CXX=clang++ python3 scripts/test-power.py
 
       - name: pack_boot_payload.py selftest (unified payload + SHA256 + tamper negative)
         working-directory: phone

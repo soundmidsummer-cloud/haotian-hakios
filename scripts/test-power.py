@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile actual post-series code against deterministic hardware doubles."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 
@@ -25,7 +26,8 @@ def run(name, substitutions):
         src = Path(temp) / name
         src.write_text(code)
         binary = src.with_suffix("")
-        subprocess.run(["c++" if name.endswith("cpp") else "cc", "-Wall", "-Werror",
+        compiler = os.getenv("CXX", "c++") if name.endswith("cpp") else os.getenv("CC", "cc")
+        subprocess.run([compiler, "-Wall", "-Werror",
                         "-O2", "-I", BOARD, src, "-o", binary], check=True)
         subprocess.run([binary], check=True)
 
