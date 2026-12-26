@@ -1,0 +1,93 @@
+diff --git a/arch/arm64/boot/src/conventions.h b/arch/arm64/boot/src/conventions.h
+index e1e3409..3bdfff8 100644
+--- a/arch/arm64/boot/src/conventions.h
++++ b/arch/arm64/boot/src/conventions.h
+@@ -16,6 +16,12 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
+ #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
+ #define MAX_MEM_SIZE        0x1F0000000ULL        /* 7.75 GB; the kernel's bootstrap page tables cover 8 */
++/*
++ * The payload's "memsize" may ask for a larger window, for a kernel whose bootstrap page tables cover it
++ * (the xnu-12377 one here: 40 pages of 4K cover 18 GB). Up to this; without the entry the window is
++ * MAX_MEM_SIZE above.
++ */
++#define MAX_MEM_SIZE_LIMIT  0x480000000ULL        /* 18 GB; 2 L1 + 2 L2 pages per GB <= 40 bootstrap pages */
+ /*
+  * A root image too big for the payload area is placed here, at a fixed
+  * offset inside the kernel's memory window, once; it then survives any
+diff --git a/arch/arm64/boot/src/payload.c b/arch/arm64/boot/src/payload.c
+index a7d042c..7f76736 100644
+--- a/arch/arm64/boot/src/payload.c
++++ b/arch/arm64/boot/src/payload.c
+@@ -10,6 +10,7 @@ struct payload_info {
+ 	const char *cmdline;
+ 	uint64_t checkpoint;
+ 	uint64_t forced_base;
++	uint64_t max_mem;               /* "memsize": the window's largest size, if not MAX_MEM_SIZE */
+ 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+ 	const uint8_t *resident;        /* a root image for the resident address carried in the payload itself, copied there by
+ 	                                 * the loader: what a UEFI with no USB for it (HakiOS OpenCore's OpenDuet) cannot stage */
+@@ -204,8 +205,8 @@ parse_payload(struct payload_info *pi, int verbose)
+ 			print("payload entry '%s' says %x bytes, %x are left: the payload is damaged\n", name, (uint64_t)e->size, left);
+ 			return payload_damaged(pi);
+ 		}
+-		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "rdres") || str_eq(name, "checkpoint")) &&
+-		    !payload_text(text, e->size)) {
++		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "memsize") || str_eq(name, "rdres") ||
++		     str_eq(name, "checkpoint")) && !payload_text(text, e->size)) {
+ 			print("payload entry '%s' has no end to its text: the payload is damaged\n", name);
+ 			return payload_damaged(pi);
+ 		}
+@@ -219,6 +220,17 @@ parse_payload(struct payload_info *pi, int verbose)
+ 			pi->cmdline = text;
+ 		} else if (str_eq(name, "physbase")) {
+ 			pi->forced_base = parse_number(text, 16); /* testing aid; must be free RAM */
++		} else if (str_eq(name, "memsize")) {
++			/*
++			 * The window's ceiling when a payload asks for more than MAX_MEM_SIZE: down to the
++			 * kernel's mapping block, and never past what its bootstrap page tables cover.
++			 */
++			pi->max_mem = parse_number(text, 16) & ~(BASE_ALIGN - 1);
++			if (pi->max_mem > MAX_MEM_SIZE_LIMIT) {
++				print("payload memsize %x is past the %x the bootstrap page tables cover: using %x\n",
++				    pi->max_mem, (uint64_t)MAX_MEM_SIZE_LIMIT, (uint64_t)MAX_MEM_SIZE_LIMIT);
++				pi->max_mem = MAX_MEM_SIZE_LIMIT;
++			}
+ 		} else if (str_eq(name, "rdres")) {
+ 			pi->resident_rd = parse_number(text, 16); /* e.g. loaded there by QEMU; see RESIDENT_RD_OFFSET */
+ 		} else if (str_eq(name, "checkpoint")) {
+diff --git a/arch/arm64/boot/src/window.c b/arch/arm64/boot/src/window.c
+index bed29bc..d2becb4 100644
+--- a/arch/arm64/boot/src/window.c
++++ b/arch/arm64/boot/src/window.c
+@@ -64,6 +64,7 @@ choose_window(const struct payload_info *pi)
+ 	uint32_t desc_ver;
+ 	uint64_t best_base = 0, best_size = 0;
+ 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
++	uint64_t max_mem = pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE;
+ 
+ 	if (win_size != 0) {
+ 		return 1;
+@@ -96,16 +97,19 @@ choose_window(const struct payload_info *pi)
+ 			best_size = hi - lo;
+ 		}
+ 	}
++	if (pi->max_mem != 0) {
++		print("memsize %x: window capped to %x\n", pi->max_mem, max_mem);
++	}
+ 	print("largest free block %x size %x\n", best_base, best_size);
+ 	if (pi->forced_base != 0 && (pi->forced_base & (BASE_ALIGN - 1)) != 0) {
+ 		/* (the kernel maps its memory in blocks of that size from its base: a base between two is none it can take) */
+ 		print("physbase %x is not a multiple of %x: not taken\n", pi->forced_base, (uint64_t)BASE_ALIGN);
+ 	} else if (pi->forced_base != 0) {
+ 		best_base = pi->forced_base;
+-		best_size = MAX_MEM_SIZE;
++		best_size = max_mem;
+ 	}
+-	if (best_size > MAX_MEM_SIZE) {
+-		best_size = MAX_MEM_SIZE;
++	if (best_size > max_mem) {
++		best_size = max_mem;
+ 	}
+ 	if (best_size == 0) {
+ 		/* (said here: what a firmware answers to a claim of no pages at address 0 is its own affair) */
