@@ -443,7 +443,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
          darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-sms.dylib \
-         darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib \
+         darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib darwin26-arm64e/libhakios-chrono.dylib \
          darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
          darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \

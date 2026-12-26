@@ -508,11 +508,12 @@ rw_audiomxd_log(const char *fmt, ...)
 	if ((size_t)n >= sizeof(buf)) {
 		n = (int)(sizeof(buf) - 1u);
 	}
-	(void)write(STDERR_FILENO, buf, (size_t)n);
-	int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (cfd >= 0) {
 		(void)write(cfd, buf, (size_t)n);
 		close(cfd);
+	} else {
+		(void)write(STDERR_FILENO, buf, (size_t)n);
 	}
 }
 
@@ -893,6 +894,42 @@ rw_audiomxd_add_image_cb(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
+#define RW_AUDIOMXD_TRACE_MAX      16u
+#define RW_AUDIOMXD_TRACE_NAME_MAX 96u
+static os_unfair_lock g_lookup_trace_lock = OS_UNFAIR_LOCK_INIT;
+static char g_lookup_trace_names[RW_AUDIOMXD_TRACE_MAX][RW_AUDIOMXD_TRACE_NAME_MAX];
+static uint32_t g_lookup_trace_count = 0;
+
+static void
+rw_audiomxd_record_mach_lookup(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return;
+	}
+	uint32_t slot = UINT32_MAX;
+	char copy[RW_AUDIOMXD_TRACE_NAME_MAX];
+
+	os_unfair_lock_lock(&g_lookup_trace_lock);
+	for (uint32_t i = 0; i < g_lookup_trace_count; i++) {
+		if (strncmp(g_lookup_trace_names[i], name, RW_AUDIOMXD_TRACE_NAME_MAX - 1u) == 0) {
+			os_unfair_lock_unlock(&g_lookup_trace_lock);
+			return;
+		}
+	}
+	if (g_lookup_trace_count < RW_AUDIOMXD_TRACE_MAX) {
+		slot = g_lookup_trace_count++;
+		size_t len = strnlen(name, RW_AUDIOMXD_TRACE_NAME_MAX - 1u);
+		memcpy(g_lookup_trace_names[slot], name, len);
+		g_lookup_trace_names[slot][len] = '\0';
+		memcpy(copy, g_lookup_trace_names[slot], len + 1u);
+	}
+	os_unfair_lock_unlock(&g_lookup_trace_lock);
+
+	if (slot != UINT32_MAX) {
+		rw_audiomxd_log("hakios-audiomxd26: mach lookup[%u]: %s\n", slot, copy);
+	}
+}
+
 /*
  * Belt #2: DYLD_INTERPOSE on xpc_connection_create_mach_service.
  * Redirects ONLY "com.apple.coremedia.endpointmanager.xpc" inside audiomxd to our
@@ -901,6 +938,9 @@ rw_audiomxd_add_image_cb(const struct mach_header *mh, intptr_t slide)
 static xpc_connection_t
 rw_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags)
 {
+	if (atomic_load_explicit(&g_active, memory_order_acquire)) {
+		rw_audiomxd_record_mach_lookup(name);
+	}
 	if (atomic_load_explicit(&g_active, memory_order_acquire) &&
 	    rw_audiomxd_is_target_service(name)) {
 		xpc_endpoint_t ep = rw_audiomxd_get_stub_endpoint();

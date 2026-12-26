@@ -730,6 +730,10 @@ jobs:
             -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create \
             -Wl,-U,_xpc_endpoint_create -Wl,-U,_xpc_connection_create_from_endpoint \
             -o "$D26/libhakios-audiomxd.dylib" "$PWD/tools/inject_audiomxd.c"
+          # chronod HEIC->PNG icon redirect + absent-stack widget 0x3e9 watchdog guard (ported from nx789j)
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-chrono.dylib \
+            -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
+            -o "$D26/libhakios-chrono.dylib" "$PWD/tools/inject_chrono26.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \

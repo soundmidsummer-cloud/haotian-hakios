@@ -474,7 +474,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
-	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib
+	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
 	xtra_fetch nfc_bridge
 )
@@ -818,10 +818,21 @@ XTRAJOB
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
+		<string>com.apple.ScreenTimeAgent.communication</string>
+		<string>com.apple.ScreenTimeAgent.persistence</string>
+		<string>com.apple.ScreenTimeAgent.private</string>
+		<string>com.apple.nearbyd.xpc.nearbyinteraction</string>
+		<string>com.apple.nearbyd.xpc.nearbyinteraction.observer</string>
+		<string>com.apple.nfcd.hwmanager</string>
+		<string>com.apple.osanalytics.osanalyticshelper</string>
 		<string>com.apple.passd.assertions</string>
 		<string>com.apple.passd.in-app-payment</string>
 		<string>com.apple.passd.library</string>
 		<string>com.apple.passd.payment</string>
+		<string>com.apple.powerlog.plxpclogger.xpc</string>
+		<string>com.apple.spaceattributiond</string>
+		<string>com.apple.thermalmonitor.ctl</string>
+		<string>com.apple.wifip2pd</string>
 	</array>
 	<key>JetsamProperties</key>
 	<dict>
@@ -836,6 +847,18 @@ XTRAJOB
 	<string>com.hakios.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
+		<key>com.apple.BTAudioHALPlugin.xpc</key>
+		<true/>
+		<key>com.apple.BTServer.le</key>
+		<true/>
+		<key>com.apple.BluetoothDOServer</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.communication</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.persistence</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.private</key>
+		<true/>
 		<key>com.apple.StatusKit.local</key>
 		<true/>
 		<key>com.apple.StatusKit.presence</key>
@@ -846,6 +869,18 @@ XTRAJOB
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
+		<key>com.apple.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.bluetooth.xpc</key>
+		<true/>
+		<key>com.apple.nearbyd.xpc.nearbyinteraction</key>
+		<true/>
+		<key>com.apple.nearbyd.xpc.nearbyinteraction.observer</key>
+		<true/>
+		<key>com.apple.nfcd.hwmanager</key>
+		<true/>
+		<key>com.apple.osanalytics.osanalyticshelper</key>
+		<true/>
 		<key>com.apple.passd.assertions</key>
 		<true/>
 		<key>com.apple.passd.in-app-payment</key>
@@ -854,9 +889,27 @@ XTRAJOB
 		<true/>
 		<key>com.apple.passd.payment</key>
 		<true/>
+		<key>com.apple.powerlog.plxpclogger.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth</key>
+		<true/>
+		<key>com.apple.server.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.general.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.le.att.xpc</key>
+		<true/>
+		<key>com.apple.spaceattributiond</key>
+		<true/>
+		<key>com.apple.thermalmonitor.ctl</key>
+		<true/>
+		<key>com.apple.usbaudiod</key>
+		<true/>
 		<key>com.apple.wifianalyticsd</key>
 		<true/>
 		<key>com.apple.wifianalyticsd.devicestore</key>
+		<true/>
+		<key>com.apple.wifip2pd</key>
 		<true/>
 	</dict>
 	<key>ProgramArguments</key>
@@ -899,6 +952,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
+/hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -928,6 +982,7 @@ else
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
+/hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
 /hakios/lib/liblocationd-silo.dylib locationd
