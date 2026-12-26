@@ -3669,12 +3669,15 @@ vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
 			    s_svc ?: "", s_tgt ?: "", s_desc ?: "");
 		}
 		const char *parts[3] = { s_svc, s_tgt, s_desc };
+		/* Allow SpringBoard -> chronod for iOS 26 Control Center ControlKit extensions. */
+		bool is_springboard = (strcmp(getprogname(), "SpringBoard") == 0);
 		for (int i = 0; i < 3; i++) {
 			const char *p = parts[i];
 			if (p == NULL) continue;
-			if (strstr(p, "com.apple.chrono") != NULL ||
-			    strstr(p, "chronod") != NULL ||
-			    strstr(p, "chronoservices") != NULL ||
+			if ((!is_springboard &&
+			     (strstr(p, "com.apple.chrono") != NULL ||
+			      strstr(p, "chronod") != NULL ||
+			      strstr(p, "chronoservices") != NULL)) ||
 			    strstr(p, "activitykit") != NULL ||
 			    strstr(p, "ActivityKit") != NULL ||
 			    strstr(p, "liveactivit") != NULL ||

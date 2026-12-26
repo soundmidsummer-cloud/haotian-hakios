@@ -1230,8 +1230,12 @@ required_dirs = [
     ("700", "0", "0", "/private/var/root/Library/Preferences"),
     ("755", "0", "0", "/private/var/root/Library/Caches"),
     ("755", "0", "0", "/private/var/root/Library/Caches/locationd"),
+    ("755", "0", "0", "/private/var/root/Library/Caches/com.apple.wifid"),
     ("777", "0", "0", "/private/var/db/locationd"),
     ("755", "501", "501", "/private/var/mobile/Library/locationd"),
+    ("755", "501", "501", "/private/var/mobile/Library/ControlCenter"),
+    ("755", "501", "501", "/private/var/mobile/Library/chronod"),
+    ("755", "501", "501", "/private/var/mobile/Library/chronod/icons"),
     ("777", "0", "0", "/private/var/db/gpsd"),
     # K90 var.skel.extra's four AnnibaleMetal cache directories (0777 so root/mobile/_iconservices share them)
     ("777", "0", "0", "/private/var/db/annibale-aircache"),
