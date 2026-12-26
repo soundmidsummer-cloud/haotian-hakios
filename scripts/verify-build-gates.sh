@@ -493,6 +493,7 @@ if [ "$MODE" = "static" ]; then
 		fail "check.yml missing the memory window host tests"
 	fi
 
+	python3 "$ROOT/scripts/test-session.py" --static || fail "session and injection contracts"
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
 	[ "$fails" -eq 0 ]
 	exit $?

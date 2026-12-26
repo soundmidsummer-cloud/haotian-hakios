@@ -56,7 +56,7 @@ h+=chunk('static void\nvp_begin','static void\non_voice_gpr_event')
 h+=chunk('static void voice_teardown_graphs(void);','void\nhakios_voice_audio_sm8750_set_call')
 h+="""
 int main(void){
- static uint8_t mem[VOICE_BUFFER_BYTES];g_vbuf=mem;g_voice_req_active=true;
+ static uint8_t mem[VOICE_BUFFER_BYTES];g_vbuf=mem;g_voice_request=0x11dc5000;
  for (unsigned j=0;j<=13;j++){
    g_voice_map_handle=0;step=0;reject=j;
    bool ok=voice_setup_graphs(0x11dc5000);
@@ -64,6 +64,8 @@ int main(void){
    if(ok){assert(step==13);voice_teardown_graphs();}
    assert(!(g_sg_cap_open||g_sg_rx_open||g_sg_play_open||g_sg_tx_open));
  }
+ g_voice_request=0;step=0;reject=0;assert(!voice_setup_graphs(0x11dc5000));
+ assert(!(g_sg_cap_open||g_sg_rx_open||g_sg_play_open||g_sg_tx_open));
  puts("PASS: paired setup, teardown and 13 injected failures");
 }
 """

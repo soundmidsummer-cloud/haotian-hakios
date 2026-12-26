@@ -79,7 +79,7 @@ Options:
                          entry (independent switch, off by default): off|default (loader MAX_MEM_SIZE
                          = 7.75 GiB, 7935 MB after the 1 MiB panic log); 12gb (0x2C0000000 = 11 GiB);
                          16gb (0x3C0000000 = 15 GiB); or 0xHEX (32 MiB aligned, <= 0x480000000 = 18 GiB,
-                         the most the 40-page 4K bootstrap tables of kernel-0144 cover). The window is
+                         the most the 40-page 4K bootstrap tables of kernel-0150 cover). The window is
                          still min(largest free block, cap): a 12 GB phone cannot give 16 GB. RAM size
                          (hw.memsize) is never faked. Off leaves the payload byte-identical in entries.
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -1657,7 +1657,8 @@ if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
 		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
 	fi
 fi
-# Memory window switch (Phase 3, kernel-0144/0145): off by default (no memsize entry -> loader keeps
+"${PY:-python3}" "$ROOT/scripts/validate-session.py" "$CMDLINE" || exit 2
+# Memory window switch (Phase 3, kernel-0150/0151): off by default (no memsize entry -> loader keeps
 # MAX_MEM_SIZE 0x1F0000000 = 7.75 GiB). A tier name or 0xHEX is resolved through the profile
 # (device.memory.window: 12gb = 0x2C0000000, 16gb = 0x3C0000000, hard limit 0x480000000 = 18 GiB).
 MEMSIZE_HEX=""

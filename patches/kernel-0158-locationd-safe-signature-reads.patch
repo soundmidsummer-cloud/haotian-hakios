@@ -1,0 +1,50 @@
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 754b906..89be620 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -176,6 +176,15 @@ static const struct patch patches[] = {
+ static intptr_t locationd_slide;
+ static bool locationd_found;
+ 
++/* A stale build address can fault even in the signature comparison. */
++static bool
++read_words(uintptr_t at, uint32_t *out, size_t size)
++{
++	vm_size_t got = 0;
++	return vm_read_overwrite(mach_task_self(), (vm_address_t)at, size,
++	    (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
++}
++
+ static void
+ apply_patches(void)
+ {
+@@ -205,8 +214,10 @@ apply_patches(void)
+ 		size_t size = p->n * sizeof(uint32_t);
+ 		uint64_t at = p->vmaddr + (uint64_t)slide;
+ 		/* every word is compared first: another build is left alone */
+-		if (memcmp((const void *)(uintptr_t)at, p->was, size) != 0) {
+-			note("#hklocd,patch,not this build,%d,word0,%x", (int)k, (int)((const uint32_t *)(uintptr_t)at)[0]);
++		uint32_t observed[10] = {0};
++		if (!size || size > sizeof(observed) || !read_words(at, observed, size) ||
++		    memcmp(observed, p->was, size) != 0) {
++			note("#hklocd,patch,not this build,%d,word0,%x", (int)k, (int)observed[0]);
+ 			continue;
+ 		}
+ 		vm_address_t page = (vm_address_t)(at & ~(uint64_t)(vm_page_size - 1));
+@@ -425,12 +436,14 @@ steps_start(void)
+ 		return;
+ 	}
+ 	for (size_t i = 0; i < sizeof(step_marks) / sizeof(step_marks[0]); i++) {
+-		if (*(const uint32_t *)(slide + step_marks[i].vmaddr) != step_marks[i].word) {
+-			note("#hklocd,steps,not this build,%d,%x", (int)i, *(const uint32_t *)(slide + step_marks[i].vmaddr));
++		uint32_t word = 0;
++		if (!read_words(slide + step_marks[i].vmaddr, &word, sizeof(word)) || word != step_marks[i].word) {
++			note("#hklocd,steps,not this build,%d,%x", (int)i, word);
+ 			return;
+ 		}
+ 	}
+ 	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("redwood.steps", NULL));
++	if (!timer) return;
+ 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+ 	dispatch_source_set_event_handler(timer, ^{ steps_tick(); });
+ 	dispatch_resume(timer);
