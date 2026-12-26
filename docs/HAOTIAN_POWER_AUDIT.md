@@ -8,7 +8,7 @@
 |---|---|---|
 |P0|尚未复现新的不可启动、DMA 生命周期破坏或热保护失效。loader 的 0143 身份、0144 引导页表、0145 内存窗口保持原样。|宿主通过不能证明设备启动，未放开内存窗口。|
 |P1|drivers/board/scmi_perf.c 中 governor 先采样 cap 再获取锁，原热控遇到事务中的 UINT32_MAX 会跳过写入，旧投票可能覆盖新 cap。LIMITS_GET 成功分支未保存 firmware 下限。|0148 在 373、778–785、821–826 保存下限、串行发布上限并在 LEVEL_SET 与 FastChannel 前统一重夹。未知状态重试。通道错误时 FastChannel 写入仍不能证明硬件实际频率，见 282–305。|
-|P1|thermal_core.h 的 th_next_step 在每次达到 trip 时累加一级。脚本 scripts/pack-darwin26-boot.sh:1483–1520 的 metal=2 设 580/500/950、500 ms、grace=0。固定 580 时最终到最深档，短表域还会先见底。历史 busy 见 EVIDENCE_LEDGER.md H-171.4。|0149 可选 th_ladder 采用有界目标和按域比例映射。72% 是最忙 CPU 的采样值，无法单独证明热因果或升频可降低能耗。|
+|P1|thermal_core.h 的 th_next_step 在每次达到 trip 时累加一级。脚本 scripts/pack-darwin26-boot.sh:1501–1538 的 metal=2 设 580/500/950、500 ms、grace=0。固定 580 时最终到最深档，短表域还会先见底。历史 busy 见 EVIDENCE_LEDGER.md H-171.4。|0149 可选 th_ladder 采用有界目标和按域比例映射。72% 是最忙 CPU 的采样值，无法单独证明热因果或升频可降低能耗。|
 |P1|drivers/iokit/BoardGPU.cpp:2128–2177 在等显示读完和公平等待时释放锁，期间 clientClose 可置 fClosed。|0148 两处重验关闭、故障、ready 状态，走统一 out 释放四个数组。回收自身已有 1315 和 1479 的关闭保护。|
 |P2|0146 对一次等待直接除 NSEC_PER_MSEC，并在第二遍清掉第一遍计数。24 MHz 下 50 ms 的 120 万 ticks 被报告为 1 ms。|0148 的 BoardGPU.cpp:1416–1508 先换纳秒、累计两遍释放量，客户数保留最后快照。实际超时判断在 306–379 已经换算，无需加长等待。|
 |P2|drivers/board/adreno_gen8.c:2319–2340、2498–2595 原 16 ms 窗口内仅触控能提前投票。HFI ACK 泵也可消费退休消息。|0149 可选 adreno8_early，长提交用实际 SOP/EOP 提前选择 OPP，保留快速触控投票期间的样本，更紧的 cap 在下次可投票回调先处理。|
@@ -20,7 +20,7 @@
 ### 吞吐与持续功耗边界
 
 * 0067、0079、0084、0087、0101、0110、0123 叠加后，gen80000 固件见 adreno_gen8.c:776–778，芯片和 12 MiB GMEM 见 1953–1954。0x04 参数优先使用 g_a8_opp_count，832 MHz 只是基础表顶及异常回退。仅已识别扩展表允许 14 档。投票为 HFI 30 的 OPP 和匹配 DDR bus，ACK 失败停止后续调频。未改变电压或硬件频表。
-* 0147 的 gpu_ib256 默认关。BoardGPU.cpp:2104–2125、2279–2310、2415–2431 与 adreno_gen8.c 的 adreno8_gpu_submit_prio 同槽按 64 拆包，每包最多 200 dwords，长度字段 8 位。失败前缀保留 fence，不重放已发布内容。脚本 1414–1435 在 metal=2 下 IFPC=1、preempt=0、drain=0；显式 drain 可等约 20 ms。队列满 2 秒和深度无进展 30 秒是故障上界，仍可能占用全局锁。没有硬件队列并发证据前不在半发布时解锁。
+* 0147 的 gpu_ib256 默认关。BoardGPU.cpp:2104–2125、2279–2310、2415–2431 与 adreno_gen8.c 的 adreno8_gpu_submit_prio 同槽按 64 拆包，每包最多 200 dwords，长度字段 8 位。失败前缀保留 fence，不重放已发布内容。脚本 1432–1453 在 metal=2 下 IFPC=1、preempt=0、drain=0；显式 drain 可等约 20 ms。队列满 2 秒和深度无进展 30 秒是故障上界，仍可能占用全局锁。没有硬件队列并发证据前不在半发布时解锁。
 * GPU_PUSH_AGAIN_MS=16 只适用于 seed 未变且未被该客户端映射的普通表面，快照按写入标志刷新，保留 barrier。BoardGPU.cpp:710–712 为每客户 256 MiB/512/60 s，另有 847–882 的动态清理。adreno_gen8.c:2872–2910 默认跳过映射全 ASID 刷新，解除映射仍要求范围同步。失败时 dropKept 保留引用和 VA。最大连续空洞、lost、refused 由 NO_RANGE 输出，不用池总字节推断连续可用空间。
 * XNU 的 EL0 时间读取模拟及近似计数见 kernel/patches/0002-platform-arm64.patch:1096–1102、1330–1333，drivers/board/cpufreq.c:731–744 输出差分。用户态 rw_now_us 和 rw_ticks_us 是计时调用点，未获得按进程陷入归因。cputop.c:115–128 只报告 CPU 时间。不同步修改 EL0 时钟比例或关闭陷入。adsp_sm8750.c:2295–2297、modem_sm8750.c:9182、synaptics.c:999 分别存在音频短周期、4/16 ms、8 ms 轮询，cell.c:568–571 由 net_thread 驱动 IPA。音频、触控与基带协议时限待实测，保持原值。
 * scripts/build-annibale-metal.sh:24–30、65–136 固定 c8102945、3b33f375 和 Mesa 26.2.5。0001/0002 降低重放与编译队列 QoS，前台仍可接手编译。实际补丁后 Mesa src/freedreno/ir3/ir3_disk_cache.c:82–134、145–187 使用 renderer、Mach-O UUID、driver flags、序列化 NIR、波宽、options、stream output、variant key 与 binning。AIR 键另含 bitcode、函数名、常量、descriptor 和环境选项。0777/0666 是既有跨 UID 共享约定，构建 grep 不能证明有效权限、写入完整性或命中率。未知来源缓存不作为可靠输入。
@@ -50,7 +50,7 @@ python3 scripts/test-gpu-phase4.py --repo . --upstream-kernel upstream/kernel
 python3 scripts/test-power.py
 ```
 
-* 本地重放 check.yml 主任务，原 154 和新 156 个补丁均通过顺序检查及应用。历史 workbench/run.sh 有 100755/100644 模式警告。产品 39/39、自测 25/25、启动接口 193/193、内存 36/36、GPU 36/36、载荷与记录、缓存、USB 两套、ShellCheck、设备生成、loader.efi 反汇编与产物接口 204/204、OpenDuet -Werror 均通过。定时 pins 独立失败，kernel f6255b6269 → af2c28996a，参考 K90 aca2995634 → 9c4ad31dae，未改锁。macOS 完整 XNU 和 arm64e dylib 构建未执行。
+* 本地重放 check.yml 主任务，原 154 和新 156 个补丁均通过顺序检查及应用。历史 workbench/run.sh 有 100755/100644 模式警告。产品 39/39、自测 25/25、启动接口 193/193、内存 36/36、GPU 36/36、载荷与记录、缓存、USB 两套、ShellCheck、设备生成、loader.efi 反汇编与产物接口 204/204、OpenDuet -Werror 均通过。定时 pins 独立失败，kernel f6255b6269 → af2c28996a，参考 K90 aca2995634 → 9c4ad31dae，未改锁。当时尚未执行 macOS 构建，后续三项绿灯见 [验证手册](POWER_HANDOFF.md)。
 * verify-build-gates.sh:37、190–201 和 test-gpu-phase4.py:102–132 主要查字符串。后者 70–89、169–175 有独立 Python 模型，无法捕获真实计时或二次扫描丢计数。新增脚本抽取实际 C/C++ 函数和头文件，GCC、Clang 均通过。12 级固定 580 的宿主测试得到 legacy step=12、ladder=6，示例 8 级域 cap=4。另测 1–64 级、阈值噪声、静默、冷却、旧投票竞争、两套 GPU 表、负 ACK、1–256 IB 每个失败位置、24 MHz 回收、关闭重入、解除映射失败。硬件、并发交错与 IFPC 资格用模型替代，未执行真实 XNU 线程或固件。
 * Mesa tar SHA256 通过，构建脚本至第 136 行（含所有零 fuzz 补丁）通过。采集器用模拟 loader 验证 780 秒、30 次快照，仅 info/log。未连接 adb 设备。
 
@@ -72,3 +72,16 @@ python3 scripts/collect-power.py "work/power-$(date +%Y%m%d-%H%M%S)"
 2. 同负载比较 diag 的 step、cap、busy 与 scmi-scene 差值。超过一整个热采样周期仍高于 cap，或低于 clear 且传感器正常超过 2×most+2 个采样仍未清零，回退 th_ladder。达到 critical 必须立即进入全限。稳定在 trip 附近时，连续 30 s 最低档且 busy≥70% 视为未解决，先查 cputop 与真实热源。
 3. 以相同帧时间跟踪源比较 P99 不高于基线、1% Low 不低于基线，交互触控结束后不应持续无负载 boost。swap、心跳及投票不能代替呈现时间，缺帧跟踪就不判通过。静置比较 c4/cl5 增量、trap/s 和 battery_sm8750.c:249 的有效放电电流绝对值、电芯温度，要求静态电流与稳态温升均不高于对照，不能用 TSENS 代替电芯。缺数据保留待测。
 4. net_idle 首包 P99 增量超过 15 ms 或丢包、语音异常即关闭。wifi_quiet 与 metal_quiet 应降低对应日志量且保留错误。跨 UID 冷热启动比较 ir3 hits/stores、首帧及渲染一致性，禁止用采集脚本清缓存。UID 不可读写、缓存错图或冷启动回退时停用试验包。
+
+## 第二轮静态复查
+
+以下仍按顺序补丁后的 upstream/kernel 定位，优先用相同七核启动及 cputop 对齐时间窗。候选调用次数与耗电均待测。
+
+|级别|调用位置与观察|上机核对|
+|---|---|---|
+|P1 迁移阻塞|drivers/board/dpu_sm8750.c:129–133、335–420、856–899 和 drivers/iokit/MiniIOMobileFramebuffer.cpp:2638–2729。目标 Q21 计算可分 660+660、每侧重叠 2 列，但最小帧 15,143,040 B 超过 13,631,488 B，三帧超出 43 MiB 共 340,352 B。硬件入口会返回 NULL。|核对合成回退、DPU scaled 计数、中心缝和帧时间。保留槽位保护。|
+|P2 待核|drivers/board/synaptics.c:488–505、752–763、989–999 和 userland/userland/src/inject26.c:396–397。固件上限优先，归一化除以 65535。|两逻辑尺寸宿主逐轴单调，截断误差至多一个逻辑单位。物理边缘、抬手和长按仍需定位。|
+|P2 待核|drivers/board/adreno_gen8.c:2631、3082、3108、3205、3426、3431 可见 100 µs 延迟。BoardGPU.cpp:306–379 校正等待时间。|按 HFI、队列背压和 fence 等待分组，区分启动和稳态，避免把超时上界当平均开销。|
+|P2 待核|userland/userland/src/inject.c:1221、1271、1309、1330、2095、2163 和 inject_sb.c:100、inject_media.c:368–376、eagl.c:207 读取绝对时钟。|分开静置、触摸、媒体与渲染，对齐 cpufreq.c:731–744 和 cputop。读取、自身忙度与陷入来源不是一一对应关系。|
+
+复现入口为 `python3 scripts/test-port-boundaries.py` 和 `CC=clang CXX=clang++ python3 scripts/test-power.py`。静态门禁仅证明路由和标志存在，不能验证实际频率、能耗或设备时序。

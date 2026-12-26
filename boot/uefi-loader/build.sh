@@ -63,6 +63,7 @@ echo "uefi-loader: staging provided source (pin ${PIN:0:10}) into $WORK"
 rm -rf "$WORK"
 mkdir -p "$WORK" "$OUT"
 cp -R "$SRC" "$WORK/repo"
+chmod +x "$WORK/repo/tools/gen_headers.py"  # snapshot is 0644, build.sh invokes it directly
 rm -rf "$WORK/repo/.git" "$WORK/repo/.git-upstream-provided" "$WORK/repo/__pycache__"
 
 # The checkout may be CRLF (Windows); the patch is LF. Normalise only what patch touches.
@@ -75,7 +76,7 @@ for rel in ("arch/arm64/boot/src/run.c", "arch/arm64/boot/src/othercore_start.c"
 PY
 
 echo "uefi-loader: applying haotian multicore/PAC compatibility patch"
-patch --no-backup-if-mismatch -p1 -s -d "$WORK/repo" -i "$PATCH"
+patch -F 0 --no-backup-if-mismatch -p1 -s -d "$WORK/repo" -i "$PATCH"
 
 echo "uefi-loader: adding haotian device package (SM8750; provided board schema has no touch-synaptics feature)"
 mkdir -p "$WORK/pkg/haotian"

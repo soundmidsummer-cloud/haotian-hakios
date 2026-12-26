@@ -5,7 +5,7 @@
 ## D-01 · 坚守 `hakios-xnu-kernel@common` + `xnu-opencore` 核心主线，不回退旧血缘
 
 - **背景**：旧血缘（基于 K90 分支的 `haotian-port`）虽已在本机跑通桌面（H-83..H-85），但其代码结构与上游当前主线 `common` 无共同祖先，机型常量硬编码在源码内，无法随上游演进。
-- **决策**：严格以 `oosexgang/hakios-xnu-kernel@common`（纯数据驱动 `board.dts` + `soc.dtsi` + 主机 `workbench` 硬件模型测试）和 `oosexgang/xnu-opencore` 为唯一开发主线；参考仓（`dada`、`k90`、`dodge`）仅作为协议与寄存器序列来源，所有迁入驱动必须按 `writing-a-driver.md` 数据化并补齐主机测试。
+- **决策**：严格以 `oosexgang/hakios-xnu-kernel@common`（纯数据驱动 `board.dts` + `soc.dtsi` + 主机 `workbench` 硬件模型测试）和 `oosexgang/xnu-opencore` 为唯一开发主线；参考仓（`dada`、`k90`、`dodge`）仅作为协议与寄存器序列来源，所有迁入驱动必须按 `upstream/kernel/Documentation/writing-a-driver.md` 数据化并补齐主机测试。
 
 ## D-02 · 叫停 `OpenDuet` 裸机 DWC3 USB 设备栈研发（归档 H-50..H-64）
 
@@ -295,3 +295,11 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 ### D-45 真机与编译口径
 - 新开关默认保持原行为：`gpu_reclaim=1`（仅失败路径）、`gpu_ib256=0`（128 上限）、AIR v3 只影响缓存键（旧缓存自然不命中）、BO 池不变。
 - Phase 4 的编译由 `kernel` 工作流（BoardGPU 改动进 XNU 编译）与 `annibale-metal` 工作流（0003 ObjC 补丁进 AnnibaleMetal 构建）验证；真机验证项归入 D-08/D-09，全部 `PENDING_DEVICE_TEST`。
+
+### D-46 单一 SCMI 调度与显示边界
+
+保留 scmi-gov。0148 修复计时与竞态，0149 的五个策略和 Annibale 0004 的心跳策略默认关闭，独立回退。1320×2868×4 的三帧总量超出 43 MiB 保留区，不扩大映射或复用扫描中的缓冲。D-05 需单独验证布局、硬件路径和落点。active 保持 iphone16pro。
+
+### D-47 验证版本与调试形态
+
+[验证手册](docs/POWER_HANDOFF.md) 给出首次绿灯与开关表。每次发布将最终 SHA、运行号与归档摘要写入独立 ci.json，避免提交后更改版本。八核自动启动与七核常驻 ADB 分开评估。无本机私有输入只交付公开部分。设备性能均为 PENDING_DEVICE_TEST。

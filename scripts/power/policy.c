@@ -89,6 +89,19 @@ static void reset(unsigned enabled, unsigned bin) {
 
 static void gpu_test(void) {
 	for (unsigned bin = 10; bin <= 14; bin += 4) {
+		reset(2, bin);
+		assert(!g_a8.dcvs_early);
+		reset(1, bin);
+		for (int i = 0; i < 2048; ++i) {
+			hakios_touch_last = clock_ns;
+			step = (i / 128) % 2 ? 12 : 0;
+			tick(16, 16000);
+			assert(g_a8.dcvs_now >= 1 && g_a8.dcvs_now <= bin);
+			if (step == 12) assert(g_a8.dcvs_now == 1);
+		}
+		step = 0;
+		for (int i = 0; i < 40; ++i) tick(16, 0);
+		assert(g_a8.dcvs_now == 1);
 		reset(0, bin);
 		tick(10, 10000);
 		assert(!votes);
@@ -121,6 +134,22 @@ static void gpu_test(void) {
 int main(void) {
 	struct th_policy p = {580, 500, 950};
 	uint32_t s = 0, legacy = 0, cool = 0;
+	assert(th_tsens_tenths(0) == TH_NONE);
+	assert(th_tsens_tenths(TSENS_VALID) == 0);
+	assert(th_tsens_tenths(TSENS_VALID | 1501) == TH_NONE);
+	assert(th_tsens_tenths(TSENS_VALID | (4096 - 401)) == TH_NONE);
+	assert(th_tsens_tenths(TSENS_VALID | (4096 - 400)) == -400);
+	assert(th_hottest((int32_t[]){TH_NONE, 0, 950}, 3) == 950);
+	assert(ht_grace(p, 1, 0).trip == p.trip);
+	assert(ht_grace(p, 181, 180).trip == 730);
+	struct th_policy narrow = {949, 948, 950};
+	for (int i = 0; i < 50; ++i) {
+		struct th_policy b = ht_grace(narrow, i, 20);
+		assert(b.trip < b.critical && b.clear < b.trip);
+		assert(ht_step(0, 12, 950, &b, true, &cool) == 12);
+		assert(ht_step(12, 12, 0, &b, false, &cool) == 12 && cool == 1);
+		assert(ht_step(12, 12, TH_NONE, &b, false, &cool) == 12 && !cool);
+	}
 	assert(!ht_gpu_busy(259199, 0, 30000000));
 	assert(ht_gpu_busy(259200, 0, 30000000));
 	assert(!ht_gpu_busy(1, 259200, 30000000));

@@ -373,6 +373,10 @@ if ! strings "$BUNDLE/AnnibaleMetal" | grep "AnnibaleMetalDevice" >/dev/null; th
 	echo "FAIL: AnnibaleMetalDevice class marker missing from AnnibaleMetal" >&2
 	exit 1
 fi
+if ! strings "$BUNDLE/AnnibaleMetal" | grep -F "metal_quiet=1" >/dev/null; then
+	echo "FAIL: AnnibaleMetal lacks the 0004 boot-arg marker" >&2
+	exit 1
+fi
 codesign -dv "$AIR_OUT" 2>&1 | grep -q "Signature=adhoc" || {
 	echo "FAIL: libannibaleair.dylib is not adhoc-signed" >&2
 	exit 1

@@ -273,6 +273,24 @@ if [ -n "$WIFI_STAGE" ]; then
 	EXTRA_ARGS="wifi_sm8750=$WIFI_STAGE${EXTRA_ARGS:+ $EXTRA_ARGS}"
 fi
 
+# XNU and the Metal parser must see the same single boolean per switch.
+case "$EXTRA_ARGS" in
+	*$'\n'*|*$'\r'*|*$'\t'*) echo "use one space-separated boot argument line" >&2; exit 2 ;;
+esac
+seen_switches=" "
+read -r -a extra_words <<< "$EXTRA_ARGS"
+for word in ${extra_words[@]+"${extra_words[@]}"}; do
+	key=${word%%=*}
+	case "$key" in
+		scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
+			if [[ "$word" != "$key="[01] || "$seen_switches" == *" $key "* ]]; then
+				echo "expected exactly one $key=0 or $key=1" >&2; exit 2
+			fi
+			seen_switches+="$key "
+			;;
+	esac
+done
+
 if [ "$PRINT_RADIO" = 1 ]; then
 	printf '%s\n' "$EXTRA_ARGS"
 	exit 0
@@ -1573,15 +1591,17 @@ if [ "$FB_CONSOLE_KEEP" = "1" ]; then
 fi
 # --diag a12.8: kernel 5-minute diag sampler (diag=1) and the thermal/latency lines on the console
 if [ "$DIAG" -eq 1 ]; then
-	case " $EXTRA_ARGS " in
-		*" diag="*) ;;
-		*) CMDLINE="$CMDLINE diag=1 diag_sec=300 diag_period_ms=5000" ;;
-	esac
+	for diag_default in diag=1 diag_sec=300 diag_period_ms=5000; do
+		case " $EXTRA_ARGS " in
+			*" ${diag_default%%=*}="*) ;;
+			*) CMDLINE="$CMDLINE $diag_default" ;;
+		esac
+	done
 	case " $EXTRA_ARGS " in
 		*" tl_console="*) ;;
 		*) CMDLINE="$CMDLINE tl_console=1" ;;
 	esac
-	echo "   diag      diag=1 diag_sec=300 diag_period_ms=5000 tl_console=1; fb_console_keep=$FB_CONSOLE_KEEP"
+	echo "   diag      see final boot-args for overrides, fb_console_keep=$FB_CONSOLE_KEEP"
 fi
 # A-13.8 --cache-export: out_mb=N creates /dev/hakios-out (drivers/board/audio.c out_init; max 256 MB)
 if [ "$CACHE_EXPORT_SECS" -gt 0 ]; then

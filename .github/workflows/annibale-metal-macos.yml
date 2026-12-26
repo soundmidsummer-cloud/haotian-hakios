@@ -12,6 +12,7 @@ on:
       - 'scripts/test-power.py'
       - 'scripts/power/**'
       - 'scripts/collect-power.py'
+      - 'scripts/power-kit.py'
       - 'scripts/*power*.sh'
       - 'scripts/test-port-boundaries.py'
       - 'patches/kernel-*.patch'

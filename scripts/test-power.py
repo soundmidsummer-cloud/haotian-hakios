@@ -51,3 +51,14 @@ run("queue.c", {
     "LIMIT": next(line for line in gpu.splitlines() if line.startswith("#define ADRENO8_HWCTX_MAX_IBS")),
     "SUBMIT": function(gpu, "uint32_t\nadreno8_gpu_submit_prio(uint32_t prio, const uint64_t *addresses, const uint32_t *words, uint32_t count, uint32_t *published)"),
 })
+
+dpu = (BOARD / "dpu_sm8750.c").read_text()
+touch = (BOARD / "synaptics.c").read_text()
+plan = dpu.index("static bool\ndpu_sm8750_scale_plan(")
+run("display.c", {
+    "DPU": dpu[dpu.index("#define QSEED_PHASE_SHIFT"):dpu.index("static const struct {", dpu.index("#define SPLASH_SIZE"))]
+           + dpu[dpu.index("struct dpu_pipe_saved {"):dpu.index("} g_dpu;") + len("} g_dpu;")],
+    "PLAN": function(dpu, dpu[plan:dpu.index("\n{", plan)]),
+    "BEGIN": function(dpu, "uint8_t *\nhakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc)"),
+    "CONTACT": touch[touch.index("struct syna_raw_obj {"):touch.index("static bool\ntcm_decode_report")],
+})

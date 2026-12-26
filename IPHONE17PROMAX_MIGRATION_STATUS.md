@@ -3,7 +3,7 @@
 - 分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合入 `8d357e4`；Phase 4 合入 `origin/main` = `02ae7da`，合并提交 `28757da`；`main` 未被改写）
 - **最近真机验收基线：`main` 的 `423ff4b`（`kernel-0142` / `H-172`）**（合入 main 后更新；更早为 `dfa4c21` / `H-171`）；本分支 Phase 3/4 改动未见真机记录
 - 状态词：`DONE(Pn)` 已完成并有可复现证据；`READY` 方案就绪待实施；`PENDING_DEVICE_TEST` 必须真机验证；`BLOCKED` 缺前置条件
-- 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本仓库**均不存在**，一律 `PENDING_DEVICE_TEST`
+- 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本轮**尚未采集**，一律 `PENDING_DEVICE_TEST`
 
 ---
 
@@ -44,7 +44,7 @@
 | 门禁与 CI | `scripts/verify-build-gates.sh` §4d、`.github/workflows/check.yml`、`kernel-macos.yml`、`cellular-dylib.yml`、`annibale-metal-macos.yml`、`gpu2-metal-macos.yml` | 静态门禁新增产品 Profile 检查与 literal 断言；`check.yml` 新增 Profile 检查步骤；`port/**` 加入各 workflow 推送分支触发；新增 `product/**`、`scripts/product_profile.py` 路径触发 |
 | 文档 | 本文件、`HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`PORT_STATUS.md`、`HARDWARE_MATRIX.md`、`DRIVER_AUDIT.md`、`EVIDENCE_LEDGER.md`、`RESEARCH_LOG.md`、`DECISIONS.md`、`README.md`、`docs/HANDOFF.md` | 统一“最新 main / 最近真机验收基线”口径与补丁计数口径 |
 
-本机可复现验证（沙盒，见 `HAOTIAN_BASELINE_AUDIT.md` §3）：`apply-patches --check` PASS（149 个补丁）、应用后 `verify-build-gates --static` PASS、`product_profile.py selftest` 14/14、`build_manifest --numbering` PASS、YAML/bash/py 语法通过、`test-boot-interface` 178/179（1 项为 `uefi/repo` 快照非 git 的环境限制）。**未做**：macOS 编译、真机测试、CI 运行（API 配额耗尽无法查询；推送本分支后由 GitHub Actions 产生）。
+本机可复现验证（沙盒，见 `HAOTIAN_BASELINE_AUDIT.md` §3）：`apply-patches --check` PASS（149 个补丁）、应用后 `verify-build-gates --static` PASS、`product_profile.py selftest` 14/14、`build_manifest --numbering` PASS、YAML/bash/py 语法通过、`test-boot-interface` 178/179（1 项为 `uefi/repo` 快照非 git 的环境限制）。**Phase 2 当时未做**：macOS 编译、真机测试、CI 运行（API 配额耗尽无法查询；推送本分支后由 GitHub Actions 产生）。
 
 ### 2.1 身份切换到 iPhone 17 Pro Max 的步骤（等 IDNT 就绪）
 
@@ -143,7 +143,9 @@ macOS CI 只构建 `libannibaleair.dylib` / `AnnibaleMetal.bundle`（`annibale-m
 
 ---
 
-## 6. 温控与调度（Phase 5，READY）
+## 6. 温控与调度（Phase 5，宿主回归完成）
+
+[验证手册、开关表与 CI 证据](docs/POWER_HANDOFF.md) 覆盖 kernel-0148/0149、Annibale 0004、156 个顺序补丁和独立的 4 个 Metal 补丁。交付版本以包内 ci.json 的 head、runs 和 archives 为准。以下数值是历史排查线索。
 
 - 现状（`docs/HANDOFF.md`、H-171 日志口径，`PENDING_DEVICE_TEST` 复核）：`scmi-gov` `dom0=0/15(cap=0 busy=19%) dom1=0/11(cap=0 busy=72%) changes=98`；`th_trip=580/th_clear=500` 长期锁 `cap=0`；`timer reads trapped: 51k–95k/s`；放电 -780..-1073 mA，电芯 37.3–40.5 °C。
 - 顺序：先用 `cputop=10`/采样定位 CPU0/1 70% busy 与 timer trap 来源 → 降噪 `ath12k mgmt rx`、`annibalemetal tl: cnt` 高频日志 → 复核 `th_trip/th_clear` 与 boot-grace，解除“锁 cap=0 仍 70% busy”的矛盾态 → 四阶段（冷机/升温/热稳态/恢复）测试方案。
@@ -153,20 +155,12 @@ macOS CI 只构建 `libannibaleair.dylib` / `AnnibaleMetal.bundle`（`annibale-m
 
 ## 7. 真机验证清单（全部 `PENDING_DEVICE_TEST`）
 
-只读采集命令（不写分区、不刷写；`$SERIAL` 按机主环境替换）：
+常驻 ADB loader 只提供自己的命令，在宿主运行 `adb -s UEFI000001 shell info` 和 `adb -s UEFI000001 shell log`。以下命令仅在另有 Darwin 终端和工具时执行，不能发给 loader。
 
 ```bash
-adb devices -l
-# 当前 main / 分支载荷启动日志（loader + 内核早期）检索：
-#   largest free block / phys window / low DMA memory / identity: from the payload
-#   memory <N> MB / boot_args memSize
-adb -s $SERIAL shell 'sysctl hw.memsize hw.ncpu hw.machine hw.model hw.board.name hw.board.soc vm.pagesize'
-adb -s $SERIAL shell 'sysctl -a | grep -E "kern\.hakios|hw\.mem|vm\.page"'
-adb -s $SERIAL shell 'vm_stat'
-adb -s $SERIAL shell 'sysctl -a | grep -iE "annibale|gpu|scmi|thermal|cpufreq"'   # 只读观察
-# 当前系统卷上 EventTimingProfiles / Audio Tunings 目录名（为切换到 17 Pro Max 的 audio_tunings 取证）：
-adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tunings' 2>/dev/null
-# loader 侧只读命令：oem memmap / getvar result
+sysctl hw.memsize hw.ncpu hw.machine hw.model hw.board.name hw.board.soc vm.pagesize
+vm_stat
+ls /System/Library/EventTimingProfiles /Library/Audio/Tunings
 ```
 
 | # | 待验证项 | 判据 | 阶段 |
@@ -175,7 +169,7 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 | D-02 | `MiniIOSurface` OOM 在最新载荷是否归零 | 启动+滑动 10 分钟 OOM 计数 = 0（`kernel-0109` 之后首次真机计数） | P3 |
 | D-03 | 扩窗补丁（Phase 3）后 XNU 启动、无 `BOOTSTRAP_TABLE_SIZE too small` / `kmem_range_init` panic | 带 `--mem-window 12gb`（或 `16gb`）时日志 `memsize <cap>: window capped to <cap>`、`memory` 新值 = 窗口 − 1 MiB、0 panic；去掉开关回退 `7935 MB` | P3 |
 | D-04 | 新 IDNT 下 `hw.machine`、`hw.model`、display-size/scale | `sysctl hw.machine` → `iPhone18,2`；`display-size 1320×2868@3`；桌面正常 | P2 后续 |
-| D-05 | 1320×2868 → 1440×3200 QSEED3LITE 缩放与触摸坐标 | 无黑边/拉伸、触摸落点正确 | P2 后续 / P5 |
+| D-05 | 1320×2868 → 1440×3200 QSEED3LITE 缩放与触摸坐标 | 当前 13 MiB 槽拒绝目标全帧，先核对回退路径，再查黑边、拉伸及触摸落点 | P2 后续 / P5 |
 | D-06 | 桌面/滑动/动画 FPS、P50/P95/P99、1% Low、Deadline Miss、GPU wait | 基线（60 FPS）先记录；120 Hz 可用后另测 | P5 |
 | D-07 | 温控四阶段温度、频率、`cap`、busy、电流 | 日志 + 采样表 | P5 |
 | D-08 | GPU 回收 / `AnnibaleGPU: buffers:` 统计、`gpu_keep` 对照、`NO_RANGE` 计数 | 0 失败/0 崩溃 | P4 |
@@ -192,13 +186,13 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 | P2 | 派生分支、文档落库、六层 Profile、硬编码收拢、一致性检查、CI 触发 | **完成（待用户确认）**；本文件 §2 |
 | P3 | 内存窗口开关（`memsize` + 40 页引导页表）、`12gb`/`16gb` 档位参数化、KVA 静态复核、OOM 观测入口 | **完成（代码 + 主机回归 + 默认关；待用户确认与真机 D-01..D-03）**；本文件 §3 |
 | P4 | GPU/Metal：AIR/IR3 缓存键与权限校验、地址回收重试 + `NO_RANGE`、256-IB 开关、BO 池评估 | **完成（代码 + 主机回归 + 开关默认保持原行为；待用户确认与真机验证）**；本文件 §4 |
-| P5 | 刷新率/长帧/温控/调度 | 未开始（READY） |
-| P6 | 架构整理、CI 回归、交付包（`fastboot boot` + SHA256 + 只读诊断 + 回退） | 未开始 |
+| P5 | 刷新率/长帧/温控/调度 | 宿主模型及策略完成，真机待测 |
+| P6 | 架构整理、CI 回归、交付包（`fastboot boot` + SHA256 + 只读诊断 + 回退） | 公开产物与脚本就绪，私有输入本机组装 |
 
 ---
 
 ## 9. 诚实口径
 
-- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0143`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0144` 40 页引导页表、`kernel-0145` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py`）；Phase 4 GPU（`kernel-0146` 回收重试 + `NO_RANGE`、`kernel-0147` `gpu_ib256`、`patches/annibale/0003` AIR 缓存键、`scripts/test-gpu-phase4.py`、构建脚本缓存权限校验），以及各 Phase 报告列出的沙盒/CI 验证（见 `phase4/PHASE4_REPORT.md`）。
+- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0143`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0144` 40 页引导页表、`kernel-0145` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py`）；Phase 4 GPU（`kernel-0146` 回收重试 + `NO_RANGE`、`kernel-0147` `gpu_ib256`、`patches/annibale/0003` AIR 缓存键、`scripts/test-gpu-phase4.py`、构建脚本缓存权限校验），以及各 Phase 报告列出的沙盒/CI 验证（见本文 §4 和 [功耗审计](docs/HAOTIAN_POWER_AUDIT.md)）。
 - **未做 / 待确认**：真机验证（D-01..D-10）；默认窗口仍为 7.75 GiB；`gpu_reclaim=1`/`gpu_ib256=0` 为默认，256-IB 与 BO spare 池未上真机；K90 未整体升级，NativeMetal 未启动。
-- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在；§3.3 的 KVA 数字与 §4 的 256-IB 分块/回收模型是源码常量算术/策略模型，不是真机测量。
+- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；本轮未采集 FPS / 温控 / 内存实测值；§3.3 的 KVA 数字与 §4 的 256-IB 分块/回收模型是源码常量算术/策略模型，不是真机测量。

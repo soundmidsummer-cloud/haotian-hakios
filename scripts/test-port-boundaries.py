@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Exercise the actual Bash parser and cmdline builder without touching firmware or hardware."""
+import contextlib
+import hashlib
+import io
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+PACK = ROOT / "scripts/pack-darwin26-boot.sh"
+kit = runpy.run_path(str(ROOT / "scripts/power-kit.py"))
+collector = runpy.run_path(str(ROOT / "scripts/collect-power.py"))
+source = PACK.read_text()
+script = (source[:source.index("# A failed pack")] + "\nPY=python3\nSENSORS_STAGED=0\n" +
+          source[source.index('CMDLINE="-v console_screen'):source.index('echo "== 4. 64 MiB XNUP')] +
+          'printf "PLAN|%s|%s|%s\\n" "$MEMSIZE_HEX" "$CMDLINE" "$SHADER_CACHE_DIR"')
+
+
+def plan(*args, reject=False):
+    p = subprocess.run(["bash", "-c", script, PACK, *args], text=True, capture_output=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(ROOT)})
+    if reject:
+        assert p.returncode == 2, (args, p)
+        return
+    assert p.returncode == 0, (args, p.stderr)
+    tag, mem, line, cache = p.stdout.splitlines()[-1].split("|")
+    assert tag == "PLAN"
+    return int(mem or "0", 16), line, cache
+
+
+def simulate(dest, log=None, reject=False):
+    clock = [0]
+
+    def read(argv, **kwargs):
+        assert argv[:-1] == ["adb", "-s", "UEFI000001", "shell"] and argv[-1] in ("info", "log")
+        sample = f"diag: t={clock[0]}s temp=55.0 C step=2/12 gpu=400 swap=2"
+        return SimpleNamespace(stdout=(log or sample).encode())
+
+    with patch("subprocess.run", read), patch("time.monotonic", lambda: clock[0]), \
+            patch("time.sleep", lambda n: clock.__setitem__(0, clock[0]+n)), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            collector["capture"](SimpleNamespace(out=dest, serial="UEFI000001", once=False))
+        except SystemExit:
+            assert reject
+        else:
+            assert not reject and clock[0] == 780 and len(list(dest.glob("*.log"))) == 30
+
+
+# cb9235e, no firmware, no optional staging or environment overrides.
+mem, baseline, _ = plan()
+assert not mem and hashlib.sha256(baseline.encode()).hexdigest() == "f4b8081eb9958c8dbb31c0957569f310118e5f91bcb6e346b0531d6bcb9564ad"
+assert plan("--mem-window", "off")[1] == baseline
+keys = (*kit["POLICIES"], "gpu_ib256", "gpu_reclaim")
+for key in keys:
+    for bad in (key, key + "=2", f"{key}=0 {key}=1"):
+        plan("--extra-args", bad, reject=True)
+for bad in ("0x2C0000001", "0x500000000", "unknown"):
+    plan("--mem-window", bad, reject=True)
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    plan("--shader-cache-dir", work / "missing", reject=True)
+    for tier, size in (("off", 0), ("12gb", 0x2C0000000), ("16gb", 0x3C0000000)):
+        flags = " ".join(k + "=1" for k in keys)
+        mem, line, cache = plan("--mem-window", tier, "--shader-cache-dir", work, "--extra-args", flags)
+        assert mem == size and line == baseline + " " + flags and Path(cache) == work
+    _, line, _ = plan("--diag", "--fb-console-keep", "0", "--extra-args", "diag_sec=1800 diag_period_ms=1000")
+    assert line == baseline + " diag=1 tl_console=1 diag_sec=1800 diag_period_ms=1000"
+    for wifi in ("0", "4"):
+        extra = kit["DIAG"] + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi == "4" else "")
+        _, line, _ = plan("--wifi-stage", wifi, "--cellular", "off", "--extra-args", extra + " " + flags)
+        _, adb = kit["adb_payload"](b"L", b"K", b"R", b"U", b"I", line)
+        assert adb == line.replace("cpus=8", "cpus=7")
+    simulate(work / "ok")
+    for i, temp in enumerate(("na", "95.0", "nan", "50.0")):  # last case is a frozen clock
+        simulate(work / str(i), f"diag: t=1s temp={temp} C step=3/12 gpu=400 swap=1", True)
+    simulate(work / "fault", "HWSCHED fault", True)
+print("PASS cb9235e defaults, power args, memory tiers, cache, diagnostic limits, XNUP and read-only capture")

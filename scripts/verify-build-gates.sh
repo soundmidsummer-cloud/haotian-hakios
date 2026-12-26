@@ -477,6 +477,14 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/patches/kernel-0147-gpu-ib256-dynamic-submit.patch" 'gpu_ib256' 'kernel-0147 adds the gpu_ib256 switch (128 -> 256 IBs, dynamic arrays)'
 	has "$ROOT/patches/annibale/0003-air-cache-key-chip-abi-features.patch" 'annibale-air-v3-chip-abi-features' 'annibale/0003 hardens the AIR cache key (chip id, bundle UUID, feature bits)'
 	has "$ROOT/scripts/build-annibale-metal.sh" 'annibale-air-v3-chip-abi-features' 'build-annibale-metal.sh verifies the 0003 AIR cache key patch applied'
+	has "$ROOT/patches/kernel-0148-reclaim-units-and-scmi-cap-serialization.patch" 'absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan' 'kernel-0148 converts reclaim wait ticks'
+	has "$ROOT/patches/kernel-0149-opt-in-scene-thermal-dcvs-and-idle.patch" 'ht_classify' 'kernel-0149 provides scene selection'
+	has "$ROOT/patches/annibale/0004-air-identity-and-quiet-heartbeat.patch" 'metal_quiet=1' 'annibale/0004 heartbeat control'
+	has "$ROOT/scripts/build-annibale-metal.sh" '0004-*)' 'Annibale 0004 routed to pinned source'
+	has "$ROOT/.github/workflows/check.yml" 'test-port-boundaries.py' 'check runs packer and capture tests'
+	for workflow in kernel-macos annibale-metal-macos; do
+		has "$ROOT/.github/workflows/$workflow.yml" 'scripts/power-kit.py' "$workflow watches kit changes"
+	done
 	if LC_ALL=C grep -q -F 'test-gpu-phase4.py' "$ROOT/.github/workflows/check.yml"; then
 		ok "check.yml runs the GPU Phase 4 host tests"
 	else
