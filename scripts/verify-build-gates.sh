@@ -465,6 +465,15 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" '--mem-window' 'pack script has the --mem-window switch'
 	has "$ROOT/scripts/pack_boot_payload.py" '--mem-window' 'pack_boot_payload.py has the --mem-window switch'
+	has "$ROOT/patches/kernel-0146-gpu-address-reclaim-retry-and-no-range.patch" 'gpu_reclaim' 'kernel-0146 adds GPU address reclaim retry + NO_RANGE diagnostic'
+	has "$ROOT/patches/kernel-0147-gpu-ib256-dynamic-submit.patch" 'gpu_ib256' 'kernel-0147 adds the gpu_ib256 switch (128 -> 256 IBs, dynamic arrays)'
+	has "$ROOT/patches/annibale/0003-air-cache-key-chip-abi-features.patch" 'annibale-air-v3-chip-abi-features' 'annibale/0003 hardens the AIR cache key (chip id, bundle UUID, feature bits)'
+	has "$ROOT/scripts/build-annibale-metal.sh" 'annibale-air-v3-chip-abi-features' 'build-annibale-metal.sh verifies the 0003 AIR cache key patch applied'
+	if LC_ALL=C grep -q -F 'test-gpu-phase4.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the GPU Phase 4 host tests"
+	else
+		fail "check.yml missing the GPU Phase 4 host tests"
+	fi
 	if LC_ALL=C grep -q -F 'product_profile.py' "$ROOT/.github/workflows/check.yml"; then
 		ok "check.yml runs the product profile check"
 	else
