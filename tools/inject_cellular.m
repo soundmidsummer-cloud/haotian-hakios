@@ -2784,6 +2784,27 @@ my_plan_items(id self, SEL _cmd)
 	return items;
 }
 
+static id
+my_selected_plan_items(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	NSMutableArray *enabled = [NSMutableArray array];
+	if (g_sim_enabled[0]) {
+		id item1 = make_plan_item_for_slot(1);
+		if (item1 != nil) {
+			[enabled addObject:item1];
+		}
+	}
+	if (has_sim2() && g_sim_enabled[1]) {
+		id item2 = make_plan_item_for_slot(2);
+		if (item2 != nil) {
+			[enabled addObject:item2];
+		}
+	}
+	return enabled;
+}
+
 static id (*orig_selected_plan)(id, SEL);
 static id
 my_selected_plan(id self, SEL _cmd)
@@ -2958,24 +2979,84 @@ static id (*orig_plg_specifiers)(id, SEL);
 static id
 my_plg_specifiers(id self, SEL _cmd)
 {
-	static int hits;
+	static int on_hits, off_hits;
 	id specs = orig_plg_specifiers != NULL ? orig_plg_specifiers(self, _cmd) : nil;
-	if (hits++ < 6) {
-		BOOL is_priv = NO;
-		@try {
-			id pv = [self valueForKey:@"isPrivateNetworkPlansList"];
-			if ([pv respondsToSelector:@selector(boolValue)]) is_priv = [pv boolValue];
-		} @catch (NSException *e) {
-			(void)e;
-		}
-		unsigned long cnt = [specs isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)specs count] : 0UL;
-		cell_log("PLG specifiers: isPrivate=%d count=%lu", is_priv ? 1 : 0, cnt);
-		if ([specs isKindOfClass:[NSArray class]]) {
-			for (id sp in (NSArray *)specs) {
-				id ident = [sp respondsToSelector:@selector(identifier)] ? [sp performSelector:@selector(identifier)] : nil;
-				id nm = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
-				long ct = spec_cell_type(sp);
-				cell_log("PLG   spec id=%s name=%s cellType=%ld",
+	BOOL is_priv = NO;
+	@try {
+		id pv = [self valueForKey:@"isPrivateNetworkPlansList"];
+		if ([pv respondsToSelector:@selector(boolValue)]) is_priv = [pv boolValue];
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	BOOL any_off = (!g_sim_enabled[0] || (has_sim2() && !g_sim_enabled[1]));
+	BOOL should_log = any_off ? (off_hits++ < 6) : (on_hits++ < 6);
+	unsigned long cnt = [specs isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)specs count] : 0UL;
+	if (should_log) {
+		cell_log("PLG specifiers: isPrivate=%d count=%lu s1=%d s2=%d",
+		    is_priv ? 1 : 0, cnt, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0);
+	}
+	if (!is_priv && [specs isKindOfClass:[NSArray class]]) {
+		Class pc_cls = objc_getClass("PSUICellularPlanTableCell");
+		BOOL zh = pref_is_zh();
+		int row_idx = 0;
+		for (id sp in (NSArray *)specs) {
+			long ct = spec_cell_type(sp);
+			id ident = [sp respondsToSelector:@selector(identifier)] ? [sp performSelector:@selector(identifier)] : nil;
+			id nm = [sp respondsToSelector:@selector(name)] ? [sp performSelector:@selector(name)] : nil;
+			id cc = nil;
+			@try {
+				if ([sp respondsToSelector:sel_registerName("propertyForKey:")]) {
+					cc = ((id (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("propertyForKey:"), @"cellClass");
+				}
+			} @catch (NSException *e) {
+				(void)e;
+			}
+			if (ct == 2L) {
+				int slot = (row_idx == 1) ? 2 : 1;
+				@try {
+					id ref = nil;
+					if ([sp respondsToSelector:sel_registerName("propertyForKey:")]) {
+						ref = ((id (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("propertyForKey:"),
+						    @"PSUICellularPlanReference");
+					}
+					if (ref != nil) {
+						slot = slot_from_plan_ref(ref);
+					} else if ([sp respondsToSelector:sel_registerName("properties")]) {
+						id props = ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("properties"));
+						if ([props isKindOfClass:[NSDictionary class]]) {
+							for (id pk in (NSDictionary *)props) {
+								if (slot_from_plan_ref([(NSDictionary *)props objectForKey:pk]) == 2) {
+									slot = 2;
+									break;
+								}
+							}
+						}
+					} else if ([ident isKindOfClass:[NSString class]] &&
+					    [(NSString *)ident rangeOfString:@"hakios-sim-2"].location != NSNotFound) {
+						slot = 2;
+					}
+				} @catch (NSException *e) {
+					(void)e;
+				}
+				NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
+				if (nm == nil || ![nm isKindOfClass:[NSString class]] || [(NSString *)nm length] == 0 ||
+				    [(NSString *)nm rangeOfString:@"(null)"].location != NSNotFound) {
+					if ([sp respondsToSelector:sel_registerName("setName:")]) {
+						((void (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("setName:"), want_name);
+						nm = want_name;
+					}
+				}
+				if (pc_cls != Nil && cc != pc_cls &&
+				    [sp respondsToSelector:sel_registerName("setProperty:forKey:")]) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(sp, sel_registerName("setProperty:forKey:"),
+					    pc_cls, @"cellClass");
+					cc = pc_cls;
+				}
+				row_idx++;
+			}
+			if (should_log) {
+				cell_log("PLG   spec cls=%s id=%s name=%s cellType=%ld",
+				    cc != nil ? class_getName((Class)cc) : "(nil)",
 				    [ident isKindOfClass:[NSString class]] ? [(NSString *)ident UTF8String] : "(nil)",
 				    [nm isKindOfClass:[NSString class]] ? [(NSString *)nm UTF8String] : "(nil)",
 				    ct);
@@ -3017,11 +3098,44 @@ set_label_text_of(id cell, const char *key, NSString *val)
 	return NO;
 }
 
+static int
+view_is_hidden_of(id cell, const char *key)
+{
+	@try {
+		id v = [cell valueForKey:[NSString stringWithUTF8String:key]];
+		if (v != nil && [v respondsToSelector:sel_registerName("isHidden")]) {
+			return ((BOOL (*)(id, SEL))objc_msgSend)(v, sel_registerName("isHidden")) ? 1 : 0;
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return -1;
+}
+
+static BOOL
+set_view_visible_of(id cell, const char *key, BOOL visible)
+{
+	@try {
+		id v = [cell valueForKey:[NSString stringWithUTF8String:key]];
+		if (v == nil) return NO;
+		if ([v respondsToSelector:sel_registerName("setHidden:")]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(v, sel_registerName("setHidden:"), !visible);
+		}
+		if (visible && [v respondsToSelector:sel_registerName("setAlpha:")]) {
+			((void (*)(id, SEL, double))objc_msgSend)(v, sel_registerName("setAlpha:"), 1.0);
+		}
+		return YES;
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return NO;
+}
+
 static void (*orig_plan_cell_refresh)(id, SEL, id);
 static void
 my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 {
-	static int hits;
+	static int on_hits, off_hits;
 	if (orig_plan_cell_refresh != NULL) {
 		orig_plan_cell_refresh(self, _cmd, specifier);
 	}
@@ -3123,10 +3237,62 @@ my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 		if (set_label_text_of(self, "_numberLabel", op)) fixed = YES;
 	}
 
-	if (hits++ < 12) {
-		cell_log("PlanCell slot=%d on=%d before(badge=\"%s\" name=\"%s\" centName=\"%s\" num=\"%s\" status=\"%s\") fixed=%d",
+	int hB = view_is_hidden_of(self, "_badgeView");
+	int hCB = view_is_hidden_of(self, "_centeredBadgeView");
+	int hN = view_is_hidden_of(self, "_nameLabel");
+	int hCN = view_is_hidden_of(self, "_centeredNameLabel");
+	int hS = view_is_hidden_of(self, "_statusLabel");
+	if (!on_now || (hN != 0 && hCN != 0)) {
+		BOOL has_cent = NO;
+		BOOL has_norm = NO;
+		@try {
+			has_cent = ([self valueForKey:@"_centeredNameLabel"] != nil);
+		} @catch (NSException *e) {
+			(void)e;
+		}
+		@try {
+			has_norm = ([self valueForKey:@"_nameLabel"] != nil);
+		} @catch (NSException *e) {
+			(void)e;
+		}
+		if (has_cent) {
+			set_label_text_of(self, "_centeredBadgeView", want_badge);
+			set_label_text_of(self, "_centeredNameLabel", want_name);
+			set_label_text_of(self, "_statusLabel", want_st);
+			set_view_visible_of(self, "_centeredBadgeView", YES);
+			set_view_visible_of(self, "_centeredNameLabel", YES);
+			set_view_visible_of(self, "_statusLabel", YES);
+			set_view_visible_of(self, "_badgeView", NO);
+			set_view_visible_of(self, "_nameLabel", NO);
+			set_view_visible_of(self, "_numberLabel", NO);
+			fixed = YES;
+		} else if (has_norm) {
+			set_label_text_of(self, "_badgeView", want_badge);
+			set_label_text_of(self, "_nameLabel", want_name);
+			set_label_text_of(self, "_statusLabel", want_st);
+			set_view_visible_of(self, "_badgeView", YES);
+			set_view_visible_of(self, "_nameLabel", YES);
+			set_view_visible_of(self, "_statusLabel", YES);
+			set_view_visible_of(self, "_numberLabel", NO);
+			fixed = YES;
+		} else {
+			set_label_text_of(self, "textLabel", want_name);
+			set_label_text_of(self, "detailTextLabel", want_st);
+			set_view_visible_of(self, "textLabel", YES);
+			set_view_visible_of(self, "detailTextLabel", YES);
+			fixed = YES;
+		}
+		if ([self respondsToSelector:sel_registerName("setNeedsLayout")]) {
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("setNeedsLayout"));
+		}
+	}
+
+	if ((!on_now && off_hits++ < 12) || (on_now && on_hits++ < 6)) {
+		cell_log("PlanCell cls=%s slot=%d on=%d hB=%d hCB=%d hN=%d hCN=%d hS=%d before(badge=\"%s\" name=\"%s\" centName=\"%s\" num=\"%s\" status=\"%s\") fixed=%d",
+		    object_getClassName(self),
 		    slot,
 		    on_now ? 1 : 0,
+		    hB, hCB, hN, hCN, hS,
 		    b_any.UTF8String ?: "(nil)",
 		    n_norm.UTF8String ?: "(nil)",
 		    n_cent.UTF8String ?: "(nil)",
@@ -4433,12 +4599,15 @@ my_about_load_specifiers(id self, SEL _cmd)
 			if (!has_child) {
 				NSString *s2_net = sim2_on ? net_val : off_str;
 				NSString *s2_op = sim2_on ? op : off_str;
+				NSString *s2_radio = sim2_on ? radio_val : off_str;
 				NSString *s2_status = !sim2_on ? off_str :
 				    ((sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected"));
 				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", s2_net);
 				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM2_CARRIER", zh ? @"运营商" : @"Carrier", s2_op);
-				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM2_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s2_status);
+				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM2_RADIO", zh ? @"蜂窝网络技术" : @"Network Technology", s2_radio);
+				id r4 = make_about_kv_spec(self, @"HAKIOS_SIM2_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s2_status);
 				NSUInteger ins = back_idx + 1;
+				if (r4 != nil) [list insertObject:r4 atIndex:ins];
 				if (r3 != nil) [list insertObject:r3 atIndex:ins];
 				if (r2 != nil) [list insertObject:r2 atIndex:ins];
 				if (r1 != nil) [list insertObject:r1 atIndex:ins];
@@ -4813,7 +4982,7 @@ cell_hook_panes(void)
 		    (IMP)my_sub_ctx_for_plan_1arg, NULL);
 		cell_hook(cls, "planFromReference:", "@24@0:8@16", (IMP)my_plan_from_ref, NULL);
 		cell_hook(cls, "planFromReferenceSafe:", "@24@0:8@16", (IMP)my_plan_from_ref, NULL);
-		cell_hook(cls, "selectedPlanItems", "@16@0:8", (IMP)my_plan_items, NULL);
+		cell_hook(cls, "selectedPlanItems", "@16@0:8", (IMP)my_selected_plan_items, NULL);
 		cell_hook(cls, "planItemForSubscriptionContext:", "@24@0:8@16", (IMP)my_plan_for_sub_ctx, NULL);
 		cell_hook(cls, "setSelectedPlanItemForData:", "v24@0:8@16", (IMP)my_cache_set_selected_plan_for_data, NULL);
 		cell_hook(cls, "didEnablePlanItems:", "v24@0:8@16", (IMP)my_cache_did_enable_plans, NULL);

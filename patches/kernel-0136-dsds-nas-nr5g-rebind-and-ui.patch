@@ -1,0 +1,358 @@
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -9,6 +9,8 @@
+ struct hakios_nas_state {
+ 	bool registered;
+ 	bool has_signal;
++	bool serving_reg;       /* QMI NAS 0x24 Serving System says registered */
++	bool sysinfo_reg;       /* QMI NAS 0x4d Get System Info (NR5G/LTE/WCDMA/GSM) says full service */
+ 	uint8_t radio_interface; /* QMI NAS: 4 GSM, 5 UMTS, 8 LTE, 12 NR */
+ 	int16_t dbm;            /* LTE/NR RSRP; GSM/UMTS RSSI */
+ 	uint8_t bars;           /* 0 until registration and a valid signal reading */
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -107,17 +107,20 @@
+ 	struct hakios_nas_state next;
+ 	uint16_t message, payload_size;
+ 	size_t at;
+-	bool serving = false, signal = false, success = false, result_seen = false, plmn_tlv = false;
++	bool serving = false, sysinfo = false, signal = false, success = false, result_seen = false, plmn_tlv = false;
+ 	bool was_registered = state != NULL && state->registered;
++	uint16_t result_code = 0xffffu, error_code = 0xffffu;
++	uint8_t nr5g_srv = 0, lte_srv = 0, wcdma_srv = 0, gsm_srv = 0;
+ 	int16_t level = 0;
+ 	uint8_t reg_raw = 0xff, radio = 0;
+ 
+ 	if (state == NULL || data == NULL || length < 7) return -1;
+ 	if (data[0] != 2 && data[0] != 4) return 0;
+ 	message = le16(data + 3);
+-	if (message != 0x24 && message != 0x4f && message != 0x51) return 0;
++	if (message != 0x24 && message != 0x45 && message != 0x4d && message != 0x4f && message != 0x51) return 0;
+ 	if (message == 0x24 && data[0] == 4) return 0;
+-	if ((message == 0x4f && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
++	if (((message == 0x45 || message == 0x4d || message == 0x4f) && data[0] != 2) ||
++	    (message == 0x51 && data[0] != 4)) return 0;
+ 	payload_size = le16(data + 5);
+ 	if ((size_t)payload_size != length - 7) return -1;
+ 	next = *state;
+@@ -134,8 +137,10 @@
+ 		at += size;
+ 		if (type == 2 && data[0] == 2) {
+ 			if (size != 4) return -1;
++			result_code = le16(value);
++			error_code = le16(value + 2);
+ 			result_seen = true;
+-			success = le16(value) == 0;
++			success = result_code == 0;
+ 		} else if (message == 0x24 && type == 1) {
+ 			static unsigned shown;
+ 
+@@ -153,9 +158,22 @@
+ 			 * the bars come back with the registration instead of waiting for the next reading:
+ 			 * bars only while registered, from the last reading there is.
+ 			 */
+-			next.registered = value[0] == 1;
++			next.serving_reg = value[0] == 1;
++			next.registered = next.serving_reg || next.sysinfo_reg;
+ 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
+ 			serving = true;
++		} else if (message == 0x4d && type == 0x4a && size >= 1) {
++			nr5g_srv = value[0];
++			sysinfo = true;
++		} else if (message == 0x4d && type == 0x14 && size >= 1) {
++			lte_srv = value[0];
++			sysinfo = true;
++		} else if (message == 0x4d && type == 0x13 && size >= 1) {
++			wcdma_srv = value[0];
++			sysinfo = true;
++		} else if (message == 0x4d && type == 0x12 && size >= 1) {
++			gsm_srv = value[0];
++			sysinfo = true;
+ 		} else if (message == 0x24 && type == 0x12 && size >= 5 && size >= (size_t)5 + value[4]) {
+ 			/*
+ 			 * the current PLMN (TLV 0x12 of Serving System; 0x10 there is only the roaming indicator):
+@@ -186,20 +204,46 @@
+ 			level = (int8_t)value[0]; radio = 4; signal = true;
+ 		}
+ 	}
++	if (message == 0x45) {
++		hakios_say("nas: BIND_SUBSCRIPTION result=%u error=%u\n", (unsigned)result_code, (unsigned)error_code);
++		return 0;
++	}
++	if (data[0] == 2 && (!result_seen || !success)) return 0;
++	if (sysinfo) {
++		static unsigned sysinfo_diff_shown;
++		bool was_sysinfo = state->sysinfo_reg;
++
++		next.sysinfo_reg = (nr5g_srv == 2 || lte_srv == 2 || wcdma_srv == 2 || gsm_srv == 2);
++		if (nr5g_srv == 2 && next.radio_interface == 0) {
++			next.radio_interface = 12;
++		} else if (lte_srv == 2 && next.radio_interface == 0) {
++			next.radio_interface = 8;
++		}
++		next.registered = next.serving_reg || next.sysinfo_reg;
++		next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
++		if (was_sysinfo != next.sysinfo_reg ||
++		    (next.sysinfo_reg != next.serving_reg && sysinfo_diff_shown++ < 2)) {
++			hakios_say("nas: sysinfo reg %s -> %s (nr5g=%u lte=%u wcdma=%u gsm=%u, serving=%u)\n",
++			    was_sysinfo ? "yes" : "no", next.sysinfo_reg ? "yes" : "no",
++			    (unsigned)nr5g_srv, (unsigned)lte_srv, (unsigned)wcdma_srv, (unsigned)gsm_srv,
++			    next.serving_reg ? 1u : 0u);
++		}
++	}
+ 	if (serving && was_registered != next.registered) {
+ 		hakios_say("nas: registration %s -> %s: flags=%u serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
+-		    "4 unknown), PLMN TLV 0x12 %s (mcc %u mnc %u \"%s\")\n", was_registered ? "yes" : "no",
+-		    next.registered ? "yes" : "no", (unsigned)data[0], reg_raw, plmn_tlv ? "present" : "absent", next.mcc, next.mnc,
+-		    next.operator_name);
+-	}
+-	if (data[0] == 2 && (!result_seen || !success)) return 0;
++		    "4 unknown), sysinfo=%u, PLMN TLV 0x12 %s (mcc %u mnc %u \"%s\")\n", was_registered ? "yes" : "no",
++		    next.registered ? "yes" : "no", (unsigned)data[0], reg_raw, next.sysinfo_reg ? 1u : 0u,
++		    plmn_tlv ? "present" : "absent", next.mcc, next.mnc, next.operator_name);
++	}
+ 	if (signal && level >= -150 && level <= -30) {
+ 		next.has_signal = true;
+ 		next.dbm = level;
+ 		next.radio_interface = radio;
+ 		next.bars = next.registered ? bars_for(level) : 0;
+ 	}
+-	if (!serving && !signal) return 0;
++	if (!serving && !sysinfo && !signal) return 0;
++	state->serving_reg = next.serving_reg;
++	state->sysinfo_reg = next.sysinfo_reg;
+ 	if (next.registered == state->registered && next.has_signal == state->has_signal && next.mcc == state->mcc && next.mnc == state->mnc &&
+ 	    strcmp(next.operator_name, state->operator_name) == 0 &&
+ 	    next.radio_interface == state->radio_interface && next.dbm == state->dbm && next.bars == state->bars) return 0;
+@@ -263,10 +307,10 @@
+ hakios_nas_client_poll(struct hakios_nas_client *client)
+ {
+ 	uint8_t request[7] = {0};
+-	const uint16_t messages[2] = {0x24, 0x4f};
++	const uint16_t messages[3] = {0x24, 0x4d, 0x4f};
+ 	int error;
+ 	if (client == NULL || client->port == NULL || !client->connected) return -1;
+-	for (unsigned i = 0; i < 2; i++) {
++	for (unsigned i = 0; i < 3; i++) {
+ 		client->transaction++;
+ 		if (client->transaction == 0) client->transaction++;
+ 		request[1] = (uint8_t)client->transaction;
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4091,6 +4091,7 @@
+ static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, dms_rev_asked, dms_rev_got, nas_ctl_asked;
+ static uint8_t uim_prov_act_pending_mask, nas_ctl_pending_mask;
+ static int nas_bound_sub;
++static bool nas_rebind_pending;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
+ static uint16_t airplane_txn;                   /* the DMS Set Operating Mode (low power) in flight, 0: none */
+@@ -4370,6 +4371,9 @@
+ 			res = (uint32_t)(v[0] | (v[1] << 8));
+ 			err = (uint32_t)(v[2] | (v[3] << 8));
+ 		}
++		if (res == 0) {
++			nas_rebind_pending = true;
++		}
+ 		if (res == 0 && act != 0) {
+ 			nas_ctl_pending_mask |= act;
+ 			say("QMI UIM: provisioning activate result=%u error=%u (mask=%#x); queuing NAS reg\n",
+@@ -4547,6 +4551,9 @@
+ 				say("QMI NAS: %s service %u (true %u, data path %u)\n", radios[r], v[0], v[1], v[2]);
+ 			}
+ 		}
++		if ((v = qmi_tlv(m, length, 0x4a, &size)) != NULL && size >= 1) {
++			say("QMI NAS: NR5G service %u (true %u)\n", v[0], size >= 2 ? v[1] : 0u);
++		}
+ 		if ((v = qmi_tlv(m, length, 0x27, &size)) != NULL && size >= 4) {
+ 			reject = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | (uint32_t)v[3] << 24);
+ 		}
+@@ -4573,6 +4580,31 @@
+ 		nas_ctl_node = nas_ctl_port_number = 0;
+ 		say("QMI NAS control has gone\n");
+ 	}
++}
++
++static void
++nas_ctl_bind_sub(uint8_t sub)
++{
++	uint8_t bind[11];
++	uint16_t txn;
++	uint32_t msg = NAS_BIND_SUBSCRIPTION;
++
++	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
++		return;
++	}
++	txn = ++dms_transaction;
++	bzero(bind, sizeof(bind));
++	bind[1] = (uint8_t)txn;
++	bind[2] = (uint8_t)(txn >> 8);
++	bind[3] = (uint8_t)(msg & 0xffu);
++	bind[4] = (uint8_t)(msg >> 8);
++	bind[5] = 4;
++	bind[6] = 0;
++	bind[7] = 1;
++	bind[8] = 1;
++	bind[9] = 0;
++	bind[10] = sub;
++	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, bind, sizeof(bind));
+ }
+ 
+ static void
+@@ -8436,8 +8468,10 @@
+ 	/* 2b. Dynamic NAS reporting & control subscription binding. */
+ 	{
+ 		int want_nas_sub = (want_data > 0) ? (want_data - 1) : (want_voice >= 0 ? want_voice : 0);
+-		if (nas_opened && nas_client.connected && want_nas_sub != nas_bound_sub) {
++		if (nas_opened && nas_client.connected && (want_nas_sub != nas_bound_sub || nas_rebind_pending)) {
++			nas_rebind_pending = false;
+ 			(void)hakios_nas_client_bind_sub(&nas_client, (uint8_t)want_nas_sub);
++			nas_ctl_bind_sub((uint8_t)want_nas_sub);
+ 			nas_bound_sub = want_nas_sub;
+ 			nas_next_us = 0;
+ 		}
+@@ -8619,6 +8653,7 @@
+ 	uim_prov_act_pending_mask = nas_ctl_pending_mask = 0;
+ 	dsd_node = dsd_port_number = dsd_active_dds = 0;
+ 	nas_bound_sub = 0;
++	nas_rebind_pending = false;
+ 	dms_rev_asked = dms_rev_got = false;
+ 	voice_audio_active = false;
+ 	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+--- a/workbench/nas_test.c
++++ b/workbench/nas_test.c
+@@ -97,12 +97,76 @@
+ 	CHECK(all_printable(state.operator_name), "nothing but printable ASCII kept");
+ }
+ 
++static void
++nr5g_sysinfo_and_bind_sub(void)
++{
++	struct hakios_nas_state state = { 0 };
++	uint8_t b[32];
++	size_t at;
++
++	/* 1. 0x45 BIND_SUBSCRIPTION response (result=0, err=0): ignored, state unchanged. */
++	memset(b, 0, sizeof(b));
++	b[0] = 2; b[1] = 1; b[3] = 0x45;
++	b[5] = 7; b[7] = 2; b[8] = 4;
++	CHECK(hakios_nas_apply(&state, b, 14) == 0, "0x45 ack returns 0");
++	CHECK(!state.registered && !state.serving_reg && !state.sysinfo_reg, "0x45 leaves state unset");
++
++	/* 2. 0x4d Get System Info with NR5G TLV 0x4a = 2 (full service) + 0x4f NR5G signal -83 dBm. */
++	memset(b, 0, sizeof(b));
++	at = 7;
++	b[0] = 2; b[1] = 2; b[3] = 0x4d;
++	b[at++] = 2; b[at++] = 4; b[at++] = 0; at += 4;
++	b[at++] = 0x4a; b[at++] = 2; b[at++] = 0; b[at++] = 2; b[at++] = 2;
++	b[5] = (uint8_t)(at - 7);
++	CHECK(hakios_nas_apply(&state, b, at) == 1, "0x4d NR5G full service registers");
++	CHECK(state.registered && state.sysinfo_reg && !state.serving_reg && state.radio_interface == 12,
++	    "registered via sysinfo NR5G (reg=%d sys=%d srv=%d radio=%u)",
++	    state.registered, state.sysinfo_reg, state.serving_reg, state.radio_interface);
++
++	memset(b, 0, sizeof(b));
++	at = 7;
++	b[0] = 2; b[1] = 3; b[3] = 0x4f;
++	b[at++] = 2; b[at++] = 4; b[at++] = 0; at += 4;
++	b[at++] = 0x17; b[at++] = 4; b[at++] = 0;
++	b[at++] = (uint8_t)((uint16_t)(int16_t)-83 & 0xffu);
++	b[at++] = (uint8_t)((uint16_t)(int16_t)-83 >> 8);
++	b[at++] = 0; b[at++] = 0;
++	b[5] = (uint8_t)(at - 7);
++	CHECK(hakios_nas_apply(&state, b, at) == 1, "0x4f NR5G signal updates bars");
++	CHECK(state.bars == 4 && state.dbm == -83, "bars=4 dbm=-83 (bars=%u dbm=%d)", state.bars, state.dbm);
++
++	/* 3. Subsequent 0x24 serving system = 0 keeps registered=true and bars=4 while sysinfo_reg=true. */
++	memset(b, 0, sizeof(b));
++	at = 7;
++	b[0] = 2; b[1] = 4; b[3] = 0x24;
++	b[at++] = 2; b[at++] = 4; b[at++] = 0; at += 4;
++	b[at++] = 1; b[at++] = 5; b[at++] = 0;
++	b[at++] = 0; b[at++] = 0; b[at++] = 0; b[at++] = 3; b[at++] = 0;
++	b[5] = (uint8_t)(at - 7);
++	CHECK(hakios_nas_apply(&state, b, at) == 0, "0x24 none while NR5G sysinfo active keeps state");
++	CHECK(state.registered && state.sysinfo_reg && !state.serving_reg && state.bars == 4,
++	    "still registered with 4 bars (reg=%d sys=%d srv=%d bars=%u)",
++	    state.registered, state.sysinfo_reg, state.serving_reg, state.bars);
++
++	/* 4. Subsequent 0x4d NR5G TLV 0x4a = 0 honestly drops registered=false and bars=0. */
++	memset(b, 0, sizeof(b));
++	at = 7;
++	b[0] = 2; b[1] = 5; b[3] = 0x4d;
++	b[at++] = 2; b[at++] = 4; b[at++] = 0; at += 4;
++	b[at++] = 0x4a; b[at++] = 2; b[at++] = 0; b[at++] = 0; b[at++] = 0;
++	b[5] = (uint8_t)(at - 7);
++	CHECK(hakios_nas_apply(&state, b, at) == 1, "0x4d NR5G lost drops registration");
++	CHECK(!state.registered && !state.sysinfo_reg && state.bars == 0,
++	    "dropped to not registered (reg=%d sys=%d bars=%u)",
++	    state.registered, state.sysinfo_reg, state.bars);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+ 		{ "plain_name", plain_name }, { "escape_in_name", escape_in_name }, { "utf8_and_zero", utf8_and_zero },
+-		{ "long_name", long_name },
++		{ "long_name", long_name }, { "nr5g_sysinfo_and_bind_sub", nr5g_sysinfo_and_bind_sub },
+ 	};
+ 
+ 	if (argc < 2) {
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -2072,8 +2072,9 @@
+ 	    "IMSDCM deactivate pdp=1 spares slot 1 (p0=%d p1=%d)", ims_pdn[0].pending, ims_pdn[1].pending);
+ 
+ 	/* Verify UIM provisioning deactivate does NOT clear nas_ctl_asked or queue NAS re-reg,
+-	 * and UIM provisioning re-enable queues ONLY the re-enabled sub. */
++	 * sets nas_rebind_pending=true, and UIM provisioning re-enable queues ONLY the re-enabled sub. */
+ 	nas_ctl_asked = true;
++	nas_rebind_pending = false;
+ 	uim_prov_act_pending_mask = 0;
+ 	nas_ctl_pending_mask = 0;
+ 	cellular_sim_mask = 2;
+@@ -2082,18 +2083,37 @@
+ 	cellular_dsds_tick();
+ 	at = qmi_result_begin(m, 2, 1, UIM_CHANGE_PROVISIONING_SESSION, 0, 0);
+ 	to_our_port(packet, 0x60, uim_port->number, m, at);
+-	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 0,
+-	    "UIM deactivate leaves nas_ctl_asked=true and pending=0 (asked=%d pend=%#x)",
+-	    nas_ctl_asked, nas_ctl_pending_mask);
++	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 0 && nas_rebind_pending,
++	    "UIM deactivate leaves nas_ctl_asked=true, pending=0, sets rebind (asked=%d pend=%#x rebind=%d)",
++	    nas_ctl_asked, nas_ctl_pending_mask, nas_rebind_pending);
++	nas_rebind_pending = false;
+ 	cellular_sim_mask = 3;
+ 	tx_clear();
+ 	cellular_dsds_tick();
+ 	at = qmi_result_begin(m, 2, 2, UIM_CHANGE_PROVISIONING_SESSION, 0, 0);
+ 	to_our_port(packet, 0x60, uim_port->number, m, at);
+-	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 1u,
+-	    "UIM re-enable slot 1 queues only sub 0 (asked=%d pend=%#x)",
+-	    nas_ctl_asked, nas_ctl_pending_mask);
++	CHECK(nas_ctl_asked && nas_ctl_pending_mask == 1u && nas_rebind_pending,
++	    "UIM re-enable slot 1 queues only sub 0 and sets rebind (asked=%d pend=%#x rebind=%d)",
++	    nas_ctl_asked, nas_ctl_pending_mask, nas_rebind_pending);
+ 	nas_ctl_pending_mask = 0;
++	nas_rebind_pending = false;
++	{
++		uint8_t nr5g[2] = { 2u, 2u };
++		uint32_t len;
++		nas_ctl_node = 0x60;
++		nas_ctl_port_number = 0x99;
++		tx_clear();
++		nas_ctl_bind_sub(1u);
++		CHECK(tx_count == 1 && (uint16_t)(queued_payload(0)[3] | queued_payload(0)[4] << 8) == NAS_BIND_SUBSCRIPTION &&
++		    queued_payload(0)[10] == 1u, "nas_ctl_bind_sub(1) sends 0x0045 sub=1");
++		log_text[0] = '\0';
++		len = qmi_result_begin(m, 2, 3, NAS_GET_SYSTEM_INFO, 0, 0);
++		len = qmi_append(m, len, 0x4a, nr5g, sizeof(nr5g));
++		m[5] = (uint8_t)(len - 7u); m[6] = (uint8_t)((len - 7u) >> 8);
++		nas_ctl_receive(NULL, 0x60, 0x99, m, len);
++		CHECK(strstr(log_text, "QMI NAS: NR5G service 2 (true 2)") != NULL,
++		    "nas_ctl_receive logs TLV 0x4a NR5G service");
++	}
+ 
+ 	ims_pdn[0].pending = ims_pdn[0].active = false;
+ 	ims_pdn[1].pending = ims_pdn[1].active = false;
