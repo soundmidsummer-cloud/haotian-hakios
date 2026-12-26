@@ -27,7 +27,8 @@ def run(name, substitutions):
         src.write_text(code)
         binary = src.with_suffix("")
         compiler = os.getenv("CXX", "c++") if name.endswith("cpp") else os.getenv("CC", "cc")
-        subprocess.run([compiler, "-Wall", "-Werror",
+        std = "-std=c++17" if name.endswith("cpp") else "-std=c11"
+        subprocess.run([compiler, std, "-Wall", "-Werror",
                         "-O2", "-I", BOARD, src, "-o", binary], check=True)
         subprocess.run([binary], check=True)
 

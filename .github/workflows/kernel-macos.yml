@@ -46,6 +46,7 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/ensure-macos-llvm.sh'
       - 'scripts/test-power.py'
       - 'scripts/power/**'
       - 'scripts/collect-power.py'
@@ -85,6 +86,7 @@ on:
       - 'scripts/build_manifest.py'
       - 'scripts/verify-build-gates.sh'
       - 'scripts/apply-patches.sh'
+      - 'scripts/ensure-macos-llvm.sh'
       - 'scripts/test-power.py'
       - 'scripts/power/**'
       - 'scripts/collect-power.py'
@@ -160,11 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           LLVM_DIR="$HOME/llvm-19.1.7"
-          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
-            mkdir -p "$LLVM_DIR"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
-          fi
+          bash phone/scripts/ensure-macos-llvm.sh
           echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
           export PATH="$LLVM_DIR/bin:$PATH"
           for tool in clang ld.lld lld-link llvm-objcopy llvm-objdump python3; do
@@ -273,11 +271,7 @@ jobs:
         run: |
           set -euo pipefail
           LLVM_DIR="$HOME/llvm-19.1.7"
-          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
-            mkdir -p "$LLVM_DIR"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
-          fi
+          bash phone/scripts/ensure-macos-llvm.sh
           echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
           export PATH="$LLVM_DIR/bin:$PATH"
           for tool in clang lld-link llvm-objdump python3; do
@@ -390,11 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           LLVM_DIR="$HOME/llvm-19.1.7"
-          if [ ! -x "$LLVM_DIR/bin/clang" ]; then
-            mkdir -p "$LLVM_DIR"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-              | tar -xJf - --strip-components=1 -C "$LLVM_DIR"
-          fi
+          bash phone/scripts/ensure-macos-llvm.sh
           GAWK_DIR="$HOME/gawk-5.3.1"
           if ! command -v gawk >/dev/null 2>&1 && [ ! -x "$GAWK_DIR/bin/gawk" ]; then
             TMP_GAWK=$(mktemp -d)
@@ -441,7 +431,12 @@ jobs:
 
       - name: Compile post-series power and GPU host tests with Apple Clang
         working-directory: phone
-        run: CC=clang CXX=clang++ python3 scripts/test-power.py
+        run: |
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export CC="$(xcrun --sdk macosx --find clang)"
+          export CXX="$(xcrun --sdk macosx --find clang++)"
+          test -f "$SDKROOT/usr/include/assert.h"
+          python3 scripts/test-power.py
 
       - name: Stage haotian device package and check board tables
         working-directory: phone

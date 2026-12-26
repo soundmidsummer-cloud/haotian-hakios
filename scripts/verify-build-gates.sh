@@ -117,6 +117,14 @@ AWF="$ROOT/.github/workflows/annibale-metal-macos.yml"
 for pat in "'patches/annibale/*.patch'" "'scripts/build-annibale-metal.sh'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$AWF"; then ok "annibale-metal-macos.yml path trigger $pat"; else fail "annibale-metal-macos.yml path trigger missing $pat"; fi
 done
+has "$WF" 'xcrun --sdk macosx --find clang++' "power C++ tests use Apple Clang"
+has "$WF" 'xcrun --sdk macosx --find clang)' "power C tests use Apple Clang"
+has "$WF" 'xcrun --sdk macosx --show-sdk-path' "power tests use macOS headers"
+if [ "$(grep -Fc 'bash phone/scripts/ensure-macos-llvm.sh' "$WF")" -eq 3 ]; then
+	ok "UEFI, XNULoader and XNU stage LLVM before extracting"
+else
+	fail "missing checked LLVM setup"
+fi
 if LC_ALL=C grep -q -F 'shellcheck -S warning scripts/*.sh tools/*.sh' "$ROOT/.github/workflows/check.yml"; then
 	ok "check.yml lints scripts with shellcheck -S warning"
 else
