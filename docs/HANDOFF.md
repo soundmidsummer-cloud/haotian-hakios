@@ -67,7 +67,7 @@
   - `audiomxd`：`3,850–4,932 ms / 10 s` → **`0–25 ms / 10 s`**（且 `hakios-audiomxd26` 首次触发 `served first 'gemp' with objectID=0`）；
   - `timer reads trapped`：`121k–149k /s`（`0 times parked`）→ **`2,021–2,666 /s`（`parked now`）**（下降约 **55×**）；
   - `scmi-gov`：`dom0=0/15(cap=15 busy=0%) dom1=3/11(cap=11 busy=8%)`（零热限频）；
-  - 稳态 SoC 最热点温度：`55.3–59.6 °C` → **`38.0 °C`**（机主确认体感明显凉爽且流畅，0 panic / 0 `ScreenTimeWidgetExtension` `0x3e9` SIGKILL）。
+  - 稳态 SoC 最热点温度：`55.3–59.6 °C` → **`38.0 °C`**（整机放电电流由 `-1,234 mA` 回落至 **`-581..-636 mA`**；机主确认体感明显凉爽且流畅，0 panic / 0 `ScreenTimeWidgetExtension` `0x3e9` SIGKILL）。
 - ✅ **双卡主/副卡全屏来电界面（`64b7d02` / `kernel-0142`）**：主卡（SIM1）与副卡（SIM2）作为被叫时均确定弹出原生全屏 `InCallService` 来电界面（`preferredPresentationMode -> 2` + `voice_port2`）。
 - ✅ **控制中心下拉菜单（`a004c42` + `423ff4b`）**：控件对齐、顺畅不卡顿（`libhakios-chrono.dylib` 拦截 `public.heic -> public.png` 并抑制 `PassbookWidgets`/`HomeWidget`/`HealthBalance`/`Sleep`/`ScreenTime` 看门狗循环）。
 - ✅ **状态栏 Wi-Fi 图标（连接态）**：连接 Wi-Fi 后状态栏正确出现 Wi-Fi 图标并隐藏 `5G` 角标（断开残留与电量图标问题见第 4 节）。
@@ -78,11 +78,10 @@
 
 ## 4. 残余问题与下一轮精准入口
 
-1. **状态栏 Wi-Fi 断开残留 & 电池图标缺失（`tools/inject_cellular.m`）**
-   - 实测现象：关闭 Wi-Fi 后（日志 `L10099: net: en0's link (haotian WCN7861 (ath12k)) is down`），顶部 Wi-Fi 图标未消失；同时状态栏右上角**电池信息消失**。
-   - 排查入口：
-     - `wifi_en0_connected()`（约 `L5603`）仅检查 `getifaddrs`（未读取 `SIOCGIFMEDIA` / `IFM_ACTIVE` 链路状态），`en0` down 后仍可能判定为连接；
-     - 核查 `augment_status_data_ex()`（约 `L5830`）在同时存在 `wifiEntry` + 双 `cellularEntry` 时是否覆盖或挤压 `STStatusBarDataBatteryEntry` 尾槽宽度，并关注日志 `L13830: exec: batteryintelligenced[221] ends by signal 9, reason namespace 1 code 0x11`。
+1. **状态栏 Wi-Fi 断开残留、顶部电池图标缺失与电量虚报 `1%`**
+   - **Wi-Fi 断开残留（`tools/inject_cellular.m`）**：关闭 Wi-Fi 后（日志 `L10099: net: en0's link (haotian WCN7861 (ath12k)) is down`），顶部 Wi-Fi 图标未消失；`wifi_en0_connected()`（约 `L5603`）仅检查 `getifaddrs`（未读取 `SIOCGIFMEDIA` / `IFM_ACTIVE` 链路状态），`en0` down 后仍可能判定为连接。
+   - **顶部电池图标缺失（`tools/inject_cellular.m`）**：核查 `augment_status_data_ex()`（约 `L5830`）在同时存在 `wifiEntry` + 双 `cellularEntry` 时是否覆盖或挤压 `STStatusBarDataBatteryEntry` 尾槽宽度，并关注日志 `L13830: exec: batteryintelligenced[221] ends by signal 9, reason namespace 1 code 0x11`。
+   - **电量虚报 `1%`（已确认 100% 为虚报，根因已定位）**：`423ff4b` 全程真实电量为 **`SOC=93%–96%`、`V=4321–4354 mV`、`rem=5347–5499 / full=5774 mAh`、`cyc=133`**；但在日志 `L6979` 捕获到瞬态异常 **`batt8750: BQ27Z561@0x55: SOC=94% V=4321mV I=-1148mA T=25.70C rem=0 full=5774 cyc=133`**（同时在 `L991`/`L2354`/`L3352`/`L8906` 出现 4 次 QUP1 SE5 GPIO52/53 读取失败）。`patches/kernel-0104-battery-sm8750-bq27z561.patch`（`battery_sm8750_thread` 第 242–264 行）忽略了 `(void)bq_read_u16_retry(BQ_REG_REM_CAP, &rem)` 失败并将 `rem > 10000u` 清零，随后把 **`b.charge_uah = 0`、`b.full_uah = 5774000`** 直接上报给 `hakios_battery_report(&b)` → `BoardBattery.cpp` (`IOPMPowerSource`)，导致 iOS 按 `0 / 5774 mAh` 钳位弹出 **`1%`** 低电量提示。**下轮修法**：在 `battery_sm8750_thread` 缓存 `last_rem` / `last_full`（当 `soc >= 2%` 或 `mv >= 3400 mV` 时绝不上报 `charge_uah=0`，回退至 `last_rem` 或 `(soc * last_full) / 100`），并复核 `BoardBattery.cpp` 的 `CurrentCapacity` 与 `percent_hundredths` 优先级。
 2. **控制中心仅显示单卡信号 & 蜂窝数据图标灰色**
    - 实测现象：下拉控制中心控件对齐且流畅，但只显示 1 张 SIM 卡信号，蜂窝数据图标呈灰色。
    - 排查入口：检查 `tools/inject_cellular.m` 对 `ToggleCellularDataModeExtension` 与 `ControlCenterControlsExtension` 的开关状态/图标着色 hook（注意日志 `L13840..13847` 两扩展在后台按 `code 0x11` 退出属系统回收）。
