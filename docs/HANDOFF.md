@@ -3,11 +3,11 @@
 **更新日期**：2026-12-26（`H-175` / `A-41`，验收基线仍为 `423ff4b`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
-**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（仅保留 **`main`** 分支）
+**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main`，隔离整合分支 `port/haotian-offline`）
 
 ---
 
-> **2026-12-26 注（`port/iphone17promax` 分支）**：`origin/main` 已前进到 `02ae7da`，本文所记的 **`423ff4b`（`kernel-0142` / `H-172`）仍是最近真机验收基线**（更早为 `dfa4c21` / `H-171`）；本分支已合并 main（含 `kernel-0142-dsds-dual-voice-clients`），自身三个补丁顺延为 `kernel-0143..0145`，并新增 Phase 4 的 `kernel-0146`（回收重试）、`kernel-0147`（`gpu_ib256`）与 `patches/annibale/0003`（AIR 缓存键）。当前补丁计数：`patches/kernel-*.patch` 146 + `patches/opencore-*.patch` 8 = 154（`patches/annibale/0001..0003` 不计入序列；计数口径见 `HAOTIAN_BASELINE_AUDIT.md` §2）。Phase 1–4 状态见 `IPHONE17PROMAX_MIGRATION_STATUS.md`。
+> [整合矩阵、边界、开关与上机命令](OFFLINE.md) · `main@0b6b8ca` + `port/iphone17promax@aca9bc5` · 159 kernel + 8 OpenCore。以下 H 编号均为历史，整合版所有上机项均为 `PENDING_DEVICE_TEST`。
 
 ## 1. 当前仓库与基线状态
 
@@ -107,7 +107,7 @@
 6. **基带 10 项合规红线（零伪造）**：
    - 禁止伪造或写死：IMEI/MEID、RF 校准、发射功率/PA、支持频段、MCC/MNC、APN、PCI/ARFCN、5G NSA/SA 状态、IMS/VoLTE/VoNR 参数、Modem 固件版本（须从 QMI 真实读取）。
 7. **仓库清洁与 Windows 宿主规则**：
-   - 仅保留单一 `main` 分支；严禁提交 `work/`、原始日志、个人电话号码或临时脚本；不要修改 `upstream/kernel` 与 `upstream/bootloader`。
+   - 保护 `main`，实验提交仅进入工作分支；严禁提交 `work/`、原始日志、个人电话号码或临时脚本；不要修改 `upstream/kernel` 与 `upstream/bootloader`。
    - PowerShell 5.1 使用 `;` 与 `$LASTEXITCODE`（禁用 `&&`/`||`）；Git Bash 须设置 `export TMPDIR=/f/ios-haotian/work/tmp` 与 `PATH=/f/ios-haotian/work/tmp/bin:$PATH`。
 
 ---
@@ -176,6 +176,6 @@ fastboot boot F:\ios-haotian\work\p8c-ci\boot-p8c-adb-resident.img
 adb -s UEFI000001 push F:\ios-haotian\work\p8c-ci\p8c-423ff4b.xnup /ram/
 adb -s UEFI000001 shell start
 
-# 4. 运行静态构建门禁（当前 152 patches；本地 upstream 未打补丁时的 13 项提示属预期）
+# 4. 运行静态构建门禁（当前 167 patches；本地 upstream 未打补丁时的 13 项提示属预期）
 & 'C:\Program Files\Git\bin\bash.exe' -c 'export TMPDIR=/f/ios-haotian/work/tmp; export PATH=/f/ios-haotian/work/tmp/bin:$PATH; bash scripts/verify-build-gates.sh --static'
 ```

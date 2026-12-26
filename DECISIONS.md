@@ -217,13 +217,13 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 - **背景**：`mkxpc.c`、`inject_calls.m` 与 loader `run.c` 的产品名/尺寸散落且与 `active` 产品绑定。
 - **决策**：
   1. `mkxpc.c` 的 `/Library/Audio/Tunings/<dir>` 与 `/System/Library/EventTimingProfiles/<name>.plist` 改由生成头文件宏拼接；`inject_calls.m` 的 `dispW/dispH` 回退值改 `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`；
-  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0143-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
+  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0149-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
   3. `V57AP` 帮助文案在三处改为中性（`pack-darwin26-boot.sh`、`export-haotian-cache.sh`、`pack_record.py`）。
 - **后果**：`verify-build-gates.sh` §4d 以“去注释后的代码扫描”防止回潮；当前 active 的宏值与旧字面量相同，行为不变。
 
 ### D-32 补丁编号顺延：`kernel-0143`
 - **背景**：Phase 2 期间 `origin/main` 前进到 `6d8ef39`，占用 `kernel-0140`（SSC sensors/barometer）与 `kernel-0141`（NFC）；本分支自 `6d8ef39` 派生。
-- **决策**：本分支 loader 补丁用 `kernel-0143-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
+- **决策**：本分支 loader 补丁用 `kernel-0149-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
 - **后果**：后续 Phase 3+ 新补丁从 `kernel-0144` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
 
 ### D-33 换行与编码：仓库 `.gitattributes` LF + 本工作区 `core.autocrlf=false`
@@ -269,7 +269,7 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 
 ### D-40 合并 main 到 `02ae7da`；本分支三个补丁顺延为 `kernel-0143..0145`
 - **背景**：`origin/main` 前进到 `02ae7da`（`kernel-0142-dsds-dual-voice-clients`、`a004c42` statusbar/cc、`423ff4b` thermal+freeze/xpc-sink/chronod、H-172 文档）；main 的 `kernel-0142` 与本分支的 `0142-product-identity-bootargs` 编号冲突；`README.md` / `README_EN.md` / `cellular-dylib.yml` 冲突，`pack-darwin26-boot.sh` / `mkxpc.c` / `inject_calls.m` 自动合并。
-- **决策**：合并 main；本分支三个补丁顺延：`kernel-0142-product-identity-bootargs` → `kernel-0143-product-identity-bootargs`，`kernel-0143-bootstrap-page-tables-40-for-window` → `kernel-0144-...`，`kernel-0144-loader-memsize-window-cap` → `kernel-0145-...`；全部引用同步更新；序列 146 kernel + 8 opencore = 154；最近真机验收基线更新为 main 的 `423ff4b`（`kernel-0142` / H-172），更早为 `dfa4c21`。
+- **决策**：合并 main；本分支三个补丁顺延：`kernel-0142-product-identity-bootargs` → `kernel-0149-product-identity-bootargs`，`kernel-0149-bootstrap-page-tables-40-for-window` → `kernel-0144-...`，`kernel-0150-loader-memsize-window-cap` → `kernel-0145-...`；全部引用同步更新；序列 146 kernel + 8 opencore = 154；最近真机验收基线更新为 main 的 `423ff4b`（`kernel-0142` / H-172），更早为 `dfa4c21`。
 - **后果**：编号保持唯一连续；Phase 2/3 期间引用旧编号的文档同步改为新编号。
 
 ### D-41 缓存键加固：AIR v3（chip id + bundle UUID + feature bits）；Mesa IR3 既有覆盖
@@ -295,3 +295,7 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 ### D-45 真机与编译口径
 - 新开关默认保持原行为：`gpu_reclaim=1`（仅失败路径）、`gpu_ib256=0`（128 上限）、AIR v3 只影响缓存键（旧缓存自然不命中）、BO 池不变。
 - Phase 4 的编译由 `kernel` 工作流（BoardGPU 改动进 XNU 编译）与 `annibale-metal` 工作流（0003 ObjC 补丁进 AnnibaleMetal 构建）验证；真机验证项归入 D-08/D-09，全部 `PENDING_DEVICE_TEST`。
+
+## 离线整合决策（取代 D-32、D-40 的编号与原回收默认值）
+
+保留 main 到 0148，原移植分支 0143–0149 加六。0156–0160 在锁定源码顺序应用后由 git diff 生成。回收等待改为显式开启，保留旧拒绝路径。NAS 单客户端只接受与绑定事务、信号轮询匹配的响应，不复制第二份信号。原生与传统语音互斥。历史段落中的短编号指当时分支，现行表见 [OFFLINE](docs/OFFLINE.md)。

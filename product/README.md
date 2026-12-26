@@ -31,7 +31,7 @@
 |---|---|
 | `tools/mkxpc.c` 里的 `AID8023` / `V57` / `v57` 目录与 `V57.Default.plist` | `HAKIOS_PRODUCT_TUNINGS_*` / `HAKIOS_PRODUCT_EVENT_TIMING_PROFILE` |
 | `tools/inject_calls.m` `dispW = 1206, dispH = 2622` | `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT` |
-| 上游 loader `run.c` 的 `"MQAC2"` / `"LL/A"` / `"A1865"`（`patches/kernel-0143-product-identity-bootargs.patch`） | 保持原默认值；payload 的 cmdline 可写 `product_model_number=` / `product_region=` / `product_regulatory=`，由本 profile 的 `apple_product.loader_strings` 经 `loader-args` → `pack-darwin26-boot.sh` 追加 |
+| 上游 loader `run.c` 的 `"MQAC2"` / `"LL/A"` / `"A1865"`（`patches/kernel-0149-product-identity-bootargs.patch`） | 保持原默认值；payload 的 cmdline 可写 `product_model_number=` / `product_region=` / `product_regulatory=`，由本 profile 的 `apple_product.loader_strings` 经 `loader-args` → `pack-darwin26-boot.sh` 追加 |
 | `pack-darwin26-boot.sh` / `pack_record.py` / `export-haotian-cache.sh` 帮助文案 `V57AP IDNT blob` | 改为中性「目标产品自己的 IDNT blob」 |
 
 ## 常用命令
@@ -50,9 +50,9 @@ python3 scripts/test-memory-window.py --repo .       # Phase 3 内存窗口主�
 
 `memory 7935 MB` 来自 loader 的 `MAX_MEM_SIZE`（7.75 GiB 窗口减去 1 MiB panic 日志区），不是总 RAM。
 默认**开关关闭**：payload 不带 `memsize` 条目，窗口与基线一致。扩窗由打包器的独立开关
-`--mem-window TIER` 写入 XNUP 的 `memsize` 条目（32 MiB 对齐文本），loader（`patches/kernel-0145`）取
+`--mem-window TIER` 写入 XNUP 的 `memsize` 条目（32 MiB 对齐文本），loader（`patches/kernel-0151`）取
 `min(最大空闲块, memsize)` 并卡在 `MAX_MEM_SIZE_LIMIT = 0x480000000`（18 GiB）；kernel
-（`patches/kernel-0144`）把 4K 引导页表从 20 页升到 40 页（2 L1 + 每 GiB 两条映射各 1 张 L2，18 GiB 用 38 页）。
+（`patches/kernel-0150`）把 4K 引导页表从 20 页升到 40 页（2 L1 + 每 GiB 两条映射各 1 张 L2，18 GiB 用 38 页）。
 
 | 档位 | `memsize` | 窗口上限 | memSize（窗口 − 1 MiB） | 说明 |
 |---|---|---|---|---|

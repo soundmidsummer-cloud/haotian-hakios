@@ -309,7 +309,7 @@
 
 | §9 # | 结论 | Phase 2 状态 | 落地位置 |
 |---|---|---|---|
-| 1–4 | Adapt/Reject（窗口上限、引导页表、KVA、ADT 字段） | **1/2 已实施（Phase 3，默认关）**：`kernel-0144` 引导页表 20→40 页、`kernel-0145` loader `memsize` 上限 18 GiB、打包器 `--mem-window 12gb\|16gb`；**3 已复核保持**（zone VA 16 GiB、compressor ≤4 GiB；5/8 仅备选，见 §12）；**4 继续 Reject**（不引入 `darwinboot-memory-size` / `owned_memory_size`） | §12；`IPHONE17PROMAX_MIGRATION_STATUS.md` §3；`HAOTIAN_BASELINE_AUDIT.md` §7 |
+| 1–4 | Adapt/Reject（窗口上限、引导页表、KVA、ADT 字段） | **1/2 已实施（Phase 3，默认关）**：`kernel-0150` 引导页表 20→40 页、`kernel-0151` loader `memsize` 上限 18 GiB、打包器 `--mem-window 12gb\|16gb`；**3 已复核保持**（zone VA 16 GiB、compressor ≤4 GiB；5/8 仅备选，见 §12）；**4 继续 Reject**（不引入 `darwinboot-memory-size` / `owned_memory_size`） | §12；`IPHONE17PROMAX_MIGRATION_STATUS.md` §3；`HAOTIAN_BASELINE_AUDIT.md` §7 |
 | 5、6、8、9 | Prototype/Adapt（BO 池、256-IB、GPU 回收重试、IR3 缓存） | **未实施**（Phase 4） | — |
 | 10、24 | Keep（AnnibaleMetal 主线；`GPU_KEPT_BYTES=256 MiB`） | 维持；`scripts/build-annibale-metal.sh` 仍钉 `c8102945/3b33f375` | — |
 | 11–15 | Adapt/Prototype（显示同步、调度、温控） | **未实施**（Phase 5） | — |
@@ -321,7 +321,7 @@
 补充事实：
 
 - Phase 2 期间 `origin/main` 由 `35cee16` 前进到 `6d8ef39`（新增 `kernel-0140` SSC sensors/barometer、`kernel-0141` NFC，并改了 `mkxpc.c` 两处互不相关的行），本分支从 `6d8ef39` 派生。
-- 本分支的 loader 补丁因此编号为 `kernel-0143`（不改写他人补丁编号，保持 D-15 的连续唯一）。
+- 本分支的 loader 补丁因此编号为 `kernel-0149`（不改写他人补丁编号，保持 D-15 的连续唯一）。
 - 身份硬编码收拢实际多出第 5 处：`tools/mkxpc.c` 的 `V57.Default.plist`（`/System/Library/EventTimingProfiles/` 下的产品名），已一并纳入 `audio_tunings.event_timing_profile`。
 
 ---
@@ -330,8 +330,8 @@
 
 | 来源 | 参考机制 | 结论 | haotian 落地（不照搬数值） |
 |---|---|---|---|
-| K90 `xnuloader`（`memsize` 条目、`MAX_MEM_SIZE_LIMIT`、`min(free, max_mem)`） | payload 指定窗口上限，loader 对齐/截断 | **Adapt** | `kernel-0145`：`memsize`（32 MiB 对齐、截断 18 GiB）；默认仍 `MAX_MEM_SIZE 0x1F0000000`（K90 为 6 GiB / 14 GiB，未采用）；打包器 `--mem-window` 默认 off |
-| Chiron Wave 80 `4k-bootstrap-16g` / K90 `pmap.h` 32 页 | 4 KiB 引导页表按窗口上限加页 | **Adapt** | `kernel-0144`：20 → 40 页（2 L1 + 每 GiB 2 张 L2）；18 GiB 需 38 页，K90 的 32 页只够 14 GiB；默认 7.75 GiB 不触达 |
+| K90 `xnuloader`（`memsize` 条目、`MAX_MEM_SIZE_LIMIT`、`min(free, max_mem)`） | payload 指定窗口上限，loader 对齐/截断 | **Adapt** | `kernel-0151`：`memsize`（32 MiB 对齐、截断 18 GiB）；默认仍 `MAX_MEM_SIZE 0x1F0000000`（K90 为 6 GiB / 14 GiB，未采用）；打包器 `--mem-window` 默认 off |
+| Chiron Wave 80 `4k-bootstrap-16g` / K90 `pmap.h` 32 页 | 4 KiB 引导页表按窗口上限加页 | **Adapt** | `kernel-0150`：20 → 40 页（2 L1 + 每 GiB 2 张 L2）；18 GiB 需 38 页，K90 的 32 页只够 14 GiB；默认 7.75 GiB 不触达 |
 | Chiron `12g-kva-budget`（zone VA 12 GiB、`vm_kern` 5/8） | 16 GiB 窗口下的 KVA 再分配 | **未采纳（备选）** | 静态估算 15 GiB 窗口下 shared ≈3.25 GiB > 3 GiB；保持 zone VA 16 GiB、不预设 5/8（需真机压力数据才另立开关） |
 | Chiron `DarwinBoot` `owned_memory_size` / `darwinboot-memory-size`、K90 `memsize` 之外的 ADT 字段 | ADT 内存属性 | **Reject（维持）** | haotian 无 ADT；`memSize` 走 `boot_args`；不伪造 `hw.memsize` |
 | K90/PKR110 BO 池、256-IB、IR3 缓存、Chiron DCVS/显示 | GPU / 显示 / 温控 | 留待 Phase 4–5 | 本阶段未动 |
@@ -343,8 +343,8 @@
 
 | 来源 | 参考机制 | 结论 | haotian 落地（不照搬数值） |
 |---|---|---|---|
-| K90@`bcc3590` `AnnibaleGPUMemory.inc` | `reclaimSpace()` 等待失败后再扫一次（finalRecheck）+ `adreno8_bo_report_final_no_range` 诊断 | **Adapt（已实施）** | `kernel-0146`：`BoardGPU.cpp` 的 `reclaimAddress()`（boot-arg `gpu_reclaim` 默认 1）释放所有客户端 kept + reap → 重试 → 等一个 pending fence ≤50 ms（放锁）→ 最终扫描一次 → 限频 `NO_RANGE` 行（`hakios_gpu_space` 状态）。未引入 K90 多环/多 fence 数组改动（haotian 无该代码路径） |
-| PKR110@`523fd89` `AnnibaleGPUSubmit.inc`/`AnnibaleGPU.cpp` | 256-IB 上限 + 按 `nr_cmds` 动态分配地址/字数数组 | **Adapt（已实施，默认关）** | `kernel-0147`：boot-arg `gpu_ib256` 默认 0（保持 128 上限）；=1 时上限 256 + `IONew`/`IODelete`；复用 haotian 后端既有 `ADRENO8_HWCTX_MAX_IBS`=64 的 FIFO 分块与 8192-word ring，不引入任何 Turnip/m2v 代码 |
+| K90@`bcc3590` `AnnibaleGPUMemory.inc` | `reclaimSpace()` 等待失败后再扫一次（finalRecheck）+ `adreno8_bo_report_final_no_range` 诊断 | **Adapt（已实施）** | `kernel-0152`：`BoardGPU.cpp` 的 `reclaimAddress()`（boot-arg `gpu_reclaim` 默认 1）释放所有客户端 kept + reap → 重试 → 等一个 pending fence ≤50 ms（放锁）→ 最终扫描一次 → 限频 `NO_RANGE` 行（`hakios_gpu_space` 状态）。未引入 K90 多环/多 fence 数组改动（haotian 无该代码路径） |
+| PKR110@`523fd89` `AnnibaleGPUSubmit.inc`/`AnnibaleGPU.cpp` | 256-IB 上限 + 按 `nr_cmds` 动态分配地址/字数数组 | **Adapt（已实施，默认关）** | `kernel-0153`：boot-arg `gpu_ib256` 默认 0（保持 128 上限）；=1 时上限 256 + `IONew`/`IODelete`；复用 haotian 后端既有 `ADRENO8_HWCTX_MAX_IBS`=64 的 FIFO 分块与 8192-word ring，不引入任何 Turnip/m2v 代码 |
 | K90 `3b33f375` Mesa 0015 + `c8102945` `annibalemetal_stitch.inc` | 跨 UID 缓存权限 0777/0666、Mach-O UUID 命名空间、GPU chip id / ABI / 驱动 feature bits 进入缓存键 | **Adapt（部分既有 + 已加固）** | Mesa 0015 权限/UUID/`renderer` 与 ramfs `msync` 在钉版已存在（不动，`build-annibale-metal.sh` step 2a 失败即停校验）；新增 `patches/annibale/0003`：AIR 键升级 `annibale-air-v3-chip-abi-features`（`-annibaleChipId` + bundle LC_UUID + `RW_AIR_CACHE_DRIVER_FEATURES` + 原有常量/描述符输入） |
 | PKR110 `AnnibaleGPUMemory.inc` `gSpares`（8 尺寸×3、192 MiB、后台预分配）、640 MiB kept | BO 保留池 + 备用池 | **Prototype → 暂缓（保持 Keep）** | 评估后不启用：haotian 保持 `GPU_KEPT_BYTES` 256 MiB / 512 槽 / 60 s / `gpu_keep=1` 与内存压力 `trim_all`；12/16 GB 与 wired 数据未回测（D-01/D-08），重访条件见 `DECISIONS.md` D-44 |
 | K90 版本 `c8102945/3b33f375` → `bcc3590/4b1cd7d` | 整仓升级 | **维持不整体升级** | 仍钉原版本 + `patches/annibale/0001..0003`；NativeMetal / `xpool=2048` 仅登记不启动 |

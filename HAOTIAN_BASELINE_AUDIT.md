@@ -19,7 +19,7 @@
 | 网络 | github.com / api.github.com 可达 | 克隆、dry-run 正常 |
 | GitHub REST API | 审计与 Phase 2 期间均返回 `API rate limit exceeded`（共享出口 IP） | 本轮**未复核** Actions run 状态 |
 | 推送能力 | 系统级 `credential.helper=manager` 生效；`git push --dry-run` 通过 | Phase 2 可推送本分支；`main` 未动 |
-| 远端变化 | 审计期间 `origin/main` 由 `7f975ea` → `35cee16`（14:44）→ `6d8ef39`（15:01，标注为 `kernel-0140..0141 + userland`）；本分支以 `6d8ef39` 为基线 | 新提交占用了 `kernel-0140/0141` 两个编号，本分支的 loader 补丁顺延为 `kernel-0143` |
+| 远端变化 | 审计期间 `origin/main` 由 `7f975ea` → `35cee16`（14:44）→ `6d8ef39`（15:01，标注为 `kernel-0140..0141 + userland`）；本分支以 `6d8ef39` 为基线 | 新提交占用了 `kernel-0140/0141` 两个编号，本分支的 loader 补丁顺延为 `kernel-0149` |
 
 ---
 
@@ -31,7 +31,7 @@
 | 提交总数 | 471（首提交 `bb782e8` 2026-12-02；`6d8ef39` 为第 471 个） |
 | tag | 0 个 |
 | 子模块 | 无 `.gitmodules` |
-| 补丁计数（分支 HEAD） | 审计时为 `patches/` 共 149（`kernel-*.patch` 141 + `opencore-*.patch` 8）；合入 main `02ae7da` 与 Phase 3/4 后为 **154（`kernel-*.patch` 146 + `opencore-*.patch` 8）**：`kernel-0140..0142` 来自 main（SSC sensors、NFC、DSDS dual voice），本分支为 `kernel-0143`（loader 产品字符串 boot-arg）、`kernel-0144`（40 页引导页表）、`kernel-0145`（loader `memsize`）、`kernel-0146`（GPU 回收重试 + NO_RANGE）、`kernel-0147`（`gpu_ib256`）。非序列目录：`patches/annibale`(3)、`patches/gpu2`(4)、`patches/archived-experiments`(2)、`patches/legacy-haotian`(2)；`uefi/patches`(2) |
+| 补丁计数（分支 HEAD） | 审计时为 `patches/` 共 149（`kernel-*.patch` 141 + `opencore-*.patch` 8）；合入 main `02ae7da` 与 Phase 3/4 后为 **154（`kernel-*.patch` 146 + `opencore-*.patch` 8）**：`kernel-0140..0142` 来自 main（SSC sensors、NFC、DSDS dual voice），本分支为 `kernel-0149`（loader 产品字符串 boot-arg）、`kernel-0150`（40 页引导页表）、`kernel-0151`（loader `memsize`）、`kernel-0152`（GPU 回收重试 + NO_RANGE）、`kernel-0153`（`gpu_ib256`）。非序列目录：`patches/annibale`(3)、`patches/gpu2`(4)、`patches/archived-experiments`(2)、`patches/legacy-haotian`(2)；`uefi/patches`(2) |
 | CI 工作流 | `check.yml`、`kernel-macos.yml`、`pack-darwin26-macos.yml`、`cellular-dylib.yml`、`annibale-metal-macos.yml`、`gpu2-metal-macos.yml`；本分支已把 `'port/**'` 加入触发分支（详见 `IPHONE17PROMAX_MIGRATION_STATUS.md`） |
 | 许可 | MIT + APSL-2.0（`NOTICE.md`） |
 
@@ -60,7 +60,7 @@
 
 | 验证 | 命令（沙盒内） | 结果 |
 |---|---|---|
-| 补丁序列顺序可应用 | `bash scripts/apply-patches.sh --check` | **PASS**：141 kernel（含 `kernel-0143`）+ 8 opencore 全部 `applies cleanly (sequential)` |
+| 补丁序列顺序可应用 | `bash scripts/apply-patches.sh --check` | **PASS**：141 kernel（含 `kernel-0149`）+ 8 opencore 全部 `applies cleanly (sequential)` |
 | 应用补丁（沙盒内） | `bash scripts/apply-patches.sh` | **PASS**（仅改写沙盒副本，不影响 `repos/upstream`） |
 | 静态构建门禁 | `bash scripts/verify-build-gates.sh --static` | **PASS**（0 FAIL；含新增 §4d 产品 Profile 检查） |
 | 打包自测 | `python scripts/pack_boot_payload.py --selftest` | PASS |
@@ -120,7 +120,7 @@
 | 传感器 / 电池 / 电源 | `ssc.c`、`bq27z561`、`thermal.c`、`scmi_perf.c`、`cpufreq.c`；`kernel-0140`（SSC→IOHID26 / barometer） | R + A + I | ALS/亮度/电量/温控；**空载 CPU0/1 ~70% busy、timer trapped 51k–95k/s、`th_trip=580/th_clear=500` 锁 `cap=0` → 发烫（A）**；`kernel-0140` 未见真机 |
 | NFC | `tools/nfc_bridge.c`、`kernel-0141` | I | 最新 main 合入，未见真机记录 |
 | UFS / APFS | `ufs.c`、上游 `fs/apfs`、`kernel-0042..0044,0107` | R | 只读 `darwin2` + RAM `/private/var`；QTEE/`qteels` |
-| 身份 / 产品 Profile | `product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`、`kernel-0143` | H（新） | Phase 2 建立六层 Profile；`active` 仍为 `iphone16pro`（1206×2622 / D93 体系），目标 `iphone17promax` 待 IDNT 与系统卷目录名后切换 |
+| 身份 / 产品 Profile | `product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`、`kernel-0149` | H（新） | Phase 2 建立六层 Profile；`active` 仍为 `iphone16pro`（1206×2622 / D93 体系），目标 `iphone17promax` 待 IDNT 与系统卷目录名后切换 |
 | CI | 6 个 workflow | 文档：绿 | 文档记录 `dfa4c21` 的 `check`/`cellular-dylib`/`kernel` 6/6 绿；`2bc1b89` 之后未复核；本分支结果待本轮推送后由 Actions 产生 |
 
 ---
@@ -148,8 +148,8 @@
        └─ 上游 loader: arch/arm64/boot/src/window.c choose_window()
             - 取最大 EfiConventionalMemory 连续块，BASE_ALIGN = 32 MiB 对齐，避开 PAYLOAD_BASE 0xB9000000..0xBD000000（64 MiB）
             - 上限 MAX_MEM_SIZE = 0x1F0000000（7.75 GiB；conventions.h:18，注释 "the kernel's bootstrap page tables cover 8"）
-            - Phase 3 新增可选上限 MAX_MEM_SIZE_LIMIT = 0x480000000（18 GiB；kernel-0145 的 payload "memsize" 条目），
-              配套引导页表 20→40 页（kernel-0144；2 L1 + 每 GiB 2 张 L2，18 GiB 用 38 页）
+            - Phase 3 新增可选上限 MAX_MEM_SIZE_LIMIT = 0x480000000（18 GiB；kernel-0151 的 payload "memsize" 条目），
+              配套引导页表 20→40 页（kernel-0150；2 L1 + 每 GiB 2 张 L2，18 GiB 用 38 页）
             - win_size = min(最大空闲块, MAX_MEM_SIZE)；另保留 LOW_DMA_SIZE = 128 MiB（<4 GiB 设备 DMA）
        └─ run.c:  boot_args.memSize = memSizeActual = win_size - PANIC_LOG_RESERVE(1 MiB)
             → 0x1F0000000 - 0x100000 = 0x1EF00000 = 7935 MiB
@@ -164,7 +164,7 @@
 ```
 
 **结论**：内存治理有两个独立问题——
-1. **物理窗口上限**（`memory 7935 MB`）：受 `MAX_MEM_SIZE` 7.75 GiB 与 8 GiB 引导页表上限约束，10 GiB+ 物理 RAM 闲置；Phase 3 已实现独立扩窗开关（`kernel-0144` 引导页表 20→40 页、`kernel-0145` payload `memsize` 上限 18 GiB、打包器 `--mem-window 12gb|16gb`，默认 off 仍为 7.75 GiB），细节与两档参数、KVA 静态估算见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3。
+1. **物理窗口上限**（`memory 7935 MB`）：受 `MAX_MEM_SIZE` 7.75 GiB 与 8 GiB 引导页表上限约束，10 GiB+ 物理 RAM 闲置；Phase 3 已实现独立扩窗开关（`kernel-0150` 引导页表 20→40 页、`kernel-0151` payload `memsize` 上限 18 GiB、打包器 `--mem-window 12gb|16gb`，默认 off 仍为 7.75 GiB），细节与两档参数、KVA 静态估算见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3。
 2. **内核 VA 碎片/OOM**：`KMA_DATA_SHARED` 被 VMGO 切碎；`kernel-0109` 已缓解，Phase 3 未改其 KVA 值（zone VA 16 GiB、compressor ≤4 GiB），需真机确认是否归零（D-02）。
 
 > 红线：`MAX_MEM_SIZE` / 引导页表 / KVA / `memSize` 的调整必须以真机 `hw.memsize`、`oem memmap` 与物理 RAM 规格确认为前提（Xiaomi 15 Pro 有 12 GB / 16 GB 两档；本分支按“先参数化、等真机读数再定默认值”处理）。`owned_memory_size` / `darwinboot-memory-size` 属 UniXNU/ADT 体系，haotian 不引入。

@@ -1,0 +1,103 @@
+# haotian 离线整合与 RAM 验收
+
+**PENDING_DEVICE_TEST** 适用于以下每一项硬件行为。历史基线 423ff4b 和 Wi-Fi 复测 5dc3ccb 不能证明整合版通过。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+
+## 冲突与证据
+
+|范围|处理与验证|
+|---|---|
+|共同基点 02ae7da|main 0b6b8ca 独有 11 提交，port f6c6dc3 独有 21 提交。后续纳入 aca9bc5 的 LLVM 修复。README、README_EN、EVIDENCE_LEDGER 手工合并。另八处共享文件为两个 CI、PORT_STATUS、HANDOFF、pack、verify、inject_calls、mkxpc。|
+|0143–0148 六处重号|保留 main 电量、Wi-Fi、Route B。port 原 0143–0149 顺移为 0149–0155，依次为身份、页表、窗口、地址回收、IB、计时和 SCMI、场景功耗。保留历史 0005 空号。完整路径与文件摘要见 [PATCHES.sha256](PATCHES.sha256)，包含非默认历史栈，不能混用。|
+|0156|只读语音开关，VSID 和会话代次一起发布，断开服务与关机清理，避免快速重拨沿用失败状态。GCC/Clang 运行 13 处拒绝、取消、双卡切换和 bb26 宿主套件。modem_apps 的 GET_SPF_STATE 探测只打印原始字，须把 op、token、w0 和 w1 配对。单独 w1=1 无法证明 PCM 失败原因。|
+|0157|WCD9395 模拟 +12 dB，SoundWire TX 降 6 dB，播放再降 6 dB。初始化同步衰减，另可减 0–18 dB。48 kHz、16 位单声道、960 帧即 1920 B/20 ms。audiomxd 的服务应答不能证明硬件回环。须分离耳机回放、扬声器和静音采集。|
+|0158|locationd 签名和计步指纹改用完整长度受检的读取。gpsd 的 GNSS 库与 locationd 两行注入独立。缺 23G90 主程序、匹配 UUID 的 dyld_shared_cache_arm64e 及分片/符号、同一故障的 Binary Images、线程栈和各自 slide。PC 0x2a53a5e04 与 LR 0x100046304 分别归属映像后再解滑，禁止套用别次地址。|
+|0159|原 cellular_sim 取两卡最大值，现增加真实槽 1。修复 SIM 热变化缓存、主行无标签和 getActiveContexts: 转发缺口。数据开关读 cellular_mode，实际连接读 cellular_data，不能互推。单 NAS 客户端仅向已确认槽发布本次轮询读数，另一槽无样本时为 0，不证明无信号。双客户端并发、23G90 实际按钮 selector 与视图行数尚未证实。|
+|0160|GPU 回收改为可选。核对 BoardGPU、Adreno 计时、SCMI 限幅、五场景、热滞回和网络退避，执行 test-power 和 test-gpu-phase4。静态和模型不能排除定时器陷入、锁竞争与真实负载下的抖动。|
+|上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
+
+## 独立开关与回退
+
+|参数|默认及实验|
+|---|---|
+|mic_pad_db|本轮新增，0 关闭，1–18 为附加数字衰减 dB，Mic 用 6|
+|voice_audio / bb|均 0，Voice 或 RouteB 单独置 1，打包拒绝重复或冲突|
+|gpu_reclaim / gpu_ib256|均 0，各自 1 开启。默认 128 IB，kept 256 MiB|
+|scmi_scene / th_ladder / adreno8_early / net_idle / wifi_quiet / metal_quiet|均默认关闭，逐项置 1。保留 scmi_gov，禁止叠加 xuanyuan-schedd|
+|nfc_sm8750 / --mem-window|0 待机 / off 7.75 GiB。这里不改变内存窗口或 NFC|
+|diag|默认关闭。功耗组用 1800 秒，每 5 秒，覆盖 780 秒四阶段|
+
+## 仅供机主在独立本地克隆中执行
+
+须具备 gh、Python 3、Bash、adb、fastboot、sha256sum。使用历史 P8C 私有材料，work/private 下放 fw/ 和 SHA256SUMS（在 fw 内）、identity.bin、usb.bin、loader.efi、boot-p8c-adb-resident.img。只接受 assemble.py 固定摘要，缺失或不符立即停止。历史 loader 不验证新 loader 扩窗。不要上传任何私有输入、输出或日志。
+
+```bash
+set -euo pipefail
+git switch port/haotian-offline
+git pull --ff-only
+sha=$(git rev-parse HEAD)
+branch=$(git branch --show-current)
+pick_run() {
+  gh run list -b "$branch" --commit "$sha" -w "$1" -s success -L 1 --json databaseId --jq '.[0].databaseId // empty'
+}
+for wf in check.yml cellular-dylib.yml kernel-macos.yml annibale-metal-macos.yml; do
+  id=$(pick_run "$wf")
+  test -n "$id" || { echo "STOP $wf $sha"; exit 1; }
+  echo "$wf $id"
+done
+sha256sum -c docs/PATCHES.sha256
+bash scripts/sync-upstream.sh
+bash scripts/apply-patches.sh --check
+bash scripts/apply-patches.sh
+bash scripts/verify-build-gates.sh --static
+umask 077
+input=$PWD/work/private
+out=$PWD/work/accept-$sha
+mkdir "$out"
+printf '%s\n' "$sha" > "$out/revision.txt"
+cp "$input/boot-p8c-adb-resident.img" "$out/boot-p8-adb.img"
+test ! -e "$input/kernel" && test ! -e "$input/metal" || exit 1
+gh run download "$(pick_run kernel-macos.yml)" -n "haotian-kernel-$sha" -D "$input/kernel"
+gh run download "$(pick_run annibale-metal-macos.yml)" -n "haotian-annibale-metal-arm64e-$sha" -D "$input/metal"
+python3 scripts/device-test/assemble.py "$out" "$input"
+(cd "$out" && sha256sum -c *.xnup.sha256)
+```
+
+确认仅连接目标手机，已在 fastboot 且系统卷为匹配的 ufs_darwin2。以下函数只在机主开始上机时使用。每次先回到 fastboot，单次只投一个载荷。异常时停止负载，重启回原系统或执行基线。
+
+```bash
+boot_ram() (
+  set -eu
+  cd "$out"
+  test "$(cat READY)" = "$sha"
+  sha256sum -c "$1.xnup.sha256"
+  echo '0dc314300135be085d6840743332164c658d12b5cf33f9dca4eae3066976d52b  boot-p8-adb.img' | sha256sum -c -
+  fastboot boot boot-p8-adb.img
+  adb -s UEFI000001 wait-for-device
+  adb -s UEFI000001 push "$1.xnup" /ram/
+  adb -s UEFI000001 shell start
+)
+boot_ram Desktop
+# 每次回 fastboot 后单独运行以下一条。Full 是整合默认回退。
+# boot_ram WiFi
+# boot_ram Register
+# boot_ram Data
+# boot_ram Full
+# boot_ram Mic
+# boot_ram Voice
+# boot_ram RouteB
+# boot_ram GPU
+# boot_ram Power
+# boot_ram Scenes
+# boot_ram Ladder
+```
+
+- Desktop 验证桌面 Metal 2、滚动、亮度、触控、按键、截图、旋转、气压、马达、双扬声器、蓝牙和 NFC 待机。禁止 panic、SMMU fault、NO_RANGE 或触控退化。
+- WiFi、Register、Data、Full 逐级检查 2.4/5 GHz、断链图标、注册与实际流量。两卡均开、逐一关闭、换数据卡、飞行模式，记录展开面板行数、标签、槽位、数据按钮请求与实际会话。分别测试来电。连续观察电量超过历史跳变窗口，核对 SOC、deferred、accepted、published 与低电量提示。
+- Mic 与 Full 同场景录音，比对底噪、削顶、短读与呼啸。Voice 仅用可控普通号码，双向听感且 before stop 前 rx_done 和 tx_done 持续增长才通过。挂断回收不计，检查外放与录音恢复。RouteB 单独核对 QMUX、CommCenter、ABM、CarrierBundles、真实 IMS 注册与网络，不与 Voice 叠用。
+- 定位启动地图后执行 `python3 scripts/collect-location.py > "$out/location-summary.txt"`，核对进程存活、GNSS 真定位及同进程映像资料。脚本只提取现有日志字段，缺失时还需要机主本地崩溃报告。不要保存坐标。
+- Power、Scenes、Ladder 各自启动后运行下列采集，每次更换变量。冷态 120 秒、升温 180 秒、稳态 300 秒、冷却 180 秒。亮度和负载固定，观察逐级限频、滞回、恢复、空闲、timer trap 以及失联。缺温度、时间停滞、故障或明显过热立即中止。采集文件仅本地保留。
+
+```bash
+phase=Power
+python3 scripts/collect-power.py --serial UEFI000001 "$out/$phase"
+```
