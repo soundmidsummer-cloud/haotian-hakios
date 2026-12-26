@@ -182,3 +182,105 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
   2. 不引入动态分配、不改 DTB 解析的 `(value, register)` 语义、不改设备模式只用 `qcom,param-override-seq`（不用 host 序列）的既有决定；无调参属性时的 haotian 回退值保留但真机 DT 有 override 序列，不会触发。
   3. 新增 `DUET_USB_HW_TEST` 守卫（仅排除 5 个 MMIO/时延/cache 维护函数），让 `tools/duet_usb_hw_selftest.c` 以稀疏 SPMI v7 模型 include **真实** `DuetUsbHw.c`，断言 12 对全部写入；`scripts/test-duet-usb-hw.sh` 进 `check.yml` 与 `--static` §4b。**不得**用「模拟等价解析逻辑」替代真代码测试。
   4. H-147 只记真机只读取证（DTB/iomem/sysfs），**不**据此宣称 USB 枚举、HakiOS RAM 启动或缓存取回验收；`/dev/mem` 不存在，未直接读 SPMI 通道表/中继器寄存器当前值。真机证据下一次从 **H-148** 起，仍只做 RAM `fastboot boot`，零闪存写入。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 1/2 决策（A-38）
+
+用户确认 `REFERENCE_AUDIT_AND_DECISIONS.md` §9 全部 25 项照此执行；要点与新增决策如下（D-28 起）。
+
+### D-28 参考技术清单按 25 项结论锁定，不逐仓移植
+- **背景**：Phase 1 对 10 个参考仓做源码级审计（`REFERENCE_AUDIT_AND_DECISIONS.md`），PyPI/文档不能替代源码。
+- **决策**：`Adopt/Adapt` 仅进本仓并按 Phase 3–6 排期；`Prototype` 一律独立开关且默认关；`Reject` 不再讨论整仓迁移（UniXNU 框架、ios-hyper、Turnip/m2v、Chiron NativeAdreno、16K/4K 混合页表）。`AnnibaleMetal` 主线不动，K90 从 `c8102945/3b33f375` 到 `bcc3590/4b1cd7d` 的差异按项 backport，不整体升级。
+- **后果**：Phase 3 先做内存窗口；Phase 4 才动 GPU；Phase 5 才动显示/温控；NativeMetal 仅登记不启动。
+
+### D-29 内存窗口与 KVA：默认保持 7.75 GiB，扩窗只走独立开关
+- **背景**：`memory 7935 MB = MAX_MEM_SIZE 0x1F0000000 (7.75 GiB) - PANIC_LOG_RESERVE (1 MiB)`；4 KiB 引导页表 `ARM_PGBYTES*20` 只覆盖 8 GiB（上游 `kernel/patches/0002`）。`kernel-0109` 已有 K90 的 KVA 修复（`ZONE_MAP_VA_SIZE 16 GiB`、compressor ≤4 GiB、`VMGO_MAX_KDATA_SIZE=0`）。
+- **决策**：
+  1. 不把 `ZONE_MAP_VA_SIZE` 从 16 GiB 直改 12 GiB；Chiron 的 `vm_kern` 5/8 只作备选，需先量化；
+  2. 扩窗实现为 boot-arg / 打包选项（默认关），打开时同步引导页表 20→40 页并复核 KVA；
+  3. 不引入 UniXNU/ADT 的 `owned_memory_size` / `/chosen/darwinboot-memory-size` 字段（haotian 无 ADT，机制由 `boot_args.memSize` 表达）；
+  4. 真机 DRAM 规格先按 12 GB / 16 GB 两档参数化，等 `sysctl hw.memsize` 与 `oem memmap` 读数再定默认值；不伪造 `hw.memsize`。
+- **后果**：Phase 3 交付窗口开关 + 引导页表 + Host 不变量测试；真机 D-01..D-03。
+
+### D-30 身份六层分离：`product/iphone17promax.json` 单一数据源 + 生成头文件 + 一致性检查
+- **背景**：现有身份实际是 iPhone 16 Pro（IDNT `t8140/1206x2622 → d93ap`），而身份与物理板（`/chosen/darwin-board=haotian`、`board.dts`）本来就分层；散落硬编码 5 处（`run.c` 三个产品字符串、`mkxpc.c` 的 `AID8023/V57/v57` 与 `V57.Default.plist`、`inject_calls.m` 的 `1206/2622`、三处 `V57AP` 帮助文案）。
+- **决策**：
+  1. 数据：`product/iphone17promax.json` 的 `active`（当前 `iphone16pro`）与 `target`（`iphone17promax`，已按已批身份固定：`iPhone18,2`、`V54AP`/`t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3`）；`device` 五层为真实 haotian（板/SoC/GPU/面板/OS）。
+  2. 生成：`scripts/product_profile.py gen` → `tools/hakios_product_profile.h`（`HAKIOS_PRODUCT_UI_*`、`HAKIOS_PRODUCT_TUNINGS_*`、`HAKIOS_PRODUCT_EVENT_TIMING_PROFILE`）；生成物随仓提交并由 `check` 校验同步。
+  3. 目标产品缺 `audio_tunings`（其系统卷的目录名/plist 名未知）时 `active` 不可切换（`gen`/`check` 直接失败）；`loader_strings` 为 `null` 时 `loader-args` 输出为空（行为不变）。
+  4. Apple 专有数据（IPSW、IDNT blob）不入库；`check --identity FILE --product ID` 只做本地比对（解析规则与 loader `identity_given.c` 一致）。
+  5. L1 逻辑屏与 L5 真实面板必须不相等（校验项）；`1320×2868` 只用于身份/UI 布局，物理仍 `1440×3200`。
+- **后果**：切换 17 Pro Max 身份只剩“填 `audio_tunings`/`loader_strings` → 改 `active` → `gen` → 真机 D-04/D-05”；相关文档同为 `DECISIONS.md` D-30 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §2.1。
+
+### D-31 硬编码收拢方式：用户态宏 + loader cmdline 覆盖；默认值逐字节等价
+- **背景**：`mkxpc.c`、`inject_calls.m` 与 loader `run.c` 的产品名/尺寸散落且与 `active` 产品绑定。
+- **决策**：
+  1. `mkxpc.c` 的 `/Library/Audio/Tunings/<dir>` 与 `/System/Library/EventTimingProfiles/<name>.plist` 改由生成头文件宏拼接；`inject_calls.m` 的 `dispW/dispH` 回退值改 `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`；
+  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0142-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
+  3. `V57AP` 帮助文案在三处改为中性（`pack-darwin26-boot.sh`、`export-haotian-cache.sh`、`pack_record.py`）。
+- **后果**：`verify-build-gates.sh` §4d 以“去注释后的代码扫描”防止回潮；当前 active 的宏值与旧字面量相同，行为不变。
+
+### D-32 补丁编号顺延：`kernel-0142`
+- **背景**：Phase 2 期间 `origin/main` 前进到 `6d8ef39`，占用 `kernel-0140`（SSC sensors/barometer）与 `kernel-0141`（NFC）；本分支自 `6d8ef39` 派生。
+- **决策**：本分支 loader 补丁用 `kernel-0142-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
+- **后果**：后续 Phase 3+ 新补丁从 `kernel-0143` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
+
+### D-33 换行与编码：仓库 `.gitattributes` LF + 本工作区 `core.autocrlf=false`
+- **背景**：Windows 宿主系统级 `core.autocrlf=true`，但本仓 `.gitattributes` 为 `* text=auto eol=lf`（`.bat` 例外由上游快照自身 `eol=crlf` 属性控制）；本轮工作区已设 `core.autocrlf=false`、`core.eol=lf`。
+- **决策**：所有新文件（JSON/Python/C 头/补丁/Markdown/工作流）必须 LF + 无 BOM UTF-8；修改 `.sh` 保持可执行位；补丁必须由源码树 `git diff` 生成并 `git apply --check`/`apply-patches --check` 验证；本轮实测工作树中仅 `uefi/repo/boot/opencore/{Darwin,opencore}.bat` 按属性为 CRLF（索引内为 LF），不视为违规。
+
+### D-34 状态口径：每份文档同时写“最新 main/分支基线”与“最近真机验收基线”
+- **背景**：`dfa4c21`（H-171）后 main 已前进 8 个提交到 `6d8ef39`，旧 README/HANDOFF 只写单一“最新”，易把未验收提交当已验证；补丁计数也存在 142/143 的模糊表述。
+- **决策**：文档统一两行口径（最新基线 vs 最近真机验收基线）与补丁计数口径（`kernel-*` + `opencore-*`，当前 141 + 8 = 149）；`dfa4c21..6d8ef39` 未验收提交逐条列在 `HAOTIAN_BASELINE_AUDIT.md` §4；任何未真机项标 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 1/2 决策（A-38）
+
+用户确认 `REFERENCE_AUDIT_AND_DECISIONS.md` §9 全部 25 项照此执行；要点与新增决策如下（D-28 起）。
+
+### D-28 参考技术清单按 25 项结论锁定，不逐仓移植
+- **背景**：Phase 1 对 10 个参考仓做源码级审计（`REFERENCE_AUDIT_AND_DECISIONS.md`），PyPI/文档不能替代源码。
+- **决策**：`Adopt/Adapt` 仅进本仓并按 Phase 3–6 排期；`Prototype` 一律独立开关且默认关；`Reject` 不再讨论整仓迁移（UniXNU 框架、ios-hyper、Turnip/m2v、Chiron NativeAdreno、16K/4K 混合页表）。`AnnibaleMetal` 主线不动，K90 从 `c8102945/3b33f375` 到 `bcc3590/4b1cd7d` 的差异按项 backport，不整体升级。
+- **后果**：Phase 3 先做内存窗口；Phase 4 才动 GPU；Phase 5 才动显示/温控；NativeMetal 仅登记不启动。
+
+### D-29 内存窗口与 KVA：默认保持 7.75 GiB，扩窗只走独立开关
+- **背景**：`memory 7935 MB = MAX_MEM_SIZE 0x1F0000000 (7.75 GiB) - PANIC_LOG_RESERVE (1 MiB)`；4 KiB 引导页表 `ARM_PGBYTES*20` 只覆盖 8 GiB（上游 `kernel/patches/0002`）。`kernel-0109` 已有 K90 的 KVA 修复（`ZONE_MAP_VA_SIZE 16 GiB`、compressor ≤4 GiB、`VMGO_MAX_KDATA_SIZE=0`）。
+- **决策**：
+  1. 不把 `ZONE_MAP_VA_SIZE` 从 16 GiB 直改 12 GiB；Chiron 的 `vm_kern` 5/8 只作备选，需先量化；
+  2. 扩窗实现为 boot-arg / 打包选项（默认关），打开时同步引导页表 20→40 页并复核 KVA；
+  3. 不引入 UniXNU/ADT 的 `owned_memory_size` / `/chosen/darwinboot-memory-size` 字段（haotian 无 ADT，机制由 `boot_args.memSize` 表达）；
+  4. 真机 DRAM 规格先按 12 GB / 16 GB 两档参数化，等 `sysctl hw.memsize` 与 `oem memmap` 读数再定默认值；不伪造 `hw.memsize`。
+- **后果**：Phase 3 交付窗口开关 + 引导页表 + Host 不变量测试；真机 D-01..D-03。
+
+### D-30 身份六层分离：`product/iphone17promax.json` 单一数据源 + 生成头文件 + 一致性检查
+- **背景**：现有身份实际是 iPhone 16 Pro（IDNT `t8140/1206x2622 → d93ap`），而身份与物理板（`/chosen/darwin-board=haotian`、`board.dts`）本来就分层；散落硬编码 5 处（`run.c` 三个产品字符串、`mkxpc.c` 的 `AID8023/V57/v57` 与 `V57.Default.plist`、`inject_calls.m` 的 `1206/2622`、三处 `V57AP` 帮助文案）。
+- **决策**：
+  1. 数据：`product/iphone17promax.json` 的 `active`（当前 `iphone16pro`）与 `target`（`iphone17promax`，已按已批身份固定：`iPhone18,2`、`V54AP`/`t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3`）；`device` 五层为真实 haotian（板/SoC/GPU/面板/OS）。
+  2. 生成：`scripts/product_profile.py gen` → `tools/hakios_product_profile.h`（`HAKIOS_PRODUCT_UI_*`、`HAKIOS_PRODUCT_TUNINGS_*`、`HAKIOS_PRODUCT_EVENT_TIMING_PROFILE`）；生成物随仓提交并由 `check` 校验同步。
+  3. 目标产品缺 `audio_tunings`（其系统卷的目录名/plist 名未知）时 `active` 不可切换（`gen`/`check` 直接失败）；`loader_strings` 为 `null` 时 `loader-args` 输出为空（行为不变）。
+  4. Apple 专有数据（IPSW、IDNT blob）不入库；`check --identity FILE --product ID` 只做本地比对（解析规则与 loader `identity_given.c` 一致）。
+  5. L1 逻辑屏与 L5 真实面板必须不相等（校验项）；`1320×2868` 只用于身份/UI 布局，物理仍 `1440×3200`。
+- **后果**：切换 17 Pro Max 身份只剩“填 `audio_tunings`/`loader_strings` → 改 `active` → `gen` → 真机 D-04/D-05”；相关文档同为 `DECISIONS.md` D-30 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §2.1。
+
+### D-31 硬编码收拢方式：用户态宏 + loader cmdline 覆盖；默认值逐字节等价
+- **背景**：`mkxpc.c`、`inject_calls.m` 与 loader `run.c` 的产品名/尺寸散落且与 `active` 产品绑定。
+- **决策**：
+  1. `mkxpc.c` 的 `/Library/Audio/Tunings/<dir>` 与 `/System/Library/EventTimingProfiles/<name>.plist` 改由生成头文件宏拼接；`inject_calls.m` 的 `dispW/dispH` 回退值改 `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`；
+  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0142-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
+  3. `V57AP` 帮助文案在三处改为中性（`pack-darwin26-boot.sh`、`export-haotian-cache.sh`、`pack_record.py`）。
+- **后果**：`verify-build-gates.sh` §4d 以“去注释后的代码扫描”防止回潮；当前 active 的宏值与旧字面量相同，行为不变。
+
+### D-32 补丁编号顺延：`kernel-0142`
+- **背景**：Phase 2 期间 `origin/main` 前进到 `6d8ef39`，占用 `kernel-0140`（SSC sensors/barometer）与 `kernel-0141`（NFC）；本分支自 `6d8ef39` 派生。
+- **决策**：本分支 loader 补丁用 `kernel-0142-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
+- **后果**：后续 Phase 3+ 新补丁从 `kernel-0143` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
+
+### D-33 换行与编码：仓库 `.gitattributes` LF + 本工作区 `core.autocrlf=false`
+- **背景**：Windows 宿主系统级 `core.autocrlf=true`，但本仓 `.gitattributes` 为 `* text=auto eol=lf`（`.bat` 例外由上游快照自身 `eol=crlf` 属性控制）；本轮工作区已设 `core.autocrlf=false`、`core.eol=lf`。
+- **决策**：所有新文件（JSON/Python/C 头/补丁/Markdown/工作流）必须 LF + 无 BOM UTF-8；修改 `.sh` 保持可执行位；补丁必须由源码树 `git diff` 生成并 `git apply --check`/`apply-patches --check` 验证；本轮实测工作树中仅 `uefi/repo/boot/opencore/{Darwin,opencore}.bat` 按属性为 CRLF（索引内为 LF），不视为违规。
+
+### D-34 状态口径：每份文档同时写“最新 main/分支基线”与“最近真机验收基线”
+- **背景**：`dfa4c21`（H-171）后 main 已前进 8 个提交到 `6d8ef39`，旧 README/HANDOFF 只写单一“最新”，易把未验收提交当已验证；补丁计数也存在 142/143 的模糊表述。
+- **决策**：文档统一两行口径（最新基线 vs 最近真机验收基线）与补丁计数口径（`kernel-*` + `opencore-*`，当前 141 + 8 = 149）；`dfa4c21..6d8ef39` 未验收提交逐条列在 `HAOTIAN_BASELINE_AUDIT.md` §4；任何未真机项标 `PENDING_DEVICE_TEST`。

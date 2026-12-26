@@ -227,3 +227,21 @@
 - 核对结论：`opencore-0008` 的 SPMI 基址/`ppid=0x7fd`/slave 7/`0xfd00`/`dwc3`/`hsphy`/TCSR/GCC 位与 `(value, register)` 顺序全部与真机一致；`qcom,param-override-seq` 真机 96 B/24 u32/12 对，`overrides[16]` 截断 → A-15 修复 + 硬件层主机自测（负例验证）。详见 `EVIDENCE_LEDGER.md` H-147 / A-15、`docs/USB_DEVICE_STACK.md` §2.1、`DECISIONS.md` D-27。
 - CI（HEAD `d34a06d`）：`check` `50244533314` success（step 11 新硬件层自测、shellcheck、`-Werror`）；`kernel` `50244533124` success（artifact `17203576552`，manifest `4b325d73…`，`OpenDuet.bin` `77f424d0…`），本地 `--built` PASS。
 - 边界：未写寄存器/未 flash/未重启/未启动 HakiOS；USB 枚举与缓存取回仍未验收，真机从 H-148 起记。
+
+---
+
+## 2026-12-26 · Phase 1/2：10 个参考仓源码级审计与六层产品 Profile
+
+- **参考仓审计（浅克隆，固定提交）**：Chiron `1c69fbd`（UniXNU + iOS 27.2 + NativeAdreno）、K90 `18cfc99`（含 `bcc3590`/`4b1cd7d` 子模块）、xnu-k90-port `bcc3590`、PKR110 `523fd89`（归档，Turnip/m2v）、ios-hyper `5d14990`（与 haotian 上游同源，`boards.py` 机制已具备）、fuxi `915ac94`（16 KiB CPU + 4 KiB GPU 混合页表，不适用 4 KiB 的 haotian）、AdrenoMetal `a28c12e`（弃用）、NativeMetal `13fdbea`（主线仅 A740/A750）、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`。逐仓结论与 25 项 `Adopt/Adapt/Prototype/Reject/Keep` 见 `REFERENCE_AUDIT_AND_DECISIONS.md`。
+- **基线要点**：上游 loader `conventions.h` `MAX_MEM_SIZE = 0x1F0000000`（7.75 GiB）+ 4K 引导页表 20 页（8 GiB）→ `memory 7935 MB`；K90 的 KVA 预算修复已由 `kernel-0109` 移植；`MiniIOSurface` 78 MB OOM 是 `KMA_DATA_SHARED` VA 碎片而非物理 RAM。K90 已前进到 `bcc3590/4b1cd7d`，haotian 钉 `c8102945/3b33f375`（约一个月差距），决策为按项 backport、不整体升级。
+- **本分支落地**：`port/iphone17promax`（自 `6d8ef39`）新增 `product/iphone17promax.json` + `scripts/product_profile.py` + `tools/hakios_product_profile.h`（六层 Profile，`check` 进入 `verify-build-gates.sh --static` §4d 与 `check.yml`）；`tools/mkxpc.c`、`tools/inject_calls.m` 改用 Profile 宏；`patches/kernel-0142-product-identity-bootargs.patch` 令 loader 的三个产品字符串可由 cmdline 覆盖（默认不变）；`port/**` 加入各 workflow 触发。
+- **未做**：Phase 3–6（内存/GPU/显示/温控/交付）；真机验证全部 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 · Phase 1/2：10 个参考仓源码级审计与六层产品 Profile
+
+- **参考仓审计（浅克隆，固定提交）**：Chiron `1c69fbd`（UniXNU + iOS 27.2 + NativeAdreno）、K90 `18cfc99`（含 `bcc3590`/`4b1cd7d` 子模块）、xnu-k90-port `bcc3590`、PKR110 `523fd89`（归档，Turnip/m2v）、ios-hyper `5d14990`（与 haotian 上游同源，`boards.py` 机制已具备）、fuxi `915ac94`（16 KiB CPU + 4 KiB GPU 混合页表，不适用 4 KiB 的 haotian）、AdrenoMetal `a28c12e`（弃用）、NativeMetal `13fdbea`（主线仅 A740/A750）、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`。逐仓结论与 25 项 `Adopt/Adapt/Prototype/Reject/Keep` 见 `REFERENCE_AUDIT_AND_DECISIONS.md`。
+- **基线要点**：上游 loader `conventions.h` `MAX_MEM_SIZE = 0x1F0000000`（7.75 GiB）+ 4K 引导页表 20 页（8 GiB）→ `memory 7935 MB`；K90 的 KVA 预算修复已由 `kernel-0109` 移植；`MiniIOSurface` 78 MB OOM 是 `KMA_DATA_SHARED` VA 碎片而非物理 RAM。K90 已前进到 `bcc3590/4b1cd7d`，haotian 钉 `c8102945/3b33f375`（约一个月差距），决策为按项 backport、不整体升级。
+- **本分支落地**：`port/iphone17promax`（自 `6d8ef39`）新增 `product/iphone17promax.json` + `scripts/product_profile.py` + `tools/hakios_product_profile.h`（六层 Profile，`check` 进入 `verify-build-gates.sh --static` §4d 与 `check.yml`）；`tools/mkxpc.c`、`tools/inject_calls.m` 改用 Profile 宏；`patches/kernel-0142-product-identity-bootargs.patch` 令 loader 的三个产品字符串可由 cmdline 覆盖（默认不变）；`port/**` 加入各 workflow 触发。
+- **未做**：Phase 3–6（内存/GPU/显示/温控/交付）；真机验证全部 `PENDING_DEVICE_TEST`。

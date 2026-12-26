@@ -7,6 +7,8 @@
 
 ---
 
+> **2026-12-26 注（`port/iphone17promax` 分支）**：`origin/main` 已前进到 `6d8ef39`（`kernel-0140..0141` + 用户态 sensors/GNSS/NFC）；**最近真机验收基线仍为本文所记的 `dfa4c21`（`kernel-0135` / `H-171`）**。本文中的 “142/143 patches” 是当时口径，当前补丁计数为 `patches/kernel-*.patch` 141 + `patches/opencore-*.patch` 8 = 149（含本分支 `kernel-0142`；计数口径见 `HAOTIAN_BASELINE_AUDIT.md` §2）。身份/硬件分层与 Phase 1/2 状态见 `IPHONE17PROMAX_MIGRATION_STATUS.md`。
+
 ## 1. 当前仓库与基线状态
 
 - **最新已真机验收基线（`H-171`）**：`dfa4c21`（`kernel-0135`，`142 patches`）

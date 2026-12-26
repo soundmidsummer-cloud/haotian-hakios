@@ -40,7 +40,9 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 语音备忘录（麦克风录音） | ✅ 实测正常 | H-169 至 H-171：`mic8750` 选中 `WCD9395` `swr_mic2/3`（`live=1 bad=0`），录制/波形/回放均正常，且在 `dfa4c21` 实测**通话挂断后仍保持正常** |
 | 电话通话（VoNR / VoLTE） | 🟡 部分通过 | H-169 至 H-171：`mode=8` 主/被叫信令呼通、全屏 `InCallService` UI、原生 `Reflection.m4r` 铃声、**关主号后副卡直拨 `10010`** 均正常；`kernel-0135` 默认关闭实验性语音图（`g_voice_audio_enable=0`）保证挂断后双扬声器与语音备忘录零污染；**遗留**：接通后双向语音待按 ACDB 完整实现多 SG + IMCL + MDSP 语音桥接 |
 
-本仓库现已收口为**单一 `main` 主线分支**。最新真机已验收基线为 `dfa4c21`（`kernel-0135`，`H-171`），最新待复测提交为 `2bc1b89`（`kernel-0136`，`143 patches`）。完整基线、防坑清单与后续路线见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
+本仓库现已收口为**单一 `main` 主线分支**（`origin/main` = `6d8ef39`，`kernel-0140` sensors / `kernel-0141` NFC 之后）。**最近真机验收基线为 `dfa4c21`（`kernel-0135`，`H-171`）**；`dfa4c21..6d8ef39` 的提交（`kernel-0136..0141`、用户态 audiomxd / sensors / GNSS / NFC 等）尚未见于真机验收记录。补丁计数口径：`patches/kernel-*.patch` 141 + `patches/opencore-*.patch` 8 = 149。完整基线、防坑清单与后续路线见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
+
+> **`port/iphone17promax` 分支（2026-12-26）**：目标 Apple 身份 iPhone 17 Pro Max（`iPhone18,2`）、真实硬件仍为 Xiaomi 15 Pro。六层产品 Profile（L1 Apple 身份 / L2 板 / L3 SoC / L4 GPU / L5 真实面板 / L6 iOS 26.6.2）在 [`product/iphone17promax.json`](product/iphone17promax.json) 与 [`product/README.md`](product/README.md)；审计与决策见 [HAOTIAN_BASELINE_AUDIT.md](HAOTIAN_BASELINE_AUDIT.md)、[REFERENCE_AUDIT_AND_DECISIONS.md](REFERENCE_AUDIT_AND_DECISIONS.md)、[IPHONE17PROMAX_MIGRATION_STATUS.md](IPHONE17PROMAX_MIGRATION_STATUS.md)。身份实际切换待本地 IDNT 与目标系统卷目录名就绪（`product/README.md` 有步骤），当前 active 仍为 iPhone 16 Pro（1206×2622）。
 
 ## 启动链和文件边界
 

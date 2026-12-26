@@ -59,3 +59,21 @@
 | **触觉独立测试工具** | `tools/haptic_check.c`（`tap`/`hold`/`seq`，仅用 `/dev/hakios-haptic` 现有写接口，≤5 脉冲/≤3 s）；CI 构建并进 `root.img:/sbin` 与 Darwin 树 `bin/` | `docs/HAPTICS_BRINGUP.md` §7；A-12.4 |
 | **boot.img 指纹** | `scripts/pack_record.py`：打包后落盘 `<img>.sha256` + `<img>.build.json`；`pack-darwin26-boot.sh`/`fetch-ci-and-pack.sh`/`boot-now.sh` 接线；`verify-build-gates.sh --pack` 门禁 | `docs/BUILD_INTEGRITY.md`；A-12.6 |
 | **帧缓冲控制台** | `fb_console_keep` 默认 0；`--fb-console-keep 0|1` 打包选项；`keep=1` 时 `show()` 不呈现用户态帧（视频现象来源），`keep=0` 首帧释放控制台 | `docs/FRAMEBUFFER_CONSOLE_BRINGUP.md`；A-12.3 |
+
+---
+
+## 5. 六层产品 Profile 与身份相关说明（2026-12-26，`port/iphone17promax`）
+
+- 身份与硬件分层：`product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`；完整表见 `HARDWARE_MATRIX.md` §5 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §1。
+- `tools/mkxpc.c` 的音频 tunings 目录名与 `EventTimingProfiles` 文件名、`tools/inject_calls.m` 的 UI 屏幕回退尺寸已改由生成头文件的 `HAKIOS_PRODUCT_*` 宏提供（值与当前基线等价）；`AID8023`/`V57`/`D93` 等不再散落在代码里。
+- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0142-product-identity-bootargs.patch`）。
+- 待办（真机，`PENDING_DEVICE_TEST`）：`hw.memsize` 与 12/16 GB 规格确认、1320×2868→1440×3200 的 DPU 缩放与触摸映射（D-01..D-05）。
+
+---
+
+## 5. 六层产品 Profile 与身份相关说明（2026-12-26，`port/iphone17promax`）
+
+- 身份与硬件分层：`product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`；完整表见 `HARDWARE_MATRIX.md` §5 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §1。
+- `tools/mkxpc.c` 的音频 tunings 目录名与 `EventTimingProfiles` 文件名、`tools/inject_calls.m` 的 UI 屏幕回退尺寸已改由生成头文件的 `HAKIOS_PRODUCT_*` 宏提供（值与当前基线等价）；`AID8023`/`V57`/`D93` 等不再散落在代码里。
+- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0142-product-identity-bootargs.patch`）。
+- 待办（真机，`PENDING_DEVICE_TEST`）：`hw.memsize` 与 12/16 GB 规格确认、1320×2868→1440×3200 的 DPU 缩放与触摸映射（D-01..D-05）。

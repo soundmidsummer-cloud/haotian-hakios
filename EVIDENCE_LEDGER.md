@@ -592,3 +592,39 @@
 | H-171.5 | **`kernel-0136`（`2bc1b89`，`143 patches`）实现与 CI 进度**：`nas.h`/`nas.c` 增加 `0x0045` 结果日志并轮询解析 `0x004D` (`NR5G TLV 0x4A` + LTE/WCDMA/GSM)；`modem_sm8750.c` 在 `UIM_CHANGE_PROVISIONING_SESSION` 后通过 `nas_rebind_pending` 重绑 `nas_client` & `nas_ctl_sub`；`inject_cellular.m` 修复 `selectedPlanItems`、禁用行强制 `PSUICellularPlanTableCell` 并取消居中标签隐藏、About 背面 SIM 补齐 `蜂窝网络技术`。静态门禁 PASS、`check` `51892603907` / `cellular-dylib` `51892603933` PASS、`kernel` `51892603983` 构建中，待真机复测。 | commit `2bc1b89`；`patches/kernel-0136-dsds-nas-nr5g-rebind-and-ui.patch`、`tools/inject_cellular.m` |
 | A-37 | 结论：**H-171（`dfa4c21` / `kernel-0135`）真机打通副卡 DSDS 5G 上网与拨号，并彻底消除通话后双扬声器与语音备忘录失效问题**；`2bc1b89`（`kernel-0136`）修复残余 Track B 状态栏/禁用行 UI 问题并等待 CI 打包复测；空载发热优化与基于 `Mi_acdb_cal.acdb` 完整多 SG+IMCL 架构的双向通话语音已记录至 `docs/HANDOFF.md`。 | H-171.1–H-171.5、`docs/HANDOFF.md`、`PORT_STATUS.md` |
 
+
+---
+
+## 2026-12-26 A-38：Phase 1 参考仓源码级审计 + Phase 2 六层产品 Profile（无真机）
+
+- **范围**：主仓 `origin/main` 审计（`7f975ea` → `35cee16` → `6d8ef39`）；10 个参考仓浅克隆定点审计（Chiron `1c69fbd`、K90 `18cfc99` + 子模块 `bcc3590`/`4b1cd7d`、xnu-k90-port `bcc3590`、PKR110 `523fd89`、ios-hyper `5d14990`、fuxi `915ac94`、AdrenoMetal `a28c12e`、NativeMetal `13fdbea`、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`）；产出 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`（用户已确认 25 项决策）。
+- **分支**：`port/iphone17promax` 自 `6d8ef39` 派生；**最近真机验收基线仍为 `dfa4c21`（kernel-0135 / H-171）**，`dfa4c21..6d8ef39` 的 8 个提交（kernel-0136..0141、`35cee16` 用户态、`6d8ef39` sensors/GNSS/NFC）未见真机验收记录。
+- **本机验证（Windows + Git Bash，沙盒 `.audit/sandbox/p2` = 分支工作树副本 + 干净上游 `f6255b62`/`4a434f86`）**：
+  - `bash scripts/apply-patches.sh --check` → PASS（141 kernel 含新增 `kernel-0142` + 8 opencore，顺序应用全部 clean）；
+  - `bash scripts/apply-patches.sh` 后 `bash scripts/verify-build-gates.sh --static` → **PASS**（含新增 §4d 产品 Profile 检查，0 FAIL）；
+  - `python scripts/build_manifest.py --repo . --numbering` → `patch series ok: 149 patches`；
+  - `pack_boot_payload.py --selftest` PASS；`pack_record.py selftest` 30/30；`cache_archive.py selftest` 22/22；`product_profile.py selftest` 14/14；
+  - `test-boot-interface.py --repo . --uefi-upstream uefi/repo` → 178/179（唯一 FAIL：`--uefi-upstream is a git checkout`，因仓内 `uefi/repo` 是快照而非 git 克隆，属环境限制）；
+  - PyYAML 解析 6 个 workflow 全部通过；`bash -n` 三个改动脚本通过；`python -m py_compile scripts/product_profile.py` 通过。
+- **关键实现**：`product/iphone17promax.json` + `scripts/product_profile.py`（`show/check/gen/loader-args/selftest`）+ `tools/hakios_product_profile.h`；`tools/mkxpc.c`（`AID8023`/`V57`/`v57`/`V57.Default.plist` → 宏）与 `tools/inject_calls.m`（`1206×2622` → 宏）；`patches/kernel-0142-product-identity-bootargs.patch`（loader `run.c` 三个产品字符串可被 cmdline 覆盖，默认值不变，由 `git diff` 生成）；`scripts/pack-darwin26-boot.sh` 追加 `loader-args`；`--identity` 三处帮助文案去 `V57AP`；门禁 §4d + `check.yml` 步骤 + `port/**`/`product/**`/`scripts/product_profile.py` 触发。
+- **未做 / 限制**：本机无 clang/macOS 工具链，未编译；未跑 shellcheck；GitHub REST API 匿名配额耗尽，**未查询 Actions 运行结果**；无任何真机数据（所有真机项仍 `PENDING_DEVICE_TEST`）。根因分析（`memory 7935 MB` = `MAX_MEM_SIZE 0x1F0000000 - 1 MiB`；`MiniIOSurface OOM` = `KMA_DATA_SHARED` 被 VMGO 切碎）为源码静态结论。
+- **已修正的文档不一致**：B-2（最新 main vs 验收基线口径）、B-3（补丁计数口径，`docs/HANDOFF.md` 顶部注）、B-4（`V57AP` 帮助文案）、B-7（mkxpc 四套命名收拢）；B-1（GitHub About 仍写 "Nothing boots yet"）需仓库所有者在网页更新，本轮未改。
+- **待用户确认后进入 Phase 3**：内存窗口（默认 7.75 GiB、独立开关扩窗、引导页表 20→40 页、KVA 复核）；真机 DRAM 12/16 GB 参数化待 `hw.memsize`。
+
+---
+
+## 2026-12-26 A-38：Phase 1 参考仓源码级审计 + Phase 2 六层产品 Profile（无真机）
+
+- **范围**：主仓 `origin/main` 审计（`7f975ea` → `35cee16` → `6d8ef39`）；10 个参考仓浅克隆定点审计（Chiron `1c69fbd`、K90 `18cfc99` + 子模块 `bcc3590`/`4b1cd7d`、xnu-k90-port `bcc3590`、PKR110 `523fd89`、ios-hyper `5d14990`、fuxi `915ac94`、AdrenoMetal `a28c12e`、NativeMetal `13fdbea`、LLM-Docs `90f1a31`、UniXNU `ccd2dc1`）；产出 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`（用户已确认 25 项决策）。
+- **分支**：`port/iphone17promax` 自 `6d8ef39` 派生；**最近真机验收基线仍为 `dfa4c21`（kernel-0135 / H-171）**，`dfa4c21..6d8ef39` 的 8 个提交（kernel-0136..0141、`35cee16` 用户态、`6d8ef39` sensors/GNSS/NFC）未见真机验收记录。
+- **本机验证（Windows + Git Bash，沙盒 `.audit/sandbox/p2` = 分支工作树副本 + 干净上游 `f6255b62`/`4a434f86`）**：
+  - `bash scripts/apply-patches.sh --check` → PASS（141 kernel 含新增 `kernel-0142` + 8 opencore，顺序应用全部 clean）；
+  - `bash scripts/apply-patches.sh` 后 `bash scripts/verify-build-gates.sh --static` → **PASS**（含新增 §4d 产品 Profile 检查，0 FAIL）；
+  - `python scripts/build_manifest.py --repo . --numbering` → `patch series ok: 149 patches`；
+  - `pack_boot_payload.py --selftest` PASS；`pack_record.py selftest` 30/30；`cache_archive.py selftest` 22/22；`product_profile.py selftest` 14/14；
+  - `test-boot-interface.py --repo . --uefi-upstream uefi/repo` → 178/179（唯一 FAIL：`--uefi-upstream is a git checkout`，因仓内 `uefi/repo` 是快照而非 git 克隆，属环境限制）；
+  - PyYAML 解析 6 个 workflow 全部通过；`bash -n` 三个改动脚本通过；`python -m py_compile scripts/product_profile.py` 通过。
+- **关键实现**：`product/iphone17promax.json` + `scripts/product_profile.py`（`show/check/gen/loader-args/selftest`）+ `tools/hakios_product_profile.h`；`tools/mkxpc.c`（`AID8023`/`V57`/`v57`/`V57.Default.plist` → 宏）与 `tools/inject_calls.m`（`1206×2622` → 宏）；`patches/kernel-0142-product-identity-bootargs.patch`（loader `run.c` 三个产品字符串可被 cmdline 覆盖，默认值不变，由 `git diff` 生成）；`scripts/pack-darwin26-boot.sh` 追加 `loader-args`；`--identity` 三处帮助文案去 `V57AP`；门禁 §4d + `check.yml` 步骤 + `port/**`/`product/**`/`scripts/product_profile.py` 触发。
+- **未做 / 限制**：本机无 clang/macOS 工具链，未编译；未跑 shellcheck；GitHub REST API 匿名配额耗尽，**未查询 Actions 运行结果**；无任何真机数据（所有真机项仍 `PENDING_DEVICE_TEST`）。根因分析（`memory 7935 MB` = `MAX_MEM_SIZE 0x1F0000000 - 1 MiB`；`MiniIOSurface OOM` = `KMA_DATA_SHARED` 被 VMGO 切碎）为源码静态结论。
+- **已修正的文档不一致**：B-2（最新 main vs 验收基线口径）、B-3（补丁计数口径，`docs/HANDOFF.md` 顶部注）、B-4（`V57AP` 帮助文案）、B-7（mkxpc 四套命名收拢）；B-1（GitHub About 仍写 "Nothing boots yet"）需仓库所有者在网页更新，本轮未改。
+- **待用户确认后进入 Phase 3**：内存窗口（默认 7.75 GiB、独立开关扩窗、引导页表 20→40 页、KVA 复核）；真机 DRAM 12/16 GB 参数化待 `hw.memsize`。
