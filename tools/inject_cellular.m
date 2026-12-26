@@ -5746,7 +5746,7 @@ make_secondary_cell_entry(void)
 }
 
 static id
-augment_status_data(id data)
+augment_status_data_ex(id data, BOOL force_copy)
 {
 	if (data == nil) {
 		return nil;
@@ -5756,12 +5756,12 @@ augment_status_data(id data)
 		BOOL lone_second = !g_sim_enabled[0] && g_sim_enabled[1] && has_sim2();
 		id entry = lone_second ? make_secondary_cell_entry() : make_cell_entry();
 		id sec = lone_second ? make_disabled_cell_entry() : make_secondary_cell_entry();
-		id mut;
+		id mut = nil;
 
 		if (entry == nil) {
 			return data;
 		}
-		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+		if (!force_copy && [data respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
 			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
 				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
@@ -5769,6 +5769,17 @@ augment_status_data(id data)
 			return data;
 		}
 		mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
+		if (mut != nil && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			[mut release];
+			mut = nil;
+		}
+		if (mut == nil) {
+			Class mcls = objc_getClass("STMutableStatusBarData");
+			if (mcls != Nil) {
+				mut = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(mcls, sel_registerName("alloc")),
+				    sel_registerName("init"));
+			}
+		}
 		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
 			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
@@ -5781,6 +5792,12 @@ augment_status_data(id data)
 		cell_log("statusbar: augment_status_data EXCEPTION: %s", e.name.UTF8String);
 	}
 	return data;
+}
+
+static id
+augment_status_data(id data)
+{
+	return augment_status_data_ex(data, NO);
 }
 
 static void
@@ -5823,6 +5840,10 @@ desc_of(id o)
 	return [s isKindOfClass:[NSString class]] ? [s UTF8String] : "?";
 }
 
+static int sb_last_window_count;
+static int sb_apply_detail_logs;
+static BOOL sb_ever_applied;
+
 static void
 apply_statusbar_view(id v, int depth)
 {
@@ -5837,11 +5858,32 @@ apply_statusbar_view(id v, int depth)
 		} @catch (NSException *e) {
 			cur = nil;
 		}
+		if (cur == nil) {
+			Class mcls = objc_getClass("STMutableStatusBarData");
+			if (mcls != Nil) {
+				cur = [((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(mcls, sel_registerName("alloc")),
+				    sel_registerName("init")) autorelease];
+			}
+		}
 		if (cur != nil && orig_stbar_update != NULL) {
-			id aug = augment_status_data(cur);
+			/* Never mutate currentData in place: STUIStatusBar diffs against that snapshot. */
+			id aug = augment_status_data_ex(cur, YES);
 			if (aug != nil) {
 				orig_stbar_update(v, sel_registerName("updateWithData:"), aug);
 				sb_applied_count++;
+				if (sb_apply_detail_logs < 2) {
+					sb_apply_detail_logs++;
+					id ce = nil, se = nil;
+					@try {
+						ce = [aug valueForKey:@"cellularEntry"];
+						se = [aug valueForKey:@"secondaryCellularEntry"];
+					} @catch (NSException *e) {
+						(void)e;
+					}
+					cell_log("statusbar: applied bar#%d cur=%p aug=%p same=%d cell=%s sec=%s",
+					    sb_applied_count, (void *)cur, (void *)aug, cur == aug ? 1 : 0,
+					    desc_of(ce), desc_of(se));
+				}
 			}
 		}
 	}
@@ -5861,20 +5903,58 @@ apply_statusbar(void)
 {
 	Class uiapp = objc_getClass("UIApplication");
 	id app, windows;
+	NSMutableArray *all_windows = [NSMutableArray array];
+	NSMutableSet *seen = [NSMutableSet set];
 
 	if (uiapp == Nil) {
+		sb_last_window_count = 0;
 		return;
 	}
 	app = ((id (*)(id, SEL))objc_msgSend)(uiapp, sel_registerName("sharedApplication"));
 	if (app == nil) {
+		sb_last_window_count = 0;
 		return;
 	}
-	windows = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
-	if (![windows isKindOfClass:[NSArray class]]) {
-		return;
+	@try {
+		windows = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+		if ([windows isKindOfClass:[NSArray class]]) {
+			for (id w in (NSArray *)windows) {
+				NSValue *key = [NSValue valueWithPointer:(const void *)w];
+				if (![seen containsObject:key]) {
+					[seen addObject:key];
+					[all_windows addObject:w];
+				}
+			}
+		}
+	} @catch (NSException *e) {
+		(void)e;
 	}
+	@try {
+		if ([app respondsToSelector:sel_registerName("connectedScenes")]) {
+			id scenes = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes"));
+			if ([scenes respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) {
+				for (id scene in scenes) {
+					if ([scene respondsToSelector:sel_registerName("windows")]) {
+						id sws = ((id (*)(id, SEL))objc_msgSend)(scene, sel_registerName("windows"));
+						if ([sws isKindOfClass:[NSArray class]]) {
+							for (id w in (NSArray *)sws) {
+								NSValue *key = [NSValue valueWithPointer:(const void *)w];
+								if (![seen containsObject:key]) {
+									[seen addObject:key];
+									[all_windows addObject:w];
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	sb_last_window_count = (int)[all_windows count];
 	sb_applied_count = 0;
-	for (id w in (NSArray *)windows) {
+	for (id w in all_windows) {
 		apply_statusbar_view(w, 0);
 	}
 }
@@ -6055,11 +6135,14 @@ hakios_cellular_init(void)
 			__block int last_data_slot = -1;
 			__block BOOL last_s1 = YES, last_s2 = YES;
 			__block int refresh_logs = 0;
-			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 6ull * NSEC_PER_SEC),
+			__block BOOL zero_bar_logged = NO;
+			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
 			    5ull * NSEC_PER_SEC, 1ull * NSEC_PER_SEC);
 			dispatch_source_set_event_handler(sb_refresh_timer, ^{
 				@autoreleasepool {
 					prefs_load();
+					int sim = kernel_int("kern.hakios.cellular_sim");
+					int sim2 = kernel_int("kern.hakios.cellular_sim2");
 					int bars = kernel_int("kern.hakios.cellular_bars");
 					int data = kernel_int("kern.hakios.cellular_data");
 					int reg = kernel_int("kern.hakios.cellular_registered");
@@ -6074,20 +6157,29 @@ hakios_cellular_init(void)
 					    g_sim_enabled[0] != last_s1 ||
 					    g_sim_enabled[1] != last_s2);
 					BOOL keep_5g = (data == 1 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0 && (++sb_tick % 3) == 0);
-					if (changed || keep_5g) {
+					if (changed || keep_5g || !sb_ever_applied) {
 						apply_statusbar();
-						sb_applied_bars = (unsigned)bars;
-						sb_applied_data = (unsigned)data;
-						sb_applied_reg = (unsigned)reg;
-						last_radio = radio;
-						last_mode = mode;
-						last_data_slot = g_data_slot;
-						last_s1 = g_sim_enabled[0];
-						last_s2 = g_sim_enabled[1];
-						if (refresh_logs < 3) {
-							refresh_logs++;
-							cell_log("statusbar: refreshed %d bar(s) (bars=%d data=%d reg=%d radio=%d mode=%u)",
-							    sb_applied_count, bars, data, reg, radio, mode);
+						if (sb_applied_count > 0) {
+							sb_ever_applied = YES;
+							sb_applied_bars = (unsigned)bars;
+							sb_applied_data = (unsigned)data;
+							sb_applied_reg = (unsigned)reg;
+							last_radio = radio;
+							last_mode = mode;
+							last_data_slot = g_data_slot;
+							last_s1 = g_sim_enabled[0];
+							last_s2 = g_sim_enabled[1];
+							if (refresh_logs < 4) {
+								refresh_logs++;
+								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
+								    sb_applied_count, sb_last_window_count, bars, data, reg, radio,
+								    sim, sim2, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0,
+								    g_data_slot, mode);
+							}
+						} else if (!zero_bar_logged) {
+							zero_bar_logged = YES;
+							cell_log("statusbar: 0 bars found yet in %d win(s); will retry on next tick",
+							    sb_last_window_count);
 						}
 					}
 				}

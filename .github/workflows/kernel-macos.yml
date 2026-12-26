@@ -723,6 +723,10 @@ jobs:
           # Pure-C (zero Foundation/ObjC) MobileGestalt Exclaves mic disable for audiomxd before MediaExperience dispatch_once
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-audiomg.dylib \
             -framework CoreFoundation -o "$D26/libhakios-audiomg.dylib" "$PWD/tools/inject_audiomg.c"
+          # Pure-C (zero Foundation/ObjC, zero vm_protect) CoreMedia endpointmanager.xpc anonymous stub for audiomxd
+          # Ported from GIT-LINCC/nx789j-hakios-ios26 userland/inject_audiomxd26.c (eliminates ~148% idle launchd+audiomxd CPU storm)
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-audiomxd.dylib \
+            -framework CoreFoundation -o "$D26/libhakios-audiomxd.dylib" "$PWD/tools/inject_audiomxd.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \

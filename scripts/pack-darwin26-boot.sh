@@ -474,7 +474,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
-	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib
+	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib
 	liblocationd-silo.dylib
 )
 for item in "${REQ_D26[@]}"; do
@@ -791,15 +791,20 @@ CELLJOB
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
-		<string>com.apple.StatusKit.local</string>
-		<string>com.apple.StatusKit.presence</string>
-		<string>com.apple.StatusKit.publish</string>
-		<string>com.apple.StatusKit.subscribe</string>
 		<string>com.apple.passd.assertions</string>
 		<string>com.apple.passd.in-app-payment</string>
 		<string>com.apple.passd.library</string>
 		<string>com.apple.passd.payment</string>
 	</array>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>32</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>32</integer>
+		<key>JetsamPriority</key>
+		<integer>90</integer>
+	</dict>
 	<key>Label</key>
 	<string>com.hakios.xpc-sink</string>
 	<key>MachServices</key>
@@ -812,6 +817,8 @@ CELLJOB
 		<true/>
 		<key>com.apple.StatusKit.subscribe</key>
 		<true/>
+		<key>com.apple.backupd</key>
+		<true/>
 		<key>com.apple.passd.assertions</key>
 		<true/>
 		<key>com.apple.passd.in-app-payment</key>
@@ -819,6 +826,10 @@ CELLJOB
 		<key>com.apple.passd.library</key>
 		<true/>
 		<key>com.apple.passd.payment</key>
+		<true/>
+		<key>com.apple.wifianalyticsd</key>
+		<true/>
+		<key>com.apple.wifianalyticsd.devicestore</key>
 		<true/>
 	</dict>
 	<key>ProgramArguments</key>
@@ -837,7 +848,7 @@ CELLJOB
 </dict>
 </plist>
 XPCSINK
-		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit/passd, on-demand)"
+		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit adaptive hold, passd, backupd, wifianalyticsd)"
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
@@ -860,6 +871,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
+/hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -886,6 +898,7 @@ else
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
+/hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/liblocationd-silo.dylib locationd
 CONF
