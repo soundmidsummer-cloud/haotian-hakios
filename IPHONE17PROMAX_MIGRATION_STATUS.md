@@ -1,6 +1,6 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
-- 分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；`main` 未被改写）
+- 分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合并了 `origin/main` 的 `8d357e4` CI 修复，合并提交 `f412eb5`；`main` 未被改写）
 - **最近真机验收基线：`dfa4c21`（`kernel-0135` / `H-171`）**；`dfa4c21..6d8ef39` 的提交未见真机验收记录
 - 状态词：`DONE(Pn)` 已完成并有可复现证据；`READY` 方案就绪待实施；`PENDING_DEVICE_TEST` 必须真机验证；`BLOCKED` 缺前置条件
 - 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本仓库**均不存在**，一律 `PENDING_DEVICE_TEST`
@@ -58,16 +58,43 @@
 
 ---
 
-## 3. 内存治理方案（Phase 3，READY，未实施）
+## 3. 内存治理（Phase 3，DONE-P3 代码与主机测试；真机 `PENDING_DEVICE_TEST`）
 
-用户确认的执行口径：**“默认保持 7.75 GiB 窗口、扩窗走独立开关；不把 zone VA 16 GiB 直改 12 GiB；K90 按项 backport 不整体升级；不替换 AnnibaleMetal；不引入 ADT/`owned_memory_size`”**；真机 DRAM 规格**先按 12 GB / 16 GB 两档参数化，等真机 `hw.memsize` 读数再定默认值**。
+执行口径（用户确认）：**“默认保持 7.75 GiB 窗口、扩窗走独立开关；不把 zone VA 16 GiB 直改 12 GiB；K90 按项 backport 不整体升级；不替换 AnnibaleMetal；不引入 ADT/`owned_memory_size`”**；真机 DRAM 规格先按 12 GB / 16 GB 两档参数化，默认值等 D-01 读数再锁。
 
-| 问题 | 根因（源码级，已核对上游原文） | haotian 现状 | Phase 3 计划 |
-|---|---|---|---|
-| A. `memory 7935 MB` | loader `arch/arm64/boot/src/conventions.h:18` `MAX_MEM_SIZE = 0x1F0000000ULL`（7.75 GiB；注释 "the kernel's bootstrap page tables cover 8"）；`window.c` 取最大空闲块（32 MiB 对齐）；`run.c` `boot_args.memSize = win_size - 1 MiB`；XNU 4K 页 `BOOTSTRAP_TABLE_SIZE = ARM_PGBYTES*20`（上游 `kernel/patches/0002`，覆盖 8 GiB） | 未改 | 加独立开关（boot-arg / 打包选项，默认关，保持 7.75 GiB）；打开时同步引导页表 20→40 页（Chiron Wave 80 机制，仅取值不同）并复核 KVA；先以真机 `hw.memsize` / `vm_stat` / `oem memmap` 决定对 12/16 GB 两档的窗口上限 |
-| B. `MiniIOSurface: no memory for ... (19 surfaces, 78 MB in use)` | `MiniIOSurface` 走 `kmem_alloc(KMA_DATA_SHARED)`；旧 `VMGO_MAX_KDATA_SIZE=128 MiB` 时 16 KB–1 MB 分配切 8–16 slot 守卫块把共享 VA 区切碎（VA 耗尽，不是物理 RAM 不足） | `kernel-0086/0109` 已改：`VMGO_MAX_KDATA_SIZE=0`、`ZONE_MAP_VA_SIZE 16 GiB`、compressor ≤4 GiB、`vm_pressure_response` 用 `sane_size`、共享数据区约 5.4 GB、`GPU_KEPT_BYTES=256 MiB` | 先真机确认 OOM 是否归零（D-02）；Host 侧加窗口/预算不变量测试；扩窗后按 Chiron `vm_kern` 5/8 方案仅作备选复核，不预设 |
+### 3.1 两个问题的根因（源码级，已核对上游 loader 与 XNU 12377 源码）
 
-安全红线：不伪造 `hw.memsize`；`memSizeActual` 语义不变（`memSize - excluded`）；扩窗失败可回退默认窗口；不照抄 K90 13 GiB / Chiron 12 GiB 数值。
+- **A. `memory 7935 MB`**：不是总 RAM，也不是可用 RAM。上游 `arch/arm64/boot/src/conventions.h:18` `MAX_MEM_SIZE = 0x1F0000000ULL`（7.75 GiB）；`window.c choose_window()` 取最大 EfiConventionalMemory 块（32 MiB 对齐、避开 payload 区）再截到 `MAX_MEM_SIZE`；`run.c` 写 `boot_args.memSize = win_size - PANIC_LOG_RESERVE(1 MiB)` → `0x1F0000000 - 0x100000 = 7935 MiB`。7.75 GiB 的天花板来自 4 KiB 页引导页表：XNU `osfmk/arm64/start.s` 为 V=P 与 KVA 两个映射各分配 1 张 L1 页 + 每 GiB 一张 L2 页（合计 `2 + 2*ceil(memSize/1 GiB)`）；上游把 `osfmk/arm/pmap/pmap.h` 的 `BOOTSTRAP_TABLE_SIZE` 从 Apple 的 8 页（2 GB）改为 `ARM_PGBYTES*20`（8 GiB：2+2×8=18 ≤ 20）。
+- **B. `MiniIOSurface: no memory for ... (19 surfaces, 78 MB in use)`**：`MiniIOSurface` 走 `kmem_alloc(KMA_DATA_SHARED)`；旧 `VMGO_MAX_KDATA_SIZE=128 MiB` 时 16 KB–1 MB 分配切 8–16 slot 守卫块把共享 VA 区切碎（是 VA 碎片/耗尽，不是物理 RAM 不足）。`kernel-0086` 与 `kernel-0109` 已套用 K90 方案（`VMGO_MAX_KDATA_SIZE=0`、`ZONE_MAP_VA_SIZE=16 GiB`、compressor 池 ≤4 GiB、`vm_pressure_response` 用 `sane_size`、`GPU_KEPT_BYTES=256 MiB`）；本阶段不改这些值，是否归零待 D-02 真机计数。
+
+### 3.2 已交付（独立开关默认关，off 时 payload 条目逐字节不变）
+
+| 交付 | 文件 | 说明 |
+|---|---|---|
+| Profile 窗口档位 | `product/iphone17promax.json` → `device.memory`；`scripts/product_profile.py`（`mem-window TIER`） | 默认 `0x1F0000000`（7.75 GiB，开关关）；档位 `12gb=0x2C0000000`（11 GiB）、`16gb=0x3C0000000`（15 GiB）；硬上限 `0x480000000`（18 GiB）；对齐 `0x02000000`；引导页表 40 页；`ram_gb` 为 `null`（`PENDING_DEVICE_TEST`） |
+| loader 扩窗开关 | `patches/kernel-0144-loader-memsize-window-cap.patch`（`arch/arm64/boot/src/{conventions.h,payload.c,window.c}`） | 新 XNUP 条目 `memsize`（十六进制文本，NUL 结尾）：向下对齐 32 MiB、超过 `MAX_MEM_SIZE_LIMIT` 截到 18 GiB 并打印；`choose_window()` 用 `min(最大空闲块, memsize 上限)`，未带条目时 `max_mem = MAX_MEM_SIZE`；`MAX_MEM_SIZE` 默认值未改 |
+| 引导页表 | `patches/kernel-0143-bootstrap-page-tables-40-for-window.patch`（改上游 `kernel/patches/0002-platform-arm64.patch`） | `BOOTSTRAP_TABLE_SIZE` 20 → 40 页（4 KiB，+80 KiB 静态 BSS）：18 GiB 需 38 页 ≤ 40，15 GiB 需 32 页，7.75 GiB 仍只需 18 页；默认窗口不触达新增额度 |
+| 打包开关 | `scripts/pack-darwin26-boot.sh --mem-window TIER`、`scripts/pack_boot_payload.py --mem-window TIER` | `off`/`default`（默认）不写 `memsize` 条目；`12gb`/`16gb`/`0xHEX` 经 `product_profile.py mem-window` 解析校验后写入 XNUP（`--emit-run-files` 的 `run.payload` 同步）；未知档位、未对齐、超 18 GiB 直接退出码 2 |
+| 主机回归 | `scripts/test-memory-window.py`（35 项）、`scripts/test-boot-interface.py`（新增 9 项）、`product_profile.py selftest`（25 项）、`pack_boot_payload.py --selftest`、`verify-build-gates.sh` §4d、`check.yml` 新步骤 | 覆盖 常量一致性（profile ↔ loader ↔ kernel 补丁）、loader/kernel 源码契约、合成内存图的窗口策略（off=7935 MB、12gb=11263 MB、16gb=15359 MB、空闲块更小服从空闲块、越界截断、未对齐向下取整）、引导页表算术、KVA 静态估算下界 |
+| 文档 | 本文件、`product/README.md`、`DECISIONS.md`（D-35..D-39）、`EVIDENCE_LEDGER.md`（A-39）、`RESEARCH_LOG.md`、`HAOTIAN_BASELINE_AUDIT.md` §7、`REFERENCE_AUDIT_AND_DECISIONS.md` §11 | 口径与实现一致；Phase 2 重复追加的 DECISIONS/RESEARCH_LOG/EVIDENCE_LEDGER 段落已去重 |
+
+### 3.3 两档参数与 KVA 静态估算（算术，不是真机测量）
+
+| 档位 | `memsize` | 窗口上限 | memSize（窗口 − 1 MiB） | 引导页表需求 | 估算 shared data KVA |
+|---|---|---|---|---|---|
+| off（默认） | 无条目 | `0x1F0000000`（7.75 GiB） | 7935 MB | 18 / 20（旧预算也够） | ≈5.32 GiB |
+| `12gb` | `0x2C0000000` | 11 GiB | 11263 MB | 24 / 40 | ≈4.39 GiB |
+| `16gb` | `0x3C0000000` | 15 GiB | 15359 MB | 32 / 40 | ≈3.25 GiB |
+| 硬上限 | — | `0x480000000`（18 GiB） | 18431 MB | 38 / 40 | ≈2.39 GiB |
+
+估算方法：kernel VA 上限 `0xFFFFFFFBFFFFFFFF` − 内核基址 `0xFFFFFFF004000000` = 47.94 GiB；减去窗口、0.5 GiB 内核映像/参数/PTOV/随机滑移余量、以及 16 GiB zone VA + 1 GiB kmem_io + 4.02 GiB compressor 固定占用；剩余按 XNU `osfmk/vm/vm_kern.c kmem_add_extra_claims` 的 3 个 ptr 区（各 1/7）与 private/shared 对半分，shared = 2/7。15 GiB 窗口下共享区仍 ≈3.25 GiB（> 3 GiB 下界），故**保持 zone VA 16 GiB、不启用 Chiron 的 12 GiB zone VA 或 5/8 分配**；若真机扩窗后 `vm_stat` / KMA_DATA_SHARED OOM 显示压力，再把二者作为独立备选另立决策（需真机数据支持）。
+
+### 3.4 安全红线与真机验证入口（全部 `PENDING_DEVICE_TEST`）
+
+- 不伪造 `hw.memsize`（它由 XNU 按 `memSize` 自算）；`memSizeActual` 语义不变；不改 `ZONE_MAP_VA_SIZE`；不引入 `owned_memory_size` / `darwinboot-memory-size`；扩窗失败/不合法由打包器在生成镜像前拒绝，真机失败可去掉 `--mem-window` 回退默认窗口。
+- 默认启动（不带开关）：日志仍为 `largest free block ...` → `phys window ... size 1f0000000` → `memory 7935 MB`，且不出现 `memsize` 行。
+- 扩窗启动（`--mem-window 12gb|16gb`）：loader 多打一行 `memsize <cap>: window capped to <cap>`；`phys window` 的 size = min(最大空闲块, 档位)；内核 `memory <N> MB` = 窗口 − 1 MiB；不得出现 `BOOTSTRAP_TABLE_SIZE too small for memory config`、`Unsupported memory configuration` 或 `kmem_range_init` panic。
+- 只读采集：`sysctl hw.memsize`、`vm_stat`、`dmesg | grep -E "largest free block|phys window|memsize|memory [0-9]+ MB"`、启动后滑动 10 分钟 `MiniIOSurface: no memory` 计数（D-01..D-03）。
 
 ---
 
@@ -116,9 +143,9 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 
 | # | 待验证项 | 判据 | 阶段 |
 |---|---|---|---|
-| D-01 | 真机 DRAM 规格与 `hw.memsize`（12 还是 16 GB；当前 `memory 7935 MB`） | `sysctl hw.memsize`、`vm_stat`、`physmem`、loader `largest free block`/`phys window` | P3 |
-| D-02 | `MiniIOSurface` OOM 在最新载荷是否归零 | 启动+滑动 10 分钟 OOM 计数 = 0 | P3 |
-| D-03 | 扩窗补丁（Phase 3）后 XNU 启动、无 `kmem_range_init` panic | 新 `memory` 值、0 panic | P3 |
+| D-01 | 真机 DRAM 规格与 `hw.memsize`（12 还是 16 GB；默认窗口下 `memory 7935 MB`） | `sysctl hw.memsize`、`vm_stat`、`physmem`、loader `largest free block`/`phys window`；回传后填 `device.memory.ram_gb` 并锁定默认档 | P3 |
+| D-02 | `MiniIOSurface` OOM 在最新载荷是否归零 | 启动+滑动 10 分钟 OOM 计数 = 0（`kernel-0109` 之后首次真机计数） | P3 |
+| D-03 | 扩窗补丁（Phase 3）后 XNU 启动、无 `BOOTSTRAP_TABLE_SIZE too small` / `kmem_range_init` panic | 带 `--mem-window 12gb`（或 `16gb`）时日志 `memsize <cap>: window capped to <cap>`、`memory` 新值 = 窗口 − 1 MiB、0 panic；去掉开关回退 `7935 MB` | P3 |
 | D-04 | 新 IDNT 下 `hw.machine`、`hw.model`、display-size/scale | `sysctl hw.machine` → `iPhone18,2`；`display-size 1320×2868@3`；桌面正常 | P2 后续 |
 | D-05 | 1320×2868 → 1440×3200 QSEED3LITE 缩放与触摸坐标 | 无黑边/拉伸、触摸落点正确 | P2 后续 / P5 |
 | D-06 | 桌面/滑动/动画 FPS、P50/P95/P99、1% Low、Deadline Miss、GPU wait | 基线（60 FPS）先记录；120 Hz 可用后另测 | P5 |
@@ -135,7 +162,7 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 |---|---|---|
 | P1 | 基线与 10 个参考仓审计、25 项决策表 | **完成**（用户已确认 25 项照此执行）；见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md` |
 | P2 | 派生分支、文档落库、六层 Profile、硬编码收拢、一致性检查、CI 触发 | **完成（待用户确认）**；本文件 §2 |
-| P3 | 内存治理（窗口开关 / 引导页表 / KVA 复核 / OOM 观测） | 未开始（READY） |
+| P3 | 内存窗口开关（`memsize` + 40 页引导页表）、`12gb`/`16gb` 档位参数化、KVA 静态复核、OOM 观测入口 | **完成（代码 + 主机回归 + 默认关；待用户确认与真机 D-01..D-03）**；本文件 §3 |
 | P4 | GPU/Metal：IR3 缓存、回收重试、256-IB、BO 池评估 | 未开始（READY） |
 | P5 | 刷新率/长帧/温控/调度 | 未开始（READY） |
 | P6 | 架构整理、CI 回归、交付包（`fastboot boot` + SHA256 + 只读诊断 + 回退） | 未开始 |
@@ -144,6 +171,6 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 
 ## 9. 诚实口径
 
-- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0142`、门禁/CI 接入、文档同步，以及 `HAOTIAN_BASELINE_AUDIT.md` §3 列出的沙盒验证。
-- **未做**：macOS 真实编译（XNU/UEFI/arm64e/AnnibaleMetal）、GitHub Actions 运行结果核对（API 配额耗尽；推送本分支后由 Actions 产生）、任何真机操作。
-- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在。
+- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0142`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0143` 40 页引导页表、`kernel-0144` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py` 与门禁/CI），以及 `HAOTIAN_BASELINE_AUDIT.md` §3 与 Phase 3 报告列出的沙盒验证。
+- **未做 / 待确认**：macOS 真实编译与 GitHub Actions 结果以推送后 Actions 为准（见 Phase 3 报告）；任何真机操作；默认窗口仍为 7.75 GiB（等 D-01）。
+- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在（§3.3 的 KVA 数字是源码常量算术，不是测量）。

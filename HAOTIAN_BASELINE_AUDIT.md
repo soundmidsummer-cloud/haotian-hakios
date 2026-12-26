@@ -148,6 +148,8 @@
        └─ 上游 loader: arch/arm64/boot/src/window.c choose_window()
             - 取最大 EfiConventionalMemory 连续块，BASE_ALIGN = 32 MiB 对齐，避开 PAYLOAD_BASE 0xB9000000..0xBD000000（64 MiB）
             - 上限 MAX_MEM_SIZE = 0x1F0000000（7.75 GiB；conventions.h:18，注释 "the kernel's bootstrap page tables cover 8"）
+            - Phase 3 新增可选上限 MAX_MEM_SIZE_LIMIT = 0x480000000（18 GiB；kernel-0144 的 payload "memsize" 条目），
+              配套引导页表 20→40 页（kernel-0143；2 L1 + 每 GiB 2 张 L2，18 GiB 用 38 页）
             - win_size = min(最大空闲块, MAX_MEM_SIZE)；另保留 LOW_DMA_SIZE = 128 MiB（<4 GiB 设备 DMA）
        └─ run.c:  boot_args.memSize = memSizeActual = win_size - PANIC_LOG_RESERVE(1 MiB)
             → 0x1F0000000 - 0x100000 = 0x1EF00000 = 7935 MiB
@@ -162,7 +164,7 @@
 ```
 
 **结论**：内存治理有两个独立问题——
-1. **物理窗口上限**（`memory 7935 MB`）：受 `MAX_MEM_SIZE` 7.75 GiB 与 8 GiB 引导页表上限约束，10 GiB+ 物理 RAM 闲置；扩窗方案见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3（默认保持现值，独立开关，先读真机内存事实）。
-2. **内核 VA 碎片/OOM**：`KMA_DATA_SHARED` 被 VMGO 切碎；`kernel-0109` 已缓解，需真机确认是否归零。
+1. **物理窗口上限**（`memory 7935 MB`）：受 `MAX_MEM_SIZE` 7.75 GiB 与 8 GiB 引导页表上限约束，10 GiB+ 物理 RAM 闲置；Phase 3 已实现独立扩窗开关（`kernel-0143` 引导页表 20→40 页、`kernel-0144` payload `memsize` 上限 18 GiB、打包器 `--mem-window 12gb|16gb`，默认 off 仍为 7.75 GiB），细节与两档参数、KVA 静态估算见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3。
+2. **内核 VA 碎片/OOM**：`KMA_DATA_SHARED` 被 VMGO 切碎；`kernel-0109` 已缓解，Phase 3 未改其 KVA 值（zone VA 16 GiB、compressor ≤4 GiB），需真机确认是否归零（D-02）。
 
 > 红线：`MAX_MEM_SIZE` / 引导页表 / KVA / `memSize` 的调整必须以真机 `hw.memsize`、`oem memmap` 与物理 RAM 规格确认为前提（Xiaomi 15 Pro 有 12 GB / 16 GB 两档；本分支按“先参数化、等真机读数再定默认值”处理）。`owned_memory_size` / `darwinboot-memory-size` 属 UniXNU/ADT 体系，haotian 不引入。
