@@ -338,3 +338,13 @@
 
 真机验证（D-01..D-03）与主机回归清单见 `IPHONE17PROMAX_MIGRATION_STATUS.md` §3、`EVIDENCE_LEDGER.md` A-39。
 
+
+### 12.1 Phase 4 落地状态（2026-12-26，A-40）
+
+| 来源 | 参考机制 | 结论 | haotian 落地（不照搬数值） |
+|---|---|---|---|
+| K90@`bcc3590` `AnnibaleGPUMemory.inc` | `reclaimSpace()` 等待失败后再扫一次（finalRecheck）+ `adreno8_bo_report_final_no_range` 诊断 | **Adapt（已实施）** | `kernel-0146`：`BoardGPU.cpp` 的 `reclaimAddress()`（boot-arg `gpu_reclaim` 默认 1）释放所有客户端 kept + reap → 重试 → 等一个 pending fence ≤50 ms（放锁）→ 最终扫描一次 → 限频 `NO_RANGE` 行（`hakios_gpu_space` 状态）。未引入 K90 多环/多 fence 数组改动（haotian 无该代码路径） |
+| PKR110@`523fd89` `AnnibaleGPUSubmit.inc`/`AnnibaleGPU.cpp` | 256-IB 上限 + 按 `nr_cmds` 动态分配地址/字数数组 | **Adapt（已实施，默认关）** | `kernel-0147`：boot-arg `gpu_ib256` 默认 0（保持 128 上限）；=1 时上限 256 + `IONew`/`IODelete`；复用 haotian 后端既有 `ADRENO8_HWCTX_MAX_IBS`=64 的 FIFO 分块与 8192-word ring，不引入任何 Turnip/m2v 代码 |
+| K90 `3b33f375` Mesa 0015 + `c8102945` `annibalemetal_stitch.inc` | 跨 UID 缓存权限 0777/0666、Mach-O UUID 命名空间、GPU chip id / ABI / 驱动 feature bits 进入缓存键 | **Adapt（部分既有 + 已加固）** | Mesa 0015 权限/UUID/`renderer` 与 ramfs `msync` 在钉版已存在（不动，`build-annibale-metal.sh` step 2a 失败即停校验）；新增 `patches/annibale/0003`：AIR 键升级 `annibale-air-v3-chip-abi-features`（`-annibaleChipId` + bundle LC_UUID + `RW_AIR_CACHE_DRIVER_FEATURES` + 原有常量/描述符输入） |
+| PKR110 `AnnibaleGPUMemory.inc` `gSpares`（8 尺寸×3、192 MiB、后台预分配）、640 MiB kept | BO 保留池 + 备用池 | **Prototype → 暂缓（保持 Keep）** | 评估后不启用：haotian 保持 `GPU_KEPT_BYTES` 256 MiB / 512 槽 / 60 s / `gpu_keep=1` 与内存压力 `trim_all`；12/16 GB 与 wired 数据未回测（D-01/D-08），重访条件见 `DECISIONS.md` D-44 |
+| K90 版本 `c8102945/3b33f375` → `bcc3590/4b1cd7d` | 整仓升级 | **维持不整体升级** | 仍钉原版本 + `patches/annibale/0001..0003`；NativeMetal / `xpool=2048` 仅登记不启动 |

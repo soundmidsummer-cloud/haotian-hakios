@@ -262,3 +262,36 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 - **背景**：`kernel-0109` 已改 `VMGO_MAX_KDATA_SIZE=0` 并限流 OOM 日志；其效果需真机计数（D-02），本机无法验证。
 - **决策**：Phase 3 不再改 `MiniIOSurface.cpp` / `vm_map_store.c`；新增 `scripts/test-memory-window.py`（常量一致性 + 源码契约 + 合成内存图策略 + 引导页表算术 + KVA 下界），扩展 `test-boot-interface.py` 与 `pack_boot_payload.py --selftest`，接入 `verify-build-gates.sh` §4d 与 `check.yml`。
 - **后果**：窗口相关改动全部有主机回归；真机 OOM 归零仍为 `PENDING_DEVICE_TEST`。另：Phase 2 追加文档时 `DECISIONS.md` / `RESEARCH_LOG.md` / `EVIDENCE_LEDGER.md` 各出现一次重复段落，本阶段文档提交已去重。
+
+---
+
+## 2026-12-26 `port/iphone17promax`：Phase 4 GPU / Metal 决策（A-40）
+
+### D-40 合并 main 到 `02ae7da`；本分支三个补丁顺延为 `kernel-0143..0145`
+- **背景**：`origin/main` 前进到 `02ae7da`（`kernel-0142-dsds-dual-voice-clients`、`a004c42` statusbar/cc、`423ff4b` thermal+freeze/xpc-sink/chronod、H-172 文档）；main 的 `kernel-0142` 与本分支的 `0142-product-identity-bootargs` 编号冲突；`README.md` / `README_EN.md` / `cellular-dylib.yml` 冲突，`pack-darwin26-boot.sh` / `mkxpc.c` / `inject_calls.m` 自动合并。
+- **决策**：合并 main；本分支三个补丁顺延：`kernel-0142-product-identity-bootargs` → `kernel-0143-product-identity-bootargs`，`kernel-0143-bootstrap-page-tables-40-for-window` → `kernel-0144-...`，`kernel-0144-loader-memsize-window-cap` → `kernel-0145-...`；全部引用同步更新；序列 146 kernel + 8 opencore = 154；最近真机验收基线更新为 main 的 `423ff4b`（`kernel-0142` / H-172），更早为 `dfa4c21`。
+- **后果**：编号保持唯一连续；Phase 2/3 期间引用旧编号的文档同步改为新编号。
+
+### D-41 缓存键加固：AIR v3（chip id + bundle UUID + feature bits）；Mesa IR3 既有覆盖
+- **背景**：核对 K90 钉版 `3b33f375`/`c8102945`（2026-12-16）：Mesa 0015 的跨 UID `0777`/`0666` + `fchmod`、Mach-O UUID 命名空间、`renderer` 与上游 ramfs `msync` 均已在钉版中；但 AnnibaleMetal AIR 缓存键只含基础 `bitCodeHash`、函数/特化名、常量字节、描述符 compiler inputs 与编译环境标志，缺 GPU Chip ID / 驱动 ABI / Driver Feature Bits。
+- **决策**：`patches/annibale/0003` 将 AIR 键升为 `annibale-air-v3-chip-abi-features`：加入 `-annibaleChipId`（内核 MSM PARAM 0x03 低 32 位）、AnnibaleMetal bundle LC_UUID、`RW_AIR_CACHE_DRIVER_FEATURES`，保留原全部输入。NIR 缓存为与芯片无关的纯 IR（路径带 libannibaleair UUID）；机器码只进 IR3 磁盘缓存（libannibaleair UUID + renderer + Mesa shader key + driver_flags）。`build-annibale-metal.sh` 新增 step 2a：校验 Mesa 0015 的权限/UUID/renderer 标记与 0003 应用标记，缺失即构建失败。
+- **后果**：旧 AIR v2 缓存自然失效；写缓存与读缓存的芯片/驱动 ABI 不一致时不命中；不改 Mesa 补丁与 K90 钉版。
+
+### D-42 GPU 地址空间回收重试 + `NO_RANGE` 诊断（默认开，boot-arg 可关）
+- **背景**：haotian `BoardGPU.cpp` 在 `hakios_gpu_address()` 失败即返回，不释放其它客户端 kept 缓冲，也不等待 given-back 缓冲被 GPU 用完；K90 `AnnibaleGPUMemory.inc reclaimSpace()` 有 finalRecheck 与 `adreno8_bo_report_final_no_range` 诊断。
+- **决策**：`patches/kernel-0146`：boot-arg `gpu_reclaim` 默认 1；`reclaimAddress()` 先释放所有客户端 kept 缓冲并 reap 已完成的 given-back 缓冲后重试；若仍有 pending fence，等一个 fence 至多 `GPU_RECLAIM_WAIT_MS` = 50 ms（`gpuWait` 放锁），第二遍最终扫描不再等待；失败打印限频（1 秒至多一行）`HakiosGPU: NO_RANGE:` 诊断（含 `hakios_gpu_space()` 状态）。`newBuffer()` 先取地址后选 handle，等待后重验 `fClosed`，无 handle 时释放地址。
+- **后果**：正常路径零变化；仅地址耗尽时多一轮释放与最长 50 ms 等待；`gpu_reclaim=0` 恢复旧行为。
+
+### D-43 256-IB 提交：boot-arg `gpu_ib256` 默认 0；开启时上限 256 + 动态数组
+- **背景**：haotian `GPU_SUBMIT_CMDS 128` 硬上限 + 栈数组；PKR110 stage 58e–58h 提到 256 并动态分配；haotian 后端 `adreno8_gpu_submit_prio()` 已把 >64 IB 按 `ADRENO8_HWCTX_MAX_IBS`(=64) 分块到同一 FIFO slot，ring 容量 8192 words 足够 256 IB（需 1088）。
+- **决策**：`patches/kernel-0147`：`gpu_ib256=0` 保持 128 上限（数组改为 `IONew` 但上限不变）；`=1` 时上限 256，`addresses[]`/`words[]` 按 `nr_cmds` 分配并在所有出口释放。不引入 Turnip/metal2vulkan 代码。
+- **后果**：默认行为不变；实验开关由真机 D-08 对比后再决定是否提升默认。
+
+### D-44 BO 池：评估后保持 kept 256 MiB / 512 槽 / 60 s，不启用 spare 池原型
+- **评估**：haotian 已有每客户端 kept 池（`GPU_KEPT 512`、`GPU_KEPT_BYTES 256 MiB`、单缓冲上限 64 MiB、`GPU_KEEP_FROM 4 KiB`、60 s、`gpu_keep=1/0/2`）与内存压力 `hakios_gpu_trim_all()`；PKR110 的 spare 池（8 尺寸×3、192 MiB、后台线程预分配 1–48 MiB）与 640 MiB kept 面向 12 GB 机 + m2v 路径，数值不能照搬；haotian 12/16 GB（D-01）与 wired/内存压力实测未回传，启用会增加 wired 内存与驱动复杂度。
+- **决策**：Phase 4 不新增 spare 池代码，保留 `kernel-0109` 的 256 MiB（D-24）；重访条件为 D-08 真机 `kern.hakios.gpu_memory` 与 kept 命中/裁剪计数；届时单独开关原型。
+- **后果**：BO 池行为零变化；`test-gpu-phase4.py` 锁定默认值（256 MiB / 512 / 60 s / `gpu_keep=1`，无 `gpu_spare`）。
+
+### D-45 真机与编译口径
+- 新开关默认保持原行为：`gpu_reclaim=1`（仅失败路径）、`gpu_ib256=0`（128 上限）、AIR v3 只影响缓存键（旧缓存自然不命中）、BO 池不变。
+- Phase 4 的编译由 `kernel` 工作流（BoardGPU 改动进 XNU 编译）与 `annibale-metal` 工作流（0003 ObjC 补丁进 AnnibaleMetal 构建）验证；真机验证项归入 D-08/D-09，全部 `PENDING_DEVICE_TEST`。

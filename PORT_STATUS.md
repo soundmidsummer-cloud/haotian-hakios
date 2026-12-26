@@ -3,9 +3,9 @@
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
 
 > **`port/iphone17promax` 分支口径（2026-12-26）**
-> - 分支自 `origin/main` = `6d8ef39`（`kernel-0140` sensors、`kernel-0141` NFC 之后）派生；**最近真机验收基线仍是 `dfa4c21`（`kernel-0135` / `H-171`）**，`dfa4c21..6d8ef39` 的提交未见真机验收记录。
-> - 补丁计数口径：`patches/kernel-*.patch` 当前 141 + `patches/opencore-*.patch` 8 = 149（含本分支新增 `kernel-0142`）；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 不计入序列。
-> - Phase 1/2 的审计、决策与六层产品 Profile 见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`；本文件下方的历史节保持原样，不再改写。
+> - 分支自 `origin/main` = `6d8ef39` 派生，已并入 `8d357e4` 与 `02ae7da`（`423ff4b` = `kernel-0142` / `H-172` 为**最近真机验收基线**，更早为 `dfa4c21` / `H-171`）；Phase 3/4 的改动未见真机记录。
+> - 补丁计数口径：`patches/kernel-*.patch` 当前 146 + `patches/opencore-*.patch` 8 = 154（含本分支 `kernel-0143..0147`；`patches/annibale/` 的 0001..0003 与 `patches/{gpu2,archived-experiments,legacy-haotian}` 不计入序列）。
+> - Phase 1–4 的审计、决策与六层产品 Profile 见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`；本文件下方的历史节保持原样，不再改写。
 > - 头部“最后更新 2026-12-20”为快照当时的日期；A-38 及之后的最新记录见 `EVIDENCE_LEDGER.md` 与 `HAOTIAN_BASELINE_AUDIT.md`。
 
 本快照使用以下六种验收状态。

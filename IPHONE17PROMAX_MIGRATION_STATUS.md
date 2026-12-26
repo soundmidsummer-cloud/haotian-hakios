@@ -1,7 +1,7 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
-- 分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合并了 `origin/main` 的 `8d357e4` CI 修复，合并提交 `f412eb5`；`main` 未被改写）
-- **最近真机验收基线：`dfa4c21`（`kernel-0135` / `H-171`）**；`dfa4c21..6d8ef39` 的提交未见真机验收记录
+- 分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合入 `8d357e4`；Phase 4 合入 `origin/main` = `02ae7da`，合并提交 `28757da`；`main` 未被改写）
+- **最近真机验收基线：`main` 的 `423ff4b`（`kernel-0142` / `H-172`）**（合入 main 后更新；更早为 `dfa4c21` / `H-171`）；本分支 Phase 3/4 改动未见真机记录
 - 状态词：`DONE(Pn)` 已完成并有可复现证据；`READY` 方案就绪待实施；`PENDING_DEVICE_TEST` 必须真机验证；`BLOCKED` 缺前置条件
 - 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本仓库**均不存在**，一律 `PENDING_DEVICE_TEST`
 
@@ -98,12 +98,40 @@
 
 ---
 
-## 4. GPU / Metal（Phase 4，READY）
+## 4. GPU / Metal（Phase 4，DONE-P4 代码与主机测试；真机 `PENDING_DEVICE_TEST`）
 
-- 保持 AnnibaleMetal 主线（K90 钉版 `c8102945` / `3b33f375` + Mesa 26.2.5 + `patches/annibale/0001..0002`）；不整体升级 K90、不换 NativeMetal。
-- Phase 4 候选（逐项、独立开关、独立提交）：IR3/AIR 缓存 `0777/0666` 跨 UID 权限与 ramfs `msync` 落盘（Adapt）；GPU 回收“等待失败再扫一次 + `NO_RANGE` 诊断”（Adapt，带 K90 宿主夹具）；256-IB 动态分块（Adapt）；BO 保留/备用池（Prototype，默认保持 `GPU_KEPT_BYTES=256 MiB`）。
-- NativeMetal / `xpool=2048` 仅登记，不启动；Cache Key 需覆盖 GPU Chip ID、编译器/IR/Shader ABI、Function Constants、Resource Layout、Attachment Format、Sample Count、Driver Feature Bits。
-- 全部真机指标 `PENDING_DEVICE_TEST`。
+- 主线不变：AnnibaleMetal（K90 钉版 `c8102945` / `3b33f375` + Mesa 26.2.5 + `patches/annibale/0001..0003`），AIR→NIR→IR3→freedreno/PM4 直通；**不引入 Turnip / metal2vulkan**，不换 NativeMetal，不整体升级 K90。
+- 与 main 同步（D-40）：`origin/main` 已合入到 `02ae7da`（`423ff4b` = H-172 为最近真机验收基线）；main 的 `kernel-0142-dsds-dual-voice-clients` 占用 0142，本分支三个补丁顺延为 `kernel-0143`（产品字符串 boot-arg）、`kernel-0144`（40 页引导页表）、`kernel-0145`（loader `memsize`）。序列：**146 kernel + 8 opencore = 154**。
+- 各 Phase 4 实验改动均为独立 boot-arg，默认值保持既有行为。
+
+### 4.1 缓存体系与 Cache Key 矩阵
+
+| 缓存 | 位置 | 机制 / 现状 | Key 组成（Phase 4 后） |
+|---|---|---|---|
+| AIR（stitch / 特化位码） | `/private/var/db/annibale-aircache/<sha256>.air` | AnnibaleMetal `rw_air_cache_key`；`patches/annibale/0003` 升级为 `annibale-air-v3-chip-abi-features` | 版本标签 + **GPU Chip ID**（新 `-annibaleChipId` = 内核 MSM PARAM 0x03 低 32 位）+ **驱动 bundle LC_UUID**（编译器/Shader ABI）+ **Driver Feature Bits**（`RW_AIR_CACHE_DRIVER_FEATURES`）+ 基础函数 `bitCodeHash` + 函数名/特化名 + **Function Constants** 序列化字节 + 描述符 compiler inputs（options/pipelineOptions 等）+ 编译环境标志 |
+| IR3 着色器磁盘缓存 | `/private/var/db/annibale-ir3cache/<libannibaleair LC_UUID>/mesa_shader_cache/` | Mesa 26.2.5 `-Dshader-cache=enabled` + K90 0015 补丁（跨 UID 权限 `0777`/`0666` + `fchmod`，Mach-O UUID 命名空间，命中/存储日志）；haotian `build-annibale-metal.sh` 新增 step 2a 校验这些标记，缺一即构建失败（钉版 `3b33f375` 已含该修复，本轮不再改 Mesa 补丁） | **libannibaleair Mach-O UUID**（编译器/IR/Shader ABI）+ `renderer = fd_dev_name(compiler->dev_id)`（GPU 芯片）+ Mesa 着色器键（**Function Constants / Resource Layout / Attachment Format / Sample Count**）+ `driver_flags`（ir3 debug/特性位）+ `uche_trap_base` |
+| NIR 缓存 | `/private/var/db/annibale-nircache/<libannibaleair LC_UUID>/...` | Mesa AIR→NIR 转换缓存；纯 IR，不含机器码 | 输入 AIR 位码 BLAKE3 + entry + options（imageblock/split/常量/链接函数）+ 库 UUID 路径；NIR 与芯片无关，设备机器码归 IR3 缓存 |
+| 管线 harvest / prewarm | `/private/var/db/annibale-pipeharvest/<prog>.harvest` | `annibalemetal_prewarm.inc` 记录输入并在后台 QoS 重建进进程内 `annibalemetal_pipecache`（a12.8 已做） | 输入侧（AIR 模块 / entry / shape / linked），非跨进程缓存键 |
+| ramfs mmap 落盘 | 内核 `fs/ramfs/ramfs.c` | 已验证上游 `f6255b62` 已含 `rn_mapped_write` + `ramfs_sync_mapping()`（`ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY \| UBC_SYNC)`），haotian 无需新增内核改动；`test-gpu-phase4.py` 守护这些标记 | — |
+
+macOS CI 只构建 `libannibaleair.dylib` / `AnnibaleMetal.bundle`（`annibale-metal` 工作流），不生成设备 shader 机器码缓存；`--shader-cache-dir` 只打包从真机导出的缓存集合（a12.8）。
+
+### 4.2 已交付
+
+| 交付 | 文件 | 说明 |
+|---|---|---|
+| 地址空间回收重试 + `NO_RANGE` 诊断 | `patches/kernel-0146-gpu-address-reclaim-retry-and-no-range.patch`（`drivers/iokit/BoardGPU.cpp`） | boot-arg `gpu_reclaim` 默认 1（`=0` 恢复旧行为）：`hakios_gpu_address()` 失败时 `reclaimAddress()` 先释放所有客户端 kept 缓冲并 reap 已完成的 given-back 缓冲 → 重试；若仍有 given-back 缓冲在 GPU 上，等一个 pending fence 至多 `GPU_RECLAIM_WAIT_MS` = 50 ms（`gpuWait` 放锁）→ 最后一次扫描（不再等待）；仍失败则 1 秒至多一行 `HakiosGPU: NO_RANGE:` 诊断（size、释放的 kept MB / given-back 数、clients、等待 ms、`hakios_gpu_space` 的 used/live/largest/holes/lost/refused）。`newBuffer()` 先取地址后选 handle，等待后重验 `fClosed`，无 handle 时释放地址。机制取自 K90 `AnnibaleGPUMemory.inc reclaimSpace()` 的 finalRecheck 与 `adreno8_bo_report_final_no_range`，适配到 haotian `BoardGPU.cpp` |
+| 256-IB 动态提交 | `patches/kernel-0147-gpu-ib256-dynamic-submit.patch`（`BoardGPU.cpp`） | boot-arg `gpu_ib256` 默认 0（128 上限不变）；`=1` 时上限 256（`GPU_SUBMIT_CMDS_MAX`），`addresses[]`/`words[]` 由栈数组改为 `IONew` 按 `nr_cmds` 分配并在所有出口释放；后端现有 `adreno8_gpu_submit_prio()` 已把 >64 IB 按 `ADRENO8_HWCTX_MAX_IBS`(=64) 分块到同一 FIFO slot，ring 路径 256 IB 需 64+4×256=1088 words ≤ `ADRENO8_RING_WORDS`(8192)。机制取自 PKR110 stage 58e–58h（256 上限 + 动态数组），无 Turnip/metal2vulkan 代码 |
+| AIR 缓存键加固 | `patches/annibale/0003-air-cache-key-chip-abi-features.patch`、`patches/annibale/README.md`、`scripts/build-annibale-metal.sh` | 见 §4.1；`-p1 --fuzz=0` 可干净应用到固定版 K90 源码；构建脚本新增 0003 路由、应用标记检查，以及 Mesa step 2a 的 0777/0666、`get_darwin_macho_uuid`、`renderer` 检查 |
+| 主机回归 / CI | `scripts/test-gpu-phase4.py`（36 项）、`verify-build-gates.sh` §4d、`check.yml` 新步骤 | 补丁契约；打补丁后 `BoardGPU.cpp`/`adreno_gen8.c`/`ramfs.c` 契约；256-IB 分块与 ring 算术模型；回收策略模型（一次修剪、一次有界等待、一次最终扫描，绝不等两次）；BO 池默认值不变；断言新增行不含 Turnip/metal2vulkan |
+| BO 池评估（结论：保持现状，不在 Phase 4 启用 spare 池） | D-44；本节 | haotian 现为每客户端 kept 池：`GPU_KEPT` 512 槽、`GPU_KEPT_BYTES` 256 MiB（单缓冲上限 cap/4 = 64 MiB）、`GPU_KEPT_SECONDS` 60 s、`GPU_KEEP_FROM` 4 KiB、`gpu_keep=1`，另有 `hakios_gpu_trim_all()` 内存压力全清。PKR110 的 spare 池（8 尺寸×3、192 MiB、后台线程预分配 1–48 MiB）与 640 MiB kept 数值不照搬：12/16 GB RAM（D-01）与 wired 占用未量测，先保留 256 MiB 与现有 trim；待 D-08 / `kern.hakios.gpu_memory` 真机数据后再决定是否立项原型 |
+
+### 4.3 真机验证（全部 `PENDING_DEVICE_TEST`）
+
+- 默认启动（不带 boot-arg）：`gpu_reclaim=1` 仅在地址分配失败时生效，正常日志无 `NO_RANGE` / `address reclaim` 行；`gpu_ib256=0` 时 >128 cmd 的提交仍被拒绝。
+- 异常/压力观察：`sysctl kern.hakios.gpu_memory`、`kern.hakios.gpu_kept_seconds`，日志中 `HakiosGPU: address reclaim` / `NO_RANGE` / `buffers: ... kept ... MB` 计数；`gpu_keep=0` 对照。
+- 缓存：首次开机后 `/private/var/db/annibale-aircache` 出现 v3 key 文件（旧 v2 文件不再命中）；`ir3 cache[<proc> <pid>]: <hits> hits, <stores> stores`；跨进程（uid 501/254）无 EACCES；重启后 `annibale-ir3cache/<UUID>/mesa_shader_cache` 命中上升。
+- 256-IB 开关（可选实验）：`--extra-args "gpu_ib256=1"` 下控制中心 / 大绘制不再因 `>128 command buffers` 被拒；对比 FPS、GPU 时间与默认 128 的差异，无改善或异常即去掉。
 
 ---
 
@@ -163,7 +191,7 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 | P1 | 基线与 10 个参考仓审计、25 项决策表 | **完成**（用户已确认 25 项照此执行）；见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md` |
 | P2 | 派生分支、文档落库、六层 Profile、硬编码收拢、一致性检查、CI 触发 | **完成（待用户确认）**；本文件 §2 |
 | P3 | 内存窗口开关（`memsize` + 40 页引导页表）、`12gb`/`16gb` 档位参数化、KVA 静态复核、OOM 观测入口 | **完成（代码 + 主机回归 + 默认关；待用户确认与真机 D-01..D-03）**；本文件 §3 |
-| P4 | GPU/Metal：IR3 缓存、回收重试、256-IB、BO 池评估 | 未开始（READY） |
+| P4 | GPU/Metal：AIR/IR3 缓存键与权限校验、地址回收重试 + `NO_RANGE`、256-IB 开关、BO 池评估 | **完成（代码 + 主机回归 + 开关默认保持原行为；待用户确认与真机验证）**；本文件 §4 |
 | P5 | 刷新率/长帧/温控/调度 | 未开始（READY） |
 | P6 | 架构整理、CI 回归、交付包（`fastboot boot` + SHA256 + 只读诊断 + 回退） | 未开始 |
 
@@ -171,6 +199,6 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 
 ## 9. 诚实口径
 
-- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0143`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0144` 40 页引导页表、`kernel-0145` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py` 与门禁/CI），以及 `HAOTIAN_BASELINE_AUDIT.md` §3 与 Phase 3 报告列出的沙盒验证。
-- **未做 / 待确认**：macOS 真实编译与 GitHub Actions 结果以推送后 Actions 为准（见 Phase 3 报告）；任何真机操作；默认窗口仍为 7.75 GiB（等 D-01）。
-- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在（§3.3 的 KVA 数字是源码常量算术，不是测量）。
+- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0143`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0144` 40 页引导页表、`kernel-0145` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py`）；Phase 4 GPU（`kernel-0146` 回收重试 + `NO_RANGE`、`kernel-0147` `gpu_ib256`、`patches/annibale/0003` AIR 缓存键、`scripts/test-gpu-phase4.py`、构建脚本缓存权限校验），以及各 Phase 报告列出的沙盒/CI 验证（见 `phase4/PHASE4_REPORT.md`）。
+- **未做 / 待确认**：真机验证（D-01..D-10）；默认窗口仍为 7.75 GiB；`gpu_reclaim=1`/`gpu_ib256=0` 为默认，256-IB 与 BO spare 池未上真机；K90 未整体升级，NativeMetal 未启动。
+- **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在；§3.3 的 KVA 数字与 §4 的 256-IB 分块/回收模型是源码常量算术/策略模型，不是真机测量。

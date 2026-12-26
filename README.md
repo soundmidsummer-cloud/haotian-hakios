@@ -42,9 +42,10 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 语音备忘录（麦克风录音） | ✅ 实测正常 | H-169 至 H-172：`WCD9395` `swr_mic2/3` 录制/波形/回放均正常，挂断通话后仍保持正常 |
 | 电话通话（VoNR / VoLTE） | 🟡 部分通过 | H-172（`kernel-0142` `64b7d02`）：`mode=8` 呼通、原生 `Reflection.m4r` 铃声、**主卡与副卡作为被叫均确定弹出全屏 `InCallService` 来电界面**；`g_voice_audio_enable=0` 默认守卫保护外放与录音；**遗留**：接通后双向无声（已只读备份小米 15 Pro Android ACDB 拓扑待后续联调） |
 
-本仓库现已收口为**单一 `main` 主线分支**。最新真机已验收基线为 **`423ff4b`**（`kernel-0142`，`H-172`（`main` 自身 141 + 8 = 149 patches））。完整基线、防坑清单与后续路线见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
+本仓库现已收口为**单一 `main` 主线分支**。最新真机已验收基线为 **`423ff4b`**（`kernel-0142`，`H-172`；`main` 自身 141 + 8 = 149 patches）。完整基线、防坑清单与后续路线见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
 
-> **`port/iphone17promax` 分支（2026-12-26）**：目标 Apple 身份 iPhone 17 Pro Max（`iPhone18,2`）、真实硬件仍为 Xiaomi 15 Pro。六层产品 Profile（L1 Apple 身份 / L2 板 / L3 SoC / L4 GPU / L5 真实面板 / L6 iOS 26.6.2）在 [`product/iphone17promax.json`](product/iphone17promax.json) 与 [`product/README.md`](product/README.md)；审计与决策见 [HAOTIAN_BASELINE_AUDIT.md](HAOTIAN_BASELINE_AUDIT.md)、[REFERENCE_AUDIT_AND_DECISIONS.md](REFERENCE_AUDIT_AND_DECISIONS.md)、[IPHONE17PROMAX_MIGRATION_STATUS.md](IPHONE17PROMAX_MIGRATION_STATUS.md)。身份实际切换待本地 IDNT 与目标系统卷目录名就绪（`product/README.md` 有步骤），当前 active 仍为 iPhone 16 Pro（1206×2622）。
+> **`port/iphone17promax` 分支（2026-12-26）**：目标 Apple 身份 iPhone 17 Pro Max（`iPhone18,2`）、真实硬件仍为 Xiaomi 15 Pro。六层产品 Profile（L1 Apple 身份 / L2 板 / L3 SoC / L4 GPU / L5 真实面板 / L6 iOS 26.6.2）在 [`product/iphone17promax.json`](product/iphone17promax.json) 与 [`product/README.md`](product/README.md)；审计与决策见 [HAOTIAN_BASELINE_AUDIT.md](HAOTIAN_BASELINE_AUDIT.md)、[REFERENCE_AUDIT_AND_DECISIONS.md](REFERENCE_AUDIT_AND_DECISIONS.md)、[IPHONE17PROMAX_MIGRATION_STATUS.md](IPHONE17PROMAX_MIGRATION_STATUS.md)。身份实际切换待本地 IDNT 与目标系统卷目录名就绪（`product/README.md` 有步骤），当前 active 仍为 iPhone 16 Pro（1206×2622）。分支已含 Phase 2 六层 Profile 与硬编码收拢、Phase 3 内存窗口开关（`--mem-window`，默认 off 7.75 GiB）、Phase 4 GPU（AIR 缓存键加固、`gpu_reclaim`、`gpu_ib256` 默认关）；补丁序列 146 kernel + 8 opencore = 154（含顺延的 `kernel-0143..0147`，见 `DECISIONS.md` D-40）。
+
 ## 启动链和文件边界
 
 ```text

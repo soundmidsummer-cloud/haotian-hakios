@@ -2,8 +2,8 @@
 
 - 审计日期：2026-12-26（Asia/Shanghai）
 - 审计对象：`https://github.com/soundmidsummer-cloud/haotian-hakios`
-- 本分支：`port/iphone17promax`，自 `origin/main` = `6d8ef3914b75e45cf19227355cedb92eea63b0e1`（2026-12-26 15:01:55 +0800）派生
-- **最近真机验收基线：`dfa4c21`（`kernel-0135` / `H-171`）**；`dfa4c21` 之后 `main` 上的提交均未见真机验收记录
+- 本分支：`port/iphone17promax`，自 `origin/main` = `6d8ef3914b75e45cf19227355cedb92eea63b0e1`（2026-12-26 15:01:55 +0800）派生；Phase 4 已并入 `origin/main` = `02ae7da`（含 `kernel-0142-dsds-dual-voice-clients`）
+- **最近真机验收基线：`main` 的 `423ff4b`（`kernel-0142` / `H-172`）**（合入 main 后更新；审计时的最近基线为 `dfa4c21` / `kernel-0135` / H-171）；本分支 Phase 3/4 的改动未见真机验收记录
 - 规则：真机 / Host / CI 状态区分来源。本文件中的“本机验证”均为审计者在 Windows + Git Bash 的静态/沙盒复跑；**没有**真机操作，也**没有**重新查询 GitHub Actions API（匿名配额耗尽，见 §1），CI 结论一律标注为“仓库文档记录，待复核”。
 
 ---
@@ -31,7 +31,7 @@
 | 提交总数 | 471（首提交 `bb782e8` 2026-12-02；`6d8ef39` 为第 471 个） |
 | tag | 0 个 |
 | 子模块 | 无 `.gitmodules` |
-| 补丁计数（分支 HEAD） | `patches/` 共 149：`kernel-*.patch` 141 + `opencore-*.patch` 8。其中 `kernel-0140`（SSC/IOHID26 sensors/barometer）、`kernel-0141`（NFC ST21NFC）来自 `6d8ef39`，`kernel-0143`（loader 产品字符串 boot-arg 覆盖）为本分支新增。非序列目录：`patches/annibale`(2)、`patches/gpu2`(4)、`patches/archived-experiments`(2)、`patches/legacy-haotian`(2)；`uefi/patches`(2) |
+| 补丁计数（分支 HEAD） | 审计时为 `patches/` 共 149（`kernel-*.patch` 141 + `opencore-*.patch` 8）；合入 main `02ae7da` 与 Phase 3/4 后为 **154（`kernel-*.patch` 146 + `opencore-*.patch` 8）**：`kernel-0140..0142` 来自 main（SSC sensors、NFC、DSDS dual voice），本分支为 `kernel-0143`（loader 产品字符串 boot-arg）、`kernel-0144`（40 页引导页表）、`kernel-0145`（loader `memsize`）、`kernel-0146`（GPU 回收重试 + NO_RANGE）、`kernel-0147`（`gpu_ib256`）。非序列目录：`patches/annibale`(3)、`patches/gpu2`(4)、`patches/archived-experiments`(2)、`patches/legacy-haotian`(2)；`uefi/patches`(2) |
 | CI 工作流 | `check.yml`、`kernel-macos.yml`、`pack-darwin26-macos.yml`、`cellular-dylib.yml`、`annibale-metal-macos.yml`、`gpu2-metal-macos.yml`；本分支已把 `'port/**'` 加入触发分支（详见 `IPHONE17PROMAX_MIGRATION_STATUS.md`） |
 | 许可 | MIT + APSL-2.0（`NOTICE.md`） |
 

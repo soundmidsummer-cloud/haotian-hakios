@@ -247,3 +247,15 @@
 - **验证**：沙盒 `.audit/sandbox/p5` `apply-patches --check` PASS、`verify-build-gates --static` PASS；`test-memory-window` 36/36、`test-boot-interface` 187/188（1 环境项）、`product_profile selftest` 25/25、`pack_boot_payload --selftest` PASS、`pack_record` 30/30、`cache_archive` 22/22、`build_manifest --numbering` 151。
 - **CI 前提**：合并 `origin/main@8d357e4`（`f412eb5`）后 `cellular-dylib` 恢复 success；`kernel` 工作流在本阶段推送后复核（`xnuloader` 验证 loader 编译，`xnu` 验证 XNU 补丁与 C 工具编译）。
 - **未做**：`MiniIOSurface` OOM 归零计数（D-02）、真机 `hw.memsize`（D-01）与扩窗真机启动（D-03）；全部 `PENDING_DEVICE_TEST`。
+
+---
+
+## 2026-12-26 · Phase 4：GPU / Metal（缓存键、回收重试、256-IB、BO 池评估）
+
+- **同步基线**：合并 `origin/main@02ae7da`（`423ff4b` H-172 为最近真机验收基线，含 `kernel-0142-dsds-dual-voice-clients`），本分支三个补丁顺延为 `kernel-0143..0145`；序列 154（146 kernel + 8 opencore）。
+- **缓存核查（钉版 `c8102945`/`3b33f375`）**：Mesa 0015 已含跨 UID `0777`/`0666` + `fchmod`、libannibaleair UUID 命名空间、renderer（芯片）与命中日志；上游 `fs/ramfs/ramfs.c` 已含 `rn_mapped_write` + `ramfs_sync_mapping()`（`UBC_PUSHDIRTY | UBC_SYNC`）；缺的是 AIR 键的芯片/驱动 ABI/feature bits → `patches/annibale/0003` 升为 `annibale-air-v3-chip-abi-features`（`-annibaleChipId` 读 MSM PARAM 0x03、bundle LC_UUID、`RW_AIR_CACHE_DRIVER_FEATURES`），`build-annibale-metal.sh` step 2a 对 Mesa 0015 与 0003 标记做失败即停校验。
+- **回收重试**：`patches/kernel-0146` 在 `BoardGPU.cpp` 增加 `reclaimAddress()`（boot-arg `gpu_reclaim` 默认 1）：释放所有客户端 kept + reap 已完成的 given-back → 重试 → 等一个 pending fence 至多 50 ms（`gpuWait` 放锁）→ 最终扫描一次（不再等待）→ 限频 `NO_RANGE` 诊断（`hakios_gpu_space` 状态）。`newBuffer()` 先取地址后选 handle，等待后重验 `fClosed`。
+- **256-IB**：`patches/kernel-0147`（boot-arg `gpu_ib256` 默认 0）：`=1` 时上限 256、`addresses[]`/`words[]` 改 `IONew`/`IODelete`；复用后端已存在的 `ADRENO8_HWCTX_MAX_IBS`=64 分块（256 IB → 4 块，ring 需 1088/8192 words）。
+- **BO 池评估**：保持每客户端 kept 池 256 MiB / 512 槽 / 60 s / `gpu_keep=1` 与内存压力 trim；不启用 PKR110 spare 池（8×3、192 MiB）与 640 MiB 数值（待 D-01/D-08 真机数据，D-44）。
+- **验证**：本机沙盒 `apply-patches --check` PASS（154）、应用后 `verify-build-gates --static` PASS；`scripts/test-gpu-phase4.py` 36/36、`test-memory-window.py` 36/36、`test-boot-interface.py` 187/188（1 环境项）、`product_profile` 39 ok / selftest 25/25、`pack_boot_payload --selftest` PASS、`build_manifest --numbering` 154；0003 补丁 `git apply --check` 可干净应用到固定版 K90 源码。CI 结果见 `phase4/PHASE4_REPORT.md`。
+- **未做 / PENDING_DEVICE_TEST**：`gpu_ib256=1` 对比、回收/NO_RANGE 实机日志、AIR v3 冷/热缓存命中、BO 池真机内存数据（D-08/D-09）。
