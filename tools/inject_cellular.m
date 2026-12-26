@@ -716,7 +716,9 @@ static int slot_from_plan_ref(id ref);
 static BOOL g_sim_enabled[2] = { YES, YES };
 static int g_data_slot = 1;  /* 1 = Primary, 2 = Secondary */
 static int g_voice_slot = 1; /* 1 = Primary, 2 = Secondary */
-static int g_detail_slot = 1;
+/* Attach the slot to each row. Both carriers can have the same display name. */
+static char plan_slot_key;
+static int known_plan_slot(id obj);
 static BOOL g_roaming_on;
 static BOOL g_low_data_on;
 
@@ -750,8 +752,19 @@ prefs_load(void)
 }
 
 static void
+normalize_defaults(void)
+{
+	if (g_sim_enabled[0] && (!has_sim2() || !g_sim_enabled[1])) {
+		g_data_slot = g_voice_slot = 1;
+	} else if (!g_sim_enabled[0] && has_sim2() && g_sim_enabled[1]) {
+		g_data_slot = g_voice_slot = 2;
+	}
+}
+
+static void
 prefs_save(void)
 {
+	normalize_defaults();
 	char buf[128];
 	int len = snprintf(buf, sizeof(buf), "data=%d voice=%d s1=%d s2=%d roam=%d low=%d\n",
 	    g_data_slot == 2 ? 2 : 1,
@@ -849,6 +862,15 @@ set_plan_selected_ivar(id item, BOOL on)
 	}
 }
 
+static NSArray *
+enabled_subscriptions(id first, id second)
+{
+	NSMutableArray *items = [NSMutableArray arrayWithCapacity:2];
+	if (first && g_sim_enabled[0]) [items addObject:first];
+	if (second && g_sim_enabled[1] && has_sim2()) [items addObject:second];
+	return [NSArray arrayWithArray:items];
+}
+
 static void
 make_active_contexts(void)
 {
@@ -897,7 +919,7 @@ make_active_contexts(void)
 	id v_uuid = (v_ctx != nil && [v_ctx respondsToSelector:@selector(uuid)]) ? [v_ctx performSelector:@selector(uuid)] : uuid1;
 	id d_uuid = (d_ctx != nil && [d_ctx respondsToSelector:@selector(uuid)]) ? [d_ctx performSelector:@selector(uuid)] : uuid1;
 	the_active = [[cx alloc] init];
-	set_typed(the_active, "_subscriptions", @"subscriptions", arr);
+	set_typed(the_active, "_subscriptions", @"subscriptions", enabled_subscriptions(info1, info2));
 	set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", arr);
 	set_typed(the_active, "_voicePreferred", @"voicePreferred", v_uuid ?: uuid1);
 	set_typed(the_active, "_dataPreferred", @"dataPreferred", d_uuid ?: uuid1);
@@ -979,7 +1001,7 @@ make_subscription(void)
 	[the_info release];
 	the_info = [[info_cls alloc] init];
 	kvc_try(the_info, @"subscriptions", subs);
-	kvc_try(the_info, @"subscriptionsInUse", subs);
+	kvc_try(the_info, @"subscriptionsInUse", enabled_subscriptions(the_context, the_context2));
 	kvc_try(the_info, @"subscriptionsValid", subs);
 	[the_active release];
 	the_active = nil;
@@ -1235,7 +1257,9 @@ static NSString *
 sim_status_for_slot(long slot)
 {
 	int p = (slot == 2) ? kernel_int("kern.hakios.cellular_sim2") : kernel_int("kern.hakios.cellular_sim");
-	return p >= 1 ? @"kCTSIMSupportSIMStatusReady" : @"kCTSIMSupportSIMStatusNotInserted";
+	if (p < 1) return @"kCTSIMSupportSIMStatusNotInserted";
+	if (!g_sim_enabled[slot == 2 ? 1 : 0]) return @"kCTSIMSupportSIMStatusNotReady";
+	return p >= 2 ? @"kCTSIMSupportSIMStatusReady" : @"kCTSIMSupportSIMStatusNotReady";
 }
 
 static NSString *
@@ -1683,7 +1707,7 @@ cap_is_disable_cellular(NSString *capStr)
 		if (inv.methodSignature.numberOfArguments >= 4) {
 			[inv getArgument:&ctx_arg atIndex:2];
 		}
-		set_voice_slot(slot_from_any(ctx_arg), name);
+		set_voice_slot(known_plan_slot(ctx_arg), name);
 		answered = answer_only_err(inv, nil, sync);
 	} else if (strcmp(name, "setActiveUserDataSelection:completion:") == 0 ||
 	    strcmp(name, "setPreferredDataSubscriptionContext:completion:") == 0 ||
@@ -1692,7 +1716,7 @@ cap_is_disable_cellular(NSString *capStr)
 		if (inv.methodSignature.numberOfArguments >= 4) {
 			[inv getArgument:&ctx_arg atIndex:2];
 		}
-		set_data_slot(slot_from_any(ctx_arg), name);
+		set_data_slot(known_plan_slot(ctx_arg), name);
 		answered = answer_only_err(inv, nil, sync);
 	} else if (strcmp(name, "getActiveContexts:") == 0) {
 		answered = the_active != nil && answer_with(inv, the_active, sync);
@@ -1719,10 +1743,17 @@ cap_is_disable_cellular(NSString *capStr)
 		answered = answer_with(inv, mnc, sync);
 	} else if (strcmp(name, "copyRegistrationStatus:completion:") == 0 ||
 	    strcmp(name, "getRegistrationStatus:completion:") == 0) {
-		answered = answer_with(inv, registration_status_string(), sync);
+		id ctx = nil;
+		[inv getArgument:&ctx atIndex:2];
+		int slot = known_plan_slot(ctx);
+		answered = answer_with(inv, slot && !g_sim_enabled[slot - 1] ?
+		    @"kCTRegistrationStatusNotRegistered" : registration_status_string(), sync);
 	} else if (strcmp(name, "copyCarrierName:completion:") == 0 ||
 	    strcmp(name, "copyLocalizedOperatorName:completion:") == 0) {
-		answered = answer_with(inv, valid_operator_name(), sync);
+		id ctx = nil;
+		[inv getArgument:&ctx atIndex:2];
+		int slot = known_plan_slot(ctx);
+		answered = answer_with(inv, slot && !g_sim_enabled[slot - 1] ? @"" : valid_operator_name(), sync);
 	} else if (strcmp(name, "copyCarrierBundleValue:key:bundleType:error:") == 0 ||
 	    strcmp(name, "copyCarrierBundleValue:keyHierarchy:bundleType:error:") == 0) {
 		id key_arg = nil;
@@ -2148,10 +2179,7 @@ my_subs_in_use(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
-	if (the_context2 != nil) {
-		return @[ the_context, the_context2 ];
-	}
-	return the_context != nil ? [NSArray arrayWithObject:the_context] : @[];
+	return enabled_subscriptions(the_context, the_context2);
 }
 
 static id (*orig_sub_contexts)(id, SEL);
@@ -2192,6 +2220,7 @@ sync_data_voice_prefs(void)
 {
 	BOOL s1 = g_sim_enabled[0];
 	BOOL s2 = has_sim2() && g_sim_enabled[1];
+	if (the_info) kvc_try(the_info, @"subscriptionsInUse", enabled_subscriptions(the_context, the_context2));
 	if (the_context != nil) {
 		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
@@ -2250,7 +2279,7 @@ sync_data_voice_prefs(void)
 			}
 			if (all_subs.count > 0) {
 				NSArray *snap = [NSArray arrayWithArray:all_subs];
-				set_typed(the_active, "_subscriptions", @"subscriptions", snap);
+				set_typed(the_active, "_subscriptions", @"subscriptions", enabled_subscriptions(info1, info2));
 				set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", snap);
 			}
 		}
@@ -2286,6 +2315,8 @@ sync_data_voice_prefs(void)
 static void
 set_data_slot(int slot, const char *how)
 {
+	prefs_load();
+	if ((slot != 1 && slot != 2) || !g_sim_enabled[slot - 1] || (slot == 2 && !has_sim2())) return;
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_data_slot = next;
 	prefs_save();
@@ -2301,6 +2332,8 @@ set_data_slot(int slot, const char *how)
 static void
 set_voice_slot(int slot, const char *how)
 {
+	prefs_load();
+	if ((slot != 1 && slot != 2) || !g_sim_enabled[slot - 1] || (slot == 2 && !has_sim2())) return;
 	int next = (slot == 2 && has_sim2()) ? 2 : 1;
 	g_voice_slot = next;
 	prefs_save();
@@ -2749,7 +2782,7 @@ my_slot_active(id self, SEL _cmd, long slot)
 {
 	(void)self;
 	(void)_cmd;
-	return slot == g_data_slot;
+	return (slot == 1 || slot == 2) && g_sim_enabled[slot - 1] && slot == g_data_slot;
 }
 
 static void
@@ -3020,7 +3053,8 @@ my_plg_specifiers(id self, SEL _cmd)
 						    @"PSUICellularPlanReference");
 					}
 					if (ref != nil) {
-						slot = slot_from_plan_ref(ref);
+						int resolved = known_plan_slot(ref);
+						if (resolved) slot = resolved;
 					} else if ([sp respondsToSelector:sel_registerName("properties")]) {
 						id props = ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("properties"));
 						if ([props isKindOfClass:[NSDictionary class]]) {
@@ -3052,6 +3086,7 @@ my_plg_specifiers(id self, SEL _cmd)
 					    pc_cls, @"cellClass");
 					cc = pc_cls;
 				}
+				objc_setAssociatedObject(sp, &plan_slot_key, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 				row_idx++;
 			}
 			if (should_log) {
@@ -3192,6 +3227,7 @@ my_plan_cell_refresh(id self, SEL _cmd, id specifier)
 		slot = 2;
 	}
 	BOOL zh = pref_is_zh();
+	if (specifier != nil) objc_setAssociatedObject(specifier, &plan_slot_key, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 	BOOL on_now = g_sim_enabled[(slot == 2) ? 1 : 0];
 	NSString *want_badge = zh ? (slot == 2 ? @"副" : @"主") : (slot == 2 ? @"S" : @"P");
 	NSString *want_name = zh ? (slot == 2 ? @"副号" : @"主号") : (slot == 2 ? @"Secondary" : @"Primary");
@@ -3334,35 +3370,19 @@ plan_cache_notify_changed(void)
 }
 
 static void
-sim_line_set_enabled(int slot, BOOL enabled, const char *how)
+commit_line_settings(const char *how)
 {
-	int idx = (slot == 2) ? 1 : 0;
-	g_sim_enabled[idx] = enabled;
-	if (!enabled && g_voice_slot == slot) {
-		int alt = (slot == 1 && has_sim2() && g_sim_enabled[1]) ? 2 : (g_sim_enabled[0] ? 1 : g_voice_slot);
-		g_voice_slot = alt;
-	}
-	if (!g_sim_enabled[0] && !g_sim_enabled[1]) {
-		prefs_save();
-		data_switch_set(NO, "both SIM lines disabled");
-	} else if (!enabled && g_data_slot == slot) {
-		g_data_slot = (slot == 1 && has_sim2() && g_sim_enabled[1]) ? 2 : 1;
-		prefs_save();
-	} else if (enabled && !data_switch_on()) {
-		prefs_save();
-		data_switch_set(YES, "SIM line re-enabled");
-	} else {
-		prefs_save();
+	BOOL all_off = !g_sim_enabled[0] && !g_sim_enabled[1];
+	prefs_save();
+	if (all_off || (!has_sim2() && !g_sim_enabled[0])) {
+		data_switch_set(NO, "all SIM lines disabled");
 	}
 	sync_dsds_sysctls(how);
 	sync_data_voice_prefs();
-	if (idx == 0) {
-		set_plan_selected_ivar(the_plan_item, enabled);
-	} else {
-		set_plan_selected_ivar(the_plan_item2, enabled);
-	}
-	cell_log("Settings: SIM slot %d enabled -> %d (s1=%d s2=%d data=%d) (%s)",
-	    slot, enabled ? 1 : 0, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0, g_data_slot, how);
+	set_plan_selected_ivar(the_plan_item, g_sim_enabled[0]);
+	set_plan_selected_ivar(the_plan_item2, g_sim_enabled[1]);
+	cell_log("DSDS settings: s1=%d s2=%d data=%d voice=%d (%s)",
+	    g_sim_enabled[0], g_sim_enabled[1], g_data_slot, g_voice_slot, how);
 	dispatch_async(dispatch_get_main_queue(), ^{
 		plan_cache_notify_changed();
 		[[NSNotificationCenter defaultCenter] postNotificationName:@"CTCellularPlanInfoDidChangeNotification" object:nil];
@@ -3371,22 +3391,31 @@ sim_line_set_enabled(int slot, BOOL enabled, const char *how)
 }
 
 static void
+sim_line_set_enabled(int slot, BOOL enabled, const char *how)
+{
+	if ((slot != 1 && slot != 2) || (slot == 2 && !has_sim2())) {
+		cell_log("Settings: unresolved line switch (%s), no change", how);
+		return;
+	}
+	prefs_load();
+	g_sim_enabled[slot - 1] = enabled;
+	commit_line_settings(how);
+}
+
+static void
 apply_enabled_plan_array(id items, const char *how)
 {
-	BOOL s1 = NO, s2 = NO;
-	if ([items isKindOfClass:[NSArray class]]) {
-		for (id it in (NSArray *)items) {
-			if (it == the_plan_item2 || slot_from_plan_ref(it) == 2) {
-				s2 = YES;
-			} else if (it == the_plan_item || slot_from_plan_ref(it) == 1) {
-				s1 = YES;
-			}
-		}
+	if (![items isKindOfClass:[NSArray class]]) return;
+	BOOL selected[2] = { NO, NO };
+	for (id it in (NSArray *)items) {
+		int slot = known_plan_slot(it);
+		if (!slot) return;
+		selected[slot - 1] = YES;
 	}
-	sim_line_set_enabled(1, s1, how);
-	if (has_sim2()) {
-		sim_line_set_enabled(2, s2, how);
-	}
+	prefs_load();
+	g_sim_enabled[0] = selected[0];
+	g_sim_enabled[1] = selected[1] && has_sim2();
+	commit_line_settings(how);
 }
 
 static void
@@ -3394,12 +3423,8 @@ my_cache_set_selected_plan(id self, SEL _cmd, id item)
 {
 	(void)self;
 	(void)_cmd;
-	int slot = (item == the_plan_item2 || slot_from_plan_ref(item) == 2) ? 2 : 1;
-	cell_log("Settings: PSUICellularPlanManagerCache setSelectedPlanItem: slot=%d item=%s",
-	    slot, item != nil ? [[item description] UTF8String] : "(nil)");
-	if (item != nil) {
-		sim_line_set_enabled(slot, YES, "PSUICellularPlanManagerCache setSelectedPlanItem:");
-	}
+	/* A cache selection is not a request to provision a disabled line. */
+	cell_log("Settings: selected plan slot=%d (cache only)", known_plan_slot(item));
 }
 
 static void
@@ -3407,7 +3432,10 @@ my_cache_did_enable_plans(id self, SEL _cmd, id items)
 {
 	(void)self;
 	(void)_cmd;
-	apply_enabled_plan_array(items, "PSUICellularPlanManagerCache didEnablePlanItems:");
+	(void)items;
+	/* The cache observes the change. Only the explicit manager action writes it. */
+	prefs_load();
+	sync_data_voice_prefs();
 }
 
 static void
@@ -3415,7 +3443,7 @@ my_cpm_did_select_enable(id self, SEL _cmd, id item, BOOL enable, id completion)
 {
 	(void)self;
 	(void)_cmd;
-	int slot = (item == the_plan_item2 || slot_from_plan_ref(item) == 2) ? 2 : 1;
+	int slot = known_plan_slot(item);
 	sim_line_set_enabled(slot, enable, "CTCellularPlanManager didSelectPlanItem:isEnable:");
 	if (completion != nil) {
 		void (^blk)(BOOL, id) = completion;
@@ -4084,36 +4112,60 @@ spec_is_turn_on_line(id sp)
 	return NO;
 }
 
+/* Unlike legacy read-only lookups, unknown must never mean SIM 1 for a write. */
+static int
+known_plan_slot(id obj)
+{
+	if (!obj) return 0;
+	if ([obj isKindOfClass:[NSString class]]) {
+		if ([obj isEqual:@"hakios-sim-1"] || [obj isEqual:@"00000000-0000-0000-0000-000000000001"]) return 1;
+		if ([obj isEqual:@"hakios-sim-2"] || [obj isEqual:@"00000000-0000-0000-0000-000000000002"]) return 2;
+		return 0;
+	}
+	if (obj == the_context || obj == the_plan_item) return 1;
+	if (obj == the_context2 || obj == the_plan_item2) return 2;
+	NSNumber *tag = objc_getAssociatedObject(obj, &plan_slot_key);
+	if (tag) return tag.intValue;
+	@try {
+		if ([obj respondsToSelector:@selector(slotID)]) {
+			long slot = ((long (*)(id, SEL))objc_msgSend)(obj, @selector(slotID));
+			if (slot == 1 || slot == 2) return (int)slot;
+		}
+		for (NSString *key in @[@"slotUuid", @"uuid", @"planId", @"iccid", @"identifier", @"name"]) {
+			if (![obj respondsToSelector:NSSelectorFromString(key)]) continue;
+			id v = [obj valueForKey:key];
+			if ([v isKindOfClass:[NSUUID class]]) v = [v UUIDString];
+			if (![v isKindOfClass:[NSString class]]) continue;
+			if ([v isEqual:@"hakios-sim-2"] || [v isEqual:@"副号"] || [v isEqual:@"Secondary"] ||
+			    [v isEqual:@"00000000-0000-0000-0000-000000000002"]) return 2;
+			if ([v isEqual:@"hakios-sim-1"] || [v isEqual:@"主号"] || [v isEqual:@"Primary"] ||
+			    [v isEqual:@"00000000-0000-0000-0000-000000000001"]) return 1;
+		}
+	} @catch (NSException *e) { (void)e; }
+	return 0;
+}
+
 static int
 slot_for_turn_on_spec(id sp)
 {
-	if (sp != nil) {
-		static const char *const sels[] = { "planItem", "subscriptionContext" };
-		for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-			SEL s = sel_registerName(sels[i]);
-			if ([sp respondsToSelector:s]) {
-				id v = ((id (*)(id, SEL))objc_msgSend)(sp, s);
-				if (v != nil) {
-					int sl = slot_from_any(v);
-					if (sl == 1 || sl == 2) return sl;
-				}
+	if (!sp) return 0;
+	NSNumber *tag = objc_getAssociatedObject(sp, &plan_slot_key);
+	if (tag) return tag.intValue;
+	for (NSString *key in @[@"subscriptionContext", @"planItem", @"PSUICellularPlanReference",
+	    @"specifier", @"parentSpecifier"]) {
+		@try {
+			if ([sp respondsToSelector:NSSelectorFromString(key)]) {
+				int slot = known_plan_slot([sp valueForKey:key]);
+				if (slot) return slot;
 			}
-		}
-		if ([sp respondsToSelector:sel_registerName("propertyForKey:")]) {
-			static const char *const keys[] = {
-				"subscriptionContext", "planItem", "PSUICellularPlanReference"
-			};
-			for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-				id v = ((id (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("propertyForKey:"),
-				    [NSString stringWithUTF8String:keys[i]]);
-				if (v != nil) {
-					int sl = slot_from_any(v);
-					if (sl == 1 || sl == 2) return sl;
-				}
+			if ([sp respondsToSelector:sel_registerName("propertyForKey:")]) {
+				id value = ((id (*)(id, SEL, id))objc_msgSend)(sp, sel_registerName("propertyForKey:"), key);
+				int slot = known_plan_slot(value);
+				if (slot) return slot;
 			}
-		}
+		} @catch (NSException *e) { (void)e; }
 	}
-	return (g_detail_slot == 2) ? 2 : 1;
+	return known_plan_slot(sp);
 }
 
 static BOOL
@@ -4166,6 +4218,12 @@ filter_cellular_specifiers(id ctrl, const char *who, id res)
 			    gs != NULL ? sel_getName(gs) : "-",
 			    ss != NULL ? sel_getName(ss) : "-");
 		}
+		if (spec_is_turn_on_line(sp)) {
+			int slot = slot_for_turn_on_spec(ctrl);
+			if (!slot) slot = slot_for_turn_on_spec(sp);
+			if (slot) objc_setAssociatedObject(sp, &plan_slot_key, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			if (do_dump) cell_log("DSDS detail %s slot=%d", who, slot);
+		}
 		if (spec_is_turn_off_cellular(sp)) {
 			cell_log("Settings: hid spurious Turn Off Cellular row in %s", who);
 			continue;
@@ -4185,6 +4243,7 @@ my_set_pref(id self, SEL _cmd, id value, id specifier)
 	}
 	if (spec_is_turn_on_line(specifier) && [value respondsToSelector:@selector(boolValue)]) {
 		int slot = slot_for_turn_on_spec(specifier);
+		if (!slot) slot = slot_for_turn_on_spec(self);
 		track_cell_ctrl(self);
 		sim_line_set_enabled(slot, [value boolValue], "TurnOnThisLine-setPref");
 		return;
@@ -4209,7 +4268,8 @@ my_read_pref(id self, SEL _cmd, id specifier)
 	if (spec_is_turn_on_line(specifier)) {
 		prefs_load();
 		int slot = slot_for_turn_on_spec(specifier);
-		return [NSNumber numberWithBool:g_sim_enabled[(slot == 2) ? 1 : 0]];
+		if (!slot) slot = slot_for_turn_on_spec(self);
+		return @(slot != 0 && g_sim_enabled[slot - 1]);
 	}
 	if (!spec_is_dual_sim_picker(specifier) && is_data_switch(spec_selector(specifier, "getter"))) {
 		return [NSNumber numberWithBool:data_switch_on()];
@@ -4246,7 +4306,7 @@ my_perform_getter(id self, SEL _cmd)
 	if (spec_is_turn_on_line(self)) {
 		prefs_load();
 		int slot = slot_for_turn_on_spec(self);
-		return [NSNumber numberWithBool:g_sim_enabled[(slot == 2) ? 1 : 0]];
+		return @(slot != 0 && g_sim_enabled[slot - 1]);
 	}
 	if (!spec_is_dual_sim_picker(self) && is_data_switch(spec_selector(self, "getter"))) {
 		return [NSNumber numberWithBool:data_switch_on()];
@@ -4392,6 +4452,21 @@ hakios_about_spec_value(id self, SEL _cmd, id specifier)
 {
 	(void)self;
 	(void)_cmd;
+	NSString *key = spec_id_str(specifier);
+	if ([key hasPrefix:@"HAKIOS_SIM1_"] || [key hasPrefix:@"HAKIOS_SIM2_"]) {
+		int slot = [key hasPrefix:@"HAKIOS_SIM2_"] ? 2 : 1;
+		int mask = kernel_int("kern.hakios.cellular_sim_mask");
+		BOOL zh = pref_is_zh();
+		if (!(mask & (1 << (slot - 1)))) return zh ? @"已关闭" : @"Off";
+		if ([key hasSuffix:@"_RADIO"]) return about_radio_string(zh);
+		if ([key hasSuffix:@"_CARRIER"]) return valid_operator_name();
+		if ([key hasSuffix:@"_NETWORK"]) return kernel_int("kern.hakios.cellular_registered") ?
+		    valid_operator_name() : (zh ? @"无服务" : @"No Service");
+		int state = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim");
+		if (state >= 2) return zh ? @"就绪" : @"Ready";
+		if (state == 1) return zh ? @"已检测到" : @"Detected";
+		return zh ? @"无 SIM 卡" : @"No SIM";
+	}
 	if (specifier != nil && [specifier respondsToSelector:sel_registerName("propertyForKey:")]) {
 		return ((id (*)(id, SEL, id))objc_msgSend)(specifier, sel_registerName("propertyForKey:"), @"value");
 	}
@@ -4515,6 +4590,12 @@ my_about_load_specifiers(id self, SEL _cmd)
 			return;
 		}
 		NSMutableArray *list = (NSMutableArray *)raw;
+		/* Rebuild only our rows when Preferences reuses its cached list. */
+		for (NSInteger i = (NSInteger)list.count - 1; i >= 0; --i) {
+			NSString *key = spec_id_str([list objectAtIndex:(NSUInteger)i]);
+			if ([key hasPrefix:@"HAKIOS_SIM1_"] || [key hasPrefix:@"HAKIOS_SIM2_"])
+				[list removeObjectAtIndex:(NSUInteger)i];
+		}
 		static BOOL dumped_about;
 		if (!dumped_about) {
 			dumped_about = YES;
@@ -4720,42 +4801,10 @@ my_cell_ctrl_specifiers(id self, SEL _cmd)
 	return filter_cellular_specifiers(self, "PSUICellularController", res);
 }
 
-static void
-update_detail_slot_from(id obj)
-{
-	if (obj == nil) {
-		return;
-	}
-	static const char *const sels[] = { "specifier", "parentSpecifier", "subscriptionContext", "planItem" };
-	for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-		SEL s = sel_registerName(sels[i]);
-		if (![obj respondsToSelector:s]) {
-			continue;
-		}
-		id v = ((id (*)(id, SEL))objc_msgSend)(obj, s);
-		if (v == nil) {
-			continue;
-		}
-		int sl = slot_for_turn_on_spec(v);
-		if (sl == 1 || sl == 2) {
-			if (strcmp(sels[i], "subscriptionContext") == 0 || strcmp(sels[i], "planItem") == 0) {
-				g_detail_slot = sl;
-				return;
-			}
-			int direct = slot_from_any(v);
-			if (direct == 1 || direct == 2) {
-				g_detail_slot = direct;
-				return;
-			}
-		}
-	}
-}
-
 static id
 my_detail_ctrl_specifiers(id self, SEL _cmd)
 {
 	track_cell_ctrl(self);
-	update_detail_slot_from(self);
 	id res = orig_detail_ctrl_specifiers != NULL ? orig_detail_ctrl_specifiers(self, _cmd) : nil;
 	return filter_cellular_specifiers(self, "PSUICellularPlanDetailController", res);
 }
@@ -4764,7 +4813,6 @@ static id
 my_ctx_menu_specifiers(id self, SEL _cmd)
 {
 	track_cell_ctrl(self);
-	update_detail_slot_from(self);
 	id res = orig_ctx_menu_specifiers != NULL ? orig_ctx_menu_specifiers(self, _cmd) : nil;
 	return filter_cellular_specifiers(self, "PSUISubscriptionContextMenusGroup", res);
 }
@@ -4793,7 +4841,7 @@ my_turn_on_get(id self, SEL _cmd, id sp)
 	(void)_cmd;
 	prefs_load();
 	int slot = slot_for_turn_on_spec(sp ?: self);
-	return [NSNumber numberWithBool:g_sim_enabled[(slot == 2) ? 1 : 0]];
+	return @(slot != 0 && g_sim_enabled[slot - 1]);
 }
 
 static void

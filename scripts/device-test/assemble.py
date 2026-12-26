@@ -51,7 +51,7 @@ rd = root/'full.apfs'
 pack = ['bash', 'scripts/pack-darwin26-boot.sh']
 out = subprocess.check_output(pack + ['--no-sync', '--ramdisk-only', '--artifact-dir', str(ci),
     '--metal', '2', '--annibale-dir', str(metal), '--fw-dir', str(fw), '--identity', 'identity.bin',
-    '--fb-console-keep', '0', '--extra-args', 'th_boot_grace=0', '--out', str(rd)], cwd=root, text=True)
+    '--fb-console-keep', '0', '--extra-args', 'th_boot_grace=0 mic_sm8750=1 mic_swr=1 mic_adc=3', '--out', str(rd)], cwd=root, text=True)
 print(out)
 base = out.split('boot-args: ')[-1].strip().replace('cpus=8', 'cpus=7')
 disk = rd.read_bytes()
@@ -70,7 +70,7 @@ for name, wifi, cell in profiles:
     cmd = base+' '+radio
     if wifi:
         cmd += ' wifi_coex=0 wifi_credits=2 wifi_settle=250'
-    check_args(cmd, f'cpus=7 wifi_sm8750={wifi} modem_sm8750={int(cell != "off")}')
+    check_args(cmd, f'cpus=7 mic_sm8750=1 mic_swr=1 mic_adc=3 wifi_sm8750={wifi} modem_sm8750={int(cell != "off")}')
     require(('modem_sm8750_noipa=1' in cmd) == (cell == 'register'), 'registration mode')
     data = xnup_pack(entries, cmd)
     require(len(data) <= 0x3fff000 and xnup_parse(data) == entries+[('cmdline', cmd.encode()+b'\0')], 'XNUP')
