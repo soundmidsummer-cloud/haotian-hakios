@@ -1,6 +1,6 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-26（`H-173` / `A-39`，验收基线仍为 `423ff4b`）
+**更新日期**：2026-12-26（`H-175` / `A-41`，验收基线仍为 `423ff4b`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（仅保留 **`main`** 分支）
@@ -14,12 +14,43 @@
   - 载荷：`work/p8c-ci/p8c-423ff4b.xnup`（`31,899,840 B` / `30.42 MiB`，`sha256=962534be89d5e3f2`）
   - 启动镜像：`work/p8c-ci/boot-p8c-adb-resident.img`（含 `261,632 B` `loader.efi`，纯 RAM 启动、零分区写入）
   - 实测日志：`work/p8c-logs/423ff4b/log_post_user.txt`（`1,331,005 B` / `14,192` 行，不入 git）
-- **上一验收基线（`H-171`）**：`dfa4c21`（`kernel-0135`，`142 patches`；`Full-dfa4c21.xnup` `32,206,336 B`，`sha256=9ccb5cb6d7e19623bdfb9a33f8513aa1fd45c24228ebedda640b797ae1ebd553`）
+- **早期验收基线（`H-171`）**：`dfa4c21`（`kernel-0135`，`142 patches`；`Full-dfa4c21.xnup` `32,206,336 B`，`sha256=9ccb5cb6d7e19623bdfb9a33f8513aa1fd45c24228ebedda640b797ae1ebd553`）
 
-### H-173 本轮接手点
+### H-175 当前交接
+
+**保留 H-172 的功耗、流畅度、双卡全屏来电与 H-174 的 Wi-Fi 图标修复。** 最新真机为 `5dc3ccb`，最新驱动为 `c4952e4`（`kernel-0145`）。普通包 `d3f6ada` 还包含电池百分比显示修正，尚未上机。
+
+| 功能 | 已确认 | 仍需验证 |
+|---|---|---|
+| Wi-Fi 和 5G | H-174 在设置中关掉 Wi-Fi 后，机主确认 Wi-Fi 图标消失、5G 恢复。驱动和界面数据均为 0 → 1 → 0。 | 保留断链时显式禁用 Wi-Fi 项的逻辑。 |
+| 电量 | H-174 主电池图标恢复。机主看到横向小电池，随后出现 1% 和低电量提示。同期 SpringBoard 连续记录 `soc=89 published=89`、`soc=0 published=0`、`soc=89 published=89`。 | H-175 大幅跳变隔一秒再读，检查 `SOC jump deferred`、`SOC accepted`、`published` 和实际提醒。须覆盖原来数分钟后才出现的跳变。 |
+| 控制中心 | 控件对齐、滚动正常。副卡数据项为启用、4 格，屏幕仍只有一张卡，蜂窝按钮灰色。 | 检查展开面板和按钮实际查询的数据源。当前两路共用信号读数。 |
+| 地图 | `23G90` 上确认定位服务重复崩溃，旧版规则不匹配。 | 需要同版定位符号或可核对的本地系统文件。 |
+| 录音与通话 | 两个模拟输入均出现呼啸。通话接通后无有效收发。 | 默认继续关闭实验语音，检查通话会话建立和实际 PCM 收发。 |
+
+`kernel-0145` 的驱动回归测试为 10 项 SOC 复读、13 项跨周期检查和 9 项容量处理。上述序列证明至少有一次 0 值已进入状态栏数据源，尚不能确定每次弹窗都来自同一种硬件错误。保留真正的低电量读数，禁止用固定百分比掩盖故障。
+
+**控制中心照片与日志对照**。H-174 照片左上只显示「副号」，右上有 Wi-Fi 和电池图标，缺少百分比。同期日志中两张卡均启用，默认数据卡为主卡，蜂窝数据已连接，电池发布值为 87%。无法从照片判断数据实际走哪张卡，也不能由按钮颜色推断数据断开。检查单卡显示时要区分状态栏视图数量与 SIM 数量。SpringBoard 在本轮出现过重启，复测时检查重启后的显示是否持续正确。
+
+切换 Wi-Fi 的日志中，原生电池项含 `detailString=90%`，刷新后容量仍为 90，百分比字符串消失。`d3f6ada` 优先保留容量匹配、启用且有文本的原生项，必要时补写百分比。复测对照 `native`、`published`、`detail` 和控制中心实拍，分别确认容量、文字和误报。此改动未解决单行信号和灰色按钮。
+
+**H-175 主机验证**。GCC 和 Clang 19 均通过全部 32 项电量检查。语音通路建立、拆除和 13 项故障注入检查通过。静态门禁覆盖 152 个补丁。以上结果不能证明手机上电量正确或通话有声。
+
+### H-174 复测记录
+
+`5dc3ccb`（`kernel-0144`，151 个补丁）基于 H-173 实测反馈。普通包使用 P8C、`mic_adc=3`、`voice_audio=0`。构建见 [kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51934441510)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51934441642) 和 [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51934441515)。
+
+- 在驱动直接发布只读 `kern.hakios.en0_link_active`，断链时显式清除旧 Wi-Fi 项。核对 `statusbar: en0=`、`wifi=` 及关闭后 5G 是否恢复。
+- 首次低读数或 SOC 跳变超过 3 个百分点时复读，最多采样三次，无法确认则丢弃。连续失败后延时重试。每次刷新独立电池项，对照 `battery: soc=` 和 `published=`，同时核对屏幕数值。正常的 0% 和 1% 不设下限。
+- 控制中心副卡条目补本地线路标签，不借用主卡运营商名称。现有信号格来自共享读数，不能证明双路独立测量。机主确认数据按钮仍为灰色。
+- 对已应用补丁的内核树运行 `python3 scripts/test-sm8750-gauge.py`。H-174 本地 GCC 和 Clang 19 均通过当时的 19 个用例，H-175 已扩充到 32 项。
+
+本次三项 CI 成功。普通包 `p8c-5dc3ccb.xnup` 为 31,904,240 B，SHA-256 为 `bb7fc730eae99dddf03f789fd45bd844d2a2998634310c99ee3f65907d60e671`。纯 RAM 启动通过 42 项检查，蜂窝数据已连接。开机连续两次 SOC 90%。未开启实验通话音频。SpringBoard 在电量从 90% 变为 89% 时同步发布了两个正确值。Wi-Fi 断开、连接、再断开时，内核 en0 和状态栏 wifi 均记录 0 → 1 → 0。定位进程仍在相同位置崩溃。
+
+### H-173 基线与证据
 
 - `957b6d7`（`kernel-0143`，150 个补丁）基于 `02ae7da`。保留 H-172 的温控、控制中心布局、双卡全屏来电及 P8C 启动方式。构建见 [kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149789)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149772) 和 [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149619)。
-- 普通包沿用 `mic_adc=3 voice_audio=0`。本轮独立测试包用 `mic_adc=4 voice_audio=1`，用于对比另一条经开机探测有信号的模拟麦克风输入并测试通话。不要把实验参数写入日常配置。对比时须记录输入通道和听感。
+- 普通包沿用 `mic_adc=3 voice_audio=0`。H-173 独立测试包用 `mic_adc=4 voice_audio=1`，用于对比另一条经开机探测有信号的模拟麦克风输入并测试通话。不要把实验参数写入日常配置。对比时须记录输入通道和听感。
 - 原始日志、身份文件、固件、音频校准数据和整包只留本地。复测看 [阶段记录](../PORT_STATUS.md) 与 [证据台账](../EVIDENCE_LEDGER.md)。
 
 ### H-173 构建与上机结果
@@ -31,8 +62,10 @@
 | `p8c-957b6d7.xnup` | `670f4d712956a056cf30b1a69fa55b53b16d195ddb9b900feff32fe20c0a00df` |
 | `VoiceTest-957b6d7.xnup` | `1b4ba9632bad2fd6495aeec4452caadd2c35dd8357bc43b49631fcc83371ed7d` |
 
-- 42 项启动检查通过，数据会话已建立。HAL 跳过 3 个插件。系统电量计与状态栏主电池项均为 96%，两次容量回退为 5543/5774 mAh。SpringBoard 查询订阅信息得到应答，双卡启用时副卡项启用且为 4 格。日志已捕获 en0 从 up 到 down。界面验收要与机主反馈分开记录。
+- 42 项启动检查通过，数据会话已建立。HAL 跳过 3 个插件。系统电量计与状态栏主电池项均为 96%，两次容量回退为 5543/5774 mAh。SpringBoard 查询订阅信息得到应答，双卡启用时副卡项启用且为 4 格。日志已捕获 en0 从 up 到 down。机主确认开机显示正常，随后电量变为 0，Wi-Fi 断开图标仍在，控制中心仍为单卡且蜂窝按钮灰色。一次失败读取虽出现 soc=0，但 ok=0 的样本未发布。
 - 定位未通过。`23G90` 上现有 10 处兼容检查均报告版本不符。启动日志中最初 15 次崩溃分别扣除共享缓存与进程偏移后均为 `PC=0x2a53a5e04`、`LR=0x100046304`。本机现有两份定位程序的版本均为 `24B119`，需使用 `23G90` 同版本符号核对，不可直接套用旧版位置。
+
+- 机主确认地图仍不能定位。第 4 路麦克风录音峰值 679、满幅 0，回放仍有呼啸。通话启用参考支路后依旧双向无声，挂断前 `rx_done=0 tx_sent=4 tx_done=0 rx_peak=0`，关闭后才归还。启动时 `modem_apps` 已双向打开，但状态探测返回 `w1=1`，没有证据证明调制解调器语音会话已建立。不能仅据音频图启动成功判为通话通过。通话后热点一度为 64.6 °C，随后回落到 42.3 °C。
 
 ### 近期提交演进（`H-170` → `H-172`）
 
@@ -77,7 +110,14 @@
 
 ---
 
-## 3. 真机已验收功能清单（`423ff4b` / `H-172`，严禁回退）
+## 3. 真机已验收功能清单
+
+### H-174 新增通过项（`5dc3ccb`）
+
+- **Wi-Fi 与 5G 图标切换**。连接 Wi-Fi 后显示 Wi-Fi 并隐藏 5G。在设置里关闭 Wi-Fi 后，机主确认 Wi-Fi 图标消失、5G 重新出现。内核链路和界面发布值同步变化。
+- **普通包启动与蜂窝连接**。P8C 纯 RAM 启动通过 42 项检查。双卡开启时默认数据卡为主卡，蜂窝数据会话已建立。控制中心显示仍有误。
+
+### H-172 保留项（`423ff4b`）
 
 - ✅ **待机发热与 CPU 负载明显改善（`423ff4b` 实测数据）**：
   - 待机总 CPU（375 进程）：`16.1–24.1 s / 10 s` → **`1.70–1.71 s / 10 s`**（下降约 **10×–14×**）；
@@ -87,8 +127,8 @@
   - `scmi-gov`：`dom0=0/15(cap=15 busy=0%) dom1=3/11(cap=11 busy=8%)`（零热限频）；
   - 稳态 SoC 最热点温度：`55.3–59.6 °C` → **`38.0 °C`**（整机放电电流由 `-1,234 mA` 回落至 **`-581..-636 mA`**；机主确认体感明显凉爽且流畅，0 panic / 0 `ScreenTimeWidgetExtension` `0x3e9` SIGKILL）。
 - ✅ **双卡主/副卡全屏来电界面（`64b7d02` / `kernel-0142`）**：主卡（SIM1）与副卡（SIM2）作为被叫时均确定弹出原生全屏 `InCallService` 来电界面（`preferredPresentationMode -> 2` + `voice_port2`）。
-- ✅ **控制中心下拉菜单（`a004c42` + `423ff4b`）**：控件对齐、顺畅不卡顿（`libhakios-chrono.dylib` 拦截 `public.heic -> public.png` 并抑制 `PassbookWidgets`/`HomeWidget`/`HealthBalance`/`Sleep`/`ScreenTime` 看门狗循环）。
-- ✅ **状态栏 Wi-Fi 图标（连接态）**：连接 Wi-Fi 后状态栏正确出现 Wi-Fi 图标并隐藏 `5G` 角标（断开残留与电量图标问题见第 4 节）。
+- ✅ **控制中心布局与流畅度（`a004c42` + `423ff4b`）**：控件对齐、顺畅不卡顿（`libhakios-chrono.dylib` 拦截 `public.heic -> public.png` 并抑制 `PassbookWidgets`/`HomeWidget`/`HealthBalance`/`Sleep`/`ScreenTime` 看门狗循环）。
+- ✅ **状态栏 Wi-Fi 图标（连接态）**：连接 Wi-Fi 后状态栏正确出现 Wi-Fi 图标并隐藏 `5G` 角标。H-174 补验断开状态。
 - ✅ **传感器、自动旋转、气压计与 NFC 待机（`kernel-0140..0141`）**：自动横竖屏切换正常、`BMP5` 气压计上报（`998.192 hPa`）、`/dev/hakios-nfc` 默认待机且 Synaptics 触控零回退。
 - ✅ **继承已验收项（`H-170..H-171`）**：Metal 2 桌面与 0 panic、语言/地区切换恢复、Synaptics S3910 触控、实体键/短按截图存相册/长按组合键「滑动来关机」GUI、双 `CS35L43` 扬声器外放（通话挂断后正常）、`CS40L26` 震动、自动与手动亮度、2.4/5 GHz Wi-Fi 上网、5G NR 与副卡 DSDS 上网/`10010` 拨号、关于本机真实基带版本、`MobileSMS` 短信、语音备忘录可录放（音质另见第 4 节）。
 
@@ -98,7 +138,7 @@
 
 ### 电池与状态栏
 
-H-172 关闭 Wi-Fi 后内核已报告 en0 断链，图标仍在。驱动在接口启用时设置 IFF_RUNNING，实际连接状态通过 SIOCGIFMEDIA 返回。新代码同时检查有效 IPv4 和媒体状态，断开后清除每份状态栏数据中的旧 Wi-Fi 项，允许蜂窝角标恢复。
+H-174 已通过 Wi-Fi 断链显示复测。保留 `kern.hakios.en0_link_active` 检查，接口启用本身不足以证明已连接。
 
 早期日志明确出现 `mainBatteryEntry`，容量为 95。刷新时需要保留原生电池项。新代码按 `kern.hakios.battery_soc` 更新容量和详情，不用固定值。H-172 电量计为 93%–96%，曾在 SOC 94% 时读到 `rem=0 full=5774`。驱动现校验两个可选寄存器，满充容量异常时复用上次有效值，剩余容量异常时按 SOC 和有效满充容量换算。
 
@@ -129,11 +169,11 @@ git -C F:\ios-haotian status -s
 # 2. 抓取运行中 iOS 26 的完整实机日志（原始字节，避免 PowerShell 重定向乱码）
 python -c "import subprocess, pathlib; pathlib.Path(r'f:\ios-haotian\work\p8c-logs\live.txt').write_bytes(subprocess.run(['adb','-s','UEFI000001','shell','log'],capture_output=True,timeout=30).stdout)"
 
-# 3. 纯 RAM 启动已打包载荷（严禁 fastboot flash）
+# 3. 纯 RAM 启动 H-172 已验收载荷（历史基线）（严禁 fastboot flash）
 fastboot boot F:\ios-haotian\work\p8c-ci\boot-p8c-adb-resident.img
 adb -s UEFI000001 push F:\ios-haotian\work\p8c-ci\p8c-423ff4b.xnup /ram/
 adb -s UEFI000001 shell start
 
-# 4. 运行静态构建门禁（当前 150 patches；本地 upstream 未打补丁时的 13 项提示属预期）
+# 4. 运行静态构建门禁（当前 152 patches；本地 upstream 未打补丁时的 13 项提示属预期）
 & 'C:\Program Files\Git\bin\bash.exe' -c 'export TMPDIR=/f/ios-haotian/work/tmp; export PATH=/f/ios-haotian/work/tmp/bin:$PATH; bash scripts/verify-build-gates.sh --static'
 ```

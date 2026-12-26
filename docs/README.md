@@ -8,7 +8,7 @@
 
 | 问题 | 工程入口 | 专题与证据 |
 |---|---|---|
-| H-173 电量、双卡、定位与音频交接在哪？ | [工程交接文档](HANDOFF.md) | [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
+| H-175 电量、双卡、定位与音频交接在哪？ | [工程交接文档](HANDOFF.md) | [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | 如何确认机型和板级资源？ | [硬件矩阵](../HARDWARE_MATRIX.md) | [设备特征](HARDWARE_PROFILE.md) · [采集证据](EVIDENCE.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | 镜像来自哪次构建？ | [构建完整性](BUILD_INTEGRITY.md) | [构建记录](../BUILDING.md) · [产物校验](../scripts/pack_record.py) |
 | 谁负责加载内核和传输日志？ | [启动接口](BOOT_CHAIN_INTERFACE.md) | [USB 栈](USB_DEVICE_STACK.md) · [屏幕控制台](FRAMEBUFFER_CONSOLE_BRINGUP.md) |
