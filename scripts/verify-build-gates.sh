@@ -460,11 +460,20 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/tools/mkxpc.c" 'hakios_product_profile.h' 'mkxpc.c reads the generated product profile header'
 	has "$ROOT/tools/inject_calls.m" 'hakios_product_profile.h' 'inject_calls.m reads the generated product profile header'
 	has "$ROOT/patches/kernel-0142-product-identity-bootargs.patch" 'product_model_number' 'kernel-0142 lets a payload name the loader product strings'
+	has "$ROOT/patches/kernel-0143-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0143 raises the bootstrap page tables to 40 pages (18 GiB window)'
+	has "$ROOT/patches/kernel-0144-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0144 adds the loader memsize window cap'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
+	has "$ROOT/scripts/pack-darwin26-boot.sh" '--mem-window' 'pack script has the --mem-window switch'
+	has "$ROOT/scripts/pack_boot_payload.py" '--mem-window' 'pack_boot_payload.py has the --mem-window switch'
 	if LC_ALL=C grep -q -F 'product_profile.py' "$ROOT/.github/workflows/check.yml"; then
 		ok "check.yml runs the product profile check"
 	else
 		fail "check.yml missing the product profile check"
+	fi
+	if LC_ALL=C grep -q -F 'test-memory-window.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the memory window host tests"
+	else
+		fail "check.yml missing the memory window host tests"
 	fi
 
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="

@@ -73,6 +73,10 @@ jobs:
         working-directory: phone
         run: python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi
 
+      - name: Memory window host tests (Phase 3 - 7.75 GiB default off, 12gb/16gb tiers, 18 GiB hard limit, 40 bootstrap pages)
+        working-directory: phone
+        run: python3 scripts/test-memory-window.py --repo . --upstream-kernel upstream/kernel
+
       - name: pack_boot_payload.py selftest (unified payload + SHA256 + tamper negative)
         working-directory: phone
         run: python3 scripts/pack_boot_payload.py --selftest
