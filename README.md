@@ -36,13 +36,13 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 传感器、自动旋转、气压计与 GNSS/NFC | 🟡 部分通过 | H-172（`kernel-0140..0141`）：自动横竖屏切换正常、`BMP5` 气压计读数正常（`998.192 hPa`）、`ST21NFC@0x08` 默认待机无触控回退；**遗留**：`locationd` 仍空指针 `SIGSEGV` 循环，定位/地图暂不可用 |
 | Wi-Fi 上网（含 5 GHz） | ✅ 实测正常 | H-167 至 H-172，2.4 GHz 与 5 GHz 扫描、连接及 Safari 浏览网页正常 |
 | SIM 检测、5G 注册与纯 5G 上网 | ✅ 实测正常 | H-168 至 H-172，状态栏 4 格信号 / `5G` 图标、真实 QMI DMS 基带版本 `MPSS.DE.7.0.c5-00042-PAKALA...`、关闭主号后副卡 5G 浏览网页与拨打 `10010` 均正常（零伪造标识） |
-| 温控、待机功耗与状态栏 | 🟡 部分通过 | **H-172（`423ff4b`）已根治发热与待机风暴**：剪除已禁用 HAL 插件 + 32 服务 `xpc-sink` + `libhakios-chrono.dylib` 后，待机总 CPU **`1.70 s/10s`**（原 `16–24 s`）、`launchd[1]` **`7–8 ms/10s`**、`audiomxd` **`0–25 ms/10s`**、`timer reads trapped` **`2.0–2.6k/s` `parked now`**、稳态 SoC **`38.0 °C`**、待机放电 **`-581..-636 mA`**，机主确认明显变凉更流畅；连接 Wi-Fi 时状态栏正常显示 Wi-Fi 图标并隐藏 `5G`。**遗留**：关闭 Wi-Fi 后图标残留、顶部电池信息缺失，以及 `BQ27Z561` 瞬态 `rem=0` 导致电量虚报 **`1%`**（真实电量为 `93%–96%` / `4.32–4.35 V`） |
+| 温控、待机功耗与状态栏 | 🟡 部分通过 | **H-172（`423ff4b`）待机负载与发热已明显改善**：剪除已禁用 HAL 插件 + 32 服务 `xpc-sink` + `libhakios-chrono.dylib` 后，待机总 CPU **`1.70 s/10s`**（原 `16–24 s`）、`launchd[1]` **`7–8 ms/10s`**、`audiomxd` **`0–25 ms/10s`**、`timer reads trapped` **`2.0–2.6k/s` `parked now`**、稳态 SoC **`38.0 °C`**、待机放电 **`-581..-636 mA`**，机主确认明显变凉更流畅；连接 Wi-Fi 时状态栏正常显示 Wi-Fi 图标并隐藏 `5G`。**遗留**：关闭 Wi-Fi 后图标残留、顶部电池信息缺失，以及 电量虚报 **`1%`**（真实电量为 `93%–96%` / `4.32–4.35 V`） |
 | 控制中心下拉菜单 | 🟡 部分通过 | H-172（`a004c42` + `423ff4b`）：放行 `chronod` 并接入 `libhakios-chrono.dylib` 后，**控件对齐、不卡顿**且 `ScreenTimeWidgetExtension` `0x3e9` SIGKILL 清零；**遗留**：下拉控制中心仅显示单卡信号、蜂窝数据图标为灰色 |
 | 短信（信息） | ✅ 实测正常 | H-169 至 H-172：`imagent` `apsd` 内联同步 XPC 守卫（`inline=1`）彻底消除白屏死锁，`MobileSMS` 打开及收发短信正常 |
-| 语音备忘录（麦克风录音） | ✅ 实测正常 | H-169 至 H-172：`WCD9395` `swr_mic2/3` 录制/波形/回放均正常，挂断通话后仍保持正常 |
+| 语音备忘录（麦克风录音） | 🟡 部分通过 | 可录音与回放，机主反馈仍有呼啸，降低增益后未观察到持续满幅，音质待验 |
 | 电话通话（VoNR / VoLTE） | 🟡 部分通过 | H-172（`kernel-0142` `64b7d02`）：`mode=8` 呼通、原生 `Reflection.m4r` 铃声、**主卡与副卡作为被叫均确定弹出全屏 `InCallService` 来电界面**；`g_voice_audio_enable=0` 默认守卫保护外放与录音；**遗留**：接通后双向无声（已只读备份小米 15 Pro Android ACDB 拓扑待后续联调） |
 
-本仓库现已收口为**单一 `main` 主线分支**。最新真机已验收基线为 **`423ff4b`**（`kernel-0142`，`149 patches`，`H-172`）。完整基线、防坑清单与后续路线见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
+本仓库现已收口为**单一 `main` 主线分支**。最新真机已验收基线为 **`423ff4b`**（`kernel-0142`，`149 patches`，`H-172`）。后续移植 `957b6d7`（`kernel-0143`）的验证范围见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
 
 ## 启动链和文件边界
 

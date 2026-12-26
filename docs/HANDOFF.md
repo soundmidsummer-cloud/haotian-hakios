@@ -1,6 +1,6 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-26（对应 `H-172` / `A-38`）  
+**更新日期**：2026-12-26（`H-173` / `A-39`，验收基线仍为 `423ff4b`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（仅保留 **`main`** 分支）
@@ -15,6 +15,24 @@
   - 启动镜像：`work/p8c-ci/boot-p8c-adb-resident.img`（含 `261,632 B` `loader.efi`，纯 RAM 启动、零分区写入）
   - 实测日志：`work/p8c-logs/423ff4b/log_post_user.txt`（`1,331,005 B` / `14,192` 行，不入 git）
 - **上一验收基线（`H-171`）**：`dfa4c21`（`kernel-0135`，`142 patches`；`Full-dfa4c21.xnup` `32,206,336 B`，`sha256=9ccb5cb6d7e19623bdfb9a33f8513aa1fd45c24228ebedda640b797ae1ebd553`）
+
+### H-173 本轮接手点
+
+- `957b6d7`（`kernel-0143`，150 个补丁）基于 `02ae7da`。保留 H-172 的温控、控制中心布局、双卡全屏来电及 P8C 启动方式。构建见 [kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149789)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149772) 和 [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/51931149619)。
+- 普通包沿用 `mic_adc=3 voice_audio=0`。本轮独立测试包用 `mic_adc=4 voice_audio=1`，用于对比另一条经开机探测有信号的模拟麦克风输入并测试通话。不要把实验参数写入日常配置。对比时须记录输入通道和听感。
+- 原始日志、身份文件、固件、音频校准数据和整包只留本地。复测看 [阶段记录](../PORT_STATUS.md) 与 [证据台账](../EVIDENCE_LEDGER.md)。
+
+### H-173 构建与上机结果
+
+三项 CI 全部通过。两个本地包均为 31,903,968 B。校验原始 CI 压缩包、内核清单、Metal 文件及 XNUP 解析回读后，仅启动了 VoiceTest。已核对加载器、USB 描述和设备身份与 `423ff4b` 一致。待机抽样一个 10 秒窗口内总 CPU 时间为 1.686 秒，随后热点为 41.1 °C。
+
+| 本地产物 | SHA-256 |
+|---|---|
+| `p8c-957b6d7.xnup` | `670f4d712956a056cf30b1a69fa55b53b16d195ddb9b900feff32fe20c0a00df` |
+| `VoiceTest-957b6d7.xnup` | `1b4ba9632bad2fd6495aeec4452caadd2c35dd8357bc43b49631fcc83371ed7d` |
+
+- 42 项启动检查通过，数据会话已建立。HAL 跳过 3 个插件。系统电量计与状态栏主电池项均为 96%，两次容量回退为 5543/5774 mAh。SpringBoard 查询订阅信息得到应答，双卡启用时副卡项启用且为 4 格。日志已捕获 en0 从 up 到 down。界面验收要与机主反馈分开记录。
+- 定位未通过。`23G90` 上现有 10 处兼容检查均报告版本不符。启动日志中最初 15 次崩溃分别扣除共享缓存与进程偏移后均为 `PC=0x2a53a5e04`、`LR=0x100046304`。本机现有两份定位程序的版本均为 `24B119`，需使用 `23G90` 同版本符号核对，不可直接套用旧版位置。
 
 ### 近期提交演进（`H-170` → `H-172`）
 
@@ -61,7 +79,7 @@
 
 ## 3. 真机已验收功能清单（`423ff4b` / `H-172`，严禁回退）
 
-- ✅ **发热与待机 CPU 风暴已根治（`423ff4b` 实测数据）**：
+- ✅ **待机发热与 CPU 负载明显改善（`423ff4b` 实测数据）**：
   - 待机总 CPU（375 进程）：`16.1–24.1 s / 10 s` → **`1.70–1.71 s / 10 s`**（下降约 **10×–14×**）；
   - `launchd[1]`：`7,585–8,494 ms / 10 s` → **`7–8 ms / 10 s`**（下降约 **1,000×**）；
   - `audiomxd`：`3,850–4,932 ms / 10 s` → **`0–25 ms / 10 s`**（且 `hakios-audiomxd26` 首次触发 `served first 'gemp' with objectID=0`）；
@@ -72,27 +90,33 @@
 - ✅ **控制中心下拉菜单（`a004c42` + `423ff4b`）**：控件对齐、顺畅不卡顿（`libhakios-chrono.dylib` 拦截 `public.heic -> public.png` 并抑制 `PassbookWidgets`/`HomeWidget`/`HealthBalance`/`Sleep`/`ScreenTime` 看门狗循环）。
 - ✅ **状态栏 Wi-Fi 图标（连接态）**：连接 Wi-Fi 后状态栏正确出现 Wi-Fi 图标并隐藏 `5G` 角标（断开残留与电量图标问题见第 4 节）。
 - ✅ **传感器、自动旋转、气压计与 NFC 待机（`kernel-0140..0141`）**：自动横竖屏切换正常、`BMP5` 气压计上报（`998.192 hPa`）、`/dev/hakios-nfc` 默认待机且 Synaptics 触控零回退。
-- ✅ **继承已验收项（`H-170..H-171`）**：Metal 2 桌面与 0 panic、语言/地区切换恢复、Synaptics S3910 触控、实体键/短按截图存相册/长按组合键「滑动来关机」GUI、双 `CS35L43` 扬声器外放（通话挂断后正常）、`CS40L26` 震动、自动与手动亮度、2.4/5 GHz Wi-Fi 上网、5G NR 与副卡 DSDS 上网/`10010` 拨号、关于本机真实基带版本、`MobileSMS` 短信、语音备忘录录音与回放（通话挂断后正常）。
+- ✅ **继承已验收项（`H-170..H-171`）**：Metal 2 桌面与 0 panic、语言/地区切换恢复、Synaptics S3910 触控、实体键/短按截图存相册/长按组合键「滑动来关机」GUI、双 `CS35L43` 扬声器外放（通话挂断后正常）、`CS40L26` 震动、自动与手动亮度、2.4/5 GHz Wi-Fi 上网、5G NR 与副卡 DSDS 上网/`10010` 拨号、关于本机真实基带版本、`MobileSMS` 短信、语音备忘录可录放（音质另见第 4 节）。
 
 ---
 
 ## 4. 残余问题与下一轮精准入口
 
-1. **状态栏 Wi-Fi 断开残留、顶部电池图标缺失与电量虚报 `1%`**
-   - **Wi-Fi 断开残留（`tools/inject_cellular.m`）**：关闭 Wi-Fi 后（日志 `L10099: net: en0's link (haotian WCN7861 (ath12k)) is down`），顶部 Wi-Fi 图标未消失；`wifi_en0_connected()`（约 `L5603`）仅检查 `getifaddrs`（未读取 `SIOCGIFMEDIA` / `IFM_ACTIVE` 链路状态），`en0` down 后仍可能判定为连接。
-   - **顶部电池图标缺失（`tools/inject_cellular.m`）**：核查 `augment_status_data_ex()`（约 `L5830`）在同时存在 `wifiEntry` + 双 `cellularEntry` 时是否覆盖或挤压 `STStatusBarDataBatteryEntry` 尾槽宽度，并关注日志 `L13830: exec: batteryintelligenced[221] ends by signal 9, reason namespace 1 code 0x11`。
-   - **电量虚报 `1%`（已确认 100% 为虚报，根因已定位）**：`423ff4b` 全程真实电量为 **`SOC=93%–96%`、`V=4321–4354 mV`、`rem=5347–5499 / full=5774 mAh`、`cyc=133`**；但在日志 `L6979` 捕获到瞬态异常 **`batt8750: BQ27Z561@0x55: SOC=94% V=4321mV I=-1148mA T=25.70C rem=0 full=5774 cyc=133`**（同时在 `L991`/`L2354`/`L3352`/`L8906` 出现 4 次 QUP1 SE5 GPIO52/53 读取失败）。`patches/kernel-0104-battery-sm8750-bq27z561.patch`（`battery_sm8750_thread` 第 242–264 行）忽略了 `(void)bq_read_u16_retry(BQ_REG_REM_CAP, &rem)` 失败并将 `rem > 10000u` 清零，随后把 **`b.charge_uah = 0`、`b.full_uah = 5774000`** 直接上报给 `hakios_battery_report(&b)` → `BoardBattery.cpp` (`IOPMPowerSource`)，导致 iOS 按 `0 / 5774 mAh` 钳位弹出 **`1%`** 低电量提示。**下轮修法**：在 `battery_sm8750_thread` 缓存 `last_rem` / `last_full`（当 `soc >= 2%` 或 `mv >= 3400 mV` 时绝不上报 `charge_uah=0`，回退至 `last_rem` 或 `(soc * last_full) / 100`），并复核 `BoardBattery.cpp` 的 `CurrentCapacity` 与 `percent_hundredths` 优先级。
-2. **控制中心仅显示单卡信号 & 蜂窝数据图标灰色**
-   - 实测现象：下拉控制中心控件对齐且流畅，但只显示 1 张 SIM 卡信号，蜂窝数据图标呈灰色。
-   - 排查入口：检查 `tools/inject_cellular.m` 对 `ToggleCellularDataModeExtension` 与 `ControlCenterControlsExtension` 的开关状态/图标着色 hook（注意日志 `L13840..13847` 两扩展在后台按 `code 0x11` 退出属系统回收）。
-3. **定位 / 地图无法使用（`locationd` 仍 `SIGSEGV` 循环）**
-   - `423ff4b` 已验证双行修复生效（`DYLD_INSERT_LIBRARIES=/hakios/lib/liblocationd-silo.dylib:/hakios/lib/libhakios-locationd.dylib`，且 `CLMescalSigner` 守卫已打印），但 `locationd` 仍触发 3 次空指针崩溃：`hakios: crash locationd[588/662/706] signal 11 pc 2ae009e04 far 0 esr 92000005 slide 8c64000`（`x0=x1=x2=0`，`lr` 位于 `locationd` 主映像）。
-   - 排查入口：用 `pc - slide` / `lr - slide` 对齐 `23G90` `locationd` 符号，检查 `inject_locationd_gnss.c` 的初始化钩子。
-4. **VoLTE / VoNR 通话双向无声（受守卫保护）**
-   - 保持 `g_voice_audio_enable = 0` 默认关闭。
-   - 小米 15 Pro 真机 Android ACDB 拓扑已只读归档至本地 `work/haotian-acdb/`（含 `sun_mtp/`、`sun_qrd/`、`sun_qrd_sku2/`、`IDP_UPD/` 及 `audio_policy_configuration.xml`，不入 git），供后续在 `voice_audio=1` 开关下完整实现多 SG + IMCL + MPSS Domain 1 语音会话。
-5. **Audio HAL 剪枝补齐 1 项文件名（`tools/mkxpc.c`）**
-   - `423ff4b` 日志显示系统实际插件名为 `CarPlayHalogen.driver`（而非 `CarPlay.driver`），故本次跳过 2 个（`BTAudioHALPlugin`、`usbaudiodxpc`）；下轮将 `CarPlayHalogen.driver` 加入跳过列表即可。
+### 电池与状态栏
+
+H-172 关闭 Wi-Fi 后内核已报告 en0 断链，图标仍在。驱动在接口启用时设置 IFF_RUNNING，实际连接状态通过 SIOCGIFMEDIA 返回。新代码同时检查有效 IPv4 和媒体状态，断开后清除每份状态栏数据中的旧 Wi-Fi 项，允许蜂窝角标恢复。
+
+早期日志明确出现 `mainBatteryEntry`，容量为 95。刷新时需要保留原生电池项。新代码按 `kern.hakios.battery_soc` 更新容量和详情，不用固定值。H-172 电量计为 93%–96%，曾在 SOC 94% 时读到 `rem=0 full=5774`。驱动现校验两个可选寄存器，满充容量异常时复用上次有效值，剩余容量异常时按 SOC 和有效满充容量换算。
+
+**1% 提示的来源尚未确认。** `BoardBattery.cpp` 从 `percent_hundredths` 设置 CurrentCapacity，零电荷量会跳过 AppleRawCurrentCapacity 更新。单次 rem=0 不足以证明系统按 0/5774 显示 1%。复测应同时记录电量计、状态栏和弹窗，不掩盖真实低电量。
+
+### 控制中心和双卡
+
+H-172 下拉流畅且对齐，但只显示一个信号，蜂窝图标灰色。早期日志确认扩展已加载，后台回收本身不能说明失败。SpringBoard 现仅代答订阅、双卡能力和数据开关查询，其余请求原样转发。验证两卡启用、分别关卡、Wi-Fi 断开、蜂窝数据手动开关，核对显示和真实数据会话。保留两张卡的全屏来电行为。
+
+### 定位与地图
+
+H-172 能读到 XTRA 状态，`locationd` 仍多次以信号 11 退出，故障地址为零。新代码按主可执行映像查找进程，保护计步回调中的空指针，向控制台输出 `#hklocd,patch` 匹配结果与主映像 slide。按同一进程的主映像 slide 还原 LR，避免混用共享缓存 slide。须验证进程持续运行以及地图获取真实位置。不要记录或提交坐标。
+
+### 电话与录音
+
+- `928d7f8` 实验包中，主卡来电和副卡外拨都接通。两次语音图 open、prepare、start 成功，但通话中 `rx_done=0 tx_sent=4 tx_done=0`，挂断后才变为 4/4，接收峰值为零。挂断回收缓冲区不能算通话成功。`7f975ea` 增加远端参考分支，接听后才开麦，并在关闭前记录计数。应对照 `before stop`、持续收发和双方听感。
+- 录音有声但机主仍听见呼啸。一次低音量回放对应采集峰值 3430、满幅样本 0、首样本延迟 0.16 秒、一次短读。需分别排查输入及播放链路。保留通话默认关闭的保护。
+- HAL 排除表补入设备实际使用的 `CarPlayHalogen.driver`。检查待机 CPU 与热反馈，不改 H-172 温控阈值。
 
 ---
 
@@ -110,6 +134,6 @@ fastboot boot F:\ios-haotian\work\p8c-ci\boot-p8c-adb-resident.img
 adb -s UEFI000001 push F:\ios-haotian\work\p8c-ci\p8c-423ff4b.xnup /ram/
 adb -s UEFI000001 shell start
 
-# 4. 运行静态构建门禁（当前 149 patches；本地 upstream 未打补丁时的 13 项提示属预期）
+# 4. 运行静态构建门禁（当前 150 patches；本地 upstream 未打补丁时的 13 项提示属预期）
 & 'C:\Program Files\Git\bin\bash.exe' -c 'export TMPDIR=/f/ios-haotian/work/tmp; export PATH=/f/ios-haotian/work/tmp/bin:$PATH; bash scripts/verify-build-gates.sh --static'
 ```

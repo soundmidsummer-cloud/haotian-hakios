@@ -591,4 +591,11 @@
 | H-171.4 | **`dfa4c21` 机身发热与空载 CPU 证据**：机主反馈 `手机明显发烫`；日志显示 `scmi-gov` 两颗大核空载长期 `cpus=[0:72% 1:69%]`（`th_trip=580/th_clear=500` 长期锁 `cap=0`、`changes=98` 不变），`timer reads trapped: 51k–95k/s`，电池持续放电 `-780..-1073 mA`（电芯 `37.3–40.5°C`），伴随 `ath12k` `mgmt rx`（2,326 行）与 `WebKit.WebContent` `SIGKILL` 循环。 | 本地脱敏日志（不入库）；`docs/HANDOFF.md` |
 | H-171.5 | **`kernel-0136`（`2bc1b89`，`143 patches`）实现与 CI 进度**：`nas.h`/`nas.c` 增加 `0x0045` 结果日志并轮询解析 `0x004D` (`NR5G TLV 0x4A` + LTE/WCDMA/GSM)；`modem_sm8750.c` 在 `UIM_CHANGE_PROVISIONING_SESSION` 后通过 `nas_rebind_pending` 重绑 `nas_client` & `nas_ctl_sub`；`inject_cellular.m` 修复 `selectedPlanItems`、禁用行强制 `PSUICellularPlanTableCell` 并取消居中标签隐藏、About 背面 SIM 补齐 `蜂窝网络技术`。静态门禁 PASS、`check` `51892603907` / `cellular-dylib` `51892603933` PASS、`kernel` `51892603983` 构建中，待真机复测。 | commit `2bc1b89`；`patches/kernel-0136-dsds-nas-nr5g-rebind-and-ui.patch`、`tools/inject_cellular.m` |
 | A-37 | 结论：**H-171（`dfa4c21` / `kernel-0135`）真机打通副卡 DSDS 5G 上网与拨号，并彻底消除通话后双扬声器与语音备忘录失效问题**；`2bc1b89`（`kernel-0136`）修复残余 Track B 状态栏/禁用行 UI 问题并等待 CI 打包复测；空载发热优化与基于 `Mi_acdb_cal.acdb` 完整多 SG+IMCL 架构的双向通话语音已记录至 `docs/HANDOFF.md`。 | H-171.1–H-171.5、`docs/HANDOFF.md`、`PORT_STATUS.md` |
-
+| H-172.1 | `423ff4b` 待机总 CPU 约 1.70 s/10 s，热点约 38 °C。控制中心布局流畅，双卡被叫均全屏。 | 机主反馈与本地待机日志 |
+| H-172.2 | en0 断链后 Wi-Fi 图标仍在。电量计 93%–96%，一次 SOC 94% 时 rem=0，早期 mainBatteryEntry 为 95。 | 本地待机及交互日志 |
+| A-38 | 保留 H-172 的功耗、布局、来电与 P8C 基线。状态图标、定位与通话音频仍待验证。 | [交接文档](docs/HANDOFF.md) |
+| H-173.1 | BoardBattery 按 SOC 发布 CurrentCapacity，零剩余容量不更新原始容量。单次 rem 异常与 1% 弹窗的因果关系未证实。 | drivers/iokit/BoardBattery.cpp、kernel-0143 |
+| H-173.2 | 追补 `928d7f8` 的两次通话。接通时接收完成数为零，发送 4 个缓冲区后无归还，挂断才回收。录音峰值 3430、满幅 0，机主仍反馈呼啸。 | 本地 VoiceTest 日志及机主反馈 |
+| H-173.3 | `957b6d7` 三项 CI 通过。P8C 纯 RAM 42 项启动检查通过，容量回退两次，电量计和主电池项均为 96%。Wi-Fi 真实链路出现连接与断开。 | 本地启动与交互日志 |
+| H-173.4 | `locationd` 的 10 条旧版匹配规则均跳过。15 次崩溃按独立偏移换算后均指向同一调用位置。 | [定位交接](docs/HANDOFF.md) |
+| A-39 | `957b6d7` 静态检查和容量测试通过。通话验证使用停图前计数及听感，定位验证使用进程稳定性及真实定位。 | [阶段记录](PORT_STATUS.md) |
