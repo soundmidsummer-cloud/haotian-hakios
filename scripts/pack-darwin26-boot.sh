@@ -79,7 +79,7 @@ Options:
                          entry (independent switch, off by default): off|default (loader MAX_MEM_SIZE
                          = 7.75 GiB, 7935 MB after the 1 MiB panic log); 12gb (0x2C0000000 = 11 GiB);
                          16gb (0x3C0000000 = 15 GiB); or 0xHEX (32 MiB aligned, <= 0x480000000 = 18 GiB,
-                         the most the 40-page 4K bootstrap tables of kernel-0143 cover). The window is
+                         the most the 40-page 4K bootstrap tables of kernel-0144 cover). The window is
                          still min(largest free block, cap): a 12 GB phone cannot give 16 GB. RAM size
                          (hw.memsize) is never faked. Off leaves the payload byte-identical in entries.
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -484,7 +484,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
-	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib
+	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
 	xtra_fetch nfc_bridge
 )
@@ -828,10 +828,21 @@ XTRAJOB
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
+		<string>com.apple.ScreenTimeAgent.communication</string>
+		<string>com.apple.ScreenTimeAgent.persistence</string>
+		<string>com.apple.ScreenTimeAgent.private</string>
+		<string>com.apple.nearbyd.xpc.nearbyinteraction</string>
+		<string>com.apple.nearbyd.xpc.nearbyinteraction.observer</string>
+		<string>com.apple.nfcd.hwmanager</string>
+		<string>com.apple.osanalytics.osanalyticshelper</string>
 		<string>com.apple.passd.assertions</string>
 		<string>com.apple.passd.in-app-payment</string>
 		<string>com.apple.passd.library</string>
 		<string>com.apple.passd.payment</string>
+		<string>com.apple.powerlog.plxpclogger.xpc</string>
+		<string>com.apple.spaceattributiond</string>
+		<string>com.apple.thermalmonitor.ctl</string>
+		<string>com.apple.wifip2pd</string>
 	</array>
 	<key>JetsamProperties</key>
 	<dict>
@@ -846,6 +857,18 @@ XTRAJOB
 	<string>com.hakios.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
+		<key>com.apple.BTAudioHALPlugin.xpc</key>
+		<true/>
+		<key>com.apple.BTServer.le</key>
+		<true/>
+		<key>com.apple.BluetoothDOServer</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.communication</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.persistence</key>
+		<true/>
+		<key>com.apple.ScreenTimeAgent.private</key>
+		<true/>
 		<key>com.apple.StatusKit.local</key>
 		<true/>
 		<key>com.apple.StatusKit.presence</key>
@@ -856,6 +879,18 @@ XTRAJOB
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
+		<key>com.apple.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.bluetooth.xpc</key>
+		<true/>
+		<key>com.apple.nearbyd.xpc.nearbyinteraction</key>
+		<true/>
+		<key>com.apple.nearbyd.xpc.nearbyinteraction.observer</key>
+		<true/>
+		<key>com.apple.nfcd.hwmanager</key>
+		<true/>
+		<key>com.apple.osanalytics.osanalyticshelper</key>
+		<true/>
 		<key>com.apple.passd.assertions</key>
 		<true/>
 		<key>com.apple.passd.in-app-payment</key>
@@ -864,9 +899,27 @@ XTRAJOB
 		<true/>
 		<key>com.apple.passd.payment</key>
 		<true/>
+		<key>com.apple.powerlog.plxpclogger.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth</key>
+		<true/>
+		<key>com.apple.server.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.general.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.le.att.xpc</key>
+		<true/>
+		<key>com.apple.spaceattributiond</key>
+		<true/>
+		<key>com.apple.thermalmonitor.ctl</key>
+		<true/>
+		<key>com.apple.usbaudiod</key>
+		<true/>
 		<key>com.apple.wifianalyticsd</key>
 		<true/>
 		<key>com.apple.wifianalyticsd.devicestore</key>
+		<true/>
+		<key>com.apple.wifip2pd</key>
 		<true/>
 	</dict>
 	<key>ProgramArguments</key>
@@ -909,6 +962,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
+/hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
@@ -917,7 +971,8 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
-/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
+/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-locationd.dylib locationd
 CONF
 else
 	if [ "$NO_BB_INJECT" -eq 1 ]; then
@@ -937,9 +992,11 @@ else
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
+/hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
-/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
+/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-locationd.dylib locationd
 CONF
 fi
 # NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
@@ -1009,6 +1066,8 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
 	plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.InCallService.plist'), 'wb') as f:
+	plistlib.dump({'TUCallDisplayStyle': 1, 'incomingCallDisplayStyle': 1, 'callDisplayStyle': 1}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.gpsd.plist'), 'wb') as f:
 	plistlib.dump({'ForceGnssDeviceLibraryName': '/hakios/lib/libhakios-gnss.dylib'}, f, fmt=plistlib.FMT_BINARY)
 MANIFESTS
@@ -1234,6 +1293,15 @@ required_dirs = [
     ("700", "0", "0", "/private/var/root"),
     ("700", "0", "0", "/private/var/root/Library"),
     ("700", "0", "0", "/private/var/root/Library/Preferences"),
+    ("755", "0", "0", "/private/var/root/Library/Caches"),
+    ("755", "0", "0", "/private/var/root/Library/Caches/locationd"),
+    ("755", "0", "0", "/private/var/root/Library/Caches/com.apple.wifid"),
+    ("777", "0", "0", "/private/var/db/locationd"),
+    ("755", "501", "501", "/private/var/mobile/Library/locationd"),
+    ("755", "501", "501", "/private/var/mobile/Library/ControlCenter"),
+    ("755", "501", "501", "/private/var/mobile/Library/chronod"),
+    ("755", "501", "501", "/private/var/mobile/Library/chronod/icons"),
+    ("777", "0", "0", "/private/var/db/gpsd"),
     # K90 var.skel.extra's four AnnibaleMetal cache directories (0777 so root/mobile/_iconservices share them)
     ("777", "0", "0", "/private/var/db/annibale-aircache"),
     ("777", "0", "0", "/private/var/db/annibale-ir3cache"),
@@ -1258,6 +1326,7 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.locationd.plist\t/var/mobile/Library/Preferences/com.apple.locationd.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.InCallService.plist\t/var/mobile/Library/Preferences/com.apple.InCallService.plist",
     "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.gpsd.plist\t/var/root/Library/Preferences/com.apple.gpsd.plist",
     "f\t644\t0\t0\t/private/var/preferences/com.apple.libEDR.plist\t/var/preferences/com.apple.libEDR.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
@@ -1571,7 +1640,7 @@ if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
 		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
 	fi
 fi
-# Memory window switch (Phase 3, kernel-0143/0144): off by default (no memsize entry -> loader keeps
+# Memory window switch (Phase 3, kernel-0144/0145): off by default (no memsize entry -> loader keeps
 # MAX_MEM_SIZE 0x1F0000000 = 7.75 GiB). A tier name or 0xHEX is resolved through the profile
 # (device.memory.window: 12gb = 0x2C0000000, 16gb = 0x3C0000000, hard limit 0x480000000 = 18 GiB).
 MEMSIZE_HEX=""

@@ -16,6 +16,7 @@ on:
       - 'tools/hakios_product_profile.h'
       - 'product/**'
       - 'scripts/product_profile.py'
+      - 'tools/inject_chrono26.c'
       - '.github/workflows/cellular-dylib.yml'
 
 jobs:
@@ -44,7 +45,11 @@ jobs:
             -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create \
             -Wl,-U,_xpc_endpoint_create -Wl,-U,_xpc_connection_create_from_endpoint \
             -o libhakios-audiomxd.dylib tools/inject_audiomxd.c
-          for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib; do
+          xcrun --sdk iphoneos clang -arch arm64e -O1 -mios-version-min=16.0 -fblocks \
+            -dynamiclib -install_name /hakios/lib/libhakios-chrono.dylib \
+            -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
+            -o libhakios-chrono.dylib tools/inject_chrono26.c
+          for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib; do
             codesign --force --sign - "$f"
             lipo -archs "$f"
             shasum -a 256 "$f"
@@ -57,5 +62,6 @@ jobs:
             libhakios-sms.dylib
             libhakios-calls.dylib
             libhakios-audiomxd.dylib
+            libhakios-chrono.dylib
           if-no-files-found: error
           retention-days: 5

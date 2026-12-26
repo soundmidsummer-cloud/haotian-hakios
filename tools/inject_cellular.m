@@ -26,13 +26,16 @@
  * Everything it does is logged to /dev/console as "hakios-cell: ...".
  */
 #import <Foundation/Foundation.h>
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <net/if.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -5594,9 +5597,86 @@ log_status_data(const char *who, id self, id data)
 	}
 }
 
+static BOOL sb_wifi_synthesized;
+
+static BOOL
+wifi_en0_connected(void)
+{
+	struct ifaddrs *ifas = NULL, *ifa;
+	BOOL connected = NO;
+
+	if (getifaddrs(&ifas) != 0 || ifas == NULL) {
+		return NO;
+	}
+	for (ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+		if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, "en0") != 0 || ifa->ifa_addr == NULL) {
+			continue;
+		}
+		if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {
+			continue;
+		}
+		if (ifa->ifa_addr->sa_family != AF_INET) {
+			continue;
+		}
+		uint32_t addr = ntohl(((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+		if (addr == 0 || (addr >> 24) == 127 || (addr >> 16) == 0xa9fe) {
+			continue;
+		}
+		connected = YES;
+		break;
+	}
+	freeifaddrs(ifas);
+	return connected;
+}
+
+static id
+make_wifi_entry(BOOL enabled)
+{
+	Class we_cls = objc_getClass("STStatusBarDataWifiEntry");
+	if (we_cls == Nil) {
+		return nil;
+	}
+	id entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(we_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:enabled] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithInt:0] forKey:@"type"];
+		[entry setValue:[NSNumber numberWithInt:(enabled ? 3 : 0)] forKey:@"rawValue"];
+		[entry setValue:[NSNumber numberWithInt:(enabled ? 3 : 0)] forKey:@"displayValue"];
+		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
+		[entry setValue:[NSNumber numberWithInt:(enabled ? 5 : 0)] forKey:@"status"];
+	} @catch (NSException *e) {
+		cell_log("statusbar: wifi entry KVC failed: %s", e.name.UTF8String);
+	}
+	return [entry autorelease];
+}
+
+static id
+make_airplane_entry(BOOL enabled)
+{
+	Class ae_cls = objc_getClass("STStatusBarDataEntry");
+	if (ae_cls == Nil) {
+		return nil;
+	}
+	id entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ae_cls, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	if (entry == nil) {
+		return nil;
+	}
+	@try {
+		[entry setValue:[NSNumber numberWithBool:enabled] forKey:@"enabled"];
+	} @catch (NSException *e) {
+		(void)e;
+	}
+	return [entry autorelease];
+}
+
 /* the cellular entry of the status bar, from kern.hakios.cellular_* (signal bars, data session) */
 static id
-make_cell_entry(void)
+make_cell_entry(BOOL wifi_active)
 {
 	static Class ce_cls;
 	int sim = kernel_int("kern.hakios.cellular_sim");
@@ -5634,9 +5714,10 @@ make_cell_entry(void)
 		bars = 1;
 	}
 	/* STStatusBarDataCellularType: 0=none, 4=3G, 6=LTE, 10=5G; status: 5=Connected, 2=Searching */
+	/* Hide cellular RAT badge while Wi-Fi is active so STUIStatusBar renders the Wi-Fi icon in the shared slot. */
 	int st_type = 0;
 	BOOL slot1_is_data = (g_data_slot == 1 || !has_sim2() || !g_sim_enabled[1]);
-	if (line_on && slot1_is_data && data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+	if (!wifi_active && line_on && slot1_is_data && data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
 		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
 	}
 	int st_status = (line_on && (reg || bars > 0)) ? 5 : 2;
@@ -5691,7 +5772,7 @@ make_disabled_cell_entry(void)
 }
 
 static id
-make_secondary_cell_entry(void)
+make_secondary_cell_entry(BOOL wifi_active)
 {
 	static Class ce_cls;
 	int sim2 = kernel_int("kern.hakios.cellular_sim2");
@@ -5724,7 +5805,7 @@ make_secondary_cell_entry(void)
 		}
 	}
 	int st_type = 0;
-	if (data && g_data_slot == 2 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
+	if (!wifi_active && data && g_data_slot == 2 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
 		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
 	}
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
@@ -5753,41 +5834,77 @@ augment_status_data_ex(id data, BOOL force_copy)
 	}
 	@try {
 		prefs_load();
+		BOOL native_wifi = NO;
+		@try {
+			id existing_wifi = [data valueForKey:@"wifiEntry"];
+			if (existing_wifi != nil) {
+				id en = [existing_wifi valueForKey:@"enabled"];
+				if (en != nil && [en respondsToSelector:@selector(boolValue)] && [en boolValue]) {
+					native_wifi = YES;
+				}
+			}
+		} @catch (NSException *e) {
+			(void)e;
+		}
+		BOOL en0_up = wifi_en0_connected();
+		BOOL wifi_active = en0_up || (native_wifi && !sb_wifi_synthesized);
+		int mode = kernel_int("kern.hakios.cellular_mode");
+		BOOL airplane_on = (mode & MODE_AIRPLANE) != 0;
 		BOOL lone_second = !g_sim_enabled[0] && g_sim_enabled[1] && has_sim2();
-		id entry = lone_second ? make_secondary_cell_entry() : make_cell_entry();
-		id sec = lone_second ? make_disabled_cell_entry() : make_secondary_cell_entry();
+		id entry = lone_second ? make_secondary_cell_entry(wifi_active) : make_cell_entry(wifi_active);
+		id sec = lone_second ? make_disabled_cell_entry() : make_secondary_cell_entry(wifi_active);
+		id wifi_entry = nil;
+		id airplane_entry = nil;
 		id mut = nil;
+		id target = nil;
 
 		if (entry == nil) {
 			return data;
 		}
+		if (en0_up && (!native_wifi || sb_wifi_synthesized)) {
+			wifi_entry = make_wifi_entry(YES);
+		} else if (!en0_up && sb_wifi_synthesized) {
+			wifi_entry = make_wifi_entry(NO);
+		}
+		if (airplane_on) {
+			airplane_entry = make_airplane_entry(YES);
+		}
 		if (!force_copy && [data respondsToSelector:sel_registerName("setCellularEntry:")]) {
-			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
-			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
-				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
+			target = data;
+		} else {
+			mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
+			if (mut != nil && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+				[mut release];
+				mut = nil;
 			}
-			return data;
-		}
-		mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
-		if (mut != nil && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
-			[mut release];
-			mut = nil;
-		}
-		if (mut == nil) {
-			Class mcls = objc_getClass("STMutableStatusBarData");
-			if (mcls != Nil) {
-				mut = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(mcls, sel_registerName("alloc")),
-				    sel_registerName("init"));
+			if (mut == nil) {
+				Class mcls = objc_getClass("STMutableStatusBarData");
+				if (mcls != Nil) {
+					mut = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(mcls, sel_registerName("alloc")),
+					    sel_registerName("init"));
+				}
+			}
+			if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
+				target = mut;
+			} else {
+				[mut release];
+				return data;
 			}
 		}
-		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
-			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
-			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
-				((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setSecondaryCellularEntry:"), sec);
-			}
-			return [mut autorelease];
+		((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setCellularEntry:"), entry);
+		if (sec != nil && [target respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setSecondaryCellularEntry:"), sec);
 		}
-		[mut release];
+		if (wifi_entry != nil && [target respondsToSelector:sel_registerName("setWifiEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setWifiEntry:"), wifi_entry);
+			sb_wifi_synthesized = en0_up;
+		} else if (en0_up && native_wifi && !sb_wifi_synthesized) {
+			sb_wifi_synthesized = NO;
+		}
+		if (airplane_entry != nil && [target respondsToSelector:sel_registerName("setAirplaneModeEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setAirplaneModeEntry:"), airplane_entry);
+		}
+		return mut != nil ? [mut autorelease] : data;
 	} @catch (NSException *e) {
 		cell_log("statusbar: augment_status_data EXCEPTION: %s", e.name.UTF8String);
 	}
@@ -5873,16 +5990,17 @@ apply_statusbar_view(id v, int depth)
 				sb_applied_count++;
 				if (sb_apply_detail_logs < 2) {
 					sb_apply_detail_logs++;
-					id ce = nil, se = nil;
+					id ce = nil, se = nil, we = nil;
 					@try {
 						ce = [aug valueForKey:@"cellularEntry"];
 						se = [aug valueForKey:@"secondaryCellularEntry"];
+						we = [aug valueForKey:@"wifiEntry"];
 					} @catch (NSException *e) {
 						(void)e;
 					}
-					cell_log("statusbar: applied bar#%d cur=%p aug=%p same=%d cell=%s sec=%s",
+					cell_log("statusbar: applied bar#%d cur=%p aug=%p same=%d wifi=%s cell=%s sec=%s",
 					    sb_applied_count, (void *)cur, (void *)aug, cur == aug ? 1 : 0,
-					    desc_of(ce), desc_of(se));
+					    desc_of(we), desc_of(ce), desc_of(se));
 				}
 			}
 		}
@@ -6133,7 +6251,7 @@ hakios_cellular_init(void)
 			__block int last_radio = -1;
 			__block unsigned last_mode = 0xffffffffu;
 			__block int last_data_slot = -1;
-			__block BOOL last_s1 = YES, last_s2 = YES;
+			__block BOOL last_s1 = YES, last_s2 = YES, last_wifi_up = NO;
 			__block int refresh_logs = 0;
 			__block BOOL zero_bar_logged = NO;
 			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
@@ -6148,6 +6266,7 @@ hakios_cellular_init(void)
 					int reg = kernel_int("kern.hakios.cellular_registered");
 					int radio = kernel_int("kern.hakios.cellular_radio");
 					unsigned mode = (unsigned)kernel_int("kern.hakios.cellular_mode");
+					BOOL wifi_up = wifi_en0_connected();
 					BOOL changed = ((unsigned)bars != sb_applied_bars ||
 					    (unsigned)data != sb_applied_data ||
 					    (unsigned)reg != sb_applied_reg ||
@@ -6155,7 +6274,8 @@ hakios_cellular_init(void)
 					    mode != last_mode ||
 					    g_data_slot != last_data_slot ||
 					    g_sim_enabled[0] != last_s1 ||
-					    g_sim_enabled[1] != last_s2);
+					    g_sim_enabled[1] != last_s2 ||
+					    wifi_up != last_wifi_up);
 					BOOL keep_5g = (data == 1 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0 && (++sb_tick % 3) == 0);
 					if (changed || keep_5g || !sb_ever_applied) {
 						apply_statusbar();
@@ -6169,10 +6289,11 @@ hakios_cellular_init(void)
 							last_data_slot = g_data_slot;
 							last_s1 = g_sim_enabled[0];
 							last_s2 = g_sim_enabled[1];
-							if (refresh_logs < 4) {
+							last_wifi_up = wifi_up;
+							if (refresh_logs < 6) {
 								refresh_logs++;
-								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
-								    sb_applied_count, sb_last_window_count, bars, data, reg, radio,
+								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (wifi=%d bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
+								    sb_applied_count, sb_last_window_count, wifi_up ? 1 : 0, bars, data, reg, radio,
 								    sim, sim2, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0,
 								    g_data_slot, mode);
 							}

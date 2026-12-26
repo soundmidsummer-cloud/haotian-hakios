@@ -1940,7 +1940,7 @@ main(int argc, char **argv, char **envp)
 		mkdir("/private/var/AudioHAL", 0755);
 		chmod("/private/var/AudioHAL", 0755);
 		int hfd = open("/System/Library/Audio/Plug-Ins/HAL", O_RDONLY | O_DIRECTORY, 0);
-		int hal_files = 0, stock_drivers = 0;
+		int hal_files = 0, stock_drivers = 0, skipped_drivers = 0;
 		if (hfd >= 0) {
 			char dbuf[4096];
 			off_t pos = 0;
@@ -1958,6 +1958,12 @@ main(int argc, char **argv, char **envp)
 					}
 					printf(" %s", de->d_name);
 					if (strcmp(de->d_name, "HakiosAudio.driver") == 0) {
+						continue;
+					}
+					if (strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0 ||
+					    strcmp(de->d_name, "usbaudiodxpc.driver") == 0 ||
+					    strcmp(de->d_name, "CarPlay.driver") == 0) {
+						skipped_drivers++;
 						continue;
 					}
 					char sp[384], dp[384], sp_sl[388], dp_sl[388];
@@ -1980,8 +1986,8 @@ main(int argc, char **argv, char **envp)
 		chmod("/private/var/AudioHAL/HakiosAudio.driver/HakiosAudio", 0755);
 		if (mount("bindfs", "/System/Library/Audio/Plug-Ins/HAL", MNT_RDONLY,
 		    (void *)"/private/var/AudioHAL") == 0) {
-			printf("mkxpc: /System/Library/Audio/Plug-Ins/HAL unified READY (HakiosAudio + %d stock drivers, %d files)\n",
-			    stock_drivers, hal_files);
+			printf("mkxpc: /System/Library/Audio/Plug-Ins/HAL unified READY (HakiosAudio + %d stock drivers, skipped %d, %d files)\n",
+			    stock_drivers, skipped_drivers, hal_files);
 		} else {
 			printf("mkxpc: /System/Library/Audio/Plug-Ins/HAL bindfs FAILED errno=%d\n", errno);
 		}

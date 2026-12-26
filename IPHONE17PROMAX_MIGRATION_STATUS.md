@@ -24,7 +24,7 @@
 |---|---|---|
 | `model` / `compatible` / `target-type` 等根属性、`/product/*` | loader `dt_identity()`（IDNT blob；`arch/arm64/boot/src/identity_given.c` 解析 `magic "IDNT", version 1, size, platform[32], width, height, scale, count[4], props`） | `hw.machine` 取设备树 `model`（`drivers/iokit/GenericARMPE.cpp`）→ 换 17 Pro Max 必须换成 `t8150/V54AP` 的 IDNT（机主本地生成，不入库） |
 | `display-size` / `display-scale` | loader 取自 IDNT 的 `width/height/scale`（`run.c`） | 切 17 Pro Max 后内核报给 Darwin 的逻辑屏变为 1320×2868@3 → 必须验证 `MiniIOMobileFramebuffer` / `BoardGPU` / QSEED3LITE 对 1320→1440 的缩放与触摸映射（`PENDING_DEVICE_TEST`） |
-| `model-number` / `region-info` / `regulatory-model-number` | loader `run.c`，原为硬编码 `"MQAC2"` / `"LL/A"` / `"A1865"` | 本分支改为可用 payload 的 cmdline 覆盖（`product_model_number=` / `product_region=` / `product_regulatory=`，`kernel-0142`），默认值不变；profile 的 `apple_product.loader_strings` 目前为 `null`，待目标产品真实值 |
+| `model-number` / `region-info` / `regulatory-model-number` | loader `run.c`，原为硬编码 `"MQAC2"` / `"LL/A"` / `"A1865"` | 本分支改为可用 payload 的 cmdline 覆盖（`product_model_number=` / `product_region=` / `product_regulatory=`，`kernel-0143`），默认值不变；profile 的 `apple_product.loader_strings` 目前为 `null`，待目标产品真实值 |
 | `darwin-board` | loader（`plat->name` = `haotian`） | 保持 `haotian`；内核 `drivers/board/board.c` 依此查 `board_table.h` |
 | `hw.board.*` | 内核 `board.c` + `board_table.h`（`tools/boards.py gen`） | 保持现状 |
 | `hw.memsize` | XNU，来自 `boot_args.memSize` | 见 §3（窗口治理，Phase 3） |
@@ -39,7 +39,7 @@
 | 一致性检查/生成器 | `scripts/product_profile.py` | `show` / `check` / `gen` / `loader-args` / `selftest`；`check` 覆盖：schema、已批目标身份、active 完整性、L2/L3/L5 对 `board.dts`/`soc.dtsi`、L6 对打包脚本默认值与 `upstream.lock`、生成头文件同步、硬编码泄漏（去注释后扫描）、可选 `--identity` 校验 IDNT blob 与产品匹配、可选 `--upstream-kernel` 校验 loader 补丁已应用 |
 | 生成头文件 | `tools/hakios_product_profile.h` | 由 `gen` 生成，勿手改：`HAKIOS_PRODUCT_ACTIVE_*`、`HAKIOS_PRODUCT_UI_WIDTH/HEIGHT/SCALE`、`HAKIOS_PRODUCT_TUNINGS_{ACOUSTIC_DIR,LEGACY_UPPER,LEGACY_LOWER}`、`HAKIOS_PRODUCT_EVENT_TIMING_PROFILE` |
 | 硬编码收拢（用户态） | `tools/mkxpc.c`、`tools/inject_calls.m` | `AID8023`/`V57`/`v57`/`V57.Default.plist` → Profile 宏；`dispW = 1206, dispH = 2622` → `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`。当前 active 生成的宏值与旧字面量逐字节相同 → 行为不变 |
-| 硬编码收拢（loader） | `patches/kernel-0142-product-identity-bootargs.patch` | `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 支持 boot-arg 覆盖、默认值保持 `"MQAC2"`/`"LL/A"`/`"A1865"`；补丁由 `git diff` 生成、经完整序列 `--check` 验证 |
+| 硬编码收拢（loader） | `patches/kernel-0143-product-identity-bootargs.patch` | `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 支持 boot-arg 覆盖、默认值保持 `"MQAC2"`/`"LL/A"`/`"A1865"`；补丁由 `git diff` 生成、经完整序列 `--check` 验证 |
 | 打包钩子 | `scripts/pack-darwin26-boot.sh` | `CMDLINE` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；`--identity` 帮助文案改为中性（`export-haotian-cache.sh`、`pack_record.py` 同步） |
 | 门禁与 CI | `scripts/verify-build-gates.sh` §4d、`.github/workflows/check.yml`、`kernel-macos.yml`、`cellular-dylib.yml`、`annibale-metal-macos.yml`、`gpu2-metal-macos.yml` | 静态门禁新增产品 Profile 检查与 literal 断言；`check.yml` 新增 Profile 检查步骤；`port/**` 加入各 workflow 推送分支触发；新增 `product/**`、`scripts/product_profile.py` 路径触发 |
 | 文档 | 本文件、`HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`PORT_STATUS.md`、`HARDWARE_MATRIX.md`、`DRIVER_AUDIT.md`、`EVIDENCE_LEDGER.md`、`RESEARCH_LOG.md`、`DECISIONS.md`、`README.md`、`docs/HANDOFF.md` | 统一“最新 main / 最近真机验收基线”口径与补丁计数口径 |
@@ -72,8 +72,8 @@
 | 交付 | 文件 | 说明 |
 |---|---|---|
 | Profile 窗口档位 | `product/iphone17promax.json` → `device.memory`；`scripts/product_profile.py`（`mem-window TIER`） | 默认 `0x1F0000000`（7.75 GiB，开关关）；档位 `12gb=0x2C0000000`（11 GiB）、`16gb=0x3C0000000`（15 GiB）；硬上限 `0x480000000`（18 GiB）；对齐 `0x02000000`；引导页表 40 页；`ram_gb` 为 `null`（`PENDING_DEVICE_TEST`） |
-| loader 扩窗开关 | `patches/kernel-0144-loader-memsize-window-cap.patch`（`arch/arm64/boot/src/{conventions.h,payload.c,window.c}`） | 新 XNUP 条目 `memsize`（十六进制文本，NUL 结尾）：向下对齐 32 MiB、超过 `MAX_MEM_SIZE_LIMIT` 截到 18 GiB 并打印；`choose_window()` 用 `min(最大空闲块, memsize 上限)`，未带条目时 `max_mem = MAX_MEM_SIZE`；`MAX_MEM_SIZE` 默认值未改 |
-| 引导页表 | `patches/kernel-0143-bootstrap-page-tables-40-for-window.patch`（改上游 `kernel/patches/0002-platform-arm64.patch`） | `BOOTSTRAP_TABLE_SIZE` 20 → 40 页（4 KiB，+80 KiB 静态 BSS）：18 GiB 需 38 页 ≤ 40，15 GiB 需 32 页，7.75 GiB 仍只需 18 页；默认窗口不触达新增额度 |
+| loader 扩窗开关 | `patches/kernel-0145-loader-memsize-window-cap.patch`（`arch/arm64/boot/src/{conventions.h,payload.c,window.c}`） | 新 XNUP 条目 `memsize`（十六进制文本，NUL 结尾）：向下对齐 32 MiB、超过 `MAX_MEM_SIZE_LIMIT` 截到 18 GiB 并打印；`choose_window()` 用 `min(最大空闲块, memsize 上限)`，未带条目时 `max_mem = MAX_MEM_SIZE`；`MAX_MEM_SIZE` 默认值未改 |
+| 引导页表 | `patches/kernel-0144-bootstrap-page-tables-40-for-window.patch`（改上游 `kernel/patches/0002-platform-arm64.patch`） | `BOOTSTRAP_TABLE_SIZE` 20 → 40 页（4 KiB，+80 KiB 静态 BSS）：18 GiB 需 38 页 ≤ 40，15 GiB 需 32 页，7.75 GiB 仍只需 18 页；默认窗口不触达新增额度 |
 | 打包开关 | `scripts/pack-darwin26-boot.sh --mem-window TIER`、`scripts/pack_boot_payload.py --mem-window TIER` | `off`/`default`（默认）不写 `memsize` 条目；`12gb`/`16gb`/`0xHEX` 经 `product_profile.py mem-window` 解析校验后写入 XNUP（`--emit-run-files` 的 `run.payload` 同步）；未知档位、未对齐、超 18 GiB 直接退出码 2 |
 | 主机回归 | `scripts/test-memory-window.py`（36 项）、`scripts/test-boot-interface.py`（新增 9 项）、`product_profile.py selftest`（25 项）、`pack_boot_payload.py --selftest`、`verify-build-gates.sh` §4d、`check.yml` 新步骤 | 覆盖 常量一致性（profile ↔ loader ↔ kernel 补丁）、loader/kernel 源码契约、合成内存图的窗口策略（off=7935 MB、12gb=11263 MB、16gb=15359 MB、空闲块更小服从空闲块、越界截断、未对齐向下取整）、引导页表算术、KVA 静态估算下界 |
 | 文档 | 本文件、`product/README.md`、`DECISIONS.md`（D-35..D-39）、`EVIDENCE_LEDGER.md`（A-39）、`RESEARCH_LOG.md`、`HAOTIAN_BASELINE_AUDIT.md` §7、`REFERENCE_AUDIT_AND_DECISIONS.md` §11 | 口径与实现一致；Phase 2 重复追加的 DECISIONS/RESEARCH_LOG/EVIDENCE_LEDGER 段落已去重 |
@@ -171,6 +171,6 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 
 ## 9. 诚实口径
 
-- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0142`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0143` 40 页引导页表、`kernel-0144` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py` 与门禁/CI），以及 `HAOTIAN_BASELINE_AUDIT.md` §3 与 Phase 3 报告列出的沙盒验证。
+- **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0143`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0144` 40 页引导页表、`kernel-0145` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py` 与门禁/CI），以及 `HAOTIAN_BASELINE_AUDIT.md` §3 与 Phase 3 报告列出的沙盒验证。
 - **未做 / 待确认**：macOS 真实编译与 GitHub Actions 结果以推送后 Actions 为准（见 Phase 3 报告）；任何真机操作；默认窗口仍为 7.75 GiB（等 D-01）。
 - **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在（§3.3 的 KVA 数字是源码常量算术，不是测量）。

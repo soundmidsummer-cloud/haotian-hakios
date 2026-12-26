@@ -217,14 +217,14 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 - **背景**：`mkxpc.c`、`inject_calls.m` 与 loader `run.c` 的产品名/尺寸散落且与 `active` 产品绑定。
 - **决策**：
   1. `mkxpc.c` 的 `/Library/Audio/Tunings/<dir>` 与 `/System/Library/EventTimingProfiles/<name>.plist` 改由生成头文件宏拼接；`inject_calls.m` 的 `dispW/dispH` 回退值改 `HAKIOS_PRODUCT_UI_WIDTH/HEIGHT`；
-  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0142-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
+  2. loader `run.c` 新增 `cmdline_word()`，`model-number`/`region-info`/`regulatory-model-number` 可由 `product_model_number=` / `product_region=` / `product_regulatory=` 覆盖，未设置时默认仍为 `"MQAC2"`/`"LL/A"`/`"A1865"`（`patches/kernel-0143-product-identity-bootargs.patch`，`git diff` 生成）；`pack-darwin26-boot.sh` 在 `--extra-args` 之后追加 `product_profile.py loader-args` 的输出（当前为空）；
   3. `V57AP` 帮助文案在三处改为中性（`pack-darwin26-boot.sh`、`export-haotian-cache.sh`、`pack_record.py`）。
 - **后果**：`verify-build-gates.sh` §4d 以“去注释后的代码扫描”防止回潮；当前 active 的宏值与旧字面量相同，行为不变。
 
-### D-32 补丁编号顺延：`kernel-0142`
+### D-32 补丁编号顺延：`kernel-0143`
 - **背景**：Phase 2 期间 `origin/main` 前进到 `6d8ef39`，占用 `kernel-0140`（SSC sensors/barometer）与 `kernel-0141`（NFC）；本分支自 `6d8ef39` 派生。
-- **决策**：本分支 loader 补丁用 `kernel-0142-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
-- **后果**：后续 Phase 3+ 新补丁从 `kernel-0143` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
+- **决策**：本分支 loader 补丁用 `kernel-0143-product-identity-bootargs.patch`；不重排、不改写他人补丁，保持 D-15 的唯一连续编号；`build_manifest --numbering` 通过（149 个序列补丁）。
+- **后果**：后续 Phase 3+ 新补丁从 `kernel-0144` 起；`patches/{annibale,gpu2,archived-experiments,legacy-haotian}` 仍为 out-of-series。
 
 ### D-33 换行与编码：仓库 `.gitattributes` LF + 本工作区 `core.autocrlf=false`
 - **背景**：Windows 宿主系统级 `core.autocrlf=true`，但本仓 `.gitattributes` 为 `* text=auto eol=lf`（`.bat` 例外由上游快照自身 `eol=crlf` 属性控制）；本轮工作区已设 `core.autocrlf=false`、`core.eol=lf`。
@@ -240,12 +240,12 @@ D-18 要求的"人工审阅 diff"已执行，结论为**维持 `kernel@f6255b62`
 
 ### D-35 扩窗开关：payload `memsize` 条目（默认不写），由打包器 `--mem-window` 写入
 - **背景**：窗口必须在进入内核前由 loader 的 `choose_window()` 决定；haotian 的 XNUP 已有 `cmdline`/`physbase` 等条目，K90 用 `memsize` 条目让 payload 指定窗口上限（`loader_01_base_log_dt.inc` / `loader_04_fault_payload_nvram.inc`）。
-- **决策**：Adapt 该机制（不照搬数值）：`patches/kernel-0144` 让 loader 读取 XNUP `memsize`（十六进制文本，NUL 结尾），向下对齐 `BASE_ALIGN`（32 MiB），超过 `MAX_MEM_SIZE_LIMIT = 0x480000000`（18 GiB）截断并打印；`choose_window()` 取 `min(最大空闲块, memsize 上限)`，无条目时为 `MAX_MEM_SIZE`（`0x1F0000000`，7.75 GiB）。开关只在打包器：`pack-darwin26-boot.sh --mem-window TIER` / `pack_boot_payload.py --mem-window TIER`，默认 `off`（不写条目，payload 条目集与基线相同）。未用 cmdline boot-arg 携带窗口（那是内核 boot-args，窗口决定早于内核；且避免污染 `boot-args` 字符串）。
+- **决策**：Adapt 该机制（不照搬数值）：`patches/kernel-0145` 让 loader 读取 XNUP `memsize`（十六进制文本，NUL 结尾），向下对齐 `BASE_ALIGN`（32 MiB），超过 `MAX_MEM_SIZE_LIMIT = 0x480000000`（18 GiB）截断并打印；`choose_window()` 取 `min(最大空闲块, memsize 上限)`，无条目时为 `MAX_MEM_SIZE`（`0x1F0000000`，7.75 GiB）。开关只在打包器：`pack-darwin26-boot.sh --mem-window TIER` / `pack_boot_payload.py --mem-window TIER`，默认 `off`（不写条目，payload 条目集与基线相同）。未用 cmdline boot-arg 携带窗口（那是内核 boot-args，窗口决定早于内核；且避免污染 `boot-args` 字符串）。
 - **后果**：默认构建行为逐字节不变；扩窗是一个 XNUP 条目 + 一个打包参数，可单独 revert 或去掉参数回退。
 
 ### D-36 引导页表 20 → 40 页：无条件编译提升，仅扩窗时用到
 - **背景**：`osfmk/arm64/start.s` 为 V=P 与 KVA 各建 1 张 L1 + 每 GiB 1 张 L2（4 KiB 页），即 `2 + 2*ceil(memSize/1 GiB)` 页；上游 `pmap.h` 的 `BOOTSTRAP_TABLE_SIZE` 被 0002 补丁改为 20 页（只够 8 GiB）。K90 用 32 页覆盖 14 GB、Chiron 用 40 页覆盖 18 GiB，机制相同、数值随窗口上限重算。
-- **决策**：`patches/kernel-0143` 把 0002 补丁中该常量改为 `ARM_PGBYTES * 40`（+80 KiB 静态 BSS）：18 GiB 需 38 页、15 GiB 需 32 页、7.75 GiB 仍需 18 页（旧 20 页也够）。常量是编译期静态数组大小，无法运行期切换；因默认窗口不触达新增额度，提升本身不改变默认行为，扩窗仍由 D-35 的独立开关控制。`arm_vm_init.c` 的 `pages_used` 调试断言（`2*(l1_entries+1)`）远小于 40。
+- **决策**：`patches/kernel-0144` 把 0002 补丁中该常量改为 `ARM_PGBYTES * 40`（+80 KiB 静态 BSS）：18 GiB 需 38 页、15 GiB 需 32 页、7.75 GiB 仍需 18 页（旧 20 页也够）。常量是编译期静态数组大小，无法运行期切换；因默认窗口不触达新增额度，提升本身不改变默认行为，扩窗仍由 D-35 的独立开关控制。`arm_vm_init.c` 的 `pages_used` 调试断言（`2*(l1_entries+1)`）远小于 40。
 - **后果**：默认关时无行为差异；若未来把窗口上限再抬高，必须先复核 40 页覆盖（`hard_limit ≤ 19 GiB − 安全余量`）。
 
 ### D-37 两档窗口：`12gb`=11 GiB、`16gb`=15 GiB，硬上限 18 GiB；等 D-01 读数再锁默认

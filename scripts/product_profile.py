@@ -626,13 +626,13 @@ def hardcode_checks(rep, doc, upstream_kernel=None):
         text = run_c.read_text(encoding="utf-8")
         have = all(k in text for k in ("product_model_number", "product_region", "product_regulatory"))
         rep.check(have, "loader run.c reads product_model_number / product_region / product_regulatory from boot-args",
-                  "loader run.c lacks the product boot-arg overrides (kernel-0142 patch not applied?)")
+                  "loader run.c lacks the product boot-arg overrides (kernel-0143 patch not applied?)")
         kept = [lit for lit in ('"MQAC2"', '"LL/A"', '"A1865"') if text.count(lit) > 1]
         rep.check(not kept, "loader product strings appear at most once each (defaults only)",
                   "loader run.c still repeats product string literals: %s" % ", ".join(kept))
 
     # Memory window: the profile's default / hard limit / alignment / bootstrap pages against the loader
-    # (kernel-0144) and the kernel's bootstrap table (kernel-0143).
+    # (kernel-0145) and the kernel's bootstrap table (kernel-0144).
     up = pathlib.Path(upstream_kernel) if upstream_kernel else None
     conv_c = up / "arch/arm64/boot/src/conventions.h" if up else None
     if conv_c is None or not conv_c.is_file():
@@ -659,10 +659,10 @@ def hardcode_checks(rep, doc, upstream_kernel=None):
                   "loader BASE_ALIGN %s != profile window alignment %#x" % (m.group(1) if m else "?", w["align"]))
         rep.check('str_eq(name, "memsize")' in pay_c and "MAX_MEM_SIZE_LIMIT" in pay_c and "BASE_ALIGN" in pay_c,
                   "loader payload.c parses the memsize entry (32 MiB aligned, clamped to MAX_MEM_SIZE_LIMIT)",
-                  "loader payload.c lacks the memsize entry parsing (kernel-0144 patch not applied?)")
+                  "loader payload.c lacks the memsize entry parsing (kernel-0145 patch not applied?)")
         rep.check("pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE" in win_c and "best_size > max_mem" in win_c,
                   "loader window.c takes min(largest free block, memsize cap) with MAX_MEM_SIZE as the default",
-                  "loader window.c lacks the memsize window cap (kernel-0144 patch not applied?)")
+                  "loader window.c lacks the memsize window cap (kernel-0145 patch not applied?)")
         kp_path = up / "kernel/patches/0002-platform-arm64.patch"
         if kp_path.is_file():
             kp = kp_path.read_text(encoding="utf-8")
@@ -670,13 +670,13 @@ def hardcode_checks(rep, doc, upstream_kernel=None):
             pages = int(m.group(1)) if m else 0
             need = bootstrap_pages_needed(w["hard_limit"])
             rep.check(pages == w["pages"] and pages >= need,
-                      "bootstrap tables: %d pages of 4K (kernel-0143) cover the %#x hard limit (needs %d)"
+                      "bootstrap tables: %d pages of 4K (kernel-0144) cover the %#x hard limit (needs %d)"
                       % (pages, w["hard_limit"], need),
                       "bootstrap tables: patch says %d pages, profile says %s, hard limit %#x needs %d"
                       % (pages, w["pages"], w["hard_limit"], need))
             rep.check("ARM_PGBYTES * 20" not in kp,
                       "the old 20-page (8 GiB) bootstrap table is gone",
-                      "the 20-page bootstrap table is still in 0002-platform-arm64.patch (kernel-0143 not applied?)")
+                      "the 20-page bootstrap table is still in 0002-platform-arm64.patch (kernel-0144 not applied?)")
         else:
             rep.skip("upstream kernel/patches/0002-platform-arm64.patch not present")
 

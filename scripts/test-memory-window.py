@@ -92,7 +92,7 @@ def bootstrap_pages(kernel_dir):
 
 def hunk_mismatches(text):
     """Every @@ -a,b +c,d @@ hunk of a unified diff must have exactly the line counts its header says.
-    kernel-0143 edits the text of upstream's 0002 patch; a line added inside one of its hunks without
+    kernel-0144 edits the text of upstream's 0002 patch; a line added inside one of its hunks without
     updating @@ would let haotian's patches apply while XNU's own patch then fails to apply."""
     lines = text.splitlines()
     bad = []

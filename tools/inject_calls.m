@@ -170,39 +170,145 @@ calls_fullscreen_style_ret(id self, SEL _cmd)
 	return 1; /* Full Screen */
 }
 
+static IMP sbs_pres_mode_was;
+static IMP sbs_set_pres_mode_was;
+
+static NSInteger
+calls_sbs_pres_mode_fn(id self, SEL _cmd)
+{
+	static int logged;
+	NSInteger orig = sbs_pres_mode_was != NULL ? ((NSInteger (*)(id, SEL))sbs_pres_mode_was)(self, _cmd) : 0;
+	if (orig != 2 && logged++ < 4) {
+		say("fullscreen: preferredPresentationMode %ld -> 2 (full screen)", (long)orig);
+	}
+	return 2; /* SBInCallPresentationModeFullScreen */
+}
+
+static void
+calls_sbs_set_pres_mode_fn(id self, SEL _cmd, NSInteger mode)
+{
+	static int logged;
+	NSInteger next = (mode == 0 || mode == 1) ? 2 : mode;
+	if (next != mode && logged++ < 4) {
+		say("fullscreen: setPreferredPresentationMode: %ld -> %ld", (long)mode, (long)next);
+	}
+	if (sbs_set_pres_mode_was != NULL) {
+		((void (*)(id, SEL, NSInteger))sbs_set_pres_mode_was)(self, _cmd, next);
+	}
+}
+
+static void
+calls_probe_incall_presentation(const char *cls_name)
+{
+	Class c = objc_getClass(cls_name);
+	if (c == Nil) {
+		return;
+	}
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(c, &count);
+	if (methods == NULL) {
+		return;
+	}
+	char buf[512];
+	size_t used = 0;
+	unsigned hits = 0;
+	buf[0] = '\0';
+	for (unsigned int i = 0; i < count; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+		if (name == NULL) continue;
+		if (strstr(name, "DisplayStyle") != NULL || strstr(name, "PresentationMode") != NULL ||
+		    strstr(name, "Banner") != NULL || strstr(name, "FullScreen") != NULL ||
+		    strstr(name, "Aperture") != NULL || strstr(name, "IncomingCall") != NULL) {
+			hits++;
+			if (used + strlen(name) + 2 < sizeof(buf)) {
+				used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s", used ? " " : "", name);
+			}
+		}
+	}
+	free(methods);
+	if (hits > 0) {
+		say("probe %s (%u matches): %s", cls_name, hits, buf);
+	}
+}
+
 static void
 calls_prefer_fullscreen_incoming(void)
 {
-	CFNumberRef one = (__bridge CFNumberRef)@(1);
-	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.InCallService"));
-	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.InCallService"));
-	CFPreferencesAppSynchronize(CFSTR("com.apple.InCallService"));
-	CFPreferencesSetAppValue(CFSTR("SBIncomingCallDisplayStyle"), one, CFSTR("com.apple.springboard"));
-	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
-	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.TelephonyUtilities"));
-	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.TelephonyUtilities"));
-	CFPreferencesAppSynchronize(CFSTR("com.apple.TelephonyUtilities"));
-	CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, CFSTR("com.apple.mobilephone"));
-	CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, CFSTR("com.apple.mobilephone"));
-	CFPreferencesAppSynchronize(CFSTR("com.apple.mobilephone"));
+	static bool prefs_done, sbs_get_done, sbs_set_done, pm_probed, cfg_probed;
+	static bool style_done[3][4];
+
+	if (!prefs_done) {
+		prefs_done = true;
+		CFNumberRef one = (__bridge CFNumberRef)@(1);
+		static const char *const domains[] = {
+			"com.apple.InCallService",
+			"com.apple.mobilephone",
+			"com.apple.TelephonyUtilities",
+			"com.apple.springboard",
+		};
+		for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
+			CFStringRef dom = CFStringCreateWithCString(NULL, domains[i], kCFStringEncodingUTF8);
+			if (dom == NULL) continue;
+			CFPreferencesSetAppValue(CFSTR("TUCallDisplayStyle"), one, dom);
+			CFPreferencesSetAppValue(CFSTR("incomingCallDisplayStyle"), one, dom);
+			CFPreferencesSetAppValue(CFSTR("callDisplayStyle"), one, dom);
+			if (strcmp(domains[i], "com.apple.springboard") == 0) {
+				CFPreferencesSetAppValue(CFSTR("SBIncomingCallDisplayStyle"), one, dom);
+			}
+			CFPreferencesAppSynchronize(dom);
+			CFRelease(dom);
+		}
+	}
 
 	static const char *const cls_names[] = {
 		"TUUserConfiguration", "ICSPreferences", "TUCallDisplayContext",
 	};
 	static const char *const sel_names[] = {
 		"incomingCallDisplayStyle", "callDisplayStyle",
+		"callDisplayStyleForIncomingCalls", "displayStyle",
 	};
 	for (size_t i = 0; i < sizeof(cls_names) / sizeof(cls_names[0]); i++) {
 		Class c = objc_getClass(cls_names[i]);
 		if (c == Nil) continue;
 		for (size_t j = 0; j < sizeof(sel_names) / sizeof(sel_names[0]); j++) {
+			if (style_done[i][j]) continue;
 			Method m = class_getInstanceMethod(c, sel_registerName(sel_names[j]));
 			const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
 			if (m != NULL && enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
 				method_setImplementation(m, (IMP)calls_fullscreen_style_ret);
+				style_done[i][j] = true;
 				say("hooked -[%s %s] -> 1 (full screen, enc=%s)", cls_names[i], sel_names[j], enc);
 			}
 		}
+	}
+
+	Class cfg_cls = objc_getClass("SBSInCallPresentationConfiguration");
+	if (cfg_cls != Nil) {
+		if (!cfg_probed) {
+			cfg_probed = true;
+			calls_probe_incall_presentation("SBSInCallPresentationConfiguration");
+		}
+		if (!sbs_get_done) {
+			Method m = class_getInstanceMethod(cfg_cls, sel_registerName("preferredPresentationMode"));
+			const char *enc = m != NULL ? method_getTypeEncoding(m) : NULL;
+			if (m != NULL && enc != NULL && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I')) {
+				sbs_pres_mode_was = method_setImplementation(m, (IMP)calls_sbs_pres_mode_fn);
+				sbs_get_done = true;
+				say("hooked -[SBSInCallPresentationConfiguration preferredPresentationMode] -> 2 (enc=%s)", enc);
+			}
+		}
+		if (!sbs_set_done) {
+			Method m = class_getInstanceMethod(cfg_cls, sel_registerName("setPreferredPresentationMode:"));
+			if (m != NULL) {
+				sbs_set_pres_mode_was = method_setImplementation(m, (IMP)calls_sbs_set_pres_mode_fn);
+				sbs_set_done = true;
+				say("hooked -[SBSInCallPresentationConfiguration setPreferredPresentationMode:] -> upgrade 0/1 to 2");
+			}
+		}
+	}
+	if (!pm_probed && objc_getClass("SBInCallPresentationManager") != Nil) {
+		pm_probed = true;
+		calls_probe_incall_presentation("SBInCallPresentationManager");
 	}
 }
 
@@ -493,13 +599,19 @@ call_line(unsigned cid, int state, int direction, const char *number)
 			say("call %u: no room (%d calls)", cid, MAX_CALLS);
 			return;
 		}
+		int slot = (cid > 16u) ? 2 : 1;
+		NSUUID *sender_uuid = [[NSUUID alloc] initWithUUIDString:(slot == 2 ?
+		    @"00000000-0000-0000-0000-000000000002" : @"00000000-0000-0000-0000-000000000001")];
 		[update setRemoteHandle:[[objc_getClass("CXHandle") alloc] initWithType:CX_HANDLE_PHONE_NUMBER value:value]];
+		if ([update respondsToSelector:sel_registerName("setLocalSenderIdentityUUID:")] && sender_uuid != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(update, sel_registerName("setLocalSenderIdentityUUID:"), sender_uuid);
+		}
 		[update setHasVideo:NO];
 		[update setSupportsHolding:NO];
 		[update setSupportsGrouping:NO];
 		[update setSupportsUngrouping:NO];
 		[update setSupportsDTMF:YES];
-		say("call %u: INCOMING (%zu digits): reported to iOS", cid, strlen(number));
+		say("call %u (SIM%d): INCOMING (%zu digits): reported to iOS", cid, slot, strlen(number));
 		[provider reportNewIncomingCallWithUUID:uuid update:update completion:^(NSError *error) {
 			if (error != nil) {
 				say("call %u: iOS REFUSED the incoming call: %s", cid, error.description.UTF8String);
@@ -3560,12 +3672,15 @@ vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
 			    s_svc ?: "", s_tgt ?: "", s_desc ?: "");
 		}
 		const char *parts[3] = { s_svc, s_tgt, s_desc };
+		/* Allow SpringBoard -> chronod for iOS 26 Control Center ControlKit extensions. */
+		bool is_springboard = (strcmp(getprogname(), "SpringBoard") == 0);
 		for (int i = 0; i < 3; i++) {
 			const char *p = parts[i];
 			if (p == NULL) continue;
-			if (strstr(p, "com.apple.chrono") != NULL ||
-			    strstr(p, "chronod") != NULL ||
-			    strstr(p, "chronoservices") != NULL ||
+			if ((!is_springboard &&
+			     (strstr(p, "com.apple.chrono") != NULL ||
+			      strstr(p, "chronod") != NULL ||
+			      strstr(p, "chronoservices") != NULL)) ||
 			    strstr(p, "activitykit") != NULL ||
 			    strstr(p, "ActivityKit") != NULL ||
 			    strstr(p, "liveactivit") != NULL ||
@@ -4706,6 +4821,13 @@ calls_activity_image_added(const struct mach_header *h, intptr_t slide)
 	    (strstr(info.dli_fname, "Photos") != NULL ||
 	     strstr(info.dli_fname, "ScreenshotServices") != NULL)) {
 		screenshot_install_diag_hooks();
+	}
+	if ((strcmp(getprogname(), "SpringBoard") == 0 || strcmp(getprogname(), "InCallService") == 0) &&
+	    (strstr(info.dli_fname, "TelephonyUtilities") != NULL ||
+	     strstr(info.dli_fname, "SpringBoardServices") != NULL ||
+	     strstr(info.dli_fname, "SpringBoard") != NULL ||
+	     strstr(info.dli_fname, "InCallService") != NULL)) {
+		calls_prefer_fullscreen_incoming();
 	}
 }
 

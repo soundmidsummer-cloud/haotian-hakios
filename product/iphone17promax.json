@@ -90,7 +90,7 @@
         "align": "0x02000000",
         "bootstrap_table_pages": 40
       },
-      "source": "Loader: arch/arm64/boot/src/conventions.h MAX_MEM_SIZE (0x1F0000000 = 7.75 GiB, off unless a payload's memsize entry asks otherwise) and MAX_MEM_SIZE_LIMIT (0x480000000 = 18 GiB, kernel-0144); XNU: osfmk/arm/pmap/pmap.h BOOTSTRAP_TABLE_SIZE 40 pages of 4K (kernel-0143) = 2 L1 + 2 L2 pages per GiB, so 18 GiB needs 38 of 40; tiers leave 1 GiB under each RAM class and the loader still takes min(largest free block, cap); physical RAM size is never faked (hw.memsize is XNU's own)."
+      "source": "Loader: arch/arm64/boot/src/conventions.h MAX_MEM_SIZE (0x1F0000000 = 7.75 GiB, off unless a payload's memsize entry asks otherwise) and MAX_MEM_SIZE_LIMIT (0x480000000 = 18 GiB, kernel-0145); XNU: osfmk/arm/pmap/pmap.h BOOTSTRAP_TABLE_SIZE 40 pages of 4K (kernel-0144) = 2 L1 + 2 L2 pages per GiB, so 18 GiB needs 38 of 40; tiers leave 1 GiB under each RAM class and the loader still takes min(largest free block, cap); physical RAM size is never faked (hw.memsize is XNU's own)."
     },
     "os": {
       "darwin": 26,

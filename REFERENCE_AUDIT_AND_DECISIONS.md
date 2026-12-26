@@ -309,7 +309,7 @@
 
 | §9 # | 结论 | Phase 2 状态 | 落地位置 |
 |---|---|---|---|
-| 1–4 | Adapt/Reject（窗口上限、引导页表、KVA、ADT 字段） | **1/2 已实施（Phase 3，默认关）**：`kernel-0143` 引导页表 20→40 页、`kernel-0144` loader `memsize` 上限 18 GiB、打包器 `--mem-window 12gb\|16gb`；**3 已复核保持**（zone VA 16 GiB、compressor ≤4 GiB；5/8 仅备选，见 §12）；**4 继续 Reject**（不引入 `darwinboot-memory-size` / `owned_memory_size`） | §12；`IPHONE17PROMAX_MIGRATION_STATUS.md` §3；`HAOTIAN_BASELINE_AUDIT.md` §7 |
+| 1–4 | Adapt/Reject（窗口上限、引导页表、KVA、ADT 字段） | **1/2 已实施（Phase 3，默认关）**：`kernel-0144` 引导页表 20→40 页、`kernel-0145` loader `memsize` 上限 18 GiB、打包器 `--mem-window 12gb\|16gb`；**3 已复核保持**（zone VA 16 GiB、compressor ≤4 GiB；5/8 仅备选，见 §12）；**4 继续 Reject**（不引入 `darwinboot-memory-size` / `owned_memory_size`） | §12；`IPHONE17PROMAX_MIGRATION_STATUS.md` §3；`HAOTIAN_BASELINE_AUDIT.md` §7 |
 | 5、6、8、9 | Prototype/Adapt（BO 池、256-IB、GPU 回收重试、IR3 缓存） | **未实施**（Phase 4） | — |
 | 10、24 | Keep（AnnibaleMetal 主线；`GPU_KEPT_BYTES=256 MiB`） | 维持；`scripts/build-annibale-metal.sh` 仍钉 `c8102945/3b33f375` | — |
 | 11–15 | Adapt/Prototype（显示同步、调度、温控） | **未实施**（Phase 5） | — |
@@ -321,7 +321,7 @@
 补充事实：
 
 - Phase 2 期间 `origin/main` 由 `35cee16` 前进到 `6d8ef39`（新增 `kernel-0140` SSC sensors/barometer、`kernel-0141` NFC，并改了 `mkxpc.c` 两处互不相关的行），本分支从 `6d8ef39` 派生。
-- 本分支的 loader 补丁因此编号为 `kernel-0142`（不改写他人补丁编号，保持 D-15 的连续唯一）。
+- 本分支的 loader 补丁因此编号为 `kernel-0143`（不改写他人补丁编号，保持 D-15 的连续唯一）。
 - 身份硬编码收拢实际多出第 5 处：`tools/mkxpc.c` 的 `V57.Default.plist`（`/System/Library/EventTimingProfiles/` 下的产品名），已一并纳入 `audio_tunings.event_timing_profile`。
 
 ---
@@ -330,8 +330,8 @@
 
 | 来源 | 参考机制 | 结论 | haotian 落地（不照搬数值） |
 |---|---|---|---|
-| K90 `xnuloader`（`memsize` 条目、`MAX_MEM_SIZE_LIMIT`、`min(free, max_mem)`） | payload 指定窗口上限，loader 对齐/截断 | **Adapt** | `kernel-0144`：`memsize`（32 MiB 对齐、截断 18 GiB）；默认仍 `MAX_MEM_SIZE 0x1F0000000`（K90 为 6 GiB / 14 GiB，未采用）；打包器 `--mem-window` 默认 off |
-| Chiron Wave 80 `4k-bootstrap-16g` / K90 `pmap.h` 32 页 | 4 KiB 引导页表按窗口上限加页 | **Adapt** | `kernel-0143`：20 → 40 页（2 L1 + 每 GiB 2 张 L2）；18 GiB 需 38 页，K90 的 32 页只够 14 GiB；默认 7.75 GiB 不触达 |
+| K90 `xnuloader`（`memsize` 条目、`MAX_MEM_SIZE_LIMIT`、`min(free, max_mem)`） | payload 指定窗口上限，loader 对齐/截断 | **Adapt** | `kernel-0145`：`memsize`（32 MiB 对齐、截断 18 GiB）；默认仍 `MAX_MEM_SIZE 0x1F0000000`（K90 为 6 GiB / 14 GiB，未采用）；打包器 `--mem-window` 默认 off |
+| Chiron Wave 80 `4k-bootstrap-16g` / K90 `pmap.h` 32 页 | 4 KiB 引导页表按窗口上限加页 | **Adapt** | `kernel-0144`：20 → 40 页（2 L1 + 每 GiB 2 张 L2）；18 GiB 需 38 页，K90 的 32 页只够 14 GiB；默认 7.75 GiB 不触达 |
 | Chiron `12g-kva-budget`（zone VA 12 GiB、`vm_kern` 5/8） | 16 GiB 窗口下的 KVA 再分配 | **未采纳（备选）** | 静态估算 15 GiB 窗口下 shared ≈3.25 GiB > 3 GiB；保持 zone VA 16 GiB、不预设 5/8（需真机压力数据才另立开关） |
 | Chiron `DarwinBoot` `owned_memory_size` / `darwinboot-memory-size`、K90 `memsize` 之外的 ADT 字段 | ADT 内存属性 | **Reject（维持）** | haotian 无 ADT；`memSize` 走 `boot_args`；不伪造 `hw.memsize` |
 | K90/PKR110 BO 池、256-IB、IR3 缓存、Chiron DCVS/显示 | GPU / 显示 / 温控 | 留待 Phase 4–5 | 本阶段未动 |

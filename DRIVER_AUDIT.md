@@ -66,7 +66,7 @@
 
 - 身份与硬件分层：`product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`；完整表见 `HARDWARE_MATRIX.md` §5 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §1。
 - `tools/mkxpc.c` 的音频 tunings 目录名与 `EventTimingProfiles` 文件名、`tools/inject_calls.m` 的 UI 屏幕回退尺寸已改由生成头文件的 `HAKIOS_PRODUCT_*` 宏提供（值与当前基线等价）；`AID8023`/`V57`/`D93` 等不再散落在代码里。
-- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0142-product-identity-bootargs.patch`）。
+- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0143-product-identity-bootargs.patch`）。
 - 待办（真机，`PENDING_DEVICE_TEST`）：`hw.memsize` 与 12/16 GB 规格确认、1320×2868→1440×3200 的 DPU 缩放与触摸映射（D-01..D-05）。
 
 ---
@@ -75,5 +75,5 @@
 
 - 身份与硬件分层：`product/iphone17promax.json`、`scripts/product_profile.py`、`tools/hakios_product_profile.h`；完整表见 `HARDWARE_MATRIX.md` §5 与 `IPHONE17PROMAX_MIGRATION_STATUS.md` §1。
 - `tools/mkxpc.c` 的音频 tunings 目录名与 `EventTimingProfiles` 文件名、`tools/inject_calls.m` 的 UI 屏幕回退尺寸已改由生成头文件的 `HAKIOS_PRODUCT_*` 宏提供（值与当前基线等价）；`AID8023`/`V57`/`D93` 等不再散落在代码里。
-- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0142-product-identity-bootargs.patch`）。
+- loader 侧 `model-number`/`region-info`/`regulatory-model-number` 的默认值仍在 `arch/arm64/boot/src/run.c`，但已可由 payload 的 cmdline 覆盖（`patches/kernel-0143-product-identity-bootargs.patch`）。
 - 待办（真机，`PENDING_DEVICE_TEST`）：`hw.memsize` 与 12/16 GB 规格确认、1320×2868→1440×3200 的 DPU 缩放与触摸映射（D-01..D-05）。

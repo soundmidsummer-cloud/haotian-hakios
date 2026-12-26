@@ -459,9 +459,9 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR' 'generated product profile header carries the audio-tunings directory names'
 	has "$ROOT/tools/mkxpc.c" 'hakios_product_profile.h' 'mkxpc.c reads the generated product profile header'
 	has "$ROOT/tools/inject_calls.m" 'hakios_product_profile.h' 'inject_calls.m reads the generated product profile header'
-	has "$ROOT/patches/kernel-0142-product-identity-bootargs.patch" 'product_model_number' 'kernel-0142 lets a payload name the loader product strings'
-	has "$ROOT/patches/kernel-0143-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0143 raises the bootstrap page tables to 40 pages (18 GiB window)'
-	has "$ROOT/patches/kernel-0144-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0144 adds the loader memsize window cap'
+	has "$ROOT/patches/kernel-0143-product-identity-bootargs.patch" 'product_model_number' 'kernel-0143 lets a payload name the loader product strings'
+	has "$ROOT/patches/kernel-0144-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0144 raises the bootstrap page tables to 40 pages (18 GiB window)'
+	has "$ROOT/patches/kernel-0145-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0145 adds the loader memsize window cap'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" '--mem-window' 'pack script has the --mem-window switch'
 	has "$ROOT/scripts/pack_boot_payload.py" '--mem-window' 'pack_boot_payload.py has the --mem-window switch'
@@ -490,7 +490,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
          darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-sms.dylib \
-         darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib \
+         darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib darwin26-arm64e/libhakios-chrono.dylib \
          darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
          darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
