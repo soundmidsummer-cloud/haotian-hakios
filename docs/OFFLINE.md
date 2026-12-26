@@ -14,6 +14,7 @@
 |0159|原 cellular_sim 取两卡最大值，现增加真实槽 1。修复 SIM 热变化缓存、主行无标签和 getActiveContexts: 转发缺口。数据开关读 cellular_mode，实际连接读 cellular_data，不能互推。单 NAS 客户端仅向已确认槽发布本次轮询读数，另一槽无样本时为 0，不证明无信号。双客户端并发、23G90 实际按钮 selector 与视图行数尚未证实。|
 |0160|GPU 回收改为可选。核对 BoardGPU、Adreno 计时、SCMI 限幅、五场景、热滞回和网络退避，执行 test-power 和 test-gpu-phase4。静态和模型不能排除定时器陷入、锁竞争与真实负载下的抖动。|
 |0161|为上游 workbench 补齐无触摸、无显示和无 GPU 活动的输入。直接调频模型固定 scmi_gov=0，稳态温控模型固定 th_boot_grace=0。仅测试设置，保留原断言。|
+|0162|GLINK 未入队的 RX 缓冲延后重试，按槽清零失败计数。单槽连续四次拒绝后停止本会话并释放麦克风，不重发 DSP 持有的缓冲。队列成功但 DSP 无回调仍需实机定位。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
 ## 独立开关与回退

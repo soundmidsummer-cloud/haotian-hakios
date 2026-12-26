@@ -42,7 +42,7 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 语音备忘录（麦克风录音） | 🟡 部分通过 | 可录音与回放，机主反馈仍有呼啸，降低增益后未观察到持续满幅，音质待验 |
 | 电话通话（VoNR / VoLTE） | 🟡 部分通过 | H-172（`kernel-0142` `64b7d02`）：`mode=8` 呼通、原生 `Reflection.m4r` 铃声、**主卡与副卡作为被叫均确定弹出全屏 `InCallService` 来电界面**；`g_voice_audio_enable=0` 默认守卫保护外放与录音；**遗留**：接通后双向无声（已只读备份小米 15 Pro Android ACDB 拓扑待后续联调） |
 
-**[离线整合、CI 核验与 RAM 验收手册](docs/OFFLINE.md)** · `port/haotian-offline` · 160 kernel + 8 OpenCore · `PENDING_DEVICE_TEST`。
+**[离线整合、CI 核验与 RAM 验收手册](docs/OFFLINE.md)** · `port/haotian-offline` · 161 kernel + 8 OpenCore · `PENDING_DEVICE_TEST`。
 
 最新真机已验收基线为 **`423ff4b`**（`kernel-0142`，`149 patches`，`H-172`）。后续移植 `d3f6ada`（`kernel-0145`）的验证范围见 **[工程交接文档](docs/HANDOFF.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
 

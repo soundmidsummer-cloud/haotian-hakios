@@ -13,7 +13,7 @@ h="""#include <stdint.h>
 #include <string.h>
 #define __builtin_arm_dsb(x) ((void)0)
 #define hakios_say(...) ((void)0)
-static unsigned step, reject;
+static unsigned step, reject, fail_mask, posted;
 static uint32_t g_token;
 """
 h+=chunk('#define GPR_DOMAIN_ADSP','#define PERIOD_BYTES')
@@ -23,6 +23,13 @@ h+=chunk('static volatile uint8_t *g_vbuf;', 'static void\nvp_begin')
 h+="""
 static bool hakios_adsp_sm8750_gpr_send(void *buf,uint32_t n,uint32_t wait,uint32_t *op,uint32_t *res,uint32_t nw) {
  uint32_t w[32]={0}; assert(n<=128 && n>=24); memcpy(w,buf,n); assert(w[0]>>8==n && w[2]==OUR_VOICE_PORT);
+ if (w[5]==OP_READ_BUF) {
+   unsigned bit=1u<<(w[4]&15);
+   assert(!wait && bit<(1u<<VOICE_SLOTS) && !(posted & bit));
+   if (fail_mask & bit) return false;
+   posted |= bit;
+   return true;
+ }
  step++; if (reject==step) return false;
  if (w[5]==OP_MEM_MAP) {*op=OP_MEM_MAP_DONE;res[0]=1;return true;}
  if (w[5]==OP_GRAPH_OPEN && step==7) {
@@ -53,6 +60,7 @@ static bool hakios_adsp_sm8750_gpr_send(void *buf,uint32_t n,uint32_t wait,uint3
 }
 """
 h+=chunk('static void\nvp_begin','static void\non_voice_gpr_event')
+h+=chunk('static bool\nvoice_post_read','static bool\nvoice_post_write')
 h+=chunk('static void voice_teardown_graphs(void);','void\nhakios_voice_audio_sm8750_set_call')
 h+="""
 int main(void){
@@ -66,7 +74,18 @@ int main(void){
  }
  g_voice_request=0;step=0;reject=0;assert(!voice_setup_graphs(0x11dc5000));
  assert(!(g_sg_cap_open||g_sg_rx_open||g_sg_play_open||g_sg_tx_open));
- puts("PASS: paired setup, teardown and 13 injected failures");
+ uint8_t failures[VOICE_SLOTS]={0};
+ g_voice_rx_done_mask=fail_mask=15;
+ assert(voice_refill_reads(failures) && !posted && g_voice_rx_done_mask==15);
+ fail_mask=2;
+ assert(voice_refill_reads(failures) && posted==13 && g_voice_rx_done_mask==2);
+ fail_mask=0;
+ assert(voice_refill_reads(failures) && posted==15 && !g_voice_rx_done_mask);
+ assert(!failures[1] && voice_refill_reads(failures));
+ posted &= ~2u; g_voice_rx_done_mask=fail_mask=2;
+ for(unsigned i=0;i<3;i++) assert(voice_refill_reads(failures));
+ assert(!voice_refill_reads(failures) && failures[1]==4 && posted==13);
+ puts("PASS: paired setup, teardown, cancellation, 13 injected failures and bounded RX retries");
 }
 """
 with tempfile.TemporaryDirectory() as d:

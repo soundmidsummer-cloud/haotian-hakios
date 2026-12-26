@@ -1,0 +1,86 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index 0ffa30a..a796b40 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -914,6 +914,25 @@ voice_post_read(uint32_t slot)
+ 	return hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0);
+ }
+ 
++/* With wait_ms=0, false means the packet never reached the GLINK queue.
++ * No completion will arrive for this slot. Retry on a later worker tick,
++ * never reposting a buffer that still belongs to the DSP. */
++static bool
++voice_refill_reads(uint8_t failures[VOICE_SLOTS])
++{
++	uint32_t ready = __atomic_exchange_n(&g_voice_rx_done_mask, 0, __ATOMIC_ACQ_REL);
++	for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
++		if (!(ready & (1u << s))) continue;
++		if (voice_post_read(s)) {
++			failures[s] = 0;
++		} else {
++			if (++failures[s] >= 4u) return false;
++			__atomic_fetch_or(&g_voice_rx_done_mask, 1u << s, __ATOMIC_RELEASE);
++		}
++	}
++	return true;
++}
++
+ static bool
+ voice_post_write(uint32_t slot)
+ {
+@@ -1105,6 +1124,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0;
+ 	uint64_t failed = 0, running = 0;
++	uint8_t rx_failures[VOICE_SLOTS] = {0};
+ 	for (;;) {
+ 		uint64_t request = __atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE);
+ 		uint32_t vsid = (uint32_t)request;
+@@ -1112,7 +1132,8 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (want && !g_voice_running && failed != request && hakios_adsp_sm8750_gpr_ready()) {
+ 			g_voice_rx_done = g_voice_rx_bad = g_voice_rx_peak = 0;
+ 			g_voice_tx_sent = g_voice_tx_done = g_voice_tx_peak = 0;
+-			g_voice_rx_done_mask = 0;
++			for (uint32_t s = 0; s < VOICE_SLOTS; s++) rx_failures[s] = 0;
++			__atomic_store_n(&g_voice_rx_done_mask, 0, __ATOMIC_RELEASE);
+ 			__atomic_store_n(&g_voice_tx_busy, 0, __ATOMIC_RELEASE);
+ 			stats_tick = 0;
+ 			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
+@@ -1127,16 +1148,12 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 					failed = request;
+ 					continue;
+ 				}
+-				if (g_sg_rx_open) {
+-					for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
+-						(void)voice_post_read(s);
+-					}
+-				}
++				__atomic_store_n(&g_voice_rx_done_mask, (1u << VOICE_SLOTS) - 1u, __ATOMIC_RELEASE);
+ 			} else {
+ 				failed = request;
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+ 			}
+-		} else if ((!want || running != request) && g_voice_running) {
++		} else if ((!want || running != request || running == failed) && g_voice_running) {
+ 			/* Stop/close returns queued buffers even if media never ran. */
+ 			vsay("before stop rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+ 			    g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
+@@ -1160,13 +1177,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 			continue;
+ 		}
+-		if (g_sg_rx_open) {
+-			uint32_t done = __atomic_exchange_n(&g_voice_rx_done_mask, 0, __ATOMIC_ACQ_REL);
+-			for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
+-				if ((done & (1u << s)) != 0) {
+-					(void)voice_post_read(s);
+-				}
+-			}
++		if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != running) continue;
++		if (g_sg_rx_open && !voice_refill_reads(rx_failures)) {
++			vsay("RX queue rejected four consecutive attempts; stopping this session\n");
++			failed = running;
++			continue;
+ 		}
+ 		if (g_sg_tx_open) {
+ 			(void)voice_post_write(tx_slot++ % VOICE_SLOTS);

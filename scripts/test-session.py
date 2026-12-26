@@ -106,6 +106,8 @@ assert 'memcmp((const void *)(uintptr_t)at' not in loc
 assert 'voice_audio_enable, CTLFLAG_RD' in audio and 'ven == 1u' in audio
 assert 'en == 1U' in (k / 'drivers/iokit/HakiosBaseband.cpp').read_text()
 assert modem.count('voice_sync_audio();') == 4
+assert "running == failed" in audio and "failed = running;" in audio
+assert "voice_refill_reads(rx_failures)" in audio
 
 
 def extract(source, start, stop):

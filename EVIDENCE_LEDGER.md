@@ -662,3 +662,7 @@
 ### 扩展宿主模型
 
 4700262 的 check 51968340687、kernel 51968340662、cellular-dylib 51968340667、annibale-metal 51968340702 成功。旧版 522f9f4 的 XNULoader 未获 runner，不能作成功证据。另行运行 workbench 时发现 SCMI / thermal 模型缺依赖及策略配置。0161 只修模型。GCC 与 Clang 各自验证 37 项 SCMI 与 31 项热管理场景。上游 UFS 自带可选写路径，集成打包门禁拒绝写开关和持久 /var。主机结果不覆盖实际启动及音质、功耗、蜂窝、定位，均为 PENDING_DEVICE_TEST。
+
+### RX 队列拒绝
+
+0162 的 test-voice-pair.py 在两种编译器下模拟所有槽失败、部分恢复、全部恢复和单槽永久拒绝，检测重复入队。只证明本地提交失败的恢复分支。PENDING_DEVICE_TEST 包括 DSP 接受后的完成事件、参考支路和实际双向语音。
