@@ -418,3 +418,18 @@
 - **遗留待办与根因定位**：
   1. **通话接通后双向语音**（VoNR/VoLTE `state=3` 仍无通话声音）：待桥接 SM8750 **ADSP AudioReach Modem Voice** 通路。
   2. **双卡启停 / 数据与默认语音切槽未达基带底层**：UI 与状态栏同步已生效（`SIM slot 1 enabled -> 0 (s1=0 s2=1 data=2)`、`statusbar: synced`），但关闭主号后拨号仍走主号——根因为内核 `modem_sm8750.c` 目前是单活 Sub 0 架构（UIM 仅激活首张卡为 Primary GW，`WDS`/`IMSA`/`IMSS`/`WMS` 均固定 `BIND_SUB(0)`，`VOICE_DIAL_CALL` 未发 `VOICE_BIND_SUBSCRIPTION`，且 `/dev/hakios-voice` 与 `kern.hakios.cellular_mode` 尚未传递目标卡槽/每卡启停）。详见 `EVIDENCE_LEDGER.md` H-170 / A-36。
+
+## 2026-12-26 H-171 / A-37：真双卡 DSDS 副卡 5G 上网与拨号实测通过、通话零污染保护（`kernel-0132..0135`）及 `kernel-0136` NR5G SA NAS / 禁用行 UI 修复
+
+- **代码与 CI（`main`）**：
+  - `1afd71e` + `828020c`（`kernel-0132`）：SM8750 真双卡 DSDS（`cellular_sim_mask` / `cellular_data_slot` / `cellular_voice_slot`、UIM 分槽启停、WDS/DSD/Voice/IMSA/IMSS/WMS 订阅绑定）、听筒路由、`modem_apps` GPR、5 GHz Wi-Fi（`ath12k`）。
+  - `e561312`（`kernel-0133`）：DSDS 切换与初版 SM8750 语音音频图试验（实测精简 2 模块 `SCENARIO=3` VCPM 会死锁 ADSP `APM`）。
+  - `d5297c0`（`kernel-0134`，CI `check` `51881879813` / `kernel` `51881879807` / `cellular-dylib` `51881879711` PASS）：并发双槽 `ims_pdn[2]`（slot 0 → MUX 2 `pdp_id=1`，slot 1 → MUX 3 `pdp_id=2`）、`nas.c` 忽略非请求 `0x24` (`flags==4`)、`adsp_sm8750.c` `gpr fail` 限流、`audio_sm8750.c` 语音 token 过滤与 `kern.hakios.voice_audio_enable` 开关、About `已关闭` / `Off`。
+  - `dfa4c21`（`kernel-0135`，CI `check` `51887207910` / `cellular-dylib` `51887207930` / `kernel` `51887207982` 6/6 PASS — **当前真机已验收基线**）：修复 `uim_receive()` 与 `sim_reprobe_us` 在 DEACTIVATE 时误清 `nas_ctl_asked`（新增 `uim_prov_act_pending_mask` + `nas_ctl_pending_mask`）、修正 `imsa`/`imss` `BIND_SUB` 日志、`g_voice_audio_enable = 0` 默认关闭（支持 `voice_audio=1` 显式开启）、`my_plan_cell_refresh()` 居中标签补齐。
+  - `2bc1b89`（`kernel-0136`，`143 patches`，CI `check` `51892603907` / `cellular-dylib` `51892603933` PASS、`kernel` `51892603983` 构建中）：`nas.h`/`nas.c` 增加 `0x0045` 响应日志并轮询解析 `0x004D` (`NR5G TLV 0x4A` + LTE/WCDMA/GSM)；`modem_sm8750.c` 在 `UIM_CHANGE_PROVISIONING_SESSION` 完成后经 `nas_rebind_pending` 重绑 `nas_client` & `nas_ctl_sub`；`inject_cellular.m` 修复 `selectedPlanItems`、禁用行强制 `PSUICellularPlanTableCell` 并显式可见、About 背面 SIM 补齐 `蜂窝网络技术`。
+- **真机 RAM 实测通过（`Full-dfa4c21.xnup`，`32,206,336 B` / `30.71 MiB`，`sha256=9ccb5cb6d7e19623…`，经 `work/realdevice/p8-adb-aid8023/boot-p8-adb-aid8023.img` 纯 RAM 启动，`42 checks, 0 failed`）**：
+  - 关闭主号并关闭 Wi-Fi 后，**副卡（Slot 2）可正常打开网页与拨打 `10010`**；
+  - 拨打 `10010` 并挂断后，**双 `CS35L43` 外放与语音备忘录录音/回放均保持正常**（不再被 ADSP 语音图死锁破坏）；
+  - 关于本机正面 SIM 卡 4 行均干净显示 `已关闭`；
+  - 5 GHz Wi-Fi 加入与上网、震动、自动/手动亮度、短信、短按截图存相册、长按组合键关机 GUI（机主已抓日志核实原生 Face ID iPhone 逻辑正确）、纯 5G 上网、真实基带版本全部回归通过。
+- **遗留问题与交接**：详见 [docs/HANDOFF.md](docs/HANDOFF.md)（① `kernel-0136` 待真机复测禁用主卡行空白与副卡 `无服务`/1 格；② 空载 CPU 0/1 持续 ~70% busy、`timer reads trapped: 51k–95k/s`、`th_trip=580/th_clear=500` 锁 `cap=0` 导致机身明显发烫；③ 通话双向语音待按 `Mi_acdb_cal.acdb` 完整实现多 SG + IMCL `0x08001061` + MDSP 语音信箱）。
