@@ -82,7 +82,8 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          uefi/patches/0001-sm8750-usb-spmi-rpmh-diagnostic.patch \
          uefi/patches/0002-opendu-hand-ufs-to-the-os.patch \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
-         tools/duet_usb_hw_selftest.c \
+         tools/duet_usb_hw_selftest.c tools/hakios_product_profile.h \
+         product/iphone17promax.json product/README.md scripts/product_profile.py \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
 	need_file "$ROOT/$f"
@@ -429,6 +430,43 @@ else
 fi
 
 if [ "$MODE" = "static" ]; then
+	echo "== 4d. product profile (six layers: iPhone 17 Pro Max target on real haotian hardware) =="
+	if command -v python3 >/dev/null 2>&1; then
+		pp_rc=0
+		pp_out=$(python3 "$ROOT/scripts/product_profile.py" check --upstream-kernel "$K" 2>&1) || pp_rc=$?
+		while IFS= read -r line; do
+			case "$line" in
+				"ok "*)   ok "${line#ok }" ;;
+				"fail "*) fail "${line#fail }" ;;
+				"skip "*) skip "${line#skip }" ;;
+				"product profile: "*) ok "${line}" ;;
+				"") ;;
+				*) fail "product_profile.py: $line" ;;
+			esac
+		done <<< "$pp_out"
+		if [ "$pp_rc" -ne 0 ] && [ "$fails" -eq 0 ]; then
+			fail "product_profile.py check exited $pp_rc"
+		fi
+		if python3 "$ROOT/scripts/product_profile.py" selftest >/dev/null 2>&1; then
+			ok "product_profile.py selftest passes"
+		else
+			fail "product_profile.py selftest failed"
+		fi
+	else
+		fail "python3 not found for the product profile checks"
+	fi
+	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_UI_WIDTH' 'generated product profile header carries the UI screen size'
+	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR' 'generated product profile header carries the audio-tunings directory names'
+	has "$ROOT/tools/mkxpc.c" 'hakios_product_profile.h' 'mkxpc.c reads the generated product profile header'
+	has "$ROOT/tools/inject_calls.m" 'hakios_product_profile.h' 'inject_calls.m reads the generated product profile header'
+	has "$ROOT/patches/kernel-0142-product-identity-bootargs.patch" 'product_model_number' 'kernel-0142 lets a payload name the loader product strings'
+	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
+	if LC_ALL=C grep -q -F 'product_profile.py' "$ROOT/.github/workflows/check.yml"; then
+		ok "check.yml runs the product profile check"
+	else
+		fail "check.yml missing the product profile check"
+	fi
+
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
 	[ "$fails" -eq 0 ]
 	exit $?

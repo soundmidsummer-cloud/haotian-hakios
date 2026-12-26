@@ -72,7 +72,8 @@ Options:
   --metal-clients SPEC   Contents for /hakios/lib/NativeAdrenoMetal.clients
                          (default for --metal 1: backboardd,SpringBoard,PosterBoard,CollectionsPoster)
   --air-dylib FILE       Path to arm64e libannibaleair.dylib (required for --metal 2/annibale)
-  --identity FILE        V57AP IDNT blob for the XNUP payload (required by Darwin 26 libignition)
+  --identity FILE        target product's IDNT blob (from its own IPSW) for the XNUP payload
+                         (required by Darwin 26 libignition; Apple data, never committed)
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
   --ios-listing FILE     Optional `7z l -slt` listing of the 23G90 root filesystem: builds the real
                          data-volume skeleton with the kernel repo's mkvarskel.py (init wants >50
@@ -1550,6 +1551,16 @@ if [ "$ENABLE_BT" != "0" ]; then
 fi
 if [ -n "$EXTRA_ARGS" ]; then
 	CMDLINE="$CMDLINE $EXTRA_ARGS"
+fi
+# Product profile: loader product strings (product_model_number=, product_region=, product_regulatory=)
+# only when the active product's loader_strings are set (product/iphone17promax.json); empty for the
+# shipped baseline, where the loader keeps its documented defaults. An --extra-args word earlier on
+# the cmdline wins, because the loader takes the first match.
+if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
+	PRODUCT_LOADER_ARGS=$("$PY" "$ROOT/scripts/product_profile.py" loader-args 2>/dev/null || true)
+	if [ -n "$PRODUCT_LOADER_ARGS" ]; then
+		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
+	fi
 fi
 
 echo "== 4. 64 MiB XNUP payload redline check (0xB9000000..0xBD000000; UFS DMA @ 0xBD000000) =="

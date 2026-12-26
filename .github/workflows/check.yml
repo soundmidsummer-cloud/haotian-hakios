@@ -62,6 +62,13 @@ jobs:
         working-directory: phone
         run: bash scripts/verify-build-gates.sh --static
 
+      - name: Product profile check (six layers, iPhone 17 Pro Max target on haotian hardware)
+        working-directory: phone
+        run: |
+          python3 scripts/product_profile.py check --upstream-kernel upstream/kernel
+          python3 scripts/product_profile.py selftest
+          python3 scripts/product_profile.py show
+
       - name: Boot-chain interface contract tests (OpenDuet UEFI -> XNULoader -> XNU -> Darwin)
         working-directory: phone
         run: python3 scripts/test-boot-interface.py --repo . --uefi-upstream upstream/uefi

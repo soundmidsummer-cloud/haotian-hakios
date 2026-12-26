@@ -888,7 +888,7 @@ def main(argv=None):
     w.add_argument("--openduet", default=None, help="OpenDuet.bin")
     w.add_argument("--launchd", default=None, help="OpenLaunchd launchd binary")
     w.add_argument("--root", default=None, help="ramdisk image (root.img or the generated darwin26 ramdisk)")
-    w.add_argument("--identity", default=None, help="V57AP IDNT identity blob")
+    w.add_argument("--identity", default=None, help="target product's IDNT identity blob (from its own IPSW)")
     w.add_argument("--fw-dir", default=None, help="firmware directory staged into /fw and /fw-gpu (records file hashes)")
     w.add_argument("--gpu2-dir", default=None, help="GPU2 bundle directory staged via --gpu2-dir (records bundle hashes)")
     w.add_argument("--shader-cache-dir", default=None,

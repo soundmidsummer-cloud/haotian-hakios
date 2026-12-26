@@ -33,6 +33,19 @@
 #endif
 #endif
 
+/* The active product's screen size and /Library/Audio/Tunings directory names (generated; see product/README.md). */
+#include "hakios_product_profile.h"
+
+#define HAKIOS_TUNINGS_DIR                 "/Library/Audio/Tunings/"
+#define HAKIOS_TUNINGS_ACOUSTIC_PATH       HAKIOS_TUNINGS_DIR HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR
+#define HAKIOS_TUNINGS_LEGACY_PATH         HAKIOS_TUNINGS_DIR HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER
+#define HAKIOS_TUNINGS_STAGE_ROOT          "/private/var/AudioTunings/"
+#define HAKIOS_TUNINGS_STAGE_PATH          HAKIOS_TUNINGS_STAGE_ROOT HAKIOS_PRODUCT_TUNINGS_LEGACY_LOWER
+#define HAKIOS_TUNINGS_LEGACY_PREFIX_LO    HAKIOS_PRODUCT_TUNINGS_LEGACY_LOWER "_"
+#define HAKIOS_TUNINGS_LEGACY_PREFIX_UP    HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER "_"
+#define HAKIOS_EVENT_TIMING_DIR            "/System/Library/EventTimingProfiles/"
+#define HAKIOS_EVENT_TIMING_DEFAULT_PATH   HAKIOS_EVENT_TIMING_DIR HAKIOS_PRODUCT_EVENT_TIMING_PROFILE
+
 /* -------- simple append buffer -------- */
 struct obuf {
 	char   *data;
@@ -1281,13 +1294,15 @@ copy_tunings_tree(const char *src_dir, const char *dst_dir,
 				copied++;
 			}
 			/*
-			 * Mirror <board>_<rest> (e.g. d93_actuator_general) to BOTH v57_<rest> AND <rest>
-			 * (actuator_general for AID8023), and mirror unprefixed VAD strips (actuator_general)
-			 * to v57_<name>, so VirtualAudio always finds its strips under both AID8023 and V57.
+			 * Mirror <board>_<rest> (e.g. d93_actuator_general) to BOTH the legacy lower/upper names
+			 * plus <rest> (actuator_general for the acoustic-id dir), and mirror unprefixed VAD strips
+			 * (actuator_general) to the legacy name, so VirtualAudio always finds its strips under both
+			 * the acoustic-id directory and the legacy directory. The two names are profile macros
+			 * (HAKIOS_PRODUCT_TUNINGS_LEGACY_LOWER / _UPPER).
 			 */
 			if (blo_len > 0 && strncmp(de->d_name, board_lo, blo_len) == 0 && de->d_name[blo_len] == '_') {
 				char alt_name[256], ap[512], bare_p[512];
-				if (path_join(alt_name, sizeof(alt_name), "v57", de->d_name + blo_len) &&
+				if (path_join(alt_name, sizeof(alt_name), HAKIOS_PRODUCT_TUNINGS_LEGACY_LOWER, de->d_name + blo_len) &&
 				    path_join(ap, sizeof(ap), dst_dir, alt_name) &&
 				    copy_file_raw(sp, ap, tmp, tmp_sz) >= 0) {
 					copied++;
@@ -1299,7 +1314,7 @@ copy_tunings_tree(const char *src_dir, const char *dst_dir,
 				}
 			} else if (bhi_len > 0 && strncmp(de->d_name, board_hi, bhi_len) == 0 && de->d_name[bhi_len] == '_') {
 				char alt_name[256], ap[512], bare_p[512];
-				if (path_join(alt_name, sizeof(alt_name), "V57", de->d_name + bhi_len) &&
+				if (path_join(alt_name, sizeof(alt_name), HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER, de->d_name + bhi_len) &&
 				    path_join(ap, sizeof(ap), dst_dir, alt_name) &&
 				    copy_file_raw(sp, ap, tmp, tmp_sz) >= 0) {
 					copied++;
@@ -1309,10 +1324,11 @@ copy_tunings_tree(const char *src_dir, const char *dst_dir,
 				    copy_file_raw(sp, bare_p, tmp, tmp_sz) >= 0) {
 					copied++;
 				}
-			} else if (strncmp(de->d_name, "v57_", 4) != 0 && strncmp(de->d_name, "V57_", 4) != 0 &&
+			} else if (strncmp(de->d_name, HAKIOS_TUNINGS_LEGACY_PREFIX_LO, sizeof(HAKIOS_TUNINGS_LEGACY_PREFIX_LO) - 1) != 0 &&
+			    strncmp(de->d_name, HAKIOS_TUNINGS_LEGACY_PREFIX_UP, sizeof(HAKIOS_TUNINGS_LEGACY_PREFIX_UP) - 1) != 0 &&
 			    !has_substr(de->d_name, ".")) {
 				char alt_name[256], ap[512];
-				if (path_join(alt_name, sizeof(alt_name), "v57_", de->d_name) &&
+				if (path_join(alt_name, sizeof(alt_name), HAKIOS_TUNINGS_LEGACY_PREFIX_LO, de->d_name) &&
 				    path_join(ap, sizeof(ap), dst_dir, alt_name) &&
 				    copy_file_raw(sp, ap, tmp, tmp_sz) >= 0) {
 					copied++;
@@ -1849,8 +1865,8 @@ main(int argc, char **argv, char **envp)
 		}
 	}
 
-	/* 5c. Ensure /System/Library/EventTimingProfiles/V57.Default.plist exists (suppresses UIKit Misconfigured Device alert) */
-	if (stat("/System/Library/EventTimingProfiles/V57.Default.plist", &st) != 0) {
+	/* 5c. Ensure EventTimingProfiles/<product>.Default.plist exists (suppresses UIKit Misconfigured Device alert) */
+	if (stat(HAKIOS_EVENT_TIMING_DEFAULT_PATH, &st) != 0) {
 		if (stat("/System/Library/EventTimingProfiles", &st) != 0) {
 			static const char etp_dir[] = "/System/Library/EventTimingProfiles";
 			(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, etp_dir, sizeof(etp_dir) - 1);
@@ -1871,7 +1887,7 @@ main(int argc, char **argv, char **envp)
 					size_t nl = strlen(de->d_name);
 					if (nl > 14 && memcmp(de->d_name + nl - 14, ".Default.plist", 14) == 0) {
 						char src_path[512], rule[768];
-						static const char dst_path[] = "/System/Library/EventTimingProfiles/V57.Default.plist";
+						static const char dst_path[] = HAKIOS_EVENT_TIMING_DEFAULT_PATH;
 						if (path_join(src_path, sizeof(src_path), "/System/Library/EventTimingProfiles/", de->d_name)) {
 							size_t dl = sizeof(dst_path) - 1;
 							size_t sl = strlen(src_path);
@@ -1881,7 +1897,7 @@ main(int argc, char **argv, char **envp)
 								memcpy(rule + dl + 1, src_path, sl + 1);
 								if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, rule, dl + 1 + sl) == 0 &&
 								    stat(dst_path, &st) == 0) {
-									printf("mkxpc: V57.Default.plist aliased -> %s (%lld B)\n",
+									printf("mkxpc: " HAKIOS_PRODUCT_EVENT_TIMING_PROFILE " aliased -> %s (%lld B)\n",
 									    de->d_name, (long long)st.st_size);
 									etp_ok = 1;
 								}
@@ -1896,7 +1912,7 @@ main(int argc, char **argv, char **envp)
 			mkdir("/private/var/EventTimingProfiles", 0755);
 			(void)copy_dir_files("/System/Library/EventTimingProfiles/", "/private/var/EventTimingProfiles/",
 			    in_mem, in_cap);
-			int efd = open("/private/var/EventTimingProfiles/V57.Default.plist",
+			int efd = open("/private/var/EventTimingProfiles/" HAKIOS_PRODUCT_EVENT_TIMING_PROFILE,
 			    O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (efd >= 0) {
 				static const char empty_plist[] =
@@ -1905,15 +1921,15 @@ main(int argc, char **argv, char **envp)
 				    "<plist version=\"1.0\">\n<dict/>\n</plist>\n";
 				(void)write(efd, empty_plist, sizeof(empty_plist) - 1);
 				close(efd);
-				chmod("/private/var/EventTimingProfiles/V57.Default.plist", 0644);
+				chmod("/private/var/EventTimingProfiles/" HAKIOS_PRODUCT_EVENT_TIMING_PROFILE, 0644);
 			}
 			if (mount("bindfs", "/System/Library/EventTimingProfiles", MNT_RDONLY,
 			    (void *)"/private/var/EventTimingProfiles") == 0 &&
-			    stat("/System/Library/EventTimingProfiles/V57.Default.plist", &st) == 0) {
-				printf("mkxpc: /System/Library/EventTimingProfiles/V57.Default.plist READY (bindfs, %lld B)\n",
+			    stat(HAKIOS_EVENT_TIMING_DEFAULT_PATH, &st) == 0) {
+				printf("mkxpc: " HAKIOS_EVENT_TIMING_DEFAULT_PATH " READY (bindfs, %lld B)\n",
 				    (long long)st.st_size);
 			} else {
-				printf("mkxpc: EventTimingProfiles V57.Default.plist setup FAILED errno=%d\n", errno);
+				printf("mkxpc: EventTimingProfiles " HAKIOS_PRODUCT_EVENT_TIMING_PROFILE " setup FAILED errno=%d\n", errno);
 			}
 		}
 	}
@@ -1972,11 +1988,12 @@ main(int argc, char **argv, char **envp)
 	}
 
 	/*
-	 * 5d-2. Ensure BOTH /Library/Audio/Tunings/AID8023 (AcousticID=8023) AND V57 exist with
-	 * BOTH AcousticID strips (e.g. AID8016/VAD/*) AND BoardConfig Haptics (e.g. D93/Haptics/
-	 * hapticengineconfig.plist). On stock iOS 26 IPSW, VAD strips live under AID* while
-	 * Haptics/hapticengineconfig.plist lives under the board folder (D93), so merging both
-	 * ensures VirtualAudio AND AudioToolbox's HapticServerManager find every tuning file.
+	 * 5d-2. Ensure BOTH the acoustic-id directory (HAKIOS_TUNINGS_ACOUSTIC_PATH) AND the legacy
+	 * directory (HAKIOS_TUNINGS_LEGACY_PATH) exist with the acoustic strips (VAD/*) AND the board's
+	 * Haptics configuration (hapticengineconfig.plist). On a stock iOS 26 IPSW the VAD strips live
+	 * under an AID* folder while Haptics lives under the board folder, so merging both ensures
+	 * VirtualAudio AND AudioToolbox's HapticServerManager find every tuning file. The two directory
+	 * names come from the active product profile (tools/hakios_product_profile.h), not from here.
 	 */
 	{
 		char src_aid[64], src_board[64];
@@ -1999,15 +2016,16 @@ main(int argc, char **argv, char **envp)
 						continue;
 					}
 					printf(" %s", de->d_name);
-					if (strcmp(de->d_name, "AID8023") == 0) {
-						memcpy(src_aid, "AID8023", 8);
+					if (strcmp(de->d_name, HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR) == 0) {
+						memcpy(src_aid, HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR,
+						    sizeof(HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR));
 					} else if (src_aid[0] == '\0' && strncmp(de->d_name, "AID", 3) == 0) {
 						size_t nl = strlen(de->d_name);
 						if (nl < sizeof(src_aid)) {
 							memcpy(src_aid, de->d_name, nl + 1);
 						}
 					} else if (src_board[0] == '\0' && strcmp(de->d_name, "Generic") != 0 &&
-					    strcmp(de->d_name, "VirtualAudio") != 0 && strcmp(de->d_name, "V57") != 0 &&
+					    strcmp(de->d_name, "VirtualAudio") != 0 && strcmp(de->d_name, HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER) != 0 &&
 					    strncmp(de->d_name, "AID", 3) != 0) {
 						char probe_dir[512], probe_sub[512];
 						struct stat pst;
@@ -2027,11 +2045,11 @@ main(int argc, char **argv, char **envp)
 			printf("\n");
 			close(tfd);
 		}
-		int need_aid = (stat("/Library/Audio/Tunings/AID8023", &st) != 0);
-		int need_v57 = (stat("/Library/Audio/Tunings/V57", &st) != 0);
+		int need_aid = (stat(HAKIOS_TUNINGS_ACOUSTIC_PATH, &st) != 0);
+		int need_v57 = (stat(HAKIOS_TUNINGS_LEGACY_PATH, &st) != 0);
 		if ((src_aid[0] != '\0' || src_board[0] != '\0') && (need_aid || need_v57)) {
 			mkdir("/private/var/AudioTunings", 0755);
-			mkdir("/private/var/AudioTunings/V57", 0755);
+			mkdir(HAKIOS_TUNINGS_STAGE_PATH, 0755);
 			int ncopy = 0;
 			const char *srcs[2] = { src_aid, src_board };
 			for (int si = 0; si < 2; si++) {
@@ -2049,35 +2067,35 @@ main(int argc, char **argv, char **envp)
 				bhi[bl] = '\0';
 				if (path_join(src_root, sizeof(src_root), "/Library/Audio/Tunings/", srcs[si]) &&
 				    path_join(src_sl, sizeof(src_sl), src_root, "/")) {
-					ncopy += copy_tunings_tree(src_sl, "/private/var/AudioTunings/V57/",
+					ncopy += copy_tunings_tree(src_sl, HAKIOS_TUNINGS_STAGE_PATH "/",
 					    blo, bhi, in_mem, in_cap, 0);
 				}
 			}
 			if (need_aid) {
-				static const char aid_dir[] = "/Library/Audio/Tunings/AID8023";
+				static const char aid_dir[] = HAKIOS_TUNINGS_ACOUSTIC_PATH;
 				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, aid_dir, sizeof(aid_dir) - 1);
-				if (mount("bindfs", aid_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
-					printf("mkxpc: /Library/Audio/Tunings/AID8023 READY from %s+%s (%d files)\n",
+				if (mount("bindfs", aid_dir, MNT_RDONLY, (void *)HAKIOS_TUNINGS_STAGE_PATH) == 0) {
+					printf("mkxpc: " HAKIOS_TUNINGS_ACOUSTIC_PATH " READY from %s+%s (%d files)\n",
 					    src_aid[0] ? src_aid : "-", src_board[0] ? src_board : "-", ncopy);
 				} else {
-					printf("mkxpc: /Library/Audio/Tunings/AID8023 bindfs FAILED errno=%d\n", errno);
+					printf("mkxpc: " HAKIOS_TUNINGS_ACOUSTIC_PATH " bindfs FAILED errno=%d\n", errno);
 				}
 			}
 			if (need_v57) {
-				static const char v57_dir[] = "/Library/Audio/Tunings/V57";
+				static const char v57_dir[] = HAKIOS_TUNINGS_LEGACY_PATH;
 				(void)sysctlbyname("kern.apfs_synthetic", NULL, NULL, v57_dir, sizeof(v57_dir) - 1);
-				if (mount("bindfs", v57_dir, MNT_RDONLY, (void *)"/private/var/AudioTunings/V57") == 0) {
-					printf("mkxpc: /Library/Audio/Tunings/V57 READY from %s+%s (%d files)\n",
+				if (mount("bindfs", v57_dir, MNT_RDONLY, (void *)HAKIOS_TUNINGS_STAGE_PATH) == 0) {
+					printf("mkxpc: " HAKIOS_TUNINGS_LEGACY_PATH " READY from %s+%s (%d files)\n",
 					    src_aid[0] ? src_aid : "-", src_board[0] ? src_board : "-", ncopy);
 				} else {
-					printf("mkxpc: /Library/Audio/Tunings/V57 bindfs FAILED errno=%d\n", errno);
+					printf("mkxpc: " HAKIOS_TUNINGS_LEGACY_PATH " bindfs FAILED errno=%d\n", errno);
 				}
 			}
-			if (stat("/Library/Audio/Tunings/V57/Haptics/hapticengineconfig.plist", &st) == 0) {
-				printf("mkxpc: V57/Haptics/hapticengineconfig.plist READY (%lld B)\n",
+			if (stat(HAKIOS_TUNINGS_LEGACY_PATH "/Haptics/hapticengineconfig.plist", &st) == 0) {
+				printf("mkxpc: " HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER "/Haptics/hapticengineconfig.plist READY (%lld B)\n",
 				    (long long)st.st_size);
 			} else {
-				printf("mkxpc: WARNING: V57/Haptics/hapticengineconfig.plist MISSING (errno=%d)\n", errno);
+				printf("mkxpc: WARNING: " HAKIOS_PRODUCT_TUNINGS_LEGACY_UPPER "/Haptics/hapticengineconfig.plist MISSING (errno=%d)\n", errno);
 			}
 		}
 	}

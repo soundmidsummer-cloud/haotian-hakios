@@ -22,7 +22,7 @@ on:
           - arm64e
           - arm64
   push:
-    branches: [main, haotian-dev, 'haotian/**']
+    branches: [main, haotian-dev, 'haotian/**', 'port/**']
     paths:
       - 'board.dts'
       - 'soc.dtsi'
@@ -32,6 +32,8 @@ on:
       - 'tools/*.c'
       - 'tools/*.h'
       - 'tools/**'
+      - 'product/**'
+      - 'scripts/product_profile.py'
       - 'scripts/pack-darwin26-boot.sh'
       - 'scripts/device-test/**'
       - 'scripts/build-annibale-metal.sh'
@@ -64,6 +66,8 @@ on:
       - 'tools/*.c'
       - 'tools/*.h'
       - 'tools/**'
+      - 'product/**'
+      - 'scripts/product_profile.py'
       - 'scripts/pack-darwin26-boot.sh'
       - 'scripts/device-test/**'
       - 'scripts/build-annibale-metal.sh'

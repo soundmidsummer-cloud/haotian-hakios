@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "description": "Layered product profile for haotian-hakios (branch port/iphone17promax): which Apple product Darwin is told it runs on, on which real Xiaomi 15 Pro hardware.",
+  "readme": "product/README.md",
+  "active": "iphone16pro",
+  "target": "iphone17promax",
+  "products": {
+    "iphone16pro": {
+      "status": "active-baseline",
+      "apple_product": {
+        "name": "iPhone 16 Pro",
+        "model": "iPhone17,1",
+        "soc_platform": "t8140",
+        "hardware_target": "d93ap",
+        "board_config": null,
+        "cpid": null,
+        "bdid": null,
+        "display": { "width": 1206, "height": 2622, "scale": 3 },
+        "loader_strings": { "model_number": null, "region_info": null, "regulatory_model_number": null },
+        "source": "Current device behaviour recorded in this repository: docs/BOOT_CHAIN_INTERFACE.md (identity: from the payload (t8140, 1206x2622) -> hardware target d93ap), docs/HAPTICS_BRINGUP.md (D93 system volume), tools/inject_calls.m (1206x2622 UI fallback). board_config/cpid/bdid were never read on the phone and stay null until its own IPSW is at hand."
+      },
+      "audio_tunings": {
+        "acoustic_dir": "AID8023",
+        "legacy_dir_upper": "V57",
+        "legacy_dir_lower": "v57",
+        "event_timing_profile": "V57.Default.plist",
+        "source": "Runtime behaviour of tools/mkxpc.c before the profile header: it merges the system volume's /Library/Audio/Tunings strips into these names and aliases /System/Library/EventTimingProfiles/<name>.Default.plist so UIKit does not raise its Misconfigured Device alert."
+      },
+      "pending": []
+    },
+    "iphone17promax": {
+      "status": "target-pending-identity",
+      "apple_product": {
+        "name": "iPhone 17 Pro Max",
+        "model": "iPhone18,2",
+        "soc_platform": "t8150",
+        "hardware_target": "V54AP",
+        "board_config": "V54AP",
+        "cpid": "0x8150",
+        "bdid": "0x0E",
+        "display": { "width": 1320, "height": 2868, "scale": 3 },
+        "loader_strings": { "model_number": null, "region_info": null, "regulatory_model_number": null },
+        "source": "Target product identity fixed by 指导文档.md sections 1 and 3: iPhone 17 Pro Max, model iPhone18,2, BoardConfig V54AP / platform t8150, CPID 0x8150, BDID 0x0E, logical/UI display 1320x2868. loader_strings stay null until the product's own IPSW / factory data is available; the loader keeps its documented defaults when they are null."
+      },
+      "audio_tunings": null,
+      "pending": [
+        "audio_tunings: the /Library/Audio/Tunings directory names and the EventTimingProfiles .plist name of this product's own iOS 26.6.2 system volume; read them from the volume before setting active to iphone17promax",
+        "identity IDNT blob: generated locally from this product's IPSW (never committed); checked with scripts/product_profile.py check --identity FILE"
+      ]
+    }
+  },
+  "device": {
+    "board": {
+      "name": "haotian",
+      "model_number": "2410DPN6CC",
+      "description": "Xiaomi 15 Pro",
+      "soc": "sm8750",
+      "fb_base": "0xFC800000",
+      "dts": "board.dts"
+    },
+    "soc": {
+      "name": "sm8750",
+      "platform": "sun",
+      "description": "Qualcomm Snapdragon 8 Elite (SM8750)",
+      "dts": "soc.dtsi"
+    },
+    "gpu": {
+      "marketing": "Adreno 830",
+      "gen": "gen80000",
+      "chip_id": "0x44050001",
+      "speed_bin": 232,
+      "gmem_mib": 12,
+      "source": "HARDWARE_MATRIX.md (live device: gen80000 0x44050001, speed_bin=232, 12 MiB GMEM)"
+    },
+    "panel": {
+      "node": "qcom,mdss_dsi_o2_42_02_0a_dsc_cmd",
+      "width": 1440,
+      "height": 3200,
+      "fps": 120,
+      "backlight": { "type": "dcs", "min": 15, "max": 16383, "restore": 614 },
+      "source": "board.dts backlight/touch coordinates, docs/HARDWARE_PROFILE.md (real Xiaomi 15 Pro panel; never replaced by an Apple display size)"
+    },
+    "os": {
+      "darwin": 26,
+      "ios": "26.6.2",
+      "build": "23G90",
+      "xnu": "12377.121.6",
+      "arch": "arm64e",
+      "root_device": "ufs_darwin2",
+      "xnu_upstream_sha": "f6255b626910bede2f147b91f763af359119fd9f",
+      "source": "README.md baseline, upstream.lock [kernel], scripts/pack-darwin26-boot.sh IOS_VERSION/IOS_BUILD/ROOT_APFS defaults"
+    }
+  }
+}
