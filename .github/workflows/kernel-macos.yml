@@ -731,6 +731,27 @@ jobs:
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
             -lobjc -o "$D26/liblocationd-silo.dylib" "$KROOT/components/location/inject_locationd.c"
+          # GNSS device for gpsd (QMI LOC -> /dev/hakios -> kern.hakios.gnss*) + locationd fixes
+          xcrun --sdk iphoneos clang++ "${DYN_FLAGS[@]}" -std=c++17 -fvisibility=hidden -dynamiclib \
+            -install_name /hakios/lib/libhakios-gnss.dylib \
+            -o "$D26/libhakios-gnss.dylib" "$KROOT/components/location/gnss_device.cpp" \
+            "$KROOT/components/location/tbd/libPCITransport.tbd" \
+            "$KROOT/components/location/tbd/libTelephonyUtilDynamic.tbd"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib \
+            -framework CoreFoundation -o "$D26/libhakios-locationd.dylib" \
+            "$KROOT/components/location/inject_locationd_gnss.c" "$KROOT/components/location/tbd/CoreGPS.tbd"
+          # XTRA GNSS predicted orbits fetcher
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -framework Foundation \
+            -o "$D26/xtra_fetch" "$KROOT/darwin/userland/xtra_fetch.m"
+          chmod 755 "$D26/xtra_fetch"
+          codesign --force --sign - "$D26/xtra_fetch"
+          file "$D26/xtra_fetch" | grep -q 'arm64e'
+          # NFC NCI 2.0 / NDEF userspace bridge for ST21NFC@0x08 (/dev/hakios-nfc, zero Apple Pay/eSE)
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -O2 \
+            -o "$D26/nfc_bridge" "$PWD/tools/nfc_bridge.c"
+          chmod 755 "$D26/nfc_bridge"
+          codesign --force --sign - "$D26/nfc_bridge"
+          file "$D26/nfc_bridge" | grep -q 'arm64e'
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-console.dylib \
             -o "$D26/libhakios-console.dylib" "$KROOT/darwin/userland/console_log.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \

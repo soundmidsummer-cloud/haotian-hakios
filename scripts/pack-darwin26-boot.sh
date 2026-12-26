@@ -475,7 +475,8 @@ REQ_D26=(
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
 	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib
-	liblocationd-silo.dylib
+	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
+	xtra_fetch nfc_bridge
 )
 for item in "${REQ_D26[@]}"; do
 	if [ ! -f "$D26_DIR/$item" ]; then
@@ -596,6 +597,10 @@ chmod 755 "$TREE/bin/cache_dump"
 # net_test: the network steps run at boot by /etc/rc (cell: en1's DHCP through configd's IPConfiguration)
 cp "$D26_DIR/net_test" "$TREE/bin/net_test"
 chmod 755 "$TREE/bin/net_test"
+cp "$D26_DIR/xtra_fetch" "$TREE/bin/xtra_fetch"
+chmod 755 "$TREE/bin/xtra_fetch"
+cp "$D26_DIR/nfc_bridge" "$TREE/bin/nfc_bridge"
+chmod 755 "$TREE/bin/nfc_bridge"
 
 for dylib in "$D26_DIR"/*.dylib; do
 	cp "$dylib" "$TREE/lib/"
@@ -778,6 +783,28 @@ else
 </dict>
 </plist>
 CELLJOB
+	cat > "$TREE/etc/launchd/com.hakios.xtra.plist" <<'XTRAJOB'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.xtra</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/xtra_fetch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/xtra.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/xtra.log</string>
+</dict>
+</plist>
+XTRAJOB
 	if [ -f "$D26_DIR/pandora_sink" ]; then
 		cp "$D26_DIR/pandora_sink" "$TREE/bin/pandora_sink"; chmod 755 "$TREE/bin/pandora_sink"
 		cat > "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'XPCSINK'
@@ -879,7 +906,8 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-bluetool.dylib BlueTool
-/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-gnss.dylib gpsd
+/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
 CONF
 else
 	if [ "$NO_BB_INJECT" -eq 1 ]; then
@@ -900,7 +928,8 @@ else
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
-/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-gnss.dylib gpsd
+/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
 CONF
 fi
 # NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
@@ -930,6 +959,7 @@ fi
 # hundred directories and init asks for more than 50 (init.c:1243). --ios-listing takes the `7z l
 # -slt` listing of the 23G90 root filesystem and runs the kernel repo's mkvarskel.py on it.
 mkdir -p "$TREE/var/keybags" "$TREE/var/mobile/Library/Preferences/ByHost" \
+	"$TREE/var/root/Library/Preferences" \
 	"$TREE/var/preferences/FeatureFlags/Domain"
 
 "$PY" - "$TREE" "$IOS_BUILD" "$IOS_VERSION" <<'MANIFESTS'
@@ -967,6 +997,10 @@ with open(os.path.join(tree, 'var/preferences/FeatureFlags/Domain/MobileTimerFla
 with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	plistlib.dump({'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1,
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
+	plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.gpsd.plist'), 'wb') as f:
+	plistlib.dump({'ForceGnssDeviceLibraryName': '/hakios/lib/libhakios-gnss.dylib'}, f, fmt=plistlib.FMT_BINARY)
 MANIFESTS
 
 if [ -n "$VAR_SKEL" ]; then
@@ -1187,6 +1221,9 @@ required_dirs = [
     ("755", "0", "0", "/private/var/preferences"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
+    ("700", "0", "0", "/private/var/root"),
+    ("700", "0", "0", "/private/var/root/Library"),
+    ("700", "0", "0", "/private/var/root/Library/Preferences"),
     # K90 var.skel.extra's four AnnibaleMetal cache directories (0777 so root/mobile/_iconservices share them)
     ("777", "0", "0", "/private/var/db/annibale-aircache"),
     ("777", "0", "0", "/private/var/db/annibale-ir3cache"),
@@ -1210,6 +1247,8 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist\t/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.locationd.plist\t/var/mobile/Library/Preferences/com.apple.locationd.plist",
+    "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.gpsd.plist\t/var/root/Library/Preferences/com.apple.gpsd.plist",
     "f\t644\t0\t0\t/private/var/preferences/com.apple.libEDR.plist\t/var/preferences/com.apple.libEDR.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",
 ])

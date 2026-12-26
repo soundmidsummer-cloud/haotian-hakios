@@ -285,7 +285,7 @@ is_denied(const char *filename)
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
 		"PerfPowerServices", "ScreenTimeAgent", "thermalmonitord",
 		"ReportCrash", "datamigrator", "purplebuddy", "nearbyd",
-		"locationd", "wifi", "WiFi", "nanotimekit", "spaceattributiond",
+		"wifi", "WiFi", "nanotimekit", "spaceattributiond",
 		"StatusKitAgent", "com.apple.passd",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
@@ -337,6 +337,7 @@ is_core_job(const char *filename)
 		"com.apple.mobile.lockdown.plist",
 		"com.apple.PosterBoard.plist",
 		"com.hakios.cell.plist",
+		"com.hakios.xtra.plist",
 		"com.hakios.xpc-sink.plist",
 	};
 	for (size_t i = 0; i < sizeof(core) / sizeof(core[0]); i++) {

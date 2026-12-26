@@ -99,7 +99,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -299,6 +299,8 @@ has "$PK" 'libhakios-calls.dylib callservicesd' 'pack script injects libhakios-c
 has "$WF" 'tools/inject_sms.m' 'kernel-macos.yml builds tools/inject_sms.m'
 has "$WF" 'tools/inject_calls.m' 'kernel-macos.yml builds tools/inject_calls.m'
 has "$ROOT/patches/kernel-0096-modem-sms-wms.patch" 'wms_scenario' 'kernel-0096 carries the WMS host test scenario'
+has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'nfc_sm8750.c' 'kernel-0141 carries nfc_sm8750.c'
+has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'hakios_nfc_sm8750_init()' 'kernel-0141 wires hakios_nfc_sm8750_init() in drivers.c'
 if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
    LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
 	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
@@ -442,6 +444,8 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
          darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-sms.dylib \
          darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib \
+         darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
+         darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \

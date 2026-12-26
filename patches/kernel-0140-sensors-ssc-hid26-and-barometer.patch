@@ -1,0 +1,756 @@
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 9b3dc88..1f467d9 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -85,6 +85,8 @@ static const struct {
+ /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation, brightness and proximity at the start */
+ static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT |
+     1u << HAKIOS_MOTION_PROXIMITY | 1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP;
++static volatile int sensors_pause;      /* 1: unsubscribe all SSC sensors (dark-screen / standby zero-wakeup) */
++static volatile int barometer_enable = 1;
+ static uint32_t active;                 /* what streams now (follow_wanted()); a single-shot sensor's bit is cleared when it fires */
+ static uint32_t single_shot;            /* the sensors whose stream type (attribute 16) is 2: one event, then off */
+ 
+@@ -117,6 +119,14 @@ static struct {
+ 		uint32_t count;
+ 		char name[40], vendor[40];
+ 	} front_raw;
++	/* Optional barometer ("pressure", e.g. BMP5 on haotian), integer milli-hPa only (FP_ARITH=0). */
++	struct {
++		uint64_t low, high;
++		bool found, told, active;
++		uint32_t count;
++		uint32_t last_bits;
++		char name[40], vendor[40];
++	} baro;
+ 	struct {
+ 		uint64_t low, high;
+ 		bool asked, told;
+@@ -575,6 +585,13 @@ lookup_event(const uint8_t *data, size_t length)
+ 		ssc.front_raw.found = true;
+ 		tell("ssc: front raw light sensor (\"ambient_light_raw\"): id %#llx %#llx\n", low, high);
+ 	}
++	if (type != NULL && ids != 0 && !ssc.baro.found &&
++	    type_length == 8 && memcmp(type, "pressure", 8) == 0) {
++		ssc.baro.low = low;
++		ssc.baro.high = high;
++		ssc.baro.found = true;
++		tell("ssc: barometer (\"pressure\"): id %#llx %#llx\n", low, high);
++	}
+ }
+ 
+ /* A string attribute's text into TO (NAME and VENDOR are wanted for the log). */
+@@ -992,6 +1009,61 @@ report(const uint8_t *data, size_t length)
+ 						    MILLI(vv[0]), MILLI(vv[1]), MILLI(vv[2]), MILLI(vv[3]));
+ 					}
+ 				}
++			} else if (ssc.baro.found && low == ssc.baro.low && high == ssc.baro.high && body != NULL) {
++				if (message == EVENT_ATTRIBUTES && !ssc.baro.told) {
++					struct pr ra = { body, body + body_length };
++					unsigned fa, wa;
++					uint64_t xa;
++					const uint8_t *ba;
++					size_t na;
++
++					while (pr_field(&ra, &fa, &wa, &xa, &ba, &na)) {
++						if (fa != 1 || wa != 2) continue;
++						struct pr aa = { ba, ba + na };
++						unsigned f2, w2;
++						uint64_t x2, aid = ~0ull;
++						const uint8_t *b2, *vals = NULL;
++						size_t m2, vlen = 0;
++
++						while (pr_field(&aa, &f2, &w2, &x2, &b2, &m2)) {
++							if (f2 == 1 && w2 == 0) aid = x2;
++							else if (f2 == 2 && w2 == 2) { vals = b2; vlen = m2; }
++						}
++						if (aid == 0 && vals != NULL) attribute_string(vals, vlen, ssc.baro.name, sizeof(ssc.baro.name));
++						else if (aid == 1 && vals != NULL) attribute_string(vals, vlen, ssc.baro.vendor, sizeof(ssc.baro.vendor));
++					}
++					ssc.baro.told = true;
++					tell("ssc: barometer is \"%s\" of \"%s\"\n", ssc.baro.name, ssc.baro.vendor);
++				} else if (message == EVENT_SAMPLE) {
++					struct pr rs = { body, body + body_length };
++					unsigned fs, ws, ks = 0;
++					uint64_t xs;
++					const uint8_t *bs;
++					size_t ns;
++					uint32_t vv[2] = { 0, 0 };
++
++					while (pr_field(&rs, &fs, &ws, &xs, &bs, &ns)) {
++						if (fs == 1 && ws == 5 && ks < 2) {
++							vv[ks++] = (uint32_t)xs;
++						} else if (fs == 1 && ws == 2) {
++							for (size_t i = 0; i + 4 <= ns && ks < 2; i += 4) {
++								vv[ks++] = (uint32_t)bs[i] | (uint32_t)bs[i + 1] << 8 |
++								    (uint32_t)bs[i + 2] << 16 | (uint32_t)bs[i + 3] << 24;
++							}
++						}
++					}
++					if (ks >= 1) {
++						uint32_t bc;
++						lck_mtx_lock(&ssc_lock);
++						ssc.baro.last_bits = vv[0];
++						bc = ++ssc.baro.count;
++						lck_mtx_unlock(&ssc_lock);
++						if (bc <= 3) {
++							tell("ssc: barometer (%s) sample %u: %s%lld.%03d hPa\n",
++							    ssc.baro.name[0] ? ssc.baro.name : "pressure", bc, MILLI(vv[0]));
++						}
++					}
++				}
+ 			} else if (message == EVENT_ATTRIBUTES && body != NULL) {
+ 				for (unsigned pi = 0; pi < ssc.probe_count; pi++) {
+ 					if (ssc.probe[pi].low == low && ssc.probe[pi].high == high && !ssc.probe[pi].told) {
+@@ -1155,7 +1227,8 @@ follow_wanted(uint32_t *now_active)
+ {
+ 	uint32_t *active_bits = now_active;
+ 
+-	uint32_t want = wanted;
++	bool paused = (sensors_pause != 0);
++	uint32_t want = paused ? 0u : wanted;
+ 
+ 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+ 		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
+@@ -1218,6 +1291,27 @@ follow_wanted(uint32_t *now_active)
+ 			ssc.front_raw.active = false;
+ 		}
+ 	}
++	/* Optional barometer ("pressure" -> BMP5 on haotian), 1 Hz (0x3f800000u) when enabled and not paused. */
++	if (ssc.peer != 0 && ssc.baro.found) {
++		bool want_baro = (!paused && barometer_enable != 0);
++		if (want_baro && !ssc.baro.active) {
++			uint8_t abody[4], sbody[8];
++			struct pb ap = { abody, sizeof(abody), 0, false };
++			struct pb sp = { sbody, sizeof(sbody), 0, false };
++			pb_tag(&ap, 2, 0);
++			pb_varint(&ap, 0);
++			(void)ssc_request(ssc.baro.low, ssc.baro.high, MSG_ATTRIBUTES, abody, ap.length);
++			sleep_ms(20);
++			pb_fixed(&sp, 1, 0x3f800000u, 4); /* 1.0f Hz */
++			(void)ssc_request(ssc.baro.low, ssc.baro.high, MSG_STREAM, sbody, sp.length);
++			ssc.baro.active = true;
++			tell("ssc: barometer started at 1 Hz\n");
++		} else if (!want_baro && ssc.baro.active) {
++			(void)ssc_request(ssc.baro.low, ssc.baro.high, MSG_DISABLE, NULL, 0);
++			ssc.baro.active = false;
++			tell("ssc: barometer stopped\n");
++		}
++	}
+ }
+ 
+ static void
+@@ -1250,6 +1344,9 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			if (!ssc.aux_light.found) {
+ 				ask_lookup("ambient_light_back", true);
+ 			}
++			if (!ssc.baro.found) {
++				ask_lookup("pressure", true);
++			}
+ 		}
+ 		{
+ 			static bool aux_probed;
+@@ -1293,6 +1390,10 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
+ 		}
+ 	}
++	if (ssc.peer != 0 && ssc.baro.active) {
++		(void)ssc_request(ssc.baro.low, ssc.baro.high, MSG_DISABLE, NULL, 0);
++		ssc.baro.active = false;
++	}
+ 	say_state("stopped");
+ out:
+ 	ssc.runs = false;
+@@ -1394,10 +1495,63 @@ sysctl_motion_ring SYSCTL_HANDLER_ARGS
+ 	return error;
+ }
+ 
++static int
++sysctl_sensors_pause SYSCTL_HANDLER_ARGS
++{
++	int value = sensors_pause, error;
++
++#pragma unused(oidp, arg1, arg2)
++	error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	sensors_pause = value != 0 ? 1 : 0;
++	return 0;
++}
++
++static int
++sysctl_barometer_enable SYSCTL_HANDLER_ARGS
++{
++	int value = barometer_enable, error;
++
++#pragma unused(oidp, arg1, arg2)
++	error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	barometer_enable = value != 0 ? 1 : 0;
++	return 0;
++}
++
++static int
++sysctl_barometer SYSCTL_HANDLER_ARGS
++{
++	char line[128];
++	bool found, streaming;
++	uint32_t bits, count;
++
++#pragma unused(oidp, arg1, arg2)
++	lck_mtx_lock(&ssc_lock);
++	found = ssc.baro.found;
++	streaming = ssc.baro.active;
++	bits = ssc.baro.last_bits;
++	count = ssc.baro.count;
++	lck_mtx_unlock(&ssc_lock);
++	snprintf(line, sizeof(line), "found=%u streaming=%u hpa=%s%lld.%03d count=%u",
++	    found ? 1u : 0u, streaming ? 1u : 0u, MILLI(bits), count);
++	return SYSCTL_OUT(req, line, strlen(line) + 1);
++}
++
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, motion_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_motion_ring, "S,hakios_motion_ring", "every sensor's last samples (struct hakios_motion_ring, sys/board/motion.h)");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, sensors_wanted, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_sensors_wanted, "I", "the sensors that are to stream, a bit each (sys/board/motion.h)");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, sensors_pause, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    sysctl_sensors_pause, "I", "1: unsubscribe all SSC sensors for standby zero-wakeup");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, barometer_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    sysctl_barometer_enable, "I", "1: stream SSC barometer (pressure / BMP5) at 1 Hz");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, barometer, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    sysctl_barometer, "A", "SSC barometer state and latest pressure in hPa");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, motion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_motion, "S,hakios_motion", "the motion sensors' latest samples (struct hakios_motion, sys/board/motion.h)");
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index f8e2d6c..8aa0800 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -27,6 +27,7 @@
+ #include <pthread.h>
+ #include <pthread/qos.h>
+ #include <dlfcn.h>
++#include <math.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -166,6 +167,10 @@ struct service {
+ 	CFMutableDictionaryRef properties;
+ 	volatile bool opened;
+ 	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
++	IOHIDEventRef last;                     /* last event dispatched (orientation, light, proximity) for copyEvent */
++	volatile int detection_mode;            /* proximity "DetectionMode" (0 off; 1..5 on), -1 before any */
++	volatile int modes;                     /* incremented on each DetectionMode update */
++	volatile int asked;                     /* incremented on each copyEvent call */
+ };
+ 
+ /* The properties of a service of ours; the event server asks for them one at a time. */
+@@ -224,9 +229,32 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
+ 		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
+ 		__atomic_store_n(&((struct service *)refcon)->report_interval, interval, __ATOMIC_RELEASE);
+ 	}
++	/* proximity sensor detection mode (0 off; 1..5 on): keep non-blocking */
++	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
++		int dm = 0;
++
++		CFNumberGetValue(value, kCFNumberIntType, &dm);
++		__atomic_store_n(&((struct service *)refcon)->detection_mode, dm, __ATOMIC_RELEASE);
++		__atomic_fetch_add(&((struct service *)refcon)->modes, 1, __ATOMIC_RELEASE);
++	}
+ 	return true;
+ }
+ 
++static IOHIDEventRef
++service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
++    __unused uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
++{
++	struct service *s = (struct service *)refcon;
++	IOHIDEventRef ev;
++
++	if (s == NULL) {
++		return NULL;
++	}
++	__atomic_fetch_add(&s->asked, 1, __ATOMIC_RELEASE);
++	ev = __atomic_load_n(&s->last, __ATOMIC_ACQUIRE);
++	return ev != NULL ? (IOHIDEventRef)CFRetain(ev) : NULL;
++}
++
+ static void
+ service_notification(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
+     __unused uint32_t type, __unused CFDictionaryRef property)
+@@ -235,7 +263,7 @@ service_notification(__unused void *target, __unused void *refcon, __unused IOHI
+ 
+ static const struct virtual_service_callbacks service_callbacks = {
+ 	.version = 2, .notification = service_notification, .setProperty = service_set_property,
+-	.copyProperty = service_copy_property,
++	.copyProperty = service_copy_property, .copyEvent = service_copy_event,
+ };
+ 
+ /*
+@@ -251,9 +279,15 @@ static const struct virtual_service_callbacks service_callbacks = {
+  *
+  * KEPT, if not NULL, is given the service's own state, for a caller that reads what clients set on it.
+  */
++static void
++merge_extra_prop(const void *key, const void *value, void *context)
++{
++	CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
++}
++
+ static IOHIDServiceClientRef
+-make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+-    struct service **kept)
++make_service_ours(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
++    CFDictionaryRef extra, struct service **kept)
+ {
+ 	struct service *made = calloc(1, sizeof(*made));
+ 	IOHIDServiceClientRef service = NULL;
+@@ -282,6 +316,9 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
+ 	if (display) {
+ 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+ 	}
++	if (extra != NULL) {
++		CFDictionaryApplyFunction(extra, merge_extra_prop, properties);
++	}
+ 	/* (the dictionary holds what it was given: these references are let go) */
+ 	CFRelease(name);
+ 	CFRelease(page_number);
+@@ -292,6 +329,7 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
+ 	/* the dictionary stays: it is what service_copy_property() answers from */
+ 	made->properties = properties;
+ 	made->report_interval = -1;
++	made->detection_mode = -1;
+ 	if (kept != NULL) {
+ 		*kept = made;
+ 	}
+@@ -315,6 +353,13 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
+ 	return service;
+ }
+ 
++static IOHIDServiceClientRef
++make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
++    struct service **kept)
++{
++	return make_service_ours(client, product, page, usage, display, NULL, kept);
++}
++
+ static IOHIDServiceClientRef
+ make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display)
+ {
+@@ -505,6 +550,405 @@ open_touch_device(void)
+ #ifdef __APPLE__
+ static dispatch_queue_t hid_input_queue;
+ 
++/* ---- SSC sensor hub bridge (kern.hakios.motion_ring -> virtual HID services) -------------------- */
++#define MOTION_SENSORS                  7       /* accelerometer, gyroscope, magnetometer, light, proximity, steps, pick-up */
++#define MOTION_RING                     32
++struct hakios_motion_ring {
++	uint32_t version, count[MOTION_SENSORS];
++	struct {
++		uint64_t time;
++		uint32_t v[3];
++		int32_t accuracy;
++	} sample[MOTION_SENSORS][MOTION_RING];
++};
++
++extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
++    uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef allocator, uint64_t time, double x, double y, double z,
++    uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef allocator, uint64_t time, uint32_t level, uint32_t options);
++extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uint64_t time, uint32_t mask, uint32_t options);
++
++#define HID_PAGE_SENSOR                 0x20
++#define HID_USAGE_DEVICE_ORIENTATION    0x8a
++#define HID_PAGE_APPLE_MOTION           0xff00
++#define HID_USAGE_ACCELEROMETER         0x03
++#define HID_USAGE_GYROSCOPE             0x09
++#define HID_USAGE_COMPASS               0x0a
++#define HID_USAGE_ALS                   0x04
++#define HID_USAGE_PROXIMITY             0x08
++#define HID_PAGE_APPLE_SPU              0xff0c
++#define HID_USAGE_WAKE_GESTURE          0x03
++#define PROXIMITY_NEAR                  0x440
++#define ORIENTATION_USAGE_BASE          0x64
++#define STANDARD_GRAVITY                9.80665
++
++static struct {
++	IOHIDServiceClientRef orientation, sensor[3], light, proximity, wake;
++	struct service *orientation_ours, *sensor_ours[3], *light_ours, *proximity_ours, *wake_ours;
++	uint32_t pickup_seen;
++	int woke;
++	uint32_t flat_ticks;
++	uint32_t light_seen, proximity_seen;
++	int near;
++	int modes_seen;
++	uint32_t lux;
++	uint32_t seen[3];
++	int current;
++	int asked_seen;
++	int forced;
++	long long intervals[4];
++	uint32_t changes, sent[3], ticks;
++	int wanted;
++} ssc_motion = { .wanted = -1, .near = -1 };
++
++static float
++ssc_float_of(uint32_t bits)
++{
++	float f;
++
++	memcpy(&f, &bits, sizeof(f));
++	return f;
++}
++
++static int
++ssc_orientation_of(double x, double y, double z, int was)
++{
++	double ax = fabs(x), ay = fabs(y), az = fabs(z);
++
++	if (az > 0.85) {
++		return z < 0 ? 5 : 6;
++	}
++	if (ay > 0.55 && ay > 1.3 * ax) {
++		return y < 0 ? 1 : 2;
++	}
++	if (ax > 0.55 && ax > 1.3 * ay) {
++		return x < 0 ? 3 : 4;
++	}
++	return was;
++}
++
++static void
++ssc_keep_last(struct service *ours, IOHIDEventRef event)
++{
++	IOHIDEventRef prev = __atomic_exchange_n(&ours->last, event, __ATOMIC_ACQ_REL);
++	if (prev != NULL) {
++		CFRelease(prev);
++	}
++}
++
++static void
++ssc_send_orientation(int orientation)
++{
++	uint64_t now = mach_absolute_time();
++	IOHIDEventRef event = IOHIDEventCreateDeviceOrientationEventWithUsage(NULL, now, ORIENTATION_USAGE_BASE + (uint32_t)orientation, 0);
++	IOHIDEventRef stamp = IOHIDEventCreateVendorDefinedEvent(NULL, now, 0xff15, 2, 0, (const uint8_t *)&now, sizeof(now), 0);
++
++	if (event == NULL) {
++		return;
++	}
++	if (stamp != NULL) {
++		IOHIDEventAppendEvent(event, stamp, 0);
++		CFRelease(stamp);
++	}
++	IOHIDVirtualServiceClientDispatchEvent(ssc_motion.orientation, event);
++	ssc_keep_last(ssc_motion.orientation_ours, event);
++}
++
++static void
++ssc_motion_light(const struct hakios_motion_ring *r)
++{
++	uint32_t count = r->count[3];
++	long long ri = ssc_motion.light_ours != NULL ? __atomic_load_n(&ssc_motion.light_ours->report_interval, __ATOMIC_ACQUIRE) : 0;
++	IOHIDEventRef event;
++
++	if (ssc_motion.light == NULL || (count == ssc_motion.light_seen && (ssc_motion.ticks % 50 != 0 || ri <= 0))) {
++		return;
++	}
++	if (count != ssc_motion.light_seen) {
++		float lux = ssc_float_of(r->sample[3][(count - 1) % MOTION_RING].v[0]);
++
++		ssc_motion.light_seen = count;
++		ssc_motion.lux = lux < 0 ? 0 : (uint32_t)(lux + 0.5f);
++		if (count <= 3) {
++			say("hakios: motion: light %u lux\n", ssc_motion.lux);
++		}
++	}
++	if (count == 0) {
++		return;
++	}
++	event = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), ssc_motion.lux, 0);
++	if (event != NULL) {
++		IOHIDVirtualServiceClientDispatchEvent(ssc_motion.light, event);
++		ssc_keep_last(ssc_motion.light_ours, event);
++	}
++}
++
++static void
++ssc_motion_proximity(const struct hakios_motion_ring *r)
++{
++	uint32_t count = r->count[4];
++	int near = ssc_motion.near;
++	int modes = ssc_motion.proximity_ours != NULL ? __atomic_load_n(&ssc_motion.proximity_ours->modes, __ATOMIC_ACQUIRE) : 0;
++	int dm = ssc_motion.proximity_ours != NULL ? __atomic_load_n(&ssc_motion.proximity_ours->detection_mode, __ATOMIC_ACQUIRE) : -1;
++	IOHIDEventRef event;
++
++	if (ssc_motion.proximity == NULL) {
++		return;
++	}
++	if (modes != ssc_motion.modes_seen) {
++		ssc_motion.modes_seen = modes;
++		say("hakios: motion: a client sets the proximity's detection mode to %d\n", dm);
++		if (dm <= 0) {
++			return;
++		}
++		near = near < 0 ? 0 : near;
++		ssc_motion.near = -2;
++	}
++	if (count != ssc_motion.proximity_seen) {
++		ssc_motion.proximity_seen = count;
++		near = r->sample[4][(count - 1) % MOTION_RING].v[0] != 0;
++	}
++	if (near < 0 || near == ssc_motion.near || dm <= 0) {
++		return;
++	}
++	if (ssc_motion.changes++ < 80) {
++		say("hakios: motion: the proximity sensor: %s\n", near ? "near" : "far");
++	}
++	ssc_motion.near = near;
++	event = IOHIDEventCreateProximtyEvent(NULL, mach_absolute_time(), near ? PROXIMITY_NEAR : 0, 0);
++	if (event != NULL) {
++		IOHIDVirtualServiceClientDispatchEvent(ssc_motion.proximity, event);
++		ssc_keep_last(ssc_motion.proximity_ours, event);
++	}
++}
++
++static void
++ssc_send_wake(int notification)
++{
++	static mach_timebase_info_data_t base;
++	uint8_t packet[26] = { 6, (uint8_t)notification, 0, 1, 1, 1, 1 };
++	uint64_t now = mach_absolute_time(), us;
++	IOHIDEventRef event;
++
++	if (base.denom == 0) {
++		mach_timebase_info(&base);
++	}
++	us = now * base.numer / base.denom / 1000;
++	if (ssc_motion.wake == NULL) {
++		return;
++	}
++	packet[6] = ssc_motion.current >= 1 && ssc_motion.current <= 4 ? (uint8_t)ssc_motion.current : 1;
++	memcpy(packet + 10, &us, 8);
++	memcpy(packet + 18, &us, 8);
++	event = IOHIDEventCreateVendorDefinedEvent(NULL, now, HID_PAGE_APPLE_SPU, HID_USAGE_WAKE_GESTURE, 0, packet, sizeof(packet), 0);
++	if (event != NULL) {
++		IOHIDVirtualServiceClientDispatchEvent(ssc_motion.wake, event);
++		CFRelease(event);
++	}
++	if (ssc_motion.changes++ < 80) {
++		say("hakios: motion: raise to wake: %s\n", notification == 1 ? "detected" : "dismissed");
++	}
++}
++
++static void
++ssc_motion_wake(const struct hakios_motion_ring *r)
++{
++	uint32_t count = r->count[6];
++
++	if (count != ssc_motion.pickup_seen) {
++		bool first = ssc_motion.pickup_seen == 0 && ssc_motion.ticks < 5;
++
++		ssc_motion.pickup_seen = count;
++		if (!first && ssc_motion.current != 6) {
++			ssc_motion.woke = 1;
++			ssc_motion.flat_ticks = 0;
++			ssc_send_wake(1);
++		}
++		return;
++	}
++	if (ssc_motion.woke) {
++		ssc_motion.flat_ticks = ssc_motion.current == 5 || ssc_motion.current == 6 ? ssc_motion.flat_ticks + 1 : 0;
++		if (ssc_motion.flat_ticks >= 50) {
++			ssc_motion.woke = 0;
++			ssc_send_wake(2);
++		}
++	}
++}
++
++static void
++ssc_motion_tick(void)
++{
++	static const char *const names[] = { "portrait", "upside down", "landscape left", "landscape right", "face up", "face down" };
++	static struct hakios_motion_ring r;
++	size_t size = sizeof(r);
++	double a[3] = { 0, 0, 0 };
++	bool have_accel = false;
++	int now, asked;
++
++	if (sysctlbyname("kern.hakios.motion_ring", &r, &size, NULL, 0) != 0 || size != sizeof(r) || r.version != 3) {
++		return;
++	}
++	for (int i = 0; i < 4; i++) {
++		struct service *ours = i == 0 ? ssc_motion.orientation_ours : ssc_motion.sensor_ours[i - 1];
++		if (ours != NULL) {
++			long long ri = __atomic_load_n(&ours->report_interval, __ATOMIC_ACQUIRE);
++			if (ri != ssc_motion.intervals[i]) {
++				ssc_motion.intervals[i] = ri;
++				say("hakios: motion: a client sets the %s's report interval to %lld\n",
++				    i == 0 ? "orientation" : i == 1 ? "accelerometer" : i == 2 ? "gyroscope" : "compass", ri);
++			}
++		}
++	}
++	{
++		int want = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
++
++		for (int s = 1; s < 3; s++) {
++			if (ssc_motion.sensor_ours[s] != NULL &&
++			    __atomic_load_n(&ssc_motion.sensor_ours[s]->report_interval, __ATOMIC_ACQUIRE) > 0) {
++				want |= 1 << s;
++			}
++		}
++		if (ssc_motion.proximity_ours != NULL &&
++		    __atomic_load_n(&ssc_motion.proximity_ours->detection_mode, __ATOMIC_ACQUIRE) > 0) {
++			want |= 1 << 4;
++		}
++		if (want != ssc_motion.wanted && sysctlbyname("kern.hakios.sensors_wanted", NULL, NULL, &want, sizeof(want)) == 0) {
++			ssc_motion.wanted = want;
++		}
++	}
++	ssc_motion.ticks++;
++	for (int s = 0; s < 3; s++) {
++		uint32_t count = r.count[s];
++		long long ri = ssc_motion.sensor_ours[s] != NULL ?
++		    __atomic_load_n(&ssc_motion.sensor_ours[s]->report_interval, __ATOMIC_ACQUIRE) : 0;
++
++		if (count - ssc_motion.seen[s] > MOTION_RING) {
++			ssc_motion.seen[s] = count - MOTION_RING;
++		}
++		for (uint32_t c = ssc_motion.seen[s] + 1; c <= count && count != ssc_motion.seen[s]; c++) {
++			const uint32_t *v = r.sample[s][(c - 1) % MOTION_RING].v;
++			uint64_t time = r.sample[s][(c - 1) % MOTION_RING].time;
++			double x = ssc_float_of(v[0]), y = ssc_float_of(v[1]), z = ssc_float_of(v[2]);
++			IOHIDEventRef event;
++
++			if (s == 0) {
++				x = -x / STANDARD_GRAVITY;
++				y = -y / STANDARD_GRAVITY;
++				z = -z / STANDARD_GRAVITY;
++				a[0] = x;
++				a[1] = y;
++				a[2] = z;
++				have_accel = true;
++			}
++			if (ssc_motion.sensor[s] == NULL || ri <= 0) {
++				continue;
++			}
++			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
++			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) :
++			    IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
++			if (event != NULL) {
++				IOHIDVirtualServiceClientDispatchEvent(ssc_motion.sensor[s], event);
++				CFRelease(event);
++				if (ssc_motion.sent[s]++ == 0) {
++					say("hakios: motion: the first %s event to a client (every %lld us)\n",
++					    s == 0 ? "accelerometer" : s == 1 ? "gyroscope" : "compass", ri);
++				}
++			}
++		}
++		ssc_motion.seen[s] = count;
++	}
++	ssc_motion_light(&r);
++	ssc_motion_proximity(&r);
++	ssc_motion_wake(&r);
++	if (ssc_motion.orientation == NULL || (!have_accel && ssc_motion.forced == 0 && ssc_motion.ticks % 50 != 0)) {
++		return;
++	}
++	now = ssc_motion.forced != 0 ? ssc_motion.forced :
++	    have_accel ? ssc_orientation_of(a[0], a[1], a[2], ssc_motion.current) : ssc_motion.current;
++	asked = __atomic_load_n(&ssc_motion.orientation_ours->asked, __ATOMIC_ACQUIRE);
++	if (now != 0 && (now != ssc_motion.current || asked != ssc_motion.asked_seen || ssc_motion.ticks % 50 == 0)) {
++		if (now != ssc_motion.current && ssc_motion.changes++ < 40) {
++			say("hakios: motion: the device is %s (acceleration %.2f %.2f %.2f g)\n", names[now - 1], a[0], a[1], a[2]);
++		}
++		ssc_motion.current = now;
++		ssc_motion.asked_seen = asked;
++		ssc_send_orientation(now);
++	}
++}
++
++static void
++ssc_motion_tick_f(__unused void *context)
++{
++	ssc_motion_tick();
++}
++
++static void
++ssc_motion_start(IOHIDEventSystemClientRef client)
++{
++	static const char *const products[] = { "HakiOS accelerometer", "HakiOS gyroscope", "HakiOS compass" };
++	static const int usages[] = { HID_USAGE_ACCELEROMETER, HID_USAGE_GYROSCOPE, HID_USAGE_COMPASS };
++	char arguments[1024] = "";
++	size_t size = sizeof(arguments) - 1;
++	dispatch_source_t timer;
++
++	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "sensors=1") == NULL) {
++		return;
++	}
++	if (strstr(arguments, "motion_force=") != NULL) {
++		ssc_motion.forced = atoi(strstr(arguments, "motion_force=") + strlen("motion_force="));
++		ssc_motion.forced = ssc_motion.forced >= 1 && ssc_motion.forced <= 6 ? ssc_motion.forced : 0;
++	}
++	for (int s = 0; s < 3; s++) {
++		ssc_motion.sensor[s] = make_service_ours(client, products[s], HID_PAGE_APPLE_MOTION, usages[s], false, NULL, &ssc_motion.sensor_ours[s]);
++	}
++	ssc_motion.orientation = make_service_ours(client, "HakiOS device orientation", HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION, false,
++	    NULL, &ssc_motion.orientation_ours);
++	{
++		const void *als_keys[] = { CFSTR("ALSSensorType") }, *prox_keys[] = { CFSTR("Placement") };
++		const void *als_values[] = { number(0) }, *prox_values[] = { number(1) };
++		CFDictionaryRef als_extra = CFDictionaryCreate(NULL, als_keys, als_values, 1, &kCFTypeDictionaryKeyCallBacks,
++		    &kCFTypeDictionaryValueCallBacks);
++		CFDictionaryRef prox_extra = CFDictionaryCreate(NULL, prox_keys, prox_values, 1, &kCFTypeDictionaryKeyCallBacks,
++		    &kCFTypeDictionaryValueCallBacks);
++
++		ssc_motion.light = make_service_ours(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_MOTION, HID_USAGE_ALS, false,
++		    als_extra, &ssc_motion.light_ours);
++		ssc_motion.proximity = make_service_ours(client, "HakiOS proximity sensor", HID_PAGE_APPLE_MOTION, HID_USAGE_PROXIMITY, false,
++		    prox_extra, &ssc_motion.proximity_ours);
++		if (als_extra != NULL) CFRelease(als_extra);
++		if (prox_extra != NULL) CFRelease(prox_extra);
++		say("hakios: motion: light sensor service %p, proximity %p\n", (void *)ssc_motion.light, (void *)ssc_motion.proximity);
++	}
++	ssc_motion.wake = make_service_ours(client, "HakiOS wake gesture", HID_PAGE_APPLE_SPU, HID_USAGE_WAKE_GESTURE, false, NULL,
++	    &ssc_motion.wake_ours);
++#if __BLOCKS__
++	{
++		int token;
++
++		notify_register_dispatch("com.hakios.wake.test", &token, dispatch_get_main_queue(), ^(__unused int t) {
++			ssc_send_wake(1);
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ssc_send_wake(2); });
++		});
++	}
++#endif
++	say("hakios: motion: orientation service %p, accelerometer %p, gyroscope %p, compass %p\n", (void *)ssc_motion.orientation,
++	    (void *)ssc_motion.sensor[0], (void *)ssc_motion.sensor[1], (void *)ssc_motion.sensor[2]);
++	if (ssc_motion.orientation == NULL) {
++		return;
++	}
++	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("hakios.motion", NULL));
++	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 50, NSEC_PER_MSEC);
++	dispatch_source_set_event_handler_f(timer, ssc_motion_tick_f);
++	dispatch_resume(timer);
++}
++
++static void
++ssc_motion_start_f(void *client)
++{
++	ssc_motion_start((IOHIDEventSystemClientRef)client);
++}
++
+ /*
+  * If backboardd opened "HakiOS touch screen" during a boot race without attaching it as its main
+  * screen digitizer, TouchDetectionMode stays 0. Re-register on a fresh USER_INTERACTIVE client so
+@@ -605,6 +1049,7 @@ input_thread(__unused void *arg)
+ 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
+ 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
+ 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
++		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), client, ssc_motion_start_f);
+ 	}
+ 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
+ 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
