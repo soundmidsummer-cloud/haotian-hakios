@@ -2194,10 +2194,10 @@ sync_data_voice_prefs(void)
 	BOOL s2 = has_sim2() && g_sim_enabled[1];
 	if (the_context != nil) {
 		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), s1);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
 		}
 		if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), s1);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
 		}
 		if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context, @"userDataPreferred", @(g_data_slot == 1));
@@ -2208,10 +2208,10 @@ sync_data_voice_prefs(void)
 	}
 	if (the_context2 != nil) {
 		if ([the_context2 respondsToSelector:@selector(setIsSimPresent:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), s2);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), has_sim2());
 		}
 		if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), s2);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), has_sim2());
 		}
 		if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context2, @"userDataPreferred", @(g_data_slot == 2));
@@ -2225,7 +2225,7 @@ sync_data_voice_prefs(void)
 		SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
 		BOOL zh = pref_is_zh();
 		if (ci != Nil && [ci instancesRespondToSelector:init3] && the_context != nil) {
-			NSMutableArray *enabled = [NSMutableArray array];
+			NSMutableArray *all_subs = [NSMutableArray array];
 			id uuid1 = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
 			id info1 = nil;
 			if ([uuid1 isKindOfClass:[NSUUID class]]) {
@@ -2233,7 +2233,7 @@ sync_data_voice_prefs(void)
 				if (info1 != nil) {
 					if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
 					if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", zh ? @"主号" : @"Primary");
-					if (s1) [enabled addObject:info1];
+					[all_subs addObject:info1];
 				}
 			}
 			id info2 = nil;
@@ -2244,15 +2244,12 @@ sync_data_voice_prefs(void)
 					if (info2 != nil) {
 						if ([info2 respondsToSelector:@selector(setLabelID:)]) kvc_try(info2, @"labelID", @"hakios-sim-2");
 						if ([info2 respondsToSelector:@selector(setLabel:)]) kvc_try(info2, @"label", zh ? @"副号" : @"Secondary");
-						if (s2) [enabled addObject:info2];
+						[all_subs addObject:info2];
 					}
 				}
 			}
-			if (enabled.count == 0 && info1 != nil) {
-				[enabled addObject:info1];
-			}
-			if (enabled.count > 0) {
-				NSArray *snap = [NSArray arrayWithArray:enabled];
+			if (all_subs.count > 0) {
+				NSArray *snap = [NSArray arrayWithArray:all_subs];
 				set_typed(the_active, "_subscriptions", @"subscriptions", snap);
 				set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", snap);
 			}
@@ -4357,6 +4354,17 @@ my_about_load_specifiers(id self, SEL _cmd)
 		int reg = kernel_int("kern.hakios.cellular_registered");
 		int sim1 = kernel_int("kern.hakios.cellular_sim");
 		int sim2 = kernel_int("kern.hakios.cellular_sim2");
+		int sim_mask = 3;
+		{
+			int mv = 0;
+			size_t mlen = sizeof(mv);
+			if (sysctlbyname("kern.hakios.cellular_sim_mask", &mv, &mlen, NULL, 0) == 0) {
+				sim_mask = mv;
+			}
+		}
+		BOOL sim1_on = (sim_mask & 1) != 0;
+		BOOL sim2_on = (sim_mask & 2) != 0;
+		NSString *off_str = zh ? @"已关闭" : @"Off";
 		NSString *op = valid_operator_name();
 		NSString *net_val = (reg != 0) ? op : (zh ? @"无服务" : @"No Service");
 		NSString *radio_val = about_radio_string(zh);
@@ -4408,9 +4416,12 @@ my_about_load_specifiers(id self, SEL _cmd)
 		if (back_idx != NSNotFound && has_sim2() && !has_hakios_sim2) {
 			BOOL has_child = (back_idx + 1 < list.count && spec_cell_type([list objectAtIndex:back_idx + 1]) != 0L);
 			if (!has_child) {
-				NSString *s2_status = (sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected");
-				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", net_val);
-				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM2_CARRIER", zh ? @"运营商" : @"Carrier", op);
+				NSString *s2_net = sim2_on ? net_val : off_str;
+				NSString *s2_op = sim2_on ? op : off_str;
+				NSString *s2_status = !sim2_on ? off_str :
+				    ((sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected"));
+				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", s2_net);
+				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM2_CARRIER", zh ? @"运营商" : @"Carrier", s2_op);
 				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM2_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s2_status);
 				NSUInteger ins = back_idx + 1;
 				if (r3 != nil) [list insertObject:r3 atIndex:ins];
@@ -4423,11 +4434,15 @@ my_about_load_specifiers(id self, SEL _cmd)
 		if (front_idx != NSNotFound && !has_hakios_sim1) {
 			BOOL has_child = (front_idx + 1 < list.count && spec_cell_type([list objectAtIndex:front_idx + 1]) != 0L);
 			if (!has_child) {
-				NSString *s1_status = (sim1 >= 2) ? (zh ? @"就绪" : @"Ready") :
-				    (sim1 == 1 ? (zh ? @"已检测到" : @"Detected") : (zh ? @"无 SIM 卡" : @"No SIM"));
-				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM1_NETWORK", zh ? @"网络" : @"Network", net_val);
-				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM1_CARRIER", zh ? @"运营商" : @"Carrier", op);
-				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM1_RADIO", zh ? @"蜂窝网络技术" : @"Network Technology", radio_val);
+				NSString *s1_net = sim1_on ? net_val : off_str;
+				NSString *s1_op = sim1_on ? op : off_str;
+				NSString *s1_radio = sim1_on ? radio_val : off_str;
+				NSString *s1_status = !sim1_on ? off_str :
+				    ((sim1 >= 2) ? (zh ? @"就绪" : @"Ready") :
+				    (sim1 == 1 ? (zh ? @"已检测到" : @"Detected") : (zh ? @"无 SIM 卡" : @"No SIM")));
+				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM1_NETWORK", zh ? @"网络" : @"Network", s1_net);
+				id r2 = make_about_kv_spec(self, @"HAKIOS_SIM1_CARRIER", zh ? @"运营商" : @"Carrier", s1_op);
+				id r3 = make_about_kv_spec(self, @"HAKIOS_SIM1_RADIO", zh ? @"蜂窝网络技术" : @"Network Technology", s1_radio);
 				id r4 = make_about_kv_spec(self, @"HAKIOS_SIM1_STATUS", zh ? @"SIM 卡状态" : @"SIM Status", s1_status);
 				NSUInteger ins = front_idx + 1;
 				if (r4 != nil) [list insertObject:r4 atIndex:ins];

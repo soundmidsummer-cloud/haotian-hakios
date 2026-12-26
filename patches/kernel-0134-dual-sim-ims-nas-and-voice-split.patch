@@ -1,0 +1,1516 @@
+diff --git a/drivers/board/nas.c b/drivers/board/nas.c
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -116,6 +116,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 	if (data[0] != 2 && data[0] != 4) return 0;
+ 	message = le16(data + 3);
+ 	if (message != 0x24 && message != 0x4f && message != 0x51) return 0;
++	if (message == 0x24 && data[0] == 4) return 0;
+ 	if ((message == 0x4f && data[0] != 2) || (message == 0x51 && data[0] != 4)) return 0;
+ 	payload_size = le16(data + 5);
+ 	if ((size_t)payload_size != length - 7) return -1;
+@@ -186,9 +187,9 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 		}
+ 	}
+ 	if (serving && was_registered != next.registered) {
+-		hakios_say("nas: registration %s -> %s: serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
++		hakios_say("nas: registration %s -> %s: flags=%u serving system says %u (0 none, 1 registered, 2 searching, 3 denied, "
+ 		    "4 unknown), PLMN TLV 0x12 %s (mcc %u mnc %u \"%s\")\n", was_registered ? "yes" : "no",
+-		    next.registered ? "yes" : "no", reg_raw, plmn_tlv ? "present" : "absent", next.mcc, next.mnc,
++		    next.registered ? "yes" : "no", (unsigned)data[0], reg_raw, plmn_tlv ? "present" : "absent", next.mcc, next.mnc,
+ 		    next.operator_name);
+ 	}
+ 	if (data[0] == 2 && (!result_seen || !success)) return 0;
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -2063,6 +2063,21 @@ hakios_adsp_sm8750_set_mic_active(bool active)
+ 	adsp_mic_active = active;
+ }
+ 
++static uint32_t gpr_fail_logs;
++
++static uint32_t
++glink_count_free_intents(const struct glink_intent_slot *pool)
++{
++	uint32_t n = 0;
++
++	for (unsigned i = 0; i < GLINK_MAX_INTENTS; i++) {
++		if (pool[i].valid && pool[i].free) {
++			n++;
++		}
++	}
++	return n;
++}
++
+ bool
+ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
+@@ -2097,6 +2112,11 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 		if (!got) sleep_us(200);
+ 	}
+ 	if (!got) {
++		if (gpr_fail_logs < 16u) {
++			gpr_fail_logs++;
++			say("gpr fail #%u (no_intent): op=%#x dst=%#x len=%u free_intents=%u\n",
++			    gpr_fail_logs, op, dst, len, glink_count_free_intents(gpr_intents));
++		}
+ 		if (wait_ms > 0) {
+ 			lck_mtx_lock(&a8750_gpr_mtx);
+ 			g_wait_tok = 0;
+@@ -2114,6 +2134,11 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 	memcpy(tx + 12, &left, 4);
+ 	memcpy(tx + 16, b, len);
+ 	if (!glink_q_write(tx, 16u + len)) {
++		if (gpr_fail_logs < 16u) {
++			gpr_fail_logs++;
++			say("gpr fail #%u (tx_fail): op=%#x dst=%#x len=%u free_intents=%u\n",
++			    gpr_fail_logs, op, dst, len, glink_count_free_intents(gpr_intents));
++		}
+ 		lck_mtx_lock(&a8750_rx_mtx);
+ 		glink_done_their_intent(iid, true);
+ 		lck_mtx_unlock(&a8750_rx_mtx);
+@@ -2158,6 +2183,11 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 		lck_mtx_unlock(&a8750_gpr_mtx);
+ 		sleep_us(200);
+ 	}
++	if (gpr_fail_logs < 16u) {
++		gpr_fail_logs++;
++		say("gpr fail #%u (timeout): op=%#x dst=%#x len=%u free_intents=%u\n",
++		    gpr_fail_logs, op, dst, len, glink_count_free_intents(gpr_intents));
++	}
+ 	lck_mtx_lock(&a8750_gpr_mtx);
+ 	g_wait_tok = 0;
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -19,6 +19,7 @@
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/board/audio.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ 
+ #include "board.h"
+@@ -401,8 +402,11 @@ setup_graphs(void)
+ }
+ 
+ static void
+-on_gpr_event(uint32_t opcode, __unused uint32_t tok, const uint32_t *words, uint32_t byte_len)
++on_gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t byte_len)
+ {
++	if ((tok & 0xfffffe00u) == 0x8000u) {
++		return;
++	}
+ 	if (opcode == OP_WRITE_DONE) {
+ 		if (byte_len >= 16u && words[3] != 0) {
+ 			g_done_bad++;
+@@ -519,6 +523,8 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define SG_VOICE_RX               0x4009u
+ #define SG_VOICE_TX               0x400au
++#define SG_VOICE_CAP              0x400bu
++#define SG_VOICE_PLAY             0x400cu
+ #define IID_VRX_MBOX              0x6091u
+ #define IID_VRX_DEC               0x6092u
+ #define IID_VRX_MFC               0x6093u
+@@ -532,12 +538,18 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define vsay(...) hakios_say("voice8750: " __VA_ARGS__)
+ 
++static int g_voice_audio_enable = 1;
++SYSCTL_DECL(_kern_hakios);
++SYSCTL_INT(_kern_hakios, OID_AUTO, voice_audio_enable, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    &g_voice_audio_enable, 0, "enable SM8750 AudioReach VCPM voice call graphs (0/1)");
++
+ static volatile uint8_t *g_vbuf;
+ static uint64_t g_vbuf_dsp;
+ static uint32_t g_voice_map_handle, g_voice_token = 900u;
+ static volatile bool g_voice_req_active;
+ static volatile uint32_t g_voice_req_vsid = 0x11c05000u;
+ static bool g_voice_running;
++static bool g_sg_cap_open, g_sg_rx_open, g_sg_play_open, g_sg_tx_open;
+ static int g_voice_ctrl_ev, g_voice_rx_ev;
+ static volatile uint32_t g_voice_rx_done_mask;
+ static volatile uint32_t g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak;
+@@ -609,6 +621,51 @@ vgraph_ctrl(uint32_t op, uint32_t sg, const char *what)
+ 
+ struct v_lnk { uint32_t from, fport, to, tport; };
+ 
++static void
++vp_shmem_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t scenario,
++    const struct gpr_mod *m, unsigned nm, const struct gpr_lnk *l, unsigned nl)
++{
++	vp_begin(p, APM_IID, OP_GRAPH_OPEN);
++	uint32_t cmd = p_cmd_begin(p);
++	uint32_t at = p_param_begin(p, APM_IID, 0x08001001u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 3);
++	p_u32(p, 0x0800100eu); p_u32(p, 4); p_u32(p, 2);        /* low latency */
++	p_u32(p, 0x0800100fu); p_u32(p, 4); p_u32(p, dir);      /* 1=TX, 2=RX */
++	p_u32(p, 0x08001010u); p_u32(p, 4); p_u32(p, scenario); /* 1=playback, 2=record */
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001000u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 4);
++	p_u32(p, 0x08001011u); p_u32(p, 8); p_u32(p, 1); p_u32(p, 0x0b001001u);
++	p_u32(p, 0x08001012u); p_u32(p, 4); p_u32(p, 1);
++	p_u32(p, 0x08001013u); p_u32(p, 4); p_u32(p, 8192);
++	p_u32(p, 0x08001014u); p_u32(p, 4); p_u32(p, 2);        /* proc domain ADSP */
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001002u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, sg); p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) { p_u32(p, m[i].module); p_u32(p, m[i].iid); }
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001003u);
++	p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) {
++		p_u32(p, m[i].iid); p_u32(p, 1); p_u32(p, 0x08001015u); p_u32(p, 8);
++		p_u32(p, m[i].ins); p_u32(p, m[i].outs);
++	}
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001004u);
++	p_u32(p, nl);
++	for (unsigned i = 0; i < nl; i++) {
++		p_u32(p, l[i].from); p_u32(p, 1); p_u32(p, l[i].to); p_u32(p, 2);
++	}
++	p_param_end(p, at);
++
++	p_cmd_end(p, cmd);
++	p_finish(p);
++}
++
+ static void
+ vp_voice_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t vsid,
+     const struct gpr_mod *m, unsigned nm, const struct v_lnk *l, unsigned nl,
+@@ -755,35 +812,46 @@ voice_post_write(uint32_t slot)
+ static bool
+ voice_setup_graphs(uint32_t vsid)
+ {
+-	static const struct gpr_mod vrx_m[5] = {
+-		{ MOD_RX_MAILBOX,      IID_VRX_MBOX,  0, 1 },
+-		{ MOD_PLACEHOLDER_DEC, IID_VRX_DEC,   1, 1 },
++	/* Split non-VCPM SHMEM subgraphs from SCENARIO=3 VCPM mailbox subgraphs (Mi_acdb_cal.acdb topology). */
++	static const struct gpr_mod vcap_m[3] = {
+ 		{ MOD_MFC,             IID_VRX_MFC,   1, 1 },
+ 		{ MOD_PCM_ENC,         IID_VRX_ENC,   1, 1 },
+ 		{ MOD_RD_SHMEM,        IID_VRX_SHMEM, 1, 0 },
+ 	};
+-	static const struct v_lnk vrx_l[4] = {
+-		{ IID_VRX_MBOX, 3, IID_VRX_DEC,   2 },
+-		{ IID_VRX_DEC,  1, IID_VRX_MFC,   2 },
+-		{ IID_VRX_MFC,  1, IID_VRX_ENC,   2 },
+-		{ IID_VRX_ENC,  1, IID_VRX_SHMEM, 2 },
++	static const struct gpr_lnk vcap_l[2] = {
++		{ IID_VRX_MFC, IID_VRX_ENC },
++		{ IID_VRX_ENC, IID_VRX_SHMEM },
+ 	};
+-	static const struct gpr_mod vtx_m[5] = {
++	static const struct gpr_mod vrx_m[2] = {
++		{ MOD_RX_MAILBOX,      IID_VRX_MBOX,  0, 1 },
++		{ MOD_PLACEHOLDER_DEC, IID_VRX_DEC,   1, 1 },
++	};
++	static const struct v_lnk vrx_l[2] = {
++		{ IID_VRX_MBOX, 3, IID_VRX_DEC, 2 },
++		{ IID_VRX_DEC,  1, IID_VRX_MFC, 2 }, /* inter-SG link -> SG_VOICE_CAP */
++	};
++	static const struct gpr_mod vplay_m[3] = {
+ 		{ MOD_WR_SHMEM,        IID_VTX_SHMEM, 0, 1 },
+ 		{ MOD_PCM_DEC,         IID_VTX_DEC,   1, 1 },
+ 		{ MOD_MFC,             IID_VTX_MFC,   1, 1 },
++	};
++	static const struct gpr_lnk vplay_l[2] = {
++		{ IID_VTX_SHMEM, IID_VTX_DEC },
++		{ IID_VTX_DEC,   IID_VTX_MFC },
++	};
++	static const struct gpr_mod vtx_m[2] = {
+ 		{ MOD_PLACEHOLDER_ENC, IID_VTX_ENC,   1, 1 },
+ 		{ MOD_TX_MAILBOX,      IID_VTX_MBOX,  1, 0 },
+ 	};
+-	static const struct v_lnk vtx_l[4] = {
+-		{ IID_VTX_SHMEM, 1, IID_VTX_DEC,  2 },
+-		{ IID_VTX_DEC,   1, IID_VTX_MFC,  2 },
+-		{ IID_VTX_MFC,   1, IID_VTX_ENC,  2 },
+-		{ IID_VTX_ENC,   1, IID_VTX_MBOX, 4 },
++	static const struct v_lnk vtx_l[2] = {
++		{ IID_VTX_MFC, 1, IID_VTX_ENC,  2 }, /* inter-SG link <- SG_VOICE_PLAY */
++		{ IID_VTX_ENC, 1, IID_VTX_MBOX, 4 },
+ 	};
+ 	struct gpr_pkt p;
+ 	uint32_t cmd, at;
++	bool rx_ok = false, tx_ok = false;
+ 
++	g_sg_cap_open = g_sg_rx_open = g_sg_play_open = g_sg_tx_open = false;
+ 	if (g_voice_map_handle == 0) {
+ 		vp_begin(&p, APM_IID, OP_MEM_MAP);
+ 		p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
+@@ -793,64 +861,104 @@ voice_setup_graphs(uint32_t vsid)
+ 		if (!vgpr_cmd(&p, "VOICE MEM_MAP")) return false;
+ 	}
+ 
+-	vp_voice_graph_open(&p, SG_VOICE_RX, 2u, vsid, vrx_m, 5u, vrx_l, 4u,
+-	    VCPM_TAG_DECODER, IID_VRX_DEC, VCPM_TAG_RX_MAILBOX, IID_VRX_MBOX);
+-	if (!vgpr_cmd(&p, "RX open")) return false;
+-
+-	vp_begin(&p, APM_IID, OP_SET_CFG);
+-	cmd = p_cmd_begin(&p);
+-	at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
+-	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+-	p_param_end(&p, at);
+-	at = p_param_begin(&p, IID_VRX_ENC, 0x08001008u);
+-	p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 20u);
+-	p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
+-	p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u); p_u16(&p, 1u);
+-	p_u8(&p, 1u); p_u8(&p, 0u); p_u8(&p, 0u); p_u8(&p, 0u);
+-	p_param_end(&p, at);
+-	p_cmd_end(&p, cmd);
+-	p_finish(&p);
+-	(void)vgpr_cmd(&p, "RX cfg");
+-
+-	bool rx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_RX, "RX prep") &&
+-	    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_RX, "RX start");
+-
+-	vp_voice_graph_open(&p, SG_VOICE_TX, 1u, vsid, vtx_m, 5u, vtx_l, 4u,
+-	    VCPM_TAG_ENCODER, IID_VTX_ENC, VCPM_TAG_TX_MAILBOX, IID_VTX_MBOX);
+-	if (!vgpr_cmd(&p, "TX open")) return rx_ok;
+-
+-	vp_begin(&p, IID_VTX_SHMEM, OP_SET_CFG);
+-	cmd = p_cmd_begin(&p);
+-	at = p_param_begin(&p, IID_VTX_SHMEM, 0x0800100cu); /* 48 kHz mono 16-bit */
+-	p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 36u);
+-	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
+-	p_u16(&p, 1u); p_u16(&p, 1u); p_u8(&p, 1u); p_u8(&p, 0u);
+-	p_param_end(&p, at);
+-	p_cmd_end(&p, cmd);
+-	p_finish(&p);
+-	(void)vgpr_cmd(&p, "TX shmem cfg");
+-
+-	vp_begin(&p, APM_IID, OP_SET_CFG);
+-	cmd = p_cmd_begin(&p);
+-	at = p_param_begin(&p, IID_VTX_MFC, 0x08001024u); /* 16 kHz WB mono 16-bit */
+-	p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+-	p_param_end(&p, at);
+-	p_cmd_end(&p, cmd);
+-	p_finish(&p);
+-	(void)vgpr_cmd(&p, "TX mfc cfg");
++	/* RX path: open standard SHMEM capture SG first, then VCPM mailbox SG linking into it. */
++	vp_shmem_graph_open(&p, SG_VOICE_CAP, 1u, 2u, vcap_m, 3u, vcap_l, 2u);
++	if (vgpr_cmd(&p, "VCAP open")) {
++		g_sg_cap_open = true;
++		vp_begin(&p, APM_IID, OP_SET_CFG);
++		cmd = p_cmd_begin(&p);
++		at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
++		p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++		p_param_end(&p, at);
++		at = p_param_begin(&p, IID_VRX_ENC, 0x08001008u);
++		p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 20u);
++		p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
++		p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u); p_u16(&p, 1u);
++		p_u8(&p, 1u); p_u8(&p, 0u); p_u8(&p, 0u); p_u8(&p, 0u);
++		p_param_end(&p, at);
++		p_cmd_end(&p, cmd);
++		p_finish(&p);
++		(void)vgpr_cmd(&p, "VCAP cfg");
++
++		vp_voice_graph_open(&p, SG_VOICE_RX, 2u, vsid, vrx_m, 2u, vrx_l, 2u,
++		    VCPM_TAG_DECODER, IID_VRX_DEC, VCPM_TAG_RX_MAILBOX, IID_VRX_MBOX);
++		if (vgpr_cmd(&p, "RX open")) {
++			g_sg_rx_open = true;
++			rx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") &&
++			    vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_RX, "RX prep") &&
++			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_CAP, "VCAP start") &&
++			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_RX, "RX start");
++		}
++		if (!rx_ok) {
++			if (g_sg_rx_open) {
++				(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
++				(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close");
++				g_sg_rx_open = false;
++			}
++			(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
++			(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_CAP, "VCAP close");
++			g_sg_cap_open = false;
++		}
++	}
+ 
+-	bool tx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_TX, "TX prep") &&
+-	    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_TX, "TX start");
++	/* TX path: open standard SHMEM playback SG first, then VCPM mailbox SG linking from it. */
++	vp_shmem_graph_open(&p, SG_VOICE_PLAY, 2u, 1u, vplay_m, 3u, vplay_l, 2u);
++	if (vgpr_cmd(&p, "VPLAY open")) {
++		g_sg_play_open = true;
++		vp_begin(&p, IID_VTX_SHMEM, OP_SET_CFG);
++		cmd = p_cmd_begin(&p);
++		at = p_param_begin(&p, IID_VTX_SHMEM, 0x0800100cu); /* 48 kHz mono 16-bit */
++		p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 36u);
++		p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
++		p_u16(&p, 1u); p_u16(&p, 1u); p_u8(&p, 1u); p_u8(&p, 0u);
++		p_param_end(&p, at);
++		p_cmd_end(&p, cmd);
++		p_finish(&p);
++		(void)vgpr_cmd(&p, "VPLAY shmem cfg");
++
++		vp_begin(&p, APM_IID, OP_SET_CFG);
++		cmd = p_cmd_begin(&p);
++		at = p_param_begin(&p, IID_VTX_MFC, 0x08001024u); /* 16 kHz WB mono 16-bit */
++		p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++		p_param_end(&p, at);
++		p_cmd_end(&p, cmd);
++		p_finish(&p);
++		(void)vgpr_cmd(&p, "VPLAY mfc cfg");
++
++		vp_voice_graph_open(&p, SG_VOICE_TX, 1u, vsid, vtx_m, 2u, vtx_l, 2u,
++		    VCPM_TAG_ENCODER, IID_VTX_ENC, VCPM_TAG_TX_MAILBOX, IID_VTX_MBOX);
++		if (vgpr_cmd(&p, "TX open")) {
++			g_sg_tx_open = true;
++			tx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") &&
++			    vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_TX, "TX prep") &&
++			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_PLAY, "VPLAY start") &&
++			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_TX, "TX start");
++		}
++		if (!tx_ok) {
++			if (g_sg_tx_open) {
++				(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
++				(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close");
++				g_sg_tx_open = false;
++			}
++			(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
++			(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_PLAY, "VPLAY close");
++			g_sg_play_open = false;
++		}
++	}
+ 	return rx_ok || tx_ok;
+ }
+ 
+ static void
+ voice_teardown_graphs(void)
+ {
+-	(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
+-	(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
+-	(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close");
+-	(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close");
++	if (g_sg_rx_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
++	if (g_sg_cap_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
++	if (g_sg_tx_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
++	if (g_sg_play_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
++	if (g_sg_rx_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close"); g_sg_rx_open = false; }
++	if (g_sg_cap_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_CAP, "VCAP close"); g_sg_cap_open = false; }
++	if (g_sg_tx_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close"); g_sg_tx_open = false; }
++	if (g_sg_play_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_PLAY, "VPLAY close"); g_sg_play_open = false; }
+ }
+ 
+ void
+@@ -883,32 +991,35 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    (unsigned long long)vpa, (unsigned long long)g_vbuf_dsp);
+ 
+ 	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0;
++	bool voice_failed_this_call = false;
+ 	for (;;) {
+ 		bool want = __atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE);
++		bool en = (g_voice_audio_enable != 0);
+ 		uint32_t vsid = __atomic_load_n(&g_voice_req_vsid, __ATOMIC_ACQUIRE);
+-		if (want && !g_voice_running && hakios_adsp_sm8750_gpr_ready()) {
++		if (!want) {
++			voice_failed_this_call = false;
++		}
++		if (want && en && !g_voice_running && !voice_failed_this_call && hakios_adsp_sm8750_gpr_ready()) {
+ 			g_voice_rx_done = g_voice_rx_bad = g_voice_rx_peak = 0;
+ 			g_voice_tx_sent = g_voice_tx_done = g_voice_tx_peak = 0;
+ 			g_voice_rx_done_mask = 0;
+ 			stats_tick = 0;
+-			if (hakios_mic_sm8750_kstart != NULL) {
+-				(void)hakios_mic_sm8750_kstart();
+-			}
+ 			if (voice_setup_graphs(vsid)) {
+ 				g_voice_running = true;
+ 				cur_vsid = vsid;
+-				for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
+-					(void)voice_post_read(s);
++				if (g_sg_tx_open && hakios_mic_sm8750_kstart != NULL) {
++					(void)hakios_mic_sm8750_kstart();
+ 				}
+-			} else {
+-				if (hakios_mic_sm8750_kstop != NULL) {
+-					hakios_mic_sm8750_kstop();
++				if (g_sg_rx_open) {
++					for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
++						(void)voice_post_read(s);
++					}
+ 				}
+-				assert_wait_timeout((event_t)&g_voice_ctrl_ev, THREAD_UNINT, 2000u, NSEC_PER_MSEC);
+-				thread_block(THREAD_CONTINUE_NULL);
+-				continue;
++			} else {
++				voice_failed_this_call = true;
++				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+ 			}
+-		} else if (!want && g_voice_running) {
++		} else if ((!want || !en) && g_voice_running) {
+ 			if (hakios_mic_sm8750_kstop != NULL) {
+ 				hakios_mic_sm8750_kstop();
+ 			}
+@@ -923,13 +1034,17 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 			continue;
+ 		}
+-		uint32_t done = __atomic_exchange_n(&g_voice_rx_done_mask, 0, __ATOMIC_ACQ_REL);
+-		for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
+-			if ((done & (1u << s)) != 0) {
+-				(void)voice_post_read(s);
++		if (g_sg_rx_open) {
++			uint32_t done = __atomic_exchange_n(&g_voice_rx_done_mask, 0, __ATOMIC_ACQ_REL);
++			for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
++				if ((done & (1u << s)) != 0) {
++					(void)voice_post_read(s);
++				}
+ 			}
+ 		}
+-		(void)voice_post_write(tx_slot++ % VOICE_SLOTS);
++		if (g_sg_tx_open) {
++			(void)voice_post_write(tx_slot++ % VOICE_SLOTS);
++		}
+ 		if (++stats_tick >= 100u) {
+ 			stats_tick = 0;
+ 			vsay("call stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4110,7 +4110,6 @@ static bool uim_provision_slot(unsigned slot_idx, bool activate);
+ static void voice_bind_subscription(uint8_t sub);
+ static void dsd_switch_dds(uint32_t sub);
+ static void wds_reopen_client(const char *why);
+-static void ims_wds_reopen_client(void);
+ static void nas_ctl_bind_and_ask(uint8_t sub);
+ static int dsds_want_data_sub(void);
+ static int dsds_want_voice_sub(void);
+@@ -4615,10 +4614,6 @@ nas_ctl_bind_and_ask(uint8_t sub)
+ static void
+ nas_ctl_ask(void)
+ {
+-	int want_data = dsds_want_data_sub();
+-	int want_voice = dsds_want_voice_sub();
+-	int active_sub = (want_data > 0) ? (want_data - 1) : (want_voice >= 0 ? want_voice : 0);
+-
+ 	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
+ 		return;
+ 	}
+@@ -4629,9 +4624,6 @@ nas_ctl_ask(void)
+ 	if ((dsds_sim_mask() & 2) != 0 && (sim_slot_state[1] != 0u || sim_slot_gw_active[1])) {
+ 		nas_ctl_bind_and_ask(1u);
+ 	}
+-	if (active_sub == 0 || active_sub == 1) {
+-		nas_ctl_bind_and_ask((uint8_t)active_sub);
+-	}
+ 	say("QMI NAS: asked for the system selection preference and for automatic registration\n");
+ }
+ 
+@@ -5481,15 +5473,7 @@ static uint16_t voice_transaction = 0x300, imsa_transaction = 0x400, imss_transa
+ static bool voice_off, imsa_bound, imsdcm_off;
+ static bool ims_wds_legacy_auto;
+ static uint32_t imsdcm_client_node, imsdcm_client_port;
+-static uint16_t imsdcm_req_txn, imsdcm_ind_txn;
+-static bool imsdcm_pending, imsdcm_active;
+-static uint8_t imsdcm_pdp_id = 1u;
+-static uint32_t imsdcm_ip_family = 1u;          /* 0 = IPv4, 1 = IPv6 (QmiImsDcmIpFamiliy) */
+-static uint32_t imsdcm_seq, imsdcm_inst_id = 1u, imsdcm_req_sub;
+-static uint16_t imsdcm_req_profile;
+-static char imsdcm_req_apn[32];
+-static char ims_wds_ip_str[48];
+-static uint32_t ims_wds_ip_fam_have;            /* 0 = none, 4 = IPv4, 6 = IPv6 */
++static uint16_t imsdcm_ind_txn;
+ static int voice_major = -1;
+ static uint32_t voice_calls, voice_dials, voice_answers, voice_ends, voice_events;
+ static bool voice_audio_active;
+@@ -6422,8 +6406,8 @@ imss_close(void)
+ #define WDS_IP_FAMILY_IPV4              4u      /* libqmi's QmiWdsIpFamily: 4 IPv4, 6 IPv6 */
+ #define WDS_IP_FAMILY_IPV6              6u
+ 
+-static struct qrtr_local_port *wds_port, *ims_wds_port, *wda_port, *dpm_port;
+-static uint32_t wds_node, wds_port_number, ims_wds_node, ims_wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
++static struct qrtr_local_port *wds_port, *wda_port, *dpm_port;
++static uint32_t wds_node, wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
+ static uint16_t wds_transaction;
+ static bool wds_dpm_asked, wds_dpm_done, wds_dpm_open;
+ static uint64_t wds_dpm_at;
+@@ -6455,32 +6439,63 @@ put32le(uint8_t *p, uint32_t v)
+ 
+ /* Each QRTR client owns a separate transaction space. DPM, WDA and
+  * WDS all use 0x20. Only replace a pending request after a successful send. */
+-static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1], ims_wds_txn[WDS_BIND_SUBSCRIPTION + 1];
+-static bool ims_wds_bound, ims_wds_subs_sent, ims_wds_start_asked, ims_wds_up;
+-static uint8_t ims_wds_family_set;
+-static int ims_wds_bound_sub = -1;
+-static uint32_t ims_wds_handle;
+-static unsigned ims_wds_turn;
+-static uint64_t ims_wds_at;
+-static bool wds_stats_wanted, wds_err26_probed, ims_wds_err26_probed;
++#define IMS_PDN_SLOTS                   2u
++
++struct ims_pdn_slot {
++	struct qrtr_local_port *port;
++	uint32_t node, port_number;
++	uint16_t txn[WDS_BIND_SUBSCRIPTION + 1];
++	bool bound, subs_sent, start_asked, up, err26_probed;
++	uint8_t family_set;
++	int bound_sub;
++	uint32_t handle;
++	unsigned turn;
++	uint64_t at;
++	char ip_str[48];
++	uint32_t ip_fam_have;                   /* 0 = none, 4 = IPv4, 6 = IPv6 */
++	uint16_t req_txn;
++	bool pending, active;
++	uint8_t pdp_id;
++	uint32_t ip_family;                     /* 0 = IPv4, 1 = IPv6 (QmiImsDcmIpFamiliy) */
++	uint32_t seq, inst_id, req_sub;
++	uint16_t req_profile;
++	char req_apn[32];
++};
++
++static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1];
++static struct ims_pdn_slot ims_pdn[IMS_PDN_SLOTS] = {
++	{ .bound_sub = -1, .pdp_id = 1u, .ip_family = 1u, .inst_id = 1u },
++	{ .bound_sub = -1, .pdp_id = 2u, .ip_family = 1u, .inst_id = 2u },
++};
++static bool wds_stats_wanted, wds_err26_probed;
+ static unsigned wds_err26_count;
+ static uint64_t wds_rx_watch_tx;
+ static uint32_t wds_rx_watch_ev;
+ static uint64_t wds_rx_watch_at;
+ 
+ static void
+-ims_wds_reset(void)
++ims_wds_reset_slot(unsigned s)
+ {
+-	bzero(ims_wds_txn, sizeof(ims_wds_txn));
+-	ims_wds_bound = ims_wds_subs_sent = ims_wds_start_asked = ims_wds_up = false;
+-	ims_wds_family_set = 0;
+-	ims_wds_bound_sub = -1;
+-	ims_wds_err26_probed = false;
+-	ims_wds_handle = 0;
+-	ims_wds_turn = 0;
+-	ims_wds_at = 0;
+-	ims_wds_ip_str[0] = '\0';
+-	ims_wds_ip_fam_have = 0;
++	struct ims_pdn_slot *p = &ims_pdn[s];
++
++	bzero(p->txn, sizeof(p->txn));
++	p->bound = p->subs_sent = p->start_asked = p->up = p->err26_probed = false;
++	p->family_set = 0;
++	p->bound_sub = -1;
++	p->handle = 0;
++	p->turn = 0;
++	p->at = 0;
++	p->ip_str[0] = '\0';
++	p->ip_fam_have = 0;
++	p->pdp_id = (uint8_t)(s + 1u);
++}
++
++static void
++ims_wds_reset_all(void)
++{
++	for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++		ims_wds_reset_slot(s);
++	}
+ }
+ 
+ static void ims_wds_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
+@@ -6494,24 +6509,30 @@ static bool qmi_ask(struct qrtr_local_port *port, uint32_t node, uint32_t port_n
+ static void data_session_stop(const char *why);
+ 
+ static void
+-ims_wds_reopen_client(void)
++ims_wds_reopen_slot(unsigned s)
+ {
+-	if (ims_wds_up && ims_wds_handle != 0 && ims_wds_port != NULL && ims_wds_port_number != 0) {
++	struct ims_pdn_slot *p;
++
++	if (s >= IMS_PDN_SLOTS) {
++		return;
++	}
++	p = &ims_pdn[s];
++	if (p->up && p->handle != 0 && p->port != NULL && p->port_number != 0) {
+ 		uint8_t stop_tlv[7] = { 0x01u, 4u, 0u, 0u, 0u, 0u, 0u };
+-		put32le(stop_tlv + 3u, ims_wds_handle);
+-		(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++		put32le(stop_tlv + 3u, p->handle);
++		(void)qmi_ask(p->port, p->node, p->port_number,
+ 		    WDS_STOP_NETWORK_INTERFACE, stop_tlv, sizeof(stop_tlv));
+ 	}
+-	if (ims_wds_port != NULL) {
+-		port_close(ims_wds_port);
+-		ims_wds_port = NULL;
++	if (p->port != NULL) {
++		port_close(p->port);
++		p->port = NULL;
+ 	}
+-	ims_wds_node = ims_wds_port_number = 0;
+-	ims_wds_reset();
+-	if ((!imsdcm_off && !voice_off) || ims_wds_legacy_auto) {
+-		ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
+-		if (ims_wds_port != NULL) {
+-			(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++	p->node = p->port_number = 0;
++	ims_wds_reset_slot(s);
++	if ((!imsdcm_off && !voice_off) || (s == 0u && ims_wds_legacy_auto)) {
++		p->port = port_open(ims_wds_receive, ims_wds_server, (void *)(uintptr_t)s);
++		if (p->port != NULL) {
++			(void)port_lookup(p->port, QMI_WDS_SVC, 0, 0);
+ 		}
+ 	}
+ }
+@@ -6568,9 +6589,6 @@ voice_bind_subscription(uint8_t sub)
+ 	if (wms_port != NULL && wms_port_number != 0) {
+ 		wms_request(WMS_BIND_SUBSCRIPTION, wms_tlv, sizeof(wms_tlv));
+ 	}
+-	if (ims_wds_bound || ims_wds_up || ims_wds_bound_sub >= 0) {
+-		ims_wds_reopen_client();
+-	}
+ 	say("dsds: voice/IMS/SMS bound to sub %u (slot %u)\n", (unsigned)sub, (unsigned)sub + 1u);
+ }
+ 
+@@ -6583,7 +6601,7 @@ data_reset(void)
+ 	}
+ 	dpm_txn = wda_txn = 0;
+ 	bzero(wds_txn, sizeof(wds_txn));
+-	ims_wds_reset();
++	ims_wds_reset_all();
+ 	wds_handle = 0;
+ 	wds_up = wds_stats_wanted = false;
+ 	wds_dpm_at = wds_wda_at = wds_bind_at = wds_profiles_at = wds_start_at = 0;
+@@ -6628,8 +6646,16 @@ qmi_ask(struct qrtr_local_port *port, uint32_t node, uint32_t port_number, uint1
+ 	if (port == dpm_port) pending = &dpm_txn;
+ 	else if (port == wda_port) pending = &wda_txn;
+ 	else if (port == wds_port && message <= WDS_BIND_SUBSCRIPTION) pending = &wds_txn[message];
+-	else if (port == ims_wds_port && message <= WDS_BIND_SUBSCRIPTION) pending = &ims_wds_txn[message];
+-	else return false;
++	else {
++		pending = NULL;
++		for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++			if (port == ims_pdn[s].port && message <= WDS_BIND_SUBSCRIPTION) {
++				pending = &ims_pdn[s].txn[message];
++				break;
++			}
++		}
++		if (pending == NULL) return false;
++	}
+ 	if (port_send(port, node, port_number, request, 7u + tlv_len) != 0) return false;
+ 	*pending = txn;
+ 	return true;
+@@ -7419,49 +7445,51 @@ imsdcm_tlv_res(uint8_t *p, uint16_t res, uint16_t err)
+ }
+ 
+ static void
+-imsdcm_send_activate_reply_and_ind(void)
++imsdcm_send_activate_reply_and_ind(unsigned s)
+ {
++	struct ims_pdn_slot *p = &ims_pdn[s];
+ 	uint8_t rsp[48], ind[128];
+ 	unsigned n = 0;
+-	size_t alen = strlen(ims_wds_ip_str);
++	size_t alen = strlen(p->ip_str);
+ 
+ 	if (imsdcm_client_port == 0 || alen == 0 || alen > 47u) {
+ 		return;
+ 	}
+ 	n += imsdcm_tlv_res(rsp + n, 0u, 0u);
+-	n += imsdcm_tlv_u8(rsp + n, 0x10u, imsdcm_pdp_id);
+-	n += imsdcm_tlv_u32(rsp + n, 0x11u, imsdcm_seq);
+-	n += imsdcm_tlv_u32(rsp + n, 0x12u, imsdcm_inst_id);
+-	imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, imsdcm_req_txn, IMSDCM_PDP_ACTIVATE, rsp, n);
++	n += imsdcm_tlv_u8(rsp + n, 0x10u, p->pdp_id);
++	n += imsdcm_tlv_u32(rsp + n, 0x11u, p->seq);
++	n += imsdcm_tlv_u32(rsp + n, 0x12u, p->inst_id);
++	imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, p->req_txn, IMSDCM_PDP_ACTIVATE, rsp, n);
+ 
+ 	n = 0;
+ 	n += imsdcm_tlv_res(ind + n, 0u, 0u);
+-	n += imsdcm_tlv_u8(ind + n, 0x01u, imsdcm_pdp_id);
+-	n += imsdcm_tlv_u32(ind + n, 0x10u, imsdcm_seq);
++	n += imsdcm_tlv_u8(ind + n, 0x01u, p->pdp_id);
++	n += imsdcm_tlv_u32(ind + n, 0x10u, p->seq);
+ 	/* TLV 0x11 Address Info: ip_family (u32 LE) + addr_len (u8) + ASCII address string. */
+ 	ind[n] = 0x11u;
+ 	ind[n + 1u] = (uint8_t)(5u + alen);
+ 	ind[n + 2u] = 0u;
+-	put32le(ind + n + 3u, imsdcm_ip_family);
++	put32le(ind + n + 3u, p->ip_family);
+ 	ind[n + 7u] = (uint8_t)alen;
+-	memcpy(ind + n + 8u, ims_wds_ip_str, alen);
++	memcpy(ind + n + 8u, p->ip_str, alen);
+ 	n += (unsigned)(8u + alen);
+-	n += imsdcm_tlv_u32(ind + n, 0x12u, imsdcm_inst_id);
++	n += imsdcm_tlv_u32(ind + n, 0x12u, p->inst_id);
+ 	if (++imsdcm_ind_txn == 0) {
+ 		imsdcm_ind_txn = 1u;
+ 	}
+ 	imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 4u, imsdcm_ind_txn, IMSDCM_PDP_ACTIVATE, ind, n);
+-	imsdcm_pending = false;
+-	imsdcm_active = true;
++	p->pending = false;
++	p->active = true;
+ 	imsa_polls = 0;
+ 	imsa_next_us = 0;
+-	say("imsdcm: PDP_ACTIVATE complete (pdp=%u fam=%u addr_len=%zu) -> polling IMSA\n",
+-	    (unsigned)imsdcm_pdp_id, imsdcm_ip_family, alen);
++	say("imsdcm[%u]: PDP_ACTIVATE complete (sub=%u pdp=%u fam=%u addr_len=%zu) -> polling IMSA\n",
++	    s, p->req_sub, (unsigned)p->pdp_id, p->ip_family, alen);
+ }
+ 
+ static void
+-imsdcm_send_down_ind(void)
++imsdcm_send_down_ind(unsigned s)
+ {
++	struct ims_pdn_slot *p = &ims_pdn[s];
+ 	uint8_t ind[32];
+ 	unsigned n = 0;
+ 
+@@ -7469,14 +7497,14 @@ imsdcm_send_down_ind(void)
+ 		return;
+ 	}
+ 	n += imsdcm_tlv_res(ind + n, 0u, 13u);  /* err=13 per 81voltd / libqmi IMSDCM convention */
+-	n += imsdcm_tlv_u8(ind + n, 0x01u, imsdcm_pdp_id);
+-	n += imsdcm_tlv_u32(ind + n, 0x10u, imsdcm_seq);
+-	n += imsdcm_tlv_u32(ind + n, 0x12u, imsdcm_inst_id);
++	n += imsdcm_tlv_u8(ind + n, 0x01u, p->pdp_id);
++	n += imsdcm_tlv_u32(ind + n, 0x10u, p->seq);
++	n += imsdcm_tlv_u32(ind + n, 0x12u, p->inst_id);
+ 	if (++imsdcm_ind_txn == 0) {
+ 		imsdcm_ind_txn = 1u;
+ 	}
+ 	imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 4u, imsdcm_ind_txn, IMSDCM_PDP_ACTIVATE, ind, n);
+-	say("imsdcm: PDP down indication sent (pdp=%u seq=%u)\n", (unsigned)imsdcm_pdp_id, imsdcm_seq);
++	say("imsdcm[%u]: PDP down indication sent (pdp=%u seq=%u)\n", s, (unsigned)p->pdp_id, p->seq);
+ }
+ 
+ static void
+@@ -7497,6 +7525,8 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 		uint32_t apn_type = 0, rat = 0, ip_fam = 1u, seq = 0, sub = 0, slot = 0, inst_id = 1u;
+ 		uint16_t prof3gpp = 0, prof3gpp2 = 0;
+ 		char apn[32];
++		struct ims_pdn_slot *p;
++		unsigned s;
+ 
+ 		apn[0] = '\0';
+ 		if ((v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 1u) {
+@@ -7522,90 +7552,115 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 		if ((v = qmi_tlv(m, length, 0x13u, &sz)) != NULL && sz >= 4u) inst_id = le32_at(v);
+ 		say("imsdcm: PDP_ACTIVATE_REQ apn=\"%s\" type=%u rat=%u fam=%u prof=%u/%u seq=%u sub=%u slot=%u inst=%u\n",
+ 		    apn, apn_type, rat, ip_fam, (unsigned)prof3gpp, (unsigned)prof3gpp2, seq, sub, slot, inst_id);
+-		{
+-			int want_v = dsds_want_voice_sub();
+-			if (sub > 1u || (cellular_sim_mask & (1 << sub)) == 0 || (want_v >= 0 && sub != (uint32_t)want_v)) {
+-				uint8_t rsp[48];
+-				unsigned n = 0;
+-
+-				say("imsdcm: rejecting sub=%u slot=%u inst=%u (mask=%#x want_v=%d)\n",
+-				    sub, slot, inst_id, cellular_sim_mask, want_v);
+-				n += imsdcm_tlv_res(rsp + n, 1u, 0x001au); /* QMI_ERR_NO_EFFECT */
+-				n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xffu);
+-				n += imsdcm_tlv_u32(rsp + n, 0x11u, seq);
+-				n += imsdcm_tlv_u32(rsp + n, 0x12u, inst_id);
+-				imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_ACTIVATE, rsp, n);
+-				return;
+-			}
++		if (sub >= IMS_PDN_SLOTS || (cellular_sim_mask & (1 << sub)) == 0) {
++			uint8_t rsp[48];
++			unsigned n = 0;
++
++			say("imsdcm: rejecting sub=%u slot=%u inst=%u (mask=%#x)\n",
++			    sub, slot, inst_id, cellular_sim_mask);
++			n += imsdcm_tlv_res(rsp + n, 1u, 0x001au); /* QMI_ERR_NO_EFFECT */
++			n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xffu);
++			n += imsdcm_tlv_u32(rsp + n, 0x11u, seq);
++			n += imsdcm_tlv_u32(rsp + n, 0x12u, inst_id);
++			imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_ACTIVATE, rsp, n);
++			return;
+ 		}
++		s = sub;
++		p = &ims_pdn[s];
+ 
+-		if (ims_wds_bound_sub >= 0 && ims_wds_bound_sub != (int)sub) {
+-			ims_wds_reopen_client();
++		if (p->bound_sub >= 0 && p->bound_sub != (int)sub) {
++			ims_wds_reopen_slot(s);
+ 		}
+-		imsdcm_req_txn = txn;
+-		imsdcm_req_sub = sub;
+-		imsdcm_ip_family = ip_fam;
+-		imsdcm_seq = seq;
+-		imsdcm_inst_id = inst_id;
+-		imsdcm_req_profile = prof3gpp;
+-		strlcpy(imsdcm_req_apn, apn, sizeof(imsdcm_req_apn));
+-		imsdcm_pdp_id = 1u;
++		p->req_txn = txn;
++		p->req_sub = sub;
++		p->ip_family = ip_fam;
++		p->seq = seq;
++		p->inst_id = inst_id;
++		p->req_profile = prof3gpp;
++		strlcpy(p->req_apn, apn, sizeof(p->req_apn));
++		p->pdp_id = (uint8_t)(s + 1u);
+ 
+ 		{
+ 			uint32_t want_fam = (ip_fam == 0u) ? WDS_IP_FAMILY_IPV4 : WDS_IP_FAMILY_IPV6;
+-			if (ims_wds_up && ims_wds_ip_fam_have == want_fam && ims_wds_ip_str[0] != '\0') {
+-				imsdcm_send_activate_reply_and_ind();
++			if (p->up && p->ip_fam_have == want_fam && p->ip_str[0] != '\0') {
++				imsdcm_send_activate_reply_and_ind(s);
+ 				return;
+ 			}
+-			if (ims_wds_up && ims_wds_handle != 0 && ims_wds_port != NULL && ims_wds_port_number != 0) {
++			if (p->up && p->handle != 0 && p->port != NULL && p->port_number != 0) {
+ 				uint8_t stop_tlv[7];
+ 				stop_tlv[0] = 0x01u; stop_tlv[1] = 4u; stop_tlv[2] = 0u;
+-				put32le(stop_tlv + 3u, ims_wds_handle);
+-				(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++				put32le(stop_tlv + 3u, p->handle);
++				(void)qmi_ask(p->port, p->node, p->port_number,
+ 				    WDS_STOP_NETWORK_INTERFACE, stop_tlv, sizeof(stop_tlv));
+-				ims_wds_up = false;
+-				ims_wds_handle = 0;
+-				ims_wds_ip_str[0] = '\0';
+-				ims_wds_ip_fam_have = 0;
++				p->up = false;
++				p->handle = 0;
++				p->ip_str[0] = '\0';
++				p->ip_fam_have = 0;
+ 			}
+ 		}
+-		imsdcm_pending = true;
+-		imsdcm_active = false;
+-		ims_wds_turn = 0;
+-		ims_wds_start_asked = false;
+-		ims_wds_family_set = 0;
+-		ims_wds_at = 0;
++		p->pending = true;
++		p->active = false;
++		p->turn = 0;
++		p->start_asked = false;
++		p->family_set = 0;
++		p->at = 0;
+ 		return;
+ 	}
+ 	if (msg == IMSDCM_PDP_DEACTIVATE) {
+ 		uint8_t pdp_id = 0xffu;
+-		uint32_t inst_id = imsdcm_inst_id;
++		uint32_t inst_id = 0u;
+ 		uint8_t rsp[24];
+ 		unsigned n = 0;
++		int match = -1;
+ 
+ 		if ((v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 1u) pdp_id = v[0];
+ 		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 4u) inst_id = le32_at(v);
+ 		say("imsdcm: PDP_DEACTIVATE_REQ pdp=%u inst=%u\n", (unsigned)pdp_id, inst_id);
+-		if (ims_wds_up && ims_wds_handle != 0 && ims_wds_port != NULL && ims_wds_port_number != 0) {
+-			uint8_t stop_tlv[7];
+-			stop_tlv[0] = 0x01u; stop_tlv[1] = 4u; stop_tlv[2] = 0u;
+-			put32le(stop_tlv + 3u, ims_wds_handle);
+-			(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
+-			    WDS_STOP_NETWORK_INTERFACE, stop_tlv, sizeof(stop_tlv));
+-			ims_wds_up = false;
+-			ims_wds_handle = 0;
+-			ims_wds_ip_str[0] = '\0';
+-			ims_wds_ip_fam_have = 0;
++		for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++			if (pdp_id != 0xffu && ims_pdn[s].pdp_id == pdp_id) {
++				match = (int)s;
++				break;
++			}
++		}
++		if (match < 0 && inst_id != 0u) {
++			for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++				if ((ims_pdn[s].active || ims_pdn[s].pending || ims_pdn[s].up) && ims_pdn[s].inst_id == inst_id) {
++					match = (int)s;
++					break;
++				}
++			}
++		}
++		if (match >= 0) {
++			struct ims_pdn_slot *p = &ims_pdn[match];
++			if (inst_id == 0u) {
++				inst_id = p->inst_id;
++			}
++			if (p->up && p->handle != 0 && p->port != NULL && p->port_number != 0) {
++				uint8_t stop_tlv[7];
++				stop_tlv[0] = 0x01u; stop_tlv[1] = 4u; stop_tlv[2] = 0u;
++				put32le(stop_tlv + 3u, p->handle);
++				(void)qmi_ask(p->port, p->node, p->port_number,
++				    WDS_STOP_NETWORK_INTERFACE, stop_tlv, sizeof(stop_tlv));
++				p->up = false;
++				p->handle = 0;
++				p->ip_str[0] = '\0';
++				p->ip_fam_have = 0;
++			}
++			n += imsdcm_tlv_res(rsp + n, 0u, 0u);
++			n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xfau);
++			n += imsdcm_tlv_u32(rsp + n, 0x11u, inst_id);
++			imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_DEACTIVATE, rsp, n);
++			if (p->active) {
++				imsdcm_send_down_ind((unsigned)match);
++			}
++			p->active = false;
++			p->pending = false;
++			return;
+ 		}
+ 		n += imsdcm_tlv_res(rsp + n, 0u, 0u);
+ 		n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xfau);
+ 		n += imsdcm_tlv_u32(rsp + n, 0x11u, inst_id);
+ 		imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_DEACTIVATE, rsp, n);
+-		if (imsdcm_active) {
+-			imsdcm_send_down_ind();
+-		}
+-		imsdcm_active = false;
+-		imsdcm_pending = false;
+ 		return;
+ 	}
+ 	{
+@@ -7617,55 +7672,58 @@ imsdcm_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ }
+ 
+ static void
+-ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++ims_wds_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+ {
++	unsigned s = (unsigned)(uintptr_t)context;
++	struct ims_pdn_slot *p;
+ 	const uint8_t *m = data, *v;
+ 	uint16_t message, size = 0;
+ 	uint32_t result, error;
+ 
+-	if (length < 7u) {
++	if (s >= IMS_PDN_SLOTS || length < 7u) {
+ 		return;
+ 	}
++	p = &ims_pdn[s];
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+ 	if (m[0] == 4u) {
+-		if (node == ims_wds_node && port == ims_wds_port_number && message == WDS_PKT_SRVC_STATUS) {
++		if (node == p->node && port == p->port_number && message == WDS_PKT_SRVC_STATUS) {
+ 			if ((v = qmi_tlv(m, length, 0x01u, &size)) != NULL && size >= 1u) {
+-				say("ims_wds: PKT_SRVC_STATUS ind status=%u (was up=%d)\n", v[0], ims_wds_up ? 1 : 0);
+-				if (v[0] == 1u && ims_wds_up) {
+-					ims_wds_up = false;
+-					ims_wds_handle = 0;
+-					ims_wds_start_asked = false;
+-					ims_wds_ip_str[0] = '\0';
+-					ims_wds_ip_fam_have = 0;
+-					ims_wds_at = now_us();
+-					if (imsdcm_active) {
+-						imsdcm_active = false;
+-						imsdcm_send_down_ind();
++				say("ims_wds[%u]: PKT_SRVC_STATUS ind status=%u (was up=%d)\n", s, v[0], p->up ? 1 : 0);
++				if (v[0] == 1u && p->up) {
++					p->up = false;
++					p->handle = 0;
++					p->start_asked = false;
++					p->ip_str[0] = '\0';
++					p->ip_fam_have = 0;
++					p->at = now_us();
++					if (p->active) {
++						p->active = false;
++						imsdcm_send_down_ind(s);
+ 					}
+ 				}
+ 			}
+ 		}
+ 		return;
+ 	}
+-	if (m[0] != 2u || message > WDS_BIND_SUBSCRIPTION || node != ims_wds_node || port != ims_wds_port_number ||
+-	    !data_result(m, length, &ims_wds_txn[message], &result, &error)) {
++	if (m[0] != 2u || message > WDS_BIND_SUBSCRIPTION || node != p->node || port != p->port_number ||
++	    !data_result(m, length, &p->txn[message], &result, &error)) {
+ 		return;
+ 	}
+ 	if (message == WDS_BIND_MUX_DATA_PORT) {
+-		ims_wds_bound = (result == 0);
+-		ims_wds_at = now_us();
+-		say("ims_wds: bind mux %u result=%u error=%u\n", IMS_DATA_MUX, result, error);
++		p->bound = (result == 0);
++		p->at = now_us();
++		say("ims_wds[%u]: bind mux %u result=%u error=%u\n", s, IMS_DATA_MUX + s, result, error);
+ 	} else if (message == WDS_BIND_SUBSCRIPTION) {
+-		say("ims_wds: bind sub %u result=%u error=%u\n", (unsigned)(ims_wds_bound_sub >= 0 ? ims_wds_bound_sub + 1 : 0),
+-		    result, error);
++		say("ims_wds[%u]: bind sub %u result=%u error=%u\n", s,
++		    (unsigned)(p->bound_sub >= 0 ? p->bound_sub + 1 : 0), result, error);
+ 	} else if (message == WDS_SET_IP_FAMILY) {
+-		say("ims_wds: set IP family %u result=%u error=%u\n", (unsigned)ims_wds_family_set, result, error);
++		say("ims_wds[%u]: set IP family %u result=%u error=%u\n", s, (unsigned)p->family_set, result, error);
+ 	} else if (message == WDS_STOP_NETWORK_INTERFACE) {
+-		say("ims_wds: stop IMS PDN result=%u error=%u\n", result, error);
++		say("ims_wds[%u]: stop IMS PDN result=%u error=%u\n", s, result, error);
+ 	} else if (message == WDS_START_NETWORK_INTERFACE) {
+ 		uint32_t reason = ~0u, vtype = 0, vreason = 0;
+-		ims_wds_start_asked = false;
+-		ims_wds_at = now_us();
++		p->start_asked = false;
++		p->at = now_us();
+ 		if ((v = qmi_tlv(m, length, 0x10u, &size)) != NULL && size >= 2u) {
+ 			reason = (uint32_t)(v[0] | v[1] << 8);
+ 		}
+@@ -7676,42 +7734,42 @@ ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 		if (result == 0) {
+ 			static const uint8_t settings_ask[] = { 0x10u, 4u, 0u, 0x10u, 0x63u, 0x00u, 0x00u };
+ 			if ((v = qmi_tlv(m, length, 0x01u, &size)) != NULL && size >= 4u) {
+-				ims_wds_handle = le32_at(v);
++				p->handle = le32_at(v);
+ 			}
+-			ims_wds_up = true;
+-			ims_wds_ip_str[0] = '\0';
+-			ims_wds_ip_fam_have = 0;
++			p->up = true;
++			p->ip_str[0] = '\0';
++			p->ip_fam_have = 0;
+ 			hakios_ipa55_fix_bitmap();
+-			say("ims_wds: IMS PDN STARTED (handle %#x, family %u, turn %u) -> querying settings & IMSA\n",
+-			    ims_wds_handle, (unsigned)ims_wds_family_set, ims_wds_turn);
+-			(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++			say("ims_wds[%u]: IMS PDN STARTED (handle %#x, family %u, turn %u) -> querying settings & IMSA\n",
++			    s, p->handle, (unsigned)p->family_set, p->turn);
++			(void)qmi_ask(p->port, p->node, p->port_number,
+ 			    WDS_GET_CURRENT_SETTINGS, settings_ask, sizeof(settings_ask));
+ 			imsa_polls = 0;
+ 			imsa_next_us = 0;
+ 		} else {
+-			say("ims_wds: IMS PDN refused (turn %u family %u): result=%u err=%u reason=%u (vtype=%u vreason=%u)\n",
+-			    ims_wds_turn, (unsigned)ims_wds_family_set, result, error, reason, vtype, vreason);
+-			if (error == 26u && !ims_wds_err26_probed) {
++			say("ims_wds[%u]: IMS PDN refused (turn %u family %u): result=%u err=%u reason=%u (vtype=%u vreason=%u)\n",
++			    s, p->turn, (unsigned)p->family_set, result, error, reason, vtype, vreason);
++			if (error == 26u && !p->err26_probed) {
+ 				static const uint8_t settings_ask[] = { 0x10u, 4u, 0u, 0x10u, 0x63u, 0x00u, 0x00u };
+-				ims_wds_err26_probed = true;
+-				say("ims_wds: err=26 (NO_EFFECT); probing GET_CURRENT_SETTINGS\n");
+-				(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++				p->err26_probed = true;
++				say("ims_wds[%u]: err=26 (NO_EFFECT); probing GET_CURRENT_SETTINGS\n", s);
++				(void)qmi_ask(p->port, p->node, p->port_number,
+ 				    WDS_GET_CURRENT_SETTINGS, settings_ask, sizeof(settings_ask));
+ 				return;
+ 			}
+-			if (error == 26u && ims_wds_turn >= 2u) {
+-				ims_wds_reopen_client();
++			if (error == 26u && p->turn >= 2u) {
++				ims_wds_reopen_slot(s);
+ 				return;
+ 			}
+-			ims_wds_turn++;
+-			ims_wds_family_set = 0;
+-			if (imsdcm_pending && ims_wds_turn >= 4u) {
++			p->turn++;
++			p->family_set = 0;
++			if (p->pending && p->turn >= 4u) {
+ 				uint8_t rsp[8];
+ 				unsigned n = imsdcm_tlv_res(rsp, 1u, 1u);
+-				imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, imsdcm_req_txn,
++				imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, p->req_txn,
+ 				    IMSDCM_PDP_ACTIVATE, rsp, n);
+-				imsdcm_pending = false;
+-				say("imsdcm: PDP_ACTIVATE failed after %u tries\n", ims_wds_turn);
++				p->pending = false;
++				say("imsdcm[%u]: PDP_ACTIVATE failed after %u tries\n", s, p->turn);
+ 			}
+ 		}
+ 	} else if (message == WDS_GET_CURRENT_SETTINGS) {
+@@ -7730,24 +7788,24 @@ ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 			snprintf(v6, sizeof(v6), "%x:%x:%x:%x:%x:%x:%x:%x",
+ 			    g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]);
+ 		}
+-		if (imsdcm_ip_family == 0u && v4[0] != '\0') {
+-			strlcpy(ims_wds_ip_str, v4, sizeof(ims_wds_ip_str));
+-			ims_wds_ip_fam_have = WDS_IP_FAMILY_IPV4;
+-		} else if (imsdcm_ip_family != 0u && v6[0] != '\0') {
+-			strlcpy(ims_wds_ip_str, v6, sizeof(ims_wds_ip_str));
+-			ims_wds_ip_fam_have = WDS_IP_FAMILY_IPV6;
++		if (p->ip_family == 0u && v4[0] != '\0') {
++			strlcpy(p->ip_str, v4, sizeof(p->ip_str));
++			p->ip_fam_have = WDS_IP_FAMILY_IPV4;
++		} else if (p->ip_family != 0u && v6[0] != '\0') {
++			strlcpy(p->ip_str, v6, sizeof(p->ip_str));
++			p->ip_fam_have = WDS_IP_FAMILY_IPV6;
+ 		} else if (v4[0] != '\0') {
+-			strlcpy(ims_wds_ip_str, v4, sizeof(ims_wds_ip_str));
+-			ims_wds_ip_fam_have = WDS_IP_FAMILY_IPV4;
+-			imsdcm_ip_family = 0u;
++			strlcpy(p->ip_str, v4, sizeof(p->ip_str));
++			p->ip_fam_have = WDS_IP_FAMILY_IPV4;
++			p->ip_family = 0u;
+ 		} else if (v6[0] != '\0') {
+-			strlcpy(ims_wds_ip_str, v6, sizeof(ims_wds_ip_str));
+-			ims_wds_ip_fam_have = WDS_IP_FAMILY_IPV6;
+-			imsdcm_ip_family = 1u;
++			strlcpy(p->ip_str, v6, sizeof(p->ip_str));
++			p->ip_fam_have = WDS_IP_FAMILY_IPV6;
++			p->ip_family = 1u;
+ 		}
+-		say("ims_wds: GET_CURRENT_SETTINGS result=%u err=%u has_v4=%d has_v6=%d len=%zu\n",
+-		    result, error, v4[0] != '\0' ? 1 : 0, v6[0] != '\0' ? 1 : 0, length);
+-		if (ims_wds_ip_str[0] == '\0') {
++		say("ims_wds[%u]: GET_CURRENT_SETTINGS result=%u err=%u has_v4=%d has_v6=%d len=%zu\n",
++		    s, result, error, v4[0] != '\0' ? 1 : 0, v6[0] != '\0' ? 1 : 0, length);
++		if (p->ip_str[0] == '\0') {
+ 			char tbuf[180];
+ 			size_t pos = 0, off = 7u;
+ 			while (off + 3u <= length && pos + 12u < sizeof(tbuf)) {
+@@ -7758,118 +7816,121 @@ ims_wds_receive(__unused void *context, uint32_t node, uint32_t port, const void
+ 				pos += (size_t)snprintf(tbuf + pos, sizeof(tbuf) - pos, "%02x(%u) ", tag, (unsigned)tlen);
+ 				off += tlen;
+ 			}
+-			say("ims_wds: settings TLVs (no IP found): %s\n", tbuf);
+-		} else if (imsdcm_pending) {
+-			imsdcm_send_activate_reply_and_ind();
++			say("ims_wds[%u]: settings TLVs (no IP found): %s\n", s, tbuf);
++		} else if (p->pending) {
++			imsdcm_send_activate_reply_and_ind(s);
+ 		}
+ 	}
+ }
+ 
+ static void
+-ims_wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++ims_wds_server(void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+     uint32_t node, uint32_t port)
+ {
+-	if (service != QMI_WDS_SVC) {
++	unsigned s = (unsigned)(uintptr_t)context;
++	struct ims_pdn_slot *p;
++
++	if (s >= IMS_PDN_SLOTS || service != QMI_WDS_SVC) {
+ 		return;
+ 	}
++	p = &ims_pdn[s];
+ 	if (arrived) {
+-		if (ims_wds_port_number && (node != ims_wds_node || port != ims_wds_port_number)) {
+-			ims_wds_reset();
++		if (p->port_number && (node != p->node || port != p->port_number)) {
++			ims_wds_reset_slot(s);
+ 		}
+-		ims_wds_node = node;
+-		ims_wds_port_number = port;
+-	} else if (node == ims_wds_node && port == ims_wds_port_number) {
+-		ims_wds_reset();
+-		ims_wds_node = ims_wds_port_number = 0;
++		p->node = node;
++		p->port_number = port;
++	} else if (node == p->node && port == p->port_number) {
++		ims_wds_reset_slot(s);
++		p->node = p->port_number = 0;
+ 	}
+ }
+ 
+ static void
+-ims_wds_advance(void)
++ims_wds_advance_slot(unsigned s, uint64_t now)
+ {
+-	uint64_t now = now_us();
++	struct ims_pdn_slot *p = &ims_pdn[s];
+ 	uint8_t prof;
+ 
+-	/* Never race primary DPM/WDA bring-up; start IMS PDN only on IMSDCM 0x20 or legacy ims_pdn=1. */
+-	if (!wds_dpm_open || !wds_wda_set || ims_wds_port == NULL || ims_wds_port_number == 0 ||
+-	    ims_wds_up || ims_wds_turn >= 4u || cellular_mode_effective(cellular_mode) == MODE_AIRPLANE) {
++	/* Never race primary DPM/WDA bring-up; start IMS PDN only on IMSDCM 0x20 or legacy ims_pdn=1 (slot 0). */
++	if (!wds_dpm_open || !wds_wda_set || p->port == NULL || p->port_number == 0 ||
++	    p->up || p->turn >= 4u || cellular_mode_effective(cellular_mode) == MODE_AIRPLANE) {
+ 		return;
+ 	}
+-	if (!imsdcm_pending && !(ims_wds_legacy_auto && wds_up && wds_profiles_done)) {
++	if (!p->pending && !(s == 0u && ims_wds_legacy_auto && wds_up && wds_profiles_done)) {
+ 		return;
+ 	}
+-	prof = (imsdcm_pending && imsdcm_req_profile != 0) ? (uint8_t)imsdcm_req_profile : ims_profile_find();
+-	if (prof == 0 && !(imsdcm_pending && imsdcm_req_apn[0] != '\0')) {
++	prof = (p->pending && p->req_profile != 0) ? (uint8_t)p->req_profile : ims_profile_find();
++	if (prof == 0 && !(p->pending && p->req_apn[0] != '\0')) {
+ 		return;
+ 	}
+-	if (!ims_wds_bound) {
+-		static const uint8_t bind_tlv[] = {
++	if (!p->bound) {
++		uint8_t bind_tlv[] = {
+ 			0x10u, 8u, 0u, DATA_ENDPOINT_EMBEDDED, 0u, 0u, 0u, DATA_ENDPOINT_INTERFACE, 0u, 0u, 0u,
+-			0x11u, 1u, 0u, IMS_DATA_MUX,
++			0x11u, 1u, 0u, (uint8_t)(IMS_DATA_MUX + s),
+ 		};
+-		if (ims_wds_at == 0 || now - ims_wds_at >= 3000000ULL) {
+-			ims_wds_at = now;
+-			(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number, WDS_BIND_MUX_DATA_PORT,
++		if (p->at == 0 || now - p->at >= 3000000ULL) {
++			p->at = now;
++			(void)qmi_ask(p->port, p->node, p->port_number, WDS_BIND_MUX_DATA_PORT,
+ 			    bind_tlv, sizeof(bind_tlv));
+ 		}
+ 		return;
+ 	}
+-	if (!ims_wds_subs_sent) {
+-		uint32_t target_sub = imsdcm_pending ? imsdcm_req_sub :
+-		    (uint32_t)(dsds_want_voice_sub() >= 0 ? dsds_want_voice_sub() : 0);
++	if (!p->subs_sent) {
++		uint32_t target_sub = p->pending ? p->req_sub : s;
+ 		uint8_t sub = (uint8_t)(target_sub + 1u);
+ 		uint8_t sub_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
+-		ims_wds_subs_sent = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++		p->subs_sent = qmi_ask(p->port, p->node, p->port_number,
+ 		    WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
+-		if (ims_wds_subs_sent) {
+-			ims_wds_bound_sub = (int)target_sub;
++		if (p->subs_sent) {
++			p->bound_sub = (int)target_sub;
+ 		}
+ 		return;
+ 	}
+ 	{
+ 		uint8_t want_fam;
+-		if (imsdcm_pending) {
+-			want_fam = (imsdcm_ip_family == 0u) ? WDS_IP_FAMILY_IPV4 : WDS_IP_FAMILY_IPV6;
+-			if (ims_wds_turn >= 2u) {
++		if (p->pending) {
++			want_fam = (p->ip_family == 0u) ? WDS_IP_FAMILY_IPV4 : WDS_IP_FAMILY_IPV6;
++			if (p->turn >= 2u) {
+ 				want_fam = (want_fam == WDS_IP_FAMILY_IPV6) ? WDS_IP_FAMILY_IPV4 : WDS_IP_FAMILY_IPV6;
+ 			}
+ 		} else {
+-			want_fam = ((ims_wds_turn & 1u) == 0) ? WDS_IP_FAMILY_IPV6 : WDS_IP_FAMILY_IPV4;
++			want_fam = ((p->turn & 1u) == 0) ? WDS_IP_FAMILY_IPV6 : WDS_IP_FAMILY_IPV4;
+ 		}
+-		if (ims_wds_family_set != want_fam) {
++		if (p->family_set != want_fam) {
+ 			uint8_t fam_tlv[4] = { 0x01u, 1u, 0u, want_fam };
+-			if (qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number, WDS_SET_IP_FAMILY,
++			if (qmi_ask(p->port, p->node, p->port_number, WDS_SET_IP_FAMILY,
+ 			    fam_tlv, sizeof(fam_tlv))) {
+-				ims_wds_family_set = want_fam;
++				p->family_set = want_fam;
+ 			}
+ 			return;
+ 		}
+-		if (ims_wds_start_asked) {
+-			if (now - ims_wds_at >= 8000000ULL) {
+-				ims_wds_txn[WDS_START_NETWORK_INTERFACE] = 0;
+-				ims_wds_start_asked = false;
+-				ims_wds_turn++;
+-				ims_wds_family_set = 0;
+-				ims_wds_at = now;
+-				if (imsdcm_pending && ims_wds_turn >= 4u) {
++		if (p->start_asked) {
++			if (now - p->at >= 8000000ULL) {
++				p->txn[WDS_START_NETWORK_INTERFACE] = 0;
++				p->start_asked = false;
++				p->turn++;
++				p->family_set = 0;
++				p->at = now;
++				if (p->pending && p->turn >= 4u) {
+ 					uint8_t rsp[8];
+ 					unsigned n = imsdcm_tlv_res(rsp, 1u, 1u);
+-					imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, imsdcm_req_txn,
++					imsdcm_send_qmi(imsdcm_client_node, imsdcm_client_port, 2u, p->req_txn,
+ 					    IMSDCM_PDP_ACTIVATE, rsp, n);
+-					imsdcm_pending = false;
+-					say("imsdcm: PDP_ACTIVATE timed out after %u tries\n", ims_wds_turn);
++					p->pending = false;
++					say("imsdcm[%u]: PDP_ACTIVATE timed out after %u tries\n", s, p->turn);
+ 				}
+ 			}
+ 			return;
+ 		}
+-		if (ims_wds_at != 0 && now - ims_wds_at < 2000000ULL) {
++		if (p->at != 0 && now - p->at < 2000000ULL) {
+ 			return;
+ 		}
+ 		{
+ 			uint8_t tlv[64];
+ 			unsigned at = 0;
+-			bool by_name = ((ims_wds_turn & 1u) != 0) || prof == 0;
+-			const char *apn = (imsdcm_pending && imsdcm_req_apn[0] != '\0') ? imsdcm_req_apn : "IMS";
++			bool by_name = ((p->turn & 1u) != 0) || prof == 0;
++			const char *apn = (p->pending && p->req_apn[0] != '\0') ? p->req_apn : "IMS";
+ 
+ 			tlv[at++] = 0x19u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = want_fam;
+ 			if (by_name) {
+@@ -7885,17 +7946,27 @@ ims_wds_advance(void)
+ 			} else {
+ 				tlv[at++] = 0x31u; tlv[at++] = 1u; tlv[at++] = 0u; tlv[at++] = prof;
+ 			}
+-			ims_wds_at = now;
+-			ims_wds_start_asked = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++			p->at = now;
++			p->start_asked = qmi_ask(p->port, p->node, p->port_number,
+ 			    WDS_START_NETWORK_INTERFACE, tlv, (uint16_t)at);
+-			if (ims_wds_start_asked) {
+-				say("ims_wds: starting IMS PDN (turn %u, IPv%u, %s %u)\n", ims_wds_turn,
++			if (p->start_asked) {
++				say("ims_wds[%u]: starting IMS PDN (turn %u, IPv%u, %s %u)\n", s, p->turn,
+ 				    want_fam == WDS_IP_FAMILY_IPV6 ? 6u : 4u, by_name ? apn : "profile", (unsigned)prof);
+ 			}
+ 		}
+ 	}
+ }
+ 
++static void
++ims_wds_advance(void)
++{
++	uint64_t now = now_us();
++
++	for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++		ims_wds_advance_slot(s, now);
++	}
++}
++
+ /* ---- the IPA's QMI handshake with the modem (service 0x31; Linux's ipa_qmi.c) -------------------- */
+ 
+ /*
+@@ -8221,16 +8292,18 @@ qmi_prepare(void)
+ 			(void)port_lookup(wds_port, QMI_WDS_SVC, 0, 0);
+ 		}
+ 	}
+-	if (ims_wds_port == NULL) {
+-		uint32_t ims_pdn = 0, no_dcm = 0;
+-		(void)PE_parse_boot_argn("ims_pdn", &ims_pdn, sizeof(ims_pdn));
++	{
++		uint32_t ims_pdn_arg = 0, no_dcm = 0;
++		(void)PE_parse_boot_argn("ims_pdn", &ims_pdn_arg, sizeof(ims_pdn_arg));
+ 		(void)PE_parse_boot_argn("imsdcm_off", &no_dcm, sizeof(no_dcm));
+ 		imsdcm_off = (no_dcm != 0);
+-		ims_wds_legacy_auto = (ims_pdn != 0);
+-		if ((!imsdcm_off && !voice_off) || ims_wds_legacy_auto) {
+-			ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
+-			if (ims_wds_port != NULL) {
+-				(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++		ims_wds_legacy_auto = (ims_pdn_arg != 0);
++		for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++			if (ims_pdn[s].port == NULL && ((!imsdcm_off && !voice_off) || (s == 0u && ims_wds_legacy_auto))) {
++				ims_pdn[s].port = port_open(ims_wds_receive, ims_wds_server, (void *)(uintptr_t)s);
++				if (ims_pdn[s].port != NULL) {
++					(void)port_lookup(ims_pdn[s].port, QMI_WDS_SVC, 0, 0);
++				}
+ 			}
+ 		}
+ 	}
+@@ -8323,6 +8396,9 @@ cellular_dsds_tick(void)
+ 			}
+ 			if (uim_provision_slot(s, want_on)) {
+ 				sim_mask_applied = (sim_mask_applied & ~bit) | (want_on ? bit : 0);
++				if (want_on) {
++					nas_ctl_bind_and_ask((uint8_t)s);
++				}
+ 				say("dsds: SIM slot %u provisioning -> %s (mask=%#x)\n", s + 1u,
+ 				    want_on ? "ENABLED" : "DISABLED", sim_mask_applied);
+ 			}
+@@ -8350,7 +8426,6 @@ cellular_dsds_tick(void)
+ 			(void)hakios_nas_client_bind_sub(&nas_client, (uint8_t)want_nas_sub);
+ 			nas_bound_sub = want_nas_sub;
+ 			nas_next_us = 0;
+-			nas_ctl_bind_and_ask((uint8_t)want_nas_sub);
+ 		}
+ 	}
+ 
+@@ -8470,12 +8545,20 @@ qmi_stop(void)
+ 	}
+ 	our_servers[4].port = 0;
+ 	imsdcm_client_node = imsdcm_client_port = 0;
+-	imsdcm_pending = imsdcm_active = false;
+-	ims_wds_ip_str[0] = '\0';
+-	ims_wds_ip_fam_have = 0;
+-	if (ims_wds_port != NULL) {
+-		port_close(ims_wds_port);
+-		ims_wds_port = NULL;
++	for (unsigned s = 0; s < IMS_PDN_SLOTS; s++) {
++		ims_pdn[s].pending = ims_pdn[s].active = false;
++		ims_pdn[s].req_sub = 0;
++		ims_pdn[s].req_txn = 0;
++		ims_pdn[s].seq = 0;
++		ims_pdn[s].req_profile = 0;
++		ims_pdn[s].req_apn[0] = '\0';
++		ims_pdn[s].ip_str[0] = '\0';
++		ims_pdn[s].ip_fam_have = 0;
++		if (ims_pdn[s].port != NULL) {
++			port_close(ims_pdn[s].port);
++			ims_pdn[s].port = NULL;
++		}
++		ims_pdn[s].node = ims_pdn[s].port_number = 0;
+ 	}
+ 	if (wda_port != NULL) {
+ 		port_close(wda_port);
+@@ -8516,8 +8599,7 @@ qmi_stop(void)
+ 	nas_bound_sub = 0;
+ 	dms_rev_asked = dms_rev_got = false;
+ 	voice_audio_active = false;
+-	imsdcm_req_sub = 0;
+-	wds_node = wds_port_number = ims_wds_node = ims_wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
++	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+ 	data_reset();
+ 	{
+ 		struct hakios_nas_state zero;
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -2013,6 +2013,65 @@ dsds_scenario(void)
+ 		CHECK(saw_dsd == 1 && saw_nas_bind >= 1,
+ 		    "DSDS data switch 1->2: dsd=%d nas_bind=%d", saw_dsd, saw_nas_bind);
+ 	}
++
++	/* Verify concurrent 2-slot IMSDCM activation (sub 0 & sub 1 accepted simultaneously) and selective deactivate. */
++	CHECK(imsdcm_port != NULL && ims_pdn[0].port != NULL && ims_pdn[1].port != NULL,
++	    "concurrent ims_pdn[0..1] ports opened");
++	cellular_sim_mask = 3;
++	sim_mask_applied = 3;
++	cellular_voice_slot = 1;
++	ims_pdn[0].pending = ims_pdn[0].active = ims_pdn[0].up = false;
++	ims_pdn[1].pending = ims_pdn[1].active = ims_pdn[1].up = false;
++	tx_clear();
++	for (uint32_t sub = 0; sub < 2u; sub++) {
++		uint8_t apn_tlv[20] = { 3, 'i', 'm', 's', 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0xff, 0xff };
++		uint32_t seq = 100u, slot = sub + 1u, inst = sub + 1u;
++		uint16_t txn = (uint16_t)(0x200u + sub);
++		uint32_t len = 7u;
++
++		m[0] = 0;
++		m[1] = (uint8_t)txn; m[2] = (uint8_t)(txn >> 8);
++		m[3] = (uint8_t)IMSDCM_PDP_ACTIVATE; m[4] = (uint8_t)(IMSDCM_PDP_ACTIVATE >> 8);
++		len = qmi_append(m, len, 0x01, apn_tlv, sizeof(apn_tlv));
++		len = qmi_append(m, len, 0x10, &seq, 4);
++		len = qmi_append(m, len, 0x11, &sub, 4);
++		len = qmi_append(m, len, 0x12, &slot, 4);
++		len = qmi_append(m, len, 0x13, &inst, 4);
++		m[5] = (uint8_t)(len - 7u); m[6] = (uint8_t)((len - 7u) >> 8);
++		to_our_port(packet, 0x92, imsdcm_port->number, m, len);
++	}
++	CHECK(ims_pdn[0].pending && ims_pdn[0].pdp_id == 1u && ims_pdn[0].inst_id == 1u &&
++	    ims_pdn[1].pending && ims_pdn[1].pdp_id == 2u && ims_pdn[1].inst_id == 2u,
++	    "concurrent IMSDCM sub=0+sub=1 accepted (p0=%d/%u/%u p1=%d/%u/%u)",
++	    ims_pdn[0].pending, ims_pdn[0].pdp_id, ims_pdn[0].inst_id,
++	    ims_pdn[1].pending, ims_pdn[1].pdp_id, ims_pdn[1].inst_id);
++	{
++		int saw_reject = 0;
++		for (uint32_t i = 0; i < tx_count; i++) {
++			const struct qrtr_header *h = queued(i);
++			const uint8_t *pl = queued_payload(i);
++			if (h->type == QRTR_DATA && h->to_port == 0x92 &&
++			    (uint16_t)(pl[3] | pl[4] << 8) == IMSDCM_PDP_ACTIVATE &&
++			    pl[0] == 2u && pl[7] == 0x02u && pl[10] != 0u) {
++				saw_reject++;
++			}
++		}
++		CHECK(saw_reject == 0, "neither IMSDCM sub rejected (%d)", saw_reject);
++	}
++	{
++		uint8_t pdp = 1u;
++		uint32_t inst = 1u, len = 7u;
++		m[0] = 0; m[1] = 0x05; m[2] = 0x02;
++		m[3] = (uint8_t)IMSDCM_PDP_DEACTIVATE; m[4] = (uint8_t)(IMSDCM_PDP_DEACTIVATE >> 8);
++		len = qmi_append(m, len, 0x01, &pdp, 1);
++		len = qmi_append(m, len, 0x10, &inst, 4);
++		m[5] = (uint8_t)(len - 7u); m[6] = (uint8_t)((len - 7u) >> 8);
++		to_our_port(packet, 0x92, imsdcm_port->number, m, len);
++	}
++	CHECK(!ims_pdn[0].pending && ims_pdn[1].pending,
++	    "IMSDCM deactivate pdp=1 spares slot 1 (p0=%d p1=%d)", ims_pdn[0].pending, ims_pdn[1].pending);
++	ims_pdn[0].pending = ims_pdn[0].active = false;
++	ims_pdn[1].pending = ims_pdn[1].active = false;
+ 	cellular_sim_mask = 3;
+ 	sim_mask_applied = 3;
+ 	cellular_data_slot = 1;
