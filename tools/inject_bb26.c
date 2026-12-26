@@ -121,9 +121,12 @@
 #include <string.h>
 
 #ifndef RW_BB26_HOST_TEST
+#include <arpa/inet.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <ptrauth.h>
@@ -2254,7 +2257,7 @@ bb_log(const char *fmt, ...)
 		}
 		{
 			static uint32_t g_console_lines;
-			if (g_console_lines < 64u) {
+			if (g_console_lines < 180u) {
 				int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 				if (cfd >= 0) {
 					(void)write(cfd, line, (size_t)n);
@@ -2919,6 +2922,422 @@ rw_bb26_log_mobilegestalt(void)
 	bb_log("hakios-bb: mg HasBaseband=%d cellular-data=%d\n", (int)(has_bb != 0u), (int)(cell_data != 0u));
 }
 
+static void
+rw_bb26_diag_cf_to_str(CFTypeRef val, char *out, size_t cap)
+{
+	if (cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (val == NULL) {
+		snprintf(out, cap, "<null>");
+		return;
+	}
+	CFTypeID tid = CFGetTypeID(val);
+	if (tid == CFStringGetTypeID()) {
+		if (!CFStringGetCString((CFStringRef)val, out, (CFIndex)cap, kCFStringEncodingUTF8)) {
+			snprintf(out, cap, "<str?>");
+		}
+	} else if (tid == CFDataGetTypeID()) {
+		const UInt8 *bp = CFDataGetBytePtr((CFDataRef)val);
+		CFIndex blen = CFDataGetLength((CFDataRef)val);
+		size_t pos = 0u;
+		bool printable = (blen > 0);
+		for (CFIndex i = 0; i < blen && i < 64; i++) {
+			UInt8 c = bp[i];
+			if (c == 0u && i == blen - 1) {
+				break;
+			}
+			if (c < 0x20u || c > 0x7eu) {
+				printable = false;
+				break;
+			}
+		}
+		if (printable && bp != NULL) {
+			for (CFIndex i = 0; i < blen && pos + 1u < cap; i++) {
+				UInt8 c = bp[i];
+				if (c == 0u) {
+					break;
+				}
+				out[pos++] = (char)c;
+			}
+			out[pos] = '\0';
+		} else if (bp != NULL && blen > 0 && blen <= 16) {
+			pos += (size_t)snprintf(out, cap, "hex:");
+			for (CFIndex i = 0; i < blen && pos + 3u < cap; i++) {
+				pos += (size_t)snprintf(out + pos, cap - pos, "%02x", (unsigned)bp[i]);
+			}
+		} else {
+			snprintf(out, cap, "<data:%ld>", (long)blen);
+		}
+	} else if (tid == CFNumberGetTypeID()) {
+		long long num = 0;
+		if (CFNumberGetValue((CFNumberRef)val, kCFNumberLongLongType, &num)) {
+			snprintf(out, cap, "%lld (0x%llx)", num, (unsigned long long)num);
+		} else {
+			snprintf(out, cap, "<num?>");
+		}
+	} else if (tid == CFBooleanGetTypeID()) {
+		snprintf(out, cap, "%s", CFBooleanGetValue((CFBooleanRef)val) ? "true" : "false");
+	} else {
+		snprintf(out, cap, "<type:%lu>", (unsigned long)tid);
+	}
+	for (size_t i = 0u; out[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)out[i];
+		if (c < 0x20u || c > 0x7eu) {
+			out[i] = '.';
+		}
+	}
+}
+
+static void
+rw_bb26_diag_scrub_digits(char *s)
+{
+	size_t i = 0u;
+	while (s[i] != '\0') {
+		if (s[i] >= '0' && s[i] <= '9') {
+			size_t j = i;
+			while (s[j] >= '0' && s[j] <= '9') {
+				j++;
+			}
+			if (j - i >= 10u) {
+				for (size_t k = i; k < j; k++) {
+					s[k] = 'X';
+				}
+			}
+			i = j;
+		} else {
+			i++;
+		}
+	}
+}
+
+static void
+rw_bb26_diag_tail_file(const char *path)
+{
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+		return;
+	}
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		bb_log("hakios-bb: diag open %s fail errno=%d\n", path, errno);
+		return;
+	}
+	off_t off = (st.st_size > 2048) ? (st.st_size - 2048) : 0;
+	if (off > 0) {
+		(void)lseek(fd, off, SEEK_SET);
+	}
+	char buf[2049];
+	ssize_t got = read(fd, buf, 2048);
+	close(fd);
+	if (got <= 0) {
+		return;
+	}
+	buf[got] = '\0';
+	for (ssize_t i = 0; i < got; i++) {
+		unsigned char c = (unsigned char)buf[i];
+		if (c != '\n' && c != '\r' && c != '\t' && (c < 0x20u || c > 0x7eu)) {
+			buf[i] = '.';
+		}
+	}
+	char *lines[64];
+	int nlines = 0;
+	char *p = buf;
+	if (off > 0) {
+		char *nl = strchr(p, '\n');
+		if (nl != NULL) {
+			p = nl + 1;
+		}
+	}
+	while (*p != '\0' && nlines < 64) {
+		char *nl = strchr(p, '\n');
+		if (nl != NULL) {
+			*nl = '\0';
+		}
+		size_t ll = strlen(p);
+		while (ll > 0u && (p[ll - 1u] == '\r' || p[ll - 1u] == ' ')) {
+			p[--ll] = '\0';
+		}
+		if (ll > 0u) {
+			lines[nlines++] = p;
+		}
+		if (nl == NULL) {
+			break;
+		}
+		p = nl + 1;
+	}
+	bb_log("hakios-bb: abm-tail file=%s sz=%lld lines=%d\n",
+	    path, (long long)st.st_size, nlines);
+	int start = (nlines > 15) ? (nlines - 15) : 0;
+	for (int i = start; i < nlines; i++) {
+		char line[220];
+		snprintf(line, sizeof(line), "%s", lines[i]);
+		rw_bb26_diag_scrub_digits(line);
+		bb_log("hakios-bb: abm-tail: %s\n", line);
+	}
+}
+
+static void
+rw_bb26_diag_ls(const char *dir, int *tails_left, bool match_all)
+{
+	struct stat dst;
+	if (stat(dir, &dst) != 0) {
+		bb_log("hakios-bb: diag ls %s errno=%d\n", dir, errno);
+		return;
+	}
+	DIR *dp = opendir(dir);
+	if (dp == NULL) {
+		bb_log("hakios-bb: diag opendir %s errno=%d\n", dir, errno);
+		return;
+	}
+	int count = 0;
+	struct dirent *de;
+	while ((de = readdir(dp)) != NULL && count < 16) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+			continue;
+		}
+		char full[384];
+		snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+		struct stat st;
+		if (stat(full, &st) == 0) {
+			bb_log("hakios-bb: diag ls %s: %s mode=%04o sz=%lld\n",
+			    dir, de->d_name, (unsigned)(st.st_mode & 07777), (long long)st.st_size);
+			if (tails_left != NULL && *tails_left > 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+				bool want = match_all ||
+				    strstr(de->d_name, "abm") != NULL ||
+				    strstr(de->d_name, "ABM") != NULL ||
+				    strstr(de->d_name, "CommCenter") != NULL ||
+				    strstr(de->d_name, ".log") != NULL ||
+				    strstr(de->d_name, ".txt") != NULL;
+				if (want) {
+					(*tails_left)--;
+					rw_bb26_diag_tail_file(full);
+				}
+			}
+		} else {
+			bb_log("hakios-bb: diag ls %s: %s stat-err=%d\n", dir, de->d_name, errno);
+		}
+		count++;
+	}
+	if (count == 0) {
+		bb_log("hakios-bb: diag ls %s: <empty>\n", dir);
+	}
+	closedir(dp);
+}
+
+static void
+rw_bb26_run_commcenter_diag(void)
+{
+	pid_t pid = getpid();
+	bb_log("hakios-bb: diag start pid=%d uid=%u gid=%u\n",
+	    (int)pid, (unsigned)getuid(), (unsigned)getgid());
+
+	/* 1. csops + SecTask entitlements probe */
+	typedef int (*csops_fn_t)(pid_t, unsigned int, void *, size_t);
+	csops_fn_t fn_csops = (csops_fn_t)dlsym(RTLD_DEFAULT, "csops");
+	if (fn_csops != NULL) {
+		uint32_t csflags = 0u;
+		errno = 0;
+		int rc0 = fn_csops(pid, 0u /*CS_OPS_STATUS*/, &csflags, sizeof(csflags));
+		bb_log("hakios-bb: diag csops STATUS rc=%d errno=%d flags=0x%x\n", rc0, errno, (unsigned)csflags);
+
+		uint32_t hdr[4] = { 0u, 0u, 0u, 0u };
+		errno = 0;
+		int rc7 = fn_csops(pid, 7u /*CS_OPS_ENTITLEMENTS_BLOB*/, hdr, sizeof(hdr));
+		bb_log("hakios-bb: diag csops ENT(7) rc=%d errno=%d magic=0x%x len=%u\n",
+		    rc7, errno, (unsigned)ntohl(hdr[0]), (unsigned)ntohl(hdr[1]));
+
+		memset(hdr, 0, sizeof(hdr));
+		errno = 0;
+		int rc14 = fn_csops(pid, 14u /*CS_OPS_DER_ENTITLEMENTS_BLOB*/, hdr, sizeof(hdr));
+		bb_log("hakios-bb: diag csops DER(14) rc=%d errno=%d magic=0x%x len=%u\n",
+		    rc14, errno, (unsigned)ntohl(hdr[0]), (unsigned)ntohl(hdr[1]));
+	} else {
+		bb_log("hakios-bb: diag csops symbol missing\n");
+	}
+
+	typedef CFTypeRef (*st_self_fn_t)(CFAllocatorRef);
+	typedef CFTypeRef (*st_val_fn_t)(CFTypeRef, CFStringRef, CFErrorRef *);
+	st_self_fn_t fn_st_self = (st_self_fn_t)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+	st_val_fn_t fn_st_val = (st_val_fn_t)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+	if (fn_st_self != NULL && fn_st_val != NULL) {
+		CFTypeRef task = fn_st_self(kCFAllocatorDefault);
+		if (task != NULL) {
+			static const char *const k_ents[] = {
+				"com.apple.CommCenter.fine-grained",
+				"com.apple.private.iokit.baseband",
+				"com.apple.coretelephony.Identity.get",
+			};
+			for (size_t i = 0u; i < sizeof(k_ents) / sizeof(k_ents[0]); i++) {
+				CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, k_ents[i], kCFStringEncodingUTF8);
+				if (key == NULL) {
+					continue;
+				}
+				CFErrorRef err = NULL;
+				CFTypeRef val = fn_st_val(task, key, &err);
+				long ecode = (err != NULL) ? (long)CFErrorGetCode(err) : 0L;
+				bb_log("hakios-bb: diag sectask %s present=%d err=%ld\n",
+				    k_ents[i], val != NULL ? 1 : 0, ecode);
+				if (val != NULL) {
+					CFRelease(val);
+				}
+				if (err != NULL) {
+					CFRelease(err);
+				}
+				CFRelease(key);
+			}
+			CFRelease(task);
+		} else {
+			bb_log("hakios-bb: diag SecTaskCreateFromSelf returned NULL\n");
+		}
+	} else {
+		bb_log("hakios-bb: diag SecTask symbols missing (self=%p val=%p)\n",
+		    (void *)fn_st_self, (void *)fn_st_val);
+	}
+
+	/* 2. IOKit visibility probe from inside CommCenter */
+	typedef CFMutableDictionaryRef (*io_match_fn_t)(const char *);
+	typedef uint32_t (*io_get_fn_t)(uint32_t, CFDictionaryRef);
+	typedef uint32_t (*io_path_fn_t)(uint32_t, const char *);
+	typedef CFTypeRef (*io_prop_fn_t)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+	typedef int (*io_rel_fn_t)(uint32_t);
+	io_match_fn_t fn_io_match = (io_match_fn_t)dlsym(RTLD_DEFAULT, "IOServiceMatching");
+	io_get_fn_t fn_io_get = (io_get_fn_t)dlsym(RTLD_DEFAULT, "IOServiceGetMatchingService");
+	io_path_fn_t fn_io_path = (io_path_fn_t)dlsym(RTLD_DEFAULT, "IORegistryEntryFromPath");
+	io_prop_fn_t fn_io_prop = (io_prop_fn_t)dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+	io_rel_fn_t fn_io_rel = (io_rel_fn_t)dlsym(RTLD_DEFAULT, "IOObjectRelease");
+	if (fn_io_match != NULL && fn_io_get != NULL && fn_io_rel != NULL) {
+		static const char *const k_svcs[] = {
+			"AppleBaseband",
+			"AppleBasebandPCI",
+			"AppleBasebandPCIControl",
+			"AppleBasebandPCIMAVPDPManager",
+			"AppleIPAppender",
+		};
+		for (size_t i = 0u; i < sizeof(k_svcs) / sizeof(k_svcs[0]); i++) {
+			CFMutableDictionaryRef m = fn_io_match(k_svcs[i]);
+			if (m == NULL) {
+				bb_log("hakios-bb: diag iokit %s match=NULL\n", k_svcs[i]);
+				continue;
+			}
+			uint32_t svc = fn_io_get(0u, m); /* consumes one ref of m */
+			if (svc != 0u && strcmp(k_svcs[i], "AppleBasebandPCIControl") == 0 && fn_io_prop != NULL) {
+				CFTypeRef bs = fn_io_prop(svc, CFSTR("bootstage"), kCFAllocatorDefault, 0u);
+				int32_t bsv = -1;
+				bool ok = (bs != NULL && CFGetTypeID(bs) == CFNumberGetTypeID() &&
+				    CFNumberGetValue((CFNumberRef)bs, kCFNumberSInt32Type, &bsv));
+				bb_log("hakios-bb: diag iokit %s svc=0x%x bootstage=%d ok=%d\n",
+				    k_svcs[i], (unsigned)svc, (int)bsv, ok ? 1 : 0);
+				if (bs != NULL) {
+					CFRelease(bs);
+				}
+			} else {
+				bb_log("hakios-bb: diag iokit %s svc=0x%x\n", k_svcs[i], (unsigned)svc);
+			}
+			if (svc != 0u) {
+				fn_io_rel(svc);
+			}
+		}
+		CFMutableDictionaryRef mq = fn_io_match("AppleBasebandPCIInterface");
+		if (mq != NULL) {
+			CFDictionarySetValue(mq, CFSTR("ABPInterfaceProtocol"), CFSTR("qmux1"));
+			uint32_t svc = fn_io_get(0u, mq); /* consumes one ref of mq */
+			bb_log("hakios-bb: diag iokit AppleBasebandPCIInterface(qmux1) svc=0x%x\n", (unsigned)svc);
+			if (svc != 0u) {
+				fn_io_rel(svc);
+			}
+		}
+	} else {
+		bb_log("hakios-bb: diag iokit symbols missing (m=%p g=%p r=%p)\n",
+		    (void *)fn_io_match, (void *)fn_io_get, (void *)fn_io_rel);
+	}
+	if (fn_io_path != NULL && fn_io_prop != NULL && fn_io_rel != NULL) {
+		uint32_t dt = fn_io_path(0u, "IODeviceTree:/baseband");
+		bb_log("hakios-bb: diag dt /baseband entry=0x%x\n", (unsigned)dt);
+		if (dt != 0u) {
+			static const char *const k_dt[] = {
+				"compatible", "baseband-chipset", "transport-type", "model",
+			};
+			for (size_t i = 0u; i < sizeof(k_dt) / sizeof(k_dt[0]); i++) {
+				CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, k_dt[i], kCFStringEncodingUTF8);
+				if (key == NULL) {
+					continue;
+				}
+				CFTypeRef val = fn_io_prop(dt, key, kCFAllocatorDefault, 0u);
+				char vbuf[96];
+				rw_bb26_diag_cf_to_str(val, vbuf, sizeof(vbuf));
+				bb_log("hakios-bb: diag dt %s=%s\n", k_dt[i], vbuf);
+				if (val != NULL) {
+					CFRelease(val);
+				}
+				CFRelease(key);
+			}
+			fn_io_rel(dt);
+		}
+	}
+
+	/* 3. ABM / Wireless / Firmware filesystem probe */
+	static const char *const k_dirs[] = {
+		"/usr/local/standalone/firmware/Baseband",
+		"/private/var/wireless",
+		"/private/var/wireless/Library/Logs",
+		"/private/var/wireless/Library/Logs/abm.workspace",
+	};
+	for (size_t i = 0u; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
+		struct stat st;
+		errno = 0;
+		int rc = stat(k_dirs[i], &st);
+		bb_log("hakios-bb: diag stat %s rc=%d errno=%d mode=%04o uid=%u gid=%u\n",
+		    k_dirs[i], rc, errno, rc == 0 ? (unsigned)(st.st_mode & 07777) : 0u,
+		    rc == 0 ? (unsigned)st.st_uid : 0u, rc == 0 ? (unsigned)st.st_gid : 0u);
+	}
+	int tails_left = 3;
+	rw_bb26_diag_ls("/private/var/wireless/Library/Logs/abm.workspace/uncompressed", &tails_left, true);
+	rw_bb26_diag_ls("/private/var/wireless/Library/Logs/abm.workspace", &tails_left, true);
+	rw_bb26_diag_ls("/private/var/wireless/Library/Logs", &tails_left, false);
+	rw_bb26_diag_ls("/private/var/wireless/Library/Logs/CrashReporter", NULL, false);
+	rw_bb26_diag_ls("/private/var/wireless/Library/Preferences", NULL, false);
+
+	/* 4. Live shouldBoot() + non-PII MobileGestalt device/baseband class keys */
+	typedef bool (*sb_fn_t)(void);
+	sb_fn_t fn_sb = (sb_fn_t)dlsym(RTLD_DEFAULT, "_ZN12capabilities3abs10shouldBootEv");
+	if (fn_sb != NULL) {
+		bb_log("hakios-bb: diag shouldBoot()=%d\n", (int)(fn_sb() ? 1 : 0));
+	}
+	typedef CFTypeRef (*mg_copy_fn_t)(CFStringRef);
+	mg_copy_fn_t fn_mg = (mg_copy_fn_t)dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+	if (fn_mg != NULL) {
+		static const char *const k_mg[] = {
+			"ProductType", "HWModelStr", "BasebandChipId", "BasebandClass", "BasebandRegionSKU",
+		};
+		for (size_t i = 0u; i < sizeof(k_mg) / sizeof(k_mg[0]); i++) {
+			CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, k_mg[i], kCFStringEncodingUTF8);
+			if (key == NULL) {
+				continue;
+			}
+			CFTypeRef val = fn_mg(key);
+			char vbuf[96];
+			rw_bb26_diag_cf_to_str(val, vbuf, sizeof(vbuf));
+			bb_log("hakios-bb: diag mg %s=%s\n", k_mg[i], vbuf);
+			if (val != NULL) {
+				CFRelease(val);
+			}
+			CFRelease(key);
+		}
+	} else {
+		bb_log("hakios-bb: diag MGCopyAnswer symbol missing\n");
+	}
+	bb_log("hakios-bb: diag done\n");
+}
+
+static void
+rw_bb26_diag_timer_cb(void *ctx)
+{
+	(void)ctx;
+	rw_bb26_run_commcenter_diag();
+}
+
 __attribute__((constructor))
 static void
 rw_bb26_init(void)
@@ -3034,6 +3453,11 @@ rw_bb26_init(void)
 		 */
 		rw_bb26_override_capability_scalar("_ZN12capabilities2ct30supportsEmergencyQMIExtensionsEv",
 		    "capabilities::ct::supportsEmergencyQMIExtensions", 1u, 0uLL);
+	}
+	if (is_cc) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC),
+		    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+		    NULL, rw_bb26_diag_timer_cb);
 	}
 }
 
