@@ -5932,26 +5932,48 @@ augment_status_data_ex(id data, BOOL force_copy)
 			if (sysctlbyname("kern.hakios.battery_soc", &soc, &size, NULL, 0) == 0 &&
 			    soc >= 0 && soc <= 100 && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
 				Class cls = objc_getClass("STStatusBarDataBatteryEntry");
-				/* A fresh entry keeps the previous diff snapshot independent. */
-				id b = cls ? [[[cls alloc] init] autorelease] : nil;
-				if (battery && b) {
-					for (NSString *key in @[@"state", @"saverModeActive", @"prominentlyShowsDetailString"]) {
-						@try { kvc_try(b, key, [battery valueForKey:key]); } @catch (NSException *e) { (void)e; }
+				/* Control Center consumes the formatted detail separately from capacity.
+				 * Preserve a correct native entry, including its localized text. */
+				NSString *detail = [NSString stringWithFormat:@"%d%%", soc];
+				id b = nil;
+				BOOL native_ok = NO;
+				@try {
+					id native_text = [battery valueForKey:@"detailString"];
+					native_ok = battery && [[battery valueForKey:@"enabled"] boolValue] &&
+					    [[battery valueForKey:@"capacity"] intValue] == soc &&
+					    [native_text isKindOfClass:[NSString class]] && [native_text length] > 0;
+				} @catch (NSException *e) { (void)e; }
+				if (native_ok) {
+					b = battery;
+				} else {
+					if ([battery respondsToSelector:@selector(mutableCopyWithZone:)])
+						b = [[battery mutableCopy] autorelease];
+					if (!b || b == battery) {
+						b = cls ? [[[cls alloc] init] autorelease] : nil;
+						if (battery && b) {
+							for (NSString *key in @[@"state", @"saverModeActive", @"prominentlyShowsDetailString"]) {
+								@try { kvc_try(b, key, [battery valueForKey:key]); } @catch (NSException *e) { (void)e; }
+							}
+						}
 					}
-				}
-				if (b) {
-					[b setValue:@(soc) forKey:@"capacity"];
-					[b setValue:@(YES) forKey:@"enabled"];
-					if ([b respondsToSelector:sel_registerName("setDetailString:")])
-						[b setValue:[NSString stringWithFormat:@"%d%%", soc] forKey:@"detailString"];
+					if (b) {
+						[b setValue:@(soc) forKey:@"capacity"];
+						[b setValue:@(YES) forKey:@"enabled"];
+						/* Some builds expose detailString through KVC only. */
+						@try { [b setValue:detail forKey:@"detailString"]; }
+						@catch (NSException *e) { (void)e; }
+					}
 				}
 				if (b || battery) [target setValue:(b ?: battery) forKey:@"mainBatteryEntry"];
 				static int logs;
 				static int prior_soc = -1;
 				if (logs++ < 3 || soc != prior_soc) {
 					prior_soc = soc;
-					cell_log("battery: soc=%d source=%d entry=%d published=%d", soc, battery != nil, b != nil,
-					    [[[target valueForKey:@"mainBatteryEntry"] valueForKey:@"capacity"] intValue]);
+					id published = [target valueForKey:@"mainBatteryEntry"];
+					id text = [published valueForKey:@"detailString"];
+					cell_log("battery: soc=%d native=%d published=%d detail=%d", soc, native_ok,
+					    [[published valueForKey:@"capacity"] intValue],
+					    [text isKindOfClass:[NSString class]] && [text length] > 0);
 				}
 			} else if (battery && target != data && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
 				[target setValue:battery forKey:@"mainBatteryEntry"];
