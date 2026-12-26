@@ -1474,7 +1474,14 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				continue;
 			}
 			(*seen_out)++;
+			int is_bb_job = g_native_bb && (
+			    has_substr(de->d_name, "CommCenter") ||
+			    has_substr(de->d_name, "abm") ||
+			    has_substr(de->d_name, "ABM"));
 			if (is_denied(de->d_name)) {
+				if (is_bb_job) {
+					printf("mkxpc: bb-job DENIED %s%s\n", key_prefix, de->d_name);
+				}
 				(*denied_out)++;
 				continue;
 			}
@@ -1493,6 +1500,14 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 			}
 			close(fd);
 			if (r == 0 && got > 0 && got < ibuf_sz) {
+				if (is_bb_job) {
+					printf("mkxpc: bb-job %s%s (core=%d len=%zu bp=%d ms=%d lt=%d lf=%d)\n",
+					    key_prefix, de->d_name, is_core_job(de->d_name), got,
+					    (got >= 8 && memcmp(ibuf, "bplist00", 8) == 0) ? 1 : 0,
+					    buf_contains(ibuf, got, "MachServices"),
+					    buf_contains(ibuf, got, "_LimitLoadToDeviceTree"),
+					    buf_contains(ibuf, got, "_LimitLoadFromDeviceTree"));
+				}
 				if (g_native_bb && has_substr(de->d_name, "CommCenter") &&
 				    buf_contains(ibuf, got, "_LimitLoadFromDeviceTree")) {
 					printf("mkxpc: skipping %s (_LimitLoadFromDeviceTree)\n", de->d_name);
@@ -1507,6 +1522,8 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 						    key_prefix, de->d_name, is_core_job(de->d_name));
 					}
 					added++;
+				} else if (is_bb_job) {
+					printf("mkxpc: bb-job EMIT-FAILED %s%s\n", key_prefix, de->d_name);
 				}
 			}
 		}
