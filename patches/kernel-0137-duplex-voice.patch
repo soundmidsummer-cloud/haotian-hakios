@@ -1,0 +1,526 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -551,7 +551,7 @@
+ static bool g_voice_running;
+ static bool g_sg_cap_open, g_sg_rx_open, g_sg_play_open, g_sg_tx_open;
+ static int g_voice_ctrl_ev, g_voice_rx_ev;
+-static volatile uint32_t g_voice_rx_done_mask;
++static volatile uint32_t g_voice_rx_done_mask, g_voice_tx_busy;
+ static volatile uint32_t g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak;
+ static volatile uint32_t g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak;
+ 
+@@ -666,61 +666,194 @@
+ 	p_finish(p);
+ }
+ 
+-static void
+-vp_voice_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t vsid,
+-    const struct gpr_mod *m, unsigned nm, const struct v_lnk *l, unsigned nl,
+-    uint32_t tag0, uint32_t iid0, uint32_t tag1, uint32_t iid1)
+-{
+-	vp_begin(p, APM_IID, OP_GRAPH_OPEN);
+-	uint32_t cmd = p_cmd_begin(p);
+-	uint32_t at = p_param_begin(p, APM_IID, 0x08001001u);
+-	p_u32(p, 1); p_u32(p, sg); p_u32(p, 4);
+-	p_u32(p, 0x0800100eu); p_u32(p, 4); p_u32(p, 1);      /* low latency */
+-	p_u32(p, 0x0800100fu); p_u32(p, 4); p_u32(p, dir);    /* 1=TX, 2=RX */
+-	p_u32(p, 0x08001010u); p_u32(p, 4); p_u32(p, 3);      /* SCENARIO_ID_VOICE_CALL = 3 */
+-	p_u32(p, 0x080010ccu); p_u32(p, 4); p_u32(p, vsid);   /* PROP_ID_VSID */
+-	p_param_end(p, at);
+-
+-	at = p_param_begin(p, APM_IID, 0x08001000u);
+-	p_u32(p, 1); p_u32(p, sg); p_u32(p, 7);
+-	p_u32(p, 0x08001014u); p_u32(p, 4); p_u32(p, 2);      /* proc domain ADSP */
+-	p_u32(p, 0x08001013u); p_u32(p, 4); p_u32(p, 0x3e80); /* stack size */
+-	p_u32(p, 0x08001011u); p_u32(p, 8); p_u32(p, 1); p_u32(p, 0x0b001001u); /* SC container */
+-	p_u32(p, 0x08001012u); p_u32(p, 4); p_u32(p, 1);      /* graph pos */
+-	p_u32(p, 0x080010cbu); p_u32(p, 4); p_u32(p, 0xffffffffu);
+-	p_u32(p, 0x08001174u); p_u32(p, 4); p_u32(p, 1);
+-	p_u32(p, 0x0800124du); p_u32(p, 4); p_u32(p, 1);
+-	p_param_end(p, at);
+-
+-	at = p_param_begin(p, APM_IID, 0x08001002u);
+-	p_u32(p, 1); p_u32(p, sg); p_u32(p, sg); p_u32(p, nm);
+-	for (unsigned i = 0; i < nm; i++) { p_u32(p, m[i].module); p_u32(p, m[i].iid); }
+-	p_param_end(p, at);
+-
+-	at = p_param_begin(p, APM_IID, 0x08001003u);
+-	p_u32(p, nm);
+-	for (unsigned i = 0; i < nm; i++) {
+-		p_u32(p, m[i].iid); p_u32(p, 1); p_u32(p, 0x08001015u); p_u32(p, 8);
+-		p_u32(p, m[i].ins); p_u32(p, m[i].outs);
+-	}
+-	p_param_end(p, at);
+-
+-	at = p_param_begin(p, APM_IID, 0x08001004u);
+-	p_u32(p, nl);
+-	for (unsigned i = 0; i < nl; i++) {
+-		p_u32(p, l[i].from); p_u32(p, l[i].fport); p_u32(p, l[i].to); p_u32(p, l[i].tport);
+-	}
+-	p_param_end(p, at);
+-
+-	at = p_param_begin(p, VCPM_IID, VCPM_PARAM_VOICE_CONFIG);
+-	p_u32(p, 1); p_u32(p, sg); p_u32(p, 1);
+-	p_u32(p, VCPM_PROP_TAG_INFO); p_u32(p, 20); p_u32(p, 2);
+-	p_u32(p, tag0); p_u32(p, iid0);
+-	p_u32(p, tag1); p_u32(p, iid1);
+-	p_param_end(p, at);
+-
+-	p_cmd_end(p, cmd);
+-	p_finish(p);
++/* Assemble both halves of the haotian voice session together. The encoder
++ * side supplies the IMCL peers used by the decoder side. Only include links
++ * whose endpoints exist in this graph (no external recording/music taps). */
++struct voice_writer {
++	uint32_t word[768];
++	unsigned used;
++	bool overflow;
++};
++
++static void
++voice_word(struct voice_writer *w, uint32_t value)
++{
++	if (w->used >= sizeof(w->word) / sizeof(w->word[0])) {
++		w->overflow = true;
++		return;
++	}
++	w->word[w->used++] = value;
++}
++
++static unsigned
++voice_param(struct voice_writer *w, uint32_t owner, uint32_t id)
++{
++	voice_word(w, owner);
++	voice_word(w, id);
++	unsigned at = w->used;
++	voice_word(w, 0);
++	voice_word(w, 0);
++	return at;
++}
++
++static void
++voice_end(struct voice_writer *w, unsigned at)
++{
++	if (w->overflow) return;
++	w->word[at] = 4 * (w->used - at - 2);
++	if (w->used & 1) voice_word(w, 0);
++}
++
++static bool
++voice_pair_build(struct voice_writer *w, uint32_t vsid)
++{
++	/* Module, instance, input and output counts from local SGIT / graph
++	 * properties. The host PCM endpoints replace PAL's external device links. */
++	static const struct gpr_mod mods[] = {
++		{ MOD_RX_MAILBOX, 0x41b1, 0, 1 }, { MOD_PLACEHOLDER_DEC, 0x41b3, 1, 1 },
++		{ 0x07001088, 0x41b5, 1, 1 }, { 0x07001096, 0x41b6, 1, 1 },
++		{ 0x07001018, 0x421f, 1, 1 }, { 0x07001074, 0x43fc, 1, 1 },
++		{ 0x0700101b, 0x41aa, 1, 1 }, { 0x07001095, 0x41ab, 1, 1 },
++		{ 0x07001089, 0x41ac, 1, 1 }, { 0x0700101a, 0x41ad, 1, 1 },
++		{ MOD_PLACEHOLDER_ENC, 0x41ae, 1, 1 }, { MOD_TX_MAILBOX, 0x41b0, 1, 0 },
++		{ 0x07001011, 0x4286, 1, 2 }, { 0x07001046, 0x4287, 1, 1 },
++		{ MOD_MFC, 0x4288, 1, 1 }, { 0x07001010, 0x4289, 2, 1 },
++		{ 0x0700101b, 0x455e, 1, 1 }, { 0x0700106c, 0x455f, 1, 1 },
++		{ 0x07001011, 0x4560, 1, 2 }, { MOD_MFC, 0x458b, 1, 1 },
++		{ 0x07001028, 0x458c, 2, 2 }, { 0x07001010, 0x458d, 2, 1 },
++		{ 0x0700101a, 0x47b8, 1, 1 },
++	};
++	static const struct { uint32_t sg, id, stack, type, first, count; } containers[] = {
++		{ SG_VOICE_RX, 0xe000004e, 0x3e80, 0x0b001001, 0, 6 },
++		{ SG_VOICE_TX, 0xe000004d, 0x1000, 0x0b001001, 6, 10 },
++		{ SG_VOICE_TX, 0xe000011d, 0x1000, 0x0b001000, 16, 7 },
++	};
++	static const struct v_lnk links[] = {
++		{0x41b1,3,0x41b3,2}, {0x41b3,1,0x421f,2}, {0x421f,1,0x43fc,2},
++		{0x43fc,1,0x41b5,2}, {0x41b5,1,0x41b6,2}, {0x41b6,1,IID_VRX_MFC,2},
++		{IID_VTX_MFC,1,0x47b8,2}, {0x47b8,1,0x455e,2}, {0x455e,1,0x458c,2},
++		{0x458b,1,0x458c,4}, {0x458c,1,0x458d,2}, {0x458c,3,0x458d,4},
++		{0x458d,1,0x455f,2}, {0x455f,1,0x4560,2}, {0x4560,1,0x41aa,2},
++		{0x41aa,1,0x41ab,2}, {0x41ab,1,0x41ac,2}, {0x41ac,1,0x4286,2},
++		{0x4286,1,0x4287,2}, {0x4287,1,0x4288,2}, {0x4288,1,0x4289,2},
++		{0x4286,3,0x4289,4}, {0x4289,1,0x41ad,2}, {0x41ad,1,0x41ae,2},
++		{0x41ae,1,0x41b0,4},
++	};
++	static const struct { uint32_t a, ap, b, bp, intent; } control[] = {
++		{0x43fc,0x80000000,0x41aa,0x80000000,0x08001195},
++		{0x41b5,0x80000000,0x41aa,0x80000001,0x08001195},
++		{0x41b6,0x80000000,0x41aa,0x80000002,0x08001195},
++		{0x41b5,0x80000001,0x41ac,0x80000000,0x08001191},
++		{0x41b0,0xc0000001,0x4287,0xc0000001,0x08001207},
++	};
++	static const uint32_t tags[][2] = {
++		{VCPM_TAG_DECODER,0x41b3}, {VCPM_TAG_RX_MAILBOX,0x41b1},
++		{0x0800117e,0x41b6}, {0x080011e2,0x41b5}, {0x080011e3,0x43fc},
++		{VCPM_TAG_ENCODER,0x41ae}, {VCPM_TAG_TX_MAILBOX,0x41b0},
++		{0x0800117a,0x41ab}, {0x080011e1,0x41ac},
++	};
++#define VW(x) voice_word(w, (x))
++#define VN(a) (sizeof(a) / sizeof((a)[0]))
++#define VP(k,v) do { VW(k); VW(4); VW(v); } while (0)
++	w->used = 0;
++	w->overflow = false;
++	unsigned at = voice_param(w, APM_IID, 0x08001001);
++	VW(2);
++	for (unsigned i = 0; i < 2; i++) {
++		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(4);
++		VP(0x0800100e,1); VP(0x0800100f,i ? 1 : 2);
++		VP(0x08001010,3); VP(0x080010cc,vsid);
++	}
++	voice_end(w, at);
++	at = voice_param(w, APM_IID, 0x08001000);
++	VW(VN(containers));
++	for (unsigned i = 0; i < VN(containers); i++) {
++		VW(containers[i].id); VW(7);
++		VP(0x08001014,2); VP(0x08001013,containers[i].stack);
++		VW(0x08001011); VW(8); VW(1); VW(containers[i].type);
++		VP(0x08001012,1); VP(0x080010cb,0xffffffff);
++		VP(0x08001174,1); VP(0x0800124d,1);
++	}
++	voice_end(w, at);
++	at = voice_param(w, APM_IID, 0x08001002);
++	VW(VN(containers));
++	for (unsigned i = 0; i < VN(containers); i++) {
++		VW(containers[i].sg); VW(containers[i].id); VW(containers[i].count);
++		for (unsigned j = 0; j < containers[i].count; j++) {
++			unsigned m = containers[i].first + j;
++			VW(mods[m].module); VW(mods[m].iid);
++		}
++	}
++	voice_end(w, at);
++	at = voice_param(w, APM_IID, 0x08001003);
++	VW(VN(mods));
++	for (unsigned i = 0; i < VN(mods); i++) {
++		VW(mods[i].iid); VW(1); VW(0x08001015); VW(8); VW(mods[i].ins); VW(mods[i].outs);
++	}
++	voice_end(w, at);
++	at = voice_param(w, APM_IID, 0x08001004);
++	VW(VN(links));
++	for (unsigned i = 0; i < VN(links); i++) {
++		VW(links[i].from); VW(links[i].fport); VW(links[i].to); VW(links[i].tport);
++	}
++	voice_end(w, at);
++	at = voice_param(w, APM_IID, 0x08001061);
++	VW(VN(control));
++	for (unsigned i = 0; i < VN(control); i++) {
++		VW(control[i].a); VW(control[i].ap); VW(control[i].b); VW(control[i].bp);
++		VW(2); VW(0x08001062); VW(8); VW(1); VW(control[i].intent); VP(0x0800136f,1);
++	}
++	voice_end(w, at);
++	at = voice_param(w, VCPM_IID, VCPM_PARAM_VOICE_CONFIG);
++	VW(2);
++	for (unsigned i = 0; i < 2; i++) {
++		unsigned count = i ? 4 : 5;
++		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(1);
++		VW(VCPM_PROP_TAG_INFO); VW(4 + count * 8); VW(count);
++		for (unsigned j = 0; j < count; j++) {
++			unsigned t = (i ? 5 : 0) + j;
++			VW(tags[t][0]); VW(tags[t][1]);
++		}
++	}
++	voice_end(w, at);
++#undef VP
++#undef VN
++#undef VW
++	return !w->overflow && w->used * 4 <= VOICE_BUFFER_BYTES - VOICE_CMD_OFFSET;
++}
++
++/* One voice thread owns the out-of-band command area. Never put the
++ * complete graph on a kernel stack or in the 1024-byte inline packet. */
++static bool
++voice_open_pair(uint32_t vsid)
++{
++	static struct voice_writer writer;
++	struct gpr_pkt p;
++	if (!g_vbuf || !g_voice_map_handle || !voice_pair_build(&writer, vsid)) return false;
++	uint32_t sz = writer.used * 4u;
++	const uint8_t *buf = (const uint8_t *)writer.word;
++	for (uint32_t i = 0; i < sz; i++) g_vbuf[VOICE_CMD_OFFSET + i] = buf[i];
++	__builtin_arm_dsb(0xf);
++	uint64_t addr = g_vbuf_dsp + VOICE_CMD_OFFSET;
++	vp_begin(&p, APM_IID, OP_GRAPH_OPEN);
++	p_u32(&p, (uint32_t)addr); p_u32(&p, (uint32_t)(addr >> 32));
++	p_u32(&p, g_voice_map_handle); p_u32(&p, sz);
++	p_finish(&p);
++	return vgpr_cmd(&p, "duplex open");
++}
++
++static bool
++voice_pair_ctrl(uint32_t op, const char *what)
++{
++	struct gpr_pkt p;
++	vp_begin(&p, APM_IID, op);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, APM_IID, 0x08001005u);
++	p_u32(&p, 2); p_u32(&p, SG_VOICE_RX); p_u32(&p, SG_VOICE_TX);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return vgpr_cmd(&p, what);
+ }
+ 
+ static void
+@@ -731,14 +864,14 @@
+ 		if (slot >= VOICE_SLOTS) {
+ 			return;
+ 		}
+-		if (byte_len >= 4u && words[0] != 0) {
++		if (byte_len < 20u || words[0] != 0 || words[4] > VOICE_PERIOD_BYTES || (words[4] & 1u)) {
+ 			g_voice_rx_bad++;
+ 		} else if (g_vbuf != NULL && g_ring != NULL) {
+ 			__builtin_arm_dsb(0xf);
+ 			const volatile int16_t *src = (const volatile int16_t *)(g_vbuf + VOICE_RX_BASE_OFF + slot * VOICE_SLOT_STRIDE);
+ 			uint32_t peak = 0;
+ 			lck_spin_lock(&au8750_ring_lock);
+-			for (uint32_t i = 0; i < PERIOD_FRAMES && g_ring_head - g_ring_tail < RING_FRAMES; i++) {
++			for (uint32_t i = 0; i < words[4] / 2u && g_ring_head - g_ring_tail < RING_FRAMES; i++) {
+ 				int16_t s = src[i];
+ 				uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
+ 				if (a > peak) peak = a;
+@@ -755,6 +888,9 @@
+ 		__atomic_fetch_or(&g_voice_rx_done_mask, (1u << slot), __ATOMIC_RELEASE);
+ 		thread_wakeup((event_t)&g_voice_rx_ev);
+ 	} else if (opcode == OP_WRITE_DONE && (tok & 0xfffffff0u) == 0x8100u) {
++		uint32_t slot = tok & 0x0fu;
++		if (slot >= VOICE_SLOTS) return;
++		__atomic_fetch_and(&g_voice_tx_busy, ~(1u << slot), __ATOMIC_RELEASE);
+ 		g_voice_tx_done++;
+ 	}
+ }
+@@ -777,6 +913,8 @@
+ {
+ 	struct gpr_pkt p;
+ 	static int16_t mono[PERIOD_FRAMES];
++	/* Do not overwrite a period that the DSP has not returned yet. */
++	if (__atomic_fetch_or(&g_voice_tx_busy, 1u << slot, __ATOMIC_ACQ_REL) & (1u << slot)) return false;
+ 	uint32_t got = 0, peak = 0;
+ 	if (hakios_mic_sm8750_kread != NULL) {
+ 		got = hakios_mic_sm8750_kread(mono, PERIOD_FRAMES);
+@@ -803,11 +941,14 @@
+ 	p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0);
+ 	p_finish(&p);
+ 	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0)) {
++		__atomic_fetch_and(&g_voice_tx_busy, ~(1u << slot), __ATOMIC_RELEASE);
+ 		return false;
+ 	}
+ 	g_voice_tx_sent++;
+ 	return true;
+ }
++
++static void voice_teardown_graphs(void);
+ 
+ static bool
+ voice_setup_graphs(uint32_t vsid)
+@@ -822,14 +963,6 @@
+ 		{ IID_VRX_MFC, IID_VRX_ENC },
+ 		{ IID_VRX_ENC, IID_VRX_SHMEM },
+ 	};
+-	static const struct gpr_mod vrx_m[2] = {
+-		{ MOD_RX_MAILBOX,      IID_VRX_MBOX,  0, 1 },
+-		{ MOD_PLACEHOLDER_DEC, IID_VRX_DEC,   1, 1 },
+-	};
+-	static const struct v_lnk vrx_l[2] = {
+-		{ IID_VRX_MBOX, 3, IID_VRX_DEC, 2 },
+-		{ IID_VRX_DEC,  1, IID_VRX_MFC, 2 }, /* inter-SG link -> SG_VOICE_CAP */
+-	};
+ 	static const struct gpr_mod vplay_m[3] = {
+ 		{ MOD_WR_SHMEM,        IID_VTX_SHMEM, 0, 1 },
+ 		{ MOD_PCM_DEC,         IID_VTX_DEC,   1, 1 },
+@@ -839,17 +972,9 @@
+ 		{ IID_VTX_SHMEM, IID_VTX_DEC },
+ 		{ IID_VTX_DEC,   IID_VTX_MFC },
+ 	};
+-	static const struct gpr_mod vtx_m[2] = {
+-		{ MOD_PLACEHOLDER_ENC, IID_VTX_ENC,   1, 1 },
+-		{ MOD_TX_MAILBOX,      IID_VTX_MBOX,  1, 0 },
+-	};
+-	static const struct v_lnk vtx_l[2] = {
+-		{ IID_VTX_MFC, 1, IID_VTX_ENC,  2 }, /* inter-SG link <- SG_VOICE_PLAY */
+-		{ IID_VTX_ENC, 1, IID_VTX_MBOX, 4 },
+-	};
+ 	struct gpr_pkt p;
+ 	uint32_t cmd, at;
+-	bool rx_ok = false, tx_ok = false;
++	/* A half-open session cannot carry a call. */
+ 
+ 	g_sg_cap_open = g_sg_rx_open = g_sg_play_open = g_sg_tx_open = false;
+ 	if (g_voice_map_handle == 0) {
+@@ -861,7 +986,7 @@
+ 		if (!vgpr_cmd(&p, "VOICE MEM_MAP")) return false;
+ 	}
+ 
+-	/* RX path: open standard SHMEM capture SG first, then VCPM mailbox SG linking into it. */
++	/* Configure both PCM endpoints before presenting their inter-SG links. */
+ 	vp_shmem_graph_open(&p, SG_VOICE_CAP, 1u, 2u, vcap_m, 3u, vcap_l, 2u);
+ 	if (vgpr_cmd(&p, "VCAP open")) {
+ 		g_sg_cap_open = true;
+@@ -878,30 +1003,12 @@
+ 		p_param_end(&p, at);
+ 		p_cmd_end(&p, cmd);
+ 		p_finish(&p);
+-		(void)vgpr_cmd(&p, "VCAP cfg");
+-
+-		vp_voice_graph_open(&p, SG_VOICE_RX, 2u, vsid, vrx_m, 2u, vrx_l, 2u,
+-		    VCPM_TAG_DECODER, IID_VRX_DEC, VCPM_TAG_RX_MAILBOX, IID_VRX_MBOX);
+-		if (vgpr_cmd(&p, "RX open")) {
+-			g_sg_rx_open = true;
+-			rx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") &&
+-			    vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_RX, "RX prep") &&
+-			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_CAP, "VCAP start") &&
+-			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_RX, "RX start");
+-		}
+-		if (!rx_ok) {
+-			if (g_sg_rx_open) {
+-				(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
+-				(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close");
+-				g_sg_rx_open = false;
+-			}
+-			(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
+-			(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_CAP, "VCAP close");
+-			g_sg_cap_open = false;
+-		}
+-	}
+-
+-	/* TX path: open standard SHMEM playback SG first, then VCPM mailbox SG linking from it. */
++		if (!vgpr_cmd(&p, "VCAP cfg")) goto fail;
++	} else {
++		return false;
++	}
++
++	/* TX host playback endpoint. */
+ 	vp_shmem_graph_open(&p, SG_VOICE_PLAY, 2u, 1u, vplay_m, 3u, vplay_l, 2u);
+ 	if (vgpr_cmd(&p, "VPLAY open")) {
+ 		g_sg_play_open = true;
+@@ -914,7 +1021,7 @@
+ 		p_param_end(&p, at);
+ 		p_cmd_end(&p, cmd);
+ 		p_finish(&p);
+-		(void)vgpr_cmd(&p, "VPLAY shmem cfg");
++		if (!vgpr_cmd(&p, "VPLAY shmem cfg")) goto fail;
+ 
+ 		vp_begin(&p, APM_IID, OP_SET_CFG);
+ 		cmd = p_cmd_begin(&p);
+@@ -923,41 +1030,36 @@
+ 		p_param_end(&p, at);
+ 		p_cmd_end(&p, cmd);
+ 		p_finish(&p);
+-		(void)vgpr_cmd(&p, "VPLAY mfc cfg");
+-
+-		vp_voice_graph_open(&p, SG_VOICE_TX, 1u, vsid, vtx_m, 2u, vtx_l, 2u,
+-		    VCPM_TAG_ENCODER, IID_VTX_ENC, VCPM_TAG_TX_MAILBOX, IID_VTX_MBOX);
+-		if (vgpr_cmd(&p, "TX open")) {
+-			g_sg_tx_open = true;
+-			tx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") &&
+-			    vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_TX, "TX prep") &&
+-			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_PLAY, "VPLAY start") &&
+-			    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_TX, "TX start");
+-		}
+-		if (!tx_ok) {
+-			if (g_sg_tx_open) {
+-				(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
+-				(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close");
+-				g_sg_tx_open = false;
+-			}
+-			(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
+-			(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_PLAY, "VPLAY close");
+-			g_sg_play_open = false;
+-		}
+-	}
+-	return rx_ok || tx_ok;
++		if (!vgpr_cmd(&p, "VPLAY mfc cfg")) goto fail;
++	} else {
++		goto fail;
++	}
++	if (!__atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE) || !voice_open_pair(vsid)) goto fail;
++	g_sg_rx_open = g_sg_tx_open = true;
++	if (!vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") ||
++	    !vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") ||
++	    !voice_pair_ctrl(OP_GRAPH_PREPARE, "duplex prep") ||
++	    !__atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE) ||
++	    !vgraph_ctrl(OP_GRAPH_START, SG_VOICE_CAP, "VCAP start") ||
++	    !vgraph_ctrl(OP_GRAPH_START, SG_VOICE_PLAY, "VPLAY start") ||
++	    !voice_pair_ctrl(OP_GRAPH_START, "duplex start")) goto fail;
++	return true;
++fail:
++	voice_teardown_graphs();
++	return false;
+ }
+ 
+ static void
+ voice_teardown_graphs(void)
+ {
+-	if (g_sg_rx_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
++	if (g_sg_rx_open) (void)voice_pair_ctrl(OP_GRAPH_STOP, "duplex stop");
+ 	if (g_sg_cap_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
+-	if (g_sg_tx_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
+ 	if (g_sg_play_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
+-	if (g_sg_rx_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close"); g_sg_rx_open = false; }
++	if (g_sg_rx_open) {
++		(void)voice_pair_ctrl(OP_GRAPH_CLOSE, "duplex close");
++		g_sg_rx_open = g_sg_tx_open = false;
++	}
+ 	if (g_sg_cap_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_CAP, "VCAP close"); g_sg_cap_open = false; }
+-	if (g_sg_tx_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close"); g_sg_tx_open = false; }
+ 	if (g_sg_play_open) { (void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_PLAY, "VPLAY close"); g_sg_play_open = false; }
+ }
+ 
+@@ -967,7 +1069,7 @@
+ 	__atomic_store_n(&g_voice_req_vsid, vsid, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&g_voice_req_active, active, __ATOMIC_RELEASE);
+ 	thread_wakeup((event_t)&g_voice_ctrl_ev);
+-	vsay("call audio requested: active=%u vsid=%#x\n", active ? 1u : 0u, vsid);
++	vsay("call audio requested: active=%u vsid=%#x graph_enabled=%d\n", active ? 1u : 0u, vsid, g_voice_audio_enable);
+ }
+ 
+ static void
+@@ -994,7 +1096,7 @@
+ 	bool voice_failed_this_call = false;
+ 	for (;;) {
+ 		bool want = __atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE);
+-		bool en = (g_voice_audio_enable != 0);
++		bool en = (g_voice_audio_enable == 1);
+ 		uint32_t vsid = __atomic_load_n(&g_voice_req_vsid, __ATOMIC_ACQUIRE);
+ 		if (!want) {
+ 			voice_failed_this_call = false;
+@@ -1003,12 +1105,18 @@
+ 			g_voice_rx_done = g_voice_rx_bad = g_voice_rx_peak = 0;
+ 			g_voice_tx_sent = g_voice_tx_done = g_voice_tx_peak = 0;
+ 			g_voice_rx_done_mask = 0;
++			__atomic_store_n(&g_voice_tx_busy, 0, __ATOMIC_RELEASE);
+ 			stats_tick = 0;
+-			if (voice_setup_graphs(vsid)) {
++			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
++			    hakios_mic_sm8750_kstop != NULL &&
++			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(vsid)) {
+ 				g_voice_running = true;
+ 				cur_vsid = vsid;
+-				if (g_sg_tx_open && hakios_mic_sm8750_kstart != NULL) {
+-					(void)hakios_mic_sm8750_kstart();
++				if (!hakios_mic_sm8750_kstart()) {
++					voice_teardown_graphs();
++					g_voice_running = false;
++					voice_failed_this_call = true;
++					continue;
+ 				}
+ 				if (g_sg_rx_open) {
+ 					for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
+@@ -1019,7 +1127,7 @@
+ 				voice_failed_this_call = true;
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+ 			}
+-		} else if ((!want || !en) && g_voice_running) {
++		} else if ((!want || !en || cur_vsid != vsid) && g_voice_running) {
+ 			if (hakios_mic_sm8750_kstop != NULL) {
+ 				hakios_mic_sm8750_kstop();
+ 			}
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -1070,6 +1070,7 @@
+ bool
+ hakios_mic_sm8750_kstart(void)
+ {
++	if (g_mic_ring == NULL) return false;
+ 	lck_mtx_lock(&mic8750_mtx);
+ 	g_mic_open_clients++;
+ 	lck_mtx_unlock(&mic8750_mtx);
