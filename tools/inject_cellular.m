@@ -5761,13 +5761,14 @@ augment_status_data(id data)
 		if (entry == nil) {
 			return data;
 		}
-		/* Do not mutate currentData in place: the view diffs against that snapshot. */
-		mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
-		if (mut && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
-			[mut release];
-			mut = nil;
+		if ([data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setCellularEntry:"), entry);
+			if (sec != nil && [data respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
+				((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setSecondaryCellularEntry:"), sec);
+			}
+			return data;
 		}
-		if (!mut) mut = [data retain];
+		mut = [data respondsToSelector:@selector(mutableCopyWithZone:)] ? [data mutableCopy] : nil;
 		if (mut != nil && [mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("setCellularEntry:"), entry);
 			if (sec != nil && [mut respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {

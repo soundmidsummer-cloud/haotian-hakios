@@ -26,15 +26,25 @@ static bool hakios_adsp_sm8750_gpr_send(void *buf,uint32_t n,uint32_t wait,uint3
  step++; if (reject==step) return false;
  if (w[5]==OP_MEM_MAP) {*op=OP_MEM_MAP_DONE;res[0]=1;return true;}
  if (w[5]==OP_GRAPH_OPEN && step==7) {
-   assert(w[9]==2088 && n==40 && w[6]==VOICE_CMD_OFFSET && w[8]==1);
+   assert(w[9]==2152 && n==40 && w[6]==VOICE_CMD_OFFSET && w[8]==1);
    const volatile uint32_t *graph=(const volatile uint32_t *)(g_vbuf+VOICE_CMD_OFFSET);
    const uint32_t ids[]={0x8001001,0x8001000,0x8001002,0x8001003,0x8001004,0x8001061,0x8001162};
-   const unsigned counts[]={2,3,3,23,25,5,2};
+   const unsigned counts[]={2,3,3,24,27,5,2};
    unsigned at=0;
    for(unsigned i=0;i<7;i++) {
      assert(at+5<=w[9]/4);
      assert(graph[at]==(i==6 ? VCPM_IID : APM_IID));
      assert(graph[at+1]==ids[i] && graph[at+4]==counts[i]);
+     if(i==4){
+       unsigned source=0, output=0, ref=0;
+       for(unsigned j=0;j<counts[i];j++){
+         const volatile uint32_t *l=graph+at+5+j*4;
+         if(l[2]==0x6096){assert(l[0]==0x41b6 && l[1]==1 && l[3]==2);source++;}
+         if(l[2]==IID_VRX_MFC){assert(l[0]==0x6096 && l[1]==1 && l[3]==2);output++;}
+         if(l[2]==0x458b){assert(l[0]==0x6096 && l[1]==3 && l[3]==2);ref++;}
+       }
+       assert(source==1 && output==1 && ref==1);
+     }
      at+=4+((graph[at+2]+7)/8)*2;
    }
    assert(at*4==w[9]);

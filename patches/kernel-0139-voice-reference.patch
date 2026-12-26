@@ -1,0 +1,62 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5646,7 +5646,8 @@
+ 			if (state != 9u) {
+ 				active++;
+ 			}
+-			if (state == 2u || state == 3u) {
++			/* INCOMING is still ringing. Only CONVERSATION owns the mic. */
++			if (state == 3u) {
+ 				call_audio_on = true;
+ 			}
+ 			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", cid, state, dir, type, mode, number);
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -709,10 +709,15 @@
+ {
+ 	/* Module, instance, input and output counts from local SGIT / graph
+ 	 * properties. The host PCM endpoints replace PAL's external device links. */
++	/* The host replaces the device graphs. Feed the far-end reference
++	 * input (0x458b) from an RX splitter instead of leaving it orphaned.
++	 * Only the reference input receives this branch, never the near mic. */
++	enum { rx_split = 0x6096 };
+ 	static const struct gpr_mod mods[] = {
+ 		{ MOD_RX_MAILBOX, 0x41b1, 0, 1 }, { MOD_PLACEHOLDER_DEC, 0x41b3, 1, 1 },
+ 		{ 0x07001088, 0x41b5, 1, 1 }, { 0x07001096, 0x41b6, 1, 1 },
+ 		{ 0x07001018, 0x421f, 1, 1 }, { 0x07001074, 0x43fc, 1, 1 },
++		{ 0x07001011, rx_split, 1, 2 },
+ 		{ 0x0700101b, 0x41aa, 1, 1 }, { 0x07001095, 0x41ab, 1, 1 },
+ 		{ 0x07001089, 0x41ac, 1, 1 }, { 0x0700101a, 0x41ad, 1, 1 },
+ 		{ MOD_PLACEHOLDER_ENC, 0x41ae, 1, 1 }, { MOD_TX_MAILBOX, 0x41b0, 1, 0 },
+@@ -724,13 +729,14 @@
+ 		{ 0x0700101a, 0x47b8, 1, 1 },
+ 	};
+ 	static const struct { uint32_t sg, id, stack, type, first, count; } containers[] = {
+-		{ SG_VOICE_RX, 0xe000004e, 0x3e80, 0x0b001001, 0, 6 },
+-		{ SG_VOICE_TX, 0xe000004d, 0x1000, 0x0b001001, 6, 10 },
+-		{ SG_VOICE_TX, 0xe000011d, 0x1000, 0x0b001000, 16, 7 },
++		{ SG_VOICE_RX, 0xe000004e, 0x3e80, 0x0b001001, 0, 7 },
++		{ SG_VOICE_TX, 0xe000004d, 0x1000, 0x0b001001, 7, 10 },
++		{ SG_VOICE_TX, 0xe000011d, 0x1000, 0x0b001000, 17, 7 },
+ 	};
+ 	static const struct v_lnk links[] = {
+ 		{0x41b1,3,0x41b3,2}, {0x41b3,1,0x421f,2}, {0x421f,1,0x43fc,2},
+-		{0x43fc,1,0x41b5,2}, {0x41b5,1,0x41b6,2}, {0x41b6,1,IID_VRX_MFC,2},
++		{0x43fc,1,0x41b5,2}, {0x41b5,1,0x41b6,2}, {0x41b6,1,rx_split,2},
++		{rx_split,1,IID_VRX_MFC,2}, {rx_split,3,0x458b,2},
+ 		{IID_VTX_MFC,1,0x47b8,2}, {0x47b8,1,0x455e,2}, {0x455e,1,0x458c,2},
+ 		{0x458b,1,0x458c,4}, {0x458c,1,0x458d,2}, {0x458c,3,0x458d,4},
+ 		{0x458d,1,0x455f,2}, {0x455f,1,0x4560,2}, {0x4560,1,0x41aa,2},
+@@ -1128,6 +1134,10 @@
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+ 			}
+ 		} else if ((!want || !en || cur_vsid != vsid) && g_voice_running) {
++			/* Stop/close returns queued buffers even if media never ran. */
++			vsay("before stop rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
++			    g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
++			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
+ 			if (hakios_mic_sm8750_kstop != NULL) {
+ 				hakios_mic_sm8750_kstop();
+ 			}
