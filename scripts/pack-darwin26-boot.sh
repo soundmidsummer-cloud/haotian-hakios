@@ -907,7 +907,8 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
-/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
+/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-locationd.dylib locationd
 CONF
 else
 	if [ "$NO_BB_INJECT" -eq 1 ]; then
@@ -929,7 +930,8 @@ else
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
-/hakios/lib/liblocationd-silo.dylib /hakios/lib/libhakios-locationd.dylib locationd
+/hakios/lib/liblocationd-silo.dylib locationd
+/hakios/lib/libhakios-locationd.dylib locationd
 CONF
 fi
 # NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
@@ -999,6 +1001,8 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
 	plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.InCallService.plist'), 'wb') as f:
+	plistlib.dump({'TUCallDisplayStyle': 1, 'incomingCallDisplayStyle': 1, 'callDisplayStyle': 1}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.gpsd.plist'), 'wb') as f:
 	plistlib.dump({'ForceGnssDeviceLibraryName': '/hakios/lib/libhakios-gnss.dylib'}, f, fmt=plistlib.FMT_BINARY)
 MANIFESTS
@@ -1224,6 +1228,11 @@ required_dirs = [
     ("700", "0", "0", "/private/var/root"),
     ("700", "0", "0", "/private/var/root/Library"),
     ("700", "0", "0", "/private/var/root/Library/Preferences"),
+    ("755", "0", "0", "/private/var/root/Library/Caches"),
+    ("755", "0", "0", "/private/var/root/Library/Caches/locationd"),
+    ("777", "0", "0", "/private/var/db/locationd"),
+    ("755", "501", "501", "/private/var/mobile/Library/locationd"),
+    ("777", "0", "0", "/private/var/db/gpsd"),
     # K90 var.skel.extra's four AnnibaleMetal cache directories (0777 so root/mobile/_iconservices share them)
     ("777", "0", "0", "/private/var/db/annibale-aircache"),
     ("777", "0", "0", "/private/var/db/annibale-ir3cache"),
@@ -1248,6 +1257,7 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.locationd.plist\t/var/mobile/Library/Preferences/com.apple.locationd.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.InCallService.plist\t/var/mobile/Library/Preferences/com.apple.InCallService.plist",
     "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.gpsd.plist\t/var/root/Library/Preferences/com.apple.gpsd.plist",
     "f\t644\t0\t0\t/private/var/preferences/com.apple.libEDR.plist\t/var/preferences/com.apple.libEDR.plist",
     "f\t644\t0\t0\t/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist\t/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist",

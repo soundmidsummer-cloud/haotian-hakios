@@ -1,0 +1,521 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index d02316b..414ce2d 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5513,8 +5513,12 @@ wms_close(void)
+ #define VOICE_QUEUE                     32u
+ #define VOICE_LINE_MAX                  128u
+ 
+-static struct qrtr_local_port *voice_port, *imsa_port, *imss_port, *imsdcm_port;
++static struct qrtr_local_port *voice_port, *voice_port2, *imsa_port, *imss_port, *imsdcm_port;
+ static uint32_t voice_node, voice_port_number;
++static uint32_t voice_node2, voice_port_number2;
++static int voice_bound_sub2 = -1;
++static unsigned voice_sub_active[2];
++static bool voice_sub_audio[2];
+ static uint32_t imsa_node, imsa_port_number, imss_node, imss_port_number;
+ static uint16_t voice_transaction = 0x300, imsa_transaction = 0x400, imss_transaction = 0x500;
+ static bool voice_off, imsa_bound, imsdcm_off;
+@@ -5556,12 +5560,15 @@ voice_enqueue(const char *line)
+ }
+ 
+ static int
+-voice_request(uint16_t message, const uint8_t *tlvs, size_t length)
++voice_request_sub(int sub, uint16_t message, const uint8_t *tlvs, size_t length)
+ {
++	struct qrtr_local_port *vp = (sub == 1) ? voice_port2 : voice_port;
++	uint32_t vnode = (sub == 1) ? voice_node2 : voice_node;
++	uint32_t vport = (sub == 1) ? voice_port_number2 : voice_port_number;
+ 	uint8_t q[7 + 80];
+ 	uint16_t txn;
+ 
+-	if (voice_port == NULL || voice_port_number == 0) {
++	if (vp == NULL || vport == 0) {
+ 		return ENXIO;
+ 	}
+ 	if (length > sizeof(q) - 7u) {
+@@ -5581,23 +5588,36 @@ voice_request(uint16_t message, const uint8_t *tlvs, size_t length)
+ 	if (length != 0 && tlvs != NULL) {
+ 		memcpy(q + 7, tlvs, length);
+ 	}
+-	if (port_send(voice_port, voice_node, voice_port_number, q, 7u + length) != 0) {
+-		say("voice: request %#x NOT sent\n", message);
++	if (port_send(vp, vnode, vport, q, 7u + length) != 0) {
++		say("voice[sub%d]: request %#x NOT sent\n", sub, message);
+ 		return EIO;
+ 	}
+ 	return 0;
+ }
+ 
++static int
++voice_request(uint16_t message, const uint8_t *tlvs, size_t length)
++{
++	return voice_request_sub(0, message, tlvs, length);
++}
++
++static inline unsigned
++voice_encode_cid(int sub, unsigned raw_cid)
++{
++	return (sub == 1 && raw_cid != 0) ? (raw_cid + 16u) : raw_cid;
++}
++
+ static void
+-voice_parse_calls(const uint8_t *m, size_t length, uint8_t info_tlv, uint8_t num_tlv)
++voice_parse_calls_sub(int sub, const uint8_t *m, size_t length, uint8_t info_tlv, uint8_t num_tlv)
+ {
+ 	struct {
+ 		uint8_t id;
+ 		char number[52];
+ 	} nums[16];
+-	unsigned n_nums = 0, active = 0;
++	unsigned n_nums = 0, active = 0, total_active = 0;
+ 	uint16_t sz = 0;
+ 	const uint8_t *v;
++	int sidx = (sub == 1) ? 1 : 0;
+ 
+ 	if ((v = qmi_tlv(m, length, num_tlv, &sz)) != NULL && sz >= 1u) {
+ 		unsigned count = v[0], at = 1u;
+@@ -5629,11 +5649,12 @@ voice_parse_calls(const uint8_t *m, size_t length, uint8_t info_tlv, uint8_t num
+ 	}
+ 	{
+ 		unsigned count = v[0], at = 1u;
+-		bool call_audio_on = false;
++		bool sub_audio = false, call_audio_on = false;
+ 
+ 		/* QMI Voice call_info entry is 7 bytes: call_id, state, type, dir, mode, multiparty, als. */
+ 		for (unsigned i = 0; i < count && at + 7u <= sz; i++, at += 7u) {
+ 			uint8_t cid = v[at], state = v[at + 1u], type = v[at + 2u], dir = v[at + 3u], mode = v[at + 4u];
++			unsigned kcid = voice_encode_cid(sidx, cid);
+ 			const char *number = "-";
+ 			char line[VOICE_LINE_MAX];
+ 
+@@ -5648,57 +5669,63 @@ voice_parse_calls(const uint8_t *m, size_t length, uint8_t info_tlv, uint8_t num
+ 			}
+ 			/* INCOMING is still ringing. Only CONVERSATION owns the mic. */
+ 			if (state == 3u) {
+-				call_audio_on = true;
++				sub_audio = true;
+ 			}
+-			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", cid, state, dir, type, mode, number);
++			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", kcid, state, dir, type, mode, number);
+ 			voice_enqueue(line);
+ 			voice_events++;
+-			say("voice: call %u state=%u dir=%u type=%u mode=%u (%zu digits)\n", cid, state, dir, type, mode,
++			say("voice[sub%d]: call %u (kcid=%u) state=%u dir=%u type=%u mode=%u (%zu digits)\n",
++			    sidx, cid, kcid, state, dir, type, mode,
+ 			    strcmp(number, "-") == 0 ? (size_t)0 : strlen(number));
+ 		}
+ 		if (count > 0 && sz < 8u) {
+-			say("voice: info_tlv %#x count=%u short sz=%u\n", (unsigned)info_tlv, count, (unsigned)sz);
++			say("voice[sub%d]: info_tlv %#x count=%u short sz=%u\n", sidx, (unsigned)info_tlv, count, (unsigned)sz);
+ 		}
++		voice_sub_active[sidx] = active;
++		voice_sub_audio[sidx] = sub_audio;
++		total_active = voice_sub_active[0] + voice_sub_active[1];
++		call_audio_on = voice_sub_audio[0] || voice_sub_audio[1];
+ 		if (call_audio_on != voice_audio_active) {
+-			uint32_t vsid = (voice_bound_sub == 1) ? 0x11dc5000u : 0x11c05000u;
++			uint32_t vsid = (voice_sub_audio[1] && !voice_sub_audio[0]) ? 0x11dc5000u : 0x11c05000u;
+ 			voice_audio_active = call_audio_on;
+ 			if (hakios_voice_audio_sm8750_set_call != NULL) {
+ 				hakios_voice_audio_sm8750_set_call(call_audio_on, vsid);
+ 			}
+ 		}
+-		if (active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
++		if (total_active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
+ 			hakios_audio_sm8750_set_route(false);
+ 		}
+-		voice_calls = active;
++		voice_calls = total_active;
+ 	}
+ 	/* Log call_end_reason_list (TLV 0x16 in 0x2E) if present. */
+ 	if ((v = qmi_tlv(m, length, 0x16u, &sz)) != NULL && sz >= 4u) {
+ 		unsigned n = v[0], at = 1u;
+ 		for (unsigned i = 0; i < n && at + 3u <= sz; i++, at += 3u) {
+ 			uint16_t reason = (uint16_t)(v[at + 1u] | (v[at + 2u] << 8));
+-			say("voice: call %u end_reason=%u (%#x)\n", v[at], (unsigned)reason, (unsigned)reason);
++			say("voice[sub%d]: call %u end_reason=%u (%#x)\n", sidx, v[at], (unsigned)reason, (unsigned)reason);
+ 		}
+ 	}
+ }
+ 
+ static void
+-voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++voice_receive_sub(int sub, const void *data, size_t length)
+ {
+ 	const uint8_t *m = data;
+ 	uint16_t message, sz = 0;
+ 	const uint8_t *v;
++	int sidx = (sub == 1) ? 1 : 0;
+ 
+ 	if (length < 7u) {
+ 		return;
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+ 	if (m[0] == 4u) {
+-		say("voice: ind msg=%#x len=%zu\n", (unsigned)message, length);
++		say("voice[sub%d]: ind msg=%#x len=%zu\n", sidx, (unsigned)message, length);
+ 		if (message == VOICE_ALL_CALL_STATUS_IND) {
+-			voice_parse_calls(m, length, 0x01u, 0x10u);
++			voice_parse_calls_sub(sidx, m, length, 0x01u, 0x10u);
+ 		} else if (message == VOICE_SPEECH_CODEC_IND && (v = qmi_tlv(m, length, 0x01u, &sz)) != NULL && sz >= 5u) {
+ 			uint32_t codec = (uint32_t)v[1] | ((uint32_t)v[2] << 8) | ((uint32_t)v[3] << 16) | ((uint32_t)v[4] << 24);
+-			say("voice: speech codec ind: net=%u codec=%#x\n", v[0], codec);
++			say("voice[sub%d]: speech codec ind: net=%u codec=%#x\n", sidx, v[0], codec);
+ 		}
+ 		return;
+ 	}
+@@ -5706,8 +5733,8 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 		return;
+ 	}
+ 	if (message == VOICE_GET_ALL_CALL_INFO) {
+-		say("voice: GET_ALL_CALL_INFO rsp len=%zu\n", length);
+-		voice_parse_calls(m, length, 0x10u, 0x11u);
++		say("voice[sub%d]: GET_ALL_CALL_INFO rsp len=%zu\n", sidx, length);
++		voice_parse_calls_sub(sidx, m, length, 0x10u, 0x11u);
+ 		return;
+ 	}
+ 	if (message == VOICE_DIAL_CALL || message == VOICE_END_CALL || message == VOICE_ANSWER_CALL ||
+@@ -5721,13 +5748,14 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 			error = (uint32_t)(v[2] | v[3] << 8);
+ 		}
+ 		if ((v = qmi_tlv(m, length, 0x10u, &sz)) != NULL && sz >= 1u) {
+-			snprintf(id_text, sizeof(id_text), "%u", v[0]);
++			unsigned kcid = voice_encode_cid(sidx, v[0]);
++			snprintf(id_text, sizeof(id_text), "%u", kcid);
+ 		}
+ 		snprintf(line, sizeof(line), "R %x %u %u %s\n", (unsigned)message, result, error, id_text);
+ 		voice_enqueue(line);
+-		say("voice: response %#x result=%u error=%u call=%s\n", (unsigned)message, result, error, id_text);
++		say("voice[sub%d]: response %#x result=%u error=%u call=%s\n", sidx, (unsigned)message, result, error, id_text);
+ 		if (message == VOICE_DIAL_CALL && result == 0) {
+-			(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++			(void)voice_request_sub(sidx, VOICE_GET_ALL_CALL_INFO, NULL, 0);
+ 		}
+ 	} else if (message == VOICE_BIND_SUBSCRIPTION) {
+ 		uint32_t result = 1u, error = 0u;
+@@ -5736,7 +5764,8 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 			result = (uint32_t)(v[0] | v[1] << 8);
+ 			error = (uint32_t)(v[2] | v[3] << 8);
+ 		}
+-		say("voice: BIND_SUBSCRIPTION(sub=%d) result=%u error=%u\n", voice_bound_sub, result, error);
++		say("voice[sub%d]: BIND_SUBSCRIPTION(sub=%d) result=%u error=%u\n", sidx,
++		    sidx == 1 ? voice_bound_sub2 : voice_bound_sub, result, error);
+ 	} else if (message == VOICE_INDICATION_REGISTER) {
+ 		uint32_t result = 1u, error = 0u;
+ 
+@@ -5744,10 +5773,22 @@ voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t
+ 			result = (uint32_t)(v[0] | v[1] << 8);
+ 			error = (uint32_t)(v[2] | v[3] << 8);
+ 		}
+-		say("voice: indications registered (result=%u error=%u)\n", result, error);
++		say("voice[sub%d]: indications registered (result=%u error=%u)\n", sidx, result, error);
+ 	}
+ }
+ 
++static void
++voice_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	voice_receive_sub(0, data, length);
++}
++
++static void
++voice_receive_sub1(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	voice_receive_sub(1, data, length);
++}
++
+ static bool
+ voice_parse_uint(const char *s, unsigned *out, const char **next)
+ {
+@@ -5788,10 +5829,15 @@ voice_handle_cmd(const char *cmd)
+ 		return 0;
+ 	}
+ 	if (op == 'Q') {
+-		if (voice_port == NULL || voice_port_number == 0) {
+-			return 0;
++		int rc = 0;
++		if (voice_port != NULL && voice_port_number != 0) {
++			rc = voice_request_sub(0, VOICE_GET_ALL_CALL_INFO, NULL, 0);
++		}
++		if (voice_port2 != NULL && voice_port_number2 != 0) {
++			int rc2 = voice_request_sub(1, VOICE_GET_ALL_CALL_INFO, NULL, 0);
++			if (rc == 0) rc = rc2;
+ 		}
+-		return voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++		return rc;
+ 	}
+ 	if (op == 'D') {
+ 		uint8_t tlvs[3 + 48 + 4];
+@@ -5834,6 +5880,18 @@ voice_handle_cmd(const char *cmd)
+ 				return ENETDOWN;
+ 			}
+ 		}
++		if (target_sub == 1 && voice_port2 != NULL && voice_port_number2 != 0) {
++			tlvs[0] = 0x01u;
++			tlvs[1] = (uint8_t)n;
++			tlvs[2] = 0;
++			tlvs[3u + n] = 0x10u;
++			tlvs[4u + n] = 1u;
++			tlvs[5u + n] = 0;
++			tlvs[6u + n] = 0x00u;           /* voice call */
++			voice_dials++;
++			say("voice[sub1]: dial on slot 2 / sub 1 (%u digits)\n", n);
++			return voice_request_sub(1, VOICE_DIAL_CALL, tlvs, 7u + n);
++		}
+ 		if (target_sub != voice_bound_sub) {
+ 			voice_bind_subscription((uint8_t)target_sub);
+ 		}
+@@ -5846,33 +5904,40 @@ voice_handle_cmd(const char *cmd)
+ 		tlvs[6u + n] = 0x00u;           /* voice call */
+ 		voice_dials++;
+ 		say("voice: dial on slot %d / sub %d (%u digits)\n", target_sub + 1, target_sub, n);
+-		return voice_request(VOICE_DIAL_CALL, tlvs, 7u + n);
++		return voice_request_sub(0, VOICE_DIAL_CALL, tlvs, 7u + n);
+ 	}
+ 	if (cmd[1] != ' ') {
+ 		return EINVAL;
+ 	}
+ 	if (op == 'A' || op == 'E' || op == 'U') {
+-		unsigned cid = 0;
++		unsigned kcid = 0, raw_cid;
++		int sub = 0;
+ 		uint8_t tlv[4];
+ 
+-		if (!voice_parse_uint(cmd + 2, &cid, NULL) || cid == 0) {
++		if (!voice_parse_uint(cmd + 2, &kcid, NULL) || kcid == 0) {
+ 			return EINVAL;
+ 		}
++		if (kcid > 16u && voice_port2 != NULL && voice_port_number2 != 0) {
++			sub = 1;
++			raw_cid = kcid - 16u;
++		} else {
++			raw_cid = kcid;
++		}
+ 		tlv[0] = 0x01u;
+ 		tlv[1] = 1u;
+ 		tlv[2] = 0;
+-		tlv[3] = (uint8_t)cid;
++		tlv[3] = (uint8_t)raw_cid;
+ 		if (op == 'A') {
+ 			voice_answers++;
+-			say("voice: answer call %u\n", cid);
+-			return voice_request(VOICE_ANSWER_CALL, tlv, sizeof(tlv));
++			say("voice[sub%d]: answer call %u (kcid=%u)\n", sub, raw_cid, kcid);
++			return voice_request_sub(sub, VOICE_ANSWER_CALL, tlv, sizeof(tlv));
+ 		}
+ 		if (op == 'E') {
+ 			voice_ends++;
+-			say("voice: end call %u\n", cid);
+-			return voice_request(VOICE_END_CALL, tlv, sizeof(tlv));
++			say("voice[sub%d]: end call %u (kcid=%u)\n", sub, raw_cid, kcid);
++			return voice_request_sub(sub, VOICE_END_CALL, tlv, sizeof(tlv));
+ 		}
+-		return voice_request(VOICE_STOP_CONT_DTMF, tlv, sizeof(tlv));
++		return voice_request_sub(sub, VOICE_STOP_CONT_DTMF, tlv, sizeof(tlv));
+ 	}
+ 	if (op == 'S') {
+ 		unsigned spk = 0;
+@@ -5886,14 +5951,21 @@ voice_handle_cmd(const char *cmd)
+ 		return 0;
+ 	}
+ 	if (op == 'T') {
+-		unsigned cid = 0;
++		unsigned kcid = 0, raw_cid;
++		int sub = 0;
+ 		const char *rest = NULL;
+ 		uint8_t tlv[5];
+ 		char digit;
+ 
+-		if (!voice_parse_uint(cmd + 2, &cid, &rest) || cid == 0 || rest == NULL) {
++		if (!voice_parse_uint(cmd + 2, &kcid, &rest) || kcid == 0 || rest == NULL) {
+ 			return EINVAL;
+ 		}
++		if (kcid > 16u && voice_port2 != NULL && voice_port_number2 != 0) {
++			sub = 1;
++			raw_cid = kcid - 16u;
++		} else {
++			raw_cid = kcid;
++		}
+ 		while (*rest == ' ') {
+ 			rest++;
+ 		}
+@@ -5904,9 +5976,9 @@ voice_handle_cmd(const char *cmd)
+ 		tlv[0] = 0x01u;
+ 		tlv[1] = 2u;
+ 		tlv[2] = 0;
+-		tlv[3] = (uint8_t)cid;
++		tlv[3] = (uint8_t)raw_cid;
+ 		tlv[4] = (uint8_t)digit;
+-		return voice_request(VOICE_START_CONT_DTMF, tlv, sizeof(tlv));
++		return voice_request_sub(sub, VOICE_START_CONT_DTMF, tlv, sizeof(tlv));
+ 	}
+ 	return EINVAL;
+ }
+@@ -6025,37 +6097,81 @@ voice_server(__unused void *context, bool arrived, uint32_t service, __unused ui
+ 	if (!arrived) {
+ 		if (node == voice_node && port == voice_port_number) {
+ 			voice_node = voice_port_number = 0;
+-			voice_calls = 0;
++			voice_sub_active[0] = 0;
++			voice_sub_audio[0] = false;
++			voice_calls = voice_sub_active[1];
+ 		}
+ 		return;
+ 	}
+ 	voice_node = node;
+ 	voice_port_number = port;
+ 	voice_bound_sub = -1;
+-	say("voice: QMI Voice (0x09) is at node %u port %u\n", node, port);
++	say("voice[sub0]: QMI Voice (0x09) is at node %u port %u\n", node, port);
+ 	{
+-		int sub = dsds_want_voice_sub();
+-		if (sub >= 0) {
+-			uint8_t bind_tlv[4] = { 0x01u, 1u, 0u, (uint8_t)sub };
+-			if (voice_request(VOICE_BIND_SUBSCRIPTION, bind_tlv, sizeof(bind_tlv)) == 0) {
+-				voice_bound_sub = sub;
+-				cellular_voice_slot_applied = sub + 1;
+-			}
++		uint8_t bind_tlv[4] = { 0x01u, 1u, 0u, 0u };
++		if (voice_request_sub(0, VOICE_BIND_SUBSCRIPTION, bind_tlv, sizeof(bind_tlv)) == 0) {
++			voice_bound_sub = 0;
++			cellular_voice_slot_applied = 1;
+ 		}
+ 	}
+-	(void)voice_request(VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
+-	(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
++	(void)voice_request_sub(0, VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
++	(void)voice_request_sub(0, VOICE_GET_ALL_CALL_INFO, NULL, 0);
++}
++
++static void
++voice_server_sub1(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	static const uint8_t ind_reg[] = {
++		0x10u, 1u, 0u, 1u,      /* DTMF events */
++		0x14u, 1u, 0u, 1u,      /* speech codec events */
++		0x17u, 1u, 0u, 1u,      /* handover events */
++	};
++
++	if (service != QMI_VOICE_SVC) {
++		return;
++	}
++	if (!arrived) {
++		if (node == voice_node2 && port == voice_port_number2) {
++			voice_node2 = voice_port_number2 = 0;
++			voice_bound_sub2 = -1;
++			voice_sub_active[1] = 0;
++			voice_sub_audio[1] = false;
++			voice_calls = voice_sub_active[0];
++		}
++		return;
++	}
++	voice_node2 = node;
++	voice_port_number2 = port;
++	voice_bound_sub2 = -1;
++	say("voice[sub1]: QMI Voice (0x09) is at node %u port %u -> BIND_SUB(1)\n", node, port);
++	{
++		uint8_t bind_tlv[4] = { 0x01u, 1u, 0u, 1u };
++		if (voice_request_sub(1, VOICE_BIND_SUBSCRIPTION, bind_tlv, sizeof(bind_tlv)) == 0) {
++			voice_bound_sub2 = 1;
++		}
++	}
++	(void)voice_request_sub(1, VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
++	(void)voice_request_sub(1, VOICE_GET_ALL_CALL_INFO, NULL, 0);
+ }
+ 
+ static void
+ voice_open(void)
+ {
+-	if (voice_port != NULL || voice_off) {
++	if (voice_off) {
+ 		return;
+ 	}
+-	voice_port = port_open(voice_receive, voice_server, NULL);
+-	if (voice_port != NULL) {
+-		(void)port_lookup(voice_port, QMI_VOICE_SVC, 0, 0);
++	if (voice_port == NULL) {
++		voice_port = port_open(voice_receive, voice_server, NULL);
++		if (voice_port != NULL) {
++			(void)port_lookup(voice_port, QMI_VOICE_SVC, 0, 0);
++		}
++	}
++	if (voice_port2 == NULL) {
++		voice_port2 = port_open(voice_receive_sub1, voice_server_sub1, NULL);
++		if (voice_port2 != NULL) {
++			(void)port_lookup(voice_port2, QMI_VOICE_SVC, 0, 0);
++		}
+ 	}
+ 	voice_device();
+ }
+@@ -6067,7 +6183,15 @@ voice_close(void)
+ 		port_close(voice_port);
+ 		voice_port = NULL;
+ 	}
++	if (voice_port2 != NULL) {
++		port_close(voice_port2);
++		voice_port2 = NULL;
++	}
+ 	voice_node = voice_port_number = 0;
++	voice_node2 = voice_port_number2 = 0;
++	voice_bound_sub = voice_bound_sub2 = -1;
++	voice_sub_active[0] = voice_sub_active[1] = 0;
++	voice_sub_audio[0] = voice_sub_audio[1] = false;
+ 	voice_calls = 0;
+ 	lck_mtx_lock(&voice_lock);
+ 	voice_head = voice_tail = 0;
+@@ -6620,8 +6744,14 @@ voice_bind_subscription(uint8_t sub)
+ 	uint8_t imss_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
+ 	uint8_t wms_tlv[4] = { 0x01u, 1u, 0u, sub };
+ 
+-	if (voice_port != NULL && voice_port_number != 0) {
+-		(void)voice_request(VOICE_BIND_SUBSCRIPTION, v_tlv, sizeof(v_tlv));
++	if (voice_port2 != NULL && voice_port_number2 != 0) {
++		/* Keep voice_port permanently on sub 0 and voice_port2 permanently on sub 1. */
++		if (sub == 1) {
++			(void)voice_request_sub(1, VOICE_BIND_SUBSCRIPTION, v_tlv, sizeof(v_tlv));
++			voice_bound_sub2 = 1;
++		}
++	} else if (voice_port != NULL && voice_port_number != 0) {
++		(void)voice_request_sub(0, VOICE_BIND_SUBSCRIPTION, v_tlv, sizeof(v_tlv));
+ 	}
+ 	voice_bound_sub = (int)sub;
+ 	cellular_voice_slot_applied = (int)sub + 1;
+diff --git a/workbench/modem_sm8750_test.c b/workbench/modem_sm8750_test.c
+index 930b768..947ab75 100644
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -1983,6 +1983,32 @@ dsds_scenario(void)
+ 	CHECK(saw_dial == 1, "D2 sent VOICE_DIAL_CALL (%d)", saw_dial);
+ 	CHECK(fake_dev_write("hakios-voice", "S 0\nS 1\n", 8) == 0, "S 0 / S 1 route commands accepted");
+ 
++	/* Concurrent dual-SIM incoming call on secondary Voice client (voice_port2, sub=1 -> kcid=17). */
++	CHECK(voice_port2 != NULL && voice_port_number2 == 0x80, "secondary Voice client bound on 0x80");
++	{
++		static const uint8_t info[8] = { 1, 1, 2, 2, 2, 8, 0, 0 }; /* count=1 cid=1 INCOMING VOICE MT IMS */
++		char got[128] = "";
++		int saw_ans = 0;
++
++		at = qmi_indication_begin(m, 0x402, VOICE_ALL_CALL_STATUS_IND);
++		at = qmi_append(m, at, 0x01, info, sizeof(info));
++		to_our_port(packet, 0x80, voice_port2->number, m, at);
++		CHECK(fake_dev_read("hakios-voice", got, sizeof(got)) > 0 && strstr(got, "C 17 2 2 ") != NULL,
++		    "SIM2 incoming call encoded as kcid=17 (%s)", got);
++		tx_clear();
++		CHECK(fake_dev_write("hakios-voice", "A 17\n", 5) == 0, "A 17 accepted on SIM2");
++		for (uint32_t i = 0; i < tx_count; i++) {
++			const struct qrtr_header *h = queued(i);
++			const uint8_t *pl = queued_payload(i);
++			if (h->type == QRTR_DATA && h->from_port == voice_port2->number &&
++			    h->to_port == 0x80 && (uint16_t)(pl[3] | pl[4] << 8) == VOICE_ANSWER_CALL &&
++			    pl[10] == 1u) {
++				saw_ans++;
++			}
++		}
++		CHECK(saw_ans == 1, "A 17 sent VOICE_ANSWER_CALL cid=1 via voice_port2 (%d)", saw_ans);
++	}
++
+ 	/* Reset globals for cleanliness */
+ 	/* Verify DSD SWITCH_DDS + NAS BIND_SUBSCRIPTION on data slot switch 1 -> 2. */
+ 	new_server_to(packet, QMI_SVC_DSD, 1, 0, 0x90);
