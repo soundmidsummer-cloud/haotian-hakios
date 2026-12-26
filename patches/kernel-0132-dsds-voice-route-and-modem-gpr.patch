@@ -194,12 +194,17 @@
  		} else {
 --- a/drivers/board/mic_sm8750.c
 +++ b/drivers/board/mic_sm8750.c
-@@ -148,6 +148,34 @@
+@@ -148,11 +148,39 @@
  static uint32_t g_mic_swr_mode;         /* 0 = MSM_DMIC (haotian handset/speaker mic), 1 = SWR_MIC */
  static bool g_mic_adc_explicit;
  static volatile uint32_t *g_tx_regs;
 +static volatile bool g_mic_speaker_active;
 +static uint32_t g_mic_cur_db;
+ static uint64_t g_mic_pa, g_mic_dsp_addr;
+ static volatile uint8_t *g_mic_buf;
+ static uint32_t g_mic_map_handle, g_mic_token = 500u;
+ 
+ static bool g_mic_hw_ready, g_mic_wcd_ok, g_mic_running;
 +
 +void hakios_mic_sm8750_set_speaker_active(bool on);
 +
@@ -226,9 +231,9 @@
 +	g_mic_cur_db = want;
 +	say("TX mic gain -> %d dB (speaker=%u)\n", spk ? -6 : 0, spk ? 1u : 0u);
 +}
- static uint64_t g_mic_pa, g_mic_dsp_addr;
- static volatile uint8_t *g_mic_buf;
- static uint32_t g_mic_map_handle, g_mic_token = 500u;
+ static uint32_t g_mic_graphs_opened;
+ static uint32_t g_mic_open_clients;
+ static uint8_t g_wcd_dev;
 @@ -714,7 +742,9 @@
  	regs[(tx + 0x18u) / 4] = 1u;
  	sleep_ms(6);
@@ -296,7 +301,7 @@
  	char others[4][33];
  	struct {
  		uint8_t data[64];
-@@ -1512,16 +1540,160 @@
+@@ -1512,16 +1540,159 @@
  	say("GLINK: offered %u intents (5x 2048, 3x 8192, 2x 17408 bytes)\n", gl.our_intent_count);
  }
  
@@ -327,7 +332,7 @@
 +static void
 +modem_gpr_rx(const uint8_t *data, uint32_t len)
 +{
-+	uint32_t hdr = 0, dom = 0, src = 0, dst = 0, tok = 0, op = 0;
++	uint32_t dom = 0, src = 0, dst = 0, tok = 0, op = 0;
 +	uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
 +
 +	if (gl.mapps_rx_logged >= 64u) {
@@ -335,7 +340,6 @@
 +	}
 +	gl.mapps_rx_logged++;
 +	if (len >= 24u) {
-+		memcpy(&hdr, data + 0, 4);
 +		memcpy(&dom, data + 4, 4);
 +		memcpy(&src, data + 8, 4);
 +		memcpy(&dst, data + 12, 4);
@@ -458,7 +462,7 @@
  	if (p1 != gl.theirs_cid || idx >= gl.our_intent_count || gl.our_intents[idx].data == NULL) {
  		say("GLINK: data %u bytes for intent %u on channel %u: not ours, dropped\n", chunk, p2, p1);
  		return;
-@@ -1643,6 +1815,15 @@
+@@ -1643,6 +1814,15 @@
  					glink_say(GLINK_OPEN, GLINK_OURS_CID, GLINK_CHANNEL_LEN + 1u, nm, 8);
  					gl.asked = true;
  				}
@@ -474,7 +478,7 @@
  			} else {
  				for (unsigned i = 0; i < 4; i++) {
  					if (gl.others[i][0] == 0) {
-@@ -1657,11 +1838,15 @@
+@@ -1657,11 +1837,15 @@
  			if (param1 == GLINK_OURS_CID) {
  				gl.acknowledged = true;
  				say("GLINK: the modem acknowledged our open of \"%s\"\n", GLINK_CHANNEL_NAME);
@@ -490,7 +494,7 @@
  			for (uint32_t i = 0; i < num; i++) {
  				uint32_t sz, id;
  				glink_peek(pairs, 8 + 8 * i, 8);
-@@ -1670,6 +1855,25 @@
+@@ -1670,6 +1854,25 @@
  				if (id == 0 || sz == 0) {
  					continue;
  				}
@@ -516,7 +520,7 @@
  				int place = -1;
  				for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
  					if (gl.their_intents[n].there && gl.their_intents[n].id == id) {
-@@ -1690,7 +1894,9 @@
+@@ -1690,7 +1893,9 @@
  			{
  				static bool intent_sizes_said;
  
@@ -527,7 +531,7 @@
  					uint32_t smallest = 0xffffffffu, largest = 0;
  
  					for (uint32_t i = 0; i < num; i++) {
-@@ -1720,6 +1926,17 @@
+@@ -1720,6 +1925,17 @@
  		}
  		case GLINK_DONE:
  		case GLINK_DONE_REUSE:
@@ -545,7 +549,7 @@
  			for (unsigned n = 0; n < GLINK_MAX_THEIR; n++) {
  				if (gl.their_intents[n].there && gl.their_intents[n].id == param2) {
  					gl.their_intents[n].in_use = false;
-@@ -1759,6 +1976,18 @@
+@@ -1759,6 +1975,18 @@
  				gl.theirs_cid = 0;
  				gl.our_intent_count = 0;
  				bzero(gl.their_intents, sizeof(gl.their_intents));
@@ -564,7 +568,7 @@
  			}
  			break;
  		case GLINK_READ_NOTIFY:
-@@ -1781,6 +2010,12 @@
+@@ -1781,6 +2009,12 @@
  			    gl.theirs_cid);
  			glink_offer_all();
  		}
@@ -577,7 +581,7 @@
  	}
  }
  
-@@ -3837,6 +4072,8 @@
+@@ -3837,6 +4071,8 @@
  #define UIM_GET_CARD_STATUS             0x002fu
  #define UIM_SWITCH_SLOT                 0x0046u
  #define UIM_CHANGE_PROVISIONING_SESSION 0x0038u
@@ -586,7 +590,7 @@
  #define NAS_INITIATE_NETWORK_REGISTER   0x0022u
  #define NAS_GET_SYSTEM_SELECTION_PREFERENCE 0x0034u
  #define NAS_GET_SYSTEM_INFO             0x004du
-@@ -3852,8 +4089,20 @@
+@@ -3852,8 +4088,20 @@
  static uint64_t mode_retry_at;
  static uint32_t sim_state;                      /* 0 no card, 1 card present, 2 an application READY */
  static uint32_t sim_slot_state[2];              /* per-slot UIM state: 0 none, 1 present, 2 READY */
@@ -607,7 +611,7 @@
  static struct hakios_nas_client nas_client;
  static bool nas_opened;
  static uint32_t nas_polls, nas_changes, nas_logged_answers;
-@@ -4026,6 +4275,58 @@
+@@ -4026,6 +4274,58 @@
  	return port_send(uim_port, uim_node, uim_port_number, request, sizeof(request)) == 0;
  }
  
@@ -666,7 +670,7 @@
  static void
  uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
  {
-@@ -4041,7 +4342,12 @@
+@@ -4041,7 +4341,12 @@
  		return;
  	}
  	if (message == UIM_CHANGE_PROVISIONING_SESSION) {
@@ -680,7 +684,7 @@
  		nas_ctl_asked = false;
  		return;
  	}
-@@ -4052,13 +4358,17 @@
+@@ -4052,13 +4357,17 @@
  		static const char *const card_states[] = { "ABSENT", "PRESENT", "ERROR" };
  		static const char *const app_states[] = { "unknown", "detected", "PIN1 WANTED", "PUK1 wanted", "personalization",
  		    "PIN1 blocked", "illegal", "READY" };
@@ -702,7 +706,7 @@
  		for (unsigned slot = 0; slot < slots && at + 6 <= size; slot++) {
  			unsigned card = v[at], apps = v[at + 5];
  
-@@ -4089,10 +4399,10 @@
+@@ -4089,10 +4398,10 @@
  						sim_ready_slot = slot + 1;
  					}
  				}
@@ -716,7 +720,7 @@
  				}
  				at += 7 + aid + 7;
  			}
-@@ -4131,39 +4441,19 @@
+@@ -4131,39 +4440,19 @@
  			(void)port_send(uim_port, uim_node, uim_port_number, sw, sizeof(sw));
  			sim_reprobe_us = now_us() + 6000000ULL;
  		}
@@ -769,7 +773,7 @@
  		}
  	}
  }
-@@ -4335,12 +4625,110 @@
+@@ -4335,12 +4624,112 @@
  #define MODE_AIRPLANE                   2
  static volatile int cellular_mode;              /* what iOS asks (bits above) */
  static volatile int cellular_mode_applied;      /* what the modem's thread has done: 0, 1 (data off) or 2 (airplane) */
@@ -815,6 +819,8 @@
 +	int maxv = (which == 0) ? 3 : 2;
 +	char who[32] = "";
 +	int error;
++
++	(void)arg1;
 +
 +	error = sysctl_handle_int(oidp, &value, 0, req);
 +	if (error != 0 || req->newptr == USER_ADDR_NULL) {
@@ -880,7 +886,7 @@
  
  static int
  cellular_mode_effective(int bits)
-@@ -4374,11 +4762,11 @@
+@@ -4374,11 +4763,11 @@
  	return 0;
  }
  
@@ -894,7 +900,7 @@
  }
  
  
-@@ -4928,6 +5316,7 @@
+@@ -4928,6 +5317,7 @@
  #define VOICE_ALL_CALL_STATUS_IND       0x002eu
  #define VOICE_GET_ALL_CALL_INFO         0x002fu
  #define VOICE_SPEECH_CODEC_IND          0x0037u
@@ -902,7 +908,7 @@
  
  #define QMI_IMSA_SVC                    0x21u
  #define IMSA_GET_REG_STATUS             0x0020u
-@@ -5099,6 +5488,9 @@
+@@ -5099,6 +5489,9 @@
  		if (count > 0 && sz < 8u) {
  			say("voice: info_tlv %#x count=%u short sz=%u\n", (unsigned)info_tlv, count, (unsigned)sz);
  		}
@@ -912,7 +918,7 @@
  		voice_calls = active;
  	}
  	/* Log call_end_reason_list (TLV 0x16 in 0x2E) if present. */
-@@ -5159,6 +5551,14 @@
+@@ -5159,6 +5552,14 @@
  		if (message == VOICE_DIAL_CALL && result == 0) {
  			(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
  		}
@@ -927,7 +933,7 @@
  	} else if (message == VOICE_INDICATION_REGISTER) {
  		uint32_t result = 1u, error = 0u;
  
-@@ -5215,14 +5615,20 @@
+@@ -5215,14 +5616,20 @@
  		}
  		return voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
  	}
@@ -952,7 +958,7 @@
  		while (*p == ' ') {
  			p++;
  		}
-@@ -5237,6 +5643,22 @@
+@@ -5237,6 +5644,22 @@
  		if (n == 0) {
  			return EINVAL;
  		}
@@ -975,7 +981,7 @@
  		tlvs[0] = 0x01u;
  		tlvs[1] = (uint8_t)n;
  		tlvs[2] = 0;
-@@ -5245,9 +5667,12 @@
+@@ -5245,9 +5668,12 @@
  		tlvs[5u + n] = 0;
  		tlvs[6u + n] = 0x00u;           /* voice call */
  		voice_dials++;
@@ -989,7 +995,7 @@
  	if (op == 'A' || op == 'E' || op == 'U') {
  		unsigned cid = 0;
  		uint8_t tlv[4];
-@@ -5277,6 +5702,9 @@
+@@ -5277,6 +5703,9 @@
  			return EINVAL;
  		}
  		say("voice: audio route -> %s\n", spk ? "SPEAKER" : "EARPIECE");
@@ -999,7 +1005,7 @@
  		return 0;
  	}
  	if (op == 'T') {
-@@ -5425,7 +5853,18 @@
+@@ -5425,7 +5854,18 @@
  	}
  	voice_node = node;
  	voice_port_number = port;
@@ -1018,7 +1024,7 @@
  	(void)voice_request(VOICE_INDICATION_REGISTER, ind_reg, sizeof(ind_reg));
  	(void)voice_request(VOICE_GET_ALL_CALL_INFO, NULL, 0);
  }
-@@ -5620,8 +6059,13 @@
+@@ -5620,8 +6060,13 @@
  	imsa_bound = false;
  	imsa_next_us = 0;
  	imsa_polls = 0;
@@ -1034,7 +1040,7 @@
  }
  
  static void
-@@ -5781,7 +6225,11 @@
+@@ -5781,7 +6226,11 @@
  	imss_port_number = port;
  	imss_enable_sent = false;
  	say("imss: QMI IMSS (0x12) is at node %u port %u\n", node, port);
@@ -1047,7 +1053,7 @@
  }
  
  static void
-@@ -5886,6 +6334,39 @@
+@@ -5886,6 +6335,39 @@
  }
  
  static void
@@ -1087,7 +1093,7 @@
  data_reset(void)
  {
  	if (wds_up) {
-@@ -5905,6 +6386,8 @@
+@@ -5905,6 +6387,8 @@
  	wds_wda_asked = wds_wda_done = wds_wda_set = false;
  	wds_bind_asked = wds_bound = wds_family_asked = false;
  	wds_start_asked = wds_subs_sent = wds_profiles_asked = wds_profiles_done = false;
@@ -1096,7 +1102,7 @@
  	wds_profile_count = wds_profile_read = wds_start_turn = 0;
  	bzero(wds_profile_apn, sizeof(wds_profile_apn));
  }
-@@ -6145,7 +6628,7 @@
+@@ -6145,7 +6629,7 @@
  		say("wds: the client %s to mux %u of the embedded port (result %u error %u)\n",
  		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error);
  	} else if (message == WDS_BIND_SUBSCRIPTION) {
@@ -1105,7 +1111,7 @@
  	} else if (message == WDS_SET_IP_FAMILY) {
  		say("wds: the IP family (IPv4) %s (result %u error %u)\n", result == 0 ? "is set" : "is not set", result, error);
  	} else if (message == WDS_GET_PROFILE_LIST) {
-@@ -6500,8 +6983,8 @@
+@@ -6500,8 +6984,8 @@
  		0x11, 1, 0, DATA_MUX,
  	};
  	static const uint8_t family_tlv[] = { 0x01, 1, 0, WDS_IP_FAMILY_IPV4 };
@@ -1115,7 +1121,7 @@
  
  	if (!ipa_data_ok || !hakios_ipa_data_ready()) {
  		return;
-@@ -6554,9 +7037,13 @@
+@@ -6554,9 +7038,13 @@
  	 * Interface with CALL_FAILED / GENERIC_NO_SERVICE (QMI error 14, call end reason 3).
  	 */
  	if (!wds_subs_sent) {
@@ -1130,7 +1136,7 @@
  		}
  		return;
  	}
-@@ -7074,7 +7561,9 @@
+@@ -7074,7 +7562,9 @@
  		return;
  	}
  	if (!ims_wds_subs_sent) {
@@ -1141,7 +1147,7 @@
  		ims_wds_subs_sent = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
  		    WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
  		return;
-@@ -7548,6 +8037,62 @@
+@@ -7548,6 +8038,62 @@
  	    wda_port != NULL && dpm_port != NULL && ipa_host_port != NULL && ipa_client_port != NULL;
  }
  
@@ -1204,7 +1210,7 @@
  /* Each pass of the service loop: the questions that are due and the answers' consequences. */
  static void
  qmi_tick(void)
-@@ -7617,6 +8162,8 @@
+@@ -7617,6 +8163,8 @@
  		}
  	}
  	cellular_mode_tick(now);
