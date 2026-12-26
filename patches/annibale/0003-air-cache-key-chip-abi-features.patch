@@ -1,0 +1,106 @@
+diff --git a/tools/userland-driver/annibalemetal_device_caps.inc b/tools/userland-driver/annibalemetal_device_caps.inc
+index 814e449..ef5d8d6 100644
+--- a/tools/userland-driver/annibalemetal_device_caps.inc
++++ b/tools/userland-driver/annibalemetal_device_caps.inc
+@@ -745,6 +745,21 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
+ 	return @"Adreno (Annibale; the GPU is not started)";
+ }
+ 
++/*
++ * The GPU chip id as the kernel reports it (MSM PARAM 0x03, low 32 bits: 0x44050001 for
++ * Adreno 830), or 0 when the GPU is not started. Part of the AIR disk cache key
++ * (annibalemetal_stitch.inc): a cache written on one chip is never read on another.
++ */
++- (uint64_t)annibaleChipId
++{
++	uint64_t chip = 0;
++
++	if (!gpu_param(_gpu, 0x03, &chip)) {
++		return 0;
++	}
++	return chip & 0xffffffffu;
++}
++
+ #include "annibalemetal_archive.inc"
+ 
+ /* The two buffer entry points of MTLDevice that nothing in the chain answers. Anything
+diff --git a/tools/userland-driver/annibalemetal_stitch.inc b/tools/userland-driver/annibalemetal_stitch.inc
+index fc914ee..58270e3 100644
+--- a/tools/userland-driver/annibalemetal_stitch.inc
++++ b/tools/userland-driver/annibalemetal_stitch.inc
+@@ -159,11 +159,52 @@ rw_stitch_dump_linked(id descriptor)
+  * constant values kept for the translator. Everything else goes to the function underneath,
+  * bitcodeData included.
+  */
++#include <dlfcn.h>
++#include <mach-o/loader.h>
+ #include <stdbool.h>
+ #include <sys/stat.h>
+ 
+ #define RW_AIR_CACHE_DIR "/private/var/db/annibale-aircache"
+ 
++/*
++ * Driver feature bits covered by the AIR cache key (annibale-air-v3). Bumped here when what the
++ * stitching path can emit for the same inputs changes without a new driver bundle (the bundle's
++ * own UUID is hashed too, so every build of AnnibaleMetal already invalidates the key). The key
++ * is: version tag, GPU chip id (kernel PARAM 0x03), driver bundle UUID (compiler/shader ABI),
++ * these feature bits, the base function's bitCodeHash, the requested/specialized name, the
++ * serialized function constants, the descriptor's compiler inputs and the compile-environment
++ * flags. AIR is bitcode: resource layout, attachment format and sample count are not inputs of
++ * this cache; Mesa's ir3 disk cache keys them in its own shader key.
++ */
++#define RW_AIR_CACHE_DRIVER_FEATURES 0x00000001u
++
++/* The AnnibaleMetal bundle's LC_UUID: the driver/compiler ABI this cache entry was made by. */
++static void
++rw_air_bundle_uuid(char out[64])
++{
++	Dl_info info;
++
++	snprintf(out, 64, "none");
++	if (dladdr((const void *)&rw_air_bundle_uuid, &info) == 0 || info.dli_fbase == NULL) {
++		return;
++	}
++	const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
++	if (mh->magic != MH_MAGIC_64) {
++		return;
++	}
++	const struct load_command *lc = (const struct load_command *)(mh + 1);
++	for (uint32_t i = 0; i < mh->ncmds; i++) {
++		if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
++			const uint8_t *u = ((const struct uuid_command *)lc)->uuid;
++			snprintf(out, 64, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++			         u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
++			         u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
++			return;
++		}
++		lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
++	}
++}
++
+ @interface AnnibaleMetalSpecializedFunction : NSProxy {
+ 	id _function;
+ 	NSString *_name;
+@@ -396,10 +437,21 @@ rw_air_cache_key(id function, NSString *name, NSString *specialized, id constant
+ 				return nil;
+ 			constant_bytes = constants;
+ 		}
++		uint64_t chip = 0;
++		SEL chip_sel = sel_getUid("annibaleChipId");
++		if (device == nil || ![device respondsToSelector:chip_sel])
++			return nil;
++		chip = ((uint64_t (*)(id, SEL))objc_msgSend)(device, chip_sel);
++		char driver_uuid[64] = { 0 };
++		rw_air_bundle_uuid(driver_uuid);
++		uint32_t features = RW_AIR_CACHE_DRIVER_FEATURES;
+ 		CC_SHA256_CTX ctx;
+ 		CC_SHA256_Init(&ctx);
+-		static const char version[] = "annibale-air-v2";
++		static const char version[] = "annibale-air-v3-chip-abi-features";
+ 		CC_SHA256_Update(&ctx, version, sizeof(version));
++		CC_SHA256_Update(&ctx, &chip, sizeof(chip));
++		CC_SHA256_Update(&ctx, driver_uuid, sizeof(driver_uuid));
++		CC_SHA256_Update(&ctx, &features, sizeof(features));
+ 		CC_SHA256_Update(&ctx, hash, CC_SHA256_DIGEST_LENGTH);
+ 		uint8_t present[] = { specialized != nil, constantValues != nil,
+ 				     compiler != nil, compile_stats(), internal, descriptor_kind,

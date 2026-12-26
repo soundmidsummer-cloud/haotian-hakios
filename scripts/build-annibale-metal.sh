@@ -82,11 +82,34 @@ if [ -n "$REJECTS" ] || [ "$DROPPED" != 0 ]; then
 	exit 1
 fi
 
-echo "== 2b. Applying haotian AnnibaleMetal boot-QoS patches (patches/annibale, --fuzz=0) =="
+echo "== 2a. Verifying Mesa shader-cache cross-UID permissions, ABI namespace and key inputs (K90 0015) =="
+grep -q 'ANNIBALE_IR3_CACHE_DIR' "$MESA_SRC/src/freedreno/ir3/ir3_disk_cache.c" || {
+	echo "FAIL: Mesa ir3 disk cache namespace missing (0015-ir3-disk-cache-darwin-uuid)" >&2
+	exit 1
+}
+grep -q 'get_darwin_macho_uuid' "$MESA_SRC/src/freedreno/ir3/ir3_disk_cache.c" || {
+	echo "FAIL: ir3 disk cache key lacks the libannibaleair build UUID (compiler/IR ABI)" >&2
+	exit 1
+}
+grep -q 'renderer = fd_dev_name(compiler->dev_id)' "$MESA_SRC/src/freedreno/ir3/ir3_disk_cache.c" || {
+	echo "FAIL: ir3 disk cache key lacks the GPU renderer (chip identity)" >&2
+	exit 1
+}
+grep -q 'fchmod(fd, 0666)' "$MESA_SRC/src/util/disk_cache_os.c" || {
+	echo "FAIL: Mesa shader cache files are not 0666 (cross-UID shared)" >&2
+	exit 1
+}
+grep -q 'chmod(path, 0777)' "$MESA_SRC/src/util/disk_cache_os.c" || {
+	echo "FAIL: Mesa shader cache directories are not 0777 (cross-UID shared)" >&2
+	exit 1
+}
+
+echo "== 2b. Applying haotian AnnibaleMetal patches (patches/annibale: boot QoS + AIR cache key; --fuzz=0) =="
 for p in "$ROOT"/patches/annibale/*.patch; do
 	case "$(basename "$p")" in
 		0001-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		0002-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" ;;
+		0003-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		*) echo "FAIL: unknown annibale patch $p" >&2; exit 1 ;;
 	esac
 done
@@ -96,6 +119,14 @@ grep -q 'QOS_CLASS_BACKGROUND' "$SRC/k90-kernel/tools/userland-driver/annibaleme
 }
 grep -q 'QOS_CLASS_BACKGROUND' "$MESA_SRC/src/gallium/drivers/freedreno/ir3/ir3_gallium.c" || {
 	echo "FAIL: annibale/0002 ir3 compile-queue QoS patch did not apply" >&2
+	exit 1
+}
+grep -q 'annibale-air-v3-chip-abi-features' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_stitch.inc" || {
+	echo "FAIL: annibale/0003 AIR cache key patch did not apply" >&2
+	exit 1
+}
+grep -q 'annibaleChipId' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_device_caps.inc" || {
+	echo "FAIL: annibale/0003 chip-id accessor did not apply" >&2
 	exit 1
 }
 REJECTS="$(find "$SRC/k90-kernel" "$MESA_SRC" -name '*.rej' 2>/dev/null | LC_ALL=C sort || true)"
