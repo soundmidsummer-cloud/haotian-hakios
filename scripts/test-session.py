@@ -12,6 +12,7 @@ validate = runpy.run_path('scripts/validate-session.py')['validate']
 for line in ('', 'bb=1 voice_audio=0', 'bb=0 voice_audio=1 mic_pad_db=18'):
     validate(line)
 for line in ('bb=2', 'bb=01', 'bb=1 bb=0', 'voice_audio=-1', 'bb=1 voice_audio=1',
+             'ufs_write=1', 'ufs_write=0x1', 'var_apfs=1', 'scmi_gov=1 xuanyuan_schedd=1',
              'mic_pad_db=19', 'voice_audio', 'mic_pad_db=-5'):
     try:
         validate(line)
@@ -89,7 +90,10 @@ k = root / 'upstream/kernel'
 board = k / 'drivers/board'
 pins = re.findall(r'^#define RWNFC_PIN_(\w+)\s+(\d+)u', (board / 'nfc_sm8750.h').read_text(), re.M)
 assert dict(pins) == dict(SDA='40', SCL='41', VEN='42', CLKREQ='99', ESE_NRESET='46', IRQ='75')
-assert not set(range(32, 36)).intersection(int(value) for _, value in pins)
+touch = Path('board.dts').read_text().split('touch {', 1)[1].split('};', 1)[0]
+bus = re.search(r'bus-pins\s*=\s*<([0-9 ]+)>', touch)
+assert bus and list(map(int, bus[1].split())) == [32, 33, 34, 35]
+assert not set(bus[1].split()).intersection(value for _, value in pins)
 assert 'ST21NFC@0x08' in (board / 'nfc_sm8750.c').read_text()
 assert 'xuanyuan-schedd' not in (board / 'scmi_perf.c').read_text()
 audio = (board / 'audio_sm8750.c').read_text()

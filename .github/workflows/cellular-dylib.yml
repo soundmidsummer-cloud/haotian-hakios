@@ -16,6 +16,8 @@ on:
       - 'tools/hakios_product_profile.h'
       - 'product/**'
       - 'scripts/product_profile.py'
+      - 'scripts/test-session.py'
+      - 'patches/kernel-*.patch'
       - 'tools/inject_chrono26.c'
       - 'tools/inject_bb26.c'
       - 'tools/inject_bb26_cxx.cpp'

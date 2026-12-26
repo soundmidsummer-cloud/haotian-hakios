@@ -493,6 +493,10 @@ if [ "$MODE" = "static" ]; then
 		fail "check.yml missing the memory window host tests"
 	fi
 
+	need_file "$ROOT/scripts/test-board-models.sh"
+	for compiler in gcc clang; do
+		has "$ROOT/.github/workflows/check.yml" "CC=$compiler bash scripts/test-board-models.sh" "board models with $compiler"
+	done
 	python3 "$ROOT/scripts/test-session.py" --static || fail "session and injection contracts"
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
 	[ "$fails" -eq 0 ]

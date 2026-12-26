@@ -658,3 +658,7 @@
 ## 离线整合记录
 
 共同基点 02ae7da。fd7e16c 合并 0b6b8ca 与 f6c6dc3，2e9cf36 纳入 aca9bc5。522f9f4 的 check 51967551393 和 cellular-dylib 51967551442 通过，仅对该提交有效。当前 SHA 必须重新查 Actions。新用例覆盖 QMI 事务归属、双卡交接、麦克风衰减、XPC 分流和镜像参数，见 [OFFLINE](docs/OFFLINE.md)。实机全部 PENDING_DEVICE_TEST。
+
+### 扩展宿主模型
+
+4700262 的 check 51968340687、kernel 51968340662、cellular-dylib 51968340667、annibale-metal 51968340702 成功。旧版 522f9f4 的 XNULoader 未获 runner，不能作成功证据。另行运行 workbench 时发现 SCMI / thermal 模型缺依赖及策略配置。0161 只修模型。GCC 与 Clang 各自验证 37 项 SCMI 与 31 项热管理场景。上游 UFS 自带可选写路径，集成打包门禁拒绝写开关和持久 /var。主机结果不覆盖实际启动及音质、功耗、蜂窝、定位，均为 PENDING_DEVICE_TEST。

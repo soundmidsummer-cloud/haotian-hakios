@@ -90,6 +90,12 @@ jobs:
             CC=$compiler python3 scripts/test-session.py
           done
 
+      - name: Board models (SCMI, TSENS, NAS, touch, UFS, sensors, Wi-Fi, audio, GPU)
+        working-directory: phone
+        run: |
+          CC=gcc bash scripts/test-board-models.sh
+          CC=clang bash scripts/test-board-models.sh
+
       - name: Host power policy, DCVS and GPU lifetime regression
         working-directory: phone
         run: |

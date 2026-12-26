@@ -201,5 +201,5 @@ adb -s $SERIAL shell 'ls /System/Library/EventTimingProfiles /Library/Audio/Tuni
 ## 9. 诚实口径
 
 - **AI 已完成并可复现**：Phase 1 审计；Phase 2 分支、六层 Profile、硬编码收拢、loader `kernel-0149`、门禁/CI 接入、文档同步；Phase 3 内存窗口开关（`kernel-0150` 40 页引导页表、`kernel-0151` loader `memsize`、profile 档位、两个打包器的 `--mem-window`、`scripts/test-memory-window.py`）；Phase 4 GPU（`kernel-0152` 回收重试 + `NO_RANGE`、`kernel-0153` `gpu_ib256`、`patches/annibale/0003` AIR 缓存键、`scripts/test-gpu-phase4.py`、构建脚本缓存权限校验），以及各 Phase 报告列出的沙盒/CI 验证（见 `phase4/PHASE4_REPORT.md`）。
-- **未做 / 待确认**：真机验证（D-01..D-10）；默认窗口仍为 7.75 GiB；`gpu_reclaim=1`/`gpu_ib256=0` 为默认，256-IB 与 BO spare 池未上真机；K90 未整体升级，NativeMetal 未启动。
+- **未做 / 待确认**：真机验证（D-01..D-10）；默认窗口仍为 7.75 GiB；`gpu_reclaim=0`/`gpu_ib256=0` 为默认，256-IB 与 BO spare 池未上真机；K90 未整体升级，NativeMetal 未启动。
 - **`PENDING_DEVICE_TEST`**：D-01..D-10 全部；任何 FPS / 温控 / 内存实测值均不存在；§3.3 的 KVA 数字与 §4 的 256-IB 分块/回收模型是源码常量算术/策略模型，不是真机测量。

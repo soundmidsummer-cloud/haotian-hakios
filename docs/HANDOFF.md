@@ -7,7 +7,7 @@
 
 ---
 
-> [整合矩阵、边界、开关与上机命令](OFFLINE.md) · `main@0b6b8ca` + `port/iphone17promax@aca9bc5` · 159 kernel + 8 OpenCore。以下 H 编号均为历史，整合版所有上机项均为 `PENDING_DEVICE_TEST`。
+> [整合矩阵、边界、开关与上机命令](OFFLINE.md) · `main@0b6b8ca` + `port/iphone17promax@aca9bc5` · 160 kernel + 8 OpenCore。以下 H 编号均为历史，整合版所有上机项均为 `PENDING_DEVICE_TEST`。
 
 ## 1. 当前仓库与基线状态
 
@@ -176,6 +176,6 @@ fastboot boot F:\ios-haotian\work\p8c-ci\boot-p8c-adb-resident.img
 adb -s UEFI000001 push F:\ios-haotian\work\p8c-ci\p8c-423ff4b.xnup /ram/
 adb -s UEFI000001 shell start
 
-# 4. 运行静态构建门禁（当前 167 patches；本地 upstream 未打补丁时的 13 项提示属预期）
+# 4. 运行静态构建门禁（当前 168 patches；本地 upstream 未打补丁时的 13 项提示属预期）
 & 'C:\Program Files\Git\bin\bash.exe' -c 'export TMPDIR=/f/ios-haotian/work/tmp; export PATH=/f/ios-haotian/work/tmp/bin:$PATH; bash scripts/verify-build-gates.sh --static'
 ```

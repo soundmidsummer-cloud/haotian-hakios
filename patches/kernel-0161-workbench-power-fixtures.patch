@@ -1,0 +1,331 @@
+diff --git a/workbench/scmi_perf_test.c b/workbench/scmi_perf_test.c
+index 3cd607a..6798db0 100644
+--- a/workbench/scmi_perf_test.c
++++ b/workbench/scmi_perf_test.c
+@@ -161,6 +161,10 @@ channel(void)
+ 
+ #pragma GCC diagnostic ignored "-Wformat"
+ #include "board/board.c"
++/* The direct LEVEL_SET scenarios predate the dynamic governor. Keep
++ * those tests deterministic, with no input, GPU or compositor activity. */
++uint64_t hakios_touch_last, hakios_gen8_retired_ticks;
++uint32_t hakios_fb_swaps_shown(void) { return 0; }
+ #include "board/scmi_perf.c"
+ #include "board/thermal_core.h"
+ 
+@@ -304,7 +308,7 @@ static void
+ raises_when_asked(void)
+ {
+ 	channel();
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(sets == 3, "one set per domain: %u", sets);
+ 	for (unsigned d = 0; d < 3; d++) {
+@@ -343,7 +347,7 @@ read_back_fails(void)
+ {
+ 	channel();
+ 	level_fails_after_a_set = true;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(sets == 3 && logged("scmi-perf: domain 0 asked for level 3000: status 0, now -1"), "said: %s", log_text);
+ }
+@@ -378,7 +382,7 @@ longer_answers(void)
+ 
+ 	channel();
+ 	extra_words = 3;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(logged("SCMI performance 4.0, 3 domains") && hakios_scmi_perf_domain(2, &found, &top) && found == 1002 && top == 3002,
+ 	    "taken as they are: %s", log_text);
+@@ -402,7 +406,7 @@ static void
+ sets_are_clamped_and_errors_preserve_state(void)
+ {
+ 	channel();
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(sets == 3, "each raised: %u", sets);
+ 	CHECK(hakios_scmi_perf_set(0, UINT32_MAX) == 0 && levels[0] == 3000, "clamped to the top");
+@@ -422,7 +426,7 @@ static void
+ taken_without_an_answer(void)
+ {
+ 	channel();
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	behaviour = OTHER_TOKEN;                /* (the firmware sets the level; its answer carries another token) */
+ 	CHECK(hakios_scmi_perf_set(0, 2500) == -103 && levels[0] == 2500, "the level taken, the answer not ours");
+@@ -438,7 +442,7 @@ incomplete_domains_are_not_exposed(void)
+ {
+ 	channel();
+ 	missing_level = true;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	uint32_t found, top;
+ 
+@@ -460,7 +464,7 @@ short_answers(void)
+ 
+ 	channel();
+ 	short_of = messages[i];
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	if (i < 2) {
+ 		CHECK(logged("SCMI performance protocol unavailable") && !hakios_scmi_perf_domain(0, &found, &top), "case %u: none: %s", i,
+@@ -482,7 +486,7 @@ top_at_the_level(void)
+ 	channel();
+ 	top_at_level = 0;
+ 	top_below_level = 1;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(hakios_scmi_perf_domain(0, &found, &top) && found == 1000 && top == 1000, "the top at the level: %u, %u", found, top);
+ 	CHECK(!hakios_scmi_perf_domain(1, &found, &top), "a top under the level: not handed on");
+@@ -516,7 +520,7 @@ failed_raise_not_raised_by_thermal(void)
+ 
+ 	channel();
+ 	refuse_first_set_of = 1;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(levels[0] == 3000 && levels[1] == 1001 && levels[2] == 3002, "the others raised: %u %u %u", levels[0], levels[1], levels[2]);
+ 	CHECK(hakios_scmi_perf_domain(0, &found, &top) && top == 3000, "a raised one handed on with its top: %u", top);
+@@ -534,7 +538,7 @@ static void
+ set_below_the_floor_clamped(void)
+ {
+ 	channel();
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(hakios_scmi_perf_set(0, 0) == 0 && levels[0] == 1000, "clamped to the level found: %u", levels[0]);
+ 	CHECK(hakios_scmi_perf_set(2, 999) == 0 && levels[2] == 1002, "and just under it: %u", levels[2]);
+@@ -550,7 +554,7 @@ not_indexed_not_handed_on(void)
+ 
+ 	channel();
+ 	not_indexed = 1;
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(hakios_scmi_perf_domain(0, &found, &top) && levels[0] == 3000, "the indexed one before it as before");
+ 	CHECK(!hakios_scmi_perf_domain(1, &found, &top) && !hakios_scmi_perf_domain(2, &found, &top), "it and the next not handed on");
+@@ -564,7 +568,7 @@ static void
+ quiesce_with_the_channel_left_busy(void)
+ {
+ 	channel();
+-	boot_args = "scmi_perf=2";
++	boot_args = "scmi_perf=2 scmi_gov=0";
+ 	hakios_scmi_perf_init();
+ 	CHECK(levels[0] == 3000 && levels[2] == 3002, "raised");
+ 	unsigned rung = rings;
+diff --git a/workbench/thermal_driver_test.c b/workbench/thermal_driver_test.c
+index 0e83403..1abda2c 100644
+--- a/workbench/thermal_driver_test.c
++++ b/workbench/thermal_driver_test.c
+@@ -173,6 +173,14 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
+ 
+ #include "board/board.c"
+ #define HAKIOS_MMIO_TEST 1
++/* No compositor or diagnostic SCMI domains in this TSENS model.
++ * Exercise steady-state thermal thresholds without a boot grace interval. */
++uint32_t hakios_fb_swaps_shown(void) { return 0; }
++unsigned
++hakios_scmi_perf_status(unsigned domain, uint32_t *cur, uint32_t *top, uint32_t *cap, uint32_t *busy)
++{
++	return 0;
++}
+ #include "board/thermal.c"
+ 
+ /* ---- the scenarios ------------------------------------------------------------------------------ */
+@@ -257,7 +265,7 @@ static void
+ heat_and_cool(void)
+ {
+ 	phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(get("most") == 5, "the small group from row 8 to its floor row 3: %u", get("most"));
+ 	usleep(300000);
+@@ -293,7 +301,7 @@ osm_chip(void)
+ 	board = "phone-keys";
+ 	osm = true;
+ 	lmh[1] = 600;                           /* 11520 MHz: [9:0] counts, not [7:0] */
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	WAIT_FOR(strstr(tl_lines, "limit") != NULL, 1000);
+ 	CHECK(strstr(tl_lines, " hottest 600 sensor 3 limit 1920,11520 asked 1920,1920 ") != NULL, "the line: %.200s", tl_lines);
+@@ -313,7 +321,7 @@ group_not_in_charge(void)
+ {
+ 	phone(500);
+ 	enabled[1] = 0;
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(logged("thermal: group 1: the hardware is not in charge of its clock: looked at, never held back"), "said: %s", log_text);
+ 	phone(720);
+@@ -347,7 +355,7 @@ static void
+ scmi_heat_and_cool(void)
+ {
+ 	scmi_phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(get("most") == 9, "the second domain from its top 12 to 3: %u", get("most"));
+ 	usleep(300000);
+@@ -366,7 +374,7 @@ static void
+ scmi_refused(void)
+ {
+ 	scmi_phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	scmi_refusals = 3;
+ 	scmi_phone(720);
+@@ -381,7 +389,7 @@ static void
+ scmi_refused_at_critical(void)
+ {
+ 	scmi_phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	usleep(200000);
+ 	scmi_phone(960);
+@@ -395,7 +403,7 @@ static void
+ critical(void)
+ {
+ 	phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	usleep(200000);
+ 	phone(960);
+@@ -410,7 +418,7 @@ never_raises(void)
+ {
+ 	phone(500);
+ 	perf[0] = perf[1] = perf[2] = 0;        /* cpufreq=0: 300 MHz */
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	phone(800);
+ 	perf[0] = perf[1] = perf[2] = 0;
+@@ -426,7 +434,7 @@ row_past_the_table(void)
+ {
+ 	phone(500);
+ 	perf[0] = 0x80000037;
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(get("most") == 5, "held back from the table's last row, 8, to the floor, 3: %u", get("most"));
+ 	phone(800);
+@@ -463,7 +471,7 @@ silent_sensors(void)
+ 	uint32_t held, rows[3];
+ 
+ 	phone(720);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	WAIT_FOR(get("step") >= 3, 2000);
+ 	for (unsigned c = 0; c < 2; c++) {
+@@ -496,7 +504,7 @@ hottest_sensor_silent(void)
+ 	uint32_t held;
+ 
+ 	phone(720);                             /* 72.0 C, the other sensor 67.0 C */
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	WAIT_FOR(get("step") >= 3, 2000);
+ 	sensor[0][3] = 0;                       /* the hot one: no reading */
+@@ -540,7 +548,7 @@ silence_said_once_each_time(void)
+ 	const char *why = "1 sensor that answered before is silent: held back";
+ 
+ 	phone(720);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	WAIT_FOR(get("step") >= 3, 2000);
+ 	sensor[0][3] = 0;                       /* the hot one: no reading */
+@@ -570,7 +578,7 @@ static void
+ tuned_while_running(void)
+ {
+ 	phone(650);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	usleep(300000);
+ 	CHECK(get("step") == 0, "65 C under the default trip");
+@@ -586,7 +594,7 @@ static void
+ thresholds_held_to_sense(void)
+ {
+ 	phone(685);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(try_as_root("critical", 1500) == EINVAL && get("critical") == 950, "critical 150 C refused: %u", get("critical"));
+ 	CHECK(try_as_root("trip", -5) == EINVAL && get("trip") == 700, "a negative trip refused: %u", get("trip"));
+@@ -607,7 +615,7 @@ unknown_board(void)
+ {
+ 	phone(900);
+ 	board = "some-new-phone";
+-	boot_args = "thermal=2";
++	boot_args = "thermal=2 th_boot_grace=0";
+ 	hakios_thermal_init();
+ 	usleep(100000);
+ 	CHECK(writes == 0 && foreign == 0, "nothing touched");
+@@ -620,7 +628,7 @@ board_without_thermal(void)
+ {
+ 	phone(900);
+ 	board = "qemu-virt";
+-	boot_args = "thermal=2";
++	boot_args = "thermal=2 th_boot_grace=0";
+ 	hakios_thermal_init();
+ 	usleep(100000);
+ 	CHECK(writes == 0 && foreign == 0, "nothing touched");
+@@ -631,7 +639,7 @@ static void
+ bad_policy(void)
+ {
+ 	phone(500);
+-	boot_args = "thermal=2 th_trip=900 th_clear=950 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_trip=900 th_clear=950 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(logged("the defaults"), "a clear above the trip is refused");
+ 	CHECK((int32_t)get("trip") == 700 && (int32_t)get("clear") == 620, "%d %d", (int32_t)get("trip"), (int32_t)get("clear"));
+@@ -642,7 +650,7 @@ static void
+ clear_at_the_trip(void)
+ {
+ 	phone(500);
+-	boot_args = "thermal=2 th_trip=800 th_clear=800 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_trip=800 th_clear=800 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(logged("the defaults") && (int32_t)get("trip") == 700, "a clear at the trip is refused: %s", log_text);
+ }
+@@ -723,7 +731,7 @@ step_for_the_gpu(void)
+ 	uint32_t of = 99;
+ 
+ 	phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(hakios_thermal_step(&of) == 0 && of == 5, "cool: 0 of 5, not %u of %u", hakios_thermal_step(NULL), of);
+ 	CHECK(!logged("looking only"), "thermal=2 does not say it only looks: %s", log_text);
+@@ -738,7 +746,7 @@ scmi_without_levels(void)
+ {
+ 	scmi_phone(900);
+ 	scmi_domains = 0;
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	CHECK(logged("SCMI gave no levels") && logged("(thermal=1: looking only)"), "said: %s", log_text);
+ 	usleep(300000);
+@@ -751,7 +759,7 @@ static void
+ quiesce_when_cool(void)
+ {
+ 	phone(500);
+-	boot_args = "thermal=2 th_period_ms=100";
++	boot_args = "thermal=2 th_boot_grace=0 th_period_ms=100";
+ 	hakios_thermal_init();
+ 	usleep(300000);
+ 	hakios_thermal_quiesce();
