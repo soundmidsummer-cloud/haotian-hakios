@@ -730,19 +730,23 @@ jobs:
           # Pure-C (zero Foundation/ObjC, zero vm_protect) CoreMedia endpointmanager.xpc anonymous stub for audiomxd
           # Ported from GIT-LINCC/nx789j-hakios-ios26 userland/inject_audiomxd26.c (eliminates ~148% idle launchd+audiomxd CPU storm)
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-audiomxd.dylib \
-            -framework CoreFoundation -o "$D26/libhakios-audiomxd.dylib" "$PWD/tools/inject_audiomxd.c"
+            -framework CoreFoundation \
+            -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create \
+            -Wl,-U,_xpc_endpoint_create -Wl,-U,_xpc_connection_create_from_endpoint \
+            -o "$D26/libhakios-audiomxd.dylib" "$PWD/tools/inject_audiomxd.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib \
             -o "$D26/libhakios-bluetool.dylib" "$KROOT/darwin/userland/inject_bluetool.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib \
             -lobjc -o "$D26/liblocationd-silo.dylib" "$KROOT/components/location/inject_locationd.c"
           # GNSS device for gpsd (QMI LOC -> /dev/hakios -> kern.hakios.gnss*) + locationd fixes
-          xcrun --sdk iphoneos clang++ "${DYN_FLAGS[@]}" -std=c++17 -fvisibility=hidden -dynamiclib \
+          xcrun --sdk iphoneos clang++ "${DYN_FLAGS[@]}" -std=c++17 -fblocks -fvisibility=hidden -dynamiclib \
             -install_name /hakios/lib/libhakios-gnss.dylib \
             -o "$D26/libhakios-gnss.dylib" "$KROOT/components/location/gnss_device.cpp" \
             "$KROOT/components/location/tbd/libPCITransport.tbd" \
             "$KROOT/components/location/tbd/libTelephonyUtilDynamic.tbd"
-          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib \
-            -framework CoreFoundation -o "$D26/libhakios-locationd.dylib" \
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib \
+            -framework CoreFoundation -Wl,-U,_proc_pidpath_audittoken -Wl,-U,_bootstrap_look_up \
+            -o "$D26/libhakios-locationd.dylib" \
             "$KROOT/components/location/inject_locationd_gnss.c" "$KROOT/components/location/tbd/CoreGPS.tbd"
           # XTRA GNSS predicted orbits fetcher
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fobjc-arc -framework Foundation \

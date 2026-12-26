@@ -40,7 +40,10 @@ jobs:
             -framework Foundation -lobjc -o libhakios-calls.dylib tools/inject_calls.m
           xcrun --sdk iphoneos clang -arch arm64e -O1 -mios-version-min=16.0 -fblocks \
             -dynamiclib -install_name /hakios/lib/libhakios-audiomxd.dylib \
-            -framework CoreFoundation -o libhakios-audiomxd.dylib tools/inject_audiomxd.c
+            -framework CoreFoundation \
+            -Wl,-U,_xpc_connection_create_mach_service -Wl,-U,_xpc_connection_create \
+            -Wl,-U,_xpc_endpoint_create -Wl,-U,_xpc_connection_create_from_endpoint \
+            -o libhakios-audiomxd.dylib tools/inject_audiomxd.c
           for f in libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib; do
             codesign --force --sign - "$f"
             lipo -archs "$f"

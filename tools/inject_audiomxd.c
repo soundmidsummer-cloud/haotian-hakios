@@ -454,6 +454,15 @@ extern void xpc_dictionary_set_int64(xpc_object_t xdict, const char *key, int64_
 extern void xpc_dictionary_set_uint64(xpc_object_t xdict, const char *key, uint64_t value);
 #endif
 
+/*
+ * iPhoneOS SDK <xpc/connection.h> marks xpc_connection_create_mach_service
+ * API_UNAVAILABLE(ios) even though libxpc exports _xpc_connection_create_mach_service
+ * on-device. Use an asm-aliased prototype for call-through and __DATA,__interpose.
+ */
+extern xpc_connection_t hakios_xpc_connection_create_mach_service(
+	const char *name, dispatch_queue_t targetq, uint64_t flags)
+	__asm__("_xpc_connection_create_mach_service");
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void *replacement; const void *replacee; } \
 	_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
@@ -909,9 +918,9 @@ rw_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq
 			}
 		}
 	}
-	return xpc_connection_create_mach_service(name, targetq, flags);
+	return hakios_xpc_connection_create_mach_service(name, targetq, flags);
 }
-DYLD_INTERPOSE(rw_xpc_connection_create_mach_service, xpc_connection_create_mach_service)
+DYLD_INTERPOSE(rw_xpc_connection_create_mach_service, hakios_xpc_connection_create_mach_service)
 
 __attribute__((constructor))
 static void
