@@ -1,0 +1,1295 @@
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -40,6 +40,8 @@
+     void (*changed)(void *, const struct hakios_nas_state *), void *context);
+ /* Get Serving System and Get Signal Info. Poll regularly until indications are configured. */
+ int hakios_nas_client_poll(struct hakios_nas_client *client);
++/* Bind this NAS reporting client to subscription 0 (Primary) or 1 (Secondary) and re-poll. */
++int hakios_nas_client_bind_sub(struct hakios_nas_client *client, uint8_t sub);
+ void hakios_nas_client_close(struct hakios_nas_client *client);
+ 
+ /* Publish a modem's NAS state and SIM presence to sysctl kern.hakios.cellular_* (implemented in
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -278,6 +278,30 @@
+ 	return 0;
+ }
+ 
++int
++hakios_nas_client_bind_sub(struct hakios_nas_client *client, uint8_t sub)
++{
++	uint8_t request[11] = { 0, 0, 0, 0x45, 0x00, 4, 0, 0x01, 1, 0, sub };
++	int error;
++
++	if (client == NULL || client->port == NULL || !client->connected) return -1;
++	client->transaction++;
++	if (client->transaction == 0) client->transaction++;
++	request[1] = (uint8_t)client->transaction;
++	request[2] = (uint8_t)(client->transaction >> 8);
++	error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
++	if (error != 0) return error;
++	hakios_say("nas: bind reporting client to sub %u\n", (unsigned)sub);
++	{
++		bool had = client->state.registered || client->state.has_signal;
++		client->state = (struct hakios_nas_state){0};
++		if (had && client->changed != NULL) {
++			client->changed(client->context, &client->state);
++		}
++	}
++	return hakios_nas_client_poll(client);
++}
++
+ void
+ hakios_nas_client_close(struct hakios_nas_client *client)
+ {
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -65,6 +65,7 @@
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
+ void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
+ void hakios_adsp_sm8750_set_event2(hakios_adsp_sm8750_event_fn fn);
++void hakios_adsp_sm8750_set_event3(hakios_adsp_sm8750_event_fn fn);
+ void hakios_adsp_sm8750_set_active(bool active);
+ void hakios_adsp_sm8750_set_mic_active(bool active);
+ bool hakios_aoss_qmp_send(const char *msg);
+@@ -293,7 +294,7 @@
+ static uint32_t g_reasm_total, g_reasm_got;
+ static bool g_reasm_on, g_reasm_over;
+ 
+-static hakios_adsp_sm8750_event_fn g_event_fn, g_event2_fn;
++static hakios_adsp_sm8750_event_fn g_event_fn, g_event2_fn, g_event3_fn;
+ static uint32_t g_wait_tok, g_wait_op, g_wait_words[16], g_wait_nwords;
+ static uint32_t g_wait_src, g_wait_dst;
+ static bool g_wait_done;
+@@ -1554,8 +1555,9 @@
+ 	}
+ 	hakios_adsp_sm8750_event_fn fn = g_event_fn;
+ 	hakios_adsp_sm8750_event_fn fn2 = g_event2_fn;
++	hakios_adsp_sm8750_event_fn fn3 = g_event3_fn;
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
+-	if (fn != NULL || fn2 != NULL) {
++	if (fn != NULL || fn2 != NULL || fn3 != NULL) {
+ 		uint32_t w[16] = { 0 };
+ 		uint32_t copy = MIN(plen, (uint32_t)sizeof(w));
+ 		if (copy > 0) memcpy(w, pay, copy);
+@@ -1565,6 +1567,9 @@
+ 		if (fn2 != NULL) {
+ 			fn2(op, tok, w, plen);
+ 		}
++		if (fn3 != NULL) {
++			fn3(op, tok, w, plen);
++		}
+ 	}
+ }
+ 
+@@ -2038,6 +2043,14 @@
+ 	lck_mtx_unlock(&a8750_gpr_mtx);
+ }
+ 
++void
++hakios_adsp_sm8750_set_event3(hakios_adsp_sm8750_event_fn fn)
++{
++	lck_mtx_lock(&a8750_gpr_mtx);
++	g_event3_fn = fn;
++	lck_mtx_unlock(&a8750_gpr_mtx);
++}
++
+ void
+ hakios_adsp_sm8750_set_active(bool active)
+ {
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -157,6 +157,9 @@
+ static bool g_mic_hw_ready, g_mic_wcd_ok, g_mic_running;
+ 
+ void hakios_mic_sm8750_set_speaker_active(bool on);
++bool hakios_mic_sm8750_kstart(void);
++void hakios_mic_sm8750_kstop(void);
++uint32_t hakios_mic_sm8750_kread(int16_t *dst, uint32_t max_samples);
+ 
+ void
+ hakios_mic_sm8750_set_speaker_active(bool on)
+@@ -1064,6 +1067,43 @@
+ 	return 0;
+ }
+ 
++bool
++hakios_mic_sm8750_kstart(void)
++{
++	lck_mtx_lock(&mic8750_mtx);
++	g_mic_open_clients++;
++	lck_mtx_unlock(&mic8750_mtx);
++	thread_wakeup((event_t)&g_mic_ctrl_ev);
++	return g_mic_ring != NULL;
++}
++
++void
++hakios_mic_sm8750_kstop(void)
++{
++	lck_mtx_lock(&mic8750_mtx);
++	if (g_mic_open_clients > 0) {
++		g_mic_open_clients--;
++	}
++	lck_mtx_unlock(&mic8750_mtx);
++	thread_wakeup((event_t)&g_mic_ctrl_ev);
++}
++
++uint32_t
++hakios_mic_sm8750_kread(int16_t *dst, uint32_t max_samples)
++{
++	uint32_t got = 0;
++	if (dst == NULL || max_samples == 0 || g_mic_ring == NULL) {
++		return 0;
++	}
++	lck_spin_lock(&mic8750_ring_lock);
++	while (got < max_samples && g_mic_ring_tail != g_mic_ring_head) {
++		dst[got++] = g_mic_ring[g_mic_ring_tail & MIC_RING_MASK];
++		g_mic_ring_tail++;
++	}
++	lck_spin_unlock(&mic8750_ring_lock);
++	return got;
++}
++
+ static int
+ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -34,16 +34,21 @@
+ extern bool hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
+ extern void hakios_adsp_sm8750_set_event(hakios_adsp_sm8750_event_fn fn);
++extern void hakios_adsp_sm8750_set_event3(hakios_adsp_sm8750_event_fn fn) __attribute__((weak));
+ extern void hakios_adsp_sm8750_set_active(bool active);
+ extern bool hakios_cs35l43_spk_setup(void);
+ extern bool hakios_cs35l43_spk_set_route(bool receiver);
+ extern void hakios_cs35l43_spk_power(bool on);
+ extern void hakios_cs35l43_spk_status(const char *when);
+ extern void hakios_mic_sm8750_set_speaker_active(bool on) __attribute__((weak));
++extern bool hakios_mic_sm8750_kstart(void) __attribute__((weak));
++extern void hakios_mic_sm8750_kstop(void) __attribute__((weak));
++extern uint32_t hakios_mic_sm8750_kread(int16_t *dst, uint32_t max_samples) __attribute__((weak));
+ extern lck_mtx_t hakios_smmu_lock;
+ 
+ void hakios_audio_sm8750_init(void);
+ void hakios_audio_sm8750_set_route(bool receiver);
++void hakios_voice_audio_sm8750_set_call(bool active, uint32_t vsid);
+ 
+ static volatile bool g_req_receiver;
+ static bool g_cur_receiver;
+@@ -479,6 +484,463 @@
+ 	}
+ }
+ 
++/* ---- Stage A2: SM8750 ADSP AudioReach VCPM Voice RX/TX SHMEM bridge (from Mi_acdb_cal.acdb) ---- */
++
++#define VOICE_DMA_OFFSET          0x20000u
++#define VOICE_BUFFER_BYTES        0x10000u
++#define VOICE_CMD_OFFSET          0xc000u
++#define VOICE_SLOT_STRIDE         2048u
++#define VOICE_SLOTS               4u
++#define VOICE_PERIOD_BYTES        (PERIOD_FRAMES * 2u)   /* 960 mono int16 = 1920 B */
++#define VOICE_RX_BASE_OFF         0x0000u
++#define VOICE_TX_BASE_OFF         0x3000u
++#define OUR_VOICE_PORT            0x2003u
++
++#define OP_GRAPH_STOP             0x01001003u
++#define OP_GRAPH_CLOSE            0x01001004u
++#define OP_READ_BUF               0x0400100bu
++#define OP_READ_BUF_DONE          0x05001005u
++
++#define MOD_RD_SHMEM              0x07001001u
++#define MOD_PCM_ENC               0x07001004u
++#define MOD_PLACEHOLDER_ENC       0x07001008u
++#define MOD_PLACEHOLDER_DEC       0x07001009u
++#define MOD_MFC                   0x07001015u
++#define MOD_TX_MAILBOX            0x07001056u
++#define MOD_RX_MAILBOX            0x07001057u
++
++#define VCPM_IID                  0x00000004u
++#define VCPM_PARAM_VOICE_CONFIG   0x08001162u
++#define VCPM_PROP_TAG_INFO        0x080011b2u
++#define VCPM_TAG_ENCODER          0x08001177u
++#define VCPM_TAG_TX_MAILBOX       0x08001178u
++#define VCPM_TAG_DECODER          0x0800117bu
++#define VCPM_TAG_RX_MAILBOX       0x0800117cu
++
++#define SG_VOICE_RX               0x4009u
++#define SG_VOICE_TX               0x400au
++#define IID_VRX_MBOX              0x6091u
++#define IID_VRX_DEC               0x6092u
++#define IID_VRX_MFC               0x6093u
++#define IID_VRX_ENC               0x6094u
++#define IID_VRX_SHMEM             0x6095u
++#define IID_VTX_SHMEM             0x60a1u
++#define IID_VTX_DEC               0x60a2u
++#define IID_VTX_MFC               0x60a3u
++#define IID_VTX_ENC               0x60a4u
++#define IID_VTX_MBOX              0x60a5u
++
++#define vsay(...) hakios_say("voice8750: " __VA_ARGS__)
++
++static volatile uint8_t *g_vbuf;
++static uint64_t g_vbuf_dsp;
++static uint32_t g_voice_map_handle, g_voice_token = 900u;
++static volatile bool g_voice_req_active;
++static volatile uint32_t g_voice_req_vsid = 0x11c05000u;
++static bool g_voice_running;
++static int g_voice_ctrl_ev, g_voice_rx_ev;
++static volatile uint32_t g_voice_rx_done_mask;
++static volatile uint32_t g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak;
++static volatile uint32_t g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak;
++
++static void
++vp_begin(struct gpr_pkt *p, uint32_t dst, uint32_t op)
++{
++	p->n = 0;
++	p_u32(p, 0);
++	p_u32(p, GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8));
++	p_u32(p, OUR_VOICE_PORT);
++	p_u32(p, dst);
++	p_u32(p, ++g_voice_token);
++	p_u32(p, op);
++}
++
++static bool
++vgpr_cmd(struct gpr_pkt *p, const char *what)
++{
++	uint32_t op = 0, words[4] = { 0 }, sent = 0;
++	memcpy(&sent, p->b + 20, 4);
++	if (p->n > 128u) {
++		uint32_t sz = p->n - 40u, hdr[4];
++		uint64_t at = g_vbuf_dsp + VOICE_CMD_OFFSET;
++		if (g_voice_map_handle == 0 || sz > VOICE_BUFFER_BYTES - VOICE_CMD_OFFSET || g_vbuf == NULL) {
++			vsay("%s: OOB too big (%u)\n", what, p->n);
++			return false;
++		}
++		for (uint32_t i = 0; i < sz; i++) {
++			g_vbuf[VOICE_CMD_OFFSET + i] = p->b[40u + i];
++		}
++		__builtin_arm_dsb(0xf);
++		hdr[0] = (uint32_t)at;
++		hdr[1] = (uint32_t)(at >> 32);
++		hdr[2] = g_voice_map_handle;
++		hdr[3] = sz;
++		memcpy(p->b + 24, hdr, sizeof(hdr));
++		p->n = 40u;
++		p_finish(p);
++	}
++	if (!hakios_adsp_sm8750_gpr_send(p->b, p->n, 2000u, &op, words, 4u)) {
++		vsay("%s: timeout/fail (rsp=%#x w0=%#x w1=%#x)\n", what, op, words[0], words[1]);
++		return false;
++	}
++	if (op == OP_MEM_MAP_DONE) {
++		g_voice_map_handle = words[0];
++		vsay("%s: handle=%#x\n", what, g_voice_map_handle);
++		return true;
++	}
++	bool ok = (op == GPR_BASIC_RSP_RESULT && words[0] == sent && words[1] == 0);
++	vsay("%s: %s (op=%#x w0=%#x w1=%#x)\n", what, ok ? "OK" : "ERR", op, words[0], words[1]);
++	return ok;
++}
++
++static bool
++vgraph_ctrl(uint32_t op, uint32_t sg, const char *what)
++{
++	struct gpr_pkt p;
++	vp_begin(&p, APM_IID, op);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, APM_IID, 0x08001005u);
++	p_u32(&p, 1); p_u32(&p, sg);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return vgpr_cmd(&p, what);
++}
++
++struct v_lnk { uint32_t from, fport, to, tport; };
++
++static void
++vp_voice_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t vsid,
++    const struct gpr_mod *m, unsigned nm, const struct v_lnk *l, unsigned nl,
++    uint32_t tag0, uint32_t iid0, uint32_t tag1, uint32_t iid1)
++{
++	vp_begin(p, APM_IID, OP_GRAPH_OPEN);
++	uint32_t cmd = p_cmd_begin(p);
++	uint32_t at = p_param_begin(p, APM_IID, 0x08001001u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 4);
++	p_u32(p, 0x0800100eu); p_u32(p, 4); p_u32(p, 1);      /* low latency */
++	p_u32(p, 0x0800100fu); p_u32(p, 4); p_u32(p, dir);    /* 1=TX, 2=RX */
++	p_u32(p, 0x08001010u); p_u32(p, 4); p_u32(p, 3);      /* SCENARIO_ID_VOICE_CALL = 3 */
++	p_u32(p, 0x080010ccu); p_u32(p, 4); p_u32(p, vsid);   /* PROP_ID_VSID */
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001000u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 7);
++	p_u32(p, 0x08001014u); p_u32(p, 4); p_u32(p, 2);      /* proc domain ADSP */
++	p_u32(p, 0x08001013u); p_u32(p, 4); p_u32(p, 0x3e80); /* stack size */
++	p_u32(p, 0x08001011u); p_u32(p, 8); p_u32(p, 1); p_u32(p, 0x0b001001u); /* SC container */
++	p_u32(p, 0x08001012u); p_u32(p, 4); p_u32(p, 1);      /* graph pos */
++	p_u32(p, 0x080010cbu); p_u32(p, 4); p_u32(p, 0xffffffffu);
++	p_u32(p, 0x08001174u); p_u32(p, 4); p_u32(p, 1);
++	p_u32(p, 0x0800124du); p_u32(p, 4); p_u32(p, 1);
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001002u);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, sg); p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) { p_u32(p, m[i].module); p_u32(p, m[i].iid); }
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001003u);
++	p_u32(p, nm);
++	for (unsigned i = 0; i < nm; i++) {
++		p_u32(p, m[i].iid); p_u32(p, 1); p_u32(p, 0x08001015u); p_u32(p, 8);
++		p_u32(p, m[i].ins); p_u32(p, m[i].outs);
++	}
++	p_param_end(p, at);
++
++	at = p_param_begin(p, APM_IID, 0x08001004u);
++	p_u32(p, nl);
++	for (unsigned i = 0; i < nl; i++) {
++		p_u32(p, l[i].from); p_u32(p, l[i].fport); p_u32(p, l[i].to); p_u32(p, l[i].tport);
++	}
++	p_param_end(p, at);
++
++	at = p_param_begin(p, VCPM_IID, VCPM_PARAM_VOICE_CONFIG);
++	p_u32(p, 1); p_u32(p, sg); p_u32(p, 1);
++	p_u32(p, VCPM_PROP_TAG_INFO); p_u32(p, 20); p_u32(p, 2);
++	p_u32(p, tag0); p_u32(p, iid0);
++	p_u32(p, tag1); p_u32(p, iid1);
++	p_param_end(p, at);
++
++	p_cmd_end(p, cmd);
++	p_finish(p);
++}
++
++static void
++on_voice_gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t byte_len)
++{
++	if (opcode == OP_READ_BUF_DONE && (tok & 0xfffffff0u) == 0x8000u) {
++		uint32_t slot = tok & 0x0fu;
++		if (slot >= VOICE_SLOTS) {
++			return;
++		}
++		if (byte_len >= 4u && words[0] != 0) {
++			g_voice_rx_bad++;
++		} else if (g_vbuf != NULL && g_ring != NULL) {
++			__builtin_arm_dsb(0xf);
++			const volatile int16_t *src = (const volatile int16_t *)(g_vbuf + VOICE_RX_BASE_OFF + slot * VOICE_SLOT_STRIDE);
++			uint32_t peak = 0;
++			lck_spin_lock(&au8750_ring_lock);
++			for (uint32_t i = 0; i < PERIOD_FRAMES && g_ring_head - g_ring_tail < RING_FRAMES; i++) {
++				int16_t s = src[i];
++				uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
++				if (a > peak) peak = a;
++				uint32_t at = g_ring_head % RING_FRAMES;
++				g_ring[2u * at] = s;
++				g_ring[2u * at + 1u] = s;
++				g_ring_head++;
++			}
++			lck_spin_unlock(&au8750_ring_lock);
++			if (peak > g_voice_rx_peak) g_voice_rx_peak = peak;
++			thread_wakeup((event_t)&g_done_ev);
++		}
++		g_voice_rx_done++;
++		__atomic_fetch_or(&g_voice_rx_done_mask, (1u << slot), __ATOMIC_RELEASE);
++		thread_wakeup((event_t)&g_voice_rx_ev);
++	} else if (opcode == OP_WRITE_DONE && (tok & 0xfffffff0u) == 0x8100u) {
++		g_voice_tx_done++;
++	}
++}
++
++static bool
++voice_post_read(uint32_t slot)
++{
++	struct gpr_pkt p;
++	uint64_t addr = g_vbuf_dsp + VOICE_RX_BASE_OFF + (uint64_t)slot * VOICE_SLOT_STRIDE;
++	vp_begin(&p, IID_VRX_SHMEM, OP_READ_BUF);
++	p_set32(&p, 16u, 0x8000u | slot);
++	p_u32(&p, (uint32_t)addr); p_u32(&p, (uint32_t)(addr >> 32));
++	p_u32(&p, g_voice_map_handle); p_u32(&p, VOICE_PERIOD_BYTES);
++	p_finish(&p);
++	return hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0);
++}
++
++static bool
++voice_post_write(uint32_t slot)
++{
++	struct gpr_pkt p;
++	static int16_t mono[PERIOD_FRAMES];
++	uint32_t got = 0, peak = 0;
++	if (hakios_mic_sm8750_kread != NULL) {
++		got = hakios_mic_sm8750_kread(mono, PERIOD_FRAMES);
++	}
++	for (uint32_t i = got; i < PERIOD_FRAMES; i++) {
++		mono[i] = 0;
++	}
++	volatile int16_t *dst = (volatile int16_t *)(g_vbuf + VOICE_TX_BASE_OFF + slot * VOICE_SLOT_STRIDE);
++	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
++		int16_t s = mono[i];
++		uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
++		if (a > peak) peak = a;
++		dst[i] = s;
++	}
++	if (peak > g_voice_tx_peak) g_voice_tx_peak = peak;
++	__builtin_arm_dsb(0xf);
++
++	uint64_t addr = g_vbuf_dsp + VOICE_TX_BASE_OFF + (uint64_t)slot * VOICE_SLOT_STRIDE;
++	vp_begin(&p, IID_VTX_SHMEM, OP_WRITE);
++	p_set32(&p, 16u, 0x8100u | slot);
++	p_u32(&p, (uint32_t)addr); p_u32(&p, (uint32_t)(addr >> 32));
++	p_u32(&p, g_voice_map_handle); p_u32(&p, VOICE_PERIOD_BYTES);
++	p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0);
++	p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0); p_u32(&p, 0);
++	p_finish(&p);
++	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 0, NULL, NULL, 0)) {
++		return false;
++	}
++	g_voice_tx_sent++;
++	return true;
++}
++
++static bool
++voice_setup_graphs(uint32_t vsid)
++{
++	static const struct gpr_mod vrx_m[5] = {
++		{ MOD_RX_MAILBOX,      IID_VRX_MBOX,  0, 1 },
++		{ MOD_PLACEHOLDER_DEC, IID_VRX_DEC,   1, 1 },
++		{ MOD_MFC,             IID_VRX_MFC,   1, 1 },
++		{ MOD_PCM_ENC,         IID_VRX_ENC,   1, 1 },
++		{ MOD_RD_SHMEM,        IID_VRX_SHMEM, 1, 0 },
++	};
++	static const struct v_lnk vrx_l[4] = {
++		{ IID_VRX_MBOX, 3, IID_VRX_DEC,   2 },
++		{ IID_VRX_DEC,  1, IID_VRX_MFC,   2 },
++		{ IID_VRX_MFC,  1, IID_VRX_ENC,   2 },
++		{ IID_VRX_ENC,  1, IID_VRX_SHMEM, 2 },
++	};
++	static const struct gpr_mod vtx_m[5] = {
++		{ MOD_WR_SHMEM,        IID_VTX_SHMEM, 0, 1 },
++		{ MOD_PCM_DEC,         IID_VTX_DEC,   1, 1 },
++		{ MOD_MFC,             IID_VTX_MFC,   1, 1 },
++		{ MOD_PLACEHOLDER_ENC, IID_VTX_ENC,   1, 1 },
++		{ MOD_TX_MAILBOX,      IID_VTX_MBOX,  1, 0 },
++	};
++	static const struct v_lnk vtx_l[4] = {
++		{ IID_VTX_SHMEM, 1, IID_VTX_DEC,  2 },
++		{ IID_VTX_DEC,   1, IID_VTX_MFC,  2 },
++		{ IID_VTX_MFC,   1, IID_VTX_ENC,  2 },
++		{ IID_VTX_ENC,   1, IID_VTX_MBOX, 4 },
++	};
++	struct gpr_pkt p;
++	uint32_t cmd, at;
++
++	if (g_voice_map_handle == 0) {
++		vp_begin(&p, APM_IID, OP_MEM_MAP);
++		p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
++		p_u32(&p, (uint32_t)g_vbuf_dsp); p_u32(&p, (uint32_t)(g_vbuf_dsp >> 32)); p_u32(&p, VOICE_BUFFER_BYTES);
++		p_pad(&p, p.n + 16u);
++		p_finish(&p);
++		if (!vgpr_cmd(&p, "VOICE MEM_MAP")) return false;
++	}
++
++	vp_voice_graph_open(&p, SG_VOICE_RX, 2u, vsid, vrx_m, 5u, vrx_l, 4u,
++	    VCPM_TAG_DECODER, IID_VRX_DEC, VCPM_TAG_RX_MAILBOX, IID_VRX_MBOX);
++	if (!vgpr_cmd(&p, "RX open")) return false;
++
++	vp_begin(&p, APM_IID, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++	p_param_end(&p, at);
++	at = p_param_begin(&p, IID_VRX_ENC, 0x08001008u);
++	p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 20u);
++	p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
++	p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u); p_u16(&p, 1u);
++	p_u8(&p, 1u); p_u8(&p, 0u); p_u8(&p, 0u); p_u8(&p, 0u);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	(void)vgpr_cmd(&p, "RX cfg");
++
++	bool rx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_RX, "RX prep") &&
++	    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_RX, "RX start");
++
++	vp_voice_graph_open(&p, SG_VOICE_TX, 1u, vsid, vtx_m, 5u, vtx_l, 4u,
++	    VCPM_TAG_ENCODER, IID_VTX_ENC, VCPM_TAG_TX_MAILBOX, IID_VTX_MBOX);
++	if (!vgpr_cmd(&p, "TX open")) return rx_ok;
++
++	vp_begin(&p, IID_VTX_SHMEM, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	at = p_param_begin(&p, IID_VTX_SHMEM, 0x0800100cu); /* 48 kHz mono 16-bit */
++	p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 36u);
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
++	p_u16(&p, 1u); p_u16(&p, 1u); p_u8(&p, 1u); p_u8(&p, 0u);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	(void)vgpr_cmd(&p, "TX shmem cfg");
++
++	vp_begin(&p, APM_IID, OP_SET_CFG);
++	cmd = p_cmd_begin(&p);
++	at = p_param_begin(&p, IID_VTX_MFC, 0x08001024u); /* 16 kHz WB mono 16-bit */
++	p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++	p_param_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	(void)vgpr_cmd(&p, "TX mfc cfg");
++
++	bool tx_ok = vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_TX, "TX prep") &&
++	    vgraph_ctrl(OP_GRAPH_START, SG_VOICE_TX, "TX start");
++	return rx_ok || tx_ok;
++}
++
++static void
++voice_teardown_graphs(void)
++{
++	(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_RX, "RX stop");
++	(void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_TX, "TX stop");
++	(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_RX, "RX close");
++	(void)vgraph_ctrl(OP_GRAPH_CLOSE, SG_VOICE_TX, "TX close");
++}
++
++void
++hakios_voice_audio_sm8750_set_call(bool active, uint32_t vsid)
++{
++	__atomic_store_n(&g_voice_req_vsid, vsid, __ATOMIC_RELEASE);
++	__atomic_store_n(&g_voice_req_active, active, __ATOMIC_RELEASE);
++	thread_wakeup((event_t)&g_voice_ctrl_ev);
++	vsay("call audio requested: active=%u vsid=%#x\n", active ? 1u : 0u, vsid);
++}
++
++static void
++voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t vpa = g_buf_pa + VOICE_DMA_OFFSET;
++	g_vbuf_dsp = vpa | (1ULL << 32);
++	g_vbuf = (volatile uint8_t *)ml_io_map_wcomb(vpa, VOICE_BUFFER_BYTES);
++	if (g_vbuf == NULL) {
++		vsay("failed to map voice DMA slice\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	for (uint32_t i = 0; i < VOICE_BUFFER_BYTES; i += 4u) {
++		*(volatile uint32_t *)(g_vbuf + i) = 0;
++	}
++	if (hakios_adsp_sm8750_set_event3 != NULL) {
++		hakios_adsp_sm8750_set_event3(on_voice_gpr_event);
++	}
++	vsay("voice DMA slice ready @%#llx (DSP %#llx)\n",
++	    (unsigned long long)vpa, (unsigned long long)g_vbuf_dsp);
++
++	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0;
++	for (;;) {
++		bool want = __atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE);
++		uint32_t vsid = __atomic_load_n(&g_voice_req_vsid, __ATOMIC_ACQUIRE);
++		if (want && !g_voice_running && hakios_adsp_sm8750_gpr_ready()) {
++			g_voice_rx_done = g_voice_rx_bad = g_voice_rx_peak = 0;
++			g_voice_tx_sent = g_voice_tx_done = g_voice_tx_peak = 0;
++			g_voice_rx_done_mask = 0;
++			stats_tick = 0;
++			if (hakios_mic_sm8750_kstart != NULL) {
++				(void)hakios_mic_sm8750_kstart();
++			}
++			if (voice_setup_graphs(vsid)) {
++				g_voice_running = true;
++				cur_vsid = vsid;
++				for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
++					(void)voice_post_read(s);
++				}
++			} else {
++				if (hakios_mic_sm8750_kstop != NULL) {
++					hakios_mic_sm8750_kstop();
++				}
++				assert_wait_timeout((event_t)&g_voice_ctrl_ev, THREAD_UNINT, 2000u, NSEC_PER_MSEC);
++				thread_block(THREAD_CONTINUE_NULL);
++				continue;
++			}
++		} else if (!want && g_voice_running) {
++			if (hakios_mic_sm8750_kstop != NULL) {
++				hakios_mic_sm8750_kstop();
++			}
++			voice_teardown_graphs();
++			g_voice_running = false;
++			vsay("call ended stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
++			    cur_vsid, g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
++			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
++		}
++		if (!g_voice_running) {
++			assert_wait_timeout((event_t)&g_voice_ctrl_ev, THREAD_UNINT, 1000u, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		uint32_t done = __atomic_exchange_n(&g_voice_rx_done_mask, 0, __ATOMIC_ACQ_REL);
++		for (uint32_t s = 0; s < VOICE_SLOTS; s++) {
++			if ((done & (1u << s)) != 0) {
++				(void)voice_post_read(s);
++			}
++		}
++		(void)voice_post_write(tx_slot++ % VOICE_SLOTS);
++		if (++stats_tick >= 100u) {
++			stats_tick = 0;
++			vsay("call stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
++			    cur_vsid, g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
++			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
++		}
++		assert_wait_timeout((event_t)&g_voice_rx_ev, THREAD_UNINT, 20u, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ static bool
+ fill_period(uint32_t slot, uint32_t vol_q15, bool muted, bool receiver)
+ {
+@@ -756,4 +1218,11 @@
+ 		thread_set_thread_name(th, "audio-sm8750");
+ 		thread_deallocate(th);
+ 	}
++	if (low + 0x30000ULL <= 0x100000000ULL) {
++		thread_t vth;
++		if (kernel_thread_start(voice_audio_thread, NULL, &vth) == KERN_SUCCESS) {
++			thread_set_thread_name(vth, "voice-sm8750");
++			thread_deallocate(vth);
++		}
++	}
+ }
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -1336,6 +1336,7 @@
+ 	bool mapps_asked, mapps_ack, mapps_open, mapps_probe_sent;
+ 	uint32_t mapps_theirs_cid;
+ 	uint32_t mapps_rx_logged;
++	uint32_t mapps_rx_intent_logs;
+ 	uint32_t mapps_token;
+ 	struct {
+ 		uint32_t id, size;
+@@ -1644,12 +1645,12 @@
+ 	pkt[0] = (6u << 4) | (24u << 8);
+ 	pkt[1] = GPR_DOMAIN_MODEM | (GPR_DOMAIN_APPS << 8);
+ 	pkt[2] = GPR_MAPPS_SRC_PORT;
+-	pkt[3] = GPR_MAPPS_APM_IID;
++	pkt[3] = 1u; /* APM_IID = 1 */
+ 	pkt[4] = ++gl.mapps_token;
+ 	pkt[5] = GPR_APM_CMD_GET_SPF_ST;
+ 	if (modem_apps_send(pkt, sizeof(pkt))) {
+ 		gl.mapps_probe_sent = true;
+-		say("modem_apps GPR probe sent: APM_CMD_GET_SPF_STATE (dst_dom=%u tok=%#x)\n",
++		say("modem_apps GPR probe sent: APM_CMD_GET_SPF_STATE (dst_dom=%u dst=0x1 tok=%#x)\n",
+ 		    GPR_DOMAIN_MODEM, pkt[4]);
+ 	}
+ }
+@@ -1894,7 +1895,10 @@
+ 				static bool intent_sizes_said;
+ 
+ 				if (is_mapps) {
+-					say("GLINK: modem_apps remote RX intents: %u in this offer\n", num);
++					if (gl.mapps_rx_intent_logs < 2u) {
++						gl.mapps_rx_intent_logs++;
++						say("GLINK: modem_apps remote RX intents: %u in this offer\n", num);
++					}
+ 				} else if (!intent_sizes_said) {
+ 					uint32_t smallest = 0xffffffffu, largest = 0;
+ 
+@@ -4075,12 +4079,17 @@
+ #define UIM_SESSION_SECONDARY_GW        2u
+ #define NAS_INITIATE_NETWORK_REGISTER   0x0022u
+ #define NAS_GET_SYSTEM_SELECTION_PREFERENCE 0x0034u
++#define NAS_BIND_SUBSCRIPTION           0x0045u
+ #define NAS_GET_SYSTEM_INFO             0x004du
++#define QMI_SVC_DSD                     0x2au
++#define DSD_SWITCH_DDS                  0x004eu
+ 
+-static struct qrtr_local_port *dms_port, *uim_port, *nas_ctl_port;
++static struct qrtr_local_port *dms_port, *uim_port, *nas_ctl_port, *dsd_port;
+ static uint32_t dms_node, dms_port_number, uim_node, uim_port_number, nas_ctl_node, nas_ctl_port_number;
+-static uint16_t dms_transaction, uim_transaction, dms_online_txn;
++static uint32_t dsd_node, dsd_port_number, dsd_active_dds;
++static uint16_t dms_transaction, uim_transaction, dms_online_txn, dsd_txn;
+ static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, dms_rev_asked, dms_rev_got, nas_ctl_asked;
++static int nas_bound_sub;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
+ static uint16_t airplane_txn;                   /* the DMS Set Operating Mode (low power) in flight, 0: none */
+@@ -4099,9 +4108,15 @@
+ 
+ static bool uim_provision_slot(unsigned slot_idx, bool activate);
+ static void voice_bind_subscription(uint8_t sub);
++static void dsd_switch_dds(uint32_t sub);
++static void wds_reopen_client(const char *why);
++static void ims_wds_reopen_client(void);
++static void nas_ctl_bind_and_ask(uint8_t sub);
+ static int dsds_want_data_sub(void);
+ static int dsds_want_voice_sub(void);
++static int dsds_sim_mask(void);
+ extern void hakios_audio_sm8750_set_route(bool receiver) __attribute__((weak));
++extern void hakios_voice_audio_sm8750_set_call(bool active, uint32_t vsid) __attribute__((weak));
+ static struct hakios_nas_client nas_client;
+ static bool nas_opened;
+ static uint32_t nas_polls, nas_changes, nas_logged_answers;
+@@ -4499,6 +4514,13 @@
+ 		}
+ 		say("QMI NAS: system selection preference %#x, network selection %u (0 automatic), service domain %#x\n", mode,
+ 		    selection, domain);
++	} else if (message == NAS_BIND_SUBSCRIPTION) {
++		uint32_t res = ~0u, err = ~0u;
++		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size == 4) {
++			res = (uint32_t)(v[0] | (v[1] << 8));
++			err = (uint32_t)(v[2] | (v[3] << 8));
++		}
++		say("QMI NAS: BIND_SUBSCRIPTION result=%u error=%u\n", res, err);
+ 	} else if (message == NAS_INITIATE_NETWORK_REGISTER) {
+ 		say("QMI NAS: the modem answers INITIATE NETWORK REGISTER\n");
+ 	} else if (message == NAS_GET_SYSTEM_INFO) {
+@@ -4540,16 +4562,30 @@
+ }
+ 
+ static void
+-nas_ctl_ask(void)
++nas_ctl_bind_and_ask(uint8_t sub)
+ {
+-	uint8_t selection[7], reg[11];
++	uint8_t bind[11], selection[7], reg[11];
+ 	uint16_t txn;
+ 	uint32_t msg;
+ 
+ 	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
+ 		return;
+ 	}
+-	nas_ctl_asked = true;
++	txn = ++dms_transaction;
++	bzero(bind, sizeof(bind));
++	msg = NAS_BIND_SUBSCRIPTION;
++	bind[1] = (uint8_t)txn;
++	bind[2] = (uint8_t)(txn >> 8);
++	bind[3] = (uint8_t)(msg & 0xffu);
++	bind[4] = (uint8_t)(msg >> 8);
++	bind[5] = 4;
++	bind[6] = 0;
++	bind[7] = 1;
++	bind[8] = 1;
++	bind[9] = 0;
++	bind[10] = sub;
++	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, bind, sizeof(bind));
++
+ 	txn = ++dms_transaction;
+ 	bzero(selection, sizeof(selection));
+ 	msg = NAS_GET_SYSTEM_SELECTION_PREFERENCE;
+@@ -4558,6 +4594,7 @@
+ 	selection[3] = (uint8_t)(msg & 0xffu);
+ 	selection[4] = (uint8_t)(msg >> 8);
+ 	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, selection, sizeof(selection));
++
+ 	txn = ++dms_transaction;
+ 	bzero(reg, sizeof(reg));
+ 	msg = NAS_INITIATE_NETWORK_REGISTER;
+@@ -4572,10 +4609,100 @@
+ 	reg[9] = 0;
+ 	reg[10] = 1;            /* action 1: register automatically */
+ 	(void)port_send(nas_ctl_port, nas_ctl_node, nas_ctl_port_number, reg, sizeof(reg));
++	say("QMI NAS: bound ctl to sub %u and asked for automatic registration\n", (unsigned)sub);
++}
++
++static void
++nas_ctl_ask(void)
++{
++	int want_data = dsds_want_data_sub();
++	int want_voice = dsds_want_voice_sub();
++	int active_sub = (want_data > 0) ? (want_data - 1) : (want_voice >= 0 ? want_voice : 0);
++
++	if (nas_ctl_port == NULL || nas_ctl_port_number == 0) {
++		return;
++	}
++	nas_ctl_asked = true;
++	if ((dsds_sim_mask() & 1) != 0) {
++		nas_ctl_bind_and_ask(0u);
++	}
++	if ((dsds_sim_mask() & 2) != 0 && (sim_slot_state[1] != 0u || sim_slot_gw_active[1])) {
++		nas_ctl_bind_and_ask(1u);
++	}
++	if (active_sub == 0 || active_sub == 1) {
++		nas_ctl_bind_and_ask((uint8_t)active_sub);
++	}
+ 	say("QMI NAS: asked for the system selection preference and for automatic registration\n");
+ }
+ 
+ static void
++dsd_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *m = data, *v;
++	uint16_t message, size = 0;
++
++	if (length < 7 || m[0] != 2) {
++		return;
++	}
++	message = (uint16_t)(m[3] | (m[4] << 8));
++	if (message == DSD_SWITCH_DDS) {
++		uint32_t res = ~0u, err = ~0u;
++		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size == 4) {
++			res = (uint32_t)(v[0] | (v[1] << 8));
++			err = (uint32_t)(v[2] | (v[3] << 8));
++		}
++		say("dsd: SWITCH_DDS(sub=%u) result=%u error=%u\n", dsd_active_dds, res, err);
++	}
++}
++
++static void
++dsd_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service != QMI_SVC_DSD) {
++		return;
++	}
++	if (arrived) {
++		dsd_node = node;
++		dsd_port_number = port;
++		say("QMI DSD is at node %u port %u\n", node, port);
++	} else if (node == dsd_node && port == dsd_port_number) {
++		dsd_node = dsd_port_number = 0;
++		say("QMI DSD has gone\n");
++	}
++}
++
++static void
++dsd_switch_dds(uint32_t sub)
++{
++	uint8_t req[14];
++	uint16_t txn;
++
++	if (dsd_port == NULL || dsd_port_number == 0 || (sub != 1u && sub != 2u)) {
++		return;
++	}
++	txn = ++dsd_txn;
++	if (txn == 0) {
++		txn = dsd_txn = 1;
++	}
++	bzero(req, sizeof(req));
++	req[1] = (uint8_t)txn;
++	req[2] = (uint8_t)(txn >> 8);
++	req[3] = (uint8_t)(DSD_SWITCH_DDS & 0xffu);
++	req[4] = (uint8_t)(DSD_SWITCH_DDS >> 8);
++	req[5] = 7u;
++	req[6] = 0u;
++	req[7] = 0x01u;
++	req[8] = 4u;
++	req[9] = 0u;
++	req[10] = (uint8_t)sub;
++	dsd_active_dds = sub;
++	if (port_send(dsd_port, dsd_node, dsd_port_number, req, sizeof(req)) == 0) {
++		say("dsd: asked SWITCH_DDS(sub=%u)\n", sub);
++	}
++}
++
++static void
+ nas_info_ask(void)
+ {
+ 	uint8_t request[7];
+@@ -4700,6 +4827,12 @@
+ }
+ 
+ static int
++dsds_sim_mask(void)
++{
++	return cellular_sim_mask & 3;
++}
++
++static int
+ dsds_want_data_sub(void)
+ {
+ 	int mask = cellular_sim_mask & 3;
+@@ -5352,13 +5485,14 @@
+ static bool imsdcm_pending, imsdcm_active;
+ static uint8_t imsdcm_pdp_id = 1u;
+ static uint32_t imsdcm_ip_family = 1u;          /* 0 = IPv4, 1 = IPv6 (QmiImsDcmIpFamiliy) */
+-static uint32_t imsdcm_seq, imsdcm_inst_id = 1u;
++static uint32_t imsdcm_seq, imsdcm_inst_id = 1u, imsdcm_req_sub;
+ static uint16_t imsdcm_req_profile;
+ static char imsdcm_req_apn[32];
+ static char ims_wds_ip_str[48];
+ static uint32_t ims_wds_ip_fam_have;            /* 0 = none, 4 = IPv4, 6 = IPv6 */
+ static int voice_major = -1;
+ static uint32_t voice_calls, voice_dials, voice_answers, voice_ends, voice_events;
++static bool voice_audio_active;
+ static uint64_t imsa_next_us;
+ static uint32_t imsa_polls;
+ static bool gnss_opened;
+@@ -5464,6 +5598,7 @@
+ 	}
+ 	{
+ 		unsigned count = v[0], at = 1u;
++		bool call_audio_on = false;
+ 
+ 		/* QMI Voice call_info entry is 7 bytes: call_id, state, type, dir, mode, multiparty, als. */
+ 		for (unsigned i = 0; i < count && at + 7u <= sz; i++, at += 7u) {
+@@ -5480,6 +5615,9 @@
+ 			if (state != 9u) {
+ 				active++;
+ 			}
++			if (state == 2u || state == 3u) {
++				call_audio_on = true;
++			}
+ 			snprintf(line, sizeof(line), "C %u %u %u %u %u %s\n", cid, state, dir, type, mode, number);
+ 			voice_enqueue(line);
+ 			voice_events++;
+@@ -5489,6 +5627,13 @@
+ 		if (count > 0 && sz < 8u) {
+ 			say("voice: info_tlv %#x count=%u short sz=%u\n", (unsigned)info_tlv, count, (unsigned)sz);
+ 		}
++		if (call_audio_on != voice_audio_active) {
++			uint32_t vsid = (voice_bound_sub == 1) ? 0x11dc5000u : 0x11c05000u;
++			voice_audio_active = call_audio_on;
++			if (hakios_voice_audio_sm8750_set_call != NULL) {
++				hakios_voice_audio_sm8750_set_call(call_audio_on, vsid);
++			}
++		}
+ 		if (active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
+ 			hakios_audio_sm8750_set_route(false);
+ 		}
+@@ -6313,10 +6458,12 @@
+ static uint16_t dpm_txn, wda_txn, wds_txn[WDS_BIND_SUBSCRIPTION + 1], ims_wds_txn[WDS_BIND_SUBSCRIPTION + 1];
+ static bool ims_wds_bound, ims_wds_subs_sent, ims_wds_start_asked, ims_wds_up;
+ static uint8_t ims_wds_family_set;
++static int ims_wds_bound_sub = -1;
+ static uint32_t ims_wds_handle;
+ static unsigned ims_wds_turn;
+ static uint64_t ims_wds_at;
+-static bool wds_stats_wanted;
++static bool wds_stats_wanted, wds_err26_probed, ims_wds_err26_probed;
++static unsigned wds_err26_count;
+ static uint64_t wds_rx_watch_tx;
+ static uint32_t wds_rx_watch_ev;
+ static uint64_t wds_rx_watch_at;
+@@ -6327,6 +6474,8 @@
+ 	bzero(ims_wds_txn, sizeof(ims_wds_txn));
+ 	ims_wds_bound = ims_wds_subs_sent = ims_wds_start_asked = ims_wds_up = false;
+ 	ims_wds_family_set = 0;
++	ims_wds_bound_sub = -1;
++	ims_wds_err26_probed = false;
+ 	ims_wds_handle = 0;
+ 	ims_wds_turn = 0;
+ 	ims_wds_at = 0;
+@@ -6334,6 +6483,64 @@
+ 	ims_wds_ip_fam_have = 0;
+ }
+ 
++static void ims_wds_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
++static void ims_wds_server(void *context, bool arrived, uint32_t service, uint32_t version, uint32_t instance,
++    uint32_t node, uint32_t port);
++static void wds_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
++static void wds_server(void *context, bool arrived, uint32_t service, uint32_t version, uint32_t instance,
++    uint32_t node, uint32_t port);
++static bool qmi_ask(struct qrtr_local_port *port, uint32_t node, uint32_t port_number, uint16_t message,
++    const void *tlvs, uint16_t tlv_len);
++static void data_session_stop(const char *why);
++
++static void
++ims_wds_reopen_client(void)
++{
++	if (ims_wds_up && ims_wds_handle != 0 && ims_wds_port != NULL && ims_wds_port_number != 0) {
++		uint8_t stop_tlv[7] = { 0x01u, 4u, 0u, 0u, 0u, 0u, 0u };
++		put32le(stop_tlv + 3u, ims_wds_handle);
++		(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++		    WDS_STOP_NETWORK_INTERFACE, stop_tlv, sizeof(stop_tlv));
++	}
++	if (ims_wds_port != NULL) {
++		port_close(ims_wds_port);
++		ims_wds_port = NULL;
++	}
++	ims_wds_node = ims_wds_port_number = 0;
++	ims_wds_reset();
++	if ((!imsdcm_off && !voice_off) || ims_wds_legacy_auto) {
++		ims_wds_port = port_open(ims_wds_receive, ims_wds_server, NULL);
++		if (ims_wds_port != NULL) {
++			(void)port_lookup(ims_wds_port, QMI_WDS_SVC, 0, 0);
++		}
++	}
++}
++
++static void
++wds_reopen_client(const char *why)
++{
++	data_session_stop(why);
++	if (wds_port != NULL) {
++		port_close(wds_port);
++		wds_port = NULL;
++	}
++	bzero(wds_txn, sizeof(wds_txn));
++	wds_node = wds_port_number = 0;
++	wds_bound = wds_bind_asked = wds_family_asked = false;
++	wds_bind_at = 0;
++	wds_subs_sent = wds_profiles_asked = wds_profiles_done = false;
++	wds_profile_count = wds_profile_read = wds_start_turn = 0;
++	wds_start_at = 0;
++	wds_err26_probed = false;
++	wds_err26_count = 0;
++	bzero(wds_profile_apn, sizeof(wds_profile_apn));
++	wds_port = port_open(wds_receive, wds_server, NULL);
++	if (wds_port != NULL) {
++		(void)port_lookup(wds_port, QMI_WDS_SVC, 0, 0);
++	}
++	say("wds: reopened client (%s)\n", why);
++}
++
+ static void
+ voice_bind_subscription(uint8_t sub)
+ {
+@@ -6361,8 +6568,8 @@
+ 	if (wms_port != NULL && wms_port_number != 0) {
+ 		wms_request(WMS_BIND_SUBSCRIPTION, wms_tlv, sizeof(wms_tlv));
+ 	}
+-	if (ims_wds_bound || ims_wds_up) {
+-		ims_wds_reset();
++	if (ims_wds_bound || ims_wds_up || ims_wds_bound_sub >= 0) {
++		ims_wds_reopen_client();
+ 	}
+ 	say("dsds: voice/IMS/SMS bound to sub %u (slot %u)\n", (unsigned)sub, (unsigned)sub + 1u);
+ }
+@@ -6594,6 +6801,10 @@
+ 		wds_start_asked = false;
+ 		wds_start_at = 0;
+ 		say("wds: data session disconnected by network; scheduling reconnect\n");
++	} else if (status == 2 && !wds_up && data_wanted() && wds_port != NULL && wds_port_number != 0) {
++		uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
++		say("wds: PKT_SRVC_STATUS connected while wds_up=0; adopting via GET_CURRENT_SETTINGS\n");
++		(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
+ 	} else if (status == 2 && reconfig == 1 && wds_up) {
+ 		uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
+ 		(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
+@@ -6723,6 +6934,23 @@
+ 		} else {
+ 			say("wds: the data session is refused for now: result %u, error %u, call end reason %u (verbose type %u reason %u); "
+ 			    "the next way is tried\n", result, error, reason, vtype, vreason);
++			if (error == 26u) {
++				if (!wds_err26_probed) {
++					uint8_t ask[] = { 0x10, 4, 0, 0x10, 0x23, 0x00, 0x00 };
++					wds_err26_probed = true;
++					say("wds: err=26 (NO_EFFECT); probing GET_CURRENT_SETTINGS\n");
++					(void)qmi_ask(wds_port, wds_node, wds_port_number, WDS_GET_CURRENT_SETTINGS, ask, sizeof(ask));
++					return;
++				}
++				wds_err26_count++;
++				if (wds_err26_count >= (wds_profile_count > 0 ? 2 * wds_profile_count : 4)) {
++					wds_reopen_client("WDS err=26 recovery");
++					return;
++				}
++			} else {
++				wds_err26_probed = false;
++				wds_err26_count = 0;
++			}
+ 			wds_start_turn++;
+ 			if (wds_start_turn > 2 * wds_profile_count) {
+ 				wds_start_turn = 0;
+@@ -6764,8 +6992,13 @@
+ 		    (ip >> 8) & 0xff, ip & 0xff, gw >> 24, (gw >> 16) & 0xff, (gw >> 8) & 0xff, gw & 0xff, mask >> 24,
+ 		    (mask >> 16) & 0xff, (mask >> 8) & 0xff, mask & 0xff, dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff,
+ 		    dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff, mtu, result, error);
+-		if (result == 0 && ip != 0 && wds_handle != 0 && data_wanted()) {
++		if (result == 0 && ip != 0 && data_wanted()) {
++			if (wds_handle == 0) {
++				wds_handle = 1u;
++			}
+ 			wds_up = true;
++			wds_err26_probed = false;
++			wds_err26_count = 0;
+ 			hakios_cellular_publish_data(true, ip, gw, dns1, dns2, mtu);
+ 			hakios_cell_session(true, ip, mask, gw, dns1, dns2, mtu);
+ 		}
+@@ -7289,21 +7522,28 @@
+ 		if ((v = qmi_tlv(m, length, 0x13u, &sz)) != NULL && sz >= 4u) inst_id = le32_at(v);
+ 		say("imsdcm: PDP_ACTIVATE_REQ apn=\"%s\" type=%u rat=%u fam=%u prof=%u/%u seq=%u sub=%u slot=%u inst=%u\n",
+ 		    apn, apn_type, rat, ip_fam, (unsigned)prof3gpp, (unsigned)prof3gpp2, seq, sub, slot, inst_id);
+-		if (sub != 0u) {
+-			uint8_t rsp[48];
+-			unsigned n = 0;
+-
+-			say("imsdcm: rejecting secondary sub=%u slot=%u inst=%u (primary sub 0 only)\n",
+-			    sub, slot, inst_id);
+-			n += imsdcm_tlv_res(rsp + n, 1u, 0x001au); /* QMI_ERR_NO_EFFECT */
+-			n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xffu);
+-			n += imsdcm_tlv_u32(rsp + n, 0x11u, seq);
+-			n += imsdcm_tlv_u32(rsp + n, 0x12u, inst_id);
+-			imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_ACTIVATE, rsp, n);
+-			return;
++		{
++			int want_v = dsds_want_voice_sub();
++			if (sub > 1u || (cellular_sim_mask & (1 << sub)) == 0 || (want_v >= 0 && sub != (uint32_t)want_v)) {
++				uint8_t rsp[48];
++				unsigned n = 0;
++
++				say("imsdcm: rejecting sub=%u slot=%u inst=%u (mask=%#x want_v=%d)\n",
++				    sub, slot, inst_id, cellular_sim_mask, want_v);
++				n += imsdcm_tlv_res(rsp + n, 1u, 0x001au); /* QMI_ERR_NO_EFFECT */
++				n += imsdcm_tlv_u8(rsp + n, 0x10u, 0xffu);
++				n += imsdcm_tlv_u32(rsp + n, 0x11u, seq);
++				n += imsdcm_tlv_u32(rsp + n, 0x12u, inst_id);
++				imsdcm_send_qmi(node, port, 2u, txn, IMSDCM_PDP_ACTIVATE, rsp, n);
++				return;
++			}
+ 		}
+ 
++		if (ims_wds_bound_sub >= 0 && ims_wds_bound_sub != (int)sub) {
++			ims_wds_reopen_client();
++		}
+ 		imsdcm_req_txn = txn;
++		imsdcm_req_sub = sub;
+ 		imsdcm_ip_family = ip_fam;
+ 		imsdcm_seq = seq;
+ 		imsdcm_inst_id = inst_id;
+@@ -7416,7 +7656,8 @@
+ 		ims_wds_at = now_us();
+ 		say("ims_wds: bind mux %u result=%u error=%u\n", IMS_DATA_MUX, result, error);
+ 	} else if (message == WDS_BIND_SUBSCRIPTION) {
+-		say("ims_wds: bind primary sub result=%u error=%u\n", result, error);
++		say("ims_wds: bind sub %u result=%u error=%u\n", (unsigned)(ims_wds_bound_sub >= 0 ? ims_wds_bound_sub + 1 : 0),
++		    result, error);
+ 	} else if (message == WDS_SET_IP_FAMILY) {
+ 		say("ims_wds: set IP family %u result=%u error=%u\n", (unsigned)ims_wds_family_set, result, error);
+ 	} else if (message == WDS_STOP_NETWORK_INTERFACE) {
+@@ -7450,6 +7691,18 @@
+ 		} else {
+ 			say("ims_wds: IMS PDN refused (turn %u family %u): result=%u err=%u reason=%u (vtype=%u vreason=%u)\n",
+ 			    ims_wds_turn, (unsigned)ims_wds_family_set, result, error, reason, vtype, vreason);
++			if (error == 26u && !ims_wds_err26_probed) {
++				static const uint8_t settings_ask[] = { 0x10u, 4u, 0u, 0x10u, 0x63u, 0x00u, 0x00u };
++				ims_wds_err26_probed = true;
++				say("ims_wds: err=26 (NO_EFFECT); probing GET_CURRENT_SETTINGS\n");
++				(void)qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
++				    WDS_GET_CURRENT_SETTINGS, settings_ask, sizeof(settings_ask));
++				return;
++			}
++			if (error == 26u && ims_wds_turn >= 2u) {
++				ims_wds_reopen_client();
++				return;
++			}
+ 			ims_wds_turn++;
+ 			ims_wds_family_set = 0;
+ 			if (imsdcm_pending && ims_wds_turn >= 4u) {
+@@ -7562,11 +7815,15 @@
+ 		return;
+ 	}
+ 	if (!ims_wds_subs_sent) {
+-		int vsub = dsds_want_voice_sub();
+-		uint8_t sub = (uint8_t)(vsub >= 0 ? vsub + 1 : 1);
++		uint32_t target_sub = imsdcm_pending ? imsdcm_req_sub :
++		    (uint32_t)(dsds_want_voice_sub() >= 0 ? dsds_want_voice_sub() : 0);
++		uint8_t sub = (uint8_t)(target_sub + 1u);
+ 		uint8_t sub_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
+ 		ims_wds_subs_sent = qmi_ask(ims_wds_port, ims_wds_node, ims_wds_port_number,
+ 		    WDS_BIND_SUBSCRIPTION, sub_tlv, sizeof(sub_tlv));
++		if (ims_wds_subs_sent) {
++			ims_wds_bound_sub = (int)target_sub;
++		}
+ 		return;
+ 	}
+ 	{
+@@ -8002,6 +8259,12 @@
+ 			(void)port_lookup(dpm_port, QMI_DPM_SVC, 0, 0);
+ 		}
+ 	}
++	if (dsd_port == NULL) {
++		dsd_port = port_open(dsd_receive, dsd_server, NULL);
++		if (dsd_port != NULL) {
++			(void)port_lookup(dsd_port, QMI_SVC_DSD, 0, 0);
++		}
++	}
+ 	wms_open();
+ 	voice_open();
+ 	imsa_open();
+@@ -8073,19 +8336,24 @@
+ 		}
+ 		cellular_data_slot_applied = 0;
+ 	} else if (wds_active_sub != 0 && (uint32_t)want_data != wds_active_sub) {
+-		data_session_stop("data slot switch");
+-		wds_subs_sent = false;
+-		wds_profiles_asked = false;
+-		wds_profiles_done = false;
+-		wds_profile_count = 0;
+-		wds_profile_read = 0;
+-		wds_start_turn = 0;
+-		wds_start_at = 0;
++		dsd_switch_dds((uint32_t)want_data);
++		wds_reopen_client("data slot switch");
+ 		wds_active_sub = (uint32_t)want_data;
+ 		cellular_data_slot_applied = want_data;
+ 		say("dsds: switching WDS data subscription -> slot %d\n", want_data);
+ 	}
+ 
++	/* 2b. Dynamic NAS reporting & control subscription binding. */
++	{
++		int want_nas_sub = (want_data > 0) ? (want_data - 1) : (want_voice >= 0 ? want_voice : 0);
++		if (nas_opened && nas_client.connected && want_nas_sub != nas_bound_sub) {
++			(void)hakios_nas_client_bind_sub(&nas_client, (uint8_t)want_nas_sub);
++			nas_bound_sub = want_nas_sub;
++			nas_next_us = 0;
++			nas_ctl_bind_and_ask((uint8_t)want_nas_sub);
++		}
++	}
++
+ 	/* 3. Dynamic Voice / IMS / SMS subscription binding. */
+ 	if (want_voice < 0) {
+ 		cellular_voice_slot_applied = 0;
+@@ -8217,6 +8485,10 @@
+ 		port_close(dpm_port);
+ 		dpm_port = NULL;
+ 	}
++	if (dsd_port != NULL) {
++		port_close(dsd_port);
++		dsd_port = NULL;
++	}
+ 	wms_close();
+ 	voice_close();
+ 	imsa_close();
+@@ -8240,7 +8512,11 @@
+ 	ipa_init_tries = 0;
+ 	ipa_client_datagrams = 0;
+ 	dms_node = dms_port_number = uim_node = uim_port_number = nas_ctl_node = nas_ctl_port_number = 0;
++	dsd_node = dsd_port_number = dsd_active_dds = 0;
++	nas_bound_sub = 0;
+ 	dms_rev_asked = dms_rev_got = false;
++	voice_audio_active = false;
++	imsdcm_req_sub = 0;
+ 	wds_node = wds_port_number = ims_wds_node = ims_wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+ 	data_reset();
+ 	{
+--- a/workbench/modem_sm8750_test.c
++++ b/workbench/modem_sm8750_test.c
+@@ -1984,8 +1984,40 @@
+ 	CHECK(fake_dev_write("hakios-voice", "S 0\nS 1\n", 8) == 0, "S 0 / S 1 route commands accepted");
+ 
+ 	/* Reset globals for cleanliness */
++	/* Verify DSD SWITCH_DDS + NAS BIND_SUBSCRIPTION on data slot switch 1 -> 2. */
++	new_server_to(packet, QMI_SVC_DSD, 1, 0, 0x90);
++	qrtr_input(packet, 28);
++	new_server_to(packet, QMI_SVC_NAS, 1, 0, 0x91);
++	qrtr_input(packet, 28);
++	nas_opened = true;
++	nas_client.transport = &modem_qrtr_ops;
++	nas_client.connected = true;
++	nas_client.port = (struct hakios_qrtr_port *)port_open(NULL, NULL, NULL);
++	nas_client.peer_node = 0;
++	nas_client.peer_port = 0x91;
++	nas_bound_sub = 0;
++	wds_active_sub = 1;
++	cellular_data_slot = 2;
++	tx_clear();
++	cellular_dsds_tick();
++	{
++		int saw_dsd = 0, saw_nas_bind = 0;
++		for (uint32_t i = 0; i < tx_count; i++) {
++			const struct qrtr_header *h = queued(i);
++			const uint8_t *pl = queued_payload(i);
++			uint16_t msg = (uint16_t)(pl[3] | pl[4] << 8);
++			if (h->type != QRTR_DATA) continue;
++			if (h->to_port == 0x90 && msg == DSD_SWITCH_DDS && pl[10] == 2u) saw_dsd++;
++			if (h->to_port == 0x91 && msg == NAS_BIND_SUBSCRIPTION && pl[10] == 1u) saw_nas_bind++;
++		}
++		CHECK(saw_dsd == 1 && saw_nas_bind >= 1,
++		    "DSDS data switch 1->2: dsd=%d nas_bind=%d", saw_dsd, saw_nas_bind);
++	}
+ 	cellular_sim_mask = 3;
+ 	sim_mask_applied = 3;
++	cellular_data_slot = 1;
++	nas_bound_sub = 0;
++	wds_active_sub = 0;
+ 	if (failures) {
+ 		fprintf(stderr, "---- log ----\n%s\n", log_text);
+ 	}

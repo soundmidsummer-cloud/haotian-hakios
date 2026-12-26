@@ -2190,7 +2190,15 @@ static id the_plan_item2;
 static void
 sync_data_voice_prefs(void)
 {
+	BOOL s1 = g_sim_enabled[0];
+	BOOL s2 = has_sim2() && g_sim_enabled[1];
 	if (the_context != nil) {
+		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), s1);
+		}
+		if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), s1);
+		}
 		if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context, @"userDataPreferred", @(g_data_slot == 1));
 		}
@@ -2199,6 +2207,12 @@ sync_data_voice_prefs(void)
 		}
 	}
 	if (the_context2 != nil) {
+		if ([the_context2 respondsToSelector:@selector(setIsSimPresent:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), s2);
+		}
+		if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), s2);
+		}
 		if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context2, @"userDataPreferred", @(g_data_slot == 2));
 		}
@@ -2207,13 +2221,55 @@ sync_data_voice_prefs(void)
 		}
 	}
 	if (the_active != nil) {
-		id v_ctx = context_for_slot(g_voice_slot);
+		Class ci = objc_getClass("CTXPCContextInfo");
+		SEL init3 = sel_registerName("initWithUUID:andAccountID:andSlot:");
+		BOOL zh = pref_is_zh();
+		if (ci != Nil && [ci instancesRespondToSelector:init3] && the_context != nil) {
+			NSMutableArray *enabled = [NSMutableArray array];
+			id uuid1 = [the_context respondsToSelector:@selector(uuid)] ? [the_context performSelector:@selector(uuid)] : nil;
+			id info1 = nil;
+			if ([uuid1 isKindOfClass:[NSUUID class]]) {
+				info1 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid1, @"hakios-sim-1", 1) autorelease];
+				if (info1 != nil) {
+					if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
+					if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", zh ? @"主号" : @"Primary");
+					if (s1) [enabled addObject:info1];
+				}
+			}
+			id info2 = nil;
+			if (the_context2 != nil) {
+				id uuid2 = [the_context2 respondsToSelector:@selector(uuid)] ? [the_context2 performSelector:@selector(uuid)] : nil;
+				if ([uuid2 isKindOfClass:[NSUUID class]]) {
+					info2 = [((id (*)(id, SEL, id, id, long))objc_msgSend)([ci alloc], init3, uuid2, @"hakios-sim-2", 2) autorelease];
+					if (info2 != nil) {
+						if ([info2 respondsToSelector:@selector(setLabelID:)]) kvc_try(info2, @"labelID", @"hakios-sim-2");
+						if ([info2 respondsToSelector:@selector(setLabel:)]) kvc_try(info2, @"label", zh ? @"副号" : @"Secondary");
+						if (s2) [enabled addObject:info2];
+					}
+				}
+			}
+			if (enabled.count == 0 && info1 != nil) {
+				[enabled addObject:info1];
+			}
+			if (enabled.count > 0) {
+				NSArray *snap = [NSArray arrayWithArray:enabled];
+				set_typed(the_active, "_subscriptions", @"subscriptions", snap);
+				set_typed(the_active, "_existingUserSubscriptions", @"existingUserSubscriptions", snap);
+			}
+		}
+		int vslot = g_voice_slot;
+		int dslot = g_data_slot;
+		if (vslot == 1 && !s1 && s2) vslot = 2;
+		else if (vslot == 2 && !s2 && s1) vslot = 1;
+		if (dslot == 1 && !s1 && s2) dslot = 2;
+		else if (dslot == 2 && !s2 && s1) dslot = 1;
+		id v_ctx = context_for_slot(vslot);
 		id v_uuid = (v_ctx != nil && [v_ctx respondsToSelector:@selector(uuid)]) ?
 		    [v_ctx performSelector:@selector(uuid)] : nil;
 		if (v_uuid != nil) {
 			set_typed(the_active, "_voicePreferred", @"voicePreferred", v_uuid);
 		}
-		id d_ctx = context_for_slot(g_data_slot);
+		id d_ctx = context_for_slot(dslot);
 		id d_uuid = (d_ctx != nil && [d_ctx respondsToSelector:@selector(uuid)]) ?
 		    [d_ctx performSelector:@selector(uuid)] : nil;
 		if (d_uuid != nil) {
@@ -5661,6 +5717,21 @@ hakios_cellular_init(void)
 	cell_log("loaded (Preferences=%d phone_or_sms=%d daemon_ct=%d cc_ext=%d)", prefs ? 1 : 0, phone_or_sms ? 1 : 0,
 	    daemon_ct ? 1 : 0, cc_ext ? 1 : 0);
 	cell_log_state();
+	if (!springboard) {
+		static int proc_prefs_tok = NOTIFY_TOKEN_INVALID;
+		if (proc_prefs_tok == NOTIFY_TOKEN_INVALID) {
+			notify_register_dispatch(HAKIOS_CELL_PREFS_NOTIFY, &proc_prefs_tok, dispatch_get_main_queue(), ^(int token) {
+				(void)token;
+				@autoreleasepool {
+					prefs_load();
+					sync_data_voice_prefs();
+					[[NSNotificationCenter defaultCenter] postNotificationName:@"CTCellularPlanInfoDidChangeNotification" object:nil];
+					cell_log("dsds: synced from prefs notify (data=%d voice=%d s1=%d s2=%d)",
+					    g_data_slot, g_voice_slot, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0);
+				}
+			});
+		}
+	}
 	if (springboard) {
 		hakios_sb_try_hooks();
 		/* Hook ONLY PSCellularDataSettingsDetail & CoreTelephony C data-enabled helpers in SpringBoard
