@@ -12,6 +12,7 @@
 `port/iphone17promax` 含 149 个 kernel 补丁与 8 个 opencore 补丁，共 157 个。另有独立 Annibale 补丁 4 个。当前完整提交号与云端归档摘要见交付包 ci.json。最近真机验收仍为 `423ff4b`（H-172），以下 main 记录保留为历史背景。分支新增行为均待真机验证。
 
 - **显示**。原 13 MiB 三槽容不下 1320×2868×4。kernel-0150 新增默认关的 `dpu_wide=1`，在同一 43 MiB splash 内复用已有两个 1440×3200 缓冲区。没有扩大 SMMU 映射。缩放相位、坐标、双槽提交、超时拒写、局部合成、退出恢复已做宿主验证。只有真机能验证面板显示、功耗和延迟。
+- **载荷核验**。使用 `bash scripts/run-power.sh baseline` 或 `experiment`。运行前用 UEFI 的 `images` 核对 XNUP、RAM disk 和命令行。仅 `info` 不包含内核与载荷详情，旧交付脚本不适用于本次测试。
 - **独立开测**。先按 [功耗与显示手册](POWER_HANDOFF.md) 打常规对照，再用全新 OUT 与 `--display-test`。两组保持 d93ap 身份，均请求 1320×2868，仅实验组开启双槽。只要尺寸、槽位或日志条件未满足，就不能认定目标已上屏。异常立即停载，冷启动常规 baseline。
 - **身份**。active 仍为 `iphone16pro`。IDNT、Audio Tunings 和 EventTimingProfiles 依赖本机私有证据。[产品预检](../product/README.md) 只读核对，绝不激活或提交私有内容。D-04 与 D-05 分开判定。
 - **功耗**。0148 为回收与锁修复，0149 和 Annibale 0004 的六个试验开关与显示开关互相独立。默认单一 scmi-gov。详见 [静态审计](HAOTIAN_POWER_AUDIT.md) 与 [迁移清单](../IPHONE17PROMAX_MIGRATION_STATUS.md)。

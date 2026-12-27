@@ -84,37 +84,14 @@ grep -hE 'display [0-9]+x|QSEED3LITE|wide pair|hw-scaled|slow waits' "$OUT"/logs
 每轮手机冷却至相同起点后手动进入 fastboot，确认唯一设备及板型。八核标准形态单独运行 `fastboot boot "$OUT/baseline.img"` 或 `fastboot boot "$OUT/experiment.img"`，不接 ADB 采集。下面是可采集的七核形态。启动部分只向 RAM 加载，不刷写。每轮重新经过 ABL，禁止在同一次 UEFI 里再次 start。只读阶段仅用 info、log，UEFI shell 不支持 sysctl。
 
 ```bash
-run_haotian_profile() (
-  set -euo pipefail
-  case "$1" in baseline|experiment) ;; *) exit 2 ;; esac
-  cd "$OUT"
-  sha256sum -c SHA256SUMS
-  test "$(fastboot devices | awk '$2=="fastboot"{n++} END{print n+0}')" = 1
-  fastboot getvar product 2>&1 | grep -w haotian
-  fastboot boot boot-p8-adb.img
-  serial=UEFI000001
-  timeout 90 adb -s "$serial" wait-for-device
-  timeout 120 adb -s "$serial" push "$1.xnup" /ram/
-  adb -s "$serial" shell info | grep -E 'kernel +[1-9][0-9]* bytes, its RAM disk [1-9]'
-  adb -s "$serial" shell start | grep 'starting:'
-  cd - >/dev/null
-  logs="$OUT/logs-$1-$(date +%Y%m%d-%H%M%S)"
-  for i in {1..60}; do
-    if timeout 10 adb -s "$serial" shell log | grep -E 'diag: t=[0-9]+s temp=[0-9.-]+ C' >/dev/null; then
-      python3 scripts/collect-power.py "$logs" --serial "$serial"
-      exit 0
-    fi
-    sleep 2
-  done
-  timeout 10 adb -s "$serial" shell log > "$logs-startup.log"
-  exit 1
-)
-run_haotian_profile baseline
+bash scripts/run-power.sh baseline
 # 对照结束，手动冷却、重新进入 fastboot 后单独执行下一行
-# run_haotian_profile experiment
+# bash scripts/run-power.sh experiment
 ```
 
-异常发热、95°C、故障、显示或功能退化立刻人工停载，重启回原系统。采集器检测错误时退出，无法替代保护或主动关机。下次回退执行 `run_haotian_profile baseline`。无分区刷写命令。
+启动前脚本读取 UEFI `images`，核对已推送的内核、RAM disk 与完整启动参数。旧版用 `info` 检查内核会误停，已修正。采集期间只用 `info` 和 `log`。
+
+异常发热、95°C、故障、显示或功能退化立刻人工停载，重启回原系统。采集器检测错误时退出，无法替代保护或主动关机。下次回退执行 `bash scripts/run-power.sh baseline`。无分区刷写命令。
 
 ## 取证与判定
 

@@ -6,6 +6,8 @@ import io
 import os
 from pathlib import Path
 import runpy
+import shutil
+import sys
 import subprocess
 import tempfile
 import product_profile as profile
@@ -128,3 +130,58 @@ with tempfile.TemporaryDirectory() as tmp:
         simulate(work / str(i), f"diag: t=1s temp={temp} C step=3/12 gpu=400 swap=1", True)
     simulate(work / "fault", "HWSCHED fault", True)
 print("PASS cb9235e defaults, power args, memory tiers, cache, display A/B, target preflight, diagnostic limits, XNUP and read-only capture")
+
+# Exercise the real host launch script with an isolated PATH and no device tools.
+# The UEFI command routing and output shape come from the pinned loader source.
+adb_source = (ROOT / "uefi/repo/arch/arm64/boot/src/adb.c").read_text()
+assert 'str_eq(line, "images")) {\n\t\tadb_images();' in adb_source
+assert 'str_eq(line, "info")) {\n\t\tadb_info();' in adb_source
+fmt = adb_source.split('adb_print("kernel     ', 1)[1].split('",', 1)[0]
+reply = ("kernel     " + fmt.replace(r"\n", "\r\n")) % (4096, 2048, "cpus=7")
+with tempfile.TemporaryDirectory() as tmp:
+    out = Path(tmp)
+    tools = out / "bin"
+    tools.mkdir()
+    for name in ("bash", "dirname", "git", "awk", "grep", "sha256sum", "tr", "timeout", "cut",
+                 "sed", "cat", "date", "mv"):
+        (tools / name).symlink_to(shutil.which(name))
+    head = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+    fixture = {"boot-p8-adb.img": "MOCK", "baseline.xnup": "mock payload",
+               "baseline.cmdline": "cpus=7\n", "ci.json": '{"head":"' + head + '"}'}
+    for name, value in fixture.items():
+        (out / name).write_text(value)
+    (out / "SHA256SUMS").write_text("".join(hashlib.sha256(v.encode()).hexdigest() + "  " + k + "\n"
+                                           for k, v in fixture.items()))
+    mocks = {
+        "fastboot": """case "$*" in
+devices) echo "MOCK fastboot" ;;
+'getvar product') echo "product: haotian" ;;
+'boot boot-p8-adb.img') exit 0 ;;
+*) exit 2 ;; esac""",
+        "adb": """case "$*" in
+devices) echo "List of devices attached" ;;
+'-s UEFI000001 wait-for-device'|'-s UEFI000001 push baseline.xnup /ram/') ;;
+'-s UEFI000001 shell info') echo "processor MIDR 0" ;;
+'-s UEFI000001 shell images') printf '%s' "$IMAGES" ;;
+'-s UEFI000001 shell start') echo start >> starts; echo "starting: mock" ;;
+'-s UEFI000001 shell log') echo 'diag: t=1s temp=50.0 C step=1/12 gpu=100 swap=1' ;;
+*) exit 3 ;; esac""",
+        "python3": f'''if [[ "$1" == */collect-power.py ]]; then exec "{sys.executable}" "$@" --once; fi
+exec "{sys.executable}" "$@"''',
+    }
+    for name, body in mocks.items():
+        f = tools / name
+        f.write_text("#!/bin/bash\n" + body + "\n")
+        f.chmod(0o700)
+    for answer in ("processor MIDR 0", reply.replace("cpus=7", "cpus=8"),
+                   reply.replace("disk 2048", "disk 0"), reply):
+        result = subprocess.run(["bash", ROOT / "scripts/run-power.sh", "baseline"], cwd=ROOT,
+                                env={"OUT": tmp, "PATH": str(tools), "IMAGES": answer},
+                                capture_output=True, text=True, timeout=10)
+        if answer != reply:
+            assert result.returncode and not (out / "starts").exists()
+        else:
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert (out / "starts").read_text() == "start\n"
+            assert len(list(out.glob("logs-baseline-*/images.txt"))) == 1
+print("PASS isolated UEFI images gate, wrong arguments, missing RAM disk and single start")
