@@ -1,0 +1,223 @@
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -467,12 +467,13 @@
+ 	return true;
+ }
+ 
++bool hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned nwords, uint32_t length, bool lp_mode);
+ bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
+ 
+ bool
+-hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length)
+-{
+-	uint32_t control, dma_control;
++hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned nwords, uint32_t length, bool lp_mode)
++{
++	uint32_t control, dma_control, dma_val;
+ 	bool sent, error;
+ 
+ 	if (words == NULL || nwords < 2 || nwords > 8 || (nwords & 1u) != 0 ||
+@@ -525,7 +526,11 @@
+ 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
+ 	}
+ 	dma_control = found_dma_control;
+-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
++	dma_val = (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED;
++	if (lp_mode) {
++		dma_val |= DMA_CTRL_LOW_POWER;
++	}
++	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_val);
+ 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
+ 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
+ 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
+@@ -540,11 +545,17 @@
+ 	int_clear(INT_CMD_DMA_DONE);
+ 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
+ 	if (!sent || error) {
+-		say("backlight: dcs: raw cmd (%u words, %u B) sent=%d err=%d int=%#x status=%#x\n",
+-		    nwords, length, sent ? 1 : 0, error ? 1 : 0, rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS));
++		say("backlight: dcs: raw cmd (%u words, %u B, lp=%d) sent=%d err=%d int=%#x status=%#x\n",
++		    nwords, length, lp_mode ? 1 : 0, sent ? 1 : 0, error ? 1 : 0, rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS));
+ 	}
+ 	lck_mtx_unlock(&bl_dsi_lock);
+ 	return sent && !error;
++}
++
++bool
++hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length)
++{
++	return hakios_backlight_dcs_send_words_ex(words, nwords, length, false);
+ }
+ 
+ /* ---- the light, followed ------------------------------------------------------------------------- */
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -46,6 +46,7 @@
+ #define dpu_say(...) hakios_say("dpu_sm8750: " __VA_ARGS__)
+ 
+ extern boolean_t pmap_valid_address(uint64_t pa);
++extern bool hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned nwords, uint32_t length, bool lp_mode);
+ extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
+ #endif
+ 
+@@ -604,76 +605,102 @@
+ }
+ 
+ static bool
+-dpu_dcs_short1(uint8_t cmd, uint8_t param)
++dpu_dcs_short1_ex(uint8_t cmd, uint8_t param, bool lp)
+ {
+ 	uint32_t pkt[2] = { bl_dcs_short1_word(cmd, param, true), 0u };
+-	return hakios_backlight_dcs_send_words(pkt, 2u, 4u);
++	return hakios_backlight_dcs_send_words_ex(pkt, 2u, 4u, lp);
+ }
+ 
+ static bool
+-dpu_dcs_long(const uint8_t *payload, unsigned len)
++dpu_dcs_long_ex(const uint8_t *payload, unsigned len, bool lp)
+ {
+ 	uint32_t pkt[4] = { 0u, 0u, 0u, 0u };
+ 	uint32_t bytes = 0u;
+ 	unsigned n = bl_dcs_long_words(payload, len, 0u, pkt, &bytes);
+-	return n != 0u && hakios_backlight_dcs_send_words(pkt, n, bytes);
++	return n != 0u && hakios_backlight_dcs_send_words_ex(pkt, n, bytes, lp);
++}
++
++static uint32_t
++dpu_measure_intf1_100ms(void)
++{
++	uint32_t i = INTF(1);
++	delay_for_interval(50, NSEC_PER_MSEC);
++	uint32_t f0 = dpu_reg(i + 0xacu);
++	delay_for_interval(100, NSEC_PER_MSEC);
++	return dpu_reg(i + 0xacu) - f0;
++}
++
++static uint32_t
++dpu_send_hz_seq(bool lp, uint8_t f0_mafr, uint8_t mode_2f, uint8_t val, bool batched_te, bool send_8c)
++{
++	static const uint8_t page0_unlock[6] = { 0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, 0x00u };
++	static const uint8_t cmd_8c[4] = { 0x8cu, 0x00u, 0x00u, 0x11u };
++	uint32_t mask = 0u;
++
++	if (dpu_dcs_long_ex(page0_unlock, sizeof(page0_unlock), lp)) mask |= 1u << 0;
++	if (f0_mafr != 0xffu) {
++		if (dpu_dcs_short1_ex(0x6bu, f0_mafr, lp)) mask |= 1u << 1;
++	} else {
++		mask |= 1u << 1;
++	}
++	if (dpu_dcs_short1_ex(0x2fu, mode_2f, lp)) mask |= 1u << 2;
++	if (dpu_dcs_short1_ex(0x6du, val, lp))     mask |= 1u << 3;
++	if (batched_te) {
++		uint32_t pkt[4] = {
++			bl_dcs_short1_word(0x6fu, 0x14u, false),
++			bl_dcs_short1_word(0x35u, 0x66u, false),
++			bl_dcs_short1_word(0x6fu, 0x04u, false),
++			bl_dcs_short1_word(0x35u, val, true),
++		};
++		if (hakios_backlight_dcs_send_words_ex(pkt, 4u, 16u, lp)) mask |= 0xfu << 4;
++	} else {
++		if (dpu_dcs_short1_ex(0x6fu, 0x14u, lp)) mask |= 1u << 4;
++		if (dpu_dcs_short1_ex(0x35u, 0x66u, lp)) mask |= 1u << 5;
++		if (dpu_dcs_short1_ex(0x6fu, 0x04u, lp)) mask |= 1u << 6;
++		if (dpu_dcs_short1_ex(0x35u, val, lp))   mask |= 1u << 7;
++	}
++	if (dpu_dcs_short1_ex(0x5au, 0x00u, lp)) mask |= 1u << 8;
++	if (send_8c) {
++		if (dpu_dcs_long_ex(cmd_8c, sizeof(cmd_8c), lp)) mask |= 1u << 9;
++	} else {
++		mask |= 1u << 9;
++	}
++	return mask;
+ }
+ 
+ static void
+ dpu_apply_hz_switch(uint32_t hz)
+ {
+-	/* Exact haotian.dts o2_42_02_0a Page 0 unlock + LTPO mode + timing-switch sequence (HS mode). */
+-	static const uint8_t page0_unlock[6] = { 0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, 0x00u };
+-	uint8_t val = (hz == 120u) ? 0x00u : 0x01u;
+-	uint32_t sent_mask = 0u;
+-	if (dpu_dcs_long(page0_unlock, sizeof(page0_unlock))) sent_mask |= 1u << 0;
+-	if (dpu_dcs_short1(0x2fu, 0x32u)) sent_mask |= 1u << 1;
+-	if (dpu_dcs_short1(0x6du, val))   sent_mask |= 1u << 2;
+-	if (dpu_dcs_short1(0x6fu, 0x14u)) sent_mask |= 1u << 3;
+-	if (dpu_dcs_short1(0x35u, 0x66u)) sent_mask |= 1u << 4;
+-	if (dpu_dcs_short1(0x6fu, 0x04u)) sent_mask |= 1u << 5;
+-	if (dpu_dcs_short1(0x35u, val))   sent_mask |= 1u << 6;
+-	if (dpu_dcs_short1(0x5au, 0x00u)) sent_mask |= 1u << 7;
+-
+-	delay_for_interval(50, NSEC_PER_MSEC);
+-	uint32_t i = INTF(1);
+-	uint32_t f0 = dpu_reg(i + 0xacu);
+-	delay_for_interval(100, NSEC_PER_MSEC);
+-	uint32_t dcs_df = dpu_reg(i + 0xacu) - f0;
+-
+-	uint32_t te_en = dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN);
+-	uint32_t sync_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
+-	uint32_t sync_h = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_HEIGHT);
+-	uint32_t autoref = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+-	uint32_t old_cnt = sync_vsync & 0x7ffffu;
+-	uint32_t new_cnt = old_cnt;
+-	bool tear_updated = false;
+-	bool autoref_updated = false;
+-
+-	if ((te_en & 1u) != 0 && sync_h >= 1000u && sync_h <= 5000u) {
+-		uint32_t vtotal = sync_h + 1u;
+-		uint32_t calc = (19200000u + (hz * vtotal) / 2u) / (hz * vtotal);
+-		if (old_cnt > 0u && calc >= 16u && calc <= 500u && calc != old_cnt) {
+-			dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, (sync_vsync & ~0x7ffffu) | (calc & 0x7ffffu));
+-			new_cnt = calc;
+-			tear_updated = true;
+-		}
+-		if (hz == 120u && (autoref & (1u << 31)) != 0 && (autoref & 0xffffu) > 1u) {
+-			dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, (autoref & ~0xffffu) | 1u);
+-			autoref_updated = true;
+-		}
+-	}
+-
+-	uint32_t tear_df = dcs_df;
+-	if (tear_updated || autoref_updated) {
+-		delay_for_interval(50, NSEC_PER_MSEC);
+-		uint32_t f1 = dpu_reg(i + 0xacu);
+-		delay_for_interval(100, NSEC_PER_MSEC);
+-		tear_df = dpu_reg(i + 0xacu) - f1;
+-	}
+-	dpu_say("dpu_hz=%u switch mask=%#x dcs_df=%u tear_upd=%d(%u->%u) autoref_upd=%d -> 100ms delta=%u frames (~%u Hz)\n",
+-	    hz, sent_mask, dcs_df, tear_updated ? 1 : 0, old_cnt, new_cnt, autoref_updated ? 1 : 0,
+-	    tear_df, tear_df * 10u);
++	/* Probe Xiaomi 15 Pro o2_42_02_0a refresh-rate modes (MAFR off, fixed 2f=00 vs LTPO 2f=32, batch, HS vs LP). */
++	if (hz != 120u) {
++		uint32_t m60 = dpu_send_hz_seq(false, 0xffu, 0x32u, 0x01u, false, false);
++		uint32_t df60 = dpu_measure_intf1_100ms();
++		dpu_say("dpu_hz=%u switch mask=%#x -> 100ms delta=%u frames (~%u Hz)\n", hz, m60, df60, df60 * 10u);
++		return;
++	}
++
++	uint32_t m1 = dpu_send_hz_seq(false, 0x00u, 0x00u, 0x00u, false, true);
++	uint32_t df1 = dpu_measure_intf1_100ms();
++	uint32_t best_df = df1;
++
++	uint32_t m2 = 0u, df2 = 0u, m3 = 0u, df3 = 0u, m4 = 0u, df4 = 0u;
++	if (best_df < 10u) {
++		m2 = dpu_send_hz_seq(false, 0x00u, 0x32u, 0x00u, true, true);
++		df2 = dpu_measure_intf1_100ms();
++		if (df2 > best_df) best_df = df2;
++	}
++	if (best_df < 10u) {
++		m3 = dpu_send_hz_seq(true, 0x00u, 0x32u, 0x00u, false, true);
++		df3 = dpu_measure_intf1_100ms();
++		if (df3 > best_df) best_df = df3;
++	}
++	if (best_df < 10u) {
++		m4 = dpu_send_hz_seq(true, 0x00u, 0x00u, 0x00u, false, false);
++		df4 = dpu_measure_intf1_100ms();
++		if (df4 > best_df) best_df = df4;
++	}
++	dpu_say("dpu_hz=%u probe v1=%u(%#x) v2=%u(%#x) v3=%u(%#x) v4=%u(%#x) -> 100ms delta=%u frames (~%u Hz)\n",
++	    hz, df1, m1, df2, m2, df3, m3, df4, m4, best_df, best_df * 10u);
+ }
+ 
+ bool
