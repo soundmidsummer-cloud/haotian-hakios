@@ -213,37 +213,45 @@ diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
 diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
 --- a/drivers/board/adreno.c
 +++ b/drivers/board/adreno.c
-@@ -4633,7 +4633,9 @@
+@@ -4633,7 +4633,11 @@
   * clock of its registers -- turned on where off, exactly the two writes display_probe() makes, nothing
   * else written -- and every read after that looks again that the last of them still runs.
   */
 -static bool scan_ready, scan_video;
++#if !defined(FAKEKERNEL_H)
 +extern bool hakios_dpu_sm8750_scan_start(void);
 +extern bool hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line);
++#endif
 +static bool scan_ready, scan_video, scan_sm8750;
  
  /*
   * A video panel (redwood's, display_probe() there: intf1's timing engine on, 476 clocks a line, 2432 lines a refresh at
-@@ -4656,6 +4658,12 @@
+@@ -4656,6 +4660,14 @@
  		return true;
  	}
  	if (!hakios_board_has(HAKIOS_HAS_DISPLAY_SCAN) || !display_layout_known()) {
++#if !defined(FAKEKERNEL_H)
 +		if (hakios_dpu_sm8750_scan_start()) {
 +			scan_sm8750 = true;
 +			scan_ready = true;
 +			scan_video = false;
 +			return true;
 +		}
++#endif
  		return false;                   /* (the board does not say where) */
  	}
  	need(&gcc);
-@@ -4695,6 +4703,9 @@
+@@ -4695,6 +4707,13 @@
  {
  	if (!scan_ready) {
  		return false;
 +	}
 +	if (scan_sm8750) {
++#if !defined(FAKEKERNEL_H)
 +		return hakios_dpu_sm8750_scan(frame, line);
++#else
++		return false;
++#endif
  	}
  	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
  		scan_ready = false;             /* somebody took the registers' clock: never read them again */
