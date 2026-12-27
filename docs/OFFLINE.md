@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**状态口径（2026-12-27）**：**`fd5d99a`（`kernel-0167..0169`，168 kernel + 8 OpenCore = 176 补丁，已同步 `main` 与 `port/haotian-offline`）已完成最新纯 RAM 真机验收**（双向通话清晰响亮无回音、机身音量 +/- 明显且无溢出破音、双卡独立 NAS 固定与电话/短信选卡、开关卡状态栏正常、控制中心两行信号格 + 运营商且第一行 `5G` 无重叠、飞行模式不再误染绿色、待机 SoC `41.1 °C`、0 内核故障）。以下未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-27）**：**`16dde6e`（`kernel-0170..0171`，170 kernel + 8 OpenCore = 178 补丁，已同步 `main` 与 `port/haotian-offline`）已完成最新纯 RAM 真机验收**（汇总 `5eaf88e` + `16dde6e`：通话静音/取消静音正常、控制中心蜂窝数据按钮绿色可切换不回弹且飞行模式不受影响、关闭主卡/副卡后控制中心单卡显示正常、`locationd` `SIGSEGV` 循环消除、`GCWidgets`/`StocksWidget` 退出归零、`mkxpc` 准入 `com.apple.gpsd.plist` 与 `com.apple.locationd.plist`、待机 SoC `41.1–43.8 °C`、0 内核故障）。以下未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 
@@ -20,6 +20,8 @@
 |0167|双卡独立 NAS 固定与 WMS 确认守卫：`nas_client` 固定 SIM 1、`nas_client2` 固定 SIM 2，切换数据/语音至副号不丢主卡采样，`wds_advance` 检查目标卡注册状态，新增 `kern.hakios.cellular_sms_slot_applied`。|
 |0168|播放参考相关回声抑制（`echo_filter`，`voice_echo=0` 可关）与 DSP 有效采样长度读取 / 40–60 ms 采集延迟封顶（`short_periods`、`voice_trim_samples`）。|
 |0169|听筒硬增益 `12 dB` + `/ 2` 单声道混音、`voice_vol_to_q15` 宽曲线（`50%=0 dB, 100%=+12 dB`）与 `10%` 音量键步进、`echo_filter` 后通话专用上行增益 `kern.hakios.voice_tx_gain_db`（默认 `12 dB`，免提 `+3 dB`），并将 `fill_period()`/`voice_post_write()`/`voice_soft_limit_i16()` 全改为 `int64_t` 运算。**`fd5d99a` 已实机验证并同步 `main`**：双向通话清晰响亮无回音（`rx_done=2914 rx_bad=0 rx_peak=26657 tx_done=2583 tx_peak=32170 vol=100 tx_db=12 echo matched=252`）、电话/短信选卡与开关卡正常、控制中心两行信号格 + 运营商第一行 `5G` 无重叠且飞行模式不再误染、待机 SoC `41.1 °C`、0 故障。**待修**：① 设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`；② 控制中心蜂窝按钮灰色点击回弹（探测到 `CC[6] CCUIRoundButton id="cellular-button" en=0 sel=0`）；③ 切副号后控制中心状态栏异常与返回桌面运营商拖影；④ 残余 `STExtractionService` / `locationd` / `GCWidgets` / `StocksWidget` 退出。|
+|0170|`locationd` 空字符串保护（`__DATA,__interpose` `hk_strlen`/`hk_strnlen`/`hk_strcmp`/`hk_strncmp`）；配合 `inject_chrono26.c` 抑制 `GCWidgets`/`StocksWidget`/`WeatherWidget`、`pandora-sink` 接管 34 服务与 `line_ui.m` `cellular-button` 接线。**`5eaf88e` 已实机验证**：蜂窝按钮绿色可点不回弹、返回桌面无拖影、`locationd` 命中 `guarded NULL strlen (#1..#2)` 消除 `SIGSEGV`、`GCWidgets`/`StocksWidget` 退出归零。|
+|0171|通话上行静音 `kern.hakios.voice_mute`（静音时保持采集排空、上行 PCM 清零，起停自动复位）并放开 `#hklocd,*` 诊断至 `/dev/console`；配合 `inject_calls.m` 接入 `CXSetMutedCallAction`、`line_ui.m` 单卡控制中心与构造函数日志、`inject_cellular.m` 运营商名缓存及 `mkxpc.c` 准入 `com.apple.gpsd.plist`/`com.apple.locationd.plist`。**`16dde6e` 已实机验证并同步 `main`**：静音对方无声、取消静音恢复双向通话，单卡控制中心正常。**遗留 3 项**：① `16dde6e` 返回桌面拖影回退；② 设置顶层「蜂窝网络」仍 `Off / 关闭`（`SwiftUI.ListCollectionViewCell` `acc="" els=[]` + 未应答 `getInternetDataStatus*`/`getDataStatusBasic*`）；③ `locationd` 转为 `signal 6`（`SIGABRT`）致 `gpsd` 未拉起，残余 `STExtractionService` `ns=28 code=0x105`。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
 ## 独立开关与回退
@@ -27,7 +29,7 @@
 |参数|默认及实验|
 |---|---|
 |mic_pad_db|本轮新增，0 关闭，1–18 为附加数字衰减 dB，Mic 用 6|
-|voice_audio / bb / voice_echo|`voice_audio` 默认 `1`（显式传 `voice_audio=0` 或 `bb=1` 时关闭）；`voice_echo` 默认 `1`（`voice_echo=0` 可对照）；可读写 `kern.hakios.voice_volume`（`0..100`，`50=0 dB`，默认 `75≈+6.1 dB`，`100=+12 dB`）与 `kern.hakios.voice_tx_gain_db`（`0..24`，默认 `12 dB`，免提 `+3 dB`）；只读 `kern.hakios.cellular_sms_slot_applied` 确认 WMS 线路；打包拒绝重复或冲突|
+|voice_audio / bb / voice_echo|`voice_audio` 默认 `1`（显式传 `voice_audio=0` 或 `bb=1` 时关闭）；`voice_echo` 默认 `1`（`voice_echo=0` 可对照）；可读写 `kern.hakios.voice_volume`（`0..100`，`50=0 dB`，默认 `75≈+6.1 dB`，`100=+12 dB`）、`kern.hakios.voice_tx_gain_db`（`0..24`，默认 `12 dB`，免提 `+3 dB`）与 `kern.hakios.voice_mute`（`0/1`，通话起停自动复位为 `0`，由 `CXSetMutedCallAction` 驱动）；只读 `kern.hakios.cellular_sms_slot_applied` 确认 WMS 线路；打包拒绝重复或冲突|
 |gpu_reclaim / gpu_ib256|均 0，各自 1 开启。默认 128 IB，kept 256 MiB|
 |scmi_scene / th_ladder / adreno8_early / net_idle / wifi_quiet / metal_quiet|均默认关闭，逐项置 1。保留 scmi_gov，禁止叠加 xuanyuan-schedd|
 |nfc_sm8750 / --mem-window|0 待机 / off 7.75 GiB。这里不改变内存窗口或 NFC|

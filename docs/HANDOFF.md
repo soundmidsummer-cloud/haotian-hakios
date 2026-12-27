@@ -1,13 +1,39 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-27（`fd5d99a` / `kernel-0167..0169` 已完成真机验收并同步至 `main`）
+**更新日期**：2026-12-27（`16dde6e` / `kernel-0170..0171` 已完成真机验收并同步至 `main`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### 最新真机验收基线：`fd5d99a`（`kernel-0167..0169`，168 kernel + 8 OpenCore = 176 补丁）
+### 最新真机验收基线：`16dde6e`（`kernel-0170..0171`，170 kernel + 8 OpenCore = 178 补丁）
+
+- **CI 构建**：
+  - `5eaf88e`（`kernel-0170`）：`check` `52086222539` / `cellular-dylib` `52086222715` / `kernel` `52086222564`（全部 `success`）
+  - `16dde6e`（`kernel-0171`）：`check` `52092295229` / `cellular-dylib` `52092295167` / `kernel` `52092295494`（全部 `success`；`docs/PATCHES.sha256` 192 项）
+- **本地纯 RAM 载荷**：
+  - `work/accept-5eaf88e/Full.xnup`（`32,238,624 B`，`sha256=30a9e9843292d6af...`）
+  - `work/accept-16dde6e/Full.xnup`（`32,247,056 B`，`sha256=1c08b7ea88b97350...`；默认开启 `voice_audio=1`、`voice_echo=1`、`voice_tx_gain_db=12`、`voice_mute=0`；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
+- **本地实机日志**（不入 git）：
+  - `work/accept-5eaf88e/logs/Full_t95.txt`（`315,114 B`，`3,799` 行，`sha256=ea541d1fa7988a087638fff5ba3647c2b1482ae3140afc637537694c`）与 `Full_post_user.txt`（`1,329,981 B`，`13,110` 行，`sha256=40f23ca81a4ca0fec11175ba626d8883e10ba38a07894cdccb3a8db24a814979`）
+  - `work/accept-16dde6e/logs/Full_t95.txt`（`302,599 B`，`3,697` 行，`sha256=7b72700459a58b04fed0f2882443ac55b00b3cadc3a0d454a2d68698cd3bcce6`）与 `Full_post_user.txt`（`1,330,063 B`，`13,211` 行，`sha256=836eafb2619337bfc19f3ea6039fe546536b5713f795ee36a5127383ea6cc1b9`）
+
+#### `5eaf88e` + `16dde6e` 已真机验证通过项
+1. **通话中麦克风静音 / 取消静音（`kern.hakios.voice_mute` + `CXSetMutedCallAction`）**：`voice8750: tx_mute -> 1` / `0`（`rc=0`），静音时保持采集排空但将上行 PCM 清零，**机主实测确认：静音后对方听不到我方声音，取消静音后恢复清晰双向通话**（`rx_done=1029..2001 rx_bad=0 tx_done=852..1727`），通话起停自动复位，挂断后双扬声器与语音备忘录恢复正常。
+2. **控制中心蜂窝数据按钮（`5eaf88e` 固化）**：真实控件 `CCUIRoundButton id="cellular-button"` 已接入 `MODE_DATA_OFF` 切换（`en=1 sel=1`），**机主实测确认：呈绿色可点击、切换开关不回弹，飞行模式不受影响**。
+3. **关闭主卡 / 副卡后的控制中心单卡显示（`16dde6e` 固化）**：`sim_mask 0x3 -> 0x2 -> 0x3 -> 0x1 -> 0x3`（`SIM slot 1/2 provisioning -> DISABLED/ENABLED`），单卡模式下正常显示当前开启卡的运营商名称与信号格，重开双卡后恢复两行显示，且缓存各槽位最后有效运营商名防止重绑闪空。
+4. **`locationd` 空指针 `SIGSEGV` 拦截与小组件抑制（`5eaf88e` + `16dde6e`）**：`locationd: null-str-guard active` 命中 `guarded NULL strlen (#1..#2)` 消除此前 `SIGSEGV` 循环；`[hakios26-chrono]` 抑制 `com.apple.weather.widget` / `com.apple.stocks.widget`，`GCWidgets` / `StocksWidget` 退出归零；`pandora-sink` 接管 `34 services (17 immediate-reject)`；`mkxpc` 纳入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`）；`hakios-line-ui` 构造函数同步打开 `/dev/console` 日志生效；待机 SoC `43.8 °C`（`0` 内核 panic/fault，`0` `SpringBoard`/`Preferences` 崩溃）。
+5. **控制中心返回桌面无拖影（`5eaf88e` 曾验证通过，`16dde6e` 出现回退，见下方遗留 #1）**。
+
+#### 仍待下一轮收尾的 3 项问题（含 `16dde6e` 实测根因）
+1. **控制中心返回桌面拖影回退（`16dde6e`）**：`5eaf88e` 已确认无拖影；`16dde6e` 在 `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间触发重绘）及 `bar` 宿主回退，导致拖影再现。下一轮移除该触发并恢复仅在收起前同步隐藏逻辑。
+2. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`**：`16dde6e` 探测日志已定位根因（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` 的 `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:`、`getInternetDataStatusSync:`、`getInternetDataStatus:`、`getInternetDataStatusBasic:`、`getDataStatusBasic:completion:`、`getDataStatusBasic:error:`，尚未在 `HakiosFakeCommCenter` / CT C 钩子中应答。
+3. **地图 / 天气定位未生效与前台发热/卡顿**：`com.apple.gpsd.plist` 已准入（`core=1`）且 `kernel-0170` 已消除 `locationd` `SIGSEGV`，但 `locationd` 现转为 `signal 6`（`SIGABRT`，`L3566/L3780/L4219`）在拉起 `gpsd` 前退出；残余 `STExtractionService` `ns=28 code=0x105` 仍偶发退出。
+
+---
+
+### 历史基线：`fd5d99a`（`kernel-0167..0169`，168 kernel + 8 OpenCore = 176 补丁）
 
 - **CI 构建**：`check` `52081421847` / `cellular-dylib` `52081421838` / `annibale-metal` `52081421862` / `kernel` `52081421937`（全部 `success`；`docs/PATCHES.sha256` 190 项）
 - **本地纯 RAM 载荷**：`work/accept-fd5d99a/Full.xnup`（`32,238,624 B`，`sha256=8ac9720daed6a239...`；默认开启 `voice_audio=1`、`voice_echo=1`、`voice_tx_gain_db=12`；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）

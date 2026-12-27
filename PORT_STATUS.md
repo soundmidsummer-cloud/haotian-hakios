@@ -1,10 +1,10 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
-> **最新真机验收基线（2026-12-27，`fd5d99a` / `kernel-0167..0169`，已同步至 `main`）**
-> - 补丁计数：`patches/kernel-*.patch` **168** + `patches/opencore-*.patch` **8** = **176**（`docs/PATCHES.sha256` 190 项）。
-> - 已真机验证通过：双向通话清晰响亮无回音（`rx_done=2914 rx_bad=0 rx_peak=26657 tx_done=2583 tx_peak=32170 vol=100 tx_db=12 echo matched=252`）、`voice_soft_limit_i16` 64 位无溢出削波、机身音量 +/- 每步 `10%` 与挂断后外放/录音恢复、双卡独立 NAS 固定（切数据/语音至副号不丢主卡采样）+ 电话/短信 `SIM 1 | SIM 2` 选卡 + 开关卡状态栏正常、控制中心两行信号格 + 两行运营商（第一行 `5G` 无重叠）且飞行模式不再误染绿色、待机 SoC **`41.1 °C`**（零限频）、`batt8750: SOC accepted`、0 故障。
-> - 仍待修复：设置顶层「蜂窝网络」仍显示 `Off / 关闭`、控制中心蜂窝按钮灰色点击回弹（探测到 `CC[6] CCUIRoundButton id="cellular-button" en=0 sel=0`）、切副号后控制中心状态栏异常与返回桌面运营商拖影、残余 `STExtractionService` / `locationd` / `GCWidgets` / `StocksWidget` 退出。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
-> - 上一基线：`063ffc2`（`kernel-0166`，165 + 8 = 173 补丁，见 `EVIDENCE_LEDGER.md`）。
+> **最新真机验收基线（2026-12-27，`16dde6e` / `kernel-0170..0171`，已同步至 `main` 与 `port/haotian-offline`）**
+> - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。
+> - 已真机验证通过（汇总 `5eaf88e` + `16dde6e`）：通话静音/取消静音生效（`kern.hakios.voice_mute` + `CXSetMutedCallAction`，静音对方无声、取消静音恢复清晰双向通话，挂断后双扬声器与语音备忘录正常）；控制中心「蜂窝数据」按钮（`CCUIRoundButton id="cellular-button"`）绿色可点击、切换不回弹且飞行模式不受影响；关闭主卡或副卡后控制中心单卡显示运营商与信号格正常、启用双卡恢复两行显示；`locationd` NULL `strlen` 守卫消除 `SIGSEGV` 循环；`GCWidgets`/`StocksWidget` 退出归零（`pandora-sink` 34 服务）；`mkxpc` 准入 `com.apple.gpsd.plist` 与 `com.apple.locationd.plist`（`core=1`）；待机 SoC `43.8 °C`，0 内核故障。
+> - 仍待修复（含 `16dde6e` 根因）：① 控制中心返回桌面拖影在 `16dde6e` 回退（`5eaf88e` 已无拖影，需移除 `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退）；② 设置顶层「蜂窝网络」仍显示 `Off / 关闭`（`SwiftUI.ListCollectionViewCell` `acc="" els=[]`，需补齐 `_CTServerConnectionGetCellularDataSettings` 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*` 应答）；③ `locationd` 转为 `signal 6`（`SIGABRT`）导致 `gpsd` 未被拉起、地图/天气无定位且前台发热卡顿；残余 `STExtractionService` `ns=28 code=0x105` 偶发退出。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
+> - 历史基线：`fd5d99a`（`kernel-0167..0169`，168 + 8 = 176 补丁）与 `063ffc2`（`kernel-0166`，165 + 8 = 173 补丁，见 `EVIDENCE_LEDGER.md`）。
 
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
 
