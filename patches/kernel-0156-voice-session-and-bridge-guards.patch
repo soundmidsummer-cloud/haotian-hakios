@@ -1,0 +1,232 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index a03ede5..0ffa30a 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -540,14 +540,14 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ static int g_voice_audio_enable = 0;
+ SYSCTL_DECL(_kern_hakios);
+-SYSCTL_INT(_kern_hakios, OID_AUTO, voice_audio_enable, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++SYSCTL_INT(_kern_hakios, OID_AUTO, voice_audio_enable, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &g_voice_audio_enable, 0, "enable SM8750 AudioReach VCPM voice call graphs (0/1)");
+ 
+ static volatile uint8_t *g_vbuf;
+ static uint64_t g_vbuf_dsp;
+ static uint32_t g_voice_map_handle, g_voice_token = 900u;
+-static volatile bool g_voice_req_active;
+-static volatile uint32_t g_voice_req_vsid = 0x11c05000u;
++/* Upper half changes even on rapid hangup/redial with the same VSID. */
++static uint64_t g_voice_request;
+ static bool g_voice_running;
+ static bool g_sg_cap_open, g_sg_rx_open, g_sg_play_open, g_sg_tx_open;
+ static int g_voice_ctrl_ev, g_voice_rx_ev;
+@@ -957,8 +957,9 @@ voice_post_write(uint32_t slot)
+ static void voice_teardown_graphs(void);
+ 
+ static bool
+-voice_setup_graphs(uint32_t vsid)
++voice_setup_graphs(uint64_t request)
+ {
++	uint32_t vsid = (uint32_t)request;
+ 	/* Split non-VCPM SHMEM subgraphs from SCENARIO=3 VCPM mailbox subgraphs (Mi_acdb_cal.acdb topology). */
+ 	static const struct gpr_mod vcap_m[3] = {
+ 		{ MOD_MFC,             IID_VRX_MFC,   1, 1 },
+@@ -1040,12 +1041,12 @@ voice_setup_graphs(uint32_t vsid)
+ 	} else {
+ 		goto fail;
+ 	}
+-	if (!__atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE) || !voice_open_pair(vsid)) goto fail;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request || !voice_open_pair(vsid)) goto fail;
+ 	g_sg_rx_open = g_sg_tx_open = true;
+ 	if (!vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") ||
+ 	    !vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") ||
+ 	    !voice_pair_ctrl(OP_GRAPH_PREPARE, "duplex prep") ||
+-	    !__atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
+ 	    !vgraph_ctrl(OP_GRAPH_START, SG_VOICE_CAP, "VCAP start") ||
+ 	    !vgraph_ctrl(OP_GRAPH_START, SG_VOICE_PLAY, "VPLAY start") ||
+ 	    !voice_pair_ctrl(OP_GRAPH_START, "duplex start")) goto fail;
+@@ -1072,8 +1073,12 @@ voice_teardown_graphs(void)
+ void
+ hakios_voice_audio_sm8750_set_call(bool active, uint32_t vsid)
+ {
+-	__atomic_store_n(&g_voice_req_vsid, vsid, __ATOMIC_RELEASE);
+-	__atomic_store_n(&g_voice_req_active, active, __ATOMIC_RELEASE);
++	uint64_t old = __atomic_load_n(&g_voice_request, __ATOMIC_RELAXED);
++	uint64_t next;
++	do {
++		next = ((old >> 32) + 1u) << 32 | (active ? vsid : 0u);
++	} while (!__atomic_compare_exchange_n(&g_voice_request, &old, next, false,
++	    __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+ 	thread_wakeup((event_t)&g_voice_ctrl_ev);
+ 	vsay("call audio requested: active=%u vsid=%#x graph_enabled=%d\n", active ? 1u : 0u, vsid, g_voice_audio_enable);
+ }
+@@ -1099,15 +1104,12 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    (unsigned long long)vpa, (unsigned long long)g_vbuf_dsp);
+ 
+ 	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0;
+-	bool voice_failed_this_call = false;
++	uint64_t failed = 0, running = 0;
+ 	for (;;) {
+-		bool want = __atomic_load_n(&g_voice_req_active, __ATOMIC_ACQUIRE);
+-		bool en = (g_voice_audio_enable == 1);
+-		uint32_t vsid = __atomic_load_n(&g_voice_req_vsid, __ATOMIC_ACQUIRE);
+-		if (!want) {
+-			voice_failed_this_call = false;
+-		}
+-		if (want && en && !g_voice_running && !voice_failed_this_call && hakios_adsp_sm8750_gpr_ready()) {
++		uint64_t request = __atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE);
++		uint32_t vsid = (uint32_t)request;
++		bool want = vsid != 0 && g_voice_audio_enable == 1;
++		if (want && !g_voice_running && failed != request && hakios_adsp_sm8750_gpr_ready()) {
+ 			g_voice_rx_done = g_voice_rx_bad = g_voice_rx_peak = 0;
+ 			g_voice_tx_sent = g_voice_tx_done = g_voice_tx_peak = 0;
+ 			g_voice_rx_done_mask = 0;
+@@ -1115,13 +1117,14 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			stats_tick = 0;
+ 			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
+ 			    hakios_mic_sm8750_kstop != NULL &&
+-			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(vsid)) {
++			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(request)) {
+ 				g_voice_running = true;
+ 				cur_vsid = vsid;
++				running = request;
+ 				if (!hakios_mic_sm8750_kstart()) {
+ 					voice_teardown_graphs();
+ 					g_voice_running = false;
+-					voice_failed_this_call = true;
++					failed = request;
+ 					continue;
+ 				}
+ 				if (g_sg_rx_open) {
+@@ -1130,10 +1133,10 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 					}
+ 				}
+ 			} else {
+-				voice_failed_this_call = true;
++				failed = request;
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+ 			}
+-		} else if ((!want || !en || cur_vsid != vsid) && g_voice_running) {
++		} else if ((!want || running != request) && g_voice_running) {
+ 			/* Stop/close returns queued buffers even if media never ran. */
+ 			vsay("before stop rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+ 			    g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
+@@ -1149,6 +1152,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		if (!g_voice_running) {
+ 			assert_wait_timeout((event_t)&g_voice_ctrl_ev, THREAD_UNINT, 1000u, NSEC_PER_MSEC);
++			if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++			    (want && running != request && cur_vsid != 0 && failed != request)) {
++				cur_vsid = 0;
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			}
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 			continue;
+ 		}
+@@ -1424,7 +1432,7 @@ hakios_audio_sm8750_init(void)
+ 		return;
+ 	}
+ 	if (PE_parse_boot_argn("voice_audio", &ven, sizeof(ven))) {
+-		g_voice_audio_enable = (ven != 0) ? 1 : 0;
++		g_voice_audio_enable = (ven == 1u) ? 1 : 0;
+ 	}
+ 	const struct hakios_board *b = hakios_board();
+ 	if (b == NULL || b->name == NULL || strcmp(b->name, "haotian") != 0) {
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 6c671dd..b2679a8 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5595,7 +5595,21 @@ static uint32_t imsdcm_client_node, imsdcm_client_port;
+ static uint16_t imsdcm_ind_txn;
+ static int voice_major = -1;
+ static uint32_t voice_calls, voice_dials, voice_answers, voice_ends, voice_events;
+-static bool voice_audio_active;
++static uint32_t voice_audio_vsid;
++
++static void
++voice_sync_audio(void)
++{
++	uint32_t next = voice_sub_audio[0] ? 0x11c05000u :
++	    (voice_sub_audio[1] ? 0x11dc5000u : 0u);
++	if (next != voice_audio_vsid) {
++		voice_audio_vsid = next;
++		if (hakios_voice_audio_sm8750_set_call != NULL) {
++			hakios_voice_audio_sm8750_set_call(next != 0, next);
++		}
++	}
++}
++
+ static uint64_t imsa_next_us;
+ static uint32_t imsa_polls;
+ static bool gnss_opened;
+@@ -5717,7 +5731,7 @@ voice_parse_calls_sub(int sub, const uint8_t *m, size_t length, uint8_t info_tlv
+ 	}
+ 	{
+ 		unsigned count = v[0], at = 1u;
+-		bool sub_audio = false, call_audio_on = false;
++		bool sub_audio = false;
+ 
+ 		/* QMI Voice call_info entry is 7 bytes: call_id, state, type, dir, mode, multiparty, als. */
+ 		for (unsigned i = 0; i < count && at + 7u <= sz; i++, at += 7u) {
+@@ -5752,14 +5766,7 @@ voice_parse_calls_sub(int sub, const uint8_t *m, size_t length, uint8_t info_tlv
+ 		voice_sub_active[sidx] = active;
+ 		voice_sub_audio[sidx] = sub_audio;
+ 		total_active = voice_sub_active[0] + voice_sub_active[1];
+-		call_audio_on = voice_sub_audio[0] || voice_sub_audio[1];
+-		if (call_audio_on != voice_audio_active) {
+-			uint32_t vsid = (voice_sub_audio[1] && !voice_sub_audio[0]) ? 0x11dc5000u : 0x11c05000u;
+-			voice_audio_active = call_audio_on;
+-			if (hakios_voice_audio_sm8750_set_call != NULL) {
+-				hakios_voice_audio_sm8750_set_call(call_audio_on, vsid);
+-			}
+-		}
++		voice_sync_audio();
+ 		if (total_active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
+ 			hakios_audio_sm8750_set_route(false);
+ 		}
+@@ -6167,6 +6174,7 @@ voice_server(__unused void *context, bool arrived, uint32_t service, __unused ui
+ 			voice_node = voice_port_number = 0;
+ 			voice_sub_active[0] = 0;
+ 			voice_sub_audio[0] = false;
++			voice_sync_audio();
+ 			voice_calls = voice_sub_active[1];
+ 		}
+ 		return;
+@@ -6205,6 +6213,7 @@ voice_server_sub1(__unused void *context, bool arrived, uint32_t service, __unus
+ 			voice_bound_sub2 = -1;
+ 			voice_sub_active[1] = 0;
+ 			voice_sub_audio[1] = false;
++			voice_sync_audio();
+ 			voice_calls = voice_sub_active[0];
+ 		}
+ 		return;
+@@ -6260,6 +6269,7 @@ voice_close(void)
+ 	voice_bound_sub = voice_bound_sub2 = -1;
+ 	voice_sub_active[0] = voice_sub_active[1] = 0;
+ 	voice_sub_audio[0] = voice_sub_audio[1] = false;
++	voice_sync_audio();
+ 	voice_calls = 0;
+ 	lck_mtx_lock(&voice_lock);
+ 	voice_head = voice_tail = 0;
+@@ -8865,7 +8875,6 @@ qmi_stop(void)
+ 	nas_bound_sub = 0;
+ 	nas_rebind_pending = false;
+ 	dms_rev_asked = dms_rev_got = false;
+-	voice_audio_active = false;
+ 	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+ 	data_reset();
+ 	{
+diff --git a/drivers/iokit/HakiosBaseband.cpp b/drivers/iokit/HakiosBaseband.cpp
+index 5166da5..4a591a3 100644
+--- a/drivers/iokit/HakiosBaseband.cpp
++++ b/drivers/iokit/HakiosBaseband.cpp
+@@ -3182,7 +3182,7 @@ hakios_bb_bridge_enabled(void)
+ {
+ 	if (g_bb_enabled_cached < 0) {
+ 		uint32_t en = 0U;
+-		g_bb_enabled_cached = (PE_parse_boot_argn("bb", &en, sizeof(en)) && en != 0U) ? 1 : 0;
++		g_bb_enabled_cached = (PE_parse_boot_argn("bb", &en, sizeof(en)) && en == 1U) ? 1 : 0;
+ 	}
+ 	return g_bb_enabled_cached != 0;
+ }

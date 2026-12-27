@@ -282,7 +282,25 @@ ends_with(const char *s, const char *suf)
 #endif
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
+static int g_native_bb;
 static int is_core_job(const char *filename);
+
+#ifndef HOST_TEST
+static int
+buf_contains(const uint8_t *buf, size_t len, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	if (nlen == 0 || nlen > len) {
+		return 0;
+	}
+	for (size_t i = 0; i + nlen <= len; i++) {
+		if (buf[i] == (uint8_t)needle[0] && memcmp(buf + i, needle, nlen) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+#endif
 
 static int
 is_denied(const char *filename)
@@ -358,6 +376,15 @@ is_core_job(const char *filename)
 			return 1;
 		}
 	}
+	if (g_native_bb && (
+	    strcmp(filename, "com.apple.CommCenter.plist") == 0 ||
+	    strcmp(filename, "com.apple.CommCenterMobileHelper.plist") == 0 ||
+	    strcmp(filename, "com.apple.CommCenterRootHelper.plist") == 0 ||
+	    strcmp(filename, "com.apple.abm-helper.plist") == 0 ||
+	    strcmp(filename, "com.apple.avconferenced.plist") == 0 ||
+	    strcmp(filename, "com.apple.nehelper-embedded.plist") == 0)) {
+		return 1;
+	}
 	if (has_substr(filename, "haptic") || has_substr(filename, "Haptic")) {
 		return 1;
 	}
@@ -376,7 +403,8 @@ needs_console_io(const char *filename)
 {
 	return needs_disable_sil(filename) ||
 	       strcmp(filename, "com.apple.audiomxd.plist") == 0 ||
-	       strcmp(filename, "com.apple.wifid.plist") == 0;
+	       strcmp(filename, "com.apple.wifid.plist") == 0 ||
+	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
 }
 
 static int
@@ -1462,7 +1490,14 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				continue;
 			}
 			(*seen_out)++;
+			int is_bb_job = g_native_bb && (
+			    has_substr(de->d_name, "CommCenter") ||
+			    has_substr(de->d_name, "abm") ||
+			    has_substr(de->d_name, "ABM"));
 			if (is_denied(de->d_name)) {
+				if (is_bb_job) {
+					printf("mkxpc: bb-job DENIED %s%s\n", key_prefix, de->d_name);
+				}
 				(*denied_out)++;
 				continue;
 			}
@@ -1481,6 +1516,20 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 			}
 			close(fd);
 			if (r == 0 && got > 0 && got < ibuf_sz) {
+				if (is_bb_job) {
+					printf("mkxpc: bb-job %s%s (core=%d len=%zu bp=%d ms=%d lt=%d lf=%d)\n",
+					    key_prefix, de->d_name, is_core_job(de->d_name), got,
+					    (got >= 8 && memcmp(ibuf, "bplist00", 8) == 0) ? 1 : 0,
+					    buf_contains(ibuf, got, "MachServices"),
+					    buf_contains(ibuf, got, "_LimitLoadToDeviceTree"),
+					    buf_contains(ibuf, got, "_LimitLoadFromDeviceTree"));
+				}
+				if (g_native_bb && has_substr(de->d_name, "CommCenter") &&
+				    buf_contains(ibuf, got, "_LimitLoadFromDeviceTree")) {
+					printf("mkxpc: skipping %s (_LimitLoadFromDeviceTree)\n", de->d_name);
+					(*denied_out)++;
+					continue;
+				}
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
@@ -1489,6 +1538,8 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 						    key_prefix, de->d_name, is_core_job(de->d_name));
 					}
 					added++;
+				} else if (is_bb_job) {
+					printf("mkxpc: bb-job EMIT-FAILED %s%s\n", key_prefix, de->d_name);
 				}
 			}
 		}
@@ -1631,9 +1682,10 @@ main(int argc, char **argv, char **envp)
 
 	char ba[1024];
 	int have_ba = read_bootargs(ba, sizeof(ba));
+	g_native_bb = have_ba && bootarg_has(ba, "bb=1");
 
-	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist\n",
-	    getpid());
+	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d)\n",
+	    getpid(), g_native_bb);
 
 	/* 1. Map /System/Library/Caches/com.apple.dyld -> OS Cryptex */
 	static const char dyld_alias[] =
@@ -1962,7 +2014,9 @@ main(int argc, char **argv, char **envp)
 					}
 					if (strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0 ||
 					    strcmp(de->d_name, "usbaudiodxpc.driver") == 0 ||
-					    strcmp(de->d_name, "CarPlay.driver") == 0) {
+					    strcmp(de->d_name, "CarPlay.driver") == 0 ||
+					    strcmp(de->d_name, "CarPlayHalogen.driver") == 0 ||
+					    (g_native_bb && strcmp(de->d_name, "BasebandVoice.driver") == 0)) {
 						skipped_drivers++;
 						continue;
 					}

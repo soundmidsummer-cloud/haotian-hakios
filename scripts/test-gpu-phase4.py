@@ -5,7 +5,7 @@ Phase 4 items checked here:
 
   A. 256-IB dynamic submit (boot-arg gpu_ib256, default off): limit 128 -> 256, arrays allocated
      for nr_cmds, backend chunking (<= ADRENO8_HWCTX_MAX_IBS IBs per FIFO slot) and ring room math;
-  B. GPU address-space reclaim + NO_RANGE diagnostic (boot-arg gpu_reclaim, default on): one trim /
+  B. GPU address-space reclaim + NO_RANGE diagnostic (boot-arg gpu_reclaim, default off): one trim /
      reap pass, one bounded wait (GPU_RECLAIM_WAIT_MS) on a pending fence, one final scan, then a
      rate-limited NO_RANGE line with the space state;
   C. AIR shader-cache key hardening (patches/annibale/0003): GPU chip id, driver bundle UUID
@@ -92,22 +92,22 @@ def main(argv=None):
     up = pathlib.Path(args.upstream_kernel).resolve() if args.upstream_kernel else root / "upstream/kernel"
     g = Gates()
 
-    p146 = root / "patches/kernel-0146-gpu-address-reclaim-retry-and-no-range.patch"
-    p147 = root / "patches/kernel-0147-gpu-ib256-dynamic-submit.patch"
+    p146 = root / "patches/kernel-0152-gpu-address-reclaim-retry-and-no-range.patch"
+    p147 = root / "patches/kernel-0153-gpu-ib256-dynamic-submit.patch"
     p3 = root / "patches/annibale/0003-air-cache-key-chip-abi-features.patch"
     build = read(root / "scripts/build-annibale-metal.sh")
 
     print("== 1. patch contracts ==")
     t146, t147, t3 = read(p146), read(p147), read(p3)
     g.check(p146.is_file() and "GPU_RECLAIM_WAIT_MS" in t146 and '"gpu_reclaim", 1' in t146,
-            "kernel-0146: reclaim retry switch gpu_reclaim default on, GPU_RECLAIM_WAIT_MS present")
+            "kernel-0152: reclaim retry switch gpu_reclaim original switch, GPU_RECLAIM_WAIT_MS present")
     g.check(all(s in t146 for s in ("reclaimAddress", "gGPUClients", "dropKept", "hakios_gpu_space", "NO_RANGE")),
-            "kernel-0146: trims every client's kept buffers, reaps, waits one fence, logs NO_RANGE state")
+            "kernel-0152: trims every client's kept buffers, reaps, waits one fence, logs NO_RANGE state")
     g.check(p147.is_file() and '"gpu_ib256", 0' in t147 and "GPU_SUBMIT_CMDS_MAX     256" in t147,
-            "kernel-0147: 256-IB switch gpu_ib256 default off, limit 256")
+            "kernel-0153: 256-IB switch gpu_ib256 default off, limit 256")
     g.check(all(s in t147 for s in ("IONew(uint64_t, request->nr_cmds)", "IONew(uint32_t, request->nr_cmds)",
                                     "IODelete(addresses, uint64_t", "IODelete(words, uint32_t")),
-            "kernel-0147: addresses/words allocated for nr_cmds and freed on every exit")
+            "kernel-0153: addresses/words allocated for nr_cmds and freed on every exit")
     g.check(p3.is_file() and all(s in t3 for s in ("annibale-air-v3-chip-abi-features", "RW_AIR_CACHE_DRIVER_FEATURES",
                                                     "annibaleChipId", "rw_air_bundle_uuid", "LC_UUID")),
             "0003: AIR cache key adds chip id, bundle UUID, feature bits and bumps the tag")
@@ -128,8 +128,8 @@ def main(argv=None):
     else:
         g.check("HakiosGPUUserClient::reclaimAddress(uint64_t size)" in bg and "NO_RANGE: no address range" in bg,
                 "BoardGPU.cpp: reclaimAddress() and rate-limited NO_RANGE line applied")
-        g.check('TUNABLE(uint32_t, gGPUReclaim, "gpu_reclaim", 1)' in bg,
-                "BoardGPU.cpp: gpu_reclaim default 1 (boot-arg 0 restores old refusal)")
+        g.check('TUNABLE(uint32_t, gGPUReclaim, "gpu_reclaim", 0)' in bg,
+                "BoardGPU.cpp: gpu_reclaim default 0 (boot-arg 1 enables retry)")
         g.check("uint32_t cmdLimit = gGPUIB256 != 0 ? GPU_SUBMIT_CMDS_MAX : GPU_SUBMIT_CMDS;" in bg
                 and 'TUNABLE(uint32_t, gGPUIB256, "gpu_ib256", 0)' in bg,
                 "BoardGPU.cpp: gpu_ib256=0 keeps the 128-command limit; =1 raises it to 256")

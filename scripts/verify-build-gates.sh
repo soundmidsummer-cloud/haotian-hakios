@@ -100,7 +100,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-bb26.dylib' 'tools/inject_bb26.c' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -467,19 +467,19 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/tools/hakios_product_profile.h" 'HAKIOS_PRODUCT_TUNINGS_ACOUSTIC_DIR' 'generated product profile header carries the audio-tunings directory names'
 	has "$ROOT/tools/mkxpc.c" 'hakios_product_profile.h' 'mkxpc.c reads the generated product profile header'
 	has "$ROOT/tools/inject_calls.m" 'hakios_product_profile.h' 'inject_calls.m reads the generated product profile header'
-	has "$ROOT/patches/kernel-0143-product-identity-bootargs.patch" 'product_model_number' 'kernel-0143 lets a payload name the loader product strings'
-	has "$ROOT/patches/kernel-0144-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0144 raises the bootstrap page tables to 40 pages (18 GiB window)'
-	has "$ROOT/patches/kernel-0145-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0145 adds the loader memsize window cap'
+	has "$ROOT/patches/kernel-0149-product-identity-bootargs.patch" 'product_model_number' 'kernel-0149 lets a payload name the loader product strings'
+	has "$ROOT/patches/kernel-0150-bootstrap-page-tables-40-for-window.patch" 'ARM_PGBYTES * 40' 'kernel-0150 raises the bootstrap page tables to 40 pages (18 GiB window)'
+	has "$ROOT/patches/kernel-0151-loader-memsize-window-cap.patch" 'MAX_MEM_SIZE_LIMIT' 'kernel-0151 adds the loader memsize window cap'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" 'loader-args' 'pack script emits the product profile loader args'
 	has "$ROOT/scripts/pack-darwin26-boot.sh" '--mem-window' 'pack script has the --mem-window switch'
 	has "$ROOT/scripts/pack_boot_payload.py" '--mem-window' 'pack_boot_payload.py has the --mem-window switch'
-	has "$ROOT/patches/kernel-0146-gpu-address-reclaim-retry-and-no-range.patch" 'gpu_reclaim' 'kernel-0146 adds GPU address reclaim retry + NO_RANGE diagnostic'
-	has "$ROOT/patches/kernel-0147-gpu-ib256-dynamic-submit.patch" 'gpu_ib256' 'kernel-0147 adds the gpu_ib256 switch (128 -> 256 IBs, dynamic arrays)'
+	has "$ROOT/patches/kernel-0152-gpu-address-reclaim-retry-and-no-range.patch" 'gpu_reclaim' 'kernel-0152 adds GPU address reclaim retry + NO_RANGE diagnostic'
+	has "$ROOT/patches/kernel-0153-gpu-ib256-dynamic-submit.patch" 'gpu_ib256' 'kernel-0153 adds the gpu_ib256 switch (128 -> 256 IBs, dynamic arrays)'
 	has "$ROOT/patches/annibale/0003-air-cache-key-chip-abi-features.patch" 'annibale-air-v3-chip-abi-features' 'annibale/0003 hardens the AIR cache key (chip id, bundle UUID, feature bits)'
 	has "$ROOT/scripts/build-annibale-metal.sh" 'annibale-air-v3-chip-abi-features' 'build-annibale-metal.sh verifies the 0003 AIR cache key patch applied'
-	has "$ROOT/patches/kernel-0148-reclaim-units-and-scmi-cap-serialization.patch" 'absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan' 'kernel-0148 converts reclaim wait ticks'
-	has "$ROOT/patches/kernel-0149-opt-in-scene-thermal-dcvs-and-idle.patch" 'ht_classify' 'kernel-0149 provides scene selection'
-	has "$ROOT/patches/kernel-0150-opt-in-wide-qseed-pair.patch" 'dpu_wide_layout' 'kernel-0150 shares the native display buffers'
+	has "$ROOT/patches/kernel-0154-reclaim-units-and-scmi-cap-serialization.patch" 'absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan' 'kernel-0154 converts reclaim wait ticks'
+	has "$ROOT/patches/kernel-0155-opt-in-scene-thermal-dcvs-and-idle.patch" 'ht_classify' 'kernel-0155 provides scene selection'
+	has "$ROOT/patches/kernel-0167-opt-in-wide-qseed-pair.patch" 'dpu_wide_layout' 'kernel-0167 shares the native display buffers'
 	has "$ROOT/patches/annibale/0004-air-identity-and-quiet-heartbeat.patch" 'metal_quiet=1' 'annibale/0004 heartbeat control'
 	has "$ROOT/scripts/build-annibale-metal.sh" '0004-*)' 'Annibale 0004 routed to pinned source'
 	has "$ROOT/.github/workflows/check.yml" 'test-port-boundaries.py' 'check runs packer and capture tests'
@@ -502,6 +502,11 @@ if [ "$MODE" = "static" ]; then
 		fail "check.yml missing the memory window host tests"
 	fi
 
+	need_file "$ROOT/scripts/test-board-models.sh"
+	for compiler in gcc clang; do
+		has "$ROOT/.github/workflows/check.yml" "CC=$compiler bash scripts/test-board-models.sh" "board models with $compiler"
+	done
+	python3 "$ROOT/scripts/test-session.py" --static || fail "session and injection contracts"
 	echo "== build gates (static): $([ "$fails" -eq 0 ] && echo PASS || echo "$fails FAILED") =="
 	[ "$fails" -eq 0 ]
 	exit $?
@@ -515,7 +520,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios.dylib darwin26-arm64e/libhakios-statusbar.dylib darwin26-arm64e/libhakios-poster.dylib \
          darwin26-arm64e/libhakios-wallpaper.dylib darwin26-arm64e/libhakios-backlight.dylib \
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
-         darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-sms.dylib \
+         darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-bb26.dylib darwin26-arm64e/libhakios-sms.dylib \
          darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib darwin26-arm64e/libhakios-chrono.dylib \
          darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
          darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \

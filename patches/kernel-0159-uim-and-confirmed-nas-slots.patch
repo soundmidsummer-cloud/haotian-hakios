@@ -1,0 +1,181 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index b2679a8..5c38481 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4195,6 +4195,7 @@ static void
+ nas_changed(void *context, const struct hakios_nas_state *state)
+ {
+ 	(void)context;
++	if (!nas_client.connected) nas_rebind_pending = true;
+ 	nas_changes++;
+ 	hakios_cellular_publish(nas_client.connected, state);
+ 	say("NAS: %s%s%s (%u-%u), signal %s%d dBm (%s), %u bars\n", state->registered ? "REGISTERED WITH A NETWORK" : "not registered",
+@@ -4866,6 +4867,12 @@ static volatile int cellular_voice_slot_applied;/* 0 = none, 1 = Primary, 2 = Se
+ static int sysctl_cellular_mode SYSCTL_HANDLER_ARGS;
+ static int sysctl_cellular_dsds SYSCTL_HANDLER_ARGS;
+ SYSCTL_DECL(_kern_hakios);
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_nas_slot, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &nas_client.confirmed_slot, 0, "QMI NAS confirmed subscription (0 unknown)");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars1, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &nas_client.slot_bars[0], 0, "SIM1 confirmed NAS bars");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars2, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &nas_client.slot_bars[1], 0, "SIM2 confirmed NAS bars");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+     NULL, 0, sysctl_cellular_mode, "I", "iOS's switches: bit 0 mobile data off, bit 1 airplane mode");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_mode_applied, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&cellular_mode_applied, 0,
+@@ -8546,6 +8553,7 @@ qmi_prepare(void)
+ 	if (!nas_opened) {
+ 		if (hakios_nas_client_open(&nas_client, &modem_qrtr_ops, nas_changed, NULL) == 0) {
+ 			nas_opened = true;
++			nas_rebind_pending = true;
+ 		} else {
+ 			say("QMI NAS report client could not be opened (no port)\n");
+ 		}
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 4999317..c76605e 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -5479,6 +5479,7 @@ static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the dat
+ static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+ static uint32_t nas_polls, nas_changes;
+ static int cellular_sim;		/* UIM card: 0 none, 1 present, 2 an application READY */
++static int cellular_sim1;
+ static int cellular_sim2;		/* Slot 2 UIM card: 0 none, 1 present, 2 an application READY */
+ static int cellular_sim_count;		/* Number of SIM cards present across slots 1 and 2 */
+ 
+@@ -5506,6 +5507,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED,
+     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim, 0,
+     "the SIM (QMI UIM): 0 no card, 1 card present, 2 an application READY");
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim1, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim1, 0, "slot 1 UIM state");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim2, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim2, 0,
+     "slot 2 SIM (QMI UIM): 0 no card, 1 card present, 2 an application READY");
+ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim_count, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim_count, 0,
+@@ -5531,6 +5533,7 @@ hakios_cellular_publish(bool up, const struct hakios_nas_state *state)
+ void
+ hakios_cellular_publish_sim(int state)
+ {
++	cellular_sim1 = state;
+ 	cellular_sim = state;
+ 	if (state == 0) {
+ 		cellular_sim2 = 0;
+@@ -5543,6 +5546,7 @@ hakios_cellular_publish_sim(int state)
+ void
+ hakios_cellular_publish_sim_slots(int slot1, int slot2)
+ {
++	cellular_sim1 = slot1;
+ 	cellular_sim = slot1 >= slot2 ? slot1 : slot2;
+ 	cellular_sim2 = slot2;
+ 	cellular_sim_count = (slot1 > 0 ? 1 : 0) + (slot2 > 0 ? 1 : 0);
+diff --git a/drivers/board/nas.c b/drivers/board/nas.c
+index ffac6d1..5d3f09f 100644
+--- a/drivers/board/nas.c
++++ b/drivers/board/nas.c
+@@ -251,6 +251,39 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
+ 	return 1;
+ }
+ 
++static void
++nas_slot_reset(struct hakios_nas_client *client)
++{
++	client->bind_tx = client->signal_tx = 0;
++	client->requested_slot = client->confirmed_slot = 0;
++	client->slot_bars[0] = client->slot_bars[1] = 0;
++}
++
++/* One reporting client. Only credit responses to a confirmed binding and
++ * the latest signal poll. Never mirror the previous subscription's bars. */
++static void
++nas_slot_response(struct hakios_nas_client *client, const uint8_t *frame, size_t length)
++{
++	if (!frame || length < 7 || frame[0] != 2 || le16(frame + 5) != length - 7) return;
++	uint16_t txn = le16(frame + 1), msg = le16(frame + 3);
++	if (!txn) return;
++	if (msg == 0x45 && txn == client->bind_tx) {
++		client->bind_tx = 0;
++		if (length == 14 && frame[7] == 2 && le16(frame + 8) == 4 &&
++		    le16(frame + 10) == 0 && le16(frame + 12) == 0) {
++			client->confirmed_slot = client->requested_slot;
++		}
++	} else if (msg == 0x4f && txn == client->signal_tx &&
++	    client->confirmed_slot >= 1 && client->confirmed_slot <= 2) {
++		struct hakios_nas_state sample = {0};
++		client->signal_tx = 0;
++		sample.registered = client->state.registered;
++		int changed = hakios_nas_apply(&sample, frame, length);
++		client->slot_bars[client->confirmed_slot - 1] =
++		    (changed == 1 && sample.has_signal) ? sample.bars : 0;
++	}
++}
++
+ static void
+ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+ {
+@@ -258,6 +291,7 @@ nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
+ 
+ 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
+ 	client->answers++;
++	nas_slot_response(client, data, length);
+ 	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
+ 		client->changed(client->context, &client->state);
+ }
+@@ -271,11 +305,13 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
+ 	(void)instance;
+ 	if (service != 3) return; /* QMI NAS */
+ 	if (arrived && !client->connected) {
++		if (client->requested_slot) client->confirmed_slot = 0;
+ 		client->connected = true;
+ 		client->peer_node = node;
+ 		client->peer_port = port;
+ 		if (client->port != NULL) (void)hakios_nas_client_poll(client);
+ 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
++		nas_slot_reset(client);
+ 		client->connected = false;
+ 		client->state = (struct hakios_nas_state){0};
+ 		if (client->changed != NULL) client->changed(client->context, &client->state);
+@@ -315,6 +351,7 @@ hakios_nas_client_poll(struct hakios_nas_client *client)
+ 		if (client->transaction == 0) client->transaction++;
+ 		request[1] = (uint8_t)client->transaction;
+ 		request[2] = (uint8_t)(client->transaction >> 8);
++		if (messages[i] == 0x4f) client->signal_tx = client->transaction;
+ 		request[3] = (uint8_t)messages[i];
+ 		request[4] = (uint8_t)(messages[i] >> 8);
+ 		error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
+@@ -332,10 +369,13 @@ hakios_nas_client_bind_sub(struct hakios_nas_client *client, uint8_t sub)
+ 	if (client == NULL || client->port == NULL || !client->connected) return -1;
+ 	client->transaction++;
+ 	if (client->transaction == 0) client->transaction++;
++	nas_slot_reset(client);
++	client->requested_slot = sub < 2 ? sub + 1 : 0;
++	client->bind_tx = client->transaction;
+ 	request[1] = (uint8_t)client->transaction;
+ 	request[2] = (uint8_t)(client->transaction >> 8);
+ 	error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
+-	if (error != 0) return error;
++	if (error != 0) { nas_slot_reset(client); return error; }
+ 	hakios_say("nas: bind reporting client to sub %u\n", (unsigned)sub);
+ 	{
+ 		bool had = client->state.registered || client->state.has_signal;
+@@ -350,6 +390,7 @@ hakios_nas_client_bind_sub(struct hakios_nas_client *client, uint8_t sub)
+ void
+ hakios_nas_client_close(struct hakios_nas_client *client)
+ {
++	if (client != NULL) nas_slot_reset(client);
+ 	if (client != NULL && client->port != NULL) {
+ 		client->transport->close(client->port);
+ 		client->port = NULL;
+diff --git a/include/board/nas.h b/include/board/nas.h
+index 7b1142a..6783d42 100644
+--- a/include/board/nas.h
++++ b/include/board/nas.h
+@@ -34,6 +34,10 @@ struct hakios_nas_client {
+ 	void *context;
+ 	uint32_t peer_node, peer_port;
+ 	uint16_t transaction;
++	uint16_t bind_tx, signal_tx;
++	uint8_t requested_slot;
++	int confirmed_slot;
++	int slot_bars[2]; /* zero means no confirmed measurement or zero bars */
+ 	uint32_t answers;       /* NAS frames received, changed or not */
+ 	bool connected;
+ };

@@ -1,0 +1,81 @@
+diff --git a/drivers/board/battery_sm8750.c b/drivers/board/battery_sm8750.c
+--- a/drivers/board/battery_sm8750.c
++++ b/drivers/board/battery_sm8750.c
+@@ -195,7 +195,8 @@
+ battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t fails = 0;
+-	uint16_t last_design = 6100u, last_cycles = 0u;
++	uint16_t last_design = 6100u, last_cycles = 0u, last_full = 0u;
++	unsigned capacity_errors = 0;
+ 	int16_t last_curr_ma = 0;
+ 
+ 	/* Let early boot settle */
+@@ -220,10 +221,17 @@
+ 			bool charging = curr_ma > 20;
+ 			struct hakios_battery_state b = { .size = sizeof(b) };
+ 
+-			(void)bq_read_u16_retry(BQ_REG_REM_CAP, &rem);
+-			(void)bq_read_u16_retry(BQ_REG_FULL_CAP, &full);
+-			if (rem > 10000u) rem = 0u;
+-			if (full > 10000u) full = 0u;
++			bool rem_ok = bq_read_u16_retry(BQ_REG_REM_CAP, &rem);
++			bool full_ok = bq_read_u16_retry(BQ_REG_FULL_CAP, &full);
++			if (full_ok && full >= 2000u && full <= 10000u) last_full = full;
++			else full = last_full;
++			/* SOC is independent of the optional capacity registers. Never
++			 * carry a stale high remaining charge across a real empty reading. */
++			if (!rem_ok || rem > 10000u || (full && rem > full) || (!rem && soc >= 2u)) {
++				rem = (uint16_t)(((uint32_t)soc * full + 50u) / 100u);
++				if (capacity_errors++ < 5u)
++					say("capacity fallback SOC=%u rem=%u full=%u\n", soc, rem, full);
++			}
+ 			if (round == 0 || round % 30u == 0) {
+ 				if (bq_read_u16_retry(BQ_REG_DESIGN_CAP, &design) && design >= 2000u && design <= 10000u) {
+ 					last_design = design;
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -48,6 +48,13 @@
+ static void
+ note(const char *fmt, int a, int b)
+ {
++	/* Keep startup diagnostics visible even when the RAM log directory is absent. */
++	if (strstr(fmt, "#hklocd,patch,") == fmt) {
++		char buf[160];
++		snprintf(buf, sizeof(buf), fmt, a, b);
++		int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++		if (fd >= 0) { dprintf(fd, "%s\n", buf); close(fd); }
++	}
+ 	static FILE *f;
+ 	if (!f && !(f = fopen("/private/var/root/hakios_locationd.log", "a"))) return;
+ 	if (ftell(f) > 64 * 1024) return;
+@@ -178,7 +185,9 @@
+ 	/* locationd's own image, found by name: with libraries inserted, index 0 need not be it */
+ 	for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+ 		const char *name = _dyld_get_image_name(i);
+-		if (name && strcmp(name, "/usr/libexec/locationd") == 0) {
++		const struct mach_header *candidate = _dyld_get_image_header(i);
++		if (candidate && candidate->filetype == MH_EXECUTE && name &&
++		    strcmp(strrchr(name, '/') ? strrchr(name, '/') + 1 : name, "locationd") == 0) {
+ 			mh = _dyld_get_image_header(i);
+ 			slide = _dyld_get_image_vmaddr_slide(i);
+ 			break;
+@@ -188,6 +197,7 @@
+ 		note("#hklocd,patch,locationd image not found,%d%d", 0, 0);
+ 		return;
+ 	}
++	note("#hklocd,patch,image slide=%x,%d", (int)slide, 0);
+ 	locationd_slide = slide;
+ 	locationd_found = true;
+ 	for (size_t k = 0; k < sizeof(patches) / sizeof(patches[0]); k++) {
+@@ -393,7 +403,8 @@
+ 	steps_state.last_step = now;
+ 	steps_state.cadence = cadence;
+ 	{
+-		CFRunLoopRef loop = **(CFRunLoopRef **)((uintptr_t)locationd_slide + 0x10259e938ULL);
++		CFRunLoopRef *slot = *(CFRunLoopRef **)((uintptr_t)locationd_slide + 0x10259e938ULL);
++		CFRunLoopRef loop = slot ? *slot : NULL;
+ 		double first = steps_state.walk_start, active = steps_state.active;
+ 
+ 		if (loop == NULL) {

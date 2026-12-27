@@ -1,0 +1,48 @@
+diff --git a/drivers/board/mic_sm8750.c b/drivers/board/mic_sm8750.c
+index fc08189..52d7ec9 100644
+--- a/drivers/board/mic_sm8750.c
++++ b/drivers/board/mic_sm8750.c
+@@ -149,7 +149,14 @@ static uint32_t g_mic_swr_mode;         /* 0 = MSM_DMIC (haotian handset/speaker
+ static bool g_mic_adc_explicit;
+ static volatile uint32_t *g_tx_regs;
+ static volatile bool g_mic_speaker_active;
+-static uint32_t g_mic_cur_db;
++static uint32_t g_mic_cur_db, g_mic_pad_db;
++
++static uint32_t
++mic_attenuation(bool swr, bool speaker)
++{
++	return (swr ? 6u : 0u) + (speaker ? 6u : 0u) +
++	    (g_mic_pad_db <= 18u ? g_mic_pad_db : 0u);
++}
+ static uint64_t g_mic_pa, g_mic_dsp_addr;
+ static volatile uint8_t *g_mic_buf;
+ static uint32_t g_mic_map_handle, g_mic_token = 500u;
+@@ -175,7 +182,7 @@ mic_update_speaker_gain(void)
+ 	}
+ 	bool spk = __atomic_load_n(&g_mic_speaker_active, __ATOMIC_ACQUIRE);
+ 	/* Keep extra headroom on the SoundWire analog path during simultaneous playback. */
+-	uint32_t attenuation = (g_mic_swr_mode ? 6u : 0u) + (spk ? 6u : 0u);
++	uint32_t attenuation = mic_attenuation(g_mic_swr_mode, spk);
+ 	uint32_t want = (0u - attenuation) & 0xffu;
+ 	if (g_mic_cur_db == want) {
+ 		return;
+@@ -748,7 +755,9 @@ program_decimator(volatile uint32_t *regs, uint32_t dec, uint32_t sel, uint32_t
+ 	sleep_ms(6);
+ 	regs[(tx + 0x0cu) / 4] = 0u;                    /* 0 dB digital gain on TX (avoid full-scale clipping) */
+ 	if (is_tx) {
+-		g_mic_cur_db = 0u;
++		g_mic_cur_db = (0u - mic_attenuation(swr,
++		    __atomic_load_n(&g_mic_speaker_active, __ATOMIC_ACQUIRE))) & 0xffu;
++		regs[(tx + 0x0cu) / 4] = g_mic_cur_db;
+ 	} else {
+ 		regs[adpt / 4] &= ~0xffu;
+ 	}
+@@ -1368,6 +1377,7 @@ hakios_mic_sm8750_init(void)
+ 	if (PE_parse_boot_argn("mic_adc", &g_mic_adc, sizeof(g_mic_adc))) {
+ 		g_mic_adc_explicit = true;
+ 	}
++	(void)PE_parse_boot_argn("mic_pad_db", &g_mic_pad_db, sizeof(g_mic_pad_db));
+ 	(void)PE_parse_boot_argn("mic_swr", &g_mic_swr_mode, sizeof(g_mic_swr_mode));
+ 	if (g_mic_adc < 1u || g_mic_adc > 10u) {
+ 		g_mic_adc = 3u;

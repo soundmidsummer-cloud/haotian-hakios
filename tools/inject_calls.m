@@ -4803,6 +4803,27 @@ sb_install_powerdown_hooks(void)
 	}
 }
 
+static bool
+calls_bb_native_enabled(void)
+{
+	char ba[1024];
+	size_t len = sizeof(ba) - 1;
+	if (sysctlbyname("kern.bootargs", ba, &len, NULL, 0) != 0) {
+		return false;
+	}
+	ba[len < sizeof(ba) ? len : sizeof(ba) - 1] = '\0';
+	const char *p = ba;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+		const char *s = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+		if ((size_t)(p - s) == 4 && memcmp(s, "bb=1", 4) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 calls_activity_image_added(const struct mach_header *h, intptr_t slide)
 {
@@ -4822,7 +4843,8 @@ calls_activity_image_added(const struct mach_header *h, intptr_t slide)
 	     strstr(info.dli_fname, "ScreenshotServices") != NULL)) {
 		screenshot_install_diag_hooks();
 	}
-	if ((strcmp(getprogname(), "SpringBoard") == 0 || strcmp(getprogname(), "InCallService") == 0) &&
+	if (!calls_bb_native_enabled() &&
+	    (strcmp(getprogname(), "SpringBoard") == 0 || strcmp(getprogname(), "InCallService") == 0) &&
 	    (strstr(info.dli_fname, "TelephonyUtilities") != NULL ||
 	     strstr(info.dli_fname, "SpringBoardServices") != NULL ||
 	     strstr(info.dli_fname, "SpringBoard") != NULL ||
@@ -4936,6 +4958,56 @@ camcap_image_added(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
+static bool
+calls_any_used(void)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+calls_install_volume_sync(bool is_callservicesd, bool is_incall)
+{
+	static bool installed;
+	if (installed) {
+		return;
+	}
+	installed = true;
+	[[NSNotificationCenter defaultCenter]
+	    addObserverForName:@"AVSystemController_SystemVolumeDidChangeNotification"
+	                object:nil
+	                 queue:nil
+	            usingBlock:^(NSNotification *note) {
+		NSDictionary *info = note.userInfo;
+		id cat_obj = info[@"AVSystemController_AudioCategoryNotificationParameter"];
+		NSString *cat = [cat_obj isKindOfClass:[NSString class]] ? (NSString *)cat_obj : @"";
+		bool phone_cat = [cat rangeOfString:@"PhoneCall" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+		    [cat rangeOfString:@"VoiceCommand" options:NSCaseInsensitiveSearch].location != NSNotFound;
+		bool call_active = is_incall || (is_callservicesd && calls_any_used());
+		if (!phone_cat && !call_active) {
+			return;
+		}
+		id vol_obj = info[@"AVSystemController_AudioVolumeNotificationParameter"];
+		if (![vol_obj respondsToSelector:@selector(floatValue)]) {
+			return;
+		}
+		float vol = [vol_obj floatValue];
+		if (!isfinite(vol)) {
+			return;
+		}
+		if (vol < 0.0f) vol = 0.0f;
+		if (vol > 1.0f) vol = 1.0f;
+		int pct = (int)lrintf(vol * 100.0f);
+		if (sysctlbyname("kern.hakios.voice_volume", NULL, NULL, &pct, sizeof(pct)) == 0) {
+			say("voice volume sync: cat=%s vol=%.3f -> %d%%", cat.UTF8String ?: "-", vol, pct);
+		}
+	}];
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -4987,17 +5059,26 @@ calls_init(void)
 		return;
 	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
+		bool bb_native = calls_bb_native_enabled();
 		calls_install_xpc_guard(true, false);
 		vm_install_activity_hooks();
 		_dyld_register_func_for_add_image(calls_activity_image_added);
-		calls_enable_tu_capabilities();
-		calls_prefer_fullscreen_incoming();
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			vm_install_activity_hooks();
+		if (!bb_native) {
 			calls_enable_tu_capabilities();
 			calls_prefer_fullscreen_incoming();
+			calls_install_volume_sync(false, false);
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			vm_install_activity_hooks();
+			if (!bb_native) {
+				calls_enable_tu_capabilities();
+				calls_prefer_fullscreen_incoming();
+			}
 			sb_install_powerdown_hooks();
 		});
+		return;
+	}
+	if (calls_bb_native_enabled()) {
 		return;
 	}
 	if (strcmp(getprogname(), "InCallService") == 0) {
@@ -5006,6 +5087,7 @@ calls_init(void)
 		_dyld_register_func_for_add_image(calls_activity_image_added);
 		ics_init();
 		calls_prefer_fullscreen_incoming();
+		calls_install_volume_sync(false, true);
 		return;
 	}
 	if (strcmp(getprogname(), "MobilePhone") == 0) {
@@ -5034,6 +5116,7 @@ calls_init(void)
 	calls_install_aps_bypass();
 	calls_install_xpc_guard(false, false);
 	calls_enable_tu_capabilities();
+	calls_install_volume_sync(true, false);
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{
 		pthread_t th;

@@ -36,6 +36,9 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/sockio.h>
+#include <sys/socket.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -869,7 +872,7 @@ static NSArray *
 enabled_subscriptions(id first, id second)
 {
 	NSMutableArray *items = [NSMutableArray arrayWithCapacity:2];
-	if (first && g_sim_enabled[0]) [items addObject:first];
+	if (first && g_sim_enabled[0] && kernel_int("kern.hakios.cellular_sim1") > 0) [items addObject:first];
 	if (second && g_sim_enabled[1] && has_sim2()) [items addObject:second];
 	return [NSArray arrayWithArray:items];
 }
@@ -916,7 +919,8 @@ make_active_contexts(void)
 			}
 		}
 	}
-	NSArray *arr = info2 != nil ? @[ info1, info2 ] : @[ info1 ];
+	NSArray *arr = kernel_int("kern.hakios.cellular_sim1") > 0 ?
+	    (info2 ? @[ info1, info2 ] : @[ info1 ]) : (info2 ? @[ info2 ] : @[]);
 	id v_ctx = context_for_slot(g_voice_slot);
 	id d_ctx = context_for_slot(g_data_slot);
 	id v_uuid = (v_ctx != nil && [v_ctx respondsToSelector:@selector(uuid)]) ? [v_ctx performSelector:@selector(uuid)] : uuid1;
@@ -944,8 +948,21 @@ make_subscription(void)
 		prefs_inited = YES;
 		prefs_load();
 	}
-	BOOL want_sim2 = has_sim2();
-	if (!want_sim2) {
+	int uim1 = kernel_int("kern.hakios.cellular_sim1");
+	int uim2 = kernel_int("kern.hakios.cellular_sim2");
+	BOOL want_sim2 = uim2 > 0;
+	static int prior1 = -1, prior2 = -1;
+	if (prior1 != uim1 || prior2 != uim2) {
+		[the_context release]; the_context = nil;
+		[the_context2 release]; the_context2 = nil;
+		[the_info release]; the_info = nil;
+		[the_active release]; the_active = nil;
+		prior1 = uim1;
+		prior2 = uim2;
+	}
+	if (want_sim2 && uim1 <= 0) {
+		g_data_slot = g_voice_slot = 2;
+	} else if (!want_sim2) {
 		g_data_slot = 1;
 		g_voice_slot = 1;
 	}
@@ -959,10 +976,10 @@ make_subscription(void)
 	if (the_context == nil) {
 		the_context = [((id (*)(id, SEL, long))objc_msgSend)(ctx_cls, @selector(contextWithSlot:), 1) retain];
 		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), uim1 > 0);
 		}
 		if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), uim1 == 2);
 		}
 		if ([the_context respondsToSelector:@selector(setLabelID:)]) {
 			kvc_try(the_context, @"labelID", @"hakios-sim-1");
@@ -984,7 +1001,7 @@ make_subscription(void)
 				((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), YES);
 			}
 			if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
-				((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), YES);
+				((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), uim2 == 2);
 			}
 			if ([the_context2 respondsToSelector:@selector(setLabelID:)]) {
 				kvc_try(the_context2, @"labelID", @"hakios-sim-2");
@@ -1000,7 +1017,9 @@ make_subscription(void)
 			}
 		}
 	}
-	NSArray *subs = the_context2 != nil ? @[ the_context, the_context2 ] : @[ the_context ];
+	if (!the_context || (want_sim2 && !the_context2)) return;
+	NSArray *subs = uim1 > 0 ? (the_context2 ? @[ the_context, the_context2 ] : @[ the_context ])
+	    : (the_context2 ? @[ the_context2 ] : @[]);
 	[the_info release];
 	the_info = [[info_cls alloc] init];
 	kvc_try(the_info, @"subscriptions", subs);
@@ -1212,11 +1231,13 @@ answer_err(NSInvocation *inv, NSError *err, BOOL sync)
 }
 
 static NSString *
-valid_operator_name(void)
+valid_operator_name_for_slot(int slot)
 {
+	const char *op_key = (slot == 2) ? "kern.hakios.cellular_operator2" : "kern.hakios.cellular_operator";
+	const char *reg_key = (slot == 2) ? "kern.hakios.cellular_registered2" : "kern.hakios.cellular_registered";
 	char op[64] = "";
 	size_t on = sizeof(op) - 1;
-	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) == 0 && op[0] != '\0') {
+	if (sysctlbyname(op_key, op, &on, NULL, 0) == 0 && op[0] != '\0') {
 		BOOL clean = YES;
 		for (size_t i = 0; op[i] != '\0' && i < sizeof(op) - 1; i++) {
 			unsigned char c = (unsigned char)op[i];
@@ -1232,9 +1253,17 @@ valid_operator_name(void)
 			}
 		}
 	}
-	return kernel_int("kern.hakios.cellular_registered") > 0 ?
-	    (pref_is_zh() ? @"运营商" : @"Carrier") :
+	if (kernel_int(reg_key) > 0) {
+		return pref_is_zh() ? @"运营商" : @"Carrier";
+	}
+	return (slot == 2) ? (pref_is_zh() ? @"副号" : @"Secondary") :
 	    (pref_is_zh() ? @"无服务" : @"No Service");
+}
+
+static NSString *
+valid_operator_name(void)
+{
+	return valid_operator_name_for_slot(1);
 }
 
 static void
@@ -1259,7 +1288,7 @@ derive_mcc_mnc(NSString **mcc_out, NSString **mnc_out)
 static NSString *
 sim_status_for_slot(long slot)
 {
-	int p = (slot == 2) ? kernel_int("kern.hakios.cellular_sim2") : kernel_int("kern.hakios.cellular_sim");
+	int p = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim1");
 	if (p < 1) return @"kCTSIMSupportSIMStatusNotInserted";
 	if (!g_sim_enabled[slot == 2 ? 1 : 0]) return @"kCTSIMSupportSIMStatusNotReady";
 	return p >= 2 ? @"kCTSIMSupportSIMStatusReady" : @"kCTSIMSupportSIMStatusNotReady";
@@ -1351,6 +1380,11 @@ build_xpc_response(id req, const char *rcls)
 		if (obj != nil) {
 			return obj;
 		}
+	} else if (strstr(rcls, "CellularData") != NULL || strstr(rcls, "DataStatus") != NULL) {
+		static int xpc_cd_logs;
+		if (xpc_cd_logs++ < 6) {
+			cell_log("CommCenter XPC data req=%s (unhandled; inspect class)", rcls);
+		}
 	} else if (strcmp(rcls, "CTXPCMobileEquipmentInfoRequest") == 0) {
 		@try {
 			Class resp_cls = objc_getClass("CTXPCMobileEquipmentInfoResponse");
@@ -1384,13 +1418,13 @@ build_xpc_response(id req, const char *rcls)
 			NSString *bb = baseband_version_string();
 			int sim1 = 0, sim2 = 0;
 			size_t slen = sizeof(sim1);
-			(void)sysctlbyname("kern.hakios.cellular_sim", &sim1, &slen, NULL, 0);
+			(void)sysctlbyname("kern.hakios.cellular_sim1", &sim1, &slen, NULL, 0);
 			slen = sizeof(sim2);
 			(void)sysctlbyname("kern.hakios.cellular_sim2", &sim2, &slen, NULL, 0);
 			if (info_cls != Nil && list_cls != Nil && resp_cls != Nil) {
 				NSMutableArray *items = [NSMutableArray array];
 				int slots[2] = { 1, 2 };
-				BOOL include[2] = { (bb != nil || sim1 >= 1), (sim2 >= 1) };
+				BOOL include[2] = { (sim1 >= 1), (sim2 >= 1) };
 				for (int si = 0; si < 2; si++) {
 					if (!include[si]) continue;
 					id mi = [[[info_cls alloc] init] autorelease];
@@ -1682,6 +1716,8 @@ cap_is_disable_cellular(NSString *capStr)
 	    [capStr rangeOfString:@"Off" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
+static id make_data_status(void);
+
 @implementation HakiosFakeCommCenter
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
@@ -1694,6 +1730,25 @@ cap_is_disable_cellular(NSString *capStr)
 	const char *name = sel_getName(inv.selector);
 	BOOL answered = NO;
 
+	/* In the Control Center host, serve only the subscription and data queries.
+	 * Do not replace unrelated SpringBoard telephony requests. */
+	if (strcmp(getprogname(), "SpringBoard") == 0 &&
+	    strcmp(name, "getActiveContexts:") && strcmp(name, "getSubscriptionInfo:") &&
+	    strcmp(name, "getCurrentDataSubscriptionContext:") &&
+	    strcmp(name, "getPreferredDataSubscriptionContext:") && strcmp(name, "getDualSimCapability:") &&
+	    strcmp(name, "isDataEnabled:") && strcmp(name, "getCellularDataIsEnabled:") &&
+	    strcmp(name, "isDataEnabled:completion:") && strcmp(name, "getCellularDataIsEnabled:completion:") &&
+	    strcmp(name, "setCellularDataEnabled:completion:") && strcmp(name, "setCellularDataIsEnabled:completion:") &&
+	    strcmp(name, "setDataEnabled:completion:") &&
+	    strcmp(name, "getDataStatus:completion:") && strcmp(name, "getDataStatus:error:") &&
+	    strcmp(name, "getDataStatusSync:error:") &&
+	    strcmp(name, "getCurrentDataServiceDescriptor:") && strcmp(name, "getCurrentDataServiceDescriptorSync:") &&
+	    strcmp(name, "getSIMStatus:completion:") &&
+	    strcmp(name, "copyOperatorName:completion:") && strcmp(name, "copyLocalizedOperatorName:completion:") &&
+	    strcmp(name, "sendRequest:completionHandler:")) {
+		[inv invokeWithTarget:real];
+		return;
+	}
 	make_subscription();
 	if (strcmp(name, "getSubscriptionInfo:") == 0) {
 		answered = answer_with(inv, the_info, sync);
@@ -1733,8 +1788,28 @@ cap_is_disable_cellular(NSString *capStr)
 	    strcmp(name, "getDualSimCapability:") == 0) {
 		answered = answer_with(inv, [NSNumber numberWithBool:YES], sync);
 	} else if (strcmp(name, "isDataEnabled:") == 0 ||
-	    strcmp(name, "getCellularDataIsEnabled:") == 0) {
-		answered = answer_with(inv, [NSNumber numberWithBool:data_switch_on()], sync);
+	    strcmp(name, "getCellularDataIsEnabled:") == 0 ||
+	    strcmp(name, "isDataEnabled:completion:") == 0 ||
+	    strcmp(name, "getCellularDataIsEnabled:completion:") == 0) {
+		answered = answer_bool_err(inv, data_switch_on(), sync);
+	} else if (strcmp(name, "getDataStatus:completion:") == 0 ||
+	    strcmp(name, "getDataStatus:error:") == 0 ||
+	    strcmp(name, "getDataStatusSync:error:") == 0) {
+		id ds = make_data_status();
+		if (ds != nil) {
+			answered = answer_with(inv, ds, sync);
+		}
+	} else if (strcmp(name, "getCurrentDataServiceDescriptor:") == 0 ||
+	    strcmp(name, "getCurrentDataServiceDescriptorSync:") == 0) {
+		id ctx = context_for_slot(g_data_slot);
+		Class sd_cls = objc_getClass("CTServiceDescriptor");
+		id desc = nil;
+		if (sd_cls != Nil && ctx != nil && [sd_cls respondsToSelector:sel_registerName("descriptorWithSubscriptionContext:")]) {
+			desc = ((id (*)(id, SEL, id))objc_msgSend)(sd_cls, sel_registerName("descriptorWithSubscriptionContext:"), ctx);
+		}
+		if (desc != nil) {
+			answered = answer_with(inv, desc, sync);
+		}
 	} else if (strcmp(name, "copyMobileSubscriberCountryCode:completion:") == 0 ||
 	    strcmp(name, "getLastKnownMobileCountryCode:completion:") == 0) {
 		NSString *mcc = nil;
@@ -1756,7 +1831,7 @@ cap_is_disable_cellular(NSString *capStr)
 		id ctx = nil;
 		[inv getArgument:&ctx atIndex:2];
 		int slot = known_plan_slot(ctx);
-		answered = answer_with(inv, slot && !g_sim_enabled[slot - 1] ? @"" : valid_operator_name(), sync);
+		answered = answer_with(inv, slot && !g_sim_enabled[slot - 1] ? @"" : valid_operator_name_for_slot(slot ? slot : 1), sync);
 	} else if (strcmp(name, "copyCarrierBundleValue:key:bundleType:error:") == 0 ||
 	    strcmp(name, "copyCarrierBundleValue:keyHierarchy:bundleType:error:") == 0) {
 		id key_arg = nil;
@@ -2192,6 +2267,9 @@ my_sub_contexts(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	make_subscription();
+	if (!the_context || kernel_int("kern.hakios.cellular_sim1") <= 0) {
+		return the_context2 ? @[ the_context2 ] : @[];
+	}
 	if (the_context2 != nil) {
 		return @[ the_context, the_context2 ];
 	}
@@ -2221,15 +2299,16 @@ static id the_plan_item2;
 static void
 sync_data_voice_prefs(void)
 {
-	BOOL s1 = g_sim_enabled[0];
+	int uim1 = kernel_int("kern.hakios.cellular_sim1");
+	BOOL s1 = uim1 > 0 && g_sim_enabled[0];
 	BOOL s2 = has_sim2() && g_sim_enabled[1];
 	if (the_info) kvc_try(the_info, @"subscriptionsInUse", enabled_subscriptions(the_context, the_context2));
 	if (the_context != nil) {
 		if ([the_context respondsToSelector:@selector(setIsSimPresent:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), YES);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimPresent:), uim1 > 0);
 		}
 		if ([the_context respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), YES);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context, @selector(setIsSimGood:), uim1 == 2);
 		}
 		if ([the_context respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context, @"userDataPreferred", @(g_data_slot == 1));
@@ -2243,7 +2322,7 @@ sync_data_voice_prefs(void)
 			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimPresent:), has_sim2());
 		}
 		if ([the_context2 respondsToSelector:@selector(setIsSimGood:)]) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), has_sim2());
+			((void (*)(id, SEL, BOOL))objc_msgSend)(the_context2, @selector(setIsSimGood:), kernel_int("kern.hakios.cellular_sim2") == 2);
 		}
 		if ([the_context2 respondsToSelector:@selector(setUserDataPreferred:)]) {
 			kvc_try(the_context2, @"userDataPreferred", @(g_data_slot == 2));
@@ -2265,7 +2344,7 @@ sync_data_voice_prefs(void)
 				if (info1 != nil) {
 					if ([info1 respondsToSelector:@selector(setLabelID:)]) kvc_try(info1, @"labelID", @"hakios-sim-1");
 					if ([info1 respondsToSelector:@selector(setLabel:)]) kvc_try(info1, @"label", zh ? @"主号" : @"Primary");
-					[all_subs addObject:info1];
+					if (uim1 > 0) [all_subs addObject:info1];
 				}
 			}
 			id info2 = nil;
@@ -2376,7 +2455,7 @@ make_plan_item_for_slot(int slot)
 	NSString *plan_key = is_primary ? @"hakios-sim-1" : @"hakios-sim-2";
 	NSString *uuid_str = is_primary ? @"00000000-0000-0000-0000-000000000001" : @"00000000-0000-0000-0000-000000000002";
 	@try {
-		NSString *op = valid_operator_name();
+		NSString *op = valid_operator_name_for_slot(is_primary ? 1 : 2);
 		id ctx_uuid = (ctx != nil && [ctx respondsToSelector:@selector(uuid)]) ?
 		    [ctx performSelector:@selector(uuid)] : nil;
 		if ([ctx_uuid respondsToSelector:@selector(UUIDString)]) {
@@ -4325,7 +4404,24 @@ my_perform_getter(id self, SEL _cmd)
 	if (!spec_is_dual_sim_picker(self) && is_data_switch(spec_selector(self, "getter"))) {
 		return [NSNumber numberWithBool:data_switch_on()];
 	}
-	return orig_perform_getter(self, _cmd);
+	id res = orig_perform_getter(self, _cmd);
+	if (data_switch_on() && [res isKindOfClass:[NSString class]] && !spec_is_dual_sim_picker(self)) {
+		NSString *ident = spec_id_str(self);
+		if ([ident isEqualToString:@"CELLULAR"] || [ident isEqualToString:@"MOBILE_DATA_SETTINGS_ID"]) {
+			NSString *s = (NSString *)res;
+			if ([s isEqualToString:@"关闭"] || [s caseInsensitiveCompare:@"Off"] == NSOrderedSame) {
+				static BOOL logged_top_off;
+				if (!logged_top_off) {
+					logged_top_off = YES;
+					SEL gs = spec_selector(self, "getter");
+					cell_log("Settings: cleared stale top-level %s detail '%s' (getter=%s)",
+					    ident.UTF8String, s.UTF8String, gs ? sel_getName(gs) : "-");
+				}
+				return @"";
+			}
+		}
+	}
+	return res;
 }
 
 static BOOL
@@ -4377,6 +4473,77 @@ my_set_property(id self, SEL _cmd, id value, id key)
 		value = [NSNumber numberWithBool:YES];
 	}
 	orig_set_property(self, _cmd, value, key);
+}
+
+static void (*orig_top_cell_refresh)(id, SEL, id);
+static void
+my_top_cell_refresh(id self, SEL _cmd, id specifier)
+{
+	orig_top_cell_refresh(self, _cmd, specifier);
+	@try {
+		if (!data_switch_on() || specifier == nil) return;
+		Class ptc = objc_getClass("PSUICellularPlanTableCell");
+		if (ptc != Nil && [self isKindOfClass:ptc]) return;
+		NSString *ident = spec_id_str(specifier);
+		if (![ident isEqualToString:@"CELLULAR"] && ![ident isEqualToString:@"MOBILE_DATA_SETTINGS_ID"]) return;
+		id lbl = [self respondsToSelector:@selector(detailTextLabel)] ? [self performSelector:@selector(detailTextLabel)] : nil;
+		id txt = [lbl respondsToSelector:@selector(text)] ? [lbl performSelector:@selector(text)] : nil;
+		if ([txt isKindOfClass:[NSString class]] &&
+		    ([(NSString *)txt isEqualToString:@"关闭"] || [(NSString *)txt caseInsensitiveCompare:@"Off"] == NSOrderedSame)) {
+			static BOOL logged;
+			if (!logged) {
+				logged = YES;
+				cell_log("Settings: cleared stale PSTableCell detail '%s' on %s", [(NSString *)txt UTF8String], ident.UTF8String);
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(lbl, sel_registerName("setText:"), @"");
+		}
+	} @catch (NSException *e) { (void)e; }
+}
+
+static long
+my_ct_restricted_state(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return 2L; /* kCTCellularDataNotRestricted */
+}
+
+static BOOL
+my_cc_data_on(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return data_switch_on();
+}
+
+static void
+hook_cc_dynamic_classes(void)
+{
+	static BOOL det_hooked, ct_data_hooked, cc_vc_hooked;
+	if (!det_hooked) {
+		Class det = objc_getClass("PSCellularDataSettingsDetail");
+		if (det != Nil) {
+			det_hooked = YES;
+			cell_hook_meta(det, "deviceSupportsCellularData", "B16@0:8", (IMP)my_supports, NULL);
+			cell_hook_meta(det, "isEnabled", "B16@0:8", (IMP)my_detail_enabled, NULL);
+			cell_hook_meta(det, "setEnabled:", "v20@0:8B16", (IMP)my_detail_set, NULL);
+		}
+	}
+	if (!ct_data_hooked) {
+		Class ctd = objc_getClass("CTCellularData");
+		if (ctd != Nil) {
+			ct_data_hooked = YES;
+			cell_hook(ctd, "restrictedState", "Q16@0:8", (IMP)my_ct_restricted_state, NULL);
+			cell_log("CTCellularData restrictedState hooked -> 2 (not restricted)");
+		}
+	}
+	if (!cc_vc_hooked) {
+		Class vc = objc_getClass("CCUIConnectivityCellularDataViewController");
+		if (vc != Nil) {
+			cc_vc_hooked = YES;
+			probe_all_methods("CCUIConnectivityCellularDataViewController", 40);
+			cell_hook(vc, "isEnabled", "B16@0:8", (IMP)my_cc_data_on, NULL);
+			cell_hook(vc, "isSelected", "B16@0:8", (IMP)my_cc_data_on, NULL);
+		}
+	}
 }
 
 static void (*orig_cell_enabled)(id, SEL, BOOL);
@@ -4476,7 +4643,7 @@ hakios_about_spec_value(id self, SEL _cmd, id specifier)
 		if ([key hasSuffix:@"_CARRIER"]) return valid_operator_name();
 		if ([key hasSuffix:@"_NETWORK"]) return kernel_int("kern.hakios.cellular_registered") ?
 		    valid_operator_name() : (zh ? @"无服务" : @"No Service");
-		int state = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim");
+		int state = kernel_int(slot == 2 ? "kern.hakios.cellular_sim2" : "kern.hakios.cellular_sim1");
 		if (state >= 2) return zh ? @"就绪" : @"Ready";
 		if (state == 1) return zh ? @"已检测到" : @"Detected";
 		return zh ? @"无 SIM 卡" : @"No SIM";
@@ -4628,7 +4795,7 @@ my_about_load_specifiers(id self, SEL _cmd)
 		BOOL zh = pref_is_zh();
 		NSString *bb = baseband_version_string();
 		int reg = kernel_int("kern.hakios.cellular_registered");
-		int sim1 = kernel_int("kern.hakios.cellular_sim");
+		int sim1 = kernel_int("kern.hakios.cellular_sim1");
 		int sim2 = kernel_int("kern.hakios.cellular_sim2");
 		int sim_mask = 3;
 		{
@@ -4692,9 +4859,15 @@ my_about_load_specifiers(id self, SEL _cmd)
 		if (back_idx != NSNotFound && has_sim2() && !has_hakios_sim2) {
 			BOOL has_child = (back_idx + 1 < list.count && spec_cell_type([list objectAtIndex:back_idx + 1]) != 0L);
 			if (!has_child) {
-				NSString *s2_net = sim2_on ? net_val : off_str;
-				NSString *s2_op = sim2_on ? op : off_str;
-				NSString *s2_radio = sim2_on ? radio_val : off_str;
+				int reg2 = kernel_int("kern.hakios.cellular_registered2");
+				int radio2 = kernel_int("kern.hakios.cellular_radio2");
+				NSString *op2 = valid_operator_name_for_slot(2);
+				NSString *net2 = (reg2 != 0) ? op2 : (zh ? @"无服务" : @"No Service");
+				NSString *rad2 = (radio2 == 12) ? @"5G NR" : (radio2 == 8) ? @"LTE" :
+				    (radio2 == 5) ? @"3G" : (radio2 == 4) ? @"2G" : (zh ? @"无" : @"None");
+				NSString *s2_net = sim2_on ? net2 : off_str;
+				NSString *s2_op = sim2_on ? op2 : off_str;
+				NSString *s2_radio = sim2_on ? rad2 : off_str;
 				NSString *s2_status = !sim2_on ? off_str :
 				    ((sim2 >= 2) ? (zh ? @"就绪" : @"Ready") : (zh ? @"已检测到" : @"Detected"));
 				id r1 = make_about_kv_spec(self, @"HAKIOS_SIM2_NETWORK", zh ? @"网络" : @"Network", s2_net);
@@ -5161,6 +5334,8 @@ cell_hook_panes(void)
 		cell_hook(cls, "performGetter", "@16@0:8", (IMP)my_perform_getter, (IMP *)&orig_perform_getter);
 		if ((cls = objc_getClass("PSTableCell")) != Nil) {
 			cell_hook(cls, "setCellEnabled:", "v20@0:8B16", (IMP)my_cell_enabled, (IMP *)&orig_cell_enabled);
+			cell_hook(cls, "refreshCellContentsWithSpecifier:", "v24@0:8@16",
+			    (IMP)my_top_cell_refresh, (IMP *)&orig_top_cell_refresh);
 		}
 	}
 	if (!list_hooked && (cls = objc_getClass("PSListController")) != Nil) {
@@ -5597,13 +5772,18 @@ log_status_data(const char *who, id self, id data)
 	}
 }
 
-static BOOL sb_wifi_synthesized;
+/* Darwin if_media.h is absent from the public iOS SDK. */
+enum { hak_media_valid = 1, hak_media_active = 2 };
 
 static BOOL
 wifi_en0_connected(void)
 {
 	struct ifaddrs *ifas = NULL, *ifa;
 	BOOL connected = NO;
+	int carrier = -1;
+	size_t len = sizeof(carrier);
+	if (sysctlbyname("kern.hakios.en0_link_active", &carrier, &len, NULL, 0) != 0) carrier = -1;
+	if (carrier == 0) return NO;
 
 	if (getifaddrs(&ifas) != 0 || ifas == NULL) {
 		return NO;
@@ -5626,6 +5806,16 @@ wifi_en0_connected(void)
 		break;
 	}
 	freeifaddrs(ifas);
+	if (connected && carrier < 0) {
+		int fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd >= 0) {
+			struct ifmediareq req = {0};
+			strlcpy(req.ifm_name, "en0", sizeof(req.ifm_name));
+			if (ioctl(fd, SIOCGIFMEDIA, &req) == 0 && (req.ifm_status & hak_media_valid))
+				connected = (req.ifm_status & hak_media_active) != 0;
+			close(fd);
+		}
+	}
 	return connected;
 }
 
@@ -5679,9 +5869,10 @@ static id
 make_cell_entry(BOOL wifi_active)
 {
 	static Class ce_cls;
-	int sim = kernel_int("kern.hakios.cellular_sim");
-	int reg = kernel_int("kern.hakios.cellular_registered");
-	int bars = kernel_int("kern.hakios.cellular_bars");
+	int sim = kernel_int("kern.hakios.cellular_sim1");
+	BOOL owns_nas = kernel_int("kern.hakios.cellular_nas_slot") == 1;
+	int reg = owns_nas && kernel_int("kern.hakios.cellular_registered");
+	int bars = kernel_int("kern.hakios.cellular_bars1");
 	int data = kernel_int("kern.hakios.cellular_data");
 	int mode = kernel_int("kern.hakios.cellular_mode");
 	int radio = kernel_int("kern.hakios.cellular_radio");
@@ -5695,7 +5886,7 @@ make_cell_entry(BOOL wifi_active)
 	if (ce_cls == Nil) {
 		return nil;
 	}
-	if (sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) != 0) {
+	if (!owns_nas || sysctlbyname("kern.hakios.cellular_operator", op, &on, NULL, 0) != 0) {
 		op[0] = '\0';
 	}
 	op[sizeof(op) - 1] = '\0';
@@ -5710,15 +5901,12 @@ make_cell_entry(BOOL wifi_active)
 	if (bars > 4) {
 		bars = 4;
 	}
-	if (line_on && bars == 0 && (sim == 2 || reg)) {
-		bars = 1;
-	}
 	/* STStatusBarDataCellularType: 0=none, 4=3G, 6=LTE, 10=5G; status: 5=Connected, 2=Searching */
 	/* Hide cellular RAT badge while Wi-Fi is active so STUIStatusBar renders the Wi-Fi icon in the shared slot. */
 	int st_type = 0;
 	BOOL slot1_is_data = (g_data_slot == 1 || !has_sim2() || !g_sim_enabled[1]);
 	if (!wifi_active && line_on && slot1_is_data && data && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
-		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
+		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 0;
 	}
 	int st_status = (line_on && (reg || bars > 0)) ? 5 : 2;
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
@@ -5727,13 +5915,14 @@ make_cell_entry(BOOL wifi_active)
 		return nil;
 	}
 	@try {
-		[entry setValue:[NSNumber numberWithBool:(line_on && (bars > 0 || data || reg))] forKey:@"enabled"];
+		[entry setValue:[NSNumber numberWithBool:line_on] forKey:@"enabled"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
 		[entry setValue:[NSNumber numberWithInt:st_status] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
-		if (op[0] != '\0') {
+		if (line_on) kvc_try(entry, @"string", pref_is_zh() ? @"主号" : @"Primary");
+		if (line_on && op[0] != '\0') {
 			NSString *opStr = [NSString stringWithUTF8String:op];
 			if (opStr != nil) {
 				[entry setValue:opStr forKey:@"string"];
@@ -5777,9 +5966,11 @@ make_secondary_cell_entry(BOOL wifi_active)
 	static Class ce_cls;
 	int sim2 = kernel_int("kern.hakios.cellular_sim2");
 	int mode = kernel_int("kern.hakios.cellular_mode");
-	int bars = kernel_int("kern.hakios.cellular_bars");
+	int bars = kernel_int("kern.hakios.cellular_bars2");
+	int reg2 = kernel_int("kern.hakios.cellular_registered2");
 	int data = kernel_int("kern.hakios.cellular_data");
-	int radio = kernel_int("kern.hakios.cellular_radio");
+	int radio = kernel_int("kern.hakios.cellular_radio2");
+	if (radio == 0) radio = kernel_int("kern.hakios.cellular_radio");
 	id entry;
 
 	if (sim2 < 1 || !g_sim_enabled[1]) {
@@ -5800,13 +5991,10 @@ make_secondary_cell_entry(BOOL wifi_active)
 		if (bars > 4) {
 			bars = 4;
 		}
-		if (bars == 0 && sim2 >= 1) {
-			bars = 1;
-		}
 	}
 	int st_type = 0;
 	if (!wifi_active && data && g_data_slot == 2 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0) {
-		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 6;
+		st_type = (radio == 12) ? 10 : (radio == 8) ? 6 : (radio == 5) ? 4 : 0;
 	}
 	entry = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(ce_cls, sel_registerName("alloc")),
 	    sel_registerName("init"));
@@ -5818,8 +6006,12 @@ make_secondary_cell_entry(BOOL wifi_active)
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"rawValue"];
 		[entry setValue:[NSNumber numberWithInt:bars] forKey:@"displayValue"];
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
-		[entry setValue:[NSNumber numberWithInt:(sim2 >= 1 ? 5 : 2)] forKey:@"status"];
+		BOOL s2_reg = (mode & MODE_AIRPLANE) == 0 &&
+		    (reg2 > 0 || (kernel_int("kern.hakios.cellular_nas_slot") == 2 && kernel_int("kern.hakios.cellular_registered") > 0));
+		[entry setValue:[NSNumber numberWithInt:(s2_reg ? 5 : 2)] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
+		/* Use SIM 2's own confirmed operator name, never SIM 1's. */
+		if (!(mode & MODE_AIRPLANE)) kvc_try(entry, @"string", valid_operator_name_for_slot(2));
 	} @catch (NSException *e) {
 		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
 	}
@@ -5847,10 +6039,10 @@ augment_status_data_ex(id data, BOOL force_copy)
 			(void)e;
 		}
 		BOOL en0_up = wifi_en0_connected();
-		BOOL wifi_active = en0_up || (native_wifi && !sb_wifi_synthesized);
+		BOOL wifi_active = en0_up;
 		int mode = kernel_int("kern.hakios.cellular_mode");
 		BOOL airplane_on = (mode & MODE_AIRPLANE) != 0;
-		BOOL lone_second = !g_sim_enabled[0] && g_sim_enabled[1] && has_sim2();
+		BOOL lone_second = (!g_sim_enabled[0] || kernel_int("kern.hakios.cellular_sim1") <= 0) && g_sim_enabled[1] && has_sim2();
 		id entry = lone_second ? make_secondary_cell_entry(wifi_active) : make_cell_entry(wifi_active);
 		id sec = lone_second ? make_disabled_cell_entry() : make_secondary_cell_entry(wifi_active);
 		id wifi_entry = nil;
@@ -5861,9 +6053,9 @@ augment_status_data_ex(id data, BOOL force_copy)
 		if (entry == nil) {
 			return data;
 		}
-		if (en0_up && (!native_wifi || sb_wifi_synthesized)) {
+		if (en0_up && !native_wifi) {
 			wifi_entry = make_wifi_entry(YES);
-		} else if (!en0_up && sb_wifi_synthesized) {
+		} else if (!en0_up) {
 			wifi_entry = make_wifi_entry(NO);
 		}
 		if (airplane_on) {
@@ -5876,6 +6068,9 @@ augment_status_data_ex(id data, BOOL force_copy)
 			if (mut != nil && ![mut respondsToSelector:sel_registerName("setCellularEntry:")]) {
 				[mut release];
 				mut = nil;
+			}
+			if (mut == nil && [data respondsToSelector:sel_registerName("setCellularEntry:")]) {
+				mut = [data retain];
 			}
 			if (mut == nil) {
 				Class mcls = objc_getClass("STMutableStatusBarData");
@@ -5891,15 +6086,70 @@ augment_status_data_ex(id data, BOOL force_copy)
 				return data;
 			}
 		}
+		/* Preserve system entries even when STMutableStatusBarData was created empty. */
+		@try {
+			id battery = [data valueForKey:@"mainBatteryEntry"];
+			int soc = -1;
+			size_t size = sizeof(soc);
+			if (sysctlbyname("kern.hakios.battery_soc", &soc, &size, NULL, 0) == 0 &&
+			    soc >= 0 && soc <= 100 && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
+				Class cls = objc_getClass("STStatusBarDataBatteryEntry");
+				/* Control Center consumes the formatted detail separately from capacity.
+				 * Preserve a correct native entry, including its localized text. */
+				NSString *detail = [NSString stringWithFormat:@"%d%%", soc];
+				id b = nil;
+				BOOL native_ok = NO;
+				@try {
+					id native_text = [battery valueForKey:@"detailString"];
+					native_ok = battery && [[battery valueForKey:@"enabled"] boolValue] &&
+					    [[battery valueForKey:@"capacity"] intValue] == soc &&
+					    [native_text isKindOfClass:[NSString class]] && [native_text length] > 0;
+				} @catch (NSException *e) { (void)e; }
+				if (native_ok) {
+					b = battery;
+				} else {
+					if ([battery respondsToSelector:@selector(mutableCopyWithZone:)])
+						b = [[battery mutableCopy] autorelease];
+					if (!b || b == battery) {
+						b = cls ? [[[cls alloc] init] autorelease] : nil;
+						if (battery && b) {
+							for (NSString *key in @[@"state", @"saverModeActive", @"prominentlyShowsDetailString"]) {
+								@try { kvc_try(b, key, [battery valueForKey:key]); } @catch (NSException *e) { (void)e; }
+							}
+						}
+					}
+					if (b) {
+						[b setValue:@(soc) forKey:@"capacity"];
+						[b setValue:@(YES) forKey:@"enabled"];
+						/* Some builds expose detailString through KVC only. */
+						@try { [b setValue:detail forKey:@"detailString"]; }
+						@catch (NSException *e) { (void)e; }
+					}
+				}
+				if (b || battery) [target setValue:(b ?: battery) forKey:@"mainBatteryEntry"];
+				static int logs;
+				static int prior_soc = -1;
+				if (logs++ < 3 || soc != prior_soc) {
+					prior_soc = soc;
+					id published = [target valueForKey:@"mainBatteryEntry"];
+					id text = [published valueForKey:@"detailString"];
+					cell_log("battery: soc=%d native=%d published=%d detail=%d", soc, native_ok,
+					    [[published valueForKey:@"capacity"] intValue],
+					    [text isKindOfClass:[NSString class]] && [text length] > 0);
+				}
+			} else if (battery && target != data && [target respondsToSelector:sel_registerName("setMainBatteryEntry:")]) {
+				[target setValue:battery forKey:@"mainBatteryEntry"];
+			}
+		} @catch (NSException *e) {
+			static unsigned failures;
+			if (failures++ < 3) cell_log("battery: update failed %s", e.name.UTF8String);
+		}
 		((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setCellularEntry:"), entry);
 		if (sec != nil && [target respondsToSelector:sel_registerName("setSecondaryCellularEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setSecondaryCellularEntry:"), sec);
 		}
 		if (wifi_entry != nil && [target respondsToSelector:sel_registerName("setWifiEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setWifiEntry:"), wifi_entry);
-			sb_wifi_synthesized = en0_up;
-		} else if (en0_up && native_wifi && !sb_wifi_synthesized) {
-			sb_wifi_synthesized = NO;
 		}
 		if (airplane_entry != nil && [target respondsToSelector:sel_registerName("setAirplaneModeEntry:")]) {
 			((void (*)(id, SEL, id))objc_msgSend)(target, sel_registerName("setAirplaneModeEntry:"), airplane_entry);
@@ -6155,10 +6405,34 @@ cell_image_added(const struct mach_header *h, intptr_t slide)
 	}
 }
 
+static BOOL
+cell_bb_native_enabled(void)
+{
+	char ba[1024];
+	size_t len = sizeof(ba) - 1;
+	if (sysctlbyname("kern.bootargs", ba, &len, NULL, 0) != 0) {
+		return NO;
+	}
+	ba[len < sizeof(ba) ? len : sizeof(ba) - 1] = '\0';
+	const char *p = ba;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+		const char *s = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+		if ((size_t)(p - s) == 4 && memcmp(s, "bb=1", 4) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
 __attribute__((constructor))
 static void
 hakios_cellular_init(void)
 {
+	if (cell_bb_native_enabled()) {
+		return;
+	}
 	const char *proc = getprogname();
 	BOOL prefs = proc != NULL && strcmp(proc, "Preferences") == 0;
 	BOOL springboard = proc != NULL && strcmp(proc, "SpringBoard") == 0;
@@ -6194,9 +6468,15 @@ hakios_cellular_init(void)
 	}
 	if (springboard) {
 		hakios_sb_try_hooks();
-		/* Hook ONLY PSCellularDataSettingsDetail & CoreTelephony C data-enabled helpers in SpringBoard
-		 * (never cell_hook_ct() or MG hooks, preserving the 5G status bar 100%). */
+		/* Connectivity controls can query CT directly in SpringBoard. */
+		cell_hook_ct();
 		install_ct_c_hooks();
+		hook_cc_dynamic_classes();
+		[[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+		    object:nil queue:nil usingBlock:^(NSNotification *note) {
+			(void)note;
+			hook_cc_dynamic_classes();
+		}];
 		dispatch_source_t sb_det = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 		if (sb_det != NULL) {
@@ -6206,6 +6486,7 @@ hakios_cellular_init(void)
 			    2ull * NSEC_PER_SEC, 200ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(sb_det, ^{
 				install_ct_c_hooks();
+				cell_hook_ct();
 				if (!det_hooked) {
 					Class det = objc_getClass("PSCellularDataSettingsDetail");
 					if (det != Nil) {
@@ -6234,6 +6515,7 @@ hakios_cellular_init(void)
 				(void)token;
 				@autoreleasepool {
 					prefs_load();
+					sync_data_voice_prefs();
 					apply_statusbar();
 					unsigned generation = ++line_generation;
 					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
@@ -6248,26 +6530,31 @@ hakios_cellular_init(void)
 		static dispatch_source_t sb_refresh_timer;
 		sb_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 		if (sb_refresh_timer != NULL) {
-			__block int last_radio = -1;
+			__block int last_radio = -1, last_bars2 = -1, last_reg2 = -1, last_radio2 = -1;
 			__block unsigned last_mode = 0xffffffffu;
-			__block int last_data_slot = -1;
+			__block int last_data_slot = -1, last_soc = -1;
 			__block BOOL last_s1 = YES, last_s2 = YES, last_wifi_up = NO;
 			__block int refresh_logs = 0;
 			__block BOOL zero_bar_logged = NO;
 			dispatch_source_set_timer(sb_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
-			    5ull * NSEC_PER_SEC, 1ull * NSEC_PER_SEC);
+			    2ull * NSEC_PER_SEC, 250ull * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(sb_refresh_timer, ^{
 				@autoreleasepool {
 					prefs_load();
 					int sim = kernel_int("kern.hakios.cellular_sim");
 					int sim2 = kernel_int("kern.hakios.cellular_sim2");
 					int bars = kernel_int("kern.hakios.cellular_bars");
+					int bars2 = kernel_int("kern.hakios.cellular_bars2");
 					int data = kernel_int("kern.hakios.cellular_data");
 					int reg = kernel_int("kern.hakios.cellular_registered");
+					int reg2 = kernel_int("kern.hakios.cellular_registered2");
 					int radio = kernel_int("kern.hakios.cellular_radio");
+					int radio2 = kernel_int("kern.hakios.cellular_radio2");
 					unsigned mode = (unsigned)kernel_int("kern.hakios.cellular_mode");
 					BOOL wifi_up = wifi_en0_connected();
+					int soc = kernel_int("kern.hakios.battery_soc");
 					BOOL changed = ((unsigned)bars != sb_applied_bars ||
+					    bars2 != last_bars2 || reg2 != last_reg2 || radio2 != last_radio2 ||
 					    (unsigned)data != sb_applied_data ||
 					    (unsigned)reg != sb_applied_reg ||
 					    radio != last_radio ||
@@ -6275,7 +6562,7 @@ hakios_cellular_init(void)
 					    g_data_slot != last_data_slot ||
 					    g_sim_enabled[0] != last_s1 ||
 					    g_sim_enabled[1] != last_s2 ||
-					    wifi_up != last_wifi_up);
+					    wifi_up != last_wifi_up || soc != last_soc);
 					BOOL keep_5g = (data == 1 && (mode & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0 && (++sb_tick % 3) == 0);
 					if (changed || keep_5g || !sb_ever_applied) {
 						apply_statusbar();
@@ -6285,11 +6572,18 @@ hakios_cellular_init(void)
 							sb_applied_data = (unsigned)data;
 							sb_applied_reg = (unsigned)reg;
 							last_radio = radio;
+							last_bars2 = bars2;
+							last_reg2 = reg2;
+							last_radio2 = radio2;
 							last_mode = mode;
 							last_data_slot = g_data_slot;
 							last_s1 = g_sim_enabled[0];
 							last_s2 = g_sim_enabled[1];
+							if (last_wifi_up != wifi_up || last_soc != soc)
+								cell_log("statusbar: en0=%d wifi=%d soc=%d views=%d", kernel_int("kern.hakios.en0_link_active"),
+								    wifi_up, soc, sb_applied_count);
 							last_wifi_up = wifi_up;
+							last_soc = soc;
 							if (refresh_logs < 6) {
 								refresh_logs++;
 								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (wifi=%d bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
@@ -6313,6 +6607,12 @@ hakios_cellular_init(void)
 		install_mg_hooks(YES);
 		install_ct_c_hooks();
 		cell_hook_ct();
+		hook_cc_dynamic_classes();
+		[[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+		    object:nil queue:nil usingBlock:^(NSNotification *note) {
+			(void)note;
+			hook_cc_dynamic_classes();
+		}];
 		dispatch_source_t sb_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
 		if (sb_timer != NULL) {
@@ -6341,6 +6641,9 @@ hakios_cellular_init(void)
 	}
 	if (prefs || phone_or_sms || daemon_ct) {
 		install_mg_hooks(prefs);
+	}
+	if (prefs) {
+		hook_cc_dynamic_classes();
 	}
 	if (phone_or_sms || daemon_ct) {
 		cell_hook_ct();

@@ -124,6 +124,14 @@ static bool rw_rewrite_heic_swift_string_core(uint64_t *pw0, uint64_t *pw1, rw_s
 #define RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID "com.apple.Passbook.PassbookWidgets"
 #define RW_CHRONO_BLOCKED_SCREENTIME_WIDGET_BID "com.apple.ScreenTimeWidgetApplication.ScreenTimeWidgetExtension"
 
+static inline __attribute__((unused)) bool
+rw_chrono_ends_with(const char *s, const char *suffix)
+{
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    return slen >= xlen && strcmp(s + slen - xlen, suffix) == 0;
+}
+
 static inline __attribute__((unused)) const char *
 rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_home, bool allow_watchdog_widgets)
 {
@@ -143,6 +151,17 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
         for (size_t i = 0; i < sizeof(kWatchdogWidgets) / sizeof(kWatchdogWidgets[0]); i++) {
             if (strcmp(bundle_id, kWatchdogWidgets[i]) == 0) {
                 return kWatchdogWidgets[i];
+            }
+        }
+        static const char *const kWatchdogSuffixes[] = {
+            ".WeatherWidget",
+            ".AdaptiveMusicWidget",
+            ".GCWidgets",
+            ".StocksWidget",
+        };
+        for (size_t i = 0; i < sizeof(kWatchdogSuffixes) / sizeof(kWatchdogSuffixes[0]); i++) {
+            if (rw_chrono_ends_with(bundle_id, kWatchdogSuffixes[i])) {
+                return bundle_id;
             }
         }
     }

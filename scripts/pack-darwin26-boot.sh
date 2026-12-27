@@ -79,7 +79,7 @@ Options:
                          entry (independent switch, off by default): off|default (loader MAX_MEM_SIZE
                          = 7.75 GiB, 7935 MB after the 1 MiB panic log); 12gb (0x2C0000000 = 11 GiB);
                          16gb (0x3C0000000 = 15 GiB); or 0xHEX (32 MiB aligned, <= 0x480000000 = 18 GiB,
-                         the most the 40-page 4K bootstrap tables of kernel-0144 cover). The window is
+                         the most the 40-page 4K bootstrap tables of kernel-0150 cover). The window is
                          still min(largest free block, cap): a 12 GB phone cannot give 16 GB. RAM size
                          (hw.memsize) is never faked. Off leaves the payload byte-identical in entries.
   --var-skel FILE        Optional iOS 26.6.2 (23G90) var.skel template
@@ -502,6 +502,7 @@ REQ_D26=(
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
 	libhakios-cellular.dylib
+	libhakios-bb26.dylib
 	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
 	xtra_fetch nfc_bridge
@@ -976,6 +977,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
+/hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
@@ -1006,6 +1008,7 @@ else
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
+/hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
@@ -1123,7 +1126,7 @@ d	755	0	0	/private/var/protected
 d	755	0	0	/private/var/spool
 d	755	0	0	/private/var/staged_system_apps
 d	755	0	0	/private/var/vm
-d	755	0	0	/private/var/wireless
+d	755	25	25	/private/var/wireless
 d	755	0	0	/private/var/MobileAsset
 d	755	0	0	/private/var/MobileAsset/AssetsV2
 d	755	0	0	/private/var/MobileSoftwareUpdate
@@ -1305,6 +1308,20 @@ required_dirs = [
     ("755", "501", "501", "/private/var/mobile/Library/CallHistoryDB"),
     ("755", "501", "501", "/private/var/mobile/Library/Voicemail"),
     ("755", "501", "501", "/private/var/mobile/Library/AddressBook"),
+    ("755", "501", "501", "/private/var/mobile/Library/Carrier Bundles"),
+    ("755", "501", "501", "/private/var/mobile/Library/Carrier Bundles/BundleLinks"),
+    ("755", "501", "501", "/private/var/mobile/Library/Carrier Bundles/Library"),
+    ("755", "501", "501", "/private/var/mobile/Library/Carrier Bundles/Library/Preferences"),
+    ("755", "501", "501", "/private/var/mobile/Library/Carrier Bundles/Overlay"),
+    ("755", "501", "501", "/private/var/mobile/Library/CountryBundles"),
+    ("755", "501", "501", "/private/var/mobile/Library/CountryBundles/BundleLinks"),
+    ("755", "25", "25", "/private/var/wireless"),
+    ("755", "25", "25", "/private/var/wireless/Library"),
+    ("755", "25", "25", "/private/var/wireless/Library/Preferences"),
+    ("755", "25", "25", "/private/var/wireless/Library/Databases"),
+    ("755", "25", "25", "/private/var/wireless/Library/Logs"),
+    ("755", "25", "25", "/private/var/wireless/Library/CallHistory"),
+    ("755", "25", "25", "/private/var/wireless/Library/Carrier Bundles"),
     ("755", "0", "0", "/private/var/preferences"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags"),
     ("755", "0", "0", "/private/var/preferences/FeatureFlags/Domain"),
@@ -1660,7 +1677,8 @@ if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
 		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
 	fi
 fi
-# Memory window switch (Phase 3, kernel-0144/0145): off by default (no memsize entry -> loader keeps
+"${PY:-python3}" "$ROOT/scripts/validate-session.py" "$CMDLINE" || exit 2
+# Memory window switch (Phase 3, kernel-0150/0151): off by default (no memsize entry -> loader keeps
 # MAX_MEM_SIZE 0x1F0000000 = 7.75 GiB). A tier name or 0xHEX is resolved through the profile
 # (device.memory.window: 12gb = 0x2C0000000, 16gb = 0x3C0000000, hard limit 0x480000000 = 18 GiB).
 MEMSIZE_HEX=""

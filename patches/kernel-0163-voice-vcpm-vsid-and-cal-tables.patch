@@ -1,0 +1,550 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index a796b40..bbcc6d9 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -492,6 +492,8 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define VOICE_DMA_OFFSET          0x20000u
+ #define VOICE_BUFFER_BYTES        0x10000u
++#define VOICE_CAL_RX_OFFSET       0x6000u
++#define VOICE_CAL_TX_OFFSET       0x7000u
+ #define VOICE_CMD_OFFSET          0xc000u
+ #define VOICE_SLOT_STRIDE         2048u
+ #define VOICE_SLOTS               4u
+@@ -502,6 +504,10 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define OP_GRAPH_STOP             0x01001003u
+ #define OP_GRAPH_CLOSE            0x01001004u
++#define OP_GET_CFG                0x01001007u
++#define OP_REGISTER_CFG           0x01001008u
++#define OP_DEREGISTER_CFG         0x01001009u
++#define OP_GET_CFG_RSP            0x02001000u
+ #define OP_READ_BUF               0x0400100bu
+ #define OP_READ_BUF_DONE          0x05001005u
+ 
+@@ -515,14 +521,25 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define VCPM_IID                  0x00000004u
+ #define VCPM_PARAM_VOICE_CONFIG   0x08001162u
++#define VCPM_PARAM_CAL_TABLE      0x08001163u
++#define VCPM_PARAM_CAL_KEYS       0x0800116bu
++#define VCPM_PARAM_VSID           0x080011bcu
++#define VCPM_PARAM_ACTIVE_KEYS    0x080011c1u
++#define VCPM_PARAM_TX_DEV_CH      0x08001310u
++#define VCPM_KEY_VOCODER_CLASS    0x08001164u
++#define VCPM_KEY_SAMPLING_RATE    0x08001165u
++#define VCPM_KEY_VOLUME_LEVEL     0x08001166u
++#define VCPM_VOC_AMR              0x08001168u
++#define VCPM_VOC_EVRC             0x08001169u
++#define VCPM_VOC_EVS              0x0800116au
+ #define VCPM_PROP_TAG_INFO        0x080011b2u
+ #define VCPM_TAG_ENCODER          0x08001177u
+ #define VCPM_TAG_TX_MAILBOX       0x08001178u
+ #define VCPM_TAG_DECODER          0x0800117bu
+ #define VCPM_TAG_RX_MAILBOX       0x0800117cu
+ 
+-#define SG_VOICE_RX               0x4009u
+-#define SG_VOICE_TX               0x400au
++#define SG_VOICE_RX               0xb0000040u
++#define SG_VOICE_TX               0xb000003fu
+ #define SG_VOICE_CAP              0x400bu
+ #define SG_VOICE_PLAY             0x400cu
+ #define IID_VRX_MBOX              0x6091u
+@@ -550,6 +567,8 @@ static uint32_t g_voice_map_handle, g_voice_token = 900u;
+ static uint64_t g_voice_request;
+ static bool g_voice_running;
+ static bool g_sg_cap_open, g_sg_rx_open, g_sg_play_open, g_sg_tx_open;
++static bool g_vcpm_rx_cal_reg, g_vcpm_tx_cal_reg;
++static uint32_t g_vcpm_rx_cal_sz, g_vcpm_tx_cal_sz;
+ static int g_voice_ctrl_ev, g_voice_rx_ev;
+ static volatile uint32_t g_voice_rx_done_mask, g_voice_tx_busy;
+ static volatile uint32_t g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak;
+@@ -705,7 +724,7 @@ voice_end(struct voice_writer *w, unsigned at)
+ }
+ 
+ static bool
+-voice_pair_build(struct voice_writer *w, uint32_t vsid)
++voice_pair_build(struct voice_writer *w)
+ {
+ 	/* Module, instance, input and output counts from local SGIT / graph
+ 	 * properties. The host PCM endpoints replace PAL's external device links. */
+@@ -766,9 +785,10 @@ voice_pair_build(struct voice_writer *w, uint32_t vsid)
+ 	unsigned at = voice_param(w, APM_IID, 0x08001001);
+ 	VW(2);
+ 	for (unsigned i = 0; i < 2; i++) {
+-		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(4);
++		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(5);
+ 		VP(0x0800100e,1); VP(0x0800100f,i ? 1 : 2);
+-		VP(0x08001010,3); VP(0x080010cc,vsid);
++		VP(0x08001010,3); VP(0x080010cc,0xffffffffu);
++		VP(0x08001531,0x10u);
+ 	}
+ 	voice_end(w, at);
+ 	at = voice_param(w, APM_IID, 0x08001000);
+@@ -831,11 +851,11 @@ voice_pair_build(struct voice_writer *w, uint32_t vsid)
+ /* One voice thread owns the out-of-band command area. Never put the
+  * complete graph on a kernel stack or in the 1024-byte inline packet. */
+ static bool
+-voice_open_pair(uint32_t vsid)
++voice_open_pair(void)
+ {
+ 	static struct voice_writer writer;
+ 	struct gpr_pkt p;
+-	if (!g_vbuf || !g_voice_map_handle || !voice_pair_build(&writer, vsid)) return false;
++	if (!g_vbuf || !g_voice_map_handle || !voice_pair_build(&writer)) return false;
+ 	uint32_t sz = writer.used * 4u;
+ 	const uint8_t *buf = (const uint8_t *)writer.word;
+ 	for (uint32_t i = 0; i < sz; i++) g_vbuf[VOICE_CMD_OFFSET + i] = buf[i];
+@@ -848,6 +868,366 @@ voice_open_pair(uint32_t vsid)
+ 	return vgpr_cmd(&p, "duplex open");
+ }
+ 
++/* Structured VCPM_PARAM_ID_CAL_TABLE (0x08001163) builders matching
++ * AudioReach BuildVcpmBlob / SM8750 MTP_acdb_cal.acdb for SG 0xb0000040 (RX)
++ * and SG 0xb000003f (TX). None of the referenced PIDs are in PPTC. */
++struct vcpm_buf {
++	uint8_t *b;
++	uint32_t cap, n;
++	bool err;
++};
++
++static void
++vc_bytes(struct vcpm_buf *c, const void *src, uint32_t len)
++{
++	if (c->err || len > c->cap - c->n) {
++		c->err = true;
++		return;
++	}
++	if (len != 0) {
++		memcpy(c->b + c->n, src, len);
++		c->n += len;
++	}
++}
++
++static void
++vc_u32(struct vcpm_buf *c, uint32_t v)
++{
++	vc_bytes(c, &v, 4u);
++}
++
++static void
++vc_pad8(struct vcpm_buf *c)
++{
++	static const uint8_t z[8] = { 0 };
++	uint32_t rem = c->n & 7u;
++	if (rem != 0) vc_bytes(c, z, 8u - rem);
++}
++
++static void
++vc_add_param(struct vcpm_buf *info, struct vcpm_buf *pool,
++    uint32_t iid, uint32_t pid, const uint8_t *pl, uint32_t sz)
++{
++	vc_u32(info, pool->n);
++	vc_u32(info, 0u); /* persistent = 0 */
++	vc_u32(pool, iid);
++	vc_u32(pool, pid);
++	vc_u32(pool, sz);
++	vc_u32(pool, 0u);
++	vc_bytes(pool, pl, sz);
++	vc_pad8(pool);
++}
++
++static void
++vc_add_u32(struct vcpm_buf *info, struct vcpm_buf *pool,
++    uint32_t iid, uint32_t pid, uint32_t val)
++{
++	vc_add_param(info, pool, iid, pid, (const uint8_t *)&val, 4u);
++}
++
++static uint32_t
++vc_finish_blob(volatile uint8_t *dst, uint32_t cap, uint32_t sg,
++    const uint32_t *master, uint32_t nmaster, uint32_t ntab,
++    const struct vcpm_buf *info, const struct vcpm_buf *k_ids,
++    const struct vcpm_buf *luts, const struct vcpm_buf *pool)
++{
++	if (info->err || k_ids->err || luts->err || pool->err) return 0u;
++	uint32_t msz = 4u + nmaster * 8u;
++	uint32_t payload_sz = 28u + info->n + 4u + msz + 4u + k_ids->n + 4u + luts->n + 4u + pool->n;
++	uint32_t pad = (8u - (payload_sz & 7u)) & 7u;
++	uint32_t total = 16u + payload_sz + pad;
++	if (total > cap) return 0u;
++
++	static uint8_t out_tmp[4096];
++	if (total > sizeof(out_tmp)) return 0u;
++	struct vcpm_buf o = { out_tmp, (uint32_t)sizeof(out_tmp), 0u, false };
++	vc_u32(&o, VCPM_IID);
++	vc_u32(&o, VCPM_PARAM_CAL_TABLE);
++	vc_u32(&o, payload_sz);
++	vc_u32(&o, 0u);
++	/* subgraph info: num_sg=1, sg, size, major=1, minor=0, reserved=0, ntab */
++	vc_u32(&o, 1u);
++	vc_u32(&o, sg);
++	vc_u32(&o, 16u + info->n);
++	vc_u32(&o, 1u);
++	vc_u32(&o, 0u);
++	vc_u32(&o, 0u);
++	vc_u32(&o, ntab);
++	vc_bytes(&o, info->b, info->n);
++	/* master keys */
++	vc_u32(&o, msz);
++	vc_u32(&o, nmaster);
++	for (uint32_t i = 0; i < nmaster; i++) {
++		vc_u32(&o, master[i]);
++		vc_u32(&o, 0u);
++	}
++	/* key IDs, LUT values, and data pool */
++	vc_u32(&o, k_ids->n);
++	vc_bytes(&o, k_ids->b, k_ids->n);
++	vc_u32(&o, luts->n);
++	vc_bytes(&o, luts->b, luts->n);
++	vc_u32(&o, pool->n);
++	vc_bytes(&o, pool->b, pool->n);
++	vc_pad8(&o);
++	if (o.err || o.n != total) return 0u;
++	for (uint32_t i = 0; i < total; i++) dst[i] = o.b[i];
++	return total;
++}
++
++struct vcpm_scratch {
++	uint8_t info[1024], k_ids[64], luts[256], pool[3072];
++};
++
++static uint32_t
++voice_build_vcpm_cal_rx(volatile uint8_t *dst, uint32_t cap)
++{
++	static struct vcpm_scratch s;
++	static const uint32_t master[2] = { VCPM_KEY_VOCODER_CLASS, VCPM_KEY_SAMPLING_RATE };
++	static const uint32_t vocs[3] = { VCPM_VOC_AMR, VCPM_VOC_EVRC, VCPM_VOC_EVS };
++	static const uint32_t rates[4] = { 8000u, 16000u, 32000u, 48000u };
++	static const uint32_t clk_ctrl[2] = { 1u, 1u };
++	struct vcpm_buf info = { s.info, sizeof(s.info), 0u, false };
++	struct vcpm_buf k_ids = { s.k_ids, sizeof(s.k_ids), 0u, false };
++	struct vcpm_buf luts = { s.luts, sizeof(s.luts), 0u, false };
++	struct vcpm_buf pool = { s.pool, sizeof(s.pool), 0u, false };
++
++	/* Table 0: keyed by (VOCODER_CLASS, SAMPLING_RATE) -> 0x421f:0x08001033 */
++	uint32_t t0_kt = k_ids.n;
++	vc_u32(&k_ids, 2u);
++	vc_u32(&k_ids, VCPM_KEY_VOCODER_CLASS);
++	vc_u32(&k_ids, VCPM_KEY_SAMPLING_RATE);
++	uint32_t t0_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t0_kt); vc_u32(&info, 0u); vc_u32(&info, 12u);
++	for (uint32_t v = 0; v < 3u; v++) {
++		for (uint32_t r = 0; r < 4u; r++) {
++			uint32_t lo = luts.n;
++			vc_u32(&luts, 2u); vc_u32(&luts, vocs[v]); vc_u32(&luts, rates[r]);
++			vc_u32(&info, lo); vc_u32(&info, 1u);
++			vc_add_u32(&info, &pool, 0x421fu, 0x08001033u, 0xffffffffu);
++		}
++	}
++	uint32_t t0_objs = info.n - t0_pos - 16u;
++	uint32_t t0_sz = t0_objs + 12u;
++	memcpy(info.b + t0_pos, &t0_sz, 4u);
++	memcpy(info.b + t0_pos + 8u, &t0_objs, 4u);
++
++	/* Table 1: default (nk=0) -> 9 params matching MTP_acdb_cal.acdb */
++	uint32_t t1_kt = k_ids.n;
++	vc_u32(&k_ids, 0u);
++	uint32_t t1_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t1_kt); vc_u32(&info, 0u); vc_u32(&info, 1u);
++	uint32_t t1_lo = luts.n;
++	vc_u32(&luts, 0u);
++	vc_u32(&info, t1_lo); vc_u32(&info, 9u);
++	vc_add_param(&info, &pool, VCPM_IID, 0x080011aeu, (const uint8_t *)clk_ctrl, 8u);
++	vc_add_u32(&info, &pool, 0x41b3u, 0x08001026u, 1u);
++	vc_add_u32(&info, &pool, 0x41b5u, 0x08001026u, 0u);
++	vc_add_u32(&info, &pool, 0x41b5u, 0x08001127u, 0u);
++	vc_add_param(&info, &pool, 0x41b5u, 0x08001190u, NULL, 0u);
++	vc_add_u32(&info, &pool, 0x41b6u, 0x08001026u, 0u);
++	vc_add_u32(&info, &pool, 0x41b6u, 0x08001127u, 0u);
++	vc_add_u32(&info, &pool, 0x41b6u, 0x080011a8u, 0u);
++	vc_add_u32(&info, &pool, 0x43fcu, 0x08001026u, 0u);
++	uint32_t t1_objs = info.n - t1_pos - 16u;
++	uint32_t t1_sz = t1_objs + 12u;
++	memcpy(info.b + t1_pos, &t1_sz, 4u);
++	memcpy(info.b + t1_pos + 8u, &t1_objs, 4u);
++
++	return vc_finish_blob(dst, cap, SG_VOICE_RX, master, 2u, 2u, &info, &k_ids, &luts, &pool);
++}
++
++static uint32_t
++voice_build_vcpm_cal_tx(volatile uint8_t *dst, uint32_t cap)
++{
++	static struct vcpm_scratch s;
++	static const uint32_t master[2] = { VCPM_KEY_SAMPLING_RATE, VCPM_KEY_VOCODER_CLASS };
++	static const uint32_t vocs[3] = { VCPM_VOC_AMR, VCPM_VOC_EVRC, VCPM_VOC_EVS };
++	static const uint32_t rates[4] = { 8000u, 16000u, 32000u, 48000u };
++	static const uint32_t clk_ctrl[2] = { 1u, 1u };
++	static const uint32_t mfc_p4d[3] = { 1u, 0u, 0u };
++	static const uint32_t p41aa_37[3] = { 0x28u, 0x3e8u, 0u };
++	static const uint32_t p41aa_38[4] = { 1u, 0x3feu, 0u, 0x10000000u };
++	static const uint32_t p41aa_39[4] = { 1u, 0x3feu, 0u, 0u };
++	static const uint32_t p41ad_31[3] = { 0x158bu, 0x10f64u, 1u };
++	static const uint32_t p4287_21[2] = { 0x02b904b9u, 0x2000u };
++	static const uint32_t p4289_50[9] = {
++		0x05998000u, 0x00000100u, 0x00007eb8u, 0x00000021u, 0x0b362c80u,
++		0x01f0d180u, 0x00008000u, 0x00008000u, 0x05998000u,
++	};
++	static const uint32_t p455e_37[3] = { 0u, 0u, 0u };
++	static const uint32_t p458d_50[9] = {
++		0x07fb4a2cu, 0x00000100u, 0x00007eb8u, 0x00000021u, 0x0b362c80u,
++		0x01f0d180u, 0x00008000u, 0x00008000u, 0x08000000u,
++	};
++	struct vcpm_buf info = { s.info, sizeof(s.info), 0u, false };
++	struct vcpm_buf k_ids = { s.k_ids, sizeof(s.k_ids), 0u, false };
++	struct vcpm_buf luts = { s.luts, sizeof(s.luts), 0u, false };
++	struct vcpm_buf pool = { s.pool, sizeof(s.pool), 0u, false };
++
++	/* Table 0: keyed by SAMPLING_RATE -> 0x4288 and 0x458b MFC media formats */
++	uint32_t t0_kt = k_ids.n;
++	vc_u32(&k_ids, 1u);
++	vc_u32(&k_ids, VCPM_KEY_SAMPLING_RATE);
++	uint32_t t0_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t0_kt); vc_u32(&info, 0u); vc_u32(&info, 4u);
++	for (uint32_t r = 0; r < 4u; r++) {
++		uint32_t sr = rates[r];
++		uint8_t fmt[10];
++		memcpy(fmt, &sr, 4u);
++		fmt[4] = 16; fmt[5] = 0; fmt[6] = 1; fmt[7] = 0; fmt[8] = 3; fmt[9] = 0;
++		uint32_t lo = luts.n;
++		vc_u32(&luts, 1u); vc_u32(&luts, sr);
++		vc_u32(&info, lo); vc_u32(&info, 6u);
++		static const uint32_t mfc_iids[2] = { 0x4288u, 0x458bu };
++		for (uint32_t m = 0; m < 2u; m++) {
++			vc_add_u32(&info, &pool, mfc_iids[m], 0x0800101fu, 0u);
++			vc_add_param(&info, &pool, mfc_iids[m], 0x08001024u, fmt, 10u);
++			vc_add_param(&info, &pool, mfc_iids[m], 0x0800104du, (const uint8_t *)mfc_p4d, 12u);
++		}
++	}
++	uint32_t t0_objs = info.n - t0_pos - 16u;
++	uint32_t t0_sz = t0_objs + 12u;
++	memcpy(info.b + t0_pos, &t0_sz, 4u);
++	memcpy(info.b + t0_pos + 8u, &t0_objs, 4u);
++
++	/* Table 1: keyed by (VOCODER_CLASS, SAMPLING_RATE) -> 0x455f */
++	uint32_t t1_kt = k_ids.n;
++	vc_u32(&k_ids, 2u);
++	vc_u32(&k_ids, VCPM_KEY_VOCODER_CLASS);
++	vc_u32(&k_ids, VCPM_KEY_SAMPLING_RATE);
++	uint32_t t1_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t1_kt); vc_u32(&info, 0u); vc_u32(&info, 12u);
++	for (uint32_t v = 0; v < 3u; v++) {
++		for (uint32_t r = 0; r < 4u; r++) {
++			uint32_t lo = luts.n;
++			vc_u32(&luts, 2u); vc_u32(&luts, vocs[v]); vc_u32(&luts, rates[r]);
++			vc_u32(&info, lo); vc_u32(&info, 3u);
++			vc_add_u32(&info, &pool, 0x455fu, 0x08001158u, 0u);
++			vc_add_u32(&info, &pool, 0x455fu, 0x08001159u, 0u);
++			vc_add_u32(&info, &pool, 0x455fu, 0x0800115au, 0x14u);
++		}
++	}
++	uint32_t t1_objs = info.n - t1_pos - 16u;
++	uint32_t t1_sz = t1_objs + 12u;
++	memcpy(info.b + t1_pos, &t1_sz, 4u);
++	memcpy(info.b + t1_pos + 8u, &t1_objs, 4u);
++
++	/* Table 2: default (nk=0) -> 37 params matching MTP_acdb_cal.acdb */
++	uint32_t t2_kt = k_ids.n;
++	vc_u32(&k_ids, 0u);
++	uint32_t t2_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t2_kt); vc_u32(&info, 0u); vc_u32(&info, 1u);
++	uint32_t t2_lo = luts.n;
++	vc_u32(&luts, 0u);
++	vc_u32(&info, t2_lo); vc_u32(&info, 37u);
++	vc_add_param(&info, &pool, VCPM_IID, 0x080011aeu, (const uint8_t *)clk_ctrl, 8u);
++	vc_add_u32(&info, &pool, 0x41aau, 0x08001035u, 0x2000u);
++	vc_add_u32(&info, &pool, 0x41aau, 0x08001036u, 0u);
++	vc_add_param(&info, &pool, 0x41aau, 0x08001037u, (const uint8_t *)p41aa_37, 12u);
++	vc_add_param(&info, &pool, 0x41aau, 0x08001038u, (const uint8_t *)p41aa_38, 16u);
++	vc_add_param(&info, &pool, 0x41aau, 0x08001039u, (const uint8_t *)p41aa_39, 16u);
++	vc_add_param(&info, &pool, 0x41aau, 0x0800103du, (const uint8_t *)p41aa_37, 12u);
++	vc_add_u32(&info, &pool, 0x41abu, 0x08001026u, 0u);
++	vc_add_u32(&info, &pool, 0x41abu, 0x08001127u, 0u);
++	vc_add_u32(&info, &pool, 0x41acu, 0x08001026u, 0u);
++	vc_add_u32(&info, &pool, 0x41acu, 0x08001127u, 0u);
++	vc_add_param(&info, &pool, 0x41acu, 0x08001190u, NULL, 0u);
++	vc_add_u32(&info, &pool, 0x41adu, 0x08001026u, 1u);
++	vc_add_param(&info, &pool, 0x41adu, 0x08001031u, (const uint8_t *)p41ad_31, 12u);
++	vc_add_u32(&info, &pool, 0x41adu, 0x08001313u, 0u);
++	vc_add_u32(&info, &pool, 0x41aeu, 0x08001026u, 1u);
++	vc_add_u32(&info, &pool, 0x4286u, 0x0800103cu, 0u);
++	vc_add_u32(&info, &pool, 0x4286u, 0x080014fcu, 0u);
++	vc_add_param(&info, &pool, 0x4287u, 0x08001121u, (const uint8_t *)p4287_21, 8u);
++	vc_add_u32(&info, &pool, 0x4289u, 0x08001016u, 0xffffffffu);
++	vc_add_u32(&info, &pool, 0x4289u, 0x0800101eu, 1u);
++	vc_add_u32(&info, &pool, 0x4289u, 0x08001047u, 0x00210001u);
++	vc_add_param(&info, &pool, 0x4289u, 0x08001050u, (const uint8_t *)p4289_50, 36u);
++	vc_add_u32(&info, &pool, 0x455eu, 0x08001035u, 0x2000u);
++	vc_add_param(&info, &pool, 0x455eu, 0x08001037u, (const uint8_t *)p455e_37, 12u);
++	vc_add_param(&info, &pool, 0x455eu, 0x08001038u, (const uint8_t *)p41aa_38, 16u);
++	vc_add_u32(&info, &pool, 0x4560u, 0x0800103cu, 0u);
++	vc_add_u32(&info, &pool, 0x4560u, 0x080014fcu, 0u);
++	vc_add_u32(&info, &pool, 0x458cu, 0x080014eau, 0u);
++	vc_add_u32(&info, &pool, 0x458cu, 0x08001a60u, 1u);
++	vc_add_u32(&info, &pool, 0x458du, 0x08001016u, 0x10u);
++	vc_add_u32(&info, &pool, 0x458du, 0x0800101eu, 1u);
++	vc_add_u32(&info, &pool, 0x458du, 0x08001047u, 0x00210001u);
++	vc_add_param(&info, &pool, 0x458du, 0x08001050u, (const uint8_t *)p458d_50, 36u);
++	vc_add_u32(&info, &pool, 0x47b8u, 0x08001026u, 1u);
++	vc_add_param(&info, &pool, 0x47b8u, 0x08001031u, (const uint8_t *)p41ad_31, 12u);
++	vc_add_u32(&info, &pool, 0x47b8u, 0x08001313u, 0u);
++	uint32_t t2_objs = info.n - t2_pos - 16u;
++	uint32_t t2_sz = t2_objs + 12u;
++	memcpy(info.b + t2_pos, &t2_sz, 4u);
++	memcpy(info.b + t2_pos + 8u, &t2_objs, 4u);
++
++	return vc_finish_blob(dst, cap, SG_VOICE_TX, master, 2u, 3u, &info, &k_ids, &luts, &pool);
++}
++
++static bool
++voice_vcpm_cal_cmd(uint32_t op, uint32_t off, uint32_t sz, const char *what)
++{
++	struct gpr_pkt p;
++	if (!g_vbuf || !g_voice_map_handle || sz == 0u || (sz & 7u) != 0u) return false;
++	__builtin_arm_dsb(0xf);
++	uint64_t addr = g_vbuf_dsp + off;
++	vp_begin(&p, APM_IID, op);
++	p_u32(&p, (uint32_t)addr); p_u32(&p, (uint32_t)(addr >> 32));
++	p_u32(&p, g_voice_map_handle); p_u32(&p, sz);
++	p_finish(&p);
++	return vgpr_cmd(&p, what);
++}
++
++static void
++p_vparam_end(struct gpr_pkt *p, uint32_t at)
++{
++	p_set32(p, at + 8u, p->n - at - 16u);
++	p_pad(p, at + ((p->n - at + 7u) & ~7u));
++}
++
++static bool
++voice_vcpm_bind(uint32_t vsid)
++{
++	struct gpr_pkt p;
++	vp_begin(&p, APM_IID, OP_SET_CFG);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_VSID);
++	p_u32(&p, vsid);
++	p_vparam_end(&p, at);
++	at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_TX_DEV_CH);
++	p_u32(&p, vsid); p_u32(&p, 1u);
++	p_vparam_end(&p, at);
++	at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_CAL_KEYS);
++	p_u32(&p, vsid); p_u32(&p, 1u);
++	p_u32(&p, VCPM_KEY_VOLUME_LEVEL); p_u32(&p, 5u);
++	p_vparam_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return vgpr_cmd(&p, "VCPM bind");
++}
++
++static void
++voice_log_active_keys(uint32_t sg, const char *tag)
++{
++	struct gpr_pkt p;
++	uint32_t op = 0, w[16] = { 0 };
++	vp_begin(&p, APM_IID, OP_GET_CFG);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_ACTIVE_KEYS);
++	p_u32(&p, sg); p_u32(&p, 4u); p_u32(&p, 0u);
++	for (uint32_t i = 0; i < 8u; i++) p_u32(&p, 0u);
++	p_vparam_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 16u)) {
++		vsay("vcpm keys %s (sg=%#x): timeout\n", tag, sg);
++		return;
++	}
++	vsay("vcpm keys %s (sg=%#x): op=%#x st=%#x err=%#x n=%u k0=%#x=%#x k1=%#x=%#x k2=%#x=%#x\n",
++	    tag, sg, op, w[0], w[4], w[7], w[8], w[9], w[10], w[11], w[12], w[13]);
++}
++
+ static bool
+ voice_pair_ctrl(uint32_t op, const char *what)
+ {
+@@ -1003,6 +1383,8 @@ voice_setup_graphs(uint64_t request)
+ 	/* A half-open session cannot carry a call. */
+ 
+ 	g_sg_cap_open = g_sg_rx_open = g_sg_play_open = g_sg_tx_open = false;
++	g_vcpm_rx_cal_reg = g_vcpm_tx_cal_reg = false;
++	g_vcpm_rx_cal_sz = g_vcpm_tx_cal_sz = 0u;
+ 	if (g_voice_map_handle == 0) {
+ 		vp_begin(&p, APM_IID, OP_MEM_MAP);
+ 		p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
+@@ -1060,9 +1442,28 @@ voice_setup_graphs(uint64_t request)
+ 	} else {
+ 		goto fail;
+ 	}
+-	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request || !voice_open_pair(vsid)) goto fail;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request || !voice_open_pair()) goto fail;
+ 	g_sg_rx_open = g_sg_tx_open = true;
+-	if (!vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") ||
++	uint32_t rx_cal_sz = voice_build_vcpm_cal_rx(g_vbuf + VOICE_CAL_RX_OFFSET,
++	    VOICE_CAL_TX_OFFSET - VOICE_CAL_RX_OFFSET);
++	uint32_t tx_cal_sz = voice_build_vcpm_cal_tx(g_vbuf + VOICE_CAL_TX_OFFSET,
++	    VOICE_CMD_OFFSET - VOICE_CAL_TX_OFFSET);
++	if (rx_cal_sz == 0u || tx_cal_sz == 0u) {
++		vsay("VCPM cal build failed (rx=%u tx=%u)\n", rx_cal_sz, tx_cal_sz);
++		goto fail;
++	}
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !voice_vcpm_cal_cmd(OP_REGISTER_CFG, VOICE_CAL_RX_OFFSET, rx_cal_sz, "VCPM cal RX")) goto fail;
++	g_vcpm_rx_cal_reg = true;
++	g_vcpm_rx_cal_sz = rx_cal_sz;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !voice_vcpm_cal_cmd(OP_REGISTER_CFG, VOICE_CAL_TX_OFFSET, tx_cal_sz, "VCPM cal TX")) goto fail;
++	g_vcpm_tx_cal_reg = true;
++	g_vcpm_tx_cal_sz = tx_cal_sz;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !voice_vcpm_bind(vsid)) goto fail;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_CAP, "VCAP prep") ||
+ 	    !vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") ||
+ 	    !voice_pair_ctrl(OP_GRAPH_PREPARE, "duplex prep") ||
+ 	    __atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
+@@ -1081,6 +1482,16 @@ voice_teardown_graphs(void)
+ 	if (g_sg_rx_open) (void)voice_pair_ctrl(OP_GRAPH_STOP, "duplex stop");
+ 	if (g_sg_cap_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
+ 	if (g_sg_play_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
++	if (g_vcpm_tx_cal_reg) {
++		(void)voice_vcpm_cal_cmd(OP_DEREGISTER_CFG, VOICE_CAL_TX_OFFSET, g_vcpm_tx_cal_sz, "VCPM uncal TX");
++		g_vcpm_tx_cal_reg = false;
++		g_vcpm_tx_cal_sz = 0u;
++	}
++	if (g_vcpm_rx_cal_reg) {
++		(void)voice_vcpm_cal_cmd(OP_DEREGISTER_CFG, VOICE_CAL_RX_OFFSET, g_vcpm_rx_cal_sz, "VCPM uncal RX");
++		g_vcpm_rx_cal_reg = false;
++		g_vcpm_rx_cal_sz = 0u;
++	}
+ 	if (g_sg_rx_open) {
+ 		(void)voice_pair_ctrl(OP_GRAPH_CLOSE, "duplex close");
+ 		g_sg_rx_open = g_sg_tx_open = false;
+@@ -1122,7 +1533,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 	vsay("voice DMA slice ready @%#llx (DSP %#llx)\n",
+ 	    (unsigned long long)vpa, (unsigned long long)g_vbuf_dsp);
+ 
+-	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0;
++	uint32_t cur_vsid = 0, tx_slot = 0, stats_tick = 0, key_probes = 0;
+ 	uint64_t failed = 0, running = 0;
+ 	uint8_t rx_failures[VOICE_SLOTS] = {0};
+ 	for (;;) {
+@@ -1136,6 +1547,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			__atomic_store_n(&g_voice_rx_done_mask, 0, __ATOMIC_RELEASE);
+ 			__atomic_store_n(&g_voice_tx_busy, 0, __ATOMIC_RELEASE);
+ 			stats_tick = 0;
++			key_probes = 0;
+ 			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
+ 			    hakios_mic_sm8750_kstop != NULL &&
+ 			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(request)) {
+@@ -1191,6 +1603,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			vsay("call stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+ 			    cur_vsid, g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
+ 			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
++			if (g_voice_rx_done == 0u && key_probes < 3u) {
++				key_probes++;
++				voice_log_active_keys(SG_VOICE_RX, "RX");
++				voice_log_active_keys(SG_VOICE_TX, "TX");
++			}
+ 		}
+ 		assert_wait_timeout((event_t)&g_voice_rx_ev, THREAD_UNINT, 20u, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
