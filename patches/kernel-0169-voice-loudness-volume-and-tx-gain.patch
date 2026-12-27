@@ -1,8 +1,8 @@
 diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
-index 63428f2..5de5525 100644
+index 63428f2..9936076 100644
 --- a/drivers/board/audio_sm8750.c
 +++ b/drivers/board/audio_sm8750.c
-@@ -573,24 +573,61 @@ hakios_audio_sm8750_set_route(bool receiver)
+@@ -573,36 +573,73 @@ hakios_audio_sm8750_set_route(bool receiver)
  
  static int g_voice_audio_enable = 1;
  static volatile int g_voice_vol_pct = 75;
@@ -70,6 +70,22 @@ index 63428f2..5de5525 100644
  }
  
  static inline int16_t
+ voice_soft_limit_i16(int32_t s)
+ {
+ 	if (s > 26000) {
+-		int32_t over = s - 26000;
+-		s = 26000 + (over * 6767) / (6767 + over);
++		int64_t over = (int64_t)s - 26000;
++		s = 26000 + (int32_t)((over * 6767) / (6767 + over));
+ 		if (s > 32767) s = 32767;
+ 	} else if (s < -26000) {
+-		int32_t over = -s - 26000;
+-		s = -(26000 + (over * 6767) / (6767 + over));
++		int64_t over = -(int64_t)s - 26000;
++		s = -(26000 + (int32_t)((over * 6767) / (6767 + over)));
+ 		if (s < -32767) s = -32767;
+ 	}
+ 	return (int16_t)s;
 @@ -1640,9 +1677,20 @@ voice_post_write(uint32_t slot)
  		mono[i] = 0;
  	}
