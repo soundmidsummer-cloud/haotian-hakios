@@ -1,0 +1,394 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index c21519b..7ab2c3a 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -494,6 +494,8 @@ hakios_audio_sm8750_set_route(bool receiver)
+ #define VOICE_BUFFER_BYTES        0x10000u
+ #define VOICE_CAL_RX_OFFSET       0x6000u
+ #define VOICE_CAL_TX_OFFSET       0x7000u
++#define VOICE_CAL_SYNC_TX_OFFSET  0x9000u
++#define VOICE_CAL_MFC_RX_OFFSET   0xa000u
+ #define VOICE_CMD_OFFSET          0xc000u
+ #define VOICE_SLOT_STRIDE         2048u
+ #define VOICE_SLOTS               4u
+@@ -516,10 +518,13 @@ hakios_audio_sm8750_set_route(bool receiver)
+ #define MOD_PLACEHOLDER_ENC       0x07001008u
+ #define MOD_PLACEHOLDER_DEC       0x07001009u
+ #define MOD_MFC                   0x07001015u
++#define MOD_SMART_SYNC            0x0700103cu
+ #define MOD_RAT                   0x07001041u
+ #define MOD_TX_MAILBOX            0x07001056u
+ #define MOD_RX_MAILBOX            0x07001057u
++#define PARAM_ID_REAL_MODULE_ID   0x0800100bu
+ #define PARAM_ID_RAT_MEDIA_FORMAT 0x080010d0u
++#define PARAM_ID_MAILBOX_CFG      0x080010dfu
+ 
+ #define VCPM_IID                  0x00000004u
+ #define VCPM_PARAM_VOICE_CONFIG   0x08001162u
+@@ -537,15 +542,21 @@ hakios_audio_sm8750_set_route(bool receiver)
+ #define VCPM_PROP_TAG_INFO        0x080011b2u
+ #define VCPM_TAG_ENCODER          0x08001177u
+ #define VCPM_TAG_TX_MAILBOX       0x08001178u
++#define VCPM_TAG_TX_SMART_SYNC    0x080011adu
+ #define VCPM_TAG_DECODER          0x0800117bu
+ #define VCPM_TAG_RX_MAILBOX       0x0800117cu
+ 
+ #define SG_VOICE_RX               0xb0000040u
+ #define SG_VOICE_TX               0xb000003fu
++#define SG_VOICE_SYNC_TX          0xb00000e6u
++#define SG_VOICE_MFC_RX           0xb00000e9u
+ #define SG_VOICE_RAT_RX           0xb00000e8u
+ #define SG_VOICE_RAT_TX           0xb00000e7u
+ #define SG_VOICE_CAP              0x400bu
+ #define SG_VOICE_PLAY             0x400cu
++#define IID_VTX_SYNC              0x45ecu
++#define IID_VTX_SYNC_MFC          0x45edu
++#define IID_VRX_POST_MFC          0x45f0u
+ #define IID_VRX_RAT               0x45efu
+ #define IID_VTX_RAT               0x45eeu
+ #define IID_VRX_MBOX              0x6091u
+@@ -574,7 +585,9 @@ static uint64_t g_voice_request;
+ static bool g_voice_running;
+ static bool g_sg_cap_open, g_sg_rx_open, g_sg_play_open, g_sg_tx_open;
+ static bool g_vcpm_rx_cal_reg, g_vcpm_tx_cal_reg;
++static bool g_vcpm_sync_tx_cal_reg, g_vcpm_mfc_rx_cal_reg;
+ static uint32_t g_vcpm_rx_cal_sz, g_vcpm_tx_cal_sz;
++static uint32_t g_vcpm_sync_tx_cal_sz, g_vcpm_mfc_rx_cal_sz;
+ static int g_voice_ctrl_ev, g_voice_rx_ev;
+ static volatile uint32_t g_voice_rx_done_mask, g_voice_tx_busy;
+ static volatile uint32_t g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak;
+@@ -695,7 +708,7 @@ vp_shmem_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t scena
+  * side supplies the IMCL peers used by the decoder side. Only include links
+  * whose endpoints exist in this graph (no external recording/music taps). */
+ struct voice_writer {
+-	uint32_t word[1024];
++	uint32_t word[1280];
+ 	unsigned used;
+ 	bool overflow;
+ };
+@@ -752,24 +765,28 @@ voice_pair_build(struct voice_writer *w)
+ 		{ 0x07001011, 0x4560, 1, 2 }, { MOD_MFC, 0x458b, 1, 1 },
+ 		{ 0x07001028, 0x458c, 2, 2 }, { 0x07001010, 0x458d, 2, 1 },
+ 		{ 0x0700101a, 0x47b8, 1, 1 },
+-		{ MOD_MFC, IID_VRX_MFC, 1, 1 },
++		{ MOD_SMART_SYNC, IID_VTX_SYNC, 1, 1 },
++		{ MOD_MFC, IID_VTX_SYNC_MFC, 1, 1 },
++		{ MOD_MFC, IID_VRX_POST_MFC, 1, 1 },
+ 		{ MOD_RAT, IID_VRX_RAT, 1, 1 },
+ 		{ MOD_RAT, IID_VTX_RAT, 1, 1 },
+ 	};
+ 	static const struct { uint32_t sg, id, stack, type, pos, first, count; } containers[] = {
+-		{ SG_VOICE_RX,     0xe000004e, 0x3e80, 0x0b001001, 1,  0,  7 },
+-		{ SG_VOICE_TX,     0xe000004d, 0x1000, 0x0b001001, 1,  7, 10 },
+-		{ SG_VOICE_TX,     0xe000011d, 0x1000, 0x0b001000, 1, 17,  7 },
+-		{ SG_VOICE_RAT_RX, 0xe000013b, 0x1000, 0x0b001000, 3, 24,  1 },
+-		{ SG_VOICE_RAT_RX, 0xe000013a, 0x1000, 0x0b001001, 4, 25,  1 },
+-		{ SG_VOICE_RAT_TX, 0xe0000139, 0x1000, 0x0b001001, 4, 26,  1 },
++		{ SG_VOICE_RX,      0xe000004e, 0x3e80, 0x0b001001, 1,  0,  7 },
++		{ SG_VOICE_TX,      0xe000004d, 0x1000, 0x0b001001, 1,  7, 10 },
++		{ SG_VOICE_TX,      0xe000011d, 0x1000, 0x0b001000, 1, 17,  7 },
++		{ SG_VOICE_SYNC_TX, 0xe0000138, 0x1000, 0x0b001000, 3, 24,  2 },
++		{ SG_VOICE_MFC_RX,  0xe000013b, 0x1000, 0x0b001000, 3, 26,  1 },
++		{ SG_VOICE_RAT_RX,  0xe000013a, 0x1000, 0x0b001001, 4, 27,  1 },
++		{ SG_VOICE_RAT_TX,  0xe0000139, 0x1000, 0x0b001001, 4, 28,  1 },
+ 	};
+ 	static const struct v_lnk links[] = {
+ 		{0x41b1,3,0x41b3,2}, {0x41b3,1,0x421f,2}, {0x421f,1,0x43fc,2},
+ 		{0x43fc,1,0x41b5,2}, {0x41b5,1,0x41b6,2}, {0x41b6,1,rx_split,2},
+-		{rx_split,1,IID_VRX_MFC,2}, {rx_split,3,0x458b,2},
+-		{IID_VRX_MFC,1,IID_VRX_RAT,2}, {IID_VRX_RAT,1,IID_VRX_ENC,2},
+-		{IID_VTX_MFC,1,IID_VTX_RAT,2}, {IID_VTX_RAT,1,0x47b8,2},
++		{rx_split,1,IID_VRX_POST_MFC,2}, {rx_split,3,0x458b,2},
++		{IID_VRX_POST_MFC,1,IID_VRX_RAT,2}, {IID_VRX_RAT,1,IID_VRX_ENC,2},
++		{IID_VTX_MFC,1,IID_VTX_RAT,2}, {IID_VTX_RAT,1,IID_VTX_SYNC_MFC,2},
++		{IID_VTX_SYNC_MFC,1,IID_VTX_SYNC,2}, {IID_VTX_SYNC,1,0x47b8,2},
+ 		{0x47b8,1,0x455e,2}, {0x455e,1,0x458c,2},
+ 		{0x458b,1,0x458c,4}, {0x458c,1,0x458d,2}, {0x458c,3,0x458d,4},
+ 		{0x458d,1,0x455f,2}, {0x455f,1,0x4560,2}, {0x4560,1,0x41aa,2},
+@@ -801,10 +818,14 @@ voice_pair_build(struct voice_writer *w)
+ 	w->used = 0;
+ 	w->overflow = false;
+ 	unsigned at = voice_param(w, APM_IID, 0x08001001);
+-	VW(4);
+-	for (unsigned i = 0; i < 2; i++) {
+-		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(5);
+-		VP(0x0800100e,1); VP(0x0800100f,i ? 1 : 2);
++	VW(6);
++	for (unsigned i = 0; i < 4; i++) {
++		static const uint32_t vsgs[4] = {
++			SG_VOICE_RX, SG_VOICE_TX, SG_VOICE_SYNC_TX, SG_VOICE_MFC_RX
++		};
++		static const uint32_t vdirs[4] = { 2u, 1u, 1u, 2u };
++		VW(vsgs[i]); VW(5);
++		VP(0x0800100e,1); VP(0x0800100f,vdirs[i]);
+ 		VP(0x08001010,3); VP(0x080010cc,0xffffffffu);
+ 		VP(0x08001531,0x10u);
+ 	}
+@@ -855,7 +876,7 @@ voice_pair_build(struct voice_writer *w)
+ 	}
+ 	voice_end(w, at);
+ 	at = voice_param(w, VCPM_IID, VCPM_PARAM_VOICE_CONFIG);
+-	VW(2);
++	VW(3);
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		unsigned count = i ? 4 : 5;
+ 		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(1);
+@@ -865,6 +886,9 @@ voice_pair_build(struct voice_writer *w)
+ 			VW(tags[t][0]); VW(tags[t][1]);
+ 		}
+ 	}
++	VW(SG_VOICE_SYNC_TX); VW(1);
++	VW(VCPM_PROP_TAG_INFO); VW(12); VW(1);
++	VW(VCPM_TAG_TX_SMART_SYNC); VW(IID_VTX_SYNC);
+ 	voice_end(w, at);
+ #undef VP
+ #undef VN
+@@ -1189,6 +1213,88 @@ voice_build_vcpm_cal_tx(volatile uint8_t *dst, uint32_t cap)
+ 	return vc_finish_blob(dst, cap, SG_VOICE_TX, master, 2u, 3u, &info, &k_ids, &luts, &pool);
+ }
+ 
++static uint32_t
++voice_build_vcpm_cal_sync_tx(volatile uint8_t *dst, uint32_t cap)
++{
++	static struct vcpm_scratch s;
++	static const uint32_t master[1] = { VCPM_KEY_SAMPLING_RATE };
++	static const uint32_t rates[4] = { 8000u, 16000u, 32000u, 48000u };
++	static const uint32_t clk_ctrl[2] = { 1u, 1u };
++	static const uint32_t mfc_p4d[3] = { 0u, 0u, 0u };
++	struct vcpm_buf info = { s.info, sizeof(s.info), 0u, false };
++	struct vcpm_buf k_ids = { s.k_ids, sizeof(s.k_ids), 0u, false };
++	struct vcpm_buf luts = { s.luts, sizeof(s.luts), 0u, false };
++	struct vcpm_buf pool = { s.pool, sizeof(s.pool), 0u, false };
++
++	/* Table 0: default (nk=0) -> VCPM clk_ctrl */
++	uint32_t t0_kt = k_ids.n;
++	vc_u32(&k_ids, 0u);
++	uint32_t t0_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t0_kt); vc_u32(&info, 0u); vc_u32(&info, 1u);
++	uint32_t t0_lo = luts.n;
++	vc_u32(&luts, 0u);
++	vc_u32(&info, t0_lo); vc_u32(&info, 1u);
++	vc_add_param(&info, &pool, VCPM_IID, 0x080011aeu, (const uint8_t *)clk_ctrl, 8u);
++	uint32_t t0_objs = info.n - t0_pos - 16u;
++	uint32_t t0_sz = t0_objs + 12u;
++	memcpy(info.b + t0_pos, &t0_sz, 4u);
++	memcpy(info.b + t0_pos + 8u, &t0_objs, 4u);
++
++	/* Table 1: keyed by SAMPLING_RATE -> 0x45ed MFC media formats */
++	uint32_t t1_kt = k_ids.n;
++	vc_u32(&k_ids, 1u);
++	vc_u32(&k_ids, VCPM_KEY_SAMPLING_RATE);
++	uint32_t t1_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t1_kt); vc_u32(&info, 0u); vc_u32(&info, 4u);
++	for (uint32_t r = 0; r < 4u; r++) {
++		uint32_t sr = rates[r];
++		uint8_t fmt[10];
++		memcpy(fmt, &sr, 4u);
++		fmt[4] = 16; fmt[5] = 0; fmt[6] = 1; fmt[7] = 0; fmt[8] = 3; fmt[9] = 0;
++		uint32_t lo = luts.n;
++		vc_u32(&luts, 1u); vc_u32(&luts, sr);
++		vc_u32(&info, lo); vc_u32(&info, 3u);
++		vc_add_u32(&info, &pool, IID_VTX_SYNC_MFC, 0x0800101fu, 0u);
++		vc_add_param(&info, &pool, IID_VTX_SYNC_MFC, 0x08001024u, fmt, 10u);
++		vc_add_param(&info, &pool, IID_VTX_SYNC_MFC, 0x0800104du, (const uint8_t *)mfc_p4d, 12u);
++	}
++	uint32_t t1_objs = info.n - t1_pos - 16u;
++	uint32_t t1_sz = t1_objs + 12u;
++	memcpy(info.b + t1_pos, &t1_sz, 4u);
++	memcpy(info.b + t1_pos + 8u, &t1_objs, 4u);
++
++	return vc_finish_blob(dst, cap, SG_VOICE_SYNC_TX, master, 1u, 2u, &info, &k_ids, &luts, &pool);
++}
++
++static uint32_t
++voice_build_vcpm_cal_mfc_rx(volatile uint8_t *dst, uint32_t cap)
++{
++	static struct vcpm_scratch s;
++	static const uint32_t clk_ctrl[2] = { 1u, 1u };
++	static const uint32_t mfc_p4d[3] = { 1u, 0u, 0u };
++	struct vcpm_buf info = { s.info, sizeof(s.info), 0u, false };
++	struct vcpm_buf k_ids = { s.k_ids, sizeof(s.k_ids), 0u, false };
++	struct vcpm_buf luts = { s.luts, sizeof(s.luts), 0u, false };
++	struct vcpm_buf pool = { s.pool, sizeof(s.pool), 0u, false };
++
++	uint32_t t0_kt = k_ids.n;
++	vc_u32(&k_ids, 0u);
++	uint32_t t0_pos = info.n;
++	vc_u32(&info, 0u); vc_u32(&info, t0_kt); vc_u32(&info, 0u); vc_u32(&info, 1u);
++	uint32_t t0_lo = luts.n;
++	vc_u32(&luts, 0u);
++	vc_u32(&info, t0_lo); vc_u32(&info, 3u);
++	vc_add_param(&info, &pool, VCPM_IID, 0x080011aeu, (const uint8_t *)clk_ctrl, 8u);
++	vc_add_u32(&info, &pool, IID_VRX_POST_MFC, 0x0800101fu, 0u);
++	vc_add_param(&info, &pool, IID_VRX_POST_MFC, 0x0800104du, (const uint8_t *)mfc_p4d, 12u);
++	uint32_t t0_objs = info.n - t0_pos - 16u;
++	uint32_t t0_sz = t0_objs + 12u;
++	memcpy(info.b + t0_pos, &t0_sz, 4u);
++	memcpy(info.b + t0_pos + 8u, &t0_objs, 4u);
++
++	return vc_finish_blob(dst, cap, SG_VOICE_MFC_RX, NULL, 0u, 1u, &info, &k_ids, &luts, &pool);
++}
++
+ static bool
+ voice_vcpm_cal_cmd(uint32_t op, uint32_t off, uint32_t sz, const char *what)
+ {
+@@ -1216,15 +1322,15 @@ voice_rat_cfg(void)
+ 	struct gpr_pkt p;
+ 	vp_begin(&p, APM_IID, OP_SET_CFG);
+ 	uint32_t cmd = p_cmd_begin(&p);
+-	uint32_t at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
++	uint32_t at = p_param_begin(&p, IID_VRX_POST_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
+ 	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+ 	p_vparam_end(&p, at);
+ 	at = p_param_begin(&p, IID_VRX_RAT, PARAM_ID_RAT_MEDIA_FORMAT); /* 48 kHz mono 16-bit Q15 */
+ 	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 15u);
+ 	p_u32(&p, 1u); p_u32(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+ 	p_vparam_end(&p, at);
+-	at = p_param_begin(&p, IID_VTX_RAT, PARAM_ID_RAT_MEDIA_FORMAT); /* 16 kHz mono 16-bit Q15 */
+-	p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 15u);
++	at = p_param_begin(&p, IID_VTX_RAT, PARAM_ID_RAT_MEDIA_FORMAT); /* 48 kHz mono 16-bit Q15 */
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 15u);
+ 	p_u32(&p, 1u); p_u32(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+ 	p_vparam_end(&p, at);
+ 	p_cmd_end(&p, cmd);
+@@ -1274,6 +1380,27 @@ voice_log_active_keys(uint32_t sg, const char *tag)
+ 	    tag, sg, op, w[0], w[4], w[7], w[8], w[9], w[10], w[11], w[12], w[13]);
+ }
+ 
++static void
++voice_log_module_cfg(uint32_t iid, uint32_t pid, uint32_t req_words, const char *tag)
++{
++	struct gpr_pkt p;
++	uint32_t op = 0, w[16] = { 0 };
++	if (req_words > 8u) return;
++	vp_begin(&p, APM_IID, OP_GET_CFG);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, iid, pid);
++	for (uint32_t i = 0; i < req_words; i++) p_u32(&p, 0u);
++	p_vparam_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 16u)) {
++		vsay("mod cfg %s (iid=%#x pid=%#x): fail op=%#x w0=%#x w1=%#x\n", tag, iid, pid, op, w[0], w[1]);
++		return;
++	}
++	vsay("mod cfg %s (iid=%#x pid=%#x): op=%#x st=%#x err=%#x sz=%u d0=%#x d1=%#x d2=%#x d3=%#x\n",
++	    tag, iid, pid, op, w[0], w[4], w[3], w[5], w[6], w[7], w[8]);
++}
++
+ static bool
+ voice_pair_ctrl(uint32_t op, const char *what)
+ {
+@@ -1281,7 +1408,9 @@ voice_pair_ctrl(uint32_t op, const char *what)
+ 	vp_begin(&p, APM_IID, op);
+ 	uint32_t cmd = p_cmd_begin(&p);
+ 	uint32_t at = p_param_begin(&p, APM_IID, 0x08001005u);
+-	p_u32(&p, 4); p_u32(&p, SG_VOICE_RX); p_u32(&p, SG_VOICE_TX);
++	p_u32(&p, 6);
++	p_u32(&p, SG_VOICE_RX); p_u32(&p, SG_VOICE_TX);
++	p_u32(&p, SG_VOICE_SYNC_TX); p_u32(&p, SG_VOICE_MFC_RX);
+ 	p_u32(&p, SG_VOICE_RAT_RX); p_u32(&p, SG_VOICE_RAT_TX);
+ 	p_param_end(&p, at);
+ 	p_cmd_end(&p, cmd);
+@@ -1429,7 +1558,9 @@ voice_setup_graphs(uint64_t request)
+ 
+ 	g_sg_cap_open = g_sg_rx_open = g_sg_play_open = g_sg_tx_open = false;
+ 	g_vcpm_rx_cal_reg = g_vcpm_tx_cal_reg = false;
++	g_vcpm_sync_tx_cal_reg = g_vcpm_mfc_rx_cal_reg = false;
+ 	g_vcpm_rx_cal_sz = g_vcpm_tx_cal_sz = 0u;
++	g_vcpm_sync_tx_cal_sz = g_vcpm_mfc_rx_cal_sz = 0u;
+ 	if (g_voice_map_handle == 0) {
+ 		vp_begin(&p, APM_IID, OP_MEM_MAP);
+ 		p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
+@@ -1475,8 +1606,8 @@ voice_setup_graphs(uint64_t request)
+ 
+ 		vp_begin(&p, APM_IID, OP_SET_CFG);
+ 		cmd = p_cmd_begin(&p);
+-		at = p_param_begin(&p, IID_VTX_MFC, 0x08001024u); /* 16 kHz WB mono 16-bit */
+-		p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++		at = p_param_begin(&p, IID_VTX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
++		p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+ 		p_param_end(&p, at);
+ 		p_cmd_end(&p, cmd);
+ 		p_finish(&p);
+@@ -1490,9 +1621,14 @@ voice_setup_graphs(uint64_t request)
+ 	uint32_t rx_cal_sz = voice_build_vcpm_cal_rx(g_vbuf + VOICE_CAL_RX_OFFSET,
+ 	    VOICE_CAL_TX_OFFSET - VOICE_CAL_RX_OFFSET);
+ 	uint32_t tx_cal_sz = voice_build_vcpm_cal_tx(g_vbuf + VOICE_CAL_TX_OFFSET,
+-	    VOICE_CMD_OFFSET - VOICE_CAL_TX_OFFSET);
+-	if (rx_cal_sz == 0u || tx_cal_sz == 0u) {
+-		vsay("VCPM cal build failed (rx=%u tx=%u)\n", rx_cal_sz, tx_cal_sz);
++	    VOICE_CAL_SYNC_TX_OFFSET - VOICE_CAL_TX_OFFSET);
++	uint32_t sync_tx_cal_sz = voice_build_vcpm_cal_sync_tx(g_vbuf + VOICE_CAL_SYNC_TX_OFFSET,
++	    VOICE_CAL_MFC_RX_OFFSET - VOICE_CAL_SYNC_TX_OFFSET);
++	uint32_t mfc_rx_cal_sz = voice_build_vcpm_cal_mfc_rx(g_vbuf + VOICE_CAL_MFC_RX_OFFSET,
++	    VOICE_CMD_OFFSET - VOICE_CAL_MFC_RX_OFFSET);
++	if (rx_cal_sz == 0u || tx_cal_sz == 0u || sync_tx_cal_sz == 0u || mfc_rx_cal_sz == 0u) {
++		vsay("VCPM cal build failed (rx=%u tx=%u sync=%u mfcrx=%u)\n",
++		    rx_cal_sz, tx_cal_sz, sync_tx_cal_sz, mfc_rx_cal_sz);
+ 		goto fail;
+ 	}
+ 	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
+@@ -1503,6 +1639,14 @@ voice_setup_graphs(uint64_t request)
+ 	    !voice_vcpm_cal_cmd(OP_REGISTER_CFG, VOICE_CAL_TX_OFFSET, tx_cal_sz, "VCPM cal TX")) goto fail;
+ 	g_vcpm_tx_cal_reg = true;
+ 	g_vcpm_tx_cal_sz = tx_cal_sz;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !voice_vcpm_cal_cmd(OP_REGISTER_CFG, VOICE_CAL_SYNC_TX_OFFSET, sync_tx_cal_sz, "VCPM cal SYNC")) goto fail;
++	g_vcpm_sync_tx_cal_reg = true;
++	g_vcpm_sync_tx_cal_sz = sync_tx_cal_sz;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
++	    !voice_vcpm_cal_cmd(OP_REGISTER_CFG, VOICE_CAL_MFC_RX_OFFSET, mfc_rx_cal_sz, "VCPM cal MFCRX")) goto fail;
++	g_vcpm_mfc_rx_cal_reg = true;
++	g_vcpm_mfc_rx_cal_sz = mfc_rx_cal_sz;
+ 	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
+ 	    !voice_vcpm_bind(vsid)) goto fail;
+ 	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
+@@ -1525,6 +1669,16 @@ voice_teardown_graphs(void)
+ 	if (g_sg_rx_open) (void)voice_pair_ctrl(OP_GRAPH_STOP, "duplex stop");
+ 	if (g_sg_cap_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
+ 	if (g_sg_play_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
++	if (g_vcpm_mfc_rx_cal_reg) {
++		(void)voice_vcpm_cal_cmd(OP_DEREGISTER_CFG, VOICE_CAL_MFC_RX_OFFSET, g_vcpm_mfc_rx_cal_sz, "VCPM uncal MFCRX");
++		g_vcpm_mfc_rx_cal_reg = false;
++		g_vcpm_mfc_rx_cal_sz = 0u;
++	}
++	if (g_vcpm_sync_tx_cal_reg) {
++		(void)voice_vcpm_cal_cmd(OP_DEREGISTER_CFG, VOICE_CAL_SYNC_TX_OFFSET, g_vcpm_sync_tx_cal_sz, "VCPM uncal SYNC");
++		g_vcpm_sync_tx_cal_reg = false;
++		g_vcpm_sync_tx_cal_sz = 0u;
++	}
+ 	if (g_vcpm_tx_cal_reg) {
+ 		(void)voice_vcpm_cal_cmd(OP_DEREGISTER_CFG, VOICE_CAL_TX_OFFSET, g_vcpm_tx_cal_sz, "VCPM uncal TX");
+ 		g_vcpm_tx_cal_reg = false;
+@@ -1606,6 +1760,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 				__atomic_store_n(&g_voice_rx_done_mask, (1u << VOICE_SLOTS) - 1u, __ATOMIC_RELEASE);
+ 				voice_log_active_keys(SG_VOICE_RX, "RX");
+ 				voice_log_active_keys(SG_VOICE_TX, "TX");
++				voice_log_active_keys(SG_VOICE_SYNC_TX, "SYNC");
++				voice_log_module_cfg(0x41b3u, PARAM_ID_REAL_MODULE_ID, 2u, "DEC");
++				voice_log_module_cfg(0x41aeu, PARAM_ID_REAL_MODULE_ID, 2u, "ENC");
++				voice_log_module_cfg(0x41b1u, PARAM_ID_MAILBOX_CFG, 4u, "MRX");
++				voice_log_module_cfg(0x41b0u, PARAM_ID_MAILBOX_CFG, 4u, "MTX");
+ 			} else {
+ 				failed = request;
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
+@@ -1648,10 +1807,17 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			vsay("call stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+ 			    cur_vsid, g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
+ 			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
+-			if (g_voice_rx_done == 0u && key_probes < 3u) {
++			if (g_voice_rx_peak == 0u && key_probes == 0u) {
++				key_probes++;
++				voice_log_module_cfg(0x41b3u, PARAM_ID_REAL_MODULE_ID, 2u, "DEC");
++				voice_log_module_cfg(0x41aeu, PARAM_ID_REAL_MODULE_ID, 2u, "ENC");
++				voice_log_module_cfg(0x41b1u, PARAM_ID_MAILBOX_CFG, 4u, "MRX");
++				voice_log_module_cfg(0x41b0u, PARAM_ID_MAILBOX_CFG, 4u, "MTX");
++			} else if (g_voice_rx_done == 0u && key_probes < 3u) {
+ 				key_probes++;
+ 				voice_log_active_keys(SG_VOICE_RX, "RX");
+ 				voice_log_active_keys(SG_VOICE_TX, "TX");
++				voice_log_active_keys(SG_VOICE_SYNC_TX, "SYNC");
+ 			}
+ 		}
+ 		assert_wait_timeout((event_t)&g_voice_rx_ev, THREAD_UNINT, 20u, NSEC_PER_MSEC);

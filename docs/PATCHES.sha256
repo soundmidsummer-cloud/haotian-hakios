@@ -171,6 +171,7 @@ c022d0d4d72aff9102f978f9e9ba0ae39368d02808398c9166b795ea1d251d25  patches/kernel
 ce1628fce53fb595616ebb2cd1cfa1f20651b508b16f44ca47ee316f25739706  patches/kernel-0162-voice-rx-queue-retry.patch
 7eb601a8c59fc31f13136b9105d053d87967e839d02579029b8cf9006ef77c32  patches/kernel-0163-voice-vcpm-vsid-and-cal-tables.patch
 fe672378eff77a203ec3e6c23c39be0f5d53c0c7c7dd8134a7548ce8afeb4c8f  patches/kernel-0164-voice-get-cfg-rsp-and-rat-endpoints.patch
+7a72ec63998285e18e00f9ec080dd0aeb9324c136010efcbb239235750d95a25  patches/kernel-0165-voice-smart-sync-and-mailbox-probes.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch
