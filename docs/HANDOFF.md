@@ -1,13 +1,34 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-27（`063ffc2` / `kernel-0166` 已完成真机验收并同步至 `main`）
+**更新日期**：2026-12-27（`fd5d99a` / `kernel-0167..0169` 已完成真机验收并同步至 `main`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### 最新真机验收基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
+### 最新真机验收基线：`fd5d99a`（`kernel-0167..0169`，168 kernel + 8 OpenCore = 176 补丁）
+
+- **CI 构建**：`check` `52081421847` / `cellular-dylib` `52081421838` / `annibale-metal` `52081421862` / `kernel` `52081421937`（全部 `success`；`docs/PATCHES.sha256` 190 项）
+- **本地纯 RAM 载荷**：`work/accept-fd5d99a/Full.xnup`（`32,238,624 B`，`sha256=8ac9720daed6a239...`；默认开启 `voice_audio=1`、`voice_echo=1`、`voice_tx_gain_db=12`；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
+- **本地实机日志**（不入 git）：`work/accept-fd5d99a/logs/Full_t95.txt`（`306,932 B`，`3,770` 行，`sha256=189ada3cc4600109...`）与 `Full_post_user.txt`（`1,330,492 B`，`13,623` 行，`sha256=68e0a77104b4047812b7af4e9d7c104c55220a4c485338c0381e9c11072e919a`）
+
+#### `fd5d99a` 已真机验证通过项
+1. **双向通话音质（响亮清晰、无回音、无溢出破音）**：`vsid=0x11dc5000`，`rx_done=2914 rx_bad=0 rx_peak=26657 tx_sent=2583 tx_done=2583 tx_peak=32170 vol=100 tx_db=12`，`echo filter=1 matched=252 last_lag_samples=3888`；`mic8750: capture short_periods=0 voice_trim_samples=0 peak=24119 rails=0`（通话期间），`cs35l43-spk: route -> EARPIECE (top_gain=12dB bottom=off)` / `SPEAKER (top_gain=15dB bottom=on)`，`buttons: volume up -> 85% -> 95% -> 100% (q15=130452)`，挂断拆除 `w1=0`。**机主实测确认：对方听我方声音清晰响亮、无回音；本端听感及机身音量 +/- 正常；挂断后双扬声器与语音备忘录恢复正常。**
+   - 同步修复了 CI 单测捕获的 `kernel-0166` `voice_soft_limit_i16` 32 位有符号溢出（改为 `int64_t`），避免高增益下削波回绕。
+2. **双卡独立 NAS 固定、电话/短信选卡与开关卡**：`dsds: NAS report slot 1, control slot 1`、`MobilePhone sets voice_slot 1 -> 2`（`wms: confirmed SMS slot 2`）、`Preferences sets sim_mask 0x3 -> 0x1 -> 0x3` 交接正常；关闭主卡/副卡后状态栏显示正常。
+3. **控制中心双卡两行显示与飞行模式误染修复**：机主确认左上角已为**两行信号格 + 两行运营商**、第一行带 `5G` 且无 `4/4` 重叠；**飞行模式不再被误染绿色**。
+4. **温控与稳定性**：待机 SoC 降至 **`41.1 °C`**（`held back 0 of 15`，rows `15 11`），`batt8750: SOC accepted`（`73 -> 72 -> 71`，`4067 mV`），0 内核故障/Panic，0 `SpringBoard`/`Preferences` 崩溃。
+
+#### 仍待下一轮收尾的 UI / 系统问题（含实测定位线索）
+1. **设置顶层「Cellular / 蜂窝网络」右侧仍显示 `Off / 关闭`**：`hakios-line-ui: Settings cellular row` 未触发，说明 iOS 26 SwiftUI 根列表单元格文本/结构与当前 `settingsRow()` 匹配规则不一致。
+2. **控制中心展开面板「蜂窝数据」按钮仍为灰色，点击后回弹**：本轮一次性 CC 探测日志已精准抓获真实控件：`hakios-line-ui: SpringBoard[29]: CC[6] cls=CCUIRoundButton f=(85,85,26,26) id="cellular-button" lbl="" en=0 sel=0`（实际 `accessibilityIdentifier` 为 `"cellular-button"` 且 `en=0`，而非 `com.apple.control-center.CellularData`）。
+3. **双卡切换至副号后的控制中心状态栏与返回桌面拖影**：将蜂窝数据切到副号后控制中心双卡状态栏显示异常；且从控制中心上滑返回桌面时，附加在 `CCUI` `STUIStatusBar` 上的双卡叠层存在短暂运营商拖影。
+4. **残余后台退出与定位**：`STExtractionService`、`locationd`（`SIGSEGV`，定位/地图暂不可用）、`GCWidgets`、`StocksWidget` 仍周期性退出。
+
+---
+
+### 历史基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
 
 - **CI 构建**：`check` `52057601411` / `cellular-dylib` `52057599639` / `annibale-metal` `52057599687` / `kernel` `52057599711`（全部 `success`）
 - **本地纯 RAM 载荷**：`work/accept-063ffc2/Full.xnup`（`32,195,840 B`，`sha256=6b6dd81d8af3d505`；未传 `voice_audio=1`，默认开启语音音频；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
@@ -19,12 +40,6 @@
 3. **双卡独立 QMI NAS2 与状态栏/关于本机**：`NAS:`（SIM 1）与 `NAS[sub1]:`（SIM 2）均实时注册 `中国联通 (460-1)`、`NR -96..-80 dBm`、4 格信号；`ims_wds[0]`/`[1]` 均为 `status=2`、`imsa status=2`、数据会话 `10.13.172.171`；实拍确认顶部状态栏双 SIM 4+4 信号格与 `5G` 图标正常，「关于本机」正面/背面 SIM 卡信息正常。
 4. **待机功耗/温控明显改善与 0 故障**：`scmi-scene` 累计 `idle=3828`、`limited=15004`；待机电池温度 `37.5 °C`、整机电流 `-499..-692 mA`；待机 SoC 最热点 `46.5–46.9 °C`（零限频），`timer reads trapped` 回落至 `747–791 /s`；全日志 **0 次** `panic` / `Data Abort` / `SMMU fault` / `NO_RANGE`。
    - 对比 `d602905`（`kernel-0165`）：`d602905` 仍保留作为首个双向通话里程碑（连续 4 通、双卡、EVS 16 kHz / 8 kHz、听筒+免提，日志 `work/accept-d602905/logs/Voice_after_call.txt` 与 `Voice_volume_test.txt`）。
-
-#### 仍待下一轮解决的问题
-1. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off >`**：进入内部页面则正确显示 `Primary >` 且两张卡均为 `On >`（iOS 26 顶层行可能经 SwiftUI/独立数据源绕过了 `PSTableCell`/`PSSpecifier` getter hook）。
-2. **控制中心展开面板「蜂窝数据」按钮仍为灰色，且控制中心左上仅显示 1 行运营商（`中国联通`）**：虽不再出现 `.... 副号`，但展开连接面板与双卡行显示仍需继续排查实际数据源。
-3. **电话 App 与短信 App 无法选择 SIM 1 / SIM 2**：拨号/发短信缺少双卡线路切换入口。
-4. **高负载/操作期间机身温度仍偏高**：日志中仍存在 `STExtractionService`（12 次 `SIGKILL ns=28 0x105`）、`locationd`（8 次 `SIGSEGV`）、`GCWidgets`（5 次）、`StocksWidget`（3 次）重复退出，待继续治理。
 
 ---
 

@@ -1,9 +1,10 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
-> **最新真机验收基线（2026-12-27，`063ffc2` / `kernel-0166`，已同步至 `main`）**
-> - 补丁计数：`patches/kernel-*.patch` **165** + `patches/opencore-*.patch` **8** = **173**。
-> - 已真机验证通过：默认开启双向通话音频（约 60 秒 `rx_done=3588 rx_bad=0 tx_done=3046`）、机身音量 +/- 按下与长按调节（平滑斜坡 + 软限幅，无咔哒声/破音）、挂断后双扬声器与语音备忘录恢复、双卡独立 QMI NAS2（状态栏 4+4 信号格 + 5G，关于本机正/背面 SIM 正常）、待机温控与功耗明显回落（电池 `37.5 °C` / `-499..-692 mA`、SoC `46.5–46.9 °C`、`timer reads trapped 747–791/s`、0 故障）。
-> - 仍待修复：设置顶层「蜂窝网络」仍显示 `Off >`、控制中心蜂窝按钮灰色且左上仅 1 行运营商、电话/短信无法选择 SIM 1/2、高负载发热仍偏高（残余 `STExtractionService` / `locationd` / `GCWidgets` / `StocksWidget` 退出）。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
+> **最新真机验收基线（2026-12-27，`fd5d99a` / `kernel-0167..0169`，已同步至 `main`）**
+> - 补丁计数：`patches/kernel-*.patch` **168** + `patches/opencore-*.patch` **8** = **176**（`docs/PATCHES.sha256` 190 项）。
+> - 已真机验证通过：双向通话清晰响亮无回音（`rx_done=2914 rx_bad=0 rx_peak=26657 tx_done=2583 tx_peak=32170 vol=100 tx_db=12 echo matched=252`）、`voice_soft_limit_i16` 64 位无溢出削波、机身音量 +/- 每步 `10%` 与挂断后外放/录音恢复、双卡独立 NAS 固定（切数据/语音至副号不丢主卡采样）+ 电话/短信 `SIM 1 | SIM 2` 选卡 + 开关卡状态栏正常、控制中心两行信号格 + 两行运营商（第一行 `5G` 无重叠）且飞行模式不再误染绿色、待机 SoC **`41.1 °C`**（零限频）、`batt8750: SOC accepted`、0 故障。
+> - 仍待修复：设置顶层「蜂窝网络」仍显示 `Off / 关闭`、控制中心蜂窝按钮灰色点击回弹（探测到 `CC[6] CCUIRoundButton id="cellular-button" en=0 sel=0`）、切副号后控制中心状态栏异常与返回桌面运营商拖影、残余 `STExtractionService` / `locationd` / `GCWidgets` / `StocksWidget` 退出。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
+> - 上一基线：`063ffc2`（`kernel-0166`，165 + 8 = 173 补丁，见 `EVIDENCE_LEDGER.md`）。
 
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
 
