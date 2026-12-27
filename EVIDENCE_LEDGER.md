@@ -666,3 +666,15 @@
 ### RX 队列拒绝
 
 0162 的 test-voice-pair.py 在两种编译器下模拟所有槽失败、部分恢复、全部恢复和单槽永久拒绝，检测重复入队。只证明本地提交失败的恢复分支。PENDING_DEVICE_TEST 包括 DSP 接受后的完成事件、参考支路和实际双向语音。
+
+## 真机验收续记（2026-12-27：`d602905` / `kernel-0165` → `063ffc2` / `kernel-0166`）
+
+- **`d602905`（`kernel-0165`，SM8750 完整双向语音图打通）**：
+  - CI：`check` `52053222763` ✅、`kernel` `52053222765` ✅（artifact `17953572902`）。
+  - 本地纯 RAM 载荷：`work/accept-d602905/Voice.xnup`（`32,193,824 B`，`voice_audio=1`，`sha256=53cb32468694beb5`）；本地日志（不入 git）：`Voice_t95.txt`、`Voice_after_call.txt`（`1,329,967 B`，`sha256=28cc6346636aeeeb107ab2ef9ffb967228ce27c797b5ab9ab73af596c7d9ff2e`）、`Voice_volume_test.txt`（`1,330,779 B`，`sha256=5035270d2ed06fbf8a2a92654fba90d9fec2a3a20cf3936190382ceb651da4e6`）。
+  - 真机结果：连续 4 通双向通话（SIM 1 `0x11c05000` + SIM 2 `0x11dc5000`，EVS 16 kHz 与 8 kHz `0x8001168`）`rx_bad=0`、`rx_peak` 最高 `31755`、`tx_peak` 最高 `5910`，无 20 秒掉线；听筒/免提在线切换、双方清晰可闻；挂断后双扬声器与语音备忘录恢复，0 内核故障。
+- **`063ffc2`（`kernel-0166`，`165 kernel + 8 OpenCore = 173 patches`，已同步至 `main` 与 `port/haotian-offline`）**：
+  - CI：`check` `52057601411` ✅、`cellular-dylib` `52057599639` ✅、`annibale-metal` `52057599687` ✅、`kernel` `52057599711` ✅。
+  - 本地纯 RAM 载荷：`work/accept-063ffc2/Full.xnup`（`32,195,840 B`，`sha256=6b6dd81d8af3d505`；未传 `voice_audio=1`，默认开启语音音频；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）；本地日志（不入 git）：`Full_t95.txt`（`305,141 B`，`sha256=358004e6ceafb554270a083b4c5cfb91f31b03aa6b54968ea758aa602f1dda3c`）、`Full_post_user.txt`（`1,330,384 B`，`sha256=f610f3bd397c55c973834adb389eb1b08cb67f12b56b85740a02a699ca7581f1`）。
+  - 真机已验证通过：① 默认开启双向通话音频（~60 秒通话 `vsid=0x11dc5000`：`rx_done=3588 rx_bad=0 rx_peak=23513 tx_sent=3046 tx_done=3046 tx_peak=3253`，`stop`/`uncal`/`close` 均 `w1=0`）；② 机身音量 +/- 按下与长按调节（`voice8750: volume -> 76% -> 70%`，平滑斜坡 + `±26000` 软限幅，无咔哒声/破音，挂断后外放与语音备忘录恢复）；③ 双卡独立 QMI NAS2（`NAS:` 与 `NAS[sub1]:` 均 `中国联通 460-1`、`NR -96..-80 dBm` 4 格，`ims_wds[0]/[1] status=2`，`imsa status=2`，状态栏双 SIM 4+4 信号格 + `5G`，关于本机正/背面 SIM 正常，控制中心左上 `中国联通` + 右上 `80%`）；④ 待机功耗/温控明显回落（电池 `37.5 °C` / `-499..-692 mA`、SoC `46.5–46.9 °C` 零限频、`timer reads trapped 747–791 /s`、0 内核故障）。
+  - 仍待解决：① 设置顶层「Cellular / 蜂窝网络」仍显示 `Off >`；② 控制中心展开面板「蜂窝数据」按钮仍为灰色且左上仅 1 行运营商；③ 电话/短信 App 无法选择 SIM 1 / SIM 2；④ 高负载发热仍偏高（残余 `STExtractionService` 12×、`locationd` 8× `SIGSEGV`、`GCWidgets` 5×、`StocksWidget` 3× 退出）。

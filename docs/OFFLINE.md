@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**PENDING_DEVICE_TEST** 适用于以下每一项硬件行为。历史基线 423ff4b 和 Wi-Fi 复测 5dc3ccb 不能证明整合版通过。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-27）**：**`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore，已同步 `main` 与 `port/haotian-offline`）已完成核心项纯 RAM 真机验收**（默认开启双向通话音频、机身音量 +/- 调节与软限幅、双卡独立 QMI NAS2 / 4+4 信号格 + 5G、待机功耗/温控明显回落、0 内核故障）。以下未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 
@@ -24,7 +24,7 @@
 |参数|默认及实验|
 |---|---|
 |mic_pad_db|本轮新增，0 关闭，1–18 为附加数字衰减 dB，Mic 用 6|
-|voice_audio / bb|均 0，Voice 或 RouteB 单独置 1，打包拒绝重复或冲突|
+|voice_audio / bb|`voice_audio` 自 `063ffc2`（`kernel-0166`）起默认 `1`（显式传 `voice_audio=0` 或 `bb=1` 时自动关闭）；新增可读写 `kern.hakios.voice_volume`（`0..100`，默认 `75 = 0 dB`）；打包拒绝重复或冲突|
 |gpu_reclaim / gpu_ib256|均 0，各自 1 开启。默认 128 IB，kept 256 MiB|
 |scmi_scene / th_ladder / adreno8_early / net_idle / wifi_quiet / metal_quiet|均默认关闭，逐项置 1。保留 scmi_gov，禁止叠加 xuanyuan-schedd|
 |nfc_sm8750 / --mem-window|0 待机 / off 7.75 GiB。这里不改变内存窗口或 NFC|
