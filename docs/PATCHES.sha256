@@ -180,7 +180,7 @@ f6c60b8423389be91f2d6ad95abb754e34ba57b83243d31b9f11c47726546967  patches/kernel
 5c21578a3b6e9e4e103b6d7c583de0a2d7a566f4e1cb67f991e4f0f9f62e24b4  patches/kernel-0171-voice-mute-and-loc-diag.patch
 c38b52acb19487612e19d198a147dac9dfef4f20d5ea038efcafd389181d73d1  patches/kernel-0172-opt-in-wide-qseed-pair.patch
 618f3457b9bc5b4184a7f42ca9bcaf616e638fdba9d97c53ffe6e75663d96c3e  patches/kernel-0173-resident-window-guards.patch
-55a1d99ba9f56e352cd9c9dd265e17d16fe0baae22f0263f95eb352c2a136825  patches/kernel-0174-sm8750-120hz-te-scan-and-dcs-switch.patch
+085af0323fe289784e482a025c9a2d036e9f54b2149dcc179f8e15485095bf24  patches/kernel-0174-sm8750-120hz-te-scan-and-dcs-switch.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch

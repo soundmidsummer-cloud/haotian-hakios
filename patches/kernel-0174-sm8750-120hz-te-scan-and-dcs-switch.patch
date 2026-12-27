@@ -196,10 +196,11 @@ diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
  }
  #endif /* !DPU_SM8750_HOST_TEST */
  
-@@ -716,6 +768,13 @@
+@@ -716,6 +768,15 @@
  		return -1;
  	}
  	dpu_look(fb_phys);
++#ifndef DPU_SM8750_HOST_TEST
 +	{
 +		uint32_t req_hz = 0;
 +		if (PE_parse_boot_argn("dpu_hz", &req_hz, sizeof(req_hz)) &&
@@ -207,6 +208,7 @@ diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
 +			dpu_apply_hz_switch(req_hz);
 +		}
 +	}
++#endif
  	if (mode == 2u) {
  		dpu_say("dpu_flip=2 read-only look() done\n");
  		return -1;
