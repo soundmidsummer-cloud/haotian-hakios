@@ -1,0 +1,164 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index 63428f2..5de5525 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -573,24 +573,61 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ static int g_voice_audio_enable = 1;
+ static volatile int g_voice_vol_pct = 75;
++static volatile int g_voice_tx_gain_db = 12;
+ static volatile uint32_t g_voice_vol_gen = 1u;
+ static volatile bool g_voice_active_atomic;
+ static int sysctl_voice_volume SYSCTL_HANDLER_ARGS;
++static int sysctl_voice_tx_gain_db SYSCTL_HANDLER_ARGS;
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_INT(_kern_hakios, OID_AUTO, voice_audio_enable, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &g_voice_audio_enable, 0, "enable SM8750 AudioReach VCPM voice call graphs (0/1)");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_volume, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+-    NULL, 0, sysctl_voice_volume, "I", "in-call voice playback volume (0..100, 75 = 0 dB)");
++    NULL, 0, sysctl_voice_volume, "I", "in-call voice playback volume (0..100, 50 = 0 dB, 100 = +12 dB)");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_tx_gain_db, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_voice_tx_gain_db, "I", "in-call voice TX boost in dB (0..24)");
+ 
+ static uint32_t
+ voice_vol_to_q15(int pct)
+ {
+-	if (pct < 0) pct = 0;
+-	if (pct > 100) pct = 100;
+-	if (pct <= 75) {
+-		return db_to_q15((uint32_t)((75 - pct) * 240 / 75));
++	static const uint32_t tbl[11] = {
++		0u, 2068u, 4125u, 8231u, 16423u, 32768u,
++		43185u, 56913u, 75007u, 98855u, 130452u
++	};
++	if (pct <= 0) return 0u;
++	if (pct >= 100) return tbl[10];
++	int idx = pct / 10;
++	int rem = pct % 10;
++	return tbl[idx] + ((tbl[idx + 1] - tbl[idx]) * (uint32_t)rem) / 10u;
++}
++
++static uint32_t
++voice_boost_db_to_q15(uint32_t db)
++{
++	static const uint32_t tbl[25] = {
++		32768u, 36766u, 41252u, 46286u, 51933u,
++		58270u, 65381u, 73358u, 82309u, 92350u,
++		103618u, 116261u, 130452u, 146368u, 164228u,
++		184267u, 206750u, 231977u, 260283u, 292041u,
++		327676u, 367657u, 412518u, 462853u, 519336u
++	};
++	if (db >= 24u) return tbl[24];
++	return tbl[db];
++}
++
++static int
++sysctl_voice_tx_gain_db SYSCTL_HANDLER_ARGS
++{
++	(void)arg1; (void)arg2;
++	int val = __atomic_load_n(&g_voice_tx_gain_db, __ATOMIC_ACQUIRE);
++	int error = sysctl_handle_int(oidp, &val, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
+ 	}
+-	return 32768u + (uint32_t)(pct - 75) * 766u;
++	if (val < 0) val = 0;
++	if (val > 24) val = 24;
++	__atomic_store_n(&g_voice_tx_gain_db, val, __ATOMIC_RELEASE);
++	vsay("tx_gain_db -> %d dB\n", val);
++	return 0;
+ }
+ 
+ static inline int16_t
+@@ -1640,9 +1677,20 @@ voice_post_write(uint32_t slot)
+ 		mono[i] = 0;
+ 	}
+ 	if (voice_echo_enable) echo_filter(mono, got);
++	int tx_db = __atomic_load_n(&g_voice_tx_gain_db, __ATOMIC_ACQUIRE);
++	if (!g_cur_receiver) tx_db += 3;
++	if (tx_db < 0) tx_db = 0;
++	if (tx_db > 24) tx_db = 24;
++	uint32_t tx_q15 = voice_boost_db_to_q15((uint32_t)tx_db);
+ 	volatile int16_t *dst = (volatile int16_t *)(g_vbuf + VOICE_TX_BASE_OFF + slot * VOICE_SLOT_STRIDE);
+ 	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
+ 		int16_t s = mono[i];
++		if (tx_q15 > 32768u) {
++			int64_t boosted = ((int64_t)s * (int64_t)tx_q15) >> 15;
++			if (boosted > 1000000) boosted = 1000000;
++			if (boosted < -1000000) boosted = -1000000;
++			s = voice_soft_limit_i16((int32_t)boosted);
++		}
+ 		uint32_t a = s < 0 ? (uint32_t)(-(int32_t)s) : (uint32_t)s;
+ 		if (a > peak) peak = a;
+ 		dst[i] = s;
+@@ -1907,9 +1955,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		} else if ((!want || running != request || running == failed) && g_voice_running) {
+ 			/* Stop/close returns queued buffers even if media never ran. */
+-			vsay("before stop rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
++			vsay("before stop rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u vol=%d tx_db=%d\n",
+ 			    g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
+-			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
++			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak,
++			    __atomic_load_n(&g_voice_vol_pct, __ATOMIC_ACQUIRE),
++			    __atomic_load_n(&g_voice_tx_gain_db, __ATOMIC_ACQUIRE));
+ 			if (hakios_mic_sm8750_kstop != NULL) {
+ 				hakios_mic_sm8750_kstop();
+ 			}
+@@ -1984,8 +2034,8 @@ fill_period(uint32_t slot, uint32_t vol_q15, bool muted, bool receiver, bool voi
+ 				l = (int16_t)(((int32_t)l * (int32_t)g) >> 15);
+ 				r = (int16_t)(((int32_t)r * (int32_t)g) >> 15);
+ 			} else if (g > 32768u) {
+-				l = voice_soft_limit_i16(((int32_t)l * (int32_t)g) >> 15);
+-				r = voice_soft_limit_i16(((int32_t)r * (int32_t)g) >> 15);
++				l = voice_soft_limit_i16((int32_t)(((int64_t)l * (int64_t)g) >> 15));
++				r = voice_soft_limit_i16((int32_t)(((int64_t)r * (int64_t)g) >> 15));
+ 			}
+ 		} else if (muted || vol_q15 == 0) {
+ 			l = 0; r = 0;
+@@ -1994,8 +2044,8 @@ fill_period(uint32_t slot, uint32_t vol_q15, bool muted, bool receiver, bool voi
+ 			r = (int16_t)(((int32_t)r * (int32_t)vol_q15) >> 15);
+ 		}
+ 		if (receiver) {
+-			/* Right I2S slot feeds the top amp; attenuate mono mix by -12 dB for earpiece safety. */
+-			int16_t mono = (int16_t)(((int32_t)l + (int32_t)r) / 8);
++			/* Right I2S slot feeds the top amp; true mono average (amp set to 12 dB). */
++			int16_t mono = (int16_t)(((int32_t)l + (int32_t)r) / 2);
+ 			l = 0;
+ 			r = mono;
+ 		}
+diff --git a/drivers/board/buttons.c b/drivers/board/buttons.c
+index cfdde54..3cc0a79 100644
+--- a/drivers/board/buttons.c
++++ b/drivers/board/buttons.c
+@@ -264,7 +264,7 @@ button_look(struct button *b, bool pressed)
+ 			uint64_t step_abs = 0;
+ 			nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &step_abs);
+ 			b->vol_repeat_at = now + step_abs;
+-			hakios_buttons_voice_vol_cb(b == &volume_up ? 6 : -6);
++			hakios_buttons_voice_vol_cb(b == &volume_up ? 10 : -10);
+ 		}
+ 		return;
+ 	}
+@@ -278,7 +278,7 @@ button_look(struct button *b, bool pressed)
+ 			uint64_t hold_abs = 0;
+ 			nanoseconds_to_absolutetime(400ULL * NSEC_PER_MSEC, &hold_abs);
+ 			b->vol_repeat_at = now + hold_abs;
+-			hakios_buttons_voice_vol_cb(b == &volume_up ? 6 : -6);
++			hakios_buttons_voice_vol_cb(b == &volume_up ? 10 : -10);
+ 		}
+ 	} else {
+ 		absolutetime_to_nanoseconds(now - b->since, &held);
+diff --git a/drivers/board/cs35l43.c b/drivers/board/cs35l43.c
+index 91b5835..2e9004d 100644
+--- a/drivers/board/cs35l43.c
++++ b/drivers/board/cs35l43.c
+@@ -1107,7 +1107,7 @@ bool
+ hakios_cs35l43_spk_set_route(bool receiver)
+ {
+ 	static const uint8_t addrs[2] = { CS35_ADDR_BOT, CS35_ADDR_TOP };
+-	uint32_t gain = receiver ? 6u : cs35_spk_gain_db;
++	uint32_t gain = receiver ? 12u : cs35_spk_gain_db;
+ 	uint32_t val = 0;
+ 
+ 	if (cs35_tlmm == 0) {

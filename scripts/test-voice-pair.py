@@ -12,6 +12,9 @@ h="""#include <stdint.h>
 #include <assert.h>
 #include <string.h>
 #define __builtin_arm_dsb(x) ((void)0)
+#define lck_spin_lock(x) ((void)0)
+#define lck_spin_unlock(x) ((void)0)
+static bool g_voice_active_atomic;
 #define hakios_say(...) ((void)0)
 static unsigned step, reject, fail_mask, posted, dereg_mask;
 static uint32_t g_token;
@@ -20,8 +23,22 @@ h+=chunk('#define GPR_DOMAIN_ADSP','#define PERIOD_BYTES')
 h+=chunk('struct gpr_pkt {','static bool\ngpr_cmd')
 h+=chunk('#define VOICE_DMA_OFFSET','static int g_voice_audio_enable')
 h+='static uint32_t db_to_q15(uint32_t below_eighths){static const uint16_t tbl[65]={32768,29205,26029,23198,20675,18427,16423,14637,13045,11627,10362,9235,8231,7336,6538,5827,5193,4628,4125,3677,3277,2920,2603,2320,2068,1843,1642,1464,1305,1163,1036,924,823,734,654,583,519,463,413,368,328,292,260,232,207,184,164,146,130,116,104,92,82,73,65,58,52,46,41,37,33,29,26,23,21};uint32_t db=below_eighths/8u;return db>=64u?0u:tbl[db];}\n'
-h+=chunk('static uint32_t\nvoice_vol_to_q15','static int\nsysctl_voice_volume')
+h+=chunk('static uint32_t\nvoice_vol_to_q15','static int\nsysctl_voice_tx_gain_db')
+h+=chunk('static inline int16_t\nvoice_soft_limit_i16','static int\nsysctl_voice_volume')
 h+='static const int g_voice_default_en = ' + ('1' if 'static int g_voice_audio_enable = 1;' in s else '0') + ';\n'
+cs35 = (Path(__file__).resolve().parents[1] / "upstream/kernel/drivers/board/cs35l43.c").read_text()
+btn = (Path(__file__).resolve().parents[1] / "upstream/kernel/drivers/board/buttons.c").read_text()
+assert "uint32_t gain = receiver ? 12u : cs35_spk_gain_db;" in cs35
+assert "hakios_buttons_voice_vol_cb(b == &volume_up ? 10 : -10);" in btn
+assert btn.count("10 : -10") >= 2
+fp_idx = s.index("fill_period(")
+fp_end = s.index("hakios_guard_process", fp_idx)
+fp_src = s[fp_idx:fp_end]
+assert "/ 2);" in fp_src and "/ 8);" not in fp_src
+vpw_idx = s.index("voice_post_write(uint32_t slot)")
+vpw_end = s.index("g_voice_tx_sent++", vpw_idx)
+vpw_src = s[vpw_idx:vpw_end]
+assert vpw_src.index("echo_filter(") < vpw_src.index("voice_boost_db_to_q15(") < vpw_src.index("voice_soft_limit_i16(")
 h+=chunk('static volatile uint8_t *g_vbuf;', 'static void\nvp_begin')
 h+="""
 static bool hakios_adsp_sm8750_gpr_send(const void *buf,uint32_t n,uint32_t wait,uint32_t *op,uint32_t *res,uint32_t nw) {
@@ -173,8 +190,58 @@ static bool hakios_adsp_sm8750_gpr_send(const void *buf,uint32_t n,uint32_t wait
 h+=chunk('static void\nvp_begin','static void\non_voice_gpr_event')
 h+=chunk('static bool\nvoice_post_read','static bool\nvoice_post_write')
 h+=chunk('static void voice_teardown_graphs(void);','void\nhakios_voice_audio_sm8750_set_call')
+mic = (Path(__file__).resolve().parents[1] / "upstream/kernel/drivers/board/mic_sm8750.c").read_text()
+h += "#define MIC_PERIOD_FRAMES PERIOD_FRAMES\n#define MIC_PERIOD_BYTES (MIC_PERIOD_FRAMES * 2u)\n"
+h += mic[mic.index('static uint32_t\nmic_done_samples'):mic.index('static void\non_mic_gpr_event',mic.index('mic_done_samples'))]
 h+="""
+static void check_capture(void) {
+ uint32_t done[5]={0,0,0,0,960};
+ assert(mic_done_samples(done,20)==480);
+ assert(!mic_done_samples(done,16));
+ done[4]=961; assert(!mic_done_samples(done,20));
+ done[4]=1922; assert(!mic_done_samples(done,20));
+ done[4]=1920; assert(mic_done_samples(done,20)==960);
+ done[0]=1; assert(!mic_done_samples(done,20));
+ assert(mic_voice_excess(2880,0)==0);
+ assert(mic_voice_excess(4800,0)==2880);
+ assert(mic_voice_excess(3840,UINT32_MAX-959)==2880);
+}
+static void check_echo(void) {
+ static int16_t reference[2*PERIOD_FRAMES], mic[PERIOD_FRAMES], near[PERIOD_FRAMES];
+ for (unsigned i=0; i<PERIOD_FRAMES; i++) {
+   int16_t s=(int16_t)(((i*397u)%8192u)-4096);
+   reference[2*i]=reference[2*i+1]=s;
+   near[i]=(int16_t)(((i*1789u)%1024u)-512);
+ }
+ g_voice_active_atomic=true;
+ for (int route=0; route<2; route++) {
+   echo_reset();
+   for (unsigned i=0;i<PERIOD_FRAMES;i++) {
+     if (route) reference[2*i]=0;
+     mic[i]=near[i]+reference[2*i+1]/(route ? 4 : 2);
+   }
+   echo_reference(reference);
+   memset(reference,0,sizeof(reference));
+   for(int i=0;i<4;i++) echo_reference(reference);
+   echo_filter(mic,PERIOD_FRAMES);
+   assert(echo_matches==1 && echo_last_lag==4*PERIOD_FRAMES);
+   for(unsigned i=0;i<PERIOD_FRAMES;i++){
+     assert(mic[i]-near[i]<80 && near[i]-mic[i]<80);
+     reference[2*i]=reference[2*i+1]=(int16_t)(((i*397u)%8192u)-4096);
+   }
+   memcpy(mic,near,sizeof(mic));
+   echo_filter(mic,PERIOD_FRAMES);
+   assert(memcmp(mic,near,sizeof(mic))==0);
+   for(int i=0;i<18;i++) echo_reference(reference);
+   echo_reset();
+   assert(!echo_valid && !echo_matches && !echo_ring[0]);
+ }
+ g_voice_active_atomic=false;
+ puts("PASS: 80ms delayed echo, stereo and earpiece, near-end speech and session reset");
+}
 int main(void){
+ check_capture();
+ check_echo();
  static uint8_t mem[VOICE_BUFFER_BYTES];g_vbuf=mem;g_voice_request=0x11dc5000;
  assert(SG_VOICE_RX==0xb0000040u && SG_VOICE_TX==0xb000003fu);
  assert(SG_VOICE_SYNC_TX==0xb00000e6u && SG_VOICE_MFC_RX==0xb00000e9u);
@@ -200,10 +267,15 @@ int main(void){
  for(unsigned i=0;i<3;i++) assert(voice_refill_reads(failures));
  assert(!voice_refill_reads(failures) && failures[1]==4 && posted==13);
  assert(g_voice_default_en==1);
- assert(voice_vol_to_q15(0)>0 && voice_vol_to_q15(75)==32768u && voice_vol_to_q15(100)>32768u);
- assert(voice_vol_to_q15(0)<voice_vol_to_q15(35) && voice_vol_to_q15(35)<voice_vol_to_q15(75) && voice_vol_to_q15(75)<voice_vol_to_q15(100));
- assert(voice_soft_limit_i16(20000)==20000 && voice_soft_limit_i16(51918)<=32767 && voice_soft_limit_i16(-51918)>=-32767);
- puts("PASS: paired setup, SMART_SYNC/MFC_RX/RAT cfg/IMCL, 4 VCPM cals, bind/keys, default-on, volume curve/limiter, teardown, cancellation, 19 injected failures and bounded RX retries");
+ assert(voice_vol_to_q15(0)==0u && voice_vol_to_q15(50)==32768u && voice_vol_to_q15(75)>=65000u && voice_vol_to_q15(100)>=130000u);
+ for (int p=0; p<100; p++) assert(voice_vol_to_q15(p)<=voice_vol_to_q15(p+1));
+ for (int p=10; p<100; p+=10) assert(voice_vol_to_q15(p+10)*100ULL >= voice_vol_to_q15(p)*130ULL);
+ assert(voice_boost_db_to_q15(0)==32768u && voice_boost_db_to_q15(12)>=130000u && voice_boost_db_to_q15(24)>=518000u);
+ for (unsigned d=0; d<24; d++) assert(voice_boost_db_to_q15(d)<voice_boost_db_to_q15(d+1));
+ assert(voice_soft_limit_i16(20000)==20000 && voice_soft_limit_i16(-26000)==-26000);
+ assert(voice_soft_limit_i16(500000)<=32767 && voice_soft_limit_i16(-500000)>=-32767);
+ assert(voice_soft_limit_i16(40000)<=voice_soft_limit_i16(500000));
+ puts("PASS: paired setup, SMART_SYNC/MFC_RX/RAT cfg/IMCL, 4 VCPM cals, bind/keys, default-on, wide volume curve/TX boost/limiter, echo, capture, teardown, cancellation, 19 injected failures and bounded RX retries");
 }
 """
 with tempfile.TemporaryDirectory() as d:

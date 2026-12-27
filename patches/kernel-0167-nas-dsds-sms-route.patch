@@ -1,0 +1,290 @@
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 8f72a913..8967ab80 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -4159,6 +4159,7 @@ static uint16_t dms_transaction, uim_transaction, dms_online_txn, dsd_txn;
+ static bool dms_online, dms_tried_low, dms_need_low, dms_got_mode, dms_rev_asked, dms_rev_got, nas_ctl_asked;
+ static uint8_t uim_prov_act_pending_mask, nas_ctl_pending_mask;
+ static int nas_bound_sub;
++static int nas_control_sub = -1;
+ static bool nas_rebind_pending;
+ static uint32_t dms_replies, dms_result, dms_error, dms_tries, dms_last_mode;
+ static uint64_t dms_next_us, uim_next_us, nas_next_us, sim_reprobe_us;
+@@ -4969,7 +4970,9 @@ sysctl_cellular_dsds SYSCTL_HANDLER_ARGS
+ 	if (value < minv || value > maxv) {
+ 		return EINVAL;
+ 	}
+-	if (!cellular_caller_allowed(who)) {
++	if (!cellular_caller_allowed(who) &&
++	    !(which == 2 && (strcmp(who, "MobilePhone") == 0 || strcmp(who, "MobileSMS") == 0) &&
++	      (cellular_sim_mask & (1 << (value - 1))) && sim_slot_state[value - 1] >= 1u)) {
+ 		say("modem8750: dsds[%d]: %d asked by %s: REFUSED\n", which, value, who);
+ 		return EPERM;
+ 	}
+@@ -5130,7 +5133,15 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_reference, CTLFLAG_RD | CTLFLAG_LOCKED,
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, sms_send_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &sms_send_failed, 0,
+     "text messages the modem or the network refused");
+ 
++/* A voice preference is not proof that the SMS service has changed subscriptions. */
++static int wms_bound_slot, wms_binding_slot;
++static uint16_t wms_binding_transaction;
++static uint64_t wms_next_bind;
++SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sms_slot_applied, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &wms_bound_slot, 0, "WMS acknowledged SMS slot, zero while switching");
++
+ static struct sms_out {
++	int slot;
+ 	bool used, again;
+ 	uint16_t transaction;
+ 	uint8_t size;
+@@ -5156,10 +5167,31 @@ wms_request(uint16_t message, const uint8_t *tlvs, size_t length)
+ 	if (wms_port == NULL || wms_port_number == 0 || length > sizeof(q) - 7) {
+ 		return;
+ 	}
++	lck_mtx_lock(&sms_lock);
++	if (message == WMS_BIND_SUBSCRIPTION) {
++		int slot = tlvs[3] + 1;
++		uint64_t now = now_us();
++		if (slot == wms_bound_slot || now < wms_next_bind) {
++			lck_mtx_unlock(&sms_lock);
++			return;
++		}
++		/* Never switch the WMS client under a pending delivery. */
++		for (unsigned i = 0; i < SMS_PENDING; i++) {
++			if (sms_out[i].used && now - sms_out[i].sent < 240000000ULL) {
++				lck_mtx_unlock(&sms_lock);
++				return;
++			}
++		}
++		wms_bound_slot = 0;
++		wms_binding_slot = slot;
++		wms_binding_transaction = (uint16_t)(wms_transaction + 1);
++		wms_next_bind = now + 5000000ULL;
++	}
+ 	wms_transaction++;
+ 	q[0] = 0;
+ 	q[1] = (uint8_t)wms_transaction;
+ 	q[2] = (uint8_t)(wms_transaction >> 8);
++	lck_mtx_unlock(&sms_lock);
+ 	q[3] = (uint8_t)(message & 0xffu);
+ 	q[4] = (uint8_t)(message >> 8);
+ 	q[5] = (uint8_t)length;
+@@ -5213,7 +5245,7 @@ wms_ack(uint32_t transaction, bool on_ims)
+ }
+ 
+ static int
+-sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
++sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again, int slot)
+ {
+ 	uint8_t q[7 + 3 + 3 + 1 + SMS_PDU_MAX + 4];
+ 	struct sms_out *o = NULL;
+@@ -5224,6 +5256,11 @@ sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
+ 		return ENXIO;
+ 	}
+ 	lck_mtx_lock(&sms_lock);
++	if (slot < 1 || slot > 2 || slot != wms_bound_slot || slot != cellular_voice_slot ||
++	    !(cellular_sim_mask & (1 << (slot - 1))) || !sim_slot_state[slot - 1]) {
++		lck_mtx_unlock(&sms_lock);
++		return EAGAIN;
++	}
+ 	transaction = ++wms_transaction;
+ 	for (unsigned i = 0; i < SMS_PENDING; i++) {
+ 		if (!sms_out[i].used) {
+@@ -5237,6 +5274,7 @@ sms_transmit(const uint8_t *tpdu, unsigned size, int route, bool again)
+ 	bzero(o, sizeof(*o));
+ 	o->used = true;
+ 	o->again = again;
++	o->slot = slot;
+ 	o->transaction = transaction;
+ 	o->size = (uint8_t)size;
+ 	o->sent = now_us();
+@@ -5329,19 +5367,16 @@ sms_answer(const uint8_t *m, size_t length)
+ 	}
+ 	if (o.used && !o.again && rp != ~0u && (o.tpdu[0] & 0x20) != 0) {
+ 		o.tpdu[0] &= (uint8_t)~0x20;
+-		if (sms_transmit(o.tpdu, o.size, -1, true) == 0) {
++		if (sms_transmit(o.tpdu, o.size, -1, true, o.slot) == 0) {
+ 			return;
+ 		}
+ 	}
+ 	if (o.used && !o.again && error == WMS_ERROR_DELIVERY && rp == ~0u && type != 1 && o.size >= 2) {
+-		static const uint8_t bind[] = { 0x01, 1, 0, 0 };
+-
+ 		o.tpdu[0] |= 0x04;              /* TP-RD, and the same TP-MR, as HyperOS's RIL retries */
+ 		if (id != ~0u) {
+ 			o.tpdu[1] = (uint8_t)id;
+ 		}
+-		wms_request(WMS_BIND_SUBSCRIPTION, bind, sizeof(bind));
+-		if (sms_transmit(o.tpdu, o.size, 0, true) == 0) {
++		if (sms_transmit(o.tpdu, o.size, 0, true, o.slot) == 0) {
+ 			return;
+ 		}
+ 	}
+@@ -5359,7 +5394,20 @@ wms_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
+ 		return;
+ 	}
+ 	message = (uint16_t)(m[3] | m[4] << 8);
+-	if (message == WMS_SET_EVENT_REPORT && m[0] == 1) {
++	if (message == WMS_BIND_SUBSCRIPTION && m[0] == 2) {
++		uint16_t tx = (uint16_t)(m[1] | m[2] << 8);
++		v = qmi_tlv(m, length, 0x02, &size);
++		lck_mtx_lock(&sms_lock);
++		if (node == wms_node && port == wms_port_number && wms_binding_slot && tx == wms_binding_transaction) {
++			wms_bound_slot = (v && size >= 4 && !v[0] && !v[1]) ? wms_binding_slot : 0;
++			wms_binding_slot = 0;
++			if (wms_bound_slot) {
++				wms_next_bind = 0;
++			}
++			say("wms: confirmed SMS slot %d (0 = unavailable)\n", wms_bound_slot);
++		}
++		lck_mtx_unlock(&sms_lock);
++	} else if (message == WMS_SET_EVENT_REPORT && m[0] == 1) {
+ 		say("wms: event report asked\n");
+ 	} else if (message == WMS_SET_EVENT_REPORT && m[0] == 4) {
+ 		/* a new message: where it is stored, or (route "transfer") the TPDU itself */
+@@ -5484,16 +5532,22 @@ sms_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 		return error;
+ 	}
+ 	text[want] = 0;
+-	if (text[0] != 'S' || text[1] != ' ') {
++	int slot = cellular_voice_slot;
++	unsigned from = 2;
++	if (want >= 3 && (text[1] == '1' || text[1] == '2')) {
++		slot = text[1] - '0';
++		from = 3;
++	}
++	if (text[0] != 'S' || text[from - 1] != ' ') {
+ 		return EINVAL;
+ 	}
+-	for (const char *c = text + 2; sms_hex(c[0]) >= 0 && sms_hex(c[1]) >= 0 && size < SMS_PDU_MAX - 1; c += 2) {
++	for (const char *c = text + from; sms_hex(c[0]) >= 0 && sms_hex(c[1]) >= 0 && size < SMS_PDU_MAX - 1; c += 2) {
+ 		tpdu[size++] = (uint8_t)(sms_hex(c[0]) << 4 | sms_hex(c[1]));
+ 	}
+ 	if (size < 7) {
+ 		return EINVAL;
+ 	}
+-	return sms_transmit(tpdu, size, -1, false);
++	return sms_transmit(tpdu, size, -1, false, slot);
+ }
+ 
+ static int
+@@ -5535,10 +5589,18 @@ wms_server(__unused void *context, bool arrived, uint32_t service, __unused uint
+ 	}
+ 	if (!arrived) {
+ 		if (node == wms_node && port == wms_port_number) {
++			lck_mtx_lock(&sms_lock);
+ 			wms_node = wms_port_number = 0;
++			wms_bound_slot = wms_binding_slot = 0;
++			wms_next_bind = 0;
++			lck_mtx_unlock(&sms_lock);
+ 		}
+ 		return;
+ 	}
++	lck_mtx_lock(&sms_lock);
++	wms_bound_slot = wms_binding_slot = 0;
++	wms_next_bind = 0;
++	lck_mtx_unlock(&sms_lock);
+ 	wms_node = node;
+ 	wms_port_number = port;
+ 	say("wms: the text message service is at node %u port %u\n", node, port);
+@@ -5550,7 +5612,9 @@ wms_server(__unused void *context, bool arrived, uint32_t service, __unused uint
+ 	for (uint8_t storage = 0; storage < 2; storage++) {
+ 		uint8_t list[] = { 0x01, 1, 0, storage, 0x12, 1, 0, 1 };
+ 
++		lck_mtx_lock(&sms_lock);
+ 		wms_transaction = (uint16_t)((wms_transaction & 0xff00) + 0x100 + 0x0f + storage);
++		lck_mtx_unlock(&sms_lock);
+ 		wms_request(WMS_LIST_MESSAGES, list, sizeof(list));
+ 	}
+ 	static const uint8_t changes[] = { 0x10, 1, 0, 1, 0x11, 1, 0, 1, 0x13, 1, 0, 1, 0x15, 1, 0, 1 };
+@@ -5586,6 +5650,8 @@ wms_close(void)
+ 	}
+ 	wms_node = wms_port_number = 0;
+ 	lck_mtx_lock(&sms_lock);
++	wms_bound_slot = wms_binding_slot = 0;
++	wms_next_bind = 0;
+ 	sms_head = sms_tail = 0;
+ 	lck_mtx_unlock(&sms_lock);
+ }
+@@ -6879,7 +6945,6 @@ voice_bind_subscription(uint8_t sub)
+ 	uint8_t v_tlv[4] = { 0x01u, 1u, 0u, sub };
+ 	uint8_t imsa_tlv[7] = { 0x10u, 4u, 0u, sub, 0u, 0u, 0u };
+ 	uint8_t imss_tlv[7] = { 0x01u, 4u, 0u, sub, 0u, 0u, 0u };
+-	uint8_t wms_tlv[4] = { 0x01u, 1u, 0u, sub };
+ 
+ 	if (voice_port2 != NULL && voice_port_number2 != 0) {
+ 		/* Keep voice_port permanently on sub 0 and voice_port2 permanently on sub 1. */
+@@ -6903,10 +6968,7 @@ voice_bind_subscription(uint8_t sub)
+ 		imss_enable_sent = false;
+ 		imss_send(IMSS_BIND_SUB, imss_tlv, sizeof(imss_tlv));
+ 	}
+-	if (wms_port != NULL && wms_port_number != 0) {
+-		wms_request(WMS_BIND_SUBSCRIPTION, wms_tlv, sizeof(wms_tlv));
+-	}
+-	say("dsds: voice/IMS/SMS bound to sub %u (slot %u)\n", (unsigned)sub, (unsigned)sub + 1u);
++	say("dsds: voice/IMS bound to sub %u (slot %u)\n", (unsigned)sub, (unsigned)sub + 1u);
+ }
+ 
+ static void
+@@ -7677,7 +7739,11 @@ wds_advance(void)
+ 			}
+ 		}
+ 	}
+-	if (!nas_client.state.registered || wds_up) {
++	/* Once both reporting clients are pinned, WDS needs registration
++	 * from the requested subscription, not necessarily the first one. */
++	bool registered = dsds_want_data_sub() == 2 && nas_client2.confirmed_slot == 2 ?
++	    cellular_registered2 != 0 : nas_client.state.registered;
++	if (!registered || wds_up) {
+ 		return;
+ 	}
+ 	if (wds_start_asked) {
+@@ -8753,12 +8819,23 @@ cellular_dsds_tick(void)
+ 	/* 2b. Dynamic NAS reporting & control subscription binding. */
+ 	{
+ 		int want_nas_sub = (want_data > 0) ? (want_data - 1) : (want_voice >= 0 ? want_voice : 0);
+-		if (nas_opened && nas_client.connected && (want_nas_sub != nas_bound_sub || nas_rebind_pending)) {
+-			nas_rebind_pending = false;
+-			(void)hakios_nas_client_bind_sub(&nas_client, (uint8_t)want_nas_sub);
+-			nas_ctl_bind_sub((uint8_t)want_nas_sub);
+-			nas_bound_sub = want_nas_sub;
+-			nas_next_us = 0;
++		/* NAS2 already monitors SIM 2. Moving both clients to it on DDS
++		 * change leaves nobody sampling SIM 1. Control still follows DDS. */
++		int report_sub = (want_mask == 3 && sim_slot_state[0] && sim_slot_state[1] &&
++		    nas2_opened && nas_client2.connected && nas_client2.confirmed_slot == 2) ? 0 : want_nas_sub;
++		if (nas_opened && nas_client.connected) {
++			if (want_nas_sub != nas_control_sub || nas_rebind_pending) {
++				nas_ctl_bind_sub((uint8_t)want_nas_sub);
++				nas_control_sub = want_nas_sub;
++			}
++			if (report_sub != nas_bound_sub || nas_rebind_pending) {
++				if (hakios_nas_client_bind_sub(&nas_client, (uint8_t)report_sub) == 0) {
++					nas_rebind_pending = false;
++					nas_bound_sub = report_sub;
++					nas_next_us = 0;
++					say("dsds: NAS report slot %d, control slot %d\n", report_sub + 1, want_nas_sub + 1);
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -8768,6 +8845,10 @@ cellular_dsds_tick(void)
+ 	} else if (voice_port_number != 0 && want_voice != voice_bound_sub) {
+ 		voice_bind_subscription((uint8_t)want_voice);
+ 	}
++	if (want_voice >= 0 && wms_port_number && wms_bound_slot != want_voice + 1) {
++		uint8_t bind[4] = { 1, 1, 0, (uint8_t)want_voice };
++		wms_request(WMS_BIND_SUBSCRIPTION, bind, sizeof(bind));
++	}
+ }
+ 
+ /* Each pass of the service loop: the questions that are due and the answers' consequences. */
+@@ -8975,6 +9056,7 @@ qmi_stop(void)
+ 	uim_prov_act_pending_mask = nas_ctl_pending_mask = 0;
+ 	dsd_node = dsd_port_number = dsd_active_dds = 0;
+ 	nas_bound_sub = 0;
++	nas_control_sub = -1;
+ 	nas_rebind_pending = false;
+ 	nas2_rebind_pending = false;
+ 	nas2_clear();

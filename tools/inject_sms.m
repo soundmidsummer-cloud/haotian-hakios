@@ -269,7 +269,7 @@ deliver(HKSMS *m)
 	SEL process16 = sel_registerName("_processReceivedDictionary:storageContext:withCompletionBlock:");
 	BOOL has27 = [session respondsToSelector:process27], has16 = [session respondsToSelector:process16];
 
-	say("received from %s (%lu characters)", m.sender.UTF8String, (unsigned long)m.text.length);
+	say("received (%lu characters)", (unsigned long)m.text.length);
 	if (session == nil || ctmessage == Nil || ctnumber == Nil || !(has27 || has16) || ![session respondsToSelector:convert]) {
 		say("NOT DELIVERED: session %s (%s), CTMessage %s, CTPhoneNumber %s, receive %s", session ? "there" : "MISSING",
 		    session ? class_getName(object_getClass(session)) : "-", ctmessage ? "there" : "MISSING", ctnumber ? "there" : "MISSING",
@@ -497,9 +497,14 @@ send_parts(NSArray<NSString *> *pdus)
 		say("SEND: /dev/hakios-sms: %s", strerror(errno));
 		return NO;
 	}
+	uint32_t slot = sms_count("kern.hakios.cellular_voice_slot");
 	for (NSString *hex in pdus) {
+		if ((slot != 1 && slot != 2) || sms_count("kern.hakios.cellular_sms_slot_applied") != slot) {
+			why = "selected SMS line not confirmed";
+			break;
+		}
 		uint32_t sent0 = sms_count("kern.hakios.sms_sent"), failed0 = sms_count("kern.hakios.sms_send_failed");
-		NSString *line = [NSString stringWithFormat:@"S %@\n", hex];
+		NSString *line = [NSString stringWithFormat:@"S%u %@\n", slot, hex];
 		BOOL taken = NO;
 
 		if (write(fd, line.UTF8String, strlen(line.UTF8String)) <= 0) {
