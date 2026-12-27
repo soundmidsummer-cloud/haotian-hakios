@@ -1,23 +1,30 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-27（`kernel-0166` 固化通话音频、音量控制、双卡真实 NAS2、蜂窝 UI 与温控优化）
+**更新日期**：2026-12-27（`063ffc2` / `kernel-0166` 已完成真机验收并同步至 `main`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
-**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main`，隔离整合分支 `port/haotian-offline`）
+**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### `d602905` (`kernel-0165`) 双向通话里程碑已真机验收
+### 最新真机验收基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
 
-- **SM8750 完整双向语音图打通**：`kernel-0164`（`APM_CMD_RSP_GET_CFG` + `RAT` 端点 `0xb00000e7/0xe8`）+ `kernel-0165`（`SMART_SYNC` `0xb00000e6` + `MFC_RX` `0xb00000e9` + 48 kHz TX 节拍）在实机 `Voice.xnup` 上完成连续 4 通双向验证（SIM 1 `0x11c05000` + SIM 2 `0x11dc5000`，EVS 16 kHz 与 8 kHz `0x8001168`），`rx_bad=0`、`rx_peak` 最高 `31755`、`tx_peak` 最高 `5910`，无 20 秒 RTP 掉线，听筒 ↔ 免提在线切换，挂断后双扬声器与语音备忘录完整恢复，0 内核故障。
-- **机主确认**：听筒与免提两种模式双方均清晰可闻，音量与回声正常。归档日志：`work/accept-d602905/logs/Voice_after_call.txt` 与 `Voice_volume_test.txt`（仅留本地，不入 git）。
+- **CI 构建**：`check` `52057601411` / `cellular-dylib` `52057599639` / `annibale-metal` `52057599687` / `kernel` `52057599711`（全部 `success`）
+- **本地纯 RAM 载荷**：`work/accept-063ffc2/Full.xnup`（`32,195,840 B`，`sha256=6b6dd81d8af3d505`；未传 `voice_audio=1`，默认开启语音音频；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
+- **本地实机日志**（不入 git）：`work/accept-063ffc2/logs/Full_t95.txt` 与 `Full_post_user.txt`
 
-### `kernel-0166` + 用户态待上机验证项（`PENDING_DEVICE_TEST`）
+#### `063ffc2` 已真机验证通过项
+1. **默认开启双向通话音频（固化）**：`g_voice_audio_enable=1` 默认生效，已移除 set-only `mod cfg DEC/ENC/MRX/MTX` 调试探测。实测约 60 秒通话（`vsid=0x11dc5000`）：`rx_done=3588 rx_bad=0 rx_peak=23513 tx_sent=3046 tx_done=3046 tx_peak=3253`，`duplex/VCAP/VPLAY stop`、`VCPM uncal` 与 `close` 全部 `OK (w1=0)`。
+2. **通话中硬件音量调节与音质**：`kern.hakios.voice_volume`（`0..100`，`75 = 0 dB`）+ `buttons.c` 音量 +/- 按下与长按回调（每步 `±6%`）+ `fill_period()` 平滑斜坡与 `±26000` 软限幅生效。日志实证 `voice8750: volume -> 76% (q15=33534) -> 70% (q15=26029)`；机主确认声音大小明显变化、无咔哒声/破音，挂断后双扬声器与语音备忘录恢复正常。
+3. **双卡独立 QMI NAS2 与状态栏/关于本机**：`NAS:`（SIM 1）与 `NAS[sub1]:`（SIM 2）均实时注册 `中国联通 (460-1)`、`NR -96..-80 dBm`、4 格信号；`ims_wds[0]`/`[1]` 均为 `status=2`、`imsa status=2`、数据会话 `10.13.172.171`；实拍确认顶部状态栏双 SIM 4+4 信号格与 `5G` 图标正常，「关于本机」正面/背面 SIM 卡信息正常。
+4. **待机功耗/温控明显改善与 0 故障**：`scmi-scene` 累计 `idle=3828`、`limited=15004`；待机电池温度 `37.5 °C`、整机电流 `-499..-692 mA`；待机 SoC 最热点 `46.5–46.9 °C`（零限频），`timer reads trapped` 回落至 `747–791 /s`；全日志 **0 次** `panic` / `Data Abort` / `SMMU fault` / `NO_RANGE`。
+   - 对比 `d602905`（`kernel-0165`）：`d602905` 仍保留作为首个双向通话里程碑（连续 4 通、双卡、EVS 16 kHz / 8 kHz、听筒+免提，日志 `work/accept-d602905/logs/Voice_after_call.txt` 与 `Voice_volume_test.txt`）。
 
-1. **固化通话音频**：`g_voice_audio_enable` 默认置为 `1`（显式传 `voice_audio=0` 或 `bb=1` 时自动关闭），移除无害但吵闹的 `mod cfg DEC/ENC/MRX/MTX`（`st=0x3 err=0x3`）探测日志。
-2. **通话中音量调节与音质微调**：新增 `kern.hakios.voice_volume`（`0..100`，`75 = 0 dB` 与 `d602905` 实测响度一致），`buttons.c` 音量 +/- 按下及长按回调实时调节（每步 `±6%`），`inject_calls.m` 同步 `AVSystemController_SystemVolumeDidChangeNotification`，`fill_period()` 使用平滑斜坡与 `±26000` 软限幅消除爆音与咔哒声。
-3. **双卡真实 NAS2 + 蜂窝 UI 细节**：`modem_sm8750.c` 新增绑定 `sub=1` 的第二路 `nas_client2` 并发布 `cellular_registered2` / `cellular_bars2` / `cellular_dbm2` / `cellular_radio2` / `cellular_operator2`；`inject_cellular.m` 独立渲染副卡信号/运营商、清理设置顶层「蜂窝网络 关闭」陈旧副标题、扩展 `SpringBoard` `HakiosFakeCommCenter` 并动态 hook `PSCellularDataSettingsDetail` / `CTCellularData` / `CCUIConnectivityCellularDataViewController`。
-4. **升温发热控制**：`Full.xnup` 启用 `kernel-0155` 场景调频与阶梯温控开关（`scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`），并在 `inject_chrono26.c` 增补 `0x3e9` 看门狗循环扩展守卫（`.WeatherWidget`、`.AdaptiveMusicWidget`、`.GCWidgets`、`.StocksWidget`，保留 `REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1` 回退开关）。
+#### 仍待下一轮解决的问题
+1. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off >`**：进入内部页面则正确显示 `Primary >` 且两张卡均为 `On >`（iOS 26 顶层行可能经 SwiftUI/独立数据源绕过了 `PSTableCell`/`PSSpecifier` getter hook）。
+2. **控制中心展开面板「蜂窝数据」按钮仍为灰色，且控制中心左上仅显示 1 行运营商（`中国联通`）**：虽不再出现 `.... 副号`，但展开连接面板与双卡行显示仍需继续排查实际数据源。
+3. **电话 App 与短信 App 无法选择 SIM 1 / SIM 2**：拨号/发短信缺少双卡线路切换入口。
+4. **高负载/操作期间机身温度仍偏高**：日志中仍存在 `STExtractionService`（12 次 `SIGKILL ns=28 0x105`）、`locationd`（8 次 `SIGSEGV`）、`GCWidgets`（5 次）、`StocksWidget`（3 次）重复退出，待继续治理。
 
 ---
 

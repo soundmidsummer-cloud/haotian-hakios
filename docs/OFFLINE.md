@@ -16,7 +16,7 @@
 |0161|为上游 workbench 补齐无触摸、无显示和无 GPU 活动的输入。直接调频模型固定 scmi_gov=0，稳态温控模型固定 th_boot_grace=0。仅测试设置，保留原断言。|
 |0162|GLINK 未入队的 RX 缓冲延后重试，按槽清零失败计数。单槽连续四次拒绝后停止本会话并释放麦克风，不重发 DSP 持有的缓冲。队列成功但 DSP 无回调仍需实机定位。|
 |0163–0165|SM8750 VCPM 语音图（VSID 绑定、4 表校准、RAT 端点、`SMART_SYNC` `0xb00000e6`、`MFC_RX` `0xb00000e9`、48 kHz TX 节拍）。**`d602905`（`kernel-0165`）已实机验证双向通话有声（4/4 通，双卡，听筒+免提，挂断后外放与录音恢复，0 内核故障）。**|
-|0166|固化通话音频默认开启（`g_voice_audio_enable=1`，`bb=1` 或 `voice_audio=0` 时关闭），移除 set-only `mod cfg` 探测；新增通话音量 `kern.hakios.voice_volume` + 音量键回调 + 平滑斜坡与软限幅；新增独立 `nas_client2`（SIM 2）真实 NAS sysctl。配合用户态双卡 UI、设置顶层/控制中心蜂窝修复、`inject_chrono26` 看门狗扩展守卫与 `kernel-0155` 功耗开关。**`PENDING_DEVICE_TEST`**。|
+|0166|固化通话音频默认开启（`g_voice_audio_enable=1`，`bb=1` 或 `voice_audio=0` 时关闭），移除 set-only `mod cfg` 探测；新增通话音量 `kern.hakios.voice_volume` + 音量键回调 + 平滑斜坡与软限幅；新增独立 `nas_client2`（SIM 2）真实 NAS sysctl。**`063ffc2` 已实机验证并同步 `main`**：默认双向通话有声（`rx_done=3588 rx_bad=0 rx_peak=23513 tx_done=3046 tx_peak=3253`）、音量 +/- 按下/长按明显变化且无咔哒声/破音、挂断后外放与录音恢复、双卡 NAS2 均 NR 4 格（状态栏双信号格 + 5G + 关于本机正/背面 SIM 正常）、待机电池 `37.5 °C` / `-499..-692 mA` / SoC `46.5–46.9 °C` / `timer reads trapped 747–791/s` / 0 故障。**待修**：① 设置顶层「Cellular / 蜂窝网络」仍显示 `Off >`；② 控制中心蜂窝按钮灰色且左上仅 1 行运营商；③ 电话/短信无法选择 SIM 1 / SIM 2；④ 负载发热仍偏高（残余 `STExtractionService` 12×、`locationd` 8×、`GCWidgets` 5×、`StocksWidget` 3× 退出）。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
 ## 独立开关与回退

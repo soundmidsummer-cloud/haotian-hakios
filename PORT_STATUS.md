@@ -1,5 +1,10 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
+> **最新真机验收基线（2026-12-27，`063ffc2` / `kernel-0166`，已同步至 `main`）**
+> - 补丁计数：`patches/kernel-*.patch` **165** + `patches/opencore-*.patch` **8** = **173**。
+> - 已真机验证通过：默认开启双向通话音频（约 60 秒 `rx_done=3588 rx_bad=0 tx_done=3046`）、机身音量 +/- 按下与长按调节（平滑斜坡 + 软限幅，无咔哒声/破音）、挂断后双扬声器与语音备忘录恢复、双卡独立 QMI NAS2（状态栏 4+4 信号格 + 5G，关于本机正/背面 SIM 正常）、待机温控与功耗明显回落（电池 `37.5 °C` / `-499..-692 mA`、SoC `46.5–46.9 °C`、`timer reads trapped 747–791/s`、0 故障）。
+> - 仍待修复：设置顶层「蜂窝网络」仍显示 `Off >`、控制中心蜂窝按钮灰色且左上仅 1 行运营商、电话/短信无法选择 SIM 1/2、高负载发热仍偏高（残余 `STExtractionService` / `locationd` / `GCWidgets` / `StocksWidget` 退出）。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
+
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
 
 > **`port/iphone17promax` 分支口径（2026-12-26）**
