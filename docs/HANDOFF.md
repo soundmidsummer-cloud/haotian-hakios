@@ -7,7 +7,7 @@
 
 ---
 
-### port/iphone17promax 分支复测补充（待新包上机）
+### port/iphone17promax 分支复测补充（`f3efb21` 已上机，部分待确认）
 
 当前实机 IDNT 为 iPhone18,3 / V57AP / t8150，逻辑屏 1206×2622。iPhone18,2 / V54AP 仍缺匹配的 IDNT 与音频配置。保留分支显示实验为 kernel-0167，0168 增加驻留内存窗口和重复条目检查。不得依据受窗口限制的 hw.memsize 反推物理内存。
 
@@ -15,6 +15,13 @@
 - **待验收**　设置顶层与内页一致、控制中心展开后的蜂窝按钮与真实开关一致。电话与短信提供共享默认线路菜单，未做逐会话记忆。短信需 WMS 确认线路，切换中应拒发，重试不得换卡。由机主自行验证实际发出线路。
 - **回音**　机主反馈听筒、免提远端均有大回音。旧包一次通话 RX 完成 2778、坏帧 0，TX 完成 2313/2313。计数无法判断声学质量。0170 使用限幅后播放参考做延时估计和相关分量消减。低音量分别验证两条路由及双方同时说话，挂断后看 matched 和 last_lag_samples。可用 `voice_echo=0` 对照。原始日志和音频不入库。
 - **负载**　限制部分服务的重复拉起并补充 GCWidgets、StocksWidget 匹配。对比相同时长的退出次数、温度和定位可用性。限频不能证明 locationd 崩溃已修复。
+
+#### `f3efb21` / P8C 实机记录
+
+- [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641245)、[kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641243)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641220)、[annibale-metal](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641196) 均成功。使用该提交的 kernel 工件内 Darwin 26 库与同版 Metal。沿用 `063ffc2` 命令行、261632 字节驻留 loader 和 V57 身份。Full-f3efb21.xnup 为 32230288 字节，SHA-256 为 `5043c1ca015e6e8fb9bbee3754a70bb317b598a993a15cbb74b29cab87cc8a1e`。纯 RAM 启动 42 项检查全部通过，蜂窝数据会话已建立。
+- 双卡默认主号时 SpringBoard 记录 bars=4、bars2=4。关闭主号后 WMS 确认副号。重新启用主号，双卡均开、数据与语音均为副号时，短暂重绑后出现 `NAS report slot 1, control slot 2`，两路均获得 NR 4 格。该状态仅维持数秒，仍需双卡保持启用并单独切换两项默认值，观察 15 秒以上。关闭副号后数据、语音、WMS 自动回主号，再次启用副号后默认值保持主号。
+- 电话和短信进程均加载线路选择库。此次观察窗口未见菜单选卡写入或通话结束计数。控制中心初次加载时 CellularDataVC=0，SpringBoard 的 CTXPCGetSignalStrengthInfoRequest、CTXPCSubscriptionNameRequest 返回 ENOTSUP。不能由内核上报推断界面已通过。
+- 启动前 540 秒按进程名与 PID 去重。STExtractionService 被终止 14 次，locationd 崩溃 4 次（后两次间隔约 120 秒），GCWidgets 和 StocksWidget 分别出现 4、3 次 watchdog 终止，另有一次 StocksWidget SIGTERM。Preferences 发生一次 0x8badf00d 超时。SoC 最热传感器峰值 70.3 °C，第 480–540 秒中位 44.6 °C。不同负载窗口不可直接比较。发热、重复退出仍未通过。
 
 ### 最新真机验收基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
 

@@ -88,6 +88,7 @@ jobs:
             CC=$compiler python3 scripts/test-sm8750-gauge.py
             CC=$compiler python3 scripts/test-voice-pair.py
             CC=$compiler python3 scripts/test-session.py
+            CC=$compiler python3 scripts/test-dsds-routing.py
           done
 
       - name: Board models (SCMI, TSENS, NAS, touch, UFS, sensors, Wi-Fi, audio, GPU)
