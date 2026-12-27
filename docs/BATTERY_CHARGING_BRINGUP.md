@@ -1,6 +1,8 @@
 # BATTERY_CHARGING_BRINGUP — 电池状态与充电 Phase B
 
-> 证据：**A-06（审计）**、A-01（视频）。当前状态：**未实现/未接线**（haotian 无证据）。本文件把「电池状态读取」与「充电控制」严格分开。
+> **状态更新（2026-12-27，`16dde6e` / `main`）**：**只读电量计已通过真机验收**——`kernel-0104`（`battery_sm8750=1`）经 QUP1 SE5 读取 TI `BQ27Z561@0x55`（SOC/电压/电流/温度准确，1% 虚报已由复读去抖修复，状态栏与控制中心百分比正常）。**尚未解决**：USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动、快充/PD 充电控制。以下 A-06 审计正文保留为历史依据，后续充电开发仍须先完成 Android 只读取证，严禁未经核验写 PMIC/充电寄存器。
+
+> 证据：**A-06（审计）**、A-01（视频）。以下历史审计记录于 `kernel-0104` 之前，把「电池状态读取」与「充电控制」严格分开。
 
 ## 现有通用代码（上游 hakios-xnu-kernel@f6255b62 + 本仓库补丁；均非 haotian 验证）
 - 内核 `drivers/board/battery.c` + `battery_core.h` + `drivers/iokit/BoardBattery.cpp`：面向 feature `battery-uefi`（`drivers/board/board.h:36` `HAKIOS_HAS_BATTERY_UEFI`），只读取 loader 发布的只读缓存页（电压/电流/温度/百分比，含 OCV 回退、平滑、静默判定），并由 `HakiosBatteryReport()` → `HakiosBattery`（`IOPMPowerSource`）呈现给 powerd；`battery_shown=`/`battery_time=` 为测试参数。内核侧不直接访问充电器硬件。

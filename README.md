@@ -41,6 +41,12 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 短信（信息） | ✅ 实测正常 | H-169 至 H-172 + `fd5d99a`：`imagent` `apsd` 内联同步 XPC 守卫（`inline=1`）消除白屏死锁；`MobileSMS` 打开及收发正常，支持顶部 `SIM 1 \| SIM 2` 线路选择与 WMS 确认守卫 |
 | 语音备忘录（麦克风录音） | ✅ 实测正常 | `d602905`、`063ffc2`、`fd5d99a` 与 `16dde6e` 均已验证录音/回放以及通话挂断后自动恢复正常（通话专用 TX 增益与静音不影响语音备忘录） |
 | 电话通话（VoNR / VoLTE） | ✅ 实测正常 | **`fd5d99a` + `16dde6e`（`kernel-0167..0171`）双向通话与静音已验收**：`echo_filter` 回声抑制（`matched=252`）、听筒 `12 dB` + 单声道 `/ 2`、宽音量曲线（`50%=0 dB, 100%=+12 dB`）、步进 `10%`、`echo_filter` 后 `tx_db=12` 增益及 64 位 `voice_soft_limit_i16`；**对方听我方声音清晰响亮、无回音**，**通话中静音（`kern.hakios.voice_mute` + `CXSetMutedCallAction`）对方完全无声、取消静音恢复清晰双向通话**，音量 +/- 与挂断后外放/语音备忘录均正常；支持顶部 `SIM 1 \| SIM 2` 选卡 |
+| 蓝牙（Bluetooth） | 🟡 仅内核就绪 | H-141 内核侧已完成 WCN7861（BT 6.0 `hci=14/lmp=14`）与 `BoardBluetooth` / Skywalk 注册（`bt=2 bt_peri=1`）；**未解决**：iOS 用户态 `BTServer` / `bluetoothd` 仍被 `mkxpc.c` 屏蔽、`com.apple.bluetooth*` 仍由 `xpc-sink` 拦截，设置开关/配对/蓝牙音频未打通 |
+| NFC | 🟡 仅内核待机 | `kernel-0141`（`ST21NFC@0x08`）默认待机（`nfc_sm8750=0`，与触控无引脚冲突）；**未解决**：`nfcd` 被 `mkxpc.c` 屏蔽、`com.apple.nfcd.hwmanager` 被拦截，读卡/IRQ 与 Wallet/SE 适配未打通 |
+| 电池电量与充电 | 🟡 仅只读电量计 | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读 SOC/电压/电流/温度（1% 虚报已修）；**未解决**：无 USB 充电器插拔识别（`pmic_glink`/`battmgr`）、闪电/充电 UI 状态与快充/PD 充电管理，见[电池与充电专题](docs/BATTERY_CHARGING_BRINGUP.md) |
+| 相机（Camera） | 待实现 | `camerad` / `cameraispd` 被 `mkxpc.c` 屏蔽；尚未实现 SM8750 CCI/CSIPHY/IFE/传感器驱动，也未接入上游 `components/camera/` |
+| 指纹 / 生物识别 | 待实现 | `biometrickitd` / `pearld` / `sepd` / `seputil` 被 `mkxpc.c` 屏蔽；无 Apple SEP 硬件，未移植屏下超声波指纹与 BiometricKit 适配 |
+| App Store / Apple ID | 待实现 | 未打包上游 `components/apple-id/` 与 `sapd`（约 45 MB 超出 RAM 盘预算，需落盘 `/usr/local/sapd`）；`mobileactivationd` 未激活、`fairplayd` 不可用（禁将 `libhakios-mescal.dylib` 注入 `locationd`） |
 
 **[离线整合、CI 核验与 RAM 验收手册](docs/OFFLINE.md)** · `main` 与 `port/haotian-offline` 同步 · **170 kernel + 8 OpenCore = 178 patches**。
 

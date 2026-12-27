@@ -24,6 +24,21 @@
 |0171|通话上行静音 `kern.hakios.voice_mute`（静音时保持采集排空、上行 PCM 清零，起停自动复位）并放开 `#hklocd,*` 诊断至 `/dev/console`；配合 `inject_calls.m` 接入 `CXSetMutedCallAction`、`line_ui.m` 单卡控制中心与构造函数日志、`inject_cellular.m` 运营商名缓存及 `mkxpc.c` 准入 `com.apple.gpsd.plist`/`com.apple.locationd.plist`。**`16dde6e` 已实机验证并同步 `main`**：静音对方无声、取消静音恢复双向通话，单卡控制中心正常。**遗留 3 项**：① `16dde6e` 返回桌面拖影回退；② 设置顶层「蜂窝网络」仍 `Off / 关闭`（`SwiftUI.ListCollectionViewCell` `acc="" els=[]` + 未应答 `getInternetDataStatus*`/`getDataStatusBasic*`）；③ `locationd` 转为 `signal 6`（`SIGABRT`）致 `gpsd` 未拉起，残余 `STExtractionService` `ns=28 code=0x105`。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
+## 未解决子系统清单
+
+|子系统|现状|主要阻塞 / 下一步|
+|---|---|---|
+|控制中心拖影回退|`5eaf88e` 正常、`16dde6e` 回退|移除 `tools/line_ui.m` `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退|
+|设置顶层「蜂窝网络」`Off`|子页正常，首页仍 `Off / 关闭`|`SwiftUI.ListCollectionViewCell` `acc="" els=[]`；补齐 `_CTServerConnectionGetCellularDataSettings` 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*`|
+|GNSS / `gpsd` 定位|QMI LOC 已通、`com.apple.gpsd.plist` 已准入|`locationd` 在 `23G90` 转为 `signal 6`（`SIGABRT`）未拉起 `gpsd`；需核对 `23G90` 符号与中止原因|
+|蓝牙用户态|内核 H-141（BT 6.0 / `BoardBluetooth`）已验|`tools/mkxpc.c` 屏蔽 `BTServer`/`bluetoothd`、`xpc-sink` 拦截 `com.apple.bluetooth*`；放行前需单独验证配对与音频|
+|NFC|`kernel-0141` `ST21NFC@0x08` 默认待机（`nfc_sm8750=0`）|`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截；无 Apple SE/`passd` 硬件|
+|电池充电|`kernel-0104` `BQ27Z561@0x55` 只读电量计已验|缺 USB 插拔（`pmic_glink`/`battmgr`）、充电 UI 与充电控制；先 Android 只读取证，详见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
+|相机|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
+|指纹 / 生物识别|未启动|`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽；无 Apple SEP 与屏下超声波指纹适配|
+|App Store / Apple ID|未打包|上游 `components/apple-id/` 与 ~45 MB `sapd` 超出 RAM 盘预算需落盘 `/usr/local/sapd`；`mobileactivationd` 未激活（禁将 `libhakios-mescal.dylib` 注入 `locationd`）|
+|残余退出与实验项|`GCWidgets`/`StocksWidget` 已归零|`STExtractionService` `ns=28 code=0x105` 偶发退出；`bb=1`、`gpu_reclaim=1`、`gpu_ib256=1`、`17 Pro Max` IDNT 仍为 `PENDING_DEVICE_TEST`|
+
 ## 独立开关与回退
 
 |参数|默认及实验|

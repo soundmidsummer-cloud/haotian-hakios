@@ -3,7 +3,13 @@
 > **最新真机验收基线（2026-12-27，`16dde6e` / `kernel-0170..0171`，已同步至 `main` 与 `port/haotian-offline`）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。
 > - 已真机验证通过（汇总 `5eaf88e` + `16dde6e`）：通话静音/取消静音生效（`kern.hakios.voice_mute` + `CXSetMutedCallAction`，静音对方无声、取消静音恢复清晰双向通话，挂断后双扬声器与语音备忘录正常）；控制中心「蜂窝数据」按钮（`CCUIRoundButton id="cellular-button"`）绿色可点击、切换不回弹且飞行模式不受影响；关闭主卡或副卡后控制中心单卡显示运营商与信号格正常、启用双卡恢复两行显示；`locationd` NULL `strlen` 守卫消除 `SIGSEGV` 循环；`GCWidgets`/`StocksWidget` 退出归零（`pandora-sink` 34 服务）；`mkxpc` 准入 `com.apple.gpsd.plist` 与 `com.apple.locationd.plist`（`core=1`）；待机 SoC `43.8 °C`，0 内核故障。
-> - 仍待修复（含 `16dde6e` 根因）：① 控制中心返回桌面拖影在 `16dde6e` 回退（`5eaf88e` 已无拖影，需移除 `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退）；② 设置顶层「蜂窝网络」仍显示 `Off / 关闭`（`SwiftUI.ListCollectionViewCell` `acc="" els=[]`，需补齐 `_CTServerConnectionGetCellularDataSettings` 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*` 应答）；③ `locationd` 转为 `signal 6`（`SIGABRT`）导致 `gpsd` 未被拉起、地图/天气无定位且前台发热卡顿；残余 `STExtractionService` `ns=28 code=0x105` 偶发退出。详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)。
+> - 仍待修复（含 `16dde6e` 根因与全量未解决子系统清单，详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)）：
+>   - **控制中心与设置 UI**：① 控制中心返回桌面拖影在 `16dde6e` 回退（`5eaf88e` 已无拖影，需移除 `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退）；② 设置顶层「蜂窝网络」仍显示 `Off / 关闭`（`SwiftUI.ListCollectionViewCell` `acc="" els=[]`，需补齐 `_CTServerConnectionGetCellularDataSettings` 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*` 应答）。
+>   - **GNSS / `gpsd` 定位**：`com.apple.gpsd.plist` 已准入（`core=1`），`kernel-0170` 已消除 `locationd` `SIGSEGV`，但 `locationd` 转为 `signal 6`（`SIGABRT`）导致 `gpsd` 未被拉起、地图/天气无定位且前台发热卡顿；残余 `STExtractionService` `ns=28 code=0x105` 偶发退出。
+>   - **蓝牙用户态**：内核侧 H-141（BT 6.0 / `BoardBluetooth`）已验；用户态 `BTServer` / `bluetoothd` 仍被 `mkxpc.c` 屏蔽、`com.apple.bluetooth*` 仍由 `xpc-sink` 拦截。
+>   - **NFC**：`kernel-0141`（`ST21NFC@0x08`）仅默认待机（`nfc_sm8750=0`）；`nfcd` 被屏蔽、无 Apple SE / `passd`。
+>   - **电池充电**：只读 `BQ27Z561@0x55` 电量计已验；USB 插拔识别（`pmic_glink`/`battmgr`）、充电 UI 与充电控制未实现，详见 [`docs/BATTERY_CHARGING_BRINGUP.md`](docs/BATTERY_CHARGING_BRINGUP.md)。
+>   - **相机 / 指纹 / App Store**：`camerad`/`cameraispd` 被屏蔽且无 SM8750 相机驱动；`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽且无 Apple SEP/屏下指纹适配；上游 `components/apple-id/` 与 ~45 MB `sapd` 未打包（超出 RAM 盘预算）、`mobileactivationd` 未激活、`fairplayd` 不可用。
 > - 历史基线：`fd5d99a`（`kernel-0167..0169`，168 + 8 = 176 补丁）与 `063ffc2`（`kernel-0166`，165 + 8 = 173 补丁，见 `EVIDENCE_LEDGER.md`）。
 
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
