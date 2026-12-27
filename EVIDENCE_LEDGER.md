@@ -649,3 +649,7 @@
 - 在 f6255b6 干净树顺序应用前 148 个内核补丁，用 git diff 生成 0150。完整序列现为 149 kernel + 8 opencore。独立的 Annibale 补丁仍为 4 个。未改产品 JSON、芯片频表及 splash 保留区。
 - scripts/power/display.c 编译实际驱动并模拟寄存器、映射和 CTL_FLUSH，测试默认三槽、双槽映射、256 次连续换帧、超容量、丢帧及退出恢复。scripts/power/rows.cpp 测试原始行复制和队列归还。GCC、Clang、GCC ASan/UBSan 宿主测试通过。scripts/test-port-boundaries.py 覆盖显示对照命令差异、身份不匹配、缺失路径及越卷路径。D-04 与 D-05 均 PENDING_DEVICE_TEST。
 - 启动校验修正。uefi/repo/arch/arm64/boot/src/adb.c:699–735、895–896、933–934 分开处理 info 和 images。scripts/run-power.sh 在 start 前读取 images，核对非空内核、RAM disk 及完整 cmdline。在隔离 PATH 下用真实 loader 输出模板回归，info 响应、错误参数和空 RAM disk 均不发送 start，匹配时只发送一次。设备未连接。
+
+### A-42.1 宿主头文件隔离
+
+32e29b6 的 kernel 52043177596 与 4da408e 的 kernel 52043510866 在 Apple Clang 宿主 rows.cpp 阶段失败。libc++ 间接包含的系统 time.h 被 -I drivers/board 下的同名板级文件遮蔽，继而缺少 kern/clock.h。scripts/test-power.py 改用 -iquote，scripts/power/rows.cpp 显式包含系统 time.h，Linux 也能复现并拦截旧参数。未调整内核编译参数，未改补丁。

@@ -33,7 +33,7 @@ def run(name, substitutions):
             flags = ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                      "-fno-omit-frame-pointer", "-no-pie"]
         subprocess.run([compiler, std, "-Wall", "-Werror", *flags,
-                        "-I", BOARD, src, "-o", binary], check=True)
+                        "-iquote", BOARD, src, "-o", binary], check=True)
         subprocess.run([binary], check=True)
 
 

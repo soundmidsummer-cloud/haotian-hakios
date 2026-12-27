@@ -1,4 +1,6 @@
 // Compile the actual presenter copy and drop path against host buffers and lock assertions.
+// Host SDK headers must win over drivers/board/time.h (Apple libc++ includes it via vector).
+#include <time.h>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
