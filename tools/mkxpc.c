@@ -318,6 +318,7 @@ is_denied(const char *filename)
 		"ReportCrash", "datamigrator", "purplebuddy", "nearbyd",
 		"wifi", "WiFi", "nanotimekit", "spaceattributiond",
 		"StatusKitAgent", "com.apple.passd",
+		"STExtractionService", "StreamingUnzipService",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {

@@ -829,9 +829,11 @@ XTRAJOB
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
+		<string>com.apple.STExtractionService</string>
 		<string>com.apple.ScreenTimeAgent.communication</string>
 		<string>com.apple.ScreenTimeAgent.persistence</string>
 		<string>com.apple.ScreenTimeAgent.private</string>
+		<string>com.apple.StreamingUnzipService</string>
 		<string>com.apple.nearbyd.xpc.nearbyinteraction</string>
 		<string>com.apple.nearbyd.xpc.nearbyinteraction.observer</string>
 		<string>com.apple.nfcd.hwmanager</string>
@@ -864,6 +866,8 @@ XTRAJOB
 		<true/>
 		<key>com.apple.BluetoothDOServer</key>
 		<true/>
+		<key>com.apple.STExtractionService</key>
+		<true/>
 		<key>com.apple.ScreenTimeAgent.communication</key>
 		<true/>
 		<key>com.apple.ScreenTimeAgent.persistence</key>
@@ -877,6 +881,8 @@ XTRAJOB
 		<key>com.apple.StatusKit.publish</key>
 		<true/>
 		<key>com.apple.StatusKit.subscribe</key>
+		<true/>
+		<key>com.apple.StreamingUnzipService</key>
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>

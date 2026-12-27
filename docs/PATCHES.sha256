@@ -176,6 +176,7 @@ fe672378eff77a203ec3e6c23c39be0f5d53c0c7c7dd8134a7548ce8afeb4c8f  patches/kernel
 243aa56fbf8473cf83a13e6133dbb4c1b4b7bdcb57fe288e725764c595c95a8f  patches/kernel-0167-nas-dsds-sms-route.patch
 5b91c76e687e59c01bec469d5be598ecd97136b7afb4d31d573cfdb413f7acdf  patches/kernel-0168-call-echo-and-mic-valid-samples.patch
 f6c60b8423389be91f2d6ad95abb754e34ba57b83243d31b9f11c47726546967  patches/kernel-0169-voice-loudness-volume-and-tx-gain.patch
+3b3ea3d12c64e931fac0d760898cf0d401db9c6b886807e191f604ccbe43cf96  patches/kernel-0170-locationd-null-str-guard.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch

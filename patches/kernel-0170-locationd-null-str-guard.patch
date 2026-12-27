@@ -1,0 +1,127 @@
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 89be620..055ddad 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -33,6 +33,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/time.h>
+@@ -66,6 +67,93 @@ note(const char *fmt, int a, int b)
+ 	fflush(f);
+ }
+ 
++static bool g_is_locationd;
++static bool g_is_locationd_checked;
++
++static bool
++is_locationd_proc(void)
++{
++	if (__builtin_expect(!g_is_locationd_checked, 0)) {
++		const char *nm = getprogname();
++		g_is_locationd = (nm != NULL && nm[0] == 'l' && nm[1] == 'o' && nm[2] == 'c' &&
++		    nm[3] == 'a' && nm[4] == 't' && nm[5] == 'i' && nm[6] == 'o' &&
++		    nm[7] == 'n' && nm[8] == 'd' && nm[9] == '\0');
++		g_is_locationd_checked = true;
++	}
++	return g_is_locationd;
++}
++
++static void
++loc_console(const char *fmt, ...)
++{
++	char buf[256];
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
++	va_end(ap);
++	if (n <= 0) return;
++	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
++	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++	if (fd >= 0) {
++		(void)write(fd, buf, (size_t)n);
++		close(fd);
++	}
++}
++
++static uint32_t g_null_strlen_hits, g_null_strnlen_hits, g_null_strcmp_hits, g_null_strncmp_hits;
++
++static size_t
++hk_strlen(const char *s)
++{
++	if (__builtin_expect(s == NULL, 0)) {
++		if (is_locationd_proc()) {
++			uint32_t h = __atomic_add_fetch(&g_null_strlen_hits, 1u, __ATOMIC_RELAXED);
++			if (h <= 3u) loc_console("locationd: guarded NULL strlen (#%u)\n", h);
++			return 0;
++		}
++	}
++	return strlen(s);
++}
++
++static size_t
++hk_strnlen(const char *s, size_t maxlen)
++{
++	if (__builtin_expect(s == NULL, 0)) {
++		if (is_locationd_proc()) {
++			uint32_t h = __atomic_add_fetch(&g_null_strnlen_hits, 1u, __ATOMIC_RELAXED);
++			if (h <= 3u) loc_console("locationd: guarded NULL strnlen (#%u)\n", h);
++			return 0;
++		}
++	}
++	return strnlen(s, maxlen);
++}
++
++static int
++hk_strcmp(const char *a, const char *b)
++{
++	if (__builtin_expect(a == NULL || b == NULL, 0)) {
++		if (is_locationd_proc()) {
++			uint32_t h = __atomic_add_fetch(&g_null_strcmp_hits, 1u, __ATOMIC_RELAXED);
++			if (h <= 3u) loc_console("locationd: guarded NULL strcmp (#%u)\n", h);
++			return (a == b) ? 0 : (a ? 1 : -1);
++		}
++	}
++	return strcmp(a, b);
++}
++
++static int
++hk_strncmp(const char *a, const char *b, size_t n)
++{
++	if (__builtin_expect(a == NULL || b == NULL, 0)) {
++		if (is_locationd_proc()) {
++			uint32_t h = __atomic_add_fetch(&g_null_strncmp_hits, 1u, __ATOMIC_RELAXED);
++			if (h <= 3u) loc_console("locationd: guarded NULL strncmp (#%u)\n", h);
++			return (n == 0 || a == b) ? 0 : (a ? 1 : -1);
++		}
++	}
++	return strncmp(a, b, n);
++}
++
+ static int
+ hk_proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t buffersize)
+ {
+@@ -460,6 +548,11 @@ init(void)
+ 		if (fd >= 0) { dup2(fd, 2); close(fd); }
+ 	}
+ 	apply_patches();
++	loc_console("locationd: null-str-guard active (slide=%#lx strlen=%p strcmp=%p plat_strlen=%p)\n",
++	    (long)locationd_slide,
++	    dlsym(RTLD_DEFAULT, "strlen"),
++	    dlsym(RTLD_DEFAULT, "strcmp"),
++	    dlsym(RTLD_DEFAULT, "_platform_strlen"));
+ 	steps_start();          /* (the phone's step counter, as the sensor processor's: 8 above) */
+ }
+ 
+@@ -468,4 +561,8 @@ __attribute__((used)) static const struct { const void *replacement, *replacee;
+ 	{ (const void *)hk_proc_pidpath_audittoken, (const void *)proc_pidpath_audittoken },
+ 	{ (const void *)hk_coregps_is_available, (const void *)$s7CoreGPS11isAvailableSbyF },
+ 	{ (const void *)hk_bootstrap_look_up, (const void *)bootstrap_look_up },
++	{ (const void *)hk_strlen, (const void *)strlen },
++	{ (const void *)hk_strnlen, (const void *)strnlen },
++	{ (const void *)hk_strcmp, (const void *)strcmp },
++	{ (const void *)hk_strncmp, (const void *)strncmp },
+ };

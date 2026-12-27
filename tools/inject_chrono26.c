@@ -132,6 +132,26 @@ rw_chrono_ends_with(const char *s, const char *suffix)
     return slen >= xlen && strcmp(s + slen - xlen, suffix) == 0;
 }
 
+static inline __attribute__((unused)) bool
+rw_chrono_contains_ci(const char *hay, const char *needle)
+{
+    if (!hay || !needle || needle[0] == '\0') return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char ca = (unsigned char)p[i];
+            unsigned char cb = (unsigned char)needle[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+            if (ca != cb) break;
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
 static inline __attribute__((unused)) const char *
 rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_home, bool allow_watchdog_widgets)
 {
@@ -147,6 +167,8 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
             RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID,
             RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID,
             RW_CHRONO_BLOCKED_SCREENTIME_WIDGET_BID,
+            "com.apple.stocks.widget",
+            "com.apple.weather.widget",
         };
         for (size_t i = 0; i < sizeof(kWatchdogWidgets) / sizeof(kWatchdogWidgets[0]); i++) {
             if (strcmp(bundle_id, kWatchdogWidgets[i]) == 0) {
@@ -163,6 +185,11 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
             if (rw_chrono_ends_with(bundle_id, kWatchdogSuffixes[i])) {
                 return bundle_id;
             }
+        }
+        if (rw_chrono_contains_ci(bundle_id, "gcwidgets") ||
+            (rw_chrono_contains_ci(bundle_id, "stocks") && rw_chrono_contains_ci(bundle_id, "widget")) ||
+            (rw_chrono_contains_ci(bundle_id, "gamecenter") && rw_chrono_contains_ci(bundle_id, "widget"))) {
+            return bundle_id;
         }
     }
     return NULL;
@@ -640,13 +667,18 @@ static const char *rw_chrono_match_blocked_obj(id obj, int depth)
             const char *match = rw_chrono_match_blocked_widget_bundle_id_v57(s, g_allow_home_lockscreen, false);
             if (match) return match;
         }
-        SEL url = sel_registerName("bundleURL"), last = sel_registerName("lastPathComponent");
-        if (rw_chrono_responds(obj, url)) {
-            id path = ((id (*)(id, SEL))objc_msgSend)(obj, url);
-            if (path && rw_chrono_responds(path, last)) {
-                const char *file = rw_chrono_nsstring_utf8(((id (*)(id, SEL))objc_msgSend)(path, last));
-                if (file && !strcmp(file, "GCWidgets.appex")) return "GCWidgets.appex";
-                if (file && !strcmp(file, "StocksWidget.appex")) return "StocksWidget.appex";
+        const char *url_sels[] = { "bundleURL", "url" };
+        SEL last = sel_registerName("lastPathComponent");
+        for (unsigned i = 0; i < sizeof(url_sels)/sizeof(url_sels[0]); ++i) {
+            SEL url = sel_registerName(url_sels[i]);
+            if (rw_chrono_responds(obj, url)) {
+                id path = ((id (*)(id, SEL))objc_msgSend)(obj, url);
+                if (path && rw_chrono_responds(path, last)) {
+                    const char *file = rw_chrono_nsstring_utf8(((id (*)(id, SEL))objc_msgSend)(path, last));
+                    if (file && !strcmp(file, "GCWidgets.appex")) return "GCWidgets.appex";
+                    if (file && !strcmp(file, "StocksWidget.appex")) return "StocksWidget.appex";
+                    if (file && !strcmp(file, "WeatherWidget.appex")) return "WeatherWidget.appex";
+                }
             }
         }
     }
@@ -909,12 +941,10 @@ static void try_hook_extensionfoundation_now(void)
 
     if (hooked > 0u) {
         atomic_store_explicit(&g_ex_hooks_installed, true, memory_order_release);
-        if (rw_chrono_should_log_init(g_chrono_verbose)) {
-            klog("[hakios26-chrono] installed %u ExtensionFoundation guard hooks (home=%s watchdog=%s)\n",
-                 hooked,
-                 g_allow_home_lockscreen ? "off" : "on",
-                 g_allow_watchdog_widgets ? "off" : "on");
-        }
+        klog("[hakios26-chrono] installed %u ExtensionFoundation guard hooks (home=%s watchdog=%s)\n",
+             hooked,
+             g_allow_home_lockscreen ? "off" : "on",
+             g_allow_watchdog_widgets ? "off" : "on");
     }
     pthread_mutex_unlock(&g_hook_lock);
 }

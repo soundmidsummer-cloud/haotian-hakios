@@ -102,6 +102,7 @@ mic = (board / 'mic_sm8750.c').read_text()
 nas = (board / 'nas.c').read_text()
 loc = (k / 'components/location/inject_locationd_gnss.c').read_text()
 assert 'vm_read_overwrite(' in loc and 'got == size' in loc
+assert 'hk_strlen' in loc and 'hk_strcmp' in loc
 assert 'memcmp((const void *)(uintptr_t)at' not in loc
 assert 'voice_audio_enable, CTLFLAG_RD' in audio and 'ven == 1u' in audio
 assert 'en == 1U' in (k / 'drivers/iokit/HakiosBaseband.cpp').read_text()

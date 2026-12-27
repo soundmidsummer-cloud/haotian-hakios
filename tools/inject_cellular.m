@@ -6693,6 +6693,15 @@ hakios_cellular_init(void)
 	}
 	if (prefs) {
 		hook_cc_dynamic_classes();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC),
+		    dispatch_get_main_queue(), ^{
+			static BOOL settings_probed;
+			if (settings_probed) return;
+			settings_probed = YES;
+			probe_dump_chain("SettingsApp.CellularDataListItemProvider");
+			probe_dump_chain("SettingsApp.SingleItemCellularTelephonyStateProvider");
+			probe_dump_chain("SettingsApp.CellularTelephonyStateProvider");
+		});
 	}
 	if (phone_or_sms) {
 		/* Local notification only. Never rewrite the mask or the data slot here. */
