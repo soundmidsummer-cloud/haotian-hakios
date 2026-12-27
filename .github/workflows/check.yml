@@ -106,6 +106,13 @@ jobs:
           python3 scripts/test-port-boundaries.py
           bash boot/uefi-loader/build.sh
 
+      - name: Upload built resident ADB loader.efi
+        uses: actions/upload-artifact@v4
+        with:
+          name: haotian-uefi-loader-${{ github.sha }}
+          path: phone/work/xuefi-loader-out
+          retention-days: 14
+
       - name: pack_boot_payload.py selftest (unified payload + SHA256 + tamper negative)
         working-directory: phone
         run: python3 scripts/pack_boot_payload.py --selftest

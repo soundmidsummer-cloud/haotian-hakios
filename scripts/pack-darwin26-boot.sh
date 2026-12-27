@@ -1293,7 +1293,7 @@ PY
 fi
 
 # Assemble etc/var.skel cleanly: persona.kb first, all parent dirs guaranteed before appended files,
-# and verify size < 32768 bytes (init/init.c mount_writable() skeleton[32768] buffer).
+# and verify size < 262144 bytes (init/init.c mount_writable() skeleton[262144] buffer).
 "$PY" - "$TREE/etc/var.skel" "$STAGE_WORK/varcache.skel" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -1399,8 +1399,8 @@ if varcache is not None and varcache.is_file():
             seen_dirs.add(parts[4])
         tail.append(line)
 out = ("\n".join(head + orig_lines + tail) + "\n").encode("utf-8")
-if len(out) >= 32768:
-    sys.exit(f"pack-darwin26-boot.sh: etc/var.skel is {len(out)} bytes (>= 32768 byte init.c buffer limit)")
+if len(out) >= 262144:
+    sys.exit(f"pack-darwin26-boot.sh: etc/var.skel is {len(out)} bytes (>= 262144 byte init.c buffer limit)")
 print(f"   var.skel   {len(out)} bytes, {len(head + orig_lines + tail)} lines")
 p.write_bytes(out)
 PY

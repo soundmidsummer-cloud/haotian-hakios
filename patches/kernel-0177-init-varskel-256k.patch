@@ -1,0 +1,12 @@
+diff --git a/init/init.c b/init/init.c
+--- a/init/init.c
++++ b/init/init.c
+@@ -1407,7 +1407,7 @@
+ static void
+ mount_writable(void)
+ {
+-	static char skeleton[32768];
++	static char skeleton[262144];
+ 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
+ 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+ 	int ok, fd, made = 0, files = 0;

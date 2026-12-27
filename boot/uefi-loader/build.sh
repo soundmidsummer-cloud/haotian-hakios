@@ -53,6 +53,7 @@ PIN=$(awk '/^\[uefi\]/{f=1;next} /^\[/{f=0} f && $1=="sha"{sub("sha[ \t]*=[ \t]*
 if [ "$CHECK" = 1 ]; then
 	grep -q '"hakios,secondary-entry"' "$PATCH" || die "patch does not rename the secondary-entry property"
 	grep -q 'bootcpu=' "$PATCH" && grep -q 'aff2' "$PATCH" || die "patch does not add the Aff2 bootcpu probe"
+	grep -q 'MAX_MEM_SIZE_LIMIT' "$PATCH" && grep -q '"memsize"' "$PATCH" || die "patch does not add memsize window support"
 	echo "uefi-loader check: ok (provided xnu-uefi pin ${PIN:0:10}, patch $(sha256sum "$PATCH" 2>/dev/null | cut -c1-12 || shasum -a 256 "$PATCH" | cut -c1-12), flags: $HAOTIAN_CFLAGS)"
 	exit 0
 fi
@@ -70,7 +71,13 @@ rm -rf "$WORK/repo/.git" "$WORK/repo/.git-upstream-provided" "$WORK/repo/__pycac
 python3 - "$WORK/repo" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
-for rel in ("arch/arm64/boot/src/run.c", "arch/arm64/boot/src/othercore_start.c"):
+for rel in (
+    "arch/arm64/boot/src/conventions.h",
+    "arch/arm64/boot/src/payload.c",
+    "arch/arm64/boot/src/window.c",
+    "arch/arm64/boot/src/run.c",
+    "arch/arm64/boot/src/othercore_start.c",
+):
     p = root / rel
     p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
 PY
@@ -149,7 +156,8 @@ if d[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", d, pe + 4)[0] != 0xAA64
 sysname = struct.unpack_from("<H", d, pe + 24 + 68)[0]
 if sysname != 10:
     sys.exit(f"uefi-loader: loader.efi subsystem {sysname} is not an EFI application")
-for lit in (b"XNULOADER v3", b"adb: connected", b"hakios,secondary-entry", b"product/audio: acoustic-id"):
+for lit in (b"XNULOADER v3", b"adb: connected", b"hakios,secondary-entry", b"product/audio: acoustic-id",
+            b"invalid or duplicate payload memsize", b"resident window "):
     if lit not in d:
         sys.exit(f"uefi-loader: loader.efi does not contain {lit!r}")
 if b"darwin,secondary-entry" in d:
