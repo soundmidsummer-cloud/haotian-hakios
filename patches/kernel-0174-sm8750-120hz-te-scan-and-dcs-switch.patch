@@ -1,0 +1,286 @@
+diff --git a/drivers/board/backlight_core.h b/drivers/board/backlight_core.h
+--- a/drivers/board/backlight_core.h
++++ b/drivers/board/backlight_core.h
+@@ -211,6 +211,14 @@
+ #define DSI_DT_DCS_LONG_WRITE           0x39
+ #define DSI_CMD_LAST                    0x80
+ #define DSI_CMD_LONG                    0x40
++
++static inline uint32_t
++bl_dcs_short1_word(uint8_t cmd, uint8_t param, bool last)
++{
++	return (uint32_t)cmd | ((uint32_t)param << 8) |
++	    ((uint32_t)DSI_DT_DCS_SHORT_WRITE_1 << 16) |
++	    ((uint32_t)(last ? DSI_CMD_LAST : 0u) << 24);
++}
+ 
+ static inline unsigned
+ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsigned channel, uint32_t words[4],
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -107,6 +107,7 @@
+ /* (the display driver asks, from its own thread, while the drivers are started: the second to ask waits for the first's answer) */
+ static LCK_GRP_DECLARE(bl_lock_group, "backlight");
+ static LCK_MTX_DECLARE(bl_choose_lock, &bl_lock_group);
++static LCK_MTX_DECLARE(bl_dsi_lock, &bl_lock_group);
+ 
+ static void
+ bl_choose(void)
+@@ -466,6 +467,86 @@
+ 	return true;
+ }
+ 
++bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
++
++bool
++hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length)
++{
++	uint32_t control, dma_control;
++	bool sent, error;
++
++	if (words == NULL || nwords < 2 || nwords > 8 || (nwords & 1u) != 0 ||
++	    length == 0 || length > nwords * 4u) {
++		return false;
++	}
++	bl_choose();
++	if (profile.backend != BL_DCS || profile.dsi == 0) {
++		return false;
++	}
++	lck_mtx_lock(&bl_dsi_lock);
++	if (dsi == 0 && !dcs_start()) {
++		lck_mtx_unlock(&bl_dsi_lock);
++		return false;
++	}
++	if (!dsi_reachable(true)) {
++		lck_mtx_unlock(&bl_dsi_lock);
++		return false;
++	}
++	control = rd(dsi + DSI_CTRL);
++	if (!(control & DSI_CTRL_ENABLE)) {
++		lck_mtx_unlock(&bl_dsi_lock);
++		return false;
++	}
++	if (profile.video_mode) {
++		int_clear(INT_VIDEO_DONE);
++		(void)int_wait(INT_VIDEO_DONE, 40000);
++	} else {
++		uint64_t until = now_us() + 20000;
++
++		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
++			delay(50);
++		}
++	}
++	if (!found_known) {
++		found_dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
++		found_cmd_mode = (control & DSI_CTRL_CMD_MODE) != 0;
++		found_known = true;
++	}
++	if (!found_cmd_mode) {
++		wr(dsi + DSI_CTRL, control | DSI_CTRL_CMD_MODE);
++	}
++	int_clear(INT_CMD_DMA_DONE | INT_ERROR);
++	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
++	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
++	delay(1);
++	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
++	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
++	for (unsigned i = 0; i < nwords; i++) {
++		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
++	}
++	dma_control = found_dma_control;
++	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
++	wr(dsi + DSI_DMA_CMD_LENGTH, length);
++	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
++	sent = int_wait(INT_CMD_DMA_DONE, 20000);
++	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
++	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
++	delay(1);
++	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
++	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
++	if (!found_cmd_mode) {
++		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
++	}
++	int_clear(INT_CMD_DMA_DONE);
++	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
++	if (!sent || error) {
++		say("backlight: dcs: raw cmd (%u words, %u B) sent=%d err=%d int=%#x status=%#x\n",
++		    nwords, length, sent ? 1 : 0, error ? 1 : 0, rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS));
++	}
++	lck_mtx_unlock(&bl_dsi_lock);
++	return sent && !error;
++}
++
+ /* ---- the light, followed ------------------------------------------------------------------------- */
+ 
+ /* the light at `level': false when the panel could not be told (then it is to be tried again) */
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -39,12 +39,14 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ 
++#include "backlight_core.h"
+ #include "kernel.h"
+ #include "log.h"
+ 
+ #define dpu_say(...) hakios_say("dpu_sm8750: " __VA_ARGS__)
+ 
+ extern boolean_t pmap_valid_address(uint64_t pa);
++extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -220,6 +222,8 @@
+ void hakios_dpu_sm8750_scale_abort(void);
+ void hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow);
+ void hakios_dpu_sm8750_quiesce(void);
++bool hakios_dpu_sm8750_scan_start(void);
++bool hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line);
+ 
+ #ifndef DPU_SM8750_HOST_TEST
+ static inline uint32_t
+@@ -572,6 +576,54 @@
+ 		dpu_say("intf%u: timing %08x cfg %08x frame %u line %u; +20ms: frame %u\n",
+ 		    n, dpu_reg(i + 0x0u), dpu_reg(i + 0x4u), frame, line, dpu_reg(i + 0xacu));
+ 	}
++	{
++		uint32_t i = INTF(1);
++		uint32_t f0 = dpu_reg(i + 0xacu);
++		delay_for_interval(100, NSEC_PER_MSEC);
++		uint32_t df = dpu_reg(i + 0xacu) - f0;
++		dpu_say("intf1: 100ms delta=%u frames (~%u Hz)\n", df, df * 10u);
++	}
++}
++
++static void
++dpu_apply_hz_switch(uint32_t hz)
++{
++	/* Exact haotian.dts o2_42_02_0a qcom,mdss-dsi-timing-switch-command (HS mode). */
++	uint8_t val = (hz == 120u) ? 0x00u : 0x01u;
++	uint32_t pkt1[2] = { bl_dcs_short1_word(0x6du, val, true), 0u };
++	uint32_t pkt2[4] = {
++		bl_dcs_short1_word(0x6fu, 0x14u, false),
++		bl_dcs_short1_word(0x35u, 0x66u, false),
++		bl_dcs_short1_word(0x6fu, 0x04u, false),
++		bl_dcs_short1_word(0x35u, val, true),
++	};
++	bool ok1 = hakios_backlight_dcs_send_words(pkt1, 2u, 4u);
++	bool ok2 = ok1 && hakios_backlight_dcs_send_words(pkt2, 4u, 16u);
++	delay_for_interval(50, NSEC_PER_MSEC);
++	uint32_t i = INTF(1);
++	uint32_t f0 = dpu_reg(i + 0xacu);
++	delay_for_interval(100, NSEC_PER_MSEC);
++	uint32_t df = dpu_reg(i + 0xacu) - f0;
++	dpu_say("dpu_hz=%u switch %s (p1=%d p2=%d) -> 100ms delta=%u frames (~%u Hz)\n",
++	    hz, ok2 ? "ok" : "FAILED", ok1 ? 1 : 0, ok2 ? 1 : 0, df, df * 10u);
++}
++
++bool
++hakios_dpu_sm8750_scan_start(void)
++{
++	return g_dpu.mdss != 0;
++}
++
++bool
++hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line)
++{
++	if (g_dpu.mdss == 0 || frame == NULL || line == NULL) {
++		return false;
++	}
++	uint32_t i = INTF(1);
++	*line = dpu_reg(i + 0xb0u);
++	*frame = dpu_reg(i + 0xacu);
++	return true;
+ }
+ #endif /* !DPU_SM8750_HOST_TEST */
+ 
+@@ -716,6 +768,13 @@
+ 		return -1;
+ 	}
+ 	dpu_look(fb_phys);
++	{
++		uint32_t req_hz = 0;
++		if (PE_parse_boot_argn("dpu_hz", &req_hz, sizeof(req_hz)) &&
++		    (req_hz == 60u || req_hz == 120u)) {
++			dpu_apply_hz_switch(req_hz);
++		}
++	}
+ 	if (mode == 2u) {
+ 		dpu_say("dpu_flip=2 read-only look() done\n");
+ 		return -1;
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -4633,7 +4633,9 @@
+  * clock of its registers -- turned on where off, exactly the two writes display_probe() makes, nothing
+  * else written -- and every read after that looks again that the last of them still runs.
+  */
+-static bool scan_ready, scan_video;
++extern bool hakios_dpu_sm8750_scan_start(void);
++extern bool hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line);
++static bool scan_ready, scan_video, scan_sm8750;
+ 
+ /*
+  * A video panel (redwood's, display_probe() there: intf1's timing engine on, 476 clocks a line, 2432 lines a refresh at
+@@ -4656,6 +4658,12 @@
+ 		return true;
+ 	}
+ 	if (!hakios_board_has(HAKIOS_HAS_DISPLAY_SCAN) || !display_layout_known()) {
++		if (hakios_dpu_sm8750_scan_start()) {
++			scan_sm8750 = true;
++			scan_ready = true;
++			scan_video = false;
++			return true;
++		}
+ 		return false;                   /* (the board does not say where) */
+ 	}
+ 	need(&gcc);
+@@ -4695,6 +4703,9 @@
+ {
+ 	if (!scan_ready) {
+ 		return false;
++	}
++	if (scan_sm8750) {
++		return hakios_dpu_sm8750_scan(frame, line);
+ 	}
+ 	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
+ 		scan_ready = false;             /* somebody took the registers' clock: never read them again */
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -2576,6 +2576,9 @@
+ 		return;
+ 	}
+ 	IOLockLock(fLock);
++	const uint32_t hz = refreshHz();
++	const uint32_t late1_ms = (1000u / hz) + 4u;
++	const uint32_t late2_ms = (2000u / hz) + 1u;
+ 	if (gFps && (fSecStart == 0 || began - fSecStart >= usToAbs(1000000))) {
+ 		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate) */
+ 		if (fSecMovingFrames >= 2) {
+@@ -2583,10 +2586,10 @@
+ 
+ 			absolutetime_to_nanoseconds(fSecStart, &start_ms);
+ 			start_ms /= NSEC_PER_MSEC;
+-			IOLog("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
++			IOLog("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over %u ms, %u over %u\n",
+ 			    start_ms / 1000, start_ms % 1000, fSecFrames, moving_us ? (uint32_t) (fSecMovingFrames * 1000000ull / moving_us) : 0,
+ 			    moving_us ? (uint32_t) (fSecMovingFrames * 10000000ull / moving_us % 10) : 0, fSecMovingFrames, moving_us / 1000,
+-			    fSecLongest, fSecLate, fSecLate2);
++			    fSecLongest, fSecLate, late1_ms, fSecLate2, late2_ms);
+ 		}
+ 		fSecStart = began;
+ 		fSecMoving = 0;
+@@ -2604,8 +2607,8 @@
+ 			fSecMoving += began - fLastFrame;
+ 			fSecMovingFrames++;
+ 			fSecLongest = nanos > fSecLongest ? (uint32_t) nanos : fSecLongest;
+-			fSecLate += nanos > 20;
+-			fSecLate2 += nanos > 34;
++			fSecLate += nanos > late1_ms;
++			fSecLate2 += nanos > late2_ms;
+ 		}
+ 	}
+ 	fLastFrame = began;

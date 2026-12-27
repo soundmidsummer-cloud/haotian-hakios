@@ -481,6 +481,7 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/patches/kernel-0155-opt-in-scene-thermal-dcvs-and-idle.patch" 'ht_classify' 'kernel-0155 provides scene selection'
 	has "$ROOT/patches/kernel-0172-opt-in-wide-qseed-pair.patch" 'dpu_wide_layout' 'kernel-0172 shares the native display buffers'
 	has "$ROOT/patches/kernel-0173-resident-window-guards.patch" 'requested & ~(BASE_ALIGN - 1)' 'kernel-0173 guards resident window alignment and duplicates'
+	has "$ROOT/patches/kernel-0174-sm8750-120hz-te-scan-and-dcs-switch.patch" 'hakios_dpu_sm8750_scan' 'kernel-0174 wires SM8750 INTF1 TE scan and opt-in dpu_hz switch'
 	has "$ROOT/patches/annibale/0004-air-identity-and-quiet-heartbeat.patch" 'metal_quiet=1' 'annibale/0004 heartbeat control'
 	has "$ROOT/scripts/build-annibale-metal.sh" '0004-*)' 'Annibale 0004 routed to pinned source'
 	has "$ROOT/.github/workflows/check.yml" 'test-port-boundaries.py' 'check runs packer and capture tests'
