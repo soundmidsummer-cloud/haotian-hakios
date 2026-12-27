@@ -27,7 +27,17 @@ struct IOMobileFramebuffer {
 };
 /* DROP */
 
+/* RATE */
 int main() {
+	unsigned ok = 0;
+	for (unsigned n = 1; n <= 3; ++n) {
+		ok = scanFastPeriods(ok, 1, 8333333);
+		assert(ok == n);
+	}
+	assert(!scanFastPeriods(2, 1, 16585000));
+	assert(!scanFastPeriods(2, 2, 8333333));
+	assert(!scanFastPeriods(2, 1, 0));
+	assert(!scanFastPeriods(2, 1, 8750001));
 	const unsigned width = 1320 * 4;
 	const int height = 2868;
 	for (unsigned stride : {5280u, 5312u, 5376u, 6144u, 6656u}) {

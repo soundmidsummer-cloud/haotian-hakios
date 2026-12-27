@@ -17,7 +17,7 @@ static unsigned sleeps;
 /* Reuse the kernel initializer with simulated VIG registers and mapped splash. */
 static uint32_t regs[MDSS_SIZE / 4];
 static uint64_t splash[SPLASH_SIZE / 8];
-static unsigned enable, scale = 1, mapped, length, stuck, writes;
+static unsigned clean, enable, scale = 1, mapped, length, stuck, writes;
 static bool managed;
 static uint32_t dpu_reg(uint32_t off) {
 	assert(off < MDSS_SIZE && !(off & 3));
@@ -32,6 +32,7 @@ static void dpu_reg_wr(uint32_t off, uint32_t value) {
 static bool PE_parse_boot_argn(const char *key, uint32_t *v, size_t n) {
 	assert(n == sizeof(*v));
 	if (!strcmp(key, "dpu_wide")) *v = enable;
+	else if (!strcmp(key, "dpu_clean")) *v = clean;
 	else if (!strcmp(key, "dpu_scale")) *v = scale;
 	else if (!strcmp(key, "dpu_flip")) *v = 1;
 	else return false;
@@ -65,6 +66,43 @@ static int start(unsigned mode) {
 		dpu_reg_wr(b + SSPP_YSTRIDE0, 5760);
 	}
 	return hakios_dpu_sm8750_init(SPLASH_PHYS, (uint8_t *)splash, 1440, 3200, 5760);
+}
+
+static void clean_test(void) {
+	clean = 1;
+	assert(!start(0) && g_dpu.clean && !g_dpu.wide);
+	assert(hakios_dpu_sm8750_backbuffer());
+	assert(hakios_dpu_sm8750_flip());
+	stuck = 1;
+	assert(!hakios_dpu_sm8750_scale_begin(1206,2622,4864,DPU_FOURCC_BGRA));
+	assert(!hakios_dpu_sm8750_backbuffer() && g_dpu.pending);
+	stuck = 0;
+	/* Native 1 -> scaled 0 -> 1 (aliases both native slots). */
+	for (unsigned i = 0; i < 2; ++i) {
+		uint8_t *dst = hakios_dpu_sm8750_scale_begin(1206,2622,4864,DPU_FOURCC_BGRA);
+		assert(dst == g_dpu.scale_va[i]);
+		assert(!hakios_dpu_sm8750_scale_begin(1206,2622,4864,DPU_FOURCC_BGRA));
+		assert(!hakios_dpu_sm8750_backbuffer());
+		*(uint32_t *)dst = 40+i;
+		*(uint32_t *)(dst + 4864*2621 + 4*1205) = 77+i;
+		assert(hakios_dpu_sm8750_scale_commit());
+		assert(dpu_retire_pending(false,0,false));
+	}
+	stuck = 1;
+	assert(!hakios_dpu_sm8750_backbuffer());
+	assert(g_dpu.pending && g_dpu.shown == 1 && g_dpu.pending_idx == 2);
+	unsigned before = writes;
+	assert(!hakios_dpu_sm8750_backbuffer() && !hakios_dpu_sm8750_flip());
+	hakios_dpu_sm8750_quiesce();
+	assert(writes == before && g_dpu.ready && g_dpu.shown == 1);
+	stuck = 0;
+	uint32_t *native = (uint32_t *)hakios_dpu_sm8750_backbuffer();
+	assert(native == (uint32_t *)splash && g_dpu.shown == 2);
+	hakios_dpu_sm8750_copy_front_to_back();
+	assert(native[0] == 41 && native[1440*3200-1] == 78);
+	assert(hakios_dpu_sm8750_flip());
+	assert(!g_dpu.scale_active);
+	clean = 0;
 }
 
 static void pair_test(void) {
@@ -192,6 +230,7 @@ int main(void) {
 	g_dpu.pending_idx = 2;
 	assert(hakios_dpu_sm8750_scale_begin(1206,2622,4864,DPU_FOURCC_L10R) == g_dpu.scale_va[1]);
 	stuck = 0;
+	clean_test();
 	pair_test();
 	struct synaptics_contact out[SYNAPTICS_CONTACTS] = {0};
 	unsigned mask = 0;

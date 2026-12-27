@@ -18,11 +18,10 @@ BRANCH = "port/iphone17promax"
 WORKFLOWS = {"check": "check.yml", "kernel": "kernel-macos.yml",
              "metal": "annibale-metal-macos.yml"}
 POLICIES = ("scmi_scene", "th_ladder", "adreno8_early", "net_idle", "wifi_quiet", "metal_quiet")
-SWITCHES = (*POLICIES, "dpu_wide")
+SWITCHES = (*POLICIES, "maps_quiet", "dpu_wide", "dpu_clean", "fb_match", "scmi_pace", "th_guard")
+FULL_TRIAL = ("scmi_scene", "th_ladder", "scmi_pace", "th_guard", "dpu_clean", "adreno8_early")
+FULL_BASE = " th_trip=750 th_clear=650 mic_sm8750=1 mic_swr=1 mic_adc=3"
 DIAG = "diag=1 diag_sec=1800 diag_period_ms=1000 cputop=10"
-# scripts/device-test/assemble.py (23G90 d93ap). No Apple inputs in the repository.
-IDNT = "52b8a19b5910b7f5632eb6cdf4adc294a5baba57e196288c5506cf4e93c920e4"
-LOADER = "4471bb6e3c058e9a96633ce048c72351ebd9a6a1dd0cc05ef9ea6289ff78e8b2"
 
 
 def require(ok, reason):
@@ -46,9 +45,8 @@ def resolve(head):
                     and r["event"] in ("push", "workflow_dispatch")), None)
         require(run and run["conclusion"] == "success", f"{workflow} not green on {head}")
         evidence["runs"][kind] = run["id"]
-        if kind == "check":
-            continue
-        prefix = "haotian-kernel-" if kind == "kernel" else "haotian-annibale-metal-arm64e-"
+        prefix = {"check": "haotian-uefi-loader-", "kernel": "haotian-kernel-",
+                  "metal": "haotian-annibale-metal-arm64e-"}[kind]
         items = api(f"runs/{run['id']}/artifacts")["artifacts"]
         matches = [a for a in items if not a["expired"] and a["name"] == prefix + head]
         require(len(matches) == 1, f"{kind} missing, expired or ambiguous")
@@ -67,6 +65,12 @@ def extract(archive, dest, meta):
 
 
 def verify(out, evidence):
+    adb = out / "check"
+    meta = json.loads((adb / "loader.build.json").read_text())
+    require(meta["patch"]["sha256"] == sha(ROOT / "boot/uefi-loader/haotian-multicore.patch") and
+            meta["output"]["sha256"] == sha(adb / "loader.efi") and
+            b"invalid or duplicate payload memsize" in (adb / "loader.efi").read_bytes(),
+            "wrong resident loader or no memory window support")
     kernel = out / "kernel"
     manifest = json.loads((kernel / "build-manifest.json").read_text())
     build = manifest["build"]
@@ -79,6 +83,13 @@ def verify(out, evidence):
             require(sha(f) == rec["sha256"], str(f))
     require(b"wide pair latched 1320x2868" in (kernel / "mach.development.bcm2837").read_bytes(),
             "missing wide QSEED path")
+    blob = (kernel / "mach.development.bcm2837").read_bytes()
+    require(all(tag in blob for tag in (b"dpu_clean", b"fb_match", b"th_guard", b"scmi_pace",
+                                        b"modem_sm8750")), "missing display, power or modem support")
+    user = kernel / "darwin26-arm64e"
+    require(b"cache_dump: %s %u files" in (user / "cache_dump").read_bytes() and
+            b"getInternetDataStatusBasicSync:" in (user / "libhakios-cellular.dylib").read_bytes(),
+            "old cache_dump or cellular helper")
     metal = out / "metal"
     sums = {name: digest for digest, name in
             (line.split() for line in (metal / "SHA256SUMS.txt").read_text().splitlines())}
@@ -108,7 +119,15 @@ def resident(out, loader, usb):
     (out / "boot-p8-adb.img").write_bytes(image)
 
 
-def adb_payload(loader, kernel, disk, usb, identity, command):
+def require_full(command):
+    tokens = command.split()
+    for target in ("wifi_sm8750=4", "modem_sm8750=1", "mic_sm8750=1", "mic_swr=1", "mic_adc=3"):
+        key = target.split("=")[0]
+        require([t for t in tokens if t.split("=")[0] == key] == [target], "Full needs " + target)
+    require(not any(t.split("=")[0] == "modem_sm8750_noipa" for t in tokens), "Full needs data")
+
+
+def adb_payload(loader, kernel, disk, usb, identity, command, memory="off"):
     tokens = command.split()
     require(tokens.count("cpus=8") == 1, "unexpected CPU configuration")
     tokens[tokens.index("cpus=8")] = "cpus=7"
@@ -117,39 +136,57 @@ def adb_payload(loader, kernel, disk, usb, identity, command):
             "resident loader command length or console")
     entries = [("loader.efi", loader), ("kernel", kernel), ("ramdisk", disk),
                ("usb-driver", usb), ("identity", identity)]
+    if memory != "off":
+        size = subprocess.check_output(["python3", ROOT / "scripts/product_profile.py", "mem-window", memory]).strip()
+        require(size, "missing memory size")
+        entries.append(("memsize", size + b"\0"))
     data = xnup_pack(entries, command)
     require(len(data) <= 0x3fff000 and
             xnup_parse(data) == entries + [("cmdline", command.encode() + b"\0")], "XNUP bounds")
     return data, command
 
 
-def profile_args(display_test, enable, wifi):
+def profile_args(display_test, enable, wifi, full=False, panel=False):
     if display_test:
         require(not enable, "display test isolates dpu_wide, omit --enable")
         enable = ["dpu_wide"]
     if enable is None:
-        enable = POLICIES
+        enable = FULL_TRIAL if full else POLICIES
     require(len(set(enable)) == len(enable), "duplicate policy")
-    common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi else "")
+    common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi or full else "")
+    if full:
+        common += FULL_BASE
+    if panel:
+        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120"]
+    require("scmi_pace" not in enable or "scmi_scene" in enable, "scmi_pace needs scmi_scene")
+    require("th_guard" not in enable or "th_ladder" in enable, "th_guard needs th_ladder")
     if display_test:
         common += " fbwidth=1320 fbheight=2868"
     return common, [key + "=1" for key in enable]
 
 
 def pack(out, args, loader, usb):
-    require(args.identity.is_file() and sha(args.identity) == IDNT, "expected the baseline 23G90 d93ap identity")
+    # Same parser and allowlist as the standalone packer, including the active V57AP profile.
+    subprocess.run(["python3", ROOT / "scripts/product_profile.py", "verify-pack", args.identity], check=True)
+    identity = args.identity.read_bytes()
     require((ROOT / "upstream/kernel/tools/apfs/mkapfs.py").is_file() and
             (ROOT / "upstream/bootloader/Library").is_dir(), "sync and apply locked sources first")
     cmd = ["bash", "scripts/pack-darwin26-boot.sh", "--no-sync", "--artifact-dir", out / "kernel",
-           "--annibale-dir", out / "metal", "--metal", "2", "--mem-window", "off",
+           "--annibale-dir", out / "metal", "--metal", "2", "--mem-window", args.mem_window,
            "--fw-dir", args.fw_dir.resolve(), "--identity", args.identity.resolve(),
            "--fb-console-keep", "0"]
-    cmd += ["--wifi-stage", "4" if args.wifi else "0", "--cellular", "off"]
+    cmd += ["--wifi-stage", "4" if args.wifi or args.full else "0", "--cellular", "data" if args.full else "off"]
+    if args.shader_cache_dir:
+        cmd += ["--shader-cache-dir", args.shader_cache_dir.resolve()]
+    if args.cache_export is not None:
+        cmd += ["--cache-export", str(args.cache_export), "--run-secs", "3600"]
     for name in ("gen80000_zap.mbn", "gen80000_gmu.bin", "gen80000_sqe.fw", "gen80000_aqe.fw"):
         path = args.fw_dir / name
         require(path.is_file() and path.stat().st_size, f"missing or empty {name}")
-    common, flags = profile_args(args.display_test, args.enable, args.wifi)
+    common, flags = profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe)
     kernel = (out / "kernel/mach.development.bcm2837").read_bytes()
+    (out / "session.json").write_text(json.dumps({"full": args.full, "mem_window": args.mem_window,
+                                                "panel_probe": args.panel_probe}, indent=2) + "\n")
     baseline = None
     for profile in ("baseline", "experiment"):
         image = out / (profile + ".img")
@@ -158,6 +195,11 @@ def pack(out, args, loader, usb):
         require(sha(image) == Path(str(image) + ".sha256").read_text().split()[0], "boot digest")
         record = json.loads(Path(str(image) + ".build.json").read_text())
         line = record["cmdline"]
+        if args.full:
+            require_full(line)
+            subprocess.run(["python3", ROOT / "scripts/device-test/check.py",
+                            str(image) + ".build.json", json.loads((out / "ci.json").read_text())["head"]],
+                           check=True)
         if profile == "baseline":
             baseline = line.split()
             require(not any(t.split("=")[0] in SWITCHES for t in baseline), "baseline has policies")
@@ -165,36 +207,43 @@ def pack(out, args, loader, usb):
             require(line.split() == baseline + flags, "A/B command drift")
         disk = (ROOT / "work/darwin26/darwin26-root.apfs").read_bytes()
         require(disk[32:36] == b"NXSB", "ramdisk")
-        payload, line = adb_payload(loader, kernel, disk, usb, args.identity.read_bytes(), line)
+        require(identity == args.identity.read_bytes(), "identity changed during packing")
+        payload, line = adb_payload(loader, kernel, disk, usb, identity, line, args.mem_window)
         (out / (profile + ".xnup")).write_bytes(payload)
         (out / (profile + ".cmdline")).write_text(line + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archives", type=Path, help="use local kernel.zip and metal.zip with GitHub digest checks")
+    parser.add_argument("--archives", type=Path, help="use local check.zip, kernel.zip and metal.zip with GitHub digest checks")
     parser.add_argument("--offline", action="store_true", help="use ci.json in a trusted, verified archive directory")
-    parser.add_argument("--loader", type=Path, default=ROOT / "work/xuefi-loader-out/loader.efi")
+    parser.add_argument("--loader", type=Path, help="optional byte-for-byte check against CI loader")
+    parser.add_argument("--full", action="store_true", help="dual network, microphone and 75/65 C haotian test profile")
+    parser.add_argument("--mem-window", choices=("off", "12gb", "16gb"), default="off")
+    parser.add_argument("--shader-cache-dir", type=Path)
+    parser.add_argument("--cache-export", type=int, help="seconds before cache_dump to RAM outbox")
     parser.add_argument("--identity", type=Path)
     parser.add_argument("--fw-dir", type=Path)
     parser.add_argument("--wifi", action="store_true", help="enable matching Wi-Fi stage 4 in both profiles")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--enable", nargs="+", choices=SWITCHES, help="default: six power policies, no display override")
+    policy.add_argument("--panel-probe", action="store_true", help="isolated DCS 120 probe, match refresh to scan")
     policy.add_argument("--display-test", action="store_true",
                         help="request 1320x2868 on both profiles, enable only dpu_wide on experiment")
     parser.add_argument("--out", type=Path, required=True, help="fresh local directory")
     args = parser.parse_args()
     os.umask(0o077)
     require(bool(args.identity) == bool(args.fw_dir), "provide both --identity and --fw-dir or neither")
-    profile_args(args.display_test, args.enable, args.wifi)
-    require(args.loader.is_file() and sha(args.loader) == LOADER, "use the verified LLVM 19 ADB loader")
+    profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe)
+    if args.cache_export is not None:
+        require(1 <= args.cache_export < 3600, "cache export delay")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if args.offline:
         require(args.archives, "--offline needs --archives")
         evidence = json.loads((args.archives / "ci.json").read_text())
         require(evidence["head"] == head and evidence["repo"] == REPO and evidence["branch"] == BRANCH
                 and set(evidence["runs"]) == set(WORKFLOWS)
-                and set(evidence["archives"]) == {"kernel", "metal"}, "wrong offline manifest")
+                and set(evidence["archives"]) == set(WORKFLOWS), "wrong offline manifest")
     else:
         evidence = resolve(head)
     out = args.out.resolve()
@@ -208,7 +257,8 @@ def main():
         extract(archive, out / kind, meta)
     verify(out, evidence)
     (out / "ci.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    loader, usb = args.loader.read_bytes(), haotian_usb_recipe()
+    loader, usb = (out / "check/loader.efi").read_bytes(), haotian_usb_recipe()
+    require(not args.loader or loader == args.loader.read_bytes(), "resident differs from CI loader")
     resident(out, loader, usb)
     if args.identity:
         pack(out, args, loader, usb)

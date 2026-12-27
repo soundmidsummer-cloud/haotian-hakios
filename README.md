@@ -1,5 +1,7 @@
 # HakiOS · 小米 15 Pro
 
+**当前上机入口**　[双网桌面回归与交付包](docs/FULL_RETEST.md) 适用于 `port/iphone17promax`。上一份 `bb8269c` 日志未启用基带，扫描约 60.3 Hz。用 `--full --mem-window 16gb` 生成新对照，两项均需显式指定。新版本上机效果 **PENDING_DEVICE_TEST**。
+
 **Xiaomi 15 Pro · `haotian` · SM8750 · Adreno 830**<br>
 Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 

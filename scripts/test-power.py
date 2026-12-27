@@ -64,7 +64,14 @@ run("display.c", {
 })
 fb = (DRIVERS / "iokit/MiniIOMobileFramebuffer.cpp").read_text()
 run("rows.cpp", {
+    "RATE": function(fb, "static unsigned\nscanFastPeriods(unsigned good, uint32_t delta, uint64_t ns)"),
     "COPY": function(fb, "static void\ncopyRawRows(const RowJob * job, int32_t r0, int32_t r1)"),
     "DROP": function(fb, "void\nIOMobileFramebuffer::dropQueuedSwap(void)"),
 })
 print("PASS padded and compact 1320x2868 row copies and swap drop accounting")
+
+chrono = (ROOT / "tools/inject_chrono26.c").read_text()
+run("widgets.c", {
+    "MATCH": chrono[chrono.index("#define RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID"):
+                    chrono.index("static inline __attribute__((unused)) bool rw_chrono_should_block_widget_bundle_id")],
+})

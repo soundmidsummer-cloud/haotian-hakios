@@ -132,6 +132,21 @@ static void gpu_test(void) {
 }
 
 int main(void) {
+	struct th_policy hot = {.trip=750,.clear=650,.critical=950};
+	assert(ht_anticipate(719,680,0,&hot)==750);
+	assert(ht_anticipate(719,680,1,&hot)==719);
+	assert(ht_anticipate(719,TH_NONE,0,&hot)==719);
+	assert(ht_anticipate(719,0,0,&hot)==719);
+	assert(ht_anticipate(719,730,0,&hot)==719);
+	assert(ht_anticipate(1011,670,0,&hot)==1011);
+	for (unsigned cap=0; cap<=15; cap++) {
+		assert(ht_paced(0,0,cap,false,true,true)==cap/4);
+		assert(ht_paced(0,0,cap,true,true,true)==0);
+		assert(ht_paced(0,0,cap,false,false,true)==0);
+		assert(ht_paced(0,0,cap,false,true,false)==0);
+		for (unsigned want=0; want<=15; want++)
+			assert(ht_paced(want,0,cap,false,true,true)<=cap);
+	}
 	struct th_policy p = {580, 500, 950};
 	uint32_t s = 0, legacy = 0, cool = 0;
 	assert(th_tsens_tenths(0) == TH_NONE);

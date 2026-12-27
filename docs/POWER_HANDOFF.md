@@ -1,10 +1,8 @@
 # haotian 四阶段功耗验证
 
-仅适用于解锁的 Xiaomi 15 Pro，设备已有 23G90 的 darwin2 系统卷。当前 active 为 iphone16pro / d93ap。目标身份缺本机 IDNT 和系统卷 audio_tunings 证据，禁止切换。所有设备结果均为 **PENDING_DEVICE_TEST**。
+**本轮请优先使用 [Full 双网、缓存和面板回归手册](FULL_RETEST.md)**。当前为 iphone17 / V57AP。新版本为 178 kernel 与 8 OpenCore，四个 Annibale 补丁独立计数。当前无自定义开关的命令行由 test-port-boundaries.py 对照 cb9235e 检查。新策略效果均为 PENDING_DEVICE_TEST。
 
-## 版本与证据
-
-原 cb9235e 的 154 个历史补丁保留，现为 149 个 kernel 和 8 个 opencore（共 157 个），独立 Annibale 栈 4 个。0148 修正回收换算、关闭重入和 SCMI 竞态，0149 提供可选功耗策略，0150 提供独立宽帧双槽模式，0004 在芯片或 UUID 不明时跳过共享 AIR 缓存并提供心跳开关。默认命令行摘要见 scripts/test-port-boundaries.py。使用同一内核与 Metal 对照，可隔离六个策略的差异。若需撤回正确性修复，请整套回到 cb9235e。
+## 历史版本与证据
 
 首次修绿的代码版本为 `aca9bc5bc821f1ec859ca8b8484806a3bff2e583`。以下运行均为历史证据。每次交付的确切 HEAD、三个运行号和原 ZIP SHA-256 由 scripts/power-kit.py 在运行结束后写入随包 ci.json，不将上一版数字沿用于新 HEAD。
 
@@ -28,7 +26,7 @@ aca9bc5 的 kernel.zip 与 metal.zip SHA-256 依次为 `7b807ceabd851e905dec2ec5
 |dpu_wide|0|在已验证的双 VIG 位置复用两个原生缓冲区，允许 1320×2868 全帧。独立试验，不随六项功耗开关开启|省略或 0|
 |metal_quiet|0|可读 kern.bootargs 时聚合为 10 秒心跳，保留故障监视|省略或 0|
 
-继承 gpu_ib256=0、gpu_reclaim=1、adreno8_ifpc=1、adreno8_preempt=0、adreno8_dcvs_drain=0、th_boot_grace=0，窗口 off。实验不自动改这些值。独立试验用 `--enable th_ladder` 等，一键撤销全部新增策略用同套 baseline 冷启动。手工调用打包器时用 `--extra-args "th_ladder=1"`。不启用其他调度器。
+继承 gpu_ib256=0、gpu_reclaim=0、adreno8_ifpc=1、adreno8_preempt=0、adreno8_dcvs_drain=0、th_boot_grace=0，窗口 off。实验不自动改这些值。独立试验用 `--enable th_ladder` 等，一键撤销全部新增策略用同套 baseline 冷启动。手工调用打包器时用 `--extra-args "th_ladder=1"`。不启用其他调度器。
 
 ## 主机操作
 
@@ -46,12 +44,11 @@ bash scripts/sync-upstream.sh
 bash scripts/apply-patches.sh --check
 bash scripts/apply-patches.sh
 export OUT="$PWD/work/ab-$(date +%Y%m%d-%H%M%S)"
-gh auth status
-python3 scripts/power-kit.py --out "$OUT" --loader "$KIT/loader.efi" --identity "$IDNT" --fw-dir "$FW"
+python3 scripts/power-kit.py --offline --archives "$KIT" --out "$OUT" --identity "$IDNT" --fw-dir "$FW"
 (cd "$OUT" && sha256sum -c SHA256SUMS && cat ci.json baseline.cmdline experiment.cmdline)
 ```
 
-IDNT 须为现有 d93ap 基线 52b8a19b…，固件必须来自本机，至少含 gen80000_zap.mbn、gen80000_gmu.bin、gen80000_sqe.fw、gen80000_aqe.fw。先在可信来源核验固件，H-84 只查基本格式。不能提供时同时去掉 --identity 与 --fw-dir，只验证公开产物和常驻镜像，停止上机。work/darwin26 与 OUT 均按私有数据处理，勿并发打包。默认不用蜂窝和 Wi-Fi。独立 Wi-Fi 对照两组一同加 --wifi，需另备 WCN7861 固件。检查 work/haotian-shader-cache 是否存在，缓存条件两组保持一致。
+IDNT 使用当前 V57AP，历史 D93 仅按 verify-pack 的哈希与配置兼容条件允许，固件必须来自本机，至少含 gen80000_zap.mbn、gen80000_gmu.bin、gen80000_sqe.fw、gen80000_aqe.fw。先在可信来源核验固件，H-84 只查基本格式。不能提供时同时去掉 --identity 与 --fw-dir，只验证公开产物和常驻镜像，停止上机。work/darwin26 与 OUT 均按私有数据处理，勿并发打包。默认不用蜂窝和 Wi-Fi。独立 Wi-Fi 对照两组一同加 --wifi，需另备 WCN7861 固件。检查 work/haotian-shader-cache 是否存在，缓存条件两组保持一致。
 
 ## D-05 独立显示对照
 
@@ -60,7 +57,7 @@ IDNT 须为现有 d93ap 基线 52b8a19b…，固件必须来自本机，至少�
 ```bash
 export NORMAL_OUT="$OUT"
 export OUT="$PWD/work/display-$(date +%Y%m%d-%H%M%S)"
-python3 scripts/power-kit.py --offline --archives "$KIT" --loader "$KIT/loader.efi" \
+python3 scripts/power-kit.py --offline --archives "$KIT" \
   --out "$OUT" --identity "$IDNT" --fw-dir "$FW" --display-test
 (cd "$OUT" && sha256sum -c SHA256SUMS && cat baseline.cmdline experiment.cmdline)
 ```

@@ -26,6 +26,12 @@ for lib, proc in [('locationd-silo', 'locationd'), ('hakios-locationd', 'locatio
                   ('hakios-gnss', 'gpsd'), ('hakios-bb26', 'CommCenter abm-helper')]:
     assert pack.splitlines().count(f'/hakios/lib/lib{lib}.dylib {proc}') == 2
 cell = Path('tools/inject_cellular.m').read_text()
+ui = Path('tools/line_ui.m').read_text()
+layout = ui.split('my_stbar_layout(id self, SEL _cmd)')[1].split('\n}')[0]
+assert 'scheduleRefresh' not in layout and 'restore_hidden_views(container)' in layout
+assert 'UIView *host = anchorLbl.superview;' in ui and 'host = bar;' not in ui
+assert 'is_status_query(name)' in cell and 'answer_status(inv, make_data_status(), sync)' in cell
+assert 'strncmp(arg, "^@", 2)' in cell and '[inv setReturnValue:&status]' in cell
 status = cell.split('make_cell_entry(BOOL')[1].split('BOOL lone_second')[0]
 assert 'cellular_bars1"' in status and 'cellular_bars2"' in status
 assert 'bars = 1;' not in status and 'cellular_bars"' not in status

@@ -279,6 +279,7 @@ my_label_set_text(id self, SEL _cmd, id text)
 static int g_pref_cells_seen;
 static int g_pref_cells_matched;
 static NSMutableArray<NSString *> *g_pref_dump;
+static BOOL pref_dumped;
 
 /* Match a single visible Settings cell by its title or accessibilityLabel/elements. */
 static void
@@ -419,7 +420,17 @@ restore_hidden_views(UIView *container)
 	objc_setAssociatedObject(container, &hiddenViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void scheduleRefresh(void);
+/* Both the layout hook and queued notification work must agree on visibility.
+ * An ancestor can fade or detach while the bar itself still reports alpha 1. */
+static BOOL
+cc_bar_visible(UIView *bar)
+{
+	if (!bar.window || bar.bounds.size.height < 34.0 || bar.bounds.size.width < 200.0) return NO;
+	for (UIView *v = bar; v; v = v.superview) {
+		if (v.hidden || v.alpha < 0.2) return NO;
+	}
+	return is_in_control_center(bar);
+}
 
 static void (*orig_stbar_layout)(id, SEL);
 static void
@@ -429,14 +440,9 @@ my_stbar_layout(id self, SEL _cmd)
 	if (!isSpringBoard) return;
 	UIView *bar = (UIView *)self;
 	UIView *container = objc_getAssociatedObject(bar, &containerKey);
-	UIWindow *win = bar.window;
-	BOOL visible = !bar.hidden && bar.alpha >= 0.2 && bar.bounds.size.height >= 34.0 &&
-	    win && !win.hidden && win.alpha >= 0.2;
-	if (container && !visible) {
+	if (container && (!cc_bar_visible(bar) || ![container isDescendantOfView:bar])) {
 		container.hidden = YES;
 		restore_hidden_views(container);
-	} else if (visible && is_in_control_center(bar)) {
-		scheduleRefresh();
 	}
 }
 
@@ -506,14 +512,9 @@ controlCenterLines(UIView *bar, int lines)
 		container.hidden = YES;
 		restore_hidden_views(container);
 	}
-	if (!is_in_control_center(bar)) return;
+	if (lines == 0 || !cc_bar_visible(bar)) return;
 	int mode = read_state("kern.hakios.cellular_mode");
-	UIWindow *win = bar.window;
-	if (lines == 0 || mode < 0 || (mode & MODE_AIRPLANE) ||
-	    bar.hidden || bar.alpha < 0.2 || bar.bounds.size.height < 34.0 || bar.bounds.size.width < 200.0 ||
-	    !win || win.hidden || win.alpha < 0.2) {
-		return;
-	}
+	if (mode < 0 || (mode & MODE_AIRPLANE)) return;
 
 	int b1 = read_state("kern.hakios.cellular_bars1");
 	int b2 = read_state("kern.hakios.cellular_bars2");
@@ -546,10 +547,10 @@ controlCenterLines(UIView *bar, int lines)
 	}
 
 	CGFloat hostMaxRight = bar.bounds.size.width * 0.62;
-	UIView *host = (anchorLbl && anchorLbl.superview) ? anchorLbl.superview : bar;
-	if (host != bar && [host convertRect:host.bounds toView:bar].size.width > hostMaxRight) {
-		host = bar;
-	}
+	/* Never paint over the whole bar while UIKit is replacing the carrier group. */
+	UIView *host = anchorLbl.superview;
+	if (!host || host == bar || host.hidden || host.alpha < 0.2 ||
+	    [host convertRect:host.bounds toView:bar].size.width > hostMaxRight) return;
 
 	NSMutableArray<UIView *> *toHide = [NSMutableArray array];
 	CGFloat minX = CGFLOAT_MAX;
@@ -566,11 +567,7 @@ controlCenterLines(UIView *bar, int lines)
 		sumMidY += CGRectGetMidY(sub.frame);
 		nY++;
 	}
-	if (nY == 0 || minX == CGFLOAT_MAX) {
-		minX = 20.0;
-		sumMidY = bar.bounds.size.height * 0.5;
-		nY = 1;
-	}
+	if (nY == 0 || minX == CGFLOAT_MAX) return;
 	CGFloat midY = sumMidY / (CGFloat)nY;
 	CGFloat width = MIN(220.0, hostMaxRight - [host convertPoint:CGPointMake(minX, 0) toView:bar].x);
 	if (width < 110.0) width = 110.0;
@@ -756,7 +753,6 @@ refresh(void)
 	if (mode < 0) return;
 	BOOL on = lines && !(mode & (MODE_DATA_OFF | MODE_AIRPLANE));
 	if (isSettings) {
-		static BOOL pref_dumped;
 		g_pref_cells_seen = 0;
 		g_pref_cells_matched = 0;
 		g_pref_dump = pref_dumped ? nil : [NSMutableArray array];
@@ -781,7 +777,6 @@ refresh(void)
 		}
 	}
 	if (isSettings && g_pref_dump) {
-		static BOOL pref_dumped;
 		if (g_pref_cells_seen > 5 && g_pref_cells_matched == 0 && !pref_dumped) {
 			pref_dumped = YES;
 			line_log("PrefDump seen=%d matched=0:", g_pref_cells_seen);

@@ -1,5 +1,7 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
+**当前进度**　[双网桌面回归](docs/FULL_RETEST.md) 覆盖 `bb8269c` 设备日志与新增 0178、0179（178 kernel + 8 OpenCore）。当前产品仍为 iPhone 17 / V57AP。上一轮确认内存窗口已扩大，设备报告 13279 MB，未证实全部物理内存或 `hw.memsize`。本次修改均为 PENDING_DEVICE_TEST。下方早期阶段数字仅对应各自提交。
+
 - **合并主线更新（2026-12-27）**：已将 `origin/main` = `afa9097`（真机验收基线 `16dde6e` / `kernel-0167..0171`）合入 `port/iphone17promax`；本分支独有的显示双缓冲与驻留窗口保护补丁顺延为 `kernel-0172..0173`（共计 `172 kernel + 8 OpenCore = 180 patches`）。
 - 整合分支 `port/haotian-offline`。见[离线交棒](docs/OFFLINE.md)。以下沿革记录源分支。
 - 源分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合入 `8d357e4`；Phase 4 合入 `origin/main` = `02ae7da`，合并提交 `28757da`；`main` 未被改写）

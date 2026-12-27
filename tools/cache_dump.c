@@ -174,42 +174,51 @@ dump_file(const char *full, const char *rel)
 static int
 walk(const char *base_rel, const char *full_dir, int depth)
 {
-	static uint64_t dent[16384 / sizeof(uint64_t)];   /* 8-byte aligned for struct dirent */
+	/* A child getdirentries must not overwrite the parent's unread siblings.
+	 * BSS, not 16 KiB of libmini stack per level. Single-threaded walker. */
+	static uint64_t pages[MAX_DEPTH + 1][16384 / sizeof(uint64_t)];
 	char name[MAX_NAME], full[768], rel[MAX_REL];
-	char *dent_base = (char *)dent;
+	char *dent_base;
 	off_t pos = 0;
 	ssize_t n;
 	int fd;
 
 	if (depth > MAX_DEPTH) {
-		printf("cache_dump: skipping %s: deeper than %d levels\n", base_rel, MAX_DEPTH);
-		return 0;
+		printf("cache_dump: FAIL %s: deeper than %d levels\n", base_rel, MAX_DEPTH);
+		return -1;
 	}
+	dent_base = (char *)pages[depth];
 	fd = open(full_dir, O_RDONLY | O_DIRECTORY, 0);
 	if (fd < 0) {
 		printf("cache_dump: cannot open %s: %s\n", full_dir, strerror(errno));
-		return 0;
+		return depth == 0 ? 0 : -1;
 	}
 	for (;;) {
 		char *p;
 
-		n = getdirentries(fd, dent_base, sizeof(dent), &pos);
+		n = getdirentries(fd, dent_base, sizeof(pages[depth]), &pos);
 		if (n < 0) {
 			printf("cache_dump: getdirentries %s: %s\n", full_dir, strerror(errno));
 			close(fd);
-			return 0;
+			return -1;
 		}
 		if (n == 0) {
 			break;
 		}
 		for (p = dent_base; p < dent_base + n;) {
 			struct dirent *de = (struct dirent *)(void *)p;
-			uint16_t nlen = de->d_namlen;
+			const size_t header = __builtin_offsetof(struct dirent, d_name);
+			const size_t left = (size_t)(dent_base + n - p);
+			uint16_t nlen;
 			struct stat st;
 
-			if (de->d_reclen == 0 || p + de->d_reclen > dent_base + n) {
-				break;
+			if (left < header || de->d_reclen > left ||
+			    de->d_reclen <= header + de->d_namlen || de->d_reclen % 8) {
+				printf("cache_dump: malformed entry in %s\n", base_rel);
+				close(fd);
+				return -1;
 			}
+			nlen = de->d_namlen;
 			p += de->d_reclen;
 			if (nlen == 0 || nlen >= sizeof(name)) {
 				continue;
@@ -299,11 +308,13 @@ main(int argc, char **argv, char **envp)
 		memcpy(rel, cache_dirs[i], lr + 1);
 		memcpy(full, db, sizeof(db) - 1);
 		memcpy(full + sizeof(db) - 1, cache_dirs[i], lr + 1);
+		unsigned before = files_sent;
 		if (walk(rel, full, 0) != 0) {
 			close(out_fd);
 			printf("cache_dump: FAIL %u files, %llu bytes before the error\n", files_sent, bytes_sent);
 			return 3;
 		}
+		printf("cache_dump: %s %u files\n", rel, files_sent - before);
 	}
 	if (failed || emit_u16(0) != 0 || emit_u32(0) != 0) {
 		close(out_fd);

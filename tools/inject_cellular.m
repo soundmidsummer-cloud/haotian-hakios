@@ -1766,6 +1766,42 @@ cap_is_disable_cellular(NSString *capStr)
 
 static id make_data_status(void);
 
+/* Keep this allowlist identical for both forwarding gates. */
+static BOOL
+is_status_query(const char *name)
+{
+	static const char *const queries[] = {
+		"getDataStatus:completion:", "getDataStatus:error:", "getDataStatusSync:error:",
+		"getInternetDataStatusBasicSync:", "getInternetDataStatusSync:",
+		"getInternetDataStatus:", "getInternetDataStatusBasic:",
+		"getDataStatusBasic:completion:", "getDataStatusBasic:error:"
+	};
+	for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
+		if (!strcmp(name, queries[i])) return YES;
+	}
+	return NO;
+}
+
+static BOOL
+answer_status(NSInvocation *inv, id status, BOOL sync)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger last = sig.numberOfArguments - 1;
+	if (!status || last < 2) return NO;
+	const char *arg = [sig getArgumentTypeAtIndex:last];
+	if (!strcmp(sig.methodReturnType, "v") && !strncmp(arg, "@?", 2))
+		return answer_with(inv, status, sync);
+	/* Synchronous object return and NSError **. Never interpret the latter as a block. */
+	if (sig.methodReturnType[0] != '@' || sig.methodReturnLength != sizeof(id)) return NO;
+	if (arg[0] == 'o') ++arg;
+	if (strncmp(arg, "^@", 2)) return NO;
+	id *error = NULL;
+	[inv getArgument:&error atIndex:(NSInteger)last];
+	if (error) *error = nil;
+	[inv setReturnValue:&status];
+	return YES;
+}
+
 @implementation HakiosFakeCommCenter
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
@@ -1788,8 +1824,7 @@ static id make_data_status(void);
 	    strcmp(name, "isDataEnabled:completion:") && strcmp(name, "getCellularDataIsEnabled:completion:") &&
 	    strcmp(name, "setCellularDataEnabled:completion:") && strcmp(name, "setCellularDataIsEnabled:completion:") &&
 	    strcmp(name, "setDataEnabled:completion:") &&
-	    strcmp(name, "getDataStatus:completion:") && strcmp(name, "getDataStatus:error:") &&
-	    strcmp(name, "getDataStatusSync:error:") &&
+	    !is_status_query(name) &&
 	    strcmp(name, "getCurrentDataServiceDescriptor:") && strcmp(name, "getCurrentDataServiceDescriptorSync:") &&
 	    strcmp(name, "getSIMStatus:completion:") &&
 	    strcmp(name, "copyOperatorName:completion:") && strcmp(name, "copyLocalizedOperatorName:completion:") &&
@@ -1840,13 +1875,8 @@ static id make_data_status(void);
 	    strcmp(name, "isDataEnabled:completion:") == 0 ||
 	    strcmp(name, "getCellularDataIsEnabled:completion:") == 0) {
 		answered = answer_bool_err(inv, data_switch_on(), sync);
-	} else if (strcmp(name, "getDataStatus:completion:") == 0 ||
-	    strcmp(name, "getDataStatus:error:") == 0 ||
-	    strcmp(name, "getDataStatusSync:error:") == 0) {
-		id ds = make_data_status();
-		if (ds != nil) {
-			answered = answer_with(inv, ds, sync);
-		}
+	} else if (is_status_query(name)) {
+		answered = answer_status(inv, make_data_status(), sync);
 	} else if (strcmp(name, "getCurrentDataServiceDescriptor:") == 0 ||
 	    strcmp(name, "getCurrentDataServiceDescriptorSync:") == 0) {
 		id ctx = context_for_slot(g_data_slot);

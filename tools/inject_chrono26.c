@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #ifndef CHRONO26_HOST_TEST
+#include <sys/sysctl.h>
 #include <ImageIO/ImageIO.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <objc/message.h>
@@ -152,6 +153,21 @@ rw_chrono_contains_ci(const char *hay, const char *needle)
     return false;
 }
 
+/* bb8269c: six GeneralMapsWidget signal-5 exits. An isolated experiment,
+ * limited to this extension inside chronod. Do not suppress Maps itself. */
+static bool g_quiet_maps_widget;
+
+static bool
+rw_maps_quiet(const char *args)
+{
+    const char *key = "maps_quiet=1";
+    size_t n = strlen(key);
+    for (const char *p = args; (p = strstr(p, key)) != NULL; p += n) {
+        if ((p == args || p[-1] == ' ') && (p[n] == 0 || p[n] == ' ')) return true;
+    }
+    return false;
+}
+
 static inline __attribute__((unused)) const char *
 rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_home, bool allow_watchdog_widgets)
 {
@@ -162,6 +178,10 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
         return RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID;
     }
     if (!allow_watchdog_widgets) {
+        if (g_quiet_maps_widget &&
+            (!strcmp(bundle_id, "GeneralMapsWidget") ||
+             !strcmp(bundle_id, "GeneralMapsWidget.appex") ||
+             !strcmp(bundle_id, "com.apple.Maps.GeneralMapsWidget"))) return "GeneralMapsWidget";
         static const char *const kWatchdogWidgets[] = {
             RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID,
             RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID,
@@ -675,6 +695,8 @@ static const char *rw_chrono_match_blocked_obj(id obj, int depth)
                 id path = ((id (*)(id, SEL))objc_msgSend)(obj, url);
                 if (path && rw_chrono_responds(path, last)) {
                     const char *file = rw_chrono_nsstring_utf8(((id (*)(id, SEL))objc_msgSend)(path, last));
+                    if (g_quiet_maps_widget && file && !strcmp(file, "GeneralMapsWidget.appex"))
+                        return "GeneralMapsWidget.appex";
                     if (file && !strcmp(file, "GCWidgets.appex")) return "GCWidgets.appex";
                     if (file && !strcmp(file, "StocksWidget.appex")) return "StocksWidget.appex";
                     if (file && !strcmp(file, "WeatherWidget.appex")) return "WeatherWidget.appex";
@@ -977,6 +999,10 @@ static void redwood26_chrono_init(void)
     if (!prog || strcmp(prog, "chronod") != 0) {
         return;
     }
+    char boot[2048] = {0};
+    size_t length = sizeof(boot) - 1;
+    if (sysctlbyname("kern.bootargs", boot, &length, NULL, 0) == 0)
+        g_quiet_maps_widget = rw_maps_quiet(boot);
     const char *allow_env = getenv("HAKIOS_CHRONO_ALLOW_HOME_LOCKSCREEN");
     if (!allow_env || allow_env[0] == '\0') {
         allow_env = getenv("REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN");

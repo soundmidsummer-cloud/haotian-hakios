@@ -73,6 +73,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert mem == size and line == baseline + " " + flags and Path(cache) == work
     _, line, _ = plan("--diag", "--fb-console-keep", "0", "--extra-args", "diag_sec=1800 diag_period_ms=1000")
     assert line == baseline + " diag=1 tl_console=1 diag_sec=1800 diag_period_ms=1000"
+    # All optional tests together can exceed a resident cmdline. Preserve
+    # the loader bound and prove it rejects the first byte over budget.
+    for size in (879, 880, 1024):
+        cmd = "cpus=8 x=" + "a" * (size - 9)
+        try:
+            kit["adb_payload"](b"L", b"K", b"R", b"U", b"I", cmd)
+        except SystemExit:
+            assert size >= 880
+        else:
+            assert size == 879
+    flags = " ".join(k + "=1" for k in kit["POLICIES"])
     for wifi in ("0", "4"):
         extra = kit["DIAG"] + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi == "4" else "")
         _, line, _ = plan("--wifi-stage", wifi, "--cellular", "off", "--extra-args", extra + " " + flags)
@@ -92,6 +103,29 @@ with tempfile.TemporaryDirectory() as tmp:
         pass
     else:
         raise AssertionError("mixed display and power experiment")
+    for probe in (True, False):
+        common, flags = kit["profile_args"](False, None, False, True, probe)
+        opts = ("--cellular", "data", "--wifi-stage", "4", "--fb-console-keep", "0",
+                "--mem-window", "16gb", "--cache-export", "300", "--run-secs", "3600")
+        common_line = plan(*opts, "--extra-args", common)[1]
+        _, trial, _ = plan(*opts, "--extra-args", " ".join([common, *flags]))
+        assert trial.split() == common_line.split() + flags
+        assert ("dpu_hz=120" in trial and "fb_match=1" in trial) == probe
+        kit["require_full"](trial)
+        for bad in (trial.replace("modem_sm8750=1", ""), trial + " modem_sm8750_noipa=1",
+                    trial + " modem_sm8750=0", trial.replace("wifi_sm8750=4", "wifi_sm8750=2")):
+            try:
+                kit["require_full"](bad)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError("accepted partial Full")
+        for tier, size in (("off", 0), ("12gb", 0x2c0000000), ("16gb", 0x3c0000000)):
+            payload, cmdline = kit["adb_payload"](b"L", b"K", b"R", b"U", b"I",
+                                                  trial + " bt=2 bt_peri=1 bl_auto=1", tier)
+            entries = dict(kit["xnup_parse"](payload))
+            assert int(entries.get("memsize", b"0").rstrip(b"\0"), 16) == size
+            assert ("memsize" in entries) == bool(size) and "cpus=7" in cmdline
     # Private identity and tuning directories stay off the runner. Use synthetic fixtures only.
     doc = profile.load_profile(profile.PROFILE)
     idnt = work / "synthetic.bin"
@@ -128,6 +162,18 @@ with tempfile.TemporaryDirectory() as tmp:
     simulate(work / "ok")
     for i, temp in enumerate(("na", "95.0", "nan", "50.0")):  # last case is a frozen clock
         simulate(work / str(i), f"diag: t=1s temp={temp} C step=3/12 gpu=400 swap=1", True)
+    ok = "diag: t=2s temp=50.0 C step=0/15 gpu=160 swap=1"
+    for i, early in enumerate(("diag: t=1s temp=0.0 C step=0/15 gpu=160 swap=0",
+                               "thermal: hottest sensor 101.1 C", "tl: h at 100 hottest 951 sensor 1",
+                               "park blocked:", "diag: t=1s temp=98.0 C step=15/15 gpu=160 swap=0")):
+        simulate(work / f"early{i}", early + "\n" + ok, True)
+    review = runpy.run_path(str(ROOT / "scripts/review-boot.py"))["review"]
+    report = review(b"cmdline: wifi_sm8750=4\nmemory 13279 MB, page size 16384, 7 cpu\n"
+                    b"panel scan: a refresh every 16585 us, read out in 7066 us\n"
+                    b"thermal: hottest sensor 101.1 C\n")
+    assert report["critical_seen"] and report["modem_requested"] is False
+    assert report["memory_reported_MB"] == [13279] and report["panel_estimate_hz"] == [60.3]
+    assert report["gauge_C_range"] is None and report["moving_fps_range"] is None
     simulate(work / "fault", "HWSCHED fault", True)
 print("PASS cb9235e defaults, power args, memory tiers, cache, display A/B, target preflight, diagnostic limits, XNUP and read-only capture")
 
@@ -138,6 +184,7 @@ assert 'str_eq(line, "images")) {\n\t\tadb_images();' in adb_source
 assert 'str_eq(line, "info")) {\n\t\tadb_info();' in adb_source
 fmt = adb_source.split('adb_print("kernel     ', 1)[1].split('",', 1)[0]
 reply = ("kernel     " + fmt.replace(r"\n", "\r\n")) % (4096, 2048, "cpus=7")
+reply += "\r\nset aside  13280 MB of RAM, a system's image of up to 1 MB in it"
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     tools = out / "bin"
@@ -146,7 +193,8 @@ with tempfile.TemporaryDirectory() as tmp:
                  "sed", "cat", "date", "mv"):
         (tools / name).symlink_to(shutil.which(name))
     head = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
-    fixture = {"boot-p8-adb.img": "MOCK", "baseline.xnup": "mock payload",
+    fixture = {"session.json": '{"full":false,"mem_window":"16gb"}',
+               "boot-p8-adb.img": "MOCK", "baseline.xnup": "mock payload",
                "baseline.cmdline": "cpus=7\n", "ci.json": '{"head":"' + head + '"}'}
     for name, value in fixture.items():
         (out / name).write_text(value)
@@ -161,6 +209,7 @@ devices) echo "MOCK fastboot" ;;
         "adb": """case "$*" in
 devices) echo "List of devices attached" ;;
 '-s UEFI000001 wait-for-device'|'-s UEFI000001 push baseline.xnup /ram/') ;;
+'-s UEFI000001 shell memory') echo 'memory map' ;;
 '-s UEFI000001 shell info') echo "processor MIDR 0" ;;
 '-s UEFI000001 shell images') printf '%s' "$IMAGES" ;;
 '-s UEFI000001 shell start') echo start >> starts; echo "starting: mock" ;;
@@ -174,7 +223,7 @@ exec "{sys.executable}" "$@"''',
         f.write_text("#!/bin/bash\n" + body + "\n")
         f.chmod(0o700)
     for answer in ("processor MIDR 0", reply.replace("cpus=7", "cpus=8"),
-                   reply.replace("disk 2048", "disk 0"), reply):
+                   reply.replace("disk 2048", "disk 0"), reply.replace("13280", "7936"), reply):
         result = subprocess.run(["bash", ROOT / "scripts/run-power.sh", "baseline"], cwd=ROOT,
                                 env={"OUT": tmp, "PATH": str(tools), "IMAGES": answer},
                                 capture_output=True, text=True, timeout=10)

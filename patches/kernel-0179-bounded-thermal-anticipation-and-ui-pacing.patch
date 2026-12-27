@@ -1,0 +1,108 @@
+diff --git a/drivers/board/haotian_power.h b/drivers/board/haotian_power.h
+index d604800..782a61a 100644
+--- a/drivers/board/haotian_power.h
++++ b/drivers/board/haotian_power.h
+@@ -40,6 +40,31 @@ ht_cpu(enum ht_scene scene, uint32_t busy, bool prime, uint32_t lo, uint32_t hi,
+ 	return want > cap ? cap : want;
+ }
+ 
++/* Under a thermal cap the scene label alone loses the touch/render signal.
++ * Only raise the non-Prime floor for a moving, touched UI. Scale with *remaining*
++ * rows and never force a full row when the thermal budget is nearly exhausted. */
++static inline uint32_t
++ht_paced(uint32_t want, uint32_t lo, uint32_t cap, bool prime, bool touch, bool cadence)
++{
++	if (!prime && touch && cadence && cap > lo) {
++		uint32_t floor = lo + (cap - lo) / 4u;
++		if (floor > want) want = floor;
++	}
++	return want > cap ? cap : want;
++}
++
++/* A rising sample in the upper half of the recovery band that projects
++ * across trip within one sample gets one early step. Never compound the
++ * prediction or synthesize a critical sample. Ignore gaps and cold starts. */
++static inline int32_t
++ht_anticipate(int32_t t, int32_t prev, uint32_t held, const struct th_policy *p)
++{
++	if (!held && prev > 0 && t > prev && t < p->trip &&
++	    p->trip - t <= (p->trip - p->clear) / 2 && t - prev >= p->trip - t)
++		return p->trip;
++	return t;
++}
++
+ /* Fade the existing boot allowance, including after a live policy update.
+  * The critical point is never interpolated. */
+ static inline struct th_policy
+diff --git a/drivers/board/scmi_perf.c b/drivers/board/scmi_perf.c
+index d6f8be4..5a0252d 100644
+--- a/drivers/board/scmi_perf.c
++++ b/drivers/board/scmi_perf.c
+@@ -488,9 +488,10 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 	uint64_t idle_prev[SCMI_GOV_MAX_CPUS] = { 0 };
+ 	uint64_t then = mach_absolute_time(), report_at = then, touch_boost_abs = 0;
+ 	uint32_t light_ticks[SCMI_DOMAINS_MAX] = { 0 };
+-	uint32_t changes = 0, scenes = 0, frames = 0, active_windows = 0;
++	uint32_t changes = 0, scenes = 0, frames = 0, active_windows = 0, pace = 0;
+ 	uint32_t counts[HT_LIMITED + 1] = { 0 };
+ 	(void)PE_parse_boot_argn("scmi_scene", &scenes, sizeof(scenes));
++	(void)PE_parse_boot_argn("scmi_pace", &pace, sizeof(pace));
+ 	uint64_t retired = 0;
+ 	if (scenes == 1) {
+ 		frames = hakios_fb_swaps_shown();
+@@ -638,6 +639,9 @@ scmi_gov_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 			if (scenes == 1) {
+ 				want = ht_cpu(scene, busy_max[d], d == 1, lo, hi, cap);
++				if (pace == 1 && scene == HT_LIMITED) {
++					want = ht_paced(want, lo, cap, d == 1, touch_active, active_windows == 2);
++				}
+ 				if (scene == HT_IDLE && cur > want) {
+ 					light_ticks[d] = 0;
+ 					if (scmi_set_level(d, want, lo) == 0) changes++;
+diff --git a/drivers/board/thermal.c b/drivers/board/thermal.c
+index 11ea779..2fdf0d4 100644
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -64,7 +64,7 @@
+ #include "board.h"
+ #include "cpufreq_hw.h"
+ #include "haotian_power.h"
+-static uint32_t th_ladder;
++static uint32_t th_ladder, th_guard;
+ #include "log.h"
+ 
+ extern void hakios_backlight_set_cap(uint32_t level);
+@@ -287,6 +287,7 @@ static void
+ th_thread(__unused void *argument, __unused wait_result_t result)
+ {
+ 	uint32_t looks = 0, said_step = 0, cool = 0;
++	int32_t previous = TH_NONE;
+ 	bool held_for_silence = false;          /* (said once each time it begins) */
+ 
+ 	for (;;) {
+@@ -327,8 +328,15 @@ th_thread(__unused void *argument, __unused wait_result_t result)
+ 					    in_force.critical / 10, in_force.critical % 10);
+ 				}
+ 			}
++			int32_t sample = t;
++			if (th_guard == 1 && th_ladder == 1 && scmi) {
++				/* Don't release a hot cap on a zero reading or project across a dropout. */
++				if (t == 0) sample = TH_NONE;
++				else if (!silent) sample = ht_anticipate(t, previous, step, held);
++				previous = silent || t == 0 ? TH_NONE : t;
++			}
+ 			next = th_ladder == 1 && scmi ?
+-			    ht_step(step, most, t, held, silent != 0, &cool) : th_next_step(step, most, t, held);
++			    ht_step(step, most, sample, held, silent != 0, &cool) : th_next_step(step, most, t, held);
+ 			/*
+ 			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
+ 			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
+@@ -562,6 +570,7 @@ hakios_thermal_init(void)
+ 	}
+ 	in_force = policy;
+ 	(void)PE_parse_boot_argn("th_ladder", &th_ladder, sizeof(th_ladder));
++	(void)PE_parse_boot_argn("th_guard", &th_guard, sizeof(th_guard));
+ 	grace_policy = th_boot_policy(policy);
+ 	{
+ 		uint32_t grace = TH_BOOT_GRACE_S;

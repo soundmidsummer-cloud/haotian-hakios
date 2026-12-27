@@ -1,5 +1,7 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
+**本轮交接**　请先读 [Full 双网桌面回归](FULL_RETEST.md)。从 `114e630` 继续，新增 0178、0179。控制中心、蜂窝状态、缓存导出与功耗路径有新变更，以下历史验收不适用于新镜像。上机仍为 PENDING_DEVICE_TEST。
+
 **更新日期**：2026-12-27（`port/iphone17promax`：`bb8269c` / `kernel-0174..0177` 已完成纯 RAM 真机验证；`main` 基线为 `16dde6e` / `kernel-0170..0171`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
@@ -20,8 +22,8 @@
   2. **`etc/var.skel` 256 KiB（`kernel-0177`）+ 499 文件交互缓存**：`var.skel` `120,119 B` / 664 行一次物化成功（`=== 42 checks, 0 failed ===`），`backboardd` 预热 `2503 -> 2213 ms`（`-11.6%`），`SpringBoard` 预热 `4029 -> 3502 ms`（`-13.1%`），`rows 0 0` 高温降频 `3 -> 1` 次（峰值 `101.1 °C`，稳态 `53.0–68.8 °C`），机主确认应用名加载变快、滑动手感有提升、温热，0 panic / 0 SError / 0 GPU fault。
   3. **DPU 扫描遥测与 `fb_hz=60` 稳定性**：`intf1 tear: vsync=00180031`，`panel scan: 16585 us, read out in 7066 us (2208 ns/line)`（`~60.3 Hz`），稳态 `58.4–64.6 fps`（`half < 17 ms`、`95% < 18–23 ms`）；`WCN7861` `en0` Wi-Fi 正常扫描热点。
 - **本轮已知遗留**：
-  - `Full-bb8269c-16gb-499cache.xnup` 漏传 `--cellular data`（无 `modem_sm8750=1`）；下一轮直接用已备好的 `Full-bb8269c-16gb-499cache-cell.xnup`。
-  - `haotian-shader-cache` 仅含 1 个 `ir3cache`（`332 B`）和 2 个 `nircache`（`9,316 B`），致 `SpringBoard` 开机仍现场编译 107 次 IR3（1 次 `101.1 °C` 尖峰与 `197–200s` 短暂掉帧 `39–45 fps`）。
+  - `Full-bb8269c-16gb-499cache.xnup` 漏传 `--cellular data`（无 `modem_sm8750=1`）；旧版对照可用已备好的同版本 cell 载荷。本轮重打包使用 `--full`。
+  - `haotian-shader-cache` 仅含 1 个 `ir3cache`（`332 B`）和 2 个 `nircache`（`9,316 B`），`SpringBoard` 开机记录到 107 stores。TSENS 尖峰与之后 197–200 秒掉帧分属不同时段，因果待测。
   - 面板 `o2_42_02_0a` 真 120 Hz 物理 TE 仍锁 `60.3 Hz`（4 组 DCS 变体均发送 `0x3ff` 无错），日常维持 `fb_hz=60 dpu_hz=0`。
   - 开机壁纸仍先黑后显（`PosterBoard` `30s` `build data store`）。
 
@@ -46,8 +48,8 @@
 4. **`locationd` 空指针 `SIGSEGV` 拦截与小组件抑制（`5eaf88e` + `16dde6e`）**：`locationd: null-str-guard active` 命中 `guarded NULL strlen (#1..#2)` 消除此前 `SIGSEGV` 循环；`[hakios26-chrono]` 抑制 `com.apple.weather.widget` / `com.apple.stocks.widget`，`GCWidgets` / `StocksWidget` 退出归零；`pandora-sink` 接管 `34 services (17 immediate-reject)`；`mkxpc` 纳入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`）；`hakios-line-ui` 构造函数同步打开 `/dev/console` 日志生效；待机 SoC `43.8 °C`（`0` 内核 panic/fault，`0` `SpringBoard`/`Preferences` 崩溃）。
 5. **控制中心返回桌面无拖影（`5eaf88e` 曾验证通过，`16dde6e` 出现回退，见下方遗留 #1）**。
 
-#### 仍待下一轮收尾的 3 项问题（含 `16dde6e` 实测根因）
-1. **控制中心返回桌面拖影回退（`16dde6e`）**：`5eaf88e` 已确认无拖影；`16dde6e` 在 `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间触发重绘）及 `bar` 宿主回退，导致拖影再现。下一轮移除该触发并恢复仅在收起前同步隐藏逻辑。
+#### 历史待办（16dde6e，处理进度见本页开头）
+1. **控制中心返回桌面拖影回退（`16dde6e`）**：`5eaf88e` 已确认无拖影；`16dde6e` 在 `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间触发重绘）及 `bar` 宿主回退，导致拖影再现。本轮移除该触发，设备复测待完成。
 2. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`**：`16dde6e` 探测日志已定位根因（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` 的 `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:`、`getInternetDataStatusSync:`、`getInternetDataStatus:`、`getInternetDataStatusBasic:`、`getDataStatusBasic:completion:`、`getDataStatusBasic:error:`，尚未在 `HakiosFakeCommCenter` / CT C 钩子中应答。
 3. **地图 / 天气定位未生效与前台发热/卡顿**：`com.apple.gpsd.plist` 已准入（`core=1`）且 `kernel-0170` 已消除 `locationd` `SIGSEGV`，但 `locationd` 现转为 `signal 6`（`SIGABRT`，`L3566/L3780/L4219`）在拉起 `gpsd` 前退出；残余 `STExtractionService` `ns=28 code=0x105` 仍偶发退出。
 
@@ -61,10 +63,10 @@
 
 | 优先级 / 子系统 | 当前现状 | 阻塞根因 | 相关文件与下一步 |
 |---|---|---|---|
-| **P1 着色器 `ir3cache` / `nircache` 导出缺口** | `kernel-0177` 已将 `var.skel` 扩至 `256 KiB` 并物化全部 499 文件（`491` `aircache` + `5` `pipeharvest`） | `cache4_interactive.outbox` 仅含 `1` 个 `annibale-ir3cache`（`332 B`）和 `2` 个 `annibale-nircache`（`9,316 B`），致 `backboardd`（`54 stores`）/`SpringBoard`（`107 stores`）仍现场编译 IR3，引起 1 次 `101.1 °C` 尖峰与短暂掉帧 | 排查 `cache_dump` / `annibale-ir3cache` 导出路径，补全完整 `ir3cache` + `nircache` 后重测预热耗时与温度峰值 |
+| **P1 着色器 `ir3cache` / `nircache` 导出缺口** | `kernel-0177` 已将 `var.skel` 扩至 `256 KiB` 并物化全部 499 文件（`491` `aircache` + `5` `pipeharvest`） | `cache4_interactive.outbox` 仅含 `1` 个 `annibale-ir3cache`（`332 B`）和 `2` 个 `annibale-nircache`（`9,316 B`），致 `backboardd`（`54 stores`）/`SpringBoard`（`107 stores`）仍现场编译 IR3，与 `101.1 °C` 尖峰及掉帧的关联待复测 | 本轮修复 cache_dump 递归覆盖，需重新导出并验证各类缓存命中及温度 |
 | **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 仍为 `16585 us`（`~60.3 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
-| **P0 控制中心拖影回退** | `5eaf88e` 已无拖影；`16dde6e` 上滑返回桌面再次出现运营商拖影 | `tools/line_ui.m` `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间重绘）及 `bar` 宿主回退 | [`tools/line_ui.m`](../tools/line_ui.m)：移除可见分支的 `scheduleRefresh()`，恢复仅在隐藏/收起时同步隐藏并还原原生视图 |
-| **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | `16dde6e` 探测（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:` / `getInternetDataStatusSync:` / `getInternetDataStatus:` / `getInternetDataStatusBasic:` / `getDataStatusBasic:completion:` / `getDataStatusBasic:error:` 尚未应答 | [`tools/inject_cellular.m`](../tools/inject_cellular.m)：在 `HakiosFakeCommCenter` 与 CT C 钩子补齐上述数据状态方法及 `_CTServerConnectionGetCellularDataSettings` 应答 |
+| **P0 控制中心拖影回退** | `5eaf88e` 已无拖影；`16dde6e` 上滑返回桌面再次出现运营商拖影 | `tools/line_ui.m` `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间重绘）及 `bar` 宿主回退 | [`tools/line_ui.m`](../tools/line_ui.m)：已移除布局延迟重绘和无锚点回退，需慢拉与快速撤回对照 |
+| **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | `16dde6e` 探测（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:` / `getInternetDataStatusSync:` / `getInternetDataStatus:` / `getInternetDataStatusBasic:` / `getDataStatusBasic:completion:` / `getDataStatusBasic:error:` 尚未应答 | [`tools/inject_cellular.m`](../tools/inject_cellular.m)：已扩充代理应答，需核实首页实际调用路径与私有 C ABI |
 | **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`），`pack-darwin26-boot.sh` 已配 `com.apple.gpsd.plist` 与 `com.apple.coregps.plist`；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | `locationd` 在 `23G90` 上跳过 10 处 `24B119` 补丁并转为 `signal 6`（`SIGABRT`），在拉起 `gpsd` 前退出，地图/天气无定位且伴随发热卡顿 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 原因（断言/异常），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
 | **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |
 | **P2 蓝牙（Bluetooth）用户态** | **内核侧已完成 H-141 验收**（`kernel-0031..0036`，`bt=2 bt_peri=1`：QUP2 SE6 8 Mbps UART 加载 5 个固件、BT 6.0 `hci=14/lmp=14`、注册 `BoardBluetooth` 与 Skywalk `com.apple.uart.sk.bluetooth`） | iOS 用户态栈被屏蔽：`tools/mkxpc.c` `deny[]` 屏蔽 `BTServer` / `bluetoothd`；`com.hakios.xpc-sink.plist` 拦截全部 `com.apple.bluetooth*` / `BTServer.le` / `server.bluetooth*` | [`tools/mkxpc.c`](../tools/mkxpc.c)、[`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh)：先在无 xpc-sink 拦截下独立验证 `bluetoothd`/`BTServer` 对接 Skywalk `com.apple.uart.sk.bluetooth`，打通设置蓝牙开关、扫描配对与音频 |

@@ -1,0 +1,217 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index f73e099..0dec631 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -196,6 +196,7 @@ static struct {
+ 	bool scale_capable;
+ 	bool wide;                      /* one two-slot layout for both scaled and native flips */
+ 	bool wide_reported;
++	bool clean;                     /* enforce latch ownership on triple/native transitions */
+ 	bool scale_active;
+ 	bool scale_inflight;
+ 	uint32_t dst_w[2], dst_h;
+@@ -828,7 +829,7 @@ dpu_wide_layout(uint32_t enabled, uint64_t fb, uint32_t w, uint32_t h, uint32_t
+ int
+ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes)
+ {
+-	uint32_t mode = 0, wide = 0;
++	uint32_t mode = 0, wide = 0, clean = 0;
+ 	uint64_t fb_bytes;
+ 	uint32_t buf_bytes, pa1;
+ 
+@@ -845,6 +846,8 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 	g_dpu.scale_en = 1u;
+ 	g_dpu.seam_en = 1u;
+ 	(void)PE_parse_boot_argn("dpu_wide", &wide, sizeof(wide));
++	(void)PE_parse_boot_argn("dpu_clean", &clean, sizeof(clean));
++	g_dpu.clean = clean == 1u;
+ 	(void)PE_parse_boot_argn("dpu_async", &g_dpu.async, sizeof(g_dpu.async));
+ 	(void)PE_parse_boot_argn("dpu_scale", &g_dpu.scale_en, sizeof(g_dpu.scale_en));
+ 	(void)PE_parse_boot_argn("dpu_seam", &g_dpu.seam_en, sizeof(g_dpu.seam_en));
+@@ -1070,6 +1073,7 @@ hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, u
+ 	}
+ 	uint64_t capacity = g_dpu.wide ? (uint64_t)g_dpu.row_bytes * g_dpu.panel_h : DPU_SCALE_SLOT_BYTES;
+ 	if ((uint64_t)src_h * stride > capacity ||
++	    (g_dpu.clean && (g_dpu.scale_inflight || stride > 0xffffu || (uint64_t)src_w * 4u > stride)) ||
+ 	    (g_dpu.wide && (g_dpu.pending || g_dpu.scale_inflight || stride > 0xffffu ||
+ 	    (uint64_t)src_w * 4u > stride))) {
+ 		return NULL;
+@@ -1087,7 +1091,9 @@ hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, u
+ 		 * in-flight unscaled flip, then pick a scaled slot completely outside the active
+ 		 * unscaled buffer (unscaled 0 = 0xFC8..0xFDA -> scaled 2 = 0xFE2..0xFEF;
+ 		 * unscaled 1 = 0xFDA..0xFEC -> scaled 0 = 0xFC8..0xFD5). */
+-		(void)dpu_retire_pending(true, 40000u, true);
++		if (!dpu_retire_pending(true, 40000u, true) && g_dpu.clean) {
++			return NULL;
++		}
+ 		slot = (g_dpu.shown == 0u) ? 2u : 0u;
+ 	} else {
+ 		/* Steady-state triple-buffered scaled mode: non-blocking check to retire pending,
+@@ -1179,7 +1185,10 @@ hakios_dpu_sm8750_backbuffer(void)
+ 		g_dpu.draw_slot = g_dpu.shown ^ 1u;
+ 		return g_dpu.buffer[g_dpu.draw_slot];
+ 	}
+-	(void)dpu_retire_pending(true, 40000u, true);
++	if ((g_dpu.clean && g_dpu.scale_inflight) ||
++	    (!dpu_retire_pending(true, 40000u, true) && g_dpu.clean)) {
++		return NULL;
++	}
+ 
+ 	if (g_dpu.scale_active) {
+ 		/* Transitioning scaled -> unscaled: ensure the unscaled target buffer never
+@@ -1197,8 +1206,17 @@ hakios_dpu_sm8750_backbuffer(void)
+ #endif
+ 			dpu_point_pipes(g_dpu.scale_pa[2], false);
+ 			dpu_kick();
+-			(void)dpu_flush_taken(40000u, true);
+-			g_dpu.shown = 2u;
++			if (g_dpu.clean) {
++				g_dpu.pending = true;
++				g_dpu.pending_idx = 2u;
++				if (!dpu_retire_pending(true, 40000u, true)) {
++					dpu_say("park blocked: dropping swap until slot 2 latches\n");
++					return NULL;
++				}
++			} else {
++				(void)dpu_flush_taken(40000u, true);
++				g_dpu.shown = 2u;
++			}
+ 		}
+ 		g_dpu.draw_slot = (g_dpu.shown == 0u) ? 1u : 0u;
+ 		return g_dpu.buffer[g_dpu.draw_slot];
+@@ -1225,10 +1243,10 @@ dpu_expand_frame(uint8_t *dst, const uint8_t *src, bool is_l10r)
+ void
+ hakios_dpu_sm8750_copy_front_to_back(void)
+ {
+-	if (g_dpu.wide && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
++	if ((g_dpu.wide || g_dpu.clean) && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
+ 		return;
+ 	}
+-	if (g_dpu.wide && g_dpu.ready && g_dpu.scale_active) {
++	if ((g_dpu.wide || g_dpu.clean) && g_dpu.ready && g_dpu.scale_active) {
+ 		/* A partial native update must preserve the last scaled picture. */
+ 		dpu_expand_frame(g_dpu.buffer[g_dpu.draw_slot], g_dpu.scale_va[g_dpu.shown],
+ 		    g_dpu.scale_fmt == DPU_FOURCC_L10R);
+@@ -1249,7 +1267,7 @@ hakios_dpu_sm8750_flip(void)
+ 	if (!g_dpu.ready) {
+ 		return false;
+ 	}
+-	if (g_dpu.wide && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
++	if ((g_dpu.wide || g_dpu.clean) && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
+ 		return false;
+ 	}
+ 	if (!dpu_retire_pending(true, 20000u, true)) {
+@@ -1301,8 +1319,9 @@ hakios_dpu_sm8750_quiesce(void)
+ 	if (!g_dpu.ready) {
+ 		return;
+ 	}
+-	if ((g_dpu.wide && g_dpu.scale_inflight) ||
+-	    (!dpu_retire_pending(true, 20000u, false) && g_dpu.wide)) {
++	bool guarded = g_dpu.wide || g_dpu.clean;
++	if ((guarded && g_dpu.scale_inflight) ||
++	    (!dpu_retire_pending(true, 20000u, false) && guarded)) {
+ 		return;
+ 	}
+ 	if (g_dpu.scale_active) {
+@@ -1317,10 +1336,19 @@ hakios_dpu_sm8750_quiesce(void)
+ 			}
+ 			memcpy(g_dpu.scale_va[2], src, copy_bytes);
+ 			src = g_dpu.scale_va[2];
++			if (g_dpu.clean) {
++				dpu_point_pipes(g_dpu.scale_pa[2], false);
++				dpu_kick();
++				g_dpu.pending = true;
++				g_dpu.pending_idx = 2u;
++				if (!dpu_retire_pending(true, 20000u, false)) {
++					return;
++				}
++			}
+ 		}
+ 		if (src != NULL && dst != NULL && g_dpu.scale_w != 0 && g_dpu.scale_h != 0) {
+ 			dpu_expand_frame(dst, src, is_l10r);
+-			if (g_dpu.wide && dst != g_dpu.buffer[0]) {
++			if (guarded && dst != g_dpu.buffer[0]) {
+ 				/* Slot 0 still feeds VIG. Park on the expanded slot 1 before copying back. */
+ 				dpu_pipe_restore(0u, &g_dpu.boot_vig[0]);
+ 				dpu_pipe_restore(1u, &g_dpu.boot_vig[1]);
+@@ -1357,7 +1385,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 		}
+ 	}
+ 	dpu_kick();
+-	if (!dpu_flush_taken(20000u, false) && g_dpu.wide) {
++	if (!dpu_flush_taken(20000u, false) && guarded) {
+ 		g_dpu.pending = true;
+ 		g_dpu.pending_idx = 0u;
+ 		return;
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 0196638..d14d4d4 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -171,6 +171,8 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
+  */
+ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
++static TUNABLE(uint32_t, gMatchHz, "fb_match", 0);
++static uint32_t gMeasuredHz;
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+ /*
+  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
+@@ -314,9 +316,18 @@ micros(uint64_t absolute)
+ 	return ns / 1000;
+ }
+ 
++/* Do not advertise a 120 Hz mode on a successful DCS write alone. */
++static unsigned
++scanFastPeriods(unsigned good, uint32_t delta, uint64_t ns)
++{
++	/* Three consecutive single frame periods within 5% of 1/120 second. */
++	return delta == 1 && ns >= 7916666ULL && ns <= 8750000ULL ? good + 1 : 0;
++}
++
+ static inline uint32_t
+ refreshHz(void)
+ {
++	if (gMeasuredHz) return gMeasuredHz;
+ 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+ }
+ static inline uint32_t
+@@ -983,9 +994,15 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	}
+ 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
+ 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
++	if (gMatchHz == 1) {
++		gMeasuredHz = kFBRefreshHz;
++	}
+ 	if (gScan) {
+ 		scanCalibrate();
+ 	}
++	if (gMeasuredHz) {
++		IOLog("MiniIOMobileFramebuffer: fb_match published %u Hz (requested %u)\n", gMeasuredHz, gRefreshHz);
++	}
+ 	if (gDoubleBuffer || hakios_backlight_soft()) {
+ 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
+ 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+@@ -1911,6 +1928,7 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 	uint64_t deadline = mach_absolute_time() + usToAbs(100000), at[2] = { 0, 0 }, start = 0, now;
+ 	uint32_t frame, line, frames[2] = { 0, 0 }, lines[2] = { 0, 0 }, firstFrame = 0;
+ 	bool counting = false;
++	unsigned fast = 0;
+ 
+ 	if (!hakios_display_scan_start()) {
+ 		IOLog("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
+@@ -1957,6 +1975,15 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
+ 				return;
+ 			}
++			if (fSm8750Dpu && gMeasuredHz && gRefreshHz == 120) {
++				fast = scanFastPeriods(fast, frame - firstFrame, ns);
++				if (fast && fast < 3) {
++					start = later;
++					firstFrame = frame;
++					continue;
++				}
++				if (fast == 3) gMeasuredHz = 120;
++			}
+ 			gPanel.period = period;
+ 			gPanel.start = gPanel.ref_start = later;
+ 			gPanel.frame = gPanel.ref_frame = frame;

@@ -591,6 +591,11 @@ has "$DIR/darwin26-arm64e/HakiosAudio" 'hakios: audio: the actuator plays:' "Hak
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator opened /dev/hakios-haptic' "HakiosAudio contains kernel-0073 actuator-open marker"
 has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio contains kernel-0076 actuator write-failure marker"
 has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
+has "$DIR/darwin26-arm64e/cache_dump" 'cache_dump: %s %u files' 'per-cache export audit'
+has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'getInternetDataStatusBasicSync:' 'cellular status query'
+for arg in dpu_clean fb_match th_guard scmi_pace; do
+	has "$DIR/mach.development.bcm2837" "$arg" "kernel includes opt-in $arg"
+done
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'PSCapabilityManager' "libhakios-cellular.dylib hooks Settings capabilities"
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'hakios-cell:' "libhakios-cellular.dylib carries its console log prefix"
 has "$DIR/darwin26-arm64e/libhakios-sms.dylib" 'hakios-sms:' "libhakios-sms.dylib carries its console log prefix"
