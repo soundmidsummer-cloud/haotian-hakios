@@ -20,8 +20,13 @@
 
 - [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641245)、[kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641243)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641220)、[annibale-metal](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641196) 均成功。使用该提交的 kernel 工件内 Darwin 26 库与同版 Metal。沿用 `063ffc2` 命令行、261632 字节驻留 loader 和 V57 身份。Full-f3efb21.xnup 为 32230288 字节，SHA-256 为 `5043c1ca015e6e8fb9bbee3754a70bb317b598a993a15cbb74b29cab87cc8a1e`。纯 RAM 启动 42 项检查全部通过，蜂窝数据会话已建立。
 - 双卡默认主号时 SpringBoard 记录 bars=4、bars2=4。关闭主号后 WMS 确认副号。重新启用主号，双卡均开、数据与语音均为副号时，短暂重绑后出现 `NAS report slot 1, control slot 2`，两路均获得 NR 4 格。该状态仅维持数秒，仍需双卡保持启用并单独切换两项默认值，观察 15 秒以上。关闭副号后数据、语音、WMS 自动回主号，再次启用副号后默认值保持主号。
-- 电话和短信进程均加载线路选择库。此次观察窗口未见菜单选卡写入或通话结束计数。控制中心初次加载时 CellularDataVC=0，SpringBoard 的 CTXPCGetSignalStrengthInfoRequest、CTXPCSubscriptionNameRequest 返回 ENOTSUP。不能由内核上报推断界面已通过。
-- 启动前 540 秒按进程名与 PID 去重。STExtractionService 被终止 14 次，locationd 崩溃 4 次（后两次间隔约 120 秒），GCWidgets 和 StocksWidget 分别出现 4、3 次 watchdog 终止，另有一次 StocksWidget SIGTERM。Preferences 发生一次 0x8badf00d 超时。SoC 最热传感器峰值 70.3 °C，第 480–540 秒中位 44.6 °C。不同负载窗口不可直接比较。发热、重复退出仍未通过。
+- 电话和短信进程均加载线路选择库。机主只看到 SIM 1，无法切换。控制中心蜂窝按钮灰色，运营商只显示一行，桌面和控制中心出现多余的 P、S 前缀。控制中心初次加载时 CellularDataVC=0，SpringBoard 的 CTXPCGetSignalStrengthInfoRequest、CTXPCSubscriptionNameRequest 返回 ENOTSUP。不能由内核上报推断界面已通过。
+- 启动后的前 540 秒按进程名与 PID 去重。STExtractionService 被终止 14 次，locationd 崩溃 4 次（后两次间隔约 120 秒），GCWidgets 和 StocksWidget 分别出现 4、3 次 watchdog 终止，另有一次 StocksWidget SIGTERM。Preferences 发生一次 0x8badf00d 超时。SoC 最热传感器峰值 70.3 °C，第 480–540 秒中位 44.6 °C。不同负载窗口不可直接比较。发热、重复退出仍未通过。
+
+- 后续两次通话 TX 分别完成 2706/2706、6471/6471，RX 坏帧均为 0。回声匹配 25、22 次，最后匹配的参考延迟分别约 300、288 ms。机主报告本端疑似听见自己，听筒和免提的对端均只有杂音。麦克风原计数 3180480、7577280 样本，驱动每个 DSP 完成事件固定记 960 样本，上行实际有效样本数尚不明。
+
+#### kernel-0171 复测目标
+按 DSP 完成长度读取，短包不取旧数据。仅通话读取积压超过 60 ms 时丢弃旧数据到 40 ms。挂断后核对 short_periods、voice_trim_samples 和双方听感。电话及短信改为并列选卡，仍共用默认线路。撤销 P/S 前缀，控制中心仅在匹配到单个运营商标签且两路均注册时尝试双行。需核实实际画面和蜂窝按钮交互。保留原生定位服务及当前麦克风输入，不把编译通过视作实机通过。
 
 ### 最新真机验收基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
 

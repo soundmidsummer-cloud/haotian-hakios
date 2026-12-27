@@ -176,7 +176,22 @@ static bool hakios_adsp_sm8750_gpr_send(const void *buf,uint32_t n,uint32_t wait
 h+=chunk('static void\nvp_begin','static void\non_voice_gpr_event')
 h+=chunk('static bool\nvoice_post_read','static bool\nvoice_post_write')
 h+=chunk('static void voice_teardown_graphs(void);','void\nhakios_voice_audio_sm8750_set_call')
+mic = (Path(__file__).resolve().parents[1] / "upstream/kernel/drivers/board/mic_sm8750.c").read_text()
+h += "#define MIC_PERIOD_FRAMES PERIOD_FRAMES\n#define MIC_PERIOD_BYTES (MIC_PERIOD_FRAMES * 2u)\n"
+h += mic[mic.index('static uint32_t\nmic_done_samples'):mic.index('static void\non_mic_gpr_event',mic.index('mic_done_samples'))]
 h+="""
+static void check_capture(void) {
+ uint32_t done[5]={0,0,0,0,960};
+ assert(mic_done_samples(done,20)==480);
+ assert(!mic_done_samples(done,16));
+ done[4]=961; assert(!mic_done_samples(done,20));
+ done[4]=1922; assert(!mic_done_samples(done,20));
+ done[4]=1920; assert(mic_done_samples(done,20)==960);
+ done[0]=1; assert(!mic_done_samples(done,20));
+ assert(mic_voice_excess(2880,0)==0);
+ assert(mic_voice_excess(4800,0)==2880);
+ assert(mic_voice_excess(3840,UINT32_MAX-959)==2880);
+}
 static void check_echo(void) {
  static int16_t reference[2*PERIOD_FRAMES], mic[PERIOD_FRAMES], near[PERIOD_FRAMES];
  for (unsigned i=0; i<PERIOD_FRAMES; i++) {
@@ -211,6 +226,7 @@ static void check_echo(void) {
  puts("PASS: 80ms delayed echo, stereo and earpiece, near-end speech and session reset");
 }
 int main(void){
+ check_capture();
  check_echo();
  static uint8_t mem[VOICE_BUFFER_BYTES];g_vbuf=mem;g_voice_request=0x11dc5000;
  assert(SG_VOICE_RX==0xb0000040u && SG_VOICE_TX==0xb000003fu);
