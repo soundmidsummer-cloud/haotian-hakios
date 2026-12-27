@@ -1,5 +1,5 @@
 diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
-index a796b40..1226f54 100644
+index a796b40..bbcc6d9 100644
 --- a/drivers/board/audio_sm8750.c
 +++ b/drivers/board/audio_sm8750.c
 @@ -492,6 +492,8 @@ hakios_audio_sm8750_set_route(bool receiver)
@@ -95,7 +95,7 @@ index a796b40..1226f54 100644
  	uint32_t sz = writer.used * 4u;
  	const uint8_t *buf = (const uint8_t *)writer.word;
  	for (uint32_t i = 0; i < sz; i++) g_vbuf[VOICE_CMD_OFFSET + i] = buf[i];
-@@ -848,6 +868,359 @@ voice_open_pair(uint32_t vsid)
+@@ -848,6 +868,366 @@ voice_open_pair(uint32_t vsid)
  	return vgpr_cmd(&p, "duplex open");
  }
  
@@ -410,6 +410,13 @@ index a796b40..1226f54 100644
 +	return vgpr_cmd(&p, what);
 +}
 +
++static void
++p_vparam_end(struct gpr_pkt *p, uint32_t at)
++{
++	p_set32(p, at + 8u, p->n - at - 16u);
++	p_pad(p, at + ((p->n - at + 7u) & ~7u));
++}
++
 +static bool
 +voice_vcpm_bind(uint32_t vsid)
 +{
@@ -418,14 +425,14 @@ index a796b40..1226f54 100644
 +	uint32_t cmd = p_cmd_begin(&p);
 +	uint32_t at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_VSID);
 +	p_u32(&p, vsid);
-+	p_param_end(&p, at);
++	p_vparam_end(&p, at);
 +	at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_TX_DEV_CH);
 +	p_u32(&p, vsid); p_u32(&p, 1u);
-+	p_param_end(&p, at);
++	p_vparam_end(&p, at);
 +	at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_CAL_KEYS);
 +	p_u32(&p, vsid); p_u32(&p, 1u);
 +	p_u32(&p, VCPM_KEY_VOLUME_LEVEL); p_u32(&p, 5u);
-+	p_param_end(&p, at);
++	p_vparam_end(&p, at);
 +	p_cmd_end(&p, cmd);
 +	p_finish(&p);
 +	return vgpr_cmd(&p, "VCPM bind");
@@ -441,7 +448,7 @@ index a796b40..1226f54 100644
 +	uint32_t at = p_param_begin(&p, VCPM_IID, VCPM_PARAM_ACTIVE_KEYS);
 +	p_u32(&p, sg); p_u32(&p, 4u); p_u32(&p, 0u);
 +	for (uint32_t i = 0; i < 8u; i++) p_u32(&p, 0u);
-+	p_param_end(&p, at);
++	p_vparam_end(&p, at);
 +	p_cmd_end(&p, cmd);
 +	p_finish(&p);
 +	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 16u)) {
@@ -455,7 +462,7 @@ index a796b40..1226f54 100644
  static bool
  voice_pair_ctrl(uint32_t op, const char *what)
  {
-@@ -1003,6 +1376,8 @@ voice_setup_graphs(uint64_t request)
+@@ -1003,6 +1383,8 @@ voice_setup_graphs(uint64_t request)
  	/* A half-open session cannot carry a call. */
  
  	g_sg_cap_open = g_sg_rx_open = g_sg_play_open = g_sg_tx_open = false;
@@ -464,7 +471,7 @@ index a796b40..1226f54 100644
  	if (g_voice_map_handle == 0) {
  		vp_begin(&p, APM_IID, OP_MEM_MAP);
  		p_u16(&p, 3); p_u16(&p, 1); p_u32(&p, 0);
-@@ -1060,9 +1435,28 @@ voice_setup_graphs(uint64_t request)
+@@ -1060,9 +1442,28 @@ voice_setup_graphs(uint64_t request)
  	} else {
  		goto fail;
  	}
@@ -495,7 +502,7 @@ index a796b40..1226f54 100644
  	    !vgraph_ctrl(OP_GRAPH_PREPARE, SG_VOICE_PLAY, "VPLAY prep") ||
  	    !voice_pair_ctrl(OP_GRAPH_PREPARE, "duplex prep") ||
  	    __atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request ||
-@@ -1081,6 +1475,16 @@ voice_teardown_graphs(void)
+@@ -1081,6 +1482,16 @@ voice_teardown_graphs(void)
  	if (g_sg_rx_open) (void)voice_pair_ctrl(OP_GRAPH_STOP, "duplex stop");
  	if (g_sg_cap_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_CAP, "VCAP stop");
  	if (g_sg_play_open) (void)vgraph_ctrl(OP_GRAPH_STOP, SG_VOICE_PLAY, "VPLAY stop");
@@ -512,7 +519,7 @@ index a796b40..1226f54 100644
  	if (g_sg_rx_open) {
  		(void)voice_pair_ctrl(OP_GRAPH_CLOSE, "duplex close");
  		g_sg_rx_open = g_sg_tx_open = false;
-@@ -1122,7 +1526,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1122,7 +1533,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
  	vsay("voice DMA slice ready @%#llx (DSP %#llx)\n",
  	    (unsigned long long)vpa, (unsigned long long)g_vbuf_dsp);
  
@@ -521,7 +528,7 @@ index a796b40..1226f54 100644
  	uint64_t failed = 0, running = 0;
  	uint8_t rx_failures[VOICE_SLOTS] = {0};
  	for (;;) {
-@@ -1136,6 +1540,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1136,6 +1547,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
  			__atomic_store_n(&g_voice_rx_done_mask, 0, __ATOMIC_RELEASE);
  			__atomic_store_n(&g_voice_tx_busy, 0, __ATOMIC_RELEASE);
  			stats_tick = 0;
@@ -529,7 +536,7 @@ index a796b40..1226f54 100644
  			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
  			    hakios_mic_sm8750_kstop != NULL &&
  			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(request)) {
-@@ -1191,6 +1596,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1191,6 +1603,11 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
  			vsay("call stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
  			    cur_vsid, g_voice_rx_done, g_voice_rx_bad, g_voice_rx_peak,
  			    g_voice_tx_sent, g_voice_tx_done, g_voice_tx_peak);
