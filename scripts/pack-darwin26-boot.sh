@@ -513,8 +513,8 @@ REQ_D26=(
 	xtra_fetch nfc_bridge
 )
 for item in "${REQ_D26[@]}"; do
-	if [ ! -f "$D26_DIR/$item" ]; then
-		echo "pack-darwin26-boot.sh: missing required darwin26-arm64e artifact: $item" >&2
+	if [ ! -f "$D26_DIR/$item" ] || [ ! -s "$D26_DIR/$item" ]; then
+		echo "pack-darwin26-boot.sh: missing or empty required darwin26-arm64e artifact: $item" >&2
 		exit 1
 	fi
 done

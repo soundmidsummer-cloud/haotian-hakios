@@ -83,7 +83,7 @@ jobs:
             "$BB_STUBS/CarrierBundleUtilities.dylib" "$BB_STUBS/libCommCenterBase.dylib" \
             -o libhakios-bb26.dylib "$BB_STUBS/inject_bb26.o" "$BB_STUBS/inject_bb26_cxx.o"
           xcrun --sdk iphoneos clang -arch arm64e -O1 -mios-version-min=16.0 -fblocks -fobjc-arc \
-            -dynamiclib -install_name /hakios/lib/libhakios-line-ui.dylib -framework Foundation -framework UIKit \
+            -dynamiclib -install_name /hakios/lib/libhakios-line-ui.dylib -framework Foundation -framework CoreGraphics -framework UIKit \
             -framework QuartzCore -lobjc -o libhakios-line-ui.dylib tools/line_ui.m
           for f in libhakios-line-ui.dylib libhakios-cellular.dylib libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib libhakios-bb26.dylib; do
             if [ "$f" = "libhakios-bb26.dylib" ]; then
