@@ -8,7 +8,7 @@
 
 | 问题 | 工程入口 | 专题与证据 |
 |---|---|---|
-| `16dde6e` / `kernel-0170..0171` 通话静音、蜂窝按钮、单卡控制中心与剩余 3 项根因交接在哪？ | [工程交接文档](HANDOFF.md) | [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
+| `bb8269c` / `kernel-0174..0177`（`13,280 MB` 内存窗口、499 文件预热缓存、`ir3cache` 与 120 Hz TE）及 `16dde6e` 交接在哪？ | [工程交接文档](HANDOFF.md) | [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | **未解决的蓝牙、gpsd 定位、NFC、相机、指纹、App Store、电池充电等总清单在哪？** | [工程交接文档 · 未解决总清单](HANDOFF.md) | [离线整合清单](OFFLINE.md) · [电池与充电](BATTERY_CHARGING_BRINGUP.md) |
 | 如何确认机型和板级资源？ | [硬件矩阵](../HARDWARE_MATRIX.md) | [设备特征](HARDWARE_PROFILE.md) · [采集证据](EVIDENCE.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | 镜像来自哪次构建？ | [构建完整性](BUILD_INTEGRITY.md) | [构建记录](../BUILDING.md) · [产物校验](../scripts/pack_record.py) |

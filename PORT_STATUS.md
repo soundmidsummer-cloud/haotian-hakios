@@ -14,11 +14,11 @@
 
 > 这是按当时构建记录的验收快照。后续代码与待回归项见[主线首页](README.md)，设备测试方法见[部署指南](docs/DEPLOY.md)。
 
-> **`port/iphone17promax` 分支口径（2026-12-26）**
-> - 分支自 `origin/main` = `6d8ef39` 派生，已并入 `8d357e4` 与 `02ae7da`（`423ff4b` = `kernel-0142` / `H-172` 为**最近真机验收基线**，更早为 `dfa4c21` / `H-171`）；Phase 3/4 的改动未见真机记录。
-> - 补丁计数口径：`patches/kernel-*.patch` 当前 146 + `patches/opencore-*.patch` 8 = 154（含本分支 `kernel-0143..0147`；`patches/annibale/` 的 0001..0003 与 `patches/{gpu2,archived-experiments,legacy-haotian}` 不计入序列）。
-> - Phase 1–4 的审计、决策与六层产品 Profile 见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`；本文件下方的历史节保持原样，不再改写。
-> - 头部“最后更新 2026-12-20”为快照当时的日期；A-38 及之后的最新记录见 `EVIDENCE_LEDGER.md` 与 `HAOTIAN_BASELINE_AUDIT.md`。
+> **`port/iphone17promax` 分支口径（2026-12-27）**
+> - **最新真机验证基线**：**`bb8269c`**（`kernel-0174..0177` + `boot/uefi-loader` `memsize` 支持 + `7f6b518` `mirror/xnu-opencore` 镜像修复）；`patches/kernel-*.patch` 当前 **176** + `patches/opencore-*.patch` **8** = **184**（`docs/PATCHES.sha256` **198** 项；`patches/annibale/` 4 项与历史归档补丁不计入主序列）。
+> - **已真机验证（纯 RAM，0 故障）**：`--mem-window 16gb`（`0x3C0000000`）在常驻 ADB 模式下成功申请 **`13,280 MB`（`12.97 GiB`）**连续物理窗口（UEFI 空闲 `15,235 MB`，最大连续块 `13,293 MB`，`claim status 0`）；`kernel-0177` 将 `etc/var.skel` 扩至 `256 KiB` 并一次物化全部 **499** 文件交互缓存（`120,119 B`，`42 checks, 0 failed`），`backboardd` 预热 `2503 -> 2213 ms`、`SpringBoard` 预热 `4029 -> 3502 ms`，`rows 0 0` 高温降频 `3 -> 1` 次，机主确认应用名加载变快、滑动手感有提升（`fb_hz=60 dpu_hz=0` 稳态 `58.4–64.6 fps`），`WCN7861` `en0` Wi-Fi 扫描正常。
+> - **待推进 / 已知局限**：该轮测试包漏传 `--cellular data`（已备妥本地 `Full-bb8269c-16gb-499cache-cell.xnup` 待验）；`haotian-shader-cache` 仅含 1 个 `ir3cache` / 2 个 `nircache` 致开机仍编 107 次 IR3（1 次 `101.1 °C` 尖峰）；`o2_42_02_0a` 面板物理 TE 仍锁 `60.3 Hz`（`16585 us` 刷新、`7066 us` 读出），日常保持 `fb_hz=60 dpu_hz=0`；开机壁纸仍先黑后显。
+> - Phase 1–4 审计、决策与六层产品 Profile 见 `HAOTIAN_BASELINE_AUDIT.md`、`REFERENCE_AUDIT_AND_DECISIONS.md`、`IPHONE17PROMAX_MIGRATION_STATUS.md`；本文件下方的历史节保持原样，不再改写。
 
 本快照使用以下六种验收状态。
 

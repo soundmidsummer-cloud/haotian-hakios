@@ -1,13 +1,33 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-27（`16dde6e` / `kernel-0170..0171` 已完成真机验收并同步至 `main`）
+**更新日期**：2026-12-27（`port/iphone17promax`：`bb8269c` / `kernel-0174..0177` 已完成纯 RAM 真机验证；`main` 基线为 `16dde6e` / `kernel-0170..0171`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### 最新真机验收基线：`16dde6e`（`kernel-0170..0171`，170 kernel + 8 OpenCore = 178 补丁；`port/iphone17promax` 合入后含 `kernel-0172..0173` 共 172 + 8 = 180 补丁）
+### `port/iphone17promax` 最新真机验收基线：`bb8269c`（`kernel-0174..0177`，176 kernel + 8 OpenCore = 184 补丁，`docs/PATCHES.sha256` 198 项）
+
+- **CI 构建**：`check` `52119586070`（产物 `haotian-uefi-loader-bb8269c...` id `17980441014`，`310,038 B`）、`kernel` `52119585927`、`annibale-metal` `52119586033`、`cellular-dylib` `52119585933`（全部 `success`；上游 `oosexgang/xnu-opencore` 已在 `7f6b518` 镜像至本仓 `mirror/xnu-opencore`）。
+- **本地纯 RAM 产物与日志**（不入 git）：
+  - `boot-bb8269c-adb-resident.img`（`100,663,296 B`，`sha256=d9d49e25c5d0ec9dcf1fffea277d11baf38bd001309b0ac1506cf622fdd774dc`，含 `memsize` 支持）
+  - `Full-bb8269c-16gb-499cache.xnup`（`38,200,472 B`，`sha256=fdd512bdc684fbd43298f33be71bb539a43d1d00cd08472a013751bb49b60afc`；该轮漏传 `--cellular data`，仅含 `wifi_sm8750=4`）
+  - 已备妥含双网完整负载：`Full-bb8269c-16gb-499cache-cell.xnup`（`38,200,488 B`，`sha256=119ca56bc5c96af4437216d671912afb0b3767f85e82648e5bd833553b03a66e`，含 `wifi_sm8750=4` + `modem_sm8750=1`）
+  - 日志：`uefi_memory.txt`（`1,073 B`）、`uefi_prestart.txt`（`3,770 B`）、`Full_bb8269c_t95.txt`（`281,316 B`，`sha256=162513445452f242...`）、`Full_bb8269c_post_user.txt`（`982,195 B`，9,712 行，`sha256=56b2df90aea28b8a...`）
+- **已真机验证通过**：
+  1. **16 GB SKU 内存窗口解锁（`--mem-window 16gb` → `0x3C0000000`）**：UEFI 空闲总量 `15,235 MB`，最大连续块 `8c0000000 - bfedd0000`（`13,293 MB`），常驻 ADB `loader.efi` 成功申请 `phys window 8c0000000 size 33e000000, claim status 0` / **`set aside 13280 MB of RAM`（`12.97 GiB`，较原 `7,936 MB` 提升 `+5.22 GiB`）**，0 VM/bootstrap panic。
+  2. **`etc/var.skel` 256 KiB（`kernel-0177`）+ 499 文件交互缓存**：`var.skel` `120,119 B` / 664 行一次物化成功（`=== 42 checks, 0 failed ===`），`backboardd` 预热 `2503 -> 2213 ms`（`-11.6%`），`SpringBoard` 预热 `4029 -> 3502 ms`（`-13.1%`），`rows 0 0` 高温降频 `3 -> 1` 次（峰值 `101.1 °C`，稳态 `53.0–68.8 °C`），机主确认应用名加载变快、滑动手感有提升、温热，0 panic / 0 SError / 0 GPU fault。
+  3. **DPU 扫描遥测与 `fb_hz=60` 稳定性**：`intf1 tear: vsync=00180031`，`panel scan: 16585 us, read out in 7066 us (2208 ns/line)`（`~60.3 Hz`），稳态 `58.4–64.6 fps`（`half < 17 ms`、`95% < 18–23 ms`）；`WCN7861` `en0` Wi-Fi 正常扫描热点。
+- **本轮已知遗留**：
+  - `Full-bb8269c-16gb-499cache.xnup` 漏传 `--cellular data`（无 `modem_sm8750=1`）；下一轮直接用已备好的 `Full-bb8269c-16gb-499cache-cell.xnup`。
+  - `haotian-shader-cache` 仅含 1 个 `ir3cache`（`332 B`）和 2 个 `nircache`（`9,316 B`），致 `SpringBoard` 开机仍现场编译 107 次 IR3（1 次 `101.1 °C` 尖峰与 `197–200s` 短暂掉帧 `39–45 fps`）。
+  - 面板 `o2_42_02_0a` 真 120 Hz 物理 TE 仍锁 `60.3 Hz`（4 组 DCS 变体均发送 `0x3ff` 无错），日常维持 `fb_hz=60 dpu_hz=0`。
+  - 开机壁纸仍先黑后显（`PosterBoard` `30s` `build data store`）。
+
+---
+
+### `main` 基线：`16dde6e`（`kernel-0170..0171`，170 kernel + 8 OpenCore = 178 补丁）
 
 - **CI 构建**：
   - `5eaf88e`（`kernel-0170`）：`check` `52086222539` / `cellular-dylib` `52086222715` / `kernel` `52086222564`（全部 `success`）
@@ -41,6 +61,8 @@
 
 | 优先级 / 子系统 | 当前现状 | 阻塞根因 | 相关文件与下一步 |
 |---|---|---|---|
+| **P1 着色器 `ir3cache` / `nircache` 导出缺口** | `kernel-0177` 已将 `var.skel` 扩至 `256 KiB` 并物化全部 499 文件（`491` `aircache` + `5` `pipeharvest`） | `cache4_interactive.outbox` 仅含 `1` 个 `annibale-ir3cache`（`332 B`）和 `2` 个 `annibale-nircache`（`9,316 B`），致 `backboardd`（`54 stores`）/`SpringBoard`（`107 stores`）仍现场编译 IR3，引起 1 次 `101.1 °C` 尖峰与短暂掉帧 | 排查 `cache_dump` / `annibale-ir3cache` 导出路径，补全完整 `ir3cache` + `nircache` 后重测预热耗时与温度峰值 |
+| **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 仍为 `16585 us`（`~60.3 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
 | **P0 控制中心拖影回退** | `5eaf88e` 已无拖影；`16dde6e` 上滑返回桌面再次出现运营商拖影 | `tools/line_ui.m` `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间重绘）及 `bar` 宿主回退 | [`tools/line_ui.m`](../tools/line_ui.m)：移除可见分支的 `scheduleRefresh()`，恢复仅在隐藏/收起时同步隐藏并还原原生视图 |
 | **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | `16dde6e` 探测（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:` / `getInternetDataStatusSync:` / `getInternetDataStatus:` / `getInternetDataStatusBasic:` / `getDataStatusBasic:completion:` / `getDataStatusBasic:error:` 尚未应答 | [`tools/inject_cellular.m`](../tools/inject_cellular.m)：在 `HakiosFakeCommCenter` 与 CT C 钩子补齐上述数据状态方法及 `_CTServerConnectionGetCellularDataSettings` 应答 |
 | **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`），`pack-darwin26-boot.sh` 已配 `com.apple.gpsd.plist` 与 `com.apple.coregps.plist`；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | `locationd` 在 `23G90` 上跳过 10 处 `24B119` 补丁并转为 `signal 6`（`SIGABRT`），在拉起 `gpsd` 前退出，地图/天气无定位且伴随发热卡顿 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 原因（断言/异常），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
