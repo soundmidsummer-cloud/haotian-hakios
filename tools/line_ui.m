@@ -113,6 +113,16 @@ contains_off_token(NSString *t)
 	       [t rangeOfString:@"Off" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
+static BOOL
+contains_on_token(NSString *t)
+{
+	if (!t.length) return NO;
+	for (NSString *k in @[@"Primary", @"Secondary", @"主号", @"副号", @"打开", @"打開"]) {
+		if ([t rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+	}
+	return NO;
+}
+
 static BOOL isPhone, isMessages, isSettings, isSpringBoard;
 static char pickerKey, detailKey, prefBadgeKey, tapKey, colorKey;
 static char containerKey, hiddenViewsKey;
@@ -173,31 +183,63 @@ collect(UIView *view, NSMutableArray<UILabel *> *labels, int depth)
 }
 
 static void
+collect_acc_elements(id obj, NSMutableArray<NSString *> *accs, int depth)
+{
+	if (!obj || depth > 8 || accs.count >= 32) return;
+	if ([obj respondsToSelector:@selector(accessibilityLabel)]) {
+		id lbl = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(accessibilityLabel));
+		if ([lbl isKindOfClass:NSString.class] && [(NSString *)lbl length] && ![accs containsObject:lbl]) {
+			[accs addObject:lbl];
+		}
+	}
+	if ([obj respondsToSelector:@selector(accessibilityValue)]) {
+		id val = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(accessibilityValue));
+		if ([val isKindOfClass:NSString.class] && [(NSString *)val length] && ![accs containsObject:val]) {
+			[accs addObject:val];
+		}
+	}
+	if ([obj respondsToSelector:@selector(accessibilityElements)]) {
+		id els = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(accessibilityElements));
+		if ([els isKindOfClass:NSArray.class]) {
+			for (id child in (NSArray *)els) {
+				if (accs.count >= 32) break;
+				collect_acc_elements(child, accs, depth + 1);
+			}
+		}
+	}
+}
+
+static void
 collect_acc(UIView *view, NSMutableArray<NSString *> *accs, NSMutableArray<NSString *> *clsTree, int depth)
 {
 	if (!view || view.hidden || depth > 12) return;
-	if (view.accessibilityLabel.length) [accs addObject:view.accessibilityLabel];
+	if (accs.count < 32 && view.accessibilityLabel.length && ![accs containsObject:view.accessibilityLabel]) {
+		[accs addObject:view.accessibilityLabel];
+	}
+	if (accs.count < 32 && view.accessibilityValue.length && ![accs containsObject:view.accessibilityValue]) {
+		[accs addObject:view.accessibilityValue];
+	}
 	if (clsTree.count < 16) [clsTree addObject:NSStringFromClass(view.class) ?: @"?"];
 	for (UIView *child in view.subviews) collect_acc(child, accs, clsTree, depth + 1);
 }
 
 static BOOL
-cell_is_cellular(UIView *cell, NSMutableArray<UILabel *> *labels, BOOL *accHasOff)
+cell_is_cellular(UIView *cell, NSMutableArray<UILabel *> *labels, BOOL *accHasOff, BOOL *accHasOn)
 {
+	BOOL hit = NO;
 	for (UILabel *label in labels) {
-		if (is_cellular_title(label.text)) return YES;
-	}
-	if (cell.accessibilityLabel.length && contains_cellular_title(cell.accessibilityLabel)) {
-		if (accHasOff && contains_off_token(cell.accessibilityLabel)) *accHasOff = YES;
-		return YES;
+		if (is_cellular_title(label.text)) hit = YES;
+		if (accHasOff && contains_off_token(label.text)) *accHasOff = YES;
+		if (accHasOn && contains_on_token(label.text)) *accHasOn = YES;
 	}
 	NSMutableArray<NSString *> *accs = [NSMutableArray array];
 	NSMutableArray<NSString *> *tree = [NSMutableArray array];
 	collect_acc(cell, accs, tree, 0);
-	BOOL hit = NO;
+	collect_acc_elements(cell, accs, 0);
 	for (NSString *a in accs) {
 		if (contains_cellular_title(a)) hit = YES;
 		if (accHasOff && contains_off_token(a)) *accHasOff = YES;
+		if (accHasOn && contains_on_token(a)) *accHasOn = YES;
 	}
 	return hit;
 }
@@ -215,7 +257,7 @@ my_label_set_text(id self, SEL _cmd, id text)
 				if ([v isKindOfClass:UITableViewCell.class] || [v isKindOfClass:UICollectionViewCell.class]) {
 					NSMutableArray<UILabel *> *labels = [NSMutableArray array];
 					collect(v, labels, 0);
-					if (cell_is_cellular(v, labels, NULL)) {
+					if (cell_is_cellular(v, labels, NULL, NULL)) {
 						NSString *val = cellular_detail_value(lines, YES);
 						static BOOL logged_swz;
 						if (!logged_swz) {
@@ -234,14 +276,33 @@ my_label_set_text(id self, SEL _cmd, id text)
 	orig_label_set_text(self, _cmd, text);
 }
 
-/* Match a single visible Settings cell by its title or accessibilityLabel. */
+static int g_pref_cells_seen;
+static int g_pref_cells_matched;
+static NSMutableArray<NSString *> *g_pref_dump;
+
+/* Match a single visible Settings cell by its title or accessibilityLabel/elements. */
 static void
 settingsRow(UIView *cell, int lines, BOOL on)
 {
+	g_pref_cells_seen++;
 	NSMutableArray<UILabel *> *labels = [NSMutableArray array];
 	collect(cell, labels, 0);
 	BOOL accHasOff = NO;
-	if (!cell_is_cellular(cell, labels, &accHasOff)) return;
+	BOOL accHasOn = NO;
+	if (!cell_is_cellular(cell, labels, &accHasOff, &accHasOn)) {
+		if (g_pref_dump && g_pref_dump.count < 10) {
+			NSMutableArray<NSString *> *accs = [NSMutableArray array];
+			NSMutableArray<NSString *> *tree = [NSMutableArray array];
+			collect_acc(cell, accs, tree, 0);
+			collect_acc_elements(cell, accs, 0);
+			[g_pref_dump addObject:[NSString stringWithFormat:@"cls=%s acc=\"%s\" els=[%s]",
+			    NSStringFromClass(cell.class).UTF8String ?: "?",
+			    (cell.accessibilityLabel ?: @"").UTF8String,
+			    [[accs componentsJoinedByString:@"|"] UTF8String] ?: ""]];
+		}
+		return;
+	}
+	g_pref_cells_matched++;
 
 	NSString *value = cellular_detail_value(lines, on);
 	BOOL matchedLabel = NO;
@@ -268,27 +329,29 @@ settingsRow(UIView *cell, int lines, BOOL on)
 			NSMutableArray<NSString *> *accs = [NSMutableArray array];
 			NSMutableArray<NSString *> *tree = [NSMutableArray array];
 			collect_acc(cell, accs, tree, 0);
-			line_log("PrefCell swiftui cls=%s acc=\"%s\" subs=[%s] accs=[%s]",
+			collect_acc_elements(cell, accs, 0);
+			line_log("PrefCell swiftui cls=%s frame=(%.0f,%.0f,%.0f,%.0f) on=%d accOff=%d accOn=%d accs=[%s]",
 			    NSStringFromClass(cell.class).UTF8String ?: "?",
-			    (cell.accessibilityLabel ?: @"").UTF8String,
-			    [[tree componentsJoinedByString:@","] UTF8String] ?: "",
+			    cell.frame.origin.x, cell.frame.origin.y,
+			    cell.bounds.size.width, cell.bounds.size.height,
+			    on ? 1 : 0, accHasOff ? 1 : 0, accHasOn ? 1 : 0,
 			    [[accs componentsJoinedByString:@"|"] UTF8String] ?: "");
 		}
-		if (on && accHasOff && cell.bounds.size.width >= 180.0 && cell.bounds.size.height >= 30.0) {
+		if (on && (accHasOff || !accHasOn) && cell.bounds.size.width >= 180.0 && cell.bounds.size.height >= 30.0) {
 			if (!badge) {
 				badge = [[UILabel alloc] initWithFrame:CGRectZero];
 				badge.textAlignment = NSTextAlignmentRight;
 				badge.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightRegular];
 				badge.textColor = UIColor.secondaryLabelColor;
 				badge.userInteractionEnabled = NO;
+				badge.opaque = YES;
 				[cell addSubview:badge];
 				objc_setAssociatedObject(cell, &prefBadgeKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			}
 			badge.text = value;
-			badge.backgroundColor = cell.backgroundColor ?: UIColor.secondarySystemGroupedBackgroundColor;
-			CGFloat w = 78.0;
-			badge.frame = CGRectMake(cell.bounds.size.width - 108.0,
-			    (cell.bounds.size.height - 24.0) * 0.5, w, 24.0);
+			badge.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+			badge.frame = CGRectMake(cell.bounds.size.width - 116.0,
+			    (cell.bounds.size.height - 26.0) * 0.5, 84.0, 26.0);
 			badge.hidden = NO;
 			[cell bringSubviewToFront:badge];
 		} else if (badge) {
@@ -356,6 +419,8 @@ restore_hidden_views(UIView *container)
 	objc_setAssociatedObject(container, &hiddenViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void scheduleRefresh(void);
+
 static void (*orig_stbar_layout)(id, SEL);
 static void
 my_stbar_layout(id self, SEL _cmd)
@@ -364,12 +429,14 @@ my_stbar_layout(id self, SEL _cmd)
 	if (!isSpringBoard) return;
 	UIView *bar = (UIView *)self;
 	UIView *container = objc_getAssociatedObject(bar, &containerKey);
-	if (!container) return;
 	UIWindow *win = bar.window;
-	if (bar.hidden || bar.alpha < 0.2 || bar.bounds.size.height < 34.0 ||
-	    !win || win.hidden || win.alpha < 0.2) {
+	BOOL visible = !bar.hidden && bar.alpha >= 0.2 && bar.bounds.size.height >= 34.0 &&
+	    win && !win.hidden && win.alpha >= 0.2;
+	if (container && !visible) {
 		container.hidden = YES;
 		restore_hidden_views(container);
+	} else if (visible && is_in_control_center(bar)) {
+		scheduleRefresh();
 	}
 }
 
@@ -391,16 +458,18 @@ make_dual_row(CGFloat y, CGFloat maxW, int bars, NSString *badgeText, NSString *
 	}
 
 	CGFloat x = 18.0;
-	UILabel *pill = [[UILabel alloc] initWithFrame:CGRectMake(x, 2.0, 13.0, 12.0)];
-	pill.text = badgeText;
-	pill.textAlignment = NSTextAlignmentCenter;
-	pill.font = [UIFont systemFontOfSize:9.0 weight:UIFontWeightBold];
-	pill.textColor = tint;
-	pill.backgroundColor = [tint colorWithAlphaComponent:0.22];
-	pill.layer.cornerRadius = 3.0;
-	pill.clipsToBounds = YES;
-	[row addSubview:pill];
-	x += 17.0;
+	if (badgeText.length) {
+		UILabel *pill = [[UILabel alloc] initWithFrame:CGRectMake(x, 2.0, 13.0, 12.0)];
+		pill.text = badgeText;
+		pill.textAlignment = NSTextAlignmentCenter;
+		pill.font = [UIFont systemFontOfSize:9.0 weight:UIFontWeightBold];
+		pill.textColor = tint;
+		pill.backgroundColor = [tint colorWithAlphaComponent:0.22];
+		pill.layer.cornerRadius = 3.0;
+		pill.clipsToBounds = YES;
+		[row addSubview:pill];
+		x += 17.0;
+	}
 
 	UILabel *opLbl = [[UILabel alloc] initWithFrame:CGRectZero];
 	opLbl.text = op;
@@ -440,7 +509,7 @@ controlCenterLines(UIView *bar, int lines)
 	if (!is_in_control_center(bar)) return;
 	int mode = read_state("kern.hakios.cellular_mode");
 	UIWindow *win = bar.window;
-	if (lines != 3 || mode < 0 || (mode & MODE_AIRPLANE) ||
+	if (lines == 0 || mode < 0 || (mode & MODE_AIRPLANE) ||
 	    bar.hidden || bar.alpha < 0.2 || bar.bounds.size.height < 34.0 || bar.bounds.size.width < 200.0 ||
 	    !win || win.hidden || win.alpha < 0.2) {
 		return;
@@ -452,12 +521,13 @@ controlCenterLines(UIView *bar, int lines)
 	if (b1 > 4) b1 = 4;
 	if (b2 < 0) b2 = 0;
 	if (b2 > 4) b2 = 4;
-	int reg1 = read_state("kern.hakios.cellular_registered");
-	int reg2 = read_state("kern.hakios.cellular_registered2");
 	int nasSlot = read_state("kern.hakios.cellular_nas_slot");
-	BOOL ok1 = (reg1 == 1 && nasSlot == 1) || b1 > 0;
-	BOOL ok2 = (reg2 == 1) || (reg1 == 1 && nasSlot == 2) || b2 > 0;
-	if (!ok1 && !ok2) return;
+	BOOL dataOn = !(mode & (MODE_DATA_OFF | MODE_AIRPLANE)) && read_state("kern.hakios.cellular_data") > 0;
+	BOOL wifiActive = read_state("kern.hakios.en0_link_active") > 0;
+	int dslot = read_state("kern.hakios.cellular_data_slot") == 2 ? 2 : 1;
+	int r1 = read_state("kern.hakios.cellular_radio");
+	int r2 = read_state("kern.hakios.cellular_radio2");
+	if (r2 == 0 && nasSlot == 2) r2 = r1;
 
 	NSString *a = carrier(1);
 	NSString *b = carrier(2);
@@ -474,17 +544,10 @@ controlCenterLines(UIView *bar, int lines)
 			break;
 		}
 	}
-	if (!anchorLbl || !anchorLbl.superview) return;
 
-	/* Attach to anchorLbl's leading region superview so the overlay moves &
-	 * fades identically with Control Center during pull-down / dismiss. */
-	UIView *host = anchorLbl.superview;
-	while (host && host != bar && host.bounds.size.width > bar.bounds.size.width * 0.65) {
-		break;
-	}
-	if (!host || host == bar) host = anchorLbl.superview;
 	CGFloat hostMaxRight = bar.bounds.size.width * 0.62;
-	if ([host convertRect:host.bounds toView:bar].size.width > hostMaxRight) {
+	UIView *host = (anchorLbl && anchorLbl.superview) ? anchorLbl.superview : bar;
+	if (host != bar && [host convertRect:host.bounds toView:bar].size.width > hostMaxRight) {
 		host = bar;
 	}
 
@@ -503,11 +566,14 @@ controlCenterLines(UIView *bar, int lines)
 		sumMidY += CGRectGetMidY(sub.frame);
 		nY++;
 	}
-	if (toHide.count == 0 || nY == 0 || minX == CGFLOAT_MAX) return;
+	if (nY == 0 || minX == CGFLOAT_MAX) {
+		minX = 20.0;
+		sumMidY = bar.bounds.size.height * 0.5;
+		nY = 1;
+	}
 	CGFloat midY = sumMidY / (CGFloat)nY;
 	CGFloat width = MIN(220.0, hostMaxRight - [host convertPoint:CGPointMake(minX, 0) toView:bar].x);
 	if (width < 110.0) width = 110.0;
-	CGFloat yTop = MAX(-4.0, MIN(host.bounds.size.height - 30.0, midY - 17.0));
 
 	if (!container) {
 		container = [[UIView alloc] initWithFrame:CGRectZero];
@@ -519,24 +585,30 @@ controlCenterLines(UIView *bar, int lines)
 		[container removeFromSuperview];
 		[host addSubview:container];
 	}
-	container.frame = CGRectMake(minX, yTop, width, 34.0);
 	for (UIView *old in [container.subviews copy]) [old removeFromSuperview];
 
-	UIColor *tint = anchorLbl.textColor ?: UIColor.whiteColor;
-	BOOL dataOn = !(mode & (MODE_DATA_OFF | MODE_AIRPLANE)) && read_state("kern.hakios.cellular_data") > 0;
-	BOOL wifiActive = read_state("kern.hakios.en0_link_active") > 0;
-	int dslot = read_state("kern.hakios.cellular_data_slot") == 2 ? 2 : 1;
-	int r1 = read_state("kern.hakios.cellular_radio");
-	int r2 = read_state("kern.hakios.cellular_radio2");
-	if (r2 == 0 && nasSlot == 2) r2 = r1;
-	NSString *rat1 = (dataOn && !wifiActive && dslot == 1) ? rat_text(r1) : nil;
-	NSString *rat2 = (dataOn && !wifiActive && dslot == 2) ? rat_text(r2) : nil;
+	UIColor *tint = anchorLbl ? (anchorLbl.textColor ?: UIColor.whiteColor) : UIColor.whiteColor;
+	if (lines == 3) {
+		CGFloat yTop = MAX(-4.0, MIN(host.bounds.size.height - 30.0, midY - 17.0));
+		container.frame = CGRectMake(minX, yTop, width, 34.0);
+		NSString *rat1 = (dataOn && !wifiActive && dslot == 1) ? rat_text(r1) : nil;
+		NSString *rat2 = (dataOn && !wifiActive && dslot == 2) ? rat_text(r2) : nil;
+		[container addSubview:make_dual_row(0.0, width, b1, zh() ? @"主" : @"P", a, rat1, tint)];
+		[container addSubview:make_dual_row(18.0, width, b2, zh() ? @"副" : @"S", b, rat2, tint)];
+	} else {
+		int slot = (lines == 1) ? 1 : 2;
+		int bars = (slot == 1) ? b1 : b2;
+		NSString *op = (slot == 1) ? a : b;
+		NSString *rat = (dataOn && !wifiActive) ? rat_text((slot == 1) ? r1 : r2) : nil;
+		CGFloat yTop = MAX(-2.0, MIN(host.bounds.size.height - 16.0, midY - 9.0));
+		container.frame = CGRectMake(minX, yTop, width, 18.0);
+		[container addSubview:make_dual_row(1.0, width, bars, nil, op, rat, tint)];
+	}
 
-	[container addSubview:make_dual_row(0.0, width, b1, zh() ? @"主" : @"P", a, rat1, tint)];
-	[container addSubview:make_dual_row(18.0, width, b2, zh() ? @"副" : @"S", b, rat2, tint)];
-
-	for (UIView *v in toHide) v.hidden = YES;
-	objc_setAssociatedObject(container, &hiddenViewsKey, toHide, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if (toHide.count > 0) {
+		for (UIView *v in toHide) v.hidden = YES;
+		objc_setAssociatedObject(container, &hiddenViewsKey, toHide, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
 	container.hidden = NO;
 	[host bringSubviewToFront:container];
 }
@@ -683,6 +755,12 @@ refresh(void)
 	int lines = live_lines(), mode = read_state("kern.hakios.cellular_mode");
 	if (mode < 0) return;
 	BOOL on = lines && !(mode & (MODE_DATA_OFF | MODE_AIRPLANE));
+	if (isSettings) {
+		static BOOL pref_dumped;
+		g_pref_cells_seen = 0;
+		g_pref_cells_matched = 0;
+		g_pref_dump = pref_dumped ? nil : [NSMutableArray array];
+	}
 	for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
 		if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
 		for (UIWindow *window in ((UIWindowScene *)scene).windows) {
@@ -701,6 +779,17 @@ refresh(void)
 				inspect(window, lines, mode, on, 0, &budget);
 			}
 		}
+	}
+	if (isSettings && g_pref_dump) {
+		static BOOL pref_dumped;
+		if (g_pref_cells_seen > 5 && g_pref_cells_matched == 0 && !pref_dumped) {
+			pref_dumped = YES;
+			line_log("PrefDump seen=%d matched=0:", g_pref_cells_seen);
+			for (NSString *entry in g_pref_dump) {
+				line_log("  %s", entry.UTF8String ?: "?");
+			}
+		}
+		g_pref_dump = nil;
 	}
 }
 
@@ -742,12 +831,18 @@ __attribute__((constructor))
 static void
 lineUI(void)
 {
+	/* Open /dev/console synchronously before sandbox_init() closes it. */
+	if (g_line_fd < 0) {
+		g_line_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		NSString *name = NSProcessInfo.processInfo.processName;
 		isPhone = [name isEqualToString:@"MobilePhone"];
 		isMessages = [name isEqualToString:@"MobileSMS"];
 		isSettings = [name isEqualToString:@"Preferences"];
 		isSpringBoard = [name isEqualToString:@"SpringBoard"];
+		line_log("loaded isSettings=%d isSB=%d isPhone=%d isMsg=%d",
+		    isSettings ? 1 : 0, isSpringBoard ? 1 : 0, isPhone ? 1 : 0, isMessages ? 1 : 0);
 		install_ui_swizzles();
 		for (NSString *event in @[UIApplicationDidBecomeActiveNotification, UIWindowDidBecomeKeyNotification,
 		    UISceneDidActivateNotification, UIWindowDidBecomeVisibleNotification, @"HKStatusBarUpdated",

@@ -368,6 +368,8 @@ is_core_job(const char *filename)
 		"com.apple.mobile.installd.plist",
 		"com.apple.mobile.lockdown.plist",
 		"com.apple.PosterBoard.plist",
+		"com.apple.gpsd.plist",
+		"com.apple.locationd.plist",
 		"com.hakios.cell.plist",
 		"com.hakios.xtra.plist",
 		"com.hakios.xpc-sink.plist",
@@ -1534,6 +1536,7 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
+					    has_substr(de->d_name, "gpsd") || has_substr(de->d_name, "locationd") ||
 					    strncmp(de->d_name, "com.hakios.", 11) == 0) {
 						printf("mkxpc: daemon job %s%s (core=%d)\n",
 						    key_prefix, de->d_name, is_core_job(de->d_name));

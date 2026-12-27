@@ -1237,6 +1237,8 @@ answer_err(NSInvocation *inv, NSError *err, BOOL sync)
 static NSString *
 valid_operator_name_for_slot(int slot)
 {
+	static NSString *s_cached_op[2];
+	int idx = (slot == 2) ? 1 : 0;
 	const char *op_key = (slot == 2) ? "kern.hakios.cellular_operator2" : "kern.hakios.cellular_operator";
 	const char *reg_key = (slot == 2) ? "kern.hakios.cellular_registered2" : "kern.hakios.cellular_registered";
 	char op[64] = "";
@@ -1253,9 +1255,16 @@ valid_operator_name_for_slot(int slot)
 		if (clean) {
 			NSString *s = [NSString stringWithUTF8String:op];
 			if (s != nil && s.length >= 2) {
+				if (![s_cached_op[idx] isEqualToString:s]) {
+					[s_cached_op[idx] release];
+					s_cached_op[idx] = [s copy];
+				}
 				return s;
 			}
 		}
+	}
+	if (s_cached_op[idx] != nil && s_cached_op[idx].length >= 2) {
+		return s_cached_op[idx];
 	}
 	if (kernel_int(reg_key) > 0) {
 		return pref_is_zh() ? @"运营商" : @"Carrier";
@@ -4061,7 +4070,7 @@ our_CTServerConnectionSetCellularDataIsEnabled(void *conn, Boolean enabled)
 static void
 install_ct_c_hooks(void)
 {
-	static BOOL done_get, done_sget, done_sset;
+	static BOOL done_get, done_sget, done_sget_np, done_sset;
 	if (!done_get && dlsym(RTLD_DEFAULT, "CTCellularDataPlanGetIsEnabled") != NULL &&
 	    mg_branch("CTCellularDataPlanGetIsEnabled", (const void *)our_CTCellularDataPlanGetIsEnabled)) {
 		done_get = YES;
@@ -4071,6 +4080,11 @@ install_ct_c_hooks(void)
 	    mg_branch("_CTServerConnectionGetCellularDataIsEnabled", (const void *)our_CTServerConnectionGetCellularDataIsEnabled)) {
 		done_sget = YES;
 		cell_log("CT C: hooked _CTServerConnectionGetCellularDataIsEnabled");
+	}
+	if (!done_sget_np && dlsym(RTLD_DEFAULT, "CTServerConnectionGetCellularDataIsEnabled") != NULL &&
+	    mg_branch("CTServerConnectionGetCellularDataIsEnabled", (const void *)our_CTServerConnectionGetCellularDataIsEnabled)) {
+		done_sget_np = YES;
+		cell_log("CT C: hooked CTServerConnectionGetCellularDataIsEnabled");
 	}
 	if (!done_sset && dlsym(RTLD_DEFAULT, "_CTServerConnectionSetCellularDataIsEnabled") != NULL &&
 	    mg_branch("_CTServerConnectionSetCellularDataIsEnabled", (const void *)our_CTServerConnectionSetCellularDataIsEnabled)) {
@@ -5948,12 +5962,9 @@ make_cell_entry(BOOL wifi_active)
 		[entry setValue:[NSNumber numberWithBool:NO] forKey:@"displayRawValue"];
 		[entry setValue:[NSNumber numberWithInt:st_status] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
-		if (line_on) kvc_try(entry, @"string", pref_is_zh() ? @"主号" : @"Primary");
-		if (line_on && op[0] != '\0') {
-			NSString *opStr = [NSString stringWithUTF8String:op];
-			if (opStr != nil) {
-				[entry setValue:opStr forKey:@"string"];
-			}
+		if (line_on) {
+			NSString *opStr = (op[0] != '\0') ? [NSString stringWithUTF8String:op] : valid_operator_name_for_slot(1);
+			kvc_try(entry, @"string", opStr ?: (pref_is_zh() ? @"主号" : @"Primary"));
 		}
 	} @catch (NSException *e) {
 		cell_log("statusbar: cellular entry KVC failed: %s", e.name.UTF8String);
@@ -6701,6 +6712,26 @@ hakios_cellular_init(void)
 			probe_dump_chain("SettingsApp.CellularDataListItemProvider");
 			probe_dump_chain("SettingsApp.SingleItemCellularTelephonyStateProvider");
 			probe_dump_chain("SettingsApp.CellularTelephonyStateProvider");
+			cell_log("probe: CT C syms getSettings=%d copySettings=%d getEnabledNP=%d",
+			    dlsym(RTLD_DEFAULT, "_CTServerConnectionGetCellularDataSettings") != NULL ? 1 : 0,
+			    dlsym(RTLD_DEFAULT, "_CTServerConnectionCopyCellularDataSettings") != NULL ? 1 : 0,
+			    dlsym(RTLD_DEFAULT, "CTServerConnectionGetCellularDataIsEnabled") != NULL ? 1 : 0);
+			Class ct_cls = objc_getClass("CoreTelephonyClient");
+			if (ct_cls != Nil) {
+				unsigned int mc = 0;
+				Method *ms = class_copyMethodList(ct_cls, &mc);
+				NSMutableArray *hits = [NSMutableArray array];
+				for (unsigned int i = 0; i < mc && hits.count < 25; i++) {
+					const char *sn = sel_getName(method_getName(ms[i]));
+					if (sn && (strstr(sn, "DataEnabled") || strstr(sn, "DataStatus") || strstr(sn, "DataSettings"))) {
+						[hits addObject:[NSString stringWithFormat:@"%s(%s)", sn, method_getTypeEncoding(ms[i]) ?: "?"]];
+					}
+				}
+				if (ms) free(ms);
+				cell_log("probe: CoreTelephonyClient data methods (%lu): %s",
+				    (unsigned long)hits.count,
+				    [[hits componentsJoinedByString:@" "] UTF8String] ?: "");
+			}
 		});
 	}
 	if (phone_or_sms) {

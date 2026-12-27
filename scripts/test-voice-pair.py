@@ -31,6 +31,7 @@ btn = (Path(__file__).resolve().parents[1] / "upstream/kernel/drivers/board/butt
 assert "uint32_t gain = receiver ? 12u : cs35_spk_gain_db;" in cs35
 assert "hakios_buttons_voice_vol_cb(b == &volume_up ? 10 : -10);" in btn
 assert btn.count("10 : -10") >= 2
+assert "g_voice_mute" in s and "sysctl_voice_mute" in s and "voice_mute" in s
 fp_idx = s.index("fill_period(")
 fp_end = s.index("hakios_guard_process", fp_idx)
 fp_src = s[fp_idx:fp_end]

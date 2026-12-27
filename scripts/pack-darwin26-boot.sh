@@ -1076,7 +1076,13 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	plistlib.dump({'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1,
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
-	plistlib.dump({'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.locationd.plist'), 'wb') as f:
+	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(prefs, 'com.apple.coregps.plist'), 'wb') as f:
+	plistlib.dump({'ForceCoreGPSAvailable': True, 'UseLegacyLibXpc': False}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.coregps.plist'), 'wb') as f:
+	plistlib.dump({'ForceCoreGPSAvailable': True, 'UseLegacyLibXpc': False}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.InCallService.plist'), 'wb') as f:
 	plistlib.dump({'TUCallDisplayStyle': 1, 'incomingCallDisplayStyle': 1, 'callDisplayStyle': 1}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.gpsd.plist'), 'wb') as f:
@@ -1351,6 +1357,9 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.locationd.plist\t/var/mobile/Library/Preferences/com.apple.locationd.plist",
+    "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.locationd.plist\t/var/root/Library/Preferences/com.apple.locationd.plist",
+    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.coregps.plist\t/var/mobile/Library/Preferences/com.apple.coregps.plist",
+    "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.coregps.plist\t/var/root/Library/Preferences/com.apple.coregps.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.InCallService.plist\t/var/mobile/Library/Preferences/com.apple.InCallService.plist",
     "f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.gpsd.plist\t/var/root/Library/Preferences/com.apple.gpsd.plist",
     "f\t644\t0\t0\t/private/var/preferences/com.apple.libEDR.plist\t/var/preferences/com.apple.libEDR.plist",
