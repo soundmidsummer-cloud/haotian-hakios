@@ -4958,6 +4958,56 @@ camcap_image_added(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
+static bool
+calls_any_used(void)
+{
+	for (int i = 0; i < MAX_CALLS; i++) {
+		if (calls[i].used) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+calls_install_volume_sync(bool is_callservicesd, bool is_incall)
+{
+	static bool installed;
+	if (installed) {
+		return;
+	}
+	installed = true;
+	[[NSNotificationCenter defaultCenter]
+	    addObserverForName:@"AVSystemController_SystemVolumeDidChangeNotification"
+	                object:nil
+	                 queue:nil
+	            usingBlock:^(NSNotification *note) {
+		NSDictionary *info = note.userInfo;
+		id cat_obj = info[@"AVSystemController_AudioCategoryNotificationParameter"];
+		NSString *cat = [cat_obj isKindOfClass:[NSString class]] ? (NSString *)cat_obj : @"";
+		bool phone_cat = [cat rangeOfString:@"PhoneCall" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+		    [cat rangeOfString:@"VoiceCommand" options:NSCaseInsensitiveSearch].location != NSNotFound;
+		bool call_active = is_incall || (is_callservicesd && calls_any_used());
+		if (!phone_cat && !call_active) {
+			return;
+		}
+		id vol_obj = info[@"AVSystemController_AudioVolumeNotificationParameter"];
+		if (![vol_obj respondsToSelector:@selector(floatValue)]) {
+			return;
+		}
+		float vol = [vol_obj floatValue];
+		if (!isfinite(vol)) {
+			return;
+		}
+		if (vol < 0.0f) vol = 0.0f;
+		if (vol > 1.0f) vol = 1.0f;
+		int pct = (int)lrintf(vol * 100.0f);
+		if (sysctlbyname("kern.hakios.voice_volume", NULL, NULL, &pct, sizeof(pct)) == 0) {
+			say("voice volume sync: cat=%s vol=%.3f -> %d%%", cat.UTF8String ?: "-", vol, pct);
+		}
+	}];
+}
+
 __attribute__((constructor)) static void
 calls_init(void)
 {
@@ -5016,6 +5066,7 @@ calls_init(void)
 		if (!bb_native) {
 			calls_enable_tu_capabilities();
 			calls_prefer_fullscreen_incoming();
+			calls_install_volume_sync(false, false);
 		}
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 			vm_install_activity_hooks();
@@ -5036,6 +5087,7 @@ calls_init(void)
 		_dyld_register_func_for_add_image(calls_activity_image_added);
 		ics_init();
 		calls_prefer_fullscreen_incoming();
+		calls_install_volume_sync(false, true);
 		return;
 	}
 	if (strcmp(getprogname(), "MobilePhone") == 0) {
@@ -5064,6 +5116,7 @@ calls_init(void)
 	calls_install_aps_bypass();
 	calls_install_xpc_guard(false, false);
 	calls_enable_tu_capabilities();
+	calls_install_volume_sync(true, false);
 	queue = dispatch_queue_create("hakios.calls", DISPATCH_QUEUE_SERIAL);
 	{
 		pthread_t th;

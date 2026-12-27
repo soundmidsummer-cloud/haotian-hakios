@@ -19,6 +19,9 @@ static uint32_t g_token;
 h+=chunk('#define GPR_DOMAIN_ADSP','#define PERIOD_BYTES')
 h+=chunk('struct gpr_pkt {','static bool\ngpr_cmd')
 h+=chunk('#define VOICE_DMA_OFFSET','static int g_voice_audio_enable')
+h+='static uint32_t db_to_q15(uint32_t below_eighths){static const uint16_t tbl[65]={32768,29205,26029,23198,20675,18427,16423,14637,13045,11627,10362,9235,8231,7336,6538,5827,5193,4628,4125,3677,3277,2920,2603,2320,2068,1843,1642,1464,1305,1163,1036,924,823,734,654,583,519,463,413,368,328,292,260,232,207,184,164,146,130,116,104,92,82,73,65,58,52,46,41,37,33,29,26,23,21};uint32_t db=below_eighths/8u;return db>=64u?0u:tbl[db];}\n'
+h+=chunk('static uint32_t\nvoice_vol_to_q15','static int\nsysctl_voice_volume')
+h+='static const int g_voice_default_en = ' + ('1' if 'static int g_voice_audio_enable = 1;' in s else '0') + ';\n'
 h+=chunk('static volatile uint8_t *g_vbuf;', 'static void\nvp_begin')
 h+="""
 static bool hakios_adsp_sm8750_gpr_send(const void *buf,uint32_t n,uint32_t wait,uint32_t *op,uint32_t *res,uint32_t nw) {
@@ -31,21 +34,13 @@ static bool hakios_adsp_sm8750_gpr_send(const void *buf,uint32_t n,uint32_t wait
    return true;
  }
  if (w[5]==OP_GET_CFG) {
-   if (w[10]==VCPM_IID) {
-     assert(wait==500 && nw==16 && n==104);
-     assert(w[11]==VCPM_PARAM_ACTIVE_KEYS && w[12]==44);
-     *op=OP_GET_CFG_RSP;
-     res[0]=0; res[4]=0; res[7]=3;
-     res[8]=VCPM_KEY_VOCODER_CLASS; res[9]=VCPM_VOC_EVS;
-     res[10]=VCPM_KEY_SAMPLING_RATE; res[11]=32000u;
-     res[12]=0x080011b5u; res[13]=0x080011bau;
-     return true;
-   }
-   assert(wait==500 && nw==16 && n==72);
-   assert(w[10]==0x41b1u && w[11]==PARAM_ID_MAILBOX_CFG && w[12]==16);
+   assert(wait==500 && nw==16 && n==104);
+   assert(w[11]==VCPM_PARAM_ACTIVE_KEYS && w[12]==44);
    *op=OP_GET_CFG_RSP;
-   res[0]=0; res[3]=16; res[4]=0;
-   res[5]=0x1234u; res[6]=0x5678u; res[7]=0u; res[8]=4096u;
+   res[0]=0; res[4]=0; res[7]=3;
+   res[8]=VCPM_KEY_VOCODER_CLASS; res[9]=VCPM_VOC_EVS;
+   res[10]=VCPM_KEY_SAMPLING_RATE; res[11]=32000u;
+   res[12]=0x080011b5u; res[13]=0x080011bau;
    return true;
  }
  step++; if (reject==step) return false;
@@ -188,7 +183,7 @@ int main(void){
    g_voice_map_handle=0;step=0;reject=j;dereg_mask=0;
    bool ok=voice_setup_graphs(0x11dc5000);
    assert(ok==(j==0));
-   if(ok){assert(step==19);voice_log_active_keys(SG_VOICE_RX,"RX");voice_log_module_cfg(0x41b1u,PARAM_ID_MAILBOX_CFG,4u,"MRX");voice_teardown_graphs();assert(dereg_mask==15u);}
+   if(ok){assert(step==19);voice_log_active_keys(SG_VOICE_RX,"RX");voice_teardown_graphs();assert(dereg_mask==15u);}
    assert(!(g_sg_cap_open||g_sg_rx_open||g_sg_play_open||g_sg_tx_open||g_vcpm_rx_cal_reg||g_vcpm_tx_cal_reg||g_vcpm_sync_tx_cal_reg||g_vcpm_mfc_rx_cal_reg));
  }
  g_voice_request=0;step=0;reject=0;assert(!voice_setup_graphs(0x11dc5000));
@@ -204,7 +199,11 @@ int main(void){
  posted &= ~2u; g_voice_rx_done_mask=fail_mask=2;
  for(unsigned i=0;i<3;i++) assert(voice_refill_reads(failures));
  assert(!voice_refill_reads(failures) && failures[1]==4 && posted==13);
- puts("PASS: paired setup, SMART_SYNC/MFC_RX/RAT cfg/IMCL, 4 VCPM cals, bind/keys/modcfg, teardown, cancellation, 19 injected failures and bounded RX retries");
+ assert(g_voice_default_en==1);
+ assert(voice_vol_to_q15(0)>0 && voice_vol_to_q15(75)==32768u && voice_vol_to_q15(100)>32768u);
+ assert(voice_vol_to_q15(0)<voice_vol_to_q15(35) && voice_vol_to_q15(35)<voice_vol_to_q15(75) && voice_vol_to_q15(75)<voice_vol_to_q15(100));
+ assert(voice_soft_limit_i16(20000)==20000 && voice_soft_limit_i16(51918)<=32767 && voice_soft_limit_i16(-51918)>=-32767);
+ puts("PASS: paired setup, SMART_SYNC/MFC_RX/RAT cfg/IMCL, 4 VCPM cals, bind/keys, default-on, volume curve/limiter, teardown, cancellation, 19 injected failures and bounded RX retries");
 }
 """
 with tempfile.TemporaryDirectory() as d:

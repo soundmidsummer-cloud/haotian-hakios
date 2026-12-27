@@ -1,9 +1,23 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-26（`H-175` / `A-41`，验收基线仍为 `423ff4b`）
+**更新日期**：2026-12-27（`kernel-0166` 固化通话音频、音量控制、双卡真实 NAS2、蜂窝 UI 与温控优化）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main`，隔离整合分支 `port/haotian-offline`）
+
+---
+
+### `d602905` (`kernel-0165`) 双向通话里程碑已真机验收
+
+- **SM8750 完整双向语音图打通**：`kernel-0164`（`APM_CMD_RSP_GET_CFG` + `RAT` 端点 `0xb00000e7/0xe8`）+ `kernel-0165`（`SMART_SYNC` `0xb00000e6` + `MFC_RX` `0xb00000e9` + 48 kHz TX 节拍）在实机 `Voice.xnup` 上完成连续 4 通双向验证（SIM 1 `0x11c05000` + SIM 2 `0x11dc5000`，EVS 16 kHz 与 8 kHz `0x8001168`），`rx_bad=0`、`rx_peak` 最高 `31755`、`tx_peak` 最高 `5910`，无 20 秒 RTP 掉线，听筒 ↔ 免提在线切换，挂断后双扬声器与语音备忘录完整恢复，0 内核故障。
+- **机主确认**：听筒与免提两种模式双方均清晰可闻，音量与回声正常。归档日志：`work/accept-d602905/logs/Voice_after_call.txt` 与 `Voice_volume_test.txt`（仅留本地，不入 git）。
+
+### `kernel-0166` + 用户态待上机验证项（`PENDING_DEVICE_TEST`）
+
+1. **固化通话音频**：`g_voice_audio_enable` 默认置为 `1`（显式传 `voice_audio=0` 或 `bb=1` 时自动关闭），移除无害但吵闹的 `mod cfg DEC/ENC/MRX/MTX`（`st=0x3 err=0x3`）探测日志。
+2. **通话中音量调节与音质微调**：新增 `kern.hakios.voice_volume`（`0..100`，`75 = 0 dB` 与 `d602905` 实测响度一致），`buttons.c` 音量 +/- 按下及长按回调实时调节（每步 `±6%`），`inject_calls.m` 同步 `AVSystemController_SystemVolumeDidChangeNotification`，`fill_period()` 使用平滑斜坡与 `±26000` 软限幅消除爆音与咔哒声。
+3. **双卡真实 NAS2 + 蜂窝 UI 细节**：`modem_sm8750.c` 新增绑定 `sub=1` 的第二路 `nas_client2` 并发布 `cellular_registered2` / `cellular_bars2` / `cellular_dbm2` / `cellular_radio2` / `cellular_operator2`；`inject_cellular.m` 独立渲染副卡信号/运营商、清理设置顶层「蜂窝网络 关闭」陈旧副标题、扩展 `SpringBoard` `HakiosFakeCommCenter` 并动态 hook `PSCellularDataSettingsDetail` / `CTCellularData` / `CCUIConnectivityCellularDataViewController`。
+4. **升温发热控制**：`Full.xnup` 启用 `kernel-0155` 场景调频与阶梯温控开关（`scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`），并在 `inject_chrono26.c` 增补 `0x3e9` 看门狗循环扩展守卫（`.WeatherWidget`、`.AdaptiveMusicWidget`、`.GCWidgets`、`.StocksWidget`，保留 `REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1` 回退开关）。
 
 ---
 
