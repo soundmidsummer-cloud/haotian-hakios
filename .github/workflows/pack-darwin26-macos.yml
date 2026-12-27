@@ -10,7 +10,7 @@ permissions:
 env:
   KERNEL_REPOSITORY: oosexgang/hakios-xnu-kernel
   KERNEL_SHA: f6255b626910bede2f147b91f763af359119fd9f
-  BOOTLOADER_REPOSITORY: oosexgang/xnu-opencore
+  BOOTLOADER_REPOSITORY: soundmidsummer-cloud/haotian-hakios
   BOOTLOADER_SHA: 4a434f86b9c651ad4da0dcd67a363463f96af5a2
   HOMEBREW_NO_AUTO_UPDATE: '1'
   HOMEBREW_NO_INSTALL_CLEANUP: '1'

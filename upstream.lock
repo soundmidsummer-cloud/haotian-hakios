@@ -14,8 +14,8 @@ role = main
 [bootloader]
 # Main line: OpenDuet UEFI + EFI folder built from the phone over ADB, booted from RAM.
 # This is why no per-phone Mu-Silicium port is needed for the boot chain.
-repo = https://github.com/oosexgang/xnu-opencore.git
-ref  = main
+repo = https://github.com/soundmidsummer-cloud/haotian-hakios.git
+ref  = mirror/xnu-opencore
 sha  = 4a434f86b9c651ad4da0dcd67a363463f96af5a2
 role = main
 
