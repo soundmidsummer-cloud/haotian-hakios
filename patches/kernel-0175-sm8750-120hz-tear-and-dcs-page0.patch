@@ -1,0 +1,214 @@
+diff --git a/drivers/board/backlight_core.h b/drivers/board/backlight_core.h
+--- a/drivers/board/backlight_core.h
++++ b/drivers/board/backlight_core.h
+@@ -218,6 +218,40 @@
+ 	return (uint32_t)cmd | ((uint32_t)param << 8) |
+ 	    ((uint32_t)DSI_DT_DCS_SHORT_WRITE_1 << 16) |
+ 	    ((uint32_t)(last ? DSI_CMD_LAST : 0u) << 24);
++}
++
++static inline unsigned
++bl_dcs_long_words(const uint8_t *payload, unsigned len, unsigned channel, uint32_t words[4],
++    uint32_t *length_out)
++{
++	uint8_t b[16];
++	unsigned total, n;
++
++	if (payload == NULL || len == 0 || len > 12u || words == NULL || length_out == NULL) {
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(b); i++) {
++		b[i] = 0xff;
++	}
++	channel &= 3u;
++	b[0] = (uint8_t)(len & 0xffu);
++	b[1] = (uint8_t)((len >> 8) & 0xffu);
++	b[2] = (uint8_t)((channel << 6) | DSI_DT_DCS_LONG_WRITE);
++	b[3] = DSI_CMD_LAST | DSI_CMD_LONG;
++	for (unsigned i = 0; i < len; i++) {
++		b[4u + i] = payload[i];
++	}
++	total = 4u + len;
++	n = (total + 3u) / 4u;
++	*length_out = n * 4u;
++	for (unsigned i = 0; i < n; i++) {
++		words[i] = (uint32_t)b[4u * i] | ((uint32_t)b[4u * i + 1u] << 8) |
++		    ((uint32_t)b[4u * i + 2u] << 16) | ((uint32_t)b[4u * i + 3u] << 24);
++	}
++	if (n & 1u) {
++		words[n++] = 0u;
++	}
++	return n;
+ }
+ 
+ static inline unsigned
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -529,6 +529,18 @@
+ 	return true;
+ }
+ 
++#define INTF_TEAR_MODE_SELECT_EN        0x280u
++#define INTF_TEAR_TEAR_CHECK_EN         0x284u
++#define INTF_TEAR_SYNC_CONFIG_VSYNC     0x288u
++#define INTF_TEAR_SYNC_CONFIG_HEIGHT    0x28cu
++#define INTF_TEAR_SYNC_WRCOUNT          0x290u
++#define INTF_TEAR_VSYNC_INIT_VAL        0x294u
++#define INTF_TEAR_INT_COUNT_VAL         0x298u
++#define INTF_TEAR_SYNC_THRESH           0x29cu
++#define INTF_TEAR_START_POS             0x2a0u
++#define INTF_TEAR_RD_PTR_IRQ            0x2a4u
++#define INTF_TEAR_AUTOREFRESH_CONFIG    0x2b4u
++
+ static void
+ dpu_look(uint64_t fb_phys)
+ {
+@@ -582,30 +594,86 @@
+ 		delay_for_interval(100, NSEC_PER_MSEC);
+ 		uint32_t df = dpu_reg(i + 0xacu) - f0;
+ 		dpu_say("intf1: 100ms delta=%u frames (~%u Hz)\n", df, df * 10u);
+-	}
++		dpu_say("intf1 tear: sel=%08x en=%08x vsync=%08x h=%08x wr=%08x init=%08x cnt=%08x thr=%08x pos=%08x autoref=%08x\n",
++		    dpu_reg(i + INTF_TEAR_MODE_SELECT_EN), dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN),
++		    dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC), dpu_reg(i + INTF_TEAR_SYNC_CONFIG_HEIGHT),
++		    dpu_reg(i + INTF_TEAR_SYNC_WRCOUNT), dpu_reg(i + INTF_TEAR_VSYNC_INIT_VAL),
++		    dpu_reg(i + INTF_TEAR_INT_COUNT_VAL), dpu_reg(i + INTF_TEAR_SYNC_THRESH),
++		    dpu_reg(i + INTF_TEAR_START_POS), dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG));
++	}
++}
++
++static bool
++dpu_dcs_short1(uint8_t cmd, uint8_t param)
++{
++	uint32_t pkt[2] = { bl_dcs_short1_word(cmd, param, true), 0u };
++	return hakios_backlight_dcs_send_words(pkt, 2u, 4u);
++}
++
++static bool
++dpu_dcs_long(const uint8_t *payload, unsigned len)
++{
++	uint32_t pkt[4] = { 0u, 0u, 0u, 0u };
++	uint32_t bytes = 0u;
++	unsigned n = bl_dcs_long_words(payload, len, 0u, pkt, &bytes);
++	return n != 0u && hakios_backlight_dcs_send_words(pkt, n, bytes);
+ }
+ 
+ static void
+ dpu_apply_hz_switch(uint32_t hz)
+ {
+-	/* Exact haotian.dts o2_42_02_0a qcom,mdss-dsi-timing-switch-command (HS mode). */
++	/* Exact haotian.dts o2_42_02_0a Page 0 unlock + LTPO mode + timing-switch sequence (HS mode). */
++	static const uint8_t page0_unlock[6] = { 0xf0u, 0x55u, 0xaau, 0x52u, 0x08u, 0x00u };
+ 	uint8_t val = (hz == 120u) ? 0x00u : 0x01u;
+-	uint32_t pkt1[2] = { bl_dcs_short1_word(0x6du, val, true), 0u };
+-	uint32_t pkt2[4] = {
+-		bl_dcs_short1_word(0x6fu, 0x14u, false),
+-		bl_dcs_short1_word(0x35u, 0x66u, false),
+-		bl_dcs_short1_word(0x6fu, 0x04u, false),
+-		bl_dcs_short1_word(0x35u, val, true),
+-	};
+-	bool ok1 = hakios_backlight_dcs_send_words(pkt1, 2u, 4u);
+-	bool ok2 = ok1 && hakios_backlight_dcs_send_words(pkt2, 4u, 16u);
++	uint32_t sent_mask = 0u;
++	if (dpu_dcs_long(page0_unlock, sizeof(page0_unlock))) sent_mask |= 1u << 0;
++	if (dpu_dcs_short1(0x2fu, 0x32u)) sent_mask |= 1u << 1;
++	if (dpu_dcs_short1(0x6du, val))   sent_mask |= 1u << 2;
++	if (dpu_dcs_short1(0x6fu, 0x14u)) sent_mask |= 1u << 3;
++	if (dpu_dcs_short1(0x35u, 0x66u)) sent_mask |= 1u << 4;
++	if (dpu_dcs_short1(0x6fu, 0x04u)) sent_mask |= 1u << 5;
++	if (dpu_dcs_short1(0x35u, val))   sent_mask |= 1u << 6;
++	if (dpu_dcs_short1(0x5au, 0x00u)) sent_mask |= 1u << 7;
++
+ 	delay_for_interval(50, NSEC_PER_MSEC);
+ 	uint32_t i = INTF(1);
+ 	uint32_t f0 = dpu_reg(i + 0xacu);
+ 	delay_for_interval(100, NSEC_PER_MSEC);
+-	uint32_t df = dpu_reg(i + 0xacu) - f0;
+-	dpu_say("dpu_hz=%u switch %s (p1=%d p2=%d) -> 100ms delta=%u frames (~%u Hz)\n",
+-	    hz, ok2 ? "ok" : "FAILED", ok1 ? 1 : 0, ok2 ? 1 : 0, df, df * 10u);
++	uint32_t dcs_df = dpu_reg(i + 0xacu) - f0;
++
++	uint32_t te_en = dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN);
++	uint32_t sync_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
++	uint32_t sync_h = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_HEIGHT);
++	uint32_t autoref = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
++	uint32_t old_cnt = sync_vsync & 0x7ffffu;
++	uint32_t new_cnt = old_cnt;
++	bool tear_updated = false;
++	bool autoref_updated = false;
++
++	if ((te_en & 1u) != 0 && sync_h >= 1000u && sync_h <= 5000u) {
++		uint32_t vtotal = sync_h + 1u;
++		uint32_t calc = (19200000u + (hz * vtotal) / 2u) / (hz * vtotal);
++		if (old_cnt > 0u && calc >= 16u && calc <= 500u && calc != old_cnt) {
++			dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, (sync_vsync & ~0x7ffffu) | (calc & 0x7ffffu));
++			new_cnt = calc;
++			tear_updated = true;
++		}
++		if (hz == 120u && (autoref & (1u << 31)) != 0 && (autoref & 0xffffu) > 1u) {
++			dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, (autoref & ~0xffffu) | 1u);
++			autoref_updated = true;
++		}
++	}
++
++	uint32_t tear_df = dcs_df;
++	if (tear_updated || autoref_updated) {
++		delay_for_interval(50, NSEC_PER_MSEC);
++		uint32_t f1 = dpu_reg(i + 0xacu);
++		delay_for_interval(100, NSEC_PER_MSEC);
++		tear_df = dpu_reg(i + 0xacu) - f1;
++	}
++	dpu_say("dpu_hz=%u switch mask=%#x dcs_df=%u tear_upd=%d(%u->%u) autoref_upd=%d -> 100ms delta=%u frames (~%u Hz)\n",
++	    hz, sent_mask, dcs_df, tear_updated ? 1 : 0, old_cnt, new_cnt, autoref_updated ? 1 : 0,
++	    tear_df, tear_df * 10u);
+ }
+ 
+ bool
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -1913,7 +1913,7 @@
+ 	bool counting = false;
+ 
+ 	if (!hakios_display_scan_start()) {
+-		printf("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
++		IOLog("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
+ 		return;
+ 	}
+ 	gPanel.lines = fPanelHeight;
+@@ -1936,7 +1936,7 @@
+ 		IODelay(40);
+ 	}
+ 	if (start == 0) {
+-		printf("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
++		IOLog("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
+ 		return;
+ 	}
+ 	/* the beginning of a later readout, for the period */
+@@ -1953,7 +1953,7 @@
+ 			/* (a command-mode panel's readout takes half a refresh or so; a video panel's is the refresh but its blanking) */
+ 			if (ns < NSEC_PER_SEC / 130 || ns > NSEC_PER_SEC / 45 ||
+ 			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : period * 9 / 10)) {
+-				printf("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
++				IOLog("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
+ 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
+ 				return;
+ 			}
+@@ -1961,14 +1961,14 @@
+ 			gPanel.start = gPanel.ref_start = later;
+ 			gPanel.frame = gPanel.ref_frame = frame;
+ 			gPanel.ok = true;
+-			printf("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
++			IOLog("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
+ 			    "frames go to the panel between its readouts, the window server's refresh is the panel's\n", ns / 1000,
+ 			    micros(gPanel.line_ticks * fPanelHeight), micros(gPanel.line_ticks * 1000));
+ 			return;
+ 		}
+ 		IODelay(40);
+ 	}
+-	printf("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
++	IOLog("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
+ }
+ /*
+  * (backend soft) The light has changed: the frame in memory shown again, darkened as it now is, at
