@@ -479,6 +479,7 @@ if [ "$MODE" = "static" ]; then
 	has "$ROOT/scripts/build-annibale-metal.sh" 'annibale-air-v3-chip-abi-features' 'build-annibale-metal.sh verifies the 0003 AIR cache key patch applied'
 	has "$ROOT/patches/kernel-0148-reclaim-units-and-scmi-cap-serialization.patch" 'absolutetime_to_nanoseconds(mach_absolute_time() - waitBegan' 'kernel-0148 converts reclaim wait ticks'
 	has "$ROOT/patches/kernel-0149-opt-in-scene-thermal-dcvs-and-idle.patch" 'ht_classify' 'kernel-0149 provides scene selection'
+	has "$ROOT/patches/kernel-0150-opt-in-wide-qseed-pair.patch" 'dpu_wide_layout' 'kernel-0150 shares the native display buffers'
 	has "$ROOT/patches/annibale/0004-air-identity-and-quiet-heartbeat.patch" 'metal_quiet=1' 'annibale/0004 heartbeat control'
 	has "$ROOT/scripts/build-annibale-metal.sh" '0004-*)' 'Annibale 0004 routed to pinned source'
 	has "$ROOT/.github/workflows/check.yml" 'test-port-boundaries.py' 'check runs packer and capture tests'
@@ -571,7 +572,7 @@ for lit in 'cs40l26: LIVE Darwin haptics active' 'AHSFirmwareReadyNotifier regis
            'TLB range sync timed out' \
            'BV hw_fault=' \
            'HakiosGPU' 'AnnibaleGPU' 'HakiosMetal' 'AnnibaleMetal' 'synaptics: ' 'WCN7861' \
-           'cs35l43' 'dpu_sm8750' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up' \
+           'cs35l43' 'dpu_sm8750' 'wide pair latched 1320x2868' 'BoardBluetooth' 'HakiosHaptics' 'modem8750: SUMMARY' 'SM8750 MPSS bring-up' \
            'rmtfs: the modem opens' 'QMI DMS: THE MODEM IS ONLINE' 'QMI UIM: SIM STATE' 'rmtfs: service %u'; do
 	has "$KERN" "$lit" "kernel contains '$lit'"
 done

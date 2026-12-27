@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+import product_profile as profile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -55,7 +56,7 @@ def simulate(dest, log=None, reject=False):
 mem, baseline, _ = plan()
 assert not mem and hashlib.sha256(baseline.encode()).hexdigest() == "f4b8081eb9958c8dbb31c0957569f310118e5f91bcb6e346b0531d6bcb9564ad"
 assert plan("--mem-window", "off")[1] == baseline
-keys = (*kit["POLICIES"], "gpu_ib256", "gpu_reclaim")
+keys = (*kit["SWITCHES"], "gpu_ib256", "gpu_reclaim")
 for key in keys:
     for bad in (key, key + "=2", f"{key}=0 {key}=1"):
         plan("--extra-args", bad, reject=True)
@@ -75,8 +76,55 @@ with tempfile.TemporaryDirectory() as tmp:
         _, line, _ = plan("--wifi-stage", wifi, "--cellular", "off", "--extra-args", extra + " " + flags)
         _, adb = kit["adb_payload"](b"L", b"K", b"R", b"U", b"I", line)
         assert adb == line.replace("cpus=8", "cpus=7")
+    default_args, default_flags = kit["profile_args"](False, None, False)
+    assert default_args == kit["DIAG"] and default_flags == [f"{key}=1" for key in kit["POLICIES"]]
+    assert "dpu_wide=1" not in default_flags
+    common, flags = kit["profile_args"](True, None, False)
+    assert common == kit["DIAG"] + " fbwidth=1320 fbheight=2868" and flags == ["dpu_wide=1"]
+    base = plan("--extra-args", common)[1]
+    trial = plan("--extra-args", " ".join([common, *flags]))[1]
+    assert trial == base + " dpu_wide=1" and base == baseline + " " + common
+    try:
+        kit["profile_args"](True, ["scmi_scene"], False)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("mixed display and power experiment")
+    # Private identity and tuning directories stay off the runner. Use synthetic fixtures only.
+    doc = profile.load_profile(profile.PROFILE)
+    idnt = work / "synthetic.bin"
+    idnt.write_bytes(profile.make_idnt("t8150", 1320, 2868, 3))
+    volume = work / "volume"
+    for name in ("TEST1", "TEST2"):
+        directory = volume / "Library/Audio/Tunings" / name
+        directory.mkdir(parents=True)
+        (directory / "fixture").touch()
+    event = volume / "System/Library/EventTimingProfiles/test.plist"
+    event.parent.mkdir(parents=True)
+    event.write_text("synthetic fixture")
+    def preflight(acoustic="TEST1", legacy="TEST2", timing="test.plist"):
+        return profile.target_preflight(doc, idnt, volume, acoustic, legacy, timing)
+    assert preflight()["legacy_dir_lower"] == "test2"
+    def refused(*names):
+        try:
+            preflight(*names)
+        except profile.ProfileError:
+            return
+        raise AssertionError("invalid target input accepted")
+    refused("../outside")
+    refused("test1")
+    refused("TEST1", "TEST2", "missing.plist")
+    event.unlink()
+    event.symlink_to(idnt)
+    refused()
+    event.unlink()
+    event.write_text("synthetic fixture")
+    idnt.write_bytes(profile.make_idnt("t8140", 1206, 2622, 3, root_model="iPhone17,1"))
+    refused()
+    assert doc == profile.load_profile(profile.PROFILE)
+    simulate(work / "blocked", "wide pair blocked: 1 slow waits, dropping swap", True)
     simulate(work / "ok")
     for i, temp in enumerate(("na", "95.0", "nan", "50.0")):  # last case is a frozen clock
         simulate(work / str(i), f"diag: t=1s temp={temp} C step=3/12 gpu=400 swap=1", True)
     simulate(work / "fault", "HWSCHED fault", True)
-print("PASS cb9235e defaults, power args, memory tiers, cache, diagnostic limits, XNUP and read-only capture")
+print("PASS cb9235e defaults, power args, memory tiers, cache, display A/B, target preflight, diagnostic limits, XNUP and read-only capture")

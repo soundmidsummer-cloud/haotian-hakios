@@ -145,7 +145,7 @@ macOS CI 只构建 `libannibaleair.dylib` / `AnnibaleMetal.bundle`（`annibale-m
 
 ## 6. 温控与调度（Phase 5，宿主回归完成）
 
-[验证手册、开关表与 CI 证据](docs/POWER_HANDOFF.md) 覆盖 kernel-0148/0149、Annibale 0004、156 个顺序补丁和独立的 4 个 Metal 补丁。交付版本以包内 ci.json 的 head、runs 和 archives 为准。以下数值是历史排查线索。
+[验证手册、开关表与 CI 证据](docs/POWER_HANDOFF.md) 覆盖 kernel-0148/0149/0150、Annibale 0004、157 个顺序补丁和独立的 4 个 Metal 补丁。交付版本以包内 ci.json 的 head、runs 和 archives 为准。以下数值是历史排查线索。
 
 - 现状（`docs/HANDOFF.md`、H-171 日志口径，`PENDING_DEVICE_TEST` 复核）：`scmi-gov` `dom0=0/15(cap=0 busy=19%) dom1=0/11(cap=0 busy=72%) changes=98`；`th_trip=580/th_clear=500` 长期锁 `cap=0`；`timer reads trapped: 51k–95k/s`；放电 -780..-1073 mA，电芯 37.3–40.5 °C。
 - 顺序：先用 `cputop=10`/采样定位 CPU0/1 70% busy 与 timer trap 来源 → 降噪 `ath12k mgmt rx`、`annibalemetal tl: cnt` 高频日志 → 复核 `th_trip/th_clear` 与 boot-grace，解除“锁 cap=0 仍 70% busy”的矛盾态 → 四阶段（冷机/升温/热稳态/恢复）测试方案。
@@ -169,7 +169,7 @@ ls /System/Library/EventTimingProfiles /Library/Audio/Tunings
 | D-02 | `MiniIOSurface` OOM 在最新载荷是否归零 | 启动+滑动 10 分钟 OOM 计数 = 0（`kernel-0109` 之后首次真机计数） | P3 |
 | D-03 | 扩窗补丁（Phase 3）后 XNU 启动、无 `BOOTSTRAP_TABLE_SIZE too small` / `kmem_range_init` panic | 带 `--mem-window 12gb`（或 `16gb`）时日志 `memsize <cap>: window capped to <cap>`、`memory` 新值 = 窗口 − 1 MiB、0 panic；去掉开关回退 `7935 MB` | P3 |
 | D-04 | 新 IDNT 下 `hw.machine`、`hw.model`、display-size/scale | `sysctl hw.machine` → `iPhone18,2`；`display-size 1320×2868@3`；桌面正常 | P2 后续 |
-| D-05 | 1320×2868 → 1440×3200 QSEED3LITE 缩放与触摸坐标 | 当前 13 MiB 槽拒绝目标全帧，先核对回退路径，再查黑边、拉伸及触摸落点 | P2 后续 / P5 |
+| D-05 | 1320×2868 → 1440×3200 QSEED3LITE 缩放与触摸坐标 | 默认三槽拒绝目标全帧。用 `--display-test` 验证 0150 双槽锁存、中心缝、叠层、退回与九点触控。D-04 独立待证 | P2 后续 / P5 |
 | D-06 | 桌面/滑动/动画 FPS、P50/P95/P99、1% Low、Deadline Miss、GPU wait | 基线（60 FPS）先记录；120 Hz 可用后另测 | P5 |
 | D-07 | 温控四阶段温度、频率、`cap`、busy、电流 | 日志 + 采样表 | P5 |
 | D-08 | GPU 回收 / `AnnibaleGPU: buffers:` 统计、`gpu_keep` 对照、`NO_RANGE` 计数 | 0 失败/0 崩溃 | P4 |

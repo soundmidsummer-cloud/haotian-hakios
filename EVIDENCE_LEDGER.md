@@ -642,3 +642,9 @@
 
 - cb9235e → aba0acd 增加 0148、0149 和独立 Annibale 0004。f6c6dc3 清除两份跟踪字节码并接入 GCC/Clang。aca9bc5 解决宿主 SDK 与下载截断。三条运行及 ZIP SHA-256 见 [验证手册](docs/POWER_HANDOFF.md)。每版另产 ci.json 绑定完整 SHA、运行和摘要。无私有身份时只组装常驻 ADB 外壳。
 - 顺序检查并应用 156 个补丁。scripts/test-power.py 提取真函数，覆盖 TSENS 无效位、零值、突变、宽限、连续触控和 2048 次退休冲击，以及 QSEED 拒绝和坐标边界。scripts/test-port-boundaries.py 执行打包器参数解析与命令生成、XNUP 回读、780 秒虚拟时钟及采集异常。合成占位固件只用于主机打包冒烟。未接触真机，D-01…10 均为 PENDING_DEVICE_TEST。
+
+## A-42 显示全帧双槽与身份只读预检
+
+- 15506ed 的最后三条运行依次为 check 52013051600、kernel 52013051631、Metal 52013051605，均通过。新交付以 ci.json 中的版本和三条同 SHA 运行号为准。
+- 在 f6255b6 干净树顺序应用前 148 个内核补丁，用 git diff 生成 0150。完整序列现为 149 kernel + 8 opencore。独立的 Annibale 补丁仍为 4 个。未改产品 JSON、芯片频表及 splash 保留区。
+- scripts/power/display.c 编译实际驱动并模拟寄存器、映射和 CTL_FLUSH，测试默认三槽、双槽映射、256 次连续换帧、超容量、丢帧及退出恢复。scripts/power/rows.cpp 测试原始行复制和队列归还。GCC、Clang、GCC ASan/UBSan 宿主测试通过。scripts/test-port-boundaries.py 覆盖显示对照命令差异、身份不匹配、缺失路径及越卷路径。D-04 与 D-05 均 PENDING_DEVICE_TEST。

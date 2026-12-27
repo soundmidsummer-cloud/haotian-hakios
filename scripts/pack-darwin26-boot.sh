@@ -282,7 +282,7 @@ read -r -a extra_words <<< "$EXTRA_ARGS"
 for word in ${extra_words[@]+"${extra_words[@]}"}; do
 	key=${word%%=*}
 	case "$key" in
-		scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
+		dpu_wide|scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
 			if [[ "$word" != "$key="[01] || "$seen_switches" == *" $key "* ]]; then
 				echo "expected exactly one $key=0 or $key=1" >&2; exit 2
 			fi

@@ -28,8 +28,12 @@ def run(name, substitutions):
         binary = src.with_suffix("")
         compiler = os.getenv("CXX", "c++") if name.endswith("cpp") else os.getenv("CC", "cc")
         std = "-std=c++17" if name.endswith("cpp") else "-std=c11"
-        subprocess.run([compiler, std, "-Wall", "-Werror",
-                        "-O2", "-I", BOARD, src, "-o", binary], check=True)
+        flags = ["-O2"]
+        if os.getenv("POWER_SANITIZE") == "1":
+            flags = ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                     "-fno-omit-frame-pointer", "-no-pie"]
+        subprocess.run([compiler, std, "-Wall", "-Werror", *flags,
+                        "-I", BOARD, src, "-o", binary], check=True)
         subprocess.run([binary], check=True)
 
 
@@ -54,11 +58,13 @@ run("queue.c", {
 
 dpu = (BOARD / "dpu_sm8750.c").read_text()
 touch = (BOARD / "synaptics.c").read_text()
-plan = dpu.index("static bool\ndpu_sm8750_scale_plan(")
 run("display.c", {
-    "DPU": dpu[dpu.index("#define QSEED_PHASE_SHIFT"):dpu.index("static const struct {", dpu.index("#define SPLASH_SIZE"))]
-           + dpu[dpu.index("struct dpu_pipe_saved {"):dpu.index("} g_dpu;") + len("} g_dpu;")],
-    "PLAN": function(dpu, dpu[plan:dpu.index("\n{", plan)]),
-    "BEGIN": function(dpu, "uint8_t *\nhakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc)"),
+    "INIT": function(dpu, "int\nhakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes)"),
     "CONTACT": touch[touch.index("struct syna_raw_obj {"):touch.index("static bool\ntcm_decode_report")],
 })
+fb = (DRIVERS / "iokit/MiniIOMobileFramebuffer.cpp").read_text()
+run("rows.cpp", {
+    "COPY": function(fb, "static void\ncopyRawRows(const RowJob * job, int32_t r0, int32_t r1)"),
+    "DROP": function(fb, "void\nIOMobileFramebuffer::dropQueuedSwap(void)"),
+})
+print("PASS padded and compact 1320x2868 row copies and swap drop accounting")

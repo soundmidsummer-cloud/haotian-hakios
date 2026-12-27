@@ -86,6 +86,7 @@ jobs:
         run: |
           CC=gcc CXX=g++ python3 scripts/test-power.py
           CC=clang CXX=clang++ python3 scripts/test-power.py
+          POWER_SANITIZE=1 CC=gcc CXX=g++ python3 scripts/test-power.py
           python3 scripts/test-port-boundaries.py
           bash boot/uefi-loader/build.sh
 

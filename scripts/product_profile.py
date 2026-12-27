@@ -15,6 +15,7 @@ Commands:
   show                       print the active and target products and the device layers
   check [--identity FILE] [--product ID] [--upstream-kernel DIR]
                              consistency check; also run by scripts/verify-build-gates.sh --static and check.yml
+  preflight-target           read-only target identity and local volume evidence check
   gen                        rewrite tools/hakios_product_profile.h from the active product
   loader-args                print the product_model_number / product_region / product_regulatory boot-args of
                              the active product's loader_strings (nothing when they are null)
@@ -952,6 +953,36 @@ def run_selftest():
     return 0 if rep.failed == 0 else 1
 
 
+def target_preflight(doc, identity, volume, acoustic, legacy, timing):
+    """Check local evidence only. Names must be supplied, never inferred from another product."""
+    product = doc["products"][TARGET_ID]
+    tunings = dict(acoustic_dir=acoustic, legacy_dir_upper=legacy, legacy_dir_lower=legacy.lower(),
+                   event_timing_profile=timing)
+    problems = expected_problems(product) + product_problems(
+        TARGET_ID, dict(product, audio_tunings=tunings), require_tunings=True)
+    if problems or legacy != legacy.upper() or not TUNINGS_NAME_RE.fullmatch(acoustic) or not TUNINGS_NAME_RE.fullmatch(legacy):
+        raise ProfileError("invalid target profile or tuning names")
+    ident = parse_idnt(identity.read_bytes())
+    if identity_matches(ident, product) or idnt_string(ident["sections"]["root"], "model") != TARGET_EXPECT["model"]:
+        raise ProfileError("target IDNT must match platform, screen and root model")
+    root = volume.resolve(strict=True)
+
+    def entry(parent, name):
+        path = parent / name
+        if name not in {p.name for p in parent.iterdir()} or not path.resolve(strict=True).is_relative_to(root):
+            raise ProfileError("missing, wrong case or outside volume: " + name)
+        return path
+
+    for name in (acoustic, legacy):
+        folder = entry(root / "Library/Audio/Tunings", name)
+        if not folder.is_dir() or not any(folder.iterdir()):
+            raise ProfileError("empty or invalid tuning directory: " + name)
+    timing_path = entry(root / "System/Library/EventTimingProfiles", timing)
+    if not timing_path.is_file() or not timing_path.stat().st_size:
+        raise ProfileError("empty or invalid timing profile")
+    return tunings
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Layered product profile for haotian-hakios (six layers).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -962,6 +993,13 @@ def main(argv=None):
     mw = sub.add_parser("mem-window", help="print the payload memsize value for a memory window tier (off/default prints nothing)")
     mw.add_argument("tier", help="off|default, a tier name from device.memory.window.tiers, or 0xHEX")
     sub.add_parser("selftest", help="pure-function tests")
+
+    target = sub.add_parser("preflight-target", help="check IDNT and exact tuning names without activation")
+    target.add_argument("--identity", type=pathlib.Path, required=True)
+    target.add_argument("--volume", type=pathlib.Path, required=True, help="mounted target volume root")
+    target.add_argument("--acoustic", required=True)
+    target.add_argument("--legacy", required=True, help="uppercase directory name")
+    target.add_argument("--timing", required=True, help="EventTimingProfiles plist filename")
 
     c = sub.add_parser("check", help="consistency check")
     c.add_argument("--profile", default=str(PROFILE))
@@ -978,6 +1016,15 @@ def main(argv=None):
     except ProfileError as exc:
         print("product profile: %s" % exc, file=sys.stderr)
         return 1
+    if args.cmd == "preflight-target":
+        try:
+            result = target_preflight(doc, args.identity, args.volume, args.acoustic, args.legacy, args.timing)
+        except (ProfileError, OSError, RuntimeError) as exc:
+            print("target preflight failed: %s" % exc, file=sys.stderr)
+            return 1
+        print("IDNT fields and local paths matched. Provenance and device operation unverified. No changes made.")
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.cmd == "show":
         return run_show(doc)
     if args.cmd == "gen":

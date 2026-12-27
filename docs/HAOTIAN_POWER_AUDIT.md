@@ -79,9 +79,22 @@ python3 scripts/collect-power.py "work/power-$(date +%Y%m%d-%H%M%S)"
 
 |级别|调用位置与观察|上机核对|
 |---|---|---|
-|P1 迁移阻塞|drivers/board/dpu_sm8750.c:129–133、335–420、856–899 和 drivers/iokit/MiniIOMobileFramebuffer.cpp:2638–2729。目标 Q21 计算可分 660+660、每侧重叠 2 列，但最小帧 15,143,040 B 超过 13,631,488 B，三帧超出 43 MiB 共 340,352 B。硬件入口会返回 NULL。|核对合成回退、DPU scaled 计数、中心缝和帧时间。保留槽位保护。|
+|P1 默认三槽限制（0150 前）|drivers/board/dpu_sm8750.c:129–133、335–420、856–899 和 drivers/iokit/MiniIOMobileFramebuffer.cpp:2638–2729。目标 Q21 计算可分 660+660、每侧重叠 2 列，但最小帧 15,143,040 B 超过 13,631,488 B，三帧超出 43 MiB 共 340,352 B。硬件入口会返回 NULL。|核对合成回退、DPU scaled 计数、中心缝和帧时间。保留槽位保护。|
 |P2 待核|drivers/board/synaptics.c:488–505、752–763、989–999 和 userland/userland/src/inject26.c:396–397。固件上限优先，归一化除以 65535。|两逻辑尺寸宿主逐轴单调，截断误差至多一个逻辑单位。物理边缘、抬手和长按仍需定位。|
 |P2 待核|drivers/board/adreno_gen8.c:2631、3082、3108、3205、3426、3431 可见 100 µs 延迟。BoardGPU.cpp:306–379 校正等待时间。|按 HFI、队列背压和 fence 等待分组，区分启动和稳态，避免把超时上界当平均开销。|
 |P2 待核|userland/userland/src/inject.c:1221、1271、1309、1330、2095、2163 和 inject_sb.c:100、inject_media.c:368–376、eagl.c:207 读取绝对时钟。|分开静置、触摸、媒体与渲染，对齐 cpufreq.c:731–744 和 cputop。读取、自身忙度与陷入来源不是一一对应关系。|
 
 复现入口为 `python3 scripts/test-port-boundaries.py` 和 `CC=clang CXX=clang++ python3 scripts/test-power.py`。静态门禁仅证明路由和标志存在，不能验证实际频率、能耗或设备时序。
+
+## 0150 后的显示路径
+
+本节行号以应用 0150 后的 upstream/kernel 为准。旧三槽的容量结论依然适用于默认路径。新路径已在宿主验证可提交完整帧，未验证真实上屏。
+
+|位置|边界与证据|
+|---|---|
+|drivers/board/dpu_sm8750.c:673–678、775–839|固定 0xFC800000、1440×3200、5760 B 行宽、双 VIG 和受管内存排除检查。复用 0xFC800000、0xFDA00000，后者映射 18 MiB，结束于 0xFEC00000。单帧以实际 18,432,000 B 为界。|
+|同文件 883–941、1019–1100|仅在上一帧 CTL_FLUSH 清除后交出另一槽。超过 40,000 µs 预算丢弃交换，不写正扫描或待生效的槽。原生局部更新先展开上一个缩放帧。|
+|同文件 1148–1212|退出不睡眠。若原生 0 仍显示缩放帧，先把完整画面展开到 1 并等待接管，再恢复 0。超时保留待处理状态。|
+|drivers/iokit/MiniIOMobileFramebuffer.cpp:117–118、2438–2448、2573–2577、2674–2687|已有逻辑尺寸覆盖参数。呈现线程在显示锁外等待。丢帧沿用队列归还，未计作已显示。行末无完整填充或超出双槽容量时逐行紧凑复制。|
+
+宿主复现用 `POWER_SANITIZE=1 CC=gcc CXX=g++ python3 scripts/test-power.py`。连续 256 次交替格式与步长只证明状态机与寄存器写入顺序。实际 VSYNC、带宽、扫描完整性、触摸和能耗见 [D-05 试验](POWER_HANDOFF.md)。

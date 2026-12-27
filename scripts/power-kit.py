@@ -18,6 +18,7 @@ BRANCH = "port/iphone17promax"
 WORKFLOWS = {"check": "check.yml", "kernel": "kernel-macos.yml",
              "metal": "annibale-metal-macos.yml"}
 POLICIES = ("scmi_scene", "th_ladder", "adreno8_early", "net_idle", "wifi_quiet", "metal_quiet")
+SWITCHES = (*POLICIES, "dpu_wide")
 DIAG = "diag=1 diag_sec=1800 diag_period_ms=1000 cputop=10"
 # scripts/device-test/assemble.py (23G90 d93ap). No Apple inputs in the repository.
 IDNT = "52b8a19b5910b7f5632eb6cdf4adc294a5baba57e196288c5506cf4e93c920e4"
@@ -76,6 +77,8 @@ def verify(out, evidence):
         if not f.is_dir():
             rec = build["artifact_file_sha256"][f.relative_to(kernel).as_posix()]
             require(sha(f) == rec["sha256"], str(f))
+    require(b"wide pair latched 1320x2868" in (kernel / "mach.development.bcm2837").read_bytes(),
+            "missing wide QSEED path")
     metal = out / "metal"
     sums = {name: digest for digest, name in
             (line.split() for line in (metal / "SHA256SUMS.txt").read_text().splitlines())}
@@ -120,6 +123,19 @@ def adb_payload(loader, kernel, disk, usb, identity, command):
     return data, command
 
 
+def profile_args(display_test, enable, wifi):
+    if display_test:
+        require(not enable, "display test isolates dpu_wide, omit --enable")
+        enable = ["dpu_wide"]
+    if enable is None:
+        enable = POLICIES
+    require(len(set(enable)) == len(enable), "duplicate policy")
+    common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi else "")
+    if display_test:
+        common += " fbwidth=1320 fbheight=2868"
+    return common, [key + "=1" for key in enable]
+
+
 def pack(out, args, loader, usb):
     require(args.identity.is_file() and sha(args.identity) == IDNT, "expected the baseline 23G90 d93ap identity")
     require((ROOT / "upstream/kernel/tools/apfs/mkapfs.py").is_file() and
@@ -132,10 +148,9 @@ def pack(out, args, loader, usb):
     for name in ("gen80000_zap.mbn", "gen80000_gmu.bin", "gen80000_sqe.fw", "gen80000_aqe.fw"):
         path = args.fw_dir / name
         require(path.is_file() and path.stat().st_size, f"missing or empty {name}")
-    flags = [key + "=1" for key in args.enable]
+    common, flags = profile_args(args.display_test, args.enable, args.wifi)
     kernel = (out / "kernel/mach.development.bcm2837").read_bytes()
     baseline = None
-    common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if args.wifi else "")
     for profile in ("baseline", "experiment"):
         image = out / (profile + ".img")
         extra = common if profile == "baseline" else " ".join([common, *flags])
@@ -145,7 +160,7 @@ def pack(out, args, loader, usb):
         line = record["cmdline"]
         if profile == "baseline":
             baseline = line.split()
-            require(not any(t.split("=")[0] in POLICIES for t in baseline), "baseline has policies")
+            require(not any(t.split("=")[0] in SWITCHES for t in baseline), "baseline has policies")
         else:
             require(line.split() == baseline + flags, "A/B command drift")
         disk = (ROOT / "work/darwin26/darwin26-root.apfs").read_bytes()
@@ -163,12 +178,15 @@ def main():
     parser.add_argument("--identity", type=Path)
     parser.add_argument("--fw-dir", type=Path)
     parser.add_argument("--wifi", action="store_true", help="enable matching Wi-Fi stage 4 in both profiles")
-    parser.add_argument("--enable", nargs="+", choices=POLICIES, default=list(POLICIES))
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--enable", nargs="+", choices=SWITCHES, help="default: six power policies, no display override")
+    policy.add_argument("--display-test", action="store_true",
+                        help="request 1320x2868 on both profiles, enable only dpu_wide on experiment")
     parser.add_argument("--out", type=Path, required=True, help="fresh local directory")
     args = parser.parse_args()
     os.umask(0o077)
     require(bool(args.identity) == bool(args.fw_dir), "provide both --identity and --fw-dir or neither")
-    require(len(set(args.enable)) == len(args.enable), "duplicate policy")
+    profile_args(args.display_test, args.enable, args.wifi)
     require(args.loader.is_file() and sha(args.loader) == LOADER, "use the verified LLVM 19 ADB loader")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if args.offline:

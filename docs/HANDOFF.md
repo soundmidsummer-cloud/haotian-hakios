@@ -1,13 +1,20 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-26（对应 `H-172` / `A-38`）  
+**更新日期**：2026-12-27（分支证据 A-42，最近真机基线 H-172）<br>
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
-**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（仅保留 **`main`** 分支）
+**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main`，本交接分支 `port/iphone17promax`）
 
 ---
 
-> **2026-12-26 注（`port/iphone17promax` 分支）**：`origin/main` 已前进到 `02ae7da`，本文所记的 **`423ff4b`（`kernel-0142` / `H-172`）仍是最近真机验收基线**（更早为 `dfa4c21` / `H-171`）；本分支已合并 main（含 `kernel-0142-dsds-dual-voice-clients`），自身三个补丁顺延为 `kernel-0143..0145`，并新增 Phase 4 的 `kernel-0146`（回收重试）、`kernel-0147`（`gpu_ib256`）与 `patches/annibale/0003`（AIR 缓存键）。当前补丁计数：`patches/kernel-*.patch` 146 + `patches/opencore-*.patch` 8 = 154（`patches/annibale/0001..0003` 不计入序列；计数口径见 `HAOTIAN_BASELINE_AUDIT.md` §2）。Phase 1–4 状态见 `IPHONE17PROMAX_MIGRATION_STATUS.md`。
+## 当前分支交接 · 2026-12-27
+
+`port/iphone17promax` 含 149 个 kernel 补丁与 8 个 opencore 补丁，共 157 个。另有独立 Annibale 补丁 4 个。当前完整提交号与云端归档摘要见交付包 ci.json。最近真机验收仍为 `423ff4b`（H-172），以下 main 记录保留为历史背景。分支新增行为均待真机验证。
+
+- **显示**。原 13 MiB 三槽容不下 1320×2868×4。kernel-0150 新增默认关的 `dpu_wide=1`，在同一 43 MiB splash 内复用已有两个 1440×3200 缓冲区。没有扩大 SMMU 映射。缩放相位、坐标、双槽提交、超时拒写、局部合成、退出恢复已做宿主验证。只有真机能验证面板显示、功耗和延迟。
+- **独立开测**。先按 [功耗与显示手册](POWER_HANDOFF.md) 打常规对照，再用全新 OUT 与 `--display-test`。两组保持 d93ap 身份，均请求 1320×2868，仅实验组开启双槽。只要尺寸、槽位或日志条件未满足，就不能认定目标已上屏。异常立即停载，冷启动常规 baseline。
+- **身份**。active 仍为 `iphone16pro`。IDNT、Audio Tunings 和 EventTimingProfiles 依赖本机私有证据。[产品预检](../product/README.md) 只读核对，绝不激活或提交私有内容。D-04 与 D-05 分开判定。
+- **功耗**。0148 为回收与锁修复，0149 和 Annibale 0004 的六个试验开关与显示开关互相独立。默认单一 scmi-gov。详见 [静态审计](HAOTIAN_POWER_AUDIT.md) 与 [迁移清单](../IPHONE17PROMAX_MIGRATION_STATUS.md)。
 
 ## 1. 当前仓库与基线状态
 

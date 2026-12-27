@@ -90,3 +90,15 @@ python3 scripts/product_profile.py check --identity /path/to/identity.bin --prod
 ```
 
 期望结果：`platform t8150, 1320x2868@3`，root `model` 为 `iPhone18,2`。若文件其实是 D93 的，会明确报 `does not match product iphone17promax` 并提示它匹配 `iphone16pro`。
+
+### 本机证据预检（只读）
+
+用实际挂载的目标系统卷及已核对来源的目标 IDNT。参数来自该卷的实际名称，不猜测机型对应值。以下环境变量由机主在本地设置。
+
+```bash
+python3 scripts/product_profile.py preflight-target \
+  --identity "$TARGET_IDNT" --volume "$TARGET_VOLUME" \
+  --acoustic "$ACOUSTIC_DIR" --legacy "$LEGACY_UPPER" --timing "$TIMING_PLIST"
+```
+
+程序要求 IDNT 平台、逻辑屏和 root model 匹配，核对两个调音目录和时间配置文件名称、大小写、非空及卷内路径。输出候选字段，不改 active 或生成头文件。路径检查无法证明文件来源、配置内容或真机兼容性。不要把 IDNT、系统卷或调音文件提交到仓库。缺证据时保留当前基线。显示对照可独立按 [D-05 手册](../docs/POWER_HANDOFF.md) 进行。
