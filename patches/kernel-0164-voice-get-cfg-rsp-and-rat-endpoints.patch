@@ -1,0 +1,219 @@
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index e42236b..732fd0e 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -2175,6 +2175,8 @@ hakios_adsp_sm8750_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
+ 				ok = (g_wait_op == 0x02001002u);
+ 			} else if (op == 0x01001010u) { /* PRM_CMD_RELEASE_HW_RSC */
+ 				ok = (g_wait_op == 0x02001003u);
++			} else if (op == 0x01001007u) { /* APM_CMD_GET_CFG */
++				ok = (g_wait_op == 0x02001000u && g_wait_nwords >= 1u);
+ 			}
+ 			lck_mtx_unlock(&a8750_gpr_mtx);
+ 			lck_mtx_unlock(&a8750_gpr_call_mtx);
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index bbcc6d9..c21519b 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -516,8 +516,10 @@ hakios_audio_sm8750_set_route(bool receiver)
+ #define MOD_PLACEHOLDER_ENC       0x07001008u
+ #define MOD_PLACEHOLDER_DEC       0x07001009u
+ #define MOD_MFC                   0x07001015u
++#define MOD_RAT                   0x07001041u
+ #define MOD_TX_MAILBOX            0x07001056u
+ #define MOD_RX_MAILBOX            0x07001057u
++#define PARAM_ID_RAT_MEDIA_FORMAT 0x080010d0u
+ 
+ #define VCPM_IID                  0x00000004u
+ #define VCPM_PARAM_VOICE_CONFIG   0x08001162u
+@@ -540,8 +542,12 @@ hakios_audio_sm8750_set_route(bool receiver)
+ 
+ #define SG_VOICE_RX               0xb0000040u
+ #define SG_VOICE_TX               0xb000003fu
++#define SG_VOICE_RAT_RX           0xb00000e8u
++#define SG_VOICE_RAT_TX           0xb00000e7u
+ #define SG_VOICE_CAP              0x400bu
+ #define SG_VOICE_PLAY             0x400cu
++#define IID_VRX_RAT               0x45efu
++#define IID_VTX_RAT               0x45eeu
+ #define IID_VRX_MBOX              0x6091u
+ #define IID_VRX_DEC               0x6092u
+ #define IID_VRX_MFC               0x6093u
+@@ -689,7 +695,7 @@ vp_shmem_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, uint32_t scena
+  * side supplies the IMCL peers used by the decoder side. Only include links
+  * whose endpoints exist in this graph (no external recording/music taps). */
+ struct voice_writer {
+-	uint32_t word[768];
++	uint32_t word[1024];
+ 	unsigned used;
+ 	bool overflow;
+ };
+@@ -746,17 +752,25 @@ voice_pair_build(struct voice_writer *w)
+ 		{ 0x07001011, 0x4560, 1, 2 }, { MOD_MFC, 0x458b, 1, 1 },
+ 		{ 0x07001028, 0x458c, 2, 2 }, { 0x07001010, 0x458d, 2, 1 },
+ 		{ 0x0700101a, 0x47b8, 1, 1 },
++		{ MOD_MFC, IID_VRX_MFC, 1, 1 },
++		{ MOD_RAT, IID_VRX_RAT, 1, 1 },
++		{ MOD_RAT, IID_VTX_RAT, 1, 1 },
+ 	};
+-	static const struct { uint32_t sg, id, stack, type, first, count; } containers[] = {
+-		{ SG_VOICE_RX, 0xe000004e, 0x3e80, 0x0b001001, 0, 7 },
+-		{ SG_VOICE_TX, 0xe000004d, 0x1000, 0x0b001001, 7, 10 },
+-		{ SG_VOICE_TX, 0xe000011d, 0x1000, 0x0b001000, 17, 7 },
++	static const struct { uint32_t sg, id, stack, type, pos, first, count; } containers[] = {
++		{ SG_VOICE_RX,     0xe000004e, 0x3e80, 0x0b001001, 1,  0,  7 },
++		{ SG_VOICE_TX,     0xe000004d, 0x1000, 0x0b001001, 1,  7, 10 },
++		{ SG_VOICE_TX,     0xe000011d, 0x1000, 0x0b001000, 1, 17,  7 },
++		{ SG_VOICE_RAT_RX, 0xe000013b, 0x1000, 0x0b001000, 3, 24,  1 },
++		{ SG_VOICE_RAT_RX, 0xe000013a, 0x1000, 0x0b001001, 4, 25,  1 },
++		{ SG_VOICE_RAT_TX, 0xe0000139, 0x1000, 0x0b001001, 4, 26,  1 },
+ 	};
+ 	static const struct v_lnk links[] = {
+ 		{0x41b1,3,0x41b3,2}, {0x41b3,1,0x421f,2}, {0x421f,1,0x43fc,2},
+ 		{0x43fc,1,0x41b5,2}, {0x41b5,1,0x41b6,2}, {0x41b6,1,rx_split,2},
+ 		{rx_split,1,IID_VRX_MFC,2}, {rx_split,3,0x458b,2},
+-		{IID_VTX_MFC,1,0x47b8,2}, {0x47b8,1,0x455e,2}, {0x455e,1,0x458c,2},
++		{IID_VRX_MFC,1,IID_VRX_RAT,2}, {IID_VRX_RAT,1,IID_VRX_ENC,2},
++		{IID_VTX_MFC,1,IID_VTX_RAT,2}, {IID_VTX_RAT,1,0x47b8,2},
++		{0x47b8,1,0x455e,2}, {0x455e,1,0x458c,2},
+ 		{0x458b,1,0x458c,4}, {0x458c,1,0x458d,2}, {0x458c,3,0x458d,4},
+ 		{0x458d,1,0x455f,2}, {0x455f,1,0x4560,2}, {0x4560,1,0x41aa,2},
+ 		{0x41aa,1,0x41ab,2}, {0x41ab,1,0x41ac,2}, {0x41ac,1,0x4286,2},
+@@ -770,6 +784,10 @@ voice_pair_build(struct voice_writer *w)
+ 		{0x41b6,0x80000000,0x41aa,0x80000002,0x08001195},
+ 		{0x41b5,0x80000001,0x41ac,0x80000000,0x08001191},
+ 		{0x41b0,0xc0000001,0x4287,0xc0000001,0x08001207},
++		{0x41b1,0x80000007u,IID_VRX_RAT,0x80000000u,0x08001089u},
++		{0x41b1,0x80000004u,IID_VRX_RAT,0xc0000001u,0x080010c2u},
++		{IID_VTX_RAT,0x80000005u,0x41b0,0x80000001u,0x08001089u},
++		{IID_VTX_RAT,0x80000004u,0x41b0,0x80000000u,0x080010c2u},
+ 	};
+ 	static const uint32_t tags[][2] = {
+ 		{VCPM_TAG_DECODER,0x41b3}, {VCPM_TAG_RX_MAILBOX,0x41b1},
+@@ -783,13 +801,19 @@ voice_pair_build(struct voice_writer *w)
+ 	w->used = 0;
+ 	w->overflow = false;
+ 	unsigned at = voice_param(w, APM_IID, 0x08001001);
+-	VW(2);
++	VW(4);
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		VW(i ? SG_VOICE_TX : SG_VOICE_RX); VW(5);
+ 		VP(0x0800100e,1); VP(0x0800100f,i ? 1 : 2);
+ 		VP(0x08001010,3); VP(0x080010cc,0xffffffffu);
+ 		VP(0x08001531,0x10u);
+ 	}
++	for (unsigned i = 0; i < 2; i++) {
++		VW(i ? SG_VOICE_RAT_TX : SG_VOICE_RAT_RX); VW(4);
++		VP(0x0800100e,2); VP(0x0800100f,i ? 1 : 2);
++		VP(0x08001010,0xffffffffu);
++		VP(0x08001531,0x10u);
++	}
+ 	voice_end(w, at);
+ 	at = voice_param(w, APM_IID, 0x08001000);
+ 	VW(VN(containers));
+@@ -797,7 +821,7 @@ voice_pair_build(struct voice_writer *w)
+ 		VW(containers[i].id); VW(7);
+ 		VP(0x08001014,2); VP(0x08001013,containers[i].stack);
+ 		VW(0x08001011); VW(8); VW(1); VW(containers[i].type);
+-		VP(0x08001012,1); VP(0x080010cb,0xffffffff);
++		VP(0x08001012,containers[i].pos); VP(0x080010cb,0xffffffff);
+ 		VP(0x08001174,1); VP(0x0800124d,1);
+ 	}
+ 	voice_end(w, at);
+@@ -1186,6 +1210,28 @@ p_vparam_end(struct gpr_pkt *p, uint32_t at)
+ 	p_pad(p, at + ((p->n - at + 7u) & ~7u));
+ }
+ 
++static bool
++voice_rat_cfg(void)
++{
++	struct gpr_pkt p;
++	vp_begin(&p, APM_IID, OP_SET_CFG);
++	uint32_t cmd = p_cmd_begin(&p);
++	uint32_t at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++	p_vparam_end(&p, at);
++	at = p_param_begin(&p, IID_VRX_RAT, PARAM_ID_RAT_MEDIA_FORMAT); /* 48 kHz mono 16-bit Q15 */
++	p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 15u);
++	p_u32(&p, 1u); p_u32(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++	p_vparam_end(&p, at);
++	at = p_param_begin(&p, IID_VTX_RAT, PARAM_ID_RAT_MEDIA_FORMAT); /* 16 kHz mono 16-bit Q15 */
++	p_u32(&p, 16000u); p_u16(&p, 16u); p_u16(&p, 15u);
++	p_u32(&p, 1u); p_u32(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
++	p_vparam_end(&p, at);
++	p_cmd_end(&p, cmd);
++	p_finish(&p);
++	return vgpr_cmd(&p, "RAT cfg");
++}
++
+ static bool
+ voice_vcpm_bind(uint32_t vsid)
+ {
+@@ -1221,7 +1267,7 @@ voice_log_active_keys(uint32_t sg, const char *tag)
+ 	p_cmd_end(&p, cmd);
+ 	p_finish(&p);
+ 	if (!hakios_adsp_sm8750_gpr_send(p.b, p.n, 500u, &op, w, 16u)) {
+-		vsay("vcpm keys %s (sg=%#x): timeout\n", tag, sg);
++		vsay("vcpm keys %s (sg=%#x): fail op=%#x w0=%#x w1=%#x\n", tag, sg, op, w[0], w[1]);
+ 		return;
+ 	}
+ 	vsay("vcpm keys %s (sg=%#x): op=%#x st=%#x err=%#x n=%u k0=%#x=%#x k1=%#x=%#x k2=%#x=%#x\n",
+@@ -1235,7 +1281,8 @@ voice_pair_ctrl(uint32_t op, const char *what)
+ 	vp_begin(&p, APM_IID, op);
+ 	uint32_t cmd = p_cmd_begin(&p);
+ 	uint32_t at = p_param_begin(&p, APM_IID, 0x08001005u);
+-	p_u32(&p, 2); p_u32(&p, SG_VOICE_RX); p_u32(&p, SG_VOICE_TX);
++	p_u32(&p, 4); p_u32(&p, SG_VOICE_RX); p_u32(&p, SG_VOICE_TX);
++	p_u32(&p, SG_VOICE_RAT_RX); p_u32(&p, SG_VOICE_RAT_TX);
+ 	p_param_end(&p, at);
+ 	p_cmd_end(&p, cmd);
+ 	p_finish(&p);
+@@ -1360,13 +1407,11 @@ voice_setup_graphs(uint64_t request)
+ {
+ 	uint32_t vsid = (uint32_t)request;
+ 	/* Split non-VCPM SHMEM subgraphs from SCENARIO=3 VCPM mailbox subgraphs (Mi_acdb_cal.acdb topology). */
+-	static const struct gpr_mod vcap_m[3] = {
+-		{ MOD_MFC,             IID_VRX_MFC,   1, 1 },
++	static const struct gpr_mod vcap_m[2] = {
+ 		{ MOD_PCM_ENC,         IID_VRX_ENC,   1, 1 },
+ 		{ MOD_RD_SHMEM,        IID_VRX_SHMEM, 1, 0 },
+ 	};
+-	static const struct gpr_lnk vcap_l[2] = {
+-		{ IID_VRX_MFC, IID_VRX_ENC },
++	static const struct gpr_lnk vcap_l[1] = {
+ 		{ IID_VRX_ENC, IID_VRX_SHMEM },
+ 	};
+ 	static const struct gpr_mod vplay_m[3] = {
+@@ -1395,14 +1440,11 @@ voice_setup_graphs(uint64_t request)
+ 	}
+ 
+ 	/* Configure both PCM endpoints before presenting their inter-SG links. */
+-	vp_shmem_graph_open(&p, SG_VOICE_CAP, 1u, 2u, vcap_m, 3u, vcap_l, 2u);
++	vp_shmem_graph_open(&p, SG_VOICE_CAP, 1u, 2u, vcap_m, 2u, vcap_l, 1u);
+ 	if (vgpr_cmd(&p, "VCAP open")) {
+ 		g_sg_cap_open = true;
+ 		vp_begin(&p, APM_IID, OP_SET_CFG);
+ 		cmd = p_cmd_begin(&p);
+-		at = p_param_begin(&p, IID_VRX_MFC, 0x08001024u); /* 48 kHz mono 16-bit */
+-		p_u32(&p, AUDIO_RATE); p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 1u); p_u16(&p, 0u);
+-		p_param_end(&p, at);
+ 		at = p_param_begin(&p, IID_VRX_ENC, 0x08001008u);
+ 		p_u32(&p, 1u); p_u32(&p, 0x09001000u); p_u32(&p, 20u);
+ 		p_u16(&p, 16u); p_u16(&p, 1u); p_u16(&p, 16u); p_u16(&p, 15u);
+@@ -1444,6 +1486,7 @@ voice_setup_graphs(uint64_t request)
+ 	}
+ 	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request || !voice_open_pair()) goto fail;
+ 	g_sg_rx_open = g_sg_tx_open = true;
++	if (__atomic_load_n(&g_voice_request, __ATOMIC_ACQUIRE) != request || !voice_rat_cfg()) goto fail;
+ 	uint32_t rx_cal_sz = voice_build_vcpm_cal_rx(g_vbuf + VOICE_CAL_RX_OFFSET,
+ 	    VOICE_CAL_TX_OFFSET - VOICE_CAL_RX_OFFSET);
+ 	uint32_t tx_cal_sz = voice_build_vcpm_cal_tx(g_vbuf + VOICE_CAL_TX_OFFSET,
+@@ -1561,6 +1604,8 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 					continue;
+ 				}
+ 				__atomic_store_n(&g_voice_rx_done_mask, (1u << VOICE_SLOTS) - 1u, __ATOMIC_RELEASE);
++				voice_log_active_keys(SG_VOICE_RX, "RX");
++				voice_log_active_keys(SG_VOICE_TX, "TX");
+ 			} else {
+ 				failed = request;
+ 				vsay("voice setup failed for vsid=%#x; pausing until call ends\n", vsid);
