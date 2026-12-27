@@ -81,9 +81,15 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def xnup_pack(entries: list[tuple[str, bytes]], cmdline: str = "") -> bytes:
     body = bytearray()
+    seen = set()
+    if "\0" in cmdline:
+        raise ValueError("embedded NUL in cmdline")
 
     def add(name: str, data: bytes) -> None:
         raw = name.encode("ascii")
+        if not raw or b"\0" in raw or name in seen:
+            raise ValueError("empty, duplicate or invalid XNUP name")
+        seen.add(name)
         if len(raw) > 15:
             raise ValueError(f"XNUP entry name too long: {name}")
         body.extend(struct.pack("<16sII", raw, len(data), 0))
@@ -95,6 +101,8 @@ def xnup_pack(entries: list[tuple[str, bytes]], cmdline: str = "") -> bytes:
     if cmdline:
         add("cmdline", cmdline.encode("utf-8") + b"\0")
     body.extend(b"\0" * 24)
+    if 8 + len(body) > 0x03fff000:
+        raise ValueError("XNUP exceeds haotian payload window")
     return struct.pack("<II", XNUP_MAGIC, len(body)) + bytes(body)
 
 
@@ -104,20 +112,22 @@ def xnup_parse(blob: bytes) -> list[tuple[str, bytes]]:
     magic, size = struct.unpack_from("<II", blob)
     if magic != XNUP_MAGIC:
         raise ValueError(f"not XNUP (magic {magic:#x})")
-    if 8 + size > len(blob):
-        raise ValueError("XNUP size past blob")
+    if 8 + size != len(blob) or len(blob) > 0x03fff000:
+        raise ValueError("XNUP size mismatch or overflow")
     body, at, out = blob[8:8 + size], 0, []
     while at + 24 <= len(body):
-        name_raw, length, _ = struct.unpack_from("<16sII", body, at)
-        name = name_raw.rstrip(b"\0").decode("ascii", "replace")
-        if not name:
-            break
+        name_raw, length, reserved = struct.unpack_from("<16sII", body, at)
+        if not any(body[at:at + 24]) and at + 24 == size:
+            return out
+        name = name_raw.rstrip(b"\0").decode("ascii")
+        if reserved or not name or "\0" in name or len(name) > 15 or any(k == name for k, _ in out):
+            raise ValueError("invalid or duplicate XNUP entry")
         at += 24
         if at + length > len(body):
             raise ValueError(f"XNUP entry {name} past payload end")
         out.append((name, body[at:at + length]))
         at += length + (-length % 16)
-    return out
+    raise ValueError("XNUP terminator missing")
 
 
 def need(path: pathlib.Path, what: str) -> bytes:
@@ -385,6 +395,13 @@ def verify(base: pathlib.Path) -> None:
             bad += 1
         ents = xnup_parse(blob)
         names = dict(ents)
+        for field in ("cmdline", "memsize"):
+            val = up.get(field)
+            if names.get(field) != (val.encode() + b"\0" if val else None):
+                print(f"FAIL unified payload {field} differs from manifest")
+                bad += 1
+        if up.get("memsize") and resolve_memsize(up["memsize"]) != up["memsize"]:
+            raise SystemExit("invalid payload memsize in manifest")
         expected = [e["name"] for e in up.get("entries") or []]
         if [n for n, _ in ents] != expected:
             print(f"FAIL unified payload entries {[n for n, _ in ents]} != manifest {expected}")

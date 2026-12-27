@@ -1,0 +1,142 @@
+diff --git a/drivers/board/audio_sm8750.c b/drivers/board/audio_sm8750.c
+index d1437262..63428f21 100644
+--- a/drivers/board/audio_sm8750.c
++++ b/drivers/board/audio_sm8750.c
+@@ -1535,6 +1535,96 @@ voice_refill_reads(uint8_t failures[VOICE_SLOTS])
+ 	return true;
+ }
+ 
++/* Echo reference: 16 periods of rendered, protected PCM, erased on hangup.
++ * Only the TX worker reads the snapshot. Never search under the audio lock. */
++#define ECHO_FRAMES (PERIOD_FRAMES * 16u)
++static int16_t echo_ring[ECHO_FRAMES], echo_snapshot[ECHO_FRAMES];
++static uint32_t echo_head, echo_valid, echo_matches, echo_last_lag;
++static int voice_echo_enable = 1;
++
++static void
++echo_reset(void)
++{
++	lck_spin_lock(&au8750_ring_lock);
++	echo_head = echo_valid = 0;
++	memset(echo_ring, 0, sizeof(echo_ring));
++	lck_spin_unlock(&au8750_ring_lock);
++	memset(echo_snapshot, 0, sizeof(echo_snapshot));
++	echo_matches = echo_last_lag = 0;
++}
++
++static void
++echo_reference(const int16_t *stereo)
++{
++	lck_spin_lock(&au8750_ring_lock);
++	if (__atomic_load_n(&g_voice_active_atomic, __ATOMIC_ACQUIRE)) {
++		for (unsigned i = 0; i < PERIOD_FRAMES; ++i)
++			echo_ring[echo_head + i] = (int16_t)(((int32_t)stereo[2*i] + stereo[2*i+1]) / 2);
++		echo_head = (echo_head + PERIOD_FRAMES) % ECHO_FRAMES;
++		if (echo_valid < ECHO_FRAMES) echo_valid += PERIOD_FRAMES;
++	}
++	lck_spin_unlock(&au8750_ring_lock);
++}
++
++/* Fixed-point least-squares projection of a delayed playback reference.
++ * Search 0..300 ms at 8 kHz, then refine near the best delay at 48 kHz.
++ * Only remove the correlated component. Unrelated near speech passes through. */
++static void
++echo_filter(int16_t *mic, unsigned frames)
++{
++	if (frames != PERIOD_FRAMES) return;
++	lck_spin_lock(&au8750_ring_lock);
++	unsigned n = echo_valid;
++	unsigned first = n == ECHO_FRAMES ? echo_head : 0;
++	memcpy(echo_snapshot, echo_ring + first, (n - first) * sizeof(int16_t));
++	if (first) memcpy(echo_snapshot + n - first, echo_ring, first * sizeof(int16_t));
++	lck_spin_unlock(&au8750_ring_lock);
++	if (n < frames) return;
++	int64_t best_dot = 0, best_power = 0;
++	unsigned best = 0, limit = n - frames;
++	for (unsigned pass = 0; pass < 2; ++pass) {
++		unsigned lo = pass && best > 6 ? best - 6 : 0;
++		unsigned hi = pass && best + 6 < limit ? best + 6 : limit;
++		unsigned step = pass ? 1 : 6;
++		int64_t mic_power = 0, score = 0;
++		for (unsigned i = 0; i < frames; i += step) {
++			int32_t y = mic[i] >> 4;
++			mic_power += y * y;
++		}
++		if (mic_power < 4 * (frames / step)) return;
++		for (unsigned d = lo; d <= hi; d += step) {
++			const int16_t *ref = echo_snapshot + limit - d;
++			int64_t power = 0, dot = 0;
++			for (unsigned i = 0; i < frames; i += step) {
++				int32_t x = ref[i] >> 4;
++				power += x * x;
++				dot += x * (mic[i] >> 4);
++			}
++			if (power < 64 * (frames / step)) continue;
++			/* Scale by 16 before squaring, bounded even at full scale. */
++			int64_t q = dot / 16;
++			int64_t fit = q * q / power;
++			if (fit > score) {
++				score = fit;
++				best = d;
++				best_dot = dot;
++				best_power = power;
++			}
++		}
++		if (!score || score * 256 * 100 < mic_power * (pass ? 30 : 10)) return;
++	}
++	int64_t gain = (best_dot * 32768) / best_power;
++	if (gain > 65536 || gain < -65536) return;
++	const int16_t *ref = echo_snapshot + limit - best;
++	for (unsigned i = 0; i < frames; ++i) {
++		int32_t v = mic[i] - (int32_t)((gain * ref[i]) / 32768);
++		mic[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++	}
++	echo_matches++;
++	echo_last_lag = best;
++}
++/* End echo reference. */
++
+ static bool
+ voice_post_write(uint32_t slot)
+ {
+@@ -1549,6 +1639,7 @@ voice_post_write(uint32_t slot)
+ 	for (uint32_t i = got; i < PERIOD_FRAMES; i++) {
+ 		mono[i] = 0;
+ 	}
++	if (voice_echo_enable) echo_filter(mono, got);
+ 	volatile int16_t *dst = (volatile int16_t *)(g_vbuf + VOICE_TX_BASE_OFF + slot * VOICE_SLOT_STRIDE);
+ 	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
+ 		int16_t s = mono[i];
+@@ -1794,6 +1885,7 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 			if (hakios_adsp_sm8750_set_event3 != NULL && hakios_mic_sm8750_kstart != NULL &&
+ 			    hakios_mic_sm8750_kstop != NULL &&
+ 			    hakios_mic_sm8750_kread != NULL && voice_setup_graphs(request)) {
++				echo_reset();
+ 				g_voice_running = true;
+ 				cur_vsid = vsid;
+ 				running = request;
+@@ -1822,6 +1914,8 @@ voice_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ 				hakios_mic_sm8750_kstop();
+ 			}
+ 			__atomic_store_n(&g_voice_active_atomic, false, __ATOMIC_RELEASE);
++			vsay("echo filter=%d matched=%u last_lag_samples=%u\n", voice_echo_enable, echo_matches, echo_last_lag);
++			echo_reset();
+ 			voice_teardown_graphs();
+ 			g_voice_running = false;
+ 			vsay("call ended stats vsid=%#x rx_done=%u rx_bad=%u rx_peak=%u tx_sent=%u tx_done=%u tx_peak=%u\n",
+@@ -1918,6 +2012,7 @@ fill_period(uint32_t slot, uint32_t vol_q15, bool muted, bool receiver, bool voi
+ 
+ 	/* Speaker protection: 200 Hz HPF + thermal/excursion limiter (drivers/board/guard.c). */
+ 	hakios_guard_process(tmp, PERIOD_FRAMES);
++	if (voice_active && voice_echo_enable) echo_reference(tmp);
+ 
+ 	volatile int16_t *out = (volatile int16_t *)(g_buf + slot * PERIOD_BYTES);
+ 	for (uint32_t i = 0; i < PERIOD_FRAMES * AUDIO_CHANNELS; i++) {
+@@ -2139,6 +2234,7 @@ hakios_audio_sm8750_init(void)
+ {
+ 	uint64_t low = 0;
+ 	uint32_t ven = 0;
++	(void)PE_parse_boot_argn("voice_echo", &voice_echo_enable, sizeof(voice_echo_enable));
+ 	if (!PE_parse_boot_argn("audio_sm8750", &g_audio_mode, sizeof(g_audio_mode)) || g_audio_mode == 0) {
+ 		return;
+ 	}

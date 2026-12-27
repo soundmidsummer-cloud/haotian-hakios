@@ -1,0 +1,37 @@
+diff --git a/arch/arm64/boot/src/payload.c b/arch/arm64/boot/src/payload.c
+index 7f767361..0de36a4c 100644
+--- a/arch/arm64/boot/src/payload.c
++++ b/arch/arm64/boot/src/payload.c
+@@ -225,7 +225,14 @@ parse_payload(struct payload_info *pi, int verbose)
+ 			 * The window's ceiling when a payload asks for more than MAX_MEM_SIZE: down to the
+ 			 * kernel's mapping block, and never past what its bootstrap page tables cover.
+ 			 */
+-			pi->max_mem = parse_number(text, 16) & ~(BASE_ALIGN - 1);
++			const char *after = text;
++			uint64_t requested;
++			if (pi->max_mem || !number_given(&after, 16, &requested) || *after ||
++			    after != text + e->size - 1 || requested < 0x08000000ULL) {
++				print("invalid or duplicate payload memsize\n");
++				return payload_damaged(pi);
++			}
++			pi->max_mem = requested & ~(BASE_ALIGN - 1);
+ 			if (pi->max_mem > MAX_MEM_SIZE_LIMIT) {
+ 				print("payload memsize %x is past the %x the bootstrap page tables cover: using %x\n",
+ 				    pi->max_mem, (uint64_t)MAX_MEM_SIZE_LIMIT, (uint64_t)MAX_MEM_SIZE_LIMIT);
+diff --git a/arch/arm64/boot/src/window.c b/arch/arm64/boot/src/window.c
+index d2becb4e..8ac26873 100644
+--- a/arch/arm64/boot/src/window.c
++++ b/arch/arm64/boot/src/window.c
+@@ -67,6 +67,12 @@ choose_window(const struct payload_info *pi)
+ 	uint64_t max_mem = pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE;
+ 
+ 	if (win_size != 0) {
++		/* A resident image pins the original claim. Never reuse a larger
++		 * window for an off/default or smaller-cap payload. */
++		if (win_size > max_mem) {
++			print("resident window %x exceeds new limit %x: cold RAM restart required\n", win_size, max_mem);
++			return 0;
++		}
+ 		return 1;
+ 	}
+ 	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {

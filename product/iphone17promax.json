@@ -2,11 +2,34 @@
   "schema": 1,
   "description": "Layered product profile for haotian-hakios (branch port/iphone17promax): which Apple product Darwin is told it runs on, on which real Xiaomi 15 Pro hardware.",
   "readme": "product/README.md",
-  "active": "iphone16pro",
+  "active": "iphone17",
   "target": "iphone17promax",
   "products": {
-    "iphone16pro": {
+    "iphone17": {
       "status": "active-baseline",
+      "apple_product": {
+        "name": "iPhone 17",
+        "model": "iPhone18,3",
+        "soc_platform": "t8150",
+        "hardware_target": "V57AP",
+        "board_config": "V57AP",
+        "cpid": null,
+        "bdid": null,
+        "display": { "width": 1206, "height": 2622, "scale": 3 },
+        "loader_strings": { "model_number": null, "region_info": null, "regulatory_model_number": null },
+        "source": "H-172 p8c-423ff4b and H-174 p8c-5dc3ccb local payload IDNT headers and root model/compatible. No personal data or IDNT bytes included."
+      },
+      "audio_tunings": {
+        "acoustic_dir": "AID8023",
+        "legacy_dir_upper": "V57",
+        "legacy_dir_lower": "v57",
+        "event_timing_profile": "V57.Default.plist",
+        "source": "Runtime behaviour of tools/mkxpc.c before the profile header: it merges the system volume's /Library/Audio/Tunings strips into these names and aliases /System/Library/EventTimingProfiles/<name>.Default.plist so UIKit does not raise its Misconfigured Device alert."
+      },
+      "pending": []
+    },
+    "iphone16pro": {
+      "status": "historical",
       "apple_product": {
         "name": "iPhone 16 Pro",
         "model": "iPhone17,1",
@@ -17,7 +40,7 @@
         "bdid": null,
         "display": { "width": 1206, "height": 2622, "scale": 3 },
         "loader_strings": { "model_number": null, "region_info": null, "regulatory_model_number": null },
-        "source": "Current device behaviour recorded in this repository: docs/BOOT_CHAIN_INTERFACE.md (identity: from the payload (t8140, 1206x2622) -> hardware target d93ap), docs/HAPTICS_BRINGUP.md (D93 system volume), tools/inject_calls.m (1206x2622 UI fallback). board_config/cpid/bdid were never read on the phone and stay null until its own IPSW is at hand."
+        "source": "Historical D93 behaviour recorded in this repository: docs/BOOT_CHAIN_INTERFACE.md (identity: from the payload (t8140, 1206x2622) -> hardware target d93ap), docs/HAPTICS_BRINGUP.md (D93 system volume), tools/inject_calls.m (1206x2622 UI fallback). board_config/cpid/bdid were never read on the phone and stay null until its own IPSW is at hand."
       },
       "audio_tunings": {
         "acoustic_dir": "AID8023",
@@ -82,7 +105,7 @@
     },
     "memory": {
       "ram_gb": null,
-      "ram_gb_source": "PENDING_DEVICE_TEST (D-01): sysctl hw.memsize decides whether this Xiaomi 15 Pro is the 12 GB or 16 GB model; both window tiers are parameterised and the default stays 7.75 GiB until the reading is back",
+      "ram_gb_source": "PENDING_DEVICE_TEST (D-01): verify the physical SKU independently; hw.memsize only measures the loader window; both window tiers are parameterised and the default stays 7.75 GiB until the reading is back",
       "window": {
         "default": "0x1F0000000",
         "tiers": { "12gb": "0x2C0000000", "16gb": "0x3C0000000" },

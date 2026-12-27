@@ -399,7 +399,7 @@ def check_xnuloader_module(root: pathlib.Path, gates: Gates) -> None:
     gates.contains(payload, 'str_eq(name, "identity")', "XNULoader reads XNUP entry 'identity'")
     gates.contains(payload, 'str_eq(name, "memsize")', "XNULoader reads XNUP entry 'memsize' (memory window ceiling)")
     gates.contains(payload, "MAX_MEM_SIZE_LIMIT", "payload.c clamps memsize to MAX_MEM_SIZE_LIMIT")
-    gates.contains(payload, "pi->max_mem = parse_number(text, 16) & ~(BASE_ALIGN - 1);",
+    gates.contains(payload, "pi->max_mem = requested & ~(BASE_ALIGN - 1);",
                   "payload.c aligns memsize down to BASE_ALIGN (32 MiB)")
     winc = boot / "src/window.c"
     gates.contains(winc, "uint64_t max_mem = pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE;",

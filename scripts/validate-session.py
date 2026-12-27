@@ -10,7 +10,7 @@ def validate(line):
         # encodings too, since the loader and XNU parse numbers separately.
         if key in ("ufs_write", "var_apfs", "xuanyuan_schedd", "xuanyuan-schedd") and value != "0":
             raise ValueError("unsupported on the RAM-only haotian profile: " + key)
-        if key not in ("bb", "voice_audio", "mic_pad_db"):
+        if key not in ("bb", "voice_audio", "voice_echo", "mic_pad_db"):
             continue
         maximum = 18 if key == "mic_pad_db" else 1
         if key in flags or value not in map(str, range(maximum + 1)):

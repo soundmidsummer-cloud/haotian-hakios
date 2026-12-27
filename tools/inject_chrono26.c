@@ -618,8 +618,20 @@ static const char *rw_chrono_match_blocked_obj(id obj, int depth)
         id bid = ((id (*)(id, SEL))objc_msgSend)(obj, sel_bid);
         const char *u = rw_chrono_nsstring_utf8(bid);
         if (u) {
-            return rw_chrono_match_blocked_widget_bundle_id_v57(
+            const char *match = rw_chrono_match_blocked_widget_bundle_id_v57(
                 u, g_allow_home_lockscreen, g_allow_watchdog_widgets);
+            if (match) return match; /* A container ID can wrap a different extension. */
+        }
+    }
+    if (!g_allow_watchdog_widgets) {
+        SEL url = sel_registerName("bundleURL"), last = sel_registerName("lastPathComponent");
+        if (rw_chrono_responds(obj, url)) {
+            id path = ((id (*)(id, SEL))objc_msgSend)(obj, url);
+            if (path && rw_chrono_responds(path, last)) {
+                const char *file = rw_chrono_nsstring_utf8(((id (*)(id, SEL))objc_msgSend)(path, last));
+                if (file && !strcmp(file, "GCWidgets.appex")) return "GCWidgets.appex";
+                if (file && !strcmp(file, "StocksWidget.appex")) return "StocksWidget.appex";
+            }
         }
     }
     SEL sel_eid = sel_registerName("extensionIdentity");

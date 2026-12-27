@@ -2,7 +2,7 @@
 
 - 整合分支 `port/haotian-offline`。见[离线交棒](docs/OFFLINE.md)。以下沿革记录源分支。
 - 源分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合入 `8d357e4`；Phase 4 合入 `origin/main` = `02ae7da`，合并提交 `28757da`；`main` 未被改写）
-- **最近真机验收基线：`main` 的 `423ff4b`（`kernel-0142` / `H-172`）**（合入 main 后更新；更早为 `dfa4c21` / `H-171`）；本分支 Phase 3/4 改动未见真机记录
+- **最近真机基线见 [分支交接](docs/HANDOFF.md)，已合入 main 的 `063ffc2`（`kernel-0166`）**（合入 main 后更新；更早为 `dfa4c21` / `H-171`）；本分支 Phase 3/4 改动未见真机记录
 - 状态词：`DONE(Pn)` 已完成并有可复现证据；`READY` 方案就绪待实施；`PENDING_DEVICE_TEST` 必须真机验证；`BLOCKED` 缺前置条件
 - 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本轮**尚未采集**，一律 `PENDING_DEVICE_TEST`
 
@@ -10,9 +10,9 @@
 
 ## 1. 六层产品 Profile（不可混淆）
 
-| 层 | 内容 | 当前 active（`iphone16pro`） | 目标 target（`iphone17promax`） | 数据/校验位置 |
+| 层 | 内容 | 当前 active（`iphone17`） | 目标 target（`iphone17promax`） | 数据/校验位置 |
 |---|---|---|---|---|
-| L1 Apple 产品身份 | Darwin 被告知它是哪台 iPhone | `iPhone 16 Pro` / `iPhone17,1` / `t8140` / `d93ap` / 逻辑屏 `1206×2622@3` | `iPhone 17 Pro Max` / `iPhone18,2` / `V54AP` / `t8150` / CPID `0x8150` / BDID `0x0E` / 逻辑屏 `1320×2868@3` | `product/iphone17promax.json` → `products.*`；与脚本内固定已批身份比对；`--identity` 时与 IDNT blob 比对 |
+| L1 Apple 产品身份 | Darwin 被告知它是哪台 iPhone | `iPhone 17` / `iPhone18,3` / `t8150` / `V57AP` / 逻辑屏 `1206×2622@3` | `iPhone 17 Pro Max` / `iPhone18,2` / `V54AP` / `t8150` / CPID `0x8150` / BDID `0x0E` / 逻辑屏 `1320×2868@3` | `product/iphone17promax.json` → `products.*`；与脚本内固定已批身份比对；`--identity` 时与 IDNT blob 比对 |
 | L2 物理板 | 真实手机板级 | `haotian` / `2410DPN6CC` / `Xiaomi 15 Pro` / `sm8750` | 同左（**永不取 Apple 值**） | 与根 `board.dts` 比对 |
 | L3 SoC | SM8750 (`sun`) | 同左 | 同左 | 与 `soc.dtsi` 比对 |
 | L4 GPU | Adreno 830 `gen80000` | `0x44050001`、`speed_bin=232`、12 MiB GMEM | 同左 | `device.gpu`（登记） |

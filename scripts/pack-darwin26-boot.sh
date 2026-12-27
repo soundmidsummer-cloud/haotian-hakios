@@ -365,6 +365,11 @@ fi
 PY=$(command -v python3 || command -v python || true)
 [ -n "$PY" ] || { echo "pack-darwin26-boot.sh: python3 is required" >&2; exit 1; }
 
+# A ramdisk may be staged independently, but any supplied IDNT must match
+# the compiled product, or the pinned legacy kit with the same UI/audio inputs.
+if [ -n "$IDENTITY_BIN" ]; then
+	"$PY" "$ROOT/scripts/product_profile.py" verify-pack "$IDENTITY_BIN" || exit 2
+fi
 if [ "$NO_SYNC" -eq 0 ]; then
 	echo "== 1. Syncing pinned upstreams and verifying patch series =="
 	bash "$ROOT/scripts/sync-upstream.sh"
@@ -501,7 +506,7 @@ REQ_D26=(
 	libhakios.dylib libhakios-sb.dylib libhakios-statusbar.dylib
 	libhakios-poster.dylib libhakios-wallpaper.dylib libhakios-backlight.dylib
 	libhakios-brightness.dylib libhakios-bluetool.dylib libhakios-console.dylib
-	libhakios-cellular.dylib
+	libhakios-cellular.dylib libhakios-line-ui.dylib
 	libhakios-bb26.dylib
 	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
@@ -979,6 +984,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
 /hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
+/hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
@@ -1010,6 +1016,7 @@ else
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
 /hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
+/hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-audiomxd.dylib audiomxd
@@ -1672,7 +1679,7 @@ fi
 # shipped baseline, where the loader keeps its documented defaults. An --extra-args word earlier on
 # the cmdline wins, because the loader takes the first match.
 if [ -n "$PY" ] && [ -f "$ROOT/scripts/product_profile.py" ]; then
-	PRODUCT_LOADER_ARGS=$("$PY" "$ROOT/scripts/product_profile.py" loader-args 2>/dev/null || true)
+	PRODUCT_LOADER_ARGS=$("$PY" "$ROOT/scripts/product_profile.py" loader-args) || exit 2
 	if [ -n "$PRODUCT_LOADER_ARGS" ]; then
 		CMDLINE="$CMDLINE $PRODUCT_LOADER_ARGS"
 	fi

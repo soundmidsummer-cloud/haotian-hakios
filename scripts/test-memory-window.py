@@ -208,7 +208,7 @@ def main(argv=None):
         pay = (boot_dir / "src/payload.c").read_text(encoding="utf-8", errors="replace")
         win = (boot_dir / "src/window.c").read_text(encoding="utf-8", errors="replace")
         g.check('str_eq(name, "memsize")' in pay, "payload.c reads the memsize entry")
-        g.check("parse_number(text, 16) & ~(BASE_ALIGN - 1)" in pay, "payload.c aligns memsize down to BASE_ALIGN")
+        g.check("requested & ~(BASE_ALIGN - 1)" in pay, "payload.c aligns memsize down to BASE_ALIGN")
         g.check("if (pi->max_mem > MAX_MEM_SIZE_LIMIT)" in pay, "payload.c clamps memsize to MAX_MEM_SIZE_LIMIT")
         g.check("uint64_t max_mem = pi->max_mem != 0 ? pi->max_mem : MAX_MEM_SIZE;" in win,
                 "window.c uses MAX_MEM_SIZE when no memsize entry is present")

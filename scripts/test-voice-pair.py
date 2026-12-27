@@ -11,6 +11,9 @@ h="""#include <stdint.h>
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
+#define lck_spin_lock(x) ((void)0)
+#define lck_spin_unlock(x) ((void)0)
+static bool g_voice_active_atomic;
 #define __builtin_arm_dsb(x) ((void)0)
 #define hakios_say(...) ((void)0)
 static unsigned step, reject, fail_mask, posted, dereg_mask;
@@ -174,7 +177,41 @@ h+=chunk('static void\nvp_begin','static void\non_voice_gpr_event')
 h+=chunk('static bool\nvoice_post_read','static bool\nvoice_post_write')
 h+=chunk('static void voice_teardown_graphs(void);','void\nhakios_voice_audio_sm8750_set_call')
 h+="""
+static void check_echo(void) {
+ static int16_t reference[2*PERIOD_FRAMES], mic[PERIOD_FRAMES], near[PERIOD_FRAMES];
+ for (unsigned i=0; i<PERIOD_FRAMES; i++) {
+   int16_t s=(int16_t)(((i*397u)%8192u)-4096);
+   reference[2*i]=reference[2*i+1]=s;
+   near[i]=(int16_t)(((i*1789u)%1024u)-512);
+ }
+ g_voice_active_atomic=true;
+ for (int route=0; route<2; route++) {
+   echo_reset();
+   for (unsigned i=0;i<PERIOD_FRAMES;i++) {
+     if (route) reference[2*i]=0;
+     mic[i]=near[i]+reference[2*i+1]/(route ? 4 : 2);
+   }
+   echo_reference(reference);
+   memset(reference,0,sizeof(reference));
+   for(int i=0;i<4;i++) echo_reference(reference);
+   echo_filter(mic,PERIOD_FRAMES);
+   assert(echo_matches==1 && echo_last_lag==4*PERIOD_FRAMES);
+   for(unsigned i=0;i<PERIOD_FRAMES;i++){
+     assert(mic[i]-near[i]<80 && near[i]-mic[i]<80);
+     reference[2*i]=reference[2*i+1]=(int16_t)(((i*397u)%8192u)-4096);
+   }
+   memcpy(mic,near,sizeof(mic));
+   echo_filter(mic,PERIOD_FRAMES);
+   assert(memcmp(mic,near,sizeof(mic))==0);
+   for(int i=0;i<18;i++) echo_reference(reference);
+   echo_reset();
+   assert(!echo_valid && !echo_matches && !echo_ring[0]);
+ }
+ g_voice_active_atomic=false;
+ puts("PASS: 80ms delayed echo, stereo and earpiece, near-end speech and session reset");
+}
 int main(void){
+ check_echo();
  static uint8_t mem[VOICE_BUFFER_BYTES];g_vbuf=mem;g_voice_request=0x11dc5000;
  assert(SG_VOICE_RX==0xb0000040u && SG_VOICE_TX==0xb000003fu);
  assert(SG_VOICE_SYNC_TX==0xb00000e6u && SG_VOICE_MFC_RX==0xb00000e9u);

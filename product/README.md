@@ -4,8 +4,8 @@
 
 | 层 | 内容 | 数据位置 | 校验 |
 |---|---|---|---|
-| L1 Apple 产品身份 | 名称、型号 `iPhone18,2`、`V54AP` / `t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3x` | `iphone17promax.json` → `products.<id>.apple_product` | 与脚本内固定的已批身份比对；`--identity` 时与 IDNT blob 比对 |
-| L2 物理板 | Xiaomi 15 Pro / `haotian` / `2410DPN6CC` / SM8750；物理内存规格两档（12/16 GB，`ram_gb` 待真机 `sysctl hw.memsize`） | `device.board`、`device.memory` | 与仓库根 `board.dts` 比对；窗口档位与 loader `MAX_MEM_SIZE` / `MAX_MEM_SIZE_LIMIT`、kernel 引导页表预算交叉校验 |
+| L1 Apple 产品身份 | 当前 `iPhone18,3` / `V57AP`，目标 `iPhone18,2`、`V54AP` / `t8150`、CPID `0x8150`、BDID `0x0E`、逻辑屏 `1320×2868@3x` | `iphone17promax.json` → `products.<id>.apple_product` | 与脚本内固定的已批身份比对；`--identity` 时与 IDNT blob 比对 |
+| L2 物理板 | Xiaomi 15 Pro / `haotian` / `2410DPN6CC` / SM8750；物理内存规格两档（12/16 GB，`ram_gb` 待独立核对物理规格） | `device.board`、`device.memory` | 与仓库根 `board.dts` 比对；窗口档位与 loader `MAX_MEM_SIZE` / `MAX_MEM_SIZE_LIMIT`、kernel 引导页表预算交叉校验 |
 | L3 SoC | SM8750 (`sun`) | `device.soc` | 与 `soc.dtsi` 比对 |
 | L4 GPU | Adreno 830 `gen80000` | `device.gpu` | 只登记，不参与生成 |
 | L5 真实面板 | 1440×3200、DCS 背光 15..0x3fff/614 | `device.panel` | 与 `board.dts` 的 `touch.coordinates` / `backlight` 比对 |
@@ -15,7 +15,7 @@
 
 - **L1 可以换，L2–L6 永远不能被 Apple 数据覆盖**（面板/GPU/SoC 描述的是这台小米 15 Pro）。
 - Apple 专有数据（IPSW、`identity` IDNT blob）**不入库**；本目录只存公开的标识字段。
-- `iphone17promax`（目标）与 `iphone16pro`（当前基线）并存：`active` 决定生成的头文件内容，仍指向手机现在能用的身份。
+- `iphone17promax`（目标）与 `iphone17`（当前 V57AP 基线）、`iphone16pro`（历史 D93）并存：`active` 决定生成的头文件内容，仍指向手机现在能用的身份。
 
 ## 文件
 
@@ -62,7 +62,7 @@ python3 scripts/test-memory-window.py --repo .       # Phase 3 内存窗口主�
 | 硬上限 | — | `0x480000000`（18 GiB） | 18431 MB | 40 页引导页表；超过会被 loader 截断并打印 |
 
 不伪造 `hw.memsize`（它始终是 XNU 按窗口自己算的），不改 16 GiB 的 zone VA，不引入 `owned_memory_size` /
-`darwinboot-memory-size`。等真机 `sysctl hw.memsize`（D-01）回来后，把 `device.memory.ram_gb` 填为 12 或 16，
+`darwinboot-memory-size`。等核实实机物理内存规格（D-01）后，把 `device.memory.ram_gb` 填为 12 或 16，
 再决定是否把默认档位锁定到对应档。
 
 使用示例：

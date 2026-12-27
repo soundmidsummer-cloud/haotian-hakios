@@ -427,7 +427,7 @@ should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
 	if (key_eq(k, klen, "_Conclave") || key_eq(k, klen, "_LimitLoadToDeviceTree")) {
 		return 1;
 	}
-	if (fairplay && (key_eq(k, klen, "KeepAlive") || key_eq(k, klen, "ThrottleInterval"))) {
+	if (fairplay && ((fairplay == 1 && key_eq(k, klen, "KeepAlive")) || key_eq(k, klen, "ThrottleInterval"))) {
 		return 1;
 	}
 	if (core) {
@@ -812,7 +812,10 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		if (is_top && disable_sil && !saw_env) {
 			ob_str(o, "<key>EnvironmentVariables</key><dict><key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string></dict>");
 		}
-		if (is_top && fairplay) {
+		if (is_top && fairplay == 2) {
+			/* Keep launch-on-demand and service registration. Only slow crash loops. */
+			ob_str(o, "<key>ThrottleInterval</key><integer>120</integer>");
+		} else if (is_top && fairplay == 1) {
 			ob_str(o, "<key>KeepAlive</key><false/><key>ThrottleInterval</key><integer>600</integer>");
 		}
 		if (is_top && console_io) {
@@ -865,6 +868,9 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 	int dis_sil = needs_disable_sil(filename);
 	int con_io = needs_console_io(filename);
 	int fp = is_fairplayd(filename);
+	if (!strcmp(filename, "com.apple.locationd.plist") ||
+	    !strcmp(filename, "com.apple.STExtractionService.plist") ||
+	    !strcmp(filename, "com.apple.ServicesToolkit.STExtractionService.plist")) fp = 2;
 
 	if (in_len >= 40 && memcmp(in, "bplist00", 8) == 0) {
 		struct bp bp;

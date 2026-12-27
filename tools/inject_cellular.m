@@ -598,7 +598,7 @@ cell_hook(Class cls, const char *name, const char *want, IMP mine, IMP *orig)
 	if (orig != NULL) {
 		*orig = method_getImplementation(m);
 	}
-	method_setImplementation(m, mine);
+	class_replaceMethod(cls, sel, mine, types);
 	cell_log("-[%s %s] hooked (%s)", class_getName(cls), name, types);
 }
 
@@ -624,7 +624,7 @@ cell_hook_meta(Class cls, const char *name, const char *want, IMP mine, IMP *ori
 	if (orig != NULL) {
 		*orig = method_getImplementation(m);
 	}
-	method_setImplementation(m, mine);
+	class_replaceMethod(object_getClass(cls), sel, mine, types);
 	cell_log("+[%s %s] hooked (%s)", class_getName(cls), name, types);
 }
 
@@ -652,7 +652,10 @@ kernel_mode(void)
 static BOOL
 data_switch_on(void)
 {
-	return (kernel_mode() & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0;
+	int mask = kernel_int("kern.hakios.cellular_sim_mask");
+	int present = (kernel_int("kern.hakios.cellular_sim1") > 0 ? 1 : 0) |
+	    (kernel_int("kern.hakios.cellular_sim2") > 0 ? 2 : 0);
+	return (mask & present) && (kernel_mode() & (MODE_DATA_OFF | MODE_AIRPLANE)) == 0;
 }
 
 static void
@@ -4495,7 +4498,7 @@ my_top_cell_refresh(id self, SEL _cmd, id specifier)
 				logged = YES;
 				cell_log("Settings: cleared stale PSTableCell detail '%s' on %s", [(NSString *)txt UTF8String], ident.UTF8String);
 			}
-			((void (*)(id, SEL, id))objc_msgSend)(lbl, sel_registerName("setText:"), @"");
+			((void (*)(id, SEL, id))objc_msgSend)(lbl, sel_registerName("setText:"), my_plan_label(nil, NULL));
 		}
 	} @catch (NSException *e) { (void)e; }
 }
@@ -4505,6 +4508,13 @@ my_ct_restricted_state(id self, SEL _cmd)
 {
 	(void)self; (void)_cmd;
 	return 2L; /* kCTCellularDataNotRestricted */
+}
+
+static BOOL
+my_cc_available(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return (kernel_int("kern.hakios.cellular_sim_mask") & 3) != 0 && !(kernel_mode() & MODE_AIRPLANE);
 }
 
 static BOOL
@@ -4540,7 +4550,7 @@ hook_cc_dynamic_classes(void)
 		if (vc != Nil) {
 			cc_vc_hooked = YES;
 			probe_all_methods("CCUIConnectivityCellularDataViewController", 40);
-			cell_hook(vc, "isEnabled", "B16@0:8", (IMP)my_cc_data_on, NULL);
+			cell_hook(vc, "isEnabled", "B16@0:8", (IMP)my_cc_available, NULL);
 			cell_hook(vc, "isSelected", "B16@0:8", (IMP)my_cc_data_on, NULL);
 		}
 	}
@@ -5864,6 +5874,16 @@ make_airplane_entry(BOOL enabled)
 	return [entry autorelease];
 }
 
+/* Keep two lines of the same carrier distinct in the expanded status view. */
+static NSString *
+carrier_line(int slot, NSString *carrier)
+{
+	if (!carrier.length || !g_sim_enabled[0] || !g_sim_enabled[1] ||
+	    kernel_int("kern.hakios.cellular_sim1") < 1 || !has_sim2()) return carrier;
+	NSString *badge = pref_is_zh() ? (slot == 1 ? @"主" : @"副") : (slot == 1 ? @"P" : @"S");
+	return [NSString stringWithFormat:@"%@ %@", badge, carrier];
+}
+
 /* the cellular entry of the status bar, from kern.hakios.cellular_* (signal bars, data session) */
 static id
 make_cell_entry(BOOL wifi_active)
@@ -5925,7 +5945,7 @@ make_cell_entry(BOOL wifi_active)
 		if (line_on && op[0] != '\0') {
 			NSString *opStr = [NSString stringWithUTF8String:op];
 			if (opStr != nil) {
-				[entry setValue:opStr forKey:@"string"];
+				[entry setValue:carrier_line(1, opStr) forKey:@"string"];
 			}
 		}
 	} @catch (NSException *e) {
@@ -5970,7 +5990,7 @@ make_secondary_cell_entry(BOOL wifi_active)
 	int reg2 = kernel_int("kern.hakios.cellular_registered2");
 	int data = kernel_int("kern.hakios.cellular_data");
 	int radio = kernel_int("kern.hakios.cellular_radio2");
-	if (radio == 0) radio = kernel_int("kern.hakios.cellular_radio");
+	if (!radio && kernel_int("kern.hakios.cellular_nas_slot") == 2) radio = kernel_int("kern.hakios.cellular_radio");
 	id entry;
 
 	if (sim2 < 1 || !g_sim_enabled[1]) {
@@ -6011,7 +6031,7 @@ make_secondary_cell_entry(BOOL wifi_active)
 		[entry setValue:[NSNumber numberWithInt:(s2_reg ? 5 : 2)] forKey:@"status"];
 		[entry setValue:[NSNumber numberWithInt:st_type] forKey:@"type"];
 		/* Use SIM 2's own confirmed operator name, never SIM 1's. */
-		if (!(mode & MODE_AIRPLANE)) kvc_try(entry, @"string", valid_operator_name_for_slot(2));
+		if (!(mode & MODE_AIRPLANE)) kvc_try(entry, @"string", carrier_line(2, valid_operator_name_for_slot(2)));
 	} @catch (NSException *e) {
 		cell_log("statusbar: secondary cellular entry KVC failed: %s", e.name.UTF8String);
 	}
@@ -6543,7 +6563,7 @@ hakios_cellular_init(void)
 					prefs_load();
 					int sim = kernel_int("kern.hakios.cellular_sim");
 					int sim2 = kernel_int("kern.hakios.cellular_sim2");
-					int bars = kernel_int("kern.hakios.cellular_bars");
+					int bars = kernel_int("kern.hakios.cellular_bars1");
 					int bars2 = kernel_int("kern.hakios.cellular_bars2");
 					int data = kernel_int("kern.hakios.cellular_data");
 					int reg = kernel_int("kern.hakios.cellular_registered");
@@ -6586,8 +6606,8 @@ hakios_cellular_init(void)
 							last_soc = soc;
 							if (refresh_logs < 6) {
 								refresh_logs++;
-								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (wifi=%d bars=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
-								    sb_applied_count, sb_last_window_count, wifi_up ? 1 : 0, bars, data, reg, radio,
+								cell_log("statusbar: refreshed %d bar(s) in %d win(s) (wifi=%d bars=%d bars2=%d data=%d reg=%d radio=%d sim=%d sim2=%d s1=%d s2=%d dslot=%d mode=%u)",
+								    sb_applied_count, sb_last_window_count, wifi_up ? 1 : 0, bars, bars2, data, reg, radio,
 								    sim, sim2, g_sim_enabled[0] ? 1 : 0, g_sim_enabled[1] ? 1 : 0,
 								    g_data_slot, mode);
 							}
@@ -6645,6 +6665,23 @@ hakios_cellular_init(void)
 	if (prefs) {
 		hook_cc_dynamic_classes();
 	}
+	if (phone_or_sms) {
+		/* Local notification only. Never rewrite the mask or the data slot here. */
+		[[NSNotificationCenter defaultCenter] addObserverForName:@"HKSelectVoiceLine" object:nil
+		    queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+			int slot = [note.object intValue];
+			if (slot != 1 && slot != 2) return;
+			prefs_load();
+			int mask = kernel_int("kern.hakios.cellular_sim_mask");
+			if ((mask & 3) != 3 || !has_sim2() || !g_sim_enabled[0] || !g_sim_enabled[1]) return;
+			if (sysctlbyname("kern.hakios.cellular_voice_slot", NULL, NULL, &slot, sizeof(slot)) ||
+			    kernel_int("kern.hakios.cellular_voice_slot") != slot) return;
+			g_voice_slot = slot;
+			prefs_save();
+			sync_data_voice_prefs();
+			cell_log("dsds: user selected shared voice/SMS slot %d", slot);
+		}];
+	}
 	if (phone_or_sms || daemon_ct) {
 		cell_hook_ct();
 		install_ids_unblock();
@@ -6682,10 +6719,13 @@ hakios_cellular_init(void)
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 
 	if (timer != NULL) {
+		__block unsigned attempts = 0;
 		dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(timer, ^{
 			allow_class_scan = YES;
 			hakios_cell_try_hooks();
+			/* Later bundles are covered by cell_image_added. */
+			if (++attempts == 40) dispatch_source_cancel(timer);
 		});
 		dispatch_resume(timer);
 	}

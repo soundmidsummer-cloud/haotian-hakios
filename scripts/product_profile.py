@@ -48,6 +48,7 @@ TARGET_EXPECT = {
     "name": "iPhone 17 Pro Max",
     "model": "iPhone18,2",
     "board_config": "V54AP",
+    "hardware_target": "V54AP",
     "soc_platform": "t8150",
     "cpid": "0x8150",
     "bdid": "0x0E",
@@ -176,6 +177,8 @@ def _dts_cells(block, key):
 def parse_idnt(data):
     """Parse and validate an identity IDNT blob the way the loader accepts it. Raises ProfileError."""
     n = len(data)
+    if n > 0x8000:
+        raise ProfileError("IDNT exceeds the loader IDENTITY_MOST limit (32768 bytes)")
     if n < 72:
         raise ProfileError("IDNT blob too short (%d bytes)" % n)
     if data[0:4] != IDNT_MAGIC:
@@ -208,6 +211,8 @@ def parse_idnt(data):
             length = u32(data, at + 32)
             if length > n - at - 36:
                 raise ProfileError("IDNT property %s.%s length %d runs past the blob" % (name, pname, length))
+            if pname in props:
+                raise ProfileError("duplicate IDNT property %s.%s" % (name, pname))
             props[pname] = data[at + 36:at + 36 + length]
             at += 36 + ((length + 3) & ~3)
             if at > n:
@@ -237,8 +242,14 @@ def identity_matches(ident, product):
     if got != want:
         diffs.append("display %dx%d@%d, product %s" % (got[0], got[1], got[2], "x".join(str(v) for v in want)))
     model = idnt_string(ident["sections"]["root"], "model")
-    if model is not None and ap.get("model") and model != ap["model"]:
+    if not model or model != ap.get("model"):
         diffs.append("model %r, product %r" % (model, ap["model"]))
+    root = ident["sections"]["root"]
+    board = (ap.get("board_config") or ap["hardware_target"]).upper()
+    if idnt_string(root, "compatible") != board:
+        diffs.append("root compatible board does not match %s" % board)
+    if "target-type" in root and idnt_string(root, "target-type") != board.removesuffix("AP"):
+        diffs.append("root target-type does not match %s" % board)
     return diffs
 
 
@@ -250,11 +261,23 @@ def load_profile(path):
         doc = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ProfileError("cannot read %s: %s" % (path, exc))
+    if not isinstance(doc, dict):
+        raise ProfileError("profile must be an object")
     if doc.get("schema") != SCHEMA:
         raise ProfileError("schema %r, expected %d" % (doc.get("schema"), SCHEMA))
     for key in ("active", "target", "products", "device"):
         if key not in doc:
             raise ProfileError("profile has no %r" % key)
+    if not isinstance(doc["products"], dict) or not isinstance(doc["device"], dict):
+        raise ProfileError("products and device must be objects")
+    for pid, item in doc["products"].items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", pid) or not isinstance(item, dict):
+            raise ProfileError("invalid product entry %r" % pid)
+        ap = item.get("apple_product")
+        if not isinstance(ap, dict) or not isinstance(ap.get("display"), dict):
+            raise ProfileError("%s lacks an apple_product or display object" % pid)
+    if not all(isinstance(doc[k], str) for k in ("active", "target")):
+        raise ProfileError("active and target must be product IDs")
     if doc["active"] not in doc["products"]:
         raise ProfileError("active product %r is not in products" % doc["active"])
     if doc["target"] not in doc["products"]:
@@ -269,13 +292,14 @@ def product_problems(pid, product, *, require_tunings):
     for key in ("name", "model", "soc_platform", "hardware_target"):
         if not ap.get(key):
             probs.append("%s.apple_product.%s is missing" % (pid, key))
-        elif not NAME_RE.match(str(ap[key])):
+        elif (not isinstance(ap[key], str) or not NAME_RE.fullmatch(ap[key])
+              or not ap[key].isascii() or not ap[key].isprintable() or '"' in ap[key] or chr(92) in ap[key]):
             probs.append("%s.apple_product.%s is not a short printable string" % (pid, key))
     dis = ap.get("display") or {}
     for key in ("width", "height", "scale"):
         v = dis.get(key)
-        if not isinstance(v, int) or v <= 0:
-            probs.append("%s.apple_product.display.%s is not a positive integer" % (pid, key))
+        if type(v) is not int or v <= 0 or (key == "scale" and v > 4):
+            probs.append("%s.apple_product.display.%s is not a valid display value" % (pid, key))
     for key in ("board_config", "cpid", "bdid"):
         v = ap.get(key)
         if v is not None and not re.match(r"^[A-Za-z0-9]+$", str(v)):
@@ -288,7 +312,7 @@ def product_problems(pid, product, *, require_tunings):
             for key, v in ls.items():
                 if key not in ("model_number", "region_info", "regulatory_model_number"):
                     probs.append("%s.apple_product.loader_strings has unknown key %r" % (pid, key))
-                elif v is not None and not LOADER_VALUE_RE.match(str(v)):
+                elif v is not None and (not isinstance(v, str) or not LOADER_VALUE_RE.fullmatch(v)):
                     probs.append("%s.apple_product.loader_strings.%s is not boot-arg safe" % (pid, key))
     if require_tunings:
         at = product.get("audio_tunings")
@@ -298,12 +322,12 @@ def product_problems(pid, product, *, require_tunings):
         else:
             for key in ("acoustic_dir", "legacy_dir_upper", "legacy_dir_lower"):
                 v = at.get(key)
-                if not isinstance(v, str) or not TUNINGS_NAME_RE.match(v):
+                if not isinstance(v, str) or not TUNINGS_NAME_RE.fullmatch(v):
                     probs.append("%s.audio_tunings.%s is not a directory name" % (pid, key))
             if not probs and at["legacy_dir_upper"].lower() != at["legacy_dir_lower"].lower():
                 probs.append("%s.audio_tunings: legacy_dir_upper and legacy_dir_lower name different directories" % pid)
             etp = at.get("event_timing_profile")
-            if not isinstance(etp, str) or not re.match(r"^[A-Za-z0-9_.-]{1,40}\.plist$", etp):
+            if not isinstance(etp, str) or not re.fullmatch(r"^[A-Za-z0-9_.-]{1,40}\.plist$", etp):
                 probs.append("%s.audio_tunings.event_timing_profile is not a .plist file name" % pid)
     return probs
 
@@ -312,7 +336,7 @@ def expected_problems(product):
     """Differences between the target product's apple_product and the approved identity ([] when equal)."""
     ap = product.get("apple_product") or {}
     probs = []
-    for key in ("name", "model", "board_config", "soc_platform"):
+    for key in ("name", "model", "board_config", "hardware_target", "soc_platform"):
         if ap.get(key) != TARGET_EXPECT[key]:
             probs.append("target %s is %r, approved identity is %r" % (key, ap.get(key), TARGET_EXPECT[key]))
     for key in ("cpid", "bdid"):
@@ -333,7 +357,7 @@ def expected_problems(product):
 # ---------------------------------------------------------------------------------------------------------
 # memory window (Phase 3): the loader's default window stays MAX_MEM_SIZE (7.75 GiB); a payload's "memsize"
 # entry may raise it up to the 18 GiB the 40-page 4K bootstrap tables cover. Tiers are parameterised per
-# RAM class (Xiaomi 15 Pro: 12 GB or 16 GB) until sysctl hw.memsize on the device picks one.
+# RAM class (Xiaomi 15 Pro: 12 GB or 16 GB) until the physical SKU is independently confirmed.
 
 def _as_int(v):
     if isinstance(v, bool):
@@ -369,6 +393,9 @@ def bootstrap_pages_needed(window_bytes):
 
 def resolve_mem_window(doc, tier):
     """The payload 'memsize' value for TIER: None for off/default, bytes for a tier name or 0xHEX; ValueError."""
+    problems = mem_window_problems(doc)
+    if problems:
+        raise ValueError("; ".join(problems))
     w = memory_window(doc)
     t = str(tier).strip().lower()
     if t in ("", "off", "none", "default"):
@@ -391,8 +418,8 @@ def validate_mem_window_value(doc, value):
         return []
     w = memory_window(doc)
     probs = []
-    if not isinstance(value, int) or value <= 0:
-        probs.append("is not a positive number")
+    if type(value) is not int or value < 0x08000000:
+        probs.append("is below 128 MiB (kernel link offset + mandatory free RAM)")
     elif value % w["align"] != 0:
         probs.append("is not a multiple of %#x" % w["align"])
     elif value > w["hard_limit"]:
@@ -412,6 +439,8 @@ def mem_window_problems(doc):
         probs.append("%s.bootstrap_table_pages is not an integer >= 4" % prog)
     if probs:
         return probs
+    if (w["default"], w["align"], w["hard_limit"], w["pages"]) != (0x1F0000000, 0x02000000, 0x480000000, 40):
+        probs.append("%s constants differ from the pinned loader and kernel" % prog)
     if w["default"] % w["align"] != 0:
         probs.append("%s.default is not a multiple of align %#x" % (prog, w["align"]))
     if w["hard_limit"] % w["align"] != 0:
@@ -761,8 +790,10 @@ def run_check(args):
                  % (w["default"], w["default"] >> 20, (w["default"] >> 20) - 1, tiers_txt, w["hard_limit"], w["pages"]))
     ram = mem.get("ram_gb")
     if ram is None:
-        rep.skip("device.memory.ram_gb is PENDING_DEVICE_TEST (12 or 16 GB): default window stays %d MiB until D-01 sysctl hw.memsize"
+        rep.skip("device.memory.ram_gb is PENDING_DEVICE_TEST (12 or 16 GB): default window stays %d MiB until D-01 physical SKU confirmation"
                  % ((w["default"] or 0) >> 20))
+    elif type(ram) is not int:
+        rep.bad("device.memory.ram_gb must be 12, 16 or null")
     else:
         rep.check(("%dgb" % ram) in w["tiers"], "device.memory.ram_gb %s has a window tier" % ram,
                   "device.memory.ram_gb %r has no %dgb window tier" % (ram, ram))
@@ -775,7 +806,7 @@ def run_check(args):
                   "L1 %s display %sx%s equals the L5 panel size; the logical identity and the real panel are separate layers"
                   % (pid, dis.get("width"), dis.get("height")))
 
-    if not args.no_repo:
+    if not args.no_repo and not rep.failed:
         repo_checks(rep, doc)
         header_checks(rep, doc)
         hardcode_checks(rep, doc, args.upstream_kernel)
@@ -856,7 +887,7 @@ def run_loader_args(doc):
     for key, value in pairs:
         if value is None:
             continue
-        if not LOADER_VALUE_RE.match(str(value)):
+        if not isinstance(value, str) or not LOADER_VALUE_RE.fullmatch(value):
             print("loader_strings value for %s is not boot-arg safe: %r" % (key, value), file=sys.stderr)
             return 1
         out.append("%s=%s" % (key, value))
@@ -868,13 +899,13 @@ def run_loader_args(doc):
 # ---------------------------------------------------------------------------------------------------------
 # selftest
 
-def make_idnt(platform, width, height, scale, root_model="iPhone18,2", product_name="iPhone 17 Pro Max"):
+def make_idnt(platform, width, height, scale, root_model="iPhone18,2", product_name="iPhone 17 Pro Max", board="V54AP"):
     def prop(name, value):
         nb = name.encode("ascii")
         vb = value.encode("ascii") + b"\0"
         pad = (-len(vb)) % 4
         return nb.ljust(32, b"\0") + struct.pack("<I", len(vb)) + vb + b"\0" * pad
-    sections = [[prop("model", root_model)], [prop("product-name", product_name)], [prop("x", "y")], [prop("a", "b")]]
+    sections = [[prop("model", root_model), prop("compatible", board)], [prop("product-name", product_name)], [prop("x", "y")], [prop("a", "b")]]
     counts = [len(s) for s in sections]
     body = b"".join(p for s in sections for p in s)
     size = 72 + len(body)
@@ -894,11 +925,20 @@ def run_selftest():
     rep.check(not identity_matches(ident, doc["products"]["iphone17promax"]),
               "selftest: an iPhone 17 Pro Max shaped blob matches the target product")
     rep.check(bool(identity_matches(ident, doc["products"]["iphone16pro"])),
-              "selftest: the same blob does not match the baseline product")
-    base_blob = make_idnt("t8140", 1206, 2622, 3, root_model="iPhone17,1", product_name="iPhone 16 Pro")
+              "selftest: the same blob does not match the historical product")
+    base_blob = make_idnt("t8140", 1206, 2622, 3, root_model="iPhone17,1", product_name="iPhone 16 Pro", board="D93AP")
     rep.check(not identity_matches(parse_idnt(base_blob), doc["products"]["iphone16pro"]),
-              "selftest: an iPhone 16 Pro shaped blob matches the baseline product")
-    for label, bad in (("magic", b"XNT" + blob[3:]), ("version", blob[:4] + struct.pack("<I", 2) + blob[8:]),
+              "selftest: an iPhone 16 Pro shaped blob matches the historical product")
+    v57 = make_idnt("t8150", 1206, 2622, 3, "iPhone18,3", "iPhone 17", "V57AP")
+    rep.check(not identity_matches(parse_idnt(v57), doc["products"]["iphone17"]),
+              "selftest: V57 matches H-172 even though D93 has the same screen dimensions")
+    for label, data in (("missing model", blob.replace(b"model", b"other")),
+                        ("wrong board", blob.replace(b"V54AP", b"V57AP"))):
+        rep.check(bool(identity_matches(parse_idnt(data), doc["products"][TARGET_ID])),
+                  "selftest: rejected " + label)
+    for label, bad in (("duplicate", blob.replace(b"compatible", b"model".ljust(10, b"\0"))),
+                       ("oversize", make_idnt("t8150", 1320, 2868, 3, product_name="a" * 32768)),
+                       ("magic", b"XNT" + blob[3:]), ("version", blob[:4] + struct.pack("<I", 2) + blob[8:]),
                        ("size", blob[:8] + struct.pack("<I", len(blob) + 4) + blob[12:]),
                        ("trailing", blob + b"\0\0\0\0"), ("short", blob[:60])):
         try:
@@ -988,6 +1028,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("show", help="print the active/target products and the device layers")
+    pack = sub.add_parser("verify-pack", help="validate the local active or pinned historical kit identity")
+    pack.add_argument("identity", type=pathlib.Path)
     sub.add_parser("gen", help="rewrite tools/hakios_product_profile.h from the active product")
     sub.add_parser("loader-args", help="print the active product's loader product boot-args (empty when unset)")
     mw = sub.add_parser("mem-window", help="print the payload memsize value for a memory window tier (off/default prints nothing)")
@@ -1011,11 +1053,33 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "selftest":
         return run_selftest()
+    if args.cmd == "check":
+        return run_check(args)
     try:
         doc = load_profile(PROFILE)
     except ProfileError as exc:
         print("product profile: %s" % exc, file=sys.stderr)
         return 1
+    if args.cmd == "verify-pack":
+        try:
+            data = args.identity.read_bytes()
+            ident = parse_idnt(data)
+            active = doc["products"][doc["active"]]
+            errors = identity_matches(ident, active)
+            if errors and doc["active"] == "iphone17":
+                # The historical P8 kit already pins this exact D93 IDNT in assemble.py.
+                import hashlib
+                old = doc["products"]["iphone16pro"]
+                if (hashlib.sha256(data).hexdigest() == "52b8a19b5910b7f5632eb6cdf4adc294a5baba57e196288c5506cf4e93c920e4"
+                        and old["audio_tunings"] == active["audio_tunings"]
+                        and all(old["apple_product"][k] == active["apple_product"][k] for k in ("display", "loader_strings"))):
+                    errors = identity_matches(ident, old)
+            if errors:
+                raise ProfileError("; ".join(errors))
+        except (OSError, ProfileError) as exc:
+            print("pack identity: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
     if args.cmd == "preflight-target":
         try:
             result = target_preflight(doc, args.identity, args.volume, args.acoustic, args.legacy, args.timing)
@@ -1033,8 +1097,6 @@ def main(argv=None):
         return run_loader_args(doc)
     if args.cmd == "mem-window":
         return run_mem_window(doc, args.tier)
-    if args.cmd == "check":
-        return run_check(args)
     return 2
 
 
