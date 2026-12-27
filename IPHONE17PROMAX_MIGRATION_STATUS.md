@@ -1,8 +1,9 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
+- **合并主线更新（2026-12-27）**：已将 `origin/main` = `afa9097`（真机验收基线 `16dde6e` / `kernel-0167..0171`）合入 `port/iphone17promax`；本分支独有的显示双缓冲与驻留窗口保护补丁顺延为 `kernel-0172..0173`（共计 `172 kernel + 8 OpenCore = 180 patches`）。
 - 整合分支 `port/haotian-offline`。见[离线交棒](docs/OFFLINE.md)。以下沿革记录源分支。
 - 源分支：`port/iphone17promax`（自 `origin/main` = `6d8ef39` 派生；Phase 3 前合入 `8d357e4`；Phase 4 合入 `origin/main` = `02ae7da`，合并提交 `28757da`；`main` 未被改写）
-- **最近真机基线见 [分支交接](docs/HANDOFF.md)，已合入 main 的 `063ffc2`（`kernel-0166`）**（合入 main 后更新；更早为 `dfa4c21` / `H-171`）；本分支 Phase 3/4 改动未见真机记录
+- **最近真机验收基线：`main` 的 `16dde6e`（`kernel-0170..0171`）**（见 [分支交接](docs/HANDOFF.md)；更早为 `fd5d99a`、`063ffc2`、`dfa4c21` / `H-171`）；本分支 `kernel-0172..0173` 与 Phase 3/4/5 可选实验项仍为 `PENDING_DEVICE_TEST`
 - 状态词：`DONE(Pn)` 已完成并有可复现证据；`READY` 方案就绪待实施；`PENDING_DEVICE_TEST` 必须真机验证；`BLOCKED` 缺前置条件
 - 所有真机指标（FPS、温控、内存实测、120 Hz 等）在本轮**尚未采集**，一律 `PENDING_DEVICE_TEST`
 

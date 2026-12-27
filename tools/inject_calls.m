@@ -400,6 +400,14 @@ ringtone_deactivate_session(void)
 }
 
 static void
+voice_set_mute(BOOL muted, const char *why)
+{
+	int v = muted ? 1 : 0;
+	int rc = sysctlbyname("kern.hakios.voice_mute", NULL, NULL, &v, sizeof(v));
+	say("voice mute -> %d (%s, rc=%d)", v, why ? why : "?", rc);
+}
+
+static void
 ringtone_stop(void)
 {
 	if (g_ring_player == nil) {
@@ -670,6 +678,7 @@ call_line(unsigned cid, int state, int direction, const char *number)
 		} else {
 			say("call %u: ended (as iOS asked)", cid);
 		}
+		voice_set_mute(NO, "call-end-remote");
 		call_forget(c);
 		if (!calls_any_incoming_ringing()) {
 			ringtone_stop();
@@ -840,6 +849,7 @@ calls_pick_dial_slot(id action)
 		[action fail];
 		return;
 	}
+	voice_set_mute(NO, "call-start");
 	say("iOS DIALS on SIM slot %d (%zu digits)", slot, n);
 	if (n == 0 || call_new(0, [action callUUID], 1) == NULL || !voice_write("D%d %s", slot, number)) {
 		struct hk_call *c = call_by_uuid([action callUUID]);
@@ -863,6 +873,7 @@ calls_pick_dial_slot(id action)
 		[action fail];
 		return;
 	}
+	voice_set_mute(NO, "call-answer");
 	say("iOS ANSWERS call %u", c->id);
 	[action fulfill];
 }
@@ -872,6 +883,7 @@ calls_pick_dial_slot(id action)
 	struct hk_call *c = call_by_uuid([action callUUID]);
 
 	ringtone_stop();
+	voice_set_mute(NO, "call-end");
 	if (c == NULL) {
 		say("iOS ends a call that is not there");
 		[action fulfill];
@@ -896,7 +908,10 @@ calls_pick_dial_slot(id action)
 
 - (void)provider:(id)p performSetMutedCallAction:(id)action
 {
-	say("iOS asks to mute: not yet (the microphone stays on)");
+	BOOL muted = [action respondsToSelector:@selector(isMuted)]
+	    ? ((BOOL (*)(id, SEL))objc_msgSend)(action, @selector(isMuted))
+	    : NO;
+	voice_set_mute(muted, "CXSetMutedCallAction");
 	[action fulfill];
 }
 

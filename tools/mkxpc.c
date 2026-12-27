@@ -318,6 +318,7 @@ is_denied(const char *filename)
 		"ReportCrash", "datamigrator", "purplebuddy", "nearbyd",
 		"wifi", "WiFi", "nanotimekit", "spaceattributiond",
 		"StatusKitAgent", "com.apple.passd",
+		"STExtractionService", "StreamingUnzipService",
 	};
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {
@@ -367,6 +368,8 @@ is_core_job(const char *filename)
 		"com.apple.mobile.installd.plist",
 		"com.apple.mobile.lockdown.plist",
 		"com.apple.PosterBoard.plist",
+		"com.apple.gpsd.plist",
+		"com.apple.locationd.plist",
 		"com.hakios.cell.plist",
 		"com.hakios.xtra.plist",
 		"com.hakios.xpc-sink.plist",
@@ -427,7 +430,7 @@ should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
 	if (key_eq(k, klen, "_Conclave") || key_eq(k, klen, "_LimitLoadToDeviceTree")) {
 		return 1;
 	}
-	if (fairplay && ((fairplay == 1 && key_eq(k, klen, "KeepAlive")) || key_eq(k, klen, "ThrottleInterval"))) {
+	if (fairplay && (key_eq(k, klen, "KeepAlive") || key_eq(k, klen, "ThrottleInterval"))) {
 		return 1;
 	}
 	if (core) {
@@ -812,10 +815,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		if (is_top && disable_sil && !saw_env) {
 			ob_str(o, "<key>EnvironmentVariables</key><dict><key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string></dict>");
 		}
-		if (is_top && fairplay == 2) {
-			/* Keep launch-on-demand and service registration. Only slow crash loops. */
-			ob_str(o, "<key>ThrottleInterval</key><integer>120</integer>");
-		} else if (is_top && fairplay == 1) {
+		if (is_top && fairplay) {
 			ob_str(o, "<key>KeepAlive</key><false/><key>ThrottleInterval</key><integer>600</integer>");
 		}
 		if (is_top && console_io) {
@@ -868,9 +868,6 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 	int dis_sil = needs_disable_sil(filename);
 	int con_io = needs_console_io(filename);
 	int fp = is_fairplayd(filename);
-	if (!strcmp(filename, "com.apple.locationd.plist") ||
-	    !strcmp(filename, "com.apple.STExtractionService.plist") ||
-	    !strcmp(filename, "com.apple.ServicesToolkit.STExtractionService.plist")) fp = 2;
 
 	if (in_len >= 40 && memcmp(in, "bplist00", 8) == 0) {
 		struct bp bp;
@@ -1539,6 +1536,7 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
+					    has_substr(de->d_name, "gpsd") || has_substr(de->d_name, "locationd") ||
 					    strncmp(de->d_name, "com.hakios.", 11) == 0) {
 						printf("mkxpc: daemon job %s%s (core=%d)\n",
 						    key_prefix, de->d_name, is_core_job(de->d_name));

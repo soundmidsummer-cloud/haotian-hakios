@@ -1,34 +1,81 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**更新日期**：2026-12-27（`063ffc2` / `kernel-0166` 已完成真机验收并同步至 `main`）
+**更新日期**：2026-12-27（`16dde6e` / `kernel-0170..0171` 已完成真机验收并同步至 `main`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### port/iphone17promax 分支复测补充（`f3efb21` 已上机，部分待确认）
+### 最新真机验收基线：`16dde6e`（`kernel-0170..0171`，170 kernel + 8 OpenCore = 178 补丁；`port/iphone17promax` 合入后含 `kernel-0172..0173` 共 172 + 8 = 180 补丁）
 
-当前实机 IDNT 为 iPhone18,3 / V57AP / t8150，逻辑屏 1206×2622。iPhone18,2 / V54AP 仍缺匹配的 IDNT 与音频配置。保留分支显示实验为 kernel-0167，0168 增加驻留内存窗口和重复条目检查。不得依据受窗口限制的 hw.memsize 反推物理内存。
+- **CI 构建**：
+  - `5eaf88e`（`kernel-0170`）：`check` `52086222539` / `cellular-dylib` `52086222715` / `kernel` `52086222564`（全部 `success`）
+  - `16dde6e`（`kernel-0171`）：`check` `52092295229` / `cellular-dylib` `52092295167` / `kernel` `52092295494`（全部 `success`；`docs/PATCHES.sha256` 192 项）
+- **本地纯 RAM 载荷**：
+  - `work/accept-5eaf88e/Full.xnup`（`32,238,624 B`，`sha256=30a9e9843292d6af...`）
+  - `work/accept-16dde6e/Full.xnup`（`32,247,056 B`，`sha256=1c08b7ea88b97350...`；默认开启 `voice_audio=1`、`voice_echo=1`、`voice_tx_gain_db=12`、`voice_mute=0`；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
+- **本地实机日志**（不入 git）：
+  - `work/accept-5eaf88e/logs/Full_t95.txt`（`315,114 B`，`3,799` 行，`sha256=ea541d1fa7988a087638fff5ba3647c2b1482ae3140afc637537694c`）与 `Full_post_user.txt`（`1,329,981 B`，`13,110` 行，`sha256=40f23ca81a4ca0fec11175ba626d8883e10ba38a07894cdccb3a8db24a814979`）
+  - `work/accept-16dde6e/logs/Full_t95.txt`（`302,599 B`，`3,697` 行，`sha256=7b72700459a58b04fed0f2882443ac55b00b3cadc3a0d454a2d68698cd3bcce6`）与 `Full_post_user.txt`（`1,330,063 B`，`13,211` 行，`sha256=836eafb2619337bfc19f3ea6039fe546536b5713f795ee36a5127383ea6cc1b9`）
 
-- **已观察**　双卡打开，数据和语音切副号后主卡信号虚点。默认语音 2→1 后数据 2→1，WDS 切回主卡，机主确认主卡格数恢复。旧代码可将两路 NAS 同时绑到副卡。0169 在双卡独立上报已确认时固定两路采样，控制仍随数据卡。复测时分别切数据、语音，再一起切，核对两路独立格数与控制中心两行运营商。
-- **待验收**　设置顶层与内页一致、控制中心展开后的蜂窝按钮与真实开关一致。电话与短信提供共享默认线路菜单，未做逐会话记忆。短信需 WMS 确认线路，切换中应拒发，重试不得换卡。由机主自行验证实际发出线路。
-- **回音**　机主反馈听筒、免提远端均有大回音。旧包一次通话 RX 完成 2778、坏帧 0，TX 完成 2313/2313。计数无法判断声学质量。0170 使用限幅后播放参考做延时估计和相关分量消减。低音量分别验证两条路由及双方同时说话，挂断后看 matched 和 last_lag_samples。可用 `voice_echo=0` 对照。原始日志和音频不入库。
-- **负载**　限制部分服务的重复拉起并补充 GCWidgets、StocksWidget 匹配。对比相同时长的退出次数、温度和定位可用性。限频不能证明 locationd 崩溃已修复。
+#### `5eaf88e` + `16dde6e` 已真机验证通过项
+1. **通话中麦克风静音 / 取消静音（`kern.hakios.voice_mute` + `CXSetMutedCallAction`）**：`voice8750: tx_mute -> 1` / `0`（`rc=0`），静音时保持采集排空但将上行 PCM 清零，**机主实测确认：静音后对方听不到我方声音，取消静音后恢复清晰双向通话**（`rx_done=1029..2001 rx_bad=0 tx_done=852..1727`），通话起停自动复位，挂断后双扬声器与语音备忘录恢复正常。
+2. **控制中心蜂窝数据按钮（`5eaf88e` 固化）**：真实控件 `CCUIRoundButton id="cellular-button"` 已接入 `MODE_DATA_OFF` 切换（`en=1 sel=1`），**机主实测确认：呈绿色可点击、切换开关不回弹，飞行模式不受影响**。
+3. **关闭主卡 / 副卡后的控制中心单卡显示（`16dde6e` 固化）**：`sim_mask 0x3 -> 0x2 -> 0x3 -> 0x1 -> 0x3`（`SIM slot 1/2 provisioning -> DISABLED/ENABLED`），单卡模式下正常显示当前开启卡的运营商名称与信号格，重开双卡后恢复两行显示，且缓存各槽位最后有效运营商名防止重绑闪空。
+4. **`locationd` 空指针 `SIGSEGV` 拦截与小组件抑制（`5eaf88e` + `16dde6e`）**：`locationd: null-str-guard active` 命中 `guarded NULL strlen (#1..#2)` 消除此前 `SIGSEGV` 循环；`[hakios26-chrono]` 抑制 `com.apple.weather.widget` / `com.apple.stocks.widget`，`GCWidgets` / `StocksWidget` 退出归零；`pandora-sink` 接管 `34 services (17 immediate-reject)`；`mkxpc` 纳入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`）；`hakios-line-ui` 构造函数同步打开 `/dev/console` 日志生效；待机 SoC `43.8 °C`（`0` 内核 panic/fault，`0` `SpringBoard`/`Preferences` 崩溃）。
+5. **控制中心返回桌面无拖影（`5eaf88e` 曾验证通过，`16dde6e` 出现回退，见下方遗留 #1）**。
 
-#### `f3efb21` / P8C 实机记录
+#### 仍待下一轮收尾的 3 项问题（含 `16dde6e` 实测根因）
+1. **控制中心返回桌面拖影回退（`16dde6e`）**：`5eaf88e` 已确认无拖影；`16dde6e` 在 `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间触发重绘）及 `bar` 宿主回退，导致拖影再现。下一轮移除该触发并恢复仅在收起前同步隐藏逻辑。
+2. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`**：`16dde6e` 探测日志已定位根因（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` 的 `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:`、`getInternetDataStatusSync:`、`getInternetDataStatus:`、`getInternetDataStatusBasic:`、`getDataStatusBasic:completion:`、`getDataStatusBasic:error:`，尚未在 `HakiosFakeCommCenter` / CT C 钩子中应答。
+3. **地图 / 天气定位未生效与前台发热/卡顿**：`com.apple.gpsd.plist` 已准入（`core=1`）且 `kernel-0170` 已消除 `locationd` `SIGSEGV`，但 `locationd` 现转为 `signal 6`（`SIGABRT`，`L3566/L3780/L4219`）在拉起 `gpsd` 前退出；残余 `STExtractionService` `ns=28 code=0x105` 仍偶发退出。
 
-- [check](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641245)、[kernel](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641243)、[cellular-dylib](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641220)、[annibale-metal](https://github.com/soundmidsummer-cloud/haotian-hakios/actions/runs/52063641196) 均成功。使用该提交的 kernel 工件内 Darwin 26 库与同版 Metal。沿用 `063ffc2` 命令行、261632 字节驻留 loader 和 V57 身份。Full-f3efb21.xnup 为 32230288 字节，SHA-256 为 `5043c1ca015e6e8fb9bbee3754a70bb317b598a993a15cbb74b29cab87cc8a1e`。纯 RAM 启动 42 项检查全部通过，蜂窝数据会话已建立。
-- 双卡默认主号时 SpringBoard 记录 bars=4、bars2=4。关闭主号后 WMS 确认副号。重新启用主号，双卡均开、数据与语音均为副号时，短暂重绑后出现 `NAS report slot 1, control slot 2`，两路均获得 NR 4 格。该状态仅维持数秒，仍需双卡保持启用并单独切换两项默认值，观察 15 秒以上。关闭副号后数据、语音、WMS 自动回主号，再次启用副号后默认值保持主号。
-- 电话和短信进程均加载线路选择库。机主只看到 SIM 1，无法切换。控制中心蜂窝按钮灰色，运营商只显示一行，桌面和控制中心出现多余的 P、S 前缀。控制中心初次加载时 CellularDataVC=0，SpringBoard 的 CTXPCGetSignalStrengthInfoRequest、CTXPCSubscriptionNameRequest 返回 ENOTSUP。不能由内核上报推断界面已通过。
-- 启动后的前 540 秒按进程名与 PID 去重。STExtractionService 被终止 14 次，locationd 崩溃 4 次（后两次间隔约 120 秒），GCWidgets 和 StocksWidget 分别出现 4、3 次 watchdog 终止，另有一次 StocksWidget SIGTERM。Preferences 发生一次 0x8badf00d 超时。SoC 最热传感器峰值 70.3 °C，第 480–540 秒中位 44.6 °C。不同负载窗口不可直接比较。发热、重复退出仍未通过。
+### `port/iphone17promax` 分支特有记录（已合入 `main` `afa9097`）
 
-- 后续两次通话 TX 分别完成 2706/2706、6471/6471，RX 坏帧均为 0。回声匹配 25、22 次，最后匹配的参考延迟分别约 300、288 ms。机主报告本端疑似听见自己，听筒和免提的对端均只有杂音。麦克风原计数 3180480、7577280 样本，驱动每个 DSP 完成事件固定记 960 样本，上行实际有效样本数尚不明。
+- 当前实机 IDNT 为 `iPhone18,3` / `V57AP` / `t8150`，逻辑屏 `1206×2622`；目标 `iPhone18,2` / `V54AP`（`1320×2868`）仍缺匹配的 IDNT 与音频配置。不得依据受窗口限制的 `hw.memsize` 反推物理内存。
+- 本分支独有的显示与窗口补丁在合入 `main` `kernel-0167..0171` 后已顺延为 **`kernel-0172`**（`opt-in-wide-qseed-pair`，`dpu_wide=1` 可选双缓冲）与 **`kernel-0173`**（`resident-window-guards`，驻留内存窗口对齐与重复条目检查），均保持默认关闭、`PENDING_DEVICE_TEST`。
+- 分支历史 `f3efb21`（`kernel-0169..0171`）的双卡独立上报、WMS 守卫、回声抑制与 DSP 有效采样长度已并入 `main` 的 `kernel-0167..0168`；完整历史记录见 `port/iphone17promax` 提交 `f3efb21`..`63fb109`。
 
-#### kernel-0171 复测目标
-按 DSP 完成长度读取，短包不取旧数据。仅通话读取积压超过 60 ms 时丢弃旧数据到 40 ms。挂断后核对 short_periods、voice_trim_samples 和双方听感。电话及短信改为并列选卡，仍共用默认线路。撤销 P/S 前缀，控制中心仅在匹配到单个运营商标签且两路均注册时尝试双行。需核实实际画面和蜂窝按钮交互。保留原生定位服务及当前麦克风输入，不把编译通过视作实机通过。
+### 未解决子系统与后续攻关总清单（下次接手速查）
 
-### 最新真机验收基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
+| 优先级 / 子系统 | 当前现状 | 阻塞根因 | 相关文件与下一步 |
+|---|---|---|---|
+| **P0 控制中心拖影回退** | `5eaf88e` 已无拖影；`16dde6e` 上滑返回桌面再次出现运营商拖影 | `tools/line_ui.m` `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间重绘）及 `bar` 宿主回退 | [`tools/line_ui.m`](../tools/line_ui.m)：移除可见分支的 `scheduleRefresh()`，恢复仅在隐藏/收起时同步隐藏并还原原生视图 |
+| **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | `16dde6e` 探测（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:` / `getInternetDataStatusSync:` / `getInternetDataStatus:` / `getInternetDataStatusBasic:` / `getDataStatusBasic:completion:` / `getDataStatusBasic:error:` 尚未应答 | [`tools/inject_cellular.m`](../tools/inject_cellular.m)：在 `HakiosFakeCommCenter` 与 CT C 钩子补齐上述数据状态方法及 `_CTServerConnectionGetCellularDataSettings` 应答 |
+| **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`），`pack-darwin26-boot.sh` 已配 `com.apple.gpsd.plist` 与 `com.apple.coregps.plist`；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | `locationd` 在 `23G90` 上跳过 10 处 `24B119` 补丁并转为 `signal 6`（`SIGABRT`），在拉起 `gpsd` 前退出，地图/天气无定位且伴随发热卡顿 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 原因（断言/异常），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
+| **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |
+| **P2 蓝牙（Bluetooth）用户态** | **内核侧已完成 H-141 验收**（`kernel-0031..0036`，`bt=2 bt_peri=1`：QUP2 SE6 8 Mbps UART 加载 5 个固件、BT 6.0 `hci=14/lmp=14`、注册 `BoardBluetooth` 与 Skywalk `com.apple.uart.sk.bluetooth`） | iOS 用户态栈被屏蔽：`tools/mkxpc.c` `deny[]` 屏蔽 `BTServer` / `bluetoothd`；`com.hakios.xpc-sink.plist` 拦截全部 `com.apple.bluetooth*` / `BTServer.le` / `server.bluetooth*` | [`tools/mkxpc.c`](../tools/mkxpc.c)、[`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh)：先在无 xpc-sink 拦截下独立验证 `bluetoothd`/`BTServer` 对接 Skywalk `com.apple.uart.sk.bluetooth`，打通设置蓝牙开关、扫描配对与音频 |
+| **P2 NFC（`ST21NFC@0x08` + `nfcd`）** | 内核 `kernel-0141`（`drivers/board/nfc_sm8750.c`）默认待机（`nfc_sm8750=0`，确认与触控无引脚冲突） | `tools/mkxpc.c` `deny[]` 屏蔽 `nfcd`，`xpc-sink` 拦截 `com.apple.nfcd.hwmanager`；无 Apple SE / `passd` 硬件 | `drivers/board/nfc_sm8750.c`、[`tools/mkxpc.c`](../tools/mkxpc.c)：先独立实测 `nfc_sm8750=1` 只读识别/IRQ/读卡，再评估 `nfcd` 与 Wallet 适配范围 |
+| **P2 App Store / Apple ID** | 当前 RAM 镜像未打包上游 `components/apple-id/`（`libhakios-store.dylib`、`libhakios-mescal.dylib`、`inject_fairplay.c`、`inject_mad.c`）与 `sapd`；`mobileactivationd` `signal 5` 未激活，`fairplayd` 不可用 | `sapd` 及其 SAP 缓存约 **45 MB**，超出 64 MiB RAM ramdisk 预算，需落盘 `/usr/local/sapd` | `upstream/kernel/components/apple-id/`、`scripts/pack-darwin26-boot.sh`：落盘持久化 `sapd` + 启用 `STOREFRONT=1` 构建链并验证 `23G90` 上 `appstored`/`amsaccountsd`/`accountsd`（**禁止**把 `libhakios-mescal.dylib` 注入 `locationd` 以防死锁） |
+| **P3 相机（Camera）** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `camerad` / `cameraispd` | haotian 无 SM8750 CCI/CSIPHY/IFE/传感器上电采集驱动，也未接入上游 `components/camera/` | `upstream/kernel/components/camera/`（`camera_device.c`/`camera_isp.c`/`inject_camera_app.c`/`inject_capture.c`）：先在 Android 只读取证模组/CCI/电源轨，再实现最小帧通路 |
+| **P3 指纹 / 生物识别** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `biometrickitd`、`pearld`、`sepd`、`seputil` | 本机无 Apple SEP 硬件；未移植 SM8750 屏下超声波指纹驱动与 BiometricKit 适配 | 远期高难度项：需评估屏下超声波指纹硬件协议/TEE 边界与 Apple SEP/BiometricKit 契约 |
+| **P3 残余后台退出与未验变体** | `GCWidgets`/`StocksWidget` 退出已归零；`STExtractionService`（`ns=28 code=0x105`）仍偶发退出 | 可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 `PENDING_DEVICE_TEST` | 按 [`docs/OFFLINE.md`](OFFLINE.md) 单独开关逐项回归，不混入默认基线 |
+
+---
+
+### 历史基线：`fd5d99a`（`kernel-0167..0169`，168 kernel + 8 OpenCore = 176 补丁）
+
+- **CI 构建**：`check` `52081421847` / `cellular-dylib` `52081421838` / `annibale-metal` `52081421862` / `kernel` `52081421937`（全部 `success`；`docs/PATCHES.sha256` 190 项）
+- **本地纯 RAM 载荷**：`work/accept-fd5d99a/Full.xnup`（`32,238,624 B`，`sha256=8ac9720daed6a239...`；默认开启 `voice_audio=1`、`voice_echo=1`、`voice_tx_gain_db=12`；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
+- **本地实机日志**（不入 git）：`work/accept-fd5d99a/logs/Full_t95.txt`（`306,932 B`，`3,770` 行，`sha256=189ada3cc4600109...`）与 `Full_post_user.txt`（`1,330,492 B`，`13,623` 行，`sha256=68e0a77104b4047812b7af4e9d7c104c55220a4c485338c0381e9c11072e919a`）
+
+#### `fd5d99a` 已真机验证通过项
+1. **双向通话音质（响亮清晰、无回音、无溢出破音）**：`vsid=0x11dc5000`，`rx_done=2914 rx_bad=0 rx_peak=26657 tx_sent=2583 tx_done=2583 tx_peak=32170 vol=100 tx_db=12`，`echo filter=1 matched=252 last_lag_samples=3888`；`mic8750: capture short_periods=0 voice_trim_samples=0 peak=24119 rails=0`（通话期间），`cs35l43-spk: route -> EARPIECE (top_gain=12dB bottom=off)` / `SPEAKER (top_gain=15dB bottom=on)`，`buttons: volume up -> 85% -> 95% -> 100% (q15=130452)`，挂断拆除 `w1=0`。**机主实测确认：对方听我方声音清晰响亮、无回音；本端听感及机身音量 +/- 正常；挂断后双扬声器与语音备忘录恢复正常。**
+   - 同步修复了 CI 单测捕获的 `kernel-0166` `voice_soft_limit_i16` 32 位有符号溢出（改为 `int64_t`），避免高增益下削波回绕。
+2. **双卡独立 NAS 固定、电话/短信选卡与开关卡**：`dsds: NAS report slot 1, control slot 1`、`MobilePhone sets voice_slot 1 -> 2`（`wms: confirmed SMS slot 2`）、`Preferences sets sim_mask 0x3 -> 0x1 -> 0x3` 交接正常；关闭主卡/副卡后状态栏显示正常。
+3. **控制中心双卡两行显示与飞行模式误染修复**：机主确认左上角已为**两行信号格 + 两行运营商**、第一行带 `5G` 且无 `4/4` 重叠；**飞行模式不再被误染绿色**。
+4. **温控与稳定性**：待机 SoC 降至 **`41.1 °C`**（`held back 0 of 15`，rows `15 11`），`batt8750: SOC accepted`（`73 -> 72 -> 71`，`4067 mV`），0 内核故障/Panic，0 `SpringBoard`/`Preferences` 崩溃。
+
+#### 仍待下一轮收尾的 UI / 系统问题（含实测定位线索）
+1. **设置顶层「Cellular / 蜂窝网络」右侧仍显示 `Off / 关闭`**：`hakios-line-ui: Settings cellular row` 未触发，说明 iOS 26 SwiftUI 根列表单元格文本/结构与当前 `settingsRow()` 匹配规则不一致。
+2. **控制中心展开面板「蜂窝数据」按钮仍为灰色，点击后回弹**：本轮一次性 CC 探测日志已精准抓获真实控件：`hakios-line-ui: SpringBoard[29]: CC[6] cls=CCUIRoundButton f=(85,85,26,26) id="cellular-button" lbl="" en=0 sel=0`（实际 `accessibilityIdentifier` 为 `"cellular-button"` 且 `en=0`，而非 `com.apple.control-center.CellularData`）。
+3. **双卡切换至副号后的控制中心状态栏与返回桌面拖影**：将蜂窝数据切到副号后控制中心双卡状态栏显示异常；且从控制中心上滑返回桌面时，附加在 `CCUI` `STUIStatusBar` 上的双卡叠层存在短暂运营商拖影。
+4. **残余后台退出与定位**：`STExtractionService`、`locationd`（`SIGSEGV`，定位/地图暂不可用）、`GCWidgets`、`StocksWidget` 仍周期性退出。
+
+---
+
+### 历史基线：`063ffc2`（`kernel-0166`，165 kernel + 8 OpenCore 补丁）
 
 - **CI 构建**：`check` `52057601411` / `cellular-dylib` `52057599639` / `annibale-metal` `52057599687` / `kernel` `52057599711`（全部 `success`）
 - **本地纯 RAM 载荷**：`work/accept-063ffc2/Full.xnup`（`32,195,840 B`，`sha256=6b6dd81d8af3d505`；未传 `voice_audio=1`，默认开启语音音频；启用 `scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）
@@ -40,12 +87,6 @@
 3. **双卡独立 QMI NAS2 与状态栏/关于本机**：`NAS:`（SIM 1）与 `NAS[sub1]:`（SIM 2）均实时注册 `中国联通 (460-1)`、`NR -96..-80 dBm`、4 格信号；`ims_wds[0]`/`[1]` 均为 `status=2`、`imsa status=2`、数据会话 `10.13.172.171`；实拍确认顶部状态栏双 SIM 4+4 信号格与 `5G` 图标正常，「关于本机」正面/背面 SIM 卡信息正常。
 4. **待机功耗/温控明显改善与 0 故障**：`scmi-scene` 累计 `idle=3828`、`limited=15004`；待机电池温度 `37.5 °C`、整机电流 `-499..-692 mA`；待机 SoC 最热点 `46.5–46.9 °C`（零限频），`timer reads trapped` 回落至 `747–791 /s`；全日志 **0 次** `panic` / `Data Abort` / `SMMU fault` / `NO_RANGE`。
    - 对比 `d602905`（`kernel-0165`）：`d602905` 仍保留作为首个双向通话里程碑（连续 4 通、双卡、EVS 16 kHz / 8 kHz、听筒+免提，日志 `work/accept-d602905/logs/Voice_after_call.txt` 与 `Voice_volume_test.txt`）。
-
-#### 仍待下一轮解决的问题
-1. **设置顶层「Cellular / 蜂窝网络」仍显示 `Off >`**：进入内部页面则正确显示 `Primary >` 且两张卡均为 `On >`（iOS 26 顶层行可能经 SwiftUI/独立数据源绕过了 `PSTableCell`/`PSSpecifier` getter hook）。
-2. **控制中心展开面板「蜂窝数据」按钮仍为灰色，且控制中心左上仅显示 1 行运营商（`中国联通`）**：虽不再出现 `.... 副号`，但展开连接面板与双卡行显示仍需继续排查实际数据源。
-3. **电话 App 与短信 App 无法选择 SIM 1 / SIM 2**：拨号/发短信缺少双卡线路切换入口。
-4. **高负载/操作期间机身温度仍偏高**：日志中仍存在 `STExtractionService`（12 次 `SIGKILL ns=28 0x105`）、`locationd`（8 次 `SIGSEGV`）、`GCWidgets`（5 次）、`StocksWidget`（3 次）重复退出，待继续治理。
 
 ---
 
