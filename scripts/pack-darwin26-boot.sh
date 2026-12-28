@@ -1010,7 +1010,6 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
-/hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
@@ -1042,7 +1041,6 @@ else
 /hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
-/hakios/lib/libhakios-audiomxd.dylib audiomxd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios-bluetool.dylib BlueTool
 /hakios/lib/libhakios-gnss.dylib gpsd
@@ -1051,7 +1049,11 @@ else
 CONF
 fi
 if [ -f "$D26_DIR/libhakios-vt.dylib" ]; then
+	# M1: let audiomxd connect directly to real airplayd (com.apple.coremedia.endpointmanager.xpc)
+	# instead of libhakios-audiomxd.dylib's zero-endpoint stub, and inject Iris/AVC VT plugin.
 	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaplaybackd replayd airplayd\n' >> "$TREE/etc/inject.conf"
+else
+	printf '/hakios/lib/libhakios-audiomxd.dylib audiomxd\n' >> "$TREE/etc/inject.conf"
 fi
 # NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
 # brightness hooks in backboardd cause it to stop taking "HakiOS touch screen" intermittently).
@@ -1231,6 +1233,7 @@ d	755	501	501	/private/var/mobile/Containers/Shared
 d	755	501	501	/private/var/mobile/Containers/Shared/AppGroup
 d	755	501	501	/private/var/mobile/Library
 d	755	501	501	/private/var/mobile/Library/Recordings
+d	755	501	501	/private/var/mobile/Library/ReplayKit
 d	755	501	501	/private/var/mobile/Library/Application Support
 d	755	501	501	/private/var/mobile/Library/Audio
 d	755	501	501	/private/var/mobile/Library/BackBoard

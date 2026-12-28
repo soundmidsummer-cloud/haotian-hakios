@@ -222,6 +222,23 @@ def test_vt_and_pack_contracts() -> None:
         fail("pack-darwin26-boot.sh still references removed com.apple.coremedia.plist")
     if "/hakios/lib/libhakios-vt.dylib videocodecd mediaplaybackd replayd airplayd" not in pack_text:
         fail("pack-darwin26-boot.sh missing libhakios-vt.dylib inject.conf line")
+    if pack_text.count("/hakios/lib/libhakios-audiomxd.dylib audiomxd") != 1:
+        fail("pack-darwin26-boot.sh must inject libhakios-audiomxd.dylib ONLY in the non-VT fallback else branch")
+    if "/private/var/mobile/Library/ReplayKit" not in pack_text:
+        fail("pack-darwin26-boot.sh missing /private/var/mobile/Library/ReplayKit in var.skel")
+    p184_text = PATCH_0184.read_text(encoding="utf-8")
+    for token in (
+        "if (kbps == 0) {",
+        "return true;",
+        '{ "ACV", 0xc, 0, 0 }',
+        "if (mxc_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) mxc_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;",
+        "if (mmcx_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) mmcx_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;",
+    ):
+        if token not in p184_text:
+            fail(f"kernel-0184 missing RPMh shared-rail floor guard: {token}")
+    for forbidden in ('iris_rpmh_arc_request("mmcx.lvl", 0)', 'iris_rpmh_arc_request("mxc.lvl", 0)'):
+        if forbidden in p184_text:
+            fail(f"kernel-0184 must not zero shared RPMh rail: {forbidden}")
     if 'vpu35_4v.mbn' not in pack_text or '$TREE/fw-gpu/' not in pack_text:
         fail("pack-darwin26-boot.sh missing optional vpu35_4v.mbn staging into $TREE/fw-gpu/")
 

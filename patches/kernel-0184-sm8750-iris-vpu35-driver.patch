@@ -1076,7 +1076,7 @@ diff --git a/drivers/board/iris_sm8750_hw.c b/drivers/board/iris_sm8750_hw.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_hw.c
-@@ -0,0 +1,1380 @@
+@@ -0,0 +1,1381 @@
 +﻿/*
 + * SM8750 Iris VPU v3.5 hardware bring-up:
 + *   - Lazy firmware discovery (fw/vpu35_4v.mbn via annibale_image_file or VFS)
@@ -1230,12 +1230,17 @@ new file mode 100644
 +bool
 +iris_rpmh_multimedia(uint64_t kbps, bool hf)
 +{
++	if (kbps == 0) {
++		/* Never zero shared MMCX/MXC/MC0/SH0/ACV/SH1/MM1 without a multi-client
++		 * RPMh floor aggregator; VPU PAS 9, GDSCs, and clocks are already off. */
++		return true;
++	}
 +	static const struct {
 +		const char *bcm;
 +		uint32_t mask;
 +		uint32_t buswidth, channels;
 +	} path[] = {
-+		{ "MC0", 0, 4, 4 }, { "SH0", 0, 16, 4 }, { "ACV", 0x8, 0, 0 }, { "SH1", 0x1, 0, 0 }, { "MM1", 0x1, 0, 0 },
++		{ "MC0", 0, 4, 4 }, { "SH0", 0, 16, 4 }, { "ACV", 0xc, 0, 0 }, { "SH1", 0x1, 0, 0 }, { "MM1", 0x1, 0, 0 },
 +		{ "MM0", 0, 32, 2 },
 +	};
 +	const struct hakios_board *b = NULL;
@@ -1244,7 +1249,7 @@ new file mode 100644
 +	}
 +	const struct cmd_db_header *db = (const struct cmd_db_header *)g_iris_cmd_db_va;
 +	unsigned count = (unsigned)(sizeof(path) / sizeof(path[0])) - !hf;
-+	uint32_t level = kbps != 0 ? ANNIBALE_RPMPD_LEVEL_NOM : 0;
++	uint32_t level = ANNIBALE_RPMPD_LEVEL_NOM;
 +	uint64_t peak = kbps + kbps / 4u;
 +	bool ok = true;
 +
@@ -1268,10 +1273,6 @@ new file mode 100644
 +		}
 +		uint32_t cmd = (1u << 30) | (((x | y) != 0) ? (1u << 29) : 0u) | (x << 14) | y;
 +		ok = (hakios_rpmh_send_shared(g_iris_rsc_va, b->rpmh.tcs_offset, &addr, &cmd, 1u, false) == NULL) && ok;
-+	}
-+	if (kbps == 0) {
-+		ok = iris_rpmh_arc_request("mxc.lvl", 0) && ok;
-+		ok = iris_rpmh_arc_request("mmcx.lvl", 0) && ok;
 +	}
 +	return ok;
 +}
@@ -4643,7 +4644,7 @@ diff --git a/drivers/board/iris_sm8750_opp.inc b/drivers/board/iris_sm8750_opp.i
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_opp.inc
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,164 @@
 +﻿/*
 + * SM8750 Iris VPU 3.5 7-OPP PLL0 frequency and RPMh rail scaling (included by
 + * iris_sm8750_hw.c). PLL0 runs 720..1890 MHz divided by 3 to 240..630 MHz.
@@ -4735,6 +4736,8 @@ new file mode 100644
 +iris_opp_vote_rails(uint32_t mxc_vlvl, uint32_t mmcx_vlvl)
 +{
 +	/* annibale_rpmh_arc_request aggregates across clients; display keeps its own floor. */
++	if (mxc_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) mxc_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;
++	if (mmcx_vlvl < ANNIBALE_RPMPD_LEVEL_NOM) mmcx_vlvl = ANNIBALE_RPMPD_LEVEL_NOM;
 +	bool ok_mxc = iris_rpmh_arc_request("mxc.lvl", mxc_vlvl);
 +	bool ok_mmcx = iris_rpmh_arc_request("mmcx.lvl", mmcx_vlvl);
 +	return ok_mxc && ok_mmcx;
