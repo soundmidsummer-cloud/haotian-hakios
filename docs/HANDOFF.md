@@ -1,15 +1,25 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**本轮交接**　请先读 [Full 双网桌面回归](FULL_RETEST.md)。从 `114e630` 继续，新增 0178、0179。控制中心、蜂窝状态、缓存导出与功耗路径有新变更，以下历史验收不适用于新镜像。上机仍为 PENDING_DEVICE_TEST。
+**本轮交接**　请先读 [Full 双网桌面回归](FULL_RETEST.md)。`port/iphone17promax@fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore = 186 补丁，`PATCHES.sha256` 200 项）**已完成纯 RAM 实机复测**（4 轮桌面对比 + 1 轮 `--cache-export 300` 导出 **5,139 文件 / 56.46 MB**）；控制中心叠层与 `cache_dump.c` 递归修复已真机 PASS，剩余瓶颈为全量缓存 `var.skel` 256 KiB / `32 MiB` 暂存上限、设置首页 `_CTServerConnectionGetCellularDataSettings`、`locationd` `SIGABRT` 及 `~60.3 Hz` 物理 TE。
 
-**更新日期**：2026-12-27（`port/iphone17promax`：`bb8269c` / `kernel-0174..0177` 已完成纯 RAM 真机验证；`main` 基线为 `16dde6e` / `kernel-0170..0171`）
+**更新日期**：2026-12-28（`port/iphone17promax`：`fefed35` / `kernel-0178..0179` 已完成纯 RAM 4 轮验证与 5,139 文件缓存导出；`main` 基线为 `16dde6e` / `kernel-0170..0171`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
 
 ---
 
-### `port/iphone17promax` 最新真机验收基线：`bb8269c`（`kernel-0174..0177`，176 kernel + 8 OpenCore = 184 补丁，`docs/PATCHES.sha256` 198 项）
+### `port/iphone17promax` 最新真机验收基线：`fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore = 186 补丁，`docs/PATCHES.sha256` 200 项）
+
+- **CI 构建**：`check` `52128205661`、`kernel` `52128205704`、`annibale-metal` `52128205674`、`cellular-dylib` `52128205641`（全部 `success`）。
+- **已真机验证通过（纯 RAM 零 flash，`set aside 13280 MB` / `memory 13279 MB`，4 轮均 `42 checks, 0 failed`、0 fault / 0 panic、`wds_start_seen=true`）**：
+  1. **控制中心运营商叠层（`tools/line_ui.m`）**：4 轮实测均无丢失、重复或残影；`dpu_slow_waits=0`；仅 Option A `experiment` 出现 1 次 `stale_shown=4` 突发（主观未感知，其余 3 轮均为 `0`）。
+  2. **`tools/cache_dump.c` 递归修复**：`--cache-export 300`（`out_mb=64`、`bl_auto=1`）成功导出 **`5,139` 文件 / `56,457,228 B`**（`pipeharvest=9`、`aircache=2,126`、`ir3cache=807`、`nircache=2,197`），校验解包无误。
+  3. **自动亮度前置条件与回归**：补齐 `work/sensors-dump`（494 文件）后自动注入 `bl_auto=1`；B 轮（`als_samples=53`）与 C 轮（`als_samples=24`）自动亮度恢复正常，双网/通话/短信/录音/外放/震动/截图零回退。
+  4. **热缓存子集对比（C 轮 `repack-fit256k`：`pipeharvest=9` + `ir3cache=680`，无 `air`/`nir`）**：`ir3` 命中大幅提升（`backboardd` `39/153 → 235/85`、`SpringBoard` `99/93 → 231/25`），运行时管线构建锐减（`backboardd` `181/0 → 36/290`、`SpringBoard` `116/63 → 3/270`）；但因缺 `aircache`/`nircache` 且开机同步回放 `275` 个 `.harvest` 耗时 `2,743 ms`，壁纸/设置图标加载变慢、TSENS 峰值升至 `86.9 °C`（对比 B 轮冷缓存 `79.2 °C`），主观流畅度与温度无明显改善。
+- **详细对比表与日志摘要**：见 [FULL_RETEST.md](FULL_RETEST.md#fefed35-实机复测汇总脱敏2026-12-28)。
+
+### 历史基线：`bb8269c`（`kernel-0174..0177`，176 kernel + 8 OpenCore = 184 补丁，`docs/PATCHES.sha256` 198 项）
 
 - **CI 构建**：`check` `52119586070`（产物 `haotian-uefi-loader-bb8269c...` id `17980441014`，`310,038 B`）、`kernel` `52119585927`、`annibale-metal` `52119586033`、`cellular-dylib` `52119585933`（全部 `success`；上游 `oosexgang/xnu-opencore` 已在 `7f6b518` 镜像至本仓 `mirror/xnu-opencore`）。
 - **本地纯 RAM 产物与日志**（不入 git）：
@@ -63,11 +73,11 @@
 
 | 优先级 / 子系统 | 当前现状 | 阻塞根因 | 相关文件与下一步 |
 |---|---|---|---|
-| **P1 着色器 `ir3cache` / `nircache` 导出缺口** | `kernel-0177` 已将 `var.skel` 扩至 `256 KiB` 并物化全部 499 文件（`491` `aircache` + `5` `pipeharvest`） | `cache4_interactive.outbox` 仅含 `1` 个 `annibale-ir3cache`（`332 B`）和 `2` 个 `annibale-nircache`（`9,316 B`），致 `backboardd`（`54 stores`）/`SpringBoard`（`107 stores`）仍现场编译 IR3，与 `101.1 °C` 尖峰及掉帧的关联待复测 | 本轮修复 cache_dump 递归覆盖，需重新导出并验证各类缓存命中及温度 |
-| **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 仍为 `16585 us`（`~60.3 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
-| **P0 控制中心拖影回退** | `5eaf88e` 已无拖影；`16dde6e` 上滑返回桌面再次出现运营商拖影 | `tools/line_ui.m` `my_stbar_layout` 可见分支新增了 160 ms 延迟 `scheduleRefresh()`（在收起动画期间重绘）及 `bar` 宿主回退 | [`tools/line_ui.m`](../tools/line_ui.m)：已移除布局延迟重绘和无锚点回退，需慢拉与快速撤回对照 |
-| **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | `16dde6e` 探测（`L8628-L8634`）：`SwiftUI.ListCollectionViewCell` `acc="" els=[]`（纯 SwiftUI 绘制）；`_CTServerConnectionGetCellularDataSettings` 存在（`getSettings=1`）；`CoreTelephonyClient` 暴露 `getInternetDataStatusBasicSync:` / `getInternetDataStatusSync:` / `getInternetDataStatus:` / `getInternetDataStatusBasic:` / `getDataStatusBasic:completion:` / `getDataStatusBasic:error:` 尚未应答 | [`tools/inject_cellular.m`](../tools/inject_cellular.m)：已扩充代理应答，需核实首页实际调用路径与私有 C ABI |
-| **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`），`pack-darwin26-boot.sh` 已配 `com.apple.gpsd.plist` 与 `com.apple.coregps.plist`；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | `locationd` 在 `23G90` 上跳过 10 处 `24B119` 补丁并转为 `signal 6`（`SIGABRT`），在拉起 `gpsd` 前退出，地图/天气无定位且伴随发热卡顿 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 原因（断言/异常），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
+| **P1 着色器全量缓存暂存上限** | **`fefed35` `cache_dump.c` 修复已真机 PASS**：`--cache-export 300` 导出 `5,139` 文件 / `56.46 MB`（`pipeharvest=9`、`aircache=2,126`、`ir3cache=807`、`nircache=2,197`） | 全量压缩约 `22.95 MiB`，但逐条写 `etc/var.skel` 需 `~1.42 MiB`（超 `kernel-0177` 的 `256 KiB` 缓冲），原始 `53.84 MiB` 超 `32 MiB` 暂存上限；缺 `air`/`nir` 的 C 轮子集导致加载变慢与峰值升温（`86.9 °C`） | 下一步在 `init.c` 支持目录递归复制或归档解压，并按压缩体积放开暂存预算以同时装入 4 类缓存 |
+| **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 在 `fefed35` 4 轮中仍为 `16557–16586 us`（`~60.3–60.4 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
+| **控制中心拖影（已修复 ✅）** | **`fefed35` 4 轮实机验收通过** | `tools/line_ui.m` 已移除布局延迟重绘和无锚点回退 | 已固化，后续回归保持观察慢拉与快速撤回 |
+| **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | **`fefed35` 运行时采样证实**：`SettingsApp.CellularTelephonyStateProvider`（`coreTelephonyServerConnection`、`CT C syms getSettings=1`、`SwiftUI.ListCollectionViewCell acc="" els=[]`）对已扩充的 ObjC 代理选择器（`getInternetDataStatus*` / `getDataStatusBasic*` / `PSCellularDataSettingsDetail` 等）**运行时 0 次命中** | 核查私有 C ABI `_CTServerConnectionGetCellularDataSettings` 签名与 `coreTelephonyServerConnection` 实际返回路径 |
+| **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`）；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | **`fefed35` 确认 `locationd` 仍触发 `signal 6`（`SIGABRT`、`esr 56000080`、`x16 148`）**（`baseline`/`experiment` 各 2 次、`als-experiment` 1 次，位于 `guarded NULL strlen` 与 `Mescal signer refused` 之后；`warmed-experiment` 窗内 0 次），在拉起 `gpsd` 前退出 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 栈（`slide` 偏移下主程序帧），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
 | **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |
 | **P2 蓝牙（Bluetooth）用户态** | **内核侧已完成 H-141 验收**（`kernel-0031..0036`，`bt=2 bt_peri=1`：QUP2 SE6 8 Mbps UART 加载 5 个固件、BT 6.0 `hci=14/lmp=14`、注册 `BoardBluetooth` 与 Skywalk `com.apple.uart.sk.bluetooth`） | iOS 用户态栈被屏蔽：`tools/mkxpc.c` `deny[]` 屏蔽 `BTServer` / `bluetoothd`；`com.hakios.xpc-sink.plist` 拦截全部 `com.apple.bluetooth*` / `BTServer.le` / `server.bluetooth*` | [`tools/mkxpc.c`](../tools/mkxpc.c)、[`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh)：先在无 xpc-sink 拦截下独立验证 `bluetoothd`/`BTServer` 对接 Skywalk `com.apple.uart.sk.bluetooth`，打通设置蓝牙开关、扫描配对与音频 |
 | **P2 NFC（`ST21NFC@0x08` + `nfcd`）** | 内核 `kernel-0141`（`drivers/board/nfc_sm8750.c`）默认待机（`nfc_sm8750=0`，确认与触控无引脚冲突） | `tools/mkxpc.c` `deny[]` 屏蔽 `nfcd`，`xpc-sink` 拦截 `com.apple.nfcd.hwmanager`；无 Apple SE / `passd` 硬件 | `drivers/board/nfc_sm8750.c`、[`tools/mkxpc.c`](../tools/mkxpc.c)：先独立实测 `nfc_sm8750=1` 只读识别/IRQ/读卡，再评估 `nfcd` 与 Wallet 适配范围 |

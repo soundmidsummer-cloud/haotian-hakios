@@ -1,6 +1,6 @@
 # HakiOS · 小米 15 Pro
 
-**当前上机入口**　[双网桌面回归与交付包](docs/FULL_RETEST.md) 适用于 `port/iphone17promax`。上一份 `bb8269c` 日志未启用基带，扫描约 60.3 Hz。用 `--full --mem-window 16gb` 生成新对照，两项均需显式指定。新版本上机效果 **PENDING_DEVICE_TEST**。
+**当前上机入口**　[双网桌面回归与交付包](docs/FULL_RETEST.md) 适用于 `port/iphone17promax`。`fefed35`（`--full --mem-window 16gb`）**已完成 4 轮纯 RAM 实机复测与 5,139 文件 `--cache-export 300` 导出验证**（控制中心运营商叠层与 `cache_dump.c` 递归修复 PASS，补齐 `sensors-dump` 后自动亮度恢复正常）。
 
 **Xiaomi 15 Pro · `haotian` · SM8750 · Adreno 830**<br>
 Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
@@ -37,9 +37,9 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 自动亮度与控制中心亮度滑块 | ✅ 实测正常 | H-168 至 H-172，ADSP `ssc` 持续上报无冻结，自动与手动亮度均正常 |
 | 传感器、自动旋转、气压计与 GNSS/NFC | 🟡 部分通过 | H-172（`kernel-0140..0141`）+ `5eaf88e`/`16dde6e`：自动横竖屏切换正常、`BMP5` 气压计读数正常（`998.192 hPa`）、`ST21NFC@0x08` 默认待机无触控回退；`kernel-0170` 已拦截 `locationd` NULL `strlen` 消除 `SIGSEGV` 循环，`mkxpc` 已准入 `com.apple.gpsd.plist`；**遗留**：`locationd` 转为 `signal 6`（`SIGABRT`）致 `gpsd` 未拉起，地图/天气暂无法定位且伴随发热 |
 | Wi-Fi 上网（含 5 GHz） | ✅ 实测正常 | H-167 至 H-172，2.4 GHz 与 5 GHz 扫描、连接及 Safari 浏览网页正常 |
-| SIM 检测、5G 注册与纯 5G 上网 | ✅ 实测正常 | **`fd5d99a` + `16dde6e`（`kernel-0167..0171`）双卡独立 NAS 固定、选卡与开关卡已验**：双卡均开时 `nas_client`/`nas_client2` 分别固定 SIM 1 / SIM 2（`dsds: NAS report slot 1, control slot 1`、`中国联通 460-1 NR 4 bars`）；`MobilePhone` / `MobileSMS` 顶部 `SIM 1 \| SIM 2` 选卡与 `wms: confirmed SMS slot` 守卫生效；关闭主卡/副卡时状态栏与控制中心单卡显示均正常（跨重绑缓存运营商名）；「关于本机」正/背面 SIM 信息及真实 QMI DMS 基带版本正常（零伪造标识）；**遗留**：设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`（已定位 SwiftUI 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*` 接口） |
-| 温控、待机功耗与状态栏 | 🟡 部分通过 | **`fd5d99a` + `5eaf88e` + `16dde6e`（`kernel-0167..0171`）叠加场景调频与阶梯温控（`scmi_scene=1 th_ladder=1 adreno8_early=1 net_idle=1 wifi_quiet=1`）**：待机 SoC 降至 **`41.1–43.8 °C`**（`held back 0 of 15`），`batt8750: SOC accepted`，`GCWidgets`/`StocksWidget` 退出归零（`pandora-sink` 34 服务），0 内核故障；Wi-Fi 连接/断开切换与 `5G` 角标恢复正常；**遗留**：`16dde6e` 控制中心返回桌面拖影回退（`5eaf88e` 已无拖影）；残余 `STExtractionService` 偶发退出 |
-| 控制中心下拉菜单 | 🟡 部分通过 | **`5eaf88e` + `16dde6e`**：控件对齐顺畅，左上角为**两行信号格 + 两行运营商**（第一行 `5G` 无 `4/4` 重叠），关闭主卡或副卡后正常切换单卡显示；**蜂窝数据按钮（`id="cellular-button"`）呈绿色可点击且切换不回弹**，**飞行模式不再被误染绿色**，右上角显示电量百分比；**遗留**：`16dde6e` 上滑返回桌面拖影回退（待移除 `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退） |
+| SIM 检测、5G 注册与纯 5G 上网 | ✅ 实测正常 | **`fd5d99a` + `16dde6e`（`kernel-0167..0171`）双卡独立 NAS 固定、选卡与开关卡已验**：双卡均开时 `nas_client`/`nas_client2` 分别固定 SIM 1 / SIM 2（`dsds: NAS report slot 1, control slot 1`、`中国联通 460-1 NR 4 bars`）；`MobilePhone` / `MobileSMS` 顶部 `SIM 1 \| SIM 2` 选卡与 `wms: confirmed SMS slot` 守卫生效；关闭主卡/副卡时状态栏与控制中心单卡显示均正常（跨重绑缓存运营商名）；「关于本机」正/背面 SIM 信息及真实 QMI DMS 基带版本正常（零伪造标识）；**遗留**：设置顶层「Cellular / 蜂窝网络」仍显示 `Off / 关闭`（`fefed35` 运行时采样证实已扩充 ObjC 代理 0 命中，指向私有 C `_CTServerConnectionGetCellularDataSettings`） |
+| 温控、待机功耗与状态栏 | 🟡 部分通过 | **`fefed35`（`kernel-0178..0179`）4 轮纯 RAM 复测**：`memory 13279 MB`（`set aside 13280 MB`），`cache_dump.c` 成功导出 5,139 文件 / `56.46 MB`（`pipeharvest=9`、`aircache=2,126`、`ir3cache=807`、`nircache=2,197`）；热缓存子集（缺 `air`/`nir`）将 `ir3` 命中升至 `235/85` 与 `231/25`，但因缺 `air`/`nir` 与全量 `var.skel` 256 KiB / `32 MiB` 上限限制，加载变慢且主观流畅度/温度无明显改善；物理面板 TE 锁 `~60.3 Hz`；残余 `GeneralMapsWidget`/`STExtractionService` 退出仍在 |
+| 控制中心下拉菜单 | ✅ 实测正常 | **`fefed35`（`kernel-0178..0179`）4 轮实机验收通过**：控件对齐顺畅，左上角两行信号格 + 两行运营商（关闭单卡后正常切单卡），**上滑返回桌面无运营商丢失、重复或残影**（`tools/line_ui.m` 移除延迟重绘与无锚点回退）；蜂窝数据按钮呈绿色可点击且切换不回弹，飞行模式不误染绿色，右上角显示电量百分比 |
 | 短信（信息） | ✅ 实测正常 | H-169 至 H-172 + `fd5d99a`：`imagent` `apsd` 内联同步 XPC 守卫（`inline=1`）消除白屏死锁；`MobileSMS` 打开及收发正常，支持顶部 `SIM 1 \| SIM 2` 线路选择与 WMS 确认守卫 |
 | 语音备忘录（麦克风录音） | ✅ 实测正常 | `d602905`、`063ffc2`、`fd5d99a` 与 `16dde6e` 均已验证录音/回放以及通话挂断后自动恢复正常（通话专用 TX 增益与静音不影响语音备忘录） |
 | 电话通话（VoNR / VoLTE） | ✅ 实测正常 | **`fd5d99a` + `16dde6e`（`kernel-0167..0171`）双向通话与静音已验收**：`echo_filter` 回声抑制（`matched=252`）、听筒 `12 dB` + 单声道 `/ 2`、宽音量曲线（`50%=0 dB, 100%=+12 dB`）、步进 `10%`、`echo_filter` 后 `tx_db=12` 增益及 64 位 `voice_soft_limit_i16`；**对方听我方声音清晰响亮、无回音**，**通话中静音（`kern.hakios.voice_mute` + `CXSetMutedCallAction`）对方完全无声、取消静音恢复清晰双向通话**，音量 +/- 与挂断后外放/语音备忘录均正常；支持顶部 `SIM 1 \| SIM 2` 选卡 |

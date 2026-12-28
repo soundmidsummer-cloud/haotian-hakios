@@ -1,6 +1,6 @@
 # haotian 双网桌面回归
 
-适用于解锁的 Xiaomi 15 Pro、23G90、已有 darwin2 系统卷。分支 `port/iphone17promax` 从 `114e630` 继续，新增 kernel-0178 和 0179。现有 178 个内核和 8 个 OpenCore 补丁。含独立栈与存档时 [校验清单](PATCHES.sha256) 共 200 项。新版本的所有上机结论均为 **PENDING_DEVICE_TEST**。每包具体版本、各次 Actions 运行号、原始 ZIP 大小和 SHA-256 以随包 `ci.json`、`SHA256SUMS` 及交付报告为准。
+适用于解锁的 Xiaomi 15 Pro、23G90、已有 darwin2 系统卷。分支 `port/iphone17promax` 从 `114e630` 继续，新增 kernel-0178 和 0179（提交 `fefed3573d190f85079ea5463b98f5fc63cbf639`）。现有 178 个内核和 8 个 OpenCore 补丁。含独立栈与存档时 [校验清单](PATCHES.sha256) 共 200 项。**`fefed35` 已完成纯 RAM 真机复测（4 轮桌面对比 + 1 轮 `--cache-export 300` 导出验证，详见下文汇总）**；`V54AP` / `1320×2868` IDNT 与 `dpu_wide=1` 仍为 **PENDING_DEVICE_TEST**。每包具体版本、各次 Actions 运行号、原始 ZIP 大小和 SHA-256 以随包 `ci.json`、`SHA256SUMS` 及交付报告为准。
 
 ## 这份日志实际说明了什么
 
@@ -107,4 +107,28 @@ prepare_full warmed --shader-cache-dir "$OUT/repack"
 - D-08…10 零 GPU/SMMU fault、NO_RANGE、HFI 超时、吞帧或桌面崩溃。冷热缓存核对四类计数、启动耗时与跨 UID 命中。验证 Wi-Fi、NAS 注册、WDS 数据建立、实际联网、双卡切换、设置首页开关、电话、短信、麦克风、双扬、触觉、截图。任一退化撤回实验。完整项目见 [迁移清单](../IPHONE17PROMAX_MIGRATION_STATUS.md)。
 - 回传每轮 `logs-baseline-*/`、`logs-experiment-*/` 的脱敏副本及 ci.json、session.json、两份 cmdline 和操作时间点，故障时保留启动日志。可先对每份日志运行 `python3 scripts/review-boot.py 文件名`，仅回传聚合 JSON。不要传 IMEI、ECID、手机号、地址、位置、私有缓存或系统卷。
 
-未解决项还包括定位链、壁纸冷启、充电协商、蓝牙用户态、NFC、相机、指纹、Apple 服务与残余进程退出。具体前提见 [子系统清单](HANDOFF.md#未解决子系统与后续攻关总清单下次接手速查)。这份日志未证实旧版 locationd 的 SIGABRT 仍在发生，3794、3799 只说明空指针保护命中。没有匹配的崩溃栈、传感器/总线证据或安全硬件契约，不能从这份日志推出修复，更不应放开未知供电、寄存器或私有服务。
+## fefed35 实机复测汇总（脱敏，2026-12-28）
+
+CI 四条工作流全绿：`check` `52128205661`、`kernel` `52128205704`、`annibale-metal` `52128205674`、`cellular-dylib` `52128205641`。真机纯 RAM（`--full --mem-window 16gb`，`set aside 13280 MB` / `memory 13279 MB`，零 flash）完成 4 轮桌面测试及 1 轮 `--cache-export 300` 导出：
+
+|轮次|配置摘要|日志字节 / SHA-256 前缀|面板 TE (Hz)|运动窗口 / fps 范围 / >34 ms|`stale_shown_max` / `dpu_slow_waits`|TSENS 峰值 / 电量计 °C|timer traps/s 峰值|`ir3` hits/stores (`backboardd` / `SpringBoard`)|管线 built/reused (`backboardd` / `SpringBoard`)|机主实测要点|
+|---|---|---|---:|---|---:|---|---:|---|---|---|
+|A `baseline`|冷缓存，无 `sensors-dump`|`1,294,184` / `e8f5d2a38bcb`|`16586 µs` (`60.29`)|`131` / `14.8–89.5` / `170` (`87 ms`)|`0` / `0`|`83.4` / `26.4–30.7`|`208,599`|`58/198` / `97/95`|`270/50` / `120/30`|CC 运营商叠层修复，双网/通话/短信/录音/外放/震动/截图正常；无自动亮度（缺 `sensors-dump`），设置首页 `Off`，温热偏卡|
+|A `experiment`|冷缓存 + 6 项试验开关| `1,164,544` / `90e73f2601a3`|`16570 µs` (`60.35`)|`80` / `27.6–62.4` / `118` (`86 ms`)|`4`（单次突发）/ `0`|`84.2` / `32.2–34.7`|`227,490`|`42/150` / `93/99`|`214/36` / `117/7`|流畅度/发热与 `baseline` 相近，主观无旧帧闪现或拖影|
+|B `als-experiment`|冷缓存 + 494 `sensors-dump` (`bl_auto=1`) + 6 开关|`951,230` / `75a73f021323`|`16577 µs` (`60.32`)|`40` / `12.5–66.2` / `62` (`89 ms`)|`0` / `0`|`79.2` / `35.3–36.6`|`137,476`|`39/153` / `99/93`|`181/0` / `116/63`|`als_samples=53`，**自动亮度恢复**，双网/通话/短信/录音/外放/震动/CC 叠层零回退|
+|C `warmed-experiment`|`repack-fit256k`（`pipeharvest=9` + `ir3cache=680`，无 `air`/`nir`）+ `bl_auto=1` + 6 开关|`1,330,381` / `4c3e9d9f0e90`|`16557 µs` (`60.40`)|`104` / `21.1–74.0` / `128` (`88 ms`)|`0` / `0`|`86.9` / `33.0–35.6`|`162,995`|`235/85` / `231/25`|`36/290` / `3/270`|`als_samples=24`，无拖影/旧帧闪现，全功能无回退；但开机壁纸与设置图标加载变慢，主观流畅度/温度无明显改善|
+
+四轮均满足 `42 checks, 0 failed`、`wds_start_seen=true`、`dpu_blocked_seen=false`、`critical_seen=false`、0 GPU/SMMU fault、0 panic。
+
+### 已验证结论
+- **控制中心运营商叠层（`tools/line_ui.m`）PASS**：4 轮实机均无运营商丢失、重复或残影。
+- **`tools/cache_dump.c` 递归修复真机 PASS**：`--cache-export 300`（`out_mb=64`、`bl_auto=1`）成功导出 `cache.outbox`（`57,050,695 B`，`RWOUT001HTCACHE1`），经 `cache_archive.py unpack` 与 `collect-annibale-cache.sh` 严格校验解包 **5,139 文件 / `56,457,228 B`（`53.84 MiB`）**：`annibale-pipeharvest` 9（`12.95 MiB`）、`annibale-aircache` 2,126（`16.01 MiB`）、`annibale-ir3cache` 807（`3.38 MiB`）、`annibale-nircache` 2,197（`21.50 MiB`）；对比旧 `bb8269c` 仅 1 个 `ir3cache` / 2 个 `nircache`。
+- **自动亮度前置条件**：`pack-darwin26-boot.sh` 仅在 `work/sensors-dump` 存在时注入 `bl_auto=1` 并暂存 `TCS3720` 覆盖（494 文件）；补齐后 B/C 轮均正常上报 `tcs3408` / `TCS3720ALSPRX`。
+
+### 新发现与仍待解决项
+- **全量着色器缓存暂存上限（新瓶颈）**：5,139 文件 gzip 估算约 `22.95 MiB`（可在 64 MiB XNUP 余量内），但逐条写入 `etc/var.skel` 需约 `1.42 MiB`（超出 `kernel-0177` 的 `256 KiB` 缓冲上限），且原始 `53.84 MiB` 超出 `pack-darwin26-boot.sh` 的 `32 MiB` 暂存上限。C 轮仅装入 `repack-fit256k`（`pipeharvest=9` + `ir3cache=680`，覆 98.5% IR3 字节，缺 `aircache`/`nircache`；`var.skel` `256,316 B`），虽使 `ir3` 命中暴涨（`backboardd` `39→235`、`SpringBoard` `99→231`）且运行时管线构建锐减（`SpringBoard` `116→3`），但开机 `backboardd` 回放 `275` 个 `.harvest` 耗时 `2,743 ms` 且缺乏 AIR/NIR 缓存，导致加载变慢、峰值温度升至 `86.9 °C`。下一步需在 `init.c` 支持目录递归复制或归档解压以一次性装入全部 4 类缓存。
+- **设置首页「蜂窝网络」仍 `Off`**：A 轮 `baseline`/`experiment` 运行时采样均见 `SettingsApp.CellularTelephonyStateProvider`（持有 `coreTelephonyServerConnection`）、`CT C syms getSettings=1 copySettings=0 getEnabledNP=0`、`SwiftUI.ListCollectionViewCell acc="" els=[]`，且**运行时 0 次命中** `getInternetDataStatus*`、`getDataStatusBasic*`、`PSCellularDataSettingsDetail`、`CTCellularDataPlanGetIsEnabled` 或 `_CTServerConnectionGetCellularDataIsEnabled`，指向私有 C ABI `_CTServerConnectionGetCellularDataSettings`。
+- **`locationd` `SIGABRT`（`signal 6` / `esr 56000080` / `x16 148`）确认复现**：更新下方旧表述——在 `fefed35` 中 `baseline`（9 次 `guarded NULL strlen`、3 次 `Mescal signer refused`、2 次 `SIGABRT`）、`experiment`（9/3/2）、`als-experiment`（6/2/1）均仍复现；`warmed-experiment`（2/1/0）在采集窗内未触发崩溃。
+- **刷新率与残余项**：物理面板 TE 锁 `16557–16586 µs`（`~60.3–60.4 Hz`），`dpu_slow_waits=0`；`PosterBoard` 壁纸先黑后显及残余 `GeneralMapsWidget`（`1/1/2/1` 次）/ `STExtractionService`（`8/7/3/9` 次）退出仍在。
+
+未解决项还包括定位链、壁纸冷启、充电协商、蓝牙用户态、NFC、相机、指纹、Apple 服务与残余进程退出。具体前提见 [子系统清单](HANDOFF.md#未解决子系统与后续攻关总清单下次接手速查)。没有匹配的崩溃栈、传感器/总线证据或安全硬件契约前，不放开未知供电、寄存器或私有服务。
