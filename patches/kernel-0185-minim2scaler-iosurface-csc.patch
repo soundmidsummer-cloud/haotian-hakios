@@ -2,7 +2,7 @@ diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
 new file mode 100644
 --- /dev/null
 +++ b/drivers/iokit/MiniM2Scaler.cpp
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1197 @@
 +﻿/*
 + * MiniM2Scaler: stand-in for AppleM2ScalerCSCDriver (IOSurfaceAccelerator.framework).
 + *
@@ -1130,6 +1130,17 @@ new file mode 100644
 +	}
 +}
 +
++static void
++setNumber(OSDictionary * dict, const char * key, uint64_t value)
++{
++	OSNumber * n = OSNumber::withNumber(value, 32);
++
++	if (n != NULL) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
 +void
 +MiniM2ScalerStart(IOService * provider)
 +{
@@ -1228,7 +1239,7 @@ diff --git a/drivers/iokit/MiniIOSurface.cpp b/drivers/iokit/MiniIOSurface.cpp
 +	OSObject * obj = NULL;
 +	MiniSharedEvent * event;
 +
-+	if (task == TASK_NULL || name == MACH_PORT_NULL) {
++	if (task == TASK_NULL || name == MACH_PORT_NAME_NULL) {
 +		return NULL;
 +	}
 +	if (IOUserClient::copyObjectForPortNameInTask(task, name, &obj) != kIOReturnSuccess) {

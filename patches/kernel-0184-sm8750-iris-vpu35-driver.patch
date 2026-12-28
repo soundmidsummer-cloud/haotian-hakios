@@ -150,7 +150,7 @@ diff --git a/drivers/board/iris_sm8750_private.h b/drivers/board/iris_sm8750_pri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_private.h
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,564 @@
 +﻿/*
 + * Internal definitions for SM8750 Iris VPU v3.5 (venus@aa00000, videocc@aaf0000,
 + * apps-smmu@15000000 SID 0x1940/0x1947, PAS 9 video_mem@9c300000, HFI Gen2).
@@ -176,9 +176,6 @@ new file mode 100644
 +#include <mach/vm_param.h>
 +#include <pexpert/pexpert.h>
 +#include "board.h"
-+#include "cmd_db.h"
-+#include "rpmh.h"
-+#include "scm.h"
 +#include <sys/errno.h>
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -1078,7 +1075,7 @@ diff --git a/drivers/board/iris_sm8750_hw.c b/drivers/board/iris_sm8750_hw.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_hw.c
-@@ -0,0 +1,1374 @@
+@@ -0,0 +1,1380 @@
 +﻿/*
 + * SM8750 Iris VPU v3.5 hardware bring-up:
 + *   - Lazy firmware discovery (fw/vpu35_4v.mbn via annibale_image_file or VFS)
@@ -1088,6 +1085,12 @@ new file mode 100644
 + *   - VPU35 register presets, HFI queue table setup, and CTRL_INIT handshake
 + */
 +#include "iris_sm8750_private.h"
++#include "mmio.h"
++#include "cmd_db.h"
++#include "rpmh.h"
++#include "scm.h"
++#include <sys/fcntl.h>
++#include <sys/uio.h>
 +
 +/* ---- haotian SCM / apps-SMMU lock / SM8750 RPMh ARC & BCM glue ---- */
 +static LCK_GRP_DECLARE(iris_smmu_lck_grp, "hakios-iris-smmu");
