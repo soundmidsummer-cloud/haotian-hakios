@@ -150,7 +150,7 @@ diff --git a/drivers/board/iris_sm8750_private.h b/drivers/board/iris_sm8750_pri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_private.h
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,566 @@
 +﻿/*
 + * Internal definitions for SM8750 Iris VPU v3.5 (venus@aa00000, videocc@aaf0000,
 + * apps-smmu@15000000 SID 0x1940/0x1947, PAS 9 video_mem@9c300000, HFI Gen2).
@@ -176,6 +176,7 @@ new file mode 100644
 +#include <mach/vm_param.h>
 +#include <pexpert/pexpert.h>
 +#include "board.h"
++#include "log.h"
 +#include <sys/errno.h>
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -212,7 +213,7 @@ new file mode 100644
 +#ifdef ANNIBALE_IRIS_HOST_TEST
 +#define iris_say(...) printf("iris: " __VA_ARGS__)
 +#else
-+#define iris_say(...) printf("iris: " __VA_ARGS__)
++#define iris_say(...) hakios_say("iris: " __VA_ARGS__)
 +#endif
 +
 +/* Hardware physical apertures on SM8750 ("sun") */
@@ -720,7 +721,7 @@ diff --git a/drivers/board/iris_sm8750.c b/drivers/board/iris_sm8750.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750.c
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,353 @@
 +﻿/*
 + * Character device /dev/hakios-iris for SM8750 Iris VPU v3.5.
 + * Registration and open() perform zero hardware or firmware accesses; hardware
@@ -927,6 +928,8 @@ new file mode 100644
 +
 +	int err = iris_hfi_session_open(slot);
 +	if (err != 0) {
++		iris_say("open %s failed pid=%d codec=%u %ux%u -> err=%d sid=%u\n",
++		    enc != NULL ? "enc" : "dec", pid, params->codec_type, params->width, params->height, err, sid);
 +		int cleanup = iris_hfi_session_close(slot);
 +
 +		iris_rest_later();
@@ -938,6 +941,8 @@ new file mode 100644
 +	iris_budget_retune();
 +	iris_rest_later();
 +	params->session_id = sid;
++	iris_say("open %s ok pid=%d codec=%u %ux%u -> sid=%u\n",
++	    enc != NULL ? "enc" : "dec", pid, params->codec_type, params->width, params->height, sid);
 +	return 0;
 +}
 +

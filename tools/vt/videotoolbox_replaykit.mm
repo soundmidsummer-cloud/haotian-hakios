@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern "C" void iris_plugin_log(const char *format, ...);
+
 namespace {
 
 constexpr double kMaxIrisEncoderDimension = 1920.0;
@@ -56,12 +58,26 @@ CGSize scaled_size(CGSize size)
 
 void adjust_writer_format(CGSize *size, id *codec, long setting)
 {
-    if (setting != 0 || fits_iris_encoder(*size) || !h264_encoder_available()) return;
     id input_codec = *codec;
+    const char *in_c = [input_codec isKindOfClass:[NSString class]] ? [(NSString *)input_codec UTF8String] : "?";
+    BOOL avail = h264_encoder_available();
+    if (setting != 0 || fits_iris_encoder(*size) || !avail) {
+        iris_plugin_log("iris_rk: RPMovieWriter keep %dx%d codec=%s setting=%ld iris_h264=%d\n",
+            (int)size->width, (int)size->height, in_c ? in_c : "?", setting, avail ? 1 : 0);
+        return;
+    }
     if (![input_codec isEqualToString:@"hvc1"] &&
-        ![input_codec isEqualToString:@"avc1"]) return;
+        ![input_codec isEqualToString:@"avc1"]) {
+        iris_plugin_log("iris_rk: RPMovieWriter skip %dx%d codec=%s\n",
+            (int)size->width, (int)size->height, in_c ? in_c : "?");
+        return;
+    }
+    CGSize in_sz = *size;
     *codec = @"avc1";
     *size = scaled_size(*size);
+    iris_plugin_log("iris_rk: RPMovieWriter rewrite %dx%d %s -> %dx%d avc1\n",
+        (int)in_sz.width, (int)in_sz.height, in_c ? in_c : "?",
+        (int)size->width, (int)size->height);
 }
 
 id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
@@ -81,9 +97,13 @@ void install_hook(void)
     if (method) {
         original_init = method_getImplementation(method);
         method_setImplementation(method, (IMP)replaced_init);
+        iris_plugin_log("iris_rk: RPMovieWriter hook installed (attempts=%d)\n", attempts);
         return;
     }
-    if (++attempts >= 50) return;
+    if (++attempts >= 50) {
+        iris_plugin_log("iris_rk: RPMovieWriter not found after %d attempts\n", attempts);
+        return;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             install_hook();

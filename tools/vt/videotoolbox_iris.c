@@ -204,7 +204,7 @@ struct iris_vt_decoder {
 	struct iris_pending_frame pending[IRIS_VT_PENDING_MAX];
 };
 
-static void
+void
 iris_plugin_log(const char *format, ...)
 {
 	char line[256];
@@ -215,7 +215,16 @@ iris_plugin_log(const char *format, ...)
 	va_end(ap);
 	if (n > 0) {
 		size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u;
+#ifdef IRIS_VT_HOST_TEST
 		(void)write(STDERR_FILENO, line, len);
+#else
+		static int console_fd = -2;
+		if (console_fd == -2) {
+			console_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		}
+		int out_fd = console_fd >= 0 ? console_fd : STDERR_FILENO;
+		(void)write(out_fd, line, len);
+#endif
 	}
 }
 
@@ -1053,6 +1062,7 @@ iris_register_once(void)
 {
 	int fd = iris_sys_open("/dev/hakios-iris", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
+		iris_plugin_log("iris_vt: open /dev/hakios-iris failed (errno=%d)\n", errno);
 		return;
 	}
 	struct iris_device_info info;

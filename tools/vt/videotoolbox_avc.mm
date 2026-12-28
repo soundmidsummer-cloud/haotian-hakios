@@ -5,6 +5,7 @@
 #ifdef ANNIBALE_OPENH264
 #include <wels/codec_api.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -22,6 +23,7 @@ OSStatus VTRegisterVideoEncoderWithInfo(CMVideoCodecType, CFDictionaryRef,
 extern const CFStringRef kVTVideoEncoder_EncoderNameKey, kVTVideoEncoder_Rating;
 extern const CFStringRef kVTVideoEncoder_IsHardwareAccelerated, kVTVideoEncoder_AllowSandboxedEncode;
 extern const CFStringRef kVTVideoEncoderInfo_SupportedProfileArray;
+void iris_plugin_log(const char *format, ...);
 }
 
 namespace {
@@ -142,12 +144,20 @@ OSStatus prepare(Encoder *e)
 OSStatus prepare(Encoder *e)
 {
     e->fd = open("/dev/hakios-iris", O_RDWR | O_CLOEXEC);
-    if (e->fd < 0) return kVTVideoEncoderNotAvailableNowErr;
+    if (e->fd < 0) {
+        iris_plugin_log("iris_avc[%s]: open /dev/hakios-iris failed errno=%d\n", getprogname(), errno);
+        return kVTVideoEncoderNotAvailableNowErr;
+    }
     iris_encoder_params params = {{IRIS_CODEC_H264, (uint32_t)e->size.width, (uint32_t)e->size.height, 0},
         (uint32_t)e->bitrate, (uint32_t)e->fps, (uint32_t)e->interval};
-    if (ioctl(e->fd, IRIS_IOC_OPEN_ENCODER, &params) || !params.session.session_id)
+    if (ioctl(e->fd, IRIS_IOC_OPEN_ENCODER, &params) || !params.session.session_id) {
+        iris_plugin_log("iris_avc[%s]: OPEN_ENCODER %dx%d failed errno=%d sid=%u\n",
+            getprogname(), (int)e->size.width, (int)e->size.height, errno, params.session.session_id);
         return kVTVideoEncoderNotAvailableNowErr;
+    }
     e->sid = params.session.session_id;
+    iris_plugin_log("iris_avc[%s]: OPEN_ENCODER ok sid=%u %dx%d bitrate=%d fps=%d\n",
+        getprogname(), e->sid, (int)e->size.width, (int)e->size.height, e->bitrate, e->fps);
     e->output = static_cast<uint8_t *>(malloc(IRIS_MAX_BITSTREAM_BYTES));
     return e->output ? noErr : kVTAllocationFailedErr;
 }
@@ -281,9 +291,19 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
             (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 0),
             (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 1), (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
         int result = ioctl(e->fd, IRIS_IOC_ENCODE_FRAME, &frame);
+        int enc_errno = errno;
         CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         err = result || frame.bytes > IRIS_MAX_BITSTREAM_BYTES ? kVTVideoEncoderMalfunctionErr :
             sample(e, e->output, frame.bytes, pts, duration, &buffer);
+        static bool logged_first_ok;
+        if (err != noErr) {
+            iris_plugin_log("iris_avc[%s]: ENCODE err=%d result=%d errno=%d bytes=%u\n",
+                getprogname(), (int)err, result, enc_errno, frame.bytes);
+        } else if (!logged_first_ok) {
+            logged_first_ok = true;
+            iris_plugin_log("iris_avc[%s]: first encoded frame ok sid=%u bytes=%u\n",
+                getprogname(), e->sid, frame.bytes);
+        }
 #endif
         OSStatus sent = VTEncoderSessionEmitEncodedFrame(e->session, token, err, 0, err ? nullptr : buffer);
         if (buffer) CFRelease(buffer);

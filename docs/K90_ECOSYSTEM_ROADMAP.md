@@ -37,3 +37,27 @@ adb pull /vendor/lib64/camera/ <本地私有 fw-camera/>
 1. 核对 `/dev/hakios-iris` 已创建，无启动回退（桌面/双网/自动亮度/通话/短信/外放/录音/震动正常）。
 2. 控制中心录屏 5–10 秒并停止，确认相册生成可播放的 H.264 MP4（无 `-11834/-12908` 与 `-11847`）。
 3. 控制中心屏幕镜像连接同一局域网 Mac（macOS 原版隔空播放接收器或 UxPlay），确认桌面画面实时同步、翻页流畅且断开正常。
+
+## 真机验证进展与当前状态（2026-12-28）
+
+### 里程碑提交与门禁
+- `38db08d`：建立 `feat/k90-dualboot-media-camera` 分支，合入 `kernel-0184`（SM8750 Iris VPU35）、`kernel-0185`（`MiniM2Scaler` + `MiniIOSurface` 共享事件）、`tools/vt/` 与 `libhakios-vt.dylib` 构建/打包接线。
+- `399067f` → `b1d5ca7`：修复 XNU 12377 编译差异（`mmio.h`/`rpmh.h`/`cmd_db.h`/`scm.h`/`fcntl.h`/`uio.h` 限定至 `iris_sm8750_hw.c`、引入 `<vm/vm_kern_xnu.h>`、`MACH_PORT_NAME_NULL` → `0`、补齐 `MiniM2Scaler.cpp` `setNumber`）。
+- `b81fb4f`：修复停止录屏后桌面卡死（`iris_rpmh_multimedia(0, ...)` 不再清零共享 SM8750 `MMCX`/`MXC`/`MC0`/`SH0`/`ACV`/`SH1`/`MM1` 轨；`ACV` 掩码保留 GPU `0x4` 位改用 `0xc`；`iris_opp_vote_rails()` 钳制下限为 `ANNIBALE_RPMPD_LEVEL_NOM`），补齐 `var.skel` 的 `/private/var/mobile/Library/ReplayKit`，并在启用 `libhakios-vt.dylib` 时跳过 `libhakios-audiomxd.dylib` 桩以直连真实 `airplayd`。4 条 CI（`kernel`、`check`、`annibale-metal`、`cellular-dylib`）全部 `success`，`--built` 与 `pack_record.py verify --gates` 全部 `PASS`。
+
+### 本机私有输入已就绪（均位于仓库外 `work/`，严禁入库）
+- `F:\ios-haotian\work\fw-gpu\vpu35_4v.mbn`（`2,413,256 B`，SHA-256 `1692bbca3cd93be85eb4cbf576c19505bcb2a3eb15216eff7af9dd181b5a3fcc`）
+- `F:\ios-haotian\work\bt-fw\tmel_peach_20.elf`（SHA-256 核验一致，供 M2 备用）
+- `F:\ios-haotian\work\camera-fw\`：`CAMERA_ICP.mbn`、`CAMERA_ICP_1.mbn` 与 25 个 haotian `sensormodule`/`sensor`/`actuator`/`ois`/`eeprom` 模块（供 M3 备用）
+- `F:\ios-haotian\work\dualboot-gpt-inventory.txt`：已只读确认本机现有 Darwin 分区布局（`darwin=sda35 16 GiB`、`darwin_var=sda36 ~4.9 GiB`、`darwin_nvram=sda37 32 MiB`、`darwin_data=sda38 4 GiB`、`darwin2=sda39 24 GiB`，供 M4 备用）
+
+### 纯 RAM 真机实测结论（`b1d5ca7` / `b81fb4f`）
+- **常规回归全部通过**：自动亮度、Wi-Fi / 5G / 双卡、电话、短信、语音备忘录、双扬声器外放、震动、短按截图、长按关机滑块均正常。
+- **屏幕录制**：
+  - `b1d5ca7` 确认不再报 `-11834 / -12908`，但停录时因 `iris_rpmh_multimedia(0)` 清零共享轨导致桌面卡死并报 `Failed due to Photos failure`。
+  - `b81fb4f` 彻底消除了停录后的桌面卡死，但**仍无法保存到相册**。
+- **屏幕镜像**：控制中心不再被禁，但**仍未搜到局域网 AirPlay 接收端**。
+- **现场日志（`m1-diag.xnup`，`UEFI000001`）发现的观测盲点**：
+  - `iris_sm8750_private.h` 将 `iris_say` 定义为 `printf(...)`，未走 `hakios_say(...)` / `loader_log_line()`，导致 `iris:` 内核日志未出现在实时 `adb -s UEFI000001 shell log` 中。
+  - `tools/vt/videotoolbox_iris.c` 的 `iris_plugin_log()` 仅写 `STDERR_FILENO`（构造函数执行早于 `libhakios-console.dylib`），且 `videotoolbox_avc.mm` / `videotoolbox_replaykit.mm` 无诊断日志。
+- **下一步**：本次提交将 `iris_say` 切至 `hakios_say` 并在 `tools/vt/` 直接写 `/dev/console`（补齐 `open /dev/hakios-iris`、`OPEN_ENCODER`、`ENCODE`、`RPMovieWriter` 改写日志），重编后做一次 `m1-diag.xnup` 实时抓取即可精准定位录屏落盘与 AirPlay 发现问题。
