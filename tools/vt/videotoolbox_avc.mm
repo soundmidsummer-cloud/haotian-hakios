@@ -1,12 +1,16 @@
-﻿/* 23G90 AVC encoder. VideoToolbox owns the session and frame tokens. */
+/* 23G90 AVC encoder. VideoToolbox owns the session and frame tokens. */
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <ptrauth.h>
 #ifdef ANNIBALE_OPENH264
 #include <wels/codec_api.h>
 #else
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "hakios_iris.h"
@@ -431,6 +435,114 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
     }
     return err;
 }
+#ifndef ANNIBALE_OPENH264
+typedef struct _DNSServiceRef_t *HakiosDNSServiceRef;
+typedef uint32_t HakiosDNSServiceFlags;
+typedef int32_t HakiosDNSServiceErrorType;
+typedef void (*HakiosDNSServiceBrowseReply)(
+    HakiosDNSServiceRef sdRef,
+    HakiosDNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    HakiosDNSServiceErrorType errorCode,
+    const char *serviceName,
+    const char *regtype,
+    const char *replyDomain,
+    void *context);
+typedef HakiosDNSServiceErrorType (*HakiosDNSServiceBrowseFn)(
+    HakiosDNSServiceRef *sdRef,
+    HakiosDNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    const char *regtype,
+    const char *domain,
+    HakiosDNSServiceBrowseReply callBack,
+    void *context);
+typedef int (*HakiosDNSServiceRefSockFDFn)(HakiosDNSServiceRef sdRef);
+typedef HakiosDNSServiceErrorType (*HakiosDNSServiceProcessResultFn)(HakiosDNSServiceRef sdRef);
+typedef void (*HakiosDNSServiceRefDeallocateFn)(HakiosDNSServiceRef sdRef);
+
+static int g_mdns_browse_hits;
+
+void airplay_mdns_browse_cb(
+    HakiosDNSServiceRef,
+    HakiosDNSServiceFlags flags,
+    uint32_t interface_index,
+    HakiosDNSServiceErrorType error_code,
+    const char *service_name,
+    const char *regtype,
+    const char *reply_domain,
+    void *)
+{
+    char ifname[IF_NAMESIZE] = "?";
+    if (interface_index != 0) {
+        if_indextoname(interface_index, ifname);
+    }
+    const char *op = (flags & 0x2u) ? "ADD" : "RMV";
+    g_mdns_browse_hits++;
+    iris_plugin_log("iris_avc[airplayd]: mDNS _airplay._tcp %s name='%s' type='%s' domain='%s' if=%s(%u) err=%d\n",
+        op, service_name ? service_name : "", regtype ? regtype : "",
+        reply_domain ? reply_domain : "", ifname, interface_index, (int)error_code);
+}
+
+void *airplay_mdns_probe_thread(void *)
+{
+    auto fn_browse = (HakiosDNSServiceBrowseFn)dlsym(RTLD_DEFAULT, "DNSServiceBrowse");
+    auto fn_sock = (HakiosDNSServiceRefSockFDFn)dlsym(RTLD_DEFAULT, "DNSServiceRefSockFD");
+    auto fn_proc = (HakiosDNSServiceProcessResultFn)dlsym(RTLD_DEFAULT, "DNSServiceProcessResult");
+    auto fn_dealloc = (HakiosDNSServiceRefDeallocateFn)dlsym(RTLD_DEFAULT, "DNSServiceRefDeallocate");
+    if (!fn_browse || !fn_sock || !fn_proc || !fn_dealloc) {
+        iris_plugin_log("iris_avc[airplayd]: mDNS probe missing symbols\n");
+        return nullptr;
+    }
+
+    HakiosDNSServiceRef sdref = nullptr;
+    HakiosDNSServiceErrorType err = -1;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        err = fn_browse(&sdref, 0, 0, "_airplay._tcp", nullptr, airplay_mdns_browse_cb, nullptr);
+        if (err == 0 && sdref != nullptr) break;
+        iris_plugin_log("iris_avc[airplayd]: mDNS browse _airplay._tcp attempt=%d err=%d\n", attempt, (int)err);
+        if (sdref) {
+            fn_dealloc(sdref);
+            sdref = nullptr;
+        }
+        sleep(5);
+    }
+    if (err != 0 || sdref == nullptr) {
+        iris_plugin_log("iris_avc[airplayd]: mDNS browse _airplay._tcp failed err=%d\n", (int)err);
+        return nullptr;
+    }
+    int fd = fn_sock(sdref);
+    iris_plugin_log("iris_avc[airplayd]: mDNS browse _airplay._tcp err=0 fd=%d\n", fd);
+    if (fd < 0) {
+        fn_dealloc(sdref);
+        return nullptr;
+    }
+
+    bool logged_30s = false;
+    for (int i = 0; i < 60; i++) {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, 5000);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            HakiosDNSServiceErrorType perr = fn_proc(sdref);
+            if (perr != 0) {
+                iris_plugin_log("iris_avc[airplayd]: mDNS ProcessResult err=%d\n", (int)perr);
+                break;
+            }
+        } else if (pr < 0 && errno != EINTR) {
+            iris_plugin_log("iris_avc[airplayd]: mDNS poll errno=%d\n", errno);
+            break;
+        }
+        if (!logged_30s && i >= 5) {
+            logged_30s = true;
+            if (g_mdns_browse_hits == 0) {
+                iris_plugin_log("iris_avc[airplayd]: mDNS _airplay._tcp still 0 services after 30s\n");
+            }
+        }
+    }
+    fn_dealloc(sdref);
+    return nullptr;
+}
+#endif
+
 }
 
 extern "C" OSStatus annibale_register_avc(bool mirroring)
@@ -460,6 +572,16 @@ extern "C" OSStatus annibale_register_avc(bool mirroring)
             [airplay registerDefaults:@{@"AVConferenceBasedScreenMirroring":@NO}];
             [airplay release];
             iris_plugin_log("iris_avc[airplayd]: registered AVC + defaults (wirelessdisplay_encoder_codec_type=avc1, AVConferenceBasedScreenMirroring=NO)\n");
+#ifndef ANNIBALE_OPENH264
+            static bool mdns_started;
+            if (!mdns_started) {
+                mdns_started = true;
+                pthread_t tid;
+                if (pthread_create(&tid, nullptr, airplay_mdns_probe_thread, nullptr) == 0) {
+                    pthread_detach(tid);
+                }
+            }
+#endif
         }
         return status;
     }

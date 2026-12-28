@@ -1,4 +1,4 @@
-/* Scale ReplayKit SDR recordings that exceed the Iris encoder limits. */
+/* Scale ReplayKit SDR recordings that exceed the Iris encoder limits and log save failures. */
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
@@ -18,9 +18,15 @@ namespace {
 constexpr double kMaxIrisEncoderDimension = 1920.0;
 constexpr double kMaxIrisEncoderPixels = 1920.0 * 1080.0;
 IMP original_init;
-IMP original_finish_writing;
+IMP original_finish_handler;
+IMP original_finish_and_save;
+IMP original_export_library;
+IMP original_export_async;
+IMP original_show_alert_failed;
 pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 char g_last_output_path[1024];
+
+typedef void (^ErrorCompletionHandler)(NSError *);
 
 const char *extract_path_cstr(id obj)
 {
@@ -58,6 +64,41 @@ void copy_last_output_path(char *dst, size_t cap)
     memcpy(dst, g_last_output_path, n);
     dst[n] = '\0';
     pthread_mutex_unlock(&g_path_lock);
+}
+
+void log_nserror(const char *tag, const char *path, NSError *err)
+{
+    const char *p = (path && path[0] != '\0') ? path : "(unknown)";
+    char sz_buf[48];
+    if (path && path[0] != '\0') {
+        struct stat st;
+        if (stat(path, &st) == 0) {
+            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
+        } else {
+            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
+        }
+    } else {
+        snprintf(sz_buf, sizeof(sz_buf), "size=?");
+    }
+
+    if (!err) {
+        iris_plugin_log("iris_rk: %s path=%s %s err=nil\n", tag, p, sz_buf);
+        return;
+    }
+    const char *dom = err.domain ? [err.domain UTF8String] : "?";
+    const char *desc = err.localizedDescription ? [err.localizedDescription UTF8String] : "?";
+    iris_plugin_log("iris_rk: %s path=%s %s err=%s:%ld (%s)\n",
+        tag, p, sz_buf, dom ? dom : "?", (long)err.code, desc ? desc : "?");
+
+    id cur = err.userInfo ? [err.userInfo objectForKey:NSUnderlyingErrorKey] : nil;
+    for (int depth = 1; cur && [cur isKindOfClass:[NSError class]] && depth <= 3; depth++) {
+        NSError *uerr = (NSError *)cur;
+        const char *udom = uerr.domain ? [uerr.domain UTF8String] : "?";
+        const char *udesc = uerr.localizedDescription ? [uerr.localizedDescription UTF8String] : "?";
+        iris_plugin_log("iris_rk: %s underlying[%d]=%s:%ld (%s)\n",
+            tag, depth, udom ? udom : "?", (long)uerr.code, udesc ? udesc : "?");
+        cur = uerr.userInfo ? [uerr.userInfo objectForKey:NSUnderlyingErrorKey] : nil;
+    }
 }
 
 BOOL h264_encoder_available(void)
@@ -125,6 +166,36 @@ void adjust_writer_format(CGSize *size, id *codec, long setting)
         (int)size->width, (int)size->height);
 }
 
+ErrorCompletionHandler wrap_err_handler(const char *tag, const char *path_c, id handler)
+{
+    char saved_path[1024];
+    if (path_c && path_c[0] != '\0') {
+        size_t n = strlen(path_c);
+        if (n >= sizeof(saved_path)) n = sizeof(saved_path) - 1;
+        memcpy(saved_path, path_c, n);
+        saved_path[n] = '\0';
+    } else {
+        copy_last_output_path(saved_path, sizeof(saved_path));
+    }
+    __block char cap_path[1024];
+    memcpy(cap_path, saved_path, sizeof(cap_path));
+    __block char cap_tag[64];
+    size_t tn = strlen(tag);
+    if (tn >= sizeof(cap_tag)) tn = sizeof(cap_tag) - 1;
+    memcpy(cap_tag, tag, tn);
+    cap_tag[tn] = '\0';
+    __block ErrorCompletionHandler pending = handler ? (ErrorCompletionHandler)Block_copy((ErrorCompletionHandler)handler) : nullptr;
+    return ^(NSError *err) {
+        log_nserror(cap_tag, cap_path, err);
+        ErrorCompletionHandler cb = pending;
+        pending = nullptr;
+        if (cb) {
+            cb(err);
+            Block_release(cb);
+        }
+    };
+}
+
 id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
     unsigned int audio_codec, long setting)
 {
@@ -139,131 +210,119 @@ id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
         self, _cmd, size, output_path, codec, audio_codec, setting);
 }
 
-typedef void (^FinishWritingHandler)(NSError *);
-
-void replaced_finish_writing(id self, SEL _cmd, id handler)
+void replaced_finish_handler(id self, SEL _cmd, id handler)
 {
     char path_copy[1024];
     copy_last_output_path(path_copy, sizeof(path_copy));
-    iris_plugin_log("iris_rk: RPMovieWriter finishWriting enter path=%s has_cb=%d\n",
+    iris_plugin_log("iris_rk: finishWritingWithHandler enter path=%s has_cb=%d\n",
         path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
+    ErrorCompletionHandler wrapped = wrap_err_handler("finishWritingWithHandler", path_copy, handler);
+    ((void (*)(id, SEL, id))original_finish_handler)(self, _cmd, wrapped);
+}
 
-    if (!handler) {
-        ((void (*)(id, SEL, id))original_finish_writing)(self, _cmd, nil);
-        return;
-    }
+void replaced_finish_and_save(id self, SEL _cmd, id session_id, BOOL mix_audio, id handler)
+{
+    char path_copy[1024];
+    copy_last_output_path(path_copy, sizeof(path_copy));
+    const char *sid = [session_id isKindOfClass:[NSString class]] ? [(NSString *)session_id UTF8String] : "?";
+    iris_plugin_log("iris_rk: finishAndSave enter sid=%s mix=%d path=%s has_cb=%d\n",
+        sid ? sid : "?", mix_audio ? 1 : 0,
+        path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
+    ErrorCompletionHandler wrapped = wrap_err_handler("finishAndSave", path_copy, handler);
+    ((void (*)(id, SEL, id, BOOL, id))original_finish_and_save)(self, _cmd, session_id, mix_audio, wrapped);
+}
 
-    __block FinishWritingHandler pending = (FinishWritingHandler)Block_copy((FinishWritingHandler)handler);
-    FinishWritingHandler wrapped = ^(NSError *err) {
-        char done_path[1024];
-        copy_last_output_path(done_path, sizeof(done_path));
-        if (done_path[0] != '\0') {
-            struct stat st;
-            if (stat(done_path, &st) == 0) {
-                if (err) {
-                    const char *dom = err.domain ? [err.domain UTF8String] : "?";
-                    const char *desc = err.localizedDescription ? [err.localizedDescription UTF8String] : "?";
-                    iris_plugin_log("iris_rk: finishWriting done path=%s size=%lld err=%s:%ld (%s)\n",
-                        done_path, (long long)st.st_size, dom ? dom : "?", (long)err.code, desc ? desc : "?");
-                } else {
-                    iris_plugin_log("iris_rk: finishWriting done path=%s size=%lld err=nil\n",
-                        done_path, (long long)st.st_size);
-                }
-            } else {
-                int se = errno;
-                if (err) {
-                    const char *dom = err.domain ? [err.domain UTF8String] : "?";
-                    const char *desc = err.localizedDescription ? [err.localizedDescription UTF8String] : "?";
-                    iris_plugin_log("iris_rk: finishWriting done path=%s stat_errno=%d err=%s:%ld (%s)\n",
-                        done_path, se, dom ? dom : "?", (long)err.code, desc ? desc : "?");
-                } else {
-                    iris_plugin_log("iris_rk: finishWriting done path=%s stat_errno=%d err=nil\n",
-                        done_path, se);
-                }
-            }
-        } else if (err) {
-            const char *dom = err.domain ? [err.domain UTF8String] : "?";
-            const char *desc = err.localizedDescription ? [err.localizedDescription UTF8String] : "?";
-            iris_plugin_log("iris_rk: finishWriting done path=(unknown) err=%s:%ld (%s)\n",
-                dom ? dom : "?", (long)err.code, desc ? desc : "?");
+void replaced_export_library(id self, SEL _cmd, id url, id handler)
+{
+    const char *path_c = extract_path_cstr(url);
+    if (path_c) save_last_output_path(path_c);
+    char sz_buf[48];
+    if (path_c && path_c[0] != '\0') {
+        struct stat st;
+        if (stat(path_c, &st) == 0) {
+            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
         } else {
-            iris_plugin_log("iris_rk: finishWriting done path=(unknown) err=nil\n");
+            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
         }
-        FinishWritingHandler cb = pending;
-        pending = nullptr;
-        if (cb) {
-            cb(err);
-            Block_release(cb);
-        }
-    };
-    ((void (*)(id, SEL, id))original_finish_writing)(self, _cmd, wrapped);
+    } else {
+        snprintf(sz_buf, sizeof(sz_buf), "size=?");
+    }
+    iris_plugin_log("iris_rk: exportVideoToPhotosLibrary enter path=%s %s has_cb=%d\n",
+        path_c ? path_c : "(nil)", sz_buf, handler ? 1 : 0);
+    ErrorCompletionHandler wrapped = wrap_err_handler("exportVideoToPhotosLibrary", path_c, handler);
+    ((void (*)(id, SEL, id, id))original_export_library)(self, _cmd, url, wrapped);
 }
 
-bool name_matches_any(const char *name, const char *const *keys, size_t nkeys)
+void replaced_export_async(id self, SEL _cmd, id url, BOOL mix_audio, id handler)
 {
-    if (!name) return false;
-    for (size_t i = 0; i < nkeys; i++) {
-        if (strstr(name, keys[i]) != nullptr) return true;
-    }
-    return false;
-}
-
-void log_matching_methods(const char *label, Class cls, const char *const *keys, size_t nkeys)
-{
-    if (!cls) {
-        iris_plugin_log("iris_rk: probe %s not found\n", label);
-        return;
-    }
-    unsigned int count = 0;
-    Method *list = class_copyMethodList(cls, &count);
-    int shown = 0;
-    for (unsigned int i = 0; i < count && shown < 16; i++) {
-        const char *name = sel_getName(method_getName(list[i]));
-        if (name_matches_any(name, keys, nkeys)) {
-            const char *enc = method_getTypeEncoding(list[i]);
-            iris_plugin_log("iris_rk: method %s %s [%s]\n", label, name, enc ? enc : "?");
-            shown++;
+    const char *path_c = extract_path_cstr(url);
+    if (path_c) save_last_output_path(path_c);
+    char sz_buf[48];
+    if (path_c && path_c[0] != '\0') {
+        struct stat st;
+        if (stat(path_c, &st) == 0) {
+            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
+        } else {
+            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
         }
+    } else {
+        snprintf(sz_buf, sizeof(sz_buf), "size=?");
     }
-    if (list) free(list);
-    if (shown == 0) {
-        iris_plugin_log("iris_rk: probe %s (%u methods, 0 matched)\n", label, count);
-    }
+    iris_plugin_log("iris_rk: exportVideoToPhotosAsync enter path=%s %s mix=%d has_cb=%d\n",
+        path_c ? path_c : "(nil)", sz_buf, mix_audio ? 1 : 0, handler ? 1 : 0);
+    ErrorCompletionHandler wrapped = wrap_err_handler("exportVideoToPhotosAsync", path_c, handler);
+    ((void (*)(id, SEL, id, BOOL, id))original_export_async)(self, _cmd, url, mix_audio, wrapped);
 }
 
-void install_finish_hook(Class cls)
+BOOL replaced_show_alert_failed(id self, SEL _cmd, NSError *err)
 {
-    SEL sel = sel_registerName("finishWritingWithCompletionHandler:");
+    char path_copy[1024];
+    copy_last_output_path(path_copy, sizeof(path_copy));
+    log_nserror("showAlertFailedSaveToPhotos", path_copy, err);
+    return ((BOOL (*)(id, SEL, NSError *))original_show_alert_failed)(self, _cmd, err);
+}
+
+bool hook_checked(const char *label, Class cls, const char *sel_name, unsigned int want_args, bool want_block, IMP *orig_out, IMP replacement)
+{
+    if (!cls) return false;
+    SEL sel = sel_registerName(sel_name);
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
-        iris_plugin_log("iris_rk: RPMovieWriter finishWritingWithCompletionHandler: not found\n");
-        return;
+        iris_plugin_log("iris_rk: hook %s %s missing\n", label, sel_name);
+        return false;
     }
-    const char *enc = method_getTypeEncoding(m);
     unsigned int nargs = method_getNumberOfArguments(m);
-    if (nargs != 3 || !enc || strstr(enc, "@?") == nullptr) {
-        iris_plugin_log("iris_rk: RPMovieWriter finishWriting skip unexpected sig nargs=%u enc=%s\n",
-            nargs, enc ? enc : "?");
-        return;
+    const char *enc = method_getTypeEncoding(m);
+    if (nargs != want_args || (want_block && (!enc || strstr(enc, "@?") == nullptr))) {
+        iris_plugin_log("iris_rk: hook %s %s skip sig nargs=%u enc=%s\n",
+            label, sel_name, nargs, enc ? enc : "?");
+        return false;
     }
-    original_finish_writing = method_getImplementation(m);
-    method_setImplementation(m, (IMP)replaced_finish_writing);
-    iris_plugin_log("iris_rk: RPMovieWriter finishWriting hook installed (enc=%s)\n", enc);
+    *orig_out = method_getImplementation(m);
+    method_setImplementation(m, replacement);
+    iris_plugin_log("iris_rk: hook %s %s installed [%s]\n", label, sel_name, enc ? enc : "?");
+    return true;
 }
 
-void probe_replaykit_photos(Class mw_cls)
+void install_save_hooks(Class mw_cls)
 {
-    static const char *const mw_keys[] = {
-        "finish", "save", "Save", "photo", "Photo", "camera", "Camera", "asset"
-    };
-    log_matching_methods("-[RPMovieWriter]", mw_cls, mw_keys, sizeof(mw_keys) / sizeof(mw_keys[0]));
+    hook_checked("-[RPMovieWriter]", mw_cls,
+        "finishWritingWithHandler:", 3, true, &original_finish_handler, (IMP)replaced_finish_handler);
+    hook_checked("-[RPMovieWriter]", mw_cls,
+        "finishWritingAndSaveToCameraRollWithSessionID:mixAudioTracks:handler:", 5, true, &original_finish_and_save, (IMP)replaced_finish_and_save);
+
     Class pu_cls = objc_getClass("RPPhotosUtility");
-    static const char *const pu_keys[] = {
-        "save", "Save", "video", "Video", "photo", "Photo", "asset", "Asset", "roll", "Roll"
-    };
-    log_matching_methods("+[RPPhotosUtility]", pu_cls ? object_getClass((id)pu_cls) : nullptr,
-        pu_keys, sizeof(pu_keys) / sizeof(pu_keys[0]));
-    log_matching_methods("-[RPPhotosUtility]", pu_cls, pu_keys, sizeof(pu_keys) / sizeof(pu_keys[0]));
+    Class pu_meta = pu_cls ? object_getClass((id)pu_cls) : nullptr;
+    if (!pu_meta) {
+        iris_plugin_log("iris_rk: RPPhotosUtility metaclass not found\n");
+        return;
+    }
+    hook_checked("+[RPPhotosUtility]", pu_meta,
+        "exportVideoToPhotosLibrary:completionHandler:", 4, true, &original_export_library, (IMP)replaced_export_library);
+    hook_checked("+[RPPhotosUtility]", pu_meta,
+        "exportVideoToPhotosAsynchronously:mixAudioTracks:completionHandler:", 5, true, &original_export_async, (IMP)replaced_export_async);
+    hook_checked("+[RPPhotosUtility]", pu_meta,
+        "showAlertFailedSaveToPhotosWithError:", 3, false, &original_show_alert_failed, (IMP)replaced_show_alert_failed);
 }
 
 void install_hook(void)
@@ -276,8 +335,7 @@ void install_hook(void)
         original_init = method_getImplementation(method);
         method_setImplementation(method, (IMP)replaced_init);
         iris_plugin_log("iris_rk: RPMovieWriter hook installed (attempts=%d)\n", attempts);
-        install_finish_hook(cls);
-        probe_replaykit_photos(cls);
+        install_save_hooks(cls);
         return;
     }
     if (++attempts >= 50) {

@@ -363,6 +363,7 @@ is_core_job(const char *filename)
 		"com.apple.trustd.plist",
 		"com.apple.configd.plist",
 		"com.apple.mDNSResponder.plist",
+		"com.apple.airplayd.plist",
 		"com.apple.wifid.plist",
 		"com.apple.tccd.plist",
 		"com.apple.mobile.installd.plist",
