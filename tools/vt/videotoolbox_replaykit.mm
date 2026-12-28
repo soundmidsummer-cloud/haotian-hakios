@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -166,34 +167,56 @@ void adjust_writer_format(CGSize *size, id *codec, long setting)
         (int)size->width, (int)size->height);
 }
 
-ErrorCompletionHandler wrap_err_handler(const char *tag, const char *path_c, id handler)
+struct WrapCtx {
+    char tag[64];
+    char path[1024];
+    void *cb_raw;
+};
+
+pthread_mutex_t g_wrap_lock = PTHREAD_MUTEX_INITIALIZER;
+WrapCtx g_wrap_ring[16];
+unsigned int g_wrap_next;
+
+WrapCtx *alloc_wrap_ctx(const char *tag, const char *path_c, id handler)
 {
-    char saved_path[1024];
-    if (path_c && path_c[0] != '\0') {
-        size_t n = strlen(path_c);
-        if (n >= sizeof(saved_path)) n = sizeof(saved_path) - 1;
-        memcpy(saved_path, path_c, n);
-        saved_path[n] = '\0';
-    } else {
-        copy_last_output_path(saved_path, sizeof(saved_path));
+    pthread_mutex_lock(&g_wrap_lock);
+    WrapCtx *ctx = &g_wrap_ring[g_wrap_next & 15u];
+    g_wrap_next++;
+    void *stale = __sync_lock_test_and_set(&ctx->cb_raw, (void *)0);
+    if (stale) {
+        _Block_release(stale);
     }
-    __block char cap_path[1024];
-    memcpy(cap_path, saved_path, sizeof(cap_path));
-    __block char cap_tag[64];
-    size_t tn = strlen(tag);
-    if (tn >= sizeof(cap_tag)) tn = sizeof(cap_tag) - 1;
-    memcpy(cap_tag, tag, tn);
-    cap_tag[tn] = '\0';
-    __block ErrorCompletionHandler pending = handler ? (ErrorCompletionHandler)Block_copy((ErrorCompletionHandler)handler) : nullptr;
-    return ^(NSError *err) {
-        log_nserror(cap_tag, cap_path, err);
-        ErrorCompletionHandler cb = pending;
-        pending = nullptr;
-        if (cb) {
-            cb(err);
-            Block_release(cb);
-        }
-    };
+    if (tag && tag[0] != '\0') {
+        size_t tn = strlen(tag);
+        if (tn >= sizeof(ctx->tag)) tn = sizeof(ctx->tag) - 1;
+        memcpy(ctx->tag, tag, tn);
+        ctx->tag[tn] = '\0';
+    } else {
+        ctx->tag[0] = '\0';
+    }
+    if (path_c && path_c[0] != '\0') {
+        size_t pn = strlen(path_c);
+        if (pn >= sizeof(ctx->path)) pn = sizeof(ctx->path) - 1;
+        memcpy(ctx->path, path_c, pn);
+        ctx->path[pn] = '\0';
+    } else {
+        copy_last_output_path(ctx->path, sizeof(ctx->path));
+    }
+    if (handler) {
+        ctx->cb_raw = _Block_copy((const void *)handler);
+    }
+    pthread_mutex_unlock(&g_wrap_lock);
+    return ctx;
+}
+
+void finish_wrap_ctx(WrapCtx *ctx, NSError *err)
+{
+    log_nserror(ctx->tag, ctx->path, err);
+    void *raw = __sync_lock_test_and_set(&ctx->cb_raw, (void *)0);
+    if (raw) {
+        ((ErrorCompletionHandler)raw)(err);
+        _Block_release(raw);
+    }
 }
 
 id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
@@ -216,7 +239,10 @@ void replaced_finish_handler(id self, SEL _cmd, id handler)
     copy_last_output_path(path_copy, sizeof(path_copy));
     iris_plugin_log("iris_rk: finishWritingWithHandler enter path=%s has_cb=%d\n",
         path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
-    ErrorCompletionHandler wrapped = wrap_err_handler("finishWritingWithHandler", path_copy, handler);
+    WrapCtx *ctx = alloc_wrap_ctx("finishWritingWithHandler", path_copy, handler);
+    ErrorCompletionHandler wrapped = ^(NSError *err) {
+        finish_wrap_ctx(ctx, err);
+    };
     ((void (*)(id, SEL, id))original_finish_handler)(self, _cmd, wrapped);
 }
 
@@ -228,7 +254,10 @@ void replaced_finish_and_save(id self, SEL _cmd, id session_id, BOOL mix_audio, 
     iris_plugin_log("iris_rk: finishAndSave enter sid=%s mix=%d path=%s has_cb=%d\n",
         sid ? sid : "?", mix_audio ? 1 : 0,
         path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
-    ErrorCompletionHandler wrapped = wrap_err_handler("finishAndSave", path_copy, handler);
+    WrapCtx *ctx = alloc_wrap_ctx("finishAndSave", path_copy, handler);
+    ErrorCompletionHandler wrapped = ^(NSError *err) {
+        finish_wrap_ctx(ctx, err);
+    };
     ((void (*)(id, SEL, id, BOOL, id))original_finish_and_save)(self, _cmd, session_id, mix_audio, wrapped);
 }
 
@@ -249,7 +278,10 @@ void replaced_export_library(id self, SEL _cmd, id url, id handler)
     }
     iris_plugin_log("iris_rk: exportVideoToPhotosLibrary enter path=%s %s has_cb=%d\n",
         path_c ? path_c : "(nil)", sz_buf, handler ? 1 : 0);
-    ErrorCompletionHandler wrapped = wrap_err_handler("exportVideoToPhotosLibrary", path_c, handler);
+    WrapCtx *ctx = alloc_wrap_ctx("exportVideoToPhotosLibrary", path_c, handler);
+    ErrorCompletionHandler wrapped = ^(NSError *err) {
+        finish_wrap_ctx(ctx, err);
+    };
     ((void (*)(id, SEL, id, id))original_export_library)(self, _cmd, url, wrapped);
 }
 
@@ -270,7 +302,10 @@ void replaced_export_async(id self, SEL _cmd, id url, BOOL mix_audio, id handler
     }
     iris_plugin_log("iris_rk: exportVideoToPhotosAsync enter path=%s %s mix=%d has_cb=%d\n",
         path_c ? path_c : "(nil)", sz_buf, mix_audio ? 1 : 0, handler ? 1 : 0);
-    ErrorCompletionHandler wrapped = wrap_err_handler("exportVideoToPhotosAsync", path_c, handler);
+    WrapCtx *ctx = alloc_wrap_ctx("exportVideoToPhotosAsync", path_c, handler);
+    ErrorCompletionHandler wrapped = ^(NSError *err) {
+        finish_wrap_ctx(ctx, err);
+    };
     ((void (*)(id, SEL, id, BOOL, id))original_export_async)(self, _cmd, url, mix_audio, wrapped);
 }
 
