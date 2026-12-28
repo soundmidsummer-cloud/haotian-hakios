@@ -12,7 +12,7 @@ PHASES = (
     ("steady", 300, "继续同一重载，不额外加热"),
     ("cool", 180, "退出负载并静置"),
 )
-FAIL = re.compile(r"panic\(cpu|HWSCHED fault|GPU fault -|NO_RANGE:|not ACKed; locking|queue corrupt|SMMU fault|wide pair blocked:|park blocked:|cache_dump: FAIL", re.I)
+FAIL = re.compile(r"panic\(cpu|HWSCHED fault|GPU fault -|NO_RANGE:|not ACKed; locking|queue corrupt|SMMU fault|wide pair blocked:|park blocked:|cache_dump: FAIL|cache_seed FAILED|o2 trial restore60=0", re.I)
 DIAG = re.compile(r"diag: t=(\d+)s temp=(\S+) C step=(\d+)/(\d+) gpu=(\d+) swap=(\d+)")
 
 

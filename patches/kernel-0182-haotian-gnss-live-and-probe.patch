@@ -1,0 +1,469 @@
+diff --git a/components/location/gnss_device.cpp b/components/location/gnss_device.cpp
+index 9b583a3..aeb8f75 100644
+--- a/components/location/gnss_device.cpp
++++ b/components/location/gnss_device.cpp
+@@ -59,6 +59,10 @@
+ #include <memory>
+ #include <string>
+ #include <vector>
++#include <fcntl.h>
++#include <unistd.h>
++#include "../../include/board/loc.h"
++#include "haotian_gnss.h"
+ 
+ #define HK_EXPORT extern "C" __attribute__((visibility("default")))
+ 
+@@ -294,7 +298,26 @@ struct Position {
+ 	int64_t utcMs; /* 0: take the system's time */
+ };
+ 
+-bool readKernel(Position *p)
++static void liveNote(const char *event, unsigned count)
++{
++	static unsigned lines;
++	if (__atomic_fetch_add(&lines, 1u, __ATOMIC_RELAXED) >= 40) return;
++	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++	if (fd >= 0) {
++		dprintf(fd, "hkgnss: %s %u\n", event, count);
++		close(fd);
++	}
++}
++
++static bool freshSample(const hakios_gnss_sample &sample, uint32_t last)
++{
++	const auto &k = sample.fix;
++	return k.version == 3 && k.valid == 1 && k.session_status <= 1 && sample.reports != last &&
++	    sample.age_us <= 3000000ULL && (k.has & HAKIOS_GNSS_HAS_UTC) &&
++	    k.utc_ms >= 315964800000LL && k.utc_ms < 4102444800000LL;
++}
++
++bool readKernel(Position *p, bool live, uint32_t &last, uint32_t &gps)
+ {
+ 	/*
+ 	 * kern.hakios.gnss: struct hakios_gnss_fix version 2 (kernel/overlay/bsd/sys/board/loc.h), the
+@@ -302,17 +325,18 @@ bool readKernel(Position *p)
+ 	 * come as their IEEE bits (doubles for latitude and longitude, floats for the rest) and are converted
+ 	 * and checked here. ENODEV: the modem's location service is not there (no receiver).
+ 	 */
+-	struct {
+-		uint32_t version, valid;
+-		uint64_t lat, lon;
+-		uint32_t alt, hacc, vacc, speed, course, has;
+-		int64_t utcMs;
+-		uint32_t satellites, sessionStatus;
+-	} k;
+-	static_assert(sizeof(k) == 64, "struct hakios_gnss_fix");
+-	size_t n = sizeof(k);
+-	if (sysctlbyname("kern.hakios.gnss", &k, &n, nullptr, 0) != 0 || n != sizeof(k) || k.version != 2)
++	hakios_gnss_sample sample{};
++	auto &k = sample.fix;
++	static_assert(sizeof(k) == 64 && sizeof(sample) == 80, "GNSS kernel ABI");
++	size_t n = live ? sizeof(sample) : sizeof(k);
++	if (sysctlbyname("kern.hakios.gnss", &sample, &n, nullptr, 0) != 0) return false;
++	if (live) {
++		if (n != sizeof(sample) || !freshSample(sample, last)) return false;
++		last = sample.reports;
++		gps = sample.gps_used;
++	} else if (n != sizeof(k) || k.version != 2) {
+ 		return false;
++	}
+ 	auto d = [](uint64_t bits) { double v; memcpy(&v, &bits, sizeof v); return v; };
+ 	auto f = [](uint32_t bits) { float v; memcpy(&v, &bits, sizeof v); return (double)v; };
+ 	Position q = {0, d(k.lat), d(k.lon), 0, f(k.hacc), 0, -1, -1, 0};
+@@ -320,17 +344,18 @@ bool readKernel(Position *p)
+ 	if (k.has & (1u << 1)) q.vacc = f(k.vacc);
+ 	if (k.has & (1u << 2)) q.speed = f(k.speed);
+ 	if (k.has & (1u << 3)) q.course = f(k.course);
+-	if (k.has & (1u << 4)) q.utcMs = k.utcMs;
++	if (k.has & (1u << 4)) q.utcMs = k.utc_ms;
+ 	q.valid = k.valid && std::isfinite(q.lat) && std::isfinite(q.lon) && q.lat >= -90 && q.lat <= 90 &&
+ 	    q.lon >= -180 && q.lon <= 180 && std::isfinite(q.hacc) && q.hacc > 0 &&
+ 	    !(q.lat == 0 && q.lon == 0);
++	if (live && q.lon == -180) q.lon = 180;
+ 	if (!std::isfinite(q.speed) || q.speed < 0) q.speed = -1;
+ 	if (!std::isfinite(q.course) || q.course < 0 || q.course >= 360) q.course = -1;
+ 	if (!std::isfinite(q.alt)) q.alt = 0;
+ 	if (!std::isfinite(q.vacc) || q.vacc < 0) q.vacc = 0;
+ 	static unsigned said;
+ 	if (said++ < 3 || said % 60 == 0)
+-		LOG("#hkgnss,kernel,valid,%u,status,%u,satellites,%u,hacc,%.1f", q.valid, k.sessionStatus, k.satellites, q.hacc);
++		LOG("#hkgnss,kernel,valid,%u,status,%u,satellites,%u,hacc,%.1f", q.valid, k.session_status, k.satellites, q.hacc);
+ 	*p = q;
+ 	return true;
+ }
+@@ -426,14 +451,16 @@ public:
+ 	explicit HakiosDevice(const Done &onEvent) : onEvent_(onEvent)
+ 	{
+ 		q_ = dispatch_queue_create("com.hakios.gnss", DISPATCH_QUEUE_SERIAL);
++		if (live_) liveNote("device", 1);
+ 		LOG("#hkgnss,created");
+ 		/* The function gpsd hands newGnssDevice() is its "#gdm,newGnssDevice,callback": GnssDeviceManager::
+ 		 * onNewGnssDevice(Result). libolaf answers it once the receiver has booted; until it is called gpsd's
+ 		 * device queue waits, its watchdog stops being kicked and after 60 s gpsd force-exits (QueueHang).
+ 		 * We have nothing to boot: answer success, a moment after gpsd has the device pointer in hand. */
++		Done notify = onEvent_;
+ 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), q_, ^{
+ 			LOG("#hkgnss,newGnssDevice,callback,success");
+-			if (onEvent_) onEvent_(kSuccess);
++			if (notify) notify(kSuccess);
+ 		});
+ 	}
+ 	~HakiosDevice() override
+@@ -601,10 +628,12 @@ private:
+ 	{
+ 		if (timer_) return;
+ 		timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q_);
++		if (!timer_) return;
+ 		dispatch_source_set_timer(timer_, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC, NSEC_PER_SEC / 20);
+ 		dispatch_source_set_event_handler(timer_, ^{ tick(); });
+ 		dispatch_resume(timer_);
+ 		wantKernelSession(1);
++		if (live_) liveNote("start", 1);
+ 		LOG("#hkgnss,session,started");
+ 	}
+ 	void stopTimer()
+@@ -614,13 +643,20 @@ private:
+ 		dispatch_release(timer_);
+ 		timer_ = nullptr;
+ 		wantKernelSession(0);
++		if (live_) liveNote("stop", 1);
+ 		LOG("#hkgnss,session,stopped");
+ 	}
+ 	void tick()
+ 	{
+ 		Position p;
+ 		const char *from = "kernel";
+-		if (!readKernel(&p)) { from = "file"; if (!readTestFile(&p)) { noFix("no source"); return; } }
++		uint32_t gps = 0;
++		if (live_ && (++ticks_ % 3) == 0) wantKernelSession(1);
++		if (!readKernel(&p, live_, last_, gps)) {
++			if (live_) { noFix("waiting for fresh QMI"); return; }
++			from = "file";
++			if (!readTestFile(&p)) { noFix("no source"); return; }
++		}
+ 		if (!p.valid) { noFix(from); return; }
+ 		if (!pvtm_ || !*pvtm_) { noFix("no PVTM callback"); return; }
+ 
+@@ -655,17 +691,32 @@ private:
+ 			LOG("#hkgnss,fix,%llu,from,%s,hacc,%.1f,content,%u,estTech,%u", sent_, from, fix->semiMajorHorizUnc,
+ 			    fix->gnssContent, fix->estTech);
+ 		std::vector<SvInfo> sv;
+-		testSatellites(&sv);
++		if (live_) {
++			for (unsigned bit = 0; bit < 32; bit++) {
++				if (!(gps & (1u << bit))) continue;
++				SvInfo sat{};
++				sat.system = 1;
++				sat.prn = (uint8_t)(bit + 1);
++				sv.push_back(std::move(sat));
++			}
++			if (sent_ <= 3 || sent_ % 60 == 0) liveNote("pvtm-submit-gps", (unsigned)sv.size());
++		} else {
++			testSatellites(&sv);
++		}
+ 		if (sent_ <= 3 && !sv.empty()) LOG("#hkgnss,svs,%zu", sv.size());
+ 		std::vector<ReceiverBandCorrections> rbc;
+ 		(*pvtm_)(std::move(fix), nullptr, std::move(sv), std::move(rbc), nullptr, nullptr);
+ 	}
+ 	void noFix(const char *why)
+ 	{
+-		if (++missed_ <= 3 || missed_ % 60 == 0)
++		if (++missed_ <= 3 || missed_ % 60 == 0) {
++			if (live_) liveNote("waiting", (unsigned)missed_);
+ 			LOG("#hkgnss,nofix,%s,%llu", why, missed_);
++		}
+ 	}
+ 
++	const bool live_ = haotian_live();
++	uint32_t last_ = 0, ticks_ = 0;
+ 	dispatch_queue_t q_;
+ 	dispatch_source_t timer_ = nullptr;
+ 	PvtmReport *pvtm_ = nullptr;
+diff --git a/components/location/haotian_gnss.h b/components/location/haotian_gnss.h
+new file mode 100644
+index 0000000..ce7b934
+--- /dev/null
++++ b/components/location/haotian_gnss.h
+@@ -0,0 +1,16 @@
++/* Only enable the matched gpsd + locationd adaptation for this RAM session. */
++static bool
++haotian_live(void)
++{
++	char args[2048];
++	size_t n = sizeof(args) - 1;
++	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0 || n >= sizeof(args)) return false;
++	args[n] = 0;
++	const char *p = args;
++	while (*p) {
++		while (*p == ' ') ++p;
++		if (!strncmp(p, "gnss_live=1", 11) && (!p[11] || p[11] == ' ')) return true;
++		while (*p && *p != ' ') ++p;
++	}
++	return false;
++}
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 1c8c43c..5911291 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -30,6 +30,7 @@
+ #include <unistd.h>
+ #include <libkern/OSCacheControl.h>
+ #include <mach-o/dyld.h>
++#include <mach-o/getsect.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+@@ -42,6 +43,7 @@
+ #include <sys/sysctl.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <dispatch/dispatch.h>
++#include "haotian_gnss.h"
+ 
+ extern int proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t buffersize);
+ extern bool $s7CoreGPS11isAvailableSbyF(void) __asm__("_$s7CoreGPS11isAvailableSbyF");
+@@ -298,6 +300,17 @@ apply_patches(void)
+ 	}
+ 	note("#hklocd,patch,image slide=%x,%d", (int)slide, 0);
+ 	locationd_slide = slide;
++	/* 23G90: do not try the 24B119 instructions or step offsets.
++	 * Report just the executable text range for PID-matched offline frames.
++	 * hk_crash_report's "slide" is the shared region, NOT this image. */
++	if (haotian_live()) {
++		unsigned long bytes = 0;
++		const uint8_t *text = getsectiondata((const struct mach_header_64 *)mh, "__TEXT", "__text", &bytes);
++		if (text && bytes)
++			loc_console("hklocd: pid=%d text=%lx bytes=%lx image=%lx\n", getpid(),
++			    (unsigned long)text, bytes, (unsigned long)mh);
++		return;
++	}
+ 	locationd_found = true;
+ 	for (size_t k = 0; k < sizeof(patches) / sizeof(patches[0]); k++) {
+ 		const struct patch *p = &patches[k];
+diff --git a/drivers/board/loc.c b/drivers/board/loc.c
+index af4b715..5709065 100644
+--- a/drivers/board/loc.c
++++ b/drivers/board/loc.c
+@@ -112,6 +112,7 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 	const uint8_t *data = frame;
+ 	struct hakios_loc_state next;
+ 	uint16_t message, payload_size;
++	unsigned sessions = 0, statuses = 0, lists = 0;
+ 	bool report, have_lat = false, have_lon = false, have_hacc = false, changed = false;
+ 
+ 	if (state == NULL || data == NULL || length < 7) return -1;
+@@ -125,6 +126,8 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 		/* a report stands alone: nothing of the last one is carried over */
+ 		next.fix = (struct hakios_gnss_fix){ .version = 2 };
+ 		next.reports++;
++		next.gps_used = 0;
++		next.session_ok = false;
+ 		next.technology = 0;
+ 		changed = true;
+ 	}
+@@ -214,7 +217,15 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 			changed = true;
+ 		} else if (report) {
+ 			switch (type) {
+-			case 0x01: if (size == 4) next.fix.session_status = le32(value); break;
++			case 0x01:
++				statuses++;
++				if (size == 4) next.fix.session_status = le32(value);
++				else statuses = 2;
++				break;
++			case 0x02:
++				sessions++;
++				next.session_ok = size == 1 && value[0] == LOC_SESSION_ID;
++				break;
+ 			case 0x10: if (size == 8) { next.fix.lat = le64(value); have_lat = true; } break;
+ 			case 0x11: if (size == 8) { next.fix.lon = le64(value); have_lon = true; } break;
+ 			case 0x12: if (size == 4) { next.fix.hacc = le32(value); have_hacc = true; } break;
+@@ -224,7 +235,20 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 			case 0x20: if (size == 4) { next.fix.course = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_COURSE; } break;
+ 			case 0x23: if (size == 4) next.technology = le32(value); break;
+ 			case 0x25: if (size == 8) { next.fix.utc_ms = (int64_t)le64(value); next.fix.has |= HAKIOS_GNSS_HAS_UTC; } break;
+-			case 0x2c: if (size >= 1) next.fix.satellites = value[0]; break;
++			case 0x2c:
++				/* LOC Position Report: count followed by little-endian u16 SV IDs.
++				 * Only 1..32 are unambiguous GPS PRNs. Never invent SVs from a count. */
++				if (size >= 1) next.fix.satellites = value[0];
++				lists++;
++				if (size && size == 1u + 2u * value[0]) {
++					for (unsigned i = 0; i < value[0]; ++i) {
++						unsigned prn = le16(value + 1 + 2*i);
++						if (prn >= 1 && prn <= 32) next.gps_used |= 1u << (prn - 1);
++					}
++				} else {
++					lists = 2;
++				}
++				break;
+ 			default: break;
+ 			}
+ 		}
+@@ -247,6 +271,8 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
+ 		 */
+ 		next.fix.valid = have_lat && have_lon && hacc_ok && (next.technology & LOC_TECHNOLOGY_SATELLITE) &&
+ 		    (next.fix.session_status == 0 || next.fix.session_status == 1);
++		next.session_ok = next.session_ok && sessions == 1 && statuses == 1 && lists <= 1;
++		if (!next.session_ok || !next.fix.valid) next.gps_used = 0;
+ 		if (next.fix.valid) next.fixes++;
+ 	}
+ 	if (!changed) return 0;
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index c76605e..6aa5a6c 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -6601,6 +6601,23 @@ step_nas(void)
+  * receiver rather than no fix.
+  */
+ static volatile int gnss_wanted;
++static bool gnss_live, gnss_probe;
++static uint64_t gnss_report_us, gnss_lease_us, gnss_probe_start;
++static bool gnss_probe_done;
++
++/* A diagnostic acquisition expires even with no fixes. A live gpsd renews
++ * its lease on its existing 1 Hz timer. Never create an idle polling thread. */
++static bool
++gnss_probe_active(uint64_t now, uint64_t start)
++{
++	return now >= start && now - start < 120000000ULL;
++}
++
++static bool
++gnss_sample_fresh(uint64_t now, uint64_t stamp)
++{
++	return stamp && now >= stamp && now - stamp <= 3000000ULL;
++}
+ /*
+  * The receiver goes on for a while after gpsd's session ends. locationd tries GNSS in short sessions -- three
+  * seconds, again a few seconds later, while the phone lies still --, and the modem's receiver needs from
+@@ -6653,6 +6670,7 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
+ 	static int32_t told_engine = -1, told_error;
+ 
+ 	lck_mtx_lock(&gnss_lock);
++	if (state->reports != gnss_seen.reports) gnss_report_us = now_us();
+ 	gnss_fix = state->fix;
+ 	gnss_seen = *state;
+ 	lck_mtx_unlock(&gnss_lock);
+@@ -6825,13 +6843,39 @@ gnss_advance(void)
+ 			    error == 0 ? "sent" : "NOT SENT");
+ 		}
+ 	}
+-	bool wanted = gnss_wanted || now_us() < gnss_linger_until;
++	uint64_t now = now_us();
++	bool probing = false;
++	if (gnss_probe && !gnss_probe_done) {
++		if (!gnss_probe_start) {
++			gnss_probe_start = now;
++			tell("loc: probe begin 120s\n");
++		}
++		probing = gnss_probe_active(now, gnss_probe_start);
++		if (!probing) {
++			gnss_probe_done = true;
++			tell("loc: probe end reports=%u fixes=%u\n", loc.state.reports, loc.state.fixes);
++		}
++	}
++	lck_mtx_lock(&gnss_lock);
++	if (gnss_live && gnss_wanted && now >= gnss_lease_us) {
++		gnss_wanted = 0;
++		gnss_linger_until = 0;
++	}
++	bool wanted = probing || gnss_wanted || now < gnss_linger_until;
++	lck_mtx_unlock(&gnss_lock);
+ 	if (wanted && !loc.running) {
+ 		int error = hakios_loc_client_start(&loc);
+ 		printf("loc: a session is asked for: %s\n", error == 0 ? "started" : "the request could not be sent");
+ 	} else if (!wanted && loc.running) {
+-		(void)hakios_loc_client_stop(&loc);
+-		printf("loc: the session is stopped\n");
++		int error = hakios_loc_client_stop(&loc);
++		if (gnss_live || gnss_probe) {
++			lck_mtx_lock(&gnss_lock);
++			gnss_report_us = 0;
++			gnss_fix.valid = 0;
++			lck_mtx_unlock(&gnss_lock);
++			if (error) loc.running = true;  /* retry on the next modem tick */
++		}
++		printf("loc: stop request %s\n", error ? "failed" : "sent");
+ 	}
+ }
+ 
+@@ -6847,6 +6891,15 @@ hakios_gnss_open(const struct hakios_qrtr_ops *ops)
+ 		return false;
+ 	}
+ 	if (hakios_loc_client_open(&loc, ops, loc_changed, NULL) == 0) {
++		uint32_t live = 0, probe = 0;
++		(void)PE_parse_boot_argn("gnss_live", &live, sizeof(live));
++		(void)PE_parse_boot_argn("gnss_probe", &probe, sizeof(probe));
++		lck_mtx_lock(&gnss_lock);
++		gnss_live = live == 1;
++		gnss_probe = probe == 1;
++		if (gnss_live && gnss_wanted) gnss_lease_us = now_us() + 10000000ULL;
++		gnss_report_us = 0;
++		lck_mtx_unlock(&gnss_lock);
+ 		loc_opened = true;
+ 		gnss_last_tick_us = 0;
+ 		return true;
+@@ -6895,6 +6948,16 @@ sysctl_gnss SYSCTL_HANDLER_ARGS
+ 	}
+ 	lck_mtx_lock(&gnss_lock);
+ 	fix = gnss_fix;
++	if (gnss_live && req->oldlen == sizeof(struct hakios_gnss_sample)) {
++		uint64_t now = now_us();
++		struct hakios_gnss_sample sample = { .fix = fix, .reports = gnss_seen.reports,
++		    .gps_used = gnss_seen.gps_used, .age_us = now - gnss_report_us };
++		sample.fix.version = 3;
++		if (!gnss_wanted || !loc.running || !gnss_seen.session_ok ||
++		    !gnss_sample_fresh(now, gnss_report_us)) sample.fix.valid = 0;
++		lck_mtx_unlock(&gnss_lock);
++		return SYSCTL_OUT(req, &sample, sizeof(sample));
++	}
+ 	lck_mtx_unlock(&gnss_lock);
+ 	fix.version = 2;
+ 	return SYSCTL_OUT(req, &fix, sizeof(fix));
+@@ -6910,11 +6973,17 @@ sysctl_gnss_run SYSCTL_HANDLER_ARGS
+ 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+ 		return error;
+ 	}
++	lck_mtx_lock(&gnss_lock);
++	if (gnss_live && value) {
++		gnss_lease_us = now_us() + 10000000ULL;
++		if (!gnss_wanted) gnss_report_us = 0;
++	}
+ 	if (gnss_wanted && value == 0) {
+ 		gnss_linger_until = now_us() + GNSS_LINGER_US;
+ 	}
++	if (!gnss_live || gnss_wanted != (value != 0)) gnss_poke = true;
+ 	gnss_wanted = value != 0;
+-	gnss_poke = true;
++	lck_mtx_unlock(&gnss_lock);
+ 	return 0;
+ }
+ 
+diff --git a/include/board/loc.h b/include/board/loc.h
+index 9eda791..297d442 100644
+--- a/include/board/loc.h
++++ b/include/board/loc.h
+@@ -96,6 +96,14 @@ struct hakios_loc_xtra {
+ 	uint32_t refused;          /* Inject XTRA Data requests the receiver's response refused */
+ 	int32_t refused_error;     /* the last one's QMI error (94: not supported) */
+ };
++/* Extended read by gpsd only on gnss_live=1. The original 64-byte v2
++ * read remains available; no new coordinate-bearing sysctl. */
++struct hakios_gnss_sample {
++	struct hakios_gnss_fix fix;
++	uint32_t reports;
++	uint32_t gps_used;  /* bit n-1 for GPS PRN n from this report's TLV 0x2c */
++	uint64_t age_us;
++};
+ struct hakios_loc_state {
+ 	struct hakios_gnss_fix fix;
+ 	int32_t engine;            /* Engine State: 1 on, 2 off; 0: none told */
+@@ -111,6 +119,8 @@ struct hakios_loc_state {
+ 	int32_t time_status;       /* and Inject UTC Time; -1: none yet */
+ 	uint32_t positions_given, times_given;
+ 	struct hakios_loc_xtra xtra;
++	uint32_t gps_used;
++	bool session_ok;
+ };
+ 
+ /* Apply one complete QMI LOC frame. 1: state changed; 0: ignored; -1: malformed. */

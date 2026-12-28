@@ -1,0 +1,110 @@
+diff --git a/init/init.c b/init/init.c
+index c291e1a..46dac6c 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -1404,6 +1404,88 @@ mount_var_apfs(void)
+ 	return 1;
+ }
+ 
++/* Read a private, host-verified HTCACHE1 from the immutable boot image.
++ * Only before launchd, on fresh RAM /var. No links, truncation or overwrite.
++ * One stream lets APFS compress across small files without growing var.skel. */
++static int
++seed_exact(int fd, void *dst, size_t len)
++{
++	char *p = dst;
++	while (len) {
++		ssize_t n = read(fd, p, len);
++		if (n <= 0) return 0;
++		p += n;
++		len -= (size_t)n;
++	}
++	return 1;
++}
++
++static int
++seed_output(char *path, unsigned length)
++{
++	static const char *const roots[] = {
++		"annibale-aircache/", "annibale-ir3cache/", "annibale-nircache/", "annibale-pipeharvest/"
++	};
++	char *name = path + strlen("/private/var/db/");
++	int matched = 0;
++	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		if (strncmp(name, roots[i], strlen(roots[i])) == 0) matched = 1;
++	}
++	if (!matched) return -1;
++	unsigned part = 0;
++	for (unsigned i = 0; i <= length; i++) {
++		unsigned char ch = name[i];
++		if (i != length && (ch < 32 || ch == 127 || ch == '\\')) return -1;
++		if (i == length || ch == '/') {
++			struct stat st;
++			unsigned n = i - part;
++			if (n == 0 || n > 255 || (name[part] == '.' &&
++			    (n == 1 || (n == 2 && name[part + 1] == '.')))) return -1;
++			if (i == length) break;
++			name[i] = 0;
++			if ((mkdir(path, 0777) != 0 && errno != EEXIST) || lstat(path, &st) != 0 ||
++			    (st.st_mode & S_IFMT) != S_IFDIR || chmod(path, 0777) != 0) return -1;
++			name[i] = '/';
++			part = i + 1;
++		}
++	}
++	return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
++}
++
++static int
++seed_read(int fd, unsigned *files)
++{
++	static char block[16384];
++	char path[sizeof("/private/var/db/") + 512] = "/private/var/db/";
++	char *name = path + strlen(path);
++	unsigned left = (64u << 20) - 8u;
++	if (!seed_exact(fd, block, 8) || memcmp(block, "HTCACHE1", 8)) return 0;
++	for (;;) {
++		uint8_t h[6];
++		if (left < 6 || !seed_exact(fd, h, 6)) return 0;
++		left -= 6;
++		unsigned len = h[0] | (h[1] << 8);
++		uint32_t size = h[2] | (h[3] << 8) | (h[4] << 16) | ((uint32_t)h[5] << 24);
++		if (!len && !size) return *files != 0 && read(fd, block, 1) == 0;
++		if (!len || len > 512 || len > left || size > left - len || *files >= 8192 ||
++		    !seed_exact(fd, name, len)) return 0;
++		left -= len + size;
++		name[len] = 0;
++		int out = seed_output(path, len);
++		if (out < 0) return 0;
++		while (size) {
++			unsigned n = size < sizeof(block) ? size : sizeof(block);
++			if (!seed_exact(fd, block, n) || write(out, block, n) != (ssize_t)n) break;
++			size -= n;
++		}
++		if (close(out) != 0 || size || chmod(path, 0666) != 0) {
++			(void)unlink(path);
++			return 0;
++		}
++		(*files)++;
++	}
++}
++
+ static void
+ mount_writable(void)
+ {
+@@ -1485,6 +1567,16 @@ mount_writable(void)
+ 	(void)mkdir("/private/var/db/annibale-pipeharvest", 0777);
+ 	(void)chmod("/private/var/db/annibale-pipeharvest", 0777);
+ 
++	const char *seed = boot_arg("cache_seed");
++	if (seed && strcmp(seed, "1") == 0) {
++		unsigned restored = 0;
++		int in = ok && !var_is_apfs ? open(in_image("/etc/cache.seed"), O_RDONLY | O_NOFOLLOW, 0) : -1;
++		int good = in >= 0 && seed_read(in, &restored);
++		if (in >= 0) close(in);
++		printf("init: cache_seed %s files=%u\n", good ? "OK" : "FAILED", restored);
++		check(good, "restore RAM shader cache");
++	}
++
+ 	/*
+ 	 * the wall clock: without a time of day the lock screen's wallpaper (Mercury, which follows it)
+ 	 * and every calendar are wrong; the host passes its time as epoch=SECONDS, a little before the

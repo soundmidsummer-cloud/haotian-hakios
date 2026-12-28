@@ -1,5 +1,7 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
+**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](docs/O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+
 **当前进度**　[双网桌面回归](docs/FULL_RETEST.md) 的 `fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore，200 项校验）已完成 4 轮纯 RAM 实机复测与 1 轮 `--cache-export 300`（**5,139 文件 / 56.46 MB**），确认控制中心运营商叠层与 `cache_dump.c` 递归修复 PASS，设备持续报告 `13279 MB`（`set aside 13280 MB`），补齐 `sensors-dump` 后自动亮度恢复正常；仍待解决全量缓存 `var.skel` 256 KiB / `32 MiB` 暂存上限、设置首页 `_CTServerConnectionGetCellularDataSettings`、`locationd` `SIGABRT` 与 `~60.3 Hz` 物理 TE。当前产品仍为 iPhone 17 / V57AP；`V54AP` / `1320×2868` IDNT 切换与 `dpu_wide=1` 仍为 `PENDING_DEVICE_TEST`。下方早期阶段数字仅对应各自提交。
 
 - **合并主线更新（2026-12-27）**：已将 `origin/main` = `afa9097`（真机验收基线 `16dde6e` / `kernel-0167..0171`）合入 `port/iphone17promax`；本分支独有的显示双缓冲与驻留窗口保护补丁顺延为 `kernel-0172..0173`（共计 `172 kernel + 8 OpenCore = 180 patches`）。

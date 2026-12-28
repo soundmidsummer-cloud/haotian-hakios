@@ -1,0 +1,91 @@
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 3feb9b4..f9dabd1 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -1183,6 +1183,86 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+  	mov 	x0, sp								// x0 = &pcb
+  	// Loads authed $x0->ss_64.pc into x1 and $x0->ss_64.cpsr into w2
+  	AUTH_THREAD_STATE_IN_X0	x20, x21, x22, x23, x24, x25, el0_state_allowed=1
++diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
++--- a/osfmk/arm64/loose_ends.c
+++++ b/osfmk/arm64/loose_ends.c
++@@ -30,6 +30,7 @@
++ #include <mach/vm_types.h>
++ #include <mach/mach_time.h>
++ #include <kern/timer.h>
+++#include <kern/startup.h>
++ #include <kern/clock.h>
++ #include <kern/machine.h>
++ #include <kern/iotrace.h>
++@@ -69,6 +70,41 @@
++ #define BCOPY_PHYS_SRC_IS_USER(flags) (((flags) & (cppvPsrc | cppvKmap)) == 0)
++ #define BCOPY_PHYS_DST_IS_USER(flags) (((flags) & (cppvPsnk | cppvKmap)) == 0)
++ 
+++static TUNABLE(uint32_t, haotian_usercopy, "vm_usercopy", 0);
+++
+++/* A per-CPU window pins the current CPU. A cold userspace page may fault
+++ * and sleep, so separate the two accesses (K90 cd05547f, PLQ110 0cb6e78e).
+++ * No extra stack buffer on the ordinary direct-map or physical copy paths. */
+++static __attribute__((noinline)) kern_return_t
+++haotian_copy_user_window(user_addr_t user, ppnum_t page, vm_offset_t offset,
+++    unsigned int attrs, vm_size_t count, boolean_t to_phys)
+++{
+++	char scratch[256];
+++	kern_return_t error;
+++	unsigned int index, cpu;
+++	char *window;
+++
+++	assert(count <= sizeof(scratch));
+++	if (to_phys) {
+++		error = copyin(user, scratch, count);
+++		if (error != KERN_SUCCESS) {
+++			return error;
+++		}
+++	}
+++	mp_disable_preemption();
+++	cpu = cpu_number();
+++	index = pmap_map_cpu_windows_copy(page, to_phys ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ, attrs);
+++	window = (char *)(pmap_cpu_windows_copy_addr(cpu, index) + offset);
+++	if (to_phys) {
+++		bcopy(scratch, window, count);
+++	} else {
+++		bcopy(window, scratch, count);
+++	}
+++	pmap_unmap_cpu_windows_copy(index);
+++	mp_enable_preemption();
+++	return to_phys ? KERN_SUCCESS : copyout(scratch, user, count);
+++}
+++
++ static kern_return_t
++ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
++ {
++@@ -134,6 +170,26 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
++ 		char *tmp_src;
++ 		char *tmp_dst;
++ 
+++		if (haotian_usercopy == 1 &&
+++		    ((use_copy_window_dst && BCOPY_PHYS_SRC_IS_USER(flags)) ||
+++		    (use_copy_window_src && BCOPY_PHYS_DST_IS_USER(flags)))) {
+++			count = MIN(bytes, (vm_size_t)256);
+++			count = MIN(count, PAGE_SIZE - src_offset);
+++			count = MIN(count, PAGE_SIZE - dst_offset);
+++			if (use_copy_window_dst) {
+++				res = haotian_copy_user_window((user_addr_t)src, pn_dst, dst_offset, wimg_bits_dst, count, TRUE);
+++			} else {
+++				res = haotian_copy_user_window((user_addr_t)dst, pn_src, src_offset, wimg_bits_src, count, FALSE);
+++			}
+++			if (res != KERN_SUCCESS) {
+++				return res;
+++			}
+++			src += count;
+++			dst += count;
+++			bytes -= count;
+++			continue;
+++		}
+++
++ 		if (use_copy_window_src || use_copy_window_dst) {
++ 			mp_disable_preemption();
++ 			cpu_num = cpu_number();
+ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+ --- a/osfmk/arm64/machine_routines.c
+ +++ b/osfmk/arm64/machine_routines.c

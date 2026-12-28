@@ -58,7 +58,7 @@ def simulate(dest, log=None, reject=False):
 mem, baseline, _ = plan()
 assert not mem and hashlib.sha256(baseline.encode()).hexdigest() == "f4b8081eb9958c8dbb31c0957569f310118e5f91bcb6e346b0531d6bcb9564ad"
 assert plan("--mem-window", "off")[1] == baseline
-keys = (*kit["SWITCHES"], "gpu_ib256", "gpu_reclaim")
+keys = (*kit["SWITCHES"], "gpu_ib256", "gpu_reclaim", "dpu_sync", "cache_seed")
 for key in keys:
     for bad in (key, key + "=2", f"{key}=0 {key}=1"):
         plan("--extra-args", bad, reject=True)
@@ -67,8 +67,21 @@ for bad in ("0x2C0000001", "0x500000000", "unknown"):
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     plan("--shader-cache-dir", work / "missing", reject=True)
+    for invalid in ("gnss_live=1", "gnss_probe=1", "fb_step=1", "cache_seed=1", "dpu_sync=1"):
+        plan("--extra-args", invalid, reject=True)
+    plan("--cache-stream", "leaf", reject=True)
+    plan("--cache-stream", "invalid", "--shader-cache-dir", work, reject=True)
+    for trial_mode in ("leaf", "full"):
+        opts = ("--shader-cache-dir", work, "--cache-stream", trial_mode)
+        assert plan(*opts, "--extra-args", "cache_seed=1")[1] == plan(*opts)[1] + " cache_seed=1"
+    common, sync = kit["profile_args"](False, None, False, True, sync=True)
+    request = " ".join([common, *sync])
+    assert plan("--extra-args", request)[1].endswith("dpu_sync=1")
+    for invalid in (request + " dpu_wide=1", request + " fb_hz=120", request + " fb_scan=0",
+                    request.replace("fb_match=1", "fb_match=0")):
+        plan("--extra-args", invalid, reject=True)
     for tier, size in (("off", 0), ("12gb", 0x2C0000000), ("16gb", 0x3C0000000)):
-        flags = " ".join(k + "=1" for k in keys)
+        flags = "modem_sm8750=1 " + " ".join(k + "=1" for k in keys if k not in ("dpu_sync", "cache_seed"))
         mem, line, cache = plan("--mem-window", tier, "--shader-cache-dir", work, "--extra-args", flags)
         assert mem == size and line == baseline + " " + flags and Path(cache) == work
     _, line, _ = plan("--diag", "--fb-console-keep", "0", "--extra-args", "diag_sec=1800 diag_period_ms=1000")

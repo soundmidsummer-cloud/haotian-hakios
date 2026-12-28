@@ -1,0 +1,148 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 0dec631..864c001 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -35,6 +35,7 @@
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
++#include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -783,6 +784,73 @@ dpu_kick(void)
+ 	}
+ }
+ 
++#ifndef DPU_SM8750_HOST_TEST
++/* The o2 timing-switch packets from 0174, after the splash CTL has
++ * demonstrated a latch. The next ordinary MDP kickoff carries pixels.
++ * Do not send a standalone DCS memory-write or edit the inherited PLL. */
++static bool
++dpu_o2_timing(uint8_t divisor)
++{
++	uint32_t te[4] = {
++		bl_dcs_short1_word(0x6fu, 0x14u, false),
++		bl_dcs_short1_word(0x35u, 0x66u, false),
++		bl_dcs_short1_word(0x6fu, 0x04u, false),
++		bl_dcs_short1_word(0x35u, divisor, true),
++	};
++	if (!dpu_dcs_short1_ex(0x6du, divisor, false) ||
++	    !hakios_backlight_dcs_send_words_ex(te, 4u, 16u, false)) {
++		return false;
++	}
++	dpu_kick();
++	return dpu_flush_taken(40000u, true);
++}
++
++static bool
++dpu_o2_rate(uint32_t frames, uint64_t ns, unsigned hz)
++{
++	/* Allow one edge of counter quantization, reject a stalled clock,
++	 * scheduler oversleep and counter reset. No extrapolation from TX. */
++	return ns >= 95000000ULL && ns <= 125000000ULL && frames <= 16u &&
++	    (uint64_t)frames * 1000000000ULL + 1000000000ULL >= ns * hz &&
++	    (uint64_t)frames * 1000000000ULL <= ns * hz + 1000000000ULL;
++}
++
++static bool
++dpu_o2_window(unsigned hz)
++{
++	uint32_t base = INTF(1) + 0xacu, first = dpu_reg(base);
++	uint64_t start = mach_absolute_time(), ns;
++	delay_for_interval(100, NSEC_PER_MSEC);
++	uint32_t frames = dpu_reg(base) - first;
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	dpu_say("o2 window target=%u frames=%u us=%llu\n", hz, frames, ns / 1000ULL);
++	return dpu_o2_rate(frames, ns, hz);
++}
++
++static bool
++dpu_o2_trial(void)
++{
++	uint32_t sync = 0, match = 0, hz = 0, fb = 0, scan = 1;
++	if (!PE_parse_boot_argn("dpu_sync", &sync, sizeof(sync)) || sync != 1u) return true;
++	(void)PE_parse_boot_argn("fb_scan", &scan, sizeof(scan));
++	if (!PE_parse_boot_argn("fb_match", &match, sizeof(match)) || match != 1u ||
++	    !PE_parse_boot_argn("dpu_hz", &hz, sizeof(hz)) || hz != 120u ||
++	    !PE_parse_boot_argn("fb_hz", &fb, sizeof(fb)) || fb != 120u ||
++	    scan != 1u || g_dpu.wide || !g_dpu.scale_capable || g_dpu.panel_w != 1440u ||
++	    g_dpu.panel_h != 3200u || g_dpu.row_bytes != 5760u || !dpu_o2_window(60u)) {
++		dpu_say("o2 trial skipped: preconditions\n");
++		return true;
++	}
++	if (dpu_o2_timing(0u) && dpu_o2_window(120u) && dpu_o2_window(120u)) {
++		dpu_say("o2 trial candidate: require scan calibration\n");
++		return true;
++	}
++	bool restored = dpu_flush_taken(40000u, true) && dpu_o2_timing(1u) && dpu_o2_window(60u);
++	dpu_say("o2 trial restore60=%u\n", restored ? 1u : 0u);
++	return restored;
++}
++#endif
++
+ static void
+ dpu_copy_frame(uint8_t *dst, const uint8_t *src, uint32_t height, uint32_t row_bytes, uint32_t width)
+ {
+@@ -869,7 +937,9 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ #ifndef DPU_SM8750_HOST_TEST
+ 	{
+ 		uint32_t req_hz = 0;
+-		if (PE_parse_boot_argn("dpu_hz", &req_hz, sizeof(req_hz)) &&
++		uint32_t sync = 0;
++		(void)PE_parse_boot_argn("dpu_sync", &sync, sizeof(sync));
++		if (mode == 1u && sync == 0 && PE_parse_boot_argn("dpu_hz", &req_hz, sizeof(req_hz)) &&
+ 		    (req_hz == 60u || req_hz == 120u)) {
+ 			dpu_apply_hz_switch(req_hz);
+ 		}
+@@ -1011,6 +1081,10 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 		}
+ 	}
+ 
++#ifndef DPU_SM8750_HOST_TEST
++	if (mode == 1u && !dpu_o2_trial()) return -1;
++#endif
++
+ 	/* Seed backbuffer with current screen contents so partial updates never show garbage. */
+ 	dpu_copy_frame(g_dpu.buffer[1], g_dpu.buffer[0], panel_h, row_bytes, panel_w);
+ 	__builtin_arm_dsb(0xf);
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index d14d4d4..b6ec699 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -173,6 +173,7 @@ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+ static TUNABLE(uint32_t, gMatchHz, "fb_match", 0);
+ static uint32_t gMeasuredHz;
++static TUNABLE(uint32_t, gRefreshStep, "fb_step", 0);
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+ /*
+  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
+@@ -401,7 +402,13 @@ scanObserve(void)
+ 	gPanel.start = now - (uint64_t) line * gPanel.line_ticks;
+ 	gPanel.frame = frame;
+ 	if (frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
+-		gPanel.period = (gPanel.start - gPanel.ref_start) / (frame - gPanel.ref_frame);
++		uint64_t observed = (gPanel.start - gPanel.ref_start) / (frame - gPanel.ref_frame);
++		if (!observed || (gMeasuredHz && (observed < gPanel.period * 9 / 10 ||
++		    observed > gPanel.period * 11 / 10))) {
++			gPanel.ok = false;
++			return;
++		}
++		gPanel.period = observed;
+ 	}
+ }
+ 
+@@ -884,8 +891,10 @@ IOMobileFramebuffer::publishModes(void)
+ 	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / hz);
+ 	setNumber(refresh, "displayMinRefreshIntervalMachTime", frameTicks);
+ 	setNumber(refresh, "displayMaxRefreshIntervalMachTime", frameTicks);
+-	setNumber(refresh, "displayRefreshStep", 0);
+-	setNumber(refresh, "displayRefreshStepMachTime", 0);
++	/* K90 MiniFramebufferPacing.inc uses 32.32 seconds and mach ticks
++	 * respectively. Never publish a step based only on a requested rate. */
++	setNumber(refresh, "displayRefreshStep", gRefreshStep == 1 && gMeasuredHz ? (1ULL << 32) / hz : 0);
++	setNumber(refresh, "displayRefreshStepMachTime", gRefreshStep == 1 && gMeasuredHz ? frameTicks : 0);
+ 	setProperty("IOMFBDisplayRefresh", refresh);
+ out:
+ 	OSSafeReleaseNULL(timings);

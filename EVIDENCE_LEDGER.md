@@ -738,3 +738,7 @@
     - C `warmed-experiment`（`repack-fit256k`：`pipeharvest=9` + `ir3cache=680`，无 `air`/`nir`，`var.skel 256,316 B`）：`1,330,381 B` / `sha256=4c3e9d9f0e90...`；`panel 16557 µs (60.40 Hz)`、`moving=104`、`fps=21.1–74.0`、`over_34_ms=128`、`stale_shown=0`、`dpu_slow_waits=0`、`tsens_peak=86.9 °C`、`gauge 33.0–35.6 °C`、`timer_traps=162,995/s`、`ir3: backboardd 235/85, SpringBoard 231/25`、`rp: 36/290, 3/270`、`prewarm backboardd 275/275 in 2743 ms`、`als_samples=24`。
   - **已确认通过**：控制中心运营商叠层（`tools/line_ui.m`）4 轮零丢失/零重复/零残影；`tools/cache_dump.c` 递归修复实机导出 5,139 文件通过；补齐 `sensors-dump` 后 `bl_auto=1` 自动亮度恢复正常，双网/通话/短信/录音/外放/震动/截图零回退。
   - **新瓶颈与遗留取证**：① 全量 5,139 文件压缩估算 `22.95 MiB`，但逐条 `var.skel` 需 `~1.42 MiB`（超 `256 KiB` 上限）且原始 `53.84 MiB` 超 `32 MiB` 暂存上限；缺 `air`/`nir` 的 C 轮子集虽大幅提高 `ir3` 命中与管线复用，但开机回放 `.harvest` 导致壁纸/设置图标变慢且峰值升温至 `86.9 °C`。② 设置首页 `Cellular Off`：A 轮采样见 `SettingsApp.CellularTelephonyStateProvider` + `CT C syms getSettings=1` + `SwiftUI.ListCollectionViewCell acc="" els=[]`，运行时 0 次命中 `getInternetDataStatus*` / `getDataStatusBasic*` / `PSCellularDataSettingsDetail` 等，指向私有 C ABI `_CTServerConnectionGetCellularDataSettings`。③ `locationd` `SIGABRT`（`signal 6` / `esr 56000080` / `x16 148`）在 A/B 轮仍复现（2/2/1 次，C 轮窗内 0 次）。④ 物理 TE 锁 `~60.3–60.4 Hz`，残余 `GeneralMapsWidget`（1/1/2/1）与 `STExtractionService`（8/7/3/9）退出仍在。
+
+## 83a1b3d 后的 O2、RAM 缓存、GNSS 与用户页实验
+
+[实验方案和证据](docs/O2_GNSS_TRIALS.md) 记录 fefed35 的四轮实测与独立回退。0180 在首次 CTL 锁存后试切，0181 用单流恢复可选三级或四级缓存，0182 分离接收器探测和 gpsd 新鲜数据，0183 只在 vm_usercopy=1 时分离用户访问与物理窗口。没有本机冷页故障栈，未认定 SIGABRT 根因。所有新增结果 PENDING_DEVICE_TEST。

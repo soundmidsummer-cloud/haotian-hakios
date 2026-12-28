@@ -18,7 +18,7 @@ BRANCH = "port/iphone17promax"
 WORKFLOWS = {"check": "check.yml", "kernel": "kernel-macos.yml",
              "metal": "annibale-metal-macos.yml"}
 POLICIES = ("scmi_scene", "th_ladder", "adreno8_early", "net_idle", "wifi_quiet", "metal_quiet")
-SWITCHES = (*POLICIES, "maps_quiet", "dpu_wide", "dpu_clean", "fb_match", "scmi_pace", "th_guard")
+SWITCHES = (*POLICIES, "vm_usercopy", "gnss_live", "gnss_probe", "fb_step", "maps_quiet", "dpu_wide", "dpu_clean", "fb_match", "scmi_pace", "th_guard")
 FULL_TRIAL = ("scmi_scene", "th_ladder", "scmi_pace", "th_guard", "dpu_clean", "adreno8_early")
 FULL_BASE = " th_trip=750 th_clear=650 mic_sm8750=1 mic_swr=1 mic_adc=3"
 DIAG = "diag=1 diag_sec=1800 diag_period_ms=1000 cputop=10"
@@ -85,11 +85,14 @@ def verify(out, evidence):
             "missing wide QSEED path")
     blob = (kernel / "mach.development.bcm2837").read_bytes()
     require(all(tag in blob for tag in (b"dpu_clean", b"fb_match", b"th_guard", b"scmi_pace",
-                                        b"modem_sm8750")), "missing display, power or modem support")
+                                        b"modem_sm8750", b"dpu_sync", b"fb_step", b"vm_usercopy", b"gnss_live", b"gnss_probe")), "missing display, power or modem support")
     user = kernel / "darwin26-arm64e"
     require(b"cache_dump: %s %u files" in (user / "cache_dump").read_bytes() and
             b"getInternetDataStatusBasicSync:" in (user / "libhakios-cellular.dylib").read_bytes(),
             "old cache_dump or cellular helper")
+    require(b"cache_seed" in (user / "init").read_bytes() and
+            b"pvtm-submit-gps" in (user / "libhakios-gnss.dylib").read_bytes() and
+            b"hklocd: pid=" in (user / "libhakios-locationd.dylib").read_bytes(), "missing trial userland")
     metal = out / "metal"
     sums = {name: digest for digest, name in
             (line.split() for line in (metal / "SHA256SUMS.txt").read_text().splitlines())}
@@ -146,7 +149,7 @@ def adb_payload(loader, kernel, disk, usb, identity, command, memory="off"):
     return data, command
 
 
-def profile_args(display_test, enable, wifi, full=False, panel=False):
+def profile_args(display_test, enable, wifi, full=False, panel=False, sync=False, cache=None):
     if display_test:
         require(not enable, "display test isolates dpu_wide, omit --enable")
         enable = ["dpu_wide"]
@@ -156,8 +159,12 @@ def profile_args(display_test, enable, wifi, full=False, panel=False):
     common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi or full else "")
     if full:
         common += FULL_BASE
-    if panel:
-        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120"]
+    if cache:
+        return common, ["cache_seed=1"]
+    if panel or sync:
+        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120"] + (["dpu_sync=1"] if sync else [])
+    require("fb_step" not in enable or "fb_match" in enable, "fb_step needs fb_match")
+    require(full or not {"gnss_live", "gnss_probe"}.intersection(enable), "GNSS needs --full")
     require("scmi_pace" not in enable or "scmi_scene" in enable, "scmi_pace needs scmi_scene")
     require("th_guard" not in enable or "th_ladder" in enable, "th_guard needs th_ladder")
     if display_test:
@@ -176,6 +183,9 @@ def pack(out, args, loader, usb):
            "--fw-dir", args.fw_dir.resolve(), "--identity", args.identity.resolve(),
            "--fb-console-keep", "0"]
     cmd += ["--wifi-stage", "4" if args.wifi or args.full else "0", "--cellular", "data" if args.full else "off"]
+    if args.cache_trial:
+        require(args.shader_cache_dir and args.cache_export is None, "cache trial needs --shader-cache-dir and no export")
+        cmd += ["--cache-stream", args.cache_trial]
     if args.shader_cache_dir:
         cmd += ["--shader-cache-dir", args.shader_cache_dir.resolve()]
     if args.cache_export is not None:
@@ -183,10 +193,12 @@ def pack(out, args, loader, usb):
     for name in ("gen80000_zap.mbn", "gen80000_gmu.bin", "gen80000_sqe.fw", "gen80000_aqe.fw"):
         path = args.fw_dir / name
         require(path.is_file() and path.stat().st_size, f"missing or empty {name}")
-    common, flags = profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe)
+    common, flags = profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe,
+                                 args.panel_sync, args.cache_trial)
     kernel = (out / "kernel/mach.development.bcm2837").read_bytes()
     (out / "session.json").write_text(json.dumps({"full": args.full, "mem_window": args.mem_window,
-                                                "panel_probe": args.panel_probe}, indent=2) + "\n")
+                                                "panel_probe": args.panel_probe, "panel_sync": args.panel_sync,
+                                                "cache_trial": args.cache_trial}, indent=2) + "\n")
     baseline = None
     for profile in ("baseline", "experiment"):
         image = out / (profile + ".img")
@@ -227,6 +239,8 @@ def main():
     parser.add_argument("--wifi", action="store_true", help="enable matching Wi-Fi stage 4 in both profiles")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--enable", nargs="+", choices=SWITCHES, help="default: six power policies, no display override")
+    policy.add_argument("--panel-sync", action="store_true", help="O2 timing switch after first verified latch")
+    policy.add_argument("--cache-trial", choices=("leaf", "full"), help="restore RAM shader archive in experiment only")
     policy.add_argument("--panel-probe", action="store_true", help="isolated DCS 120 probe, match refresh to scan")
     policy.add_argument("--display-test", action="store_true",
                         help="request 1320x2868 on both profiles, enable only dpu_wide on experiment")
@@ -234,7 +248,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     require(bool(args.identity) == bool(args.fw_dir), "provide both --identity and --fw-dir or neither")
-    profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe)
+    profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe,
+                                 args.panel_sync, args.cache_trial)
     if args.cache_export is not None:
         require(1 <= args.cache_export < 3600, "cache export delay")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()

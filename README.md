@@ -1,5 +1,7 @@
 # HakiOS · 小米 15 Pro
 
+**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](docs/O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+
 **当前上机入口**　[双网桌面回归与交付包](docs/FULL_RETEST.md) 适用于 `port/iphone17promax`。`fefed35`（`--full --mem-window 16gb`）**已完成 4 轮纯 RAM 实机复测与 5,139 文件 `--cache-export 300` 导出验证**（控制中心运营商叠层与 `cache_dump.c` 递归修复 PASS，补齐 `sensors-dump` 后自动亮度恢复正常）。
 
 **Xiaomi 15 Pro · `haotian` · SM8750 · Adreno 830**<br>

@@ -186,6 +186,10 @@ fcef0878940804c371a42244b213d067ebffde91b258a9977ee88fc0acceab49  patches/kernel
 144d4c8b6f47431468d67f826dbad597188623b03fb244732ad39571a2204b8f  patches/kernel-0177-init-varskel-256k.patch
 7386380d9b2e1dbb2ee74a857d8a556cca256b55317c5b538309f8b02f98ce2a  patches/kernel-0178-sm8750-scanout-ownership-and-refresh-match.patch
 9513cd016502c5f745c08be216b908e9b7361f9b7d8ab2dc54c71c31b498e4ae  patches/kernel-0179-bounded-thermal-anticipation-and-ui-pacing.patch
+4d87044e937088bdbd0f49f7ddaa6f5824d179a5a1aa3fbfdc821be00d25eee6  patches/kernel-0180-o2-latched-timing-and-ca-step.patch
+4b38e4c5e81df0436fc0e6fd021a54dd5da646e282bd74af2f58b72baa26e8c5  patches/kernel-0181-ram-cache-stream.patch
+c265eb4208b9d7912076bae9014b5680741d96f9f51a125ff63f50b95f5ceab5  patches/kernel-0182-haotian-gnss-live-and-probe.patch
+9584368a6cc60c38ff97602505fa479fd65748707549c2e8d07a8a4f7d3f7a47  patches/kernel-0183-cold-user-page-window.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch

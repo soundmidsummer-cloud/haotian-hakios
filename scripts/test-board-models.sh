@@ -15,7 +15,7 @@ python3 "$kernel/arch/arm64/boot/mkidentity.py" --placeholder > "$work/identity/
 flags=(-std=gnu11 -Wall -Wextra -Wno-unknown-pragmas -Wno-unused-parameter -O2 -pthread
     -I"$here" -I"$here/fakekernel" -I"$src" -I"$src/.." -I"$boards" -I"$work/identity"
     -I"$kernel/arch/arm64/boot" "$here/fakekernel/fakekernel.c")
-for model in scmi_perf thermal_driver nas touch_synaptics ufs_whitelist ufs_native_read \
+for model in scmi_perf thermal_driver nas loc_xtra touch_synaptics ufs_whitelist ufs_native_read \
              sensor_axes wifi_sm8750 audio_device adreno_driver; do
     binary="$work/$model"
     "${CC:-cc}" "${flags[@]}" "$here/${model}_test.c" -o "$binary"

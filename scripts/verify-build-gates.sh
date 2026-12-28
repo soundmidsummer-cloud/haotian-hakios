@@ -593,7 +593,10 @@ has "$DIR/darwin26-arm64e/HakiosAudio" 'actuator write failed' "HakiosAudio cont
 has "$DIR/darwin26-arm64e/libhakios26.dylib" 're-registering touch screen' "libhakios26.dylib contains kernel-0078 digitizer self-heal marker"
 has "$DIR/darwin26-arm64e/cache_dump" 'cache_dump: %s %u files' 'per-cache export audit'
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'getInternetDataStatusBasicSync:' 'cellular status query'
-for arg in dpu_clean fb_match th_guard scmi_pace; do
+has "$DIR/darwin26-arm64e/init" 'cache_seed' 'RAM cache reader'
+has "$DIR/darwin26-arm64e/libhakios-gnss.dylib" 'pvtm-submit-gps' 'gpsd live callback'
+has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" 'hklocd: pid=' 'locationd image attribution'
+for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_step gnss_live gnss_probe vm_usercopy; do
 	has "$DIR/mach.development.bcm2837" "$arg" "kernel includes opt-in $arg"
 done
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'PSCapabilityManager' "libhakios-cellular.dylib hooks Settings capabilities"

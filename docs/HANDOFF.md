@@ -1,5 +1,7 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
+**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+
 **本轮交接**　请先读 [Full 双网桌面回归](FULL_RETEST.md)。`port/iphone17promax@fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore = 186 补丁，`PATCHES.sha256` 200 项）**已完成纯 RAM 实机复测**（4 轮桌面对比 + 1 轮 `--cache-export 300` 导出 **5,139 文件 / 56.46 MB**）；控制中心叠层与 `cache_dump.c` 递归修复已真机 PASS，剩余瓶颈为全量缓存 `var.skel` 256 KiB / `32 MiB` 暂存上限、设置首页 `_CTServerConnectionGetCellularDataSettings`、`locationd` `SIGABRT` 及 `~60.3 Hz` 物理 TE。
 
 **更新日期**：2026-12-28（`port/iphone17promax`：`fefed35` / `kernel-0178..0179` 已完成纯 RAM 4 轮验证与 5,139 文件缓存导出；`main` 基线为 `16dde6e` / `kernel-0170..0171`）

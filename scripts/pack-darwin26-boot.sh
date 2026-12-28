@@ -50,6 +50,7 @@ FB_CONSOLE_KEEP=0
 FB_CONSOLE_KEEP_SET=0
 ALLOW_DIFFERENT_HEAD=0
 SHADER_CACHE_DIR=""
+CACHE_STREAM=""
 CACHE_EXPORT_SECS=0
 OUTBOX_MB=64
 EMIT_RUN_FILES=""
@@ -141,6 +142,9 @@ Options:
                          empty otherwise). DIR holds one or more of those four subdirectories, as
                          written by scripts/collect-annibale-cache.sh. Default: work/haotian-shader-cache
                          when that directory exists.
+  --cache-stream MODE    Pack the specified --shader-cache-dir as HTCACHE1, bypassing var.skel.
+                         leaf = AIR/NIR/IR3, full = also harvest. Add cache_seed=1 only on
+                         the trial boot to restore into RAM. Never use with --var-apfs.
   --cache-export SECS    Prepend "/hakios/bin/cache_dump SECS &" to /etc/rc (background, before
                          launchd) so the boot streams the four AnnibaleMetal caches to
                          /dev/hakios-out, and append "out_mb=OUTBOX_MB" to boot-args unless
@@ -239,6 +243,7 @@ while [ $# -gt 0 ]; do
 		--fb-console-keep) need_val "$1" $#; FB_CONSOLE_KEEP="$2"; FB_CONSOLE_KEEP_SET=1; shift 2 ;;
 		--allow-different-head) ALLOW_DIFFERENT_HEAD=1; shift ;;
 		--shader-cache-dir) need_val "$1" $#; SHADER_CACHE_DIR="$2"; shift 2 ;;
+		--cache-stream) need_val "$1" $#; CACHE_STREAM="$2"; shift 2 ;;
 		--cache-export) need_val "$1" $#; CACHE_EXPORT_SECS="$2"; shift 2 ;;
 		--outbox-mb) need_val "$1" $#; OUTBOX_MB="$2"; shift 2 ;;
 		--emit-run-files) need_val "$1" $#; EMIT_RUN_FILES="$2"; shift 2 ;;
@@ -282,7 +287,7 @@ read -r -a extra_words <<< "$EXTRA_ARGS"
 for word in ${extra_words[@]+"${extra_words[@]}"}; do
 	key=${word%%=*}
 	case "$key" in
-		dpu_wide|maps_quiet|dpu_clean|fb_match|scmi_pace|th_guard|scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
+		vm_usercopy|cache_seed|gnss_live|gnss_probe|fb_step|dpu_sync|dpu_wide|maps_quiet|dpu_clean|fb_match|scmi_pace|th_guard|scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
 			if [[ "$word" != "$key="[01] || "$seen_switches" == *" $key "* ]]; then
 				echo "expected exactly one $key=0 or $key=1" >&2; exit 2
 			fi
@@ -310,6 +315,15 @@ fi
 # --diag: console visible by default unless the caller chose --fb-console-keep explicitly
 if [ "$DIAG" -eq 1 ] && [ "$FB_CONSOLE_KEEP_SET" -eq 0 ]; then
 	FB_CONSOLE_KEEP=1
+fi
+if [[ -n "$CACHE_STREAM" ]]; then
+	if [[ "$CACHE_STREAM" != leaf && "$CACHE_STREAM" != full ]] || [[ -z "$SHADER_CACHE_DIR" || "$VAR_APFS" != 0 ]]; then
+		echo "cache-stream needs leaf or full, explicit cache directory and RAM /var" >&2
+		exit 2
+	fi
+elif [[ " $EXTRA_ARGS " == *" cache_seed=1 "* ]]; then
+	echo "cache_seed=1 needs --cache-stream" >&2
+	exit 2
 fi
 # shader cache: explicit --shader-cache-dir, else work/haotian-shader-cache when present
 if [ -z "$SHADER_CACHE_DIR" ] && [ -d "$ROOT/work/haotian-shader-cache" ]; then
@@ -1242,7 +1256,9 @@ SKEL
 fi
 
 # --- optional AnnibaleMetal shader cache: stage it in the image and let var.skel materialize it ----------
-if [ -n "$SHADER_CACHE_DIR" ]; then
+if [ -n "$CACHE_STREAM" ]; then
+	"$PY" "$ROOT/scripts/cache_seed.py" "$SHADER_CACHE_DIR" "$TREE/etc/cache.seed" "$CACHE_STREAM"
+elif [ -n "$SHADER_CACHE_DIR" ]; then
 	"$PY" - "$SHADER_CACHE_DIR" "$TREE" "$STAGE_WORK/varcache.skel" <<'PY'
 import os, pathlib, shutil, sys
 src = pathlib.Path(sys.argv[1]); tree = pathlib.Path(sys.argv[2]); out = pathlib.Path(sys.argv[3])
@@ -1871,7 +1887,7 @@ if run_dir:
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" "$CACHE_STREAM" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -1887,6 +1903,7 @@ print(json.dumps({
     "run_id": a[9],
     "diag": int(a[10]),
     "shader_cache_dir": a[11],
+    "cache_stream": a[16],
     "cache_export_secs": int(a[12]),
     "outbox_mb": int(a[13]),
     "run_secs": int(a[14]),

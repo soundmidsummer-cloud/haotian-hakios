@@ -16,6 +16,24 @@ def validate(line):
         if key in flags or value not in map(str, range(maximum + 1)):
             raise ValueError("duplicate or invalid " + key)
         flags[key] = int(value)
+    def one(key, expected):
+        values = [s for s in line.split() if s.partition("=")[0] == key]
+        return values == [f"{key}={expected}"]
+
+    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "cache_seed", "fb_step", "dpu_sync"):
+        if any(s.partition("=")[0] == key for s in line.split()) and not (one(key, 0) or one(key, 1)):
+            raise ValueError("duplicate or invalid " + key)
+    if (one("gnss_live", 1) or one("gnss_probe", 1)) and not one("modem_sm8750", 1):
+        raise ValueError("GNSS needs modem_sm8750=1")
+    if one("fb_step", 1) and not one("fb_match", 1):
+        raise ValueError("fb_step needs measured timing")
+    if one("dpu_sync", 1):
+        for key, value in (("fb_match", 1), ("fb_hz", 120), ("dpu_hz", 120), ("dpu_flip", 1), ("dpu_scale", 1)):
+            if not one(key, value):
+                raise ValueError("dpu_sync requires a calibrated 120 Hz trial: " + key)
+        for key, value in (("fb_scan", 1), ("dpu_wide", 0)):
+            if any(t.partition("=")[0] == key for t in line.split()) and not one(key, value):
+                raise ValueError("dpu_sync incompatible with " + key)
     if flags.get("bb") and flags.get("voice_audio"):
         raise ValueError("select only one voice owner")
 

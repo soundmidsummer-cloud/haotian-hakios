@@ -126,6 +126,11 @@ jobs:
         run: |
           python3 scripts/cache_archive.py selftest
           python3 scripts/test-cache-dump.py
+          CC=gcc CXX=g++ python3 scripts/test-trials.py
+          CC=clang CXX=clang++ python3 scripts/test-trials.py
+          bash upstream/kernel/kernel/assemble.sh "$RUNNER_TEMP/xnu-trials"
+          CC=gcc python3 scripts/test-usercopy.py "$RUNNER_TEMP/xnu-trials"
+          CC=clang python3 scripts/test-usercopy.py "$RUNNER_TEMP/xnu-trials"
 
       - name: OpenDuet USB gadget & protocol host selftest (opencore-0008)
         working-directory: phone
