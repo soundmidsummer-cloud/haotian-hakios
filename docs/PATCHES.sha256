@@ -190,7 +190,7 @@ fcef0878940804c371a42244b213d067ebffde91b258a9977ee88fc0acceab49  patches/kernel
 4b38e4c5e81df0436fc0e6fd021a54dd5da646e282bd74af2f58b72baa26e8c5  patches/kernel-0181-ram-cache-stream.patch
 c265eb4208b9d7912076bae9014b5680741d96f9f51a125ff63f50b95f5ceab5  patches/kernel-0182-haotian-gnss-live-and-probe.patch
 9584368a6cc60c38ff97602505fa479fd65748707549c2e8d07a8a4f7d3f7a47  patches/kernel-0183-cold-user-page-window.patch
-b720cd18121eb8abccef3ed7e42bc57390fed0c519e2766cc271d51cace53953  patches/kernel-0184-sm8750-iris-vpu35-driver.patch
+14914449e3315b90b7b2c01a9f03cd1b53235844687911a39b81cc529ce20c67  patches/kernel-0184-sm8750-iris-vpu35-driver.patch
 f4d5b62ce3dad95f93a1f22bfcfd2bbf2640bc505030a5fe92a4fee0a7f0d732  patches/kernel-0185-minim2scaler-iosurface-csc.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch

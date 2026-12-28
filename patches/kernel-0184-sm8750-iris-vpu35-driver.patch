@@ -721,7 +721,7 @@ diff --git a/drivers/board/iris_sm8750.c b/drivers/board/iris_sm8750.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750.c
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,355 @@
 +﻿/*
 + * Character device /dev/hakios-iris for SM8750 Iris VPU v3.5.
 + * Registration and open() perform zero hardware or firmware accesses; hardware
