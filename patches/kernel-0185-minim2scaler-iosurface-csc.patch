@@ -1239,7 +1239,7 @@ diff --git a/drivers/iokit/MiniIOSurface.cpp b/drivers/iokit/MiniIOSurface.cpp
 +	OSObject * obj = NULL;
 +	MiniSharedEvent * event;
 +
-+	if (task == TASK_NULL || name == MACH_PORT_NAME_NULL) {
++	if (task == TASK_NULL || name == 0) {
 +		return NULL;
 +	}
 +	if (IOUserClient::copyObjectForPortNameInTask(task, name, &obj) != kIOReturnSuccess) {

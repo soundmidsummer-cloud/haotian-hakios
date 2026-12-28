@@ -150,7 +150,7 @@ diff --git a/drivers/board/iris_sm8750_private.h b/drivers/board/iris_sm8750_pri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_private.h
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,565 @@
 +﻿/*
 + * Internal definitions for SM8750 Iris VPU v3.5 (venus@aa00000, videocc@aaf0000,
 + * apps-smmu@15000000 SID 0x1940/0x1947, PAS 9 video_mem@9c300000, HFI Gen2).
@@ -182,6 +182,7 @@ new file mode 100644
 +#include <sys/vnode.h>
 +#include <vm/memory_types.h>
 +#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
