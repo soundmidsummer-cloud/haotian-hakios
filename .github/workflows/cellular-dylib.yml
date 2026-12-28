@@ -7,7 +7,7 @@ name: cellular-dylib
 on:
   workflow_dispatch:
   push:
-    branches: [main, haotian-dev, 'haotian/**', 'port/**']
+    branches: [main, haotian-dev, 'haotian/**', 'port/**', 'feat/**']
     paths:
       - 'tools/inject_cellular.m'
       - 'tools/line_ui.m'

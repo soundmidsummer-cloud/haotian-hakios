@@ -712,6 +712,9 @@ if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 	for gfw in "$FW_DIR"/gen80000_*; do
 		[ -f "$gfw" ] && cp "$gfw" "$TREE/fw-gpu/"
 	done
+	if [ -f "$FW_DIR/vpu35_4v.mbn" ]; then
+		cp "$FW_DIR/vpu35_4v.mbn" "$TREE/fw-gpu/"
+	fi
 	MKAPFS_PLAIN=(--plain fw --plain fw-gpu)
 fi
 if [ -z "$SENSORS_DIR" ] && [ -d "$ROOT/work/sensors-dump/mnt/vendor/persist/sensors/registry/registry" ]; then
@@ -1047,6 +1050,9 @@ else
 /hakios/lib/libhakios-locationd.dylib locationd
 CONF
 fi
+if [ -f "$D26_DIR/libhakios-vt.dylib" ]; then
+	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaplaybackd replayd airplayd\n' >> "$TREE/etc/inject.conf"
+fi
 # NOTE: Do NOT inject libhakios-brightness.dylib into backboardd (per K90 inject.c:827-831:
 # brightness hooks in backboardd cause it to stop taking "HakiOS touch screen" intermittently).
 # NOTE: Do NOT inject libhakios-mad.dylib into mobileactivationd on haotian arm64e:
@@ -1097,8 +1103,6 @@ with open(os.path.join(prefs, 'com.apple.springboard.plist'), 'wb') as f:
 	               'SBAutoLockTime': -1, 'SBShowBatteryPercentage': True}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.frontboard.plist'), 'wb') as f:
 	plistlib.dump({'FBDisableWatchdog': True, 'FBLaunchWatchdogScale': 20.0}, f, fmt=plistlib.FMT_BINARY)
-with open(os.path.join(prefs, 'com.apple.coremedia.plist'), 'wb') as f:
-	plistlib.dump({'wirelessdisplay_max_count': 0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.keyboard.preferences.plist'), 'wb') as f:
 	plistlib.dump({'DidShowContinuousPathIntroduction': True}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.assistant.support.plist'), 'wb') as f:
@@ -1391,7 +1395,6 @@ tail.extend([
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist\t/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.springboard.plist\t/var/mobile/Library/Preferences/com.apple.springboard.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.frontboard.plist\t/var/mobile/Library/Preferences/com.apple.frontboard.plist",
-    "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.coremedia.plist\t/var/mobile/Library/Preferences/com.apple.coremedia.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist\t/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.assistant.support.plist\t/var/mobile/Library/Preferences/com.apple.assistant.support.plist",
     "f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist\t/var/mobile/Library/Preferences/com.apple.VideoProcessing.plist",

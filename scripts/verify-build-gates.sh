@@ -83,6 +83,9 @@ for f in scripts/apply-patches.sh scripts/pack-darwin26-boot.sh scripts/fetch-ci
          uefi/patches/0002-opendu-hand-ufs-to-the-os.patch \
          tools/mkxpc.c tools/haptic_check.c tools/cache_dump.c tools/duet_usb_selftest.c \
          tools/duet_usb_hw_selftest.c tools/hakios_product_profile.h \
+         tools/vt/hakios_iris.h tools/vt/videotoolbox_iris.c \
+         tools/vt/videotoolbox_avc.mm tools/vt/videotoolbox_replaykit.mm \
+         scripts/test-m1-iris-vt.py \
          product/iphone17promax.json product/README.md scripts/product_profile.py \
          .github/workflows/kernel-macos.yml .github/workflows/gpu2-metal-macos.yml .github/workflows/check.yml \
          .github/workflows/annibale-metal-macos.yml; do
@@ -100,7 +103,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-bb26.dylib' 'tools/inject_bb26.c' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-bb26.dylib' 'tools/inject_bb26.c' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-vt.dylib' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -173,7 +176,8 @@ if [ -f "$K/kernel/patches/0001-build.patch" ]; then
 	           'bsd/dev/board/synaptics.c' 'bsd/dev/board/bt_uart.c' 'bsd/dev/board/adreno_gen8.c' \
 	           'bsd/dev/board/backlight.c' 'bsd/dev/board/buttons.c' 'bsd/dev/board/scmi_perf.c' \
 	           'bsd/dev/board/thermal.c' 'bsd/dev/board/haptic.c' 'bsd/dev/board/modem_sm8750.c' \
-	           'iokit/Kernel/BoardHaptics.cpp'; do
+	           'bsd/dev/board/iris_sm8750.c' 'bsd/dev/board/iris_sm8750_hw.c' 'bsd/dev/board/iris_sm8750_hfi.c' \
+	           'iokit/Kernel/BoardHaptics.cpp' 'iokit/Kernel/MiniM2Scaler.cpp'; do
 		if LC_ALL=C grep -q -F -- "+$src" "$BL"; then ok "build list has $src"; else fail "build list misses $src"; fi
 	done
 	if [ -f "$K/drivers/board/cs35l43.c" ]; then
@@ -524,6 +528,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-brightness.dylib darwin26-arm64e/libhakios-bluetool.dylib \
          darwin26-arm64e/libhakios-cellular.dylib darwin26-arm64e/libhakios-bb26.dylib darwin26-arm64e/libhakios-sms.dylib \
          darwin26-arm64e/libhakios-calls.dylib darwin26-arm64e/libhakios-audiomxd.dylib darwin26-arm64e/libhakios-chrono.dylib \
+         darwin26-arm64e/libhakios-vt.dylib \
          darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
          darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
@@ -605,6 +610,9 @@ has "$DIR/darwin26-arm64e/libhakios-sms.dylib" 'hakios-sms:' "libhakios-sms.dyli
 has "$DIR/darwin26-arm64e/libhakios-sms.dylib" '/dev/hakios-sms' "libhakios-sms.dylib targets /dev/hakios-sms"
 has "$DIR/darwin26-arm64e/libhakios-calls.dylib" 'hakios-calls:' "libhakios-calls.dylib carries its console log prefix"
 has "$DIR/darwin26-arm64e/libhakios-calls.dylib" 'com.apple.coretelephony' "libhakios-calls.dylib registers the Phone call source"
+has "$KERN" 'hakios-iris' "kernel registers /dev/hakios-iris (M1)"
+has "$KERN" 'AppleM2ScalerCSCDriver' "kernel registers AppleM2ScalerCSCDriver (M1)"
+has "$DIR/darwin26-arm64e/libhakios-vt.dylib" 'org.hackios.avc.iris' "libhakios-vt.dylib registers org.hackios.avc.iris encoder (M1)"
 has "$DIR/darwin26-arm64e/haptic_check" '/dev/hakios-haptic' "haptic_check (darwin26-arm64e) targets /dev/hakios-haptic"
 has "$DIR/darwin26-arm64e/cache_dump" '/dev/hakios-out' "cache_dump (darwin26-arm64e) targets /dev/hakios-out"
 has "$DIR/darwin26-arm64e/cache_dump" 'HTCACHE1' "cache_dump contains the HTCACHE1 archive magic"

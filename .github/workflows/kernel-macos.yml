@@ -22,7 +22,7 @@ on:
           - arm64e
           - arm64
   push:
-    branches: [main, haotian-dev, 'haotian/**', 'port/**']
+    branches: [main, haotian-dev, 'haotian/**', 'port/**', 'feat/**']
     paths:
       - 'board.dts'
       - 'soc.dtsi'
@@ -765,6 +765,25 @@ jobs:
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -fblocks -dynamiclib -install_name /hakios/lib/libhakios-chrono.dylib \
             -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
             -o "$D26/libhakios-chrono.dylib" "$PWD/tools/inject_chrono26.c"
+          # M1: SM8750 Iris VPU v3.5 VideoToolbox decoder/encoder + ReplayKit SDR scaler + AirPlay mirroring AVC defaults
+          VT_OBJ="${RUNNER_TEMP}/vt-obj"
+          mkdir -p "$VT_OBJ"
+          xcrun --sdk iphoneos clang -arch arm64e -O2 -mios-version-min=17.4 -DANNIBALE_AVC \
+            -Wno-four-char-constants -iquote "$PWD/tools/vt" -c \
+            -o "$VT_OBJ/videotoolbox_iris.o" "$PWD/tools/vt/videotoolbox_iris.c"
+          xcrun --sdk iphoneos clang++ -arch arm64e -O2 -mios-version-min=17.4 -std=c++17 -fblocks \
+            -Wno-four-char-constants -iquote "$PWD/tools/vt" -c \
+            -o "$VT_OBJ/videotoolbox_avc.o" "$PWD/tools/vt/videotoolbox_avc.mm"
+          xcrun --sdk iphoneos clang++ -arch arm64e -O2 -mios-version-min=17.4 -std=c++17 -fblocks \
+            -Wno-four-char-constants -iquote "$PWD/tools/vt" -c \
+            -o "$VT_OBJ/videotoolbox_replaykit.o" "$PWD/tools/vt/videotoolbox_replaykit.mm"
+          xcrun --sdk iphoneos clang++ -arch arm64e -O2 -mios-version-min=17.4 -dynamiclib \
+            -install_name /hakios/lib/libhakios-vt.dylib \
+            -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+            -framework VideoToolbox -framework IOSurface -framework Foundation -lobjc \
+            -Wl,-undefined,dynamic_lookup \
+            -o "$D26/libhakios-vt.dylib" \
+            "$VT_OBJ/videotoolbox_iris.o" "$VT_OBJ/videotoolbox_avc.o" "$VT_OBJ/videotoolbox_replaykit.o"
           # Route B (bb=1): stock CommCenter + VoiceOnAP hook library (ported from nx789j)
           BB_STUBS="${RUNNER_TEMP}/bb-stubs"
           mkdir -p "$BB_STUBS"

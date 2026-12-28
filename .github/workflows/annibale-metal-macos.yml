@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   push:
     # main and dada-network build Metal in the kernel run.
-    branches: [haotian-dev, 'haotian/**', 'port/**', '!haotian/dada-network']
+    branches: [haotian-dev, 'haotian/**', 'port/**', 'feat/**', '!haotian/dada-network']
     paths:
       - 'scripts/test-power.py'
       - 'scripts/power/**'

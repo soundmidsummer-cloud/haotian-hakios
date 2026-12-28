@@ -81,6 +81,10 @@ jobs:
         working-directory: phone
         run: python3 scripts/test-gpu-phase4.py --repo . --upstream-kernel upstream/kernel
 
+      - name: M1 SM8750 Iris VPU35, MiniM2Scaler & VideoToolbox host contract tests
+        working-directory: phone
+        run: python3 scripts/test-m1-iris-vt.py
+
       - name: Gauge, guarded voice, NAS, microphone and Route B host regressions
         working-directory: phone
         run: |
