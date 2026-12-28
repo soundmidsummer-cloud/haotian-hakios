@@ -433,6 +433,9 @@ key_eq(const char *k, size_t klen, const char *lit)
 	return klen == strlen(lit) && memcmp(k, lit, klen) == 0;
 }
 
+/* Photos FastPass jobs: retain LaunchEvents so dasd completes the fast-pass chain (matches K90 mkjobs.py). */
+static int keep_launch_events_job;
+
 static int
 should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
 {
@@ -607,8 +610,6 @@ ob_utf16be_xml(struct obuf *o, const uint8_t *p, size_t nchars)
 
 /* com.apple.configd: kept alive (KeepAlive true, EnablePressuredExit dropped) so its en1 network service survives */
 static int keepalive_job;
-/* Photos FastPass jobs: retain LaunchEvents so dasd completes the fast-pass chain (matches K90 mkjobs.py). */
-static int keep_launch_events_job;
 
 static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
