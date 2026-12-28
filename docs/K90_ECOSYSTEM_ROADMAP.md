@@ -11,7 +11,7 @@
 
 | 阶段 | 目标能力 | haotian 硬件 / 源码事实 | 依赖私有输入 | 状态 |
 | --- | --- | --- | --- | --- |
-| **M1（本轮）** | **屏幕录制（ReplayKit）+ 屏幕镜像（AirPlay）** | 共享 SM8750 Iris VPU35：`qcom,vidc@aa00000`、`videocc@aaf0000`、`video_region@9c300000`（`8 MiB`）、`apps-smmu@15000000`（SID `0x1940` / `0x1947`）、PAS `9`；`MiniM2Scaler`（`AppleM2ScalerCSCDriver` 固定点缩放与 `420f↔420v` 范围转换）；`libhakios-vt.dylib`（`/dev/hakios-iris` + `VCPHEVC` + `org.hackios.avc.iris` + `RPMovieWriter` SDR 缩放钩子 + `airplayd` TCP/AVC 默认值） | 机主从 Android 提取本机 `/vendor/firmware/vpu35_4v.mbn` 至本地 `FW_DIR` | 代码与主机自测实现中 |
+| **M1（本轮）** | **屏幕录制（ReplayKit）+ 屏幕镜像（AirPlay）** | 共享 SM8750 Iris VPU35：`qcom,vidc@aa00000`、`videocc@aaf0000`、`video_region@9c300000`（`8 MiB`）、`apps-smmu@15000000`（SID `0x1940` / `0x1947`）、PAS `9`；`MiniM2Scaler`（`AppleM2ScalerCSCDriver` 固定点缩放与 `420f↔420v` 范围转换）；`libhakios-vt.dylib`（`/dev/hakios-iris` + `VCPHEVC` + `org.hackios.avc.iris` + `RPMovieWriter` SDR 缩放钩子 + `airplayd` TCP/AVC 默认值） | 机主从 Android 提取本机 `/vendor/firmware/vpu35_4v.mbn` 至本地 `FW_DIR` | Iris VPU35 硬编码与下电已实机跑通；录屏相册落盘与 AirPlay mDNS 组播发现已定位根因，列为后续解决项（见 `docs/M1_DIAG_RCA_2026-12-28.md`） |
 | **M2** | **隔空投送（AirDrop）** | 复用已验 H-141 `WCN7861` 蓝牙（`BTServer`/`bluetoothd` 解禁）+ `com.apple.wifip2pd` 恢复 + `awdl0` / `lx_awdl` / `nw_awdl_proto` / `IO80211P2PInterface` 同步分时收发 | 已有 `brhbtfw20.tlv`、`brhbtnv20.bin`、`brhperifw20.tlv`、`brhperinv20.bin`、`tmel_peach_20.elf` | 待 M1 上机验收后启动 |
 | **M3** | **相机（Camera）** | SM8750 CAMSS（`qcom,cam-cpas@ac13000`、`camera_region@9b300000` `8 MiB`、`camera_2_region@9bb00000` `8 MiB`、`qcom,cam-sensor0..3`、`cam_cc_titan_top_gdsc`）；按 `cam=1..5` 分级勘察与软件 ISP 出图（`camera_device`/`camera_isp`） | 机主从 Android 提取本机 `/vendor/lib64/camera/com.qti.sensormodule.*.bin` 与 `com.qti.tuned.*.bin` | 待 M2 后启动 |
 | **M4** | **双系统与数据保留** | `darwin_var` 可写 APFS（`/private/var`）+ `darwin_nvram`（NVRAM 与 panic 日志）+ A/B 槽位切换菜单；仅在完成 GPT 备份与空闲区核验后显式启用 `ufs_write=1` / `var_apfs=1` | 本机 GPT 备份与用户明确确认 | 待 M3 后启动 |
@@ -44,6 +44,8 @@ adb pull /vendor/lib64/camera/ <本地私有 fw-camera/>
 - `38db08d`：建立 `feat/k90-dualboot-media-camera` 分支，合入 `kernel-0184`（SM8750 Iris VPU35）、`kernel-0185`（`MiniM2Scaler` + `MiniIOSurface` 共享事件）、`tools/vt/` 与 `libhakios-vt.dylib` 构建/打包接线。
 - `399067f` → `b1d5ca7`：修复 XNU 12377 编译差异（`mmio.h`/`rpmh.h`/`cmd_db.h`/`scm.h`/`fcntl.h`/`uio.h` 限定至 `iris_sm8750_hw.c`、引入 `<vm/vm_kern_xnu.h>`、`MACH_PORT_NAME_NULL` → `0`、补齐 `MiniM2Scaler.cpp` `setNumber`）。
 - `b81fb4f`：修复停止录屏后桌面卡死（`iris_rpmh_multimedia(0, ...)` 不再清零共享 SM8750 `MMCX`/`MXC`/`MC0`/`SH0`/`ACV`/`SH1`/`MM1` 轨；`ACV` 掩码保留 GPU `0x4` 位改用 `0xc`；`iris_opp_vote_rails()` 钳制下限为 `ANNIBALE_RPMPD_LEVEL_NOM`），补齐 `var.skel` 的 `/private/var/mobile/Library/ReplayKit`，并在启用 `libhakios-vt.dylib` 时跳过 `libhakios-audiomxd.dylib` 桩以直连真实 `airplayd`。4 条 CI（`kernel`、`check`、`annibale-metal`、`cellular-dylib`）全部 `success`，`--built` 与 `pack_record.py verify --gates` 全部 `PASS`。
+- `a889bef` → `88cfdfe` → `7111fa1`：`mediaserverd` 加入 `libhakios-vt.dylib` 注入、`m2_log` 加入启动参数白名单、`mkxpc.c` 为 `airplayd`/`replayd`/`mDNSResponder` 开启控制台输出并为 `cloudphotod`/`mediaanalysisd` 保留 `LaunchEvents`、修复 `kernel-0184` `iris_sm8750.c` hunk 行数（`+353 → +355`）及 `keep_launch_events_job` 声明顺序；`a889bef` 的 `annibale-metal`（`52286987860`）与 `check`（`52286987852`）均 `success`。
+- `7bb601b` → `082c933`：将 `com.apple.airplayd.plist` 设为 `core=1` 常驻、在 `videotoolbox_replaykit.mm` 钩入 iOS 26.2 实际 `RPMovieWriter` / `RPPhotosUtility` 方法（修复 MRR `WrapCtx` block 编译错误）、在 `videotoolbox_avc.mm` 新增 `dlsym` 版 `DNSServiceBrowse("_airplay._tcp")` 探针。`082c933` 的 `kernel`（`52309716331`）与 `check`（`52309716355`）全部 `success`。
 
 ### 本机私有输入已就绪（均位于仓库外 `work/`，严禁入库）
 - `F:\ios-haotian\work\fw-gpu\vpu35_4v.mbn`（`2,413,256 B`，SHA-256 `1692bbca3cd93be85eb4cbf576c19505bcb2a3eb15216eff7af9dd181b5a3fcc`）
@@ -51,13 +53,11 @@ adb pull /vendor/lib64/camera/ <本地私有 fw-camera/>
 - `F:\ios-haotian\work\camera-fw\`：`CAMERA_ICP.mbn`、`CAMERA_ICP_1.mbn` 与 25 个 haotian `sensormodule`/`sensor`/`actuator`/`ois`/`eeprom` 模块（供 M3 备用）
 - `F:\ios-haotian\work\dualboot-gpt-inventory.txt`：已只读确认本机现有 Darwin 分区布局（`darwin=sda35 16 GiB`、`darwin_var=sda36 ~4.9 GiB`、`darwin_nvram=sda37 32 MiB`、`darwin_data=sda38 4 GiB`、`darwin2=sda39 24 GiB`，供 M4 备用）
 
-### 纯 RAM 真机实测结论（`b1d5ca7` / `b81fb4f`）
-- **常规回归全部通过**：自动亮度、Wi-Fi / 5G / 双卡、电话、短信、语音备忘录、双扬声器外放、震动、短按截图、长按关机滑块均正常。
-- **屏幕录制**：
-  - `b1d5ca7` 确认不再报 `-11834 / -12908`，但停录时因 `iris_rpmh_multimedia(0)` 清零共享轨导致桌面卡死并报 `Failed due to Photos failure`。
-  - `b81fb4f` 彻底消除了停录后的桌面卡死，但**仍无法保存到相册**。
-- **屏幕镜像**：控制中心不再被禁，但**仍未搜到局域网 AirPlay 接收端**。
-- **现场日志（`m1-diag.xnup`，`UEFI000001`）发现的观测盲点**：
-  - `iris_sm8750_private.h` 将 `iris_say` 定义为 `printf(...)`，未走 `hakios_say(...)` / `loader_log_line()`，导致 `iris:` 内核日志未出现在实时 `adb -s UEFI000001 shell log` 中。
-  - `tools/vt/videotoolbox_iris.c` 的 `iris_plugin_log()` 仅写 `STDERR_FILENO`（构造函数执行早于 `libhakios-console.dylib`），且 `videotoolbox_avc.mm` / `videotoolbox_replaykit.mm` 无诊断日志。
-- **下一步**：本次提交将 `iris_say` 切至 `hakios_say` 并在 `tools/vt/` 直接写 `/dev/console`（补齐 `open /dev/hakios-iris`、`OPEN_ENCODER`、`ENCODE`、`RPMovieWriter` 改写日志），重编后做一次 `m1-diag.xnup` 实时抓取即可精准定位录屏落盘与 AirPlay 发现问题。
+### 纯 RAM 真机实测结论（`7111fa1` / `082c933` 零断层日志复测，详见 `docs/M1_DIAG_RCA_2026-12-28.md`）
+- **常规回归全部通过**：自动亮度、Wi-Fi / 5G / 双卡、电话、短信、语音备忘录、双扬声器外放、震动、短按截图、长按关机滑块均正常；`13,280 MB` RAM 窗口生效，`wifi_quiet=1` 将 `ath12k` 日志压至 `4–7` 行，彻底消除 255 秒日志断层，0 panic。
+- **已验证打通 — SM8750 Iris VPU35 硬编码与安全下电**：
+  - `RPMovieWriter` 将 `1206×2622 hvc1` 重写为 `882×1920 avc1`；`RPMh`、`apps-smmu CB 81`（SID `0x1940` / `0x1947`）、`PAS 9` 验签（15 段）与 `HFI Gen2` 全部成功。
+  - `mediaplaybackd` 打开 `sid=1`（`882×1920`, `60 fps`）成功产出 H.264 帧（首帧 `40,308 B` / `45,503 B`），停录后 `close done`、`PAS 9 shutdown succeeded` 且双电源域安全关闭，无桌面卡死。
+- **待后续解决（根因与方案已归档至 `docs/M1_DIAG_RCA_2026-12-28.md`）**：
+  1. **屏幕录制未保存到相册**：`082c933` 在 `finishWritingWithHandler:` 回调中抛出 `-[NSURL domain]: unrecognized selector` 导致 `replayd` `SIGABRT`（反证回调首参实为 `NSURL *` 而非 `NSError *`，且 `RPMovieWriter` 已产出 URL）。下一步移除/修正该回调钩子并加 `isKindOfClass:[NSError class]` 守卫，复测获取 `stat` 文件大小与 `RPPhotosUtility` 真实 `NSError`。
+  2. **屏幕镜像未发现局域网接收端**：`airplayd` 已 `core=1` 常驻且 `DNSServiceBrowse("_airplay._tcp")` 返回 `err=0 fd=4`，但 `en0` 联网后 300 秒内 0 回调。源码核查显示 `net.c` 的 `SIOCADDMULTI` 为空操作且 `tools/ath12k-station.patch` / `nw_sta.c` 从未调用 `configure_filter(..., FIF_ALLMULTI)`。下一步在 `ath12k-station.patch` 放行 `FIF_ALLMULTI` 并加 `en0` mDNS 组播收包计数日志。
