@@ -1144,13 +1144,16 @@ iris_plugin_init(void)
 	if (prog == NULL) return;
 #ifdef ANNIBALE_AVC
 	bool mirroring = !strcmp(prog, "airplayd");
-	if (mirroring || !strcmp(prog, "videocodecd") || !strcmp(prog, "mediaplaybackd") || !strcmp(prog, "replayd")) {
+	if (mirroring || !strcmp(prog, "videocodecd") || !strcmp(prog, "mediaserverd") ||
+	    !strcmp(prog, "mediaplaybackd") || !strcmp(prog, "replayd")) {
 		iris_plugin_log("iris_vt[%s]: AVC registration status %d\n", prog, (int)annibale_register_avc(mirroring));
 	}
 	if (mirroring) return;
 #endif
 	register_iris_videotoolbox_decoders();
-	if (!strcmp(prog, "videocodecd") || !strcmp(prog, "mediaplaybackd") || !strcmp(prog, "replayd")) {
+	iris_plugin_log("iris_vt[%s]: decoders init done\n", prog);
+	if (!strcmp(prog, "videocodecd") || !strcmp(prog, "mediaserverd") ||
+	    !strcmp(prog, "mediaplaybackd") || !strcmp(prog, "replayd")) {
 		const char *missing = NULL;
 		int st = annibale_register_vcphevc_encoder(&missing);
 		if (missing == NULL) {

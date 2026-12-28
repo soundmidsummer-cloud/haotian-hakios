@@ -407,7 +407,17 @@ needs_console_io(const char *filename)
 	return needs_disable_sil(filename) ||
 	       strcmp(filename, "com.apple.audiomxd.plist") == 0 ||
 	       strcmp(filename, "com.apple.wifid.plist") == 0 ||
+	       strcmp(filename, "com.apple.airplayd.plist") == 0 ||
+	       strcmp(filename, "com.apple.replayd.plist") == 0 ||
+	       strcmp(filename, "com.apple.mDNSResponder.plist") == 0 ||
 	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
+}
+
+static int
+needs_launch_events(const char *filename)
+{
+	return strcmp(filename, "com.apple.cloudphotod.plist") == 0 ||
+	       strcmp(filename, "com.apple.mediaanalysisd.plist") == 0;
 }
 
 static int
@@ -434,6 +444,9 @@ should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
 		return 1;
 	}
 	if (core) {
+		return 0;
+	}
+	if (keep_launch_events_job && key_eq(k, klen, "LaunchEvents")) {
 		return 0;
 	}
 	static const char *const rest_drop[] = {
@@ -594,6 +607,8 @@ ob_utf16be_xml(struct obuf *o, const uint8_t *p, size_t nchars)
 
 /* com.apple.configd: kept alive (KeepAlive true, EnablePressuredExit dropped) so its en1 network service survives */
 static int keepalive_job;
+/* Photos FastPass jobs: retain LaunchEvents so dasd completes the fast-pass chain (matches K90 mkjobs.py). */
+static int keep_launch_events_job;
 
 static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
@@ -883,8 +898,10 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_xml_esc(o, filename, strlen(filename));
 		ob_str(o, "</key>\n");
 		keepalive_job = strcmp(filename, "com.apple.configd.plist") == 0;
+		keep_launch_events_job = needs_launch_events(filename);
 		int emitted = bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io);
 		keepalive_job = 0;
+		keep_launch_events_job = 0;
 		if (!emitted || o->err) {
 			o->len = mark;
 			return 0;
@@ -1536,6 +1553,14 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.airplayd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.replayd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.mDNSResponder.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.mediaserverd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.mediaplaybackd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.videocodecd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.cloudphotod.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.mediaanalysisd.plist") == 0 ||
 					    has_substr(de->d_name, "gpsd") || has_substr(de->d_name, "locationd") ||
 					    strncmp(de->d_name, "com.hakios.", 11) == 0) {
 						printf("mkxpc: daemon job %s%s (core=%d)\n",

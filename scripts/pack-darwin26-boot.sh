@@ -287,7 +287,7 @@ read -r -a extra_words <<< "$EXTRA_ARGS"
 for word in ${extra_words[@]+"${extra_words[@]}"}; do
 	key=${word%%=*}
 	case "$key" in
-		vm_usercopy|cache_seed|gnss_live|gnss_probe|fb_step|dpu_sync|dpu_wide|maps_quiet|dpu_clean|fb_match|scmi_pace|th_guard|scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim)
+		vm_usercopy|cache_seed|gnss_live|gnss_probe|fb_step|dpu_sync|dpu_wide|maps_quiet|dpu_clean|fb_match|scmi_pace|th_guard|scmi_scene|th_ladder|adreno8_early|net_idle|wifi_quiet|metal_quiet|gpu_ib256|gpu_reclaim|m2_log)
 			if [[ "$word" != "$key="[01] || "$seen_switches" == *" $key "* ]]; then
 				echo "expected exactly one $key=0 or $key=1" >&2; exit 2
 			fi
@@ -1051,7 +1051,7 @@ fi
 if [ -f "$D26_DIR/libhakios-vt.dylib" ]; then
 	# M1: let audiomxd connect directly to real airplayd (com.apple.coremedia.endpointmanager.xpc)
 	# instead of libhakios-audiomxd.dylib's zero-endpoint stub, and inject Iris/AVC VT plugin.
-	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaplaybackd replayd airplayd\n' >> "$TREE/etc/inject.conf"
+	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd\n' >> "$TREE/etc/inject.conf"
 else
 	printf '/hakios/lib/libhakios-audiomxd.dylib audiomxd\n' >> "$TREE/etc/inject.conf"
 fi

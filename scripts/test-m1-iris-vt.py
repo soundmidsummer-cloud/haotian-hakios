@@ -198,7 +198,7 @@ def test_vt_and_pack_contracts() -> None:
     iris_c = (VT_DIR / "videotoolbox_iris.c").read_text(encoding="utf-8")
     if '"/dev/hakios-iris"' not in iris_c:
         fail("videotoolbox_iris.c missing /dev/hakios-iris")
-    for proc in ("videocodecd", "mediaplaybackd", "replayd", "airplayd"):
+    for proc in ("videocodecd", "mediaserverd", "mediaplaybackd", "replayd", "airplayd"):
         if f'"{proc}"' not in iris_c:
             fail(f"videotoolbox_iris.c missing constructor scope for {proc}")
 
@@ -220,7 +220,7 @@ def test_vt_and_pack_contracts() -> None:
         fail("pack-darwin26-boot.sh still hardcodes wirelessdisplay_max_count")
     if "com.apple.coremedia.plist" in pack_text:
         fail("pack-darwin26-boot.sh still references removed com.apple.coremedia.plist")
-    if "/hakios/lib/libhakios-vt.dylib videocodecd mediaplaybackd replayd airplayd" not in pack_text:
+    if "/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd" not in pack_text:
         fail("pack-darwin26-boot.sh missing libhakios-vt.dylib inject.conf line")
     if pack_text.count("/hakios/lib/libhakios-audiomxd.dylib audiomxd") != 1:
         fail("pack-darwin26-boot.sh must inject libhakios-audiomxd.dylib ONLY in the non-VT fallback else branch")

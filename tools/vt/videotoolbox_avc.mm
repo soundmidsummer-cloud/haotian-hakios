@@ -96,14 +96,22 @@ void finalize(CFTypeRef object)
 OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictionaryRef)
 {
     if (size.width < 16 || size.height < 16 || size.width > 1920 || size.height > 1920 ||
-        (size.width | size.height) & 1) return kVTParameterErr;
+        (size.width | size.height) & 1) {
+        iris_plugin_log("iris_avc[%s]: start rejected dim %dx%d\n", getprogname(), (int)size.width, (int)size.height);
+        return kVTParameterErr;
+    }
 #ifndef ANNIBALE_OPENH264
     if (size.width < IRIS_MIN_DIM || size.height < IRIS_MIN_DIM ||
-        size.width * size.height > IRIS_AVC_MAX_PIXELS) return kVTParameterErr;
+        size.width * size.height > IRIS_AVC_MAX_PIXELS) {
+        iris_plugin_log("iris_avc[%s]: start rejected iris limit %dx%d\n", getprogname(), (int)size.width, (int)size.height);
+        return kVTParameterErr;
+    }
 #endif
     Encoder *e = storage(object);
     e->session = session;
     e->size = size;
+    iris_plugin_log("iris_avc[%s]: start %dx%d bitrate=%d fps=%d\n",
+        getprogname(), (int)size.width, (int)size.height, e->bitrate, e->fps);
     NSDictionary *attributes = @{
         (id)kCVPixelBufferWidthKey: @(size.width), (id)kCVPixelBufferHeightKey: @(size.height),
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
@@ -296,9 +304,13 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
         err = result || frame.bytes > IRIS_MAX_BITSTREAM_BYTES ? kVTVideoEncoderMalfunctionErr :
             sample(e, e->output, frame.bytes, pts, duration, &buffer);
         static bool logged_first_ok;
+        static unsigned int enc_err_count;
         if (err != noErr) {
-            iris_plugin_log("iris_avc[%s]: ENCODE err=%d result=%d errno=%d bytes=%u\n",
-                getprogname(), (int)err, result, enc_errno, frame.bytes);
+            enc_err_count++;
+            if (enc_err_count <= 5 || (enc_err_count % 60) == 0) {
+                iris_plugin_log("iris_avc[%s]: ENCODE err=%d result=%d errno=%d bytes=%u (n=%u)\n",
+                    getprogname(), (int)err, result, enc_errno, frame.bytes, enc_err_count);
+            }
         } else if (!logged_first_ok) {
             logged_first_ok = true;
             iris_plugin_log("iris_avc[%s]: first encoded frame ok sid=%u bytes=%u\n",
@@ -447,6 +459,7 @@ extern "C" OSStatus annibale_register_avc(bool mirroring)
             NSUserDefaults *airplay = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.airplay"];
             [airplay registerDefaults:@{@"AVConferenceBasedScreenMirroring":@NO}];
             [airplay release];
+            iris_plugin_log("iris_avc[airplayd]: registered AVC + defaults (wirelessdisplay_encoder_codec_type=avc1, AVConferenceBasedScreenMirroring=NO)\n");
         }
         return status;
     }
