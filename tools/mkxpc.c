@@ -272,14 +272,12 @@ has_substr(const char *hay, const char *needle)
 	return 0;
 }
 
-#ifndef HOST_TEST
 static int
 ends_with(const char *s, const char *suf)
 {
 	size_t sl = strlen(s), fl = strlen(suf);
 	return sl >= fl && strcmp(s + sl - fl, suf) == 0;
 }
-#endif
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
 static int g_native_bb;
@@ -417,7 +415,8 @@ needs_console_io(const char *filename)
 static int
 needs_launch_events(const char *filename)
 {
-	return strcmp(filename, "com.apple.cloudphotod.plist") == 0 ||
+	return strcmp(filename, "com.apple.assetsd.plist") == 0 ||
+	       strcmp(filename, "com.apple.cloudphotod.plist") == 0 ||
 	       strcmp(filename, "com.apple.mediaanalysisd.plist") == 0;
 }
 
@@ -609,15 +608,581 @@ ob_utf16be_xml(struct obuf *o, const uint8_t *p, size_t nchars)
 	}
 }
 
+/* -------- FeatureFlags (System/Library/FeatureFlags/Domain) -------- */
+#define FF_MAX_ENTRIES 8192
+#define FF_ARENA_CAP   (512 * 1024)
+#define BP_OMIT        ((uint64_t)-1)
+
+struct ff_entry {
+	uint32_t off;
+	uint16_t len;
+	uint8_t  enabled;
+};
+
+static struct ff_entry g_ff_entries[FF_MAX_ENTRIES];
+static char            g_ff_arena[FF_ARENA_CAP];
+static size_t          g_ff_count;
+static size_t          g_ff_arena_used;
+
+static int
+ff_lookup(const char *key, size_t klen)
+{
+	for (size_t i = 0; i < g_ff_count; i++) {
+		if (g_ff_entries[i].len == klen &&
+		    memcmp(g_ff_arena + g_ff_entries[i].off, key, klen) == 0) {
+			return g_ff_entries[i].enabled ? 1 : 0;
+		}
+	}
+	return 0;
+}
+
+static void
+ff_set(const char *domain, size_t dlen, const char *feat, size_t flen, int enabled)
+{
+	size_t total = dlen + 1 + flen;
+	if (dlen == 0 || flen == 0 || total > 65535) {
+		return;
+	}
+	for (size_t i = 0; i < g_ff_count; i++) {
+		if (g_ff_entries[i].len == total &&
+		    memcmp(g_ff_arena + g_ff_entries[i].off, domain, dlen) == 0 &&
+		    g_ff_arena[g_ff_entries[i].off + dlen] == '/' &&
+		    memcmp(g_ff_arena + g_ff_entries[i].off + dlen + 1, feat, flen) == 0) {
+			g_ff_entries[i].enabled = enabled ? 1 : 0;
+			return;
+		}
+	}
+	if (g_ff_count >= FF_MAX_ENTRIES || g_ff_arena_used + total > FF_ARENA_CAP) {
+		return;
+	}
+	uint32_t off = (uint32_t)g_ff_arena_used;
+	memcpy(g_ff_arena + off, domain, dlen);
+	g_ff_arena[off + dlen] = '/';
+	memcpy(g_ff_arena + off + dlen + 1, feat, flen);
+	g_ff_arena_used += total;
+	g_ff_entries[g_ff_count].off = off;
+	g_ff_entries[g_ff_count].len = (uint16_t)total;
+	g_ff_entries[g_ff_count].enabled = enabled ? 1 : 0;
+	g_ff_count++;
+}
+
+static int
+bp_is_bool(const struct bp *bp, uint64_t idx, int *val_out)
+{
+	size_t off;
+	if (!bp_obj_off(bp, idx, &off)) {
+		return 0;
+	}
+	uint8_t m = bp->buf[off];
+	if (m == 0x08) {
+		*val_out = 0;
+		return 1;
+	}
+	if (m == 0x09) {
+		*val_out = 1;
+		return 1;
+	}
+	return 0;
+}
+
+static void
+ff_parse_bplist(const char *domain, size_t dlen, const uint8_t *buf, size_t len)
+{
+	struct bp bp;
+	if (!bp_init(&bp, buf, len)) {
+		return;
+	}
+	size_t off;
+	if (!bp_obj_off(&bp, bp.top_obj, &off) || (bp.buf[off] & 0xf0) != 0xd0) {
+		return;
+	}
+	uint8_t lo = bp.buf[off++] & 0x0f;
+	uint64_t n;
+	if (!bp_read_len(&bp, &off, lo, &n) || n > (bp.off_tbl - off) / (2 * bp.ref_sz)) {
+		return;
+	}
+	for (uint64_t i = 0; i < n; i++) {
+		uint64_t kr = be_u(bp.buf + off + i * bp.ref_sz, bp.ref_sz);
+		uint64_t vr = be_u(bp.buf + off + (n + i) * bp.ref_sz, bp.ref_sz);
+		const char *feat = NULL;
+		size_t flen = 0;
+		if (!bp_get_ascii_str(&bp, kr, &feat, &flen)) {
+			continue;
+		}
+		int bval = 0;
+		if (bp_is_bool(&bp, vr, &bval)) {
+			ff_set(domain, dlen, feat, flen, bval);
+			continue;
+		}
+		size_t voff;
+		if (!bp_obj_off(&bp, vr, &voff) || (bp.buf[voff] & 0xf0) != 0xd0) {
+			ff_set(domain, dlen, feat, flen, 0);
+			continue;
+		}
+		uint8_t vlo = bp.buf[voff++] & 0x0f;
+		uint64_t vn;
+		if (!bp_read_len(&bp, &voff, vlo, &vn) || vn > (bp.off_tbl - voff) / (2 * bp.ref_sz)) {
+			continue;
+		}
+		int has_enabled = 0, enabled = 0, is_fc = 0;
+		for (uint64_t j = 0; j < vn; j++) {
+			uint64_t ekr = be_u(bp.buf + voff + j * bp.ref_sz, bp.ref_sz);
+			uint64_t evr = be_u(bp.buf + voff + (vn + j) * bp.ref_sz, bp.ref_sz);
+			const char *ek = NULL;
+			size_t eklen = 0;
+			if (!bp_get_ascii_str(&bp, ekr, &ek, &eklen)) {
+				continue;
+			}
+			if (key_eq(ek, eklen, "Enabled")) {
+				int eb = 0;
+				if (bp_is_bool(&bp, evr, &eb)) {
+					has_enabled = 1;
+					enabled = eb;
+				}
+			} else if (key_eq(ek, eklen, "DevelopmentPhase")) {
+				const char *ps = NULL;
+				size_t plen = 0;
+				if (bp_get_ascii_str(&bp, evr, &ps, &plen) &&
+				    key_eq(ps, plen, "FeatureComplete")) {
+					is_fc = 1;
+				}
+			}
+		}
+		ff_set(domain, dlen, feat, flen, has_enabled ? enabled : is_fc);
+	}
+}
+
+static void
+ff_parse_xml(const char *domain, size_t dlen, const char *s, size_t len)
+{
+	int dict_depth = 0;
+	int array_depth = 0;
+	const char *feat = NULL;
+	size_t flen = 0;
+	const char *subk = NULL;
+	size_t subklen = 0;
+	int has_enabled = 0, enabled = 0, is_fc = 0;
+
+	size_t i = 0;
+	while (i < len) {
+		if (s[i] != '<') {
+			i++;
+			continue;
+		}
+		if (i + 4 <= len && memcmp(s + i, "<!--", 4) == 0) {
+			i += 4;
+			while (i + 3 <= len && memcmp(s + i, "-->", 3) != 0) {
+				i++;
+			}
+			if (i + 3 <= len) {
+				i += 3;
+			}
+			continue;
+		}
+		size_t tstart = i + 1;
+		size_t tend = tstart;
+		while (tend < len && s[tend] != '>') {
+			tend++;
+		}
+		if (tend >= len) {
+			break;
+		}
+		const char *tag = s + tstart;
+		size_t tlen = tend - tstart;
+		i = tend + 1;
+		if (tlen == 0 || tag[0] == '?' || tag[0] == '!') {
+			continue;
+		}
+		int self_close = (tlen > 0 && tag[tlen - 1] == '/');
+		int is_close = (tag[0] == '/');
+		size_t nstart = is_close ? 1 : 0;
+		size_t nend = nstart;
+		while (nend < tlen && tag[nend] != ' ' && tag[nend] != '\t' &&
+		       tag[nend] != '\r' && tag[nend] != '\n' && tag[nend] != '/') {
+			nend++;
+		}
+		const char *tname = tag + nstart;
+		size_t tnlen = nend - nstart;
+
+		if (key_eq(tname, tnlen, "dict")) {
+			if (self_close) {
+				if (dict_depth == 1 && array_depth == 0 && feat) {
+					ff_set(domain, dlen, feat, flen, 0);
+					feat = NULL;
+					flen = 0;
+				}
+				subk = NULL;
+				subklen = 0;
+			} else if (!is_close) {
+				dict_depth++;
+				if (dict_depth == 2 && array_depth == 0) {
+					has_enabled = 0;
+					enabled = 0;
+					is_fc = 0;
+					subk = NULL;
+					subklen = 0;
+				}
+			} else {
+				if (dict_depth == 2 && array_depth == 0 && feat) {
+					ff_set(domain, dlen, feat, flen, has_enabled ? enabled : is_fc);
+					feat = NULL;
+					flen = 0;
+				}
+				if (dict_depth > 0) {
+					dict_depth--;
+				}
+				subk = NULL;
+				subklen = 0;
+			}
+			continue;
+		}
+		if (key_eq(tname, tnlen, "array")) {
+			if (!self_close) {
+				if (!is_close) {
+					array_depth++;
+				} else if (array_depth > 0) {
+					array_depth--;
+				}
+			}
+			subk = NULL;
+			subklen = 0;
+			continue;
+		}
+		if (key_eq(tname, tnlen, "key") && !is_close && !self_close) {
+			size_t cstart = i;
+			size_t cend = cstart;
+			while (cend + 6 <= len && memcmp(s + cend, "</key>", 6) != 0) {
+				cend++;
+			}
+			if (cend + 6 <= len) {
+				if (array_depth == 0 && dict_depth == 1) {
+					feat = s + cstart;
+					flen = cend - cstart;
+				} else if (array_depth == 0 && dict_depth == 2) {
+					subk = s + cstart;
+					subklen = cend - cstart;
+				}
+				i = cend + 6;
+			}
+			continue;
+		}
+		if ((key_eq(tname, tnlen, "true") || key_eq(tname, tnlen, "false")) && !is_close) {
+			int bval = key_eq(tname, tnlen, "true") ? 1 : 0;
+			if (array_depth == 0 && dict_depth == 1 && feat) {
+				ff_set(domain, dlen, feat, flen, bval);
+				feat = NULL;
+				flen = 0;
+			} else if (array_depth == 0 && dict_depth == 2 && subk) {
+				if (key_eq(subk, subklen, "Enabled")) {
+					has_enabled = 1;
+					enabled = bval;
+				}
+				subk = NULL;
+				subklen = 0;
+			}
+			continue;
+		}
+		if (key_eq(tname, tnlen, "string") && !is_close && !self_close) {
+			size_t cstart = i;
+			size_t cend = cstart;
+			while (cend + 9 <= len && memcmp(s + cend, "</string>", 9) != 0) {
+				cend++;
+			}
+			if (cend + 9 <= len) {
+				if (array_depth == 0 && dict_depth == 2 && subk &&
+				    key_eq(subk, subklen, "DevelopmentPhase") &&
+				    key_eq(s + cstart, cend - cstart, "FeatureComplete")) {
+					is_fc = 1;
+				}
+				subk = NULL;
+				subklen = 0;
+				i = cend + 9;
+			}
+			continue;
+		}
+		if (!is_close && array_depth == 0 && dict_depth == 2) {
+			subk = NULL;
+			subklen = 0;
+		}
+	}
+}
+
+static void
+ff_parse_file(const char *filename, const uint8_t *buf, size_t len)
+{
+	if (!ends_with(filename, ".plist") || len == 0) {
+		return;
+	}
+	size_t dlen = strlen(filename) - 6;
+	if (dlen == 0) {
+		return;
+	}
+	if (len >= 40 && memcmp(buf, "bplist00", 8) == 0) {
+		ff_parse_bplist(filename, dlen, buf, len);
+	} else {
+		ff_parse_xml(filename, dlen, (const char *)buf, len);
+	}
+}
+
+static int
+load_feature_flags_dir(const char *dir_slash, uint8_t *ibuf, size_t ibuf_sz)
+{
+	int loaded_files = 0;
+#ifdef HOST_TEST
+	DIR *dir = opendir(dir_slash);
+	if (!dir) {
+		return 0;
+	}
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.' || !ends_with(de->d_name, ".plist")) {
+			continue;
+		}
+		char full[512];
+		size_t dl = strlen(dir_slash), nl = strlen(de->d_name);
+		if (dl + nl + 2 > sizeof(full)) {
+			continue;
+		}
+		memcpy(full, dir_slash, dl);
+		if (dl > 0 && full[dl - 1] != '/') {
+			full[dl++] = '/';
+		}
+		memcpy(full + dl, de->d_name, nl + 1);
+		int fd = open(full, O_RDONLY);
+		if (fd < 0) {
+			continue;
+		}
+		size_t got = 0;
+		ssize_t r;
+		while (got < ibuf_sz && (r = read(fd, ibuf + got, ibuf_sz - got)) > 0) {
+			got += (size_t)r;
+		}
+		close(fd);
+		if (got > 0 && got < ibuf_sz) {
+			ff_parse_file(de->d_name, ibuf, got);
+			loaded_files++;
+		}
+	}
+	closedir(dir);
+#else
+	int dfd = open(dir_slash, O_RDONLY | O_DIRECTORY, 0);
+	if (dfd < 0) {
+		return 0;
+	}
+	static char fdbuf[16384];
+	off_t pos = 0;
+	ssize_t n;
+	while ((n = getdirentries(dfd, fdbuf, sizeof(fdbuf), &pos)) > 0) {
+		for (ssize_t off = 0; off < n;) {
+			struct dirent *de = (struct dirent *)(fdbuf + off);
+			if (de->d_reclen == 0) {
+				break;
+			}
+			off += de->d_reclen;
+			if (de->d_name[0] == '.' || !ends_with(de->d_name, ".plist")) {
+				continue;
+			}
+			char full[512];
+			size_t dl = strlen(dir_slash), nl = strlen(de->d_name);
+			if (dl + nl + 2 > sizeof(full)) {
+				continue;
+			}
+			memcpy(full, dir_slash, dl);
+			if (dl > 0 && full[dl - 1] != '/') {
+				full[dl++] = '/';
+			}
+			memcpy(full + dl, de->d_name, nl + 1);
+			int fd = open(full, O_RDONLY, 0);
+			if (fd < 0) {
+				continue;
+			}
+			size_t got = 0;
+			ssize_t r = 0;
+			while (got < ibuf_sz && (r = read(fd, ibuf + got, ibuf_sz - got)) > 0) {
+				got += (size_t)r;
+			}
+			close(fd);
+			if (r == 0 && got > 0 && got < ibuf_sz) {
+				ff_parse_file(de->d_name, ibuf, got);
+				loaded_files++;
+			}
+		}
+	}
+	close(dfd);
+#endif
+	return loaded_files;
+}
+
+/* Recursively evaluate #IfFeatureFlagEnabled / #IfFeatureFlagDisabled (#Then / #Else). */
+static uint64_t
+bp_resolve_ff(const struct bp *bp, uint64_t idx, int depth)
+{
+	if (idx == BP_OMIT || depth > 32) {
+		return idx;
+	}
+	size_t off;
+	if (!bp_obj_off(bp, idx, &off) || (bp->buf[off] & 0xf0) != 0xd0) {
+		return idx;
+	}
+	uint8_t lo = bp->buf[off++] & 0x0f;
+	uint64_t n;
+	if (!bp_read_len(bp, &off, lo, &n) || n > (bp->off_tbl - off) / (2 * bp->ref_sz)) {
+		return idx;
+	}
+	int has_en = 0, has_dis = 0, has_then = 0, has_else = 0;
+	uint64_t flag_ref = 0, then_ref = 0, else_ref = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		uint64_t kr = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
+		uint64_t vr = be_u(bp->buf + off + (n + i) * bp->ref_sz, bp->ref_sz);
+		const char *ks = NULL;
+		size_t klen = 0;
+		if (!bp_get_ascii_str(bp, kr, &ks, &klen)) {
+			continue;
+		}
+		if (key_eq(ks, klen, "#IfFeatureFlagEnabled")) {
+			has_en = 1;
+			flag_ref = vr;
+		} else if (key_eq(ks, klen, "#IfFeatureFlagDisabled")) {
+			has_dis = 1;
+			flag_ref = vr;
+		} else if (key_eq(ks, klen, "#Then")) {
+			has_then = 1;
+			then_ref = vr;
+		} else if (key_eq(ks, klen, "#Else")) {
+			has_else = 1;
+			else_ref = vr;
+		}
+	}
+	if (!has_en && !has_dis) {
+		return idx;
+	}
+	const char *fs = NULL;
+	size_t flen = 0;
+	int flag_on = bp_get_ascii_str(bp, flag_ref, &fs, &flen) ? ff_lookup(fs, flen) : 0;
+	int cond = has_en ? flag_on : !flag_on;
+	if (cond) {
+		return has_then ? bp_resolve_ff(bp, then_ref, depth + 1) : BP_OMIT;
+	}
+	return has_else ? bp_resolve_ff(bp, else_ref, depth + 1) : BP_OMIT;
+}
+
+static int
+bp_is_non_ios_variant_str(const char *s, size_t len)
+{
+	return key_eq(s, len, "IsDarwinOS") || key_eq(s, len, "HasFactoryContent");
+}
+
+static int
+bp_job_should_skip(const struct bp *bp, int core, int *ms_count_out)
+{
+	if (ms_count_out) {
+		*ms_count_out = 0;
+	}
+	uint64_t top = bp_resolve_ff(bp, bp->top_obj, 0);
+	if (top == BP_OMIT) {
+		return 1;
+	}
+	size_t off;
+	if (!bp_obj_off(bp, top, &off) || (bp->buf[off] & 0xf0) != 0xd0) {
+		return 1;
+	}
+	uint8_t lo = bp->buf[off++] & 0x0f;
+	uint64_t n;
+	if (!bp_read_len(bp, &off, lo, &n) || n > (bp->off_tbl - off) / (2 * bp->ref_sz)) {
+		return 1;
+	}
+	int active_ms = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		uint64_t kr = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
+		uint64_t vr = be_u(bp->buf + off + (n + i) * bp->ref_sz, bp->ref_sz);
+		const char *ks = NULL;
+		size_t klen = 0;
+		if (!bp_get_ascii_str(bp, kr, &ks, &klen)) {
+			continue;
+		}
+		if (!core && key_eq(ks, klen, "Disabled")) {
+			uint64_t rv = bp_resolve_ff(bp, vr, 0);
+			int bval = 0;
+			if (rv != BP_OMIT && bp_is_bool(bp, rv, &bval) && bval) {
+				return 1;
+			}
+		} else if (!core && key_eq(ks, klen, "_LimitLoadToVariant")) {
+			uint64_t rv = bp_resolve_ff(bp, vr, 0);
+			if (rv != BP_OMIT) {
+				const char *vs = NULL;
+				size_t vlen = 0;
+				if (bp_get_ascii_str(bp, rv, &vs, &vlen)) {
+					if (bp_is_non_ios_variant_str(vs, vlen)) {
+						return 1;
+					}
+				} else {
+					size_t aoff;
+					if (bp_obj_off(bp, rv, &aoff) && (bp->buf[aoff] & 0xf0) == 0xa0) {
+						uint8_t alo = bp->buf[aoff++] & 0x0f;
+						uint64_t an;
+						if (bp_read_len(bp, &aoff, alo, &an) &&
+						    an <= (bp->off_tbl - aoff) / bp->ref_sz) {
+							for (uint64_t j = 0; j < an; j++) {
+								uint64_t er = be_u(bp->buf + aoff + j * bp->ref_sz, bp->ref_sz);
+								er = bp_resolve_ff(bp, er, 0);
+								if (er != BP_OMIT && bp_get_ascii_str(bp, er, &vs, &vlen) &&
+								    bp_is_non_ios_variant_str(vs, vlen)) {
+									return 1;
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if (key_eq(ks, klen, "MachServices")) {
+			uint64_t rv = bp_resolve_ff(bp, vr, 0);
+			size_t moff;
+			if (rv != BP_OMIT && bp_obj_off(bp, rv, &moff) && (bp->buf[moff] & 0xf0) == 0xd0) {
+				uint8_t mlo = bp->buf[moff++] & 0x0f;
+				uint64_t mn;
+				if (bp_read_len(bp, &moff, mlo, &mn) &&
+				    mn <= (bp->off_tbl - moff) / (2 * bp->ref_sz)) {
+					for (uint64_t j = 0; j < mn; j++) {
+						uint64_t mvr = be_u(bp->buf + moff + (mn + j) * bp->ref_sz, bp->ref_sz);
+						mvr = bp_resolve_ff(bp, mvr, 0);
+						int bval = 1;
+						if (mvr == BP_OMIT) {
+							continue;
+						}
+						if (bp_is_bool(bp, mvr, &bval) && !bval) {
+							continue;
+						}
+						active_ms++;
+					}
+				}
+			}
+		}
+	}
+	if (ms_count_out) {
+		*ms_count_out = active_ms;
+	}
+	if (!core && active_ms == 0) {
+		return 1;
+	}
+	return 0;
+}
+
 /* com.apple.configd: kept alive (KeepAlive true, EnablePressuredExit dropped) so its en1 network service survives */
 static int keepalive_job;
 
 static int
 bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
-    int is_top, int core, int disable_sil, int fairplay, int console_io)
+    int is_top, int core, int disable_sil, int fairplay, int console_io,
+    int resolve_ff, int in_mach_services)
 {
 	if (depth > 64 || o->err) {
 		return 0;
+	}
+	if (resolve_ff) {
+		idx = bp_resolve_ff(bp, idx, 0);
+		if (idx == BP_OMIT) {
+			return 1;
+		}
 	}
 	size_t off;
 	if (!bp_obj_off(bp, idx, &off)) {
@@ -737,7 +1302,13 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		ob_str(o, "<array>");
 		for (uint64_t i = 0; i < n; i++) {
 			uint64_t r = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
-			if (!bp_emit(bp, r, o, depth + 1, 0, 0, 0, 0, 0)) {
+			if (resolve_ff) {
+				r = bp_resolve_ff(bp, r, 0);
+				if (r == BP_OMIT) {
+					continue;
+				}
+			}
+			if (!bp_emit(bp, r, o, depth + 1, 0, 0, 0, 0, 0, resolve_ff, 0)) {
 				return 0;
 			}
 		}
@@ -757,6 +1328,19 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 		for (uint64_t i = 0; i < n; i++) {
 			uint64_t kr = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
 			uint64_t vr = be_u(bp->buf + off + (n + i) * bp->ref_sz, bp->ref_sz);
+			if (resolve_ff) {
+				vr = bp_resolve_ff(bp, vr, 0);
+				if (vr == BP_OMIT) {
+					continue;
+				}
+				if (in_mach_services) {
+					int bval = 1;
+					if (bp_is_bool(bp, vr, &bval) && !bval) {
+						continue;
+					}
+				}
+			}
+			int child_ms = 0;
 			const char *ks = NULL;
 			size_t klen = 0;
 			if (bp_get_ascii_str(bp, kr, &ks, &klen)) {
@@ -766,6 +1350,9 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 				if (is_top && keepalive_job &&
 				    (key_eq(ks, klen, "KeepAlive") || key_eq(ks, klen, "EnablePressuredExit"))) {
 					continue;
+				}
+				if (is_top && key_eq(ks, klen, "MachServices")) {
+					child_ms = 1;
 				}
 				if (is_top && klen == 15 && memcmp(ks, "StandardOutPath", 15) == 0) {
 					saw_stdout = 1;
@@ -785,6 +1372,12 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 							for (uint64_t j = 0; j < vn; j++) {
 								uint64_t ekr = be_u(bp->buf + voff + j * bp->ref_sz, bp->ref_sz);
 								uint64_t evr = be_u(bp->buf + voff + (vn + j) * bp->ref_sz, bp->ref_sz);
+								if (resolve_ff) {
+									evr = bp_resolve_ff(bp, evr, 0);
+									if (evr == BP_OMIT) {
+										continue;
+									}
+								}
 								const char *eks = NULL;
 								size_t eklen = 0;
 								if (bp_get_ascii_str(bp, ekr, &eks, &eklen)) {
@@ -794,7 +1387,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 									ob_str(o, "<key>");
 									ob_xml_esc(o, eks, eklen);
 									ob_str(o, "</key>");
-									if (!bp_emit(bp, evr, o, depth + 2, 0, 0, 0, 0, 0)) {
+									if (!bp_emit(bp, evr, o, depth + 2, 0, 0, 0, 0, 0, resolve_ff, 0)) {
 										return 0;
 									}
 								}
@@ -825,7 +1418,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 				ob_utf16be_xml(o, bp->buf + koff, (size_t)kn);
 				ob_str(o, "</key>");
 			}
-			if (!bp_emit(bp, vr, o, depth + 1, 0, 0, 0, 0, 0)) {
+			if (!bp_emit(bp, vr, o, depth + 1, 0, 0, 0, 0, 0, resolve_ff, child_ms)) {
 				return 0;
 			}
 		}
@@ -849,32 +1442,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 	return 0;
 }
 
-static int
-bp_has_mach_services(const struct bp *bp)
-{
-	size_t off;
-	if (!bp_obj_off(bp, bp->top_obj, &off)) {
-		return 0;
-	}
-	uint8_t m = bp->buf[off++];
-	if ((m & 0xf0) != 0xd0) {
-		return 0;
-	}
-	uint64_t n;
-	if (!bp_read_len(bp, &off, m & 0x0f, &n) || n > (bp->off_tbl - off) / (2 * bp->ref_sz)) {
-		return 0;
-	}
-	for (uint64_t i = 0; i < n; i++) {
-		uint64_t kr = be_u(bp->buf + off + i * bp->ref_sz, bp->ref_sz);
-		const char *ks = NULL;
-		size_t klen = 0;
-		if (bp_get_ascii_str(bp, kr, &ks, &klen) &&
-		    klen == 12 && memcmp(ks, "MachServices", 12) == 0) {
-			return 1;
-		}
-	}
-	return 0;
-}
+static int g_last_job_ms_count;
 
 /* Emit a single plist (bplist00 or XML1) as a <dict>...</dict> into o. Returns 1 if emitted. */
 static int
@@ -885,15 +1453,18 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 	int dis_sil = needs_disable_sil(filename);
 	int con_io = needs_console_io(filename);
 	int fp = is_fairplayd(filename);
+	g_last_job_ms_count = -1;
 
 	if (in_len >= 40 && memcmp(in, "bplist00", 8) == 0) {
 		struct bp bp;
 		if (!bp_init(&bp, in, in_len)) {
 			return 0;
 		}
-		if (!core && !bp_has_mach_services(&bp)) {
+		int active_ms = 0;
+		if (bp_job_should_skip(&bp, core, &active_ms)) {
 			return 0;
 		}
+		g_last_job_ms_count = active_ms;
 		size_t mark = o->len;
 		ob_str(o, "<key>");
 		ob_xml_esc(o, dir_prefix, strlen(dir_prefix));
@@ -901,7 +1472,7 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_str(o, "</key>\n");
 		keepalive_job = strcmp(filename, "com.apple.configd.plist") == 0;
 		keep_launch_events_job = needs_launch_events(filename);
-		int emitted = bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io);
+		int emitted = bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io, 1, 0);
 		keepalive_job = 0;
 		keep_launch_events_job = 0;
 		if (!emitted || o->err) {
@@ -1020,7 +1591,7 @@ emit_native_other_keys(const uint8_t *buf, size_t len, struct obuf *o,
 		ob_str(o, "<key>");
 		ob_xml_esc(o, ks, klen);
 		ob_str(o, "</key>\n");
-		if (!bp_emit(&bp, vr, o, 1, 0, 0, 0, 0, 0) || o->err) {
+		if (!bp_emit(&bp, vr, o, 1, 0, 0, 0, 0, 0, 0, 0) || o->err) {
 			o->len = mark;
 			return -1;
 		}
@@ -1053,10 +1624,22 @@ main(int argc, char **argv)
 		return 2;
 	}
 	const char *native_path = NULL;
+	const char *ff_dir = NULL;
 	int first_job = 1;
-	if (argc >= 3 && strcmp(argv[1], "--native") == 0) {
-		native_path = argv[2];
-		first_job = 3;
+	while (first_job + 1 < argc) {
+		if (strcmp(argv[first_job], "--native") == 0) {
+			native_path = argv[first_job + 1];
+			first_job += 2;
+		} else if (strcmp(argv[first_job], "--feature-flags") == 0) {
+			ff_dir = argv[first_job + 1];
+			first_job += 2;
+		} else {
+			break;
+		}
+	}
+	static uint8_t ibuf[1024 * 1024];
+	if (ff_dir) {
+		load_feature_flags_dir(ff_dir, ibuf, sizeof(ibuf));
 	}
 	static char outbuf[16 * 1024 * 1024];
 	struct obuf o = { outbuf, 0, sizeof(outbuf), 0 };
@@ -1066,7 +1649,6 @@ main(int argc, char **argv)
 	for (int i = first_job; i < argc; i++) {
 		int fd = open(argv[i], O_RDONLY);
 		if (fd < 0) continue;
-		static uint8_t ibuf[1024 * 1024];
 		ssize_t n = read(fd, ibuf, sizeof(ibuf));
 		close(fd);
 		if (n <= 0) continue;
@@ -1561,12 +2143,13 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 					    strcmp(de->d_name, "com.apple.mediaserverd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.mediaplaybackd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.videocodecd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.assetsd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.cloudphotod.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.mediaanalysisd.plist") == 0 ||
 					    has_substr(de->d_name, "gpsd") || has_substr(de->d_name, "locationd") ||
 					    strncmp(de->d_name, "com.hakios.", 11) == 0) {
-						printf("mkxpc: daemon job %s%s (core=%d)\n",
-						    key_prefix, de->d_name, is_core_job(de->d_name));
+						printf("mkxpc: daemon job %s%s (core=%d ms=%d)\n",
+						    key_prefix, de->d_name, is_core_job(de->d_name), g_last_job_ms_count);
 					}
 					added++;
 				} else if (is_bb_job) {
@@ -1795,6 +2378,18 @@ main(int argc, char **argv, char **envp)
 			}
 
 			if (!from_cryptex) {
+				int ff_files = load_feature_flags_dir("/System/Library/FeatureFlags/Domain/", in_mem, in_cap);
+				ff_files += load_feature_flags_dir("/System/Cryptexes/OS/System/Library/FeatureFlags/Domain/", in_mem, in_cap);
+				size_t ff_enabled = 0;
+				for (size_t fi = 0; fi < g_ff_count; fi++) {
+					if (g_ff_entries[fi].enabled) {
+						ff_enabled++;
+					}
+				}
+				printf("mkxpc: loaded %zu feature flags (%zu enabled) from %d domain plist(s); AirPlay/airplayd=%d AirPlay/ugl=%d\n",
+				    g_ff_count, ff_enabled, ff_files,
+				    ff_lookup("AirPlay/airplayd", 16), ff_lookup("AirPlay/ugl", 11));
+
 				ob_str(&o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 				           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 				           "<plist version=\"1.0\">\n<dict>\n<key>LaunchDaemons</key>\n<dict>\n");

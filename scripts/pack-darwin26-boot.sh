@@ -1176,6 +1176,7 @@ d	755	0	0	/private/var/db/lsd
 d	755	0	0	/private/var/db/MobileIdentityData
 d	755	0	0	/private/var/db/ManagedConfiguration
 d	755	0	0	/private/var/db/eligibilityd
+d	755	0	0	/private/var/db/TCC
 d	755	0	0	/private/var/db/timezone
 d	755	272	272	/private/var/db/uuidtext
 d	755	272	272	/private/var/db/diagnostics
@@ -1222,7 +1223,12 @@ d	755	501	501	/private/var/mobile/Media/PhotoData/CPLAssets
 d	755	501	501	/private/var/mobile/Media/PhotoData/Metadata
 d	755	501	501	/private/var/mobile/Media/PhotoData/MISC
 d	755	501	501	/private/var/mobile/Media/PhotoData/Mutations
+d	755	501	501	/private/var/mobile/Media/PhotoData/OutgoingTemp
+d	755	501	501	/private/var/mobile/Media/PhotoData/PhotoCloudSharingData
+d	755	501	501	/private/var/mobile/Media/PhotoData/Sync
 d	755	501	501	/private/var/mobile/Media/PhotoData/Thumbnails
+d	755	501	501	/private/var/mobile/Media/PhotoData/UBF
+d	755	501	501	/private/var/mobile/Media/PhotoData/Videos
 d	755	501	501	/private/var/mobile/Media/Photos
 d	755	501	501	/private/var/mobile/Containers
 d	755	501	501	/private/var/mobile/Containers/Data
@@ -1240,6 +1246,8 @@ d	755	501	501	/private/var/mobile/Library/BackBoard
 d	755	501	501	/private/var/mobile/Library/Caches
 d	755	501	501	/private/var/mobile/Library/Caches/com.apple.LaunchServices
 d	755	501	501	/private/var/mobile/Library/Caches/com.apple.IconServices
+d	755	501	501	/private/var/mobile/Library/Caches/com.apple.ReplayKit
+d	755	501	501	/private/var/mobile/Library/Caches/com.apple.assetsd
 d	755	501	501	/private/var/mobile/Library/CoreDuet
 d	755	501	501	/private/var/mobile/Library/CoreDuet/Knowledge
 d	755	501	501	/private/var/mobile/Library/FrontBoard
@@ -1248,6 +1256,7 @@ d	755	501	501	/private/var/mobile/Library/MobileInstallation
 d	755	501	501	/private/var/mobile/Library/Preferences
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile/Library/SpringBoard
+d	755	501	501	/private/var/mobile/Library/TCC
 d	755	501	501	/private/var/mobile/Library/UserConfigurationProfiles
 d	755	501	501	/private/var/mobile/Library/SMS
 d	755	501	501	/private/var/mobile/Library/SMS/Attachments

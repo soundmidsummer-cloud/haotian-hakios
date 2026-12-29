@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+import plistlib
 import re
 import shutil
 import subprocess
@@ -171,7 +172,7 @@ def test_replaykit_scaling() -> None:
         "RPMovieWriter",
         "isKindOfClass:[NSError class]",
         "showAlertFailedSaveToPhotosWithError:",
-        "schedule_post_finish_stat",
+        "schedule_post_export_stat",
     ):
         if token not in rk_text:
             fail(f"videotoolbox_replaykit.mm missing: {token}")
@@ -251,6 +252,24 @@ def test_vt_and_pack_contracts() -> None:
         fail("pack-darwin26-boot.sh must inject libhakios-audiomxd.dylib ONLY in the non-VT fallback else branch")
     if "/private/var/mobile/Library/ReplayKit" not in pack_text:
         fail("pack-darwin26-boot.sh missing /private/var/mobile/Library/ReplayKit in var.skel")
+    for req_dir in (
+        "/private/var/db/TCC",
+        "/private/var/mobile/Library/TCC",
+        "/private/var/mobile/Media/PhotoData/OutgoingTemp",
+        "/private/var/mobile/Library/Caches/com.apple.ReplayKit",
+    ):
+        if req_dir not in pack_text:
+            fail(f"pack-darwin26-boot.sh missing {req_dir} in var.skel")
+    rk_mm = (VT_DIR / "videotoolbox_replaykit.mm").read_text(encoding="utf-8")
+    for token in (
+        "setupFigCaptureForIOSWithCaptureType:windowSize:contextIDs:systemCapture:",
+        "PHPhotoLibrary",
+        "performChanges:completionHandler:",
+        "creationRequestForAssetFromVideoAtFileURL:",
+        "UIVideoAtPathIsCompatibleWithSavedPhotosAlbum",
+    ):
+        if token not in rk_mm:
+            fail(f"videotoolbox_replaykit.mm missing: {token}")
     p184_text = PATCH_0184.read_text(encoding="utf-8")
     for token in (
         "if (kbps == 0) {",
@@ -280,6 +299,168 @@ def test_vt_and_pack_contracts() -> None:
     ok("tools/vt, pack-darwin26-boot.sh, and kernel-macos.yml contracts verified")
 
 
+def test_mkxpc_feature_flags() -> None:
+    mkxpc_src = REPO / "tools/mkxpc.c"
+    mkxpc_text = mkxpc_src.read_text(encoding="utf-8")
+    for token in (
+        "load_feature_flags_dir",
+        "#IfFeatureFlagEnabled",
+        "#IfFeatureFlagDisabled",
+        "com.apple.assetsd.plist",
+    ):
+        if token not in mkxpc_text:
+            fail(f"tools/mkxpc.c missing FeatureFlags/assetsd token: {token}")
+
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc or os.name == "nt":
+        ok("tools/mkxpc.c static FeatureFlags contract verified (no POSIX host cc)")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="mkxpc-ff-test-") as td:
+        root = pathlib.Path(td)
+        exe = root / "mkxpc_host"
+        subprocess.run(
+            [cc, "-DHOST_TEST", "-Wall", "-Wextra", "-O2", "-I", str(REPO / "tools"), str(mkxpc_src), "-o", str(exe)],
+            check=True,
+        )
+        ff_dir = root / "FeatureFlags"
+        ff_dir.mkdir()
+        # Test BOTH XML1 (how iOS 26 ships many FeatureFlags plists) and bplist00
+        (ff_dir / "AirPlay.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "airplayd": {"DevelopmentPhase": "FeatureComplete"},
+                    "ugl": {"DevelopmentPhase": "FeatureComplete"},
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        )
+        (ff_dir / "CameraCapture.plist").write_bytes(
+            plistlib.dumps(
+                {"cameracaptured": {"DevelopmentPhase": "FeatureComplete"}},
+                fmt=plistlib.FMT_BINARY,
+            )
+        )
+        (ff_dir / "TextComposer.plist").write_bytes(
+            plistlib.dumps(
+                {"TextComposerDaemon": {"Enabled": True}},
+                fmt=plistlib.FMT_XML,
+            )
+        )
+
+        jobs_dir = root / "jobs"
+        jobs_dir.mkdir()
+        job_specs = {
+            "com.apple.airplayd.plist": {
+                "Label": "com.apple.airplayd",
+                "Program": "/usr/libexec/airplayd",
+                "MachServices": {
+                    "com.apple.coremedia.endpointmanager.xpc": {
+                        "#IfFeatureFlagEnabled": "AirPlay/airplayd",
+                        "#Then": True,
+                    },
+                    "com.apple.airplay.receiver.mediaremote.services": {
+                        "#IfFeatureFlagEnabled": "AirPlay/airplayd",
+                        "#Then": {"#IfFeatureFlagEnabled": "AirPlay/ugl", "#Then": True},
+                    },
+                },
+            },
+            "com.apple.audiomxd.plist": {
+                "Label": "com.apple.audiomxd",
+                "Program": "/usr/sbin/audiomxd",
+                "MachServices": {
+                    "com.apple.audio.audiomxd": True,
+                    "com.apple.coremedia.endpointmanager.xpc": {
+                        "#IfFeatureFlagDisabled": "AirPlay/airplayd",
+                        "#Then": True,
+                    },
+                },
+            },
+            "com.apple.cameracaptured.plist": {
+                "Label": "com.apple.cameracaptured",
+                "Program": "/usr/libexec/cameracaptured",
+                "MachServices": {
+                    "#IfFeatureFlagEnabled": "CameraCapture/cameracaptured",
+                    "#Then": {"com.apple.coremedia.capturesource": True},
+                },
+            },
+            "com.example.genexp.plist": {
+                "Label": "com.example.genexp",
+                "Program": "/usr/libexec/genexp",
+                "MachServices": {
+                    "com.example.genexp.session": True,
+                    "com.example.textcomp": {
+                        "#IfFeatureFlagDisabled": "TextComposer/TextComposerDaemon",
+                        "#Then": True,
+                        "#Else": False,
+                    },
+                },
+            },
+            "com.example.disabled.plist": {
+                "Label": "com.example.disabled",
+                "Program": "/usr/libexec/disabled_job",
+                "Disabled": {"#IfFeatureFlagDisabled": "Missing/Flag", "#Then": True},
+                "MachServices": {"com.example.disabled": True},
+            },
+            "com.example.darwinos.plist": {
+                "Label": "com.example.darwinos",
+                "Program": "/usr/libexec/darwinos_job",
+                "_LimitLoadToVariant": "IsDarwinOS",
+                "MachServices": {"com.example.darwinos": True},
+            },
+            "com.apple.assetsd.plist": {
+                "Label": "com.apple.assetsd",
+                "Program": "/System/Library/Frameworks/AssetsLibrary.framework/Support/assetsd",
+                "RunAtLoad": True,
+                "LaunchEvents": {"com.apple.bg.system.task": {"fastpass": {"Priority": "Utility"}}},
+                "MachServices": {"com.apple.assetsd.changehub": True},
+            },
+        }
+        job_paths = []
+        for name, spec in job_specs.items():
+            p = jobs_dir / name
+            p.write_bytes(plistlib.dumps(spec, fmt=plistlib.FMT_BINARY))
+            job_paths.append(str(p))
+
+        proc = subprocess.run(
+            [str(exe), "--feature-flags", str(ff_dir), *job_paths],
+            check=True,
+            capture_output=True,
+        )
+        parsed = plistlib.loads(proc.stdout)
+        ld = parsed["LaunchDaemons"]
+
+        ap = ld["/System/Library/LaunchDaemons/com.apple.airplayd.plist"]
+        if ap["MachServices"] != {
+            "com.apple.coremedia.endpointmanager.xpc": True,
+            "com.apple.airplay.receiver.mediaremote.services": True,
+        }:
+            fail(f"airplayd MachServices mismatch: {ap['MachServices']!r}")
+
+        am = ld["/System/Library/LaunchDaemons/com.apple.audiomxd.plist"]
+        if am["MachServices"] != {"com.apple.audio.audiomxd": True}:
+            fail(f"audiomxd MachServices conflict (must NOT claim endpointmanager): {am['MachServices']!r}")
+
+        cc_job = ld["/System/Library/LaunchDaemons/com.apple.cameracaptured.plist"]
+        if cc_job["MachServices"] != {"com.apple.coremedia.capturesource": True}:
+            fail(f"cameracaptured MachServices mismatch: {cc_job['MachServices']!r}")
+
+        ge = ld["/System/Library/LaunchDaemons/com.example.genexp.plist"]
+        if ge["MachServices"] != {"com.example.genexp.session": True}:
+            fail(f"genexp MachServices false-pruning mismatch: {ge['MachServices']!r}")
+
+        if "/System/Library/LaunchDaemons/com.example.disabled.plist" in ld:
+            fail("Disabled job was not skipped by mkxpc")
+        if "/System/Library/LaunchDaemons/com.example.darwinos.plist" in ld:
+            fail("IsDarwinOS variant job was not skipped by mkxpc")
+
+        ad = ld["/System/Library/LaunchDaemons/com.apple.assetsd.plist"]
+        if "LaunchEvents" not in ad or "RunAtLoad" in ad:
+            fail(f"assetsd LaunchEvents/RunAtLoad mismatch: {ad!r}")
+
+    ok("mkxpc -DHOST_TEST FeatureFlags resolver + MachServices de-confliction + assetsd FastPass passed")
+
+
 def main() -> int:
     print("== M1 SM8750 Iris VPU35 / MiniM2Scaler / VideoToolbox host tests ==")
     test_patch_cleanliness()
@@ -287,6 +468,7 @@ def main() -> int:
     test_minim2scaler_contract()
     test_replaykit_scaling()
     test_vt_and_pack_contracts()
+    test_mkxpc_feature_flags()
     print("== M1 host tests: PASS ==")
     return 0
 
