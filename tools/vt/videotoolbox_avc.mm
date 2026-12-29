@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <mach/mach_time.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -59,7 +60,22 @@ struct Encoder {
     bool is_airplay;
     bool bitrate_set;
     unsigned int prop_log_count;
+#ifndef ANNIBALE_OPENH264
+    uint64_t stat_window_ns;
+    uint64_t stat_enc_ns;
+    uint64_t stat_bytes;
+    uint32_t stat_frames;
+#endif
 };
+
+#ifndef ANNIBALE_OPENH264
+uint64_t monotonic_ns(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (mach_absolute_time() * tb.numer) / (tb.denom ? tb.denom : 1);
+}
+#endif
 
 Encoder *storage(CFTypeRef object)
 {
@@ -122,7 +138,7 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     e->size = size;
     if (e->is_airplay && !e->bitrate_set) {
         int pixels = (int)size.width * (int)size.height;
-        e->bitrate = pixels > (1920 * 1080) ? 14000000 : 10000000;
+        e->bitrate = pixels > (1920 * 1080) ? 12000000 : 8000000;
     }
     iris_plugin_log("iris_avc[%s]: start %dx%d bitrate=%d fps=%d\n",
         getprogname(), (int)size.width, (int)size.height, e->bitrate, e->fps);
@@ -312,8 +328,10 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
             (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(image, 1),
             (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 0),
             (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 1), (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
+        uint64_t t0 = e->is_airplay ? monotonic_ns() : 0;
         int result = ioctl(e->fd, IRIS_IOC_ENCODE_FRAME, &frame);
         int enc_errno = errno;
+        uint64_t t1 = e->is_airplay ? monotonic_ns() : 0;
         CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         err = result || frame.bytes > IRIS_MAX_BITSTREAM_BYTES ? kVTVideoEncoderMalfunctionErr :
             sample(e, e->output, frame.bytes, pts, duration, &buffer);
@@ -325,10 +343,30 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
                 iris_plugin_log("iris_avc[%s]: ENCODE err=%d result=%d errno=%d bytes=%u (n=%u)\n",
                     getprogname(), (int)err, result, enc_errno, frame.bytes, enc_err_count);
             }
-        } else if (!logged_first_ok) {
-            logged_first_ok = true;
-            iris_plugin_log("iris_avc[%s]: first encoded frame ok sid=%u bytes=%u\n",
-                getprogname(), e->sid, frame.bytes);
+        } else {
+            if (!logged_first_ok) {
+                logged_first_ok = true;
+                iris_plugin_log("iris_avc[%s]: first encoded frame ok sid=%u bytes=%u\n",
+                    getprogname(), e->sid, frame.bytes);
+            }
+            if (e->is_airplay) {
+                if (e->stat_frames == 0) e->stat_window_ns = t0;
+                e->stat_frames++;
+                e->stat_bytes += frame.bytes;
+                e->stat_enc_ns += (t1 > t0) ? (t1 - t0) : 0;
+                if (e->stat_frames >= 60u) {
+                    double secs = (t1 > e->stat_window_ns) ? (double)(t1 - e->stat_window_ns) / 1e9 : 1.0;
+                    double fps = (double)e->stat_frames / (secs > 0.001 ? secs : 0.001);
+                    double kbps = ((double)e->stat_bytes * 8.0) / ((secs > 0.001 ? secs : 0.001) * 1000.0);
+                    double avg_ms = (double)e->stat_enc_ns / ((double)e->stat_frames * 1e6);
+                    iris_plugin_log("iris_avc[airplayd]: stats %uf fps=%.1f kbps=%.0f avg=%uB enc=%.2fms target=%d\n",
+                        e->stat_frames, fps, kbps, (unsigned)(e->stat_bytes / e->stat_frames), avg_ms, e->bitrate);
+                    e->stat_frames = 0;
+                    e->stat_bytes = 0;
+                    e->stat_enc_ns = 0;
+                    e->stat_window_ns = t1;
+                }
+            }
         }
 #endif
         OSStatus sent = VTEncoderSessionEmitEncodedFrame(e->session, token, err, 0, err ? nullptr : buffer);
@@ -402,7 +440,7 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
         long long bps = (long long)(bytes * 8.0 / secs + 0.5);
         if (e->is_airplay) {
             int pixels = (int)e->size.width * (int)e->size.height;
-            long long floor_bps = pixels > (1920 * 1080) ? 12000000LL : 8000000LL;
+            long long floor_bps = pixels > (1920 * 1080) ? 4000000LL : 2500000LL;
             if (bps < floor_bps) bps = floor_bps;
         }
 #ifndef ANNIBALE_OPENH264
@@ -410,7 +448,7 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
 #else
         if (bps < 64000LL) bps = 64000LL;
 #endif
-        if (bps > 50000000LL) bps = 50000000LL;
+        if (bps > 25000000LL) bps = 25000000LL;
         int prev = e->bitrate;
         e->bitrate = (int)bps;
         e->bitrate_set = true;
@@ -458,8 +496,9 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
         is_bitrate = true;
         if (e->is_airplay) {
             int pixels = (int)e->size.width * (int)e->size.height;
-            int floor_bps = pixels > (1920 * 1080) ? 12000000 : 8000000;
+            int floor_bps = pixels > (1920 * 1080) ? 4000000 : 2500000;
             if (n < floor_bps) n = floor_bps;
+            if (n > 25000000) n = 25000000;
         }
         e->bitrate_set = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) && n <= 60) {
@@ -536,7 +575,7 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
         e->is_airplay = prog && strcmp(prog, "airplayd") == 0;
         e->bitrate_set = false;
         e->prop_log_count = 0;
-        e->bitrate = e->is_airplay ? 14000000 : 4000000;
+        e->bitrate = e->is_airplay ? 12000000 : 4000000;
         e->interval = 60;
         e->fps = e->is_airplay ? 60 : 30;
     }
@@ -733,16 +772,21 @@ extern "C" OSStatus annibale_register_avc(bool mirroring)
         OSStatus status = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
         if (!status && mirroring) {
             // The 23G90 ftvc passthrough selects the legacy H.264 encoder for AirPlay.
-            // Select AVC only in this process, without changing the persistent domain.
+            // Select AVC and 420v end-to-end (eliminates airplayd's 420f -> 420v CPU CSC pass)
+            // only in this process, without changing the persistent domain.
             NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.coremedia"];
-            [defaults registerDefaults:@{@"wirelessdisplay_encoder_codec_type":@"avc1"}];
+            [defaults registerDefaults:@{
+                @"wirelessdisplay_encoder_codec_type": @"avc1",
+                @"wirelessdisplay_writeback_pixel_format": @"420v",
+                @"wirelessdisplay_encoder_input_pixel_format": @"420v",
+            }];
             [defaults release];
             // AVConference sends through avconferenced, outside this encoder's process.
             // Use AirPlaySender's TCP screen stream so VideoToolbox sees the AVC encoder.
             NSUserDefaults *airplay = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.airplay"];
             [airplay registerDefaults:@{@"AVConferenceBasedScreenMirroring":@NO}];
             [airplay release];
-            iris_plugin_log("iris_avc[airplayd]: registered AVC + defaults (wirelessdisplay_encoder_codec_type=avc1, AVConferenceBasedScreenMirroring=NO)\n");
+            iris_plugin_log("iris_avc[airplayd]: registered AVC + defaults (codec=avc1, writeback=420v, input=420v, AVConference=NO)\n");
 #ifndef ANNIBALE_OPENH264
             static bool mdns_started;
             if (!mdns_started) {

@@ -281,6 +281,7 @@ ends_with(const char *s, const char *suf)
 
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
 static int g_native_bb;
+static int g_native_bt;
 static int is_core_job(const char *filename);
 
 #ifndef HOST_TEST
@@ -363,6 +364,7 @@ is_core_job(const char *filename)
 		"com.apple.mDNSResponder.plist",
 		"com.apple.airplayd.plist",
 		"com.apple.wifid.plist",
+		"com.apple.wifip2pd.plist",
 		"com.apple.tccd.plist",
 		"com.apple.mobile.installd.plist",
 		"com.apple.mobile.lockdown.plist",
@@ -385,6 +387,13 @@ is_core_job(const char *filename)
 	    strcmp(filename, "com.apple.abm-helper.plist") == 0 ||
 	    strcmp(filename, "com.apple.avconferenced.plist") == 0 ||
 	    strcmp(filename, "com.apple.nehelper-embedded.plist") == 0)) {
+		return 1;
+	}
+	if (g_native_bt && (
+	    strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
+	    strcmp(filename, "com.apple.BTServer.le.plist") == 0 ||
+	    strcmp(filename, "com.apple.bluetoothuserd.plist") == 0 ||
+	    strcmp(filename, "com.apple.BlueTool.plist") == 0)) {
 		return 1;
 	}
 	if (has_substr(filename, "haptic") || has_substr(filename, "Haptic")) {
@@ -1626,13 +1635,19 @@ main(int argc, char **argv)
 	const char *native_path = NULL;
 	const char *ff_dir = NULL;
 	int first_job = 1;
-	while (first_job + 1 < argc) {
-		if (strcmp(argv[first_job], "--native") == 0) {
+	while (first_job < argc) {
+		if (first_job + 1 < argc && strcmp(argv[first_job], "--native") == 0) {
 			native_path = argv[first_job + 1];
 			first_job += 2;
-		} else if (strcmp(argv[first_job], "--feature-flags") == 0) {
+		} else if (first_job + 1 < argc && strcmp(argv[first_job], "--feature-flags") == 0) {
 			ff_dir = argv[first_job + 1];
 			first_job += 2;
+		} else if (strcmp(argv[first_job], "--bt") == 0) {
+			g_native_bt = 1;
+			first_job += 1;
+		} else if (strcmp(argv[first_job], "--bb") == 0) {
+			g_native_bb = 1;
+			first_job += 1;
 		} else {
 			break;
 		}
@@ -2297,9 +2312,10 @@ main(int argc, char **argv, char **envp)
 	char ba[1024];
 	int have_ba = read_bootargs(ba, sizeof(ba));
 	g_native_bb = have_ba && bootarg_has(ba, "bb=1");
+	g_native_bt = have_ba && (bootarg_has(ba, "bt=1") || bootarg_has(ba, "bt=2"));
 
-	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d)\n",
-	    getpid(), g_native_bb);
+	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d bt=%d)\n",
+	    getpid(), g_native_bb, g_native_bt);
 
 	/* 1. Map /System/Library/Caches/com.apple.dyld -> OS Cryptex */
 	static const char dyld_alias[] =

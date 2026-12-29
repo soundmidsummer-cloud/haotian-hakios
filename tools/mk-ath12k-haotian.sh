@@ -713,6 +713,12 @@ sub('g_vif->bss_conf.txpower = ch->max_power;',
 sub('  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }\n',
     '  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb);\n'
     '  if (len >= 400u) { extern uint32_t haotian_wifi_tx_pace_ms(void); uint32_t _p = haotian_wifi_tx_pace_ms(); if (_p) msleep(_p); } }\n')
+sub('  for (int sent = 0; sent < 4; sent++) {\n    if (nw_wifi_tx_inflight() >= 16) return;\n',
+    '  for (int sent = 0; sent < 16; sent++) {\n    if (nw_wifi_tx_inflight() >= 48) return;\n')
+sub('  return pending && nw_wifi_tx_inflight() < 16;\n',
+    '  return pending && nw_wifi_tx_inflight() < 48;\n')
+sub('  if (!accepting_tx || g_txq_n >= 256) { unlock(); lx_free(it); return -2; }\n',
+    '  if (!accepting_tx || g_txq_n >= 512) { unlock(); lx_free(it); return -2; }\n')
 sub('if (n % 10) return; nw_wifi_htt_stats(37); }',
     'if (n % 10) return; { extern int haotian_wifi_htt_stats(void); if (haotian_wifi_htt_stats()) nw_wifi_htt_stats(37); } }')
 sub('  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n',

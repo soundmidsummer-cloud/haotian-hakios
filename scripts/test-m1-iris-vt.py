@@ -16,6 +16,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PATCH_0184 = REPO / "patches/kernel-0184-sm8750-iris-vpu35-driver.patch"
 PATCH_0185 = REPO / "patches/kernel-0185-minim2scaler-iosurface-csc.patch"
+PATCH_0186 = REPO / "patches/kernel-0186-wifi-tx-throughput-and-m2-airdrop.patch"
 VT_DIR = REPO / "tools/vt"
 PACK_SH = REPO / "scripts/pack-darwin26-boot.sh"
 
@@ -30,7 +31,7 @@ def ok(msg: str) -> None:
 
 
 def test_patch_cleanliness() -> None:
-    for p in (PATCH_0184, PATCH_0185):
+    for p in (PATCH_0184, PATCH_0185, PATCH_0186):
         data = p.read_bytes()
         if b"\r" in data:
             fail(f"{p.name} contains CR bytes (must be pure LF)")
@@ -50,7 +51,7 @@ def test_patch_cleanliness() -> None:
             code_no_comment = re.sub(r"/\*.*?\*/", "", code)
             if re.search(r"\bannibale_[a-z0-9_]+", code_no_comment):
                 fail(f"{p.name}:{lineno}: unexpected annibale_ symbol in code: {code_no_comment.strip()}")
-    ok("kernel-0184 and kernel-0185 are pure LF with zero external annibale_* calls")
+    ok("kernel-0184, kernel-0185, and kernel-0186 are pure LF with zero external annibale_* calls")
 
 
 def test_iris_abi_parity() -> None:
@@ -422,6 +423,21 @@ def test_mkxpc_feature_flags() -> None:
                 "LaunchEvents": {"com.apple.bg.system.task": {"fastpass": {"Priority": "Utility"}}},
                 "MachServices": {"com.apple.assetsd.changehub": True},
             },
+            "com.apple.wifip2pd.plist": {
+                "Label": "com.apple.wifip2pd",
+                "Program": "/usr/libexec/wifip2pd",
+                "MachServices": {"com.apple.wifip2pd": True},
+            },
+            "com.apple.bluetoothd.plist": {
+                "Label": "com.apple.bluetoothd",
+                "Program": "/usr/sbin/bluetoothd",
+                "MachServices": {"com.apple.bluetooth.xpc": True},
+            },
+            "com.apple.BTServer.le.plist": {
+                "Label": "com.apple.BTServer.le",
+                "Program": "/usr/sbin/BTServer.le",
+                "MachServices": {"com.apple.BTServer.le": True},
+            },
         }
         job_paths = []
         for name, spec in job_specs.items():
@@ -464,8 +480,34 @@ def test_mkxpc_feature_flags() -> None:
         ad = ld["/System/Library/LaunchDaemons/com.apple.assetsd.plist"]
         if "LaunchEvents" not in ad or "RunAtLoad" in ad:
             fail(f"assetsd LaunchEvents/RunAtLoad mismatch: {ad!r}")
+        if "/System/Library/LaunchDaemons/com.apple.wifip2pd.plist" not in ld:
+            fail("com.apple.wifip2pd.plist must be admitted as core job")
+        if "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist" in ld:
+            fail("com.apple.bluetoothd.plist must stay denied without --bt")
+        if "/System/Library/LaunchDaemons/com.apple.BTServer.le.plist" in ld:
+            fail("com.apple.BTServer.le.plist must stay denied without --bt")
 
-    ok("mkxpc -DHOST_TEST FeatureFlags resolver + MachServices de-confliction + assetsd FastPass passed")
+        proc_bt = subprocess.run(
+            [str(exe), "--bt", "--feature-flags", str(ff_dir), *job_paths],
+            check=True,
+            capture_output=True,
+        )
+        ld_bt = plistlib.loads(proc_bt.stdout)["LaunchDaemons"]
+        for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.wifip2pd.plist"):
+            if f"/System/Library/LaunchDaemons/{bt_job}" not in ld_bt:
+                fail(f"{bt_job} must be admitted under --bt")
+
+    avc_text = (VT_DIR / "videotoolbox_avc.mm").read_text(encoding="utf-8")
+    for key in ("wirelessdisplay_writeback_pixel_format", "wirelessdisplay_encoder_input_pixel_format"):
+        if key not in avc_text:
+            fail(f"tools/vt/videotoolbox_avc.mm missing {key} default")
+    pack_text = PACK_SH.read_text(encoding="utf-8")
+    if "<string>com.apple.wifip2pd</string>" in pack_text or "<key>com.apple.wifip2pd</key>" in pack_text:
+        fail("scripts/pack-darwin26-boot.sh must not sink com.apple.wifip2pd")
+    if "--bt-fw-dir" not in pack_text:
+        fail("scripts/pack-darwin26-boot.sh missing --bt-fw-dir option")
+
+    ok("mkxpc -DHOST_TEST FeatureFlags + wifip2pd/BT gating + AirPlay 420v defaults passed")
 
 
 def main() -> int:

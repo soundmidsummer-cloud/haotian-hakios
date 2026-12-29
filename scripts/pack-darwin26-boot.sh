@@ -177,6 +177,7 @@ need_val() {
 }
 
 GPU2_DIR=""
+BT_FW_DIR=""
 SENSORS_DIR=""
 ANNIBALE_DIR=""
 METAL_CLIENTS=""
@@ -195,6 +196,7 @@ while [ $# -gt 0 ]; do
 		--run-id) need_val "$1" $#; RUN_ID="$2"; shift 2 ;;
 		--branch) need_val "$1" $#; BRANCH="$2"; shift 2 ;;
 		--fw-dir) need_val "$1" $#; FW_DIR="$2"; shift 2 ;;
+		--bt-fw-dir) need_val "$1" $#; BT_FW_DIR="$2"; shift 2 ;;
 		--sensors-dir) need_val "$1" $#; SENSORS_DIR="$2"; shift 2 ;;
 		--metal) need_val "$1" $#; METAL_ARG="$2"; shift 2 ;;
 		--gpu2-dir) need_val "$1" $#; GPU2_DIR="$2"; shift 2 ;;
@@ -717,6 +719,17 @@ if [ -n "$FW_DIR" ] && [ -d "$FW_DIR" ]; then
 	fi
 	MKAPFS_PLAIN=(--plain fw --plain fw-gpu)
 fi
+if [ -n "$BT_FW_DIR" ] && [ -d "$BT_FW_DIR" ]; then
+	mkdir -p "$TREE/fw"
+	for _btfw in "${BT_FW_FILES[@]}"; do
+		if [ -f "$BT_FW_DIR/$_btfw" ]; then
+			cp "$BT_FW_DIR/$_btfw" "$TREE/fw/$_btfw"
+		fi
+	done
+	if [ ${#MKAPFS_PLAIN[@]} -eq 0 ]; then
+		MKAPFS_PLAIN=(--plain fw)
+	fi
+fi
 if [ -z "$SENSORS_DIR" ] && [ -d "$ROOT/work/sensors-dump/mnt/vendor/persist/sensors/registry/registry" ]; then
 	SENSORS_DIR="$ROOT/work/sensors-dump"
 fi
@@ -858,7 +871,27 @@ CELLJOB
 XTRAJOB
 	if [ -f "$D26_DIR/pandora_sink" ]; then
 		cp "$D26_DIR/pandora_sink" "$TREE/bin/pandora_sink"; chmod 755 "$TREE/bin/pandora_sink"
-		cat > "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'XPCSINK'
+		BT_SINK_EXCLUDE=0
+		if [ "$ENABLE_BT" != "0" ]; then
+			case " $EXTRA_ARGS " in
+				*" bt=1"*|*" bt=2"*) BT_SINK_EXCLUDE=1 ;;
+				*" bt=0"*) BT_SINK_EXCLUDE=0 ;;
+				*)
+					_bt_ok=1
+					for _btfw in "${BT_FW_FILES[@]}"; do
+						if [ ! -f "$TREE/fw/$_btfw" ]; then
+							_bt_ok=0
+							break
+						fi
+					done
+					if [ "$_bt_ok" -eq 1 ] || [ "$ENABLE_BT" = "1" ]; then
+						BT_SINK_EXCLUDE=1
+					fi
+					;;
+			esac
+		fi
+		{
+			cat <<'XPCSINK_HEAD'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -885,7 +918,6 @@ XTRAJOB
 		<string>com.apple.powerlog.plxpclogger.xpc</string>
 		<string>com.apple.spaceattributiond</string>
 		<string>com.apple.thermalmonitor.ctl</string>
-		<string>com.apple.wifip2pd</string>
 	</array>
 	<key>JetsamProperties</key>
 	<dict>
@@ -900,12 +932,30 @@ XTRAJOB
 	<string>com.hakios.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
+XPCSINK_HEAD
+			if [ "$BT_SINK_EXCLUDE" -eq 0 ]; then
+				cat <<'XPCSINK_BT'
 		<key>com.apple.BTAudioHALPlugin.xpc</key>
 		<true/>
 		<key>com.apple.BTServer.le</key>
 		<true/>
 		<key>com.apple.BluetoothDOServer</key>
 		<true/>
+		<key>com.apple.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.bluetooth.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth</key>
+		<true/>
+		<key>com.apple.server.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.general.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.le.att.xpc</key>
+		<true/>
+XPCSINK_BT
+			fi
+			cat <<'XPCSINK_TAIL'
 		<key>com.apple.STExtractionService</key>
 		<true/>
 		<key>com.apple.ScreenTimeAgent.communication</key>
@@ -926,10 +976,6 @@ XTRAJOB
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
-		<key>com.apple.bluetooth.classic.xpc</key>
-		<true/>
-		<key>com.apple.bluetooth.xpc</key>
-		<true/>
 		<key>com.apple.nearbyd.xpc.nearbyinteraction</key>
 		<true/>
 		<key>com.apple.nearbyd.xpc.nearbyinteraction.observer</key>
@@ -948,14 +994,6 @@ XTRAJOB
 		<true/>
 		<key>com.apple.powerlog.plxpclogger.xpc</key>
 		<true/>
-		<key>com.apple.server.bluetooth</key>
-		<true/>
-		<key>com.apple.server.bluetooth.classic.xpc</key>
-		<true/>
-		<key>com.apple.server.bluetooth.general.xpc</key>
-		<true/>
-		<key>com.apple.server.bluetooth.le.att.xpc</key>
-		<true/>
 		<key>com.apple.spaceattributiond</key>
 		<true/>
 		<key>com.apple.thermalmonitor.ctl</key>
@@ -965,8 +1003,6 @@ XTRAJOB
 		<key>com.apple.wifianalyticsd</key>
 		<true/>
 		<key>com.apple.wifianalyticsd.devicestore</key>
-		<true/>
-		<key>com.apple.wifip2pd</key>
 		<true/>
 	</dict>
 	<key>ProgramArguments</key>
@@ -984,8 +1020,13 @@ XTRAJOB
 	<string>root</string>
 </dict>
 </plist>
-XPCSINK
-		echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (StatusKit adaptive hold, passd, backupd, wifianalyticsd)"
+XPCSINK_TAIL
+		} > "$TREE/etc/launchd/com.hakios.xpc-sink.plist"
+		if [ "$BT_SINK_EXCLUDE" -eq 1 ]; then
+			echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (wifip2pd + native BT live)"
+		else
+			echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (wifip2pd live; BT sunk)"
+		fi
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
@@ -1690,24 +1731,26 @@ if [ "$ENABLE_BT" != "0" ]; then
 		*)
 			BT_FW_OK=0
 			BT_FW_NOTE=""
-			if [ -z "$FW_DIR" ] || [ ! -d "$FW_DIR" ]; then
-				BT_FW_NOTE="no --fw-dir (and none auto-detected), so the WCN7861 firmware is not staged in /fw"
+			if [ -z "${TREE:-}" ] && [ -z "$FW_DIR" ] && [ -z "$BT_FW_DIR" ]; then
+				BT_FW_NOTE="no --fw-dir/--bt-fw-dir (and none auto-detected), so the WCN7861 firmware is not staged in /fw"
 			else
 				BT_FW_MISSING=""
 				for _btfw in "${BT_FW_FILES[@]}"; do
-					if [ ! -f "$FW_DIR/$_btfw" ]; then
+					if [ ! -f "${TREE:-}/fw/$_btfw" ] &&
+					   { [ -z "$BT_FW_DIR" ] || [ ! -f "$BT_FW_DIR/$_btfw" ]; } &&
+					   { [ -z "$FW_DIR" ] || [ ! -f "$FW_DIR/$_btfw" ]; }; then
 						BT_FW_MISSING="${BT_FW_MISSING:+$BT_FW_MISSING }$_btfw"
 					fi
 				done
 				if [ -z "$BT_FW_MISSING" ]; then
 					BT_FW_OK=1
 				else
-					BT_FW_NOTE="missing in $FW_DIR: $BT_FW_MISSING"
+					BT_FW_NOTE="missing in /fw: $BT_FW_MISSING"
 				fi
 			fi
 			if [ "$BT_FW_OK" -eq 1 ]; then
 				CMDLINE="$CMDLINE bt=2 bt_peri=1"
-				echo "   bt        enabled bt=2 bt_peri=1 (all 5 WCN7861 firmware files present in $FW_DIR)"
+				echo "   bt        enabled bt=2 bt_peri=1 (all 5 WCN7861 firmware files staged in /fw)"
 			elif [ "$ENABLE_BT" = "1" ]; then
 				CMDLINE="$CMDLINE bt=2 bt_peri=1"
 				echo "pack-darwin26-boot.sh: WARNING: --bt forces bt=2 bt_peri=1, but $BT_FW_NOTE; the PERI/TME-L/HCI firmware download will fail (bt_uart.c logs 'PERI fw /fw/... missing')" >&2

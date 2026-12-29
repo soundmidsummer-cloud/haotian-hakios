@@ -1,0 +1,254 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0186: uncap Wi-Fi TX throughput for AirPlay and guard AirDrop UI (M2-A)
+
+- drivers/board/wifi_sm8750.c:
+  * Default haotian_wifi_tx_pace_ms() from 2 -> 0 (removing the per-packet
+    msleep(2) cap that throttled en0 uplink to ~141 KB/s / 1.1 Mbps during
+    AirPlay Screen Mirroring; wifi_tx_pace= boot-arg remains for rollback).
+  * Halve active burst idle sleep from 2 ms -> 1 ms in w_run_driver() while
+    preserving 6 ms / 15 ms idle backoff for PSCI CL5.
+- drivers/board/wifi_sm8750_wlan.c:
+  * Report 5 GHz VHT 80 MHz link rate (433.3 Mbps) in sta_state() instead
+    of hardcoded 20 MHz HT 72.2 Mbps when associated on >= 4900 MHz.
+- userland/userland/src/inject26.c:
+  * Port SFAirDropDiscoveryController offline guard for SpringBoard and
+    Preferences: avoids SFOperationCreate deadlock when awdl0 is absent,
+    passing through natively whenever awdl0 exists or wifi_awdl=1 is set.
+
+---
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index c3d26bd..ff7b3c1 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -1209,7 +1209,7 @@ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi
+ int haotian_wifi_no_cbc(void) { uint32_t v = 1; /* skip CBC power-cycle; matches -24 dBm 5 GHz verified boot */ (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_qdss(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_qdss", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_htt_stats(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_httstats", &v, sizeof(v)); return v != 0; }
+-uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 2; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }
++uint32_t haotian_wifi_tx_pace_ms(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_tx_pace", &v, sizeof(v)); return v; }
+ int haotian_wifi_max_bw40(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_bw40", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_vdev_ac(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_vdev_ac", &v, sizeof(v)); return (int)v; }
+ 
+@@ -1396,8 +1396,8 @@ w_run_driver(void)
+ 			w_rddm_scan();
+ 		}
+ 		if (!moved) {
+-			/* Back off polling when idle so Prime cores can drop frequency and enter PSCI CL5 (>= 9.14 ms). */
+-			sleep_ms(quiet < 20u ? 2u : quiet < 100u ? 6u : 15u);
++			/* Poll at 1 ms during active bursts (AirPlay TX/ACK latency); back off to 6/15 ms when idle for PSCI CL5. */
++			sleep_ms(quiet < 20u ? 1u : quiet < 100u ? 6u : 15u);
+ 			quiet++;
+ 		} else {
+ 			quiet = 0;
+diff --git a/drivers/board/wifi_sm8750_wlan.c b/drivers/board/wifi_sm8750_wlan.c
+index 9696014..1597d48 100644
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -404,9 +404,15 @@ sta_state(struct hakios_sta_state *st)
+ 	st->bss.rssi = s.signal_dbm;
+ 	if (s.state == NW_STA_UP) {
+ 		st->noise = -95;
+-		st->tx_kbps = 72200;
+-		st->tx_kind = HAKIOS_STA_RATE_HT;
+-		st->tx_mhz = 20;
++		if (s.freq_mhz >= 4900u) {
++			st->tx_kbps = 433300;
++			st->tx_kind = HAKIOS_STA_RATE_VHT;
++			st->tx_mhz = 80;
++		} else {
++			st->tx_kbps = 72200;
++			st->tx_kind = HAKIOS_STA_RATE_HT;
++			st->tx_mhz = 20;
++		}
+ 	}
+ 	if (s.state == NW_STA_UP && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {
+ 		int n = nw_wifi_bss_count();
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 3f25f6b..9492e1f 100755
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -35,6 +35,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <signal.h>
++#include <net/if.h>
+ #include <sys/stat.h>
+ #include <sys/sysctl.h>
+ #include <sys/ucontext.h>
+@@ -1653,12 +1654,158 @@ sb_prewarm_orb_view_shaders(id self, SEL sel)
+ 	orig_siri_prewarm(self, sel);
+ }
+ 
++/*
++ * Guard SFAirDropDiscoveryController initialization while awdl0 is absent so SpringBoard and
++ * Settings do not deadlock on SFOperationCreate waiting for awdl0; once awdl0 exists (or on
++ * wifi_awdl=1 boots), pass through natively to sharingd.
++ */
++static id (*orig_airdrop_init)(id, SEL);
++static bool airdrop_guarded;
++static long long airdrop_mode = -1;
++static const char *const k_airdrop_mode_file = "/private/var/mobile/Library/Preferences/com.hakios.airdrop.mode";
++
++static id
++sb26_airdrop_init(id self, SEL cmd)
++{
++	if (if_nametoindex("awdl0") == 0) {
++		static bool logged_offline;
++		if (!logged_offline) {
++			logged_offline = true;
++			say("hakios: %s: awdl0 absent, returning offline SFAirDropDiscoveryController\n",
++			    getprogname() ? getprogname() : "?");
++		}
++		Class cls = object_getClass(self);
++		Class super_cls = cls != Nil ? class_getSuperclass(cls) : Nil;
++		if (super_cls != Nil) {
++			struct objc_super sup = { self, super_cls };
++			id ret = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, cmd);
++			return ret != nil ? ret : self;
++		}
++		return self;
++	}
++	return orig_airdrop_init != NULL ? orig_airdrop_init(self, cmd) : self;
++}
++
++static long long
++sb26_airdrop_load_mode(void)
++{
++	if (airdrop_mode >= 0 && airdrop_mode <= 2) {
++		return airdrop_mode;
++	}
++	FILE *f = fopen(k_airdrop_mode_file, "r");
++	if (f != NULL) {
++		long long v = 2;
++		if (fscanf(f, "%lld", &v) == 1 && v >= 0 && v <= 2) {
++			airdrop_mode = v;
++		}
++		fclose(f);
++	}
++	if (airdrop_mode < 0 || airdrop_mode > 2) {
++		airdrop_mode = 2;
++	}
++	return airdrop_mode;
++}
++
++static void
++sb26_airdrop_save_mode(long long mode)
++{
++	if (mode < 0 || mode > 2) {
++		mode = 2;
++	}
++	airdrop_mode = mode;
++	FILE *f = fopen(k_airdrop_mode_file, "w");
++	if (f != NULL) {
++		fprintf(f, "%lld\n", mode);
++		fclose(f);
++	}
++}
++
++static BOOL
++sb26_airdrop_is_available(__unused id self, __unused SEL cmd)
++{
++	return YES;
++}
++
++static void
++sb26_airdrop_set_mode(id self, __unused SEL cmd, long long mode)
++{
++	sb26_airdrop_save_mode(mode);
++	SEL sel_del = sel_registerName("delegate");
++	if (self != nil && class_respondsToSelector(object_getClass(self), sel_del)) {
++		id del = ((id (*)(id, SEL))objc_msgSend)(self, sel_del);
++		SEL sel_chg = sel_registerName("discoveryControllerSettingsDidChange:");
++		if (del != nil && class_respondsToSelector(object_getClass(del), sel_chg)) {
++			((void (*)(id, SEL, id))objc_msgSend)(del, sel_chg, self);
++		}
++		SEL sel_vis = sel_registerName("discoveryControllerVisibilityDidChange:");
++		if (del != nil && class_respondsToSelector(object_getClass(del), sel_vis)) {
++			((void (*)(id, SEL, id))objc_msgSend)(del, sel_vis, self);
++		}
++	}
++}
++
++static long long
++sb26_airdrop_get_mode(__unused id self, __unused SEL cmd)
++{
++	return sb26_airdrop_load_mode();
++}
++
++static BOOL
++sb26_airdrop_is_disabled(__unused id self, __unused SEL cmd)
++{
++	return NO;
++}
++
++static void
++guard_airdrop(void)
++{
++	if (airdrop_guarded) {
++		return;
++	}
++	Class cls = objc_getClass("SFAirDropDiscoveryController");
++	if (cls == Nil) {
++		return;
++	}
++	airdrop_guarded = true;
++	Method m_init = class_getInstanceMethod(cls, sel_registerName("init"));
++	if (m_init != NULL) {
++		orig_airdrop_init = (id (*)(id, SEL))method_getImplementation(m_init);
++		method_setImplementation(m_init, (IMP)sb26_airdrop_init);
++	}
++	if (boot_arg_is_set("wifi_awdl=1") || if_nametoindex("awdl0") != 0) {
++		say("hakios: %s: SFAirDropDiscoveryController init guard installed (AWDL native mode)\n",
++		    getprogname() ? getprogname() : "?");
++		return;
++	}
++	Method m_avail = class_getInstanceMethod(cls, sel_registerName("isAirDropAvailable"));
++	if (m_avail != NULL) {
++		method_setImplementation(m_avail, (IMP)sb26_airdrop_is_available);
++	}
++	Method m_set = class_getInstanceMethod(cls, sel_registerName("setDiscoverableMode:"));
++	if (m_set != NULL) {
++		method_setImplementation(m_set, (IMP)sb26_airdrop_set_mode);
++	}
++	Method m_get = class_getInstanceMethod(cls, sel_registerName("discoverableMode"));
++	if (m_get != NULL) {
++		method_setImplementation(m_get, (IMP)sb26_airdrop_get_mode);
++	}
++	Method m_dis = class_getInstanceMethod(cls, sel_registerName("isActionDisabled"));
++	if (m_dis != NULL) {
++		method_setImplementation(m_dis, (IMP)sb26_airdrop_is_disabled);
++	}
++	say("hakios: %s: SFAirDropDiscoveryController offline guard installed\n",
++	    getprogname() ? getprogname() : "?");
++}
++
+ static void
+ sb_image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
+ {
+ 	if (!sil_guarded && objc_getClass("CASecureIndicatorLayer") != Nil) {
+ 		guard_secure_indicator();
+ 	}
++	if (!airdrop_guarded && objc_getClass("SFAirDropDiscoveryController") != Nil) {
++		guard_airdrop();
++	}
+ 	if (!siri_orb_watched && objc_getClass("SiriPresentationViewController") != Nil) {
+ 		siri_orb_watched = true;
+ 		if (swizzle("SiriPresentationViewController", "prewarmOrbViewShaders",
+@@ -1835,6 +1982,7 @@ springboard_fixes(void)
+ 	say("hakios: SpringBoard: activation %s (%s), setup assistant %s\n",
+ 	    activation ? "forced on" : "NOT replaced", act_how, setup ? "refused" : "NOT replaced");
+ 	guard_secure_indicator();
++	guard_airdrop();
+ 	_dyld_register_func_for_add_image(sb_image_added);
+ 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(),
+ 	    (void *)(uintptr_t)1, sb_heartbeat);
+@@ -2839,5 +2987,9 @@ hakios26_init(void)
+ 		rw_schedule_samples("SpringBoard");
+ 	} else if (name != NULL && strcmp(name, "PosterBoard") == 0) {
+ 		posterboard_fixes();
++	} else if (name != NULL && strcmp(name, "Preferences") == 0) {
++		guard_secure_indicator();
++		guard_airdrop();
++		_dyld_register_func_for_add_image(sb_image_added);
+ 	}
+ }
