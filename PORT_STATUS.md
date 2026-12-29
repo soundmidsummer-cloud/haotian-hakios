@@ -1,5 +1,12 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
+> **`feat/k90-dualboot-media-camera` 分支最新真机验收基线（2026-12-29，`c4eb961` / `kernel-0184..0186`，纯 RAM 零刷写）**
+> - 补丁计数：`patches/kernel-*.patch` **185** + `patches/opencore-*.patch` **8** = **193**（`kernel-0001..0004, 0006..0186`）。
+> - **M1（屏幕录制 + AirPlay 屏幕镜像）已 100% 实机验收通过并固化**（详见 [`docs/M1_DIAG_RCA_2026-12-28.md`](docs/M1_DIAG_RCA_2026-12-28.md) §9–§10 与 [`docs/K90_ECOSYSTEM_ROADMAP.md`](docs/K90_ECOSYSTEM_ROADMAP.md)）：
+>   - **控制中心屏幕录制（`485fb62`）**：SM8750 Iris VPU35 `882×1920 avc1` 硬编保存至相册并通过相册硬解正常回放；修复 `MiniM2Scaler` `sendAsyncResult64` 二次回调 UAF 后全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
+>   - **控制中心 AirPlay 屏幕镜像（`c4eb961`）**：Wi-Fi TX 上行解限（`kernel-0186` + `ath12k` 突发/队列扩容）+ Iris VPU35 High@5.1 VBR_CFR + QP 上下限修复（`kernel-0184`）+ `MiniM2Scaler` 1:1 双平面 YUV `bcopy` 快路径（`kernel-0185`）；`1206×2622` 实测 `DataRateLimits` 上探 `21.08 Mbps`、`en0` `tx=40845 drop=0`、首帧 IDR `22.9 KB`、实际码率 `4.7–13.16 Mbps`（瞬时峰值 `21.58 Mbps`）、滑动帧率 `52.9–60.9 fps`、编帧 `3.18–6.06 ms`、0 崩溃，机主实测确认文字图标清晰度与滑动流畅度明显提升。
+> - **M2（隔空投送 AirDrop）进展**：M2-A 已随 `c4eb961` 上机初验（WCN7861 8 Mbps BT 6.0 固件加载 `BD_ADDR 02:87:50:15:00:01`、`com.apple.wifip2pd` 准入启动、`SFAirDropDiscoveryController` 离线守护生效）；已定位 `BoardBluetooth.cpp` 因 `/chosen/mac-address-bluetooth0` 缺失/全 0 提前返回 `ENXIO` 致 `bluetoothd` 无法匹配设备树蓝牙服务，下一步补齐回退 MAC 并推进 M2-B 内核 `awdl0` / AWDL 引擎。
+
 > **最新真机验收基线（2026-12-27，`16dde6e` / `kernel-0170..0171`，已同步至 `main` 与 `port/haotian-offline`）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。
 > - 已真机验证通过（汇总 `5eaf88e` + `16dde6e`）：通话静音/取消静音生效（`kern.hakios.voice_mute` + `CXSetMutedCallAction`，静音对方无声、取消静音恢复清晰双向通话，挂断后双扬声器与语音备忘录正常）；控制中心「蜂窝数据」按钮（`CCUIRoundButton id="cellular-button"`）绿色可点击、切换不回弹且飞行模式不受影响；关闭主卡或副卡后控制中心单卡显示运营商与信号格正常、启用双卡恢复两行显示；`locationd` NULL `strlen` 守卫消除 `SIGSEGV` 循环；`GCWidgets`/`StocksWidget` 退出归零（`pandora-sink` 34 服务）；`mkxpc` 准入 `com.apple.gpsd.plist` 与 `com.apple.locationd.plist`（`core=1`）；待机 SoC `43.8 °C`，0 内核故障。
