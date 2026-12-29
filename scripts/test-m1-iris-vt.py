@@ -19,6 +19,7 @@ PATCH_0185 = REPO / "patches/kernel-0185-minim2scaler-iosurface-csc.patch"
 PATCH_0186 = REPO / "patches/kernel-0186-wifi-tx-throughput-and-m2-airdrop.patch"
 PATCH_0187 = REPO / "patches/kernel-0187-m2-airdrop-bt-state-and-awdl.patch"
 PATCH_0188 = REPO / "patches/kernel-0188-m2-bt-h4posix-and-awdl-weak.patch"
+PATCH_0189 = REPO / "patches/kernel-0189-m2-bt-aci-vsc-reply.patch"
 VT_DIR = REPO / "tools/vt"
 PACK_SH = REPO / "scripts/pack-darwin26-boot.sh"
 
@@ -33,7 +34,7 @@ def ok(msg: str) -> None:
 
 
 def test_patch_cleanliness() -> None:
-    for p in (PATCH_0184, PATCH_0185, PATCH_0186, PATCH_0187, PATCH_0188):
+    for p in (PATCH_0184, PATCH_0185, PATCH_0186, PATCH_0187, PATCH_0188, PATCH_0189):
         data = p.read_bytes()
         if b"\r" in data:
             fail(f"{p.name} contains CR bytes (must be pure LF)")
@@ -588,10 +589,15 @@ def test_m2_airdrop_contracts() -> None:
         if token not in p188:
             fail(f"kernel-0188 missing required M2-A/CI token: {token}")
 
+    p189 = PATCH_0189.read_text(encoding="utf-8")
+    for token in ("BT_Q_ACI_VSC", "vlen < 9u", "first = n >= 5 ? (int)sub : 0"):
+        if token not in p189:
+            fail(f"kernel-0189 missing required ACI VSC token: {token}")
+
     pack_text = PACK_SH.read_text(encoding="utf-8")
-    for token in ("SharingUIService", "Photos SharingUIService @apps"):
+    for token in ("SharingUIService", "Photos SharingUIService @apps", "/private/var/Keychains", "/private/var/mobile/Library/Bluetooth"):
         if token not in pack_text:
-            fail(f"scripts/pack-darwin26-boot.sh missing M2 Share/BT token: {token}")
+            fail(f"scripts/pack-darwin26-boot.sh missing M2 Share/BT/Keychain token: {token}")
 
     ok("M2-A Bluetooth H4:POSIX + Share hang fix + M2-B AWDL contracts verified")
 

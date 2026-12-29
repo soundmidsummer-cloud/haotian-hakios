@@ -1,0 +1,75 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0189: reply >= 9 bytes with sub-opcode echo for 23G90 ACI BT VSCs
+
+- drivers/board/bt_hci.h:
+  * Add BT_Q_ACI_VSC (0x100) to BT_Q_DEFAULT so vendor commands under 23G90
+    BT_CHIP=ACI BT always return at least 9 bytes after status with ev[7]
+    echoing the sub-opcode (matching K90 annibale_bt_ios.c).
+  * Fixes bluetoothd SIGABRT in Stack/vsc/aci/aci_vsc.c:135
+    (ByteStream_NumReadBytesAvail(*pBs) >= 1) right after
+    BD_VSC_LE_META_ENA_FEATURES on live WCN7861 sessions.
+- workbench/bt_hci_test.c:
+  * Preserve Broadcom-exact assertions under ~BT_Q_ACI_VSC and add a
+    dedicated BT_Q_ACI_VSC 9-byte + sub-opcode echo assertion.
+
+---
+diff --git a/drivers/board/bt_hci.h b/drivers/board/bt_hci.h
+index 792d52c..a1626b7 100755
+--- a/drivers/board/bt_hci.h
++++ b/drivers/board/bt_hci.h
+@@ -40,8 +40,9 @@
+                                          * (0x2041, 0x2042): bt_translate */
+ #define BT_Q_ADV_ADDRESS        0x80u   /* an advertising set's random address asked for before the set is made kept, and given it once it
+                                          * is (bt_adv_*) */
++#define BT_Q_ACI_VSC            0x100u  /* 23G90 BT_CHIP=ACI BT vendor replies: >= 9 bytes after status with sub-opcode echo (K90) */
+ #define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
+-                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS)
++                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_ACI_VSC)
+ 
+ /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
+ static inline unsigned
+@@ -249,9 +250,16 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 		if (op == 0xfd1b) {
+ 			return bt_command_complete(event, room, op, 64, sub != 0 ? sub : 0x51);
+ 		}
+-		/* (the answers of 0xfe2c, the advertising buffers and match tables, begin with the sub-command, which bluetoothd's
+-		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed) */
+-		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1), op == 0xfe2c ? sub : -1);
++		unsigned vlen = bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1);
++		int first = op == 0xfe2c ? (int)sub : -1;
++		if (quirks & BT_Q_ACI_VSC) {
++			if (vlen < 9u) {
++				vlen = 9u;
++			}
++			first = n >= 5 ? (int)sub : 0;
++		}
++		/* (0xfe2c and ACI VSC answers echo the sub-command in byte 7, matching bluetoothd's parsers and K90) */
++		return bt_command_complete(event, room, op, vlen, first);
+ 	}
+ }
+ 
+diff --git a/workbench/bt_hci_test.c b/workbench/bt_hci_test.c
+index f1ead3c..6aaf451 100755
+--- a/workbench/bt_hci_test.c
++++ b/workbench/bt_hci_test.c
+@@ -130,7 +130,7 @@ vendor_commands(void)
+ 	uint8_t c[16];
+ 
+ 	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+-		unsigned n = bt_answer_here(c, command(c, cases[i].op, &cases[i].sub, 1), BT_Q_DEFAULT, event, sizeof(event));
++		unsigned n = bt_answer_here(c, command(c, cases[i].op, &cases[i].sub, 1), BT_Q_DEFAULT & ~BT_Q_ACI_VSC, event, sizeof(event));
+ 		bool zeros = true;
+ 
+ 		for (unsigned k = 0; k < cases[i].data; k++) {
+@@ -138,7 +138,10 @@ vendor_commands(void)
+ 		}
+ 		CHECK(completes(n, cases[i].op, cases[i].data) && zeros, "0x%04x sub 0x%02x: %u bytes", cases[i].op, cases[i].sub, n);
+ 	}
+-	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 7, "no sub-command: none");
++	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT & ~BT_Q_ACI_VSC, event, sizeof(event)) == 7, "no sub-command: none");
++	/* BT_Q_ACI_VSC (23G90 BT_CHIP=ACI BT): >= 9 bytes after status with sub-opcode echoed in byte 7 */
++	CHECK(completes(bt_answer_here(c, command(c, 0xfce9, (const uint8_t[]){ 0x2b }, 1), BT_Q_DEFAULT, event, sizeof(event)), 0xfce9, 9) &&
++	    event[7] == 0x2b && event[8] == 0, "ACI VSC: 9 bytes + sub-opcode echo");
+ 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT & ~BT_Q_VENDOR, event, sizeof(event)) == 0, "without it: sent");
+ 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 70) == 0, "no room for the answer: none");
+ 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 71) == 71, "room for it to the byte: made");

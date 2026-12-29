@@ -1222,7 +1222,9 @@ d	755	25	25	/private/var/wireless
 d	755	0	0	/private/var/MobileAsset
 d	755	0	0	/private/var/MobileAsset/AssetsV2
 d	755	0	0	/private/var/MobileSoftwareUpdate
+d	755	64	64	/private/var/Keychains
 d	755	0	0	/private/var/db
+d	755	0	0	/private/var/db/bluetooth
 d	755	0	0	/private/var/db/com.apple.xpc.launchd
 d	755	0	0	/private/var/db/lockdown
 d	755	0	0	/private/var/db/lsd
@@ -1260,6 +1262,7 @@ d	755	0	0	/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobil
 d	700	0	0	/private/var/root
 d	700	0	0	/private/var/root/Library
 d	700	0	0	/private/var/root/Library/Caches
+d	700	0	0	/private/var/root/Library/Keychains
 d	700	0	0	/private/var/root/Library/Logs
 d	700	0	0	/private/var/root/Library/Preferences
 d	700	0	0	/private/var/root/Library/Preferences/ByHost
@@ -1296,6 +1299,8 @@ d	755	501	501	/private/var/mobile/Library/ReplayKit
 d	755	501	501	/private/var/mobile/Library/Application Support
 d	755	501	501	/private/var/mobile/Library/Audio
 d	755	501	501	/private/var/mobile/Library/BackBoard
+d	755	501	501	/private/var/mobile/Library/Bluetooth
+d	755	501	501	/private/var/mobile/Library/Keychains
 d	755	501	501	/private/var/mobile/Library/Caches
 d	755	501	501	/private/var/mobile/Library/Caches/com.apple.LaunchServices
 d	755	501	501	/private/var/mobile/Library/Caches/com.apple.IconServices
