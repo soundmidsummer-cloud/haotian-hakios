@@ -1,11 +1,13 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
-> **`feat/k90-dualboot-media-camera` 分支最新真机验收基线（2026-12-29，`c4eb961` / `kernel-0184..0186`，纯 RAM 零刷写）**
-> - 补丁计数：`patches/kernel-*.patch` **185** + `patches/opencore-*.patch` **8** = **193**（`kernel-0001..0004, 0006..0186`）。
+> **`feat/k90-dualboot-media-camera` 分支最新真机验收基线（2026-12-29，`6248d09` / `kernel-0184..0189`，纯 RAM 零刷写）**
+> - 补丁计数：`patches/kernel-*.patch` **188** + `patches/opencore-*.patch` **8** = **196**（`kernel-0001..0004, 0006..0189`）。
 > - **M1（屏幕录制 + AirPlay 屏幕镜像）已 100% 实机验收通过并固化**（详见 [`docs/M1_DIAG_RCA_2026-12-28.md`](docs/M1_DIAG_RCA_2026-12-28.md) §9–§10 与 [`docs/K90_ECOSYSTEM_ROADMAP.md`](docs/K90_ECOSYSTEM_ROADMAP.md)）：
 >   - **控制中心屏幕录制（`485fb62`）**：SM8750 Iris VPU35 `882×1920 avc1` 硬编保存至相册并通过相册硬解正常回放；修复 `MiniM2Scaler` `sendAsyncResult64` 二次回调 UAF 后全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
 >   - **控制中心 AirPlay 屏幕镜像（`c4eb961`）**：Wi-Fi TX 上行解限（`kernel-0186` + `ath12k` 突发/队列扩容）+ Iris VPU35 High@5.1 VBR_CFR + QP 上下限修复（`kernel-0184`）+ `MiniM2Scaler` 1:1 双平面 YUV `bcopy` 快路径（`kernel-0185`）；`1206×2622` 实测 `DataRateLimits` 上探 `21.08 Mbps`、`en0` `tx=40845 drop=0`、首帧 IDR `22.9 KB`、实际码率 `4.7–13.16 Mbps`（瞬时峰值 `21.58 Mbps`）、滑动帧率 `52.9–60.9 fps`、编帧 `3.18–6.06 ms`、0 崩溃，机主实测确认文字图标清晰度与滑动流畅度明显提升。
-> - **M2（隔空投送 AirDrop）进展**：M2-A 已随 `c4eb961` 上机初验（WCN7861 8 Mbps BT 6.0 固件加载 `BD_ADDR 02:87:50:15:00:01`、`com.apple.wifip2pd` 准入启动、`SFAirDropDiscoveryController` 离线守护生效）；已定位 `BoardBluetooth.cpp` 因 `/chosen/mac-address-bluetooth0` 缺失/全 0 提前返回 `ENXIO` 致 `bluetoothd` 无法匹配设备树蓝牙服务，下一步补齐回退 MAC 并推进 M2-B 内核 `awdl0` / AWDL 引擎。
+> - **M2（隔空投送 AirDrop）最新进展（`6248d09`，详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md)）**：
+>   - **已实机验收通过**：① **M2-A 蓝牙 6.0 全栈活体运行**：`kernel-0187..0189` + `mkxpc`（`H4:POSIX` / `BT_CHIP=ACI BT`）+ `var.skel` `/private/var/Keychains` 打通 `bluetoothd[204]`（`bt_quirks=0x1ff`，0 崩溃/0 断言，`382 TX / 2672 RX / 777 local / 0 drop`），BLE 扫描与 Apple Continuity Type `0x05`（AirDrop）BLE 广播均成功激活（`status=0`）并收到空中 `id:4C` 帧，**机主实测「设置 → 蓝牙」显示开启并列出周边蓝牙设备**；② **照片分享面板卡死（`0x8badf00d`）修复**：`Photos`/`SharingUIService` 注入 `cb_barrier` 与 `SharingUIService` 守卫后，**机主实测「照片 → 选图 → 分享」正常打开不卡死**。
+>   - **未打通 / 下一步主攻（M2-B AirDrop 双向发现）**：本机分享面板显示「无人」、邻近开启「所有人 10 分钟」的 iPhone/Mac 亦显示「未找到用户」；完整日志已归档至仓库外 `F:\ios-haotian\work\boot-m2-6248d09\m2-6248d09-airdrop-test.log`，已锁定测试窗内 `wlan8750` `scan timeout` / `sta_join timed out`（`ath12k` 后续 0 输出）、0 次 `awdl0` ioctl / `lx: AWDL dwell` 及 `bluetoothd` `OS_ACTIVITY_DT_MODE=YES` 刷屏冲刷环形缓冲区三大线索，下一步先停用 `bluetoothd` 调试刷屏并定位 `haotian_wifi_thread` / `ath12k` 失活与 `awdl0` 触发链。
 
 > **最新真机验收基线（2026-12-27，`16dde6e` / `kernel-0170..0171`，已同步至 `main` 与 `port/haotian-offline`）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。

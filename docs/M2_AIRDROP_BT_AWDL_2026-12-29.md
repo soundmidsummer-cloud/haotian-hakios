@@ -1,0 +1,109 @@
+# M2 隔空投送（AirDrop / BT 6.0 / AWDL）实机移植与排障记录（2026-12-29）
+
+- **分支与基线**：`feat/k90-dualboot-media-camera` @ **`6248d09aed0c806203585ffcd5a62e4311af3723`**（`188 kernel + 8 OpenCore = 196` 补丁；在 M1 100% 闭环基线 `c4eb961` 上推进）。
+- **测试边界**：全程**纯 RAM 引导零刷写**（`boot-p8-adb.img` + `UEFI000001` 常驻 ADB），不触碰任何手机分区；私有固件与完整串口日志均留存于仓库外 `F:\ios-haotian\work\`，严禁入库。
+- **当前验收结论速览**：
+  - **已真机验证通过（PASSED）**：
+    1. **M2-A 蓝牙 6.0 全栈实时工作**：WCN7861 8 Mbps BT 6.0 → `BoardBluetooth`（`uart.bluetooth`, `H4:POSIX`）→ `bt_host` / `bt_hci`（`bt_quirks=0x1ff`）→ `bluetoothd` + `BlueTool` 零崩溃稳定运行；BLE 扫描与广播（含 Apple Continuity Type `0x05` AirDrop 广播 `status=0`）均成功激活并收到真实空中 Apple `id:4C` BLE 帧；**机主实测确认「设置 → 蓝牙」显示已开启并正常列出周边蓝牙设备**。
+    2. **照片分享面板卡死（`0x8badf00d`）彻底解决**：`Photos` / `SharingUIService` 注入 `libhakios-statusbar.dylib`（`cb_barrier`）与 `libhakios26.dylib` 守卫后，**机主实测确认「照片 → 任选一张照片 → 点击分享」正常秒开、不再卡死**。
+  - **未完全打通（OPEN / 下一步主攻）**：
+    1. **M2-B 隔空投送双向发现（AirDrop / AWDL）**：本机「照片 → 分享 → 隔空投送」显示**无人**；另一台 iPhone / Mac（开启「所有人 10 分钟」）同样显示**未找到用户**。完整实机日志已归档至 `F:\ios-haotian\work\boot-m2-6248d09\m2-6248d09-airdrop-test.log`，日志取证已定位 `wlan8750`/`ath12k` 扫描与关联超时、测试窗口内 0 次 `awdl0` ioctl / `lx: AWDL dwell` 以及 `bluetoothd` 调试日志冲刷环形缓冲区等关键线索（详见 §4–§5）。
+
+---
+
+## 1. 提交与补丁演进链（`8df3e41` → `e6acb3c` → `6248d09`）
+
+| 提交 SHA | 核心改动 | CI 运行记录（全部 `success`） |
+| --- | --- | --- |
+| **`8df3e41`** | 新增 [`patches/kernel-0187-m2-bt-state-and-awdl-core.patch`](../patches/kernel-0187-m2-bt-state-and-awdl-core.patch)（修复 `kern.hakios.bt_state` 与 `BoardBluetooth` 回退 MAC、移植内核 `awdl0` / `IO80211P2PInterface` / `HakiosAwdlClient` 与 `apple80211` AWDL ioctl 路由）、[`tools/nw_awdl_haotian.c`](../tools/nw_awdl_haotian.c) 与 [`tools/mk-ath12k-haotian.sh`](../tools/mk-ath12k-haotian.sh)（WCN7861 `ath12k` AWDL 分时通道驻留与原始 802.11 Action/数据帧收发） | 初轮 `check` 暴露 `wifi_sm8750_test.c` 缺弱符号桩（于 `e6acb3c` 修复）；上机暴露 23G90 `bluetoothd` H4:POSIX 差异与照片分享 `0x8badf00d` |
+| **`e6acb3c`** | 新增 [`patches/kernel-0188-m2-bt-h4posix-and-awdl-weak.patch`](../patches/kernel-0188-m2-bt-h4posix-and-awdl-weak.patch)：`BoardBluetooth.cpp` 注册 `"BSD Name"="uart.bluetooth"` 与 `transport-encoding=1`；`bt_host.c` 创建 `/dev/uart.bluetooth` 与 `/dev/cu.bluetooth` 并匹配低 16 位 `0x5412`；`apple80211.c` 在无 `awdl0` 时保持 13 字节 `CARD_CAPABILITIES`（保 `apple80211_test`）、有 `awdl0` 时上报 21 字节 + bit 32；`inject_bluetool.c` 缩短等待上限至 25 s 并返回 `manufacturer=15`；`inject26.c` 为 `SharingUIService` 增加守卫；`wifi_sm8750_test.c` 补齐 `hakios_awdl_*` 与 `read_random` 桩。同步更新 [`tools/mkxpc.c`](../tools/mkxpc.c)（`com.apple.bluetoothd.plist` 注入 `BT_HCI_TRANSPORT=H4:POSIX`、`BT_CHIP=ACI BT`、`OS_ACTIVITY_DT_MODE=YES`；将 `Photos` 与 `SharingUIService` 置入 `@apps` 头部防截断）与 [`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh) | `kernel` `52540311656` ✅<br>`check` `52540311460` ✅<br>`annibale-metal` `52540311514` ✅<br>`cellular-dylib` `52540311620` ✅ |
+| **`6248d09`** | 新增 [`patches/kernel-0189-m2-bt-aci-vsc-reply.patch`](../patches/kernel-0189-m2-bt-aci-vsc-reply.patch)：`drivers/board/bt_hci.h` 新增 `BT_Q_ACI_VSC`（`0x100`，纳入 `BT_Q_DEFAULT=0x1ff`），为 23G90 `BT_CHIP=ACI BT` 未知厂商 VSC 返回至少 9 字节并在 `ev[7]` 回显子操作码（对齐 K90 `annibale_bt_ios.c`）；更新 `workbench/bt_hci_test.c` 保留 Broadcom 精确校验并新增 `BT_Q_ACI_VSC` 单测。更新 [`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh) 内置 `var.skel` 补齐 `/private/var/Keychains`（`755 64:64`）、`/private/var/db/bluetooth`、`/private/var/root/Library/Keychains`、`/private/var/mobile/Library/{Bluetooth,Keychains}`；同步更新 [`scripts/test-m1-iris-vt.py`](../scripts/test-m1-iris-vt.py) | `kernel` `52546172213` ✅<br>`check` `52546172494` ✅<br>`annibale-metal` `52546172417` ✅<br>`cellular-dylib` `52546172199` ✅ |
+
+---
+
+## 2. 实机四连排障闭环（已全部解决）
+
+1. **`8df3e41` 照片点击分享卡死（4× `0x8badf00d` 看门狗强杀）**：
+   - **根因**：`bluetoothd` 启动循环阻塞 CoreBluetooth 同步 XPC 栅栏，且 `@apps` 超过 2,800 B 截断导致 `Photos` 与 `SharingUIService` 未加载 `libhakios-statusbar.dylib`（`cb_barrier.c`）。
+   - **修复（`e6acb3c`）**：在 `mkxpc.c` 的 `seed_apps[]` 头部固定 `Photos` 与 `SharingUIService`，在 `pack-darwin26-boot.sh` 显式写入 `inject.conf` 并把 `SharingUIService` 纳入 `libhakios26.dylib`。
+   - **验证（`6248d09`）**：机主实测确认照片点击分享正常打开，无卡顿与 `0x8badf00d`。
+2. **`8df3e41` `bluetoothd` 读完 `FindLocalMacAddress` 后静默退出**：
+   - **根因**：iOS 26.6.2 (23G90) `bluetoothd` 需要 `BT_HCI_TRANSPORT=H4:POSIX`、`BT_CHIP=ACI BT` 环境变量，依赖 `/dev/uart.bluetooth`、`"BSD Name"="uart.bluetooth"`、`transport-encoding=1` 以及 `BlueTool` 返回 `manufacturer=15`。
+   - **修复（`e6acb3c`）**：`kernel-0188` + `mkxpc.c` 补齐上述节点、属性与环境变量。
+3. **`e6acb3c` `bluetoothd` 启动期报 `reason=130` Keychain 失败（`Identity Root result 5`）**：
+   - **根因**：`pack-darwin26-boot.sh` 内置 `var.skel` 缺少 `/private/var/Keychains`，导致 `securityd` 无法创建 `keychain-2.db`。
+   - **修复（`6248d09`）**：`var.skel` 补齐 `/private/var/Keychains`（`755 64:64`）及蓝牙/密钥链目录；实机 `boot1.log` 显示 `IRK`/`DHK`/`IR` 均顺利落库。
+4. **`e6acb3c-kc` `bluetoothd` 在 `Stack/vsc/aci/aci_vsc.c:135` 触发 `SIGABRT`**：
+   - **根因**：在 `BT_CHIP=ACI BT` 模式下，未知 ACI VSC（如 `BD_VSC_LE_META_ENA_FEATURES`）返回 0 字节负载触发断言 `ByteStream_NumReadBytesAvail(*pBs) >= 1`。
+   - **修复（`6248d09`）**：`kernel-0189` 增加 `BT_Q_ACI_VSC`（`0x100`，`bt_quirks=0x1ff`）返回 ≥9 字节并回显 `ev[7]=sub`。实机 `bluetoothd[204]` 零崩溃常驻。
+
+---
+
+## 3. `6248d09` 真机实测已验证通过项（纯 RAM 证据）
+
+- **纯 RAM 产物**：`F:\ios-haotian\work\boot-m2-6248d09\m2-6248d09.xnup`（`38,104,824 B`，`36.34 MiB`，`sha256=9b63f688000f09ec...`）、`boot-m2-6248d09.img`（`14,966,784 B`，`sha256=647e5994137dc983...`），`pack_record.py verify --gates` 全绿。
+- **M2-A 蓝牙 6.0 实机日志证据（`m2-6248d09-boot1.log` / `boot2.log` / `airdrop-test.log`）**：
+  - 内核注册：`bt: service "bluetooth" registered (BSD Name uart.bluetooth, address 96:0e:a2:ff:36:9d, transport H4:POSIX)`，`bt_quirks=0x1ff`。
+  - 长期稳定零崩溃：`bluetoothd[204]` 全程 **0 次崩溃 / 0 次断言**；`airdrop-test.log L10827` 实测：`bt: 382 packets to the controller, 2672 from it, 777 answered here; dropped 0 bytes to it, 0 packets from it; channel open`。
+  - BLE 扫描与真实空中帧接收：`Scan state change: Idle(1) -> Starting(2) -> Scanning(3)`，持续收到周边真实 Apple Continuity/iBeacon `id:4C` 广播（例如 `L11579: Setting mfgr data:4C 00 10 05 79 1C AC 13 04 len:9 id:4C`）。
+  - AirDrop BLE 广播与扫描均已激活：`sharingd`（`pid:46`）持续发起 `SharingAirDrop scan`（`com.apple.Sharing.AirDrop`，`L3489/L5270/L6979/L8083/L9015/L10084/L11118`），并成功开启 Apple Continuity Type `0x05`（AirDrop）BLE 广播：
+    - `L4379/L6468`: `Received 'start advertising' request from session "CBStackAdvertiserNC-0x7AAD001E", with manufacturer data [ 17 FF 4C 00 05 12 40 2D 59 61 00 00 ... ]`
+    - `L4365/L6474`: `[1] Starting Non Connectable Advertising instance Apple Types [ 5 ], interval=30ms / 181.25ms`
+    - `L4388/L6483`: `Started advertising successfully status=0` → `Advertising state change: Starting(1) --> Advertising(2) stack:ON`
+  - **机主主观验收**：**「设置 → 蓝牙」显示开启并正常列出周边蓝牙设备**；**「照片 → 任选照片 → 分享」正常打开不卡死**。
+- **内核 `awdl0` 基础挂载正常**：
+  - `L171-L172`: `HakiosWLAN: published IO80211P2PInterface awdl0` / `net: awdl0 attached (3a:8e:65:5a:d6:a2), parent en0`。
+  - `boot1.log L3480`: `HakiosWLAN: awdl0 event listener registered`（`wifip2pd[142]` 成功连接内核 `HakiosAwdlClient`）。
+  - `L2383`: `hakios26: SpringBoard: SFAirDropDiscoveryController init guard installed (AWDL native mode)`。
+
+---
+
+## 4. 未解决项分析：M2-B 隔空投送双向显示「无人 / 未找到用户」
+
+根据完整留存的 `m2-6248d09-boot1.log`、`m2-6248d09-boot2.log` 与 `m2-6248d09-airdrop-test.log` 交叉取证，已锁定三条高价值根因线索：
+
+1. **线索一（最关键）：AirDrop 测试窗口内 `wlan8750` / `ath12k` 发生扫描与关联持续超时，且 `ath12k` 不再输出任何日志**
+   - 在早期 `m2-6248d09-boot2.log L8784`，Wi-Fi 扫描完全正常：`wlan8750: sta_scan done (bss=53)`。
+   - 但在机主执行隔空投送测试的 `m2-6248d09-airdrop-test.log` 窗口（`23:18:28–23:20:34`）内，Wi-Fi 射频侧全面超时：
+     - `L5255`: `wlan8750: scan timeout`
+     - `L5257-L5258`: `apple80211: join(v2): ver=1 mode=2 auth=0x1/0x8 ssid_len=4 ...` → `wlan8750: sta_join(ssid_len=4 sec=1)`
+     - `L7597`: `wlan8750: sta_join timed out`
+     - `L8668` / `L9792` / `L11064`: 连续 3 次 `wlan8750: scan timeout`
+   - **关键异常**：自 `L5255` 至日志末尾 `L11584`，整个窗口内出现 **0 行 `wifi8750/ath12k:` 输出**（连 `wifi: scan starts` 都没有）。这强烈指向 `haotian_wifi_thread` 或 `ath12k` 驱动在 `boot2` 之后、测试窗口之前进入了阻塞/卡死状态——高度怀疑是首次 AWDL 通道切换（`nw_awdl_haotian.c`）或蓝牙+Wi-Fi 并发 WMI/扫描路径导致工作线程挂起，进而同时阻断了 `en0` 与 `awdl0`！
+2. **线索二：测试窗口内 0 次 `awdl0` ioctl（`96/97/117/120/134/415`）与 0 行 `lx: AWDL dwell`**
+   - 尽管 `awdl0` 已发布、`wifip2pd` 已注册事件监听器且 `sharingd` 已在 BLE 侧开启 AirDrop 广播（Type `0x05`）与扫描，但在 `23:18:28–23:20:34` 窗内未观测到任何 `AWDL_PEER_SERVICE_REQUEST` 或 `lx: AWDL dwell`。
+   - 存在两种可能（需下一轮无刷屏日志直接区分）：① 首次 AWDL 请求在环形缓冲区回绕前已触发并卡死了 `haotian_wifi_thread`；② `wifip2pd` / `sharingd` 在 `awdl0` `IFF_UP`、`SIOCSIFLLADDR`、某条缺失的 `IO80211P2PInterface` ioctl 或未开启 Wi-Fi 关联前未下发 `AWDL_PEER_SERVICE_REQUEST`。
+3. **线索三：`bluetoothd` `OS_ACTIVITY_DT_MODE=YES` 刷屏冲刷 1.3 MiB 环形缓冲区**
+   - `bluetoothd` 现已稳定运行，但 `com.apple.bluetoothd.plist` 中仍保留 `OS_ACTIVITY_DT_MODE=YES`，每秒向控制台打印大量 `[Server.LE.Scan]` 匹配规则，每分钟消耗 ~1 MiB 环形缓冲，恰好把 `boot2`（`bss=53`）到 `23:18:28` 之间 `ath12k` 失活与 `wifip2pd` 首次交互的现场冲出缓冲。
+4. **次级观察（待并查）**：
+   - `L11131` / `L11509` 出现 `VSC BD_VSC_LE_META_CONFIG_ADV_MATCHING_ADDRESS_LIST, not supported` 与 `VSC BD_VSC_OLYMPIC_ADV_DUPLICATE_FILTER_BYPASS_CONFIG, not supported`。虽然 `bluetoothd` 已收到真实 OTA `4C 00 10 05 ...` 广播，但仍需确认另一台 iPhone/Mac 的 AirDrop Type `0x05` 广播是否被 `sharingd` 正常接收，以及本机发出的 Type `0x05` 广播能否被对端触发 AWDL 探测（对端若收到 BLE Type `0x05` 广播后切至 AWDL 信道 6/44/149 却收不到本机 AWDL PSF/MIF 帧，也会表现为「未找到用户」）。
+
+---
+
+## 5. 下一次分析与修复优先级清单
+
+1. **先清日志噪音、保现场**：
+   - 从 `tools/mkxpc.c` 的 `com.apple.bluetoothd.plist` 移除 `OS_ACTIVITY_DT_MODE=YES`（保留 `BT_HCI_TRANSPORT=H4:POSIX` 与 `BT_CHIP=ACI BT`）。
+   - 为 `com.apple.wifip2pd.plist`（及必要时 `com.apple.sharingd.plist`）打开精简诊断输出，并在 `wifi_sm8750_wlan.c` / `apple80211.c` / `nw_awdl_haotian.c` 为 `awdl0` 每次 ioctl、`IFF_UP`、`haotian_wifi_thread` 状态与 `ath12k` AWDL 进入/退出加上低频关键日志。
+2. **首要根治 `wlan8750` / `ath12k` 失活卡死**：
+   - 核查 `tools/nw_awdl_haotian.c` 与 `drivers/board/wifi_sm8750.c` / `wifi_sm8750_wlan.c`：检查 `haotian_wifi_thread` 是否会在 `awdl_dwell`、`ath12k_wmi_vdev_create` / `scan_stop` / `channel_switch` 或 BT 并发共存路径中死等完成量/互斥锁；验证关闭 `wifi_awdl` 对比时 `en0` 是否永不超时，从而 100% 确认卡死归因。
+3. **打通 `wifip2pd` → `awdl0` → `ath12k` 真实空中帧收发**：
+   - 对照 K90 `nw_awdl.c` 与 `apple80211.c` 检查 `wifip2pd` 在 iOS 26.6.2 (23G90) 下发的前置 ioctl 序列、`awdl0` link-local IPv6（`fe80::`）与 `mDNSResponder` 在 `awdl0` 上的 `_airdrop._tcp` 注册。
+   - 验证本机与邻近 iPhone/Mac 在信道 6 / 44 / 149 上完成双向 AWDL PSF/MIF 同步与 `_airdrop._tcp` 发现，最终验收双向照片隔空投送传输。
+
+---
+
+## 6. 仓库外已归档实机日志与产物清单（不入 git）
+
+全部留存于本机 `F:\ios-haotian\work\`，供下次直接复盘：
+
+| 目录 / 文件 | 大小 | 行数 | SHA-256（前 16 位） | 说明 |
+| --- | --- | --- | --- | --- |
+| `boot-m2-6248d09/m2-6248d09-boot1.log` | `312,729 B` | `3,645` | `897ceb9606fe38fd` | `6248d09` 早期启动：`bt_quirks=0x1ff`、`awdl0` 挂载、`Keychains` 落库、`HakiosWLAN: awdl0 event listener registered` |
+| `boot-m2-6248d09/m2-6248d09-boot2.log` | `1,330,392 B` | `13,486` | `e04073f7c738a460` | `6248d09` 进桌面后：`bluetoothd[204]` 活体零崩溃、BLE 扫描与空中 `id:4C` 帧、`wlan8750: sta_scan done (bss=53)` |
+| `boot-m2-6248d09/m2-6248d09-airdrop-test.log` | `1,328,485 B` | `11,578` | `35739e1e54cd4f80` | `6248d09` 完整复测日志（蓝牙设备列表 + 照片分享面板 + 双向隔空投送）：含 BLE Type `0x05` 广播 `status=0`、`bt: 382 TX / 2672 RX / 0 drop` 及 `wlan8750` `scan timeout` / `sta_join timed out` 现场 |
+| `boot-m2-6248d09/m2-6248d09.xnup` | `38,104,824 B` | — | `9b63f688000f09ec` | `6248d09` 纯 RAM 引导载荷（`36.34 MiB`） |
+| `boot-m2-6248d09/boot-m2-6248d09.img` | `14,966,784 B` | — | `647e5994137dc983` | `6248d09` 纯 RAM `boot.img` |
+| `boot-m2-e6acb3c-kc/m2-e6acb3c-kc-boot3.log` | `791,730 B` | `6,484` | `d0d8623e7c4f0f53` | `e6acb3c` + Keychain 诊断：`aci_vsc.c:135` `SIGABRT` 定位日志 |
+| `boot-m2-e6acb3c-kc/m2-e6acb3c-kc-boot4.log` | `1,326,863 B` | `9,963` | `787a5c5900d14ad9` | `e6acb3c` + Keychain 续抓日志 |
+| `boot-m2-8df3e41/m2-8df3e41-share-hang2.log` | `1,330,421 B` | `13,195` | `79372fd69db04ce0` | `8df3e41` 照片分享 4× `0x8badf00d` 卡死定位日志 |
