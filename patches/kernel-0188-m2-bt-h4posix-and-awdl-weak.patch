@@ -1,0 +1,253 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0188: align BT H4:POSIX/BlueTool for 23G90, guard SharingUIService, fix wifi_sm8750_test
+
+- drivers/iokit/BoardBluetooth.cpp:
+  * Publish "BSD Name" = "uart.bluetooth" and 4-byte LE transport-encoding = 1
+    (23G90 bluetoothd D+fe264 jump table entry 1 = H4:POSIX, matching K90).
+- drivers/board/bt_host.c:
+  * Create /dev/uart.bluetooth and /dev/cu.bluetooth alongside /dev/btwake,
+    /dev/btreset, /dev/btpoweroff; match 0x5412 low 16 bits in control_getopt
+    and log first 16 unknown kctl options.
+- drivers/board/apple80211.c:
+  * Return 13-byte CARD_CAPABILITIES when awdl0 is absent (preserves host test
+    contract) and 21-byte CARD_CAPABILITIES with bit 32 when awdl0 is active;
+    zero-initialize error in hakios_apple80211_ioctl_if.
+- darwin/userland/inject_bluetool.c:
+  * Cap boot/init wait to 25 s (below bluetoothd's ~31 s stackAccessMutex
+    watchdog), return manufacturer=15 + firmware description + output="" on
+    success (both top-level and inside kMsgArgs), and pace failures >= 5 s.
+- userland/userland/src/inject26.c:
+  * Guard SharingUIService alongside Preferences (CASecureIndicatorLayer +
+    SFAirDropDiscoveryController) so Photos Share Sheet never stalls.
+- workbench/wifi_sm8750_test.c:
+  * Provide standalone host stubs for hakios_awdl_* and read_random so the
+    check workflow's board model suite compiles and links cleanly.
+
+---
+diff --git a/darwin/userland/inject_bluetool.c b/darwin/userland/inject_bluetool.c
+index bea988e..76f0d5f 100755
+--- a/darwin/userland/inject_bluetool.c
++++ b/darwin/userland/inject_bluetool.c
+@@ -89,14 +89,20 @@ static int64_t
+ booted(const char *script)
+ {
+ 	int state = bt_state();
++	unsigned waited = 0;
+ 
+-	for (unsigned waited = 0; state == 1 && waited < 600; waited++) {
++	/* Cap below bluetoothd's ~31 s stackAccessMutex watchdog; pace failure >= 5 s to prevent tight respawns. */
++	for (; state == 1 && waited < 250; waited++) {
+ 		usleep(100000);
+ 		state = bt_state();
+ 	}
+-	say("hakios: BlueTool: \"%s\": the kernel's controller is %s (kern.hakios.bt_state %d)\n", script,
+-	    state == 2 ? "Darwin's: done" : state == 1 ? "still coming up after a minute" : state == 3 ? "identified only (bt=1)" :
+-	    state == -1 ? "powered down after a failed bring-up" : "not there", state);
++	if (state != 2 && waited < 50) {
++		usleep((50u - waited) * 100000u);
++		state = bt_state();
++	}
++	say("hakios: BlueTool: \"%s\": the kernel's controller is %s (kern.hakios.bt_state %d, waited %u ms)\n", script,
++	    state == 2 ? "Darwin's: done" : state == 1 ? "still coming up after 25 s" : state == 3 ? "identified only (bt=1)" :
++	    state == -1 ? "powered down after a failed bring-up" : "not there", state, waited * 100u);
+ 	return state == 2 ? 0 : 1;
+ }
+ 
+@@ -127,6 +133,14 @@ answer(xpc_connection_t peer, xpc_object_t message)
+ 		}
+ 		xpc_dictionary_set_int64(reply, "result", result);
+ 		xpc_dictionary_set_int64(inner, "result", result);
++		xpc_dictionary_set_string(reply, "output", "");
++		xpc_dictionary_set_string(inner, "output", "");
++		if (result == 0) {
++			xpc_dictionary_set_int64(reply, "manufacturer", 15);
++			xpc_dictionary_set_int64(inner, "manufacturer", 15);
++			xpc_dictionary_set_string(reply, "firmware", "Qualcomm WCN7861, brought up by the kernel");
++			xpc_dictionary_set_string(inner, "firmware", "Qualcomm WCN7861, brought up by the kernel");
++		}
+ 	} else if (command != NULL) {
+ 		say("hakios: BlueTool: command \"%s\": nothing to do for the kernel's controller\n", command);
+ 		xpc_dictionary_set_string(reply, "output", "");
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+index d93cf35..7b32ac3 100755
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -543,10 +543,11 @@ get(struct apple80211req *request)
+ 		for (unsigned i = 0; i < sizeof(has); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+ 		}
+-		if (hakios_awdl_address != NULL && hakios_awdl_address() != NULL) {
++		bool awdl_on = hakios_awdl_address != NULL && hakios_awdl_address() != NULL;
++		if (awdl_on) {
+ 			bits[32 / 8] |= 1u;
+ 		}
+-		return give(request, bits, sizeof(bits));
++		return give(request, bits, awdl_on ? sizeof(bits) : 13u);
+ 	}
+ 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
+ 		struct {                        /* is being brought up, and Darwin asks this once, early */
+@@ -1285,7 +1286,7 @@ hakios_apple80211_ioctl_if(u_long command, void *data, bool awdl)
+ 	struct apple80211req *request = data;
+ 	char who[32] = "?", what[200] = "";
+ 	bool is_set = command == SIOCSA80211;
+-	int error;
++	int error = 0;
+ 
+ 	if (command != SIOCSA80211 && command != SIOCGA80211) {
+ 		return EOPNOTSUPP;
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 1fd70c1..6ed228b 100755
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -525,6 +525,11 @@ control_setopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context,
+ 	} else if ((o == OPTION_TIOCSETA || o == OPTION_TIOCSETAW || o == OPTION_TIOCSETAF) && data != NULL &&
+ 	    length == sizeof(termios)) {
+ 		memcpy(&termios, data, sizeof(termios));        /* (kept, and given back by TIOCGETA) */
++	} else {
++		static unsigned setopt_unknown;
++		if (setopt_unknown++ < 16) {
++			say("bt: kctl setopt %#x (len %zu)\n", o, length);
++		}
+ 	}
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	return error;
+@@ -540,13 +545,17 @@ control_getopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context,
+ 	if (!is_client_locked(unit)) {
+ 		error = ENOTCONN;
+ 		*length = 0;
+-	} else if (o == OPTION_CHANNEL_UUID && data != NULL && *length >= sizeof(uuid_t) && pipe_ready) {
++	} else if ((o == OPTION_CHANNEL_UUID || (o & 0xffffu) == 0x5412u) && data != NULL && *length >= sizeof(uuid_t) && pipe_ready) {
+ 		memcpy(data, pipe_instance, sizeof(uuid_t));
+ 		*length = sizeof(uuid_t);
+ 	} else if (o == OPTION_TIOCGETA && data != NULL && *length >= sizeof(termios)) {
+ 		memcpy(data, &termios, sizeof(termios));
+ 		*length = sizeof(termios);
+ 	} else {
++		static unsigned getopt_unknown;
++		if (getopt_unknown++ < 16) {
++			say("bt: kctl getopt %#x (len %zu, pipe_ready=%d)\n", o, *length, pipe_ready ? 1 : 0);
++		}
+ 		*length = 0;
+ 	}
+ 	lck_mtx_unlock(&bt_host_lock);
+@@ -578,10 +587,19 @@ control_register(void)
+ 
+ /* ---- /dev/btwake, /dev/btreset, /dev/btpoweroff: opened and written to by bluetoothd; nothing behind them --------- */
+ 
+-static int node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
++static const char *const node_names[] = { "btwake", "btreset", "btpoweroff", "uart.bluetooth", "cu.bluetooth" };
++static int
++node_open(dev_t d, int f, __unused int t, __unused struct proc *p)
++{
++	static unsigned opens;
++	unsigned m = (unsigned)minor(d);
++	if (m >= 3 && opens++ < 16) {
++		say("bt: /dev/%s opened (flags %#x)\n", m < 5 ? node_names[m] : "?", f);
++	}
++	return 0;
++}
+ static int node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
+ static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return 0; }
+-static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
+ 
+ /* what bluetoothd writes is taken, and nothing done with it -- but said, the first times: what it asks of these nodes is
+  * for a phone's log to show (a reset, the power, the wake line), before anything is put behind them */
+@@ -599,7 +617,7 @@ node_write(dev_t dev, struct uio *uio, __unused int f)
+ 		if ((error = uiomove((caddr_t)bytes, (int)n, uio)) == 0) {
+ 			said++;
+ 			say("bt: bluetoothd wrote %lld bytes to /dev/%s, the first %02x (nothing is behind it)\n", (long long)length,
+-			    minor(dev) < 3 ? node_names[minor(dev)] : "?", bytes[0]);
++			    minor(dev) < 5 ? node_names[minor(dev)] : "?", bytes[0]);
+ 		}
+ 	}
+ 	uio_setresid(uio, 0);
+@@ -640,12 +658,12 @@ static const struct cdevsw node_cdevsw = {
+ };
+ 
+ static int node_major = -1;
+-static void *node_handles[3];
++static void *node_handles[5];
+ 
+ static void
+ nodes_remove(void)
+ {
+-	for (unsigned i = 0; i < 3; i++) {
++	for (unsigned i = 0; i < 5; i++) {
+ 		if (node_handles[i] != NULL) {
+ 			devfs_remove(node_handles[i]);
+ 			node_handles[i] = NULL;
+@@ -664,7 +682,7 @@ nodes_make(void)
+ 		say("bt: /dev/btwake and its fellows cannot be made\n");
+ 		return ENXIO;
+ 	}
+-	for (unsigned i = 0; i < 3; i++) {
++	for (unsigned i = 0; i < 5; i++) {
+ 		node_handles[i] = devfs_make_node(makedev(node_major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", node_names[i]);
+ 		if (node_handles[i] == NULL) {
+ 			say("bt: /dev/%s cannot be made\n", node_names[i]);
+diff --git a/drivers/iokit/BoardBluetooth.cpp b/drivers/iokit/BoardBluetooth.cpp
+index 2b3b588..a3bf50d 100755
+--- a/drivers/iokit/BoardBluetooth.cpp
++++ b/drivers/iokit/BoardBluetooth.cpp
+@@ -60,7 +60,7 @@ board_bt_publish(void)
+ 	BoardBluetooth * made;
+ 	IOService * platform;
+ 	uint8_t address[6];
+-	uint32_t encoding = 3, speed = 3000000;     /* (bluetoothd asks for this speed; the bridge keeps it, the UART runs as it runs) */
++	uint32_t encoding = 1, speed = 3000000;     /* 1 = H4:POSIX on 23G90 (D+fe264 jump table); bridge keeps requested speed */
+ 
+ 	if (published != NULL) {
+ 		return 0;
+@@ -76,6 +76,7 @@ board_bt_publish(void)
+ 		return ENOMEM;
+ 	}
+ 	made->setName("bluetooth");
++	made->setProperty("BSD Name", "uart.bluetooth");
+ 	made->setProperty("local-mac-address", address, sizeof(address));
+ 	made->setProperty("bluetooth-mac", address, sizeof(address));
+ 	made->setProperty("Local-BD-ADDR", address, sizeof(address));
+@@ -100,7 +101,7 @@ board_bt_publish(void)
+ 	}
+ 	made->registerService();
+ 	published = made;
+-	IOLog("bt: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0], address[1],
++	IOLog("bt: service \"bluetooth\" registered (BSD Name uart.bluetooth, address %02x:%02x:%02x:%02x:%02x:%02x, transport H4:POSIX)\n", address[0], address[1],
+ 	    address[2], address[3], address[4], address[5]);
+ 	return 0;
+ }
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 9492e1f..330c144 100755
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -2987,7 +2987,7 @@ hakios26_init(void)
+ 		rw_schedule_samples("SpringBoard");
+ 	} else if (name != NULL && strcmp(name, "PosterBoard") == 0) {
+ 		posterboard_fixes();
+-	} else if (name != NULL && strcmp(name, "Preferences") == 0) {
++	} else if (name != NULL && (strcmp(name, "Preferences") == 0 || strcmp(name, "SharingUIService") == 0)) {
+ 		guard_secure_indicator();
+ 		guard_airdrop();
+ 		_dyld_register_func_for_add_image(sb_image_added);
+diff --git a/workbench/wifi_sm8750_test.c b/workbench/wifi_sm8750_test.c
+index 834cae3..0ca99aa 100644
+--- a/workbench/wifi_sm8750_test.c
++++ b/workbench/wifi_sm8750_test.c
+@@ -21,6 +21,18 @@ void hakios_net_link_state(bool on) { up = on; }
+ void hakios_sta_attach(const struct hakios_sta_ops *ops) {}
+ void hakios_sta_lost(int error) {}
+ void hakios_net_input(const uint8_t *data, size_t len) { received++; }
++bool hakios_awdl_requested(void) { return false; }
++const uint8_t *hakios_awdl_address(void) { static const uint8_t a[6] = { 2, 0, 0, 0, 0, 1 }; return a; }
++unsigned hakios_awdl_copy_services(uint8_t *buf, unsigned cap) { (void)buf; (void)cap; return 0; }
++void hakios_awdl_hostname(char *buf, unsigned cap) { if (cap) buf[0] = 0; }
++unsigned hakios_awdl_dequeue(uint8_t *buf, unsigned cap) { (void)buf; (void)cap; return 0; }
++void hakios_awdl_input(const uint8_t *buf, size_t len) { (void)buf; (void)len; }
++void hakios_awdl_seen(const uint8_t *mac, int rssi, uint64_t until_ns) { (void)mac; (void)rssi; (void)until_ns; }
++void hakios_awdl_post_action(const unsigned char *frame, unsigned len, unsigned freq, int sig, unsigned long long ts) {
++	(void)frame; (void)len; (void)freq; (void)sig; (void)ts;
++}
++void hakios_awdl_post_sync(unsigned role) { (void)role; }
++void read_random(void *buf, unsigned int len) { memset(buf, 0x5a, len); }
+ int nw_wifi_tx(const uint8_t *eth, size_t len) { return reject_tx ? -1 : 0; }
+ void nw_wifi_status_get(struct nw_wifi_status *s) { s->state = joins && !result ? NW_STA_UP : NW_STA_IDLE; }
+ int nw_wifi_scan(const uint8_t *ssid, size_t len) { scans++; ev_scan(); return 0; }

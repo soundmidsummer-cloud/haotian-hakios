@@ -18,6 +18,7 @@ PATCH_0184 = REPO / "patches/kernel-0184-sm8750-iris-vpu35-driver.patch"
 PATCH_0185 = REPO / "patches/kernel-0185-minim2scaler-iosurface-csc.patch"
 PATCH_0186 = REPO / "patches/kernel-0186-wifi-tx-throughput-and-m2-airdrop.patch"
 PATCH_0187 = REPO / "patches/kernel-0187-m2-airdrop-bt-state-and-awdl.patch"
+PATCH_0188 = REPO / "patches/kernel-0188-m2-bt-h4posix-and-awdl-weak.patch"
 VT_DIR = REPO / "tools/vt"
 PACK_SH = REPO / "scripts/pack-darwin26-boot.sh"
 
@@ -32,7 +33,7 @@ def ok(msg: str) -> None:
 
 
 def test_patch_cleanliness() -> None:
-    for p in (PATCH_0184, PATCH_0185, PATCH_0186, PATCH_0187):
+    for p in (PATCH_0184, PATCH_0185, PATCH_0186, PATCH_0187, PATCH_0188):
         data = p.read_bytes()
         if b"\r" in data:
             fail(f"{p.name} contains CR bytes (must be pure LF)")
@@ -497,6 +498,9 @@ def test_mkxpc_feature_flags() -> None:
         for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.wifip2pd.plist"):
             if f"/System/Library/LaunchDaemons/{bt_job}" not in ld_bt:
                 fail(f"{bt_job} must be admitted under --bt")
+        bt_env = ld_bt["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].get("EnvironmentVariables", {})
+        if bt_env.get("BT_HCI_TRANSPORT") != "H4:POSIX" or bt_env.get("BT_CHIP") != "ACI BT" or bt_env.get("OS_ACTIVITY_DT_MODE") != "YES":
+            fail(f"com.apple.bluetoothd.plist missing expected BT env under --bt: {bt_env!r}")
 
     avc_text = (VT_DIR / "videotoolbox_avc.mm").read_text(encoding="utf-8")
     for key in ("wirelessdisplay_writeback_pixel_format", "wirelessdisplay_encoder_input_pixel_format"):
@@ -556,11 +560,40 @@ def test_m2_airdrop_contracts() -> None:
             fail(f"tools/mk-ath12k-haotian.sh missing M2-B token: {token}")
 
     mkxpc_c = (REPO / "tools/mkxpc.c").read_text(encoding="utf-8")
-    for token in ('"com.apple.wifip2pd.plist"', '"com.apple.bluetoothd.plist"', '"com.apple.BlueTool.plist"'):
+    for token in (
+        '"com.apple.wifip2pd.plist"',
+        '"com.apple.bluetoothd.plist"',
+        '"com.apple.BlueTool.plist"',
+        "BT_HCI_TRANSPORT",
+        "H4:POSIX",
+        "BT_CHIP",
+        "ACI BT",
+        '"Photos"',
+        '"SharingUIService"',
+    ):
         if token not in mkxpc_c:
-            fail(f"tools/mkxpc.c missing console I/O token: {token}")
+            fail(f"tools/mkxpc.c missing M2 token: {token}")
 
-    ok("M2-A Bluetooth bt_state + M2-B AWDL (kernel-0187, nw_awdl_haotian.c, mk-ath12k-haotian.sh, mkxpc.c) contracts verified")
+    p188 = PATCH_0188.read_text(encoding="utf-8")
+    for token in (
+        '"BSD Name", "uart.bluetooth"',
+        "encoding = 1",
+        '"uart.bluetooth", "cu.bluetooth"',
+        "0x5412u",
+        '"manufacturer", 15',
+        "SharingUIService",
+        "hakios_awdl_requested",
+        "read_random",
+    ):
+        if token not in p188:
+            fail(f"kernel-0188 missing required M2-A/CI token: {token}")
+
+    pack_text = PACK_SH.read_text(encoding="utf-8")
+    for token in ("SharingUIService", "Photos SharingUIService @apps"):
+        if token not in pack_text:
+            fail(f"scripts/pack-darwin26-boot.sh missing M2 Share/BT token: {token}")
+
+    ok("M2-A Bluetooth H4:POSIX + Share hang fix + M2-B AWDL contracts verified")
 
 
 def main() -> int:

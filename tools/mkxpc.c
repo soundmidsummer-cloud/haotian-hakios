@@ -425,6 +425,12 @@ needs_console_io(const char *filename)
 }
 
 static int
+needs_bt_env(const char *filename)
+{
+	return g_native_bt && strcmp(filename, "com.apple.bluetoothd.plist") == 0;
+}
+
+static int
 needs_launch_events(const char *filename)
 {
 	return strcmp(filename, "com.apple.assetsd.plist") == 0 ||
@@ -447,6 +453,8 @@ key_eq(const char *k, size_t klen, const char *lit)
 
 /* Photos FastPass jobs: retain LaunchEvents so dasd completes the fast-pass chain (matches K90 mkjobs.py). */
 static int keep_launch_events_job;
+/* Native Bluetooth: inject BT_HCI_TRANSPORT=H4:POSIX, BT_CHIP=ACI BT, OS_ACTIVITY_DT_MODE=YES into bluetoothd. */
+static int bt_env_job;
 
 static int
 should_drop_top_key(const char *k, size_t klen, int core, int fairplay)
@@ -1372,8 +1380,8 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 				if (is_top && klen == 17 && memcmp(ks, "StandardErrorPath", 17) == 0) {
 					saw_stderr = 1;
 				}
-				if (is_top && disable_sil && klen == 20 && memcmp(ks, "EnvironmentVariables", 20) == 0) {
-					/* Emit EnvironmentVariables dict with CA_DISABLE_SECURE_INDICATOR=1 appended */
+				if (is_top && (disable_sil || bt_env_job) && klen == 20 && memcmp(ks, "EnvironmentVariables", 20) == 0) {
+					/* Emit EnvironmentVariables dict with required overrides appended */
 					size_t voff;
 					if (bp_obj_off(bp, vr, &voff) && (bp->buf[voff] & 0xf0) == 0xd0) {
 						uint8_t vlo = bp->buf[voff++] & 0x0f;
@@ -1393,7 +1401,13 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 								const char *eks = NULL;
 								size_t eklen = 0;
 								if (bp_get_ascii_str(bp, ekr, &eks, &eklen)) {
-									if (eklen == 27 && memcmp(eks, "CA_DISABLE_SECURE_INDICATOR", 27) == 0) {
+									if (disable_sil && eklen == 27 && memcmp(eks, "CA_DISABLE_SECURE_INDICATOR", 27) == 0) {
+										continue;
+									}
+									if (bt_env_job && (
+									    key_eq(eks, eklen, "BT_HCI_TRANSPORT") ||
+									    key_eq(eks, eklen, "BT_CHIP") ||
+									    key_eq(eks, eklen, "OS_ACTIVITY_DT_MODE"))) {
 										continue;
 									}
 									ob_str(o, "<key>");
@@ -1404,7 +1418,15 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 									}
 								}
 							}
-							ob_str(o, "<key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string></dict>");
+							if (disable_sil) {
+								ob_str(o, "<key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string>");
+							}
+							if (bt_env_job) {
+								ob_str(o, "<key>BT_HCI_TRANSPORT</key><string>H4:POSIX</string>"
+								          "<key>BT_CHIP</key><string>ACI BT</string>"
+								          "<key>OS_ACTIVITY_DT_MODE</key><string>YES</string>");
+							}
+							ob_str(o, "</dict>");
 							continue;
 						}
 					}
@@ -1434,8 +1456,17 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 				return 0;
 			}
 		}
-		if (is_top && disable_sil && !saw_env) {
-			ob_str(o, "<key>EnvironmentVariables</key><dict><key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string></dict>");
+		if (is_top && (disable_sil || bt_env_job) && !saw_env) {
+			ob_str(o, "<key>EnvironmentVariables</key><dict>");
+			if (disable_sil) {
+				ob_str(o, "<key>CA_DISABLE_SECURE_INDICATOR</key><string>1</string>");
+			}
+			if (bt_env_job) {
+				ob_str(o, "<key>BT_HCI_TRANSPORT</key><string>H4:POSIX</string>"
+				          "<key>BT_CHIP</key><string>ACI BT</string>"
+				          "<key>OS_ACTIVITY_DT_MODE</key><string>YES</string>");
+			}
+			ob_str(o, "</dict>");
 		}
 		if (is_top && fairplay) {
 			ob_str(o, "<key>KeepAlive</key><false/><key>ThrottleInterval</key><integer>600</integer>");
@@ -1484,9 +1515,11 @@ emit_job_plist(const uint8_t *in, size_t in_len, const char *filename,
 		ob_str(o, "</key>\n");
 		keepalive_job = strcmp(filename, "com.apple.configd.plist") == 0;
 		keep_launch_events_job = needs_launch_events(filename);
+		bt_env_job = needs_bt_env(filename);
 		int emitted = bp_emit(&bp, bp.top_obj, o, 0, 1, core, dis_sil, fp, con_io, 1, 0);
 		keepalive_job = 0;
 		keep_launch_events_job = 0;
+		bt_env_job = 0;
 		if (!emitted || o->err) {
 			o->len = mark;
 			return 0;
@@ -2155,6 +2188,10 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 				if (emit_job_plist(ibuf, got, de->d_name, key_prefix, o)) {
 					if (has_substr(de->d_name, "haptic") || has_substr(de->d_name, "Haptic") ||
 					    has_substr(de->d_name, "audio") || strcmp(de->d_name, "com.apple.wifid.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.wifip2pd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.sharingd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.bluetoothd.plist") == 0 ||
+					    strcmp(de->d_name, "com.apple.BlueTool.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.airplayd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.replayd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.mDNSResponder.plist") == 0 ||
@@ -2884,7 +2921,7 @@ main(int argc, char **argv, char **envp)
 			if (has_substr(cur_inj, "@apps")) {
 				size_t alen = 0;
 				int exec_cnt = 0;
-				static const char *const seed_apps[] = { "Preferences", "MobilePhone", "MobileSafari" };
+				static const char *const seed_apps[] = { "Preferences", "MobilePhone", "MobileSafari", "Photos", "SharingUIService" };
 				for (size_t si = 0; si < sizeof(seed_apps) / sizeof(seed_apps[0]); si++) {
 					size_t wl = strlen(seed_apps[si]);
 					if (alen + 1 + wl < sizeof(apps_list)) {

@@ -1057,7 +1057,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 	# 23G90 activation/setup/Siri-orb/CASecureIndicatorLayer/crash-watch fixes, and PosterBoard RAM-var fixes.
 	# Omit libhakios-sb.dylib here to avoid inject_shader_hud.m (Adreno 642L HUD) and 16.5/27.2 hook conflicts.
 	cat > "$TREE/etc/inject.conf" <<CONF
-/hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences
+/hakios/lib/libhakios26.dylib backboardd SpringBoard PosterBoard Preferences SharingUIService
 /hakios/lib/libhakios-bb26.dylib CommCenter abm-helper
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
@@ -1065,7 +1065,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
-/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
+/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari Photos SharingUIService @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
@@ -1084,7 +1084,7 @@ else
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios.dylib $LIBHAKIOS_TARGETS
 /hakios/lib/libhakios-sb.dylib SpringBoard
-/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari @apps
+/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari Photos SharingUIService @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
