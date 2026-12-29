@@ -2,7 +2,7 @@ diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
 new file mode 100644
 --- /dev/null
 +++ b/drivers/iokit/MiniM2Scaler.cpp
-@@ -0,0 +1,1269 @@
+@@ -0,0 +1,1304 @@
 +﻿/*
 + * MiniM2Scaler: stand-in for AppleM2ScalerCSCDriver (IOSurfaceAccelerator.framework).
 + *
@@ -815,6 +815,41 @@ new file mode 100644
 +		return m2VideoRange<219>(sp0, sbpr0, dp0, dbpr0, dw, dh, abortGen, startGen) &&
 +		    m2VideoRange<224>(sp1, sbpr1, dp1, dbpr1, dw, dh / 2, abortGen, startGen) ?
 +		    kIOReturnSuccess : kIOReturnAborted;
++	}
++
++	/* Fast exact 1:1 copy for identical biplanar YUV formats (e.g. airplayd 420v -> 420v stride align). */
++	if (sbi && dbi && sfmt == dfmt && sbpe0 == dbpe0 && sbpe1 == dbpe1 && xform == 0 &&
++	    (sx16 & 0xffffu) == 0 && (sy16 & 0xffffu) == 0 &&
++	    (sw16 >> 16) == dw && (sh16 >> 16) == dh) {
++		uint32_t sx0 = (uint32_t) (sx16 >> 16), sy0 = (uint32_t) (sy16 >> 16);
++		size_t rowBytes0 = (size_t) dw * dbpe0;
++		if (sx0 == 0 && dx0 == 0 && sbpr0 == dbpr0 && rowBytes0 <= dbpr0) {
++			bcopy(sp0 + (size_t) sy0 * sbpr0, dp0 + (size_t) dy0 * dbpr0, (size_t) (dh - 1) * dbpr0 + rowBytes0);
++		} else {
++			for (uint32_t y = 0; y < dh; y++) {
++				bcopy(sp0 + (size_t) (sy0 + y) * sbpr0 + (size_t) sx0 * sbpe0,
++				    dp0 + (size_t) (dy0 + y) * dbpr0 + (size_t) dx0 * dbpe0, rowBytes0);
++			}
++		}
++		uint32_t csx0 = sx0 / shsub, csy0 = sy0 / svsub;
++		uint32_t cdx0 = dx0 / dhsub, cdy0 = dy0 / dvsub;
++		uint32_t cdw = (dw + dhsub - 1) / dhsub, cdh = (dh + dvsub - 1) / dvsub;
++		if (csx0 < sw1p && csy0 < sh1p && cdx0 < dw1p && cdy0 < dh1p) {
++			if (cdw > sw1p - csx0) cdw = sw1p - csx0;
++			if (cdw > dw1p - cdx0) cdw = dw1p - cdx0;
++			if (cdh > sh1p - csy0) cdh = sh1p - csy0;
++			if (cdh > dh1p - cdy0) cdh = dh1p - cdy0;
++			size_t rowBytes1 = (size_t) cdw * dbpe1;
++			if (csx0 == 0 && cdx0 == 0 && sbpr1 == dbpr1 && rowBytes1 <= dbpr1) {
++				bcopy(sp1 + (size_t) csy0 * sbpr1, dp1 + (size_t) cdy0 * dbpr1, (size_t) (cdh - 1) * dbpr1 + rowBytes1);
++			} else {
++				for (uint32_t y = 0; y < cdh; y++) {
++					bcopy(sp1 + (size_t) (csy0 + y) * sbpr1 + (size_t) csx0 * sbpe1,
++					    dp1 + (size_t) (cdy0 + y) * dbpr1 + (size_t) cdx0 * dbpe1, rowBytes1);
++				}
++			}
++		}
++		return kIOReturnSuccess;
 +	}
 +
 +	/* Fast biplanar YUV -> YUV path (covers 420f/420v/xf20/x420 pyramid, rotation & encoder transfers). */

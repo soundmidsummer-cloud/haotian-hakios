@@ -252,3 +252,22 @@ index 3f25f6b..9492e1f 100755
 +		_dyld_register_func_for_add_image(sb_image_added);
  	}
  }
+diff --git a/drivers/iokit/BoardBluetooth.cpp b/drivers/iokit/BoardBluetooth.cpp
+--- a/drivers/iokit/BoardBluetooth.cpp
++++ b/drivers/iokit/BoardBluetooth.cpp
+@@ -68,12 +68,15 @@ board_bt_publish(void)
+ 	}
+ 	made->setName("bluetooth");
+ 	made->setProperty("local-mac-address", address, sizeof(address));
++	made->setProperty("bluetooth-mac", address, sizeof(address));
++	made->setProperty("Local-BD-ADDR", address, sizeof(address));
+ 	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+ 	made->setProperty("transport-speed", &speed, sizeof(speed));
+ 	if (!made->attach(platform)) {
+ 		made->release();
+ 		return ENXIO;
+ 	}
++	(void)made->attachToParent(platform, gIODTPlane);
+ 	if (!made->start(platform)) {
+ 		made->detach(platform);
+ 		made->release();

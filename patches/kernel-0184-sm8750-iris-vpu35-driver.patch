@@ -150,7 +150,7 @@ diff --git a/drivers/board/iris_sm8750_private.h b/drivers/board/iris_sm8750_pri
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_private.h
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,570 @@
 +﻿/*
 + * Internal definitions for SM8750 Iris VPU v3.5 (venus@aa00000, videocc@aaf0000,
 + * apps-smmu@15000000 SID 0x1940/0x1947, PAS 9 video_mem@9c300000, HFI Gen2).
@@ -408,7 +408,11 @@ new file mode 100644
 +#define HFI_PROP_RAW_RESOLUTION         0x03000178u
 +#define HFI_PROP_FRAME_RATE             0x0300010cu
 +#define HFI_PROP_RATE_CONTROL           0x0300012au
++#define HFI_PROP_TIME_DELTA_BASED_RATE_CONTROL 0x0300012bu
++#define HFI_PROP_MIN_QP_PACKED          0x0300012fu
++#define HFI_PROP_MAX_QP_PACKED          0x03000130u
 +#define HFI_PROP_TOTAL_BITRATE          0x0300013bu
++#define HFI_PROP_TOTAL_PEAK_BITRATE     0x0300017cu
 +#define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
 +#define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
 +#define HFI_PROP_MAX_B_FRAMES           0x03000147u
@@ -4512,7 +4516,7 @@ diff --git a/drivers/board/iris_sm8750_encode.inc b/drivers/board/iris_sm8750_en
 new file mode 100644
 --- /dev/null
 +++ b/drivers/board/iris_sm8750_encode.inc
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,142 @@
 +﻿/* SM8750 HFI Gen2: synchronous NV12 to AVC, no scaling or B frames. */
 +static void
 +iris_encoder_sizes(const struct iris_session *s, uint32_t sizes[6])
@@ -4545,6 +4549,8 @@ new file mode 100644
 +	uint32_t crop[2] = { 0, 0 };
 +	uint32_t layout[2] = { (s->y_stride << 16) | s->y_scanlines,
 +	    (s->uv_stride << 16) | s->uv_scanlines };
++	uint32_t peak = s->bitrate + (s->bitrate / 2u);
++	if (peak > 50000000u) peak = 50000000u;
 +	struct iris_pkt_buf b;
 +	pkt_begin(&b, s->wire_session_id);
 +	if (!pkt_add_u32(&b, HFI_PROP_CODEC, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_NONE, HFI_CODEC_ENCODE_AVC) ||
@@ -4554,6 +4560,7 @@ new file mode 100644
 +	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0, HFI_PAYLOAD_64_PACKED, raw, layout, sizeof(layout)) ||
 +	    !pkt_add_u32(&b, HFI_PROP_STAGE, 0, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
 +	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, raw, s->bitrate) ||
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, 0, HFI_PAYLOAD_U32, raw, peak) ||
 +	    /* With B frames disabled, firmware counts only the P frames between IDRs. */
 +	    !pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, 0, HFI_PAYLOAD_U32, raw, s->key_interval - 1u) ||
 +	    !iris_cmdq_write(&b)) return EIO;
@@ -4564,8 +4571,15 @@ new file mode 100644
 +	pkt_begin(&b, s->wire_session_id);
 +	if (!pkt_add_u32(&b, HFI_PROP_BITSTREAM_RESOLUTION, 0, HFI_PAYLOAD_32_PACKED, bs, (w << 16) | h) ||
 +	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
++	    !pkt_add_u32(&b, HFI_PROP_PROFILE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
++	    !pkt_add_u32(&b, HFI_PROP_LEVEL, 0, HFI_PAYLOAD_U32_ENUM, bs, 15u) ||
++	    !pkt_add_u32(&b, HFI_PROP_CABAC_SESSION, 0, HFI_PAYLOAD_U32, bs, 1u) ||
 +	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
-+	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
++	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 0u) ||
++	    !pkt_add_u32(&b, HFI_PROP_TIME_DELTA_BASED_RATE_CONTROL, 0, HFI_PAYLOAD_U32, bs, 0u) ||
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
++	    !pkt_add_u32(&b, HFI_PROP_MIN_QP_PACKED, 0, HFI_PAYLOAD_32_PACKED, bs, 10u | (12u << 8) | (14u << 16) | (7u << 24)) ||
++	    !pkt_add_u32(&b, HFI_PROP_MAX_QP_PACKED, 0, HFI_PAYLOAD_32_PACKED, bs, 24u | (26u << 8) | (28u << 16) | (7u << 24)) ||
 +	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
 +	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
 +	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
