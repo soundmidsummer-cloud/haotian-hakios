@@ -169,9 +169,15 @@ def test_replaykit_scaling() -> None:
         "org.hackios.avc.iris",
         'strcmp(getprogname(), "replayd")',
         "RPMovieWriter",
+        "isKindOfClass:[NSError class]",
+        "showAlertFailedSaveToPhotosWithError:",
+        "schedule_post_finish_stat",
     ):
         if token not in rk_text:
             fail(f"videotoolbox_replaykit.mm missing: {token}")
+    for forbidden in ("WrapCtx", "ErrorCompletionHandler", "_Block_copy"):
+        if forbidden in rk_text:
+            fail(f"videotoolbox_replaykit.mm must not wrap private completion blocks ({forbidden})")
     # Haotian native portrait resolution 1320x2868 -> 882x1920 (even, fits 1920x1080 budget)
     w, h = replaykit_scaled_size(1320, 2868)
     if (w, h) != (882, 1920):
@@ -211,9 +217,28 @@ def test_vt_and_pack_contracts() -> None:
         "wirelessdisplay_encoder_codec_type",
         "avc1",
         "AVConferenceBasedScreenMirroring",
+        "en0_ipv4_addr",
+        "en0 ipv4 up",
     ):
         if token not in avc_mm:
             fail(f"videotoolbox_avc.mm missing: {token}")
+
+    for p_rel in ("tools/ath12k-station.patch", "tools/ath12k-station-test.patch"):
+        p_path = REPO / p_rel
+        p_bytes = p_path.read_bytes()
+        if b"\r" in p_bytes:
+            fail(f"{p_rel} contains CR bytes (must be pure LF)")
+    sta_patch = (REPO / "tools/ath12k-station.patch").read_text(encoding="utf-8")
+    for token in (
+        "FIF_ALLMULTI",
+        "configure_filter",
+        "rsn_group_cipher_of",
+        "WLAN_CIPHER_SUITE_TKIP",
+        "en0 mDNS tx",
+        "en0 mDNS rx",
+    ):
+        if token not in sta_patch:
+            fail(f"tools/ath12k-station.patch missing multicast/mDNS token: {token}")
 
     pack_text = PACK_SH.read_text(encoding="utf-8")
     if "wirelessdisplay_max_count" in pack_text:

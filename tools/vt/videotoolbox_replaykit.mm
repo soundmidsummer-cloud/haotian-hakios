@@ -2,7 +2,6 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
-#include <Block.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <math.h>
@@ -26,8 +25,6 @@ IMP original_export_async;
 IMP original_show_alert_failed;
 pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 char g_last_output_path[1024];
-
-typedef void (^ErrorCompletionHandler)(NSError *);
 
 const char *extract_path_cstr(id obj)
 {
@@ -67,25 +64,41 @@ void copy_last_output_path(char *dst, size_t cap)
     pthread_mutex_unlock(&g_path_lock);
 }
 
-void log_nserror(const char *tag, const char *path, NSError *err)
+void format_stat_size(const char *path, char *buf, size_t cap)
 {
-    const char *p = (path && path[0] != '\0') ? path : "(unknown)";
-    char sz_buf[48];
     if (path && path[0] != '\0') {
         struct stat st;
         if (stat(path, &st) == 0) {
-            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
+            snprintf(buf, cap, "size=%lld", (long long)st.st_size);
         } else {
-            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
+            snprintf(buf, cap, "stat_errno=%d", errno);
         }
     } else {
-        snprintf(sz_buf, sizeof(sz_buf), "size=?");
+        snprintf(buf, cap, "size=?");
     }
+}
 
-    if (!err) {
+void log_nserror(const char *tag, const char *path, id err_obj)
+{
+    const char *p = (path && path[0] != '\0') ? path : "(unknown)";
+    char sz_buf[48];
+    format_stat_size(path, sz_buf, sizeof(sz_buf));
+
+    if (!err_obj) {
         iris_plugin_log("iris_rk: %s path=%s %s err=nil\n", tag, p, sz_buf);
         return;
     }
+    if (![err_obj isKindOfClass:[NSError class]]) {
+        if ([err_obj isKindOfClass:[NSURL class]]) {
+            const char *up = extract_path_cstr(err_obj);
+            iris_plugin_log("iris_rk: %s path=%s %s url=%s\n", tag, p, sz_buf, up ? up : "(nil)");
+        } else {
+            const char *cname = object_getClassName(err_obj);
+            iris_plugin_log("iris_rk: %s path=%s %s obj_class=%s\n", tag, p, sz_buf, cname ? cname : "?");
+        }
+        return;
+    }
+    NSError *err = (NSError *)err_obj;
     const char *dom = err.domain ? [err.domain UTF8String] : "?";
     const char *desc = err.localizedDescription ? [err.localizedDescription UTF8String] : "?";
     iris_plugin_log("iris_rk: %s path=%s %s err=%s:%ld (%s)\n",
@@ -167,56 +180,18 @@ void adjust_writer_format(CGSize *size, id *codec, long setting)
         (int)size->width, (int)size->height);
 }
 
-struct WrapCtx {
-    char tag[64];
-    char path[1024];
-    void *cb_raw;
-};
-
-pthread_mutex_t g_wrap_lock = PTHREAD_MUTEX_INITIALIZER;
-WrapCtx g_wrap_ring[16];
-unsigned int g_wrap_next;
-
-WrapCtx *alloc_wrap_ctx(const char *tag, const char *path_c, id handler)
+void schedule_post_finish_stat(const char *path_c)
 {
-    pthread_mutex_lock(&g_wrap_lock);
-    WrapCtx *ctx = &g_wrap_ring[g_wrap_next & 15u];
-    g_wrap_next++;
-    void *stale = __sync_lock_test_and_set(&ctx->cb_raw, (void *)0);
-    if (stale) {
-        _Block_release(stale);
-    }
-    if (tag && tag[0] != '\0') {
-        size_t tn = strlen(tag);
-        if (tn >= sizeof(ctx->tag)) tn = sizeof(ctx->tag) - 1;
-        memcpy(ctx->tag, tag, tn);
-        ctx->tag[tn] = '\0';
-    } else {
-        ctx->tag[0] = '\0';
-    }
-    if (path_c && path_c[0] != '\0') {
-        size_t pn = strlen(path_c);
-        if (pn >= sizeof(ctx->path)) pn = sizeof(ctx->path) - 1;
-        memcpy(ctx->path, path_c, pn);
-        ctx->path[pn] = '\0';
-    } else {
-        copy_last_output_path(ctx->path, sizeof(ctx->path));
-    }
-    if (handler) {
-        ctx->cb_raw = _Block_copy((const void *)handler);
-    }
-    pthread_mutex_unlock(&g_wrap_lock);
-    return ctx;
-}
-
-void finish_wrap_ctx(WrapCtx *ctx, NSError *err)
-{
-    log_nserror(ctx->tag, ctx->path, err);
-    void *raw = __sync_lock_test_and_set(&ctx->cb_raw, (void *)0);
-    if (raw) {
-        ((ErrorCompletionHandler)raw)(err);
-        _Block_release(raw);
-    }
+    if (!path_c || path_c[0] == '\0') return;
+    char *pdup = strdup(path_c);
+    if (!pdup) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            char sz_buf[48];
+            format_stat_size(pdup, sz_buf, sizeof(sz_buf));
+            iris_plugin_log("iris_rk: post-finish stat(+3s) path=%s %s\n", pdup, sz_buf);
+            free(pdup);
+        });
 }
 
 id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
@@ -236,29 +211,26 @@ id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
 void replaced_finish_handler(id self, SEL _cmd, id handler)
 {
     char path_copy[1024];
+    char sz_buf[48];
     copy_last_output_path(path_copy, sizeof(path_copy));
-    iris_plugin_log("iris_rk: finishWritingWithHandler enter path=%s has_cb=%d\n",
-        path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
-    WrapCtx *ctx = alloc_wrap_ctx("finishWritingWithHandler", path_copy, handler);
-    ErrorCompletionHandler wrapped = ^(NSError *err) {
-        finish_wrap_ctx(ctx, err);
-    };
-    ((void (*)(id, SEL, id))original_finish_handler)(self, _cmd, wrapped);
+    format_stat_size(path_copy, sz_buf, sizeof(sz_buf));
+    iris_plugin_log("iris_rk: finishWritingWithHandler enter path=%s %s has_cb=%d\n",
+        path_copy[0] ? path_copy : "(unknown)", sz_buf, handler ? 1 : 0);
+    schedule_post_finish_stat(path_copy);
+    ((void (*)(id, SEL, id))original_finish_handler)(self, _cmd, handler);
 }
 
 void replaced_finish_and_save(id self, SEL _cmd, id session_id, BOOL mix_audio, id handler)
 {
     char path_copy[1024];
+    char sz_buf[48];
     copy_last_output_path(path_copy, sizeof(path_copy));
+    format_stat_size(path_copy, sz_buf, sizeof(sz_buf));
     const char *sid = [session_id isKindOfClass:[NSString class]] ? [(NSString *)session_id UTF8String] : "?";
-    iris_plugin_log("iris_rk: finishAndSave enter sid=%s mix=%d path=%s has_cb=%d\n",
+    iris_plugin_log("iris_rk: finishAndSave enter sid=%s mix=%d path=%s %s has_cb=%d\n",
         sid ? sid : "?", mix_audio ? 1 : 0,
-        path_copy[0] ? path_copy : "(unknown)", handler ? 1 : 0);
-    WrapCtx *ctx = alloc_wrap_ctx("finishAndSave", path_copy, handler);
-    ErrorCompletionHandler wrapped = ^(NSError *err) {
-        finish_wrap_ctx(ctx, err);
-    };
-    ((void (*)(id, SEL, id, BOOL, id))original_finish_and_save)(self, _cmd, session_id, mix_audio, wrapped);
+        path_copy[0] ? path_copy : "(unknown)", sz_buf, handler ? 1 : 0);
+    ((void (*)(id, SEL, id, BOOL, id))original_finish_and_save)(self, _cmd, session_id, mix_audio, handler);
 }
 
 void replaced_export_library(id self, SEL _cmd, id url, id handler)
@@ -266,23 +238,10 @@ void replaced_export_library(id self, SEL _cmd, id url, id handler)
     const char *path_c = extract_path_cstr(url);
     if (path_c) save_last_output_path(path_c);
     char sz_buf[48];
-    if (path_c && path_c[0] != '\0') {
-        struct stat st;
-        if (stat(path_c, &st) == 0) {
-            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
-        } else {
-            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
-        }
-    } else {
-        snprintf(sz_buf, sizeof(sz_buf), "size=?");
-    }
+    format_stat_size(path_c, sz_buf, sizeof(sz_buf));
     iris_plugin_log("iris_rk: exportVideoToPhotosLibrary enter path=%s %s has_cb=%d\n",
         path_c ? path_c : "(nil)", sz_buf, handler ? 1 : 0);
-    WrapCtx *ctx = alloc_wrap_ctx("exportVideoToPhotosLibrary", path_c, handler);
-    ErrorCompletionHandler wrapped = ^(NSError *err) {
-        finish_wrap_ctx(ctx, err);
-    };
-    ((void (*)(id, SEL, id, id))original_export_library)(self, _cmd, url, wrapped);
+    ((void (*)(id, SEL, id, id))original_export_library)(self, _cmd, url, handler);
 }
 
 void replaced_export_async(id self, SEL _cmd, id url, BOOL mix_audio, id handler)
@@ -290,31 +249,18 @@ void replaced_export_async(id self, SEL _cmd, id url, BOOL mix_audio, id handler
     const char *path_c = extract_path_cstr(url);
     if (path_c) save_last_output_path(path_c);
     char sz_buf[48];
-    if (path_c && path_c[0] != '\0') {
-        struct stat st;
-        if (stat(path_c, &st) == 0) {
-            snprintf(sz_buf, sizeof(sz_buf), "size=%lld", (long long)st.st_size);
-        } else {
-            snprintf(sz_buf, sizeof(sz_buf), "stat_errno=%d", errno);
-        }
-    } else {
-        snprintf(sz_buf, sizeof(sz_buf), "size=?");
-    }
+    format_stat_size(path_c, sz_buf, sizeof(sz_buf));
     iris_plugin_log("iris_rk: exportVideoToPhotosAsync enter path=%s %s mix=%d has_cb=%d\n",
         path_c ? path_c : "(nil)", sz_buf, mix_audio ? 1 : 0, handler ? 1 : 0);
-    WrapCtx *ctx = alloc_wrap_ctx("exportVideoToPhotosAsync", path_c, handler);
-    ErrorCompletionHandler wrapped = ^(NSError *err) {
-        finish_wrap_ctx(ctx, err);
-    };
-    ((void (*)(id, SEL, id, BOOL, id))original_export_async)(self, _cmd, url, mix_audio, wrapped);
+    ((void (*)(id, SEL, id, BOOL, id))original_export_async)(self, _cmd, url, mix_audio, handler);
 }
 
-BOOL replaced_show_alert_failed(id self, SEL _cmd, NSError *err)
+BOOL replaced_show_alert_failed(id self, SEL _cmd, id err)
 {
     char path_copy[1024];
     copy_last_output_path(path_copy, sizeof(path_copy));
     log_nserror("showAlertFailedSaveToPhotos", path_copy, err);
-    return ((BOOL (*)(id, SEL, NSError *))original_show_alert_failed)(self, _cmd, err);
+    return ((BOOL (*)(id, SEL, id))original_show_alert_failed)(self, _cmd, err);
 }
 
 bool hook_checked(const char *label, Class cls, const char *sel_name, unsigned int want_args, bool want_block, IMP *orig_out, IMP replacement)

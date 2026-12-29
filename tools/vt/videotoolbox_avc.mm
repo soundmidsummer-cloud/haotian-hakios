@@ -5,10 +5,13 @@
 #ifdef ANNIBALE_OPENH264
 #include <wels/codec_api.h>
 #else
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -483,6 +486,30 @@ void airplay_mdns_browse_cb(
         reply_domain ? reply_domain : "", ifname, interface_index, (int)error_code);
 }
 
+bool en0_ipv4_addr(char *buf, size_t cap, uint32_t *ifidx_out)
+{
+    struct ifaddrs *ifas = nullptr;
+    if (getifaddrs(&ifas) != 0 || !ifas) return false;
+    bool found = false;
+    for (struct ifaddrs *ifa = ifas; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || strcmp(ifa->ifa_name, "en0") != 0) continue;
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        if (ip == 0 || (ip >> 24) == 127 || (ip >> 16) == 0xa9fe) continue;
+        if (buf && cap > 0) {
+            inet_ntop(AF_INET, &sin->sin_addr, buf, (socklen_t)cap);
+        }
+        if (ifidx_out) {
+            *ifidx_out = if_nametoindex("en0");
+        }
+        found = true;
+        break;
+    }
+    freeifaddrs(ifas);
+    return found;
+}
+
 void *airplay_mdns_probe_thread(void *)
 {
     auto fn_browse = (HakiosDNSServiceBrowseFn)dlsym(RTLD_DEFAULT, "DNSServiceBrowse");
@@ -517,15 +544,47 @@ void *airplay_mdns_probe_thread(void *)
         return nullptr;
     }
 
+    HakiosDNSServiceRef en0_ref = nullptr;
+    int en0_fd = -1;
     bool logged_30s = false;
-    for (int i = 0; i < 60; i++) {
-        struct pollfd pfd = {fd, POLLIN, 0};
-        int pr = poll(&pfd, 1, 5000);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            HakiosDNSServiceErrorType perr = fn_proc(sdref);
-            if (perr != 0) {
-                iris_plugin_log("iris_avc[airplayd]: mDNS ProcessResult err=%d\n", (int)perr);
-                break;
+    bool en0_seen = false;
+    int ticks_since_en0 = 0;
+    bool logged_en0_30s = false;
+    for (int i = 0; i < 120; i++) {
+        if (!en0_seen) {
+            char ipbuf[INET_ADDRSTRLEN] = "";
+            uint32_t ifidx = 0;
+            if (en0_ipv4_addr(ipbuf, sizeof(ipbuf), &ifidx) && ifidx != 0) {
+                en0_seen = true;
+                HakiosDNSServiceErrorType e2 = fn_browse(&en0_ref, 0, ifidx, "_airplay._tcp", nullptr,
+                    airplay_mdns_browse_cb, nullptr);
+                en0_fd = (e2 == 0 && en0_ref != nullptr) ? fn_sock(en0_ref) : -1;
+                iris_plugin_log("iris_avc[airplayd]: en0 ipv4 up (%s ifidx=%u), fresh browse err=%d fd=%d\n",
+                    ipbuf, ifidx, (int)e2, en0_fd);
+            }
+        } else {
+            ticks_since_en0++;
+        }
+
+        struct pollfd pfds[2] = {{fd, POLLIN, 0}, {en0_fd, POLLIN, 0}};
+        nfds_t nfds = (en0_fd >= 0) ? 2 : 1;
+        int pr = poll(pfds, nfds, 5000);
+        if (pr > 0) {
+            if (pfds[0].revents & POLLIN) {
+                HakiosDNSServiceErrorType perr = fn_proc(sdref);
+                if (perr != 0) {
+                    iris_plugin_log("iris_avc[airplayd]: mDNS ProcessResult err=%d\n", (int)perr);
+                    break;
+                }
+            }
+            if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+                HakiosDNSServiceErrorType perr2 = fn_proc(en0_ref);
+                if (perr2 != 0) {
+                    iris_plugin_log("iris_avc[airplayd]: mDNS en0 ProcessResult err=%d\n", (int)perr2);
+                    fn_dealloc(en0_ref);
+                    en0_ref = nullptr;
+                    en0_fd = -1;
+                }
             }
         } else if (pr < 0 && errno != EINTR) {
             iris_plugin_log("iris_avc[airplayd]: mDNS poll errno=%d\n", errno);
@@ -534,10 +593,18 @@ void *airplay_mdns_probe_thread(void *)
         if (!logged_30s && i >= 5) {
             logged_30s = true;
             if (g_mdns_browse_hits == 0) {
-                iris_plugin_log("iris_avc[airplayd]: mDNS _airplay._tcp still 0 services after 30s\n");
+                iris_plugin_log("iris_avc[airplayd]: mDNS _airplay._tcp still 0 services after 30s (en0_up=%d)\n",
+                    en0_seen ? 1 : 0);
+            }
+        }
+        if (en0_seen && !logged_en0_30s && ticks_since_en0 >= 6) {
+            logged_en0_30s = true;
+            if (g_mdns_browse_hits == 0) {
+                iris_plugin_log("iris_avc[airplayd]: mDNS _airplay._tcp still 0 services 30s after en0 ipv4 up\n");
             }
         }
     }
+    if (en0_ref) fn_dealloc(en0_ref);
     fn_dealloc(sdref);
     return nullptr;
 }
