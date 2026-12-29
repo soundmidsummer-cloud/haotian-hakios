@@ -742,3 +742,11 @@
 ## 83a1b3d 后的 O2、RAM 缓存、GNSS 与用户页实验
 
 [实验方案和证据](docs/O2_GNSS_TRIALS.md) 记录 fefed35 的四轮实测与独立回退。0180 在首次 CTL 锁存后试切，0181 用单流恢复可选三级或四级缓存，0182 分离接收器探测和 gpsd 新鲜数据，0183 只在 vm_usercopy=1 时分离用户访问与物理窗口。没有本机冷页故障栈，未认定 SIGABRT 根因。所有新增结果 PENDING_DEVICE_TEST。
+
+## 2026-12-29 M1 屏幕录制与屏幕镜像纯 RAM 实机验收（`d9f1fce` → `aadcb62` → `485fb62`）
+
+- **`d9f1fce`**（CI `check` `52476017349` / `kernel` `52476017355` 均 `success`；纯 RAM 日志 `boot-m1-d9f1fce/m1-d9f1fce-retest.log`，13,196 行，仓库外留存）：`mkxpc` 实机加载 3,943 项 FeatureFlags（`AirPlay/airplayd=1`），控制中心首次发现并连接局域网 AirServer；锁定两处阻断——`iris_avc[airplayd]: start rejected dim 1206x2622` 与 `PHPhotoLibrary performChangesAndWait err=PHPhotosErrorDomain:3302`。
+- **`aadcb62`**（CI `check` `52484217199` / `kernel` `52484217423` 均 `success`；纯 RAM 日志 `boot-m1-aadcb62/m1-aadcb62-retest.log`，13,365 行，仓库外留存）：Iris AVC 上限放宽至 `2880×1440` 后 AirServer 首次显示手机桌面画面；`creationRequestForAssetFromVideoAtFileURL:` 兜底首次将录屏保存到相册（`ok=1`）；经 23G90 `dyld_shared_cache` 符号化并反汇编 `CA::WindowServer::IOSurface::copy_iosurface`（`0x184066aa4..0x184066db4`），锁定相册打开录屏时 respring 的根因为 `MiniM2Scaler` 在返回 `kIOReturnUnsupported` 时重复调用 `sendAsyncResult64` 引发 `msr_transfer_complete + 116` UAF `SIGSEGV`。
+- **`485fb62`**（CI `check` `52494157523` / `kernel` `52494157744` 均 `success`；内核 SHA-256 `83dcf48c228138983915cf9643880d13ca4439ac10eb6318a99fa13508560150`；`m1-485fb62.xnup` `37,688,504 B`，`cpus=7`，纯 RAM 零分区写入；实机日志 `boot-m1-485fb62/m1-485fb62-retest.log`，12,978 行，仓库外留存）：
+  - **已实机验收通过**：控制中心屏幕录制（连续两轮 `82,042 B / 1.568s` 与 `1,024,114 B`，`882×1920 avc1` VPU35 硬编）保存至相册成功、3 秒后临时文件自动清理；机主在相册打开回放录屏正常；`MiniM2Scaler` 拒绝 `420v -> [8v0` 后未再触发二次回调，全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
+  - **已连通待优化**：控制中心屏幕镜像可正常连接 AirServer 并显示手机画面（`en0` 零丢包、`ExpectedFrameRate 60 -> 30` 未再重建 VPU 会话），但机主实测确认画质清晰度与流畅度尚未改善；日志记录 `airplayd` `DataRateLimits` 被拥塞控制降至 `129,476 B/s`（`~1.03 Mbps`）且 `1206×2622` 首帧 IDR 仅 `9,842 B`，详见 `docs/M1_DIAG_RCA_2026-12-28.md` §9。

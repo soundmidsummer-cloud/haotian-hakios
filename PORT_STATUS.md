@@ -471,3 +471,14 @@ H-173 的三项 CI 均通过。纯 RAM 启动 `VoiceTest-957b6d7`，42 项启动
 ## 2026-12-26 H-175 / A-41
 
 `c4952e4` 增加跨轮次异常电量确认。32 项本地测试分别在 GCC 和 Clang 19 下通过，静态门禁覆盖 152 个补丁。`d3f6ada` 另修正百分比文本丢失。最新上机仍为 H-174，控制中心照片仅见「副号」，同期日志显示双卡开启、默认数据为主卡。定位、双向通话和录音音质未验收。
+
+## 2026-12-29 M1（`feat/k90-dualboot-media-camera`）：屏幕录制闭环验收与屏幕镜像实测固化（`d9f1fce`..`485fb62`）
+
+- **最新纯 RAM 实机固化基线**：**`485fb62`**（`184 kernel + 8 OpenCore = 192` 补丁，CI `check` `52494157523` / `kernel` `52494157744` 均 `success`，内核 SHA-256 `83dcf48c22813898...`，载荷 `m1-485fb62.xnup` `35.94 MiB`，`cpus=7`，零分区写入）。
+- **已实机验收通过 — 屏幕录制（ReplayKit）保存与相册回放**：
+  - SM8750 Iris VPU35（`kernel-0184`）+ `MiniM2Scaler`（`kernel-0185`）+ `libhakios-vt.dylib` 完成控制中心录屏 `882×1920 avc1` 实时硬编、`creationRequestForAssetFromVideoAtFileURL:` 相册入库兜底（规避 tmpfs `move=1` 的 `PHPhotosErrorDomain:3302`）与临时文件清理。
+  - 修复 `MiniM2Scaler` 在同步返回 `kIOReturnUnsupported`（Photos 播放视频时的 `420v -> [8v0` 格式）时重复触发 `sendAsyncResult64` 导致的 `backboardd` 二次回调 UAF 崩溃（`CA::WindowServer::msr_transfer_complete + 116`）；机主实测**录屏保存正常、相册打开回放正常**，全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
+- **已连通待优化 — 屏幕镜像（AirPlay）**：
+  - `mkxpc` FeatureFlags 求值（3,943 项开关、`AirPlay/airplayd=1`）+ `ath12k` `FIF_ALLMULTI`/GTK 组播修复 + Iris AVC `2880×1440` 上限扩展已打通局域网 AirServer 发现、连接与手机屏幕画面显示（`en0` 0 丢包）。
+  - 机主实测确认**画质清晰度与流畅度尚未改善**：日志（`boot-m1-485fb62/m1-485fb62-retest.log`）证实 `airplayd` `DataRateLimits` 被拥塞控制从 `750 KB/s` 降至 `129 KB/s`（`~1.03 Mbps`）、`ExpectedFrameRate 60 -> 30`、`1206×2622` 首帧 IDR 仅 `9.8 KB`，留作后续专项优化（详单见 [docs/M1_DIAG_RCA_2026-12-28.md](docs/M1_DIAG_RCA_2026-12-28.md) §9 与 [docs/K90_ECOSYSTEM_ROADMAP.md](docs/K90_ECOSYSTEM_ROADMAP.md)）。
+
