@@ -415,9 +415,12 @@ needs_console_io(const char *filename)
 	return needs_disable_sil(filename) ||
 	       strcmp(filename, "com.apple.audiomxd.plist") == 0 ||
 	       strcmp(filename, "com.apple.wifid.plist") == 0 ||
+	       strcmp(filename, "com.apple.wifip2pd.plist") == 0 ||
 	       strcmp(filename, "com.apple.airplayd.plist") == 0 ||
 	       strcmp(filename, "com.apple.replayd.plist") == 0 ||
 	       strcmp(filename, "com.apple.mDNSResponder.plist") == 0 ||
+	       (g_native_bt && (strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
+	                        strcmp(filename, "com.apple.BlueTool.plist") == 0)) ||
 	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
 }
 

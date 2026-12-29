@@ -17,6 +17,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 PATCH_0184 = REPO / "patches/kernel-0184-sm8750-iris-vpu35-driver.patch"
 PATCH_0185 = REPO / "patches/kernel-0185-minim2scaler-iosurface-csc.patch"
 PATCH_0186 = REPO / "patches/kernel-0186-wifi-tx-throughput-and-m2-airdrop.patch"
+PATCH_0187 = REPO / "patches/kernel-0187-m2-airdrop-bt-state-and-awdl.patch"
 VT_DIR = REPO / "tools/vt"
 PACK_SH = REPO / "scripts/pack-darwin26-boot.sh"
 
@@ -31,7 +32,7 @@ def ok(msg: str) -> None:
 
 
 def test_patch_cleanliness() -> None:
-    for p in (PATCH_0184, PATCH_0185, PATCH_0186):
+    for p in (PATCH_0184, PATCH_0185, PATCH_0186, PATCH_0187):
         data = p.read_bytes()
         if b"\r" in data:
             fail(f"{p.name} contains CR bytes (must be pure LF)")
@@ -51,7 +52,7 @@ def test_patch_cleanliness() -> None:
             code_no_comment = re.sub(r"/\*.*?\*/", "", code)
             if re.search(r"\bannibale_[a-z0-9_]+", code_no_comment):
                 fail(f"{p.name}:{lineno}: unexpected annibale_ symbol in code: {code_no_comment.strip()}")
-    ok("kernel-0184, kernel-0185, and kernel-0186 are pure LF with zero external annibale_* calls")
+    ok("kernel-0184, kernel-0185, kernel-0186, and kernel-0187 are pure LF with zero external annibale_* calls")
 
 
 def test_iris_abi_parity() -> None:
@@ -510,15 +511,68 @@ def test_mkxpc_feature_flags() -> None:
     ok("mkxpc -DHOST_TEST FeatureFlags + wifip2pd/BT gating + AirPlay 420v defaults passed")
 
 
+def test_m2_airdrop_contracts() -> None:
+    p187 = PATCH_0187.read_text(encoding="utf-8")
+    for token in (
+        "hakios_bt_set_state(",
+        "mac-address-bluetooth0",
+        "BluetoothTransport",
+        "IO80211P2PInterface",
+        "HakiosAwdlClient",
+        "com.apple.wifi_awdl.event_monitor",
+        "IFEF_AWDL_MASK",
+        "hakios_apple80211_ioctl_if",
+        "wifi_awdl_listen",
+        "haotian_awdl_requested",
+        "haotian_awdl_take_diag_freq",
+        "hakios_awdl_services.h",
+    ):
+        if token not in p187:
+            fail(f"kernel-0187 missing required M2-A/M2-B token: {token}")
+
+    for rel in ("tools/nw_awdl_haotian.c", "tools/mk-ath12k-haotian.sh", "tools/mkxpc.c"):
+        raw = (REPO / rel).read_bytes()
+        if b"\r" in raw:
+            fail(f"{rel} contains CR bytes (must be pure LF)")
+
+    awdl_c = (REPO / "tools/nw_awdl_haotian.c").read_text(encoding="utf-8")
+    for token in ("nw_awdl_run", "nw_awdl_receive", "nw_awdl_quiesce", "nw_awdl_reset", "lx_ath12k_awdl_filter"):
+        if token not in awdl_c:
+            fail(f"tools/nw_awdl_haotian.c missing: {token}")
+
+    mk_sh = (REPO / "tools/mk-ath12k-haotian.sh").read_text(encoding="utf-8")
+    for token in (
+        "1846d2db2bc0adba9ce5a3de7283a958544ef94c",
+        "b26a394aa2b3f209b13911eb93d5e63148d413d7485cdf57605749b5b22e0c73",
+        "rxdma_rx_filter",
+        "ATH12K_HW_QCC2072_HW10",
+        "lx_ath12k_awdl_filter",
+        "lx_ath12k_awdl_monitor_prepare",
+        "WMI_OFFCHAN_DATA_TX_SEND_CMDID",
+        "nw_awdl_haotian.c",
+        "haotian_awdl_requested",
+    ):
+        if token not in mk_sh:
+            fail(f"tools/mk-ath12k-haotian.sh missing M2-B token: {token}")
+
+    mkxpc_c = (REPO / "tools/mkxpc.c").read_text(encoding="utf-8")
+    for token in ('"com.apple.wifip2pd.plist"', '"com.apple.bluetoothd.plist"', '"com.apple.BlueTool.plist"'):
+        if token not in mkxpc_c:
+            fail(f"tools/mkxpc.c missing console I/O token: {token}")
+
+    ok("M2-A Bluetooth bt_state + M2-B AWDL (kernel-0187, nw_awdl_haotian.c, mk-ath12k-haotian.sh, mkxpc.c) contracts verified")
+
+
 def main() -> int:
-    print("== M1 SM8750 Iris VPU35 / MiniM2Scaler / VideoToolbox host tests ==")
+    print("== M1/M2 SM8750 Iris VPU35 / MiniM2Scaler / VideoToolbox / AirDrop host tests ==")
     test_patch_cleanliness()
     test_iris_abi_parity()
     test_minim2scaler_contract()
     test_replaykit_scaling()
     test_vt_and_pack_contracts()
     test_mkxpc_feature_flags()
-    print("== M1 host tests: PASS ==")
+    test_m2_airdrop_contracts()
+    print("== M1/M2 host tests: PASS ==")
     return 0
 
 

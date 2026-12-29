@@ -1,0 +1,575 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * Haotian (SM8750 / WCN7861 Peach v2) AWDL runtime for Ath12kWifi + Linux v7.0.14 ath12k.
+ * Ported from K90's proven P17 lx_awdl.c design and adapted to Ath12kWifi's cooperative
+ * single-threaded station dispatcher (returns between ROC windows so en0 AirPlay/data TX
+ * is never starved).
+ */
+#include "lx_pci.h"
+#include <net/mac80211.h>
+#include "core.h"
+#include "nw_awdl_proto.h"
+
+extern int haotian_awdl_requested(void);
+extern const uint8_t *haotian_awdl_address(void);
+extern unsigned haotian_awdl_services(uint8_t *buf, unsigned cap);
+extern void haotian_awdl_hostname(char *buf, unsigned cap);
+extern unsigned haotian_awdl_dequeue(uint8_t *buf, unsigned cap);
+extern void haotian_awdl_input(const uint8_t *buf, unsigned len);
+extern void haotian_awdl_seen(const uint8_t *mac, int rssi, uint64_t until_ns);
+extern void haotian_awdl_action(const uint8_t *frame, unsigned len, unsigned freq, int signal, uint64_t ts_us);
+extern void haotian_awdl_sync(unsigned role);
+extern uint64_t haotian_awdl_now_us(void);
+extern unsigned haotian_awdl_take_diag_freq(void);
+
+extern int lx_ath12k_awdl_monitor_prepare(struct ieee80211_hw *hw, u8 *mac, struct cfg80211_chan_def *home);
+extern int lx_ath12k_awdl_monitor_up(struct ieee80211_hw *hw);
+extern int lx_ath12k_awdl_monitor_delete(struct ieee80211_hw *hw);
+extern int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data);
+
+extern int nw_sta_tx_pending(void);
+extern int nw_wifi_tx_inflight(void);
+
+struct nw_awdl_window {
+	struct nw_awdl_rx_ring rx;
+	uint8_t services[NW_AWDL_MAX_SERVICE_TLVS];
+	unsigned frequency;
+	unsigned polls[2], reaped[2];
+	unsigned received, delivered, data_seen;
+	struct {
+		size_t length;
+		uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
+	} data[8];
+	uint8_t tx_packet[NW_AWDL_MAX_ETH_FRAME];
+	unsigned ppdus, mpdus, pending, drops, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
+};
+
+static struct {
+	struct nw_awdl_window *active;
+	struct nw_awdl_proto *proto;
+	void *vif_mem;
+	struct ieee80211_vif *vif;
+	uint8_t monitor_mac[ETH_ALEN];
+	bool vif_added;
+	bool monitor_prepared;
+	bool monitor_up;
+	bool offchannel;
+	unsigned diag_freq;
+	unsigned next_freq;
+	unsigned prev_freq;
+	unsigned round;
+	uint64_t next_due_us;
+	uint64_t backoff_until_us;
+} g_awdl;
+
+static const u8 g_awdl_no_bssid[ETH_ALEN] = { 0 };
+
+bool
+nw_awdl_listening(struct ieee80211_hw *hw)
+{
+	(void)hw;
+	return __atomic_load_n(&g_awdl.active, __ATOMIC_ACQUIRE) != NULL;
+}
+
+bool
+nw_awdl_offchannel(void)
+{
+	return __atomic_load_n(&g_awdl.offchannel, __ATOMIC_ACQUIRE);
+}
+
+void
+nw_awdl_status(struct ieee80211_hw *hw, unsigned ring, unsigned reaped)
+{
+	(void)hw;
+	struct nw_awdl_window *window = __atomic_load_n(&g_awdl.active, __ATOMIC_ACQUIRE);
+	if (window && ring < ARRAY_SIZE(window->polls)) {
+		window->polls[ring]++;
+		window->reaped[ring] += reaped;
+	}
+}
+
+void
+nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsigned frequency, int signal, bool monitor)
+{
+	(void)hw;
+	struct nw_awdl_window *window = __atomic_load_n(&g_awdl.active, __ATOMIC_ACQUIRE);
+	if (!window || !frame || !length) {
+		return;
+	}
+	uint64_t now = haotian_awdl_now_us();
+
+	window->monitor_frames += monitor ? 1u : 0u;
+	if (frequency && frequency != window->frequency) {
+		window->off_channel++;
+	} else if (monitor && length >= 24 && (frame[0] == 0x08 || frame[0] == 0x88)) {
+		unsigned i = window->received;
+		window->data_seen++;
+		if (i < ARRAY_SIZE(window->data) &&
+		    !nw_awdl_data_decap(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length)) {
+			window->received++;
+		}
+	} else if (length >= 36 && frame[0] == 0x80) {
+		if (monitor) {
+			window->monitor_beacons++;
+		} else {
+			window->beacons++;
+		}
+	} else {
+		nw_awdl_rx_ring_ingest(&window->rx, frame, length, window->frequency, (int8_t)signal, now);
+	}
+}
+
+static unsigned
+ingest_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsigned first, unsigned end)
+{
+	struct nw_awdl_rx_ring *rx = &window->rx;
+	unsigned expired = 0;
+
+	for (unsigned i = first; i < end; i++) {
+		const struct nw_awdl_rx_slot *slot = &rx->slots[(rx->head + i) % NW_AWDL_RX_RING_SLOTS];
+		uint64_t received = slot->meta.rx_ts_us / 1000u;
+		expired += nw_awdl_proto_expire_peers(proto, received);
+		if (!memcmp(slot->meta.sa, proto->self_mac, ETH_ALEN)) {
+			continue;
+		}
+		nw_awdl_proto_ingest_rx(proto, &slot->meta, slot->frame, slot->len, received);
+	}
+	return expired;
+}
+
+static void
+deliver_data(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsigned end)
+{
+	while (window->delivered < end) {
+		unsigned i = window->delivered++;
+		nw_awdl_proto_note_rx_eth(proto, window->data[i].frame, window->data[i].length,
+		    haotian_awdl_now_us() / 1000u);
+		haotian_awdl_input(window->data[i].frame, window->data[i].length);
+	}
+}
+
+static void
+consume_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsigned processed, unsigned expired)
+{
+	struct nw_awdl_rx_ring *rx = &window->rx;
+	expired += ingest_actions(window, proto, processed, rx->count);
+	expired += nw_awdl_proto_expire_peers(proto, haotian_awdl_now_us() / 1000u);
+	if (proto->service_tlv_len) {
+		for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+			const struct nw_awdl_peer *peer = &proto->peers[i];
+			if (peer->in_use && peer->has_sync) {
+				haotian_awdl_seen(peer->mac, peer->rssi_dbm,
+				    (peer->last_seen_ms + NW_AWDL_PEER_EXPIRY_MS) * 1000000ull);
+			}
+		}
+		haotian_awdl_sync(nw_awdl_proto_is_master(proto) ? 2u : 1u);
+	}
+	for (unsigned i = 0; i < rx->count; i++) {
+		const struct nw_awdl_rx_slot *slot = &rx->slots[(rx->head + i) % NW_AWDL_RX_RING_SLOTS];
+		if (memcmp(slot->meta.sa, proto->self_mac, ETH_ALEN)) {
+			haotian_awdl_action(slot->frame, slot->len, slot->meta.freq_mhz,
+			    slot->meta.rssi_dbm, slot->meta.rx_ts_us);
+		}
+	}
+	deliver_data(window, proto, window->received);
+	if (window->data_seen) {
+		lx_log(6, "lx: AWDL decapsulated %u of %u data frames", window->received, window->data_seen);
+	}
+	lx_log(6, "lx: AWDL %u MHz: setup %u ms polls %u/%u buffers %u/%u beacons %u/%u ppdu %u mpdu %u pending %u drop %u monitor %u other-channel %u actions %u apple %u bad %u full %u PSF %u MIF %u peers %u sync %llu",
+	    window->frequency, window->setup_ms, window->polls[0], window->polls[1],
+	    window->reaped[0], window->reaped[1], window->beacons, window->monitor_beacons,
+	    window->ppdus, window->mpdus, window->pending, window->drops, window->monitor_frames, window->off_channel,
+	    rx->stats.rx_mgmt_action, rx->stats.rx_apple_vendor, rx->stats.rx_malformed,
+	    rx->stats.rx_dropped_full, rx->stats.rx_psf, rx->stats.rx_mif, proto->peer_count,
+	    (unsigned long long)proto->sync_rx_seq);
+	if (rx->count || expired) {
+		lx_log(6, "lx: AWDL election: changes %u master %u aligned %u expired %u",
+		    proto->stats.elections_changed, nw_awdl_proto_is_master(proto) ? 1u : 0u,
+		    proto->has_master_sync ? 1u : 0u, expired);
+	}
+}
+
+static int
+send_frame(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee80211_vif *vif,
+    struct ieee80211_channel *channel, struct nw_awdl_proto *proto, const uint8_t *ethernet, unsigned bytes)
+{
+	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
+	struct ieee80211_tx_control control = {};
+	size_t length = 0;
+
+	struct sk_buff *skb = alloc_skb(128 + NW_AWDL_MAX_DOT11_DATA_FRAME + 128, GFP_ATOMIC);
+	if (!skb) {
+		return -ENOMEM;
+	}
+	skb_reserve(skb, 128);
+	uint8_t *frame = skb_put(skb, NW_AWDL_MAX_DOT11_DATA_FRAME);
+	int error;
+	if (ethernet) {
+		nw_awdl_proto_note_tx_eth(proto, ethernet, bytes, haotian_awdl_now_us() / 1000u);
+		error = nw_awdl_data_encap(proto, ethernet, bytes, frame, NW_AWDL_MAX_DOT11_DATA_FRAME, &length);
+	} else {
+		uint64_t now = haotian_awdl_now_us();
+		error = proto->hostname[0] && proto->service_tlv_len ?
+		    nw_awdl_proto_build_mif(proto, now, frame, NW_AWDL_MAX_FRAME_LEN, &length) :
+		    nw_awdl_proto_build_psf(proto, now, frame, NW_AWDL_MAX_FRAME_LEN, &length);
+	}
+	if (error || !length || length > NW_AWDL_MAX_DOT11_DATA_FRAME) {
+		dev_kfree_skb_any(skb);
+		return -EINVAL;
+	}
+	skb_trim(skb, (u32)length);
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	memset(info, 0, sizeof(*info));
+	info->control.vif = vif;
+	info->band = channel->band;
+	info->flags = IEEE80211_TX_CTL_TX_OFFCHAN;
+	if (frame[4] & 1) {
+		info->flags |= IEEE80211_TX_CTL_NO_ACK;
+	}
+	ops->tx(hw, &control, skb);
+	wiphy_work_flush(hw->wiphy, &ar->wmi_mgmt_tx_work);
+	return 0;
+}
+
+static void
+schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
+{
+	uint64_t now = haotian_awdl_now_us();
+	unsigned alternate = previous == 2437u ? 5745u : 2437u;
+	if (alternate == home) {
+		alternate = previous;
+	}
+
+	if (proto->has_master_sync) {
+		const uint64_t lead = 35000u;
+		uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
+		for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
+			unsigned freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000u) / 1000u);
+			if (freq == home || (freq != 2437u && freq != 5745u) || target < now + lead + 12000u) {
+				continue;
+			}
+			g_awdl.next_freq = freq;
+			g_awdl.next_due_us = target - lead;
+			return;
+		}
+	}
+	g_awdl.next_freq = alternate;
+	g_awdl.next_due_us = now + 64000u;
+}
+
+void
+nw_awdl_quiesce(struct ieee80211_hw *hw, const struct ieee80211_ops *ops)
+{
+	__atomic_store_n(&g_awdl.active, NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_awdl.offchannel, false, __ATOMIC_RELEASE);
+	if (g_awdl.monitor_prepared && hw) {
+		int stop = lx_ath12k_awdl_monitor_delete(hw);
+		if (stop) {
+			lx_log(4, "lx: AWDL monitor cleanup failed: %d", stop);
+		}
+		g_awdl.monitor_prepared = false;
+		g_awdl.monitor_up = false;
+	}
+	if (g_awdl.vif_added && hw && ops && g_awdl.vif) {
+		ops->remove_interface(hw, g_awdl.vif);
+		g_awdl.vif_added = false;
+	}
+	if (g_awdl.vif_mem) {
+		kfree(g_awdl.vif_mem);
+		g_awdl.vif_mem = NULL;
+		g_awdl.vif = NULL;
+	}
+	g_awdl.next_freq = 0;
+	g_awdl.next_due_us = 0;
+	g_awdl.round = 0;
+}
+
+void
+nw_awdl_reset(void)
+{
+	__atomic_store_n(&g_awdl.active, NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_awdl.offchannel, false, __ATOMIC_RELEASE);
+	g_awdl.monitor_prepared = false;
+	g_awdl.monitor_up = false;
+	g_awdl.vif_added = false;
+	if (g_awdl.vif_mem) {
+		kfree(g_awdl.vif_mem);
+		g_awdl.vif_mem = NULL;
+		g_awdl.vif = NULL;
+	}
+	if (g_awdl.proto) {
+		kfree(g_awdl.proto);
+		g_awdl.proto = NULL;
+	}
+	g_awdl.diag_freq = 0;
+	g_awdl.next_freq = 0;
+	g_awdl.prev_freq = 0;
+	g_awdl.next_due_us = 0;
+	g_awdl.backoff_until_us = 0;
+	g_awdl.round = 0;
+}
+
+void
+nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee80211_vif *sta_vif,
+    struct ieee80211_chanctx_conf *home_ctx, int sta_up, int sta_busy)
+{
+	unsigned diag = haotian_awdl_take_diag_freq();
+	if (diag) {
+		g_awdl.diag_freq = diag;
+	}
+	int req = haotian_awdl_requested();
+
+	if (!sta_up || sta_busy || !hw || !ops || !sta_vif || !home_ctx || !home_ctx->def.chan ||
+	    !ops->remain_on_channel || !ops->cancel_remain_on_channel) {
+		if (g_awdl.vif_added) {
+			nw_awdl_quiesce(hw, ops);
+		}
+		return;
+	}
+	if (!req && !g_awdl.diag_freq) {
+		if (g_awdl.vif_added) {
+			nw_awdl_quiesce(hw, ops);
+		}
+		return;
+	}
+
+	uint64_t now_us = haotian_awdl_now_us();
+	bool is_diag = g_awdl.diag_freq != 0;
+	if (!is_diag) {
+		if (g_awdl.backoff_until_us && now_us < g_awdl.backoff_until_us) {
+			return;
+		}
+		if (g_awdl.vif_added && now_us < g_awdl.next_due_us) {
+			return;
+		}
+		/* Yield briefly to en0 bulk TX bursts (e.g., 60 fps AirPlay mirroring). */
+		if ((nw_sta_tx_pending() || nw_wifi_tx_inflight() >= 8) &&
+		    (!g_awdl.next_due_us || now_us < g_awdl.next_due_us + 150000u)) {
+			return;
+		}
+	}
+
+	unsigned home = home_ctx->def.chan->center_freq;
+	unsigned frequency;
+	if (is_diag) {
+		frequency = g_awdl.diag_freq;
+		g_awdl.diag_freq = 0;
+		if (frequency == home) {
+			lx_log(4, "lx: AWDL diag %u MHz matches home channel %u MHz (skipping)", frequency, home);
+			return;
+		}
+	} else if (g_awdl.next_freq && g_awdl.next_freq != home) {
+		frequency = g_awdl.next_freq;
+	} else {
+		frequency = home == 2437u ? 5745u : 2437u;
+	}
+
+	struct ieee80211_channel *channel = ieee80211_get_channel(hw->wiphy, frequency);
+	if (!channel || (channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_RADAR))) {
+		lx_log(4, "lx: AWDL channel %u MHz unavailable", frequency);
+		g_awdl.backoff_until_us = now_us + 1000000u;
+		return;
+	}
+
+	const uint8_t *address = haotian_awdl_address();
+	uint8_t p2p_mac[ETH_ALEN];
+	if (nw_p2p_derive_mac(sta_vif->addr, 1, p2p_mac) ||
+	    nw_p2p_derive_mac(sta_vif->addr, 2, g_awdl.monitor_mac)) {
+		return;
+	}
+	if (address) {
+		memcpy(p2p_mac, address, ETH_ALEN);
+	}
+
+	if (!g_awdl.proto) {
+		struct nw_awdl_proto *proto = kzalloc(sizeof(*proto), GFP_KERNEL);
+		if (!proto) {
+			return;
+		}
+		if (nw_awdl_proto_init(proto, p2p_mac, now_us / 1000u)) {
+			kfree(proto);
+			return;
+		}
+		nw_awdl_proto_set_enabled(proto, true, NW_AWDL_OPER_MODE_AUTO, now_us / 1000u);
+		nw_awdl_proto_set_country(proto, "US");
+		/* The pinned encoder's Version TLV identifies a macOS sender. */
+		proto->omit_mask = NW_AWDL_OMIT_VERSION;
+		g_awdl.proto = proto;
+	}
+
+	struct nw_awdl_window *window = kzalloc(sizeof(*window), GFP_KERNEL);
+	if (!window) {
+		return;
+	}
+	window->frequency = frequency;
+	if (address) {
+		haotian_awdl_hostname(g_awdl.proto->hostname, sizeof(g_awdl.proto->hostname));
+		unsigned bytes = haotian_awdl_services(window->services, sizeof(window->services));
+		if (nw_awdl_proto_set_service_tlvs(g_awdl.proto, window->services, bytes)) {
+			kfree(window);
+			return;
+		}
+	}
+	if (!is_diag && (!address || !g_awdl.proto->service_tlv_len)) {
+		kfree(window);
+		if (g_awdl.vif_added) {
+			nw_awdl_quiesce(hw, ops);
+		}
+		return;
+	}
+	nw_awdl_rx_ring_init(&window->rx, NULL, NULL);
+	nw_awdl_rx_ring_set_enabled(&window->rx, true);
+
+	if (!g_awdl.vif_added) {
+		void *mem = kzalloc(64 + sizeof(struct ieee80211_vif) + hw->vif_data_size, GFP_KERNEL);
+		if (!mem) {
+			kfree(window);
+			return;
+		}
+		struct ieee80211_vif *vif = (struct ieee80211_vif *)(((uintptr_t)mem + 63u) & ~(uintptr_t)63u);
+		vif->type = NL80211_IFTYPE_P2P_DEVICE;
+		vif->p2p = true;
+		memcpy(vif->addr, p2p_mac, ETH_ALEN);
+		vif->addr_valid = true;
+		vif->bss_conf.vif = vif;
+		vif->bss_conf.link_id = 0;
+		vif->bss_conf.bssid = g_awdl_no_bssid;
+		memcpy(vif->bss_conf.addr, vif->addr, ETH_ALEN);
+		vif->link_conf[0] = &vif->bss_conf;
+		vif->cab_queue = IEEE80211_INVAL_HW_QUEUE;
+		for (int i = 0; i < IEEE80211_NUM_ACS; i++) {
+			vif->hw_queue[i] = IEEE80211_INVAL_HW_QUEUE;
+		}
+		int add_ret = ops->add_interface(hw, vif);
+		if (add_ret) {
+			lx_log(3, "lx: AWDL add_interface failed: %d", add_ret);
+			kfree(mem);
+			kfree(window);
+			g_awdl.backoff_until_us = now_us + 500000u;
+			return;
+		}
+		g_awdl.vif_mem = mem;
+		g_awdl.vif = vif;
+		g_awdl.vif_added = true;
+
+		int mon_ret = lx_ath12k_awdl_monitor_prepare(hw, g_awdl.monitor_mac, &home_ctx->def);
+		if (mon_ret) {
+			lx_log(3, "lx: AWDL monitor_prepare failed: %d", mon_ret);
+			nw_awdl_quiesce(hw, ops);
+			kfree(window);
+			g_awdl.backoff_until_us = now_us + 500000u;
+			return;
+		}
+		g_awdl.monitor_prepared = true;
+		g_awdl.monitor_up = false;
+	}
+
+	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
+	struct ath12k_pdev_mon_stats *stats = &ar->dp.mon_data.rx_mon_stats;
+	struct nw_awdl_proto *proto = g_awdl.proto;
+	const unsigned dwell = 56u, listen_ms = dwell - 16u;
+	bool sync = (address != NULL) && !(channel->flags & IEEE80211_CHAN_NO_IR);
+	unsigned processed = 0, expired = 0;
+
+	__atomic_store_n(&g_awdl.offchannel, true, __ATOMIC_RELEASE);
+	uint64_t requested_us = haotian_awdl_now_us();
+	int error = ops->remain_on_channel(hw, g_awdl.vif, channel, dwell,
+	    sync ? IEEE80211_ROC_TYPE_MGMT_TX : IEEE80211_ROC_TYPE_NORMAL);
+	if (error) {
+		__atomic_store_n(&g_awdl.offchannel, false, __ATOMIC_RELEASE);
+		lx_log(4, "lx: AWDL remain_on_channel(%u MHz) failed: %d", frequency, error);
+		nw_awdl_quiesce(hw, ops);
+		kfree(window);
+		g_awdl.backoff_until_us = haotian_awdl_now_us() + 500000u;
+		return;
+	}
+
+	uint64_t began_us = haotian_awdl_now_us();
+	lx_log(6, "lx: AWDL dwell %u wait %u ms", g_awdl.round, (unsigned)((began_us - requested_us) / 1000u));
+	unsigned ppdus = READ_ONCE(stats->status_ppdu_done);
+	unsigned mpdus = READ_ONCE(stats->dest_mpdu_done);
+	unsigned pending = READ_ONCE(stats->dest_mon_not_reaped);
+	unsigned drops = READ_ONCE(stats->dest_mpdu_drop);
+
+	__atomic_store_n(&g_awdl.active, window, __ATOMIC_RELEASE);
+	if (!g_awdl.monitor_up) {
+		error = lx_ath12k_awdl_monitor_up(hw);
+		if (!error) {
+			g_awdl.monitor_up = true;
+		}
+	}
+	bool up = g_awdl.monitor_up && !error;
+	if (!error) {
+		error = lx_ath12k_awdl_filter(hw, true, address != NULL);
+	}
+	window->setup_ms = (unsigned)((haotian_awdl_now_us() - began_us) / 1000u);
+
+	if (!error && sync) {
+		expired = nw_awdl_proto_expire_peers(proto, began_us / 1000u);
+		uint64_t cutoff_us = began_us + 24000u;
+		while (!window->rx.count && !window->received && haotian_awdl_now_us() < cutoff_us) {
+			lx_delay_ms(1);
+		}
+		processed = window->rx.count;
+		expired += ingest_actions(window, proto, 0, processed);
+
+		if ((proto->peer_count || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 30000u) {
+			error = send_frame(hw, ops, g_awdl.vif, channel, proto, NULL, 0);
+			enum { burst = 6 };
+			uint64_t deadline_us = began_us + 30000u;
+			unsigned sent = 0;
+			while (!error && proto->peer_count && sent < burst && haotian_awdl_now_us() < deadline_us) {
+				unsigned received = window->received;
+				deliver_data(window, proto, received);
+				if (haotian_awdl_now_us() >= deadline_us || atomic_read(&ar->num_pending_mgmt_tx) >= burst) {
+					break;
+				}
+				unsigned plen = haotian_awdl_dequeue(window->tx_packet, sizeof(window->tx_packet));
+				if (plen) {
+					error = send_frame(hw, ops, g_awdl.vif, channel, proto, window->tx_packet, plen);
+					sent++;
+					continue;
+				}
+				lx_delay_ms(1);
+			}
+			if (window->delivered) {
+				lx_log(6, "lx: AWDL early input %u, TX %u", window->delivered, sent);
+			}
+		}
+	}
+
+	uint64_t end_listen_us = began_us + (uint64_t)listen_ms * 1000u;
+	while (!error && haotian_awdl_now_us() < end_listen_us) {
+		lx_delay_ms(1);
+	}
+
+	int restore = up ? lx_ath12k_awdl_filter(hw, false, false) : 0;
+	__atomic_store_n(&g_awdl.active, NULL, __ATOMIC_RELEASE);
+	window->ppdus = READ_ONCE(stats->status_ppdu_done) - ppdus;
+	window->mpdus = READ_ONCE(stats->dest_mpdu_done) - mpdus;
+	window->pending = READ_ONCE(stats->dest_mon_not_reaped) - pending;
+	window->drops = READ_ONCE(stats->dest_mpdu_drop) - drops;
+	int cancel = ops->cancel_remain_on_channel(hw, g_awdl.vif);
+	__atomic_store_n(&g_awdl.offchannel, false, __ATOMIC_RELEASE);
+	if (restore) {
+		lx_log(4, "lx: AWDL filter restore failed: %d", restore);
+	}
+	if (!error) {
+		error = restore ? restore : cancel;
+	}
+
+	consume_actions(window, proto, processed, expired);
+	g_awdl.round++;
+	g_awdl.prev_freq = frequency;
+
+	if (error || is_diag || !address || !proto->service_tlv_len || window->setup_ms >= listen_ms) {
+		bool had_err = error != 0 || window->setup_ms >= listen_ms;
+		nw_awdl_quiesce(hw, ops);
+		if (had_err) {
+			g_awdl.backoff_until_us = haotian_awdl_now_us() + 500000u;
+		}
+	} else {
+		schedule_next(proto, frequency, home);
+	}
+	kfree(window);
+}

@@ -43,6 +43,25 @@ if [ "$(git -C ath12kwifi rev-parse HEAD 2>/dev/null || true)" != "$ATH12KWIFI" 
 	git -C ath12kwifi checkout -q "$ATH12KWIFI"
 fi
 
+# UniXNU/Ath12kWifi (BSD-2-Clause-Patent): freestanding AWDL protocol core (same rev & SHA-256 as K90)
+AWDL_REV=1846d2db2bc0adba9ce5a3de7283a958544ef94c
+AWDL="$B/awdl/$AWDL_REV"
+mkdir -p "$AWDL"
+awdl_source() {
+	local file="$AWDL/${1##*/}" sha="$2"
+	if [ ! -f "$file" ]; then
+		curl -fsSL --retry 2 -o "$file.part" "https://raw.githubusercontent.com/UniXNU/Ath12kWifi/$AWDL_REV/$1"
+		echo "$sha  $file.part" | shasum -a 256 -c --quiet
+		mv "$file.part" "$file"
+	else
+		echo "$sha  $file" | shasum -a 256 -c --quiet
+	fi
+}
+awdl_source include/nw_awdl_proto.h b26a394aa2b3f209b13911eb93d5e63148d413d7485cdf57605749b5b22e0c73
+awdl_source include/nw_p2p_awdl.h 665cde5573970d756e143fabcdbd49b4b447e4a9adf4397594377f2d80918558
+awdl_source src/nw_awdl_proto.c 51c8701cbdfbaa05423f64bd60603401e34f7e4c4c309fddbb7c597b256a9b53
+awdl_source src/nw_p2p_awdl.c ffb8dd54c2bc42d7b46e3af9d5731ab82b65c4be2c910a9382c13c0eb4148d10
+
 L="$B/deps/linux"
 A="$L/drivers/net/wireless/ath/ath12k"
 W="$B/ath12kwifi"
@@ -894,6 +913,634 @@ sub('  nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms(); }\n',
     '  nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms();\n'
     '  if (nw_trace && (kind == 2 || kind == 3)) lx_log(6, \"trace %llu ms: %s +%#llx depth %d\", (unsigned long long)lx_now_ms(), kind == 2 ? \"timer\" : \"work\", (unsigned long long)nw_wifi_where[1], g_depth); }\n')$PY_TAIL"
 
+# 11. M2 AirDrop / AWDL P2P ROC + monitor + offchan data TX engine (ported from K90 P17 for WCN7861/QCC2072)
+edit ath12k-src/mac.c "$PY_HEAD
+# 0004-p2p-listen: P2P_DEVICE ROC promiscuous + offchan mgmt/data TX + bounded dwell
+sub('\targ->dwell_time_passive = scan_time_msec;\n'
+    '\targ->max_scan_time = scan_time_msec;\n'
+    '\targ->scan_f_passive = 1;\n'
+    '\targ->burst_duration = duration;\n',
+    '\targ->dwell_time_passive = scan_time_msec;\n'
+    '\targ->max_scan_time = scan_time_msec;\n'
+    '\targ->scan_f_passive = 1;\n'
+    '\t/* AWDL sync actions carry a BSSID different from the associated AP. */\n'
+    '\tif (vif->type == NL80211_IFTYPE_P2P_DEVICE) {\n'
+    '\t\targ->scan_f_promisc_mode = 1;\n'
+    '\t\targ->scan_f_offchan_mgmt_tx = type == IEEE80211_ROC_TYPE_MGMT_TX;\n'
+    '\t\targ->scan_f_offchan_data_tx = arg->scan_f_offchan_mgmt_tx;\n'
+    '\t\t/* Bound the firmware dwell even if the host cancels late. */\n'
+    '\t\targ->dwell_time_active = duration;\n'
+    '\t\targ->dwell_time_active_2g = duration;\n'
+    '\t\targ->dwell_time_passive = duration;\n'
+    '\t}\n'
+    '\targ->burst_duration = duration;\n')
+# 0009-p2p-roc-reuse: keep P2P scan link alive until remove_interface
+sub('\tif (!arvif || arvif->is_started)\n'
+    '\t\tgoto work_complete;\n\n'
+    '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, \"mac clean scan vdev (link id %u)\",\n',
+    '\tif (!arvif || arvif->is_started)\n'
+    '\t\tgoto work_complete;\n\n'
+    '\t/* The P2P interface owns its scan link until remove_interface. */\n'
+    '\tif (ar->scan.is_roc && arvif->ahvif->vif->type == NL80211_IFTYPE_P2P_DEVICE)\n'
+    '\t\tgoto work_complete;\n\n'
+    '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, \"mac clean scan vdev (link id %u)\",\n')
+# 0006-p2p-roc-monitor: split monitor vdev prepare (home) vs up (foreign) + AWDL helpers
+sub('static int ath12k_mac_monitor_vdev_start(struct ath12k *ar, int vdev_id,\n'
+    '\t\t\t\t\t struct cfg80211_chan_def *chandef)\n'
+    '{\n'
+    '\tstruct ieee80211_channel *channel;\n'
+    '\tstruct wmi_vdev_start_req_arg arg = {};\n'
+    '\tstruct ath12k_wmi_vdev_up_params params = {};\n'
+    '\tint ret;\n',
+    'static int ath12k_mac_monitor_vdev_prepare(struct ath12k *ar, int vdev_id,\n'
+    '\t\t\t\t\t struct cfg80211_chan_def *chandef)\n'
+    '{\n'
+    '\tstruct ieee80211_channel *channel;\n'
+    '\tstruct wmi_vdev_start_req_arg arg = {};\n'
+    '\tint ret;\n')
+sub('\tparams.vdev_id = vdev_id;\n'
+    '\tparams.bssid = ar->mac_addr;\n'
+    '\tret = ath12k_wmi_vdev_up(ar, &params);\n'
+    '\tif (ret) {\n'
+    '\t\tath12k_warn(ar->ab, \"failed to put up monitor vdev %i: %d\\\\n\",\n'
+    '\t\t\t    vdev_id, ret);\n'
+    '\t\tgoto vdev_stop;\n'
+    '\t}\n\n'
+    '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, \"mac monitor vdev %i started\\\\n\",\n'
+    '\t\t   vdev_id);\n'
+    '\treturn 0;\n\n'
+    'vdev_stop:\n'
+    '\tret = ath12k_wmi_vdev_stop(ar, vdev_id);\n'
+    '\tif (ret)\n'
+    '\t\tath12k_warn(ar->ab, \"failed to stop monitor vdev %i after start failure: %d\\\\n\",\n'
+    '\t\t\t    vdev_id, ret);\n'
+    '\treturn ret;\n'
+    '}\n',
+    '\treturn 0;\n'
+    '}\n\n'
+    'static int ath12k_mac_monitor_vdev_start(struct ath12k *ar, int vdev_id,\n'
+    '\t\t\t\t\tstruct cfg80211_chan_def *chandef)\n'
+    '{\n'
+    '\tint ret = ath12k_mac_monitor_vdev_prepare(ar, vdev_id, chandef);\n\n'
+    '\tif (ret)\n'
+    '\t\treturn ret;\n'
+    '\tret = ath12k_monitor_vdev_up(ar, vdev_id);\n'
+    '\tif (ret && ath12k_wmi_vdev_stop(ar, vdev_id))\n'
+    '\t\tath12k_warn(ar->ab, \"failed to stop monitor vdev %i after start failure: %d\\\\n\",\n'
+    '\t\t\t    vdev_id, ret);\n'
+    '\treturn ret;\n'
+    '}\n')
+sub('static int ath12k_mac_monitor_start(struct ath12k *ar)\n',
+    '/* VDEV_START waits for a firmware reply on the home channel. Complete it\n'
+    ' * before ROC and defer VDEV_UP until the foreign channel notification. */\n'
+    'int lx_ath12k_awdl_monitor_prepare(struct ieee80211_hw *hw, u8 *mac,\n'
+    '\t\t\t\t   struct cfg80211_chan_def *home)\n'
+    '{\n'
+    '\tstruct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);\n'
+    '\tstruct ath12k_base *ab = ar->ab;\n'
+    '\tstruct ath12k_wmi_vdev_create_arg arg = {};\n'
+    '\tint id, ret;\n\n'
+    '\tlockdep_assert_wiphy(hw->wiphy);\n'
+    '\tif (ar->monitor_vdev_created || ar->monitor_started ||\n'
+    '\t    !ab->free_vdev_map || ar->num_created_vdevs >= TARGET_NUM_VDEVS(ab))\n'
+    '\t\treturn -EBUSY;\n'
+    '\tid = __ffs64(ab->free_vdev_map);\n'
+    '\targ.if_id = id;\n'
+    '\targ.type = WMI_VDEV_TYPE_MONITOR;\n'
+    '\targ.subtype = WMI_VDEV_SUBTYPE_NONE;\n'
+    '\targ.pdev_id = ar->pdev->pdev_id;\n'
+    '\targ.mbssid_flags = WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP;\n'
+    '\targ.if_stats_id = ATH12K_INVAL_VDEV_STATS_ID;\n'
+    '\targ.chains[NL80211_BAND_2GHZ].tx = ar->num_tx_chains;\n'
+    '\targ.chains[NL80211_BAND_2GHZ].rx = ar->num_rx_chains;\n'
+    '\targ.chains[NL80211_BAND_5GHZ].tx = ar->num_tx_chains;\n'
+    '\targ.chains[NL80211_BAND_5GHZ].rx = ar->num_rx_chains;\n'
+    '\tret = ath12k_wmi_vdev_create(ar, mac, &arg);\n'
+    '\tif (ret)\n'
+    '\t\treturn ret;\n'
+    '\tar->monitor_vdev_id = id;\n'
+    '\tar->monitor_vdev_created = true;\n'
+    '\tar->allocated_vdev_map |= BIT_ULL(id);\n'
+    '\tab->free_vdev_map &= ~BIT_ULL(id);\n'
+    '\tar->num_created_vdevs++;\n\n'
+    '\tret = ath12k_mac_monitor_vdev_prepare(ar, id, home);\n'
+    '\tif (ret)\n'
+    '\t\tath12k_mac_monitor_vdev_delete(ar);\n'
+    '\treturn ret;\n'
+    '}\n\n'
+    'int lx_ath12k_awdl_monitor_up(struct ieee80211_hw *hw)\n'
+    '{\n'
+    '\tstruct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);\n\n'
+    '\treturn ath12k_monitor_vdev_up(ar, ar->monitor_vdev_id);\n'
+    '}\n\n'
+    'int lx_ath12k_awdl_monitor_delete(struct ieee80211_hw *hw)\n'
+    '{\n'
+    '\tstruct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);\n'
+    '\tint stop = ath12k_mac_monitor_vdev_stop(ar);\n'
+    '\tint ret = ath12k_mac_monitor_vdev_delete(ar);\n\n'
+    '\tif (ar->monitor_vdev_created)\n'
+    '\t\treturn ret ? ret : -ETIMEDOUT;\n'
+    '\treturn stop;\n'
+    '}\n\n'
+    'static int ath12k_mac_monitor_start(struct ath12k *ar)\n')$PY_TAIL"
+
+# 0005 + 0008 wifi7/dp_rx.c: unified WCN7850/QCC2072 RXDMA monitor filter (keeps QCC2072 HAL descriptor offsets intact)
+edit ath12k-src/wifi7/dp_rx.c "$PY_HEAD
+old = (
+'int ath12k_dp_rxdma_ring_sel_config_wcn7850(struct ath12k_base *ab)\n'
+'{\n'
+'\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
+'\tstruct htt_rx_ring_tlv_filter tlv_filter = {};\n'
+'\tu32 ring_id;\n'
+'\tint ret = 0;\n'
+'\tu32 hal_rx_desc_sz = ab->hal.hal_desc_sz;\n'
+'\tint i;\n\n'
+'\tring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;\n\n'
+'\ttlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;\n'
+'\ttlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;\n'
+'\ttlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+'\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |\n'
+'\t\t\t\t\tHTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;\n'
+'\ttlv_filter.offset_valid = true;\n'
+'\ttlv_filter.rx_packet_offset = hal_rx_desc_sz;\n\n'
+'\ttlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);\n\n'
+'\ttlv_filter.rx_mpdu_start_offset =\n'
+'\t\tath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();\n'
+'\ttlv_filter.rx_msdu_end_offset =\n'
+'\t\tath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();\n\n'
+'\t/* TODO: Selectively subscribe to required qwords within msdu_end\n'
+'\t * and mpdu_start and setup the mask in below msg\n'
+'\t * and modify the rx_desc struct\n'
+'\t */\n\n'
+'\tfor (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {\n'
+'\t\tring_id = dp->rx_mac_buf_ring[i].ring_id;\n'
+'\t\tret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,\n'
+'\t\t\t\t\t\t       HAL_RXDMA_BUF,\n'
+'\t\t\t\t\t\t       DP_RXDMA_REFILL_RING_SIZE,\n'
+'\t\t\t\t\t\t       &tlv_filter);\n'
+'\t}\n\n'
+'\treturn ret;\n'
+'}\n\n'
+'int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)\n'
+'{\n'
+'\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
+'\tstruct htt_rx_ring_tlv_filter tlv_filter = {};\n'
+'\tu32 ring_id;\n'
+'\tint ret = 0;\n'
+'\tu32 hal_rx_desc_sz = ab->hal.hal_desc_sz;\n'
+'\tint i;\n\n'
+'\tring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;\n\n'
+'\ttlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;\n'
+'\ttlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;\n'
+'\ttlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+'\t\t\t\t       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |\n'
+'\t\t\t\t       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;\n'
+'\ttlv_filter.offset_valid = true;\n'
+'\ttlv_filter.rx_packet_offset = hal_rx_desc_sz;\n\n'
+'\ttlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_qcc2072, pkt_hdr_tlv);\n\n'
+'\ttlv_filter.rx_mpdu_start_offset =\n'
+'\t\tath12k_hal_rx_desc_get_mpdu_start_offset_qcc2072();\n'
+'\ttlv_filter.rx_msdu_end_offset =\n'
+'\t\tath12k_hal_rx_desc_get_msdu_end_offset_qcc2072();\n\n'
+'\t/*\n'
+'\t * TODO: Selectively subscribe to required qwords within msdu_end\n'
+'\t * and mpdu_start and setup the mask in below msg\n'
+'\t * and modify the rx_desc struct\n'
+'\t */\n\n'
+'\tfor (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {\n'
+'\t\tring_id = dp->rx_mac_buf_ring[i].ring_id;\n'
+'\t\tret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,\n'
+'\t\t\t\t\t\t       HAL_RXDMA_BUF,\n'
+'\t\t\t\t\t\t       DP_RXDMA_REFILL_RING_SIZE,\n'
+'\t\t\t\t\t\t       &tlv_filter);\n'
+'\t}\n\n'
+'\treturn ret;\n'
+'}\n')
+new = (
+'static int rxdma_rx_filter(struct ath12k_base *ab, bool qcc2072,\n'
+'\t\t\t   const struct htt_rx_ring_tlv_filter *monitor)\n'
+'{\n'
+'\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
+'\tstruct htt_rx_ring_tlv_filter tlv_filter = {};\n'
+'\tu32 ring_id;\n'
+'\tint ret = 0;\n'
+'\tu32 hal_rx_desc_sz = ab->hal.hal_desc_sz;\n'
+'\tint i;\n\n'
+'\tring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;\n\n'
+'\ttlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;\n'
+'\tif (monitor) {\n'
+'\t\ttlv_filter.enable_log_mgmt_type = true;\n'
+'\t\ttlv_filter.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;\n'
+'\t\ttlv_filter.pkt_filter_flags0 = monitor->pkt_filter_flags0;\n'
+'\t\ttlv_filter.pkt_filter_flags1 = monitor->pkt_filter_flags1;\n'
+'\t}\n'
+'\ttlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;\n'
+'\ttlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+'\t\t\t\t       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |\n'
+'\t\t\t\t       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;\n'
+'\tif (monitor && monitor->enable_log_data_type) {\n'
+'\t\ttlv_filter.enable_log_data_type = true;\n'
+'\t\ttlv_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;\n'
+'\t\ttlv_filter.pkt_filter_flags3 |= monitor->pkt_filter_flags3;\n'
+'\t}\n'
+'\ttlv_filter.offset_valid = true;\n'
+'\ttlv_filter.rx_packet_offset = hal_rx_desc_sz;\n\n'
+'\tif (qcc2072) {\n'
+'\t\ttlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_qcc2072, pkt_hdr_tlv);\n'
+'\t\ttlv_filter.rx_mpdu_start_offset = ath12k_hal_rx_desc_get_mpdu_start_offset_qcc2072();\n'
+'\t\ttlv_filter.rx_msdu_end_offset = ath12k_hal_rx_desc_get_msdu_end_offset_qcc2072();\n'
+'\t} else {\n'
+'\t\ttlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);\n'
+'\t\ttlv_filter.rx_mpdu_start_offset = ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();\n'
+'\t\ttlv_filter.rx_msdu_end_offset = ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();\n'
+'\t}\n\n'
+'\tfor (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {\n'
+'\t\tring_id = dp->rx_mac_buf_ring[i].ring_id;\n'
+'\t\tret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,\n'
+'\t\t\t\t\t\t       HAL_RXDMA_BUF,\n'
+'\t\t\t\t\t\t       DP_RXDMA_REFILL_RING_SIZE,\n'
+'\t\t\t\t\t\t       &tlv_filter);\n'
+'\t\tif (ret)\n'
+'\t\t\treturn ret;\n'
+'\t}\n\n'
+'\treturn ret;\n'
+'}\n\n'
+'int ath12k_dp_rxdma_ring_sel_config_wcn7850(struct ath12k_base *ab)\n'
+'{\n'
+'\treturn rxdma_rx_filter(ab, false, NULL);\n'
+'}\n\n'
+'int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)\n'
+'{\n'
+'\treturn rxdma_rx_filter(ab, true, NULL);\n'
+'}\n\n'
+'/* WCN7850/QCC2072 send foreign-BSSID actions to the monitor status rings.\n'
+' * Leave the station data subscription unchanged throughout the ROC. */\n'
+'int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data)\n'
+'{\n'
+'\tstruct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);\n'
+'\tstruct ath12k_base *ab = ar->ab;\n'
+'\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n'
+'\tbool qcc2072 = ab->hw_rev == ATH12K_HW_QCC2072_HW10;\n'
+'\tstruct htt_rx_ring_tlv_filter mon = {};\n'
+'\tint first = 0, ret, i;\n\n'
+'\tif (!ab->hw_params->rx_mac_buf_ring || ab->hw_params->rxdma1_enable ||\n'
+'\t    ar->monitor_started)\n'
+'\t\treturn -EOPNOTSUPP;\n'
+'\tif (enable) {\n'
+'\t\tmon.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;\n'
+'\t\tmon.drop_threshold_valid = true;\n'
+'\t\tmon.rx_drop_threshold = HTT_RX_RING_TLV_DROP_THRESHOLD_VALUE;\n'
+'\t\tmon.enable_log_mgmt_type = true;\n'
+'\t\tmon.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;\n'
+'\t\tmon.enable_rx_tlv_offset = true;\n'
+'\t\tmon.rx_tlv_offset = HTT_RX_RING_PKT_TLV_OFFSET;\n'
+'\t\tmon.pkt_filter_flags0 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON |\n'
+'\t\t\t\t\tHTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON;\n'
+'\t\tmon.pkt_filter_flags1 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |\n'
+'\t\t\t\t\tHTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |\n'
+'\t\t\t\t\tHTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |\n'
+'\t\t\t\t\tHTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |\n'
+'\t\t\t\t\tHTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |\n'
+'\t\t\t\t\tHTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;\n'
+'\t\tif (data) {\n'
+'\t\t\tmon.enable_log_data_type = true;\n'
+'\t\t\tmon.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;\n'
+'\t\t\tmon.pkt_filter_flags3 = HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |\n'
+'\t\t\t\t\t\tHTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;\n'
+'\t\t}\n'
+'\t\tret = rxdma_rx_filter(ab, qcc2072, &mon);\n'
+'\t\tif (ret)\n'
+'\t\t\treturn ret;\n'
+'\t} else {\n'
+'\t\tmon.rxmon_disable = true;\n'
+'\t}\n'
+'\tfor (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {\n'
+'\t\tstruct dp_srng *ring = &dp->rx_mon_status_refill_ring[i].refill_buf_ring;\n\n'
+'\t\tif (!ring->vaddr) {\n'
+'\t\t\tfirst = -ENODEV;\n'
+'\t\t\tcontinue;\n'
+'\t\t}\n'
+'\t\tret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring->ring_id, i,\n'
+'\t\t\t\t\t\t       HAL_RXDMA_MONITOR_STATUS,\n'
+'\t\t\t\t\t\t       RX_MON_STATUS_BUF_SIZE, &mon);\n'
+'\t\tif (ret && !first)\n'
+'\t\t\tfirst = ret;\n'
+'\t}\n'
+'\tif (!enable) {\n'
+'\t\tret = rxdma_rx_filter(ab, qcc2072, NULL);\n'
+'\t\tif (!first)\n'
+'\t\t\tfirst = ret;\n'
+'\t}\n'
+'\treturn first;\n'
+'}\n')
+sub(old, new)$PY_TAIL"
+
+# 0005 wifi7/dp_mon.c: monitor single-buffer MPDU delivery to AWDL, HP+1 reap, hal_desc_sz, bounds & NULL guards
+edit ath12k-src/wifi7/dp_mon.c "$PY_HEAD
+sub('#include \"dp_mon.h\"\n',
+    '#include \"dp_mon.h\"\n\n'
+    'extern bool nw_awdl_listening(struct ieee80211_hw *hw);\n'
+    'extern void nw_awdl_status(struct ieee80211_hw *hw, unsigned ring, unsigned reaped);\n'
+    'extern void nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length,\n'
+    '\t\t\t    unsigned frequency, int signal, bool monitor);\n')
+sub('\tstruct sk_buff *mon_skb, *skb_next, *header;\n'
+    '\tstruct ieee80211_rx_status *rxs = &dp_pdev->rx_status;\n'
+    '\tu8 decap = DP_RX_DECAP_TYPE_RAW;\n\n'
+    '\tmon_skb = ath12k_dp_mon_rx_merg_msdus(dp_pdev, mon_mpdu, ppduinfo, rxs);\n',
+    '\tstruct sk_buff *mon_skb, *skb_next, *header;\n'
+    '\tstruct ieee80211_rx_status *rxs = &dp_pdev->rx_status;\n'
+    '\tu8 decap = DP_RX_DECAP_TYPE_RAW;\n'
+    '\tstruct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);\n\n'
+    '\tif (!ar->monitor_started && !ar->ab->hw_params->rxdma1_enable) {\n'
+    '\t\tstruct sk_buff *head = mon_mpdu->head;\n'
+    '\t\tstruct hal_rx_desc *desc;\n'
+    '\t\tstruct ieee80211_rx_status status = {};\n'
+    '\t\tstruct hal_rx_desc_data info = { .rx_status = &status };\n'
+    '\t\tu32 offset = ar->ab->hal.hal_desc_sz, len;\n'
+    '\t\tint signal = (s8)ppduinfo->rssi_comb;\n\n'
+    '\t\tif (!head || head->next || head->len <= offset)\n'
+    '\t\t\tgoto mon_deliver_fail;\n'
+    '\t\tdesc = (struct hal_rx_desc *)head->data;\n'
+    '\t\tath12k_dp_extract_rx_desc_data(dp_pdev->dp->hal, &info, desc, desc);\n'
+    '\t\tif ((info.err_bitmap & HAL_RX_MPDU_ERR_FCS) ||\n'
+    '\t\t    (info.decap_type != DP_RX_DECAP_TYPE_RAW &&\n'
+    '\t\t     info.decap_type != DP_RX_DECAP_TYPE_NATIVE_WIFI))\n'
+    '\t\t\tgoto mon_deliver_fail;\n'
+    '\t\toffset += info.l3_pad_bytes;\n'
+    '\t\tif (head->len < offset + 24 + FCS_LEN)\n'
+    '\t\t\tgoto mon_deliver_fail;\n'
+    '\t\tlen = head->len - offset;\n'
+    '\t\tif (info.decap_type == DP_RX_DECAP_TYPE_RAW)\n'
+    '\t\t\tlen -= FCS_LEN;\n'
+    '\t\tif (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,\n'
+    '\t\t\t      ar->ab->wmi_ab.svc_map)) {\n'
+    '\t\t\tspin_lock_bh(&ar->data_lock);\n'
+    '\t\t\tsignal += ath12k_pdev_get_noise_floor(ar);\n'
+    '\t\t\tspin_unlock_bh(&ar->data_lock);\n'
+    '\t\t}\n'
+    '\t\tnw_awdl_receive(ath12k_ar_to_hw(ar), head->data + offset, len,\n'
+    '\t\t\t\tppduinfo->freq, signal, true);\n'
+    '\t\tdev_kfree_skb_any(head);\n'
+    '\t\treturn 0;\n'
+    '\t}\n\n'
+    '\tmon_skb = ath12k_dp_mon_rx_merg_msdus(dp_pdev, mon_mpdu, ppduinfo, rxs);\n')
+sub('\tis_frag = false;\n\tis_first_msdu = true;\n\trx_pkt_offset = sizeof(struct hal_rx_desc);\n',
+    '\tis_frag = false;\n\tis_first_msdu = true;\n\trx_pkt_offset = ab->hal.hal_desc_sz;\n')
+sub('\t\tath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,\n'
+    '\t\t\t\t\t\t  &num_msdus);\n'
+    '\t\tdesc_info = ath12k_dp_get_rx_desc(ar->ab->dp,\n'
+    '\t\t\t\t\t\t  msdu_list.sw_cookie[num_msdus - 1]);\n'
+    '\t\ttail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;\n\n'
+    '\t\tfor (i = 0; i < num_msdus; i++) {\n'
+    '\t\t\tu32 l2_hdr_offset;\n\n'
+    '\t\t\tif (pmon->mon_last_buf_cookie == msdu_list.sw_cookie[i]) {\n',
+    '\t\tath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,\n'
+    '\t\t\t\t\t\t  &num_msdus);\n'
+    '\t\tif (!num_msdus || num_msdus > ARRAY_SIZE(msdu_list.sw_cookie))\n'
+    '\t\t\tbreak;\n'
+    '\t\tdesc_info = ath12k_dp_get_rx_desc(ar->ab->dp,\n'
+    '\t\t\t\t\t\t  msdu_list.sw_cookie[num_msdus - 1]);\n'
+    '\t\tif (!desc_info || !desc_info->skb)\n'
+    '\t\t\tbreak;\n'
+    '\t\ttail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;\n\n'
+    '\t\tfor (i = 0; i < num_msdus; i++) {\n'
+    '\t\t\tu32 l2_hdr_offset;\n\n'
+    '\t\t\tif (ar->monitor_started &&\n'
+    '\t\t\t    pmon->mon_last_buf_cookie == msdu_list.sw_cookie[i]) {\n')
+sub('\t\t\tdesc_info =\n'
+    '\t\t\t\tath12k_dp_get_rx_desc(ar->ab->dp, msdu_list.sw_cookie[i]);\n'
+    '\t\t\tmsdu = desc_info->skb;\n\n'
+    '\t\t\tif (!msdu) {\n'
+    '\t\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_DATA,\n'
+    '\t\t\t\t\t   \"msdu_pop: invalid msdu (%d/%d)\\\\n\",\n'
+    '\t\t\t\t\t   i + 1, num_msdus);\n'
+    '\t\t\t\tgoto next_msdu;\n'
+    '\t\t\t}\n',
+    '\t\t\tdesc_info =\n'
+    '\t\t\t\tath12k_dp_get_rx_desc(ar->ab->dp, msdu_list.sw_cookie[i]);\n'
+    '\t\t\tif (!desc_info)\n'
+    '\t\t\t\tcontinue;\n'
+    '\t\t\tmsdu = desc_info->skb;\n\n'
+    '\t\t\tif (!msdu) {\n'
+    '\t\t\t\tath12k_dbg(ar->ab, ATH12K_DBG_DATA,\n'
+    '\t\t\t\t\t   \"msdu_pop: invalid msdu (%d/%d)\\\\n\",\n'
+    '\t\t\t\t\t   i + 1, num_msdus);\n'
+    '\t\t\t\tcontinue;\n'
+    '\t\t\t}\n')
+sub('\tLIST_HEAD(rx_desc_used_list);\n'
+    '\tstruct hal_srng *srng;\n\n'
+    '\tring_id = dp->rxdma_err_dst_ring[mac_id].ring_id;\n',
+    '\tLIST_HEAD(rx_desc_used_list);\n'
+    '\tstruct hal_srng *srng;\n\n'
+    '\tif (mac_id >= ab->hw_params->num_rxdma_dst_ring)\n'
+    '\t\tmac_id = 0;\n'
+    '\tif (!dp->rxdma_err_dst_ring[mac_id].vaddr)\n'
+    '\t\treturn;\n'
+    '\tring_id = dp->rxdma_err_dst_ring[mac_id].ring_id;\n')
+sub('\twhile ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {\n'
+    '\t\tstruct sk_buff *head_msdu, *tail_msdu;\n\n'
+    '\t\thead_msdu = NULL;\n',
+    '\twhile ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {\n'
+    '\t\tstruct sk_buff *head_msdu, *tail_msdu;\n\n'
+    '\t\tif (!ar->monitor_started) {\n'
+    '\t\t\tif (!quota)\n'
+    '\t\t\t\tbreak;\n'
+    '\t\t\tquota--;\n'
+    '\t\t}\n'
+    '\t\thead_msdu = NULL;\n')
+sub('\t\tring_entry = ath12k_hal_srng_dst_get_next_entry(ar->ab,\n'
+    '\t\t\t\t\t\t\t\tmon_dst_srng);\n'
+    '\t}\n'
+    '\tath12k_hal_srng_access_end(ar->ab, mon_dst_srng);\n',
+    '\t\tring_entry = ath12k_hal_srng_dst_get_next_entry(ar->ab,\n'
+    '\t\t\t\t\t\t\t\tmon_dst_srng);\n'
+    '\t\tif (!ar->monitor_started) {\n'
+    '\t\t\tspin_lock_bh(&pmon->mon_lock);\n'
+    '\t\t\tpmon->mon_last_linkdesc_paddr = 0;\n'
+    '\t\t\tspin_unlock_bh(&pmon->mon_lock);\n'
+    '\t\t}\n'
+    '\t}\n'
+    '\tath12k_hal_srng_access_end(ar->ab, mon_dst_srng);\n')
+sub('\tstatus_desc = ath12k_hal_srng_src_next_peek(ab, srng);\n'
+    '\tif (!status_desc)\n'
+    '\t\treturn DP_MON_STATUS_NO_DMA;\n',
+    '\tu32 next = (srng->u.src_ring.hp + 2 * srng->entry_size) % srng->ring_size;\n\n'
+    '\tif (next == srng->u.src_ring.cached_tp)\n'
+    '\t\treturn DP_MON_STATUS_NO_DMA;\n'
+    '\tstatus_desc = srng->ring_base_vaddr + next;\n')
+sub('\tenum hal_rx_mon_status hal_status;\n'
+    '\tu16 tlv_tag, tlv_len;\n'
+    '\tu8 *ptr = skb->data;\n\n'
+    '\tdo {\n'
+    '\t\ttlv = (struct hal_tlv_64_hdr *)ptr;\n',
+    '\tenum hal_rx_mon_status hal_status = HAL_RX_MON_STATUS_PPDU_NOT_DONE;\n'
+    '\tu16 tlv_tag, tlv_len;\n'
+    '\tu8 *ptr = skb->data;\n\n'
+    '\tdo {\n'
+    '\t\tif (skb->len - (ptr - skb->data) < sizeof(*tlv))\n'
+    '\t\t\tbreak;\n'
+    '\t\ttlv = (struct hal_tlv_64_hdr *)ptr;\n')
+sub('\t\telse\n'
+    '\t\t\ttlv_len = le64_get_bits(tlv->tl, HAL_TLV_64_HDR_LEN);\n\n'
+    '\t\thal_status = ath12k_wifi7_dp_mon_rx_parse_status_tlv(dp_pdev, pmon,\n',
+    '\t\telse\n'
+    '\t\t\ttlv_len = le64_get_bits(tlv->tl, HAL_TLV_64_HDR_LEN);\n\n'
+    '\t\tif (tlv_len > skb->len - (ptr - skb->data) - sizeof(*tlv))\n'
+    '\t\t\tbreak;\n'
+    '\t\thal_status = ath12k_wifi7_dp_mon_rx_parse_status_tlv(dp_pdev, pmon,\n')
+sub('\tvoid *rx_mon_status_desc;\n'
+    '\tstruct hal_srng *srng;\n'
+    '\tstruct ath12k_dp *dp;\n',
+    '\tvoid *rx_mon_status_desc, *completed;\n'
+    '\tstruct hal_srng *srng;\n'
+    '\tstruct ath12k_dp *dp;\n')
+sub('\t\tath12k_wifi7_hal_rx_buf_addr_info_get(rx_mon_status_desc, &paddr,\n'
+    '\t\t\t\t\t\t      &cookie, &rbm);\n',
+    '\t\tcompleted = ath12k_hal_srng_src_next_peek(ab, srng);\n'
+    '\t\tif (!completed)\n'
+    '\t\t\tbreak;\n'
+    '\t\tdma_rmb();\n'
+    '\t\tath12k_wifi7_hal_rx_buf_addr_info_get(completed, &paddr,\n'
+    '\t\t\t\t\t\t      &cookie, &rbm);\n')
+sub('move_next:\n'
+    '\t\tskb = ath12k_dp_rx_alloc_mon_status_buf(ab, rx_ring,\n',
+    'move_next:\n'
+    '\t\tath12k_wifi7_hal_rx_buf_addr_info_set(completed, 0, 0,\n'
+    '\t\t\t\t\t\t      ab->hal.hal_params->rx_buf_rbm);\n'
+    '\t\tskb = ath12k_dp_rx_alloc_mon_status_buf(ab, rx_ring,\n')
+sub('\tnum_buffs_reaped = ath12k_wifi7_dp_rx_reap_mon_status_ring(ar->ab, mac_id,\n'
+    '\t\t\t\t\t\t\t\t   budget, &skb_list);\n'
+    '\tif (!num_buffs_reaped)\n',
+    '\tnum_buffs_reaped = ath12k_wifi7_dp_rx_reap_mon_status_ring(ar->ab, mac_id,\n'
+    '\t\t\t\t\t\t\t\t   budget, &skb_list);\n'
+    '\tif (!ar->monitor_started)\n'
+    '\t\tnw_awdl_status(ath12k_ar_to_hw(ar), mac_id, num_buffs_reaped);\n'
+    '\tif (!num_buffs_reaped)\n')
+sub('\t\tif (ar->monitor_started &&\n'
+    '\t\t    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&\n'
+    '\t\t    hal_status == HAL_TLV_STATUS_PPDU_DONE) {\n'
+    '\t\t\trx_mon_stats->status_ppdu_done++;\n'
+    '\t\t\tpmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;\n'
+    '\t\t\tath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);\n',
+    '\t\tif ((ar->monitor_started || nw_awdl_listening(ath12k_ar_to_hw(ar))) &&\n'
+    '\t\t    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&\n'
+    '\t\t    hal_status == HAL_RX_MON_STATUS_PPDU_DONE) {\n'
+    '\t\t\trx_mon_stats->status_ppdu_done++;\n'
+    '\t\t\tpmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;\n'
+    '\t\t\tath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, max(*budget, 1), napi);\n')
+sub('\t\tif (ar->monitor_started)\n'
+    '\t\t\tnum_buffs_reaped =\n'
+    '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n',
+    '\t\tif (ar->monitor_started || nw_awdl_listening(ath12k_ar_to_hw(ar)))\n'
+    '\t\t\tnum_buffs_reaped =\n'
+    '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n')$PY_TAIL"
+
+# 0008 wifi7/hw.c + wmi.c: off-channel P2P_DEVICE data TX & completion event
+edit ath12k-src/wifi7/hw.c "$PY_HEAD
+sub('\t} else if (ieee80211_is_mgmt(hdr->frame_control)) {\n',
+    '\t} else if (ieee80211_is_mgmt(hdr->frame_control) ||\n'
+    '\t\t   (vif->type == NL80211_IFTYPE_P2P_DEVICE &&\n'
+    '\t\t    (info_flags & IEEE80211_TX_CTL_TX_OFFCHAN))) {\n')$PY_TAIL"
+
+edit ath12k-src/wmi.c "$PY_HEAD
+sub('\t[WMI_TAG_MGMT_TX_COMPL_EVENT] = {\n'
+    '\t\t.min_len = sizeof(struct wmi_mgmt_tx_compl_event) },\n',
+    '\t[WMI_TAG_MGMT_TX_COMPL_EVENT] = {\n'
+    '\t\t.min_len = sizeof(struct wmi_mgmt_tx_compl_event) },\n'
+    '\t[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT] = {\n'
+    '\t\t.min_len = 3 * sizeof(__le32) },\n')
+sub('\tu32 vdev_id = arvif->vdev_id;\n'
+    '\tbool link_agnostic = false;\n'
+    '\tstruct sk_buff *skb;\n'
+    '\tint ret, len;\n'
+    '\tvoid *ptr;\n\n'
+    '\tbuf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);\n',
+    '\tu32 vdev_id = arvif->vdev_id;\n'
+    '\tbool link_agnostic = false;\n'
+    '\tbool unicast_data = vif->type == NL80211_IFTYPE_P2P_DEVICE &&\n'
+    '\t\t\t    ieee80211_is_data(hdr->frame_control) &&\n'
+    '\t\t\t    !is_multicast_ether_addr(hdr->addr1);\n'
+    '\tstruct sk_buff *skb;\n'
+    '\tint ret, len;\n'
+    '\tvoid *ptr;\n\n'
+    '\tif (unicast_data && !test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ab->wmi_ab.svc_map) &&\n'
+    '\t    !test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ab->wmi_ab.svc_map))\n'
+    '\t\treturn -EOPNOTSUPP;\n\n'
+    '\tbuf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);\n')
+sub('\tcmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MGMT_TX_SEND_CMD,\n'
+    '\t\t\t\t\t\t sizeof(*cmd));\n',
+    '\tcmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(unicast_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :\n'
+    '\t\t\t\t\t\t WMI_TAG_MGMT_TX_SEND_CMD,\n'
+    '\t\t\t\t\t\t sizeof(*cmd));\n')
+sub('\tret = ath12k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);\n',
+    '\tret = ath12k_wmi_cmd_send(wmi, skb, unicast_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :\n'
+    '\t\t\t\t  WMI_MGMT_TX_SEND_CMDID);\n')
+sub('static struct ath12k *ath12k_get_ar_on_scan_state(struct ath12k_base *ab,\n',
+    'static void ath12k_offchan_data_complete(struct ath12k_base *ab, struct sk_buff *skb)\n'
+    '{\n'
+    '\tconst void **tb = ath12k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);\n'
+    '\tconst __le32 *event;\n'
+    '\tstruct ath12k *ar;\n\n'
+    '\tif (IS_ERR(tb))\n'
+    '\t\treturn;\n'
+    '\tevent = tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT];\n'
+    '\tif (event) {\n'
+    '\t\trcu_read_lock();\n'
+    '\t\tar = ath12k_mac_get_ar_by_pdev_id(ab, le32_to_cpu(event[2]));\n'
+    '\t\tif (ar)\n'
+    '\t\t\twmi_process_mgmt_tx_comp(ar, le32_to_cpu(event[0]),\n'
+    '\t\t\t\t\t\tle32_to_cpu(event[1]), 0);\n'
+    '\t\trcu_read_unlock();\n'
+    '\t}\n'
+    '\tkfree(tb);\n'
+    '}\n\n'
+    'static struct ath12k *ath12k_get_ar_on_scan_state(struct ath12k_base *ab,\n')
+sub('\tcase WMI_MGMT_TX_COMPLETION_EVENTID:\n'
+    '\t\tath12k_mgmt_tx_compl_event(ab, skb);\n'
+    '\t\tbreak;\n',
+    '\tcase WMI_MGMT_TX_COMPLETION_EVENTID:\n'
+    '\t\tath12k_mgmt_tx_compl_event(ab, skb);\n'
+    '\t\tbreak;\n'
+    '\tcase WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:\n'
+    '\t\tath12k_offchan_data_complete(ab, skb);\n'
+    '\t\tbreak;\n')$PY_TAIL"
+
+# Hook AWDL into nw_sta.c (off-channel RSSI protection, mgmt RX forwarding, quiesce/reset/run)
+edit src/nw_sta.c "$PY_HEAD
+sub('static void teardown(int notify_lost, int reason);\n',
+    'extern bool nw_awdl_listening(struct ieee80211_hw *hw);\n'
+    'extern bool nw_awdl_offchannel(void);\n'
+    'extern void nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsigned frequency, int signal, bool monitor);\n'
+    'extern void nw_awdl_quiesce(struct ieee80211_hw *hw, const struct ieee80211_ops *ops);\n'
+    'extern void nw_awdl_reset(void);\n'
+    'extern void nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee80211_vif *sta_vif, struct ieee80211_chanctx_conf *home_ctx, int sta_up, int sta_busy);\n'
+    'static void teardown(int notify_lost, int reason);\n')
+sub('  if (C.state >= NW_STA_AUTH && !memcmp(b.bssid, C.ap.bssid, 6) && b.signal < 0) C.ap.signal = b.signal;\n',
+    '  if (!nw_awdl_offchannel() && C.state >= NW_STA_AUTH && !memcmp(b.bssid, C.ap.bssid, 6) && b.signal < 0) C.ap.signal = b.signal;\n')
+sub('  if (ieee80211_is_beacon(h->frame_control) || ieee80211_is_probe_resp(h->frame_control)) { nw_wifi_stats.beacons++; static int n; if (n < 12) lx_log(6, \"wifi: beacon %d: %u bytes\", ++n, skb->len); note_bss(skb); return; }\n',
+    '  if (ieee80211_is_beacon(h->frame_control) || ieee80211_is_probe_resp(h->frame_control)) {\n'
+    '    if (nw_awdl_listening(g_hw) && ieee80211_is_beacon(h->frame_control)) {\n'
+    '      struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(skb);\n'
+    '      nw_awdl_receive(g_hw, skb->data, skb->len, st->freq, st->signal, false);\n'
+    '      return;\n'
+    '    }\n'
+    '    nw_wifi_stats.beacons++; static int n; if (n < 12) lx_log(6, \"wifi: beacon %d: %u bytes\", ++n, skb->len); note_bss(skb); return;\n'
+    '  }\n'
+    '  if (nw_awdl_listening(g_hw) && ieee80211_is_action(h->frame_control)) {\n'
+    '    struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(skb);\n'
+    '    nw_awdl_receive(g_hw, skb->data, skb->len, st->freq, st->signal, false);\n'
+    '    if (C.state < NW_STA_AUTH || memcmp(h->addr2, C.ap.bssid, 6)) return;\n'
+    '  }\n')
+sub('static void teardown(int notify_lost, int reason) {\n  lx_cancel_delayed(&g_timer);\n',
+    'static void teardown(int notify_lost, int reason) {\n  nw_awdl_quiesce(g_hw, g_ops);\n  lx_cancel_delayed(&g_timer);\n')
+sub('    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n',
+    '    if (kind == REQ_SCAN) { nw_awdl_quiesce(g_hw, g_ops); do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0); }\n')
+sub('    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }\n',
+    '    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued();\n'
+    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, g_scan_running || g_connect_waits); } }\n')
+sub('  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n',
+    '  nw_awdl_reset();\n  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n')$PY_TAIL"
+
 # --- Compile ---
 SOURCES=(
 	src/nw_crypto src/nw_debug src/nw_mac80211 src/nw_mhi src/nw_net src/nw_pci
@@ -930,10 +1577,21 @@ compile() {
 	shift 2
 	"${CC_ARGS[@]}" "$@" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
 }
+compile_awdl() {
+	local src="$1" obj="$2"
+	"$CLANG_BIN" -target "${ARCH}-apple-ios16.5" \
+		-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fno-strict-aliasing -nostdinc \
+		-isystem "$W/shim/libc" -isystem "$CINC" -std=gnu11 -O2 -g0 -w "-I$AWDL" \
+		-c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
+}
 for f in "${SOURCES[@]}"; do
 	src="$W/$f.c"
 	[ -f "gen/$f.c" ] && src="gen/$f.c"
 	compile "$src" "obj/$(basename "$f").o" "-I$B/gen/mhi-src" &
+done
+compile "$ROOT/tools/nw_awdl_haotian.c" "obj/nw_awdl_haotian.o" "-I$AWDL" &
+for f in nw_awdl_proto nw_p2p_awdl; do
+	compile_awdl "$AWDL/$f.c" "obj/$f.o" &
 done
 for f in "${MHI[@]}"; do compile "gen/mhi-src/$f.c" "obj/mhi_$f.o" "-I$B/gen/mhi-src" & done
 for f in "${QMI[@]}"; do compile "$L/drivers/soc/qcom/$f.c" "obj/$f.o" & done
@@ -948,7 +1606,7 @@ done
 [ -z "$bad" ] || exit 1
 
 "$LD_BIN" -r -arch "$ARCH" obj/*.o -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
-KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_qdss haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 haotian_wifi_vdev_ac memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+KERNEL="haotian_wifi_note haotian_wifi_diag haotian_wifi_quiet_rddm haotian_wifi_shadow haotian_wifi_iova haotian_wifi_force_wake haotian_wifi_rddm_seen haotian_wifi_cbc_cold haotian_wifi_sol_crash haotian_wifi_coex haotian_wifi_vcmode haotian_wifi_credits haotian_wifi_cycle haotian_wifi_settle haotian_wifi_skip_nss haotian_wifi_skip_sta_ps haotian_wifi_idle_ps haotian_wifi_hw_mode haotian_wifi_sar haotian_wifi_passive haotian_wifi_nm_modem haotian_wifi_just_cycled haotian_wifi_features haotian_wifi_no_cbc haotian_wifi_qdss haotian_wifi_delay_us haotian_wifi_post_hot_rst haotian_wifi_htt_stats haotian_wifi_tx_pace_ms haotian_wifi_max_bw40 haotian_wifi_vdev_ac haotian_awdl_requested haotian_awdl_address haotian_awdl_services haotian_awdl_hostname haotian_awdl_dequeue haotian_awdl_input haotian_awdl_seen haotian_awdl_action haotian_awdl_sync haotian_awdl_now_us haotian_awdl_random haotian_awdl_take_diag_freq memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
 nm -u -j out/all.o | sed 's/^_//' | sort -u > out/undefined.txt
 missing=
 while IFS= read -r s; do
