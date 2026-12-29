@@ -890,8 +890,7 @@ XTRAJOB
 					;;
 			esac
 		fi
-		{
-			cat <<'XPCSINK_HEAD'
+		cat > "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'XPCSINK'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -932,30 +931,12 @@ XTRAJOB
 	<string>com.hakios.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
-XPCSINK_HEAD
-			if [ "$BT_SINK_EXCLUDE" -eq 0 ]; then
-				cat <<'XPCSINK_BT'
 		<key>com.apple.BTAudioHALPlugin.xpc</key>
 		<true/>
 		<key>com.apple.BTServer.le</key>
 		<true/>
 		<key>com.apple.BluetoothDOServer</key>
 		<true/>
-		<key>com.apple.bluetooth.classic.xpc</key>
-		<true/>
-		<key>com.apple.bluetooth.xpc</key>
-		<true/>
-		<key>com.apple.server.bluetooth</key>
-		<true/>
-		<key>com.apple.server.bluetooth.classic.xpc</key>
-		<true/>
-		<key>com.apple.server.bluetooth.general.xpc</key>
-		<true/>
-		<key>com.apple.server.bluetooth.le.att.xpc</key>
-		<true/>
-XPCSINK_BT
-			fi
-			cat <<'XPCSINK_TAIL'
 		<key>com.apple.STExtractionService</key>
 		<true/>
 		<key>com.apple.ScreenTimeAgent.communication</key>
@@ -976,6 +957,10 @@ XPCSINK_BT
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
+		<key>com.apple.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.bluetooth.xpc</key>
+		<true/>
 		<key>com.apple.nearbyd.xpc.nearbyinteraction</key>
 		<true/>
 		<key>com.apple.nearbyd.xpc.nearbyinteraction.observer</key>
@@ -993,6 +978,14 @@ XPCSINK_BT
 		<key>com.apple.passd.payment</key>
 		<true/>
 		<key>com.apple.powerlog.plxpclogger.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth</key>
+		<true/>
+		<key>com.apple.server.bluetooth.classic.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.general.xpc</key>
+		<true/>
+		<key>com.apple.server.bluetooth.le.att.xpc</key>
 		<true/>
 		<key>com.apple.spaceattributiond</key>
 		<true/>
@@ -1020,9 +1013,28 @@ XPCSINK_BT
 	<string>root</string>
 </dict>
 </plist>
-XPCSINK_TAIL
-		} > "$TREE/etc/launchd/com.hakios.xpc-sink.plist"
+XPCSINK
 		if [ "$BT_SINK_EXCLUDE" -eq 1 ]; then
+			"$PY" - "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'BT_UNSINK'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+d = plistlib.loads(p.read_bytes())
+bt_svcs = {
+    "com.apple.BTAudioHALPlugin.xpc",
+    "com.apple.BTServer.le",
+    "com.apple.BluetoothDOServer",
+    "com.apple.bluetooth.classic.xpc",
+    "com.apple.bluetooth.xpc",
+    "com.apple.server.bluetooth",
+    "com.apple.server.bluetooth.classic.xpc",
+    "com.apple.server.bluetooth.general.xpc",
+    "com.apple.server.bluetooth.le.att.xpc",
+}
+ms = d.get("MachServices", {})
+for k in bt_svcs:
+    ms.pop(k, None)
+p.write_bytes(plistlib.dumps(d, fmt=plistlib.FMT_XML))
+BT_UNSINK
 			echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (wifip2pd + native BT live)"
 		else
 			echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (wifip2pd live; BT sunk)"

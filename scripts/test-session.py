@@ -46,7 +46,7 @@ import re
 def check_sink(config):
     services = set(config['MachServices'])
     immediate = set(config['ImmediateRejectServices'])
-    protected = ('airplayd', 'endpointmanager.xpc', 'fairplayd', 'locationd', 'wifid',
+    protected = ('airplayd', 'endpointmanager.xpc', 'fairplayd', 'locationd', 'wifid', 'wifip2pd',
                  'audioanalyticsd', 'remindd', 'maps', 'commcenter', 'chronod', 'cloudd')
     assert not any(token in name.lower() for token in protected for name in services)
     assert immediate <= services
