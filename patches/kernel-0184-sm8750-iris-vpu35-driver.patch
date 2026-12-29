@@ -114,7 +114,7 @@ new file mode 100644
 +/* Low-latency AVC: one NV12 frame in, one Annex B access unit out. */
 +#define IRIS_MIN_DIM 64
 +#define IRIS_MAX_BITSTREAM_BYTES (4u * 1024u * 1024u)
-+#define IRIS_AVC_MAX_PIXELS (1920 * 1080)
++#define IRIS_AVC_MAX_PIXELS (2880 * 1440)
 +#define IRIS_AVC_MIN_BITRATE 64000
 +#define IRIS_AVC_MAX_INTERVAL 600
 +
@@ -2955,7 +2955,7 @@ new file mode 100644
 +	uint64_t total = partial_size;
 +	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
 +	if (total > IRIS_IOVA_SESSION_STRIDE ||
-+	    (uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE) {
++	    (uint64_t)s->raw_frame_size * (s->bitrate ? 1u : IRIS_RAW_POOL_COUNT) > IRIS_IOVA_RAW_SESSION_STRIDE) {
 +		iris_say("static buffer range unsupported slot=%u internal=%llu raw=%u\n",
 +		    s->session_id, (unsigned long long)total, s->raw_frame_size);
 +		return EOPNOTSUPP;
@@ -3692,8 +3692,8 @@ new file mode 100644
 +	  IRIS_VP9_MAX_MBPF, IRIS_VP9_MAX_SESSIONS, 9u },
 +	{ IRIS_CODEC_AV1,  false, IRIS_MIN_DIM, IRIS_MIN_DIM, IRIS_MAX_WIDTH, IRIS_MAX_HEIGHT,
 +	  139264u, IRIS_MAX_SESSIONS, 11u },
-+	{ IRIS_CODEC_H264, true,  IRIS_MIN_DIM, IRIS_MIN_DIM, 1920u,          1920u,
-+	  (1920u * 1088u) / 256u, IRIS_MAX_SESSIONS, 1u },
++	{ IRIS_CODEC_H264, true,  IRIS_MIN_DIM, IRIS_MIN_DIM, 2880u,          2880u,
++	  (2880u * 1440u) / 256u, IRIS_MAX_SESSIONS, 1u },
 +};
 +
 +static const struct iris_codec_caps *
@@ -4525,8 +4525,8 @@ new file mode 100644
 +	sizes[0] = 4u * iris_align(iris_align(w * h * 3u / 2u, 256u) + sao, 256u) + 512u;
 +	sizes[1] = 4u * iris_align(48u * (mb + 32u), 256u) +
 +	    6u * iris_align(((w + 127u) / 128u) * 32u * (h / 16u), 256u);
-+	sizes[2] = 1024u * 1024u;
-+	sizes[3] = 4u * 1024u * 1024u;
++	sizes[2] = 2u * 1024u * 1024u;
++	sizes[3] = 6u * 1024u * 1024u;
 +	sizes[4] = 204800u;
 +	/* SCRATCH_2 is one bitstream-port DPB containing the reference plus three
 +	 * reconstruction surfaces. Both metadata planes use the luma tile grid. */

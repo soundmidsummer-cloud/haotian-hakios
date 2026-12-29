@@ -102,7 +102,7 @@ void finalize(CFTypeRef object)
 
 OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictionaryRef)
 {
-    if (size.width < 16 || size.height < 16 || size.width > 1920 || size.height > 1920 ||
+    if (size.width < 16 || size.height < 16 || size.width > 2880 || size.height > 2880 ||
         (size.width | size.height) & 1) {
         iris_plugin_log("iris_avc[%s]: start rejected dim %dx%d\n", getprogname(), (int)size.width, (int)size.height);
         return kVTParameterErr;

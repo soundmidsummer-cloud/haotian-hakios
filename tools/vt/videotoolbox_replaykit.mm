@@ -1,6 +1,8 @@
 /* Scale ReplayKit SDR recordings and capture dimensions that exceed Iris encoder limits and log Photos save diagnostics. */
+#import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -30,6 +32,7 @@ IMP original_show_alert_failed;
 IMP original_ph_changes;
 IMP original_ph_changes_wait;
 IMP original_ph_create_video;
+IMP original_ph_add_res_url;
 IMP original_ph_auth_status;
 IMP original_ph_auth_level;
 pthread_mutex_t scaled_writer_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -119,13 +122,22 @@ void log_nserror(const char *tag, const char *path, id err_obj)
         tag, p, sz_buf, dom ? dom : "?", (long)err.code, desc ? desc : "?");
 
     if (err.userInfo) {
-        NSString *fail = [err.userInfo objectForKey:NSLocalizedFailureReasonErrorKey];
-        if ([fail isKindOfClass:[NSString class]]) {
-            iris_plugin_log("iris_rk: %s failureReason=%s\n", tag, [fail UTF8String] ?: "?");
+        NSString *ui = [err.userInfo description];
+        if (ui) {
+            iris_plugin_log("iris_rk: %s userInfo=%.512s\n", tag, [ui UTF8String] ?: "?");
         }
-        NSString *dbg = [err.userInfo objectForKey:@"NSDebugDescription"];
-        if ([dbg isKindOfClass:[NSString class]]) {
-            iris_plugin_log("iris_rk: %s debugDesc=%s\n", tag, [dbg UTF8String] ?: "?");
+        NSArray *multi = [err.userInfo objectForKey:@"NSMultipleUnderlyingErrorsKey"];
+        if ([multi isKindOfClass:[NSArray class]]) {
+            for (NSUInteger i = 0; i < multi.count && i < 4; i++) {
+                id sub = [multi objectAtIndex:i];
+                if ([sub isKindOfClass:[NSError class]]) {
+                    NSError *se = (NSError *)sub;
+                    iris_plugin_log("iris_rk: %s multi[%lu]=%s:%ld (%s)\n",
+                        tag, (unsigned long)i,
+                        se.domain ? [se.domain UTF8String] : "?", (long)se.code,
+                        se.localizedDescription ? [se.localizedDescription UTF8String] : "?");
+                }
+            }
         }
     }
 
@@ -315,14 +327,33 @@ void log_video_compat(const char *path_c)
     typedef BOOL (*compat_fn)(NSString *);
     compat_fn fn = (compat_fn)dlsym(RTLD_DEFAULT, "UIVideoAtPathIsCompatibleWithSavedPhotosAlbum");
     int r_ok = (access(path_c, R_OK) == 0) ? 1 : 0;
+    NSString *ns = [NSString stringWithUTF8String:path_c];
     if (fn) {
-        NSString *ns = [NSString stringWithUTF8String:path_c];
         BOOL compat = ns ? fn(ns) : NO;
         iris_plugin_log("iris_rk: pre-export check path=%s r_ok=%d ui_video_compat=%d\n",
             path_c, r_ok, compat ? 1 : 0);
     } else {
         iris_plugin_log("iris_rk: pre-export check path=%s r_ok=%d ui_video_compat=nosym\n",
             path_c, r_ok);
+    }
+    Class url_asset_cls = objc_getClass("AVURLAsset");
+    if (url_asset_cls && ns) {
+        NSURL *u = [NSURL fileURLWithPath:ns];
+        SEL sel_new = sel_registerName("URLAssetWithURL:options:");
+        if (u && [url_asset_cls respondsToSelector:sel_new]) {
+            id asset = ((id (*)(id, SEL, id, id))objc_msgSend)(url_asset_cls, sel_new, u, nil);
+            if (asset) {
+                BOOL playable = [asset respondsToSelector:sel_registerName("isPlayable")] ?
+                    ((BOOL (*)(id, SEL))objc_msgSend)(asset, sel_registerName("isPlayable")) : NO;
+                NSArray *tracks = [asset respondsToSelector:sel_registerName("tracks")] ?
+                    ((NSArray *(*)(id, SEL))objc_msgSend)(asset, sel_registerName("tracks")) : nil;
+                CMTime dur = [asset respondsToSelector:sel_registerName("duration")] ?
+                    ((CMTime (*)(id, SEL))objc_msgSend)(asset, sel_registerName("duration")) : kCMTimeInvalid;
+                double dur_s = CMTIME_IS_NUMERIC(dur) ? CMTimeGetSeconds(dur) : -1.0;
+                iris_plugin_log("iris_rk: AVURLAsset playable=%d dur=%.3fs tracks=%lu\n",
+                    playable ? 1 : 0, dur_s, (unsigned long)(tracks ? tracks.count : 0));
+            }
+        }
     }
 }
 
@@ -382,17 +413,62 @@ void replaced_ph_changes(id self, SEL _cmd, id change_block, id completion)
 
 BOOL replaced_ph_changes_wait(id self, SEL _cmd, id change_block, NSError **error_out)
 {
+    static __thread int in_fallback = 0;
     typedef BOOL (*orig_fn)(id, SEL, id, NSError **);
     NSError *local_err = nil;
     NSError **ptr = error_out ? error_out : &local_err;
     BOOL ok = ((orig_fn)original_ph_changes_wait)(self, _cmd, change_block, ptr);
     char path_copy[1024];
     copy_last_output_path(path_copy, sizeof(path_copy));
-    iris_plugin_log("iris_rk: PHPhotoLibrary performChangesAndWait ok=%d\n", ok ? 1 : 0);
+    iris_plugin_log("iris_rk: PHPhotoLibrary performChangesAndWait ok=%d (fb=%d)\n", ok ? 1 : 0, in_fallback);
     if (!ok || *ptr) {
         log_nserror("PHPhotoLibrary.performChangesAndWait", path_copy, *ptr);
     }
+    if (!ok && !in_fallback && *ptr &&
+        [(*ptr).domain isEqualToString:@"PHPhotosErrorDomain"] && (*ptr).code == 3302 &&
+        path_copy[0] != '\0' && access(path_copy, R_OK) == 0) {
+        Class req_cls = objc_getClass("PHAssetChangeRequest");
+        SEL sel_vid = sel_registerName("creationRequestForAssetFromVideoAtFileURL:");
+        NSURL *file_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path_copy]];
+        if (req_cls && file_url && [req_cls respondsToSelector:sel_vid]) {
+            in_fallback = 1;
+            NSError *fb_err = nil;
+            void (^fb_block)(void) = ^{
+                ((id (*)(id, SEL, id))objc_msgSend)(req_cls, sel_vid, file_url);
+            };
+            BOOL fb_ok = ((orig_fn)original_ph_changes_wait)(self, _cmd, fb_block, &fb_err);
+            in_fallback = 0;
+            iris_plugin_log("iris_rk: fallback creationRequestForAssetFromVideoAtFileURL ok=%d\n", fb_ok ? 1 : 0);
+            if (!fb_ok || fb_err) {
+                log_nserror("PHPhotoLibrary.fallback", path_copy, fb_err);
+            }
+            if (fb_ok) {
+                *ptr = nil;
+                return YES;
+            }
+        }
+    }
     return ok;
+}
+
+void replaced_ph_add_res_url(id self, SEL _cmd, long rtype, id file_url, id options)
+{
+    typedef void (*orig_fn)(id, SEL, long, id, id);
+    const char *path_c = extract_path_cstr(file_url);
+    BOOL should_move = NO;
+    const char *uti = "?";
+    if (options) {
+        if ([options respondsToSelector:sel_registerName("shouldMoveFile")]) {
+            should_move = ((BOOL (*)(id, SEL))objc_msgSend)(options, sel_registerName("shouldMoveFile"));
+        }
+        if ([options respondsToSelector:sel_registerName("uniformTypeIdentifier")]) {
+            id u = ((id (*)(id, SEL))objc_msgSend)(options, sel_registerName("uniformTypeIdentifier"));
+            if ([u isKindOfClass:[NSString class]]) uti = [(NSString *)u UTF8String] ?: "?";
+        }
+    }
+    iris_plugin_log("iris_rk: PHAssetCreationRequest addResource type=%ld path=%s move=%d uti=%s\n",
+        rtype, path_c ? path_c : "(nil)", should_move ? 1 : 0, uti);
+    ((orig_fn)original_ph_add_res_url)(self, _cmd, rtype, file_url, options);
 }
 
 id replaced_ph_create_video(id self, SEL _cmd, id url)
@@ -474,6 +550,12 @@ void install_ph_hooks(void)
                 "creationRequestForAssetFromVideoAtFileURL:", 3, "@24@0:8@16", false,
                 &original_ph_create_video, (IMP)replaced_ph_create_video);
         }
+    }
+    Class creq = objc_getClass("PHAssetCreationRequest");
+    if (creq) {
+        hook_checked("-[PHAssetCreationRequest]", creq,
+            "addResourceWithType:fileURL:options:", 5, "v40@0:8q16@24@32", false,
+            &original_ph_add_res_url, (IMP)replaced_ph_add_res_url);
     }
 }
 

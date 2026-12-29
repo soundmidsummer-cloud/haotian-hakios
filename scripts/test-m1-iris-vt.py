@@ -246,7 +246,7 @@ def test_vt_and_pack_contracts() -> None:
         fail("pack-darwin26-boot.sh still hardcodes wirelessdisplay_max_count")
     if "com.apple.coremedia.plist" in pack_text:
         fail("pack-darwin26-boot.sh still references removed com.apple.coremedia.plist")
-    if "/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd" not in pack_text:
+    if "/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd assetsd" not in pack_text:
         fail("pack-darwin26-boot.sh missing libhakios-vt.dylib inject.conf line")
     if pack_text.count("/hakios/lib/libhakios-audiomxd.dylib audiomxd") != 1:
         fail("pack-darwin26-boot.sh must inject libhakios-audiomxd.dylib ONLY in the non-VT fallback else branch")
@@ -266,6 +266,9 @@ def test_vt_and_pack_contracts() -> None:
         "PHPhotoLibrary",
         "performChanges:completionHandler:",
         "creationRequestForAssetFromVideoAtFileURL:",
+        "PHAssetCreationRequest",
+        "addResourceWithType:fileURL:options:",
+        "AVURLAsset",
         "UIVideoAtPathIsCompatibleWithSavedPhotosAlbum",
     ):
         if token not in rk_mm:

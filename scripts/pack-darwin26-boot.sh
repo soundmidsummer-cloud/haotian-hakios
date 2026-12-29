@@ -1051,7 +1051,7 @@ fi
 if [ -f "$D26_DIR/libhakios-vt.dylib" ]; then
 	# M1: let audiomxd connect directly to real airplayd (com.apple.coremedia.endpointmanager.xpc)
 	# instead of libhakios-audiomxd.dylib's zero-endpoint stub, and inject Iris/AVC VT plugin.
-	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd\n' >> "$TREE/etc/inject.conf"
+	printf '/hakios/lib/libhakios-vt.dylib videocodecd mediaserverd mediaplaybackd replayd airplayd assetsd\n' >> "$TREE/etc/inject.conf"
 else
 	printf '/hakios/lib/libhakios-audiomxd.dylib audiomxd\n' >> "$TREE/etc/inject.conf"
 fi
