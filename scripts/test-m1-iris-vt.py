@@ -127,6 +127,8 @@ def test_minim2scaler_contract() -> None:
         "m2IsBiplanarYUV",
         "MiniIOSurfaceWaitSharedEvent",
         "MiniIOSurfaceSignalSharedEvent",
+        "#define IOLog(...) hakios_tl(__VA_ARGS__)",
+        "ret == kIOReturnSuccess && req->callback != 0",
     ):
         if token not in text:
             fail(f"MiniM2Scaler / kernel-0185 missing required symbol: {token}")
@@ -220,6 +222,8 @@ def test_vt_and_pack_contracts() -> None:
         "AVConferenceBasedScreenMirroring",
         "en0_ipv4_addr",
         "en0 ipv4 up",
+        "kVTCompressionPropertyKey_DataRateLimits",
+        "is_airplay",
     ):
         if token not in avc_mm:
             fail(f"videotoolbox_avc.mm missing: {token}")

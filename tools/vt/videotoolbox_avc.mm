@@ -56,6 +56,9 @@ struct Encoder {
     CMVideoDimensions size;
     CMVideoFormatDescriptionRef format;
     int bitrate, fps, interval;
+    bool is_airplay;
+    bool bitrate_set;
+    unsigned int prop_log_count;
 };
 
 Encoder *storage(CFTypeRef object)
@@ -117,6 +120,10 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     Encoder *e = storage(object);
     e->session = session;
     e->size = size;
+    if (e->is_airplay && !e->bitrate_set) {
+        int pixels = (int)size.width * (int)size.height;
+        e->bitrate = pixels > (1920 * 1080) ? 14000000 : 10000000;
+    }
     iris_plugin_log("iris_avc[%s]: start %dx%d bitrate=%d fps=%d\n",
         getprogname(), (int)size.width, (int)size.height, e->bitrate, e->fps);
     NSDictionary *attributes = @{
@@ -343,11 +350,15 @@ OSStatus supported(CFTypeRef, CFDictionaryRef *out)
     NSDictionary *profile = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
         (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
         (id)kVTPropertySupportedValueListKey:@[(id)ANNIBALE_AVC_PROFILE_LEVEL]};
+    NSDictionary *readwrite = @{(id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
     *out = (CFDictionaryRef)[@{(id)kVTCompressionPropertyKey_AverageBitRate:number,
+        (id)kVTCompressionPropertyKey_DataRateLimits:readwrite,
+        (id)kVTCompressionPropertyKey_RealTime:boolean,
         (id)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder:acceleration,
         (id)kVTCompressionPropertyKey_ExpectedFrameRate:number,
         (id)kVTCompressionPropertyKey_AllowFrameReordering:boolean,
         (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number,
+        (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:number,
         (id)kVTCompressionPropertyKey_ProfileLevel:profile} copy];
     return noErr;
 }
@@ -356,6 +367,7 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
 {
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) *out = CFRetain(kCFBooleanFalse);
+    else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) *out = CFRetain(kCFBooleanTrue);
 #ifdef ANNIBALE_OPENH264
     else if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) *out = CFRetain(kCFBooleanFalse);
 #else
@@ -364,6 +376,7 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
     else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) *out = CFRetain(@(e->bitrate));
     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) *out = CFRetain(@(e->fps));
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *out = CFRetain(@(e->interval));
+    else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) *out = CFRetain(@((double)e->interval / (e->fps > 0 ? e->fps : 30)));
     else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) *out = CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
     else return kVTPropertyNotSupportedErr;
     return noErr;
@@ -374,9 +387,63 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
         return value == kCFBooleanFalse ? noErr : kVTPropertyNotSupportedErr;
+    if (CFEqual(key, kVTCompressionPropertyKey_RealTime))
+        return value && CFGetTypeID(value) == CFBooleanGetTypeID() ? noErr : kVTParameterErr;
     if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
         return value && CFEqual(value, ANNIBALE_AVC_PROFILE_LEVEL) ? noErr : kVTParameterErr;
+    if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+        if (!value || CFGetTypeID(value) != CFArrayGetTypeID()) return kVTParameterErr;
+        NSArray *arr = (NSArray *)value;
+        if (arr.count < 2 || ![arr[0] isKindOfClass:[NSNumber class]] || ![arr[1] isKindOfClass:[NSNumber class]])
+            return kVTParameterErr;
+        double bytes = [arr[0] doubleValue];
+        double secs = [arr[1] doubleValue];
+        if (bytes <= 0.0 || secs <= 0.0) return kVTParameterErr;
+        long long bps = (long long)(bytes * 8.0 / secs + 0.5);
+        if (e->is_airplay) {
+            int pixels = (int)e->size.width * (int)e->size.height;
+            long long floor_bps = pixels > (1920 * 1080) ? 12000000LL : 8000000LL;
+            if (bps < floor_bps) bps = floor_bps;
+        }
+#ifndef ANNIBALE_OPENH264
+        if (bps < IRIS_AVC_MIN_BITRATE) bps = IRIS_AVC_MIN_BITRATE;
+#else
+        if (bps < 64000LL) bps = 64000LL;
+#endif
+        if (bps > 50000000LL) bps = 50000000LL;
+        int prev = e->bitrate;
+        e->bitrate = (int)bps;
+        e->bitrate_set = true;
+        if (e->is_airplay && e->prop_log_count < 16) {
+            e->prop_log_count++;
+            iris_plugin_log("iris_avc[airplayd]: set DataRateLimits %.0fB/%.2fs -> bitrate=%d (prev=%d sid=%u)\n",
+                bytes, secs, e->bitrate, prev,
+#ifdef ANNIBALE_OPENH264
+                0u
+#else
+                e->sid
+#endif
+            );
+        }
+#ifndef ANNIBALE_OPENH264
+        if (e->sid && (e->bitrate >= prev * 2 || e->bitrate * 2 <= prev)) stop(e);
+#endif
+        return noErr;
+    }
     if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTPropertyNotSupportedErr;
+    if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
+        double secs = [(NSNumber *)value doubleValue];
+        if (secs <= 0.0) return kVTParameterErr;
+        int frames = (int)(secs * (e->fps > 0 ? e->fps : 60) + 0.5);
+        if (frames < 1) frames = 1;
+#ifndef ANNIBALE_OPENH264
+        if (frames > IRIS_AVC_MAX_INTERVAL) frames = IRIS_AVC_MAX_INTERVAL;
+#else
+        if (frames > 10000) frames = 10000;
+#endif
+        e->interval = frames;
+        return noErr;
+    }
     int n = [(NSNumber *)value intValue];
     if (n <= 0) return kVTParameterErr;
 #ifndef ANNIBALE_OPENH264
@@ -384,14 +451,47 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
         (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n > IRIS_AVC_MAX_INTERVAL))
         return kVTParameterErr;
 #endif
-    int *target;
-    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && n <= 50000000) target = &e->bitrate;
-    else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) && n <= 60) target = &e->fps;
-    else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n <= 10000) target = &e->interval;
-    else return kVTPropertyNotSupportedErr;
-    if (*target == n) return noErr;
+    int *target = nullptr;
+    bool is_bitrate = false;
+    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && n <= 50000000) {
+        target = &e->bitrate;
+        is_bitrate = true;
+        if (e->is_airplay) {
+            int pixels = (int)e->size.width * (int)e->size.height;
+            int floor_bps = pixels > (1920 * 1080) ? 12000000 : 8000000;
+            if (n < floor_bps) n = floor_bps;
+        }
+        e->bitrate_set = true;
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) && n <= 60) {
+        target = &e->fps;
+    } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n <= 10000) {
+        target = &e->interval;
+    } else {
+        return kVTPropertyNotSupportedErr;
+    }
+    int prev = *target;
+    if (prev == n) return noErr;
     *target = n;
+    if (e->is_airplay && e->prop_log_count < 16) {
+        e->prop_log_count++;
+        const char *kname = is_bitrate ? "AverageBitRate" :
+            (target == &e->fps ? "ExpectedFrameRate" : "MaxKeyFrameInterval");
+        iris_plugin_log("iris_avc[airplayd]: set %s %d -> %d (sid=%u)\n", kname, prev, n,
+#ifdef ANNIBALE_OPENH264
+            0u
+#else
+            e->sid
+#endif
+        );
+    }
+#ifdef ANNIBALE_OPENH264
     stop(e);
+#else
+    /* Do not tear down & reopen the VPU35 hardware session on live fps/interval tweaks
+     * or small bitrate jitter — reopening stalls mirroring and drops frames. */
+    if (!e->sid) return noErr;
+    if (is_bitrate && (n >= prev * 2 || n * 2 <= prev)) stop(e);
+#endif
     return noErr;
 }
 
@@ -432,9 +532,13 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
 #ifndef ANNIBALE_OPENH264
         e->fd = -1;
 #endif
-        e->bitrate = 4000000;
+        const char *prog = getprogname();
+        e->is_airplay = prog && strcmp(prog, "airplayd") == 0;
+        e->bitrate_set = false;
+        e->prop_log_count = 0;
+        e->bitrate = e->is_airplay ? 14000000 : 4000000;
         e->interval = 60;
-        e->fps = 30;
+        e->fps = e->is_airplay ? 60 : 30;
     }
     return err;
 }

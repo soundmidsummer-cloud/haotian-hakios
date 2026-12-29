@@ -2,7 +2,7 @@ diff --git a/drivers/iokit/MiniM2Scaler.cpp b/drivers/iokit/MiniM2Scaler.cpp
 new file mode 100644
 --- /dev/null
 +++ b/drivers/iokit/MiniM2Scaler.cpp
-@@ -0,0 +1,1197 @@
+@@ -0,0 +1,1234 @@
 +﻿/*
 + * MiniM2Scaler: stand-in for AppleM2ScalerCSCDriver (IOSurfaceAccelerator.framework).
 + *
@@ -24,6 +24,10 @@ new file mode 100644
 +
 +#include "MiniDrivers.h"
 +#include "MiniIOSurface.h"
++
++extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
++/* Route MiniM2Scaler IOLog to the loader's live log buffer once userspace owns console. */
++#define IOLog(...) hakios_tl(__VA_ARGS__)
 +
 +#define FOURCC(a, b, c, d) \
 +	((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -645,12 +649,16 @@ new file mode 100644
 +m2VideoRange(const uint8_t *src, uint32_t srcPitch, uint8_t *dst, uint32_t dstPitch,
 +    uint32_t width, uint32_t rows, const volatile uint32_t *abortGen, uint32_t startGen)
 +{
++	uint8_t lut[256];
++	for (unsigned i = 0; i < 256u; i++) {
++		lut[i] = (uint8_t)(16u + (Span * i + 127u) / 255u);
++	}
 +	for (uint32_t y = 0; y < rows; y++) {
 +		if (m2Aborted(abortGen, startGen)) return false;
 +		const uint8_t *in = src + (size_t)y * srcPitch;
 +		uint8_t *out = dst + (size_t)y * dstPitch;
 +		for (uint32_t x = 0; x < width; x++) {
-+			out[x] = (uint8_t)(16u + (Span * in[x] + 127u) / 255u);
++			out[x] = lut[in[x]];
 +		}
 +	}
 +	return true;
@@ -715,24 +723,49 @@ new file mode 100644
 +
 +	m2LogTransfer(req, sfmt, sw0, sh0, dfmt, dw0, dh0, dx0, dy0, dw, dh);
 +
-+	/* Full-frame BGRA writeback. Match the general path's sample positions,
-+	 * computing chroma only for the top left pixel in each 2x2 block. */
-+	if (sfmt == FOURCC('B', 'G', 'R', 'A') && dfmt == FOURCC('4', '2', '0', 'f') &&
++	/* Full-frame BGRA -> 420f/420v writeback without per-pixel division.
++	 * Match the general path's sample positions, computing chroma only for the
++	 * top-left pixel in each 2x2 block. */
++	if (sfmt == FOURCC('B', 'G', 'R', 'A') &&
++	    (dfmt == FOURCC('4', '2', '0', 'f') || dfmt == FOURCC('4', '2', '0', 'v')) &&
 +	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
 +	    sw16 == maxSX && sh16 == maxSY && sbpe0 == 4 && dbpe0 == 1 && dbpe1 == 2 &&
 +	    dw1p >= dw / 2 && dh1p >= dh / 2) {
++		bool fullRange = (dfmt == FOURCC('4', '2', '0', 'f'));
++		bool exact = (sw0 == dw && sh0 == dh);
++		uint64_t stepX = exact ? (1ULL << 16) : (((uint64_t)sw0 << 16) / dw);
++		uint64_t stepY = exact ? (1ULL << 16) : (((uint64_t)sh0 << 16) / dh);
 +		for (uint32_t y = 0; y < dh; y++) {
 +			if (m2Aborted(abortGen, startGen)) return kIOReturnAborted;
-+			const uint8_t *row = sp0 + ((uint64_t)y * sh0 / dh) * sbpr0;
++			uint32_t sy = exact ? y : (uint32_t)((y * stepY) >> 16);
++			if (sy >= sh0) sy = sh0 - 1;
++			const uint8_t *row = sp0 + (size_t)sy * sbpr0;
 +			uint8_t *luma = dp0 + (size_t)y * dbpr0;
-+			uint8_t *uv = dp1 + (size_t)(y / 2) * dbpr1;
++			uint8_t *uv = ((y & 1u) == 0) ? (dp1 + (size_t)(y >> 1) * dbpr1) : NULL;
++			uint64_t fx = 0;
 +			for (uint32_t x = 0; x < dw; x++) {
-+				const uint8_t *pixel = row + ((uint64_t)x * sw0 / dw) * 4;
++				const uint8_t *pixel;
++				if (exact) {
++					pixel = row + (size_t)x * 4u;
++				} else {
++					uint32_t sx = (uint32_t)(fx >> 16);
++					if (sx >= sw0) sx = sw0 - 1;
++					pixel = row + (size_t)sx * 4u;
++					fx += stepX;
++				}
 +				int b = pixel[0], g = pixel[1], r = pixel[2];
-+				luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
-+				if (((x | y) & 1u) == 0) {
-+					uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
-+					uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
++				if (fullRange) {
++					luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
++					if (uv != NULL && (x & 1u) == 0) {
++						uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
++						uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
++					}
++				} else {
++					luma[x] = (uint8_t)clampS32(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16, 16, 235);
++					if (uv != NULL && (x & 1u) == 0) {
++						uv[x] = (uint8_t)clampS32(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128, 16, 240);
++						uv[x + 1] = (uint8_t)clampS32(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128, 16, 240);
++					}
 +				}
 +			}
 +		}
@@ -1101,7 +1134,11 @@ new file mode 100644
 +		if (req->dstEventPort != 0 && req->dstEventSignal != 0) {
 +			(void) MiniIOSurfaceSignalSharedEvent(fTask, req->dstEventPort, req->dstEventSignal);
 +		}
-+		if (req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0) {
++		/* Only deliver an async completion when the transfer succeeded.
++		 * CA::WindowServer::IOSurface::copy_iosurface invokes msr_transfer_complete()
++		 * synchronously and frees refcon2 on any non-zero synchronous return; sending
++		 * sendAsyncResult64 on error causes a double-complete UAF SIGSEGV in backboardd. */
++		if (ret == kIOReturnSuccess && req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0) {
 +			OSAsyncReference64 ref;
 +			bool shouldSend = false;
 +
