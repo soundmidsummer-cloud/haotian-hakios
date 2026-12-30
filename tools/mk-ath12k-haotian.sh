@@ -108,10 +108,17 @@ def sub(old, new, n=1):
 PY_TAIL='
 open(p, "w").write(s)'
 
-# 1. Smaller RX rings for lowdma window + RX refill shortfall tracking (refill_pending)
+# 1. Smaller RX rings for lowdma window + RX refill shortfall tracking (refill_pending) + 0007 monitor status buffer size
 edit ath12k-src/dp.h "$PY_HEAD
 sub('#define DP_RXDMA_BUF_RING_SIZE\t\t4096', '#define DP_RXDMA_BUF_RING_SIZE\t\t512')
 sub('#define DP_RX_MAC_BUF_RING_SIZE\t\t2048', '#define DP_RX_MAC_BUF_RING_SIZE\t\t128')
+sub('#define RX_MON_STATUS_BUF_RESERVATION\t128\n'
+    '#define RX_MON_STATUS_BUF_SIZE\t\t(RX_MON_STATUS_BASE_BUF_SIZE - \\\\\n'
+    '\t\t\t\t (RX_MON_STATUS_BUF_RESERVATION + \\\\\n'
+    '\t\t\t\t  RX_MON_STATUS_BUF_ALIGN + \\\\\n'
+    '\t\t\t\t  SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))\n',
+    '/* 0007-monitor-status-size: shim allocates skb_shared_info outside DMA buffer */\n'
+    '#define RX_MON_STATUS_BUF_SIZE\t\tRX_MON_STATUS_BASE_BUF_SIZE\n')
 sub('struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint bufs_max;\n};',
     'struct dp_rxdma_ring {\n\tstruct dp_srng refill_buf_ring;\n\tint refill_pending; /* outstanding replacements, protected by srng->lock */\n\tint bufs_max;\n};')$PY_TAIL"
 
@@ -1433,7 +1440,16 @@ sub('\t\tif (ar->monitor_started)\n'
     '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n',
     '\t\tif (ar->monitor_started || nw_awdl_listening(ath12k_ar_to_hw(ar)))\n'
     '\t\t\tnum_buffs_reaped =\n'
-    '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n')$PY_TAIL"
+    '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n')
+sub('\t\t\t\tath12k_warn(ab,\n'
+    '\t\t\t\t\t    \"mon status DONE not set %llx, buf_id %d\\\\n\",\n'
+    '\t\t\t\t\t    le64_get_bits(tlv->tl, HAL_TLV_HDR_TAG),\n'
+    '\t\t\t\t\t    buf_id);\n',
+    '\t\t\t\t{ static unsigned mon_done_warns;\n'
+    '\t\t\t\t  if (mon_done_warns++ < 8u)\n'
+    '\t\t\t\t\tath12k_warn(ab, \"mon status DONE not set %llx, buf_id %d\\\\n\",\n'
+    '\t\t\t\t\t\t    le64_get_bits(tlv->tl, HAL_TLV_HDR_TAG), buf_id);\n'
+    '\t\t\t\t}\n')$PY_TAIL"
 
 # 0008 wifi7/hw.c + wmi.c: off-channel P2P_DEVICE data TX, deflink fallback, & completion event
 edit src/nw_mac80211.c "$PY_HEAD
@@ -1441,10 +1457,13 @@ sub('void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *s
     'void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) {\n'
     '  static unsigned awdl_tx_logs;\n'
     '  (void)hw;\n'
-    '  if (skb && (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) && awdl_tx_logs++ < 32u) {\n'
-    '    unsigned ok = !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK));\n'
-    '    lx_log(6, \"lx: off-channel %s TX: %u bytes, firmware success %u\",\n'
-    '        (skb->len >= 1 && (skb->data[0] & 0x0c) == 8) ? \"data\" : \"management\", skb->len, ok);\n'
+    '  if (skb && (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN)) {\n'
+    '    unsigned n = awdl_tx_logs++;\n'
+    '    if (n < 16u || (n & 63u) == 0u) {\n'
+    '      unsigned ok = !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK));\n'
+    '      lx_log(6, \"lx: off-channel %s TX #%u: %u bytes, firmware success %u\",\n'
+    '          (skb->len >= 1 && (skb->data[0] & 0x0c) == 8) ? \"data\" : \"management\", n, skb->len, ok);\n'
+    '    }\n'
     '  }\n'
     '  kfree_skb(skb); }')$PY_TAIL"
 
@@ -1558,7 +1577,7 @@ sub('    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan
     '    if (kind == REQ_SCAN) { nw_awdl_quiesce(g_hw, g_ops); do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0); }\n')
 sub('    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }\n',
     '    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued();\n'
-    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, g_scan_running || g_connect_waits); } }\n')
+    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, g_scan_running || g_connect_waits || C.bmiss_at != 0); } }\n')
 sub('  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n',
     '  nw_awdl_reset();\n  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n')$PY_TAIL"
 

@@ -1,0 +1,126 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0192: patch NULL H4 transport +0x60/+0x68 slots in 23G90 bluetoothd
+
+- darwin/userland/inject_bluetool.c (libhakios-bluetool.dylib):
+  * On iOS 26.6.2 (23G90), /usr/sbin/bluetoothd's legacy "H4" transport struct
+    (type=1, name="H4") in __DATA leaves slots +0x60 and +0x68 as NULL.
+  * Tapping Bluetooth OFF calls slot +0x60 unconditionally via `braaz x0`
+    (bluetoothd+0x22ef8c), triggering ARM64e FPAC SIGKILL
+    (OS_REASON_PAC_EXCEPTION namespace 28 code 0x105) before Dynamic Store
+    transitions to Off, causing the toggle to bounce back ON and bluetoothd to
+    enter a 10 s crash loop while Settings stays open.
+  * Re-enabling Bluetooth checks slot +0x68 (bluetoothd+0x22efe0) and aborts
+    with "FATAL ERROR - can't find sniffLogONly function" if NULL.
+  * When loaded into bluetoothd (paired with /etc/inject.conf in
+    pack-darwin26-boot.sh), dynamically locate the H4 struct in __DATA,
+    verify its name pointer lies within __TEXT and core slots +0x10..+0x48 are
+    populated, and populate NULL +0x60/+0x68 with a PAC-signed (IA, disc=0)
+    no-op function matching the other transports.
+
+---
+diff --git a/darwin/userland/inject_bluetool.c b/darwin/userland/inject_bluetool.c
+index 76f0d5f..04af006 100644
+--- a/darwin/userland/inject_bluetool.c
++++ b/darwin/userland/inject_bluetool.c
+@@ -25,6 +25,8 @@
+  * whatever the controller's state.
+  */
+ #include <dispatch/dispatch.h>
++#include <mach-o/dyld.h>
++#include <mach-o/getsect.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -33,6 +35,9 @@
+ #include <string.h>
+ #include <sys/sysctl.h>
+ #include <unistd.h>
++#if defined(__has_include) && __has_include(<ptrauth.h>)
++#include <ptrauth.h>
++#endif
+ 
+ /* libxpc, which the SDK here has no header of (as inject_store.c, by its declarations) */
+ typedef void *xpc_object_t;
+@@ -162,12 +167,82 @@ answer(xpc_connection_t peer, xpc_object_t message)
+ 	xpc_release(reply);
+ }
+ 
++/*
++ * iOS 26.6.2 (23G90) /usr/sbin/bluetoothd H4 transport table fix:
++ * The legacy "H4" transport struct (type=1, name="H4") in bluetoothd __DATA
++ * leaves slots +0x60 and +0x68 as NULL. On Bluetooth OFF, bluetoothd+0x22ef8c
++ * unconditionally executes `braaz x0` on slot +0x60 -> ARM64e FPAC trap
++ * (OS_REASON_PAC_EXCEPTION namespace 28 code 0x105), crashing bluetoothd before
++ * Dynamic Store switches to Off. On Bluetooth ON re-init, bluetoothd+0x22efe0
++ * checks slot +0x68 and aborts with "can't find sniffLogONly function" if NULL.
++ * Populate both NULL slots with a PAC-signed IA/disc=0 no-op matching the other
++ * transports (PCIESUN, APPLEBT, H4BC, APPLEPCIE).
++ */
++static int
++bt_h4_noop(void)
++{
++	return 0;
++}
++
++static void
++bt_patch_h4_transport(void)
++{
++	const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
++	unsigned long text_sz = 0, data_sz = 0;
++	uint8_t *text, *data;
++
++	if (hdr == NULL) {
++		return;
++	}
++	text = getsegmentdata(hdr, "__TEXT", &text_sz);
++	data = getsegmentdata(hdr, "__DATA", &data_sz);
++	if (text == NULL || data == NULL || data_sz < 0x70u) {
++		return;
++	}
++	uintptr_t text_lo = (uintptr_t)text;
++	uintptr_t text_hi = text_lo + (uintptr_t)text_sz;
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
++	void *raw_noop = ptrauth_strip((void *)bt_h4_noop, ptrauth_key_asia);
++	void *signed_noop = ptrauth_sign_unauthenticated(raw_noop, ptrauth_key_asia, 0);
++#else
++	void *signed_noop = (void *)bt_h4_noop;
++#endif
++	for (unsigned long off = 0; off + 0x70u <= data_sz; off += 8u) {
++		uint64_t *slot = (uint64_t *)(data + off);
++		if (slot[0] != 1ull) {
++			continue;
++		}
++		uintptr_t name_va = (uintptr_t)slot[1];
++		if (name_va < text_lo || name_va + 3u > text_hi) {
++			continue;
++		}
++		const char *name = (const char *)name_va;
++		if (name[0] != 'H' || name[1] != '4' || name[2] != '\0') {
++			continue;
++		}
++		if (slot[2] == 0 || slot[3] == 0 || slot[4] == 0 || slot[9] == 0) {
++			continue;
++		}
++		if (slot[12] == 0 && slot[13] == 0) {
++			slot[12] = (uint64_t)(uintptr_t)signed_noop;
++			slot[13] = (uint64_t)(uintptr_t)signed_noop;
++			say("hakios: bluetoothd: patched H4 transport +0x60/+0x68 at __DATA+0x%lx\n", off);
++			return;
++		}
++	}
++	say("hakios: bluetoothd: H4 transport struct not found (or already patched)\n");
++}
++
+ __attribute__((constructor))
+ static void
+ bluetool_init(void)
+ {
+ 	xpc_connection_t listener;
+ 
++	if (strcmp(getprogname(), "bluetoothd") == 0) {
++		bt_patch_h4_transport();
++		return;
++	}
+ 	if (strcmp(getprogname(), "BlueTool") != 0) {
+ 		return;
+ 	}

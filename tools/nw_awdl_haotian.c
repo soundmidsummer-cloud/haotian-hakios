@@ -256,7 +256,7 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 		}
 	}
 	g_awdl.next_freq = alternate;
-	g_awdl.next_due_us = now + 64000u;
+	g_awdl.next_due_us = now + 120000u;
 }
 
 void

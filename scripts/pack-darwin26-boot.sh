@@ -1070,7 +1070,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
 /hakios/lib/libhakios-brightness.dylib backboardd SpringBoard Preferences DisplayAndBrightnessSettingsExt ControlCenterControlsExtension
-/hakios/lib/libhakios-bluetool.dylib BlueTool
+/hakios/lib/libhakios-bluetool.dylib BlueTool bluetoothd
 /hakios/lib/libhakios-gnss.dylib gpsd
 /hakios/lib/liblocationd-silo.dylib locationd
 /hakios/lib/libhakios-locationd.dylib locationd
@@ -1095,7 +1095,7 @@ else
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-chrono.dylib chronod
-/hakios/lib/libhakios-bluetool.dylib BlueTool
+/hakios/lib/libhakios-bluetool.dylib BlueTool bluetoothd
 /hakios/lib/libhakios-gnss.dylib gpsd
 /hakios/lib/liblocationd-silo.dylib locationd
 /hakios/lib/libhakios-locationd.dylib locationd
