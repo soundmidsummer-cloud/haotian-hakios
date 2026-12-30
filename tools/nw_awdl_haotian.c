@@ -258,11 +258,12 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 	}
 
 	if (proto->has_master_sync) {
-		const uint64_t lead = 35000u;
+		/* Measured aligned ROC setup on WCN7861 is 9-16 ms; 16 ms lead lands right at slot start. */
+		const uint64_t lead = 16000u;
 		uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
 		for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
 			unsigned freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000u) / 1000u);
-			if (freq == home || (freq != 2437u && freq != 5745u) || target < now + lead + 12000u) {
+			if (freq == home || (freq != 2437u && freq != 5745u) || target < now + lead + 8000u) {
 				continue;
 			}
 			g_awdl.next_freq = freq;
@@ -495,7 +496,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
 	struct ath12k_pdev_mon_stats *stats = &ar->dp.mon_data.rx_mon_stats;
 	struct nw_awdl_proto *proto = g_awdl.proto;
-	const unsigned dwell = 56u, listen_ms = dwell - 16u;
+	const unsigned dwell = 64u, listen_ms = dwell - 14u;
 	bool sync = (address != NULL) && !(channel->flags & IEEE80211_CHAN_NO_IR);
 	unsigned processed = 0, expired = 0;
 
@@ -534,19 +535,20 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 
 	if (!error && sync) {
 		expired = nw_awdl_proto_expire_peers(proto, began_us / 1000u);
-		uint64_t cutoff_us = began_us + 24000u;
+		uint64_t cutoff_us = began_us + 18000u;
 		while (!window->rx.count && !window->received && haotian_awdl_now_us() < cutoff_us) {
 			lx_delay_ms(1);
 		}
 		processed = window->rx.count;
 		expired += ingest_actions(window, proto, 0, processed);
 
-		if ((proto->peer_count || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 30000u) {
+		if ((proto->peer_count || window->received || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 42000u) {
 			error = send_frame(hw, ops, g_awdl.vif, channel, proto, NULL, 0);
-			enum { burst = 6 };
-			uint64_t deadline_us = began_us + 30000u;
+			enum { burst = 8 };
+			uint64_t deadline_us = began_us + 44000u;
 			unsigned sent = 0;
-			while (!error && proto->peer_count && sent < burst && haotian_awdl_now_us() < deadline_us) {
+			while (!error && (proto->peer_count || window->received || proto->service_tlv_len) &&
+			       sent < burst && haotian_awdl_now_us() < deadline_us) {
 				unsigned received = window->received;
 				deliver_data(window, proto, received);
 				if (haotian_awdl_now_us() >= deadline_us || atomic_read(&ar->num_pending_mgmt_tx) >= burst) {

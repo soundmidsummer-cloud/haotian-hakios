@@ -1,0 +1,144 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0194: add BT connection/pairing HCI+ACL trace and awdl0 TCP flag trace
+
+- drivers/board/bt_host.c:
+  * Add concise, per-session rate-limited HCI connection/SSP/LE-pairing command
+    & event tracing (OGF 0x01 excluding inquiry, SSP/auth config, LE conn/LTK,
+    events 0x03..0x08/0x16..0x18/0x31..0x36/0x3e sub 0x01/0x05/0x0a) plus first
+    24 non-debug ACL TX/RX packets (handle + L2CAP CID + first 4 bytes) to
+    pinpoint why Bluetooth pairing fails without a UI prompt.
+- drivers/board/net.c:
+  * Expand awdl0 TX/RX IPv6 packet logging to 24 packets each and include TCP
+    flags byte (SYN/ACK/PSH/FIN/RST) to verify AirDrop TLS handshake progress.
+
+---
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index e8c3f3b..9ad2141 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -126,6 +126,22 @@ static bool session_reset_pending;              /* clear carry() translation/adv
+ static uint16_t last_ops[16];                   /* ring of recent host HCI command opcodes for disconnect diagnostics */
+ static uint32_t last_ops_count;
+ static uint32_t cmd_logs;
++static uint32_t pair_logs;
++static uint32_t acl_tx_logs, acl_rx_logs;
++
++static void
++log_hex(const char *tag, uint16_t code, const uint8_t *p, unsigned n, unsigned max_bytes)
++{
++	char hex[3 * 16 + 1];
++	unsigned at = 0, lim = n < max_bytes ? n : max_bytes;
++	if (lim > 16u) {
++		lim = 16u;
++	}
++	for (unsigned i = 0; i < lim; i++) {
++		at += (unsigned)snprintf(hex + at, sizeof(hex) - at, "%s%02x", i ? " " : "", p[i]);
++	}
++	say("bt: %s 0x%04x len=%u [%s]\n", tag, code, n, hex);
++}
+ 
+ static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
+ static void pipe_domain_fini(__unused kern_nexus_domain_provider_t d) { }
+@@ -156,6 +172,9 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_c
+ 	session_reset_pending = true;
+ 	last_ops_count = 0;
+ 	cmd_logs = 0;
++	pair_logs = 0;
++	acl_tx_logs = 0;
++	acl_rx_logs = 0;
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	return 0;
+ }
+@@ -810,6 +829,21 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					cmd_logs++;
+ 					say("bt: host cmd 0x%04x len=%d p0=%#x\n", op, n, n >= 5 ? to_controller[4] : 0u);
+ 				}
++				if (pair_logs < 128 && op != 0 &&
++				    (((op >> 10) == 0x01u && op != 0x0401u && op != 0x0402u) ||
++				     op == 0x0c24u || op == 0x0c52u || op == 0x0c55u || op == 0x0c56u || op == 0x0c63u ||
++				     op == 0x200du || op == 0x200eu || op == 0x2019u || op == 0x201au || op == 0x201bu || op == 0x2043u)) {
++					pair_logs++;
++					log_hex("pair >cmd", op, to_controller + 4, (unsigned)(n > 4 ? n - 4 : 0), 12u);
++				} else if (to_controller[0] == BT_H4_ACL && n >= 9 && acl_tx_logs < 24) {
++					uint16_t h = (uint16_t)((to_controller[1] | (to_controller[2] << 8)) & 0x0fffu);
++					uint16_t cid = (uint16_t)(to_controller[7] | (to_controller[8] << 8));
++					acl_tx_logs++;
++					say("bt: acl >#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++					    acl_tx_logs, h, n - 5, cid,
++					    n > 9 ? to_controller[9] : 0u, n > 10 ? to_controller[10] : 0u,
++					    n > 11 ? to_controller[11] : 0u, n > 12 ? to_controller[12] : 0u);
++				}
+ 			}
+ 			{
+ 				uint16_t asked = 0;
+@@ -875,6 +909,28 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 						say("bt: chip refused cmd 0x%04x (status ev 0x%02x)\n", rop, from_controller[3]);
+ 					}
+ 				}
++				if (pair_logs < 128 && length >= 3 && from_controller[0] == BT_H4_EVENT) {
++					uint8_t ev = from_controller[1];
++					bool is_pair_ev = (ev == 0x03u || ev == 0x04u || ev == 0x05u || ev == 0x06u ||
++					    ev == 0x07u || ev == 0x08u || ev == 0x16u || ev == 0x17u || ev == 0x18u ||
++					    ev == 0x31u || ev == 0x32u || ev == 0x33u || ev == 0x34u || ev == 0x36u ||
++					    (ev == 0x3eu && length >= 4 &&
++					     (from_controller[3] == 0x01u || from_controller[3] == 0x05u || from_controller[3] == 0x0au)));
++					if (is_pair_ev) {
++						pair_logs++;
++						log_hex("pair <evt", ev, from_controller + 3, (unsigned)(length - 3), 14u);
++					}
++				} else if (from_controller[0] == BT_H4_ACL && length >= 9 && acl_rx_logs < 24) {
++					uint16_t h = (uint16_t)((from_controller[1] | (from_controller[2] << 8)) & 0x0fffu);
++					if (h != 0x0edcu) {
++						uint16_t cid = (uint16_t)(from_controller[7] | (from_controller[8] << 8));
++						acl_rx_logs++;
++						say("bt: acl <#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++						    acl_rx_logs, h, length - 5, cid,
++						    length > 9 ? from_controller[9] : 0u, length > 10 ? from_controller[10] : 0u,
++						    length > 11 ? from_controller[11] : 0u, length > 12 ? from_controller[12] : 0u);
++					}
++				}
+ 			}
+ 			for (unsigned slot = 0; slot < PENDING; slot++) {
+ 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index ece6f5e..a5474bc 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -459,14 +459,15 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 				mbuf_freem(packet);
+ 				{
+ 					static unsigned tx_logs;
+-					if (tx_logs++ < 12u) {
++					if (tx_logs++ < 24u) {
+ 						unsigned nxt = length >= 54u ? frame[20] : 0u;
+ 						unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 						unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+-						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u\n",
++						unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 						    tx_logs, (unsigned)length,
+ 						    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+-						    nxt, sp, dp);
++						    nxt, sp, dp, fl);
+ 					}
+ 				}
+ 				return (unsigned)length;
+@@ -507,14 +508,15 @@ hakios_awdl_input(const uint8_t *frame, size_t length)
+ 	bpf_tap_in(awdl_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+ 	{
+ 		static unsigned rx_logs;
+-		if (rx_logs++ < 12u) {
++		if (rx_logs++ < 24u) {
+ 			unsigned nxt = length >= 54u ? frame[20] : 0u;
+ 			unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 			unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+-			printf("net: awdl0 rx #%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u\n",
++			unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++			printf("net: awdl0 rx #%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 			    rx_logs, (unsigned)length,
+ 			    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
+-			    nxt, sp, dp);
++			    nxt, sp, dp, fl);
+ 		}
+ 	}
+ 	(void)ifnet_input(awdl_ifp, packet, &stats);
