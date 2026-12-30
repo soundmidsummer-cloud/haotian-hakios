@@ -106,9 +106,24 @@ nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsig
 	} else if (monitor && length >= 24 && (frame[0] == 0x08 || frame[0] == 0x88)) {
 		unsigned i = window->received;
 		window->data_seen++;
-		if (i < ARRAY_SIZE(window->data) &&
-		    !nw_awdl_data_decap(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length)) {
-			window->received++;
+		int derr = -1;
+		if (i < ARRAY_SIZE(window->data)) {
+			derr = nw_awdl_data_decap(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length);
+			if (!derr) {
+				window->received++;
+			} else if (g_awdl.proto && g_awdl.proto->peer_count > 0) {
+				static unsigned decap_logs;
+				if (decap_logs < 8u && length >= 36u &&
+				    (frame[16] == 0x00 && frame[17] == 0x25 && frame[18] == 0x00)) {
+					decap_logs++;
+					lx_log(6, "lx: AWDL decap fail #%u err=%d len=%u fc=%02x%02x a1=%02x:%02x:%02x:%02x:%02x:%02x a2=%02x:%02x:%02x:%02x:%02x:%02x p=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+					    decap_logs, derr, length, frame[0], frame[1],
+					    frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
+					    frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
+					    frame[24], frame[25], frame[26], frame[27], frame[28], frame[29],
+					    frame[30], frame[31], frame[32], frame[33], frame[34], frame[35]);
+				}
+			}
 		}
 	} else if (length >= 36 && frame[0] == 0x80) {
 		if (monitor) {
@@ -545,7 +560,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 				}
 				lx_delay_ms(1);
 			}
-			if (window->delivered) {
+			if (window->delivered || sent) {
 				lx_log(6, "lx: AWDL early input %u, TX %u", window->delivered, sent);
 			}
 		}

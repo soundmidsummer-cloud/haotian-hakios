@@ -1,0 +1,219 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0193: fix bluetoothd H4 dyld image walk + console log and add awdl0 IPv6 TX/RX trace
+
+- darwin/userland/inject_bluetool.c (libhakios-bluetool.dylib):
+  * Replace _dyld_get_image_header(0) + getsegmentdata() with
+    _dyld_register_func_for_add_image() matching MH_MAGIC_64 / MH_EXECUTE and
+    walking LC_SEGMENT_64 directly (same pattern proven on iOS 26 in
+    inject_weather.c). In 81ca076, _dyld_get_image_header(0)/getsegmentdata()
+    exited early in bluetoothd without patching H4 +0x60/+0x68, and stderr
+    was still /dev/null because libhakios-bluetool.dylib initializes before
+    libhakios-console.dylib.
+  * Log patch status and post-write +0x60/+0x68 values directly to /dev/console.
+- drivers/board/net.c:
+  * Add rate-limited (first 12) awdl0 IPv6 TX/RX packet logs in
+    hakios_awdl_dequeue() / hakios_awdl_input() to confirm mDNS/AirDrop traffic.
+
+---
+diff --git a/darwin/userland/inject_bluetool.c b/darwin/userland/inject_bluetool.c
+index 04af006..cebae0f 100644
+--- a/darwin/userland/inject_bluetool.c
++++ b/darwin/userland/inject_bluetool.c
+@@ -25,8 +25,9 @@
+  * whatever the controller's state.
+  */
+ #include <dispatch/dispatch.h>
++#include <fcntl.h>
+ #include <mach-o/dyld.h>
+-#include <mach-o/getsect.h>
++#include <mach-o/loader.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -178,41 +179,92 @@ answer(xpc_connection_t peer, xpc_object_t message)
+  * Populate both NULL slots with a PAC-signed IA/disc=0 no-op matching the other
+  * transports (PCIESUN, APPLEBT, H4BC, APPLEPCIE).
+  */
++static void
++bt_console_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
++
++static void
++bt_console_say(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++	int n, fd;
++
++	va_start(list, format);
++	n = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	if (n <= 0) {
++		return;
++	}
++	size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
++	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++	if (fd >= 0) {
++		(void)write(fd, line, len);
++		close(fd);
++	} else {
++		(void)write(2, line, len);
++	}
++}
++
+ static int
+ bt_h4_noop(void)
+ {
+ 	return 0;
+ }
+ 
++static bool bt_h4_done;
++
+ static void
+-bt_patch_h4_transport(void)
++bt_patch_h4_image(const struct mach_header *mh_raw, intptr_t slide)
+ {
+-	const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+-	unsigned long text_sz = 0, data_sz = 0;
+-	uint8_t *text, *data;
++	const struct mach_header_64 *mh = (const struct mach_header_64 *)mh_raw;
++	const struct load_command *lc;
++	uintptr_t text_lo = 0, text_hi = 0, data_lo = 0;
++	uint64_t text_sz = 0, data_sz = 0;
+ 
+-	if (hdr == NULL) {
++	if (bt_h4_done || mh == NULL || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) {
+ 		return;
+ 	}
+-	text = getsegmentdata(hdr, "__TEXT", &text_sz);
+-	data = getsegmentdata(hdr, "__DATA", &data_sz);
+-	if (text == NULL || data == NULL || data_sz < 0x70u) {
++	bt_h4_done = true;
++
++	lc = (const struct load_command *)(mh + 1);
++	for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
++		if (lc->cmd != LC_SEGMENT_64) {
++			continue;
++		}
++		const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
++		if (strncmp(seg->segname, "__TEXT", 16) == 0) {
++			text_lo = (uintptr_t)(seg->vmaddr + (uint64_t)slide);
++			text_sz = seg->vmsize;
++			text_hi = text_lo + (uintptr_t)text_sz;
++		} else if (strncmp(seg->segname, "__DATA", 16) == 0) {
++			data_lo = (uintptr_t)(seg->vmaddr + (uint64_t)slide);
++			data_sz = seg->filesize ? seg->filesize : seg->vmsize;
++		}
++	}
++	if (text_lo == 0 || data_lo == 0 || data_sz < 0x70u) {
++		bt_console_say("hakios: bluetoothd: H4 patch skipped (mh=%p slide=%#lx text=%#lx+%#llx data=%#lx+%#llx)\n",
++		    (const void *)mh, (unsigned long)slide, (unsigned long)text_lo, (unsigned long long)text_sz,
++		    (unsigned long)data_lo, (unsigned long long)data_sz);
+ 		return;
+ 	}
+-	uintptr_t text_lo = (uintptr_t)text;
+-	uintptr_t text_hi = text_lo + (uintptr_t)text_sz;
+ #if defined(__has_feature) && __has_feature(ptrauth_calls)
+ 	void *raw_noop = ptrauth_strip((void *)bt_h4_noop, ptrauth_key_asia);
+ 	void *signed_noop = ptrauth_sign_unauthenticated(raw_noop, ptrauth_key_asia, 0);
+ #else
+ 	void *signed_noop = (void *)bt_h4_noop;
+ #endif
+-	for (unsigned long off = 0; off + 0x70u <= data_sz; off += 8u) {
+-		uint64_t *slot = (uint64_t *)(data + off);
++	uint8_t *data = (uint8_t *)data_lo;
++	for (uint64_t off = 0; off + 0x70u <= data_sz; off += 8u) {
++		volatile uint64_t *slot = (volatile uint64_t *)(data + off);
+ 		if (slot[0] != 1ull) {
+ 			continue;
+ 		}
+ 		uintptr_t name_va = (uintptr_t)slot[1];
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
++		if (name_va < text_lo || name_va + 3u > text_hi) {
++			name_va = (uintptr_t)ptrauth_strip((void *)name_va, ptrauth_key_asda);
++		}
++#endif
+ 		if (name_va < text_lo || name_va + 3u > text_hi) {
+ 			continue;
+ 		}
+@@ -223,14 +275,23 @@ bt_patch_h4_transport(void)
+ 		if (slot[2] == 0 || slot[3] == 0 || slot[4] == 0 || slot[9] == 0) {
+ 			continue;
+ 		}
+-		if (slot[12] == 0 && slot[13] == 0) {
++		uint64_t old60 = slot[12];
++		uint64_t old68 = slot[13];
++		if (old60 == 0) {
+ 			slot[12] = (uint64_t)(uintptr_t)signed_noop;
++		}
++		if (old68 == 0) {
+ 			slot[13] = (uint64_t)(uintptr_t)signed_noop;
+-			say("hakios: bluetoothd: patched H4 transport +0x60/+0x68 at __DATA+0x%lx\n", off);
+-			return;
+ 		}
++		bt_console_say("hakios: bluetoothd: patched H4 at %#lx (__DATA+%#llx, slide=%#lx) +60:%#llx->%#llx +68:%#llx->%#llx\n",
++		    (unsigned long)(uintptr_t)slot, (unsigned long long)off, (unsigned long)slide,
++		    (unsigned long long)old60, (unsigned long long)slot[12],
++		    (unsigned long long)old68, (unsigned long long)slot[13]);
++		return;
+ 	}
+-	say("hakios: bluetoothd: H4 transport struct not found (or already patched)\n");
++	bt_console_say("hakios: bluetoothd: H4 struct not found (mh=%p slide=%#lx text=%#lx+%#llx data=%#lx+%#llx)\n",
++	    (const void *)mh, (unsigned long)slide, (unsigned long)text_lo, (unsigned long long)text_sz,
++	    (unsigned long)data_lo, (unsigned long long)data_sz);
+ }
+ 
+ __attribute__((constructor))
+@@ -240,7 +301,10 @@ bluetool_init(void)
+ 	xpc_connection_t listener;
+ 
+ 	if (strcmp(getprogname(), "bluetoothd") == 0) {
+-		bt_patch_h4_transport();
++		_dyld_register_func_for_add_image(bt_patch_h4_image);
++		if (!bt_h4_done) {
++			bt_console_say("hakios: bluetoothd: add_image callback registered (MH_EXECUTE pending)\n");
++		}
+ 		return;
+ 	}
+ 	if (strcmp(getprogname(), "BlueTool") != 0) {
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 462c8b0..ece6f5e 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -457,6 +457,18 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 				bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+ 				ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+ 				mbuf_freem(packet);
++				{
++					static unsigned tx_logs;
++					if (tx_logs++ < 12u) {
++						unsigned nxt = length >= 54u ? frame[20] : 0u;
++						unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
++						unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
++						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u\n",
++						    tx_logs, (unsigned)length,
++						    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
++						    nxt, sp, dp);
++					}
++				}
+ 				return (unsigned)length;
+ 			}
+ 		}
+@@ -493,6 +505,18 @@ hakios_awdl_input(const uint8_t *frame, size_t length)
+ 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
+ 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+ 	bpf_tap_in(awdl_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
++	{
++		static unsigned rx_logs;
++		if (rx_logs++ < 12u) {
++			unsigned nxt = length >= 54u ? frame[20] : 0u;
++			unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
++			unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
++			printf("net: awdl0 rx #%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u\n",
++			    rx_logs, (unsigned)length,
++			    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
++			    nxt, sp, dp);
++		}
++	}
+ 	(void)ifnet_input(awdl_ifp, packet, &stats);
+ }
+ 
