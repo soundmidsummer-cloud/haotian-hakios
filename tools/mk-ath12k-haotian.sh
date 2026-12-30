@@ -1649,7 +1649,7 @@ sub('    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan
     '    if (kind == REQ_SCAN) { nw_awdl_quiesce(g_hw, g_ops); do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0); }\n')
 sub('    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }\n',
     '    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued();\n'
-    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, g_scan_running || g_connect_waits || C.bmiss_at != 0); } }\n')
+    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, (g_scan_running || g_connect_waits || C.bmiss_at != 0) ? 1 : (C.hb_quiet >= 2 ? 2 : 0)); } }\n')
 sub('  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n',
     '  nw_awdl_reset();\n  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n')$PY_TAIL"
 

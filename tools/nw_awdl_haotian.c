@@ -65,6 +65,68 @@ static struct {
 } g_awdl;
 
 static const u8 g_awdl_no_bssid[ETH_ALEN] = { 0 };
+static const u8 g_awdl_bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+
+/*
+ * Unwrap standard AWDL data frames and also full-MTU (1500 B IPv6) peer frames
+ * that Apple wraps in an 8-byte RFC 1042 SNAP length header
+ * (aa aa 03 00 00 00 <len<=0x05ff>) ahead of the inner Apple AWDL LLC
+ * (aa aa 03 00 17 f2 08 00) + 8-byte AWDL data subheader.
+ */
+static int
+awdl_decap_frame(const u8 *frame, unsigned length, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	int err = nw_awdl_data_decap(frame, length, out, out_cap, out_len);
+	if (err == 0) {
+		return 0;
+	}
+	if (!frame || !out || !out_len || (frame[0] != 0x08u && frame[0] != 0x88u) || (frame[1] & 0x43u) != 0u) {
+		return err;
+	}
+	unsigned hdr_len = frame[0] == 0x88u ? 26u : 24u;
+	if (length < hdr_len + 24u || memcmp(frame + 16u, g_awdl_bssid, ETH_ALEN) != 0) {
+		return err;
+	}
+	const u8 *llc = frame + hdr_len;
+	if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u ||
+	    llc[3] != 0x00u || llc[4] != 0x00u || llc[5] != 0x00u) {
+		return err;
+	}
+	unsigned snap_len = ((unsigned)llc[6] << 8) | (unsigned)llc[7];
+	if (snap_len < 16u || snap_len > 0x05ffu) {
+		return err;
+	}
+	const u8 *inner = llc + 8u;
+	if (inner[0] != 0xaau || inner[1] != 0xaau || inner[2] != 0x03u ||
+	    inner[3] != 0x00u || inner[4] != 0x17u || inner[5] != 0xf2u ||
+	    inner[6] != 0x08u || inner[7] != 0x00u) {
+		return err;
+	}
+	const u8 *sub = inner + 8u;
+	const u8 *payload = sub + 8u;
+	unsigned avail = length - (hdr_len + 24u);
+	unsigned payload_len = snap_len - 16u;
+	if (payload_len > avail) {
+		payload_len = avail;
+	}
+	if (payload_len == 0u || payload_len > NW_AWDL_MAX_MTU || 14u + payload_len > out_cap) {
+		return err;
+	}
+	memcpy(out + 0u, frame + 4u, ETH_ALEN);
+	memcpy(out + 6u, frame + 10u, ETH_ALEN);
+	out[12] = sub[6];
+	out[13] = sub[7];
+	memcpy(out + 14u, payload, payload_len);
+	*out_len = 14u + payload_len;
+	{
+		static unsigned unwrap_logs;
+		if (unwrap_logs++ < 8u) {
+			lx_log(6, "lx: AWDL unwrapped outer-SNAP len=%u snap=%#x -> eth=%u",
+			    length, snap_len, (unsigned)(14u + payload_len));
+		}
+	}
+	return 0;
+}
 
 bool
 nw_awdl_listening(struct ieee80211_hw *hw)
@@ -108,7 +170,7 @@ nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsig
 		window->data_seen++;
 		int derr = -1;
 		if (i < ARRAY_SIZE(window->data)) {
-			derr = nw_awdl_data_decap(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length);
+			derr = awdl_decap_frame(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length);
 			if (!derr) {
 				window->received++;
 			} else if (g_awdl.proto && g_awdl.proto->peer_count > 0) {
@@ -203,6 +265,20 @@ consume_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsi
 		lx_log(6, "lx: AWDL election: changes %u master %u aligned %u expired %u",
 		    proto->stats.elections_changed, nw_awdl_proto_is_master(proto) ? 1u : 0u,
 		    proto->has_master_sync ? 1u : 0u, expired);
+		static uint8_t logged_peer[ETH_ALEN];
+		for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+			const struct nw_awdl_peer *p = &proto->peers[i];
+			if (p->in_use && p->has_chanseq && memcmp(logged_peer, p->mac, ETH_ALEN) != 0) {
+				memcpy(logged_peer, p->mac, ETH_ALEN);
+				lx_log(6, "lx: AWDL peer %02x:%02x:%02x:%02x:%02x:%02x chanseq=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+				    p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5],
+				    p->chanseq[0], p->chanseq[1], p->chanseq[2], p->chanseq[3],
+				    p->chanseq[4], p->chanseq[5], p->chanseq[6], p->chanseq[7],
+				    p->chanseq[8], p->chanseq[9], p->chanseq[10], p->chanseq[11],
+				    p->chanseq[12], p->chanseq[13], p->chanseq[14], p->chanseq[15]);
+				break;
+			}
+		}
 	}
 }
 
@@ -260,10 +336,26 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 	if (proto->has_master_sync) {
 		/* Measured aligned ROC setup on WCN7861 is 9-16 ms; 16 ms lead lands right at slot start. */
 		const uint64_t lead = 16000u;
+		const struct nw_awdl_peer *peer = NULL;
+		for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+			if (proto->peers[i].in_use && proto->peers[i].has_chanseq) {
+				peer = &proto->peers[i];
+				break;
+			}
+		}
 		uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
 		for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
-			unsigned freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000u) / 1000u);
-			if (freq == home || (freq != 2437u && freq != 5745u) || target < now + lead + 8000u) {
+			if (target < now + lead + 8000u) {
+				continue;
+			}
+			unsigned freq = 0;
+			if (peer != NULL) {
+				uint8_t pch = nw_awdl_proto_peer_chan_at(proto, peer->mac, target + 1000u);
+				freq = pch ? nw_awdl_chan_to_freq(pch) : 0u;
+			} else {
+				freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000u) / 1000u);
+			}
+			if (freq == 0u || freq == home || (freq != 2437u && freq != 5220u && freq != 5745u)) {
 				continue;
 			}
 			g_awdl.next_freq = freq;
@@ -343,6 +435,10 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		lx_log(6, "lx: AWDL deferred (req=%d diag=%u sta_up=%d sta_busy=%d)",
 		    req, g_awdl.diag_freq, sta_up, sta_busy);
 	}
+	if (sta_busy == 2) {
+		/* en0 quiet >= 2 s: stay on home channel until an AP beacon arrives without tearing down monitor vdev. */
+		return;
+	}
 	if (!sta_up || sta_busy || !hw || !ops || !sta_vif || !home_ctx || !home_ctx->def.chan ||
 	    !ops->remain_on_channel || !ops->cancel_remain_on_channel) {
 		if (g_awdl.vif_added) {
@@ -415,7 +511,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 			return;
 		}
 		nw_awdl_proto_set_enabled(proto, true, NW_AWDL_OPER_MODE_AUTO, now_us / 1000u);
-		nw_awdl_proto_set_country(proto, "US");
+		nw_awdl_proto_set_country(proto, "XX");
 		/* The pinned encoder's Version TLV identifies a macOS sender. */
 		proto->omit_mask = NW_AWDL_OMIT_VERSION;
 		g_awdl.proto = proto;
@@ -496,7 +592,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
 	struct ath12k_pdev_mon_stats *stats = &ar->dp.mon_data.rx_mon_stats;
 	struct nw_awdl_proto *proto = g_awdl.proto;
-	const unsigned dwell = 64u, listen_ms = dwell - 14u;
+	const unsigned dwell = 60u, listen_ms = dwell - 14u;
 	bool sync = (address != NULL) && !(channel->flags & IEEE80211_CHAN_NO_IR);
 	unsigned processed = 0, expired = 0;
 
@@ -535,17 +631,18 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 
 	if (!error && sync) {
 		expired = nw_awdl_proto_expire_peers(proto, began_us / 1000u);
-		uint64_t cutoff_us = began_us + 18000u;
+		uint64_t cutoff_us = began_us + 14000u;
 		while (!window->rx.count && !window->received && haotian_awdl_now_us() < cutoff_us) {
 			lx_delay_ms(1);
 		}
 		processed = window->rx.count;
 		expired += ingest_actions(window, proto, 0, processed);
 
-		if ((proto->peer_count || window->received || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 42000u) {
+		if ((proto->peer_count || window->received || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 32000u) {
 			error = send_frame(hw, ops, g_awdl.vif, channel, proto, NULL, 0);
-			enum { burst = 8 };
-			uint64_t deadline_us = began_us + 44000u;
+			/* Leave >= 14 ms before listen_ms (46 ms) so queued full-MTU TCP frames finish TX & ACK before ROC cancel. */
+			enum { burst = 4 };
+			uint64_t deadline_us = began_us + 32000u;
 			unsigned sent = 0;
 			while (!error && (proto->peer_count || window->received || proto->service_tlv_len) &&
 			       sent < burst && haotian_awdl_now_us() < deadline_us) {

@@ -1,0 +1,24 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0195: set awdl0 MTU to 1484 (ETHERMTU - 16) matching native Apple AWDL
+
+- drivers/board/net.c:
+  * Set awdl0 MTU to 1484 (ETHERMTU - 16) instead of 1500 so IPv6 TCP
+    advertises MSS=1424 and 1484 B IPv6 + 16 B Apple AWDL LLC/subhdr fits
+    within 1500 B on wire without triggering 802.3/RFC1042 0x05ec outer-SNAP
+    wrapping or oversized 1540 B off-channel TX frames.
+
+---
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index a5474bc..79285ee 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -549,7 +549,8 @@ awdl_attach(struct ifnet_init_eparams *init)
+ 	awdl_address[0] = (uint8_t)((awdl_address[0] & 0xfcu) | 2u);
+ 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+ 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+-	ifnet_set_mtu(ifp, ETHERMTU);
++	/* Match native Apple awdl0 MTU (1484 = ETHERMTU - 16 B AWDL LLC/subhdr) so TCP MSS=1424 fits cleanly on air. */
++	ifnet_set_mtu(ifp, ETHERMTU - 16);
+ 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+ 	error = ifnet_set_eflags(ifp, flags, flags);
+ 	if (!error) {
