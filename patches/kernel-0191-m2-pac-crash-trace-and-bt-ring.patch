@@ -1,0 +1,195 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0191: report user PAC failures via hk_crash_report and log last BT HCI opcodes on disconnect
+
+- kernel/patches/0002-platform-arm64.patch (osfmk/arm64/sleh.c):
+  * Call hk_pac_fail_report(esr) on user ESR_EC_PAC_FAIL (class 0x1c) before
+    handle_pac_fail() -> exception_triage() terminates the process with
+    OS_REASON_PAC_EXCEPTION (namespace 28, code 0x105), which otherwise skips
+    maybe_unrecoverable_exception_triage() and hk_crash_report().
+- arch/arm64/kernel/loader_return.c:
+  * Add hk_pac_fail_report(esr) (capped at 32 reports): copyin faulting 32-bit
+    instruction, log instr/esr/x17/fp/lr and main binary ASLR base (image[0]),
+    then invoke hk_crash_report() for full register + 24-frame backtrace dump.
+- drivers/board/bt_host.c:
+  * Record the last 16 host HCI command opcodes in a ring buffer (reset on
+    pipe_connected alongside cmd_logs) and log the last 12 opcodes on active
+    pipe_disconnected() so bluetoothd crashes show the exact preceding HCI op.
+
+---
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index 4a30387..efc9c2e 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -1024,6 +1024,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
+ 
+ void hk_crash_log_line(const char *line);
+ void hk_crash_report(const char *name, int pid, int sig);
++void hk_pac_fail_report(uint64_t esr);
+ 
+ void
+ hk_crash_log_line(const char *line)
+@@ -1106,6 +1107,50 @@ hk_crash_report(const char *name, int pid, int sig)
+ 	}
+ }
+ 
++void
++hk_pac_fail_report(uint64_t esr)
++{
++	extern int proc_selfpid(void);
++	extern char *proc_name_address(void *p);
++	extern void *get_bsdtask_info(task_t);
++	static uint32_t pac_reports;
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	struct arm_saved_state *ss = find_user_regs(thread);
++	void *p = get_bsdtask_info(task);
++	const char *name = p ? proc_name_address(p) : "?";
++	int pid = proc_selfpid();
++	uint32_t instr = 0;
++	char line[200];
++
++	if (pac_reports++ >= 32u || ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	(void)copyin((user_addr_t)HK_USER_ADDR(get_saved_state_pc(ss)), &instr, sizeof(instr));
++	snprintf(line, sizeof(line), "hakios: PAC fail %s[%d] instr=0x%08x esr=0x%llx x17=%llx x29=%llx x30=%llx\n",
++	    name, pid, instr, (unsigned long long)esr, get_saved_state_reg(ss, 17),
++	    get_saved_state_fp(ss), get_saved_state_lr(ss));
++	hk_crash_log_line(line);
++	if (task->all_image_info_addr != 0) {
++		uint32_t head[2];
++		uint64_t array = 0;
++		if (copyin((user_addr_t)task->all_image_info_addr, head, sizeof(head)) == 0 &&
++		    copyin((user_addr_t)task->all_image_info_addr + 8, &array, sizeof(array)) == 0 &&
++		    head[1] > 0) {
++			uint64_t info[3];
++			char path[96] = "";
++			if (copyin((user_addr_t)array, info, sizeof(info)) == 0) {
++				size_t got = 0;
++				(void)copyinstr((user_addr_t)info[1], path, sizeof(path) - 1, &got);
++				path[sizeof(path) - 1] = '\0';
++				snprintf(line, sizeof(line), "hakios:   main image %llx %s\n", info[0], path);
++				hk_crash_log_line(line);
++			}
++		}
++	}
++	hk_crash_report(name, pid, 9);
++}
++
+ /*
+  * hakios: where the threads of a few processes are when the run ends: each thread's user pc and lr
+  * and the return addresses of its frame chain (read from its own memory), with the shared cache's
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 5a74c4f..e8c3f3b 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -123,6 +123,9 @@ static kern_channel_t active_channel;           /* active Skywalk channel: ignor
+ static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
+ static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
+ static bool session_reset_pending;              /* clear carry() translation/adv state at the start of each new session */
++static uint16_t last_ops[16];                   /* ring of recent host HCI command opcodes for disconnect diagnostics */
++static uint32_t last_ops_count;
++static uint32_t cmd_logs;
+ 
+ static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
+ static void pipe_domain_fini(__unused kern_nexus_domain_provider_t d) { }
+@@ -151,6 +154,8 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_c
+ 	active_channel = c;
+ 	channel_open = true;
+ 	session_reset_pending = true;
++	last_ops_count = 0;
++	cmd_logs = 0;
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	return 0;
+ }
+@@ -160,9 +165,13 @@ static void
+ pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_t c)
+ {
+ 	bool was_active;
++	uint16_t ops_snap[16];
++	uint32_t ops_n;
+ 
+ 	lck_mtx_lock(&bt_host_lock);
+ 	was_active = (active_channel == c);
++	ops_n = last_ops_count;
++	memcpy(ops_snap, last_ops, sizeof(ops_snap));
+ 	if (was_active) {
+ 		channel_open = false;
+ 		active_channel = NULL;
+@@ -170,6 +179,15 @@ pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, ker
+ 	}
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	say("bt: the channel closed (active=%d)\n", was_active ? 1 : 0);
++	if (was_active && ops_n > 0) {
++		char buf[160];
++		unsigned at = 0, show = ops_n < 12u ? ops_n : 12u;
++		uint32_t start = ops_n - show;
++		for (uint32_t i = start; i < ops_n; i++) {
++			at += (unsigned)snprintf(buf + at, sizeof(buf) - at, "%s%04x", i == start ? "" : " ", ops_snap[i & 15u]);
++		}
++		say("bt: last %u host ops before disconnect (total %u): %s\n", show, ops_n, buf);
++	}
+ }
+ 
+ static errno_t
+@@ -773,7 +791,12 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 			trace_packet('>', to_controller, (unsigned)n);
+ 			{
+ 				uint16_t op = bt_opcode(to_controller, (unsigned)n);
+-				static unsigned cmd_logs;
++				if (op != 0) {
++					lck_mtx_lock(&bt_host_lock);
++					last_ops[last_ops_count & 15u] = op;
++					last_ops_count++;
++					lck_mtx_unlock(&bt_host_lock);
++				}
+ 				if (op == 0x0c03u) {
+ 					/* HCI_Reset resets controller LE/scan/adv state; clear cached host translation state too. */
+ 					memset(pending, 0, sizeof(pending));
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index f9dabd1..5db94c6 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -1742,10 +1742,14 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+  void
+  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+  {
+-@@ -804,6 +807,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
++@@ -804,6 +807,27 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  #endif
+  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+  
+++	if (is_user && class == 0x1c) {
+++		extern void hk_pac_fail_report(uint64_t esr);
+++		hk_pac_fail_report(esr);
+++	}
+ +	if (is_user && class != ESR_EC_SVC_64) {
+ +		/* hakios: the first user-mode faults, on one line each, before they become signals */
+ +		static uint32_t hk_user_faults;
+@@ -1766,7 +1770,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+  #if CONFIG_SPTM
+  	// Lockdown should only be initiated for kernel exceptions
+  	assert(!(is_user && did_initiate_panic_lockdown));
+-@@ -1010,6 +1030,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
++@@ -1010,6 +1034,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  			break;
+  		}
+  #endif /* CONFIG_XNUPOST */
+@@ -1777,7 +1781,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+  		handle_uncategorized(&context->ss);
+  		break;
+  
+-@@ -2989,7 +3013,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
++@@ -2989,7 +3017,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+  	uint32_t                   instr     = 0;
+  
+  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
+@@ -1789,7 +1793,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+  	}
+  
+  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+-@@ -3236,12 +3263,23 @@ sleh_interrupt_handler_epilogue(void)
++@@ -3236,12 +3267,23 @@ sleh_interrupt_handler_epilogue(void)
+  	recount_leave_interrupt();
+  }
+  
