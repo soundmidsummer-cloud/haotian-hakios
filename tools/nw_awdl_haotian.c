@@ -265,6 +265,14 @@ consume_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsi
 		lx_log(6, "lx: AWDL election: changes %u master %u aligned %u expired %u",
 		    proto->stats.elections_changed, nw_awdl_proto_is_master(proto) ? 1u : 0u,
 		    proto->has_master_sync ? 1u : 0u, expired);
+		static bool logged_local;
+		if (!logged_local && proto->service_tlv_len) {
+			logged_local = true;
+			lx_log(6, "lx: AWDL local host=\"%s\" svc=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+			    proto->hostname, (unsigned)proto->service_tlv_len,
+			    proto->self_mac[0], proto->self_mac[1], proto->self_mac[2],
+			    proto->self_mac[3], proto->self_mac[4], proto->self_mac[5]);
+		}
 		static uint8_t logged_peer[ETH_ALEN];
 		for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
 			const struct nw_awdl_peer *p = &proto->peers[i];
@@ -345,7 +353,9 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 		}
 		uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
 		for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
-			if (target < now + lead + 8000u) {
+			/* Keep >= 55 ms (+16 ms ROC lead >= 71 ms) on home channel between dwells so
+			 * adjacent peer slots (e.g. 0,1,2) never starve en0 of 100 ms AP beacons. */
+			if (target < now + lead + 55000u) {
 				continue;
 			}
 			unsigned freq = 0;

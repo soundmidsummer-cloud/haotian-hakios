@@ -1,0 +1,68 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0196: expand awdl0 TCP trace and log BT BLE advertising commands
+
+- drivers/board/net.c:
+  * Expand awdl0 TX/RX trace so all AirDrop TCP packets (up to 128 each) and
+    first 24 UDP/mDNS packets are logged across both Send (PIN handshake) and
+    Receive ("Everyone for 10 Minutes") flows.
+- drivers/board/bt_host.c:
+  * Log the first 24 BLE advertising HCI/VSC commands (0x2006/0x2008/0x200a/
+    0x2035/0x2036/0x2037/0x2039 and Broadcom multi-adv VSCs 0xfce2/0xfd48/
+    0xfc54) to verify whether bluetoothd emits BLE Continuity AirDrop ads.
+
+---
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 9ad2141..134683a 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -829,6 +829,16 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					cmd_logs++;
+ 					say("bt: host cmd 0x%04x len=%d p0=%#x\n", op, n, n >= 5 ? to_controller[4] : 0u);
+ 				}
++				{
++					static unsigned adv_cmd_logs;
++					if (adv_cmd_logs < 24u &&
++					    (op == 0x2006u || op == 0x2008u || op == 0x200au ||
++					     op == 0x2035u || op == 0x2036u || op == 0x2037u || op == 0x2039u ||
++					     op == 0xfce2u || op == 0xfd48u || op == 0xfc54u)) {
++						adv_cmd_logs++;
++						log_hex("adv >cmd", op, to_controller + 4, (unsigned)(n > 4 ? n - 4 : 0), 12u);
++					}
++				}
+ 				if (pair_logs < 128 && op != 0 &&
+ 				    (((op >> 10) == 0x01u && op != 0x0401u && op != 0x0402u) ||
+ 				     op == 0x0c24u || op == 0x0c52u || op == 0x0c55u || op == 0x0c56u || op == 0x0c63u ||
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 79285ee..baf1ac9 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -459,11 +459,12 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 				mbuf_freem(packet);
+ 				{
+ 					static unsigned tx_logs;
+-					if (tx_logs++ < 24u) {
+-						unsigned nxt = length >= 54u ? frame[20] : 0u;
++					unsigned nxt = length >= 54u ? frame[20] : 0u;
++					if ((nxt == 6u && tx_logs < 128u) || tx_logs < 24u) {
+ 						unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 						unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+ 						unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++						tx_logs++;
+ 						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 						    tx_logs, (unsigned)length,
+ 						    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+@@ -508,11 +509,12 @@ hakios_awdl_input(const uint8_t *frame, size_t length)
+ 	bpf_tap_in(awdl_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+ 	{
+ 		static unsigned rx_logs;
+-		if (rx_logs++ < 24u) {
+-			unsigned nxt = length >= 54u ? frame[20] : 0u;
++		unsigned nxt = length >= 54u ? frame[20] : 0u;
++		if ((nxt == 6u && rx_logs < 128u) || rx_logs < 24u) {
+ 			unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 			unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+ 			unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++			rx_logs++;
+ 			printf("net: awdl0 rx #%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 			    rx_logs, (unsigned)length,
+ 			    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
