@@ -39,7 +39,7 @@ struct nw_awdl_window {
 	struct {
 		size_t length;
 		uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
-	} data[8];
+	} data[16];
 	uint8_t tx_packet[NW_AWDL_MAX_ETH_FRAME];
 	unsigned ppdus, mpdus, pending, drops, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
 };
@@ -387,6 +387,7 @@ nw_awdl_quiesce(struct ieee80211_hw *hw, const struct ieee80211_ops *ops)
 		if (stop) {
 			lx_log(4, "lx: AWDL monitor cleanup failed: %d", stop);
 		}
+		(void)lx_ath12k_awdl_filter(hw, false, false);
 		g_awdl.monitor_prepared = false;
 		g_awdl.monitor_up = false;
 	}
@@ -602,7 +603,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
 	struct ath12k_pdev_mon_stats *stats = &ar->dp.mon_data.rx_mon_stats;
 	struct nw_awdl_proto *proto = g_awdl.proto;
-	const unsigned dwell = 60u, listen_ms = dwell - 14u;
+	const unsigned dwell = 64u, listen_ms = dwell - 14u;
 	bool sync = (address != NULL) && !(channel->flags & IEEE80211_CHAN_NO_IR);
 	unsigned processed = 0, expired = 0;
 
@@ -620,7 +621,8 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	}
 
 	uint64_t began_us = haotian_awdl_now_us();
-	lx_log(6, "lx: AWDL dwell %u wait %u ms", g_awdl.round, (unsigned)((began_us - requested_us) / 1000u));
+	unsigned wait_ms = (unsigned)((began_us - requested_us) / 1000u);
+	lx_log(6, "lx: AWDL dwell %u wait %u ms", g_awdl.round, wait_ms);
 	unsigned ppdus = READ_ONCE(stats->status_ppdu_done);
 	unsigned mpdus = READ_ONCE(stats->dest_mpdu_done);
 	unsigned pending = READ_ONCE(stats->dest_mon_not_reaped);
@@ -641,7 +643,9 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 
 	if (!error && sync) {
 		expired = nw_awdl_proto_expire_peers(proto, began_us / 1000u);
-		uint64_t cutoff_us = began_us + 14000u;
+		uint64_t wait_listen_us = (proto->peer_count && proto->has_master_sync) ?
+		    (wait_ms >= 20u ? 3000u : 6000u) : 14000u;
+		uint64_t cutoff_us = began_us + wait_listen_us;
 		while (!window->rx.count && !window->received && haotian_awdl_now_us() < cutoff_us) {
 			lx_delay_ms(1);
 		}
@@ -649,17 +653,32 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		expired += ingest_actions(window, proto, 0, processed);
 
 		if ((proto->peer_count || window->received || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 32000u) {
+			int base_pending = atomic_read(&ar->num_pending_mgmt_tx);
+			if (base_pending < 0) {
+				base_pending = 0;
+			}
 			error = send_frame(hw, ops, g_awdl.vif, channel, proto, NULL, 0);
-			/* Leave >= 14 ms before listen_ms (46 ms) so queued full-MTU TCP frames finish TX & ACK before ROC cancel. */
-			enum { burst = 4 };
+			/* Let MIF (desc_id 0) complete first so unicast offchan data TX never starves it. */
+			uint64_t mif_wait_us = haotian_awdl_now_us() + 6000u;
+			while (!error && atomic_read(&ar->num_pending_mgmt_tx) > base_pending &&
+			       haotian_awdl_now_us() < mif_wait_us) {
+				deliver_data(window, proto, window->received);
+				lx_delay_ms(1);
+			}
+			/* Pace unicast offchan data TX to 1 in-flight at a time (up to 12 frames/dwell) and leave
+			 * >= 18 ms before listen_ms (50 ms) so retrying full-MTU TCP frames finish before ROC cancel. */
+			enum { burst = 12 };
 			uint64_t deadline_us = began_us + 32000u;
 			unsigned sent = 0;
 			while (!error && (proto->peer_count || window->received || proto->service_tlv_len) &&
 			       sent < burst && haotian_awdl_now_us() < deadline_us) {
-				unsigned received = window->received;
-				deliver_data(window, proto, received);
-				if (haotian_awdl_now_us() >= deadline_us || atomic_read(&ar->num_pending_mgmt_tx) >= burst) {
+				deliver_data(window, proto, window->received);
+				if (haotian_awdl_now_us() >= deadline_us) {
 					break;
+				}
+				if (atomic_read(&ar->num_pending_mgmt_tx) > base_pending) {
+					lx_delay_ms(1);
+					continue;
 				}
 				unsigned plen = haotian_awdl_dequeue(window->tx_packet, sizeof(window->tx_packet));
 				if (plen) {
@@ -677,16 +696,17 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 
 	uint64_t end_listen_us = began_us + (uint64_t)listen_ms * 1000u;
 	while (!error && haotian_awdl_now_us() < end_listen_us) {
+		deliver_data(window, proto, window->received);
 		lx_delay_ms(1);
 	}
 
-	int restore = up ? lx_ath12k_awdl_filter(hw, false, false) : 0;
 	__atomic_store_n(&g_awdl.active, NULL, __ATOMIC_RELEASE);
 	window->ppdus = READ_ONCE(stats->status_ppdu_done) - ppdus;
 	window->mpdus = READ_ONCE(stats->dest_mpdu_done) - mpdus;
 	window->pending = READ_ONCE(stats->dest_mon_not_reaped) - pending;
 	window->drops = READ_ONCE(stats->dest_mpdu_drop) - drops;
 	int cancel = ops->cancel_remain_on_channel(hw, g_awdl.vif);
+	int restore = up ? lx_ath12k_awdl_filter(hw, false, false) : 0;
 	__atomic_store_n(&g_awdl.offchannel, false, __ATOMIC_RELEASE);
 	if (restore) {
 		lx_log(4, "lx: AWDL filter restore failed: %d", restore);

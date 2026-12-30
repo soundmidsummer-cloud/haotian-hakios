@@ -735,7 +735,7 @@ sub('  lx_log(6, \"wifi: scan %u finished%s, %u networks\", nw_wifi_stats.scans,
 sub('  if (vht && vht[1] >= 5 && primary >= 4900) {',
     '  if (!({ extern int haotian_wifi_max_bw40(void); haotian_wifi_max_bw40(); }) && vht && vht[1] >= 5 && primary >= 4900) {')
 sub('g_vif->bss_conf.txpower = ch->max_power;',
-    'g_vif->bss_conf.txpower = ch->max_power > 14 ? 14 : ch->max_power;')
+    '{ extern int haotian_wifi_sar(void); int _cap = haotian_wifi_sar() / 2; if (_cap <= 0) _cap = 20; g_vif->bss_conf.txpower = ch->max_power > _cap ? _cap : ch->max_power; }')
 sub('  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }\n',
     '  struct ieee80211_tx_control ctl = { .sta = C.sta };\n  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb);\n'
     '  if (len >= 400u) { extern uint32_t haotian_wifi_tx_pace_ms(void); uint32_t _p = haotian_wifi_tx_pace_ms(); if (_p) msleep(_p); } }\n')
@@ -1773,7 +1773,32 @@ sub('    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan
     '    if (kind == REQ_SCAN) { nw_awdl_quiesce(g_hw, g_ops); do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0); }\n')
 sub('    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }\n',
     '    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued();\n'
-    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, (g_scan_running || g_connect_waits || C.bmiss_at != 0) ? 1 : (C.hb_quiet >= 2 ? 2 : 0)); } }\n')
+    '    nw_awdl_run(g_hw, g_ops, g_vif, C.ctx, C.state == NW_STA_UP, (g_scan_running || g_connect_waits) ? 1 : ((C.bmiss_at != 0 || C.hb_quiet >= 2) ? 2 : 0)); } }\n')
+sub('static void beacon_miss_check(u64 now) {\n'
+    '  if (!C.bmiss_at) return;\n'
+    '  if (nw_wifi_stats.frames - C.bmiss_frames >= 2) { lx_log(6, \"wifi: beacon miss, but %u frames arrived: staying\", nw_wifi_stats.frames - C.bmiss_frames); C.bmiss_at = 0; return; }\n'
+    '  if (now - C.bmiss_at >= 5000) { lx_log(4, \"wifi: beacon miss and nothing received for 5 s: link lost\"); C.bmiss_at = 0; teardown(1, 0); } }\n',
+    'static void send_bmiss_probe(void) {\n'
+    '  if (!g_hw || !g_ops || !g_vif || nw_awdl_offchannel()) return;\n'
+    '  const int *rates = C.ap.freq >= 4900 ? rates_5g : rates_2g;\n'
+    '  unsigned nr = C.ap.freq >= 4900 ? ARRAY_SIZE(rates_5g) : ARRAY_SIZE(rates_2g);\n'
+    '  unsigned n1 = nr > 8 ? 8 : nr, n2 = nr > 8 ? nr - 8 : 0;\n'
+    '  unsigned slen = C.ap.ssid_len > 32 ? 32 : C.ap.ssid_len;\n'
+    '  struct sk_buff *skb = new_frame(2 + slen + 2 + n1 + (n2 ? 2 + n2 : 0));\n'
+    '  if (!skb) return;\n'
+    '  mgmt_header(skb, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ);\n'
+    '  u8 *p = skb_put(skb, 2 + slen); p[0] = WLAN_EID_SSID; p[1] = (u8)slen;\n'
+    '  if (slen) memcpy(p + 2, C.ap.ssid, slen);\n'
+    '  p = skb_put(skb, 2 + n1); p[0] = WLAN_EID_SUPP_RATES; p[1] = (u8)n1;\n'
+    '  for (unsigned i = 0; i < n1; i++) p[2 + i] = (u8)rates[i];\n'
+    '  if (n2) { p = skb_put(skb, 2 + n2); p[0] = WLAN_EID_EXT_SUPP_RATES; p[1] = (u8)n2; for (unsigned i = 0; i < n2; i++) p[2 + i] = (u8)rates[8 + i]; }\n'
+    '  tx_frame(skb); }\n'
+    'static void beacon_miss_check(u64 now) {\n'
+    '  static u64 bmiss_probe_at;\n'
+    '  if (!C.bmiss_at) { bmiss_probe_at = 0; return; }\n'
+    '  if (nw_wifi_stats.frames - C.bmiss_frames >= 2) { lx_log(6, \"wifi: beacon miss, but %u frames arrived: staying\", nw_wifi_stats.frames - C.bmiss_frames); C.bmiss_at = 0; bmiss_probe_at = 0; return; }\n'
+    '  if (!nw_awdl_offchannel() && (!bmiss_probe_at || now - bmiss_probe_at >= 1200)) { bmiss_probe_at = now; send_bmiss_probe(); }\n'
+    '  if (now - C.bmiss_at >= 5000) { lx_log(4, \"wifi: beacon miss and nothing received for 5 s: link lost\"); C.bmiss_at = 0; bmiss_probe_at = 0; teardown(1, 0); } }\n')
 sub('  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n',
     '  nw_awdl_reset();\n  lx_cancel_delayed(&g_timer);\n  int scanning = g_scan_running || retry_at != 0, joining = g_connect_waits;\n')$PY_TAIL"
 

@@ -1,0 +1,76 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0197: raise default Wi-Fi SAR cap to 18 dBm and reset awdl0 TCP trace on SYN
+
+- drivers/board/wifi_sm8750.c:
+  * Raise default haotian_wifi_sar() from 28 (14 dBm) to 36 (18 dBm, +4 dB /
+    2.5x RF power) to improve AirDrop range beyond back-to-back distance
+    (still overridable via wifi_sar= boot-arg).
+- drivers/board/net.c:
+  * Reset the 48-packet TCP trace window on awdl0 whenever a TCP SYN is sent
+    or received (capped at 512 total lines), so Receive handshakes are traced
+    even after a full Send transfer.
+
+---
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index baf1ac9..a6e8a8b 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -458,13 +458,19 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 				ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+ 				mbuf_freem(packet);
+ 				{
+-					static unsigned tx_logs;
++					static unsigned tx_logs, tx_win;
+ 					unsigned nxt = length >= 54u ? frame[20] : 0u;
+-					if ((nxt == 6u && tx_logs < 128u) || tx_logs < 24u) {
++					unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++					if (nxt == 6u && (fl & 0x02u)) {
++						tx_win = 0;
++					}
++					if (tx_logs < 512u && ((nxt == 6u && tx_win < 48u) || tx_logs < 24u)) {
+ 						unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 						unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+-						unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
+ 						tx_logs++;
++						if (nxt == 6u) {
++							tx_win++;
++						}
+ 						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 						    tx_logs, (unsigned)length,
+ 						    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+@@ -508,13 +514,19 @@ hakios_awdl_input(const uint8_t *frame, size_t length)
+ 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+ 	bpf_tap_in(awdl_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+ 	{
+-		static unsigned rx_logs;
++		static unsigned rx_logs, rx_win;
+ 		unsigned nxt = length >= 54u ? frame[20] : 0u;
+-		if ((nxt == 6u && rx_logs < 128u) || rx_logs < 24u) {
++		unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
++		if (nxt == 6u && (fl & 0x02u)) {
++			rx_win = 0;
++		}
++		if (rx_logs < 512u && ((nxt == 6u && rx_win < 48u) || rx_logs < 24u)) {
+ 			unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 			unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+-			unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
+ 			rx_logs++;
++			if (nxt == 6u) {
++				rx_win++;
++			}
+ 			printf("net: awdl0 rx #%u len=%u sa=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 			    rx_logs, (unsigned)length,
+ 			    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
+diff --git a/drivers/board/wifi_sm8750.c b/drivers/board/wifi_sm8750.c
+index 20df40b..6de5de0 100644
+--- a/drivers/board/wifi_sm8750.c
++++ b/drivers/board/wifi_sm8750.c
+@@ -1204,7 +1204,7 @@ int haotian_wifi_skip_nss(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi
+ int haotian_wifi_skip_sta_ps(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_skip_staps", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_idle_ps(void) { uint32_t no = 1; (void)PE_parse_boot_argn("wifi_noidleps", &no, sizeof(no)); return no == 0; }
+ int haotian_wifi_hw_mode(void) { uint32_t m = 255; /* native FW mode (5=SBS); 1=DBS broke 5 GHz on Peach v2 */ (void)PE_parse_boot_argn("wifi_hwmode", &m, sizeof(m)); return m == 255u ? -1 : (int)m; }
+-int haotian_wifi_sar(void) { uint32_t v = 28; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
++int haotian_wifi_sar(void) { uint32_t v = 36; (void)PE_parse_boot_argn("wifi_sar", &v, sizeof(v)); return (int)v; }
+ int haotian_wifi_passive(void) { uint32_t v = 0; (void)PE_parse_boot_argn("wifi_passive", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_nm_modem(void) { uint32_t v = 1; (void)PE_parse_boot_argn("wifi_nmmodem", &v, sizeof(v)); return v != 0; }
+ int haotian_wifi_no_cbc(void) { uint32_t v = 1; /* skip CBC power-cycle; matches -24 dBm 5 GHz verified boot */ (void)PE_parse_boot_argn("wifi_nocbc", &v, sizeof(v)); return v != 0; }
