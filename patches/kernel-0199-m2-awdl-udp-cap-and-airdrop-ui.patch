@@ -1,0 +1,86 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0199: cap awdl0 unicast UDP to 960 B (EMSGSIZE) and guard AirDrop/SharingViewService UI
+
+- drivers/board/net.c:
+  * In awdl_enqueue(), immediately reject unicast IPv6 UDP frames > 960 B
+    (default, overridable via awdl_udp_cap= boot-arg) with EMSGSIZE instead
+    of letting QUIC/UDP stall 20-30 s across 70+ failed WMI_OFFCHAN_DATA_TX
+    dwells (>1024 B status=1), forcing instant fallback to our MSS=864 TCP path.
+  * Log up to 32 non-TCP frames >= 400 B in hakios_awdl_dequeue() for trace
+    visibility.
+- userland/userland/src/inject26.c:
+  * Extend CASecureIndicatorLayer + SFAirDropDiscoveryController guards to
+    SharingViewService and AirDrop (com.apple.Sharing.AirDrop) alongside
+    Preferences and SharingUIService.
+
+---
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 299b2c1..9d8827d 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -418,6 +418,26 @@ awdl_enqueue(ifnet_t ifp, mbuf_t packet)
+ 	uint64_t now = awdl_now_ns();
+ 	errno_t error = ENETDOWN;
+ 	if (awdl_en0_up()) {
++		size_t pkt_len = mbuf_pkthdr_len(packet);
++		uint32_t udp_cap = 960u;
++		(void)PE_parse_boot_argn("awdl_udp_cap", &udp_cap, sizeof(udp_cap));
++		if (udp_cap > 0u && pkt_len > udp_cap && pkt_len >= ETHER_HDR_LEN + 48u) {
++			uint8_t hdr[ETHER_HDR_LEN + 48u];
++			if (mbuf_copydata(packet, 0, sizeof(hdr), hdr) == 0 &&
++			    !(hdr[0] & 1u) && hdr[12] == 0x86u && hdr[13] == 0xddu &&
++			    hdr[20] == IPPROTO_UDP) {
++				static unsigned udp_cap_logs;
++				if (udp_cap_logs++ < 32u) {
++					unsigned sp = ((unsigned)hdr[54] << 8) | hdr[55];
++					unsigned dp = ((unsigned)hdr[56] << 8) | hdr[57];
++					printf("net: awdl0 drop unicast udp len=%u > cap=%u (%u->%u) -> EMSGSIZE\n",
++					    (unsigned)pkt_len, udp_cap, sp, dp);
++				}
++				ifnet_stat_increment_out(ifp, 0, 0, 1);
++				mbuf_freem(packet);
++				return EMSGSIZE;
++			}
++		}
+ 		error = mbuf_tag_allocate(packet, awdl_tag, 1, sizeof(uint64_t), MBUF_DONTWAIT, &tag);
+ 		if (!error) {
+ 			memcpy(tag, &now, sizeof(now));
+@@ -458,18 +478,21 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 				ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+ 				mbuf_freem(packet);
+ 				{
+-					static unsigned tx_logs, tx_win;
++					static unsigned tx_logs, tx_win, big_other_logs;
+ 					unsigned nxt = length >= 54u ? frame[20] : 0u;
+ 					unsigned fl = (length >= 68u && nxt == 6u) ? frame[67] : 0u;
+ 					if (nxt == 6u && (fl & 0x02u)) {
+ 						tx_win = 0;
+ 					}
+-					if (tx_logs < 512u && ((nxt == 6u && tx_win < 48u) || tx_logs < 24u)) {
++					bool big_other = (nxt != 6u && length >= 400u && big_other_logs < 32u);
++					if (tx_logs < 512u && ((nxt == 6u && tx_win < 48u) || tx_logs < 24u || big_other)) {
+ 						unsigned sp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[54] << 8 | frame[55]) : 0u;
+ 						unsigned dp = (length >= 58u && (nxt == 6u || nxt == 17u)) ? ((unsigned)frame[56] << 8 | frame[57]) : 0u;
+ 						tx_logs++;
+ 						if (nxt == 6u) {
+ 							tx_win++;
++						} else if (big_other) {
++							big_other_logs++;
+ 						}
+ 						printf("net: awdl0 tx #%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x nxt=%u %u->%u fl=%#x\n",
+ 						    tx_logs, (unsigned)length,
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 330c144..a05d439 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -2987,7 +2987,9 @@ hakios26_init(void)
+ 		rw_schedule_samples("SpringBoard");
+ 	} else if (name != NULL && strcmp(name, "PosterBoard") == 0) {
+ 		posterboard_fixes();
+-	} else if (name != NULL && (strcmp(name, "Preferences") == 0 || strcmp(name, "SharingUIService") == 0)) {
++	} else if (name != NULL &&
++	    (strcmp(name, "Preferences") == 0 || strcmp(name, "SharingUIService") == 0 ||
++	     strcmp(name, "SharingViewService") == 0 || strcmp(name, "AirDrop") == 0)) {
+ 		guard_secure_indicator();
+ 		guard_airdrop();
+ 		_dyld_register_func_for_add_image(sb_image_added);

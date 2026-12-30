@@ -3656,7 +3656,19 @@ vm_activity_no1(id self, SEL _cmd, id arg)
 {
 	(void)self;
 	(void)_cmd;
-	(void)arg;
+	if ([arg isKindOfClass:[NSString class]]) {
+		const char *bid = ((NSString *)arg).UTF8String;
+		if (bid != NULL &&
+		    (strstr(bid, "AirDrop") != NULL ||
+		     strstr(bid, "Sharing") != NULL ||
+		     strstr(bid, "sharingd") != NULL)) {
+			static int airdrop_act_logs;
+			if (__atomic_fetch_add(&airdrop_act_logs, 1, __ATOMIC_RELAXED) < 16) {
+				say("allowing ActivityKit for bundleId=%s", bid);
+			}
+			return YES;
+		}
+	}
 	return NO;
 }
 

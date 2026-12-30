@@ -596,7 +596,7 @@ edit src/nw_mac80211.c "$PY_HEAD
 sub('  mutex_init(&w->mtx); INIT_LIST_HEAD(&w->wdev_list);\n'
     '  hw->wiphy = w; hw->priv = priv; hw->queues = 1; hw->max_rates = 4; hw->max_rate_tries = 1;\n',
     '  mutex_init(&w->mtx); INIT_LIST_HEAD(&w->wdev_list);\n'
-    '  w->rts_threshold = (u32)-1; w->frag_threshold = (u32)-1;\n'
+    '  w->rts_threshold = 2347; w->frag_threshold = 2346;\n'
     '  hw->wiphy = w; hw->priv = priv; hw->queues = 1; hw->max_rates = 4; hw->max_rate_tries = 1;\n')
 sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"wifi: firmware restart requested\"); }',
     'static struct work_struct g_restart_work;\n'
@@ -859,7 +859,17 @@ sub('\tstruct wmi_peer_reorder_queue_setup_cmd *cmd;\n\tstruct sk_buff *skb;\n\t
     '\t\tif (ret) { ath12k_warn(ar->ab, \"failed to send reorder queue setup (0x6026)\\\\n\"); dev_kfree_skb(skb); }\n'
     '\t\treturn ret;\n'
     '\t}\n')
-sub('\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);\n',
+sub('\tif (ar->state_11d == ATH12K_11D_PREPARING)\n'
+    '\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n'
+    '\telse\n'
+    '\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n'
+    '\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);\n',
+    '\tif (arg->scan_priority <= WMI_SCAN_PRIORITY_LOW) {\n'
+    '\t\tif (ar->state_11d == ATH12K_11D_PREPARING)\n'
+    '\t\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n'
+    '\t\telse\n'
+    '\t\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n'
+    '\t}\n'
     '\tcmd->scan_priority = cpu_to_le32(arg->scan_priority);\n'
     '\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);\n')
 sub('int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n',
@@ -937,6 +947,9 @@ sub('\targ->dwell_time_passive = scan_time_msec;\n'
     '\targ->scan_f_passive = 1;\n'
     '\t/* AWDL sync actions carry a BSSID different from the associated AP. */\n'
     '\tif (vif->type == NL80211_IFTYPE_P2P_DEVICE) {\n'
+    '\t\targ->scan_priority = WMI_SCAN_PRIORITY_HIGH;\n'
+    '\t\targ->min_rest_time = 0;\n'
+    '\t\targ->max_rest_time = 0;\n'
     '\t\targ->scan_f_promisc_mode = 1;\n'
     '\t\targ->scan_f_offchan_mgmt_tx = type == IEEE80211_ROC_TYPE_MGMT_TX;\n'
     '\t\targ->scan_f_offchan_data_tx = arg->scan_f_offchan_mgmt_tx;\n'

@@ -393,6 +393,7 @@ is_core_job(const char *filename)
 	    strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
 	    strcmp(filename, "com.apple.BTServer.le.plist") == 0 ||
 	    strcmp(filename, "com.apple.bluetoothuserd.plist") == 0 ||
+	    strcmp(filename, "com.apple.bluetoothaudiod.plist") == 0 ||
 	    strcmp(filename, "com.apple.BlueTool.plist") == 0)) {
 		return 1;
 	}
@@ -420,6 +421,7 @@ needs_console_io(const char *filename)
 	       strcmp(filename, "com.apple.replayd.plist") == 0 ||
 	       strcmp(filename, "com.apple.mDNSResponder.plist") == 0 ||
 	       (g_native_bt && (strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
+	                        strcmp(filename, "com.apple.bluetoothaudiod.plist") == 0 ||
 	                        strcmp(filename, "com.apple.BlueTool.plist") == 0)) ||
 	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
 }
@@ -2692,7 +2694,7 @@ main(int argc, char **argv, char **envp)
 					if (strcmp(de->d_name, "HakiosAudio.driver") == 0) {
 						continue;
 					}
-					if (strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0 ||
+					if ((!g_native_bt && strcmp(de->d_name, "BTAudioHALPlugin.driver") == 0) ||
 					    strcmp(de->d_name, "usbaudiodxpc.driver") == 0 ||
 					    strcmp(de->d_name, "CarPlay.driver") == 0 ||
 					    strcmp(de->d_name, "CarPlayHalogen.driver") == 0 ||
@@ -2919,7 +2921,7 @@ main(int argc, char **argv, char **envp)
 			if (has_substr(cur_inj, "@apps")) {
 				size_t alen = 0;
 				int exec_cnt = 0;
-				static const char *const seed_apps[] = { "Preferences", "MobilePhone", "MobileSafari", "Photos", "SharingUIService" };
+				static const char *const seed_apps[] = { "Preferences", "MobilePhone", "MobileSafari", "Photos", "SharingUIService", "SharingViewService", "AirDrop" };
 				for (size_t si = 0; si < sizeof(seed_apps) / sizeof(seed_apps[0]); si++) {
 					size_t wl = strlen(seed_apps[si]);
 					if (alen + 1 + wl < sizeof(apps_list)) {
