@@ -1694,7 +1694,7 @@ sub('void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *s
     '    bool is_data = skb->len >= 1 && (skb->data[0] & 0x0c) == 8;\n'
     '    unsigned n = is_data ? awdl_data_tx_logs++ : awdl_mgmt_tx_logs++;\n'
     '    unsigned ok = !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK));\n'
-    '    bool want_big = is_data && skb->len >= 1000u && awdl_big_tx_logs < 32u;\n'
+    '    bool want_big = is_data && skb->len >= 900u && awdl_big_tx_logs < 32u;\n'
     '    bool want_fail = is_data && !ok && awdl_fail_tx_logs < 32u;\n'
     '    if (want_big) awdl_big_tx_logs++;\n'
     '    if (want_fail) awdl_fail_tx_logs++;\n'

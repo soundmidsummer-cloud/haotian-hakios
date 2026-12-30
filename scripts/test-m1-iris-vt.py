@@ -549,7 +549,22 @@ def test_m2_airdrop_contracts() -> None:
             fail(f"{rel} contains CR bytes (must be pure LF)")
 
     awdl_c = (REPO / "tools/nw_awdl_haotian.c").read_text(encoding="utf-8")
-    for token in ("nw_awdl_run", "nw_awdl_receive", "nw_awdl_quiesce", "nw_awdl_reset", "lx_ath12k_awdl_filter", "next_social_freq", "5220u", "85000u", "idle_since_us", "5000000u"):
+    for token in (
+        "nw_awdl_run",
+        "nw_awdl_receive",
+        "nw_awdl_quiesce",
+        "nw_awdl_reset",
+        "lx_ath12k_awdl_filter",
+        "next_social_freq",
+        "5220u",
+        "85000u",
+        "idle_since_us",
+        "5000000u",
+        "NW_AWDL_IPV6_FRAG_CHUNK",
+        "NW_AWDL_MAX_FRAG_ETH",
+        "send_eth_packet",
+        "IPPROTO_FRAGMENT",
+    ):
         if token not in awdl_c:
             fail(f"tools/nw_awdl_haotian.c missing: {token}")
 

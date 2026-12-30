@@ -30,7 +30,19 @@ extern int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data
 extern int nw_sta_tx_pending(void);
 extern int nw_wifi_tx_inflight(void);
 
-enum { NW_AWDL_DATA_RING = 64 };
+enum {
+	NW_AWDL_DATA_RING = 64,
+	/*
+	 * WCN7861 Peach v2 (QCC2072) WMI_OFFCHAN_DATA_TX_SEND_CMD stalls and fails
+	 * 100% (status 1 on ROC cancel) on 802.11 frames > 1024 B (1092..1521 B),
+	 * while <= 970 B succeeds 100% (< 1 ms). Fragment outgoing IPv6 packets
+	 * > 942 B Ethernet (968 B 802.11) per RFC 8200 section 4.5 (8-octet aligned
+	 * 880 B chunks) so full-MTU QUIC Initial (1262 B) and 1-RTT (1495 B) AirDrop
+	 * datagrams transmit cleanly and reassemble transparently in peer XNU frag6.
+	 */
+	NW_AWDL_IPV6_FRAG_CHUNK = 880u,
+	NW_AWDL_MAX_FRAG_ETH = 14u + 40u + 8u + NW_AWDL_IPV6_FRAG_CHUNK,
+};
 
 struct nw_awdl_window {
 	struct nw_awdl_rx_ring rx;
@@ -43,6 +55,7 @@ struct nw_awdl_window {
 		uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
 	} data[NW_AWDL_DATA_RING];
 	uint8_t tx_packet[NW_AWDL_MAX_ETH_FRAME];
+	uint8_t tx_frag[NW_AWDL_MAX_FRAG_ETH];
 	unsigned ppdus, mpdus, pending, drops, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
 };
 
@@ -62,6 +75,7 @@ static struct {
 	unsigned round;
 	unsigned consec_err;
 	unsigned state_logs;
+	uint32_t frag_id;
 	uint64_t next_due_us;
 	uint64_t backoff_until_us;
 	uint64_t idle_since_us;
@@ -344,6 +358,83 @@ send_frame(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee
 	ops->tx(hw, &control, skb);
 	wiphy_work_flush(hw->wiphy, &ar->wmi_mgmt_tx_work);
 	return 0;
+}
+
+static int
+send_eth_packet(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee80211_vif *vif,
+    struct ieee80211_channel *channel, struct nw_awdl_window *window, struct nw_awdl_proto *proto,
+    const uint8_t *ethernet, unsigned bytes, int base_pending, unsigned *sent_out)
+{
+	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
+
+	if (bytes > NW_AWDL_MAX_FRAG_ETH &&
+	    bytes >= 14u + 40u + 8u &&
+	    ethernet[12] == 0x86u && ethernet[13] == 0xddu &&
+	    (ethernet[14] >> 4) == 6u) {
+		unsigned ip6_plen = ((unsigned)ethernet[18] << 8) | (unsigned)ethernet[19];
+		uint8_t orig_nxt = ethernet[20];
+		if (ip6_plen > NW_AWDL_IPV6_FRAG_CHUNK &&
+		    54u + ip6_plen <= bytes &&
+		    (orig_nxt == 17u || orig_nxt == 6u || orig_nxt == 58u)) {
+			if (!g_awdl.frag_id) {
+				g_awdl.frag_id = (uint32_t)(haotian_awdl_now_us() ^ 0x5a3c91d7u);
+			}
+			uint32_t frag_id = ++g_awdl.frag_id;
+			if (!frag_id) {
+				frag_id = ++g_awdl.frag_id;
+			}
+			uint8_t *out = window->tx_frag;
+			unsigned off = 0u, nfrags = 0u;
+			int err = 0;
+
+			while (!err && off < ip6_plen) {
+				unsigned rem = ip6_plen - off;
+				bool more = rem > NW_AWDL_IPV6_FRAG_CHUNK;
+				unsigned chunk = more ? NW_AWDL_IPV6_FRAG_CHUNK : rem;
+				uint16_t frag_plen = (uint16_t)(8u + chunk);
+				uint16_t offlg = (uint16_t)((off & 0xfff8u) | (more ? 1u : 0u));
+
+				memcpy(out, ethernet, 54u);
+				out[18] = (uint8_t)(frag_plen >> 8);
+				out[19] = (uint8_t)(frag_plen & 0xffu);
+				out[20] = 44u; /* IPPROTO_FRAGMENT */
+				out[54] = orig_nxt;
+				out[55] = 0u;
+				out[56] = (uint8_t)(offlg >> 8);
+				out[57] = (uint8_t)(offlg & 0xffu);
+				out[58] = (uint8_t)(frag_id >> 24);
+				out[59] = (uint8_t)(frag_id >> 16);
+				out[60] = (uint8_t)(frag_id >> 8);
+				out[61] = (uint8_t)(frag_id & 0xffu);
+				memcpy(out + 62u, ethernet + 54u + off, chunk);
+
+				err = send_frame(hw, ops, vif, channel, proto, out, 62u + chunk);
+				nfrags++;
+				(*sent_out)++;
+				off += chunk;
+
+				if (!err && off < ip6_plen) {
+					uint64_t wait_end = haotian_awdl_now_us() + 8000u;
+					while (atomic_read(&ar->num_pending_mgmt_tx) > base_pending &&
+					       haotian_awdl_now_us() < wait_end) {
+						deliver_data(window, proto);
+						lx_delay_ms(1);
+					}
+				}
+			}
+			{
+				static unsigned frag_logs;
+				unsigned n = frag_logs++;
+				if (n < 16u || (n & 63u) == 0u) {
+					lx_log(6, "lx: AWDL ipv6 frag #%u: eth %u -> %u frags (nxt=%u id=%#x err=%d)",
+					    n, bytes, nfrags, (unsigned)orig_nxt, frag_id, err);
+				}
+			}
+			return err;
+		}
+	}
+	(*sent_out)++;
+	return send_frame(hw, ops, vif, channel, proto, ethernet, bytes);
 }
 
 static unsigned
@@ -719,9 +810,10 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 				deliver_data(window, proto);
 				lx_delay_ms(1);
 			}
-			/* Pace unicast offchan data TX to 1 in-flight at a time (up to 16 frames/dwell) and leave
-			 * >= 16 ms before listen_ms (50 ms) so final frame + ACKs finish cleanly before ROC cancel. */
-			enum { burst = 16 };
+			/* Pace unicast offchan data TX to 1 in-flight at a time (up to 32 frames/dwell,
+			 * allowing ~16 fragmented full-MTU QUIC datagrams) and leave >= 16 ms before
+			 * listen_ms (50 ms) so final frame + ACKs finish cleanly before ROC cancel. */
+			enum { burst = 32 };
 			uint64_t deadline_us = began_us + 34000u;
 			unsigned sent = 0;
 			while (!error && (proto->peer_count || __atomic_load_n(&window->data_head, __ATOMIC_ACQUIRE) || proto->service_tlv_len) &&
@@ -736,8 +828,8 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 				}
 				unsigned plen = haotian_awdl_dequeue(window->tx_packet, sizeof(window->tx_packet));
 				if (plen) {
-					error = send_frame(hw, ops, g_awdl.vif, channel, proto, window->tx_packet, plen);
-					sent++;
+					error = send_eth_packet(hw, ops, g_awdl.vif, channel, window, proto,
+					    window->tx_packet, plen, base_pending, &sent);
 					continue;
 				}
 				lx_delay_ms(1);
