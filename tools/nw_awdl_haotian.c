@@ -64,6 +64,7 @@ static struct {
 	unsigned state_logs;
 	uint64_t next_due_us;
 	uint64_t backoff_until_us;
+	uint64_t idle_since_us;
 } g_awdl;
 
 static const u8 g_awdl_no_bssid[ETH_ALEN] = { 0 };
@@ -437,6 +438,7 @@ nw_awdl_quiesce(struct ieee80211_hw *hw, const struct ieee80211_ops *ops)
 	}
 	g_awdl.next_freq = 0;
 	g_awdl.next_due_us = 0;
+	g_awdl.idle_since_us = 0;
 	g_awdl.round = 0;
 }
 
@@ -462,6 +464,7 @@ nw_awdl_reset(void)
 	g_awdl.prev_freq = 0;
 	g_awdl.next_due_us = 0;
 	g_awdl.backoff_until_us = 0;
+	g_awdl.idle_since_us = 0;
 	g_awdl.round = 0;
 	g_awdl.consec_err = 0;
 }
@@ -494,10 +497,18 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	}
 	if (!req && !g_awdl.diag_freq) {
 		if (g_awdl.vif_added) {
-			nw_awdl_quiesce(hw, ops);
+			uint64_t now_idle = haotian_awdl_now_us();
+			if (!g_awdl.idle_since_us) {
+				g_awdl.idle_since_us = now_idle;
+			} else if (now_idle - g_awdl.idle_since_us >= 5000000u) {
+				/* Only tear down monitor+P2P vdevs after 5 s of continuous idle; transient
+				 * service refreshes otherwise trigger a ~1 s ROC cold-start death spiral. */
+				nw_awdl_quiesce(hw, ops);
+			}
 		}
 		return;
 	}
+	g_awdl.idle_since_us = 0;
 
 	uint64_t now_us = haotian_awdl_now_us();
 	bool is_diag = g_awdl.diag_freq != 0;
@@ -527,7 +538,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	} else if (g_awdl.next_freq && g_awdl.next_freq != home) {
 		frequency = g_awdl.next_freq;
 	} else {
-		frequency = home == 2437u ? 5745u : 2437u;
+		frequency = next_social_freq(g_awdl.prev_freq, home);
 	}
 
 	struct ieee80211_channel *channel = ieee80211_get_channel(hw->wiphy, frequency);
@@ -584,7 +595,13 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		}
 		kfree(window);
 		if (g_awdl.vif_added) {
-			nw_awdl_quiesce(hw, ops);
+			if (!address) {
+				nw_awdl_quiesce(hw, ops);
+			} else if (!g_awdl.idle_since_us) {
+				g_awdl.idle_since_us = now_us;
+			} else if (now_us - g_awdl.idle_since_us >= 5000000u) {
+				nw_awdl_quiesce(hw, ops);
+			}
 		}
 		return;
 	}
@@ -756,7 +773,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	g_awdl.round++;
 	g_awdl.prev_freq = frequency;
 
-	if (error || is_diag || !address || !proto->service_tlv_len || window->setup_ms >= listen_ms) {
+	if (error || is_diag || !address || window->setup_ms >= listen_ms) {
 		bool had_err = error != 0 || window->setup_ms >= listen_ms;
 		nw_awdl_quiesce(hw, ops);
 		if (had_err) {

@@ -2735,7 +2735,7 @@ main(int argc, char **argv, char **envp)
 			if (g_native_bt) {
 				struct stat btst;
 				if (stat("/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/BTAudioHALPlugin", &btst) == 0) {
-					printf("mkxpc: BTAudioHALPlugin.driver READY (%lld B, mode=%o)\n",
+					printf("mkxpc: BTAudioHALPlugin.driver READY (%lld B, mode=0x%x)\n",
 					    (long long)btst.st_size, (unsigned)(btst.st_mode & 0777));
 				} else {
 					printf("mkxpc: BTAudioHALPlugin.driver MISSING after HAL bindfs (errno=%d)\n", errno);

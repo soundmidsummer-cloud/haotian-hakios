@@ -107,3 +107,37 @@
 | `boot-m2-e6acb3c-kc/m2-e6acb3c-kc-boot3.log` | `791,730 B` | `6,484` | `d0d8623e7c4f0f53` | `e6acb3c` + Keychain 诊断：`aci_vsc.c:135` `SIGABRT` 定位日志 |
 | `boot-m2-e6acb3c-kc/m2-e6acb3c-kc-boot4.log` | `1,326,863 B` | `9,963` | `787a5c5900d14ad9` | `e6acb3c` + Keychain 续抓日志 |
 | `boot-m2-8df3e41/m2-8df3e41-share-hang2.log` | `1,330,421 B` | `13,195` | `79372fd69db04ce0` | `8df3e41` 照片分享 4× `0x8badf00d` 卡死定位日志 |
+
+---
+
+## 7. 2026-12-30 后续演进与真机里程碑固化（`8a89136` → `23edcd4` → `07908b9` → `c4de3f2`）
+
+在 `6248d09` 之后，经连续 7 轮纯 RAM 真机验证（统一采用含 `loader.efi 8b143d0e`、`acoustic-id 8023`、13 GB RAM 与 `usb-driver 667461ae` 的 `boot-uefi-adb-aid8023-13g.img`），M2 蓝牙音频、Wi-Fi 长时稳定性、定位以及 AirDrop 收发取得以下关键固化成果：
+
+### 7.1 已实机验证通过项（PASSED — 2026-12-30）
+
+1. **蓝牙 6.0 开关、SSP 配对与 Classic A2DP 蓝牙耳机音频（`8a89136` / `25639ec` / `07908b9` / `c4de3f2`）**：
+   - `8a89136` 修复蓝牙关闭/重开回弹与闪退（设置页关闭正常变灰、重开正常重扫设备列表）。
+   - `25639ec` 实机连接小米电视正常弹出 6 位 SSP 配对码。
+   - `07908b9` + `c4de3f2` 在 `tools/mkxpc.c` 中放行 `BTAudioHALPlugin.driver`（`783,888 B`）、提升 `com.apple.bluetoothaudiod.plist` 与 `com.apple.BTServer.avrcp.plist` 为核心作业，并在 `g_native_bt` 下解除 `BTServer` 拒绝规则（配合 `pack-darwin26-boot.sh` 对 `pandora_sink` 的 BT 服务放行）。
+   - **`c4de3f2` 真机实测确认**：配对连接蓝牙耳机后播放视频/音乐，**声音成功切换至蓝牙耳机正常播放，控制中心音频输出图标正常显示耳机**，且外放扬声器（`acoustic-id 8023`）与断开恢复均保持正常。
+   - **遗留微调项**：耳机连接期间滑块/按键音量调节尚未改变耳机音量（待后续专项核查 `BTAudioHALPlugin` Absolute Volume / Software Volume 与 `BTAvrcp` 联动）。
+2. **Wi-Fi 长时运行稳定性彻底修复（`c4de3f2`）**：
+   - **根因（`m2-07908b9-wifidrop.log` 实锤）**：WCN7861（`rxdma1_enable=false`）的 STA REO 路径与监听目的环 `rxdma_err_dst_ring[0]` 共用 512 槽位 `rx_refill_buf_ring`。AWDL 静默退出后硬件仍持续向 `rxdma_err_dst_ring[0]` 写入约 10 帧/秒，无人收割导致 `dmaerr` 涨至 `351`、`rx rings refill free` 耗尽至 `511/512`，引发断联及重连收不到 4-way EAPOL M1（「无法加入」）。
+   - **修复与实机验证**：`tools/mk-ath12k-haotian.sh` 在 `nw_wifi_step()` 中于非监听空闲期自动调用 `ath12k_wifi7_dp_rx_mon_dest_drain(ar)` 并在空槽 > 3/4 时强制补齐。**`c4de3f2` 实机复测（`m2-c4de3f2-retest.log`，17,074 行，20+ 分钟含双频切换）实测 `link_lost=0`、`rx rings refill free` 稳定在 `283..296`、`dmaerr` 保持 `0..9`**，彻底消除长时掉线与「无法加入」。
+3. **地图与浏览器定位（`c4de3f2` 实机确认）**：
+   - **机主实机验收确认**：Apple 地图定位正常显示、Safari 浏览器正常显示当前位置。（注：串口仍可见后台 `gpsd` 偶发 `SIGABRT` 重启，不影响当前地图/浏览器定位，后续单独收口。）
+4. **隔空投送（AirDrop）收发链路里程碑（`23edcd4` / `07908b9` / `c4de3f2`）**：
+   - `23edcd4`：64 槽无锁 SPSC RX 环（`NW_AWDL_DATA_RING=64`，实测 `ring_full=0`）+ `kernel-0198` `awdl0` RX TCP MSS=864 钳制（TCP 938 B 帧达成 0 次 `status 1` 失败）。
+   - `07908b9`：放通 `SharingViewService` / `AirDrop` 守卫与 `WMI_SCAN_PRIORITY_HIGH`（`dwell wait` 中位数降至 `14 ms`），**实机验证 2.4 GHz 接收（iPhone → 本机）正常弹窗 + 验证码 + 快速收图**。
+   - `c4de3f2`：`kernel-0200` 默认关闭 `awdl_udp_cap`（恢复 `1262 B` QUIC Initial 放行）+ `WMI_VDEV_PARAM_FRAGMENTATION_THRESHOLD=2346` + 三信道轮询，**实机验证 2.4 GHz 发送（本机 → iPhone）正常发现用户并完成发图**。
+
+### 7.2 当前遗留与下一轮修复（`c4de3f2` → 下一提交）
+
+- **AirDrop 双向速度慢 / 5 GHz 收发超时与仅响声无弹窗根因（`m2-c4de3f2-retest.log` 实锤）**：
+  - 日志 `L3304..L3518` 显示，当 `en0` 关联在 `5300 MHz`（ch 60）且首次创建 `vdev 1/2` 时，首轮 `dwell 0` 的 `remain_on_channel()` 耗时 `1018–1185 ms`；期间 `wifip2pd` 触发服务刷新/超时使 `awdl_svc.length` 瞬态归零，`nw_awdl_run()` 立刻调用 `nw_awdl_quiesce()` 销毁 `vdev 1/2` 并清空 `next_freq`/`round`，紧接着重建 `vdev 1/2` 再次进入 `1018 ms` 冷启动——形成死循环（`p50=1019 ms`，161 次 dwell 中 148 次卡死在 `2437 MHz`，仅 12 次 `5745 MHz`、1 次 `5220 MHz`）。
+  - **已合入修复（[`tools/nw_awdl_haotian.c`](../tools/nw_awdl_haotian.c)）**：增加 `idle_since_us` **5 秒静默宽限期**（连续 5 秒无服务请求才销毁 `vdev 1/2`，瞬态刷新期间保活 `vdev 1/2` 维持 `11–14 ms` ROC 延迟），且新会话启动时沿 `next_social_freq(prev_freq, home)` 轮询 `2437 -> 5745 -> 5220`，不再每次重置回 `2437 MHz`。
+- **仓库外新增归档日志（不入 git）**：
+  - `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-retest.log`（`13,402` 行，2.4 GHz 快速收图验证）
+  - `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-wifidrop.log`（`13,791` 行，RXDMA 511/512 饿死定位）
+  - `F:\ios-haotian\work\boot-m2-c4de3f2\m2-c4de3f2-ready.log` & `m2-c4de3f2-retest.log`（`17,074` 行，`link_lost=0`、BT A2DP 耳机出声、地图/浏览器定位及 1019 ms quiesce 死循环定位）
