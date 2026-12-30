@@ -586,16 +586,6 @@ sub('int nw_wifi_step(void) {\n  static unsigned last_frames; irq_poll(); lx_pum
     '  nw_sta_run(); wmi_stuck();\n')$PY_TAIL"
 
 edit src/nw_mac80211.c "$PY_HEAD
-sub('void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; kfree_skb(skb); }',
-    'void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) {\n'
-    '  static unsigned awdl_tx_logs;\n'
-    '  (void)hw;\n'
-    '  if (skb && (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) && awdl_tx_logs++ < 32u) {\n'
-    '    unsigned ok = !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK));\n'
-    '    lx_log(6, \"lx: off-channel %s TX: %u bytes, firmware success %u\",\n'
-    '        (skb->len >= 1 && (skb->data[0] & 0x0c) == 8) ? \"data\" : \"management\", skb->len, ok);\n'
-    '  }\n'
-    '  kfree_skb(skb); }')
 sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"wifi: firmware restart requested\"); }',
     'static struct work_struct g_restart_work;\n'
     'static void restart_run(struct work_struct *w) { extern void nw_sta_restart(struct ieee80211_hw *); (void)w; if (g_hw) nw_sta_restart(g_hw); }\n'
@@ -1446,6 +1436,18 @@ sub('\t\tif (ar->monitor_started)\n'
     '\t\t\t\t__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,\n')$PY_TAIL"
 
 # 0008 wifi7/hw.c + wmi.c: off-channel P2P_DEVICE data TX, deflink fallback, & completion event
+edit src/nw_mac80211.c "$PY_HEAD
+sub('void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; kfree_skb(skb); }',
+    'void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb) {\n'
+    '  static unsigned awdl_tx_logs;\n'
+    '  (void)hw;\n'
+    '  if (skb && (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) && awdl_tx_logs++ < 32u) {\n'
+    '    unsigned ok = !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK));\n'
+    '    lx_log(6, \"lx: off-channel %s TX: %u bytes, firmware success %u\",\n'
+    '        (skb->len >= 1 && (skb->data[0] & 0x0c) == 8) ? \"data\" : \"management\", skb->len, ok);\n'
+    '  }\n'
+    '  kfree_skb(skb); }')$PY_TAIL"
+
 edit ath12k-src/wifi7/hw.c "$PY_HEAD
 sub('\tarvif = rcu_dereference(ahvif->link[link_id]);\n'
     '\tif (!arvif || !arvif->ar) {\n',
