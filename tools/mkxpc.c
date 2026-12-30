@@ -453,7 +453,7 @@ key_eq(const char *k, size_t klen, const char *lit)
 
 /* Photos FastPass jobs: retain LaunchEvents so dasd completes the fast-pass chain (matches K90 mkjobs.py). */
 static int keep_launch_events_job;
-/* Native Bluetooth: inject BT_HCI_TRANSPORT=H4:POSIX, BT_CHIP=ACI BT, OS_ACTIVITY_DT_MODE=YES into bluetoothd. */
+/* Native Bluetooth: inject BT_HCI_TRANSPORT=H4:POSIX and BT_CHIP=ACI BT into bluetoothd (omit OS_ACTIVITY_DT_MODE to avoid ring-buffer spam). */
 static int bt_env_job;
 
 static int
@@ -1423,8 +1423,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 							}
 							if (bt_env_job) {
 								ob_str(o, "<key>BT_HCI_TRANSPORT</key><string>H4:POSIX</string>"
-								          "<key>BT_CHIP</key><string>ACI BT</string>"
-								          "<key>OS_ACTIVITY_DT_MODE</key><string>YES</string>");
+								          "<key>BT_CHIP</key><string>ACI BT</string>");
 							}
 							ob_str(o, "</dict>");
 							continue;
@@ -1463,8 +1462,7 @@ bp_emit(const struct bp *bp, uint64_t idx, struct obuf *o, int depth,
 			}
 			if (bt_env_job) {
 				ob_str(o, "<key>BT_HCI_TRANSPORT</key><string>H4:POSIX</string>"
-				          "<key>BT_CHIP</key><string>ACI BT</string>"
-				          "<key>OS_ACTIVITY_DT_MODE</key><string>YES</string>");
+				          "<key>BT_CHIP</key><string>ACI BT</string>");
 			}
 			ob_str(o, "</dict>");
 		}

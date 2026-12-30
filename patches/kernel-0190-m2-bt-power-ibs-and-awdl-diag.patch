@@ -1,0 +1,464 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0190: fix WCN7861 BT IBS wake/reconnect power-toggle bugs and add AWDL/Wi-Fi diagnostics
+
+- drivers/board/bt_uart.c:
+  * Stash real H4 frames received during WCN7861 IBS wakeup (0xFD -> 0xFC) in
+    an 8-slot ring drained first by controller_receive() so HCI Command
+    Completes and events are never lost on Settings Bluetooth OFF/ON toggles.
+  * Never permanently latch tx_lost = true on IBS wake timeout (only mid-packet
+    UART TX failure), preventing Bluetooth TX from going permanently dead after
+    the chip enters 0xFE IBS sleep when toggling Bluetooth OFF and back ON.
+  * Fix wcn_hci_download() tag 17 byte offset (baud code is byte 0, not byte 1)
+    and add optional bt_ibs=0 boot-arg to disable tag 27 sleep/IBS in NVM.
+- drivers/board/bt_host.c:
+  * Track active_channel in pipe_connected/pipe_disconnected so a stale channel
+    teardown never closes a newly reconnected Skywalk session.
+  * Reset tx_waiting, pending[], adv, and adv_held_length on every new channel
+    session and on HCI_Reset (0x0c03).
+  * Accept Skywalk ring-spec setopt 0x800c5414 cleanly and log key BT power/
+    scan/inquiry commands and every controller command refusal (status != 0).
+- drivers/board/apple80211.c & drivers/board/net.c:
+  * Give awdl0 ioctls an independent 128-line log budget (no longer silenced by
+    en0 hitting said >= 800) and log hakios_awdl_services / presence calls.
+- drivers/board/wifi_sm8750_wlan.c:
+  * Log nw_wifi_stats and nw_wifi_where[0..3] on scan timeout / sta_join timed
+    out to immediately pinpoint any ath12k worker stall.
+
+---
+diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
+index 7b32ac3..e18e64c 100644
+--- a/drivers/board/apple80211.c
++++ b/drivers/board/apple80211.c
+@@ -1328,9 +1328,15 @@ hakios_apple80211_ioctl_if(u_long command, void *data, bool awdl)
+ 		error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 ? EPERM : set(request, what, sizeof(what));
+ 		note(request, is_set, error);
+ 	}
+-	/* (a request that is repeated for ever is said a few hundred times) */
+-	if (said < 800) {
+-		said++;
++	/* (a request that is repeated for ever is said a few hundred times; give awdl0 its own budget) */
++	static unsigned awdl_said;
++	bool log_it = awdl ? (awdl_said < 128) : (said < 800);
++	if (log_it) {
++		if (awdl) {
++			awdl_said++;
++		} else {
++			said++;
++		}
+ 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
+ 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
+ 		    EOPNOTSUPP ? "REFUSED\n" : "");
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 6ed228b..5a74c4f 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -119,8 +119,10 @@ static bool pipe_ready;
+ static uintptr_t pipe_context;
+ static kern_channel_ring_t tx_ring, rx_ring;
+ static kern_pbufpool_t tx_pool, rx_pool;
++static kern_channel_t active_channel;           /* active Skywalk channel: ignore stale disconnects from an earlier one */
+ static bool channel_open;                       /* bluetoothd has the channel: what the controller says is queued for it */
+ static bool tx_waiting;                         /* a packet of bluetoothd's is left in the TX ring for want of room */
++static bool session_reset_pending;              /* clear carry() translation/adv state at the start of each new session */
+ 
+ static errno_t pipe_domain_init(__unused kern_nexus_domain_provider_t d) { return 0; }
+ static void pipe_domain_fini(__unused kern_nexus_domain_provider_t d) { }
+@@ -140,24 +142,34 @@ pipe_pre_connect(__unused kern_nexus_provider_t p, proc_t who, kern_nexus_t nexu
+ /* a channel opened: a session of bluetoothd's begins, with nothing of the last one's (what the controller said for it, the
+  * start of a packet it did not finish) */
+ static errno_t
+-pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_t c)
+ {
+ 	lck_mtx_lock(&bt_host_lock);
+ 	rx_ring_queue.head = rx_ring_queue.count = 0;
+ 	tx_line.count = 0;
++	tx_waiting = false;
++	active_channel = c;
+ 	channel_open = true;
++	session_reset_pending = true;
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	return 0;
+ }
+ static void pipe_pre_disconnect(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c) { }
+ 
+ static void
+-pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
++pipe_disconnected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_t c)
+ {
++	bool was_active;
++
+ 	lck_mtx_lock(&bt_host_lock);
+-	channel_open = false;
++	was_active = (active_channel == c);
++	if (was_active) {
++		channel_open = false;
++		active_channel = NULL;
++		tx_waiting = false;
++	}
+ 	lck_mtx_unlock(&bt_host_lock);
+-	say("bt: the channel closed\n");
++	say("bt: the channel closed (active=%d)\n", was_active ? 1 : 0);
+ }
+ 
+ static errno_t
+@@ -525,6 +537,8 @@ control_setopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context,
+ 	} else if ((o == OPTION_TIOCSETA || o == OPTION_TIOCSETAW || o == OPTION_TIOCSETAF) && data != NULL &&
+ 	    length == sizeof(termios)) {
+ 		memcpy(&termios, data, sizeof(termios));        /* (kept, and given back by TIOCGETA) */
++	} else if (o == 0x800c5414u && length == 12u) {
++		/* Skywalk ring spec hint (buf_size, tx_slots, rx_slots) from 23G90 bluetoothd: accepted */
+ 	} else {
+ 		static unsigned setopt_unknown;
+ 		if (setopt_unknown++ < 16) {
+@@ -731,9 +745,12 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 		for (;;) {
+ 			unsigned have;
+ 			uint8_t first;
++			bool reset_session;
+ 			int n;
+ 
+ 			lck_mtx_lock(&bt_host_lock);
++			reset_session = session_reset_pending;
++			session_reset_pending = false;
+ 			have = tx_line.count;
+ 			first = tx_bytes[0];
+ 			n = bt_line_take(&tx_line, to_controller, sizeof(to_controller), &tx_dropped);
+@@ -742,6 +759,11 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 				(void)kern_channel_notify(tx_ring, 0);
+ 			}
+ 			lck_mtx_unlock(&bt_host_lock);
++			if (reset_session) {
++				memset(pending, 0, sizeof(pending));
++				memset(&adv, 0, sizeof(adv));
++				adv_held_length = 0;
++			}
+ 			if (n < 0) {
+ 				say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
+ 			}
+@@ -749,6 +771,23 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 				break;
+ 			}
+ 			trace_packet('>', to_controller, (unsigned)n);
++			{
++				uint16_t op = bt_opcode(to_controller, (unsigned)n);
++				static unsigned cmd_logs;
++				if (op == 0x0c03u) {
++					/* HCI_Reset resets controller LE/scan/adv state; clear cached host translation state too. */
++					memset(pending, 0, sizeof(pending));
++					adv.kept = 0;
++					adv.giving = false;
++					adv_held_length = 0;
++				}
++				if (cmd_logs < 64 &&
++				    (op == 0x0c03u || op == 0x0c1au || op == 0x0401u || op == 0x0402u ||
++				     op == 0x200cu || op == 0x2042u || op == 0x200au || op == 0x2039u)) {
++					cmd_logs++;
++					say("bt: host cmd 0x%04x len=%d p0=%#x\n", op, n, n >= 5 ? to_controller[4] : 0u);
++				}
++			}
+ 			{
+ 				uint16_t asked = 0;
+ 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
+@@ -800,6 +839,20 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 		    k++) {
+ 			received++;
+ 			trace_packet('<', from_controller, (unsigned)length);
++			{
++				static unsigned refused_logs;
++				if (refused_logs < 64 && length >= 7 && from_controller[0] == BT_H4_EVENT) {
++					if (from_controller[1] == 0x0eu && from_controller[6] != 0) {
++						uint16_t rop = (uint16_t)(from_controller[4] | (from_controller[5] << 8));
++						refused_logs++;
++						say("bt: chip refused cmd 0x%04x status 0x%02x\n", rop, from_controller[6]);
++					} else if (from_controller[1] == 0x0fu && from_controller[3] != 0) {
++						uint16_t rop = (uint16_t)(from_controller[5] | (from_controller[6] << 8));
++						refused_logs++;
++						say("bt: chip refused cmd 0x%04x (status ev 0x%02x)\n", rop, from_controller[3]);
++					}
++				}
++			}
+ 			for (unsigned slot = 0; slot < PENDING; slot++) {
+ 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
+ 				    pending[slot].asked)) {
+diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
+index ef866e4..ff57148 100644
+--- a/drivers/board/bt_uart.c
++++ b/drivers/board/bt_uart.c
+@@ -1053,7 +1053,27 @@ bt_cleanup(void)
+  */
+ static bool tx_lost;
+ 
+-static bool wcn_ibs_wake(void);
++/* Stash real H4 frames received during WCN7861 IBS wakeup so HCI events/Command Completes are never dropped. */
++enum { IBS_STASH_SLOTS = 8, IBS_STASH_MAX = 300 };
++static struct {
++	uint16_t len;
++	uint8_t pkt[IBS_STASH_MAX];
++} ibs_stash[IBS_STASH_SLOTS];
++static unsigned ibs_stash_head, ibs_stash_count;
++
++static void
++ibs_stash_push(const uint8_t *pkt, unsigned len)
++{
++	if (len == 0 || len > IBS_STASH_MAX || ibs_stash_count >= IBS_STASH_SLOTS) {
++		return;
++	}
++	unsigned slot = (ibs_stash_head + ibs_stash_count) % IBS_STASH_SLOTS;
++	ibs_stash[slot].len = (uint16_t)len;
++	memcpy(ibs_stash[slot].pkt, pkt, len);
++	ibs_stash_count++;
++}
++
++static bool wcn_ibs_wake(bool stash_hci);
+ 
+ static int
+ controller_send(const uint8_t *h4, unsigned length)
+@@ -1061,10 +1081,15 @@ controller_send(const uint8_t *h4, unsigned length)
+ 	if (tx_lost) {
+ 		return EIO;
+ 	}
+-	if (ibs_enabled && ibs_sleeping && !wcn_ibs_wake()) {
+-		tx_lost = true;
+-		hakios_say("bt-uart: IBS wake timed out before TX of %u bytes\n", length);
+-		return EIO;
++	if (ibs_enabled && ibs_sleeping) {
++		if (!wcn_ibs_wake(true)) {
++			/* Do not permanently latch tx_lost on IBS wake timeout: clear sleep flag and attempt TX anyway. */
++			static unsigned wake_warns;
++			if (wake_warns++ < 16) {
++				hakios_say("bt-uart: IBS wake timed out before TX of %u bytes (attempting TX anyway)\n", length);
++			}
++			ibs_sleeping = false;
++		}
+ 	}
+ 	if (!transmit(h4, length)) {
+ 		tx_lost = true;
+@@ -1105,6 +1130,17 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 	if (room < 5) {
+ 		return 0;
+ 	}
++	if (ibs_stash_count != 0) {
++		unsigned len = ibs_stash[ibs_stash_head].len;
++		if (len <= room) {
++			memcpy(h4, ibs_stash[ibs_stash_head].pkt, len);
++		}
++		ibs_stash_head = (ibs_stash_head + 1u) % IBS_STASH_SLOTS;
++		ibs_stash_count--;
++		if (len <= room) {
++			return (int)len;
++		}
++	}
+ 	for (unsigned skips = 0; skips < 32; skips++) {
+ 		unsigned have = 0, length = 0, header;
+ 
+@@ -1112,8 +1148,12 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 			return 0;
+ 		}
+ 		if (ibs_enabled) {
++			static unsigned ibs_logs;
+ 			if (h4[0] == 0xfdu) {
+ 				static const uint8_t ack[] = { 0xfcu };
++				if (ibs_sleeping && ibs_logs++ < 12) {
++					hakios_say("bt-uart: IBS chip wake (0xFD -> 0xFC)\n");
++				}
+ 				ibs_sleeping = false;
+ 				(void)transmit(ack, sizeof(ack));
+ 				continue;
+@@ -1123,6 +1163,9 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 				continue;
+ 			}
+ 			if (h4[0] == 0xfeu) {
++				if (!ibs_sleeping && ibs_logs++ < 12) {
++					hakios_say("bt-uart: IBS chip sleep (0xFE)\n");
++				}
+ 				ibs_sleeping = true;
+ 				continue;
+ 			}
+@@ -1305,10 +1348,11 @@ wcn_rx_frame(uint8_t *buf, unsigned cap, uint64_t deadline, bool stop_on_wake_ac
+ }
+ 
+ static bool
+-wcn_ibs_wake(void)
++wcn_ibs_wake(bool stash_hci)
+ {
+ 	static const uint8_t wake[] = { 0xfdu };
+ 	uint8_t buf[520];
++	bool saw_rx = false;
+ 
+ 	for (unsigned attempt = 0; attempt < 10; attempt++) {
+ 		if (!transmit(wake, sizeof(wake))) {
+@@ -1324,6 +1368,20 @@ wcn_ibs_wake(void)
+ 			if (rc <= 0) {
+ 				break;
+ 			}
++			saw_rx = true;
++			if (stash_hci && rc >= 3 &&
++			    (buf[0] == BT_H4_ACL || buf[0] == BT_H4_SCO || buf[0] == BT_H4_EVENT || buf[0] == BT_H4_ISO)) {
++				/* Skip Qualcomm internal debug ACL (handle 0x0edc) just like controller_receive(). */
++				if (!(buf[0] == BT_H4_ACL && rc >= 5 &&
++				    (((uint16_t)buf[1] | ((uint16_t)buf[2] << 8)) & 0x0fffu) == 0x0edcu)) {
++					ibs_stash_push(buf, (unsigned)rc);
++				}
++			}
++		}
++		if (saw_rx) {
++			/* Controller is actively sending frames on the UART, so it is already awake. */
++			ibs_sleeping = false;
++			return true;
+ 		}
+ 	}
+ 	hakios_say("bt-uart: IBS wake (0xFD -> 0xFC) timed out\n");
+@@ -1333,7 +1391,7 @@ wcn_ibs_wake(void)
+ static bool
+ wcn_send(const uint8_t *bytes, unsigned length)
+ {
+-	if (ibs_enabled && ibs_sleeping && !wcn_ibs_wake()) {
++	if (ibs_enabled && ibs_sleeping && !wcn_ibs_wake(false)) {
+ 		return false;
+ 	}
+ 	return transmit(bytes, length);
+@@ -1656,11 +1714,22 @@ wcn_hci_download(const char *name, bool is_nvm, const uint8_t bd_addr[6])
+ 		pkt[5] = (uint8_t)n;
+ 		memcpy(pkt + 6, data + off, n);
+ 		if (is_nvm) {
+-			if (baud_off != 0xffffffffu && baud_off >= off && baud_off - off < n) {
+-				pkt[6 + (baud_off - off)] = 0x15u; /* 8 Mbps */
++			/* Tag 17 byte 0 (baud_off - 1) is the UART baud code (0x15 = 8 Mbps); byte 1 is UART flags. */
++			if (baud_off != 0xffffffffu && baud_off >= 1u) {
++				uint32_t b0 = baud_off - 1u;
++				if (b0 >= off && b0 - off < n) {
++					pkt[6 + (b0 - off)] = 0x15u; /* 8 Mbps */
++				}
+ 			}
+-			if (ibs_off != 0xffffffffu && ibs_off >= off && ibs_off - off < n) {
+-				pkt[6 + (ibs_off - off)] |= 1u;    /* IBS enable */
++			uint32_t bt_ibs_cfg = 1u;
++			(void)PE_parse_boot_argn("bt_ibs", &bt_ibs_cfg, sizeof(bt_ibs_cfg));
++			if (ibs_off != 0xffffffffu && bt_ibs_cfg == 0u) {
++				if (ibs_off >= 1u && ibs_off - 1u >= off && (ibs_off - 1u) - off < n) {
++					pkt[6 + ((ibs_off - 1u) - off)] = 0u; /* deep sleep off */
++				}
++				if (ibs_off >= off && ibs_off - off < n) {
++					pkt[6 + (ibs_off - off)] &= ~1u;      /* IBS off */
++				}
+ 			}
+ 			if (bd_addr != NULL && addr_off != 0xffffffffu) {
+ 				for (uint32_t k = 0; k < 6u; k++) {
+@@ -1731,7 +1800,7 @@ wcn_peri_bringup(bool full)
+ 	ibs_enabled = true;
+ 	ibs_sleeping = false;
+ 	peri_notified = 0;
+-	if (!wcn_ibs_wake()) {
++	if (!wcn_ibs_wake(false)) {
+ 		return false;
+ 	}
+ 	if (!wcn_send(ver_cmd, sizeof(ver_cmd)) ||
+@@ -1793,7 +1862,7 @@ wcn_peri_bringup(bool full)
+ 	}
+ 
+ 	/* Step 3: TME-L select + version + tmel_peach_20.elf download */
+-	if (!wcn_ibs_wake()) {
++	if (!wcn_ibs_wake(false)) {
+ 		return false;
+ 	}
+ 	if (!wcn_send(tme_sel_cmd, sizeof(tme_sel_cmd)) ||
+@@ -1839,7 +1908,7 @@ wcn_peri_bringup(bool full)
+ 	hakios_say("bt-uart: WCN7861 ACTIVATE BT PASSED! (st=%#x)\n", st);
+ 
+ 	/* Step 5: Standard BT EDL version, Board ID, brhbtfw20.tlv + brhbtnv20.*, HCI_Reset */
+-	if (!wcn_ibs_wake()) {
++	if (!wcn_ibs_wake(false)) {
+ 		return false;
+ 	}
+ 	uint16_t rom_patch = 0, new_patch = 0;
+@@ -1890,7 +1959,7 @@ wcn_peri_bringup(bool full)
+ 	}
+ 	hakios_say("bt-uart: WCN7861 LIVE BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x (patch %#x -> %#x)\n",
+ 	    ev[12], ev[11], ev[10], ev[9], ev[8], ev[7], rom_patch, new_patch);
+-	(void)wcn_ibs_wake();
++	(void)wcn_ibs_wake(false);
+ 	return true;
+ }
+ 
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 4a75680..462c8b0 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -237,6 +237,14 @@ hakios_awdl_presence(user_addr_t data, unsigned length)
+ 		}
+ 	}
+ 	lck_mtx_unlock(&awdl_lock);
++	{
++		static unsigned pres_logs;
++		if (pres_logs++ < 32) {
++			printf("net: awdl0 presence %02x:%02x:%02x:%02x:%02x:%02x -> %d\n",
++			    request.mac[0], request.mac[1], request.mac[2],
++			    request.mac[3], request.mac[4], request.mac[5], error);
++		}
++	}
+ 	return error;
+ }
+ 
+@@ -348,6 +356,16 @@ hakios_awdl_services(user_addr_t data, unsigned length)
+ 		lck_mtx_unlock(&awdl_lock);
+ 	}
+ 	kfree_data(next, size);
++	{
++		static unsigned svc_logs;
++		if (svc_logs++ < 32) {
++			lck_mtx_lock(&awdl_lock);
++			unsigned raw_len = awdl_svc.length, wire_len = awdl_svc.wire_length;
++			lck_mtx_unlock(&awdl_lock);
++			printf("net: awdl0 services remove=%u in=%u raw=%u wire=%u en0_up=%d err=%d\n",
++			    (unsigned)header.remove, (unsigned)header.length, raw_len, wire_len, awdl_en0_up() ? 1 : 0, error);
++		}
++	}
+ 	if (!error && !header.remove && header.length) {
+ 		hakios_awdl_wake();
+ 	} else if (!error && header.remove) {
+diff --git a/drivers/board/wifi_sm8750_wlan.c b/drivers/board/wifi_sm8750_wlan.c
+index 5d402fc..126893f 100644
+--- a/drivers/board/wifi_sm8750_wlan.c
++++ b/drivers/board/wifi_sm8750_wlan.c
+@@ -41,6 +41,7 @@ struct nw_wifi_events {
+ struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+ 
+ extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
++extern volatile uint64_t nw_wifi_where[4] __attribute__((weak));
+ extern void nw_wifi_set_native_tx(int enable) __attribute__((weak));
+ extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
+ extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
+@@ -279,7 +280,14 @@ sta_scan(const struct hakios_sta_scan *what)
+ 	if (nw_wifi_scan((what != NULL && what->ssid_length) ? what->ssid : NULL,
+ 	    what != NULL ? what->ssid_length : 0) != 0) return EIO;
+ 	if (!wait_flag(&g_ev_scan, 25000u)) {
+-		say("scan timeout\n");
++		uintptr_t sp = (uintptr_t)&nw_wifi_stats, wp = (uintptr_t)nw_wifi_where;
++		say("scan timeout (stage=%u scans=%u bss=%u err=%d where=%#llx/%#llx/%#llx/%#llx)\n",
++		    sp ? nw_wifi_stats.stage : 0u, sp ? nw_wifi_stats.scans : 0u,
++		    sp ? nw_wifi_stats.bss_seen : 0u, sp ? nw_wifi_stats.last_err : 0,
++		    wp ? (unsigned long long)nw_wifi_where[0] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[1] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[2] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[3] : 0ull);
+ 		return ETIMEDOUT;
+ 	}
+ 	g_last_scan_us = now_us();
+@@ -353,8 +361,15 @@ sta_join(const struct hakios_sta_join *what)
+ 	memset_s(pass, sizeof(pass), 0, sizeof(pass));
+ 	if (rc != 0) return EIO;
+ 	if (!wait_flag(&g_ev_join, 30000u)) {
++		uintptr_t sp = (uintptr_t)&nw_wifi_stats, wp = (uintptr_t)nw_wifi_where;
+ 		if (nw_wifi_disconnect != NULL) nw_wifi_disconnect();
+-		say("sta_join timed out\n");
++		say("sta_join timed out (stage=%u scans=%u bss=%u err=%d where=%#llx/%#llx/%#llx/%#llx)\n",
++		    sp ? nw_wifi_stats.stage : 0u, sp ? nw_wifi_stats.scans : 0u,
++		    sp ? nw_wifi_stats.bss_seen : 0u, sp ? nw_wifi_stats.last_err : 0,
++		    wp ? (unsigned long long)nw_wifi_where[0] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[1] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[2] : 0ull,
++		    wp ? (unsigned long long)nw_wifi_where[3] : 0ull);
+ 		return ETIMEDOUT;
+ 	}
+ 	int result = __atomic_load_n(&g_ev_join, __ATOMIC_ACQUIRE) - 1;

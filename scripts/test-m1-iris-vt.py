@@ -20,6 +20,7 @@ PATCH_0186 = REPO / "patches/kernel-0186-wifi-tx-throughput-and-m2-airdrop.patch
 PATCH_0187 = REPO / "patches/kernel-0187-m2-airdrop-bt-state-and-awdl.patch"
 PATCH_0188 = REPO / "patches/kernel-0188-m2-bt-h4posix-and-awdl-weak.patch"
 PATCH_0189 = REPO / "patches/kernel-0189-m2-bt-aci-vsc-reply.patch"
+PATCH_0190 = REPO / "patches/kernel-0190-m2-bt-power-ibs-and-awdl-diag.patch"
 VT_DIR = REPO / "tools/vt"
 PACK_SH = REPO / "scripts/pack-darwin26-boot.sh"
 
@@ -500,8 +501,8 @@ def test_mkxpc_feature_flags() -> None:
             if f"/System/Library/LaunchDaemons/{bt_job}" not in ld_bt:
                 fail(f"{bt_job} must be admitted under --bt")
         bt_env = ld_bt["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].get("EnvironmentVariables", {})
-        if bt_env.get("BT_HCI_TRANSPORT") != "H4:POSIX" or bt_env.get("BT_CHIP") != "ACI BT" or bt_env.get("OS_ACTIVITY_DT_MODE") != "YES":
-            fail(f"com.apple.bluetoothd.plist missing expected BT env under --bt: {bt_env!r}")
+        if bt_env.get("BT_HCI_TRANSPORT") != "H4:POSIX" or bt_env.get("BT_CHIP") != "ACI BT" or "OS_ACTIVITY_DT_MODE" in bt_env:
+            fail(f"com.apple.bluetoothd.plist unexpected BT env under --bt: {bt_env!r}")
 
     avc_text = (VT_DIR / "videotoolbox_avc.mm").read_text(encoding="utf-8")
     for key in ("wirelessdisplay_writeback_pixel_format", "wirelessdisplay_encoder_input_pixel_format"):
@@ -593,6 +594,23 @@ def test_m2_airdrop_contracts() -> None:
     for token in ("BT_Q_ACI_VSC", "vlen < 9u", "first = n >= 5 ? (int)sub : 0"):
         if token not in p189:
             fail(f"kernel-0189 missing required ACI VSC token: {token}")
+
+    p190 = PATCH_0190.read_text(encoding="utf-8")
+    if b"\r" in PATCH_0190.read_bytes():
+        fail("kernel-0190 contains CR bytes (must be pure LF)")
+    for token in (
+        "ibs_stash_push",
+        "attempting TX anyway",
+        "active_channel",
+        "session_reset_pending",
+        "0x800c5414u",
+        "chip refused cmd",
+        "awdl_said",
+        "awdl0 services remove=",
+        "nw_wifi_where",
+    ):
+        if token not in p190:
+            fail(f"kernel-0190 missing required BT/AWDL fix token: {token}")
 
     pack_text = PACK_SH.read_text(encoding="utf-8")
     for token in ("SharingUIService", "Photos SharingUIService @apps", "/private/var/Keychains", "/private/var/mobile/Library/Bluetooth"):

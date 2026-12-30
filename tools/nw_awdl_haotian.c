@@ -58,6 +58,8 @@ static struct {
 	unsigned next_freq;
 	unsigned prev_freq;
 	unsigned round;
+	unsigned consec_err;
+	unsigned state_logs;
 	uint64_t next_due_us;
 	uint64_t backoff_until_us;
 } g_awdl;
@@ -307,6 +309,7 @@ nw_awdl_reset(void)
 	g_awdl.next_due_us = 0;
 	g_awdl.backoff_until_us = 0;
 	g_awdl.round = 0;
+	g_awdl.consec_err = 0;
 }
 
 void
@@ -319,6 +322,11 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 	}
 	int req = haotian_awdl_requested();
 
+	if ((req || g_awdl.diag_freq) && g_awdl.state_logs < 8u && (!sta_up || sta_busy)) {
+		g_awdl.state_logs++;
+		lx_log(6, "lx: AWDL deferred (req=%d diag=%u sta_up=%d sta_busy=%d)",
+		    req, g_awdl.diag_freq, sta_up, sta_busy);
+	}
 	if (!sta_up || sta_busy || !hw || !ops || !sta_vif || !home_ctx || !home_ctx->def.chan ||
 	    !ops->remain_on_channel || !ops->cancel_remain_on_channel) {
 		if (g_awdl.vif_added) {
@@ -411,6 +419,11 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		}
 	}
 	if (!is_diag && (!address || !g_awdl.proto->service_tlv_len)) {
+		if (g_awdl.state_logs < 12u) {
+			g_awdl.state_logs++;
+			lx_log(6, "lx: AWDL idle: addr=%d svc_tlv_len=%u",
+			    address != NULL ? 1 : 0, (unsigned)g_awdl.proto->service_tlv_len);
+		}
 		kfree(window);
 		if (g_awdl.vif_added) {
 			nw_awdl_quiesce(hw, ops);
@@ -566,9 +579,16 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		bool had_err = error != 0 || window->setup_ms >= listen_ms;
 		nw_awdl_quiesce(hw, ops);
 		if (had_err) {
-			g_awdl.backoff_until_us = haotian_awdl_now_us() + 500000u;
+			g_awdl.consec_err++;
+			uint64_t wait_us = g_awdl.consec_err >= 3u ? 5000000u : 500000u;
+			lx_log(4, "lx: AWDL window err=%d setup=%ums (consec=%u, backoff=%llums)",
+			    error, window->setup_ms, g_awdl.consec_err, (unsigned long long)(wait_us / 1000u));
+			g_awdl.backoff_until_us = haotian_awdl_now_us() + wait_us;
+		} else {
+			g_awdl.consec_err = 0;
 		}
 	} else {
+		g_awdl.consec_err = 0;
 		schedule_next(proto, frequency, home);
 	}
 	kfree(window);
