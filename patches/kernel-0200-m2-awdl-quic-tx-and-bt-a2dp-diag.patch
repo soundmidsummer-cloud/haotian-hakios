@@ -1,0 +1,171 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0200: disable default awdl_udp_cap to unblock AirDrop QUIC Initial and trace BT L2CAP/A2DP
+
+- drivers/board/net.c:
+  * Set default awdl_udp_cap to 0 (disabled; still overridable via awdl_udp_cap=
+    boot-arg) so iOS 26 AirDrop's 1262 B QUIC Initial packet is no longer aborted
+    with EMSGSIZE (which left 5 GHz sends stuck on "Waiting..."), letting WCN7861
+    test off-channel TX with rts_threshold=2347 and frag_threshold=2346.
+- drivers/board/bt_host.c:
+  * Include HCI event 0x59 (Encryption Change v2) in pair tracing.
+  * Add dedicated L2CAP signaling (cid=0x0001, up to 64 each way), post-encryption
+    ACL (cid!=0x0001), post-connection VSC, and total ACL packet counters so A2DP/
+    AVDTP/AVRCP setup is fully visible after SDP completes.
+
+---
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 134683a..22a26e9 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -128,6 +128,10 @@ static uint32_t last_ops_count;
+ static uint32_t cmd_logs;
+ static uint32_t pair_logs;
+ static uint32_t acl_tx_logs, acl_rx_logs;
++static uint32_t acl_sig_tx_logs, acl_sig_rx_logs;
++static uint32_t acl_enc_tx_logs, acl_enc_rx_logs;
++static uint32_t acl_total_tx, acl_total_rx, post_conn_vsc_logs;
++static bool classic_connected, classic_encrypted;
+ 
+ static void
+ log_hex(const char *tag, uint16_t code, const uint8_t *p, unsigned n, unsigned max_bytes)
+@@ -175,6 +179,15 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_c
+ 	pair_logs = 0;
+ 	acl_tx_logs = 0;
+ 	acl_rx_logs = 0;
++	acl_sig_tx_logs = 0;
++	acl_sig_rx_logs = 0;
++	acl_enc_tx_logs = 0;
++	acl_enc_rx_logs = 0;
++	acl_total_tx = 0;
++	acl_total_rx = 0;
++	post_conn_vsc_logs = 0;
++	classic_connected = false;
++	classic_encrypted = false;
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	return 0;
+ }
+@@ -771,8 +784,9 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 		/* what has gone each way, now and then while it moves (every 10 s at most) */
+ 		absolutetime_to_nanoseconds(now - said_at, &ns);
+ 		if (ns >= 10 * NSEC_PER_SEC && (sent != said_sent || received != said_received)) {
+-			say("bt: %u packets to the controller, %u from it, %u answered here; dropped %u bytes to it, %u packets from it; "
+-			    "channel %s\n", sent, received, answered_here, tx_dropped, rx_dropped, channel_open ? "open" : "closed");
++			say("bt: %u packets to the controller, %u from it, %u answered here; acl %u/%u; dropped %u bytes to it, %u packets from it; "
++			    "channel %s\n", sent, received, answered_here, acl_total_tx, acl_total_rx, tx_dropped, rx_dropped,
++			    channel_open ? "open" : "closed");
+ 			said_at = now;
+ 			said_sent = sent;
+ 			said_received = received;
+@@ -839,20 +853,47 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 						log_hex("adv >cmd", op, to_controller + 4, (unsigned)(n > 4 ? n - 4 : 0), 12u);
+ 					}
+ 				}
++				if (op == 0x0405u || op == 0x0409u) {
++					classic_connected = true;
++					classic_encrypted = false;
++				} else if (op == 0x0413u) {
++					classic_encrypted = true;
++				}
++				if (classic_connected && (op >> 10) == 0x3fu && post_conn_vsc_logs < 24u) {
++					post_conn_vsc_logs++;
++					say("bt: conn vsc 0x%04x len=%d sub=%#x\n", op, n, n >= 5 ? to_controller[4] : 0u);
++				}
+ 				if (pair_logs < 128 && op != 0 &&
+ 				    (((op >> 10) == 0x01u && op != 0x0401u && op != 0x0402u) ||
+ 				     op == 0x0c24u || op == 0x0c52u || op == 0x0c55u || op == 0x0c56u || op == 0x0c63u ||
+ 				     op == 0x200du || op == 0x200eu || op == 0x2019u || op == 0x201au || op == 0x201bu || op == 0x2043u)) {
+ 					pair_logs++;
+ 					log_hex("pair >cmd", op, to_controller + 4, (unsigned)(n > 4 ? n - 4 : 0), 12u);
+-				} else if (to_controller[0] == BT_H4_ACL && n >= 9 && acl_tx_logs < 24) {
++				} else if (to_controller[0] == BT_H4_ACL && n >= 9) {
+ 					uint16_t h = (uint16_t)((to_controller[1] | (to_controller[2] << 8)) & 0x0fffu);
+ 					uint16_t cid = (uint16_t)(to_controller[7] | (to_controller[8] << 8));
+-					acl_tx_logs++;
+-					say("bt: acl >#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
+-					    acl_tx_logs, h, n - 5, cid,
+-					    n > 9 ? to_controller[9] : 0u, n > 10 ? to_controller[10] : 0u,
+-					    n > 11 ? to_controller[11] : 0u, n > 12 ? to_controller[12] : 0u);
++					acl_total_tx++;
++					if (cid == 0x0001u && acl_sig_tx_logs < 64u) {
++						acl_sig_tx_logs++;
++						say("bt: l2cap >#%u h=%#x len=%d p=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++						    acl_sig_tx_logs, h, n - 5,
++						    n > 9 ? to_controller[9] : 0u, n > 10 ? to_controller[10] : 0u,
++						    n > 11 ? to_controller[11] : 0u, n > 12 ? to_controller[12] : 0u,
++						    n > 13 ? to_controller[13] : 0u, n > 14 ? to_controller[14] : 0u,
++						    n > 15 ? to_controller[15] : 0u, n > 16 ? to_controller[16] : 0u);
++					} else if (classic_encrypted && cid != 0x0001u && acl_enc_tx_logs < 24u) {
++						acl_enc_tx_logs++;
++						say("bt: acl-enc >#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++						    acl_enc_tx_logs, h, n - 5, cid,
++						    n > 9 ? to_controller[9] : 0u, n > 10 ? to_controller[10] : 0u,
++						    n > 11 ? to_controller[11] : 0u, n > 12 ? to_controller[12] : 0u);
++					} else if (acl_tx_logs < 24u) {
++						acl_tx_logs++;
++						say("bt: acl >#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++						    acl_tx_logs, h, n - 5, cid,
++						    n > 9 ? to_controller[9] : 0u, n > 10 ? to_controller[10] : 0u,
++						    n > 11 ? to_controller[11] : 0u, n > 12 ? to_controller[12] : 0u);
++					}
+ 				}
+ 			}
+ 			{
+@@ -924,21 +965,39 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					bool is_pair_ev = (ev == 0x03u || ev == 0x04u || ev == 0x05u || ev == 0x06u ||
+ 					    ev == 0x07u || ev == 0x08u || ev == 0x16u || ev == 0x17u || ev == 0x18u ||
+ 					    ev == 0x31u || ev == 0x32u || ev == 0x33u || ev == 0x34u || ev == 0x36u ||
++					    ev == 0x59u ||
+ 					    (ev == 0x3eu && length >= 4 &&
+ 					     (from_controller[3] == 0x01u || from_controller[3] == 0x05u || from_controller[3] == 0x0au)));
+ 					if (is_pair_ev) {
+ 						pair_logs++;
+ 						log_hex("pair <evt", ev, from_controller + 3, (unsigned)(length - 3), 14u);
+ 					}
+-				} else if (from_controller[0] == BT_H4_ACL && length >= 9 && acl_rx_logs < 24) {
++				} else if (from_controller[0] == BT_H4_ACL && length >= 9) {
+ 					uint16_t h = (uint16_t)((from_controller[1] | (from_controller[2] << 8)) & 0x0fffu);
+ 					if (h != 0x0edcu) {
+ 						uint16_t cid = (uint16_t)(from_controller[7] | (from_controller[8] << 8));
+-						acl_rx_logs++;
+-						say("bt: acl <#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
+-						    acl_rx_logs, h, length - 5, cid,
+-						    length > 9 ? from_controller[9] : 0u, length > 10 ? from_controller[10] : 0u,
+-						    length > 11 ? from_controller[11] : 0u, length > 12 ? from_controller[12] : 0u);
++						acl_total_rx++;
++						if (cid == 0x0001u && acl_sig_rx_logs < 64u) {
++							acl_sig_rx_logs++;
++							say("bt: l2cap <#%u h=%#x len=%d p=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++							    acl_sig_rx_logs, h, length - 5,
++							    length > 9 ? from_controller[9] : 0u, length > 10 ? from_controller[10] : 0u,
++							    length > 11 ? from_controller[11] : 0u, length > 12 ? from_controller[12] : 0u,
++							    length > 13 ? from_controller[13] : 0u, length > 14 ? from_controller[14] : 0u,
++							    length > 15 ? from_controller[15] : 0u, length > 16 ? from_controller[16] : 0u);
++						} else if (classic_encrypted && cid != 0x0001u && acl_enc_rx_logs < 24u) {
++							acl_enc_rx_logs++;
++							say("bt: acl-enc <#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++							    acl_enc_rx_logs, h, length - 5, cid,
++							    length > 9 ? from_controller[9] : 0u, length > 10 ? from_controller[10] : 0u,
++							    length > 11 ? from_controller[11] : 0u, length > 12 ? from_controller[12] : 0u);
++						} else if (acl_rx_logs < 24u) {
++							acl_rx_logs++;
++							say("bt: acl <#%u h=%#x len=%d cid=%#x p=%02x %02x %02x %02x\n",
++							    acl_rx_logs, h, length - 5, cid,
++							    length > 9 ? from_controller[9] : 0u, length > 10 ? from_controller[10] : 0u,
++							    length > 11 ? from_controller[11] : 0u, length > 12 ? from_controller[12] : 0u);
++						}
+ 					}
+ 				}
+ 			}
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index 9d8827d..d6e3657 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -419,7 +419,7 @@ awdl_enqueue(ifnet_t ifp, mbuf_t packet)
+ 	errno_t error = ENETDOWN;
+ 	if (awdl_en0_up()) {
+ 		size_t pkt_len = mbuf_pkthdr_len(packet);
+-		uint32_t udp_cap = 960u;
++		uint32_t udp_cap = 0u;
+ 		(void)PE_parse_boot_argn("awdl_udp_cap", &udp_cap, sizeof(udp_cap));
+ 		if (udp_cap > 0u && pkt_len > udp_cap && pkt_len >= ETHER_HDR_LEN + 48u) {
+ 			uint8_t hdr[ETHER_HDR_LEN + 48u];

@@ -345,25 +345,37 @@ send_frame(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct ieee
 	return 0;
 }
 
+static unsigned
+next_social_freq(unsigned previous, unsigned home)
+{
+	/* Apple AWDL uses three primary social channels: ch 6 (2437), ch 149 (5745), ch 44 (5220). */
+	static const unsigned social[3] = { 2437u, 5745u, 5220u };
+	unsigned start = 0u;
+
+	for (unsigned i = 0; i < 3u; i++) {
+		if (social[i] == previous) {
+			start = (i + 1u) % 3u;
+			break;
+		}
+	}
+	for (unsigned i = 0; i < 3u; i++) {
+		unsigned cand = social[(start + i) % 3u];
+		if (cand != home) {
+			return cand;
+		}
+	}
+	return previous ? previous : 2437u;
+}
+
 static void
 schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 {
 	uint64_t now = haotian_awdl_now_us();
-	unsigned alternate = previous == 2437u ? 5745u : 2437u;
-	if (alternate == home) {
-		alternate = previous;
-	}
+	unsigned alternate = next_social_freq(previous, home);
 
 	if (proto->has_master_sync) {
 		/* Measured aligned ROC setup on WCN7861 is 9-16 ms; 16 ms lead lands right at slot start. */
 		const uint64_t lead = 16000u;
-		const struct nw_awdl_peer *peer = NULL;
-		for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
-			if (proto->peers[i].in_use && proto->peers[i].has_chanseq) {
-				peer = &proto->peers[i];
-				break;
-			}
-		}
 		uint64_t target = now + NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(proto, now);
 		for (unsigned i = 0; i < NW_AWDL_CHANSEQ_LEN; i++, target += NW_AWDL_SLOT_US) {
 			/* Keep >= 55 ms (+16 ms ROC lead >= 71 ms) on home channel between dwells so
@@ -372,10 +384,20 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 				continue;
 			}
 			unsigned freq = 0;
-			if (peer != NULL) {
-				uint8_t pch = nw_awdl_proto_peer_chan_at(proto, peer->mac, target + 1000u);
-				freq = pch ? nw_awdl_chan_to_freq(pch) : 0u;
-			} else {
+			bool any_peer_chanseq = false;
+			for (unsigned p = 0; p < NW_AWDL_MAX_PEERS; p++) {
+				if (proto->peers[p].in_use && proto->peers[p].has_chanseq) {
+					any_peer_chanseq = true;
+					uint8_t pch = nw_awdl_proto_peer_chan_at(proto, proto->peers[p].mac, target + 1000u);
+					unsigned pfreq = pch ? nw_awdl_chan_to_freq(pch) : 0u;
+					if (pfreq != 0u && pfreq != home &&
+					    (pfreq == 2437u || pfreq == 5220u || pfreq == 5745u)) {
+						freq = pfreq;
+						break;
+					}
+				}
+			}
+			if (!any_peer_chanseq) {
 				freq = nw_awdl_proto_current_freq_mhz(proto, (target + 1000u) / 1000u);
 			}
 			if (freq == 0u || freq == home || (freq != 2437u && freq != 5220u && freq != 5745u)) {
@@ -387,7 +409,7 @@ schedule_next(struct nw_awdl_proto *proto, unsigned previous, unsigned home)
 		}
 	}
 	g_awdl.next_freq = alternate;
-	g_awdl.next_due_us = now + 120000u;
+	g_awdl.next_due_us = now + 85000u;
 }
 
 void

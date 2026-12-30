@@ -309,7 +309,7 @@ is_denied(const char *filename)
 		return 0;
 	}
 	static const char *const deny[] = {
-		"watchdog", "CommCenter", "BTServer", "bluetoothd", "softwareupdate", "backupd",
+		"watchdog", "CommCenter", "softwareupdate", "backupd",
 		"nfcd", "biometrickitd", "pearld", "obliterat", "storage_mounter",
 		"com.apple.fud", "sepd", "seputil", "camerad", "cameraispd",
 		"restore", "jetsamproperties", "usb", "syncdefaultsd", "osanalytics",
@@ -319,6 +319,9 @@ is_denied(const char *filename)
 		"StatusKitAgent", "com.apple.passd",
 		"STExtractionService", "StreamingUnzipService",
 	};
+	if (!g_native_bt && (has_substr(filename, "BTServer") || has_substr(filename, "bluetoothd"))) {
+		return 1;
+	}
 	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
 		if (has_substr(filename, deny[i])) {
 			return 1;
@@ -392,6 +395,7 @@ is_core_job(const char *filename)
 	if (g_native_bt && (
 	    strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
 	    strcmp(filename, "com.apple.BTServer.le.plist") == 0 ||
+	    strcmp(filename, "com.apple.BTServer.avrcp.plist") == 0 ||
 	    strcmp(filename, "com.apple.bluetoothuserd.plist") == 0 ||
 	    strcmp(filename, "com.apple.bluetoothaudiod.plist") == 0 ||
 	    strcmp(filename, "com.apple.BlueTool.plist") == 0)) {
@@ -421,6 +425,8 @@ needs_console_io(const char *filename)
 	       strcmp(filename, "com.apple.replayd.plist") == 0 ||
 	       strcmp(filename, "com.apple.mDNSResponder.plist") == 0 ||
 	       (g_native_bt && (strcmp(filename, "com.apple.bluetoothd.plist") == 0 ||
+	                        strcmp(filename, "com.apple.BTServer.avrcp.plist") == 0 ||
+	                        strcmp(filename, "com.apple.BTServer.le.plist") == 0 ||
 	                        strcmp(filename, "com.apple.bluetoothaudiod.plist") == 0 ||
 	                        strcmp(filename, "com.apple.BlueTool.plist") == 0)) ||
 	       (g_native_bb && strcmp(filename, "com.apple.CommCenter.plist") == 0);
@@ -2191,6 +2197,8 @@ scan_job_dir_as(const char *dir_slash, const char *key_prefix, struct obuf *o, u
 					    strcmp(de->d_name, "com.apple.wifip2pd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.sharingd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.bluetoothd.plist") == 0 ||
+					    strncmp(de->d_name, "com.apple.BTServer.", 19) == 0 ||
+					    strcmp(de->d_name, "com.apple.bluetoothuserd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.BlueTool.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.airplayd.plist") == 0 ||
 					    strcmp(de->d_name, "com.apple.replayd.plist") == 0 ||
@@ -2724,6 +2732,15 @@ main(int argc, char **argv, char **envp)
 		    (void *)"/private/var/AudioHAL") == 0) {
 			printf("mkxpc: /System/Library/Audio/Plug-Ins/HAL unified READY (HakiosAudio + %d stock drivers, skipped %d, %d files)\n",
 			    stock_drivers, skipped_drivers, hal_files);
+			if (g_native_bt) {
+				struct stat btst;
+				if (stat("/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/BTAudioHALPlugin", &btst) == 0) {
+					printf("mkxpc: BTAudioHALPlugin.driver READY (%lld B, mode=%o)\n",
+					    (long long)btst.st_size, (unsigned)(btst.st_mode & 0777));
+				} else {
+					printf("mkxpc: BTAudioHALPlugin.driver MISSING after HAL bindfs (errno=%d)\n", errno);
+				}
+			}
 		} else {
 			printf("mkxpc: /System/Library/Audio/Plug-Ins/HAL bindfs FAILED errno=%d\n", errno);
 		}

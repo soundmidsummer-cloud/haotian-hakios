@@ -442,6 +442,11 @@ def test_mkxpc_feature_flags() -> None:
                 "Program": "/usr/sbin/BTServer.le",
                 "MachServices": {"com.apple.BTServer.le": True},
             },
+            "com.apple.BTServer.avrcp.plist": {
+                "Label": "com.apple.BTServer.avrcp",
+                "Program": "/usr/sbin/BTAvrcp",
+                "MachServices": {"com.apple.BTServer.avrcp": True},
+            },
         }
         job_paths = []
         for name, spec in job_specs.items():
@@ -490,6 +495,8 @@ def test_mkxpc_feature_flags() -> None:
             fail("com.apple.bluetoothd.plist must stay denied without --bt")
         if "/System/Library/LaunchDaemons/com.apple.BTServer.le.plist" in ld:
             fail("com.apple.BTServer.le.plist must stay denied without --bt")
+        if "/System/Library/LaunchDaemons/com.apple.BTServer.avrcp.plist" in ld:
+            fail("com.apple.BTServer.avrcp.plist must stay denied without --bt")
 
         proc_bt = subprocess.run(
             [str(exe), "--bt", "--feature-flags", str(ff_dir), *job_paths],
@@ -497,7 +504,7 @@ def test_mkxpc_feature_flags() -> None:
             capture_output=True,
         )
         ld_bt = plistlib.loads(proc_bt.stdout)["LaunchDaemons"]
-        for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.wifip2pd.plist"):
+        for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.BTServer.avrcp.plist", "com.apple.wifip2pd.plist"):
             if f"/System/Library/LaunchDaemons/{bt_job}" not in ld_bt:
                 fail(f"{bt_job} must be admitted under --bt")
         bt_env = ld_bt["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].get("EnvironmentVariables", {})
@@ -542,7 +549,7 @@ def test_m2_airdrop_contracts() -> None:
             fail(f"{rel} contains CR bytes (must be pure LF)")
 
     awdl_c = (REPO / "tools/nw_awdl_haotian.c").read_text(encoding="utf-8")
-    for token in ("nw_awdl_run", "nw_awdl_receive", "nw_awdl_quiesce", "nw_awdl_reset", "lx_ath12k_awdl_filter"):
+    for token in ("nw_awdl_run", "nw_awdl_receive", "nw_awdl_quiesce", "nw_awdl_reset", "lx_ath12k_awdl_filter", "next_social_freq", "5220u", "85000u"):
         if token not in awdl_c:
             fail(f"tools/nw_awdl_haotian.c missing: {token}")
 
@@ -555,6 +562,8 @@ def test_m2_airdrop_contracts() -> None:
         "lx_ath12k_awdl_filter",
         "lx_ath12k_awdl_monitor_prepare",
         "WMI_OFFCHAN_DATA_TX_SEND_CMDID",
+        "WMI_VDEV_PARAM_FRAGMENTATION_THRESHOLD",
+        "ath12k_wifi7_dp_rx_mon_dest_drain",
         "nw_awdl_haotian.c",
         "haotian_awdl_requested",
     ):
@@ -613,7 +622,7 @@ def test_m2_airdrop_contracts() -> None:
             fail(f"kernel-0190 missing required BT/AWDL fix token: {token}")
 
     pack_text = PACK_SH.read_text(encoding="utf-8")
-    for token in ("SharingUIService", "Photos SharingUIService @apps", "/private/var/Keychains", "/private/var/mobile/Library/Bluetooth"):
+    for token in ("SharingUIService", "Photos SharingUIService SharingViewService AirDrop @apps", "/private/var/Keychains", "/private/var/mobile/Library/Bluetooth"):
         if token not in pack_text:
             fail(f"scripts/pack-darwin26-boot.sh missing M2 Share/BT/Keychain token: {token}")
 
