@@ -1,13 +1,15 @@
 # HakiOS · 小米 15 Pro
 
-**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](docs/O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+**当前主开发分支（`feat/k90-dualboot-media-camera` · `6248d09` · `188 kernel + 8 OpenCore = 196` 补丁 · 纯 RAM 零刷写）**　详见[生态对齐路线图](docs/K90_ECOSYSTEM_ROADMAP.md)、[M1 录屏与投屏验收](docs/M1_DIAG_RCA_2026-12-28.md)与[M2 蓝牙与隔空投送记录](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md)：
+- **M1 已 100% 实机验收通过**：控制中心**屏幕录制**（SM8750 Iris VPU35 `882×1920` 硬编保存相册并正常回放，0 崩溃）与 **AirPlay 屏幕镜像**（`1206×2622` 实测 `DataRateLimits` 最高 `21.08 Mbps`、`en0` `40,845` 帧 0 丢包、滑动 `52.9–60.9 fps` / `10.5–21.58 Mbps`，清晰流畅）。
+- **M2 阶段性进展**：**已通过** WCN7861 蓝牙 6.0 用户态闭环（`bluetoothd[204]` 0 崩溃活体运行、「设置 → 蓝牙」开启并列出周边设备、BLE 扫描与 Apple Type `0x05` AirDrop 广播生效）及照片分享面板卡死修复（`Photos` 点击分享正常打开）；**未通过** 隔空投送（AirDrop）双向发现仍显示无人/未找到用户，完整实机日志已归档仓库外并锁定 `wlan8750`/`ath12k` 测试窗超时与 `awdl0` 触发线索。
 
-**当前上机入口**　[双网桌面回归与交付包](docs/FULL_RETEST.md) 适用于 `port/iphone17promax`。`fefed35`（`--full --mem-window 16gb`）**已完成 4 轮纯 RAM 实机复测与 5,139 文件 `--cache-export 300` 导出验证**（控制中心运营商叠层与 `cache_dump.c` 递归修复 PASS，补齐 `sensors-dump` 后自动亮度恢复正常）。
+**历史基线入口**　`port/iphone17promax` [双网桌面回归与交付包](docs/FULL_RETEST.md)（`fefed35` 完成 4 轮纯 RAM 复测与 5,139 文件缓存导出）；[O2 切档、RAM 缓存与 GPS 试验](docs/O2_GNSS_TRIALS.md)（`kernel-0180..0183`）。
 
 **Xiaomi 15 Pro · `haotian` · SM8750 · Adreno 830**<br>
 Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 
-[实机结果](#tested) · [交接文档](docs/HANDOFF.md) · [参考仓库](#references) · [分区准备](docs/PARTITIONS.md) · [部署指南](docs/DEPLOY.md) · [移植手册](docs/PORTING.md) · [故障排查](docs/TROUBLESHOOTING.md) · [English](README_EN.md) · [构建记录](https://github.com/soundmidsummer-cloud/haotian-hakios/actions)
+[实机结果](#tested) · [生态路线图](docs/K90_ECOSYSTEM_ROADMAP.md) · [M1 录屏/投屏](docs/M1_DIAG_RCA_2026-12-28.md) · [M2 蓝牙/AirDrop](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md) · [交接文档](docs/HANDOFF.md) · [参考仓库](#references) · [分区准备](docs/PARTITIONS.md) · [部署指南](docs/DEPLOY.md) · [移植手册](docs/PORTING.md) · [故障排查](docs/TROUBLESHOOTING.md) · [English](README_EN.md) · [构建记录](https://github.com/soundmidsummer-cloud/haotian-hakios/actions)
 
 本仓库维护小米 15 Pro 的板级描述、XNU 与 OpenDuet 补丁、Darwin 用户态适配和启动工具。上游源码按 [upstream.lock](upstream.lock) 检出。主线用 `fastboot boot` 临时加载启动镜像，Darwin 从手机上已有的系统卷启动。
 
@@ -45,7 +47,10 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 短信（信息） | ✅ 实测正常 | H-169 至 H-172 + `fd5d99a`：`imagent` `apsd` 内联同步 XPC 守卫（`inline=1`）消除白屏死锁；`MobileSMS` 打开及收发正常，支持顶部 `SIM 1 \| SIM 2` 线路选择与 WMS 确认守卫 |
 | 语音备忘录（麦克风录音） | ✅ 实测正常 | `d602905`、`063ffc2`、`fd5d99a` 与 `16dde6e` 均已验证录音/回放以及通话挂断后自动恢复正常（通话专用 TX 增益与静音不影响语音备忘录） |
 | 电话通话（VoNR / VoLTE） | ✅ 实测正常 | **`fd5d99a` + `16dde6e`（`kernel-0167..0171`）双向通话与静音已验收**：`echo_filter` 回声抑制（`matched=252`）、听筒 `12 dB` + 单声道 `/ 2`、宽音量曲线（`50%=0 dB, 100%=+12 dB`）、步进 `10%`、`echo_filter` 后 `tx_db=12` 增益及 64 位 `voice_soft_limit_i16`；**对方听我方声音清晰响亮、无回音**，**通话中静音（`kern.hakios.voice_mute` + `CXSetMutedCallAction`）对方完全无声、取消静音恢复清晰双向通话**，音量 +/- 与挂断后外放/语音备忘录均正常；支持顶部 `SIM 1 \| SIM 2` 选卡 |
-| 蓝牙（Bluetooth） | 🟡 仅内核就绪 | H-141 内核侧已完成 WCN7861（BT 6.0 `hci=14/lmp=14`）与 `BoardBluetooth` / Skywalk 注册（`bt=2 bt_peri=1`）；**未解决**：iOS 用户态 `BTServer` / `bluetoothd` 仍被 `mkxpc.c` 屏蔽、`com.apple.bluetooth*` 仍由 `xpc-sink` 拦截，设置开关/配对/蓝牙音频未打通 |
+| 屏幕录制（ReplayKit） | ✅ 实测正常 | **`485fb62`（`kernel-0184..0185`，纯 RAM 实机验收通过）**：控制中心录屏经 SM8750 Iris VPU35 `882×1920 avc1` 硬编并通过 `PHAssetChangeRequest` 兜底成功保存至相册；修复 `MiniM2Scaler` `sendAsyncResult64` 二次回调 UAF 后，相册硬解回放正常，全程 0 次 `backboardd`/`SpringBoard`/`Photos` 崩溃，详见 [M1 实机验收](docs/M1_DIAG_RCA_2026-12-28.md) |
+| AirPlay 屏幕镜像 | ✅ 实测正常 | **`c4eb961`（`kernel-0184..0186`，纯 RAM 实机验收通过）**：`mkxpc` 完整求值 3,943 项 FeatureFlags 打通控制中心发现连接 + `kernel-0186` Wi-Fi TX 上行解限与 `ath12k` 突发扩容 + VPU35 High@5.1 VBR_CFR/QP 修复 + `MiniM2Scaler` 1:1 双平面 YUV `bcopy` 快路径；`1206×2622` 原生分辨率实测 `DataRateLimits` 上探 `21.08 Mbps`、`en0` `40,845` 帧 `0` 丢包、首帧 IDR `22.9 KB`、实际码率 `4.7–13.16 Mbps`（峰 `21.58 Mbps`）、滑动帧率 `52.9–60.9 fps`、编帧 `3.18–6.06 ms`、0 崩溃，机主实测确认文字图标清晰、滑动跟手 |
+| 蓝牙（Bluetooth 6.0） | ✅ 实测正常 | **`6248d09`（`kernel-0187..0189`，纯 RAM 实机验收通过）**：WCN7861 8 Mbps BT 6.0 + `BoardBluetooth`（`uart.bluetooth`, `H4:POSIX`）+ `BT_Q_ACI_VSC`（`bt_quirks=0x1ff`）+ `/private/var/Keychains` 打通 `bluetoothd[204]`，全程 0 崩溃/0 断言、`382 TX / 2672 RX / 777 local / 0 drop`；BLE 扫描收到真实空中 Apple `id:4C` 帧，Apple Continuity Type `0x05` 广播 `status=0`；**机主实测「设置 → 蓝牙」显示开启并列出周边蓝牙设备**（蓝牙配对与蓝牙音频待后续专项实测） |
+| 隔空投送（AirDrop）与照片分享 | 🟡 部分通过 | **`6248d09`（`kernel-0187..0189`，详见 [M2 排障记录](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md)）**：① **已通过**：「照片 → 选图 → 分享」正常打开不再卡死（修复 4× `0x8badf00d`），`sharingd` 已开启 BLE Type `0x05` AirDrop 广播与扫描，内核 `awdl0` 已挂载且 `wifip2pd` 已注册 `HakiosAwdlClient`；② **未通过**：本机分享面板与邻近开启「所有人 10 分钟」的 iPhone/Mac 双向均显示无人/未找到用户，日志已锁定测试窗内 `wlan8750` `scan timeout`/`sta_join timed out`（`ath12k` 0 输出）、0 次 `awdl0` ioctl/`lx: AWDL dwell` 及 `bluetoothd` 调试刷屏，下一步清日志并根治 `haotian_wifi_thread`/`ath12k` 失活与 AWDL 发现 |
 | NFC | 🟡 仅内核待机 | `kernel-0141`（`ST21NFC@0x08`）默认待机（`nfc_sm8750=0`，与触控无引脚冲突）；**未解决**：`nfcd` 被 `mkxpc.c` 屏蔽、`com.apple.nfcd.hwmanager` 被拦截，读卡/IRQ 与 Wallet/SE 适配未打通 |
 | 电池电量与充电 | 🟡 仅只读电量计 | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读 SOC/电压/电流/温度（1% 虚报已修）；**未解决**：无 USB 充电器插拔识别（`pmic_glink`/`battmgr`）、闪电/充电 UI 状态与快充/PD 充电管理，见[电池与充电专题](docs/BATTERY_CHARGING_BRINGUP.md) |
 | 相机（Camera） | 待实现 | `camerad` / `cameraispd` 被 `mkxpc.c` 屏蔽；尚未实现 SM8750 CCI/CSIPHY/IFE/传感器驱动，也未接入上游 `components/camera/` |
@@ -55,6 +60,8 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 **[离线整合、CI 核验与 RAM 验收手册](docs/OFFLINE.md)** · `main` 与 `port/haotian-offline` 同步 · **170 kernel + 8 OpenCore = 178 patches**。
 
 最新真机已验收基线为 **`16dde6e`**（`kernel-0170..0171`，`170 kernel + 8 OpenCore`），详细证据、剩余 3 项问题根因与未验可选项见 **[工程交接文档](docs/HANDOFF.md)** 与 **[证据台账](EVIDENCE_LEDGER.md)**；复现方法见[分项上机](docs/DEPLOY.md#windows)与[长帧排查](docs/TROUBLESHOOTING.md#gpu)。
+
+> **`feat/k90-dualboot-media-camera` 分支（2026-12-29，当前主推进分支）**：最新纯 RAM 真机验收基线为 **`6248d09`**（`kernel-0184..0189`，**188 kernel + 8 OpenCore = 196 补丁**，4/4 CI 全绿）。① **M1 已 100% 闭环**：控制中心屏幕录制（`485fb62`，VPU35 `882×1920` 硬编保存相册与回放正常、0 崩溃）+ AirPlay 屏幕镜像（`c4eb961`，`1206×2622` 最高 `21.08 Mbps` / `52.9–60.9 fps` / 0 丢包 / 清晰流畅）；② **M2-A 蓝牙与照片分享已验收**：`bluetoothd[204]` 0 崩溃活体运行、「设置 → 蓝牙」开启并列出周边设备、BLE Type `0x05` AirDrop 广播生效、照片点击分享正常打开；③ **M2-B 待攻克**：隔空投送双向发现仍显示无人，完整实机日志已留存仓库外 `F:\ios-haotian\work\boot-m2-6248d09\`，详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [`docs/K90_ECOSYSTEM_ROADMAP.md`](docs/K90_ECOSYSTEM_ROADMAP.md)。
 
 > **`port/iphone17promax` 分支（2026-12-27）**：目标 Apple 身份 iPhone 17 Pro Max（`iPhone18,2`）、真实硬件仍为 Xiaomi 15 Pro（`16 GB` 物理内存）。六层产品 Profile 在 [`product/iphone17promax.json`](product/iphone17promax.json) 与 [`product/README.md`](product/README.md)。**最新纯 RAM 真机验证基线为 `bb8269c`（`kernel-0174..0177` + `boot/uefi-loader` `memsize` 支持，176 kernel + 8 OpenCore = 184 补丁，`docs/PATCHES.sha256` 198 项）**：① `--mem-window 16gb`（`0x3C0000000`）已实机申请 **`13,280 MB`（`12.97 GiB`）**连续物理内存窗口（默认仍为 `off` / `7.75 GiB`）；② `etc/var.skel` 扩至 `256 KiB` 并物化全部 **499** 文件预热缓存（`backboardd` `2213 ms`、`SpringBoard` `3502 ms`，应用名加载变快、滑动手感有提升，`fb_hz=60 dpu_hz=0` 稳态 `58.4–64.6 fps`）；③ 上游 `xnu-opencore` 404 已镜像至 `mirror/xnu-opencore`（`7f6b518`）。**遗留**：`bb8269c` 测试包漏传 `--cellular data`（已备妥双网负载待验）；`ir3cache`/`nircache` 导出缺口（致 `SpringBoard` 仍编译 107 次 IR3、1 次 `101.1 °C` 尖峰）；`o2_42_02_0a` 面板真 120 Hz TE 仍锁 `60.3 Hz`；身份实际切换待本地 IDNT 就绪，当前 active 仍为 iPhone 16 Pro（1206×2622）。
 

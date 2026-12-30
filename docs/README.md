@@ -8,6 +8,7 @@
 
 | 问题 | 工程入口 | 专题与证据 |
 |---|---|---|
+| **M1（录屏 / AirPlay 投屏）与 M2（蓝牙 6.0 / 隔空投送 AirDrop）最新进度与日志分析在哪？** | [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md) | [M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md) · [M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) · [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | `bb8269c` / `kernel-0174..0177`（`13,280 MB` 内存窗口、499 文件预热缓存、`ir3cache` 与 120 Hz TE）及 `16dde6e` 交接在哪？ | [工程交接文档](HANDOFF.md) | [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | **未解决的蓝牙、gpsd 定位、NFC、相机、指纹、App Store、电池充电等总清单在哪？** | [工程交接文档 · 未解决总清单](HANDOFF.md) | [离线整合清单](OFFLINE.md) · [电池与充电](BATTERY_CHARGING_BRINGUP.md) |
 | 如何确认机型和板级资源？ | [硬件矩阵](../HARDWARE_MATRIX.md) | [设备特征](HARDWARE_PROFILE.md) · [采集证据](EVIDENCE.md) · [证据台账](../EVIDENCE_LEDGER.md) |
