@@ -132,12 +132,33 @@
    - `07908b9`：放通 `SharingViewService` / `AirDrop` 守卫与 `WMI_SCAN_PRIORITY_HIGH`（`dwell wait` 中位数降至 `14 ms`），**实机验证 2.4 GHz 接收（iPhone → 本机）正常弹窗 + 验证码 + 快速收图**。
    - `c4de3f2`：`kernel-0200` 默认关闭 `awdl_udp_cap`（恢复 `1262 B` QUIC Initial 放行）+ `WMI_VDEV_PARAM_FRAGMENTATION_THRESHOLD=2346` + 三信道轮询，**实机验证 2.4 GHz 发送（本机 → iPhone）正常发现用户并完成发图**。
 
-### 7.2 当前遗留与下一轮修复（`c4de3f2` → 下一提交）
+### 7.2 `886462a` & `64ed7b2` 真机突破：5 秒静默宽限 + RFC 8200 IPv6 分片打通双频发送（2026-12-30）
 
-- **AirDrop 双向速度慢 / 5 GHz 收发超时与仅响声无弹窗根因（`m2-c4de3f2-retest.log` 实锤）**：
-  - 日志 `L3304..L3518` 显示，当 `en0` 关联在 `5300 MHz`（ch 60）且首次创建 `vdev 1/2` 时，首轮 `dwell 0` 的 `remain_on_channel()` 耗时 `1018–1185 ms`；期间 `wifip2pd` 触发服务刷新/超时使 `awdl_svc.length` 瞬态归零，`nw_awdl_run()` 立刻调用 `nw_awdl_quiesce()` 销毁 `vdev 1/2` 并清空 `next_freq`/`round`，紧接着重建 `vdev 1/2` 再次进入 `1018 ms` 冷启动——形成死循环（`p50=1019 ms`，161 次 dwell 中 148 次卡死在 `2437 MHz`，仅 12 次 `5745 MHz`、1 次 `5220 MHz`）。
-  - **已合入修复（[`tools/nw_awdl_haotian.c`](../tools/nw_awdl_haotian.c)）**：增加 `idle_since_us` **5 秒静默宽限期**（连续 5 秒无服务请求才销毁 `vdev 1/2`，瞬态刷新期间保活 `vdev 1/2` 维持 `11–14 ms` ROC 延迟），且新会话启动时沿 `next_social_freq(prev_freq, home)` 轮询 `2437 -> 5745 -> 5220`，不再每次重置回 `2437 MHz`。
-- **仓库外新增归档日志（不入 git）**：
-  - `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-retest.log`（`13,402` 行，2.4 GHz 快速收图验证）
-  - `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-wifidrop.log`（`13,791` 行，RXDMA 511/512 饿死定位）
-  - `F:\ios-haotian\work\boot-m2-c4de3f2\m2-c4de3f2-ready.log` & `m2-c4de3f2-retest.log`（`17,074` 行，`link_lost=0`、BT A2DP 耳机出声、地图/浏览器定位及 1019 ms quiesce 死循环定位）
+1. **`886462a`（5 秒静默宽限消除 `1019 ms` ROC 冷启动死循环，CI `kernel 52750531850` ✅ / `check 52750531830` ✅）**：
+   - **根因（`m2-c4de3f2-retest.log` 实锤）**：`en0` 在 `5300 MHz` 关联时，`wifip2pd` 瞬态刷新服务导致 `awdl_svc.length` 短暂归零，`nw_awdl_run()` 立刻调用 `nw_awdl_quiesce()` 销毁 `vdev 1/2`，次轮重建冷启动 ROC 耗时 `1018–1185 ms`（`p50=1019 ms`，148/161 次 dwell 停在 `2437 MHz`）。
+   - **修复与实机数据（`m2-886462a-retest.log`，`13,795` 行）**：在 [`tools/nw_awdl_haotian.c`](../tools/nw_awdl_haotian.c) 加入 `idle_since_us` 5 秒宽限与三信道轮询延续，实机 `DWELLS=465`、`freqs={'5745': 325, '2437': 133, '5220': 8}`、`with_peers=443/465 (95.3%)`、`vdev2_del=2`、**`dwell wait p50` 由 `1019 ms` 骤降至 `13 ms`（`min=7 ms`）**，`DECAP 1096/1503`、`ring_full=0`。
+   - **同时实机锁死 QUIC 发送失败的唯一硬卡点**：`m2-886462a-retest.log` 统计显示，WCN7861 Peach v2（`QCC2072`）的 `WMI_OFFCHAN_DATA_TX_SEND_CMD` 存在 **`1024 B` 802.11 帧长硬上限**——所有 `≤ 970 B` 帧（`100..964 B`）100% 返回 `status 0`（`< 1 ms` 完成），而所有 `> 1024 B` 帧（`1092 / 1130 / 1235 / 1288 / 1520 / 1521 B` QUIC Initial/Handshake/1-RTT）100% 挂死至 ROC 取消并返回 `status 1`（累计 119 次失败，即使已设 `rts_threshold=2347` 与 `frag_threshold=2346` 仍无法规避）。
+2. **`64ed7b2`（RFC 8200 §4.5 IPv6 分片发送路径，CI `kernel 52756673910` ✅）**：
+   - **修复方案（[`tools/nw_awdl_haotian.c`](../tools/nw_awdl_haotian.c) `send_eth_packet()`）**：对发往 `awdl0` 且 `> 942 B` 以太网长度的 IPv6（UDP/TCP/ICMPv6）报文，按 RFC 8200 §4.5 的 8 字节对齐 `880 B` 载荷块拆分为标准 IPv6 分片（`Next Header = 44`，单片最大 `942 B` Ethernet = **`968 B` 802.11**，严格低于 `1024 B` 固件上限），并在同一 50 ms AWDL dwell 内背靠背发完，单 dwell 最大突发数由 `16` 提至 `32`，对端 iPhone/Mac 的 XNU `frag6_input` 透明重组为完整 `1262 B` / `1495 B` QUIC UDP 报文；同时在 [`tools/mk-ath12k-haotian.sh`](../tools/mk-ath12k-haotian.sh) 将大包日志阈值调至 `900 B` 并在 [`scripts/test-m1-iris-vt.py`](../scripts/test-m1-iris-vt.py) 补充契约测试。
+   - **实机验证通过项（`m2-64ed7b2-retest.log`，`14,229` 行，纯 RAM 实测）**：
+     - **5 GHz 本机 → 另一台 iPhone（PASSED）**：机主实测确认**发现速度很快、对端正常弹窗并核验验证码、照片完整传完，且连续发第 2 次仍能正常找到对方**；
+     - **2.4 GHz 本机 → 另一台 iPhone（PASSED）**：机主实测确认**照片顺利完整传完**；
+     - **实机内核指标**：全过程完成 **`1,088+`** 次 `1495 B` / `1311 B` 全 MTU QUIC IPv6 分片（`AWDL ipv6 frag #832..#1088 err=0`），`968 B` 离信道发送成功，`peers > 0` 达 **`279 / 279 (100%)`**，Wi-Fi 长时稳定不掉线且双频切换正常。
+
+### 7.3 剩余唯一未闭环项：另一台 iPhone → 本机（接收端）
+
+- **实机现象（`64ed7b2`）**：
+  - 5 GHz 下另一台 iPhone 提示「未找到用户」；
+  - 2.4 GHz 下另一台 iPhone 可以找到本机，但发起发送后一直显示「等待中」，本机无接收界面弹出。
+- **日志现场证据（`m2-64ed7b2-retest.log`）**：
+  - 对端 iPhone 已 **4 次**成功连接本机 `49970` 端口（`61545 / 61547 / 61548 / 61549 → 49970`）并全部完整走完 TLS 与 5 轮 TCP 控制/配对交互（直至 `rx 562 / tx 840 / rx 306 / tx 170 / rx 86` ACK）；
+  - 但本机全程未拉起 **`com.apple.SharingViewService`**（对照此前 `07908b9` 成功弹窗并快速收图时，`wifid` 会话列表中明确出现 `"com.apple.SharingViewService"`）。
+- **下一步**：已就地重打诊断包 `F:\ios-haotian\work\boot-m2-64ed7b2\m2-64ed7b2-sdiag.xnup`（内核与 `64ed7b2` 完全一致，开启 `exec_env=sharingd,rapportd,SharingViewService,AirDrop:OS_ACTIVITY_DT_MODE=1` 并将 `rapportd` 接入控制台），下次纯 RAM 引导抓一次接收端现场 `os_log` 即可直接锁定并修复接收端弹窗与 5 GHz 发现问题。
+
+### 7.4 仓库外新增归档日志（不入 git）
+
+- `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-retest.log`（`13,402` 行，2.4 GHz 快速收图验证）
+- `F:\ios-haotian\work\boot-m2-07908b9\m2-07908b9-wifidrop.log`（`13,791` 行，RXDMA 511/512 饿死定位）
+- `F:\ios-haotian\work\boot-m2-c4de3f2\m2-c4de3f2-ready.log` & `m2-c4de3f2-retest.log`（`17,074` 行，`link_lost=0`、BT A2DP 耳机出声、地图/浏览器定位及 1019 ms quiesce 死循环定位）
+- `F:\ios-haotian\work\boot-m2-886462a\m2-886462a-ready.log`、`m2-886462a-retest.log`（`13,795` 行，`dwell wait p50 = 13 ms`、锁定 WCN7861 `> 1024 B` 离信道发送 119 次 `status 1` 硬上限）& `m2-886462a-retest2.log`（`13,318` 行）
+- `F:\ios-haotian\work\boot-m2-64ed7b2\m2-64ed7b2-ready.log`（`2,665` 行）& `m2-64ed7b2-retest.log`（`14,229` 行，5 GHz 与 2.4 GHz 本机发送全面验收通过、`1,088+` 次 IPv6 分片、接收端 4 次 `49970` 握手与 `SharingViewService` 未拉起现场）
