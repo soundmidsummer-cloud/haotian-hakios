@@ -593,6 +593,11 @@ sub('int nw_wifi_step(void) {\n  static unsigned last_frames; irq_poll(); lx_pum
     '  nw_sta_run(); wmi_stuck();\n')$PY_TAIL"
 
 edit src/nw_mac80211.c "$PY_HEAD
+sub('  mutex_init(&w->mtx); INIT_LIST_HEAD(&w->wdev_list);\n'
+    '  hw->wiphy = w; hw->priv = priv; hw->queues = 1; hw->max_rates = 4; hw->max_rate_tries = 1;\n',
+    '  mutex_init(&w->mtx); INIT_LIST_HEAD(&w->wdev_list);\n'
+    '  w->rts_threshold = (u32)-1; w->frag_threshold = (u32)-1;\n'
+    '  hw->wiphy = w; hw->priv = priv; hw->queues = 1; hw->max_rates = 4; hw->max_rate_tries = 1;\n')
 sub('void ieee80211_restart_hw(struct ieee80211_hw *hw) { (void)hw; lx_log(4, \"wifi: firmware restart requested\"); }',
     'static struct work_struct g_restart_work;\n'
     'static void restart_run(struct work_struct *w) { extern void nw_sta_restart(struct ieee80211_hw *); (void)w; if (g_hw) nw_sta_restart(g_hw); }\n'

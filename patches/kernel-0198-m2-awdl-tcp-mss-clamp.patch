@@ -1,0 +1,113 @@
+From: haotian-hakios <haotian@local>
+Subject: [PATCH] kernel-0198: clamp incoming awdl0 TCP MSS to 864 B for reliable offchan TX
+
+- drivers/board/net.c:
+  * Clamp peer-advertised TCP MSS option on incoming awdl0 SYN / SYN-ACK
+    packets to <= 864 bytes (default, overridable via awdl_mss= boot-arg)
+    with RFC 1624 incremental 16-bit one's-complement checksum update.
+  * Keeps haotian's unicast WMI_OFFCHAN_DATA_TX frames <= 976 B on air
+    (eliminating the 0/19 status=1 failure seen on >= 1288 B TX frames
+    for both TLS certificates and photo /Upload streams) while leaving
+    outgoing SYN / SYN-ACK at full 1484 B MTU for full-MTU Receive.
+
+---
+diff --git a/drivers/board/net.c b/drivers/board/net.c
+index a6e8a8b..299b2c1 100644
+--- a/drivers/board/net.c
++++ b/drivers/board/net.c
+@@ -486,6 +486,87 @@ hakios_awdl_dequeue(uint8_t *frame, unsigned capacity)
+ 	return 0;
+ }
+ 
++static void
++awdl_tcp_csum_upd16(uint8_t *tcp, uint16_t old_w, uint16_t new_w)
++{
++	uint16_t hc = (uint16_t)(((uint16_t)tcp[16] << 8) | tcp[17]);
++	uint32_t sum = ((uint32_t)(~hc) & 0xffffu) + ((uint32_t)(~old_w) & 0xffffu) + (uint32_t)new_w;
++	sum = (sum & 0xffffu) + (sum >> 16);
++	sum = (sum & 0xffffu) + (sum >> 16);
++	hc = (uint16_t)(~sum & 0xffffu);
++	tcp[16] = (uint8_t)(hc >> 8);
++	tcp[17] = (uint8_t)(hc & 0xffu);
++}
++
++/*
++ * Clamp peer-advertised TCP MSS on incoming awdl0 SYN / SYN-ACK frames so
++ * haotian's off-channel unicast TX stays <= 976 B on air (WCN7861 Peach v2
++ * WMI_OFFCHAN_DATA_TX failed 0/19 on >= 1288 B frames while <= 970 B passed).
++ * Outgoing SYN / SYN-ACK stays at full MTU (1484 B) so iPhone -> haotian
++ * Receive keeps full-MTU streaming. Overridable via awdl_mss= boot-arg.
++ */
++static void
++awdl_clamp_rx_tcp_mss(uint8_t *pkt, size_t len)
++{
++	if (len < ETHER_HDR_LEN + 40u + 24u || (pkt[14] >> 4) != 6u || pkt[20] != IPPROTO_TCP) {
++		return;
++	}
++	uint8_t *tcp = pkt + ETHER_HDR_LEN + 40u;
++	if (!(tcp[13] & 0x02u)) {
++		return;
++	}
++	unsigned tcp_hlen = (unsigned)(tcp[12] >> 4) * 4u;
++	if (tcp_hlen < 24u || (size_t)(ETHER_HDR_LEN + 40u + tcp_hlen) > len) {
++		return;
++	}
++	uint32_t max_mss = 864u;
++	(void)PE_parse_boot_argn("awdl_mss", &max_mss, sizeof(max_mss));
++	if (max_mss == 0u || max_mss >= 1424u) {
++		return;
++	}
++	for (unsigned off = 20u; off < tcp_hlen; ) {
++		uint8_t kind = tcp[off];
++		if (kind == 0u) {
++			break;
++		}
++		if (kind == 1u) {
++			off++;
++			continue;
++		}
++		if (off + 1u >= tcp_hlen) {
++			break;
++		}
++		uint8_t olen = tcp[off + 1u];
++		if (olen < 2u || off + olen > tcp_hlen) {
++			break;
++		}
++		if (kind == 2u && olen == 4u) {
++			uint16_t old_mss = (uint16_t)(((uint16_t)tcp[off + 2u] << 8) | tcp[off + 3u]);
++			if (old_mss > (uint16_t)max_mss) {
++				uint16_t new_mss = (uint16_t)max_mss;
++				tcp[off + 2u] = (uint8_t)(new_mss >> 8);
++				tcp[off + 3u] = (uint8_t)(new_mss & 0xffu);
++				if ((off & 1u) == 0u) {
++					awdl_tcp_csum_upd16(tcp, old_mss, new_mss);
++				} else {
++					awdl_tcp_csum_upd16(tcp, (uint16_t)(old_mss >> 8), (uint16_t)(new_mss >> 8));
++					awdl_tcp_csum_upd16(tcp, (uint16_t)((old_mss & 0xffu) << 8),
++					    (uint16_t)((new_mss & 0xffu) << 8));
++				}
++				static unsigned clamp_logs;
++				if (clamp_logs++ < 32u) {
++					unsigned sp = ((unsigned)tcp[0] << 8) | tcp[1];
++					unsigned dp = ((unsigned)tcp[2] << 8) | tcp[3];
++					printf("net: awdl0 rx tcp mss clamped %u->%u (%u->%u fl=%#x)\n",
++					    (unsigned)old_mss, (unsigned)new_mss, sp, dp, (unsigned)tcp[13]);
++				}
++			}
++			break;
++		}
++		off += olen;
++	}
++}
++
+ void
+ hakios_awdl_input(const uint8_t *frame, size_t length)
+ {
+@@ -508,6 +589,7 @@ hakios_awdl_input(const uint8_t *frame, size_t length)
+ 		return;
+ 	}
+ 	header = mbuf_data(packet);
++	awdl_clamp_rx_tcp_mss((uint8_t *)header, mbuf_len(packet));
+ 	mbuf_pkthdr_setrcvif(packet, awdl_ifp);
+ 	mbuf_pkthdr_setheader(packet, header);
+ 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);

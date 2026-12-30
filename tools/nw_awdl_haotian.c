@@ -30,16 +30,18 @@ extern int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data
 extern int nw_sta_tx_pending(void);
 extern int nw_wifi_tx_inflight(void);
 
+enum { NW_AWDL_DATA_RING = 64 };
+
 struct nw_awdl_window {
 	struct nw_awdl_rx_ring rx;
 	uint8_t services[NW_AWDL_MAX_SERVICE_TLVS];
 	unsigned frequency;
 	unsigned polls[2], reaped[2];
-	unsigned received, delivered, data_seen;
+	unsigned data_head, data_tail, received, delivered, data_seen, data_full;
 	struct {
 		size_t length;
 		uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
-	} data[16];
+	} data[NW_AWDL_DATA_RING];
 	uint8_t tx_packet[NW_AWDL_MAX_ETH_FRAME];
 	unsigned ppdus, mpdus, pending, drops, monitor_frames, off_channel, setup_ms, beacons, monitor_beacons;
 };
@@ -166,12 +168,15 @@ nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsig
 	if (frequency && frequency != window->frequency) {
 		window->off_channel++;
 	} else if (monitor && length >= 24 && (frame[0] == 0x08 || frame[0] == 0x88)) {
-		unsigned i = window->received;
+		unsigned head = __atomic_load_n(&window->data_head, __ATOMIC_RELAXED);
+		unsigned tail = __atomic_load_n(&window->data_tail, __ATOMIC_ACQUIRE);
 		window->data_seen++;
-		int derr = -1;
-		if (i < ARRAY_SIZE(window->data)) {
-			derr = awdl_decap_frame(frame, length, window->data[i].frame, sizeof(window->data[i].frame), &window->data[i].length);
+		if (head - tail < NW_AWDL_DATA_RING) {
+			unsigned slot = head & (NW_AWDL_DATA_RING - 1u);
+			int derr = awdl_decap_frame(frame, length, window->data[slot].frame,
+			    sizeof(window->data[slot].frame), &window->data[slot].length);
 			if (!derr) {
+				__atomic_store_n(&window->data_head, head + 1u, __ATOMIC_RELEASE);
 				window->received++;
 			} else if (g_awdl.proto && g_awdl.proto->peer_count > 0) {
 				static unsigned decap_logs;
@@ -186,6 +191,8 @@ nw_awdl_receive(struct ieee80211_hw *hw, const u8 *frame, unsigned length, unsig
 					    frame[30], frame[31], frame[32], frame[33], frame[34], frame[35]);
 				}
 			}
+		} else {
+			window->data_full++;
 		}
 	} else if (length >= 36 && frame[0] == 0x80) {
 		if (monitor) {
@@ -217,13 +224,18 @@ ingest_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsig
 }
 
 static void
-deliver_data(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsigned end)
+deliver_data(struct nw_awdl_window *window, struct nw_awdl_proto *proto)
 {
-	while (window->delivered < end) {
-		unsigned i = window->delivered++;
-		nw_awdl_proto_note_rx_eth(proto, window->data[i].frame, window->data[i].length,
+	unsigned head = __atomic_load_n(&window->data_head, __ATOMIC_ACQUIRE);
+	unsigned tail = __atomic_load_n(&window->data_tail, __ATOMIC_RELAXED);
+	while (tail != head) {
+		unsigned slot = tail & (NW_AWDL_DATA_RING - 1u);
+		nw_awdl_proto_note_rx_eth(proto, window->data[slot].frame, window->data[slot].length,
 		    haotian_awdl_now_us() / 1000u);
-		haotian_awdl_input(window->data[i].frame, window->data[i].length);
+		haotian_awdl_input(window->data[slot].frame, window->data[slot].length);
+		tail++;
+		__atomic_store_n(&window->data_tail, tail, __ATOMIC_RELEASE);
+		window->delivered++;
 	}
 }
 
@@ -250,9 +262,10 @@ consume_actions(struct nw_awdl_window *window, struct nw_awdl_proto *proto, unsi
 			    slot->meta.rssi_dbm, slot->meta.rx_ts_us);
 		}
 	}
-	deliver_data(window, proto, window->received);
+	deliver_data(window, proto);
 	if (window->data_seen) {
-		lx_log(6, "lx: AWDL decapsulated %u of %u data frames", window->received, window->data_seen);
+		lx_log(6, "lx: AWDL decapsulated %u of %u data frames (ring_full %u)",
+		    window->received, window->data_seen, window->data_full);
 	}
 	lx_log(6, "lx: AWDL %u MHz: setup %u ms polls %u/%u buffers %u/%u beacons %u/%u ppdu %u mpdu %u pending %u drop %u monitor %u other-channel %u actions %u apple %u bad %u full %u PSF %u MIF %u peers %u sync %llu",
 	    window->frequency, window->setup_ms, window->polls[0], window->polls[1],
@@ -646,13 +659,15 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 		uint64_t wait_listen_us = (proto->peer_count && proto->has_master_sync) ?
 		    (wait_ms >= 20u ? 3000u : 6000u) : 14000u;
 		uint64_t cutoff_us = began_us + wait_listen_us;
-		while (!window->rx.count && !window->received && haotian_awdl_now_us() < cutoff_us) {
+		while (!window->rx.count && !__atomic_load_n(&window->data_head, __ATOMIC_ACQUIRE) &&
+		       haotian_awdl_now_us() < cutoff_us) {
 			lx_delay_ms(1);
 		}
 		processed = window->rx.count;
 		expired += ingest_actions(window, proto, 0, processed);
 
-		if ((proto->peer_count || window->received || proto->service_tlv_len) && (haotian_awdl_now_us() - began_us) < 32000u) {
+		if ((proto->peer_count || __atomic_load_n(&window->data_head, __ATOMIC_ACQUIRE) || proto->service_tlv_len) &&
+		    (haotian_awdl_now_us() - began_us) < 34000u) {
 			int base_pending = atomic_read(&ar->num_pending_mgmt_tx);
 			if (base_pending < 0) {
 				base_pending = 0;
@@ -662,17 +677,17 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 			uint64_t mif_wait_us = haotian_awdl_now_us() + 6000u;
 			while (!error && atomic_read(&ar->num_pending_mgmt_tx) > base_pending &&
 			       haotian_awdl_now_us() < mif_wait_us) {
-				deliver_data(window, proto, window->received);
+				deliver_data(window, proto);
 				lx_delay_ms(1);
 			}
-			/* Pace unicast offchan data TX to 1 in-flight at a time (up to 12 frames/dwell) and leave
-			 * >= 18 ms before listen_ms (50 ms) so retrying full-MTU TCP frames finish before ROC cancel. */
-			enum { burst = 12 };
-			uint64_t deadline_us = began_us + 32000u;
+			/* Pace unicast offchan data TX to 1 in-flight at a time (up to 16 frames/dwell) and leave
+			 * >= 16 ms before listen_ms (50 ms) so final frame + ACKs finish cleanly before ROC cancel. */
+			enum { burst = 16 };
+			uint64_t deadline_us = began_us + 34000u;
 			unsigned sent = 0;
-			while (!error && (proto->peer_count || window->received || proto->service_tlv_len) &&
+			while (!error && (proto->peer_count || __atomic_load_n(&window->data_head, __ATOMIC_ACQUIRE) || proto->service_tlv_len) &&
 			       sent < burst && haotian_awdl_now_us() < deadline_us) {
-				deliver_data(window, proto, window->received);
+				deliver_data(window, proto);
 				if (haotian_awdl_now_us() >= deadline_us) {
 					break;
 				}
@@ -696,7 +711,7 @@ nw_awdl_run(struct ieee80211_hw *hw, const struct ieee80211_ops *ops, struct iee
 
 	uint64_t end_listen_us = began_us + (uint64_t)listen_ms * 1000u;
 	while (!error && haotian_awdl_now_us() < end_listen_us) {
-		deliver_data(window, proto, window->received);
+		deliver_data(window, proto);
 		lx_delay_ms(1);
 	}
 
