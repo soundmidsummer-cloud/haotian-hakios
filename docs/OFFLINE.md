@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**状态口径（2026-12-27）**：`main` 基线为 `16dde6e`（`kernel-0170..0171`，170 + 8 = 178 补丁）；**`port/iphone17promax` 最新纯 RAM 真机验收基线为 `bb8269c`（`kernel-0174..0177` + `boot/uefi-loader` `memsize` 支持，176 kernel + 8 OpenCore = 184 补丁，`docs/PATCHES.sha256` 198 项）**——已验证 `--mem-window 16gb`（`13,280 MB` / `12.97 GiB` 物理内存窗口）、`etc/var.skel` `256 KiB` 缓冲区物化全量 499 文件缓存（`backboardd` `2213 ms`、`SpringBoard` `3502 ms`）、`fb_hz=60 dpu_hz=0` 稳态 `58.4–64.6 fps` 与 `WCN7861` `en0` Wi-Fi 扫描。`bb8269c` 实测包漏传 `--cellular data`（已补打本地 `Full-bb8269c-16gb-499cache-cell.xnup` 待验）。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-31）**：**`main` 与 `feat/k90-dualboot-media-camera` 已同步至 `64ed7b2` 实机验收基线（`199 kernel + 8 OpenCore = 207` 补丁，`docs/PATCHES.sha256` 221 项）**——已纯 RAM 真机验收通过：`--mem-window 16gb`（`13,280 MB` / `12.97 GiB` 物理内存窗口）、控制中心返回桌面无残影（`fefed35` 4 轮）、`cache_dump.c` 递归导出 5,139 文件 / `56.46 MB`、**M1 100% 闭环**（控制中心屏幕录制 `485fb62` + AirPlay 屏幕镜像 `c4eb961`）、**Wi-Fi 长时稳定与重连修复**（`c4de3f2`，`link_lost=0`）、**Apple 地图与 Safari 浏览器定位正常**（`c4de3f2`）、**蓝牙 6.0 开关 / 小米电视 SSP 配对 / A2DP 蓝牙耳机音频播放**（`8a89136` / `25639ec` / `c4de3f2`）、照片分享秒开，以及 **M2-B 隔空投送（AirDrop）5 GHz 与 2.4 GHz 双频发送**（`886462a` + `64ed7b2` RFC 8200 IPv6 分片 `1,088+` 次）。**遗留部分通过项**：另一台 iPhone → 本机接收端弹窗（5 GHz 未找到用户 / 2.4 GHz 4 次 TCP `49970` 握手后 `SharingViewService` 未拉起）、蓝牙耳机音量键/滑块联动、设置顶层「蜂窝网络」`Off`、后台 `gpsd` 偶发 `SIGABRT`、全量缓存暂存上限与真 120 Hz TE。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 
@@ -25,21 +25,24 @@
 |0172–0173|`port/iphone17promax` 可选双缓冲宽屏 `dpu_wide=1` 与常驻窗口对齐/重复 `memsize` 守卫（均默认关闭，未影响默认基线）。|
 |0174–0176|SM8750 `INTF1` TE 扫描遥测（`panel scan: 16585 us, read out in 7066 us`，`intf1 tear: vsync=00180031`）、`dpu_hz` 开关及 4 组 120 Hz DCS 探测（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）。均 `0x3ff` 无错，物理 TE 仍锁 `~60.3 Hz`，日常保持 `fb_hz=60 dpu_hz=0`。|
 |0177|`init/init.c` `etc/var.skel` 缓冲区 `32 KiB -> 256 KiB`（同步放宽 `pack-darwin26-boot.sh` 校验上限），并向 `boot/uefi-loader` 移植 `memsize` 窗口支持。**`bb8269c` 已真机验证**：`set aside 13280 MB of RAM`（`claim status 0`）、499 文件缓存一次物化（`var.skel 120,119 B`，`42 checks, 0 failed`），`backboardd` `2213 ms` / `SpringBoard` `3502 ms`，`rows 0 0` `3 -> 1` 次，0 故障。|
+|0178–0183|`fefed35`（4 轮复测验收控制中心无拖影与 `cache_dump.c` 递归导出 5,139 文件 / `56.46 MB`）及 `O2` 刷新率/流式缓存/GNSS/用户拷贝试验开关（详见 `FULL_RETEST.md` 与 `O2_GNSS_TRIALS.md`）。|
+|0184–0186|SM8750 Iris VPU35 硬编解码（`/dev/hakios-iris`）、`MiniM2Scaler`（`AppleM2ScalerCSCDriver` 1:1 YUV `bcopy` 与异步回调 UAF 修复）及 Wi-Fi TX 上行解限 / 5 GHz VHT80 速率上报。**`485fb62` + `c4eb961` 已 100% 实机验收 M1**：控制中心屏幕录制保存相册并正常回放、AirPlay `1206×2622` 屏幕镜像最高 `21.08 Mbps` / `52.9–60.9 fps` 清晰流畅（详见 `M1_DIAG_RCA_2026-12-28.md`）。|
+|0187–0200|WCN7861 蓝牙 6.0 用户态（`H4:POSIX` / `BT_Q_ACI_VSC` / `Keychains` / 开关与 SSP 配对 / `BTAudioHALPlugin` + `bluetoothaudiod` + `BTServer.avrcp` A2DP 耳机音频）、`awdl0` / `IO80211P2PInterface` / `ath12k` AWDL 引擎（64 槽 RX 环、5 s 静默宽限、RXDMA 错误环收割防掉线、`0x05ec` SNAP 解封、TCP MSS=864 钳制、RFC 8200 IPv6 分片绕过 `1024 B` 离信道发送硬上限）。**`c4de3f2` / `886462a` / `64ed7b2` 已实机验收**：Wi-Fi 长时不掉线且重连正常、地图与浏览器定位正常、蓝牙开关/SSP/A2DP 耳机音频正常、5 GHz 与 2.4 GHz 本机 → iPhone 隔空投送发送均顺利完成；遗留：另一台 iPhone → 本机接收端弹窗未拉起与蓝牙耳机音量联动（详见 `M2_AIRDROP_BT_AWDL_2026-12-29.md`）。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
 ## 未解决子系统清单
 
 |子系统|现状|主要阻塞 / 下一步|
 |---|---|---|
-|着色器 `ir3cache` / `nircache` 导出缺口|499 文件已物化，但 `ir3cache` 仅 1 个 / `nircache` 仅 2 个|`SpringBoard` 仍现场编译 107 次 IR3（1 次 `101.1 °C` 尖峰与短暂掉帧）；需排查 `cache_dump` 导出覆盖范围|
-|真 120 Hz 物理 TE 切换|DPU 就绪（`7066 us` 读出），物理 TE 仍 `60.3 Hz`|4 组 DCS 变体未切换 TE；对照厂商 `mi_dsi_panel` 帧同步命令，破解前保持 `fb_hz=60 dpu_hz=0`|
-|控制中心拖影回退|`5eaf88e` 正常、`16dde6e` 回退|移除 `tools/line_ui.m` `my_stbar_layout` 可见分支 160 ms `scheduleRefresh()` 与 `bar` 宿主回退|
-|设置顶层「蜂窝网络」`Off`|子页正常，首页仍 `Off / 关闭`|`SwiftUI.ListCollectionViewCell` `acc="" els=[]`；补齐 `_CTServerConnectionGetCellularDataSettings` 与 `CoreTelephonyClient` `getInternetDataStatus*`/`getDataStatusBasic*`|
-|GNSS / `gpsd` 定位|QMI LOC 已通、`com.apple.gpsd.plist` 已准入|`locationd` 在 `23G90` 转为 `signal 6`（`SIGABRT`）未拉起 `gpsd`；需核对 `23G90` 符号与中止原因|
-|蓝牙用户态|内核 H-141（BT 6.0 / `BoardBluetooth`）已验|`tools/mkxpc.c` 屏蔽 `BTServer`/`bluetoothd`、`xpc-sink` 拦截 `com.apple.bluetooth*`；放行前需单独验证配对与音频|
+|M2-B 隔空投送接收端（iPhone → 本机）|**5 GHz 与 2.4 GHz 本机 → iPhone 发送已通过（`64ed7b2`）**；早期 `07908b9` 曾通过 2.4 GHz 接收|`64ed7b2` 下 5 GHz 对端未找到本机，2.4 GHz 对端 4 次完成 TCP `49970` 握手但 `SharingViewService` 未拉起弹窗；下一步用 `OS_ACTIVITY_DT_MODE=1` 抓 `sharingd`/`rapportd` 日志收口|
+|蓝牙耳机音量联动|**蓝牙 6.0、开关、SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**|音量键/滑块暂未改变蓝牙耳机响度；待核查 AVRCP Absolute Volume / 软件增益路径|
+|着色器全量缓存暂存上限|**`fefed35` `cache_dump.c` 已导出全量 5,139 文件 / `56.46 MB`**|超过 `var.skel` 256 KiB / 32 MiB 暂存上限；需在 `init.c` 支持归档解压并放开暂存预算|
+|真 120 Hz 物理 TE 切换|DPU 就绪（`7066 us` 读出），物理 TE 仍 `~60.3 Hz`|4 组 DCS 变体未切换 TE；对照厂商 `mi_dsi_panel` 帧同步命令，破解前保持 `fb_hz=60 dpu_hz=0`|
+|设置顶层「蜂窝网络」`Off`|子页与控制中心按钮正常，首页仍 `Off / 关闭`|`fefed35` 采样证实 ObjC 代理 0 命中；需核查私有 C `_CTServerConnectionGetCellularDataSettings`|
+|后台 `gpsd` 偶发 `SIGABRT`|**Apple 地图与 Safari 浏览器定位已正常显示（`c4de3f2`）**|后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前定位显示）；待后续专项清理|
 |NFC|`kernel-0141` `ST21NFC@0x08` 默认待机（`nfc_sm8750=0`）|`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截；无 Apple SE/`passd` 硬件|
 |电池充电|`kernel-0104` `BQ27Z561@0x55` 只读电量计已验|缺 USB 插拔（`pmic_glink`/`battmgr`）、充电 UI 与充电控制；先 Android 只读取证，详见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
-|相机|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
+|相机（M3）|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
 |指纹 / 生物识别|未启动|`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽；无 Apple SEP 与屏下超声波指纹适配|
 |App Store / Apple ID|未打包|上游 `components/apple-id/` 与 ~45 MB `sapd` 超出 RAM 盘预算需落盘 `/usr/local/sapd`；`mobileactivationd` 未激活（禁将 `libhakios-mescal.dylib` 注入 `locationd`）|
 |残余退出与实验项|`GCWidgets`/`StocksWidget` 已归零|`STExtractionService` `ns=28 code=0x105` 偶发退出；`bb=1`、`gpu_reclaim=1`、`gpu_ib256=1`、`17 Pro Max` IDNT 仍为 `PENDING_DEVICE_TEST`|

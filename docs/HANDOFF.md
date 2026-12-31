@@ -1,13 +1,23 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+**最新主线（`main`）真机交接（2026-12-31 · `64ed7b2` · `199 kernel + 8 OpenCore = 207` 补丁 · `docs/PATCHES.sha256` 221 项）**　请优先阅读 [M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
+- **✅ 已实机验收通过并同步至 `main`（纯 RAM 零刷写，`acoustic-id 8023` + `13,280 MB` RAM 窗口）**：
+  1. **M1 媒体 100% 闭环**：控制中心**屏幕录制**（`485fb62`，SM8750 Iris VPU35 `882×1920` 硬编存相册并硬解回放，0 崩溃）与 **AirPlay 屏幕镜像**（`c4eb961`，`1206×2622` 最高 `21.08 Mbps` / `52.9–60.9 fps` / `en0` `40,845` 帧 0 丢包，清晰流畅）。
+  2. **Wi-Fi 长时稳定与切换修复（`c4de3f2`）**：修复 AWDL 静默后 `rxdma_err_dst_ring[0]` 耗尽 RXDMA 512 缓冲导致的运行久掉线 / 「无法加入」，20+ 分钟 `link_lost=0`、`refill free 283..296`，机主实测确认不再掉线且重连正常。
+  3. **Apple 地图与 Safari 浏览器定位（`c4de3f2`）**：实机验证地图与浏览器位置均正常显示（后台 `gpsd` 偶发 `SIGABRT` 待后续清理）。
+  4. **蓝牙 6.0、SSP 配对与 A2DP 耳机音频（`8a89136` / `25639ec` / `c4de3f2`）**：设置页开关 ON/OFF/重开闭环（0 回弹/0 闪退）、小米电视 6 位 SSP 配对码、**蓝牙耳机连接与音乐/视频音频切至耳机正常发声（控制中心显示耳机图标）**，双扬声器不回退。
+  5. **照片分享与隔空投送（AirDrop）双频发送（`e6acb3c` / `886462a` / `64ed7b2`）**：照片分享秒开；5 秒 AWDL 静默宽限（`dwell wait p50` `13 ms`、`peers > 0 = 100%`）+ **RFC 8200 IPv6 分片**（`≤ 968 B` 802.11 绕过 WCN7861 `1024 B` 离信道硬上限，实测完成 `1,088+` 次 `1495 B` QUIC 传输）；**5 GHz 本机 → iPhone（发现极快、对端弹窗/验证码正常、完整传完且连发第 2 次正常）与 2.4 GHz 本机 → iPhone 发送均顺利完成**。
+- **🟡 部分通过 / 遗留待收口项**：
+  1. **AirDrop 接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端未找到本机，2.4 GHz 对端 4 次完成 TCP `49970` 握手但本机未拉起 `SharingViewService` 弹窗（早期 `07908b9` 曾实测通过 2.4 GHz 接收）；已备妥本机诊断包 `m2-64ed7b2-sdiag.xnup` 供下轮抓取 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志。
+  2. **蓝牙耳机音量联动**：A2DP 耳机播放正常，机身音量键 / 控制中心滑块暂未联动改变耳机音量。
+  3. **既有未闭环项**：设置首页「Cellular / 蜂窝网络」仍 `Off / 关闭`（`_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；全量 5,139 文件缓存超 `var.skel` 256 KiB / 32 MiB 暂存上限；面板物理 TE 仍锁 `~60.3 Hz`；NFC、电池充电、相机（M3）、指纹、App Store 与 M4 持久化。
 
-**本轮交接**　请先读 [Full 双网桌面回归](FULL_RETEST.md)。`port/iphone17promax@fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore = 186 补丁，`PATCHES.sha256` 200 项）**已完成纯 RAM 实机复测**（4 轮桌面对比 + 1 轮 `--cache-export 300` 导出 **5,139 文件 / 56.46 MB**）；控制中心叠层与 `cache_dump.c` 递归修复已真机 PASS，剩余瓶颈为全量缓存 `var.skel` 256 KiB / `32 MiB` 暂存上限、设置首页 `_CTServerConnectionGetCellularDataSettings`、`locationd` `SIGABRT` 及 `~60.3 Hz` 物理 TE。
+**历史阶段交接**　[Full 双网桌面回归](FULL_RETEST.md)（`fefed35` / `kernel-0178..0179` 4 轮复测、控制中心残影修复与 5,139 文件缓存导出）；[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md)（`kernel-0180..0183`）。
 
-**更新日期**：2026-12-28（`port/iphone17promax`：`fefed35` / `kernel-0178..0179` 已完成纯 RAM 4 轮验证与 5,139 文件缓存导出；`main` 基线为 `16dde6e` / `kernel-0170..0171`）
+**更新日期**：2026-12-31（`main` 与 `feat/k90-dualboot-media-camera` 同步至 `64ed7b2` 实机验收基线，`199 kernel + 8 OpenCore = 207` 补丁）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
-**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与整合分支 `port/haotian-offline` 同步）
+**唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与 `feat/k90-dualboot-media-camera` 同步）
 
 ---
 
@@ -75,16 +85,17 @@
 
 | 优先级 / 子系统 | 当前现状 | 阻塞根因 | 相关文件与下一步 |
 |---|---|---|---|
+| **P0 M2-B 隔空投送（AirDrop）接收端弹窗** | **双频发送已通过（`64ed7b2`）**：5 GHz 与 2.4 GHz 本机 → iPhone 均完整传完（RFC 8200 IPv6 分片 `1,088+` 次）；早期 `07908b9` 曾实测通过 2.4 GHz 接收 | `64ed7b2` 实测另一台 iPhone → 本机：5 GHz 下对端提示未找到用户；2.4 GHz 下对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `com.apple.SharingViewService` 弹窗 | 详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](M2_AIRDROP_BT_AWDL_2026-12-29.md)；用已备妥的 `OS_ACTIVITY_DT_MODE=1` 诊断载荷抓取 `sharingd`/`rapportd`/`SharingViewService` 日志并同时核查 5 GHz 接收发现 |
+| **P1 蓝牙耳机音量联动（M2-A 收尾）** | **蓝牙 6.0、开关、SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**：`bluetoothd` 0 崩溃，音乐/视频音频切至蓝牙耳机正常播放且控制中心显示耳机图标 | 机身音量键 / 控制中心滑块暂未联动调节蓝牙耳机响度 | 核查 `BTServer.avrcp` AVRCP Absolute Volume 或 `BTAudioHALPlugin` / `bluetoothaudiod` 软件音量缩放接线 |
+| **P1 GNSS 后台 `gpsd` 偶发 `SIGABRT`** | **Apple 地图与 Safari 浏览器定位已实机正常显示（`c4de3f2`）** | 后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前地图与浏览器定位） | 核查 `gpsd` 在 `23G90` 上偶发中止的调用栈并消除后台重启噪声 |
 | **P1 着色器全量缓存暂存上限** | **`fefed35` `cache_dump.c` 修复已真机 PASS**：`--cache-export 300` 导出 `5,139` 文件 / `56.46 MB`（`pipeharvest=9`、`aircache=2,126`、`ir3cache=807`、`nircache=2,197`） | 全量压缩约 `22.95 MiB`，但逐条写 `etc/var.skel` 需 `~1.42 MiB`（超 `kernel-0177` 的 `256 KiB` 缓冲），原始 `53.84 MiB` 超 `32 MiB` 暂存上限；缺 `air`/`nir` 的 C 轮子集导致加载变慢与峰值升温（`86.9 °C`） | 下一步在 `init.c` 支持目录递归复制或归档解压，并按压缩体积放开暂存预算以同时装入 4 类缓存 |
 | **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 在 `fefed35` 4 轮中仍为 `16557–16586 us`（`~60.3–60.4 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
 | **控制中心拖影（已修复 ✅）** | **`fefed35` 4 轮实机验收通过** | `tools/line_ui.m` 已移除布局延迟重绘和无锚点回退 | 已固化，后续回归保持观察慢拉与快速撤回 |
 | **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | **`fefed35` 运行时采样证实**：`SettingsApp.CellularTelephonyStateProvider`（`coreTelephonyServerConnection`、`CT C syms getSettings=1`、`SwiftUI.ListCollectionViewCell acc="" els=[]`）对已扩充的 ObjC 代理选择器（`getInternetDataStatus*` / `getDataStatusBasic*` / `PSCellularDataSettingsDetail` 等）**运行时 0 次命中** | 核查私有 C ABI `_CTServerConnectionGetCellularDataSettings` 签名与 `coreTelephonyServerConnection` 实际返回路径 |
-| **P1 GNSS / `gpsd` 定位** | 内核 QMI LOC（`drivers/board/loc.c` + `kernel-0111`）已通且 XTRA 72 h 有效；`mkxpc.c` 已准入 `com.apple.gpsd.plist` / `com.apple.locationd.plist`（`core=1`）；`kernel-0170` 已消除 `locationd` `SIGSEGV` 循环 | **`fefed35` 确认 `locationd` 仍触发 `signal 6`（`SIGABRT`、`esr 56000080`、`x16 148`）**（`baseline`/`experiment` 各 2 次、`als-experiment` 1 次，位于 `guarded NULL strlen` 与 `Mescal signer refused` 之后；`warmed-experiment` 窗内 0 次），在拉起 `gpsd` 前退出 | `upstream/kernel/components/location/inject_locationd_gnss.c`、`gnss_device.cpp`：核对 `23G90` `locationd` 符号与 `SIGABRT` 栈（`slide` 偏移下主程序帧），确认 `gpsd` 正常被拉起并消费 `kern.hakios.gnss` |
 | **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |
-| **P2 蓝牙（Bluetooth）用户态** | **内核侧已完成 H-141 验收**（`kernel-0031..0036`，`bt=2 bt_peri=1`：QUP2 SE6 8 Mbps UART 加载 5 个固件、BT 6.0 `hci=14/lmp=14`、注册 `BoardBluetooth` 与 Skywalk `com.apple.uart.sk.bluetooth`） | iOS 用户态栈被屏蔽：`tools/mkxpc.c` `deny[]` 屏蔽 `BTServer` / `bluetoothd`；`com.hakios.xpc-sink.plist` 拦截全部 `com.apple.bluetooth*` / `BTServer.le` / `server.bluetooth*` | [`tools/mkxpc.c`](../tools/mkxpc.c)、[`scripts/pack-darwin26-boot.sh`](../scripts/pack-darwin26-boot.sh)：先在无 xpc-sink 拦截下独立验证 `bluetoothd`/`BTServer` 对接 Skywalk `com.apple.uart.sk.bluetooth`，打通设置蓝牙开关、扫描配对与音频 |
 | **P2 NFC（`ST21NFC@0x08` + `nfcd`）** | 内核 `kernel-0141`（`drivers/board/nfc_sm8750.c`）默认待机（`nfc_sm8750=0`，确认与触控无引脚冲突） | `tools/mkxpc.c` `deny[]` 屏蔽 `nfcd`，`xpc-sink` 拦截 `com.apple.nfcd.hwmanager`；无 Apple SE / `passd` 硬件 | `drivers/board/nfc_sm8750.c`、[`tools/mkxpc.c`](../tools/mkxpc.c)：先独立实测 `nfc_sm8750=1` 只读识别/IRQ/读卡，再评估 `nfcd` 与 Wallet 适配范围 |
 | **P2 App Store / Apple ID** | 当前 RAM 镜像未打包上游 `components/apple-id/`（`libhakios-store.dylib`、`libhakios-mescal.dylib`、`inject_fairplay.c`、`inject_mad.c`）与 `sapd`；`mobileactivationd` `signal 5` 未激活，`fairplayd` 不可用 | `sapd` 及其 SAP 缓存约 **45 MB**，超出 64 MiB RAM ramdisk 预算，需落盘 `/usr/local/sapd` | `upstream/kernel/components/apple-id/`、`scripts/pack-darwin26-boot.sh`：落盘持久化 `sapd` + 启用 `STOREFRONT=1` 构建链并验证 `23G90` 上 `appstored`/`amsaccountsd`/`accountsd`（**禁止**把 `libhakios-mescal.dylib` 注入 `locationd` 以防死锁） |
-| **P3 相机（Camera）** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `camerad` / `cameraispd` | haotian 无 SM8750 CCI/CSIPHY/IFE/传感器上电采集驱动，也未接入上游 `components/camera/` | `upstream/kernel/components/camera/`（`camera_device.c`/`camera_isp.c`/`inject_camera_app.c`/`inject_capture.c`）：先在 Android 只读取证模组/CCI/电源轨，再实现最小帧通路 |
+| **P3 相机（Camera / M3）** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `camerad` / `cameraispd` | haotian 无 SM8750 CCI/CSIPHY/IFE/传感器上电采集驱动，也未接入上游 `components/camera/` | 详见 [`docs/K90_ECOSYSTEM_ROADMAP.md`](K90_ECOSYSTEM_ROADMAP.md) M3；本地私有 `camera-fw` 已就绪，待 M2 收口后启动 |
 | **P3 指纹 / 生物识别** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `biometrickitd`、`pearld`、`sepd`、`seputil` | 本机无 Apple SEP 硬件；未移植 SM8750 屏下超声波指纹驱动与 BiometricKit 适配 | 远期高难度项：需评估屏下超声波指纹硬件协议/TEE 边界与 Apple SEP/BiometricKit 契约 |
 | **P3 残余后台退出与未验变体** | `GCWidgets`/`StocksWidget` 退出已归零；`STExtractionService`（`ns=28 code=0x105`）仍偶发退出 | 可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 `PENDING_DEVICE_TEST` | 按 [`docs/OFFLINE.md`](OFFLINE.md) 单独开关逐项回归，不混入默认基线 |
 

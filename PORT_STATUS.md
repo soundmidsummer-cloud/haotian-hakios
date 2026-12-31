@@ -1,15 +1,23 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
-> **`feat/k90-dualboot-media-camera` 分支最新真机验收基线（2026-12-29，`6248d09` / `kernel-0184..0189`，纯 RAM 零刷写）**
-> - 补丁计数：`patches/kernel-*.patch` **188** + `patches/opencore-*.patch` **8** = **196**（`kernel-0001..0004, 0006..0189`）。
+> **`main` 最新真机验收基线（2026-12-31，已合并 `feat/k90-dualboot-media-camera` 与 `port/iphone17promax`；基线 `64ed7b2` / `kernel-0184..0200`，纯 RAM 零刷写）**
+> - 补丁计数：`patches/kernel-*.patch` **199** + `patches/opencore-*.patch` **8** = **207**（`kernel-0001..0004, 0006..0200`，`docs/PATCHES.sha256` **221** 项）。
 > - **M1（屏幕录制 + AirPlay 屏幕镜像）已 100% 实机验收通过并固化**（详见 [`docs/M1_DIAG_RCA_2026-12-28.md`](docs/M1_DIAG_RCA_2026-12-28.md) §9–§10 与 [`docs/K90_ECOSYSTEM_ROADMAP.md`](docs/K90_ECOSYSTEM_ROADMAP.md)）：
 >   - **控制中心屏幕录制（`485fb62`）**：SM8750 Iris VPU35 `882×1920 avc1` 硬编保存至相册并通过相册硬解正常回放；修复 `MiniM2Scaler` `sendAsyncResult64` 二次回调 UAF 后全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
 >   - **控制中心 AirPlay 屏幕镜像（`c4eb961`）**：Wi-Fi TX 上行解限（`kernel-0186` + `ath12k` 突发/队列扩容）+ Iris VPU35 High@5.1 VBR_CFR + QP 上下限修复（`kernel-0184`）+ `MiniM2Scaler` 1:1 双平面 YUV `bcopy` 快路径（`kernel-0185`）；`1206×2622` 实测 `DataRateLimits` 上探 `21.08 Mbps`、`en0` `tx=40845 drop=0`、首帧 IDR `22.9 KB`、实际码率 `4.7–13.16 Mbps`（瞬时峰值 `21.58 Mbps`）、滑动帧率 `52.9–60.9 fps`、编帧 `3.18–6.06 ms`、0 崩溃，机主实测确认文字图标清晰度与滑动流畅度明显提升。
-> - **M2（隔空投送 AirDrop）最新进展（`6248d09`，详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md)）**：
->   - **已实机验收通过**：① **M2-A 蓝牙 6.0 全栈活体运行**：`kernel-0187..0189` + `mkxpc`（`H4:POSIX` / `BT_CHIP=ACI BT`）+ `var.skel` `/private/var/Keychains` 打通 `bluetoothd[204]`（`bt_quirks=0x1ff`，0 崩溃/0 断言，`382 TX / 2672 RX / 777 local / 0 drop`），BLE 扫描与 Apple Continuity Type `0x05`（AirDrop）BLE 广播均成功激活（`status=0`）并收到空中 `id:4C` 帧，**机主实测「设置 → 蓝牙」显示开启并列出周边蓝牙设备**；② **照片分享面板卡死（`0x8badf00d`）修复**：`Photos`/`SharingUIService` 注入 `cb_barrier` 与 `SharingUIService` 守卫后，**机主实测「照片 → 选图 → 分享」正常打开不卡死**。
->   - **未打通 / 下一步主攻（M2-B AirDrop 双向发现）**：本机分享面板显示「无人」、邻近开启「所有人 10 分钟」的 iPhone/Mac 亦显示「未找到用户」；完整日志已归档至仓库外 `F:\ios-haotian\work\boot-m2-6248d09\m2-6248d09-airdrop-test.log`，已锁定测试窗内 `wlan8750` `scan timeout` / `sta_join timed out`（`ath12k` 后续 0 输出）、0 次 `awdl0` ioctl / `lx: AWDL dwell` 及 `bluetoothd` `OS_ACTIVITY_DT_MODE=YES` 刷屏冲刷环形缓冲区三大线索，下一步先停用 `bluetoothd` 调试刷屏并定位 `haotian_wifi_thread` / `ath12k` 失活与 `awdl0` 触发链。
+> - **M2（蓝牙 6.0 / A2DP 耳机 / AirDrop）与 Wi-Fi / 定位稳定性里程碑（`6248d09` → `8a89136` → `25639ec` → `07908b9` → `c4de3f2` → `886462a` → `64ed7b2`，详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](docs/M2_AIRDROP_BT_AWDL_2026-12-29.md)）**：
+>   - **✅ 已实机验收通过**：
+>     1. **Wi-Fi 长时稳定与切换（`c4de3f2`）**：修复 AWDL 静默后 `rxdma_err_dst_ring[0]` 无人收割导致共享 RXDMA 512 缓冲耗尽掉线 / 「无法加入」；实测 20+ 分钟 `link_lost=0`、`refill free 283..296`、`dmaerr 0..9`，机主确认长时不掉线且重连正常。
+>     2. **Apple 地图与 Safari 浏览器定位（`c4de3f2`）**：实机验收确认地图与浏览器均正常显示位置（后台 `gpsd` 偶发 `SIGABRT` 待后续清理，不影响当前定位显示）。
+>     3. **照片分享面板秒开（`e6acb3c` / `6248d09`）**：根除 4× `0x8badf00d` 卡死。
+>     4. **蓝牙 6.0 开关、SSP 配对与 A2DP 耳机音频播放（`8a89136` / `25639ec` / `c4de3f2`）**：设置开关 ON/OFF/重开正常变灰不回弹不闪退、扫描列表正常、连接小米电视弹 6 位 SSP 配对码、**蓝牙耳机连接后音乐/视频音频切至耳机正常播放且控制中心显示耳机图标**（双扬声器 `acoustic-id 8023` 不回退，`bluetoothd` 0 崩溃）。
+>     5. **隔空投送（AirDrop）5 GHz 与 2.4 GHz 双频发送（`886462a` + `64ed7b2`）**：5 秒 AWDL 静默宽限（ROC `dwell wait p50` `1019 ms -> 13 ms`、`peers > 0 = 95.3%–100%`）+ **RFC 8200 IPv6 分片**（`≤ 968 B` 802.11 绕过 WCN7861 `1024 B` 离信道硬上限，实测完成 `1,088+` 次 `1495 B` QUIC 分片）；机主实测确认 **5 GHz 本机 → iPhone（发现极快、对端弹窗/验证码正常、文件完整传完且连发第 2 次仍可找到对方）与 2.4 GHz 本机 → iPhone 均顺利传完**。
+>   - **🟡 部分通过 / 遗留待修复**：
+>     1. **隔空投送接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端提示未找到用户，2.4 GHz 对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `SharingViewService` 弹窗而一直等待（注：早期 `07908b9` 曾实测通过 2.4 GHz 弹窗+验证码快速收图）；待通过 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志收口。
+>     2. **蓝牙耳机音量联动**：机身音量键 / 控制中心滑块暂未联动改变蓝牙耳机响度（待后续 AVRCP Absolute Volume / 软件增益适配）。
+>     3. **其它已知遗留**：设置顶层「Cellular / 蜂窝网络」仍 `Off / 关闭`（指向私有 C `_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；全量 5,139 文件着色器缓存超 `var.skel` 256 KiB / 32 MiB 暂存上限；面板 `o2_42_02_0a` 物理 TE 仍锁 `~60.3 Hz`；NFC（仅内核待机）、电池充电（仅只读电量计）、相机（M3）、指纹、App Store 与 M4 持久化待后续阶段攻关。
 
-> **最新真机验收基线（2026-12-27，`16dde6e` / `kernel-0170..0171`，已同步至 `main` 与 `port/haotian-offline`）**
+> **历史基线记录（2026-12-27，`16dde6e` / `kernel-0170..0171`，170 + 8 = 178 补丁，早先 `main` 快照）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。
 > - 已真机验证通过（汇总 `5eaf88e` + `16dde6e`）：通话静音/取消静音生效（`kern.hakios.voice_mute` + `CXSetMutedCallAction`，静音对方无声、取消静音恢复清晰双向通话，挂断后双扬声器与语音备忘录正常）；控制中心「蜂窝数据」按钮（`CCUIRoundButton id="cellular-button"`）绿色可点击、切换不回弹且飞行模式不受影响；关闭主卡或副卡后控制中心单卡显示运营商与信号格正常、启用双卡恢复两行显示；`locationd` NULL `strlen` 守卫消除 `SIGSEGV` 循环；`GCWidgets`/`StocksWidget` 退出归零（`pandora-sink` 34 服务）；`mkxpc` 准入 `com.apple.gpsd.plist` 与 `com.apple.locationd.plist`（`core=1`）；待机 SoC `43.8 °C`，0 内核故障。
 > - 仍待修复（含 `16dde6e` 根因与全量未解决子系统清单，详见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/OFFLINE.md`](docs/OFFLINE.md)）：
