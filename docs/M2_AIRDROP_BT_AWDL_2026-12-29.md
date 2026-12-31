@@ -1,13 +1,18 @@
-# M2 隔空投送（AirDrop / BT 6.0 / AWDL）实机移植与排障记录（2026-12-29）
+# M2 隔空投送（AirDrop / BT 6.0 / AWDL）实机移植与排障记录（2026-12-29 ~ 2026-12-31）
 
-- **分支与基线**：`feat/k90-dualboot-media-camera` @ **`6248d09aed0c806203585ffcd5a62e4311af3723`**（`188 kernel + 8 OpenCore = 196` 补丁；在 M1 100% 闭环基线 `c4eb961` 上推进）。
-- **测试边界**：全程**纯 RAM 引导零刷写**（`boot-p8-adb.img` + `UEFI000001` 常驻 ADB），不触碰任何手机分区；私有固件与完整串口日志均留存于仓库外 `F:\ios-haotian\work\`，严禁入库。
-- **当前验收结论速览**：
-  - **已真机验证通过（PASSED）**：
-    1. **M2-A 蓝牙 6.0 全栈实时工作**：WCN7861 8 Mbps BT 6.0 → `BoardBluetooth`（`uart.bluetooth`, `H4:POSIX`）→ `bt_host` / `bt_hci`（`bt_quirks=0x1ff`）→ `bluetoothd` + `BlueTool` 零崩溃稳定运行；BLE 扫描与广播（含 Apple Continuity Type `0x05` AirDrop 广播 `status=0`）均成功激活并收到真实空中 Apple `id:4C` BLE 帧；**机主实测确认「设置 → 蓝牙」显示已开启并正常列出周边蓝牙设备**。
-    2. **照片分享面板卡死（`0x8badf00d`）彻底解决**：`Photos` / `SharingUIService` 注入 `libhakios-statusbar.dylib`（`cb_barrier`）与 `libhakios26.dylib` 守卫后，**机主实测确认「照片 → 任选一张照片 → 点击分享」正常秒开、不再卡死**。
-  - **未完全打通（OPEN / 下一步主攻）**：
-    1. **M2-B 隔空投送双向发现（AirDrop / AWDL）**：本机「照片 → 分享 → 隔空投送」显示**无人**；另一台 iPhone / Mac（开启「所有人 10 分钟」）同样显示**未找到用户**。完整实机日志已归档至 `F:\ios-haotian\work\boot-m2-6248d09\m2-6248d09-airdrop-test.log`，日志取证已定位 `wlan8750`/`ath12k` 扫描与关联超时、测试窗口内 0 次 `awdl0` ioctl / `lx: AWDL dwell` 以及 `bluetoothd` 调试日志冲刷环形缓冲区等关键线索（详见 §4–§5）。
+- **最新主线基线（已同步 `main`）**：**`64ed7b2`**（`199 kernel + 8 OpenCore = 207` 补丁；在 M1 100% 闭环基线 `c4eb961` 与 M2-A 初始基线 `6248d09` 上持续演进，完整后期里程碑见 §7）。
+- **测试边界**：全程**纯 RAM 引导零刷写**（`boot-uefi-adb-aid8023-13g.img` + `UEFI000001` 常驻 ADB），不触碰任何手机分区；私有固件与完整串口日志均留存于仓库外 `F:\ios-haotian\work\`，严禁入库。
+- **当前验收结论速览（截至 `64ed7b2`）**：
+  - **✅ 已真机验证通过（PASSED）**：
+    1. **M2-A 蓝牙 6.0、开关、SSP 配对与 A2DP 耳机音频播放（`6248d09` → `8a89136` → `25639ec` → `c4de3f2`）**：WCN7861 8 Mbps BT 6.0 + `H4:POSIX` + `BT_Q_ACI_VSC` + `Keychains` + `BTAudioHALPlugin.driver` + `bluetoothaudiod` + `BTServer.avrcp` 零崩溃稳定运行；设置页蓝牙开启/关闭变灰不回弹不闪退/重开重扫列表、小米电视 6 位 SSP 配对码、**蓝牙耳机配对连接与音乐/视频音频切至耳机正常发声（控制中心显示耳机图标，双扬声器不回退）**。
+    2. **照片分享面板卡死（`0x8badf00d`）彻底解决（`e6acb3c` / `6248d09`）**：照片点击分享秒开不卡死。
+    3. **Wi-Fi 长时稳定与切换彻底修复（`c4de3f2`）**：AWDL 空闲期收割 `rxdma_err_dst_ring[0]` 彻底消除 RXDMA 512 缓冲耗尽掉线 / 「无法加入」（20+ 分钟 `link_lost=0`、`refill free 283..296`，重连正常）；同轮实机验收 **Apple 地图与 Safari 浏览器定位正常显示**。
+    4. **M2-B 隔空投送双频发送全面打通（`886462a` + `64ed7b2`）**：5 秒 AWDL 静默宽限（`dwell wait p50` `1019 ms -> 13 ms`、`peers > 0 = 100%`）+ **RFC 8200 IPv6 分片**（`1,088+` 次 `1495 B` QUIC 分片为 `≤ 968 B` 802.11 绕过 WCN7861 `1024 B` 离信道硬上限）；机主实测确认 **5 GHz 本机 → iPhone（发现极快、弹窗/验证码正常、传完且连发第 2 次仍可找到对方）与 2.4 GHz 本机 → iPhone 发送均顺利完成**。
+  - **🟡 部分通过 / 遗留待收口（OPEN）**：
+    1. **M2-B 隔空投送接收端（另一台 iPhone → 本机）**：`64ed7b2` 实测 5 GHz 下对端提示「未找到用户」、2.4 GHz 下对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `SharingViewService` 弹窗而一直等待（早期 `07908b9` 曾实测通过 2.4 GHz 接收弹窗+验证码快速收图）；详见 §7.3。
+    2. **蓝牙耳机音量联动与 iPhone 经典配对**：机身音量键 / 控制中心滑块暂未联动改变蓝牙耳机音量；与另一台 iPhone 经典蓝牙直连配对仍报错/超时无弹窗；耳机通话/麦克风（HFP/SCO）待验证。
+
+> 注：下方 §1–§6 为 `6248d09` 初始阶段记录（保留原始排障证据链），§7 为 2026-12-30 至 `64ed7b2` 的最新实机验收与剩余项。
 
 ---
 
