@@ -1,0 +1,34 @@
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 140e6b3..7cbcf49 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -3258,12 +3258,23 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
+ 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
+ 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
+-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+-		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
+-		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
+-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+-		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+-		    fStatHeld, fStatLost, fStatSwapsLate);
++		if (gCadence == 1 && fLatch) {
++			/* hakios_tl has 191 payload bytes. One record, including the
++			 * final counters and newline. Key by absolute window start,
++			 * independent of idle gaps and the cadence bucket epoch. */
++			IOLog("o2 stats1 %llu %u %llu %llu %llu %llu %u %llu %u %u %u.\n",
++			    micros(fStatSince), fStatFrames, nanos / NSEC_PER_MSEC,
++			    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
++			    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
++			    fStatHeld, fStatLost, fStatSwapsLate);
++		} else {
++			IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
++			    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
++			    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
++			    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
++			    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
++			    fStatHeld, fStatLost, fStatSwapsLate);
++		}
+ 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+ 		    fStatStale, fStatStaleShown);
+ 		if (fFlipCount != 0) {

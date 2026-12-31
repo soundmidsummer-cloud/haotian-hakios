@@ -107,7 +107,21 @@ jobs:
           CC=gcc CXX=g++ python3 scripts/test-power.py
           CC=clang CXX=clang++ python3 scripts/test-power.py
           POWER_SANITIZE=1 CC=gcc CXX=g++ python3 scripts/test-power.py
+          CC=gcc python3 scripts/test-thermal-replay.py
+          CC=clang python3 scripts/test-thermal-replay.py
           python3 scripts/test-port-boundaries.py
+          python3 scripts/test-o2-retest.py
+          CXX=g++ python3 scripts/test-o2-existing.py
+          CXX=clang++ python3 scripts/test-o2-existing.py
+          python3 scripts/test-haotian-trial.py
+          python3 scripts/test-gps-manager.py
+          python3 scripts/test-gps-abi.py
+          python3 scripts/test-gps-phone.py
+          python3 scripts/test-gps-probe.py
+          python3 scripts/test-gps-android.py
+          javac -d "$RUNNER_TEMP" scripts/android-gnss/Window{,Test}.java
+          java -ea -cp "$RUNNER_TEMP" org.haotian.gnsscontrol.WindowTest
+          python3 scripts/test-gnss-qmi.py
           bash boot/uefi-loader/build.sh
 
       - name: Upload built resident ADB loader.efi
@@ -132,6 +146,11 @@ jobs:
           python3 scripts/test-cache-dump.py
           CC=gcc CXX=g++ python3 scripts/test-trials.py
           CC=clang CXX=clang++ python3 scripts/test-trials.py
+          POWER_SANITIZE=1 CC=gcc CXX=g++ python3 scripts/test-trials.py
+          CXX=g++ python3 scripts/test-dpu-direct.py
+          CXX=clang++ python3 scripts/test-dpu-direct.py
+          DIRECT_SANITIZE=1 CXX=g++ python3 scripts/test-dpu-direct.py
+          python3 scripts/test-o2-ltpo-touch.py
           bash upstream/kernel/kernel/assemble.sh "$RUNNER_TEMP/xnu-trials"
           CC=gcc python3 scripts/test-usercopy.py "$RUNNER_TEMP/xnu-trials"
           CC=clang python3 scripts/test-usercopy.py "$RUNNER_TEMP/xnu-trials"

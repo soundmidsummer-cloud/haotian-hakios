@@ -72,6 +72,10 @@ PATCHLOG="$BUILD/patch.log"
 : > "$PATCHLOG"
 export LC_ALL=C
 for p in "$SRC/k90-userland"/tools/mesa/*.patch "$SRC/k90-userland"/tools/mesa/rebase-26/*.patch; do
+	# Replaced by patches/annibale/0005 (K90 0038+0039+0040 per-draw DontCare / Memoryless GMEM).
+	if [ "$(basename "$p")" = "0009-fd-resource-contents-undefined.patch" ]; then
+		continue
+	fi
 	"$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" >> "$PATCHLOG" 2>&1
 done
 REJECTS="$(find "$MESA_SRC" -name '*.rej' | LC_ALL=C sort || true)"
@@ -104,12 +108,15 @@ grep -q 'chmod(path, 0777)' "$MESA_SRC/src/util/disk_cache_os.c" || {
 	exit 1
 }
 
-echo "== 2b. Applying haotian AnnibaleMetal patches (patches/annibale: boot QoS + AIR cache key; --fuzz=0) =="
+echo "== 2b. Applying haotian AnnibaleMetal patches (patches/annibale: boot QoS, AIR cache key, Memoryless; --fuzz=0) =="
 for p in "$ROOT"/patches/annibale/*.patch; do
 	case "$(basename "$p")" in
 		0001-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		0002-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" ;;
 		0003-*|0004-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
+		0005-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$MESA_SRC" -p1 < "$p" ;;
+		0006-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-userland" -p1 < "$p" ;;
+		0007-*) "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "$SRC/k90-kernel" -p1 < "$p" ;;
 		*) echo "FAIL: unknown annibale patch $p" >&2; exit 1 ;;
 	esac
 done
@@ -135,7 +142,15 @@ grep -Fq 'hb_due_us += interval' "$SRC/k90-kernel/tools/userland-driver/annibale
 	echo "FAIL: annibale/0004 AIR identity guard or heartbeat interval missing" >&2
 	exit 1
 }
-REJECTS="$(find "$SRC/k90-kernel" "$MESA_SRC" -name '*.rej' 2>/dev/null | LC_ALL=C sort || true)"
+grep -Fq 'fd_cbufs_undefined' "$MESA_SRC/src/gallium/drivers/freedreno/freedreno_draw.c" &&
+grep -Fq 'batch->in_gmem' "$MESA_SRC/src/gallium/drivers/freedreno/freedreno_gmem.c" &&
+grep -Fq 'fd_cbufs_discard' "$SRC/k90-userland/tools/mesa/air/air_metal_render_draw.inc" &&
+grep -Fq 'supportsMemorylessRenderTargets' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_device_caps.inc" &&
+grep -Fq 'MTLStorageModeMemoryless' "$SRC/k90-kernel/tools/userland-driver/annibalemetal_texture.inc" || {
+	echo "FAIL: annibale/0005..0007 Memoryless / A830 32-wave patches did not apply" >&2
+	exit 1
+}
+REJECTS="$(find "$SRC/k90-kernel" "$SRC/k90-userland" "$MESA_SRC" -name '*.rej' 2>/dev/null | LC_ALL=C sort || true)"
 if [ -n "$REJECTS" ]; then
 	echo "FAIL: annibale patch rejects: $REJECTS" >&2
 	exit 1

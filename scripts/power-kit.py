@@ -69,7 +69,8 @@ def verify(out, evidence):
     meta = json.loads((adb / "loader.build.json").read_text())
     require(meta["patch"]["sha256"] == sha(ROOT / "boot/uefi-loader/haotian-multicore.patch") and
             meta["output"]["sha256"] == sha(adb / "loader.efi") and
-            b"invalid or duplicate payload memsize" in (adb / "loader.efi").read_bytes(),
+            b"invalid or duplicate payload memsize" in (adb / "loader.efi").read_bytes() and
+            b"hakios,panel" in (adb / "loader.efi").read_bytes(),
             "wrong resident loader or no memory window support")
     kernel = out / "kernel"
     manifest = json.loads((kernel / "build-manifest.json").read_text())
@@ -85,7 +86,7 @@ def verify(out, evidence):
             "missing wide QSEED path")
     blob = (kernel / "mach.development.bcm2837").read_bytes()
     require(all(tag in blob for tag in (b"dpu_clean", b"fb_match", b"th_guard", b"scmi_pace",
-                                        b"modem_sm8750", b"dpu_sync", b"fb_step", b"vm_usercopy", b"gnss_live", b"gnss_probe")), "missing display, power or modem support")
+                                        b"modem_sm8750", b"dpu_sync", b"fb_latch", b"fb_step", b"vm_usercopy", b"gnss_live", b"gnss_probe")), "missing display, power or modem support")
     user = kernel / "darwin26-arm64e"
     require(b"cache_dump: %s %u files" in (user / "cache_dump").read_bytes() and
             b"getInternetDataStatusBasicSync:" in (user / "libhakios-cellular.dylib").read_bytes(),
@@ -149,7 +150,8 @@ def adb_payload(loader, kernel, disk, usb, identity, command, memory="off"):
     return data, command
 
 
-def profile_args(display_test, enable, wifi, full=False, panel=False, sync=False, cache=None):
+def profile_args(display_test, enable, wifi, full=False, panel=False, sync=False, cache=None,
+                 panel_only=False, present_sync=False, display_trace=False, cadence=False, display_nognss=False, fence_wait=False, display_ladder=False):
     if display_test:
         require(not enable, "display test isolates dpu_wide, omit --enable")
         enable = ["dpu_wide"]
@@ -159,10 +161,33 @@ def profile_args(display_test, enable, wifi, full=False, panel=False, sync=False
     common = DIAG + (" wifi_coex=0 wifi_credits=2 wifi_settle=250" if wifi or full else "")
     if full:
         common += FULL_BASE
+    if display_nognss:
+        require(present_sync or panel_only or sync, "--display-nognss needs a staged display trial")
+        common += " display_nognss=1"
+    if cadence:
+        require((present_sync or sync) and not display_trace,
+                "--cadence needs --present-sync or --panel-sync without --display-trace")
+    metrics = ["fb_cadence=1"] if cadence else []
+    if display_ladder:
+        require(sync and cadence and not (full or fence_wait),
+                "--display-ladder needs --panel-sync --cadence without --full or --fence-wait")
+        metrics.append("th_ladder=1")
+    if fence_wait:
+        require(present_sync or sync, "--fence-wait needs --present-sync or --panel-sync")
+        metrics.append("fb_fence_wait=1")
+    if display_trace:
+        require(present_sync or sync, "--display-trace needs --present-sync or --panel-sync")
+        common += " touch_lat=1 tl_console=0"
     if cache:
         return common, ["cache_seed=1"]
-    if panel or sync:
-        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120"] + (["dpu_sync=1"] if sync else [])
+    if present_sync:
+        return common, ["fb_match=1", "fb_hz=60", "fb_latch=1", *metrics]
+    if panel_only:
+        return common, ["fb_match=1", "fb_hz=60", "dpu_hz=120", "dpu_sync=1"]
+    if sync:
+        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120", "fb_step=1", "fb_latch=1", "dpu_sync=1", *metrics]
+    if panel:
+        return common, ["fb_match=1", "fb_hz=120", "dpu_hz=120"]
     require("fb_step" not in enable or "fb_match" in enable, "fb_step needs fb_match")
     require(full or not {"gnss_live", "gnss_probe"}.intersection(enable), "GNSS needs --full")
     require("scmi_pace" not in enable or "scmi_scene" in enable, "scmi_pace needs scmi_scene")
@@ -194,10 +219,20 @@ def pack(out, args, loader, usb):
         path = args.fw_dir / name
         require(path.is_file() and path.stat().st_size, f"missing or empty {name}")
     common, flags = profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe,
-                                 args.panel_sync, args.cache_trial)
+                                 args.panel_sync, args.cache_trial, args.panel_only, args.present_sync, args.display_trace, args.cadence, args.display_nognss, args.fence_wait, args.display_ladder)
     kernel = (out / "kernel/mach.development.bcm2837").read_bytes()
+    if args.display_ladder:
+        require(b"th_ladder" in kernel, "kernel lacks thermal ladder")
+    if args.fence_wait:
+        require(b"fb_fence_wait" in kernel, "kernel lacks GPU surface write wakeup")
+    if args.cadence:
+        require(b"fb_cadence" in kernel, "kernel lacks cadence instrumentation")
     (out / "session.json").write_text(json.dumps({"full": args.full, "mem_window": args.mem_window,
                                                 "panel_probe": args.panel_probe, "panel_sync": args.panel_sync,
+                                                "panel_only": args.panel_only, "present_sync": args.present_sync,
+                                                "display_ladder": args.display_ladder,
+                                                "display_trace": args.display_trace, "cadence": args.cadence,
+                                                "display_nognss": args.display_nognss, "fence_wait": args.fence_wait,
                                                 "cache_trial": args.cache_trial}, indent=2) + "\n")
     baseline = None
     for profile in ("baseline", "experiment"):
@@ -237,9 +272,16 @@ def main():
     parser.add_argument("--identity", type=Path)
     parser.add_argument("--fw-dir", type=Path)
     parser.add_argument("--wifi", action="store_true", help="enable matching Wi-Fi stage 4 in both profiles")
+    parser.add_argument("--display-trace", action="store_true", help="short per-swap diagnostics on both profiles")
+    parser.add_argument("--fence-wait", action="store_true", help="sleep until GPU write submission in sync trial")
+    parser.add_argument("--display-ladder", action="store_true", help="compare existing thermal ladder with unchanged O2 thresholds")
+    parser.add_argument("--cadence", action="store_true", help="per-second latch counts on the sync experiment only")
+    parser.add_argument("--display-nognss", action="store_true", help="isolate GNSS on both display trial profiles")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--enable", nargs="+", choices=SWITCHES, help="default: six power policies, no display override")
-    policy.add_argument("--panel-sync", action="store_true", help="O2 timing switch after first verified latch")
+    policy.add_argument("--present-sync", action="store_true", help="60 Hz latch, SwapWait and FrameInfo, no DCS switch")
+    policy.add_argument("--panel-only", action="store_true", help="test physical O2 120 Hz with CA capped at 60")
+    policy.add_argument("--panel-sync", action="store_true", help="O2 120 Hz with measured scan, SwapWait and FrameInfo")
     policy.add_argument("--cache-trial", choices=("leaf", "full"), help="restore RAM shader archive in experiment only")
     policy.add_argument("--panel-probe", action="store_true", help="isolated DCS 120 probe, match refresh to scan")
     policy.add_argument("--display-test", action="store_true",
@@ -249,7 +291,7 @@ def main():
     os.umask(0o077)
     require(bool(args.identity) == bool(args.fw_dir), "provide both --identity and --fw-dir or neither")
     profile_args(args.display_test, args.enable, args.wifi, args.full, args.panel_probe,
-                                 args.panel_sync, args.cache_trial)
+                 args.panel_sync, args.cache_trial, args.panel_only, args.present_sync, args.display_trace, args.cadence, args.display_nognss, args.fence_wait, args.display_ladder)
     if args.cache_export is not None:
         require(1 <= args.cache_export < 3600, "cache export delay")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()

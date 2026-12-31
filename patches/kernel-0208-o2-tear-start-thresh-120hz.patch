@@ -1,0 +1,232 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 51fa1cd..816c669 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -63,6 +63,7 @@ extern bool hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned n
+ extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
+ extern void hakios_backlight_dsi_dump(void);
+ extern uint32_t hakios_backlight_dsi_status(void);
++static void dpu_o2_diag_te(const char *tag);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -635,62 +636,69 @@ dpu_look(uint64_t fb_phys)
+ 			    dpu_rd(cc + 0x8168u), dpu_rd(cc + 0x816cu));
+ 		}
+ 		hakios_backlight_dsi_dump();
+-		uint32_t pf0 = dpu_reg(i + 0xacu), pw = dpu_reg(i + 0x2b0u);
+-		uint32_t pc_prev = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
+-		uint32_t ar0 = dpu_reg(i + 0x2c0u), pre_ar = ar0, pre_ds = hakios_backlight_dsi_status();
+-		uint32_t wr_s_c = 0, wr_s_r = 0, wr_e_c = 0, wr_e_r = 0, ft_c = 0, ft_l = 0, ft_wr = 0;
+-		uint32_t mdp_clr_c = 0, mdp_clr_r = 0, mdp_clr_ds = 0;
+-		uint32_t ar_chg_c = 0, ar_chg_r = 0, ar_to = ar0;
+-		uint32_t r_maxc[3] = {0}, r_f[3] = {0}, r_wr[3] = {0}, r_minwr[3] = {0xffffu, 0xffffu, 0xffffu};
+-		uint32_t r_pre_ar[3] = {0}, r_ar[3] = {0}, r_pre_ds[3] = {0}, r_ds[3] = {0};
+-		uint32_t reloads = 0;
+-		bool got_ws = false, got_we = false, got_ft = false, got_mclr = false, got_archg = false;
+-		for (unsigned k = 0; k < 125u; k++) {
+-			delay_for_interval(200, NSEC_PER_USEC);
+-			uint32_t cf = dpu_reg(i + 0xacu), cl = dpu_reg(i + 0xb0u), cw = dpu_reg(i + 0x2b0u);
+-			uint32_t cc = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
+-			uint32_t car = dpu_reg(i + 0x2c0u), cds = hakios_backlight_dsi_status();
+-			if (cc + 1000u < pc_prev) {
+-				if (reloads < 3u) {
+-					r_maxc[reloads] = pc_prev;
+-					r_f[reloads] = cf;
+-					r_wr[reloads] = cw;
+-					r_pre_ar[reloads] = pre_ar;
+-					r_ar[reloads] = car;
+-					r_pre_ds[reloads] = pre_ds;
+-					r_ds[reloads] = cds;
+-					r_minwr[reloads] = cw;
+-				}
+-				reloads++;
+-			} else if (reloads >= 1u && reloads <= 3u && cw < r_minwr[reloads - 1u]) {
+-				r_minwr[reloads - 1u] = cw;
+-			}
+-			if (!got_ft && cf != pf0) {
+-				ft_c = cc; ft_l = cl; ft_wr = cw; got_ft = true;
+-			}
+-			if (!got_ws && (pw == 0u || pw >= 3200u) && cw > 0u && cw < 3200u) {
+-				wr_s_c = cc; wr_s_r = reloads; got_ws = true;
+-			}
+-			if (!got_we && pw > 0u && pw < 3200u && (cw >= 3200u || cw == 0u)) {
+-				wr_e_c = cc; wr_e_r = reloads; got_we = true;
+-			}
+-			if ((got_we || got_ft) && !got_mclr && cds != 0xffffffffu && (cds & 0x4u) == 0u) {
+-				mdp_clr_c = cc; mdp_clr_r = reloads; mdp_clr_ds = cds; got_mclr = true;
+-			}
+-			if (!got_archg && car != ar0) {
+-				ar_chg_c = cc; ar_chg_r = reloads; ar_to = car; got_archg = true;
++		dpu_o2_diag_te("intf1");
++	}
++}
++
++static void
++dpu_o2_diag_te(const char *tag)
++{
++	uint32_t i = INTF(1);
++	uint32_t pf0 = dpu_reg(i + 0xacu), pw = dpu_reg(i + 0x2b0u);
++	uint32_t pc_prev = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++	uint32_t ar0 = dpu_reg(i + 0x2c0u), pre_ar = ar0, pre_ds = hakios_backlight_dsi_status();
++	uint32_t wr_s_c = 0, wr_s_r = 0, wr_e_c = 0, wr_e_r = 0, ft_c = 0, ft_l = 0, ft_wr = 0;
++	uint32_t mdp_clr_c = 0, mdp_clr_r = 0, mdp_clr_ds = 0;
++	uint32_t ar_chg_c = 0, ar_chg_r = 0, ar_to = ar0;
++	uint32_t r_maxc[3] = {0}, r_f[3] = {0}, r_wr[3] = {0}, r_minwr[3] = {0xffffu, 0xffffu, 0xffffu};
++	uint32_t r_pre_ar[3] = {0}, r_ar[3] = {0}, r_pre_ds[3] = {0}, r_ds[3] = {0};
++	uint32_t reloads = 0;
++	bool got_ws = false, got_we = false, got_ft = false, got_mclr = false, got_archg = false;
++	for (unsigned k = 0; k < 125u; k++) {
++		delay_for_interval(200, NSEC_PER_USEC);
++		uint32_t cf = dpu_reg(i + 0xacu), cl = dpu_reg(i + 0xb0u), cw = dpu_reg(i + 0x2b0u);
++		uint32_t cc = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++		uint32_t car = dpu_reg(i + 0x2c0u), cds = hakios_backlight_dsi_status();
++		if (cc + 1000u < pc_prev) {
++			if (reloads < 3u) {
++				r_maxc[reloads] = pc_prev;
++				r_f[reloads] = cf;
++				r_wr[reloads] = cw;
++				r_pre_ar[reloads] = pre_ar;
++				r_ar[reloads] = car;
++				r_pre_ds[reloads] = pre_ds;
++				r_ds[reloads] = cds;
++				r_minwr[reloads] = cw;
+ 			}
+-			pc_prev = cc; pw = cw; pre_ar = car; pre_ds = cds;
++			reloads++;
++		} else if (reloads >= 1u && reloads <= 3u && cw < r_minwr[reloads - 1u]) {
++			r_minwr[reloads - 1u] = cw;
+ 		}
+-		dpu_say("intf1 phase: wr_s=%u(r=%u) wr_e=%u(r=%u) ft=%u(l=%u wr=%u) mdp_clr=%u(r=%u ds=%x) ar_chg=%u(r=%u %x->%x)\n",
+-		    wr_s_c, wr_s_r, wr_e_c, wr_e_r, ft_c, ft_l, ft_wr,
+-		    mdp_clr_c, mdp_clr_r, mdp_clr_ds, ar_chg_c, ar_chg_r, ar0, ar_to);
+-		dpu_say("intf1 te: r=%u [1:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [2:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [3:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x]\n",
+-		    reloads,
+-		    r_maxc[0], r_f[0], r_wr[0], r_minwr[0], r_pre_ar[0], r_ar[0], r_pre_ds[0], r_ds[0],
+-		    r_maxc[1], r_f[1], r_wr[1], r_minwr[1], r_pre_ar[1], r_ar[1], r_pre_ds[1], r_ds[1],
+-		    r_maxc[2], r_f[2], r_wr[2], r_minwr[2], r_pre_ar[2], r_ar[2], r_pre_ds[2], r_ds[2]);
+-	}
++		if (!got_ft && cf != pf0) {
++			ft_c = cc; ft_l = cl; ft_wr = cw; got_ft = true;
++		}
++		if (!got_ws && (pw == 0u || pw >= 3200u) && cw > 0u && cw < 3200u) {
++			wr_s_c = cc; wr_s_r = reloads; got_ws = true;
++		}
++		if (!got_we && pw > 0u && pw < 3200u && (cw >= 3200u || cw == 0u)) {
++			wr_e_c = cc; wr_e_r = reloads; got_we = true;
++		}
++		if ((got_we || got_ft) && !got_mclr && cds != 0xffffffffu && (cds & 0x4u) == 0u) {
++			mdp_clr_c = cc; mdp_clr_r = reloads; mdp_clr_ds = cds; got_mclr = true;
++		}
++		if (!got_archg && car != ar0) {
++			ar_chg_c = cc; ar_chg_r = reloads; ar_to = car; got_archg = true;
++		}
++		pc_prev = cc; pw = cw; pre_ar = car; pre_ds = cds;
++	}
++	dpu_say("%s phase: wr_s=%u(r=%u) wr_e=%u(r=%u) ft=%u(l=%u wr=%u) mdp_clr=%u(r=%u ds=%x) ar_chg=%u(r=%u %x->%x)\n",
++	    tag, wr_s_c, wr_s_r, wr_e_c, wr_e_r, ft_c, ft_l, ft_wr,
++	    mdp_clr_c, mdp_clr_r, mdp_clr_ds, ar_chg_c, ar_chg_r, ar0, ar_to);
++	dpu_say("%s te: r=%u [1:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [2:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [3:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x]\n",
++	    tag, reloads,
++	    r_maxc[0], r_f[0], r_wr[0], r_minwr[0], r_pre_ar[0], r_ar[0], r_pre_ds[0], r_ds[0],
++	    r_maxc[1], r_f[1], r_wr[1], r_minwr[1], r_pre_ar[1], r_ar[1], r_pre_ds[1], r_ds[1],
++	    r_maxc[2], r_f[2], r_wr[2], r_minwr[2], r_pre_ar[2], r_ar[2], r_pre_ds[2], r_ds[2]);
+ }
+ 
+ static bool
+@@ -1126,18 +1134,49 @@ dpu_o2_window(unsigned hz)
+ 
+ /* Boot owns this state through scanCalibrate, then only the presenter.
+  * Do not take a sleeping DSI lock from panic/CPU-stop quiesce. */
++/* SM8750 sde_hw_intf_update_te(): widen sync_threshold_start from 4 lines
++ * (10.2 us, narrower than 720x20 DSC prefill) to 120 lines (306 us, well
++ * inside the 860 us idle margin) while keeping START_POS == panel_h (3200). */
++#define O2_TEAR_START_THRESH_120 120u
++
+ enum o2_mode { O2_INHERITED, O2_CANDIDATE, O2_TRACKING, O2_RESTORED, O2_FAULT };
+ static enum o2_mode o2_state;
+ static uint64_t o2_at, o2_start;
+-static bool o2_panel_only, o2_temp_seen;
+-static uint32_t o2_frames;
++static bool o2_panel_only, o2_temp_seen, o2_thresh_widened;
++static uint32_t o2_frames, o2_saved_thresh;
++
++static void
++dpu_o2_set_tear_thresh(uint32_t thresh)
++{
++	uint32_t i = INTF(1);
++	dpu_reg_wr(i + INTF_TEAR_SYNC_THRESH, thresh);
++	dpu_reg_wr(i + INTF_TEAR_START_POS, g_dpu.panel_h);
++	__builtin_arm_dsb(0xf);
++}
+ 
+ static bool
+ dpu_o2_restore(void)
+ {
+ 	dpu_o2_reset_phase();
+ 	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true) &&
+-	    dpu_o2_timing(1u, NULL) && dpu_o2_window(60u) && dpu_o2_edges_60(true);
++	    dpu_o2_timing(1u, NULL);
++	if (ok) {
++		delay_for_interval(20, NSEC_PER_MSEC);
++		ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
++	}
++	if (!ok && o2_thresh_widened && dpu_scan_live()) {
++		/* If INTF1 remained 1:2 even with widened start threshold, 6d 01 halves
++		 * scanout to 30 Hz. Restore original threshold and XBL 120 Hz TE (60 Hz scan). */
++		dpu_o2_reset_phase();
++		dpu_o2_set_tear_thresh(o2_saved_thresh);
++		o2_thresh_widened = false;
++		dpu_say("o2 restore fallback: restored thresh %08x and inherited TE\n", o2_saved_thresh);
++		if (dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true) &&
++		    dpu_o2_timing(0u, NULL)) {
++			delay_for_interval(20, NSEC_PER_MSEC);
++			ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
++		}
++	}
+ 	o2_state = ok ? O2_RESTORED : O2_FAULT;
+ 	dpu_say("o2 trial restore60=%u\n", ok ? 1u : 0u);
+ 	return ok;
+@@ -1148,6 +1187,8 @@ dpu_o2_trial(void)
+ {
+ 	uint32_t sync = 0, match = 0, hz = 0, fb = 0, scan = 1, latch = 0;
+ 	o2_state = O2_INHERITED;
++	o2_thresh_widened = false;
++	o2_saved_thresh = 0u;
+ 	dpu_o2_reset_phase();
+ 	(void)PE_parse_boot_argn("dpu_sync", &sync, sizeof(sync));
+ 	(void)PE_parse_boot_argn("fb_latch", &latch, sizeof(latch));
+@@ -1186,12 +1227,29 @@ dpu_o2_trial(void)
+ 	o2_panel_only = fb == 60u;
+ 	bool triggered = false;
+ 	dpu_o2_reset_phase();
+-	if (dpu_o2_timing(0u, &triggered) && dpu_o2_window(120u) && dpu_o2_window(120u) && dpu_o2_edges(120u)) {
+-		o2_state = O2_CANDIDATE;
+-		dpu_say("o2 trial candidate: require scan calibration\n");
+-		return true;
++	uint32_t cur_thr = dpu_reg(INTF(1) + INTF_TEAR_SYNC_THRESH);
++	o2_saved_thresh = cur_thr;
++	if ((cur_thr & 0xffffu) < O2_TEAR_START_THRESH_120) {
++		uint32_t new_thr = (cur_thr & 0xffff0000u) | O2_TEAR_START_THRESH_120;
++		dpu_o2_set_tear_thresh(new_thr);
++		o2_thresh_widened = true;
++		dpu_say("o2 tear thresh %08x -> %08x (rb=%08x)\n",
++		    cur_thr, new_thr, dpu_reg(INTF(1) + INTF_TEAR_SYNC_THRESH));
++	}
++	if (dpu_o2_timing(0u, &triggered)) {
++		delay_for_interval(20, NSEC_PER_MSEC);
++		if (dpu_o2_window(120u) && dpu_o2_window(120u) && dpu_o2_edges(120u)) {
++			o2_state = O2_CANDIDATE;
++			dpu_say("o2 trial candidate: require scan calibration\n");
++			return true;
++		}
++		dpu_o2_diag_te("o2post");
+ 	}
+ 	if (!triggered) {
++		if (o2_thresh_widened && dpu_scan_live()) {
++			dpu_o2_set_tear_thresh(o2_saved_thresh);
++			o2_thresh_widened = false;
++		}
+ 		dpu_say("o2 trial skipped: DSI unavailable before first trigger\n");
+ 		return true;
+ 	}

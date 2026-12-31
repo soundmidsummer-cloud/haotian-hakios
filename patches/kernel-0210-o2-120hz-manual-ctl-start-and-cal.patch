@@ -1,0 +1,476 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 0de9cac..c9c9e57 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -63,8 +63,12 @@ extern bool hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned n
+ extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
+ extern void hakios_backlight_dsi_dump(void);
+ extern uint32_t hakios_backlight_dsi_status(void);
++void hakios_dpu_o2_cal_kick(void);
++bool hakios_dpu_o2_manual(void);
+ static void dpu_o2_diag_te(const char *tag);
+-static void dpu_o2_probe_120hz_cadence(void);
++static bool o2_manual_start;
++static uint32_t o2_saved_vsync, o2_saved_ar;
++static void dpu_o2_wait_tx_idle(bool may_sleep);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -215,6 +219,7 @@ static struct {
+ 	bool wide_reported;
+ 	bool clean;                     /* enforce latch ownership on triple/native transitions */
+ 	bool verify_clock;
++	bool quiescing;
+ 	uint64_t last_kick;
+ 	bool scale_active;
+ 	bool scale_inflight;
+@@ -703,109 +708,47 @@ dpu_o2_diag_te(const char *tag)
+ }
+ 
+ static void
+-dpu_o2_probe_120hz_cadence(void)
++dpu_o2_wait_tx_idle(bool may_sleep)
+ {
+-	uint32_t i = INTF(1), c = CTL(g_dpu.ctl);
+-	if (!g_dpu.mdss) return;
+-
+-	/* Probe C: read-only dump of remaining INTF1/CTL0 registers */
+-	dpu_say("o2 regs: cfg2=%08x pf=%08x rd_irq=%08x wr_irq=%08x thr_e=%08x wr_e=%08x ctl_st=%08x\n",
+-	    dpu_reg(i + 0x060u), dpu_reg(i + 0x170u),
+-	    dpu_reg(i + 0x2a4u), dpu_reg(i + 0x2a8u),
+-	    dpu_reg(i + 0x2e0u), dpu_reg(i + 0x2e4u),
+-	    dpu_reg(c + 0x064u));
+-
+-	/* Probe A: test clearing BIT(3) (SDE_INTF_TE_SINGLE_UPDATE: 0x09 -> 0x01) for 100 ms, then restore */
+-	uint32_t orig_en = dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN);
+-	if (orig_en == 0x00000009u) {
+-		dpu_reg_wr(i + INTF_TEAR_TEAR_CHECK_EN, 0x00000001u);
+-		__builtin_arm_dsb(0xf);
+-		delay_for_interval(20, NSEC_PER_MSEC);
+-		uint32_t f0 = dpu_reg(i + 0xacu);
+-		uint64_t t0 = mach_absolute_time(), ns = 0;
+-		delay_for_interval(100, NSEC_PER_MSEC);
+-		uint32_t df = dpu_reg(i + 0xacu) - f0;
+-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-		dpu_say("o2 probeA en=1: rb=%08x frames=%u us=%llu\n",
+-		    dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN), df, ns / 1000ULL);
+-		dpu_reg_wr(i + INTF_TEAR_TEAR_CHECK_EN, orig_en);
+-		__builtin_arm_dsb(0xf);
+-		delay_for_interval(20, NSEC_PER_MSEC);
+-	}
+-
+-	/* Probe B: pause autorefresh via SM8750 SEQ2 (ext TE off -> bit31 off -> ext TE on),
+-	 * drive 12 manual CTL_FLUSH + CTL_START frames like stock Android sde_encoder_phys_cmd,
+-	 * measure inter-frame interval, then restore autorefresh cleanly. */
+-	uint32_t orig_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
+-	uint32_t orig_ar = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+-	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync & ~(1u << 20));
+-	__builtin_arm_dsb(0xf);
+-	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, orig_ar & ~(1u << 31));
+-	__builtin_arm_dsb(0xf);
+-	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync);
+-	__builtin_arm_dsb(0xf);
+-
+-	for (unsigned w = 0; w < 350u; w++) {
++	uint32_t c = CTL(g_dpu.ctl);
++	for (unsigned w = 0; w < 120u; w++) {
+ 		uint32_t ds = hakios_backlight_dsi_status();
+ 		bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
+-		if (dsi_idle && dpu_reg(i + 0x2c0u) == 0u && dpu_reg(c + CTL_START) == 0u) break;
+-		delay_for_interval(100, NSEC_PER_USEC);
++		if (dsi_idle && dpu_reg(c + CTL_START) == 0u) return;
++		if (may_sleep) delay_for_interval(100, NSEC_PER_USEC);
++		else delay(100);
+ 	}
++}
+ 
+-	uint32_t ok_frames = 0, timeouts = 0, min_us = 0xffffffffu, max_us = 0;
+-	uint64_t t_first_done = 0, t_prev_done = 0, t_last_done = 0;
+-	for (unsigned n = 0; n < 12u; n++) {
+-		uint32_t f_before = dpu_reg(i + 0xacu);
+-		__builtin_arm_dsb(0xf);
+-		dpu_reg_wr(c + CTL_FLUSH, g_dpu.flush);
+-		dpu_reg_wr(c + CTL_START, 1u);
+-		__builtin_arm_dsb(0xf);
+-		bool done = false;
+-		for (unsigned p = 0; p < 400u; p++) {
+-			delay_for_interval(100, NSEC_PER_USEC);
+-			uint32_t ds = hakios_backlight_dsi_status();
+-			bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
+-			if (dpu_reg(i + 0xacu) != f_before && dsi_idle) {
+-				done = true;
+-				break;
+-			}
+-		}
+-		if (!done) {
+-			timeouts++;
+-			break;
+-		}
+-		uint64_t now = mach_absolute_time();
+-		ok_frames++;
+-		if (ok_frames == 1u) {
+-			t_first_done = now;
+-		} else {
+-			uint64_t dt_ns = 0;
+-			absolutetime_to_nanoseconds(now - t_prev_done, &dt_ns);
+-			uint32_t dt_us = (uint32_t)(dt_ns / 1000ULL);
+-			if (dt_us < min_us) min_us = dt_us;
+-			if (dt_us > max_us) max_us = dt_us;
+-		}
+-		t_prev_done = now;
+-		t_last_done = now;
+-	}
+-	uint64_t span_ns = 0;
+-	if (ok_frames >= 2u) {
+-		absolutetime_to_nanoseconds(t_last_done - t_first_done, &span_ns);
+-	}
+-	dpu_say("o2 probeB ctl_start: ok=%u/12 to=%u span_us=%llu min_us=%u max_us=%u ar_st=%08x ctl_st=%08x\n",
+-	    ok_frames, timeouts, span_ns / 1000ULL,
+-	    min_us == 0xffffffffu ? 0u : min_us, max_us,
+-	    dpu_reg(i + 0x2c0u), dpu_reg(c + 0x064u));
++bool
++hakios_dpu_o2_manual(void)
++{
++	return __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE);
++}
+ 
+-	/* Restore autorefresh cleanly */
+-	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync);
+-	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, orig_ar);
++/* Drive consecutive 120 Hz frames for IOMFB scanCalibrate() while XBL
++ * autorefresh is paused and manual CTL_START owns scanout cadence. */
++void
++hakios_dpu_o2_cal_kick(void)
++{
++	static uint64_t last_cal_kick;
++	if (!hakios_dpu_o2_manual() || !g_dpu.mdss) return;
++	uint64_t now = mach_absolute_time(), ns = 0;
++	if (last_cal_kick && now > last_cal_kick) {
++		absolutetime_to_nanoseconds(now - last_cal_kick, &ns);
++		if (ns < 2000000ULL) return;
++	}
++	uint32_t c = CTL(g_dpu.ctl);
++	uint32_t ds = hakios_backlight_dsi_status();
++	bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++	if (!dsi_idle || (dpu_reg(c + CTL_FLUSH) & g_dpu.flush) != 0 || dpu_reg(c + CTL_START) != 0) {
++		return;
++	}
+ 	__builtin_arm_dsb(0xf);
+-	delay_for_interval(20, NSEC_PER_MSEC);
+-	uint32_t rf0 = dpu_reg(i + 0xacu);
+-	delay_for_interval(50, NSEC_PER_MSEC);
+-	dpu_say("o2 probeB restored: ar=%08x f50ms=%u\n",
+-	    dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG), dpu_reg(i + 0xacu) - rf0);
++	dpu_reg_wr(c + CTL_FLUSH, g_dpu.flush);
++	dpu_reg_wr(c + CTL_START, 1u);
++	__builtin_arm_dsb(0xf);
++	last_cal_kick = now;
+ }
+ 
+ static bool
+@@ -992,6 +935,9 @@ static void
+ dpu_kick(void)
+ {
+ #ifndef DPU_SM8750_HOST_TEST
++	if (g_dpu.need_start && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
++		dpu_o2_wait_tx_idle(!g_dpu.quiescing);
++	}
+ 	__builtin_arm_dsb(0xf);
+ 	if (g_dpu.verify_clock) g_dpu.last_kick = mach_absolute_time();
+ #endif
+@@ -1241,48 +1187,116 @@ dpu_o2_window(unsigned hz)
+ 
+ /* Boot owns this state through scanCalibrate, then only the presenter.
+  * Do not take a sleeping DSI lock from panic/CPU-stop quiesce. */
+-/* SM8750 sde_hw_intf_update_te(): widen sync_threshold_start from 4 lines
+- * (10.2 us, narrower than 720x20 DSC prefill) to 120 lines (306 us, well
+- * inside the 860 us idle margin) while keeping START_POS == panel_h (3200). */
+-#define O2_TEAR_START_THRESH_120 120u
+-
++/* SM8750 haotian O2 120 Hz manual CTL_START mode:
++ * XBL continuous-splash leaves O2 DDIC at 120.74 Hz external TE while
++ * INTF_TEAR_AUTOREFRESH_CONFIG=0x80000001 scans every 2nd TE (60.37 Hz).
++ * Following stock SM8750 sde_encoder_phys_cmd.c (SEQ2), pausing autorefresh
++ * and driving CTL_FLUSH + CTL_START=1 per frame locks INTF1 1:1 to TE at
++ * 120.72 Hz (8.28 ms/frame) without altering PLL, DSC, PPS, or Metal. */
+ enum o2_mode { O2_INHERITED, O2_CANDIDATE, O2_TRACKING, O2_RESTORED, O2_FAULT };
+ static enum o2_mode o2_state;
+ static uint64_t o2_at, o2_start;
+-static bool o2_panel_only, o2_temp_seen, o2_thresh_widened;
+-static uint32_t o2_frames, o2_saved_thresh;
++static bool o2_panel_only, o2_temp_seen;
++static uint32_t o2_frames;
+ 
+ static void
+-dpu_o2_set_tear_thresh(uint32_t thresh)
++dpu_o2_pause_autorefresh(void)
+ {
++	uint32_t i = INTF(1), c = CTL(g_dpu.ctl);
++	o2_saved_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
++	o2_saved_ar = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, o2_saved_vsync & ~(1u << 20));
++	__builtin_arm_dsb(0xf);
++	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, o2_saved_ar & ~(1u << 31));
++	__builtin_arm_dsb(0xf);
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, o2_saved_vsync);
++	__builtin_arm_dsb(0xf);
++	for (unsigned w = 0; w < 350u; w++) {
++		uint32_t ds = hakios_backlight_dsi_status();
++		bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++		if (dsi_idle && dpu_reg(i + 0x2c0u) == 0u && dpu_reg(c + CTL_START) == 0u) break;
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	g_dpu.need_start = true;
++	__atomic_store_n(&o2_manual_start, true, __ATOMIC_RELEASE);
++}
++
++static void
++dpu_o2_resume_autorefresh(void)
++{
++	if (!__atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) return;
+ 	uint32_t i = INTF(1);
+-	dpu_reg_wr(i + INTF_TEAR_SYNC_THRESH, thresh);
+-	dpu_reg_wr(i + INTF_TEAR_START_POS, g_dpu.panel_h);
++	__atomic_store_n(&o2_manual_start, false, __ATOMIC_RELEASE);
++	g_dpu.need_start = false;
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, o2_saved_vsync);
++	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, o2_saved_ar);
+ 	__builtin_arm_dsb(0xf);
+ }
+ 
++/* Drive 13 back-to-back manual CTL_START frames (12 full intervals, ~99.4 ms)
++ * and verify sustained 120 Hz hardware scanout cadence. */
++static bool
++dpu_o2_window_manual_120(void)
++{
++	if (!dpu_scan_live()) return false;
++	uint32_t i = INTF(1), c = CTL(g_dpu.ctl);
++	uint32_t ok_frames = 0, min_us = 0xffffffffu, max_us = 0;
++	uint64_t t_first = 0, t_prev = 0, t_last = 0;
++	for (unsigned n = 0; n < 13u; n++) {
++		if (!dpu_scan_live()) return false;
++		uint32_t f_before = dpu_reg(i + 0xacu);
++		__builtin_arm_dsb(0xf);
++		dpu_reg_wr(c + CTL_FLUSH, g_dpu.flush);
++		dpu_reg_wr(c + CTL_START, 1u);
++		__builtin_arm_dsb(0xf);
++		bool done = false;
++		for (unsigned p = 0; p < 400u; p++) {
++			delay_for_interval(100, NSEC_PER_USEC);
++			uint32_t ds = hakios_backlight_dsi_status();
++			bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++			if (dpu_reg(i + 0xacu) != f_before && dsi_idle) {
++				done = true;
++				break;
++			}
++		}
++		if (!done) {
++			dpu_say("o2 manual window timeout at frame %u/13\n", n);
++			return false;
++		}
++		uint64_t now = mach_absolute_time();
++		ok_frames++;
++		if (ok_frames == 1u) {
++			t_first = now;
++		} else {
++			uint64_t dt_ns = 0;
++			absolutetime_to_nanoseconds(now - t_prev, &dt_ns);
++			uint32_t dt_us = (uint32_t)(dt_ns / 1000ULL);
++			if (dt_us < min_us) min_us = dt_us;
++			if (dt_us > max_us) max_us = dt_us;
++		}
++		t_prev = now;
++		t_last = now;
++	}
++	uint64_t span_ns = 0;
++	absolutetime_to_nanoseconds(t_last - t_first, &span_ns);
++	dpu_say("o2 window target=120 frames=%u us=%llu\n", ok_frames - 1u, span_ns / 1000ULL);
++	dpu_say("o2 manual 120: intervals=%u min_us=%u max_us=%u\n",
++	    ok_frames - 1u, min_us == 0xffffffffu ? 0u : min_us, max_us);
++	return dpu_o2_rate(ok_frames - 1u, span_ns, 120u);
++}
++
+ static bool
+ dpu_o2_restore(void)
+ {
+ 	dpu_o2_reset_phase();
+-	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true) &&
+-	    dpu_o2_timing(1u, NULL);
+-	if (ok) {
++	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true);
++	if (ok && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
++		/* Restore XBL autorefresh (0x80000001) + inherited 60.37 Hz scanout */
++		dpu_o2_resume_autorefresh();
+ 		delay_for_interval(20, NSEC_PER_MSEC);
+ 		ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
+-	}
+-	if (!ok && o2_thresh_widened && dpu_scan_live()) {
+-		/* If INTF1 remained 1:2 even with widened start threshold, 6d 01 halves
+-		 * scanout to 30 Hz. Restore original threshold and XBL 120 Hz TE (60 Hz scan). */
+-		dpu_o2_reset_phase();
+-		dpu_o2_set_tear_thresh(o2_saved_thresh);
+-		o2_thresh_widened = false;
+-		dpu_say("o2 restore fallback: restored thresh %08x and inherited TE\n", o2_saved_thresh);
+-		if (dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true) &&
+-		    dpu_o2_timing(0u, NULL)) {
+-			delay_for_interval(20, NSEC_PER_MSEC);
+-			ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
+-		}
++	} else if (ok) {
++		ok = dpu_o2_timing(1u, NULL) && dpu_o2_window(60u) && dpu_o2_edges_60(true);
+ 	}
+ 	o2_state = ok ? O2_RESTORED : O2_FAULT;
+ 	dpu_say("o2 trial restore60=%u\n", ok ? 1u : 0u);
+@@ -1294,8 +1308,7 @@ dpu_o2_trial(void)
+ {
+ 	uint32_t sync = 0, match = 0, hz = 0, fb = 0, scan = 1, latch = 0;
+ 	o2_state = O2_INHERITED;
+-	o2_thresh_widened = false;
+-	o2_saved_thresh = 0u;
++	__atomic_store_n(&o2_manual_start, false, __ATOMIC_RELEASE);
+ 	dpu_o2_reset_phase();
+ 	(void)PE_parse_boot_argn("dpu_sync", &sync, sizeof(sync));
+ 	(void)PE_parse_boot_argn("fb_latch", &latch, sizeof(latch));
+@@ -1334,33 +1347,20 @@ dpu_o2_trial(void)
+ 	o2_panel_only = fb == 60u;
+ 	bool triggered = false;
+ 	dpu_o2_reset_phase();
+-	uint32_t cur_thr = dpu_reg(INTF(1) + INTF_TEAR_SYNC_THRESH);
+-	o2_saved_thresh = cur_thr;
+-	if ((cur_thr & 0xffffu) < O2_TEAR_START_THRESH_120) {
+-		uint32_t new_thr = (cur_thr & 0xffff0000u) | O2_TEAR_START_THRESH_120;
+-		dpu_o2_set_tear_thresh(new_thr);
+-		o2_thresh_widened = true;
+-		dpu_say("o2 tear thresh %08x -> %08x (rb=%08x)\n",
+-		    cur_thr, new_thr, dpu_reg(INTF(1) + INTF_TEAR_SYNC_THRESH));
+-	}
+-	if (dpu_o2_timing(0u, &triggered)) {
+-		delay_for_interval(20, NSEC_PER_MSEC);
+-		if (dpu_o2_window(120u) && dpu_o2_window(120u) && dpu_o2_edges(120u)) {
+-			o2_state = O2_CANDIDATE;
+-			dpu_say("o2 trial candidate: require scan calibration\n");
++	if (!dpu_o2_timing(0u, &triggered)) {
++		if (!triggered) {
++			dpu_say("o2 trial skipped: DSI unavailable before first trigger\n");
+ 			return true;
+ 		}
+-		dpu_o2_diag_te("o2post");
+-		dpu_o2_probe_120hz_cadence();
++		return dpu_o2_restore();
+ 	}
+-	if (!triggered) {
+-		if (o2_thresh_widened && dpu_scan_live()) {
+-			dpu_o2_set_tear_thresh(o2_saved_thresh);
+-			o2_thresh_widened = false;
+-		}
+-		dpu_say("o2 trial skipped: DSI unavailable before first trigger\n");
++	dpu_o2_pause_autorefresh();
++	if (dpu_o2_window_manual_120() && dpu_o2_window_manual_120() && dpu_o2_edges(120u)) {
++		o2_state = O2_CANDIDATE;
++		dpu_say("o2 trial candidate: require scan calibration\n");
+ 		return true;
+ 	}
++	dpu_o2_diag_te("o2post");
+ 	return dpu_o2_restore();
+ }
+ 
+@@ -1403,7 +1403,9 @@ dpu_o2_te_running(void)
+ }
+ 
+ /* Called on presentation, including the first swap after an idle gap.
+- * A stalled frame counter must not leave the 120 Hz mode advertised. */
++ * In manual CTL_START mode, INTF_FRAME_COUNT advances on demand while the O2
++ * external TE pin runs continuously at 120.74 Hz. Verify clocks, thermals,
++ * paused autorefresh, and live 120 Hz TE without stalling the presenter. */
+ bool
+ hakios_dpu_o2_monitor(bool abort_trial)
+ {
+@@ -1441,10 +1443,18 @@ hakios_dpu_o2_monitor(bool abort_trial)
+ 	uint32_t frame = dpu_reg(INTF(1) + 0xacu), delta = frame - o2_frames;
+ 	o2_frames = frame;
+ 	o2_at = now;
+-	bool ok = ns <= 2000000000ULL ?
+-	    ((uint64_t)delta * 1000000000ULL >= ns * 114u &&
+-	    (uint64_t)delta * 1000000000ULL <= ns * 126u && dpu_o2_te_running()) :
+-	    (dpu_o2_window(120u) && dpu_o2_edges(120u));
++	bool ok;
++	if (__atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
++		bool ar_paused = (dpu_reg(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) & (1u << 31)) == 0u;
++		uint32_t cval = dpu_reg(INTF(1) + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++		ok = ar_paused && g_dpu.need_start && dpu_o2_te_running() &&
++		    cval <= g_dpu.panel_h + 3600u && hakios_dpu_te_ready(120u);
++	} else {
++		ok = ns <= 2000000000ULL ?
++		    ((uint64_t)delta * 1000000000ULL >= ns * 114u &&
++		    (uint64_t)delta * 1000000000ULL <= ns * 126u && dpu_o2_te_running()) :
++		    (dpu_o2_window(120u) && dpu_o2_edges(120u));
++	}
+ 	dpu_say("o2 track frames=%u us=%llu ok=%u\n", delta, ns / 1000ULL, ok ? 1u : 0u);
+ 	if (!ok) (void)dpu_o2_restore();
+ 	return ok;
+@@ -2018,6 +2028,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 	if (!g_dpu.ready) {
+ 		return;
+ 	}
++	g_dpu.quiescing = true;
+ 	bool guarded = g_dpu.wide || g_dpu.clean;
+ 	if ((guarded && g_dpu.scale_inflight) ||
+ 	    (!dpu_retire_pending(true, 20000u, false) && guarded)) {
+@@ -2092,6 +2103,10 @@ hakios_dpu_sm8750_quiesce(void)
+ 	g_dpu.shown = 0u;
+ 	g_dpu.pending = false;
+ 	g_dpu.scale_inflight = false;
++#ifndef DPU_SM8750_HOST_TEST
++	dpu_o2_resume_autorefresh();
++#endif
++	g_dpu.quiescing = false;
+ 	g_dpu.ready = false;
+ 	dpu_say("quiesced back to boot fb %#x (%llu frames flipped, %llu hw-scaled)\n",
+ 	    g_dpu.buffer_pa[0], (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.scale_shows);
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index d1981ea..059a9e5 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -311,6 +311,8 @@ extern "C" bool hakios_dpu_o2_monitor(bool abort_trial);
+ extern "C" bool hakios_dpu_o2_fault(void);
+ extern "C" uint64_t hakios_dpu_submit_time(void);
+ extern "C" bool hakios_dpu_present_latch(uint64_t *edge, uint32_t *slot);
++extern "C" void hakios_dpu_o2_cal_kick(void);
++extern "C" bool hakios_dpu_o2_manual(void);
+ extern "C" uint8_t * hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
+ extern "C" bool hakios_dpu_sm8750_scale_commit(void);
+ extern "C" void hakios_dpu_sm8750_scale_abort(void);
+@@ -416,7 +418,7 @@ scanObserve(void)
+ 	}
+ 	gPanel.start = now - (uint64_t) line * gPanel.line_ticks;
+ 	gPanel.frame = frame;
+-	if (frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
++	if (!hakios_dpu_o2_manual() && frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
+ 		uint64_t observed = (gPanel.start - gPanel.ref_start) / (frame - gPanel.ref_frame);
+ 		if (!observed || (__atomic_load_n(&gMeasuredHz, __ATOMIC_ACQUIRE) && (observed < gPanel.period * 9 / 10 ||
+ 		    observed > gPanel.period * 11 / 10))) {
+@@ -1993,6 +1995,7 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 	}
+ 	gPanel.lines = fPanelHeight;
+ 	while ((now = mach_absolute_time()) < deadline) {
++		if (fSm8750Dpu) hakios_dpu_o2_cal_kick();
+ 		if (!hakios_display_scan(&frame, &line)) {
+ 			return;
+ 		}
+@@ -2016,6 +2019,7 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 	}
+ 	/* the beginning of a later readout, for the period */
+ 	while ((now = mach_absolute_time()) < deadline) {
++		if (fSm8750Dpu) hakios_dpu_o2_cal_kick();
+ 		if (!hakios_display_scan(&frame, &line)) {
+ 			return;
+ 		}
+@@ -2027,7 +2031,7 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 			absolutetime_to_nanoseconds(period, &ns);
+ 			/* (a command-mode panel's readout takes half a refresh or so; a video panel's is the refresh but its blanking) */
+ 			if (ns < NSEC_PER_SEC / 130 || ns > NSEC_PER_SEC / 45 ||
+-			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : period * 9 / 10)) {
++			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : (hakios_dpu_o2_manual() ? period * 19 / 20 : period * 9 / 10))) {
+ 				IOLog("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
+ 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
+ 				return;

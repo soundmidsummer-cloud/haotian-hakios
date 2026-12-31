@@ -1,0 +1,599 @@
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index b6ec699..d1981ea 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -84,6 +84,7 @@ enum {
+ #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
+ #define SWAP_LAYERS             4
+ 
++#define kFBNotifyFrameInfo      3
+ #define kFBNotifyVSync          5
+ #define kFBNotifyTypes          8
+ #define kFBRefreshHz            60                      /* matches the 60 Hz hardware scanout left by DisplayDxe; overridable via fb_hz */
+@@ -172,7 +173,12 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
+ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
+ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+ static TUNABLE(uint32_t, gMatchHz, "fb_match", 0);
+-static uint32_t gMeasuredHz;
++static uint32_t gMeasuredHz, gScanLost;
++static TUNABLE(uint32_t, gPanelTrial, "dpu_sync", 0);
++static TUNABLE(uint32_t, gLatch, "fb_latch", 0);
++static const char * const frameFields[] = {
++	"Presentation_time", "Requested_presentation", "Last_Fence_or_Event_Time"
++};
+ static TUNABLE(uint32_t, gRefreshStep, "fb_step", 0);
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+ /*
+@@ -298,6 +304,13 @@ extern "C" bool hakios_dpu_sm8750_prepare(bool * wide);
+ extern "C" uint8_t * hakios_dpu_sm8750_backbuffer(void);
+ extern "C" void hakios_dpu_sm8750_copy_front_to_back(void);
+ extern "C" bool hakios_dpu_sm8750_flip(void);
++extern "C" bool hakios_dpu_o2_confirm(bool calibrated);
++extern "C" bool hakios_dpu_te_ready(unsigned hz);
++extern "C" bool hakios_dpu_te_phase(unsigned hz, uint64_t *edge, uint64_t *period);
++extern "C" bool hakios_dpu_o2_monitor(bool abort_trial);
++extern "C" bool hakios_dpu_o2_fault(void);
++extern "C" uint64_t hakios_dpu_submit_time(void);
++extern "C" bool hakios_dpu_present_latch(uint64_t *edge, uint32_t *slot);
+ extern "C" uint8_t * hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
+ extern "C" bool hakios_dpu_sm8750_scale_commit(void);
+ extern "C" void hakios_dpu_sm8750_scale_abort(void);
+@@ -328,7 +341,8 @@ scanFastPeriods(unsigned good, uint32_t delta, uint64_t ns)
+ static inline uint32_t
+ refreshHz(void)
+ {
+-	if (gMeasuredHz) return gMeasuredHz;
++	uint32_t measured = __atomic_load_n(&gMeasuredHz, __ATOMIC_ACQUIRE);
++	if (measured) return measured;
+ 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+ }
+ static inline uint32_t
+@@ -393,6 +407,7 @@ scanObserve(void)
+ 
+ 	if (!gPanel.ok || !hakios_display_scan(&frame, &line)) {
+ 		gPanel.ok = false;
++		if (gPanelTrial) __atomic_store_n(&gScanLost, 1u, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ 	now = mach_absolute_time();
+@@ -403,9 +418,10 @@ scanObserve(void)
+ 	gPanel.frame = frame;
+ 	if (frame - gPanel.ref_frame >= 240) {   /* four seconds and more: the period, to a part in 10^5 */
+ 		uint64_t observed = (gPanel.start - gPanel.ref_start) / (frame - gPanel.ref_frame);
+-		if (!observed || (gMeasuredHz && (observed < gPanel.period * 9 / 10 ||
++		if (!observed || (__atomic_load_n(&gMeasuredHz, __ATOMIC_ACQUIRE) && (observed < gPanel.period * 9 / 10 ||
+ 		    observed > gPanel.period * 11 / 10))) {
+ 			gPanel.ok = false;
++			if (gPanelTrial) __atomic_store_n(&gScanLost, 1u, __ATOMIC_RELEASE);
+ 			return;
+ 		}
+ 		gPanel.period = observed;
+@@ -514,6 +530,7 @@ swapWord(const uint8_t * swap, unsigned offset)
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ struct RowJob;
++class IOMobileFramebufferUserClient;
+ 
+ class IOMobileFramebuffer : public IOService
+ {
+@@ -654,7 +671,19 @@ public:
+ 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+ 	void publishModes(void);
+ 	MiniIOSurface * defaultSurface(void);
+-	void present(const uint8_t * swap);
++	/* One presenter. Queue, current swap, displayed ID and subscribers under
++	 * fSwapLock. Never sleep on hardware with either framebuffer lock held. */
++	bool fLatch, fScanFast, fTracking, fBlocked;
++	uint32_t fPresenting, fOnGlass, fUnconfirmed;
++	uint64_t fRequested[SWAP_QUEUE], fReadyAt, fSubmittedAt, fLastTaken;
++	uint32_t fTakenCount, fDroppedCount, fEstimatedCount;
++	IOMobileFramebufferUserClient * fListeners[4];
++	void present(const uint8_t * swap, uint64_t requested = 0);
++	void completeSwap(uint32_t id, uint64_t requested, uint64_t ready, uint64_t taken, bool current);
++	IOReturn waitSwap(uint32_t id, uint32_t flags);
++	IOReturn subscribe(IOMobileFramebufferUserClient * client, bool add);
++	void checkPanel(void);
++	void finishPresent(uint32_t id, uint64_t requested);
+ 	void dropQueuedSwap(void);
+ 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+ 	void presenter(void);
+@@ -1003,12 +1032,24 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	}
+ 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
+ 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
+-	if (gMatchHz == 1) {
++	if (gMatchHz == 1 || gPanelTrial) {
+ 		gMeasuredHz = kFBRefreshHz;
+ 	}
+ 	if (gScan) {
+ 		scanCalibrate();
+ 	}
++	bool track = false;
++	if (gPanelTrial) {
++		/* A skipped trial must never publish a fast mode on scan alone.
++		 * Panel-only uses a 60 Hz CA clock even with 120 Hz measured. */
++		track = fSm8750Dpu && hakios_dpu_o2_confirm(fScanFast && gPanel.ok && !gKeepConsole);
++		fBlocked = hakios_dpu_o2_fault();
++		gMeasuredHz = track && gRefreshHz == 120 && gLatch == 1 ? 120 : kFBRefreshHz;
++		if (gMeasuredHz != 120) gPanel.ok = false;
++	}
++	fLatch = gLatch == 1 && fSm8750Dpu && !gKeepConsole && !fBlocked &&
++	    hakios_dpu_te_ready(refreshHz()) && (!gPanelTrial || track);
++	if (fLatch) IOLog("MiniIOMobileFramebuffer: latch pacing enabled at %u Hz\n", refreshHz());
+ 	if (gMeasuredHz) {
+ 		IOLog("MiniIOMobileFramebuffer: fb_match published %u Hz (requested %u)\n", gMeasuredHz, gRefreshHz);
+ 	}
+@@ -1071,6 +1112,13 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	publishModes();
+ 	setName("disp0");
+ 	startReporting();
++	if (track) {
++		/* Arm the idle watchdog even if no client ever submits a frame. */
++		IOLockLock(fSwapLock);
++		fTracking = true;
++		IOLockWakeup(fSwapLock, fSwap, true);
++		IOLockUnlock(fSwapLock);
++	}
+ 	registerService();
+ 	return true;
+ }
+@@ -1984,14 +2032,15 @@ IOMobileFramebuffer::scanCalibrate(void)
+ 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
+ 				return;
+ 			}
+-			if (fSm8750Dpu && gMeasuredHz && gRefreshHz == 120) {
++			if (fSm8750Dpu && gMeasuredHz && (gRefreshHz == 120 || gPanelTrial)) {
+ 				fast = scanFastPeriods(fast, frame - firstFrame, ns);
+ 				if (fast && fast < 3) {
+ 					start = later;
+ 					firstFrame = frame;
+ 					continue;
+ 				}
+-				if (fast == 3) gMeasuredHz = 120;
++				fScanFast = fast == 3;
++				if (fScanFast && !gPanelTrial) gMeasuredHz = 120;
+ 			}
+ 			gPanel.period = period;
+ 			gPanel.start = gPanel.ref_start = later;
+@@ -2364,7 +2413,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
+ 
+ /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
+ void
+-IOMobileFramebuffer::present(const uint8_t * swap)
++IOMobileFramebuffer::present(const uint8_t * swap, uint64_t requested)
+ {
+ 	AbsoluteTime deadline;
+ 
+@@ -2388,6 +2437,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+ 			fReportLost++;
+ 			IOLockUnlock(fSwapLock);
++			if (fLatch) completeSwap(swapWord(swap, SWAP_ID), requested, 0, 0, false);
+ 			return;
+ 		}
+ 	}
+@@ -2424,6 +2474,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
+ 	}
+ 	fSwapFresh[slot] = set & ~cleared;
++	fRequested[slot] = requested;
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
+ 
+@@ -2434,6 +2485,116 @@ IOMobileFramebuffer::present(const uint8_t * swap)
+ 	IOLockUnlock(fSwapLock);
+ }
+ 
++/* A swap leaves the queue before its flush latches. Keep that ID busy
++ * until the presenter consumes the hardware result, even for the last frame. */
++IOReturn
++IOMobileFramebuffer::waitSwap(uint32_t id, uint32_t flags)
++{
++	AbsoluteTime deadline;
++	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
++	IOLockLock(fSwapLock);
++	IOReturn result = kIOReturnSuccess;
++	for (;;) {
++		bool all = (flags & 2u) != 0;
++		if (fUnconfirmed && (all || id == fUnconfirmed)) {
++			result = kIOReturnTimeout;
++			break;
++		}
++		bool busy = all ? fPresenting != 0 || fSwapsWaiting != 0 :
++		    id != 0 && (id == fPresenting || (!(flags & 1u) && id == fOnGlass));
++		for (unsigned i = 0; i < fSwapsWaiting && !busy; ++i) {
++			busy = swapWord(fSwap[(fSwapFirst + i) % SWAP_QUEUE], SWAP_ID) == id;
++		}
++		if (!busy) break;
++		if (flags & 0x80000000u) {
++			result = kIOReturnBusy;
++			break;
++		}
++		if (IOLockSleepDeadline(fSwapLock, &fPresenting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			result = kIOReturnTimeout;
++			break;
++		}
++	}
++	IOLockUnlock(fSwapLock);
++	return result;
++}
++
++/* One hardware clock for early presentation and VSync. Work in
++ * absolute time, using a bounded prediction from a recent TE pulse. */
++static uint64_t
++nextPanelPulse(uint64_t now, uint64_t previous, uint64_t *period)
++{
++	uint64_t edge, p;
++	if (!hakios_dpu_te_phase(refreshHz(), &edge, &p) || edge > now || !p) return 0;
++	uint64_t next = edge + ((now - edge) / p + 1) * p;
++	if (previous && next < previous + p / 2) next += p;
++	*period = p;
++	return next;
++}
++
++/* Skip a refresh only when the requested time is closer to a later
++ * pulse. Wake just after the preceding pulse, leaving almost a full
++ * refresh for the existing composition and QSEED path. */
++static uint64_t
++presentHoldUntil(uint64_t ready, uint64_t requested)
++{
++	if (!requested) return 0;
++	uint64_t target = continuoustime_to_absolutetime(requested);
++	uint64_t period, next = nextPanelPulse(ready, 0, &period);
++	if (!next || target <= next + period / 2 || target - ready > 3 * period) return 0;
++	uint64_t skip = (target - next + period / 2) / period;
++	if (skip > 2) skip = 2;
++	return next + (skip - 1) * period + usToAbs(100);
++}
++
++void
++IOMobileFramebuffer::checkPanel(void)
++{
++	if (!fTracking || __atomic_load_n(&gConsoleRevealed, __ATOMIC_ACQUIRE) ||
++	    hakios_dpu_o2_monitor(fBlocked || __atomic_load_n(&gScanLost, __ATOMIC_ACQUIRE))) return;
++	fTracking = false;
++	fBlocked = fBlocked || hakios_dpu_o2_fault();
++	__atomic_store_n(&gMeasuredHz, kFBRefreshHz, __ATOMIC_RELEASE);
++	publishModes();
++	IOLog("MiniIOMobileFramebuffer: o2 fallback published 60 Hz blocked=%u\n", fBlocked ? 1u : 0u);
++}
++
++void
++IOMobileFramebuffer::finishPresent(uint32_t id, uint64_t requested)
++{
++	uint64_t taken = 0, edge = 0;
++	bool valid = false;
++	uint32_t slot = ~0u;
++	if (fSubmittedAt) {
++		if (hakios_dpu_present_latch(&edge, &slot)) {
++			uint64_t now = mach_absolute_time();
++			/* A TE preceding submission, or one after a long scheduler
++			 * stall, cannot timestamp this flush. Use observation time. */
++			valid = edge >= fSubmittedAt && edge <= now &&
++			    now - fSubmittedAt < usToAbs(1500000u / refreshHz()) && edge > fLastTaken;
++			taken = valid ? edge : now;
++			fEstimatedCount += !valid;
++			fLastTaken = taken;
++			fTakenCount++;
++		} else {
++			/* Hardware ownership is unknown. Do not allow CPU fallback or
++			 * another swap to reuse the pending slot. */
++			fBlocked = true;
++			IOLog("MiniIOMobileFramebuffer: latch timeout swap=%u, stop presenting\n", id);
++		}
++	}
++	if (!taken) fDroppedCount++;
++	if (gTouchLat) {
++		hakios_tl("tl: fi %u ready %llu submit %llu taken %llu slot %u edge %llu te %u\n",
++		    id, micros(fReadyAt), micros(fSubmittedAt), micros(taken), slot, micros(edge), valid ? 1u : 0u);
++	}
++	if (((fTakenCount + fDroppedCount) & 255u) == 1u) {
++		IOLog("MiniIOMobileFramebuffer: latch taken=%u dropped=%u estimated=%u\n",
++		    fTakenCount, fDroppedCount, fEstimatedCount);
++	}
++	completeSwap(id, requested, fReadyAt, taken, true);
++}
++
+ void
+ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
+ {
+@@ -2450,17 +2611,37 @@ IOMobileFramebuffer::presenter(void)
+ 	for (;;) {
+ 		IOLockLock(fSwapLock);
+ 		while (fSwapsWaiting == 0) {
+-			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++			if (fTracking) {
++				AbsoluteTime deadline;
++				clock_interval_to_deadline(500, kMillisecondScale, &deadline);
++				if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					IOLockUnlock(fSwapLock);
++					checkPanel();
++					IOLockLock(fSwapLock);
++				}
++			} else {
++				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++			}
+ 		}
+ 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+ 		fShowFresh = fSwapFresh[fSwapFirst];
++		uint64_t requested = fRequested[fSwapFirst];
++		uint32_t id = swapWord(swap, SWAP_ID);
++		if (fLatch) fPresenting = id;
+ 		IOLockUnlock(fSwapLock);
++		checkPanel();
+ 		if (!bound) {
+ 			bound = true;           /* (at the first frame: every core is up by then) */
+ 			bindDrawer(0, "the presenter");
+ 		}
+-		show(swap, surfaces);
++		fReadyAt = fSubmittedAt = 0;
++		if (fBlocked) {
++			dropQueuedSwap();
++		} else {
++			show(swap, surfaces);
++		}
++		if (fLatch) finishPresent(id, requested);
+ 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 			if (surfaces[layer] != NULL) {
+ 				MiniIOSurfaceDrop(surfaces[layer]);
+@@ -2549,6 +2730,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
++	if (fLatch) {
++		fReadyAt = ready;
++		uint64_t until = presentHoldUntil(ready, fRequested[fSwapFirst]);
++		if (until > ready) {
++			clock_delay_until(until);
++			began = mach_absolute_time();
++			if (gTouchLat) hakios_tl("tl: hold %u us %llu\n", swapWord(swap, SWAP_ID), micros(began - ready));
++		}
++	}
+ 	if (gOnTheBeat) {
+ 		uint64_t period, aim, next;
+ 
+@@ -2769,6 +2959,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 					}
+ 					OSDecrementAtomic((volatile SInt32 *) &s0->shownReading);
+ 					sm8750Scaled = hakios_dpu_sm8750_scale_commit();
++					if (sm8750Scaled && fLatch) fSubmittedAt = hakios_dpu_submit_time();
+ 					if (!sm8750Scaled) {
+ 						hakios_dpu_sm8750_scale_abort();
+ 					} else {
+@@ -2960,7 +3151,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		flipShow(flipTo);
+ 	} else if (sm8750Back != NULL) {
+ 		if (sm8750Drew) {
+-			hakios_dpu_sm8750_flip();
++			bool flipped = hakios_dpu_sm8750_flip();
++			if (flipped && fLatch) fSubmittedAt = hakios_dpu_submit_time();
+ 		}
+ 		fBase = fBootBase;
+ 	}
+@@ -2980,8 +3172,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		scanObserve();
+ 	}
+ 	/*
+-	 * Only now is the frame in the panel's memory: the swap after it may be handed over. Given back any
+-	 * earlier, the window server would draw a frame more ahead of the panel than fb_queue says.
++	 * Release queue capacity. In latch mode fPresenting stays busy until
++	 * finishPresent sees the CTL result, including on the last frame.
+ 	 */
+ 	IOLockLock(fSwapLock);
+ 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+@@ -3115,12 +3307,15 @@ class IOMobileFramebufferUserClient : public IOUserClient
+ 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
+ 	bool                    fVSyncRunning;
+ 	bool                    fClosed;
++	uint32_t                fFrameMask, fSent, fUnsent;
+ 
+ 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
+ 	void vsync(void);
+ 	void armVSync(void);
+ 
+ public:
++	friend class IOMobileFramebuffer;
++	void sendFrame(uint32_t id, const uint64_t values[3]);
+ 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
+ 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -3166,6 +3361,100 @@ IOMobileFramebufferUserClient::start(IOService * provider)
+ 	return fLock != NULL && fVSyncCall != NULL;
+ }
+ 
++/* Lock order: swap lock before client lock. Never acquire a framebuffer
++ * lock with the client lock held. A subscription pins its client until close. */
++IOReturn
++IOMobileFramebuffer::subscribe(IOMobileFramebufferUserClient * client, bool add)
++{
++	IOReturn result = kIOReturnSuccess;
++	bool removed = false;
++	IOLockLock(fSwapLock);
++	unsigned i = 0, empty = 4;
++	for (; i < 4; i++) {
++		if (fListeners[i] == client) break;
++		if (!fListeners[i]) empty = i;
++	}
++	if (i < 4 && !add) {
++		fListeners[i] = NULL;
++		removed = true;
++	} else if (i == 4 && add) {
++		IOLockLock(client->fLock);
++		if (client->fClosed) result = kIOReturnNotOpen;
++		else if (empty == 4) result = kIOReturnNoResources;
++		else {
++			client->retain();
++			fListeners[empty] = client;
++		}
++		IOLockUnlock(client->fLock);
++	}
++	IOLockUnlock(fSwapLock);
++	if (removed) client->release();
++	return result;
++}
++
++void
++IOMobileFramebuffer::completeSwap(uint32_t id, uint64_t requested, uint64_t ready, uint64_t taken, bool current)
++{
++	IOMobileFramebufferUserClient * clients[4];
++	uint32_t released = 0;
++	IOLockLock(fSwapLock);
++	if (current) {
++		fPresenting = 0;
++		if (taken) {
++			released = fOnGlass;
++			fOnGlass = id;
++		} else if (fSubmittedAt) {
++			fUnconfirmed = id;
++		}
++		IOLockWakeup(fSwapLock, &fPresenting, false);
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		clients[i] = fListeners[i];
++		if (clients[i]) clients[i]->retain();
++	}
++	IOLockUnlock(fSwapLock);
++	if (gTouchLat) {
++		hakios_tl("tl: swap %u requested %llu released %u status %s\n", id, micros(requested), released,
++		    taken ? "taken" : (current && fSubmittedAt ? "timeout" : "dropped"));
++	}
++	/* No-op and dropped swaps must also close CA's record. They never
++	 * replace fOnGlass or increment the hardware latch counter. */
++	uint64_t shown = absolutetime_to_continuoustime(taken ? taken : mach_absolute_time());
++	uint64_t values[3] = { shown, requested ? requested : shown,
++	    ready ? absolutetime_to_continuoustime(ready) : shown };
++	for (unsigned i = 0; i < 4; i++) {
++		if (clients[i]) {
++			clients[i]->sendFrame(id, values);
++			clients[i]->release();
++		}
++	}
++}
++
++void
++IOMobileFramebufferUserClient::sendFrame(uint32_t id, const uint64_t values[3])
++{
++	IOLockLock(fLock);
++	const unsigned type = kFBNotifyFrameInfo;
++	if (!fClosed && fFrameMask && fPorts[type] && fCallbacks[type]) {
++		OSAsyncReference64 ref;
++		io_user_reference_t message[8] = { 0x80000000u | fFrameMask, id };
++		unsigned n = 2;
++		for (unsigned i = 0; i < 3; i++) {
++			if (fFrameMask & (1u << i)) {
++				message[n++] = (uint32_t)values[i];
++				message[n++] = values[i] >> 32;
++			}
++		}
++		setAsyncReference64(ref, fPorts[type], fCallbacks[type], fRefcons[type], fTask);
++		if (sendAsyncResult64WithOptions(ref, kIOReturnSuccess, message, n, kIOUserNotifyOptionCanDrop)
++		    == kIOReturnSuccess) fSent++;
++		else fUnsent++;
++		if (((fSent + fUnsent) & 255u) == 1u)
++			IOLog("MiniIOMobileFramebuffer: frameinfo mask=%u sent=%u unsent=%u\n", fFrameMask, fSent, fUnsent);
++	}
++	IOLockUnlock(fLock);
++}
++
+ IOReturn
+ IOMobileFramebufferUserClient::clientClose(void)
+ {
+@@ -3173,6 +3462,7 @@ IOMobileFramebufferUserClient::clientClose(void)
+ 		IOLockLock(fLock);
+ 		fClosed = true;
+ 		IOLockUnlock(fLock);
++		if (fOwner && fOwner->fLatch) fOwner->subscribe(this, false);
+ 	}
+ 	if (fVSyncCall != NULL) {
+ 		thread_call_cancel_wait(fVSyncCall);
+@@ -3244,8 +3534,18 @@ IOMobileFramebufferUserClient::armVSync(void)
+ {
+ 	uint64_t period, now = mach_absolute_time();
+ 
++	/* Use the presenter's TE estimate when available. During idle the
++	 * phase expires; fall through to the existing scan observation. */
++	if (fOwner->fLatch) {
++		uint64_t next = nextPanelPulse(now + usToAbs(500), fVSyncTime, &period);
++		if (next) {
++			fVSyncTime = next;
++			thread_call_enter_delayed(fVSyncCall, next);
++			return;
++		}
++	}
+ 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+-	if (gPanel.ok) {
++	if (gPanel.ok && (!gPanelTrial || refreshHz() == 120)) {
+ 		/*
+ 		 * The panel's own refresh: the next of its readouts to begin, at least half a refresh after
+ 		 * the one told last (none twice, and none left out for a timer that ran late)
+@@ -3433,13 +3733,19 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
+ 			uint8_t old[SWAP_SIZE];
+ 
+ 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
+-			fOwner->present(old);
++			uint64_t requested;
++			memcpy(&requested, args->structureInput, sizeof(requested));
++			fOwner->present(old, requested);
+ 			return kIOReturnSuccess;
+ 		}
+ 		fOwner->present((const uint8_t *) args->structureInput);
+ 		return kIOReturnSuccess;
+ 
+-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
++	case kFBMethodSwapWait:
++		if (fOwner->fLatch) {
++			if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++			return fOwner->waitSwap((uint32_t)in[0], (uint32_t)in[1]);
++		}
+ 		if (gTouchLat) {
+ 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+ 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+@@ -3449,7 +3755,14 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
+ 	case kFBMethodSwapCancel:
+ 	case kFBMethodSwapCancelAll:
+ 	case kFBMethodRequestPowerChange:
++		return kIOReturnSuccess;
+ 	case kFBMethodChangeFrameInfo:
++		if (fOwner->fLatch && args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
++			IOLockLock(fLock);
++			fFrameMask = (uint32_t)in[1] & 7u;
++			if (gTouchLat) hakios_tl("tl: frameinfo mask %u\n", fFrameMask);
++			IOLockUnlock(fLock);
++		}
+ 		return kIOReturnSuccess;
+ 
+ 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
+@@ -3468,17 +3781,27 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
+ 			armVSync();
+ 		}
+ 		IOLockUnlock(fLock);
++		if (fOwner->fLatch && in[2] == kFBNotifyFrameInfo) {
++			if (gTouchLat) hakios_tl("tl: frameinfo subscribe %u\n", in[0] ? 1u : 0u);
++			return fOwner->subscribe(this, in[0] != 0);
++		}
+ 		return kIOReturnSuccess;
+ 
+-	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
+-		if (args->scalarOutputCount >= 1) {
+-			out[0] = 0;
+-			args->scalarOutputCount = 1;
++	case kFBMethodSupportedFrameInfo: {
++		uint32_t fields = fOwner->fLatch ? 3u : 0u;
++		if (fields && gTouchLat) hakios_tl("tl: frameinfo query %llu\n", args->scalarInputCount ? in[0] : 0ULL);
++		uint32_t index = args->scalarInputCount && in[0] < fields ? (uint32_t)in[0] : 0u;
++		if (args->scalarOutputCount) {
++			out[0] = fields;
++			args->scalarOutputCount = fields && args->scalarOutputCount >= 2 ? 2 : 1;
++			if (args->scalarOutputCount == 2) out[1] = index;
+ 		}
+-		if (args->structureOutput != NULL) {
++		if (args->structureOutput && args->structureOutputSize) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
++			if (fields) strlcpy((char *)args->structureOutput, frameFields[index], args->structureOutputSize);
+ 		}
+ 		return kIOReturnSuccess;
++	}
+ 
+ 	case kFBMethodGetBlock:                         /* in: which block; out: its bytes */
+ 		if (args->structureOutput == NULL) {

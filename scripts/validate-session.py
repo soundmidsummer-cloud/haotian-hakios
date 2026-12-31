@@ -20,20 +20,38 @@ def validate(line):
         values = [s for s in line.split() if s.partition("=")[0] == key]
         return values == [f"{key}={expected}"]
 
-    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "cache_seed", "fb_step", "dpu_sync"):
+    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss"):
         if any(s.partition("=")[0] == key for s in line.split()) and not (one(key, 0) or one(key, 1)):
             raise ValueError("duplicate or invalid " + key)
     if (one("gnss_live", 1) or one("gnss_probe", 1)) and not one("modem_sm8750", 1):
         raise ValueError("GNSS needs modem_sm8750=1")
     if one("fb_step", 1) and not one("fb_match", 1):
         raise ValueError("fb_step needs measured timing")
-    if one("dpu_sync", 1):
-        for key, value in (("fb_match", 1), ("fb_hz", 120), ("dpu_hz", 120), ("dpu_flip", 1), ("dpu_scale", 1)):
+    sync, latch = one("dpu_sync", 1), one("fb_latch", 1)
+    if (one("fb_cadence", 1) or one("fb_fence_wait", 1)) and not latch:
+        raise ValueError("cadence or fence wait needs fb_latch=1")
+    if one("display_nognss", 1) and (not one("root_apfs", "ufs_darwin2") or
+            any(one(k, 1) for k in ("bb", "gnss_live", "gnss_probe", "mkxpc_native"))):
+        raise ValueError("display_nognss conflicts with native services")
+    if sync or latch:
+        # Panel-only holds CA at 60. Present-only must not run the legacy DCS probe.
+        required = {"fb_match": 1, "fb_hz": 120 if sync and latch else 60,
+                    "dpu_flip": 1, "dpu_scale": 1, "thermal": 2}
+        if sync:
+            required["dpu_hz"] = 120
+            required["backlight"] = 2
+        for key, value in required.items():
             if not one(key, value):
-                raise ValueError("dpu_sync requires a calibrated 120 Hz trial: " + key)
-        for key, value in (("fb_scan", 1), ("dpu_wide", 0)):
+                raise ValueError("invalid display trial: " + key)
+        optional = {"fb_scan": 1, "dpu_wide": 0, "dpu_async": 1, "dpu_clean": 1,
+                    "fb_console_keep": 0, "fb_beat": 0}
+        if sync and any(t.partition("=")[0] in ("bl_dsi", "bl_backend") for t in line.split()):
+            raise ValueError("O2 timing switch uses the board's DSI profile")
+        if not sync:
+            optional["dpu_hz"] = 0
+        for key, value in optional.items():
             if any(t.partition("=")[0] == key for t in line.split()) and not one(key, value):
-                raise ValueError("dpu_sync incompatible with " + key)
+                raise ValueError("display trial incompatible with " + key)
     if flags.get("bb") and flags.get("voice_audio"):
         raise ValueError("select only one voice owner")
 

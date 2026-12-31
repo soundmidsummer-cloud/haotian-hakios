@@ -1,0 +1,89 @@
+diff --git a/drivers/board/loc.c b/drivers/board/loc.c
+index 5709065..af89edf 100644
+--- a/drivers/board/loc.c
++++ b/drivers/board/loc.c
+@@ -287,7 +287,26 @@ loc_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
+ 
+ 	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
+ 	client->answers++;
+-	if (hakios_loc_apply(&client->state, data, length) == 1 && client->changed != NULL)
++	int applied = hakios_loc_apply(&client->state, data, length);
++	const uint8_t *bytes = data;
++	if (client->diagnostic != NULL && applied >= 0 && bytes[0] == 2) {
++		/* The decoder checked every TLV. Reject ambiguous result fields. */
++		const uint8_t *reply = NULL;
++		for (size_t at = 7; at < length;) {
++			uint16_t size = le16(bytes + at + 1);
++			if (bytes[at] == 2) {
++				if (reply != NULL || size != 4) {
++					reply = NULL;
++					break;
++				}
++				reply = bytes + at + 3;
++			}
++			at += 3 + size;
++		}
++		if (reply != NULL)
++			client->diagnostic(le16(bytes + 1), le16(bytes + 3), le16(reply), le16(reply + 2));
++	}
++	if (applied == 1 && client->changed != NULL)
+ 		client->changed(client->context, &client->state);
+ }
+ 
+@@ -330,7 +349,9 @@ loc_send(struct hakios_loc_client *client, uint16_t message, const uint8_t *tlvs
+ 	frame[5] = (uint8_t)size;
+ 	frame[6] = (uint8_t)(size >> 8);
+ 	if (size != 0) memcpy(frame + 7, tlvs, size);
+-	return client->transport->send(client->port, client->peer_node, client->peer_port, frame, 7 + size);
++	int error = client->transport->send(client->port, client->peer_node, client->peer_port, frame, 7 + size);
++	if (client->diagnostic != NULL) client->diagnostic(le16(frame + 1), message, -1, error);
++	return error;
+ }
+ 
+ static size_t
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 6aa5a6c..91fc6f9 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -6881,6 +6881,15 @@ gnss_advance(void)
+ 
+ static uint64_t gnss_last_tick_us;
+ 
++static void
++gnss_qmi_note(unsigned transaction, unsigned message, int result, int error)
++{
++	static unsigned lines;
++	if (__atomic_load_n(&lines, __ATOMIC_RELAXED) >= 32) return;
++	if (__atomic_fetch_add(&lines, 1u, __ATOMIC_RELAXED) < 32)
++		tell("loc: qmi txn=%u msg=%u result=%d error=%d\n", transaction, message, result, error);
++}
++
+ bool
+ hakios_gnss_open(const struct hakios_qrtr_ops *ops)
+ {
+@@ -6891,9 +6900,11 @@ hakios_gnss_open(const struct hakios_qrtr_ops *ops)
+ 		return false;
+ 	}
+ 	if (hakios_loc_client_open(&loc, ops, loc_changed, NULL) == 0) {
+-		uint32_t live = 0, probe = 0;
++		uint32_t live = 0, probe = 0, diag = 0;
+ 		(void)PE_parse_boot_argn("gnss_live", &live, sizeof(live));
+ 		(void)PE_parse_boot_argn("gnss_probe", &probe, sizeof(probe));
++		(void)PE_parse_boot_argn("gnss_qmi_diag", &diag, sizeof(diag));
++		if (probe == 1 && live == 0 && diag == 1) loc.diagnostic = gnss_qmi_note;
+ 		lck_mtx_lock(&gnss_lock);
+ 		gnss_live = live == 1;
+ 		gnss_probe = probe == 1;
+diff --git a/include/board/loc.h b/include/board/loc.h
+index 297d442..ec4a5fe 100644
+--- a/include/board/loc.h
++++ b/include/board/loc.h
+@@ -139,6 +139,8 @@ struct hakios_loc_client {
+ 	uint16_t transaction;
+ 	uint32_t answers;          /* LOC frames received */
+ 	bool connected;            /* the modem's LOC server is there */
++	/* Optional probe only. Result -1 denotes local transport completion. */
++	void (*diagnostic)(unsigned transaction, unsigned message, int result, int error);
+ 	bool running;              /* a session was started and not stopped */
+ };
+ 

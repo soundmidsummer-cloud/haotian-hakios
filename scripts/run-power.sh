@@ -14,6 +14,19 @@ done
 sha256sum -c SHA256SUMS
 head=$(git -C "$root" rev-parse HEAD)
 test "$(python3 -c 'import json; print(json.load(open("ci.json"))["head"])')" = "$head"
+options=()
+flags=" $(cat "$profile.cmdline") "
+if [[ "${O2_COMPARE:-0}" == 1 ]]; then
+    for token in fb_hz=120 dpu_sync=1 fb_latch=1 fb_cadence=1; do
+        [[ "$flags" == *" $token "* ]] || { echo "O2_COMPARE requires panel-sync with cadence" >&2; exit 2; }
+    done
+    [[ "$flags" != *" fb_fence_wait=1 "* ]] || { echo "Do not mix wake and ladder trials" >&2; exit 2; }
+    options=(--compare)
+elif [[ "$flags" == *" fb_latch=1 "* && "$flags" == *" touch_lat=1 "* ]]; then
+    hz=60
+    if [[ "$flags" == *" fb_hz=120 "* ]]; then hz=120; fi
+    options=(--trace-hz "$hz")
+fi
 serial=UEFI000001
 devices=$(fastboot devices)
 test "$(awk '$2=="fastboot"{n++} END{print n+0}' <<< "$devices")" = 1
@@ -54,7 +67,7 @@ timeout 20 adb -s "$serial" shell start | grep '^starting:'
 for _ in {1..60}; do
     if timeout 10 adb -s "$serial" shell log | grep -E 'diag: t=[0-9]+s temp=[0-9.-]+ C' >/dev/null; then
         result=0
-        python3 "$root/scripts/collect-power.py" "$logs" --serial "$serial" || result=$?
+        python3 "$root/scripts/collect-power.py" "$logs" --serial "$serial" "${options[@]}" || result=$?
         if [[ -d "$logs" ]]; then
             mv "$logs-images.txt" "$logs/images.txt"
             mv "$logs-memory.txt" "$logs/memory.txt"

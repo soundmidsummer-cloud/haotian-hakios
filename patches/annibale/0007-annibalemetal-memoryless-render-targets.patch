@@ -1,0 +1,219 @@
+diff --git a/tools/userland-driver/annibalemetal.m b/tools/userland-driver/annibalemetal.m
+--- a/tools/userland-driver/annibalemetal.m
++++ b/tools/userland-driver/annibalemetal.m
+@@ -1063,7 +1063,7 @@
+ 	NSUInteger _parentRelativeLevel;
+ 	NSUInteger _parentRelativeSlice;
+ 	MTLTextureSwizzleChannels _swizzle;
+-	BOOL _hasSwizzle;
++	BOOL _hasSwizzle, _memoryless;
+ }
+ - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
+ 	texture:(struct rwa_texture *)texture shape:(const struct rwa_texture_shape *)shape
+diff --git a/tools/userland-driver/annibalemetal_device_caps.inc b/tools/userland-driver/annibalemetal_device_caps.inc
+--- a/tools/userland-driver/annibalemetal_device_caps.inc
++++ b/tools/userland-driver/annibalemetal_device_caps.inc
+@@ -765,6 +765,10 @@
+ 	return buffer;
+ }
+ 
++/* This is a tiling GPU too. QuartzCore's MetalContext asks once: with NO its full-screen pass
++ * keeps an RGBA16Float attachment in memory, 25 MB written every frame that nothing reads. */
++- (BOOL)supportsMemorylessRenderTargets { return YES; }
++
+ /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
+  * not supported, and saying otherwise would be a lie Metal would act on. */
+ - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count
+diff --git a/tools/userland-driver/annibalemetal_texture.inc b/tools/userland-driver/annibalemetal_texture.inc
+--- a/tools/userland-driver/annibalemetal_texture.inc
++++ b/tools/userland-driver/annibalemetal_texture.inc
+@@ -150,6 +150,10 @@
+ 
+ - (void)annibaleApplyDescriptorSwizzle:(id)descriptor
+ {
++	/* A memoryless render target has memory here all the same, for the pass that has to be split
++	 * and the one that is drawn without tiles; its load and store actions, which Metal requires
++	 * to be DontCare or Clear, and DontCare, keep it out of memory otherwise. */
++	_memoryless = descriptor != nil && [(MTLTextureDescriptor *)descriptor storageMode] == MTLStorageModeMemoryless;
+ 	if (descriptor == nil || ![descriptor respondsToSelector:@selector(swizzle)])
+ 		return;
+ 	MTLTextureSwizzleChannels sw = [(MTLTextureDescriptor *)descriptor swizzle];
+@@ -205,6 +209,7 @@
+  * storage mode this reports and the calls that work on it say the same thing. */
+ - (NSUInteger)storageMode
+ {
++	if (_memoryless) return MTLStorageModeMemoryless;
+ 	return _shape.sample_count > 1 ? 2 : 0;   /* MTLStorageModePrivate : Shared */
+ }
+ - (NSUInteger)cpuCacheMode         { return 1; }
+diff --git a/tools/userland-driver/annibalemetal_work_private.h b/tools/userland-driver/annibalemetal_work_private.h
+--- a/tools/userland-driver/annibalemetal_work_private.h
++++ b/tools/userland-driver/annibalemetal_work_private.h
+@@ -22,6 +22,9 @@
+ 
+ #define RW_BLIT_TEXTURE RW_COPY_TEXTURE
+ 
++#define RW_UNSTORED_COLOR(i)            (1u << (16 + (i)))
++#define RW_UNSTORED_DEPTH_STENCIL       (1u << 24)
++
+ @interface AnnibaleMetalWork : NSObject {
+ @private
+ 	BOOL _ownsResources;
+@@ -42,7 +45,9 @@
+ 	id resolve[8];
+ 	float clearColor[8][4];
+ 	BOOL clears;
+-	unsigned discards;   /* first draw of a pass: colour attachments it does not load (bit i) */
++	/* first draw of a pass: colour attachments it does not load (bit i) or clears (bit 8 + i);
++	 * last draw: those it does not store (RW_UNSTORED_*); struct rwa_draw's `discard` */
++	unsigned discards;
+ 	/* the depth/stencil attachment of the pass, its two load actions and the state
+ 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
+ 	 * two attachment descriptors over one texture and a pass that clears the depth and
+diff --git a/tools/userland-driver/annibalemetal_renderencoder.inc b/tools/userland-driver/annibalemetal_renderencoder.inc
+--- a/tools/userland-driver/annibalemetal_renderencoder.inc
++++ b/tools/userland-driver/annibalemetal_renderencoder.inc
+@@ -351,10 +351,20 @@
+ 
+ #include "annibalemetal_g32_probe.inc"
+ 
++static BOOL
++rw_texture_has_iosurface(id texture)
++{
++	if (texture == nil || ![texture respondsToSelector:sel_registerName("iosurface")]) {
++		return NO;
++	}
++	return ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("iosurface")) != NULL;
++}
++
+ @implementation AnnibaleMetalRenderEncoder {
+ 	AnnibaleMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
+ 	AnnibaleMetalRenderPipeline *_pipeline;
+ 	id _color[8];
++	BOOL _directAttachment[8];   /* _color[i] is the attachment texture itself (not a level/resolve redirect) */
+ 	unsigned _colorCount;
+ 	uint8_t _loadAction[8];
+ 	id _resolve[8];   /* the resolveTexture of each colour attachment, or nil */
+@@ -364,6 +374,8 @@
+ 	float _clearColor[8][4];
+ 	BOOL _clears;
+ 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
++	unsigned _storeDiscards;   /* attachments that end the pass with MTLStoreActionDontCare; RW_UNSTORED_* */
++	AnnibaleMetalWork *_lastDraw;   /* the pass's last so far, retained */
+ 	id _depth;
+ 	id _depthStencilState;
+ 	float _clearDepth;
+@@ -396,6 +408,14 @@
+ 	BOOL _ended, _complained, _importedColorPassBegun;
+ }
+ 
++/* Whether attachment i's MTLStoreActionDontCare can be taken at its word: the plain case of a
++ * texture of this process, drawn into directly. A resolve or a surface goes through a copy that reads it. */
++- (BOOL)storeMayBeDropped:(NSUInteger)i
++{
++	return i < _colorCount && _color[i] != nil && _directAttachment[i] && _resolve[i] == nil &&
++	       _resolveTo[i] == nil && [_color[i] sampleCount] <= 1 && !rw_texture_has_iosurface(_color[i]);
++}
++
+ - (instancetype)initWithAnnibaleCommandBuffer:(AnnibaleMetalCommandBuffer *)commandBuffer
+ 				  descriptor:(MTLRenderPassDescriptor *)descriptor
+ {
+@@ -458,8 +478,12 @@
+ 				    i, (unsigned long)store);
+ 			}
+ 		}
++		_directAttachment[i] = (_color[i] == texture);
+ 		[_color[i] retain];
+ 		[_resolve[i] retain];
++		if (store == MTLStoreActionDontCare && [self storeMayBeDropped:i]) {
++			_storeDiscards |= RW_UNSTORED_COLOR(i);
++		}
+ 		_loadAction[i] = (uint8_t)[attachment loadAction];
+ 		if ([attachment loadAction] == MTLLoadActionDontCare) _discards |= 1u << i;
+ 		if ([attachment loadAction] == MTLLoadActionClear) {
+@@ -505,6 +529,13 @@
+ 		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
+ 			_clearStencil = (unsigned)[sa clearStencil];
+ 			_clearsStencil = YES;
++		}
++		/* Both aspects of one texture lie in one tile buffer: one that is kept keeps the other. */
++		if (_depth != nil && [_depth sampleCount] <= 1 &&
++		    (ztex == nil || ([za storeAction] == MTLStoreActionDontCare && [za resolveTexture] == nil)) &&
++		    (stex != nil ? [sa storeAction] == MTLStoreActionDontCare && [sa resolveTexture] == nil :
++		     [_depth pixelFormat] == MTLPixelFormatDepth32Float || [_depth pixelFormat] == MTLPixelFormatDepth16Unorm)) {
++			_storeDiscards |= RW_UNSTORED_DEPTH_STENCIL;
+ 		}
+ 	}
+ 	return self;
+@@ -875,7 +906,8 @@
+ 		rw_g32_probe_draw(_pipeline, work);
+ 	}
+ 	[_commandBuffer recordWork:work];
+-	[work release];
++	[_lastDraw release];
++	_lastDraw = work;
+ }
+ 
+ - (void)drawPrimitives:(NSUInteger)primitive
+diff --git a/tools/userland-driver/annibalemetal_renderencoder_spi.inc b/tools/userland-driver/annibalemetal_renderencoder_spi.inc
+--- a/tools/userland-driver/annibalemetal_renderencoder_spi.inc
++++ b/tools/userland-driver/annibalemetal_renderencoder_spi.inc
+@@ -1,19 +1,24 @@
+ /*
+- * We always store what was drawn, so these record nothing; saying it here is cheaper than
+- * leaving the next reader to wonder whether a discarded attachment would be honoured.
+- *
+- * That is now also true of the depth attachment, and there it is more than tidiness: the
+- * only thing MTLStoreActionDontCare permits that storing does not is leaving the contents
+- * undefined, so keeping them is a superset of every store action Metal has. A pass whose
+- * depth the next pass reads back therefore works whichever action it asked for -- and the
+- * depth test inside one pass never depended on this at all.
++ * MTLStoreActionDontCare leaves an attachment's contents undefined, and the driver then does not
++ * write its tiles back to memory: CoreAnimation's full-screen pass has a memoryless RGBA16Float
++ * attachment of 25 MB. The last draw of the pass carries it (-endEncoding). Every other action stores.
+  */
+ - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
+ {
+-	(void)action; (void)index;
+-}
+-- (void)setDepthStoreAction:(NSUInteger)action                 { (void)action; }
+-- (void)setStencilStoreAction:(NSUInteger)action               { (void)action; }
++	if (index >= 8) return;
++	_storeDiscards &= ~RW_UNSTORED_COLOR(index);
++	if (action == MTLStoreActionDontCare && [self storeMayBeDropped:index]) {
++		_storeDiscards |= RW_UNSTORED_COLOR(index);
++	}
++}
++- (void)setDepthStoreAction:(NSUInteger)action
++{
++	if (action != MTLStoreActionDontCare) _storeDiscards &= ~RW_UNSTORED_DEPTH_STENCIL;
++}
++- (void)setStencilStoreAction:(NSUInteger)action
++{
++	if (action != MTLStoreActionDontCare) _storeDiscards &= ~RW_UNSTORED_DEPTH_STENCIL;
++}
+ - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
+ {
+ 	(void)options; (void)index;
+@@ -736,6 +741,13 @@
+ {
+ 	if (_ended) return;
+ 	[self recordPassClearBeforeEnding:YES];
++	/* (a resolve texture may have been set since) */
++	for (unsigned i = 0; i < _colorCount; i++) {
++		if (![self storeMayBeDropped:i]) _storeDiscards &= ~RW_UNSTORED_COLOR(i);
++	}
++	if (_lastDraw != nil) _lastDraw->discards |= _storeDiscards;
++	[_lastDraw release];
++	_lastDraw = nil;
+ 	[self recordImportedColorPass:NO];
+ 	rw_record_resolve_blits(_commandBuffer, _colorCount, _color, _resolveTo, _colorLevel, _colorSlice, _resolveLevel, _resolveSlice);
+ 	for (unsigned i = 0; i < _colorCount; i++) {
+@@ -757,6 +769,7 @@
+ 		[_resolveTo[i] release];
+ 	}
+ 	[_depth release];
++	[_lastDraw release];
+ 	[super dealloc];
+ }
+ 

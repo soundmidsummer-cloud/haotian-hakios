@@ -67,7 +67,7 @@ for bad in ("0x2C0000001", "0x500000000", "unknown"):
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     plan("--shader-cache-dir", work / "missing", reject=True)
-    for invalid in ("gnss_live=1", "gnss_probe=1", "fb_step=1", "cache_seed=1", "dpu_sync=1"):
+    for invalid in ("gnss_live=1", "gnss_probe=1", "fb_step=1", "cache_seed=1", "dpu_sync=1", "fb_cadence=1", "fb_fence_wait=1", "display_nognss=2"):
         plan("--extra-args", invalid, reject=True)
     plan("--cache-stream", "leaf", reject=True)
     plan("--cache-stream", "invalid", "--shader-cache-dir", work, reject=True)
@@ -76,7 +76,55 @@ with tempfile.TemporaryDirectory() as tmp:
         assert plan(*opts, "--extra-args", "cache_seed=1")[1] == plan(*opts)[1] + " cache_seed=1"
     common, sync = kit["profile_args"](False, None, False, True, sync=True)
     request = " ".join([common, *sync])
-    assert plan("--extra-args", request)[1].endswith("dpu_sync=1")
+    assert plan("--fb-console-keep", "0", "--extra-args", request)[1].endswith("dpu_sync=1")
+    for mode, expected in [
+        ("present_sync", ["fb_match=1", "fb_hz=60", "fb_latch=1"]),
+        ("panel_only", ["fb_match=1", "fb_hz=60", "dpu_hz=120", "dpu_sync=1"]),
+        ("sync", ["fb_match=1", "fb_hz=120", "dpu_hz=120", "fb_step=1", "fb_latch=1", "dpu_sync=1"]),
+    ]:
+        common, flags = kit["profile_args"](False, None, False, **{mode: True})
+        assert flags == expected
+        extra = " ".join([common, *flags])
+        opts = ("--fb-console-keep", "0", "--extra-args")
+        assert plan(*opts, extra)[1].endswith(extra)
+        if mode != "panel_only":
+            base, measured = kit["profile_args"](False, None, False, cadence=True, display_nognss=True, **{mode: True})
+            assert measured == flags + ["fb_cadence=1"] and base == common + " display_nognss=1"
+            fixed, waiting = kit["profile_args"](False, None, False, cadence=True, display_nognss=True,
+                                                 fence_wait=True, **{mode: True})
+            assert fixed == base and waiting == measured + ["fb_fence_wait=1"]
+            logged = " ".join([base, *measured])
+            assert plan(*opts, logged + " fb_fence_wait=1")[1].split() == plan(*opts, logged)[1].split() + ["fb_fence_wait=1"]
+            assert plan(*opts, logged)[1].split() == plan(*opts, base)[1].split() + measured
+            for bad in ("fb_cadence=1", "display_nognss=1", "mkxpc_native=1", "bb=1"):
+                plan(*opts, logged + " " + bad, reject=True)
+            traced, policy = kit["profile_args"](False, None, False, display_trace=True, **{mode: True})
+            assert policy == flags and traced == common + " touch_lat=1 tl_console=0"
+            real = plan(*opts, " ".join([traced, *policy]))[1]
+            assert real.split() == plan(*opts, traced)[1].split() + policy
+        if mode != "present_sync":
+            for bad in ("bl_dsi=0", "bl_backend=soft", "backlight=1"):
+                plan(*opts, extra + " " + bad, reject=True)
+        for bad in ("fb_scan=0", "dpu_async=0", "fb_latch=2", "fb_cadence=2", "fb_fence_wait=2", "dpu_hz=120", "dpu_wide=1", "thermal=0"):
+            plan(*opts, extra + " " + bad, reject=True)
+        plan(*opts, extra.replace("fb_hz=60", "fb_hz=90").replace("fb_hz=120", "fb_hz=90"), reject=True)
+    base, cap = kit["profile_args"](False, None, False, cadence=True, sync=True, display_ladder=True)
+    assert cap == kit["profile_args"](False, None, False, cadence=True, sync=True)[1] + ["th_ladder=1"]
+    command = plan(*opts, " ".join([base, *cap]))[1].split()
+    assert {"th_trip=580", "th_clear=500", "th_critical=950", "th_boot_grace=0", "th_ladder=1"} <= set(command)
+    for invalid_mode in (dict(sync=True), dict(sync=True, cadence=True, full=True), dict(present_sync=True, cadence=True),
+                         dict(sync=True, cadence=True, fence_wait=True)):
+        try:
+            kit["profile_args"](False, None, False, display_ladder=True, **invalid_mode)
+        except SystemExit:
+            continue
+        raise AssertionError("unsafe comparison allowed")
+    for invalid_mode in (dict(panel_only=True), dict(sync=True, display_trace=True), {}):
+        try:
+            kit["profile_args"](False, None, False, cadence=True, **invalid_mode)
+        except SystemExit:
+            continue
+        raise AssertionError("invalid cadence trial allowed")
     for invalid in (request + " dpu_wide=1", request + " fb_hz=120", request + " fb_scan=0",
                     request.replace("fb_match=1", "fb_match=0")):
         plan("--extra-args", invalid, reject=True)
@@ -176,8 +224,14 @@ with tempfile.TemporaryDirectory() as tmp:
     for i, temp in enumerate(("na", "95.0", "nan", "50.0")):  # last case is a frozen clock
         simulate(work / str(i), f"diag: t=1s temp={temp} C step=3/12 gpu=400 swap=1", True)
     ok = "diag: t=2s temp=50.0 C step=0/15 gpu=160 swap=1"
+    for event in ("o2 TX fault", "o2 manual interval rejected", "o2 pause failed", "o2 manual window timeout",
+                  "o2 thermal stop hottest=-2730", "o2 clock lost", "latch timeout swap=73",
+                  "o2 trial skipped: invalid profile", "o2 track frames=30 us=500000 ok=0"):
+        assert collector["FAIL"].search(event)
+    assert not collector["FAIL"].search("o2 trial restore60=1\no2 fallback published 60 Hz blocked=0")
     for i, early in enumerate(("diag: t=1s temp=0.0 C step=0/15 gpu=160 swap=0",
                                "thermal: hottest sensor 101.1 C", "tl: h at 100 hottest 951 sensor 1",
+                               "tl: h at 100 hottest -2730 sensor 1", "tl: h at 100 hottest 0 sensor 1",
                                "park blocked:", "diag: t=1s temp=98.0 C step=15/15 gpu=160 swap=0")):
         simulate(work / f"early{i}", early + "\n" + ok, True)
     review = runpy.run_path(str(ROOT / "scripts/review-boot.py"))["review"]
@@ -235,6 +289,11 @@ exec "{sys.executable}" "$@"''',
         f = tools / name
         f.write_text("#!/bin/bash\n" + body + "\n")
         f.chmod(0o700)
+    reject_compare = subprocess.run(["bash", ROOT / "scripts/run-power.sh", "baseline"], cwd=ROOT,
+                                    env={"OUT": tmp, "PATH": str(tools), "IMAGES": reply, "O2_COMPARE":"1"},
+                                    capture_output=True, text=True, timeout=10)
+    assert reject_compare.returncode == 2 and "O2_COMPARE requires" in reject_compare.stderr
+    assert not (out / "starts").exists()
     for answer in ("processor MIDR 0", reply.replace("cpus=7", "cpus=8"),
                    reply.replace("disk 2048", "disk 0"), reply.replace("13280", "7936"), reply):
         result = subprocess.run(["bash", ROOT / "scripts/run-power.sh", "baseline"], cwd=ROOT,

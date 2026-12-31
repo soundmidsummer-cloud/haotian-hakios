@@ -1,0 +1,133 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 816c669..0de9cac 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -64,6 +64,7 @@ extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwor
+ extern void hakios_backlight_dsi_dump(void);
+ extern uint32_t hakios_backlight_dsi_status(void);
+ static void dpu_o2_diag_te(const char *tag);
++static void dpu_o2_probe_120hz_cadence(void);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -701,6 +702,112 @@ dpu_o2_diag_te(const char *tag)
+ 	    r_maxc[2], r_f[2], r_wr[2], r_minwr[2], r_pre_ar[2], r_ar[2], r_pre_ds[2], r_ds[2]);
+ }
+ 
++static void
++dpu_o2_probe_120hz_cadence(void)
++{
++	uint32_t i = INTF(1), c = CTL(g_dpu.ctl);
++	if (!g_dpu.mdss) return;
++
++	/* Probe C: read-only dump of remaining INTF1/CTL0 registers */
++	dpu_say("o2 regs: cfg2=%08x pf=%08x rd_irq=%08x wr_irq=%08x thr_e=%08x wr_e=%08x ctl_st=%08x\n",
++	    dpu_reg(i + 0x060u), dpu_reg(i + 0x170u),
++	    dpu_reg(i + 0x2a4u), dpu_reg(i + 0x2a8u),
++	    dpu_reg(i + 0x2e0u), dpu_reg(i + 0x2e4u),
++	    dpu_reg(c + 0x064u));
++
++	/* Probe A: test clearing BIT(3) (SDE_INTF_TE_SINGLE_UPDATE: 0x09 -> 0x01) for 100 ms, then restore */
++	uint32_t orig_en = dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN);
++	if (orig_en == 0x00000009u) {
++		dpu_reg_wr(i + INTF_TEAR_TEAR_CHECK_EN, 0x00000001u);
++		__builtin_arm_dsb(0xf);
++		delay_for_interval(20, NSEC_PER_MSEC);
++		uint32_t f0 = dpu_reg(i + 0xacu);
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		delay_for_interval(100, NSEC_PER_MSEC);
++		uint32_t df = dpu_reg(i + 0xacu) - f0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		dpu_say("o2 probeA en=1: rb=%08x frames=%u us=%llu\n",
++		    dpu_reg(i + INTF_TEAR_TEAR_CHECK_EN), df, ns / 1000ULL);
++		dpu_reg_wr(i + INTF_TEAR_TEAR_CHECK_EN, orig_en);
++		__builtin_arm_dsb(0xf);
++		delay_for_interval(20, NSEC_PER_MSEC);
++	}
++
++	/* Probe B: pause autorefresh via SM8750 SEQ2 (ext TE off -> bit31 off -> ext TE on),
++	 * drive 12 manual CTL_FLUSH + CTL_START frames like stock Android sde_encoder_phys_cmd,
++	 * measure inter-frame interval, then restore autorefresh cleanly. */
++	uint32_t orig_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
++	uint32_t orig_ar = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync & ~(1u << 20));
++	__builtin_arm_dsb(0xf);
++	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, orig_ar & ~(1u << 31));
++	__builtin_arm_dsb(0xf);
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync);
++	__builtin_arm_dsb(0xf);
++
++	for (unsigned w = 0; w < 350u; w++) {
++		uint32_t ds = hakios_backlight_dsi_status();
++		bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++		if (dsi_idle && dpu_reg(i + 0x2c0u) == 0u && dpu_reg(c + CTL_START) == 0u) break;
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++
++	uint32_t ok_frames = 0, timeouts = 0, min_us = 0xffffffffu, max_us = 0;
++	uint64_t t_first_done = 0, t_prev_done = 0, t_last_done = 0;
++	for (unsigned n = 0; n < 12u; n++) {
++		uint32_t f_before = dpu_reg(i + 0xacu);
++		__builtin_arm_dsb(0xf);
++		dpu_reg_wr(c + CTL_FLUSH, g_dpu.flush);
++		dpu_reg_wr(c + CTL_START, 1u);
++		__builtin_arm_dsb(0xf);
++		bool done = false;
++		for (unsigned p = 0; p < 400u; p++) {
++			delay_for_interval(100, NSEC_PER_USEC);
++			uint32_t ds = hakios_backlight_dsi_status();
++			bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++			if (dpu_reg(i + 0xacu) != f_before && dsi_idle) {
++				done = true;
++				break;
++			}
++		}
++		if (!done) {
++			timeouts++;
++			break;
++		}
++		uint64_t now = mach_absolute_time();
++		ok_frames++;
++		if (ok_frames == 1u) {
++			t_first_done = now;
++		} else {
++			uint64_t dt_ns = 0;
++			absolutetime_to_nanoseconds(now - t_prev_done, &dt_ns);
++			uint32_t dt_us = (uint32_t)(dt_ns / 1000ULL);
++			if (dt_us < min_us) min_us = dt_us;
++			if (dt_us > max_us) max_us = dt_us;
++		}
++		t_prev_done = now;
++		t_last_done = now;
++	}
++	uint64_t span_ns = 0;
++	if (ok_frames >= 2u) {
++		absolutetime_to_nanoseconds(t_last_done - t_first_done, &span_ns);
++	}
++	dpu_say("o2 probeB ctl_start: ok=%u/12 to=%u span_us=%llu min_us=%u max_us=%u ar_st=%08x ctl_st=%08x\n",
++	    ok_frames, timeouts, span_ns / 1000ULL,
++	    min_us == 0xffffffffu ? 0u : min_us, max_us,
++	    dpu_reg(i + 0x2c0u), dpu_reg(c + 0x064u));
++
++	/* Restore autorefresh cleanly */
++	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, orig_vsync);
++	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, orig_ar);
++	__builtin_arm_dsb(0xf);
++	delay_for_interval(20, NSEC_PER_MSEC);
++	uint32_t rf0 = dpu_reg(i + 0xacu);
++	delay_for_interval(50, NSEC_PER_MSEC);
++	dpu_say("o2 probeB restored: ar=%08x f50ms=%u\n",
++	    dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG), dpu_reg(i + 0xacu) - rf0);
++}
++
+ static bool
+ dpu_dcs_short1_ex(uint8_t cmd, uint8_t param, bool lp)
+ {
+@@ -1244,6 +1351,7 @@ dpu_o2_trial(void)
+ 			return true;
+ 		}
+ 		dpu_o2_diag_te("o2post");
++		dpu_o2_probe_120hz_cadence();
+ 	}
+ 	if (!triggered) {
+ 		if (o2_thresh_widened && dpu_scan_live()) {

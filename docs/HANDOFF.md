@@ -1,7 +1,8 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**最新主线（`main`）真机交接（2026-12-31 · `64ed7b2` · `199 kernel + 8 OpenCore = 207` 补丁 · `docs/PATCHES.sha256` 221 项）**　请优先阅读 [M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
-- **✅ 已实机验收通过并同步至 `main`（纯 RAM 零刷写，`acoustic-id 8023` + `13,280 MB` RAM 窗口）**：
+**最新主线（`main`）真机交接（2026-12-31 · 整合 `64ed7b2` + `aa42044` · `220 kernel + 8 OpenCore = 228` 补丁 · `annibale/0001..0007` · `docs/PATCHES.sha256` 245 项）**　请优先阅读 [O2 120 Hz / LTPO / 零拷贝验收](O2_120HZ_TRIALS.md)、[M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
+- **✅ 已实机验收通过并同步至 `main`（纯 RAM 零刷写，`13,280 MB` RAM 窗口）**：
+  0. **O2 原生 120 Hz + 硬件 LTPO `120↔60 Hz` + `fb_direct=1` 零拷贝直扫 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存（`4ce8e70` + `aa42044` → `kernel-0201..0221` + `annibale/0005..0007`，显式开关 opt-in）**：`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`、`verified 60Hz idle TE dt_us=16564`（8 降 8 醒含 4 次触控唤醒、0 失败）、零拷贝 `3,684` 帧 `99.97%` 命中/`0` fault、1-beat `99.8%`、S3910P 240 Hz 报点 `p50=5.36 ms (186.5 Hz)`、5,526 缓存 `ir3` 命中 `99.6%–100%`、TSENS 峰值 `64.2°C`。
   1. **M1 媒体 100% 闭环**：控制中心**屏幕录制**（`485fb62`，SM8750 Iris VPU35 `882×1920` 硬编存相册并硬解回放，0 崩溃）与 **AirPlay 屏幕镜像**（`c4eb961`，`1206×2622` 最高 `21.08 Mbps` / `52.9–60.9 fps` / `en0` `40,845` 帧 0 丢包，清晰流畅）。
   2. **Wi-Fi 长时稳定与切换修复（`c4de3f2`）**：修复 AWDL 静默后 `rxdma_err_dst_ring[0]` 耗尽 RXDMA 512 缓冲导致的运行久掉线 / 「无法加入」，20+ 分钟 `link_lost=0`、`refill free 283..296`，机主实测确认不再掉线且重连正常。
   3. **Apple 地图与 Safari 浏览器定位（`c4de3f2`）**：实机验证地图与浏览器位置均正常显示（后台 `gpsd` 偶发 `SIGABRT` 待后续清理）。
@@ -14,7 +15,7 @@
 
 **历史阶段交接**　[Full 双网桌面回归](FULL_RETEST.md)（`fefed35` / `kernel-0178..0179` 4 轮复测、控制中心残影修复与 5,139 文件缓存导出）；[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md)（`kernel-0180..0183`）。
 
-**更新日期**：2026-12-31（`main` 与 `feat/k90-dualboot-media-camera` 同步至 `64ed7b2` 实机验收基线，`199 kernel + 8 OpenCore = 207` 补丁）
+**更新日期**：2026-12-31（`main` 整合 `64ed7b2` + `aa42044` 全部实机验收基线，`220 kernel + 8 OpenCore = 228` 补丁 + `annibale/0001..0007`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与 `feat/k90-dualboot-media-camera` 同步）
@@ -88,8 +89,8 @@
 | **P0 M2-B 隔空投送（AirDrop）接收端弹窗** | **双频发送已通过（`64ed7b2`）**：5 GHz 与 2.4 GHz 本机 → iPhone 均完整传完（RFC 8200 IPv6 分片 `1,088+` 次）；早期 `07908b9` 曾实测通过 2.4 GHz 接收 | `64ed7b2` 实测另一台 iPhone → 本机：5 GHz 下对端提示未找到用户；2.4 GHz 下对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `com.apple.SharingViewService` 弹窗 | 详见 [`docs/M2_AIRDROP_BT_AWDL_2026-12-29.md`](M2_AIRDROP_BT_AWDL_2026-12-29.md)；用已备妥的 `OS_ACTIVITY_DT_MODE=1` 诊断载荷抓取 `sharingd`/`rapportd`/`SharingViewService` 日志并同时核查 5 GHz 接收发现 |
 | **P1 蓝牙耳机音量联动（M2-A 收尾）** | **蓝牙 6.0、开关、SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**：`bluetoothd` 0 崩溃，音乐/视频音频切至蓝牙耳机正常播放且控制中心显示耳机图标 | 机身音量键 / 控制中心滑块暂未联动调节蓝牙耳机响度 | 核查 `BTServer.avrcp` AVRCP Absolute Volume 或 `BTAudioHALPlugin` / `bluetoothaudiod` 软件音量缩放接线 |
 | **P1 GNSS 后台 `gpsd` 偶发 `SIGABRT`** | **Apple 地图与 Safari 浏览器定位已实机正常显示（`c4de3f2`）** | 后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前地图与浏览器定位） | 核查 `gpsd` 在 `23G90` 上偶发中止的调用栈并消除后台重启噪声 |
-| **P1 着色器全量缓存暂存上限** | **`fefed35` `cache_dump.c` 修复已真机 PASS**：`--cache-export 300` 导出 `5,139` 文件 / `56.46 MB`（`pipeharvest=9`、`aircache=2,126`、`ir3cache=807`、`nircache=2,197`） | 全量压缩约 `22.95 MiB`，但逐条写 `etc/var.skel` 需 `~1.42 MiB`（超 `kernel-0177` 的 `256 KiB` 缓冲），原始 `53.84 MiB` 超 `32 MiB` 暂存上限；缺 `air`/`nir` 的 C 轮子集导致加载变慢与峰值升温（`86.9 °C`） | 下一步在 `init.c` 支持目录递归复制或归档解压，并按压缩体积放开暂存预算以同时装入 4 类缓存 |
-| **P2 小米 15 Pro (`o2_42_02_0a`) 真 120 Hz 物理 TE 切换** | DPU 已具备 120 Hz 能力（`vsync=00180031`，读出 `7066 us < 8333 us`） | `kernel-0176` 4 组 DCS 变体（HS/LP、Page 0、MAFR `6b 00`、`2f 00`/`2f 32`、`8c`）均返回 `0x3ff` 无错，但物理 TE 在 `fefed35` 4 轮中仍为 `16557–16586 us`（`~60.3–60.4 Hz`） | 对照厂商 `mi_dsi_panel` 120 Hz 时序与 `2c` 帧同步命令；破解前日常保持 `fb_hz=60 dpu_hz=0` |
+| **着色器全量缓存（已打通 ✅）** | **`aa42044` `cache_seed=1` 已实机验收通过**：流式预热 5,526 文件 Memoryless 缓存（`backboardd 188 ms` / `SpringBoard 165 ms`，`ir3` 命中 `99.6%–100%`，TSENS 峰值 `64.2°C`） | 已突破旧 `var.skel` 256 KiB 上限，冷启无缓存时仍有一次性 `ir3` 编译停顿 | 按需使用 `cache_seed=1` 打包预热缓存 APFS |
+| **原生 120 Hz + O2 硬件 LTPO + 零拷贝（已打通 ✅）** | **`4ce8e70` + `aa42044` 已实机验收通过并并入 `main`（`kernel-0203..0221` + `annibale/0005..0007`）**：原生 120 Hz（`299/299 ok=1`、`estimated=0`）、硬件 LTPO `120↔60 Hz`（`verified 60Hz idle TE dt_us=16564`、8 降 8 醒）、`fb_direct=1` 零拷贝（`3,684` 帧 `99.97%` 命中、`0` fault、1-beat `99.8%`）、S3910P 240 Hz / 1000 Hz 触控（`p50=5.36 ms`） | 默认保持 60 Hz 拷贝安全基线，所有新能力均需显式 boot-args 开启；独立高速摄影核验待做 | 推荐参数见 [`docs/O2_120HZ_TRIALS.md`](O2_120HZ_TRIALS.md) |
 | **控制中心拖影（已修复 ✅）** | **`fefed35` 4 轮实机验收通过** | `tools/line_ui.m` 已移除布局延迟重绘和无锚点回退 | 已固化，后续回归保持观察慢拉与快速撤回 |
 | **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | **`fefed35` 运行时采样证实**：`SettingsApp.CellularTelephonyStateProvider`（`coreTelephonyServerConnection`、`CT C syms getSettings=1`、`SwiftUI.ListCollectionViewCell acc="" els=[]`）对已扩充的 ObjC 代理选择器（`getInternetDataStatus*` / `getDataStatusBasic*` / `PSCellularDataSettingsDetail` 等）**运行时 0 次命中** | 核查私有 C ABI `_CTServerConnectionGetCellularDataSettings` 签名与 `coreTelephonyServerConnection` 实际返回路径 |
 | **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |

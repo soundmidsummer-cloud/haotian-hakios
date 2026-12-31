@@ -120,7 +120,11 @@ diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
 index a55f665..e529f97 100644
 --- a/arch/arm64/boot/src/run.c
 +++ b/arch/arm64/boot/src/run.c
-@@ -243,6 +243,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -180 +180,2 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+-	int fw_off = 0;
++	int fw_off = 0;
++	fw_hw.panel[0] = 0; /* Never reuse a previous run's display selection. */
+@@ -243,6 +244,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	int torch_requested = 0;
  	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
  	int camera_requested = 0;
@@ -129,7 +133,7 @@ index a55f665..e529f97 100644
  	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
  	gamut_p3 = 0;
  	/* a run that does not ask for writes does not get them, whatever an earlier run of this
-@@ -255,7 +257,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -255,7 +258,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	hc_requested = 0;
  	for (const char *c = pi.cmdline; *c; c++) {
  		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
@@ -155,7 +159,7 @@ index a55f665..e529f97 100644
  		}
  		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
  		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
-@@ -262,6 +281,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -262,6 +282,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  		    (c[9] == 0 || c[9] == ' ');
  		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
  		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
@@ -169,16 +173,19 @@ index a55f665..e529f97 100644
  		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
  		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
  		    (c[5] == 0 || c[5] == ' ')) {
-@@ -574,7 +600,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
- 	 * authentication (QEMU's cortex-a76) takes the keys' instructions for undefined ones.
+@@ -575,6 +602,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	 */
  	if (g_probe_keys_pa != 0) {
 -		dt_prop_u64(&w, "darwin,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
 +		dt_prop_u64(&w, "hakios,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
  	}
++	/* fw_detect() reads the phone's chosen display0, not the board's default panel. */
++	if (fw_hw.panel[0]) {
++		dt_prop_str(&w, "hakios,panel", fw_hw.panel);
++	}
  	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
  	uint64_t epoch = firmware_epoch();
-@@ -683,6 +709,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -683,6 +714,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	dt_begin(&w, "haptics");
  	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
  	dt_end(&w);
@@ -196,7 +203,7 @@ index a55f665..e529f97 100644
  	/*
  	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
  	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
-@@ -728,20 +765,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -728,20 +770,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  	 * 6, 5, 4, then the small ones 3, 2, 1). Only cores that are off are listed: the one
  	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
  	 */
@@ -243,7 +250,7 @@ index a55f665..e529f97 100644
  				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
  					cpu_mpidr[cpu_count++] = mpidr;
  				} else if (state >= 0) {
-@@ -773,7 +833,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -773,7 +838,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
  		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
  		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
  		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */

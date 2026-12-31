@@ -1,0 +1,134 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -831,8 +831,10 @@
+ 	    size == sizeof(panel) && memcmp(value, panel, sizeof(panel)) == 0;
+ }
+ 
+-/* Same timebase as mach_absolute_time on haotian. Reject delayed MMIO
+- * snapshots, disabled external TE and a tear counter outside the frame. */
++/* DPU TEAR runs on the 19.2 MHz VSync clock while mach_absolute_time() is
++ * 24 MHz under default tb24=1 (exact 5/4) or 19.2 MHz under tb24=0. Reject
++ * unknown timebases, delayed MMIO snapshots, disabled external TE and a
++ * tear counter outside the frame. */
+ static uint64_t
+ dpu_te_edge(void)
+ {
+@@ -842,11 +844,22 @@
+ 	    (dpu_reg(i + INTF_TEAR_START_POS) & 0xffffu) != init) return 0;
+ 	uint64_t before = mach_absolute_time();
+ 	uint32_t count = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
+-	uint64_t now = mach_absolute_time(), ns;
+-	if (count < init || now - before > 1920u) return 0;
+-	uint64_t elapsed = (uint64_t)(count - init) * div;
++	uint64_t now = mach_absolute_time(), ns = 0, span_ns = 0;
++	if (count < init) return 0;
++	absolutetime_to_nanoseconds(now - before, &span_ns);
++	if (span_ns > 100000ULL) return 0;
++	uint64_t elapsed_19m2 = (uint64_t)(count - init) * div;
++	if (elapsed_19m2 > 384000u) return 0;
+ 	absolutetime_to_nanoseconds(19200u, &ns);
+-	if (ns != 1000000u || elapsed > 384000u || now < elapsed) return 0;
++	uint64_t elapsed;
++	if (ns == 1000000u) {
++		elapsed = elapsed_19m2;
++	} else if (ns == 800000u) {
++		elapsed = (elapsed_19m2 * 5ULL + 2ULL) / 4ULL;
++	} else {
++		return 0;
++	}
++	if (now < elapsed) return 0;
+ 	return now - elapsed;
+ }
+ 
+@@ -864,8 +877,10 @@
+ bool
+ hakios_dpu_te_ready(unsigned hz)
+ {
+-	uint64_t p = __atomic_load_n(&o2_period, __ATOMIC_ACQUIRE);
+-	return (hz == 60u || hz == 120u) && p * hz >= 18240000u && p * hz <= 20160000u;
++	uint64_t p = __atomic_load_n(&o2_period, __ATOMIC_ACQUIRE), ns = 0;
++	if ((hz != 60u && hz != 120u) || !p) return false;
++	absolutetime_to_nanoseconds(p, &ns);
++	return ns * hz >= 950000000ULL && ns * hz <= 1050000000ULL;
+ }
+ 
+ /* Shared by the timer and the presenter. Never project an idle sample
+@@ -900,9 +915,11 @@
+ 		if (!count) return 0;
+ 		uint64_t measured = delta / count;
+ 		if (measured < p - p / 16 || measured > p + p / 16) return 0;
+-		uint64_t updated = (15 * p + measured + 8) / 16;
+-		unsigned hz = p < 240000u ? 120u : 60u;
+-		if (updated * hz < 18240000u || updated * hz > 20160000u) return 0;
++		uint64_t updated = (15 * p + measured + 8) / 16, p_ns = 0, u_ns = 0;
++		absolutetime_to_nanoseconds(p, &p_ns);
++		unsigned hz = p_ns < 12500000ULL ? 120u : 60u;
++		absolutetime_to_nanoseconds(updated, &u_ns);
++		if (u_ns * hz < 950000000ULL || u_ns * hz > 1050000000ULL) return 0;
+ 		__atomic_store_n(&o2_period, updated, __ATOMIC_RELEASE);
+ 	}
+ 	__atomic_store_n(&o2_edge, sample, __ATOMIC_RELEASE);
+@@ -913,20 +930,41 @@
+ static bool
+ dpu_o2_edges(unsigned hz)
+ {
+-	uint64_t start = mach_absolute_time(), previous = 0, first = 0, ns;
+-	unsigned good = 0;
++	uint64_t start = mach_absolute_time(), previous = 0, first = 0, ns = 0;
++	uint64_t bad_dt_us = 0, tb_ns = 0;
++	unsigned good = 0, calls = 0, zeros = 0, edges = 0;
++	uint32_t cmin = 0xffffu, cmax = 0u;
++	absolutetime_to_nanoseconds(19200u, &tb_ns);
+ 	for (;;) {
+ 		if (!dpu_scan_live()) return false;
++		uint32_t raw_c = dpu_reg(INTF(1) + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++		if (raw_c < cmin) cmin = raw_c;
++		if (raw_c > cmax) cmax = raw_c;
++		calls++;
+ 		uint64_t edge = dpu_te_edge();
+-		if (edge > start && (!previous || edge > previous + 96000u)) {
+-			if (previous) {
+-				absolutetime_to_nanoseconds(edge - previous, &ns);
+-				if (ns * hz < 950000000ULL || ns * hz > 1050000000ULL) break;
+-				good++;
++		if (!edge) {
++			zeros++;
++		} else if (edge > start) {
++			uint64_t gap_ns = 0;
++			bool distinct = !previous;
++			if (!distinct && edge > previous) {
++				absolutetime_to_nanoseconds(edge - previous, &gap_ns);
++				distinct = gap_ns > 5000000ULL;
+ 			}
+-			if (!first) first = edge;
+-			previous = edge;
+-			if (good == 3) break;
++			if (distinct) {
++				edges++;
++				if (previous) {
++					ns = gap_ns;
++					if (ns * hz < 950000000ULL || ns * hz > 1050000000ULL) {
++						bad_dt_us = ns / 1000ULL;
++						break;
++					}
++					good++;
++				}
++				if (!first) first = edge;
++				previous = edge;
++				if (good == 3) break;
++			}
+ 		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+ 		if (ns > 90000000ULL) break;
+@@ -938,6 +976,10 @@
+ 		__atomic_store_n(&o2_period, period, __ATOMIC_RELEASE);
+ 		absolutetime_to_nanoseconds(period, &ns);
+ 		dpu_say("o2 phase hz=%u ticks=%llu ns=%llu\n", hz, period, ns);
++	} else {
++		(void)tb_ns; (void)calls; (void)zeros; (void)cmin; (void)cmax; (void)edges; (void)bad_dt_us;
++		dpu_say("o2 TE diag: tb=%llu calls=%u zero=%u c=%u..%u edges=%u bad_dt=%llu\n",
++		    (unsigned long long)tb_ns, calls, zeros, cmin, cmax, edges, (unsigned long long)bad_dt_us);
+ 	}
+ 	dpu_say("o2 TE target=%u consecutive=%u\n", hz, good);
+ 	return good == 3;

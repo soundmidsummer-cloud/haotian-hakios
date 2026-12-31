@@ -14,8 +14,8 @@
 #     loader's PAC-key stub and panicked on the first signed return;
 #   - Aff2=1 prime cores (MPIDR 0x10000/0x10100 on SM8750): "bootcpu=N" and the /cpus list did
 #     not probe Aff2, so `adb shell start` (bootcpu=7) failed with PSCI error 6.
-# boot/uefi-loader/haotian-multicore.patch ports exactly those main-loader behaviours into a
-# scratch copy; uefi/repo itself is never modified. The loader is built at haotian's
+# haotian-multicore.patch also passes this boot's detected panel to /chosen.
+# All changes are applied to a scratch copy. The loader is built at haotian's
 # PAYLOAD_BASE=0xB9000000 / PAYLOAD_MAX_SIZE=0x04000000.
 set -euo pipefail
 
@@ -52,6 +52,7 @@ PIN=$(awk '/^\[uefi\]/{f=1;next} /^\[/{f=0} f && $1=="sha"{sub("sha[ \t]*=[ \t]*
 
 if [ "$CHECK" = 1 ]; then
 	grep -q '"hakios,secondary-entry"' "$PATCH" || die "patch does not rename the secondary-entry property"
+grep -q '"hakios,panel"' "$PATCH" || die "patch does not pass the detected panel"
 	grep -q 'bootcpu=' "$PATCH" && grep -q 'aff2' "$PATCH" || die "patch does not add the Aff2 bootcpu probe"
 	grep -q 'MAX_MEM_SIZE_LIMIT' "$PATCH" && grep -q '"memsize"' "$PATCH" || die "patch does not add memsize window support"
 	echo "uefi-loader check: ok (provided xnu-uefi pin ${PIN:0:10}, patch $(sha256sum "$PATCH" 2>/dev/null | cut -c1-12 || shasum -a 256 "$PATCH" | cut -c1-12), flags: $HAOTIAN_CFLAGS)"

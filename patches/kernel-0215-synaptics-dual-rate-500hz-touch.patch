@@ -1,0 +1,65 @@
+diff --git a/drivers/board/synaptics.c b/drivers/board/synaptics.c
+index 81cf965..0b1b9b0 100644
+--- a/drivers/board/synaptics.c
++++ b/drivers/board/synaptics.c
+@@ -330,7 +330,11 @@ static uint32_t payload_len;
+ static uint8_t rep_cfg[SYNA_MAX_CFG];
+ static uint32_t rep_cfg_len;
+ 
+-static uint32_t flip, spi_hz = 10000000, trace, force_bitbang, stop_after_step;
++#define SYNA_POLL_IDLE_MS       8u      /* 125 Hz when no finger is down */
++#define SYNA_POLL_FAST_MS       2u      /* 500 Hz while touching (avoids 125/120.5 Hz beat) */
++#define SYNA_FAST_TAIL_MS       300u    /* hold 500 Hz for 300 ms after lift/tap */
++
++static uint32_t flip, spi_hz = 10000000, trace, force_bitbang, stop_after_step, touch_fast;
+ static uint32_t panel_x, panel_y, fw_max_x, fw_max_y;
+ static bool looking_only;
+ 
+@@ -986,7 +990,10 @@ syna_thread(void *arg __unused, wait_result_t w __unused)
+ 		return;
+ 	}
+ 	syna_done();
+-	printf("synaptics: touchscreen ready, %ux%u; polling at 125 Hz\n", fw_max_x, fw_max_y);
++	uint32_t fast_rem_ms = 0;
++	uint32_t last_reports = seen.reports;
++	printf("synaptics: touchscreen ready, %ux%u; polling at %s\n", fw_max_x, fw_max_y,
++	    touch_fast ? "125/500 Hz (touch_fast=1)" : "125 Hz");
+ 	for (uint32_t tick = 1; syna_begin(); tick++) {
+ 		if (!syna_poll_once(tick, &consecutive_errors)) {
+ 			syna_release_all();
+@@ -995,8 +1002,26 @@ syna_thread(void *arg __unused, wait_result_t w __unused)
+ 			syna_done();
+ 			break;
+ 		}
++		uint32_t sleep_ms = SYNA_POLL_IDLE_MS;
++		if (touch_fast) {
++			bool down = false;
++			for (uint32_t id = 0; id < SYNAPTICS_CONTACTS; id++) {
++				if (contact[id].down) {
++					down = true;
++					break;
++				}
++			}
++			if (down || seen.reports != last_reports) {
++				fast_rem_ms = SYNA_FAST_TAIL_MS;
++				last_reports = seen.reports;
++			}
++			if (fast_rem_ms > 0) {
++				sleep_ms = SYNA_POLL_FAST_MS;
++				fast_rem_ms = fast_rem_ms > sleep_ms ? fast_rem_ms - sleep_ms : 0;
++			}
++		}
+ 		syna_done();
+-		syna_sleep_ms(8);
++		syna_sleep_ms(sleep_ms);
+ 	}
+ 	thread_terminate(current_thread());
+ }
+@@ -1035,6 +1060,7 @@ hakios_synaptics_init(void)
+ 	PE_parse_boot_argn("synaptics_bitbang", &force_bitbang, sizeof(force_bitbang));
+ 	PE_parse_boot_argn("synaptics_spi_hz", &spi_hz, sizeof(spi_hz));
+ 	PE_parse_boot_argn("synaptics_trace", &trace, sizeof(trace));
++	PE_parse_boot_argn("touch_fast", &touch_fast, sizeof(touch_fast));
+ 	if (spi_hz < 1000000 || spi_hz > 15000000) {
+ 		printf("synaptics: invalid synaptics_spi_hz=%u (allowed 1..15 MHz)\n", spi_hz);
+ 		return;

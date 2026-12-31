@@ -8,8 +8,9 @@
 
 | 问题 | 工程入口 | 专题与证据 |
 |---|---|---|
+| **O2 原生 120 Hz、硬件 LTPO、零拷贝直扫、Memoryless、S3910P 240 Hz 与 5,526 缓存验收在哪？** | [O2 120 Hz 实机验收](O2_120HZ_TRIALS.md) | [O2 移植评审](O2_120HZ_PORT.md) · [逐项验收](O2_ACCEPTANCE.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | **M1（录屏 / AirPlay 投屏）与 M2（蓝牙 6.0 / A2DP 耳机 / 隔空投送 AirDrop）最新实机验收与排障在哪？** | [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md) | [M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md) · [M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) · [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
-| **`main`（`64ed7b2`，207 补丁）最新工程交接与历史 `fefed35`/`bb8269c`/`16dde6e` 复测在哪？** | [工程交接文档](HANDOFF.md) | [双网桌面回归](FULL_RETEST.md) · [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
+| **`main`（`228` 补丁：整合 `64ed7b2` + `aa42044`）最新工程交接与历史复测在哪？** | [工程交接文档](HANDOFF.md) | [双网桌面回归](FULL_RETEST.md) · [阶段验收](../PORT_STATUS.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | **遗留未闭环项（AirDrop 接收端、BT 耳机音量、设置蜂窝 `Off`、NFC、充电、相机、指纹、App Store）总清单在哪？** | [工程交接文档 · 未解决总清单](HANDOFF.md) | [离线整合清单](OFFLINE.md) · [电池与充电](BATTERY_CHARGING_BRINGUP.md) |
 | 如何确认机型和板级资源？ | [硬件矩阵](../HARDWARE_MATRIX.md) | [设备特征](HARDWARE_PROFILE.md) · [采集证据](EVIDENCE.md) · [证据台账](../EVIDENCE_LEDGER.md) |
 | 镜像来自哪次构建？ | [构建完整性](BUILD_INTEGRITY.md) | [构建记录](../BUILDING.md) · [产物校验](../scripts/pack_record.py) |

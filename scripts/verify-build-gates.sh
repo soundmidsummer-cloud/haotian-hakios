@@ -601,7 +601,7 @@ has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'getInternetDataStatusBasicS
 has "$DIR/darwin26-arm64e/init" 'cache_seed' 'RAM cache reader'
 has "$DIR/darwin26-arm64e/libhakios-gnss.dylib" 'pvtm-submit-gps' 'gpsd live callback'
 has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" 'hklocd: pid=' 'locationd image attribution'
-for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_step gnss_live gnss_probe vm_usercopy; do
+for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_latch fb_cadence fb_fence_wait fb_step fb_direct fb_still touch_rate gnss_live gnss_probe vm_usercopy; do
 	has "$DIR/mach.development.bcm2837" "$arg" "kernel includes opt-in $arg"
 done
 has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'PSCapabilityManager' "libhakios-cellular.dylib hooks Settings capabilities"

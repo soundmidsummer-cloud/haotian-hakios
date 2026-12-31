@@ -1,0 +1,177 @@
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index b0b8296..5877848 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -598,6 +598,37 @@ hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t
+ 	return hakios_backlight_dcs_send_words_ex(words, nwords, length, false);
+ }
+ 
++/* Read-only DSI0 status and command-mode register dump for DPU 120 Hz diagnostics. */
++void hakios_backlight_dsi_dump(void);
++void
++hakios_backlight_dsi_dump(void)
++{
++	bl_choose();
++	lck_mtx_lock(&bl_dsi_lock);
++	if (profile.backend == BL_DCS && profile.dsi == 0x0ae94000u &&
++	    (dsi || dcs_start()) && dsi_reachable(false)) {
++		say("backlight: dsi0: ctrl=%08x st=%08x dma=%08x mdp=%08x dcs=%08x s0=%08x/%08x trig=%08x hs=%08x clk=%08x eot=%08x/%08x idle=%08x mdp2=%08x dma1=%08x\n",
++		    rd(dsi + 0x004u), rd(dsi + 0x008u), rd(dsi + 0x03cu), rd(dsi + 0x040u),
++		    rd(dsi + 0x044u), rd(dsi + 0x058u), rd(dsi + 0x05cu), rd(dsi + 0x084u),
++		    rd(dsi + 0x0bcu), rd(dsi + 0x0c4u), rd(dsi + 0x0c8u), rd(dsi + 0x0ccu),
++		    rd(dsi + 0x194u), rd(dsi + 0x1b8u), rd(dsi + 0x390u));
++	}
++	lck_mtx_unlock(&bl_dsi_lock);
++}
++
++uint32_t hakios_backlight_dsi_status(void);
++uint32_t
++hakios_backlight_dsi_status(void)
++{
++	uint32_t st = 0xffffffffu;
++	lck_mtx_lock(&bl_dsi_lock);
++	if (dsi != 0 && dsi_reachable(false)) {
++		st = rd(dsi + DSI_STATUS);
++	}
++	lck_mtx_unlock(&bl_dsi_lock);
++	return st;
++}
++
+ /* ---- the light, followed ------------------------------------------------------------------------- */
+ 
+ /* the light at `level': false when the panel could not be told (then it is to be tried again) */
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index 3dfbea5..51fa1cd 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -61,6 +61,8 @@ bool hakios_dpu_present_latch(uint64_t *edge, uint32_t *slot);
+ extern boolean_t pmap_valid_address(uint64_t pa);
+ extern bool hakios_backlight_dcs_send_words_ex(const uint32_t *words, unsigned nwords, uint32_t length, bool lp_mode);
+ extern bool hakios_backlight_dcs_send_words(const uint32_t *words, unsigned nwords, uint32_t length);
++extern void hakios_backlight_dsi_dump(void);
++extern uint32_t hakios_backlight_dsi_status(void);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -623,32 +625,71 @@ dpu_look(uint64_t fb_phys)
+ 		    dpu_reg(i + 0xa4u), dpu_reg(i + 0x26cu), dpu_reg(i + 0x2acu), dpu_reg(i + 0x2b0u),
+ 		    dpu_reg(i + 0x2b8u), dpu_reg(i + 0x2c0u), dpu_reg(i + 0x2c4u),
+ 		    dpu_reg(i + 0x2c8u), dpu_reg(i + 0x2ccu));
+-		uint32_t pf0 = dpu_reg(i + 0xacu), pl_prev = dpu_reg(i + 0xb0u);
++		if (g_dpu.display_cc != 0) {
++			vm_offset_t cc = g_dpu.display_cc;
++			dpu_say("dispcc: pll0=%08x/%08x mdp=%08x/%08x pclk0=%08x/%08x byte0=%08x/%08x vsync=%08x/%08x\n",
++			    dpu_rd(cc + 0x0000u), dpu_rd(cc + 0x0004u),
++			    dpu_rd(cc + 0x8150u), dpu_rd(cc + 0x8154u),
++			    dpu_rd(cc + 0x8108u), dpu_rd(cc + 0x810cu),
++			    dpu_rd(cc + 0x8180u), dpu_rd(cc + 0x8184u),
++			    dpu_rd(cc + 0x8168u), dpu_rd(cc + 0x816cu));
++		}
++		hakios_backlight_dsi_dump();
++		uint32_t pf0 = dpu_reg(i + 0xacu), pw = dpu_reg(i + 0x2b0u);
+ 		uint32_t pc_prev = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
+-		uint32_t s_c = 0, s_l = 0, s_f = 0, e_c = 0, e_f = 0, e_ar = 0, max_l = 0;
+-		uint32_t ft_c = 0, ft_l = 0, ft_wr = 0, reloads = 0;
+-		bool in_ro = false, got_ro = false, got_ft = false;
++		uint32_t ar0 = dpu_reg(i + 0x2c0u), pre_ar = ar0, pre_ds = hakios_backlight_dsi_status();
++		uint32_t wr_s_c = 0, wr_s_r = 0, wr_e_c = 0, wr_e_r = 0, ft_c = 0, ft_l = 0, ft_wr = 0;
++		uint32_t mdp_clr_c = 0, mdp_clr_r = 0, mdp_clr_ds = 0;
++		uint32_t ar_chg_c = 0, ar_chg_r = 0, ar_to = ar0;
++		uint32_t r_maxc[3] = {0}, r_f[3] = {0}, r_wr[3] = {0}, r_minwr[3] = {0xffffu, 0xffffu, 0xffffu};
++		uint32_t r_pre_ar[3] = {0}, r_ar[3] = {0}, r_pre_ds[3] = {0}, r_ds[3] = {0};
++		uint32_t reloads = 0;
++		bool got_ws = false, got_we = false, got_ft = false, got_mclr = false, got_archg = false;
+ 		for (unsigned k = 0; k < 125u; k++) {
+ 			delay_for_interval(200, NSEC_PER_USEC);
+-			uint32_t cf = dpu_reg(i + 0xacu), cl = dpu_reg(i + 0xb0u);
++			uint32_t cf = dpu_reg(i + 0xacu), cl = dpu_reg(i + 0xb0u), cw = dpu_reg(i + 0x2b0u);
+ 			uint32_t cc = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++			uint32_t car = dpu_reg(i + 0x2c0u), cds = hakios_backlight_dsi_status();
++			if (cc + 1000u < pc_prev) {
++				if (reloads < 3u) {
++					r_maxc[reloads] = pc_prev;
++					r_f[reloads] = cf;
++					r_wr[reloads] = cw;
++					r_pre_ar[reloads] = pre_ar;
++					r_ar[reloads] = car;
++					r_pre_ds[reloads] = pre_ds;
++					r_ds[reloads] = cds;
++					r_minwr[reloads] = cw;
++				}
++				reloads++;
++			} else if (reloads >= 1u && reloads <= 3u && cw < r_minwr[reloads - 1u]) {
++				r_minwr[reloads - 1u] = cw;
++			}
+ 			if (!got_ft && cf != pf0) {
+-				ft_c = cc; ft_l = cl; ft_wr = dpu_reg(i + 0x2b0u); got_ft = true;
++				ft_c = cc; ft_l = cl; ft_wr = cw; got_ft = true;
+ 			}
+-			if (!got_ro && !in_ro && pl_prev == 0 && cl > 0) {
+-				s_c = cc; s_l = cl; s_f = cf; in_ro = true; max_l = cl; reloads = 0;
+-			} else if (in_ro) {
+-				if (cc + 1000u < pc_prev) reloads++;
+-				if (cl > max_l) max_l = cl;
+-				if (cl == 0) {
+-					e_c = cc; e_f = cf; e_ar = dpu_reg(i + 0x2c0u);
+-					in_ro = false; got_ro = true;
+-				}
++			if (!got_ws && (pw == 0u || pw >= 3200u) && cw > 0u && cw < 3200u) {
++				wr_s_c = cc; wr_s_r = reloads; got_ws = true;
++			}
++			if (!got_we && pw > 0u && pw < 3200u && (cw >= 3200u || cw == 0u)) {
++				wr_e_c = cc; wr_e_r = reloads; got_we = true;
++			}
++			if ((got_we || got_ft) && !got_mclr && cds != 0xffffffffu && (cds & 0x4u) == 0u) {
++				mdp_clr_c = cc; mdp_clr_r = reloads; mdp_clr_ds = cds; got_mclr = true;
++			}
++			if (!got_archg && car != ar0) {
++				ar_chg_c = cc; ar_chg_r = reloads; ar_to = car; got_archg = true;
+ 			}
+-			pl_prev = cl; pc_prev = cc;
++			pc_prev = cc; pw = cw; pre_ar = car; pre_ds = cds;
+ 		}
+-		dpu_say("intf1 phase: start_c=%u(l=%u f=%u) end_c=%u(f=%u max_l=%u reloads=%u ar=%08x) ftick_c=%u(l=%u wr=%u)\n",
+-		    s_c, s_l, s_f, e_c, e_f, max_l, reloads, e_ar, ft_c, ft_l, ft_wr);
++		dpu_say("intf1 phase: wr_s=%u(r=%u) wr_e=%u(r=%u) ft=%u(l=%u wr=%u) mdp_clr=%u(r=%u ds=%x) ar_chg=%u(r=%u %x->%x)\n",
++		    wr_s_c, wr_s_r, wr_e_c, wr_e_r, ft_c, ft_l, ft_wr,
++		    mdp_clr_c, mdp_clr_r, mdp_clr_ds, ar_chg_c, ar_chg_r, ar0, ar_to);
++		dpu_say("intf1 te: r=%u [1:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [2:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x] [3:max=%u f=%u wr=%u/%u ar=%x/%x ds=%x/%x]\n",
++		    reloads,
++		    r_maxc[0], r_f[0], r_wr[0], r_minwr[0], r_pre_ar[0], r_ar[0], r_pre_ds[0], r_ds[0],
++		    r_maxc[1], r_f[1], r_wr[1], r_minwr[1], r_pre_ar[1], r_ar[1], r_pre_ds[1], r_ds[1],
++		    r_maxc[2], r_f[2], r_wr[2], r_minwr[2], r_pre_ar[2], r_ar[2], r_pre_ds[2], r_ds[2]);
+ 	}
+ }
+ 
+@@ -1020,9 +1061,10 @@ dpu_o2_edges(unsigned hz)
+ 	return good == 3;
+ }
+ 
+-/* Present-only 60 Hz may inherit a 120 Hz external TE pin (haotian O2 runs
+- * 120.69 Hz TE while INTF1 scans every 2nd pulse at 60.34 Hz). Accept 2x TE
+- * only when requested, publishing the verified 2*TE scanout period at 60 Hz. */
++/* Inherited 60 Hz scanout (and 60 Hz rollback) on haotian O2 may observe a
++ * 120.69 Hz external TE pin while INTF1 scans every 2nd pulse at 60.34 Hz.
++ * Accept 2x TE when requested, publishing the verified 2*TE period at 60 Hz.
++ * 120 Hz confirmation still requires 1:1 120 Hz scanout + 120 Hz TE (div=1). */
+ static bool
+ dpu_o2_edges_60(bool allow_2x)
+ {
+@@ -1095,7 +1137,7 @@ dpu_o2_restore(void)
+ {
+ 	dpu_o2_reset_phase();
+ 	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true) &&
+-	    dpu_o2_timing(1u, NULL) && dpu_o2_window(60u) && dpu_o2_edges(60u);
++	    dpu_o2_timing(1u, NULL) && dpu_o2_window(60u) && dpu_o2_edges_60(true);
+ 	o2_state = ok ? O2_RESTORED : O2_FAULT;
+ 	dpu_say("o2 trial restore60=%u\n", ok ? 1u : 0u);
+ 	return ok;
+@@ -1125,7 +1167,7 @@ dpu_o2_trial(void)
+ 	    g_dpu.buffer_pa[0] != SPLASH_PHYS || g_dpu.dst_w[0] != 720u ||
+ 	    g_dpu.dst_w[1] != 720u || !dpu_o2_identity() || !dpu_scan_live() ||
+ 	    dpu_reg(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) != 0x80000001u ||
+-	    !dpu_o2_window(60u) || !dpu_o2_edges_60(present_only)) {
++	    !dpu_o2_window(60u) || !dpu_o2_edges_60(true)) {
+ 		dpu_say("o2 trial skipped: identity, geometry or 60 Hz preconditions\n");
+ 		return true;
+ 	}

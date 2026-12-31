@@ -1,0 +1,62 @@
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -160,9 +160,11 @@
+ #include "air_metal_resource_private.h"
+ #include "air_metal_state.inc"
+ 
+-/* freedreno_resource.c (tools/mesa/rebase-26/0009): the resource's contents stop mattering to the
+- * next batch that draws into it, which then does not read it back into GMEM. */
+-void fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc);
++/* freedreno_draw.c (haotian annibale/0005, K90 0040): the next draw needs nothing of what these
++ * color buffers (bit i for cbufs[i]) hold, and its batch does not read them back into GMEM. */
++void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask);
++/* ... and nothing after the last draw needs these, which its batch then does not write out of GMEM. */
++void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs);
+ 
+ /* A sampler is a Gallium state object and nothing more. The state it was built from is
+  * not kept: a refusal about a sampler happens while it is being created, where the
+diff --git a/tools/mesa/air/air_metal_render.h b/tools/mesa/air/air_metal_render.h
+--- a/tools/mesa/air/air_metal_render.h
++++ b/tools/mesa/air/air_metal_render.h
+@@ -742,7 +742,9 @@
+ 	 * attachment i, on the pass's first draw only and 0 on the others. Appended, like the
+ 	 * fields above it, and filled by the same driver build. What the library does with it is
+ 	 * a hint to the GPU driver that the attachment's contents can be left out of the tile
+-	 * memory; the picture is the same with it ignored.
++	 * memory; the picture is the same with it ignored. Likewise on the pass's last draw,
++	 * bit 16 + i for attachment i and bit 24 for depth and stencil together: what the pass
++	 * does not store (MTLStoreActionDontCare).
+ 	 */
+ 	unsigned discard;
+ 	/* { r, g, b, a } of -setBlendColorRed:green:blue:alpha:, or NULL for {0, 0, 0, 0}. */
+diff --git a/tools/mesa/air/air_metal_render_draw.inc b/tools/mesa/air/air_metal_render_draw.inc
+--- a/tools/mesa/air/air_metal_render_draw.inc
++++ b/tools/mesa/air/air_metal_render_draw.inc
+@@ -522,8 +522,6 @@
+       fb.zsbuf = zsurf;
+    }
+    state_framebuffer(device, &fb);
+-   /* rwa_draw.discard: preserve rsc->valid; marking undefined drops GMEM tile resolve
+-    * when writeMask is 0 and corrupts multi-pass offscreen widget rendering. */
+    /* The viewport, and now its z as well. Gallium's window depth is
+     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
+     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
+@@ -772,7 +770,17 @@
+        * time sits in fd_draw_vbo outside that function. The address decides which. */
+       {
+          uint64_t call_began = draw_mark(), call_took;
++         /* The pass's first draw: what MTLLoadActionDontCare attachments held is not wanted.
++          * CoreAnimation's full-screen pass has an RGBA16Float one, 25 MB that every frame read
++          * back into GMEM. */
++         unsigned undefined = device->software ? 0 : draw->discard & 0xffu;
++         if (undefined)
++            fd_cbufs_undefined(pipe, undefined);
+          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
++         if (undefined)
++            fd_cbufs_undefined(pipe, 0);
++         if ((draw->discard >> 16) != 0 && !device->software)
++            fd_cbufs_discard(pipe, (draw->discard >> 16) & 0xffu, (draw->discard >> 24) & 1u);
+          call_took = draw_mark() - call_began;
+          if (call_took > 20000) {
+             Dl_info where = { 0 };

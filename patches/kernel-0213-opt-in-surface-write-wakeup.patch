@@ -1,0 +1,190 @@
+diff --git a/drivers/iokit/BoardGPU.cpp b/drivers/iokit/BoardGPU.cpp
+index 33de4b9..2238910 100644
+--- a/drivers/iokit/BoardGPU.cpp
++++ b/drivers/iokit/BoardGPU.cpp
+@@ -38,6 +38,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOSubMemoryDescriptor.h>
++#include <kern/thread.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+@@ -380,10 +381,36 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
+ 	return true;
+ }
+ 
++/* gGPULock protects registration, the condition and wakeup together.
++ * The presenter owns a reference to its surface throughout sleep. It holds
++ * neither fSwapLock nor gGPULock on entry. Use the exact surface as event. */
++static unsigned gSurfaceWaiters;
++
++static void
++publishSurfaceWrite(MiniIOSurface * surface, uint32_t fence)
++{
++	__atomic_store_n(&surface->drawn, fence, __ATOMIC_RELEASE);
++	if (gSurfaceWaiters != 0) IOLockWakeup(gGPULock, &surface->drawn, false);
++}
++
++void
++MiniIOSurfaceWaitForWrite(MiniIOSurface * surface, uint32_t previous, uint64_t deadline)
++{
++	if (previous == 0 || !gGPULock) return;
++	IOLockLock(gGPULock);
++	while (MiniIOSurfaceDrawMark(surface) == previous && mach_absolute_time() < deadline) {
++		gSurfaceWaiters++;
++		int result = IOLockSleepDeadline(gGPULock, &surface->drawn, deadline, THREAD_UNINT);
++		gSurfaceWaiters--;
++		if (result != THREAD_AWAKENED) break;
++	}
++	IOLockUnlock(gGPULock);
++}
++
+ bool
+ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ {
+-	uint32_t fence = surface->drawn;
++	uint32_t fence = MiniIOSurfaceDrawMark(surface);
+ 	bool done = true;
+ 	bool syncCache = false;
+ 
+@@ -2346,7 +2373,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 			b->fence[prioCount >= 2 && submitPrio != 0 ? 1 : 0] = published;
+ 			if (request->fence && b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
+ 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+-				b->surface->drawn = request->fence;
++				publishSurfaceWrite(b->surface, request->fence);
+ 			}
+ 		}
+ 	}
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index caf6480..140e6b3 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -175,6 +175,7 @@ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+ static TUNABLE(uint32_t, gMatchHz, "fb_match", 0);
+ static uint32_t gMeasuredHz, gScanLost;
+ static TUNABLE(uint32_t, gPanelTrial, "dpu_sync", 0);
++static TUNABLE(uint32_t, gFenceWait, "fb_fence_wait", 0);
+ static TUNABLE(uint32_t, gCadence, "fb_cadence", 0);
+ static TUNABLE(uint32_t, gLatch, "fb_latch", 0);
+ static const char * const frameFields[] = {
+@@ -683,6 +684,7 @@ public:
+ 	/* One presenter owns the buckets. Queue admission failures come from producers. */
+ 	uint64_t fCadStart, fCadPrevious, fCadMax;
+ 	uint32_t fCadSecond, fCadTaken, fCadEstimated, fCadLost, fCadQueueLost;
++	uint32_t fDrawWaits, fDrawStale, fCadWaits, fCadStale;
+ 	IOMobileFramebufferUserClient * fListeners[4];
+ 	void present(const uint8_t * swap, uint64_t requested = 0);
+ 	void completeSwap(uint32_t id, uint64_t requested, uint64_t ready, uint64_t taken, bool current);
+@@ -1685,7 +1687,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
+ 	 * The surface it came from and the low bits of its last GPU submission ride in the time's top bits -- a run is far
+ 	 * shorter than 2^40 ns -- for telling which buffer a frame that flickers was: tools/recording.py writes them to tags.txt
+ 	 */
+-	frame->nanoseconds = (since_start & ((1ull << 40) - 1)) | (uint64_t) (s->sid & 0xffff) << 40 | (uint64_t) (s->drawn & 0xff) << 56;
++	frame->nanoseconds = (since_start & ((1ull << 40) - 1)) | (uint64_t) (s->sid & 0xffff) << 40 | (uint64_t) (MiniIOSurfaceDrawMark(s) & 0xff) << 56;
+ 	to = (uint8_t *) (frame + 1);
+ 	/* (a frame of another surface than the first, smaller, or one whose rows are not in its memory: not recorded) */
+ 	if (header->width == 0 || header->height == 0 ||
+@@ -2615,12 +2617,14 @@ IOMobileFramebuffer::finishPresent(uint32_t id, uint64_t requested)
+ 		uint32_t sec = (uint32_t)(micros(at - fCadStart) / 1000000ULL);
+ 		if (sec > fCadSecond) {
+ 			uint32_t queue = __atomic_exchange_n(&fCadQueueLost, 0u, __ATOMIC_RELAXED);
+-			IOLog("MiniIOMobileFramebuffer: o2 cadence sec=%u hz=%u taken=%u estimated=%u dropped=%u queue=%u max_us=%llu\n",
+-			    fCadSecond, refreshHz(), fCadTaken, fCadEstimated, fCadLost, queue, micros(fCadMax));
++			IOLog("MiniIOMobileFramebuffer: o2 cadence sec=%u hz=%u taken=%u estimated=%u dropped=%u queue=%u waits=%u stale=%u max_us=%llu\n",
++			    fCadSecond, refreshHz(), fCadTaken, fCadEstimated, fCadLost, queue, fCadWaits, fCadStale, micros(fCadMax));
+ 			fCadSecond = sec;
+-			fCadTaken = fCadEstimated = fCadLost = 0;
++			fCadTaken = fCadEstimated = fCadLost = fCadWaits = fCadStale = 0;
+ 			fCadMax = 0;
+ 		}
++		fCadWaits += fDrawWaits;
++		fCadStale += fDrawStale;
+ 		if (!taken) {
+ 			fCadLost++;
+ 		} else {
+@@ -2674,6 +2678,7 @@ IOMobileFramebuffer::presenter(void)
+ 			bindDrawer(0, "the presenter");
+ 		}
+ 		fReadyAt = fSubmittedAt = 0;
++		fDrawWaits = fDrawStale = 0;
+ 		if (fBlocked) {
+ 			dropQueuedSwap();
+ 		} else {
+@@ -2729,23 +2734,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
+ 		}
+-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
+-			uint64_t waitedUs = 0;
+-
+-			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+-				delay_for_interval(200, NSEC_PER_USEC);
+-				waitedUs += 200;
++		uint32_t mark = MiniIOSurfaceDrawMark(s);
++		if (slot < SHOWN_SLOTS && fShown[slot].drawn == mark && mark != 0) {
++			if (fLatch && gFenceWait == 1) {
++				MiniIOSurfaceWaitForWrite(s, mark, mach_absolute_time() + usToAbs(SWAP_NEW_MS * 1000));
++			} else {
++				for (unsigned us = 0; us < SWAP_NEW_MS * 1000 && MiniIOSurfaceDrawMark(s) == mark; us += 200)
++					delay_for_interval(200, NSEC_PER_USEC);
+ 			}
+ 			fStatStale++;
+-			if (s->drawn == fShown[slot].drawn) {
++			fDrawWaits++;
++			if (MiniIOSurfaceDrawMark(s) == mark) {
+ 				fStatStaleShown++;
++				fDrawStale++;
+ 			}
+ 		}
+ 		if (slot == SHOWN_SLOTS) {
+ 			slot = fShownNext++ % SHOWN_SLOTS;
+ 			fShown[slot].sid = s->sid;
+ 		}
+-		fShown[slot].drawn = s->drawn;
++		fShown[slot].drawn = MiniIOSurfaceDrawMark(s);
+ 	}
+ 	if (fFlipCount != 0 && fGraphics) {
+ 		pollFlipSettle();
+@@ -3270,7 +3278,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		if (surfaces[0] != NULL) {
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
+-			    surfaces[0]->sid, surfaces[0]->drawn);
++			    surfaces[0]->sid, MiniIOSurfaceDrawMark(surfaces[0]));
+ 		}
+ 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
+ 		/*
+diff --git a/drivers/iokit/MiniIOSurface.cpp b/drivers/iokit/MiniIOSurface.cpp
+index b6a32b3..226e3ef 100644
+--- a/drivers/iokit/MiniIOSurface.cpp
++++ b/drivers/iokit/MiniIOSurface.cpp
+@@ -3068,7 +3068,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t
+ static void
+ surfaceSyncWithGPU(MiniIOSurface * s)
+ {
+-	const uint32_t fence = s->drawn;
++	const uint32_t fence = MiniIOSurfaceDrawMark(s);
+ 
+ 	if (fence == 0 || fence == s->cpuSynced) {
+ 		return;
+diff --git a/drivers/iokit/MiniIOSurface.h b/drivers/iokit/MiniIOSurface.h
+index dab9c66..0040ccd 100644
+--- a/drivers/iokit/MiniIOSurface.h
++++ b/drivers/iokit/MiniIOSurface.h
+@@ -231,6 +231,14 @@ void            MiniIOSurfaceReport(uint64_t * count, uint64_t * bytes, uint64_t
+ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint64_t * waitedUs);
+ /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
+ void            MiniIOSurfaceClearKept(void);
++/* The mark is published by BoardGPU after a complete submission. It is
++ * not a completion fence until MiniIOSurfaceDrawn has waited for it. */
++static inline uint32_t
++MiniIOSurfaceDrawMark(const MiniIOSurface * surface)
++{
++	return __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
++}
++void MiniIOSurfaceWaitForWrite(MiniIOSurface * surface, uint32_t previous, uint64_t deadline);
+ /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+ IOReturn        MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t name, uint64_t target, uint32_t timeoutMs);

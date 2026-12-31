@@ -1,0 +1,16 @@
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 911925a..f1d0451 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -2703,11 +2703,6 @@ presentHoldUntil(uint64_t ready, uint64_t requested)
+ {
+ 	if (!requested) return 0;
+ 	uint64_t target = continuoustime_to_absolutetime(requested);
+-	uint64_t lead = gFrameInfoLeadUs ? usToAbs(gFrameInfoLeadUs > 6000u ? 6000u : gFrameInfoLeadUs) : 0;
+-	if (lead) {
+-		if (target > UINT64_MAX - lead) return 0;
+-		target += lead;
+-	}
+ 	uint64_t period, next = nextPanelPulse(ready, 0, &period);
+ 	if (!next || target <= next + period / 2 || target - ready > 3 * period) return 0;
+ 	uint64_t skip = (target - next + period / 2) / period;

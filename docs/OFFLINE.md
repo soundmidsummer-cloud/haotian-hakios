@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**状态口径（2026-12-31）**：**`main` 与 `feat/k90-dualboot-media-camera` 已同步至 `64ed7b2` 实机验收基线（`199 kernel + 8 OpenCore = 207` 补丁，`docs/PATCHES.sha256` 221 项）**——已纯 RAM 真机验收通过：`--mem-window 16gb`（`13,280 MB` / `12.97 GiB` 物理内存窗口）、控制中心返回桌面无残影（`fefed35` 4 轮）、`cache_dump.c` 递归导出 5,139 文件 / `56.46 MB`、**M1 100% 闭环**（控制中心屏幕录制 `485fb62` + AirPlay 屏幕镜像 `c4eb961`）、**Wi-Fi 长时稳定与重连修复**（`c4de3f2`，`link_lost=0`）、**Apple 地图与 Safari 浏览器定位正常**（`c4de3f2`）、**蓝牙 6.0 开关 / 小米电视 SSP 配对 / A2DP 蓝牙耳机音频播放**（`8a89136` / `25639ec` / `c4de3f2`）、照片分享秒开，以及 **M2-B 隔空投送（AirDrop）5 GHz 与 2.4 GHz 双频发送**（`886462a` + `64ed7b2` RFC 8200 IPv6 分片 `1,088+` 次）。**遗留部分通过项**：另一台 iPhone → 本机接收端弹窗（5 GHz 未找到用户 / 2.4 GHz 4 次 TCP `49970` 握手后 `SharingViewService` 未拉起）、蓝牙耳机音量键/滑块联动、设置顶层「蜂窝网络」`Off`、后台 `gpsd` 偶发 `SIGABRT`、全量缓存暂存上限与真 120 Hz TE。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-31）**：**`main` 已整合 `64ed7b2`（M1/M2）与 `aa42044`（原生 120 Hz + O2 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存），累计 `220 kernel + 8 OpenCore = 228` 补丁 + `annibale/0001..0007`（`docs/PATCHES.sha256` 245 项）**——所有新增显示/触控/缓存开关均默认关闭，保留 60 Hz 纯 RAM 零刷写安全基线。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 
@@ -27,7 +27,8 @@
 |0177|`init/init.c` `etc/var.skel` 缓冲区 `32 KiB -> 256 KiB`（同步放宽 `pack-darwin26-boot.sh` 校验上限），并向 `boot/uefi-loader` 移植 `memsize` 窗口支持。**`bb8269c` 已真机验证**：`set aside 13280 MB of RAM`（`claim status 0`）、499 文件缓存一次物化（`var.skel 120,119 B`，`42 checks, 0 failed`），`backboardd` `2213 ms` / `SpringBoard` `3502 ms`，`rows 0 0` `3 -> 1` 次，0 故障。|
 |0178–0183|`fefed35`（4 轮复测验收控制中心无拖影与 `cache_dump.c` 递归导出 5,139 文件 / `56.46 MB`）及 `O2` 刷新率/流式缓存/GNSS/用户拷贝试验开关（详见 `FULL_RETEST.md` 与 `O2_GNSS_TRIALS.md`）。|
 |0184–0186|SM8750 Iris VPU35 硬编解码（`/dev/hakios-iris`）、`MiniM2Scaler`（`AppleM2ScalerCSCDriver` 1:1 YUV `bcopy` 与异步回调 UAF 修复）及 Wi-Fi TX 上行解限 / 5 GHz VHT80 速率上报。**`485fb62` + `c4eb961` 已 100% 实机验收 M1**：控制中心屏幕录制保存相册并正常回放、AirPlay `1206×2622` 屏幕镜像最高 `21.08 Mbps` / `52.9–60.9 fps` 清晰流畅（详见 `M1_DIAG_RCA_2026-12-28.md`）。|
-|0187–0200|WCN7861 蓝牙 6.0 用户态（`H4:POSIX` / `BT_Q_ACI_VSC` / `Keychains` / 开关与 SSP 配对 / `BTAudioHALPlugin` + `bluetoothaudiod` + `BTServer.avrcp` A2DP 耳机音频）、`awdl0` / `IO80211P2PInterface` / `ath12k` AWDL 引擎（64 槽 RX 环、5 s 静默宽限、RXDMA 错误环收割防掉线、`0x05ec` SNAP 解封、TCP MSS=864 钳制、RFC 8200 IPv6 分片绕过 `1024 B` 离信道发送硬上限）。**`c4de3f2` / `886462a` / `64ed7b2` 已实机验收**：Wi-Fi 长时不掉线且重连正常、地图与浏览器定位正常、蓝牙开关/SSP/A2DP 耳机音频正常、5 GHz 与 2.4 GHz 本机 → iPhone 隔空投送发送均顺利完成；遗留：另一台 iPhone → 本机接收端弹窗未拉起与蓝牙耳机音量联动（详见 `M2_AIRDROP_BT_AWDL_2026-12-29.md`）。|
+|0187–0200|WCN7861 蓝牙 6.0 用户态（`H4:POSIX` / `BT_Q_ACI_VSC` / `Keychains` / 开关与 SSP 配对 / `BTAudioHALPlugin` + `bluetoothaudiod` + `BTServer.avrcp` A2DP 耳机音频）、`awdl0` / `IO80211P2PInterface` / `ath12k` AWDL 引擎（64 槽 RX 环、5 s 静默宽限、RXDMA 错误环收割防掉线、`0x05ec` SNAP 解封、TCP MSS=864 钳制、RFC 8200 IPv6 分片绕过 `1024 B` 离信道发送硬上限）。**`c4de3f2` / `886462a` / `64ed7b2` 已实机验收**：Wi-Fi 长时不掉线且重连正常、地图与浏览器定位正常、蓝牙开关/SSP/A2DP 耳机音频正常、5 GHz 与 2.4 GHz 本机 → iPhone 隔空投送发送均顺利完成；遗留：另一台 iPhone → 本机接收端弹窗未拉起、蓝牙耳机音量联动与 iPhone 经典配对超时（详见 `M2_AIRDROP_BT_AWDL_2026-12-29.md`）。|
+|0201–0221 + `annibale/0005..0007`|由 `port/iphone17promax`（`4ce8e70` + `aa42044`）顺延整合：GNSS QMI 探测（`0201..0202`）、O2 面板原生 120 Hz 手动 `CTL_START` 与锁存 Present/FrameInfo（`0203..0214`）、S3910P 500 Hz 双速触控与 `fb_dirty`/`adreno8_hurry`/`fb_lead_us=0`（`0215..0218`）、`fb_direct=1` SM8750 `apps-smmu CB 6` 零拷贝直扫（`0219`）、S3910P `240 Hz` 硬件报点 + `1 ms/1000 Hz` 活跃轮询（`0220`）、O2 硬件 LTPO `120↔60 Hz` 空闲降频 `fb_still=1`（`0221`），以及 Memoryless 第二颜色附件 + A830 32-wave IFPC（`annibale/0005..0007`）。**`4ce8e70` + `aa42044` 已实机验收通过**（全部显式开关 opt-in，详见 `O2_120HZ_TRIALS.md`）。|
 |上游|五个 checkout 保持 upstream.lock。定时 sync-upstream.sh --check 会另行报告浮动 ref。核查时 kernel common 到 af2c28996a，含 BoardGPU 和板工具变化，参考 k90-port 到 9c4ad31dae。均未擅自换钉。Annibale 构建另锁内核 c8102945、用户态 3b33f375、Mesa 26.2.5。|
 
 ## 未解决子系统清单
@@ -35,9 +36,7 @@
 |子系统|现状|主要阻塞 / 下一步|
 |---|---|---|
 |M2-B 隔空投送接收端（iPhone → 本机）|**5 GHz 与 2.4 GHz 本机 → iPhone 发送已通过（`64ed7b2`）**；早期 `07908b9` 曾通过 2.4 GHz 接收|`64ed7b2` 下 5 GHz 对端未找到本机，2.4 GHz 对端 4 次完成 TCP `49970` 握手但 `SharingViewService` 未拉起弹窗；下一步用 `OS_ACTIVITY_DT_MODE=1` 抓 `sharingd`/`rapportd` 日志收口|
-|蓝牙耳机音量联动|**蓝牙 6.0、开关、SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**|音量键/滑块暂未改变蓝牙耳机响度；待核查 AVRCP Absolute Volume / 软件增益路径|
-|着色器全量缓存暂存上限|**`fefed35` `cache_dump.c` 已导出全量 5,139 文件 / `56.46 MB`**|超过 `var.skel` 256 KiB / 32 MiB 暂存上限；需在 `init.c` 支持归档解压并放开暂存预算|
-|真 120 Hz 物理 TE 切换|DPU 就绪（`7066 us` 读出），物理 TE 仍 `~60.3 Hz`|4 组 DCS 变体未切换 TE；对照厂商 `mi_dsi_panel` 帧同步命令，破解前保持 `fb_hz=60 dpu_hz=0`|
+|蓝牙耳机音量联动与 iPhone 经典配对|**蓝牙 6.0、开关、小米电视 SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**|音量键/滑块暂未改变蓝牙耳机响度；与另一台 iPhone 经典蓝牙直连配对仍超时无弹窗；HFP/SCO 通话待验|
 |设置顶层「蜂窝网络」`Off`|子页与控制中心按钮正常，首页仍 `Off / 关闭`|`fefed35` 采样证实 ObjC 代理 0 命中；需核查私有 C `_CTServerConnectionGetCellularDataSettings`|
 |后台 `gpsd` 偶发 `SIGABRT`|**Apple 地图与 Safari 浏览器定位已正常显示（`c4de3f2`）**|后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前定位显示）；待后续专项清理|
 |NFC|`kernel-0141` `ST21NFC@0x08` 默认待机（`nfc_sm8750=0`）|`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截；无 Apple SE/`passd` 硬件|

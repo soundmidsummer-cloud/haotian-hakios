@@ -7,7 +7,7 @@
 
 `uefi/repo` 本身不改；构建在 `work/xuefi-loader-build/` 的临时副本上进行。
 
-## 为什么需要补丁 `haotian-multicore.patch`（sha256 `9d2a2986…`）
+## 为什么需要补丁 `haotian-multicore.patch`
 
 xnu-uefi `v0.8.0` 的 loader 早于锁定内核（`hakios-xnu-kernel@f6255b62`）当前的 loader 约定，缺两处：
 
@@ -18,9 +18,11 @@ xnu-uefi `v0.8.0` 的 loader 早于锁定内核（`hakios-xnu-kernel@f6255b62`�
    列表直接 `wanted << core_shift`，不探测 Aff2，导致 `adb shell start` 默认 `bootcpu=7` 落到 0x700：
    `core 700 did not start: PSCI error 6`（H-154.4）。
 
-补丁只移植主仓 loader（pinned kernel `arch/arm64/boot`，含 `kernel-0003` 等）已有的同一套行为：
+补丁移植主仓 loader（pinned kernel `arch/arm64/boot`，含 `kernel-0003` 等）已有的行为，包括
 `bootcpu=` 的 Aff2 探测、`/cpus` 列表的 Aff2 探测与 `small-core`/`cluster-type` 分类、
 `hakios,secondary-entry` 属性名、`secondary_cpu_entry` dcache clean 范围 0x100→0x200。
+
+从 0186 起，[O2 切档](../../docs/O2_120HZ_TRIALS.md) 还使用 `/chosen/hakios,panel`。常驻 loader 每次启动先清空上次面板名称，再传递本次从手机设备树检测到的 display0 名称。没有名称时不写该属性。下文固定散列对应旧构建，当前补丁和 EFI 的散列见各自的 `loader.build.json`。
 
 ## 构建
 

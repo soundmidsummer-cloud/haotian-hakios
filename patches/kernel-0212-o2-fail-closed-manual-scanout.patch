@@ -1,0 +1,560 @@
+diff --git a/drivers/board/backlight.c b/drivers/board/backlight.c
+index 5877848..85f985b 100644
+--- a/drivers/board/backlight.c
++++ b/drivers/board/backlight.c
+@@ -616,6 +616,14 @@ hakios_backlight_dsi_dump(void)
+ 	lck_mtx_unlock(&bl_dsi_lock);
+ }
+ 
++/* CPU-stop only, after DSI setup. No sleeping lock, mapping or clock writes. */
++uint32_t hakios_backlight_dsi_quiesced_status(void);
++uint32_t
++hakios_backlight_dsi_quiesced_status(void)
++{
++	return dsi_reachable(false) ? rd(dsi + DSI_STATUS) : 0xffffffffu;
++}
++
+ uint32_t hakios_backlight_dsi_status(void);
+ uint32_t
+ hakios_backlight_dsi_status(void)
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index aeb76b2..acf9071 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -68,7 +68,10 @@ bool hakios_dpu_o2_manual(void);
+ static void dpu_o2_diag_te(const char *tag);
+ static bool o2_manual_start;
+ static uint32_t o2_saved_vsync, o2_saved_ar;
+-static void dpu_o2_wait_tx_idle(bool may_sleep);
++extern uint32_t hakios_backlight_dsi_quiesced_status(void);
++extern bool hakios_thermal_o2_fresh(void);
++static bool dpu_scan_live(void);
++static bool dpu_o2_wait_tx_idle(bool may_sleep);
+ static uint64_t dpu_te_edge(void);
+ #endif
+ 
+@@ -221,6 +224,7 @@ static struct {
+ 	bool clean;                     /* enforce latch ownership on triple/native transitions */
+ 	bool verify_clock;
+ 	bool quiescing;
++	bool tx_fault;
+ 	bool pending_manual;
+ 	uint32_t pending_frame;
+ 	uint64_t last_kick;
+@@ -710,17 +714,36 @@ dpu_o2_diag_te(const char *tag)
+ 	    r_maxc[2], r_f[2], r_wr[2], r_minwr[2], r_pre_ar[2], r_ar[2], r_pre_ds[2], r_ds[2]);
+ }
+ 
+-static void
++/* CPU-stop quiesce cannot acquire the sleeping brightness lock. */
++static uint32_t
++dpu_o2_status(void)
++{
++	return g_dpu.quiescing ? hakios_backlight_dsi_quiesced_status() : hakios_backlight_dsi_status();
++}
++
++static bool
++dpu_o2_idle(uint32_t ds)
++{
++	/* Both MDP and DMA have to finish. An inaccessible DSI is not idle. */
++	return ds != 0xffffffffu && (ds & 0x6u) == 0u;
++}
++
++static bool
+ dpu_o2_wait_tx_idle(bool may_sleep)
+ {
+ 	uint32_t c = CTL(g_dpu.ctl);
++	uint64_t start = mach_absolute_time();
+ 	for (unsigned w = 0; w < 120u; w++) {
+-		uint32_t ds = hakios_backlight_dsi_status();
+-		bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
+-		if (dsi_idle && dpu_reg(c + CTL_START) == 0u) return;
++		if (!dpu_scan_live()) return false;
++		uint32_t ds = dpu_o2_status();
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++		if (ns >= 12000000ULL || !dpu_scan_live()) return false;
++		if (dpu_o2_idle(ds) && dpu_reg(c + CTL_START) == 0u) return true;
+ 		if (may_sleep) delay_for_interval(100, NSEC_PER_USEC);
+ 		else delay(100);
+ 	}
++	return false;
+ }
+ 
+ bool
+@@ -735,7 +758,7 @@ void
+ hakios_dpu_o2_cal_kick(void)
+ {
+ 	static uint64_t last_cal_kick;
+-	if (!hakios_dpu_o2_manual() || !g_dpu.mdss) return;
++	if (!hakios_dpu_o2_manual() || !dpu_scan_live()) return;
+ 	uint64_t now = mach_absolute_time(), ns = 0;
+ 	if (last_cal_kick && now > last_cal_kick) {
+ 		absolutetime_to_nanoseconds(now - last_cal_kick, &ns);
+@@ -743,7 +766,7 @@ hakios_dpu_o2_cal_kick(void)
+ 	}
+ 	uint32_t c = CTL(g_dpu.ctl);
+ 	uint32_t ds = hakios_backlight_dsi_status();
+-	bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
++	bool dsi_idle = dpu_o2_idle(ds) && dpu_scan_live();
+ 	if (!dsi_idle || (dpu_reg(c + CTL_FLUSH) & g_dpu.flush) != 0 || dpu_reg(c + CTL_START) != 0) {
+ 		return;
+ 	}
+@@ -890,26 +913,31 @@ hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line)
+  * CTL_START strobe before the next external TE pulse launches DSI readout.
+  * Wait until hardware actually launches this frame on TE (DSI CMD_MDP_BUSY
+  * asserted after a TE edge >= last_kick) or completes it (INTF_FRAME_COUNT
+- * advanced), ensuring tear-free slot release and exact hardware TE latch
+- * timestamps for IOMFB FrameInfo/SwapWait. */
++ * advanced). TE time is reconstructed from the running counter. This
++ * cannot prove pixel uniqueness or exclude tearing on the glass. */
+ static bool
+ dpu_flush_done(void)
+ {
++#ifndef DPU_SM8750_HOST_TEST
++	if (g_dpu.tx_fault || (g_dpu.verify_clock && !dpu_scan_live())) return false;
++#endif
+ 	if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) != 0) {
+ 		return false;
+ 	}
+ #ifndef DPU_SM8750_HOST_TEST
+-	if (g_dpu.pending_manual && dpu_scan_live()) {
++	if (g_dpu.pending_manual) {
+ 		if (dpu_reg(CTL(g_dpu.ctl) + CTL_START) != 0) {
+ 			return false;
+ 		}
+-		if (dpu_reg(INTF(1) + 0xacu) != g_dpu.pending_frame) {
++		uint32_t frames = dpu_reg(INTF(1) + 0xacu) - g_dpu.pending_frame;
++		if (frames > 1u) return false;
++		if (frames == 1u) {
+ 			return true;
+ 		}
+-		uint32_t ds = hakios_backlight_dsi_status();
++		uint32_t ds = dpu_o2_status();
++		if (ds == 0xffffffffu || !(ds & 0x4u) || !dpu_scan_live()) return false;
+ 		uint64_t edge = dpu_te_edge();
+-		return ds != 0xffffffffu && (ds & 0x4u) != 0 &&
+-		    edge >= g_dpu.last_kick;
++		return edge && edge >= g_dpu.last_kick;
+ 	}
+ #endif
+ 	return true;
+@@ -971,13 +999,19 @@ dpu_retire_pending(bool wait, uint32_t limit_us, bool may_sleep)
+ 	return false;
+ }
+ 
+-static void
++static bool
+ dpu_kick(void)
+ {
+ #ifndef DPU_SM8750_HOST_TEST
+ 	bool manual = g_dpu.need_start && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE);
++	if (g_dpu.tx_fault || (g_dpu.verify_clock && !dpu_scan_live()) ||
++	    (manual && !dpu_o2_wait_tx_idle(!g_dpu.quiescing))) {
++		/* Shadow registers may be staged. Do not latch them or reuse slots. */
++		if (!g_dpu.quiescing && !g_dpu.tx_fault) dpu_say("o2 TX fault, no kickoff\n");
++		g_dpu.tx_fault = true;
++		return false;
++	}
+ 	if (manual) {
+-		dpu_o2_wait_tx_idle(!g_dpu.quiescing);
+ 		g_dpu.pending_frame = dpu_reg(INTF(1) + 0xacu);
+ 		g_dpu.pending_manual = true;
+ 	} else {
+@@ -990,6 +1024,7 @@ dpu_kick(void)
+ 	if (g_dpu.need_start) {
+ 		dpu_reg_wr(CTL(g_dpu.ctl) + CTL_START, 1u);
+ 	}
++	return true;
+ }
+ 
+ #ifndef DPU_SM8750_HOST_TEST
+@@ -1202,8 +1237,7 @@ dpu_o2_timing(uint8_t divisor, bool *triggered)
+ 	if (!hakios_backlight_o2_batch(first, te, triggered)) {
+ 		return false;
+ 	}
+-	dpu_kick();
+-	return dpu_flush_taken(40000u, true);
++	return dpu_kick() && dpu_flush_taken(40000u, true);
+ }
+ 
+ static bool
+@@ -1244,9 +1278,10 @@ static uint64_t o2_at, o2_start;
+ static bool o2_panel_only, o2_temp_seen;
+ static uint32_t o2_frames;
+ 
+-static void
++static bool
+ dpu_o2_pause_autorefresh(void)
+ {
++	if (!dpu_scan_live()) return false;
+ 	uint32_t i = INTF(1), c = CTL(g_dpu.ctl);
+ 	o2_saved_vsync = dpu_reg(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
+ 	o2_saved_ar = dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+@@ -1258,12 +1293,20 @@ dpu_o2_pause_autorefresh(void)
+ 	__builtin_arm_dsb(0xf);
+ 	for (unsigned w = 0; w < 350u; w++) {
+ 		uint32_t ds = hakios_backlight_dsi_status();
+-		bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
+-		if (dsi_idle && dpu_reg(i + 0x2c0u) == 0u && dpu_reg(c + CTL_START) == 0u) break;
++		bool dsi_idle = dpu_o2_idle(ds) && dpu_scan_live();
++		if (dsi_idle && !(dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG) & (1u << 31)) &&
++		    dpu_reg(i + 0x2c0u) == 0u && dpu_reg(c + CTL_START) == 0u) {
++			g_dpu.need_start = true;
++			__atomic_store_n(&o2_manual_start, true, __ATOMIC_RELEASE);
++			return true;
++		}
+ 		delay_for_interval(100, NSEC_PER_USEC);
+ 	}
+-	g_dpu.need_start = true;
+-	__atomic_store_n(&o2_manual_start, true, __ATOMIC_RELEASE);
++	if (dpu_scan_live()) {
++		dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, o2_saved_ar);
++		__builtin_arm_dsb(0xf);
++	}
++	return false;
+ }
+ 
+ static void
+@@ -1289,7 +1332,7 @@ dpu_o2_window_manual_120(void)
+ 	uint32_t ok_frames = 0, min_us = 0xffffffffu, max_us = 0;
+ 	uint64_t t_first = 0, t_prev = 0, t_last = 0;
+ 	for (unsigned n = 0; n < 13u; n++) {
+-		if (!dpu_scan_live()) return false;
++		if (!dpu_o2_wait_tx_idle(true)) return false;
+ 		uint32_t f_before = dpu_reg(i + 0xacu);
+ 		__builtin_arm_dsb(0xf);
+ 		dpu_reg_wr(c + CTL_FLUSH, g_dpu.flush);
+@@ -1299,8 +1342,8 @@ dpu_o2_window_manual_120(void)
+ 		for (unsigned p = 0; p < 400u; p++) {
+ 			delay_for_interval(100, NSEC_PER_USEC);
+ 			uint32_t ds = hakios_backlight_dsi_status();
+-			bool dsi_idle = (ds == 0xffffffffu) || ((ds & 0x4u) == 0u);
+-			if (dpu_reg(i + 0xacu) != f_before && dsi_idle) {
++			bool dsi_idle = dpu_o2_idle(ds) && dpu_scan_live();
++			if (dsi_idle && dpu_reg(i + 0xacu) - f_before == 1u) {
+ 				done = true;
+ 				break;
+ 			}
+@@ -1328,6 +1371,13 @@ dpu_o2_window_manual_120(void)
+ 	dpu_say("o2 window target=120 frames=%u us=%llu\n", ok_frames - 1u, span_ns / 1000ULL);
+ 	dpu_say("o2 manual 120: intervals=%u min_us=%u max_us=%u\n",
+ 	    ok_frames - 1u, min_us == 0xffffffffu ? 0u : min_us, max_us);
++	/* The aggregate allows one edge of quantization. A pair of long
++	 * and short intervals must not hide a skipped beat. Use the same
++	 * half-period tolerance as finishPresent, without changing clocks. */
++	if (min_us < 1000000u / 240u || max_us > 1500000u / 120u) {
++		dpu_say("o2 manual interval rejected\n");
++		return false;
++	}
+ 	return dpu_o2_rate(ok_frames - 1u, span_ns, 120u);
+ }
+ 
+@@ -1338,9 +1388,12 @@ dpu_o2_restore(void)
+ 	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true);
+ 	if (ok && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
+ 		/* Restore XBL autorefresh (0x80000001) + inherited 60.37 Hz scanout */
+-		dpu_o2_resume_autorefresh();
+-		delay_for_interval(20, NSEC_PER_MSEC);
+-		ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
++		ok = dpu_o2_wait_tx_idle(true);
++		if (ok) {
++			dpu_o2_resume_autorefresh();
++			delay_for_interval(20, NSEC_PER_MSEC);
++			ok = dpu_o2_window(60u) && dpu_o2_edges_60(true);
++		}
+ 	} else if (ok) {
+ 		ok = dpu_o2_timing(1u, NULL) && dpu_o2_window(60u) && dpu_o2_edges_60(true);
+ 	}
+@@ -1385,8 +1438,9 @@ dpu_o2_trial(void)
+ 	uint32_t thermal = 0;
+ 	int32_t hot = TH_NONE;
+ 	hakios_thermal_status(&hot, NULL, NULL, NULL);
++	bool invalid = !hakios_thermal_o2_fresh() || hot == 0;
+ 	o2_temp_seen = hot != TH_NONE;
+-	if (!PE_parse_boot_argn("thermal", &thermal, sizeof(thermal)) || thermal != 2u || hot >= 950) {
++	if (!PE_parse_boot_argn("thermal", &thermal, sizeof(thermal)) || thermal != 2u || invalid || hot >= 950) {
+ 		dpu_say("o2 trial skipped: thermal mode=%u hottest=%d\n", thermal, hot);
+ 		return true;
+ 	}
+@@ -1400,20 +1454,24 @@ dpu_o2_trial(void)
+ 		}
+ 		return dpu_o2_restore();
+ 	}
+-	dpu_o2_pause_autorefresh();
++	if (!dpu_o2_pause_autorefresh()) {
++		dpu_say("o2 pause failed, no manual start\n");
++		o2_state = O2_FAULT;
++		return false;
++	}
+ 	if (dpu_o2_window_manual_120() && dpu_o2_window_manual_120() && dpu_o2_edges(120u)) {
+ 		o2_state = O2_CANDIDATE;
+ 		dpu_say("o2 trial candidate: require scan calibration\n");
+ 		return true;
+ 	}
+-	dpu_o2_diag_te("o2post");
++	if (dpu_scan_live()) dpu_o2_diag_te("o2post");
+ 	return dpu_o2_restore();
+ }
+ 
+ bool
+ hakios_dpu_o2_fault(void)
+ {
+-	return o2_state == O2_FAULT;
++	return o2_state == O2_FAULT || g_dpu.tx_fault;
+ }
+ 
+ bool
+@@ -1422,8 +1480,9 @@ hakios_dpu_o2_confirm(bool calibrated)
+ 	if (o2_state != O2_CANDIDATE) return false;
+ 	int32_t hot = TH_NONE;
+ 	hakios_thermal_status(&hot, NULL, NULL, NULL);
+-	if (hot >= 950 || (hot == TH_NONE && o2_temp_seen)) {
+-		dpu_say("o2 thermal stop hottest=%d\n", hot);
++	bool invalid = !hakios_thermal_o2_fresh() || hot == 0;
++	if (invalid || hot >= 950 || (hot == TH_NONE && o2_temp_seen)) {
++		dpu_say("o2 thermal stop hottest=%d invalid=%u\n", hot, invalid ? 1u : 0u);
+ 		calibrated = false;
+ 	}
+ 	o2_temp_seen = hot != TH_NONE;
+@@ -1456,6 +1515,12 @@ bool
+ hakios_dpu_o2_monitor(bool abort_trial)
+ {
+ 	if (o2_state != O2_TRACKING) return false;
++	if (g_dpu.tx_fault) {
++		dpu_o2_reset_phase();
++		o2_state = O2_FAULT;
++		dpu_say("o2 TX fault, no further submissions\n");
++		return false;
++	}
+ 	if (!dpu_scan_live()) {
+ 		dpu_o2_reset_phase();
+ 		o2_state = O2_FAULT;
+@@ -1468,9 +1533,10 @@ hakios_dpu_o2_monitor(bool abort_trial)
+ 	 * seconds for its first reading, then fail closed on sensor loss. */
+ 	int32_t hot = TH_NONE;
+ 	hakios_thermal_status(&hot, NULL, NULL, NULL);
++	bool invalid = !hakios_thermal_o2_fresh() || hot == 0;
+ 	if (hot != TH_NONE) o2_temp_seen = true;
+-	if (hot >= 950 || (hot == TH_NONE && (o2_temp_seen || ns >= 5000000000ULL))) {
+-		dpu_say("o2 thermal stop hottest=%d\n", hot);
++	if (invalid || hot >= 950 || (hot == TH_NONE && (o2_temp_seen || ns >= 5000000000ULL))) {
++		dpu_say("o2 thermal stop hottest=%d invalid=%u\n", hot, invalid ? 1u : 0u);
+ 		abort_trial = true;
+ 	}
+ 	if (abort_trial) {
+@@ -1751,10 +1817,10 @@ hakios_dpu_sm8750_init(uint64_t fb_phys, uint8_t *fb_virt, uint32_t panel_w, uin
+ 	}
+ 
+ 	/* Verify CTL latches our flush mask before enabling live flipping. */
+-	dpu_kick();
++	if (!dpu_kick()) return -1;
+ 	if (!dpu_flush_taken(50000u, true)) {
+ 		g_dpu.need_start = true;
+-		dpu_kick();
++		if (!dpu_kick()) return -1;
+ 		if (!dpu_flush_taken(50000u, true)) {
+ 			dpu_say("ctl%u did not latch flush %#x (reg=%08x): single-buffer CPU draw\n",
+ 			    g_dpu.ctl, g_dpu.flush, dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH));
+@@ -1797,6 +1863,7 @@ bool
+ hakios_dpu_sm8750_prepare(bool *wide)
+ {
+ 	*wide = g_dpu.wide;
++	if (g_dpu.tx_fault) return false;
+ 	if (!g_dpu.wide) {
+ 		return true;
+ 	}
+@@ -1823,7 +1890,7 @@ hakios_dpu_sm8750_scale_begin(uint32_t src_w, uint32_t src_h, uint32_t stride, u
+ 	struct dpu_scale_plan plan;
+ 	unsigned slot = 0u;
+ 
+-	if (!g_dpu.ready || !g_dpu.scale_capable || g_dpu.scale_en == 0) {
++	if (!g_dpu.ready || g_dpu.tx_fault || !g_dpu.scale_capable || g_dpu.scale_en == 0) {
+ 		return NULL;
+ 	}
+ 	uint64_t capacity = g_dpu.wide ? (uint64_t)g_dpu.row_bytes * g_dpu.panel_h : DPU_SCALE_SLOT_BYTES;
+@@ -1910,7 +1977,7 @@ hakios_dpu_sm8750_scale_commit(void)
+ 		}
+ 	}
+ 	dpu_point_pipes(g_dpu.scale_pa[g_dpu.draw_slot], false);
+-	dpu_kick();
++	if (!dpu_kick()) return false;
+ 	g_dpu.scale_active = true;
+ 	g_dpu.pending = true;
+ 	g_dpu.pending_idx = g_dpu.draw_slot;
+@@ -1930,7 +1997,7 @@ hakios_dpu_sm8750_scale_commit(void)
+ uint8_t *
+ hakios_dpu_sm8750_backbuffer(void)
+ {
+-	if (!g_dpu.ready) {
++	if (!g_dpu.ready || g_dpu.tx_fault) {
+ 		return NULL;
+ 	}
+ 	if (g_dpu.wide) {
+@@ -1960,7 +2027,7 @@ hakios_dpu_sm8750_backbuffer(void)
+ 			__builtin_arm_dsb(0xf);
+ #endif
+ 			dpu_point_pipes(g_dpu.scale_pa[2], false);
+-			dpu_kick();
++			if (!dpu_kick()) return NULL;
+ 			if (g_dpu.clean) {
+ 				g_dpu.pending = true;
+ 				g_dpu.pending_idx = 2u;
+@@ -2038,7 +2105,7 @@ hakios_dpu_sm8750_flip(void)
+ 	}
+ 	next = g_dpu.draw_slot & 1u;
+ 	dpu_point_pipes(g_dpu.buffer_pa[next], true);
+-	dpu_kick();
++	if (!dpu_kick()) return false;
+ 	g_dpu.pending = true;
+ 	g_dpu.pending_idx = next;
+ 	g_dpu.shows++;
+@@ -2071,9 +2138,12 @@ hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow)
+ void
+ hakios_dpu_sm8750_quiesce(void)
+ {
+-	if (!g_dpu.ready) {
++	if (!g_dpu.ready || g_dpu.tx_fault) {
+ 		return;
+ 	}
++#ifndef DPU_SM8750_HOST_TEST
++	if (g_dpu.verify_clock && !dpu_scan_live()) return;
++#endif
+ 	g_dpu.quiescing = true;
+ 	bool guarded = g_dpu.wide || g_dpu.clean;
+ 	if ((guarded && g_dpu.scale_inflight) ||
+@@ -2094,7 +2164,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 			src = g_dpu.scale_va[2];
+ 			if (g_dpu.clean) {
+ 				dpu_point_pipes(g_dpu.scale_pa[2], false);
+-				dpu_kick();
++				if (!dpu_kick()) return;
+ 				g_dpu.pending = true;
+ 				g_dpu.pending_idx = 2u;
+ 				if (!dpu_retire_pending(true, 20000u, false)) {
+@@ -2109,7 +2179,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 				dpu_pipe_restore(0u, &g_dpu.boot_vig[0]);
+ 				dpu_pipe_restore(1u, &g_dpu.boot_vig[1]);
+ 				dpu_point_pipes(g_dpu.buffer_pa[1], true);
+-				dpu_kick();
++				if (!dpu_kick()) return;
+ 				g_dpu.scale_active = false;
+ 				g_dpu.pending = true;
+ 				g_dpu.pending_idx = 1u;
+@@ -2140,7 +2210,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 			dpu_reg_wr(b + SSPP_SRC0_ADDR, g_dpu.saved_addr[p]);
+ 		}
+ 	}
+-	dpu_kick();
++	if (!dpu_kick()) return;
+ 	if (!dpu_flush_taken(20000u, false) && guarded) {
+ 		g_dpu.pending = true;
+ 		g_dpu.pending_idx = 0u;
+@@ -2150,6 +2220,7 @@ hakios_dpu_sm8750_quiesce(void)
+ 	g_dpu.pending = false;
+ 	g_dpu.scale_inflight = false;
+ #ifndef DPU_SM8750_HOST_TEST
++	if (hakios_dpu_o2_manual() && !dpu_o2_wait_tx_idle(false)) return;
+ 	dpu_o2_resume_autorefresh();
+ #endif
+ 	g_dpu.quiescing = false;
+diff --git a/drivers/board/thermal.c b/drivers/board/thermal.c
+index 2fdf0d4..0369114 100644
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -280,6 +280,21 @@ apply(uint32_t s)
+ 
+ #define PERIOD_MS       1000
+ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to 10000) */
++/* A cached cool temperature is not evidence that the TSENS worker is alive.
++ * Allow two sample intervals and one 500 ms display monitor period. */
++static uint64_t o2_sample_at;
++bool hakios_thermal_o2_fresh(void);
++bool
++hakios_thermal_o2_fresh(void)
++{
++	uint64_t at = __atomic_load_n(&o2_sample_at, __ATOMIC_ACQUIRE);
++	if (!at) return true; /* dpu_o2_monitor bounds initial grace separately */
++	uint64_t now = mach_absolute_time(), ns = 0;
++	if (now < at) return false;
++	absolutetime_to_nanoseconds(now - at, &ns);
++	return ns < (2ULL * period_ms + 500ULL) * NSEC_PER_MSEC;
++}
++
+ 
+ static int poke;
+ 
+@@ -295,6 +310,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
+ 		int32_t t = read_hottest(&which, &silent);
+ 
+ 		hottest = t;
++		__atomic_store_n(&o2_sample_at, mach_absolute_time(), __ATOMIC_RELEASE);
+ 		tell_look(t, which);
+ 		if (mode >= 2) {
+ 			/*
+diff --git a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+index 059a9e5..caf6480 100644
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -175,6 +175,7 @@ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+ static TUNABLE(uint32_t, gMatchHz, "fb_match", 0);
+ static uint32_t gMeasuredHz, gScanLost;
+ static TUNABLE(uint32_t, gPanelTrial, "dpu_sync", 0);
++static TUNABLE(uint32_t, gCadence, "fb_cadence", 0);
+ static TUNABLE(uint32_t, gLatch, "fb_latch", 0);
+ static const char * const frameFields[] = {
+ 	"Presentation_time", "Requested_presentation", "Last_Fence_or_Event_Time"
+@@ -679,6 +680,9 @@ public:
+ 	uint32_t fPresenting, fOnGlass, fUnconfirmed;
+ 	uint64_t fRequested[SWAP_QUEUE], fReadyAt, fSubmittedAt, fLastTaken;
+ 	uint32_t fTakenCount, fDroppedCount, fEstimatedCount;
++	/* One presenter owns the buckets. Queue admission failures come from producers. */
++	uint64_t fCadStart, fCadPrevious, fCadMax;
++	uint32_t fCadSecond, fCadTaken, fCadEstimated, fCadLost, fCadQueueLost;
+ 	IOMobileFramebufferUserClient * fListeners[4];
+ 	void present(const uint8_t * swap, uint64_t requested = 0);
+ 	void completeSwap(uint32_t id, uint64_t requested, uint64_t ready, uint64_t taken, bool current);
+@@ -2441,6 +2445,7 @@ IOMobileFramebuffer::present(const uint8_t * swap, uint64_t requested)
+ 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+ 			fReportLost++;
+ 			IOLockUnlock(fSwapLock);
++			if (fLatch && gCadence == 1) __atomic_fetch_add(&fCadQueueLost, 1u, __ATOMIC_RELAXED);
+ 			if (fLatch) completeSwap(swapWord(swap, SWAP_ID), requested, 0, 0, false);
+ 			return;
+ 		}
+@@ -2597,6 +2602,35 @@ IOMobileFramebuffer::finishPresent(uint32_t id, uint64_t requested)
+ 		    fTakenCount, fDroppedCount, fEstimatedCount);
+ 	}
+ 	completeSwap(id, requested, fReadyAt, taken, true);
++	/* No extra timer or idle wakeup. Report only closed buckets on the
++	 * first following event. A missing second must never count as a pass.
++	 * Commits do not identify distinct pixel content. */
++	if (gCadence == 1) {
++		uint64_t at = taken ? taken : mach_absolute_time();
++		if (!fCadStart) fCadStart = at;
++		if (at < fCadStart) {
++			fCadLost++;
++			return;
++		}
++		uint32_t sec = (uint32_t)(micros(at - fCadStart) / 1000000ULL);
++		if (sec > fCadSecond) {
++			uint32_t queue = __atomic_exchange_n(&fCadQueueLost, 0u, __ATOMIC_RELAXED);
++			IOLog("MiniIOMobileFramebuffer: o2 cadence sec=%u hz=%u taken=%u estimated=%u dropped=%u queue=%u max_us=%llu\n",
++			    fCadSecond, refreshHz(), fCadTaken, fCadEstimated, fCadLost, queue, micros(fCadMax));
++			fCadSecond = sec;
++			fCadTaken = fCadEstimated = fCadLost = 0;
++			fCadMax = 0;
++		}
++		if (!taken) {
++			fCadLost++;
++		} else {
++			if (fCadPrevious && taken > fCadPrevious && taken - fCadPrevious > fCadMax)
++				fCadMax = taken - fCadPrevious;
++			fCadPrevious = taken;
++			fCadTaken++;
++			fCadEstimated += !valid;
++		}
++	}
+ }
+ 
+ void

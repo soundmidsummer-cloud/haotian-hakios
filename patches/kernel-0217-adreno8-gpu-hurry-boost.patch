@@ -1,0 +1,88 @@
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index b6cc97c..c3b7291 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2052,6 +2052,8 @@ extern uint64_t hakios_touch_last;              /* bsd/dev/board/input.c */
+ #define ADRENO8_DCVS_BOOST_LVL_DEF   7u           /* OPP 7 = 607 MHz (DDR bus idx 6; fast & cool for 60 Hz UI) */
+ #define ADRENO8_DCVS_FRAME_US_DEF    7500u        /* boost only if a single submit exceeds 7.5 ms (risks 60 fps) */
+ #define ADRENO8_DCVS_THERMAL_MIN     2u           /* OPP 2 = 222 MHz floor under non-critical thermal step */
++#define ADRENO8_DCVS_HURRY_MS_DEF    5000u        /* hold miss-triggered hurry OPP for 5 s (opt-in adreno8_hurry=1) */
++#define ADRENO8_DCVS_HURRY_LVL_DEF   10u          /* OPP 10 = 832 MHz (valid on all SM8750 bins) */
+ 
+ static const uint32_t adreno8_opp_hz[ADRENO8_OPP_MAX_COUNT + 1u] = {
+ 	0u, 160000000u, 222000000u, 342000000u, 389000000u, 443000000u,
+@@ -2119,6 +2121,8 @@ static struct {
+ 	uint32_t dcvs_floor;         /* boot-arg adreno8_floor=M (default 1 = 160 MHz) */
+ 	uint32_t dcvs_boost_ms;      /* boot-arg adreno8_boost_ms=MS (default 1500, 0 = off) */
+ 	uint32_t dcvs_boost_lvl;     /* boot-arg adreno8_boost_lvl=L (default 11 = 900 MHz, clamped to dcvs_max) */
++	uint32_t dcvs_hurry_ms;      /* boot-arg adreno8_hurry=1 / adreno8_hurry_ms=MS (default 0 = off) */
++	uint32_t dcvs_hurry_lvl;     /* boot-arg adreno8_hurry_lvl=L (default 10 = 832 MHz) */
+ 	uint64_t dcvs_tick_ns;       /* boot-arg adreno8_tick_ms=MS (default 16 ms, 4..200 ms) */
+ 	uint32_t dcvs_frame_us;      /* boot-arg adreno8_frame_us=US (default 3000 us, 0 = load-only) */
+ 	bool dcvs_early;
+@@ -2227,6 +2231,16 @@ adreno8_gpu_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t max_us)
+ 	}
+ }
+ 
++static uint64_t g_a8_hurry_last;
++
++/* Lock-free display-side near-miss boost signal (called from MiniIOMobileFramebuffer).
++ * Thermal cap in adreno8_gpu_dcvs_tick() still strictly clamps the effective ceiling. */
++void
++hakios_adreno8_gpu_hurry(void)
++{
++	__atomic_store_n(&g_a8_hurry_last, mach_absolute_time(), __ATOMIC_RELEASE);
++}
++
+ static void
+ adreno8_dcvs_parse_args(void)
+ {
+@@ -2281,9 +2295,27 @@ adreno8_dcvs_parse_args(void)
+ 	if (PE_parse_boot_argn("adreno8_dcvs_drain", &arg_drain, sizeof(arg_drain))) {
+ 		g_a8.dcvs_drain = (arg_drain != 0u);
+ 	}
++	uint32_t arg_hurry = 0, arg_hurry_ms = 0, arg_hurry_lvl = 0;
++	g_a8.dcvs_hurry_ms = 0u;
++	g_a8.dcvs_hurry_lvl = ADRENO8_DCVS_HURRY_LVL_DEF;
++	if (PE_parse_boot_argn("adreno8_hurry", &arg_hurry, sizeof(arg_hurry)) && arg_hurry == 1u) {
++		g_a8.dcvs_hurry_ms = ADRENO8_DCVS_HURRY_MS_DEF;
++	}
++	if (PE_parse_boot_argn("adreno8_hurry_ms", &arg_hurry_ms, sizeof(arg_hurry_ms))) {
++		if (arg_hurry_ms > 30000u) { arg_hurry_ms = 30000u; }
++		g_a8.dcvs_hurry_ms = arg_hurry_ms;
++	}
++	if (PE_parse_boot_argn("adreno8_hurry_lvl", &arg_hurry_lvl, sizeof(arg_hurry_lvl))) {
++		if (arg_hurry_lvl < 1u) { arg_hurry_lvl = 1u; }
++		if (arg_hurry_lvl > opp_max) { arg_hurry_lvl = opp_max; }
++		g_a8.dcvs_hurry_lvl = arg_hurry_lvl;
++	}
+ 	if (g_a8.dcvs_boost_lvl > g_a8.dcvs_max) {
+ 		g_a8.dcvs_boost_lvl = g_a8.dcvs_max;
+ 	}
++	if (g_a8.dcvs_hurry_lvl > g_a8.dcvs_max) {
++		g_a8.dcvs_hurry_lvl = g_a8.dcvs_max;
++	}
+ }
+ 
+ static inline uint32_t
+@@ -2496,6 +2528,20 @@ adreno8_gpu_dcvs_tick(void)
+ 			}
+ 		}
+ 	}
++	if (g_a8.dcvs_hurry_ms > 0u && g_a8.dcvs_hurry_lvl > 1u) {
++		uint64_t hlast = __atomic_load_n(&g_a8_hurry_last, __ATOMIC_ACQUIRE);
++		if (hlast != 0 && now >= hlast) {
++			uint64_t age_ns = 0;
++			absolutetime_to_nanoseconds(now - hlast, &age_ns);
++			if (age_ns < (uint64_t)g_a8.dcvs_hurry_ms * 1000000ULL) {
++				touch_active = true;
++				uint32_t htarget = g_a8.dcvs_hurry_lvl <= cap ? g_a8.dcvs_hurry_lvl : cap;
++				if (htarget > boost_target) {
++					boost_target = htarget;
++				}
++			}
++		}
++	}
+ 
+ 	/* Do not defer a tighter thermal ceiling to the next load window. */
+ 	if (g_a8.dcvs_early && g_a8.dcvs_now > cap) {

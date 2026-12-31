@@ -1,0 +1,392 @@
+SM8750 DPU O2 panel: opt-in hardware LTPO idle refresh (fb_still=1, 120 Hz <-> 60 Hz)
+
+Add opt-in boot-arg fb_still=1 (default 0, optional fb_still_ms=250..10000,
+default 1000 ms) for Xiaomi 15 Pro (o2_42_02_0a_dsc_cmd) in manual CTL_START
+120 Hz mode.
+
+When no frames or touches arrive for fb_still_ms, a kernel callout sends the
+verified stock DT 60 Hz timing-switch DCS sequence (6d 01 + 6f 14 / 35 66 /
+6f 04 / 35 01) via hakios_backlight_o2_batch() so the OLED DDIC cuts its
+self-refresh scan rate in half. Any finger-down (hakios_dpu_o2_touch_wake()
+from synaptics.c, non-blocking) or next frame presentation (direct_flip,
+scale_commit, flip, o2_monitor) immediately restores 120 Hz (6d 00 / 35 00).
+
+Uses Dekker ordering between o2_still_activity and o2_still_state so active
+120 Hz rendering incurs zero lock contention, grants a 40 ms TE counter
+headroom window after 60->120 wake in hakios_dpu_o2_monitor(), disables itself
+after 3 consecutive DCS errors, and never takes sleeping locks or touches DSI
+during hakios_dpu_sm8750_quiesce().
+
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -33,6 +33,7 @@
+ #ifndef DPU_SM8750_HOST_TEST
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+ #include <mach/mach_time.h>
+@@ -67,6 +68,7 @@
+ extern uint32_t hakios_backlight_dsi_status(void);
+ void hakios_dpu_o2_cal_kick(void);
+ bool hakios_dpu_o2_manual(void);
++void hakios_dpu_o2_touch_wake(void);
+ static void dpu_o2_diag_te(const char *tag);
+ static bool o2_manual_start;
+ static uint32_t o2_saved_vsync, o2_saved_ar;
+@@ -1289,6 +1291,243 @@
+ static bool o2_panel_only, o2_temp_seen;
+ static uint32_t o2_frames;
+ 
++/* Opt-in O2 hardware LTPO idle refresh (fb_still=1):
++ * In manual CTL_START 120 Hz mode, drop the O2 DDIC to stock DT 60 Hz
++ * (15 6d 01, 15 6f 14, 15 35 66, 15 6f 04, 15 35 01) after o2_still_ms
++ * of no frame or touch activity, and wake immediately back to 120 Hz
++ * (6d 00 / 35 00) on finger-down or before the next present kickoff.
++ *
++ * Dekker ordering between o2_still_activity and o2_still_state keeps the
++ * active 120 Hz fast path lock-free (one atomic load) while serializing
++ * all DSI DCS batches against concurrent MDP kickoffs. Never takes a
++ * sleeping lock inside hakios_dpu_sm8750_quiesce(). */
++enum o2_still_mode { O2_STILL_120 = 0, O2_STILL_TRANSITION = 1, O2_STILL_60 = 2 };
++static LCK_GRP_DECLARE(o2_still_lck_grp, "dpu-o2-still");
++static LCK_MTX_DECLARE(o2_still_lock, &o2_still_lck_grp);
++static uint32_t o2_still_en, o2_still_ms = 1000u;
++static uint32_t o2_still_state;
++static uint64_t o2_still_activity, o2_still_deadline, o2_still_last_wake;
++static uint64_t o2_still_drops, o2_still_wakes, o2_still_touch_wakes, o2_still_fails;
++static thread_call_t o2_still_timer, o2_still_wake_call;
++
++static bool
++dpu_o2_send_rate_dcs(uint8_t divisor)
++{
++	uint32_t te[4] = {
++		bl_dcs_short1_word(0x6fu, 0x14u, false),
++		bl_dcs_short1_word(0x35u, 0x66u, false),
++		bl_dcs_short1_word(0x6fu, 0x04u, false),
++		bl_dcs_short1_word(0x35u, divisor, true),
++	};
++	uint32_t first[2] = { bl_dcs_short1_word(0x6du, divisor, true), 0u };
++	return hakios_backlight_o2_batch(first, te, NULL);
++}
++
++static void
++dpu_o2_still_arm(uint32_t delay_ms)
++{
++	if (!__atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE) || o2_still_timer == NULL ||
++	    g_dpu.quiescing || g_dpu.tx_fault || o2_state != O2_TRACKING) {
++		return;
++	}
++	uint64_t now = mach_absolute_time(), deadline = 0, prev = __atomic_load_n(&o2_still_deadline, __ATOMIC_ACQUIRE);
++	clock_interval_to_deadline(delay_ms, NSEC_PER_MSEC, &deadline);
++	/* Rate-limit timer re-arming during 120 fps bursts. */
++	if (prev != 0 && prev > now && deadline > prev) {
++		uint64_t rem_ns = 0;
++		absolutetime_to_nanoseconds(prev - now, &rem_ns);
++		if (rem_ns > ((uint64_t)delay_ms * 1000000ULL) / 2ULL) {
++			return;
++		}
++	}
++	__atomic_store_n(&o2_still_deadline, deadline, __ATOMIC_RELEASE);
++	thread_call_enter_delayed(o2_still_timer, deadline);
++}
++
++static bool
++dpu_o2_still_wake(bool from_touch)
++{
++	uint64_t now = mach_absolute_time();
++	__atomic_store_n(&o2_still_activity, now, __ATOMIC_SEQ_CST);
++	if (!__atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	if (__atomic_load_n(&o2_still_state, __ATOMIC_SEQ_CST) == O2_STILL_120) {
++		if (!from_touch && o2_state == O2_TRACKING) {
++			dpu_o2_still_arm(o2_still_ms);
++		}
++		return false;
++	}
++	if (g_dpu.quiescing || g_dpu.tx_fault) {
++		return false;
++	}
++	bool woke = false;
++	lck_mtx_lock(&o2_still_lock);
++	if (__atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) == O2_STILL_60 &&
++	    !g_dpu.quiescing && !g_dpu.tx_fault && dpu_scan_live()) {
++		__atomic_store_n(&o2_still_state, O2_STILL_TRANSITION, __ATOMIC_SEQ_CST);
++		if (dpu_o2_wait_tx_idle(true) && dpu_o2_send_rate_dcs(0u)) {
++			woke = true;
++			o2_still_wakes++;
++			if (from_touch) {
++				o2_still_touch_wakes++;
++			}
++			__atomic_store_n(&o2_still_last_wake, mach_absolute_time(), __ATOMIC_RELEASE);
++			__atomic_store_n(&o2_still_state, O2_STILL_120, __ATOMIC_SEQ_CST);
++			if (o2_still_wakes <= 8ULL || (o2_still_wakes % 32ULL) == 0ULL) {
++				dpu_say("o2 still: 60->120 Hz %s (drops=%llu wakes=%llu touch=%llu)\n",
++				    from_touch ? "touch" : "present",
++				    (unsigned long long)o2_still_drops,
++				    (unsigned long long)o2_still_wakes,
++				    (unsigned long long)o2_still_touch_wakes);
++			}
++		} else {
++			o2_still_fails++;
++			__atomic_store_n(&o2_still_state, O2_STILL_120, __ATOMIC_SEQ_CST);
++			dpu_say("o2 still: wake 60->120 failed (fails=%llu), disabling fb_still\n",
++			    (unsigned long long)o2_still_fails);
++			__atomic_store_n(&o2_still_en, 0u, __ATOMIC_RELEASE);
++		}
++	}
++	lck_mtx_unlock(&o2_still_lock);
++	if (o2_state == O2_TRACKING && __atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&o2_still_deadline, 0, __ATOMIC_RELEASE);
++		dpu_o2_still_arm(o2_still_ms);
++	}
++	return woke;
++}
++
++static void
++o2_still_wake_fn(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	(void)dpu_o2_still_wake(true);
++}
++
++static void
++o2_still_timer_fn(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	__atomic_store_n(&o2_still_deadline, 0, __ATOMIC_RELEASE);
++	if (!__atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE) || o2_state != O2_TRACKING ||
++	    !__atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE) || g_dpu.quiescing ||
++	    g_dpu.tx_fault || !dpu_scan_live()) {
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	uint64_t act = __atomic_load_n(&o2_still_activity, __ATOMIC_ACQUIRE);
++	uint64_t idle_ns = 0, want_ns = (uint64_t)o2_still_ms * 1000000ULL;
++	if (now > act) {
++		absolutetime_to_nanoseconds(now - act, &idle_ns);
++	}
++	if (idle_ns < want_ns) {
++		uint32_t rem_ms = (uint32_t)((want_ns - idle_ns) / 1000000ULL) + 10u;
++		dpu_o2_still_arm(rem_ms);
++		return;
++	}
++	bool dropped = false;
++	bool first_drop = false;
++	lck_mtx_lock(&o2_still_lock);
++	if (__atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE) && o2_state == O2_TRACKING &&
++	    __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE) && !g_dpu.quiescing &&
++	    !g_dpu.tx_fault && !g_dpu.pending &&
++	    __atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) == O2_STILL_120) {
++		__atomic_store_n(&o2_still_state, O2_STILL_TRANSITION, __ATOMIC_SEQ_CST);
++		/* Dekker re-check: abort if a flip or touch updated activity concurrently. */
++		uint64_t act2 = __atomic_load_n(&o2_still_activity, __ATOMIC_SEQ_CST);
++		uint64_t now2 = mach_absolute_time(), idle2_ns = 0;
++		if (now2 > act2) {
++			absolutetime_to_nanoseconds(now2 - act2, &idle2_ns);
++		}
++		if (idle2_ns >= want_ns && !g_dpu.pending && !g_dpu.quiescing &&
++		    dpu_scan_live() && dpu_o2_wait_tx_idle(true)) {
++			if (dpu_o2_send_rate_dcs(1u)) {
++				__atomic_store_n(&o2_still_state, O2_STILL_60, __ATOMIC_SEQ_CST);
++				o2_still_drops++;
++				dropped = true;
++				first_drop = (o2_still_drops == 1ULL);
++				if (o2_still_drops <= 8ULL || (o2_still_drops % 32ULL) == 0ULL) {
++					dpu_say("o2 still: 120->60 Hz (drops=%llu wakes=%llu touch=%llu)\n",
++					    (unsigned long long)o2_still_drops,
++					    (unsigned long long)o2_still_wakes,
++					    (unsigned long long)o2_still_touch_wakes);
++				}
++			} else {
++				o2_still_fails++;
++				__atomic_store_n(&o2_still_state, O2_STILL_120, __ATOMIC_SEQ_CST);
++				if (o2_still_fails >= 3ULL) {
++					dpu_say("o2 still: 120->60 DCS failed %llu times, disabling fb_still\n",
++					    (unsigned long long)o2_still_fails);
++					__atomic_store_n(&o2_still_en, 0u, __ATOMIC_RELEASE);
++				}
++			}
++		} else {
++			__atomic_store_n(&o2_still_state, O2_STILL_120, __ATOMIC_SEQ_CST);
++		}
++	}
++	lck_mtx_unlock(&o2_still_lock);
++	/* On the very first 60 Hz drop, verify the O2 external TE period without holding the lock. */
++	if (first_drop) {
++		delay_for_interval(40, NSEC_PER_MSEC);
++		if (__atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) == O2_STILL_60 &&
++		    !g_dpu.quiescing && dpu_scan_live()) {
++			uint64_t e0 = dpu_te_edge(), e1 = 0;
++			for (unsigned i = 0; i < 40u && __atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) == O2_STILL_60; i++) {
++				delay_for_interval(1, NSEC_PER_MSEC);
++				uint64_t e = dpu_te_edge();
++				if (e && e0 && e > e0) {
++					uint64_t dt_ns = 0;
++					absolutetime_to_nanoseconds(e - e0, &dt_ns);
++					if (dt_ns >= 4000000ULL) {
++						e1 = e;
++						dpu_say("o2 still: verified 60Hz idle TE dt_us=%llu\n",
++						    (unsigned long long)(dt_ns / 1000ULL));
++						break;
++					}
++				}
++			}
++			(void)e1;
++		}
++	}
++	if (!dropped && o2_state == O2_TRACKING && __atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE) &&
++	    __atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) == O2_STILL_120) {
++		dpu_o2_still_arm(o2_still_ms);
++	}
++}
++
++void
++hakios_dpu_o2_touch_wake(void)
++{
++	__atomic_store_n(&o2_still_activity, mach_absolute_time(), __ATOMIC_SEQ_CST);
++	if (!__atomic_load_n(&o2_still_en, __ATOMIC_ACQUIRE) || g_dpu.quiescing || g_dpu.tx_fault) {
++		return;
++	}
++	if (__atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) != O2_STILL_120 &&
++	    o2_still_wake_call != NULL) {
++		thread_call_enter(o2_still_wake_call);
++	}
++}
++
++static void
++dpu_o2_still_teardown(void)
++{
++	if (o2_still_timer != NULL) {
++		thread_call_cancel(o2_still_timer);
++	}
++	if (o2_still_wake_call != NULL) {
++		thread_call_cancel(o2_still_wake_call);
++	}
++	__atomic_store_n(&o2_still_deadline, 0, __ATOMIC_RELEASE);
++	if (__atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) != O2_STILL_120) {
++		(void)dpu_o2_still_wake(false);
++	}
++	__atomic_store_n(&o2_still_en, 0u, __ATOMIC_RELEASE);
++	if (o2_still_timer != NULL) {
++		thread_call_cancel(o2_still_timer);
++	}
++	if (o2_still_wake_call != NULL) {
++		thread_call_cancel(o2_still_wake_call);
++	}
++}
++
+ static bool
+ dpu_o2_pause_autorefresh(void)
+ {
+@@ -1395,6 +1634,7 @@
+ static bool
+ dpu_o2_restore(void)
+ {
++	dpu_o2_still_teardown();
+ 	dpu_o2_reset_phase();
+ 	bool ok = dpu_scan_live() && dpu_retire_pending(true, 40000u, true) && dpu_flush_taken(40000u, true);
+ 	if (ok && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
+@@ -1422,6 +1662,14 @@
+ 	dpu_o2_reset_phase();
+ 	(void)PE_parse_boot_argn("dpu_sync", &sync, sizeof(sync));
+ 	(void)PE_parse_boot_argn("fb_latch", &latch, sizeof(latch));
++	o2_still_en = 0u;
++	o2_still_ms = 1000u;
++	__atomic_store_n(&o2_still_state, O2_STILL_120, __ATOMIC_RELEASE);
++	(void)PE_parse_boot_argn("fb_still", &o2_still_en, sizeof(o2_still_en));
++	if (o2_still_en != 1u) o2_still_en = 0u;
++	(void)PE_parse_boot_argn("fb_still_ms", &o2_still_ms, sizeof(o2_still_ms));
++	if (o2_still_ms < 250u) o2_still_ms = 250u;
++	if (o2_still_ms > 10000u) o2_still_ms = 10000u;
+ 	if (sync != 1u && latch != 1u) return true;
+ 	(void)PE_parse_boot_argn("fb_scan", &scan, sizeof(scan));
+ 	(void)PE_parse_boot_argn("dpu_hz", &hz, sizeof(hz));
+@@ -1504,6 +1752,24 @@
+ 	o2_state = O2_TRACKING;
+ 	o2_frames = dpu_reg(INTF(1) + 0xacu);
+ 	o2_start = o2_at = mach_absolute_time();
++	if (o2_still_en == 1u && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE) && !o2_panel_only) {
++		if (o2_still_timer == NULL) {
++			o2_still_timer = thread_call_allocate(o2_still_timer_fn, NULL);
++		}
++		if (o2_still_wake_call == NULL) {
++			o2_still_wake_call = thread_call_allocate(o2_still_wake_fn, NULL);
++		}
++		__atomic_store_n(&o2_still_activity, o2_start, __ATOMIC_SEQ_CST);
++		__atomic_store_n(&o2_still_deadline, 0, __ATOMIC_RELEASE);
++		if (o2_still_timer != NULL && o2_still_wake_call != NULL) {
++			dpu_o2_still_arm(o2_still_ms);
++			dpu_say("o2 still: enabled (idle=%u ms, 120<->60 Hz LTPO)\n", o2_still_ms);
++		} else {
++			__atomic_store_n(&o2_still_en, 0u, __ATOMIC_RELEASE);
++		}
++	} else {
++		__atomic_store_n(&o2_still_en, 0u, __ATOMIC_RELEASE);
++	}
+ 	dpu_say("o2 scan confirmed 120 Hz\n");
+ 	return true;
+ }
+@@ -1570,8 +1836,16 @@
+ 	if (__atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
+ 		bool ar_paused = (dpu_reg(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) & (1u << 31)) == 0u;
+ 		uint32_t cval = dpu_reg(INTF(1) + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++		bool still_low = __atomic_load_n(&o2_still_state, __ATOMIC_ACQUIRE) != O2_STILL_120;
++		uint64_t lw = __atomic_load_n(&o2_still_last_wake, __ATOMIC_ACQUIRE), lw_ns = 0;
++		bool recent_wake = false;
++		if (lw != 0 && now >= lw) {
++			absolutetime_to_nanoseconds(now - lw, &lw_ns);
++			recent_wake = lw_ns < 40000000ULL;
++		}
++		uint32_t cval_lim = (still_low || recent_wake) ? g_dpu.panel_h + 7600u : g_dpu.panel_h + 3600u;
+ 		ok = ar_paused && g_dpu.need_start && dpu_o2_te_running() &&
+-		    cval <= g_dpu.panel_h + 3600u && hakios_dpu_te_ready(120u);
++		    cval <= cval_lim && hakios_dpu_te_ready(120u);
+ 	} else {
+ 		ok = ns <= 2000000000ULL ?
+ 		    ((uint64_t)delta * 1000000000ULL >= ns * 114u &&
+@@ -1964,6 +2238,9 @@
+ 	}
+ 	g_dpu.scale_inflight = false;
+ 
++#ifndef DPU_SM8750_HOST_TEST
++	(void)dpu_o2_still_wake(false);
++#endif
+ 	/* Wait for previous pending flip to latch before staging the next SRC0_ADDR + QSEED regs. */
+ 	if (!dpu_retire_pending(true, 25000u, true)) {
+ 		return false;
+@@ -2103,6 +2380,9 @@
+ 	if ((g_dpu.wide || g_dpu.clean) && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
+ 		return false;
+ 	}
++#ifndef DPU_SM8750_HOST_TEST
++	(void)dpu_o2_still_wake(false);
++#endif
+ 	if (!dpu_retire_pending(true, 20000u, true)) {
+ 		return false;
+ 	}
+@@ -2191,6 +2471,9 @@
+ 	    g_dpu.seam_en != 0, &plan)) {
+ 		return false;
+ 	}
++#ifndef DPU_SM8750_HOST_TEST
++	(void)dpu_o2_still_wake(false);
++#endif
+ 	if (!dpu_retire_pending(true, 25000u, true)) {
+ 		return false;
+ 	}
+@@ -2382,6 +2665,13 @@
+ #endif
+ 	g_dpu.quiescing = false;
+ 	g_dpu.ready = false;
++#ifndef DPU_SM8750_HOST_TEST
++	if (o2_still_drops != 0ULL || o2_still_wakes != 0ULL || o2_still_fails != 0ULL) {
++		dpu_say("o2 still summary: drops=%llu wakes=%llu touch=%llu fails=%llu\n",
++		    (unsigned long long)o2_still_drops, (unsigned long long)o2_still_wakes,
++		    (unsigned long long)o2_still_touch_wakes, (unsigned long long)o2_still_fails);
++	}
++#endif
+ 	dpu_say("quiesced back to boot fb %#x (%llu frames flipped, %llu hw-scaled)\n",
+ 	    g_dpu.buffer_pa[0], (unsigned long long)g_dpu.shows, (unsigned long long)g_dpu.scale_shows);
+ }

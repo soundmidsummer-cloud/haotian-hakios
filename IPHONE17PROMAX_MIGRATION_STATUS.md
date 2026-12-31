@@ -1,6 +1,10 @@
 # IPHONE17PROMAX_MIGRATION_STATUS — iPhone 17 Pro Max 迁移状态
 
-**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](docs/O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+**GNSS 原厂对照已通过**　[截图读数与 Hakios 失败边界](docs/GNSS_ENGINE_LOCK.md#android-control) 已核对。无需重复 Android 采样。Hakios 的 LOC 会话状态为 7，具体锁策略未知，系统定位仍为 PENDING_DEVICE_TEST。
+
+**d6a0660 基线停测**　[热峰、桌面换 PID、定位退出与离线回放](docs/BASELINE_D6A0660.md) 已更新。TSENS 两次越过 95°C，四阶段采集未完成。暂缓下方上机实验，不升温控阈值。
+
+**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](docs/O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。该阶段开关默认关闭，当时为 182 kernel + 8 OpenCore。后续 kernel-0184、0185 为独立诊断补丁。新增实验路径均为 PENDING_DEVICE_TEST。
 
 **当前进度**　[双网桌面回归](docs/FULL_RETEST.md) 的 `fefed35`（`kernel-0178..0179`，178 kernel + 8 OpenCore，200 项校验）已完成 4 轮纯 RAM 实机复测与 1 轮 `--cache-export 300`（**5,139 文件 / 56.46 MB**），确认控制中心运营商叠层与 `cache_dump.c` 递归修复 PASS，设备持续报告 `13279 MB`（`set aside 13280 MB`），补齐 `sensors-dump` 后自动亮度恢复正常；仍待解决全量缓存 `var.skel` 256 KiB / `32 MiB` 暂存上限、设置首页 `_CTServerConnectionGetCellularDataSettings`、`locationd` `SIGABRT` 与 `~60.3 Hz` 物理 TE。当前产品仍为 iPhone 17 / V57AP；`V54AP` / `1320×2868` IDNT 切换与 `dpu_wide=1` 仍为 `PENDING_DEVICE_TEST`。下方早期阶段数字仅对应各自提交。
 

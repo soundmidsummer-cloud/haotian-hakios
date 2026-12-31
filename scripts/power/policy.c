@@ -13,16 +13,18 @@ static struct {
 	struct { bool registered; unsigned last; } hwctx[2];
 	unsigned hwctx_count, fence, gpu, ring_at, gmu;
 	unsigned dcvs_now, dcvs_max, dcvs_floor, dcvs_boost_ms, dcvs_boost_lvl;
+	unsigned dcvs_hurry_ms, dcvs_hurry_lvl;
 	unsigned dcvs_frame_us, dcvs_changes;
 	uint64_t dcvs_tick_ns, dcvs_ticked, dcvs_ticks_seen, dcvs_longest_ticks;
 	uint64_t total_ticks, dcvs_light_since;
 } g_a8;
 static unsigned report_retired;
-static unsigned gpu_log, g_a8_opp_count, early, step, votes;
-static uint64_t clock_ns, hakios_touch_last;
+static unsigned gpu_log, g_a8_opp_count, early, hurry_opt, step, votes;
+static uint64_t clock_ns, hakios_touch_last, g_a8_hurry_last;
 static bool ack;
 static bool PE_parse_boot_argn(const char *name, unsigned *arg, size_t size) {
 	if (!strcmp(name, "adreno8_early") && early) { *arg = early; return true; }
+	if (!strcmp(name, "adreno8_hurry") && hurry_opt) { *arg = hurry_opt; return true; }
 	if (!strcmp(name, "adreno8_dcvs_drain")) { *arg = 0; return true; }
 	return false;
 }
@@ -81,7 +83,8 @@ static void reset(unsigned enabled, unsigned bin) {
 	g_a8.hfi.view = 1;
 	g_a8_opp_count = bin;
 	early = enabled;
-	hakios_touch_last = step = votes = 0;
+	hurry_opt = 0;
+	hakios_touch_last = g_a8_hurry_last = step = votes = 0;
 	adreno8_dcvs_parse_args();
 	assert(g_a8.dcvs_early == (enabled == 1));
 	tick(1, 0);
@@ -128,6 +131,26 @@ static void gpu_test(void) {
 		unsigned before = votes;
 		tick(16, 16000);
 		assert(before == votes);
+
+		/* Verify opt-in adreno8_hurry=1 boosts to OPP 10 (832 MHz) for 5 s,
+		 * strictly clamped by thermal cap and expires back to OPP 1 cleanly. */
+		reset(1, bin);
+		hurry_opt = 1;
+		adreno8_dcvs_parse_args();
+		assert(g_a8.dcvs_hurry_ms == 5000 && g_a8.dcvs_hurry_lvl == 10);
+		g_a8_hurry_last = clock_ns;
+		tick(1, 0);
+		assert(g_a8.dcvs_now == 10);
+		step = 12;
+		tick(1, 0);
+		assert(g_a8.dcvs_now == 1);
+		step = 0;
+		tick(1, 0);
+		assert(g_a8.dcvs_now == 10);
+		tick(5000, 0);
+		tick(16, 0);
+		tick(150, 0);
+		assert(g_a8.dcvs_now == 1);
 	}
 }
 
@@ -195,6 +218,21 @@ int main(void) {
 		}
 	}
 	assert(!s);
+	/* O2 retest: 15 thermal steps, dom1 rows 0..11. Synthetic constant
+	 * recovery-band input, not a replay of the 500 ms sensor stream. */
+	{
+		unsigned old = 12, staged = 12, releases = 0;
+		for (unsigned i = 0; i < 166; ++i) {
+			old = th_next_step(old, 15, 549, &p);
+			staged = ht_step(staged, 15, 549, &p, false, &releases);
+		}
+		assert(th_row(11, 0, old) == 0 && old == 12);
+		assert(staged == 7 && ht_row(11, 0, staged, 15) == 6);
+		assert(ht_step(staged, 15, 660, &p, false, &releases) == 15);
+		assert(ht_step(staged, 15, 950, &p, true, &releases) == 15);
+		assert(ht_row(11, 0, 15, 15) == 0);
+		printf("synthetic 54.9C recovery: legacy step=12 dom1 cap=0, ladder step=7 cap=6; hard stop 66C\n");
+	}
 	/* Inject noise around trip, then a hot cutoff and a missing sensor
 	 * between the two cool readings. Never oscillate or release early. */
 	for (unsigned i = 0; i < 1000; i++) {

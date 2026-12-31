@@ -1,6 +1,8 @@
 # haotian 双网桌面回归
 
-**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。上机结论仍以 fefed35 为准，新增路径均为 PENDING_DEVICE_TEST。
+**d6a0660 基线停测**　[热峰、桌面换 PID、定位退出与离线回放](BASELINE_D6A0660.md) 已更新。TSENS 两次越过 95°C，四阶段采集未完成。暂缓下方上机实验，不升温控阈值。
+
+**下一轮分项实验**　[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md) 覆盖 kernel-0180..0183。新增开关默认关闭，182 kernel + 8 OpenCore。新增实验路径均为 PENDING_DEVICE_TEST。
 
 适用于解锁的 Xiaomi 15 Pro、23G90、已有 darwin2 系统卷。分支 `port/iphone17promax` 从 `114e630` 继续，新增 kernel-0178 和 0179（提交 `fefed3573d190f85079ea5463b98f5fc63cbf639`）。现有 178 个内核和 8 个 OpenCore 补丁。含独立栈与存档时 [校验清单](PATCHES.sha256) 共 200 项。**`fefed35` 已完成纯 RAM 真机复测（4 轮桌面对比 + 1 轮 `--cache-export 300` 导出验证，详见下文汇总）**；`V54AP` / `1320×2868` IDNT 与 `dpu_wide=1` 仍为 **PENDING_DEVICE_TEST**。每包具体版本、各次 Actions 运行号、原始 ZIP 大小和 SHA-256 以随包 `ci.json`、`SHA256SUMS` 及交付报告为准。
 

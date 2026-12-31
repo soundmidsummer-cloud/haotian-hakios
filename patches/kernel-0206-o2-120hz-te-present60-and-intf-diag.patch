@@ -1,0 +1,120 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -619,6 +619,36 @@
+ 		    dpu_reg(i + INTF_TEAR_SYNC_WRCOUNT), dpu_reg(i + INTF_TEAR_VSYNC_INIT_VAL),
+ 		    dpu_reg(i + INTF_TEAR_INT_COUNT_VAL), dpu_reg(i + INTF_TEAR_SYNC_THRESH),
+ 		    dpu_reg(i + INTF_TEAR_START_POS), dpu_reg(i + INTF_TEAR_AUTOREFRESH_CONFIG));
++		dpu_say("intf1 ext: mdp_f=%u st=%08x out_l=%u wr_l=%u det=%08x ar_st=%08x pfetch=%08x schd=%08x/%08x\n",
++		    dpu_reg(i + 0xa4u), dpu_reg(i + 0x26cu), dpu_reg(i + 0x2acu), dpu_reg(i + 0x2b0u),
++		    dpu_reg(i + 0x2b8u), dpu_reg(i + 0x2c0u), dpu_reg(i + 0x2c4u),
++		    dpu_reg(i + 0x2c8u), dpu_reg(i + 0x2ccu));
++		uint32_t pf0 = dpu_reg(i + 0xacu), pl_prev = dpu_reg(i + 0xb0u);
++		uint32_t pc_prev = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++		uint32_t s_c = 0, s_l = 0, s_f = 0, e_c = 0, e_f = 0, e_ar = 0, max_l = 0;
++		uint32_t ft_c = 0, ft_l = 0, ft_wr = 0, reloads = 0;
++		bool in_ro = false, got_ro = false, got_ft = false;
++		for (unsigned k = 0; k < 125u; k++) {
++			delay_for_interval(200, NSEC_PER_USEC);
++			uint32_t cf = dpu_reg(i + 0xacu), cl = dpu_reg(i + 0xb0u);
++			uint32_t cc = dpu_reg(i + INTF_TEAR_INT_COUNT_VAL) & 0xffffu;
++			if (!got_ft && cf != pf0) {
++				ft_c = cc; ft_l = cl; ft_wr = dpu_reg(i + 0x2b0u); got_ft = true;
++			}
++			if (!got_ro && !in_ro && pl_prev == 0 && cl > 0) {
++				s_c = cc; s_l = cl; s_f = cf; in_ro = true; max_l = cl; reloads = 0;
++			} else if (in_ro) {
++				if (cc + 1000u < pc_prev) reloads++;
++				if (cl > max_l) max_l = cl;
++				if (cl == 0) {
++					e_c = cc; e_f = cf; e_ar = dpu_reg(i + 0x2c0u);
++					in_ro = false; got_ro = true;
++				}
++			}
++			pl_prev = cl; pc_prev = cc;
++		}
++		dpu_say("intf1 phase: start_c=%u(l=%u f=%u) end_c=%u(f=%u max_l=%u reloads=%u ar=%08x) ftick_c=%u(l=%u wr=%u)\n",
++		    s_c, s_l, s_f, e_c, e_f, max_l, reloads, e_ar, ft_c, ft_l, ft_wr);
+ 	}
+ }
+ 
+@@ -866,12 +896,14 @@
+ /* The presenter owns phase updates after boot. VSync readers only take
+  * snapshots. Invalidate before either DCS transition, including rollback. */
+ static uint64_t o2_period, o2_edge;
++static uint32_t o2_te_div = 1u;
+ 
+ static void
+ dpu_o2_reset_phase(void)
+ {
+ 	__atomic_store_n(&o2_period, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&o2_edge, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&o2_te_div, 1u, __ATOMIC_RELEASE);
+ }
+ 
+ bool
+@@ -905,15 +937,17 @@
+ dpu_o2_sample_phase(void)
+ {
+ 	uint64_t p = __atomic_load_n(&o2_period, __ATOMIC_ACQUIRE);
+-	if (!p || !dpu_scan_live()) return 0;
++	uint32_t div = __atomic_load_n(&o2_te_div, __ATOMIC_ACQUIRE);
++	if (!p || (div != 1u && div != 2u) || !dpu_scan_live()) return 0;
++	uint64_t step = div == 2u ? (p + 1u) / 2u : p;
+ 	uint64_t sample = dpu_te_edge(), now = mach_absolute_time();
+ 	if (!sample || sample > now || now - sample > p + p / 16) return 0;
+ 	uint64_t prev = __atomic_load_n(&o2_edge, __ATOMIC_ACQUIRE);
+-	if (prev && sample <= prev + p / 64) return sample + p / 64 >= prev ? prev : 0;
+-	if (prev && sample - prev <= 8 * p + p / 2) {
+-		uint64_t delta = sample - prev, count = (delta + p / 2) / p;
++	if (prev && sample <= prev + step / 64) return sample + step / 64 >= prev ? prev : 0;
++	if (prev && sample - prev <= 8 * p + step / 2) {
++		uint64_t delta = sample - prev, count = (delta + step / 2) / step;
+ 		if (!count) return 0;
+-		uint64_t measured = delta / count;
++		uint64_t measured = (delta / count) * div;
+ 		if (measured < p - p / 16 || measured > p + p / 16) return 0;
+ 		uint64_t updated = (15 * p + measured + 8) / 16, p_ns = 0, u_ns = 0;
+ 		absolutetime_to_nanoseconds(p, &p_ns);
+@@ -972,6 +1006,7 @@
+ 	}
+ 	if (good == 3) {
+ 		uint64_t period = (previous - first + 1) / 3;
++		__atomic_store_n(&o2_te_div, 1u, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&o2_edge, previous, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&o2_period, period, __ATOMIC_RELEASE);
+ 		absolutetime_to_nanoseconds(period, &ns);
+@@ -983,6 +1018,24 @@
+ 	}
+ 	dpu_say("o2 TE target=%u consecutive=%u\n", hz, good);
+ 	return good == 3;
++}
++
++/* Present-only 60 Hz may inherit a 120 Hz external TE pin (haotian O2 runs
++ * 120.69 Hz TE while INTF1 scans every 2nd pulse at 60.34 Hz). Accept 2x TE
++ * only when requested, publishing the verified 2*TE scanout period at 60 Hz. */
++static bool
++dpu_o2_edges_60(bool allow_2x)
++{
++	if (dpu_o2_edges(60u)) return true;
++	if (!allow_2x || !dpu_o2_edges(120u)) return false;
++	uint64_t half = __atomic_load_n(&o2_period, __ATOMIC_ACQUIRE), ns = 0;
++	uint64_t period = half * 2ULL;
++	__atomic_store_n(&o2_te_div, 2u, __ATOMIC_RELEASE);
++	__atomic_store_n(&o2_period, period, __ATOMIC_RELEASE);
++	absolutetime_to_nanoseconds(period, &ns);
++	dpu_say("o2 phase hz=60 te_div=2 ticks=%llu ns=%llu\n",
++	    (unsigned long long)period, (unsigned long long)ns);
++	return hakios_dpu_te_ready(60u);
+ }
+ 
+ /* The o2 timing-switch packets from 0174, after the splash CTL has
+@@ -1072,7 +1125,7 @@
+ 	    g_dpu.buffer_pa[0] != SPLASH_PHYS || g_dpu.dst_w[0] != 720u ||
+ 	    g_dpu.dst_w[1] != 720u || !dpu_o2_identity() || !dpu_scan_live() ||
+ 	    dpu_reg(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) != 0x80000001u ||
+-	    !dpu_o2_window(60u) || !dpu_o2_edges(60u)) {
++	    !dpu_o2_window(60u) || !dpu_o2_edges_60(present_only)) {
+ 		dpu_say("o2 trial skipped: identity, geometry or 60 Hz preconditions\n");
+ 		return true;
+ 	}

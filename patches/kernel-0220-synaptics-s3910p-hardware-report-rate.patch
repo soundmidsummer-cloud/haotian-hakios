@@ -1,0 +1,105 @@
+Synaptics S3910P: opt-in hardware touch report rate (touch_rate=60|120|240|300), 1000Hz active poll, and O2 LTPO touch-wake
+
+On Xiaomi 15 Pro (SM8750, Synaptics S3910P), raising host SPI polling to 500 Hz
+(touch_fast=1) removes host polling aliasing, but the touch controller defaults
+to ~120 Hz hardware touch reporting (~7.3-15.8 ms between touch packets).
+
+Following Xiaomi's SM8750 Synaptics TCM2 driver (CMD_MultiFunction 0xC7 with
+subcommand 0x07 + LE16 Hz), add opt-in boot-arg touch_rate=60|120|240|300
+(default 0 = leave firmware untouched). When touch_fast=1 and touch_rate >= 240,
+active touch polling tightens from 2 ms (500 Hz) to 1 ms (1000 Hz) to eliminate
+2 ms polling quantization on the 4.17 ms 240 Hz report period while keeping idle
+polling at 125 Hz (8 ms).
+
+Also invoke hakios_dpu_o2_touch_wake() on finger-down transitions so O2 hardware
+LTPO idle refresh (fb_still=1) wakes back to 120 Hz before the first frame renders.
+
+diff --git a/drivers/board/synaptics.c b/drivers/board/synaptics.c
+--- a/drivers/board/synaptics.c
++++ b/drivers/board/synaptics.c
+@@ -318,6 +318,8 @@
+ #define TCM_CMD_GET_REPORT_CFG  0x25
+ #define TCM_CMD_REZERO          0x27
+ #define TCM_CMD_EXIT_DEEP_SLEEP 0x2d
++#define TCM_CMD_MULTI_FUNCTION  0xc7
++#define TCM_MF_REPORT_RATE      0x07
+ 
+ #define SYNA_MAX_PAYLOAD        4096
+ #define SYNA_MAX_CFG            256
+@@ -332,9 +334,13 @@
+ 
+ #define SYNA_POLL_IDLE_MS       8u      /* 125 Hz when no finger is down */
+ #define SYNA_POLL_FAST_MS       2u      /* 500 Hz while touching (avoids 125/120.5 Hz beat) */
++#define SYNA_POLL_240HZ_MS      1u      /* 1000 Hz active poll when hw touch_rate >= 240 Hz */
+ #define SYNA_FAST_TAIL_MS       300u    /* hold 500 Hz for 300 ms after lift/tap */
+ 
+-static uint32_t flip, spi_hz = 10000000, trace, force_bitbang, stop_after_step, touch_fast;
++static uint32_t flip, spi_hz = 10000000, trace, force_bitbang, stop_after_step, touch_fast, touch_rate;
++#ifndef HAKIOS_MMIO_TEST
++extern void hakios_dpu_o2_touch_wake(void);
++#endif
+ static uint32_t panel_x, panel_y, fw_max_x, fw_max_y;
+ static bool looking_only;
+ 
+@@ -617,6 +623,9 @@
+ 			y = 65535 - y;
+ 		}
+ 		if (!contact[id].down) {
++#ifndef HAKIOS_MMIO_TEST
++			hakios_dpu_o2_touch_wake();
++#endif
+ 			if (trace && seen.positions < 40) {
+ 				printf("synaptics: finger %u DOWN at %u,%u (norm)\n", id, x, y);
+ 			}
+@@ -781,6 +790,16 @@
+ 		printf("synaptics: ENABLE_REPORT(0x11) refused\n");
+ 		return false;
+ 	}
++	if (touch_rate == 60u || touch_rate == 120u || touch_rate == 240u || touch_rate == 300u) {
++		uint8_t mf_rate[3] = {
++			TCM_MF_REPORT_RATE,
++			(uint8_t)(touch_rate & 0xffu),
++			(uint8_t)((touch_rate >> 8) & 0xffu),
++		};
++		int rate_rc = tcm_command(TCM_CMD_MULTI_FUNCTION, mf_rate, sizeof(mf_rate));
++		printf("synaptics: hardware report rate %u Hz %s (rc=%d)\n",
++		    touch_rate, rate_rc == TCM_STATUS_OK ? "ok" : "refused", rate_rc);
++	}
+ 	return true;
+ }
+ 
+@@ -992,8 +1011,9 @@
+ 	syna_done();
+ 	uint32_t fast_rem_ms = 0;
+ 	uint32_t last_reports = seen.reports;
+-	printf("synaptics: touchscreen ready, %ux%u; polling at %s\n", fw_max_x, fw_max_y,
+-	    touch_fast ? "125/500 Hz (touch_fast=1)" : "125 Hz");
++	printf("synaptics: touchscreen ready, %ux%u; polling at %s, hw_rate=%u Hz\n", fw_max_x, fw_max_y,
++	    touch_fast ? (touch_rate >= 240u ? "125/1000 Hz (touch_fast=1)" : "125/500 Hz (touch_fast=1)") : "125 Hz",
++	    touch_rate);
+ 	for (uint32_t tick = 1; syna_begin(); tick++) {
+ 		if (!syna_poll_once(tick, &consecutive_errors)) {
+ 			syna_release_all();
+@@ -1016,7 +1036,7 @@
+ 				last_reports = seen.reports;
+ 			}
+ 			if (fast_rem_ms > 0) {
+-				sleep_ms = SYNA_POLL_FAST_MS;
++				sleep_ms = touch_rate >= 240u ? SYNA_POLL_240HZ_MS : SYNA_POLL_FAST_MS;
+ 				fast_rem_ms = fast_rem_ms > sleep_ms ? fast_rem_ms - sleep_ms : 0;
+ 			}
+ 		}
+@@ -1061,6 +1081,13 @@
+ 	PE_parse_boot_argn("synaptics_spi_hz", &spi_hz, sizeof(spi_hz));
+ 	PE_parse_boot_argn("synaptics_trace", &trace, sizeof(trace));
+ 	PE_parse_boot_argn("touch_fast", &touch_fast, sizeof(touch_fast));
++	PE_parse_boot_argn("touch_rate", &touch_rate, sizeof(touch_rate));
++	if (touch_rate != 0u && touch_rate != 60u && touch_rate != 120u &&
++	    touch_rate != 240u && touch_rate != 300u) {
++		printf("synaptics: invalid touch_rate=%u (allowed 60/120/240/300), using firmware default\n",
++		    touch_rate);
++		touch_rate = 0u;
++	}
+ 	if (spi_hz < 1000000 || spi_hz > 15000000) {
+ 		printf("synaptics: invalid synaptics_spi_hz=%u (allowed 1..15 MHz)\n", spi_hz);
+ 		return;

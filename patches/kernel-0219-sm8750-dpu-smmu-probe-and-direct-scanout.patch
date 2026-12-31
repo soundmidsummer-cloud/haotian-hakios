@@ -1,0 +1,1410 @@
+diff -ruN a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+--- a/drivers/board/dpu_sm8750.c	2026-12-31 13:20:19.503906341 +0800
++++ b/drivers/board/dpu_sm8750.c	2026-12-31 14:34:53.790938739 +0800
+@@ -49,6 +49,8 @@
+ 
+ #define dpu_say(...) hakios_say("dpu_sm8750: " __VA_ARGS__)
+ 
++#include <kern/locks.h>
++extern lck_mtx_t hakios_smmu_lock;
+ extern bool hakios_backlight_o2_batch(const uint32_t first[2], const uint32_t te[4], bool *triggered);
+ extern void hakios_thermal_status(int32_t *, uint32_t *, uint32_t *, uint32_t *);
+ bool hakios_dpu_o2_confirm(bool calibrated);
+@@ -229,6 +231,7 @@
+ 	uint32_t pending_frame;
+ 	uint64_t last_kick;
+ 	bool scale_active;
++	bool direct_active;
+ 	bool scale_inflight;
+ 	uint32_t dst_w[2], dst_h;
+ 	uint32_t scale_pa[DPU_SCALE_SLOTS];
+@@ -242,6 +245,7 @@
+ 	unsigned draw_slot;             /* slot currently being populated by caller */
+ 	uint64_t shows;
+ 	uint64_t scale_shows;
++	uint64_t direct_shows;
+ 	uint64_t waits_long;
+ } g_dpu;
+ 
+@@ -255,6 +259,13 @@
+ void hakios_dpu_sm8750_scale_abort(void);
+ void hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow);
+ void hakios_dpu_sm8750_quiesce(void);
++void hakios_apps_smmu_lock(void);
++void hakios_apps_smmu_unlock(void);
++bool hakios_dpu_sm8750_direct_capable(uint32_t *splash_pa, uint32_t *splash_bytes);
++bool hakios_dpu_sm8750_direct_verify_kick(void);
++bool hakios_dpu_sm8750_direct_flip(uint32_t iova_base, uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
++void hakios_dpu_sm8750_direct_leave(void);
++bool hakios_dpu_sm8750_direct_park_bootfb(const uint8_t *src_pixels, uint32_t src_w, uint32_t src_h, uint32_t src_stride, uint32_t fourcc);
+ bool hakios_dpu_sm8750_scan_start(void);
+ bool hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line);
+ 
+@@ -2068,7 +2079,7 @@
+ 	if ((g_dpu.wide || g_dpu.clean) && (g_dpu.pending || g_dpu.scale_inflight || g_dpu.draw_slot == g_dpu.shown)) {
+ 		return;
+ 	}
+-	if ((g_dpu.wide || g_dpu.clean) && g_dpu.ready && g_dpu.scale_active) {
++	if ((g_dpu.wide || g_dpu.clean) && g_dpu.ready && g_dpu.scale_active && !g_dpu.direct_active) {
+ 		/* A partial native update must preserve the last scaled picture. */
+ 		dpu_expand_frame(g_dpu.buffer[g_dpu.draw_slot], g_dpu.scale_va[g_dpu.shown],
+ 		    g_dpu.scale_fmt == DPU_FOURCC_L10R);
+@@ -2120,6 +2131,152 @@
+ 	return true;
+ }
+ 
++void
++hakios_apps_smmu_lock(void)
++{
++#ifndef DPU_SM8750_HOST_TEST
++	lck_mtx_lock(&hakios_smmu_lock);
++#endif
++}
++
++void
++hakios_apps_smmu_unlock(void)
++{
++#ifndef DPU_SM8750_HOST_TEST
++	lck_mtx_unlock(&hakios_smmu_lock);
++#endif
++}
++
++bool
++hakios_dpu_sm8750_direct_capable(uint32_t *splash_pa, uint32_t *splash_bytes)
++{
++	if (!g_dpu.ready || g_dpu.tx_fault || !g_dpu.scale_capable || g_dpu.scale_en == 0) {
++		return false;
++	}
++	if (splash_pa != NULL) {
++		*splash_pa = SPLASH_PHYS;
++	}
++	if (splash_bytes != NULL) {
++		*splash_bytes = SPLASH_SIZE;
++	}
++	return true;
++}
++
++bool
++hakios_dpu_sm8750_direct_verify_kick(void)
++{
++	if (!g_dpu.ready || g_dpu.tx_fault) {
++		return false;
++	}
++	if (!dpu_retire_pending(true, 25000u, true)) {
++		return false;
++	}
++	if (!dpu_kick()) {
++		return false;
++	}
++	return dpu_flush_taken(25000u, true);
++}
++
++bool
++hakios_dpu_sm8750_direct_flip(uint32_t iova_base, uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc)
++{
++	struct dpu_scale_plan plan;
++
++	if (!g_dpu.ready || g_dpu.tx_fault || !g_dpu.scale_capable || g_dpu.scale_en == 0 ||
++	    g_dpu.scale_inflight || stride > 0xffffu || (uint64_t)src_w * 4u > stride) {
++		return false;
++	}
++	if (!dpu_sm8750_scale_plan(src_w, src_h, g_dpu.dst_w[0], g_dpu.dst_w[1], g_dpu.dst_h,
++	    stride, fourcc, g_dpu.boot_vig[0].src_format, g_dpu.boot_vig[0].unpack_pattern,
++	    g_dpu.seam_en != 0, &plan)) {
++		return false;
++	}
++	if (!dpu_retire_pending(true, 25000u, true)) {
++		return false;
++	}
++#ifndef DPU_SM8750_HOST_TEST
++	__builtin_arm_dsb(0xf);
++#endif
++	if (!g_dpu.scale_active || g_dpu.scale_w != src_w || g_dpu.scale_h != src_h ||
++	    g_dpu.scale_stride != stride || g_dpu.scale_fmt != fourcc) {
++		dpu_apply_scale_plan(&plan);
++		g_dpu.scale_w = src_w;
++		g_dpu.scale_h = src_h;
++		g_dpu.scale_stride = stride;
++		g_dpu.scale_fmt = fourcc;
++	}
++	dpu_point_pipes(iova_base, false);
++	if (!dpu_kick()) {
++		return false;
++	}
++	g_dpu.scale_active = true;
++	g_dpu.direct_active = true;
++	g_dpu.pending = true;
++	g_dpu.pending_idx = g_dpu.shown;
++	g_dpu.shows++;
++	g_dpu.scale_shows++;
++	g_dpu.direct_shows++;
++	if (g_dpu.async == 0u) {
++		(void)dpu_retire_pending(true, 40000u, true);
++	}
++	if (g_dpu.direct_shows == 1ULL || (g_dpu.direct_shows % 1024ULL) == 0ULL) {
++		dpu_say("direct: %llu zero-copy flips (%ux%u stride=%u iova=%#x)\n",
++		    (unsigned long long)g_dpu.direct_shows, src_w, src_h, stride, iova_base);
++	}
++	return true;
++}
++
++void
++hakios_dpu_sm8750_direct_leave(void)
++{
++	if (!g_dpu.direct_active) {
++		return;
++	}
++	(void)dpu_retire_pending(true, 25000u, true);
++	g_dpu.direct_active = false;
++	g_dpu.shown = 0u;
++}
++
++bool
++hakios_dpu_sm8750_direct_park_bootfb(const uint8_t *src_pixels, uint32_t src_w, uint32_t src_h,
++    uint32_t src_stride, uint32_t fourcc)
++{
++	if (!g_dpu.ready || g_dpu.tx_fault) {
++		return true;
++	}
++	if (!g_dpu.direct_active) {
++		return true;
++	}
++	(void)dpu_retire_pending(true, 20000u, false);
++	if (src_pixels != NULL && g_dpu.buffer[0] != NULL && src_w != 0 && src_h != 0 && src_stride != 0) {
++		g_dpu.scale_w = src_w;
++		g_dpu.scale_h = src_h;
++		g_dpu.scale_stride = src_stride;
++		g_dpu.scale_fmt = fourcc;
++		dpu_expand_frame(g_dpu.buffer[0], src_pixels, fourcc == DPU_FOURCC_L10R);
++#ifndef DPU_SM8750_HOST_TEST
++		__builtin_arm_dsb(0xf);
++#endif
++	}
++	dpu_pipe_restore(0u, &g_dpu.boot_vig[0]);
++	dpu_pipe_restore(1u, &g_dpu.boot_vig[1]);
++	for (unsigned p = 0; p < DPU_PIPES; p++) {
++		if ((g_dpu.pipes & (1u << p)) != 0) {
++			uint32_t b = MDP + sspp_pipes[p].base;
++			dpu_reg_wr(b + SSPP_SRC0_ADDR, g_dpu.saved_addr[p]);
++		}
++	}
++	if (!dpu_kick()) {
++		return false;
++	}
++	(void)dpu_flush_taken(20000u, false);
++	g_dpu.scale_active = false;
++	g_dpu.direct_active = false;
++	g_dpu.shown = 0u;
++	g_dpu.pending = false;
++	return true;
++}
++
+ void
+ hakios_dpu_sm8750_stats(uint64_t *flips, uint64_t *scaled, uint64_t *slow)
+ {
+diff -ruN a/drivers/iokit/MiniFramebufferSm8750Direct.h b/drivers/iokit/MiniFramebufferSm8750Direct.h
+--- /dev/null
++++ b/drivers/iokit/MiniFramebufferSm8750Direct.h	2026-12-31 14:34:53.791193698 +0800
+@@ -0,0 +1,1110 @@
++/*
++ * SM8750 apps-SMMU Stage-1 display address space & zero-copy direct IOSurface scanout
++ * for Xiaomi 15 Pro (haotian, panel o2_42_02_0a_dsc_cmd).
++ *
++ * Verified from haotian stock device tree (/sys/firmware/devicetree/base):
++ *   - /soc/apps-smmu@15000000: qcom,handoff-smrs = <0x800 0x02>, qcom,actlr <0x800 0x02 0x01>,
++ *     qcom,use-3-lvl-tables, dma-coherent
++ *   - /soc/qcom,smmu_sde_unsec_cb: iommus = <&apps_smmu 0x800 0x02>, dma-coherent
++ *   - /reserved-memory/splash_region: 0xfc800000 + 0x02b00000 (43 MiB)
++ *
++ * Two opt-in boot-args (both default 0; zero registers touched when both are 0):
++ *   - fb_smmu_probe=1 : Read-only SMR/S2CR audit + free CB ATS1PR translation self-test,
++ *                       then tears down the test CB WITHOUT modifying any S2CR.
++ *   - fb_direct=1     : Fail-closed DPU zero-copy direct IOSurface scanout via a dedicated
++ *                       read-only Stage-1 CB (identity-mapping splash_region + mapping
++ *                       scattered 16 KB IOSurface pages into 32-bit IOVA 0x80000000..).
++ *                       Any verification failure or SMMU fault cleanly restores XBL's
++ *                       saved_s2cr and falls back to the verified 3-slot QSEED3LITE copy path.
++ *
++ * Included by MiniIOMobileFramebuffer.cpp (and directly by scripts/test-dpu-direct.py
++ * with HAOTIAN_DPU_DIRECT_HOST_TEST for host GCC/Clang + sanitizer verification).
++ */
++#ifndef _IOKIT_MINIFRAMEBUFFERSM8750DIRECT_H
++#define _IOKIT_MINIFRAMEBUFFERSM8750DIRECT_H
++
++#define FBS_SMMU_PHYS           0x15000000UL
++#define FBS_SMMU_SIZE           0x00100000UL
++#define FBS_DISPLAY_SID         0x0800u
++
++#define FBS_SMMU_IDR0           0x020u
++#define FBS_SMMU_IDR1           0x024u
++#define FBS_SMMU_IDR2           0x028u
++#define FBS_SMMU_TLBGSYNC       0x070u
++#define FBS_SMMU_TLBGSTATUS     0x074u
++#define FBS_SMMU_SMR(n)         (0x800u + 4u * (n))
++#define FBS_SMMU_S2CR(n)        (0xc00u + 4u * (n))
++#define FBS_SMMU_GR1_CBAR(b)    (4u * (b))
++#define FBS_SMMU_GR1_CBA2R(b)   (0x800u + 4u * (b))
++
++#define FBS_IDR0_S1TS           (1u << 30)
++#define FBS_IDR0_SMS            (1u << 27)
++#define FBS_IDR0_ATOSNS         (1u << 26)
++#define FBS_SMR_VALID           (1u << 31)
++#define FBS_SMR_ID_MASK         0x7fffu
++#define FBS_S2CR_TYPE_MASK      (3u << 16)
++#define FBS_S2CR_TYPE_TRANS     (0u << 16)
++#define FBS_S2CR_TYPE_BYPASS    (1u << 16)
++#define FBS_S2CR_CB_MASK        0xffu
++#define FBS_CBAR_S1             0x1f300u
++#define FBS_CBAR_TYPE_MASK      0x30000u
++#define FBS_CBA2R_VA64          1u
++
++#define FBS_CB_SCTLR            0x000u
++#define FBS_CB_ACTLR            0x004u
++#define FBS_CB_TCR2             0x010u
++#define FBS_CB_TTBR0            0x020u
++#define FBS_CB_TTBR1            0x028u
++#define FBS_CB_TCR              0x030u
++#define FBS_CB_MAIR0            0x038u
++#define FBS_CB_MAIR1            0x03cu
++#define FBS_CB_PAR              0x050u
++#define FBS_CB_FSR              0x058u
++#define FBS_CB_FAR              0x060u
++#define FBS_CB_TLBIASID         0x610u
++#define FBS_CB_TLBSYNC          0x7f0u
++#define FBS_CB_TLBSTATUS        0x7f4u
++#define FBS_CB_ATS1PR           0x800u
++#define FBS_CB_ATSR             0x8f0u
++
++#define FBS_CB_SCTLR_ON         0x27u
++#define FBS_CB_ACTLR_DISPLAY    1u
++#define FBS_CB_TCR_VALUE        0x00803519u
++#define FBS_CB_TCR2_VALUE       0x00038011u
++#define FBS_CB_TCR2_TBI         0x60u
++#define FBS_CB_MAIR0_VALUE      0xf404ff44u
++#define FBS_CB_FSR_FAULTS       0xc00001feu
++#define FBS_ATSR_ACTIVE         1u
++
++#define FBS_PTE_TABLE           3ULL
++#define FBS_PTE_ADDR_MASK       0x0000fffffffff000ULL
++#define FBS_PTE_RO              (1ULL << 7)
++#define FBS_PTE_PAGE_NC         (3ULL | (1ULL << 6) | FBS_PTE_RO | (0ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++#define FBS_PTE_PAGE_WB         (3ULL | (1ULL << 6) | FBS_PTE_RO | (1ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++#define FBS_PTE_BLOCK(pte)      ((pte) & ~2ULL)
++#define FBS_GRANULE             0x1000u
++#define FBS_BLOCK               0x200000u
++
++/* 16 kernel pages (16 KB each = 256 KB) hold up to 64 4 KB tables: plenty for 7+ concurrent 16 MiB surfaces. */
++#define FBS_MAX_TABLES          64u
++#define FBS_MAX_ARENA_PAGES     16u
++#define FBS_MAX_SLOTS           4u
++
++#define FBD_FOURCC_BGRA         0x42475241u
++#define FBD_FOURCC_L10R         0x6c313072u
++#define FBD_ADDR_ALIGN          64u
++#define FBD_IOVA_BASE           0x80000000u
++#define FBD_IOVA_SLOT           0x01000000u     /* 16 MiB per slot */
++#define FBD_IOVA_SLOTS          64u             /* 0x80000000 .. 0xc0000000 (1 GiB) */
++#define FBD_MAPS                8u
++#define FBD_MAP_IDLE_NS         (4ULL * NSEC_PER_SEC)
++
++struct fbs_table {
++	uint8_t *       kva;
++	uint64_t        pa;
++	uint32_t        key;
++	uint8_t         level;
++};
++
++static struct {
++	vm_offset_t     base;
++	uint32_t        page, pages, streams, banks, first_s1;
++	uint32_t        cb, cb_off;
++	bool            owned;
++	bool            routed;
++	bool            failed;
++	bool            can_translate;
++	uint32_t        slots[FBS_MAX_SLOTS];
++	uint32_t        saved_s2cr[FBS_MAX_SLOTS];
++	uint32_t        slot_count;
++	uint32_t        valid_smrs;
++	struct fbs_table tables[FBS_MAX_TABLES];
++	uint32_t        table_count;
++	uint64_t        root_pa;
++	uint8_t *       root_kva;
++#ifndef HAOTIAN_DPU_DIRECT_HOST_TEST
++	IOBufferMemoryDescriptor * pageMemory[FBS_MAX_ARENA_PAGES];
++#else
++	void *          pageMemory[FBS_MAX_ARENA_PAGES];
++#endif
++	uint32_t        page_count;
++	uint8_t *       arena_kva;
++	uint64_t        arena_pa;
++	uint32_t        arena_left;
++	uint32_t        mapped_blocks, mapped_pages;
++} fbs;
++
++#ifndef HAOTIAN_DPU_DIRECT_HOST_TEST
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/* Single-instruction MMIO (no writeback addressing) for EL2 hypervisor decode safety. */
++static inline uint32_t
++fbs_rd(uint32_t off)
++{
++	uint32_t value;
++
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (value) : "r" (fbs.base + off) : "memory");
++	return value;
++}
++
++static inline void
++fbs_wr(uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("str %w0, [%1]" : : "r" (value), "r" (fbs.base + off) : "memory");
++	__builtin_arm_dsb(0xf);
++}
++
++static inline void
++fbs_clean(const void * at, size_t bytes)
++{
++	uintptr_t start = (uintptr_t) at & ~(uintptr_t) 63u;
++	uintptr_t end = (uintptr_t) at + bytes;
++
++	for (uintptr_t line = start; line < end; line += 64u) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint8_t *
++fbs_alloc_table(uint64_t * pa_out)
++{
++	if (fbs.arena_left < FBS_GRANULE) {
++		if (fbs.page_count >= FBS_MAX_ARENA_PAGES) {
++			return NULL;
++		}
++		IOBufferMemoryDescriptor * mem = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, PAGE_SIZE, PAGE_SIZE);
++		if (mem == NULL) {
++			return NULL;
++		}
++		IOByteCount segLen = 0;
++		addr64_t pa = mem->getPhysicalSegment(0, &segLen);
++		uint8_t * kva = (uint8_t *) mem->getBytesNoCopy();
++		if (pa == 0 || segLen < PAGE_SIZE || kva == NULL || (pa & ~FBS_PTE_ADDR_MASK) != 0) {
++			mem->release();
++			return NULL;
++		}
++		bzero(kva, PAGE_SIZE);
++		fbs_clean(kva, PAGE_SIZE);
++		fbs.pageMemory[fbs.page_count++] = mem;
++		fbs.arena_kva = kva;
++		fbs.arena_pa = pa;
++		fbs.arena_left = PAGE_SIZE;
++	}
++	uint8_t * kva = fbs.arena_kva;
++	*pa_out = fbs.arena_pa;
++	fbs.arena_kva += FBS_GRANULE;
++	fbs.arena_pa += FBS_GRANULE;
++	fbs.arena_left -= FBS_GRANULE;
++	return kva;
++}
++
++static void
++fbs_free_arena(void)
++{
++	for (uint32_t i = 0; i < fbs.page_count; i++) {
++		if (fbs.pageMemory[i] != NULL) {
++			fbs.pageMemory[i]->release();
++			fbs.pageMemory[i] = NULL;
++		}
++	}
++	fbs.page_count = 0;
++	fbs.table_count = 0;
++	fbs.root_kva = NULL;
++	fbs.root_pa = 0;
++	fbs.arena_kva = NULL;
++	fbs.arena_pa = 0;
++	fbs.arena_left = 0;
++	fbs.mapped_blocks = 0;
++	fbs.mapped_pages = 0;
++}
++#endif /* !HAOTIAN_DPU_DIRECT_HOST_TEST */
++
++static uint64_t *
++fbs_table(uint8_t level, uint32_t key, uint64_t * pa_out)
++{
++	for (uint32_t i = 0; i < fbs.table_count; i++) {
++		if (fbs.tables[i].level == level && fbs.tables[i].key == key) {
++			if (pa_out != NULL) {
++				*pa_out = fbs.tables[i].pa;
++			}
++			return (uint64_t *) (void *) fbs.tables[i].kva;
++		}
++	}
++	if (fbs.table_count >= FBS_MAX_TABLES) {
++		return NULL;
++	}
++	uint64_t pa = 0;
++	uint8_t * kva = fbs_alloc_table(&pa);
++	if (kva == NULL) {
++		return NULL;
++	}
++	struct fbs_table * t = &fbs.tables[fbs.table_count++];
++	t->kva = kva;
++	t->pa = pa;
++	t->key = key;
++	t->level = level;
++	if (pa_out != NULL) {
++		*pa_out = pa;
++	}
++	return (uint64_t *) (void *) kva;
++}
++
++static uint64_t *
++fbs_level2(uint32_t iova)
++{
++	uint32_t idx1 = (iova >> 30) & 0x1ffu;
++	uint64_t l2_pa = 0;
++
++	if (fbs.root_kva == NULL) {
++		uint64_t root_pa = 0;
++		uint64_t * root = fbs_table(0, 0, &root_pa);
++		if (root == NULL) {
++			return NULL;
++		}
++		fbs.root_kva = (uint8_t *) root;
++		fbs.root_pa = root_pa;
++	}
++	uint64_t * l1 = (uint64_t *) (void *) fbs.root_kva;
++	uint64_t * l2 = fbs_table(1, idx1, &l2_pa);
++	if (l2 == NULL) {
++		return NULL;
++	}
++	if (l1[idx1] == 0) {
++		l1[idx1] = (l2_pa & FBS_PTE_ADDR_MASK) | FBS_PTE_TABLE;
++		fbs_clean(&l1[idx1], sizeof(l1[idx1]));
++	}
++	return l2;
++}
++
++static bool
++fbs_map_block(uint32_t iova, uint64_t pa, uint64_t pte)
++{
++	uint64_t * l2 = fbs_level2(iova);
++	uint32_t idx2 = (iova >> 21) & 0x1ffu;
++
++	if (l2 == NULL || (l2[idx2] != 0 && (l2[idx2] & 3ULL) == FBS_PTE_TABLE)) {
++		return false;
++	}
++	l2[idx2] = (pa & FBS_PTE_ADDR_MASK) | FBS_PTE_BLOCK(pte);
++	fbs_clean(&l2[idx2], sizeof(l2[idx2]));
++	fbs.mapped_blocks++;
++	return true;
++}
++
++static bool
++fbs_map_page(uint32_t iova, uint64_t pa, uint64_t pte)
++{
++	uint64_t * l2 = fbs_level2(iova);
++	uint32_t idx1 = (iova >> 30) & 0x1ffu;
++	uint32_t idx2 = (iova >> 21) & 0x1ffu;
++	uint32_t idx3 = (iova >> 12) & 0x1ffu;
++	uint64_t l3_pa = 0;
++
++	if (l2 == NULL || (l2[idx2] != 0 && (l2[idx2] & 3ULL) != FBS_PTE_TABLE)) {
++		return false;
++	}
++	uint64_t * l3 = fbs_table(2, (idx1 << 9) | idx2, &l3_pa);
++	if (l3 == NULL) {
++		return false;
++	}
++	if (l2[idx2] == 0) {
++		l2[idx2] = (l3_pa & FBS_PTE_ADDR_MASK) | FBS_PTE_TABLE;
++		fbs_clean(&l2[idx2], sizeof(l2[idx2]));
++	}
++	l3[idx3] = (pa & FBS_PTE_ADDR_MASK) | pte;
++	fbs_clean(&l3[idx3], sizeof(l3[idx3]));
++	fbs.mapped_pages++;
++	return true;
++}
++
++static bool
++fbs_map(uint32_t iova, uint64_t pa, uint64_t bytes, bool cached)
++{
++	uint64_t pte = cached ? FBS_PTE_PAGE_WB : FBS_PTE_PAGE_NC;
++
++	if (bytes == 0 || (iova & (FBS_GRANULE - 1)) != 0 || (pa & (FBS_GRANULE - 1)) != 0 ||
++	    (pa & ~FBS_PTE_ADDR_MASK) != 0 || (uint64_t) iova + bytes > 0x100000000ULL) {
++		return false;
++	}
++	bytes = (bytes + FBS_GRANULE - 1) & ~(uint64_t) (FBS_GRANULE - 1);
++	while (bytes != 0) {
++		if ((iova & (FBS_BLOCK - 1)) == 0 && (pa & (FBS_BLOCK - 1)) == 0 && bytes >= FBS_BLOCK) {
++			if (!fbs_map_block(iova, pa, pte)) {
++				return false;
++			}
++			iova += FBS_BLOCK;
++			pa += FBS_BLOCK;
++			bytes -= FBS_BLOCK;
++			continue;
++		}
++		if (!fbs_map_page(iova, pa, pte)) {
++			return false;
++		}
++		iova += FBS_GRANULE;
++		pa += FBS_GRANULE;
++		bytes -= FBS_GRANULE;
++	}
++	return true;
++}
++
++static void
++fbs_unmap(uint32_t iova, uint64_t bytes)
++{
++	bytes = (bytes + FBS_GRANULE - 1) & ~(uint64_t) (FBS_GRANULE - 1);
++	while (bytes != 0) {
++		uint32_t idx1 = (iova >> 30) & 0x1ffu;
++		uint32_t idx2 = (iova >> 21) & 0x1ffu;
++		uint64_t unused = 0;
++		uint64_t * l2 = fbs_table(1, idx1, &unused);
++
++		if (l2 == NULL) {
++			return;
++		}
++		if ((l2[idx2] & 3ULL) == FBS_PTE_TABLE) {
++			uint64_t * l3 = fbs_table(2, (idx1 << 9) | idx2, &unused);
++			uint32_t idx3 = (iova >> 12) & 0x1ffu;
++
++			if (l3 != NULL && l3[idx3] != 0) {
++				l3[idx3] = 0;
++				fbs_clean(&l3[idx3], sizeof(l3[idx3]));
++				if (fbs.mapped_pages != 0) {
++					fbs.mapped_pages--;
++				}
++			}
++			iova += FBS_GRANULE;
++			bytes -= bytes < FBS_GRANULE ? bytes : FBS_GRANULE;
++			continue;
++		}
++		if (l2[idx2] != 0) {
++			l2[idx2] = 0;
++			fbs_clean(&l2[idx2], sizeof(l2[idx2]));
++			if (fbs.mapped_blocks != 0) {
++				fbs.mapped_blocks--;
++			}
++		}
++		uint32_t step = FBS_BLOCK - (iova & (FBS_BLOCK - 1));
++		iova += step;
++		bytes -= bytes < step ? bytes : step;
++	}
++}
++
++static bool
++fbs_sync(uint32_t sync_off, uint32_t status_off)
++{
++	fbs_wr(sync_off, 0);
++	for (uint32_t i = 0; i < 1000; i++) {
++		uint32_t status = fbs_rd(status_off);
++		if (status != UINT32_MAX && (status & 1u) == 0) {
++			return true;
++		}
++		IODelay(10);
++	}
++	return false;
++}
++
++static bool
++fbs_tlb(void)
++{
++	if (!fbs.owned) {
++		return false;
++	}
++	fbs_wr(fbs.cb_off + FBS_CB_TLBIASID, fbs.cb);
++	return fbs_sync(fbs.cb_off + FBS_CB_TLBSYNC, fbs.cb_off + FBS_CB_TLBSTATUS);
++}
++
++static uint32_t
++fbs_fault(uint64_t * at)
++{
++	if (!fbs.owned) {
++		return 0;
++	}
++	uint32_t fsr = fbs_rd(fbs.cb_off + FBS_CB_FSR);
++	if (at != NULL) {
++		*at = (uint64_t) fbs_rd(fbs.cb_off + FBS_CB_FAR) |
++		    ((uint64_t) fbs_rd(fbs.cb_off + FBS_CB_FAR + 4u) << 32);
++	}
++	if ((fsr & FBS_CB_FSR_FAULTS) != 0) {
++		fbs_wr(fbs.cb_off + FBS_CB_FSR, FBS_CB_FSR_FAULTS);
++	}
++	return fsr & FBS_CB_FSR_FAULTS;
++}
++
++static uint64_t
++fbs_translate(uint32_t iova)
++{
++	if (!fbs.owned || !fbs.can_translate) {
++		return 0;
++	}
++	fbs_wr(fbs.cb_off + FBS_CB_ATS1PR + 4u, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_ATS1PR, iova & ~(FBS_GRANULE - 1));
++	for (uint32_t i = 0; i < 200; i++) {
++		if ((fbs_rd(fbs.cb_off + FBS_CB_ATSR) & FBS_ATSR_ACTIVE) == 0) {
++			uint64_t par = (uint64_t) fbs_rd(fbs.cb_off + FBS_CB_PAR) |
++			    ((uint64_t) fbs_rd(fbs.cb_off + FBS_CB_PAR + 4u) << 32);
++			return (par & 1ULL) != 0 ? 0 : par;
++		}
++		IODelay(5);
++	}
++	return 0;
++}
++
++static bool
++fbs_scan(bool * referenced)
++{
++	fbs.slot_count = 0;
++	fbs.valid_smrs = 0;
++	/* Reserve CB0 (UFS) and CB5 (fastrpc) unconditionally so init order cannot collide. */
++	referenced[0] = true;
++	referenced[5] = true;
++	for (uint32_t i = 0; i < fbs.streams; i++) {
++		uint32_t smr = fbs_rd(FBS_SMMU_SMR(i));
++		uint32_t s2cr = fbs_rd(FBS_SMMU_S2CR(i));
++		if (smr == UINT32_MAX || s2cr == UINT32_MAX) {
++			return false;
++		}
++		uint32_t stype = s2cr & FBS_S2CR_TYPE_MASK;
++		if (stype == FBS_S2CR_TYPE_TRANS || stype == FBS_S2CR_TYPE_BYPASS) {
++			uint32_t bank = s2cr & FBS_S2CR_CB_MASK;
++			if (bank < 128u) {
++				referenced[bank] = true;
++			}
++		}
++		if (!(smr & FBS_SMR_VALID)) {
++			continue;
++		}
++		fbs.valid_smrs++;
++		uint32_t mask = (smr >> 16) & FBS_SMR_ID_MASK;
++		if (((smr ^ FBS_DISPLAY_SID) & FBS_SMR_ID_MASK & ~mask) != 0) {
++			continue;
++		}
++		if (fbs.slot_count >= FBS_MAX_SLOTS || stype != FBS_S2CR_TYPE_TRANS) {
++			return false;
++		}
++		fbs.slots[fbs.slot_count] = i;
++		fbs.saved_s2cr[fbs.slot_count] = s2cr;
++		fbs.slot_count++;
++	}
++	return fbs.slot_count != 0;
++}
++
++static bool
++fbs_bank_free(uint32_t bank, const bool * referenced)
++{
++	uint32_t gr1 = fbs.page;
++
++	if (bank < fbs.first_s1 || bank + 1u >= fbs.banks || referenced[bank] ||
++	    (uint64_t) (fbs.pages + bank + 1u) * fbs.page > FBS_SMMU_SIZE) {
++		return false;
++	}
++	return fbs_rd(gr1 + FBS_SMMU_GR1_CBAR(bank)) == 0 &&
++	       fbs_rd(gr1 + FBS_SMMU_GR1_CBA2R(bank)) == 0;
++}
++
++static bool
++fbs_bank_valid(void)
++{
++	uint32_t gr1 = fbs.page;
++	static const struct {
++		uint32_t off, value;
++	} expected[] = {
++		{ FBS_CB_SCTLR, FBS_CB_SCTLR_ON },
++		{ FBS_CB_ACTLR, FBS_CB_ACTLR_DISPLAY },
++		{ FBS_CB_TCR2, FBS_CB_TCR2_VALUE },
++		{ FBS_CB_TCR, FBS_CB_TCR_VALUE },
++		{ FBS_CB_MAIR0, FBS_CB_MAIR0_VALUE },
++		{ FBS_CB_MAIR1, 0 },
++	};
++
++	if ((fbs_rd(gr1 + FBS_SMMU_GR1_CBAR(fbs.cb)) & FBS_CBAR_TYPE_MASK) != (FBS_CBAR_S1 & FBS_CBAR_TYPE_MASK) ||
++	    (fbs_rd(gr1 + FBS_SMMU_GR1_CBA2R(fbs.cb)) & 0xffffu) != FBS_CBA2R_VA64) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
++		uint32_t value = fbs_rd(fbs.cb_off + expected[i].off);
++		if (expected[i].off == FBS_CB_TCR2) {
++			value &= ~FBS_CB_TCR2_TBI;
++		}
++		if (value != expected[i].value) {
++			IOLog("MiniIOMobileFramebuffer: direct: cb %u reg %#x reads %#x (expected %#x)\n",
++			    fbs.cb, expected[i].off, value, expected[i].value);
++			return false;
++		}
++	}
++	uint64_t ttbr0 = (uint64_t) fbs_rd(fbs.cb_off + FBS_CB_TTBR0) |
++	    ((uint64_t) fbs_rd(fbs.cb_off + FBS_CB_TTBR0 + 4u) << 32);
++	return ttbr0 == ((fbs.root_pa & FBS_PTE_ADDR_MASK) | ((uint64_t) fbs.cb << 48));
++}
++
++static bool
++fbs_claim_bank_locked(void)
++{
++	bool referenced[128];
++	uint32_t gr1 = fbs.page;
++
++	bzero(referenced, sizeof(referenced));
++	if (!fbs_scan(referenced)) {
++		IOLog("MiniIOMobileFramebuffer: direct: display SID %#x not matched in apps SMMU (%u valid SMRs)\n",
++		    FBS_DISPLAY_SID, fbs.valid_smrs);
++		return false;
++	}
++	uint32_t chosen = UINT32_MAX;
++	for (uint32_t b = fbs.first_s1; b + 1u < fbs.banks; b++) {
++		if (fbs_bank_free(b, referenced)) {
++			chosen = b;
++			break;
++		}
++	}
++	if (chosen == UINT32_MAX) {
++		IOLog("MiniIOMobileFramebuffer: direct: no free stage-1 context bank in apps SMMU\n");
++		return false;
++	}
++	fbs.cb = chosen;
++	fbs.cb_off = (fbs.pages + chosen) * fbs.page;
++
++	fbs_wr(gr1 + FBS_SMMU_GR1_CBAR(chosen), FBS_CBAR_S1);
++	fbs_wr(gr1 + FBS_SMMU_GR1_CBA2R(chosen), FBS_CBA2R_VA64);
++	fbs_wr(fbs.cb_off + FBS_CB_SCTLR, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_ACTLR, FBS_CB_ACTLR_DISPLAY);
++	fbs_wr(fbs.cb_off + FBS_CB_TCR2, FBS_CB_TCR2_VALUE);
++	fbs_wr(fbs.cb_off + FBS_CB_TCR, FBS_CB_TCR_VALUE);
++	uint64_t ttbr0 = (fbs.root_pa & FBS_PTE_ADDR_MASK) | ((uint64_t) chosen << 48);
++	fbs_wr(fbs.cb_off + FBS_CB_TTBR0, (uint32_t) ttbr0);
++	fbs_wr(fbs.cb_off + FBS_CB_TTBR0 + 4u, (uint32_t) (ttbr0 >> 32));
++	fbs_wr(fbs.cb_off + FBS_CB_TTBR1, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_TTBR1 + 4u, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_MAIR0, FBS_CB_MAIR0_VALUE);
++	fbs_wr(fbs.cb_off + FBS_CB_MAIR1, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_FSR, FBS_CB_FSR_FAULTS);
++	fbs_wr(fbs.cb_off + FBS_CB_TLBIASID, chosen);
++	bool synced = fbs_sync(fbs.cb_off + FBS_CB_TLBSYNC, fbs.cb_off + FBS_CB_TLBSTATUS);
++	fbs_wr(fbs.cb_off + FBS_CB_SCTLR, FBS_CB_SCTLR_ON);
++	if (!synced || !fbs_bank_valid()) {
++		/* Never write CBAR=0 (TYPE=0 Stage-2): Qualcomm SM8750 EL2 hypervisor traps Stage-2 CBAR writes. */
++		fbs_wr(fbs.cb_off + FBS_CB_SCTLR, 0);
++		return false;
++	}
++	fbs.owned = true;
++	return true;
++}
++
++static void
++fbs_release_bank_locked(void)
++{
++	if (!fbs.owned) {
++		return;
++	}
++	/* Disable translation only; never clear CBAR to 0 (Stage-2 TYPE=0 traps in Qualcomm EL2). */
++	fbs_wr(fbs.cb_off + FBS_CB_SCTLR, 0);
++	fbs_wr(fbs.cb_off + FBS_CB_TLBIASID, fbs.cb);
++	(void) fbs_sync(fbs.cb_off + FBS_CB_TLBSYNC, fbs.cb_off + FBS_CB_TLBSTATUS);
++	fbs.owned = false;
++}
++
++static bool
++fbs_init_shape(void)
++{
++	if (fbs.base == 0) {
++		fbs.base = ml_io_map(FBS_SMMU_PHYS, FBS_SMMU_SIZE);
++	}
++	if (fbs.base == 0) {
++		return false;
++	}
++	uint32_t idr0 = fbs_rd(FBS_SMMU_IDR0);
++	uint32_t idr1 = fbs_rd(FBS_SMMU_IDR1);
++	uint32_t idr2 = fbs_rd(FBS_SMMU_IDR2);
++	fbs.streams = idr0 & 0xffu;
++	fbs.banks = idr1 & 0xffu;
++	fbs.first_s1 = (idr1 >> 16) & 0xffu;
++	fbs.pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	fbs.page = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
++	fbs.can_translate = (idr0 & FBS_IDR0_ATOSNS) != 0;
++	if (idr0 == UINT32_MAX || idr1 == UINT32_MAX || idr2 == UINT32_MAX ||
++	    (idr0 & (FBS_IDR0_S1TS | FBS_IDR0_SMS)) != (FBS_IDR0_S1TS | FBS_IDR0_SMS) ||
++	    fbs.streams == 0 || fbs.streams > 128u || fbs.banks < 2u || fbs.banks > 128u ||
++	    fbs.first_s1 + 1u >= fbs.banks ||
++	    (uint64_t) (fbs.pages + fbs.banks) * fbs.page > FBS_SMMU_SIZE) {
++		IOLog("MiniIOMobileFramebuffer: direct: apps SMMU shape unusable (IDR0 %#x IDR1 %#x IDR2 %#x)\n",
++		    idr0, idr1, idr2);
++		return false;
++	}
++	return true;
++}
++
++static bool
++fbs_start(uint64_t splash_pa, uint64_t splash_bytes)
++{
++	if (fbs.failed || fbs.owned) {
++		return fbs.owned;
++	}
++	if (!fbs_init_shape()) {
++		fbs.failed = true;
++		return false;
++	}
++	if (!fbs_map((uint32_t) splash_pa, splash_pa, splash_bytes, false)) {
++		IOLog("MiniIOMobileFramebuffer: direct: cannot identity-map splash %#llx+%#llx\n",
++		    (unsigned long long) splash_pa, (unsigned long long) splash_bytes);
++		fbs_free_arena();
++		fbs.failed = true;
++		return false;
++	}
++	hakios_apps_smmu_lock();
++	bool claimed = fbs_claim_bank_locked();
++	hakios_apps_smmu_unlock();
++	if (!claimed) {
++		fbs_free_arena();
++		fbs.failed = true;
++		return false;
++	}
++	uint64_t par = fbs_translate((uint32_t) splash_pa);
++	if (par != 0 && (par & FBS_PTE_ADDR_MASK) != (splash_pa & FBS_PTE_ADDR_MASK)) {
++		IOLog("MiniIOMobileFramebuffer: direct: ATS1PR mismatch %#llx != %#llx: refused\n",
++		    (unsigned long long) (par & FBS_PTE_ADDR_MASK), (unsigned long long) splash_pa);
++		hakios_apps_smmu_lock();
++		fbs_release_bank_locked();
++		hakios_apps_smmu_unlock();
++		fbs_free_arena();
++		fbs.failed = true;
++		return false;
++	}
++	IOLog("MiniIOMobileFramebuffer: direct: apps SMMU cb=%u (streams=%u valid_smrs=%u banks=%u first_s1=%u "
++	    "smr0=%u saved_s2cr=%#x blocks=%u pages=%u ats1=%s)\n",
++	    fbs.cb, fbs.streams, fbs.valid_smrs, fbs.banks, fbs.first_s1,
++	    fbs.slots[0], fbs.saved_s2cr[0], fbs.mapped_blocks, fbs.mapped_pages,
++	    par != 0 ? "pass" : (fbs.can_translate ? "no-answer" : "unsupported"));
++	return true;
++}
++
++static bool
++fbs_route(void)
++{
++	if (!fbs.owned || fbs.routed) {
++		return fbs.routed;
++	}
++	hakios_apps_smmu_lock();
++	bool done = true;
++	for (uint32_t i = 0; i < fbs.slot_count && done; i++) {
++		uint32_t value = (fbs.saved_s2cr[i] & ~FBS_S2CR_CB_MASK) | fbs.cb;
++		fbs_wr(FBS_SMMU_S2CR(fbs.slots[i]), value);
++		done = fbs_rd(FBS_SMMU_S2CR(fbs.slots[i])) == value;
++	}
++	done = done && fbs_sync(FBS_SMMU_TLBGSYNC, FBS_SMMU_TLBGSTATUS);
++	if (!done) {
++		for (uint32_t i = 0; i < fbs.slot_count; i++) {
++			fbs_wr(FBS_SMMU_S2CR(fbs.slots[i]), fbs.saved_s2cr[i]);
++		}
++		(void) fbs_sync(FBS_SMMU_TLBGSYNC, FBS_SMMU_TLBGSTATUS);
++	}
++	hakios_apps_smmu_unlock();
++	fbs.routed = done;
++	if (!done) {
++		IOLog("MiniIOMobileFramebuffer: direct: failed to route display SMRs to cb %u\n", fbs.cb);
++		fbs.failed = true;
++	}
++	return done;
++}
++
++static bool
++fbs_unroute(bool alone)
++{
++	bool done = true;
++
++	if (!fbs.routed) {
++		return true;
++	}
++	if (!alone) {
++		hakios_apps_smmu_lock();
++	}
++	for (uint32_t i = 0; i < fbs.slot_count; i++) {
++		fbs_wr(FBS_SMMU_S2CR(fbs.slots[i]), fbs.saved_s2cr[i]);
++		done = done && fbs_rd(FBS_SMMU_S2CR(fbs.slots[i])) == fbs.saved_s2cr[i];
++	}
++	done = fbs_sync(FBS_SMMU_TLBGSYNC, FBS_SMMU_TLBGSTATUS) && done;
++	if (!alone) {
++		hakios_apps_smmu_unlock();
++	}
++	fbs.routed = !done;
++	return done;
++}
++
++/* ---- Direct IOSurface IOVA cache & lifecycle ---- */
++
++struct fbd_map {
++	MiniIOSurface * surface;
++	uint32_t        sid;
++	uint32_t        iova;
++	uint32_t        slots;
++	uint32_t        bytes;
++	uint64_t        used;
++};
++
++static struct {
++	bool            probe_done;
++	bool            ready;
++	bool            failed;
++	bool            active;
++	uint64_t        slotsTaken;
++	struct fbd_map  maps[FBD_MAPS];
++	MiniIOSurface * current;
++	MiniIOSurface * previous;
++	uint32_t        cur_w, cur_h, cur_stride, cur_fmt;
++	uint64_t        frames;
++	uint64_t        fallbacks;
++	uint64_t        maps_made;
++	uint64_t        evictions;
++	uint64_t        faults;
++} fbd;
++
++static uint32_t
++fbd_iova_take(uint32_t slots)
++{
++	if (slots == 0 || slots > FBD_IOVA_SLOTS) {
++		return 0;
++	}
++	for (uint32_t first = 0; first + slots <= FBD_IOVA_SLOTS; first++) {
++		uint64_t mask = slots == 64 ? ~0ULL : (((1ULL << slots) - 1ULL) << first);
++		if ((fbd.slotsTaken & mask) == 0) {
++			fbd.slotsTaken |= mask;
++			return FBD_IOVA_BASE + first * FBD_IOVA_SLOT;
++		}
++	}
++	return 0;
++}
++
++static void
++fbd_iova_give(uint32_t iova, uint32_t slots)
++{
++	uint32_t first = (iova - FBD_IOVA_BASE) / FBD_IOVA_SLOT;
++
++	if (iova < FBD_IOVA_BASE || first + slots > FBD_IOVA_SLOTS) {
++		return;
++	}
++	fbd.slotsTaken &= ~(slots == 64 ? ~0ULL : (((1ULL << slots) - 1ULL) << first));
++}
++
++static void
++fbd_unmap_entry(struct fbd_map * m)
++{
++	if (m->surface == NULL) {
++		return;
++	}
++	fbs_unmap(m->iova, m->bytes);
++	(void) fbs_tlb();
++	fbd_iova_give(m->iova, m->slots);
++	MiniIOSurfaceDrop(m->surface);
++	bzero(m, sizeof(*m));
++}
++
++static void
++fbd_trim(uint64_t now)
++{
++	uint64_t idle = 0;
++
++	nanoseconds_to_absolutetime(FBD_MAP_IDLE_NS, &idle);
++	for (unsigned i = 0; i < FBD_MAPS; i++) {
++		struct fbd_map * m = &fbd.maps[i];
++		if (m->surface != NULL && m->surface != fbd.current && m->surface != fbd.previous &&
++		    now > m->used && (now - m->used) >= idle) {
++			fbd_unmap_entry(m);
++		}
++	}
++}
++
++static uint32_t
++fbd_surface_iova(MiniIOSurface * s, uint64_t now)
++{
++	struct fbd_map * free_entry = NULL, * oldest = NULL;
++
++	if (s == NULL || s->memory == NULL || s->client != NULL || s->kbase == NULL) {
++		return 0;
++	}
++	for (unsigned i = 0; i < FBD_MAPS; i++) {
++		struct fbd_map * m = &fbd.maps[i];
++		if (m->surface == s) {
++			m->used = now;
++			return m->iova;
++		}
++		if (m->surface == NULL) {
++			if (free_entry == NULL) {
++				free_entry = m;
++			}
++		} else if (m->surface != fbd.current && m->surface != fbd.previous &&
++		    (oldest == NULL || m->used < oldest->used)) {
++			oldest = m;
++		}
++	}
++	if (free_entry == NULL) {
++		if (oldest == NULL) {
++			return 0;
++		}
++		fbd_unmap_entry(oldest);
++		fbd.evictions++;
++		free_entry = oldest;
++	}
++	uint64_t bytes = s->memory->getCapacity();
++	uint32_t slots = (uint32_t) ((bytes + FBD_IOVA_SLOT - 1u) / FBD_IOVA_SLOT);
++	uint32_t iova = 0;
++	if (bytes == 0 || slots == 0 || (iova = fbd_iova_take(slots)) == 0) {
++		return 0;
++	}
++	MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
++	if (held != s) {
++		if (held != NULL) {
++			MiniIOSurfaceDrop(held);
++		}
++		fbd_iova_give(iova, slots);
++		return 0;
++	}
++	uint64_t at = 0;
++	bool mapped = true;
++	while (at < bytes && mapped) {
++		IOByteCount length = 0;
++		addr64_t pa = s->memory->getPhysicalSegment(at, &length);
++		if (pa == 0 || length == 0) {
++			mapped = false;
++			break;
++		}
++		if (at + length > bytes) {
++			length = (IOByteCount) (bytes - at);
++		}
++		mapped = fbs_map((uint32_t) (iova + at), pa, length, true);
++		at += length;
++	}
++	if (!mapped || !fbs_tlb()) {
++		fbs_unmap(iova, bytes);
++		(void) fbs_tlb();
++		fbd_iova_give(iova, slots);
++		MiniIOSurfaceDrop(s);
++		return 0;
++	}
++	free_entry->surface = s;
++	free_entry->sid = s->sid;
++	free_entry->iova = iova;
++	free_entry->slots = slots;
++	free_entry->bytes = (uint32_t) bytes;
++	free_entry->used = now;
++	fbd.maps_made++;
++	return iova;
++}
++
++/*
++ * Step D1: Read-only apps-SMMU SMR/S2CR audit + free CB ATS1PR translation self-test.
++ * NEVER touches S2CR or display pipes. Always tears down the test CB immediately.
++ */
++static void
++fbd_run_smmu_probe(MiniIOSurface * s)
++{
++	if (fbd.probe_done) {
++		return;
++	}
++	fbd.probe_done = true;
++
++	uint32_t splash_pa = 0, splash_bytes = 0;
++	if (!hakios_dpu_sm8750_direct_capable(&splash_pa, &splash_bytes)) {
++		IOLog("MiniIOMobileFramebuffer: dpu_smmu: PROBE SKIP (dpu not scale-capable)\n");
++		return;
++	}
++	if (!fbs_init_shape()) {
++		IOLog("MiniIOMobileFramebuffer: dpu_smmu: PROBE FAIL (smmu shape)\n");
++		return;
++	}
++	if (!fbs_map(splash_pa, splash_pa, splash_bytes, false)) {
++		IOLog("MiniIOMobileFramebuffer: dpu_smmu: PROBE FAIL (splash map)\n");
++		fbs_free_arena();
++		return;
++	}
++	uint64_t surf_pa = 0;
++	bool surf_mapped = false;
++	if (s != NULL && s->memory != NULL && s->client == NULL) {
++		IOByteCount segLen = 0;
++		addr64_t pa0 = s->memory->getPhysicalSegment(PAGE_SIZE, &segLen);
++		if (pa0 != 0 && segLen >= FBS_GRANULE && fbs_map(FBD_IOVA_BASE, pa0, FBS_GRANULE, true)) {
++			surf_pa = pa0;
++			surf_mapped = true;
++		}
++	}
++	hakios_apps_smmu_lock();
++	bool claimed = fbs_claim_bank_locked();
++	hakios_apps_smmu_unlock();
++	if (!claimed) {
++		IOLog("MiniIOMobileFramebuffer: dpu_smmu: PROBE FAIL (claim cb; valid_smrs=%u slots=%u)\n",
++		    fbs.valid_smrs, fbs.slot_count);
++		fbs_free_arena();
++		return;
++	}
++	uint64_t par_splash = fbs_translate(splash_pa);
++	uint64_t par_surf = surf_mapped ? fbs_translate(FBD_IOVA_BASE) : 0;
++	bool splash_ok = !fbs.can_translate || (par_splash != 0 && (par_splash & FBS_PTE_ADDR_MASK) == (splash_pa & FBS_PTE_ADDR_MASK));
++	bool surf_ok = !surf_mapped || !fbs.can_translate || (par_surf != 0 && (par_surf & FBS_PTE_ADDR_MASK) == (surf_pa & FBS_PTE_ADDR_MASK));
++	uint32_t cb = fbs.cb;
++	uint32_t smr0 = fbs.slots[0], saved0 = fbs.saved_s2cr[0], slots = fbs.slot_count;
++	uint32_t smr0_val = fbs_rd(FBS_SMMU_SMR(smr0));
++
++	hakios_apps_smmu_lock();
++	fbs_release_bank_locked();
++	hakios_apps_smmu_unlock();
++	fbs_free_arena();
++
++	IOLog("MiniIOMobileFramebuffer: dpu_smmu: PROBE %s cb=%u streams=%u banks=%u first_s1=%u "
++	    "valid_smrs=%u disp_slots=%u smr0=%u(val=%#x s2cr=%#x) ats1_splash=%#llx(exp=%#x) "
++	    "ats1_surf=%#llx(exp=%#llx) s2cr_untouched=1\n",
++	    (splash_ok && surf_ok) ? "PASS" : "FAIL",
++	    cb, fbs.streams, fbs.banks, fbs.first_s1, fbs.valid_smrs, slots, smr0, smr0_val, saved0,
++	    (unsigned long long) (par_splash & FBS_PTE_ADDR_MASK), splash_pa,
++	    (unsigned long long) (par_surf & FBS_PTE_ADDR_MASK), (unsigned long long) surf_pa);
++}
++
++static bool
++fbd_start(void)
++{
++	if (fbd.ready || fbd.failed) {
++		return fbd.ready;
++	}
++	uint32_t splash_pa = 0, splash_bytes = 0;
++	if (!hakios_dpu_sm8750_direct_capable(&splash_pa, &splash_bytes)) {
++		fbd.failed = true;
++		return false;
++	}
++	if (!fbs_start(splash_pa, splash_bytes)) {
++		fbd.failed = true;
++		return false;
++	}
++	if (!fbs_route()) {
++		hakios_apps_smmu_lock();
++		fbs_release_bank_locked();
++		hakios_apps_smmu_unlock();
++		fbs_free_arena();
++		fbd.failed = true;
++		return false;
++	}
++	/* Prove one live DPU kick through our identity-mapped Stage-1 CB with zero SMMU faults. */
++	uint64_t far = 0;
++	bool kicked = hakios_dpu_sm8750_direct_verify_kick();
++	uint32_t fsr = fbs_fault(&far);
++	if (!kicked || fsr != 0) {
++		IOLog("MiniIOMobileFramebuffer: direct: post-route verify failed (kicked=%u fsr=%#x far=%#llx): reverting S2CR\n",
++		    kicked ? 1u : 0u, fsr, (unsigned long long) far);
++		(void) fbs_unroute(false);
++		hakios_apps_smmu_lock();
++		fbs_release_bank_locked();
++		hakios_apps_smmu_unlock();
++		fbs_free_arena();
++		fbd.failed = true;
++		return false;
++	}
++	fbd.ready = true;
++	IOLog("MiniIOMobileFramebuffer: direct: ACTIVE zero-copy IOSurface scanout on cb=%u (splash %#x+%#x identity-mapped)\n",
++	    fbs.cb, splash_pa, splash_bytes);
++	return true;
++}
++
++static void
++fbd_leave(void)
++{
++	if (!fbd.active) {
++		return;
++	}
++	hakios_dpu_sm8750_direct_leave();
++	fbd.active = false;
++	fbd.current = NULL;
++	fbd.previous = NULL;
++	fbd.fallbacks++;
++}
++
++static void
++fbd_abort_on_fault(uint32_t fsr, uint64_t far)
++{
++	fbd.faults++;
++	IOLog("MiniIOMobileFramebuffer: direct: SMMU FAULT fsr=%#x far=%#llx: failing closed to copy path\n",
++	    fsr, (unsigned long long) far);
++	(void) hakios_dpu_sm8750_direct_park_bootfb(
++	    fbd.current != NULL ? fbd.current->pixels() : NULL,
++	    fbd.cur_w, fbd.cur_h, fbd.cur_stride, fbd.cur_fmt);
++	(void) fbs_unroute(false);
++	for (unsigned i = 0; i < FBD_MAPS; i++) {
++		fbd_unmap_entry(&fbd.maps[i]);
++	}
++	hakios_apps_smmu_lock();
++	fbs_release_bank_locked();
++	hakios_apps_smmu_unlock();
++	fbs_free_arena();
++	fbd.active = false;
++	fbd.ready = false;
++	fbd.failed = true;
++	fbd.current = NULL;
++	fbd.previous = NULL;
++}
++
++static bool
++fbd_show(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
++    int32_t dx, int32_t dy, int32_t dw, int32_t dh, uint32_t displayW, uint32_t displayH,
++    uint32_t enableDirect)
++{
++	if (enableDirect == 0 || fbd.failed || s == NULL || s->memory == NULL || s->client != NULL ||
++	    s->kbase == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0 ||
++	    (s->info.pixelFormat != FBD_FOURCC_BGRA && s->info.pixelFormat != FBD_FOURCC_L10R) ||
++	    sx != 0 || sy != 0 || (uint32_t) sw != s->info.width || (uint32_t) sh != s->info.height ||
++	    dx != 0 || dy != 0 || dw != (int32_t) displayW || dh != (int32_t) displayH) {
++		fbd_leave();
++		return false;
++	}
++	if (!fbd.ready && !fbd_start()) {
++		fbd_leave();
++		return false;
++	}
++	uint64_t far = 0;
++	uint32_t fsr = fbs_fault(&far);
++	if (fsr != 0) {
++		fbd_abort_on_fault(fsr, far);
++		return false;
++	}
++	uint64_t now = mach_absolute_time();
++	uint32_t iova = fbd_surface_iova(s, now);
++	if (iova == 0) {
++		fbd_leave();
++		return false;
++	}
++	uint64_t base = (uint64_t) iova + PAGE_SIZE + s->info.offset;
++	if ((base & (FBD_ADDR_ALIGN - 1u)) != 0 || base > 0xffffffffULL ||
++	    (uint64_t) PAGE_SIZE + s->info.offset + (uint64_t) s->info.bytesPerRow * (uint32_t) sh >
++	    s->memory->getCapacity()) {
++		fbd_leave();
++		return false;
++	}
++	if (!hakios_dpu_sm8750_direct_flip((uint32_t) base, (uint32_t) sw, (uint32_t) sh,
++	    s->info.bytesPerRow, s->info.pixelFormat)) {
++		fbd_leave();
++		return false;
++	}
++	if (fbd.current != s) {
++		fbd.previous = fbd.current;
++	}
++	fbd.current = s;
++	fbd.cur_w = (uint32_t) sw;
++	fbd.cur_h = (uint32_t) sh;
++	fbd.cur_stride = s->info.bytesPerRow;
++	fbd.cur_fmt = s->info.pixelFormat;
++	fbd.active = true;
++	fbd.frames++;
++	fbd_trim(now);
++	return true;
++}
++
++/* Called from hakios_display_quiesce() with preemption off: park on boot fb, restore XBL S2CR. */
++static void
++fbd_quiesce(void)
++{
++	if (!fbs.routed && !fbd.active) {
++		return;
++	}
++	if (fbd.active) {
++		(void) hakios_dpu_sm8750_direct_park_bootfb(
++		    fbd.current != NULL ? fbd.current->pixels() : NULL,
++		    fbd.cur_w, fbd.cur_h, fbd.cur_stride, fbd.cur_fmt);
++		fbd.active = false;
++	}
++	(void) fbs_unroute(true);
++}
++
++#endif /* _IOKIT_MINIFRAMEBUFFERSM8750DIRECT_H */
+diff -ruN a/drivers/iokit/MiniIOMobileFramebuffer.cpp b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp	2026-12-31 13:20:19.525727932 +0800
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp	2026-12-31 14:34:53.792013468 +0800
+@@ -180,6 +180,8 @@
+ static TUNABLE(uint32_t, gLatch, "fb_latch", 0);
+ static TUNABLE(uint32_t, gFrameInfoLeadUs, "fb_lead_us", 0);
+ static TUNABLE(uint32_t, gRawDirty, "fb_dirty", 0);
++static TUNABLE(uint32_t, gSmmuProbe, "fb_smmu_probe", 0);
++static TUNABLE(uint32_t, gFbDirect, "fb_direct", 0);
+ static const char * const frameFields[] = {
+ 	"Presentation_time", "Requested_presentation", "Last_Fence_or_Event_Time"
+ };
+@@ -323,6 +325,15 @@
+ extern "C" void hakios_dpu_sm8750_scale_abort(void);
+ extern "C" void hakios_dpu_sm8750_stats(uint64_t * flips, uint64_t * scaled, uint64_t * slow);
+ extern "C" void hakios_dpu_sm8750_quiesce(void);
++extern "C" void hakios_apps_smmu_lock(void);
++extern "C" void hakios_apps_smmu_unlock(void);
++extern "C" bool hakios_dpu_sm8750_direct_capable(uint32_t * splash_pa, uint32_t * splash_bytes);
++extern "C" bool hakios_dpu_sm8750_direct_verify_kick(void);
++extern "C" bool hakios_dpu_sm8750_direct_flip(uint32_t iova_base, uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fourcc);
++extern "C" void hakios_dpu_sm8750_direct_leave(void);
++extern "C" bool hakios_dpu_sm8750_direct_park_bootfb(const uint8_t * src_pixels, uint32_t src_w, uint32_t src_h, uint32_t src_stride, uint32_t fourcc);
++
++#include "MiniFramebufferSm8750Direct.h"
+ #define CTL_INTF_FLUSH          0x110
+ #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
+ class IOMobileFramebuffer;
+@@ -1624,6 +1635,7 @@
+ 	if (gFlipping != NULL) {
+ 		gFlipping->flipQuiesce();
+ 	}
++	fbd_quiesce();
+ 	hakios_dpu_sm8750_quiesce();
+ }
+ 
+@@ -3123,12 +3135,33 @@
+ 			    (uint64_t) sx0 + sw0 <= s0->info.width && (uint64_t) sy0 + sh0 <= s0->info.height &&
+ 			    ((uint64_t) sx0 + sw0) * 4u <= s0->info.bytesPerRow &&
+ 			    s0->holds(((uint64_t) sy0 + sh0 - 1) * s0->info.bytesPerRow, ((uint64_t) sx0 + sw0) * 4u)) {
++				if (gSmmuProbe == 1u && gFbDirect == 0u) {
++					fbd_run_smmu_probe(s0);
++				}
++				bool sm8750Direct = fbd_show(s0, sx0, sy0, sw0, sh0, dx0, dy0, dw0, dh0, fWidth, fHeight, gFbDirect);
++				if (sm8750Direct) {
++					if (!fGraphics) {
++						fGraphics = true;
++						PE_initialize_console(NULL, kPEGraphicsMode);
++						PE_initialize_console(NULL, kPEReleaseScreen);
++					}
++					for (unsigned i = 0; i < 8; i++) {
++						if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == s0->sid) {
++							fStatSurfaces[i] = s0->sid;
++							break;
++						}
++					}
++					invalidateRawRows();
++					sm8750Scaled = true;
++					if (fLatch) fSubmittedAt = hakios_dpu_submit_time();
++					layers = 1u;
++				}
+ 				/* The last visible pixel need not include the last row's padding. */
+ 				bool wholeSurf = (sx0 == 0 && sy0 == 0 && (uint32_t) sw0 == s0->info.width &&
+ 				    s0->holds(0, (uint64_t) sh0 * s0->info.bytesPerRow) &&
+ 				    (!wide || (uint64_t) sh0 * s0->info.bytesPerRow <= (uint64_t) fRowBytes * fPanelHeight));
+ 				uint32_t copyStride = wholeSurf ? s0->info.bytesPerRow : (uint32_t) sw0 * 4u;
+-				uint8_t * scaleDst = hakios_dpu_sm8750_scale_begin((uint32_t) sw0, (uint32_t) sh0,
++				uint8_t * scaleDst = sm8750Direct ? NULL : hakios_dpu_sm8750_scale_begin((uint32_t) sw0, (uint32_t) sh0,
+ 				    copyStride, s0->info.pixelFormat);
+ 				if (scaleDst != NULL) {
+ 					if (!fGraphics) {
+@@ -3285,6 +3318,7 @@
+ 			}
+ 		}
+ 		if (!sm8750Scaled) {
++			fbd_leave();
+ 			sm8750Back = hakios_dpu_sm8750_backbuffer();
+ 			if (sm8750Back == NULL) {
+ 				IOLockUnlock(fLock);
+@@ -3556,6 +3590,12 @@
+ 			hakios_dpu_sm8750_stats(&dpuFlips, &dpuScaled, &dpuSlow);
+ 			IOLog("MiniIOMobileFramebuffer: dpu_sm8750: %llu total hardware flips (%llu hw-scaled, %llu slow waits)\n",
+ 			    (unsigned long long) dpuFlips, (unsigned long long) dpuScaled, (unsigned long long) dpuSlow);
++			if (gFbDirect != 0u || fbd.frames != 0) {
++				IOLog("MiniIOMobileFramebuffer: direct: frames=%llu fallbacks=%llu maps=%llu evictions=%llu faults=%llu active=%u\n",
++				    (unsigned long long) fbd.frames, (unsigned long long) fbd.fallbacks,
++				    (unsigned long long) fbd.maps_made, (unsigned long long) fbd.evictions,
++				    (unsigned long long) fbd.faults, fbd.active ? 1u : 0u);
++			}
+ 		}
+ 		if (surfaces[0] != NULL) {
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",

@@ -1,0 +1,85 @@
+diff --git a/drivers/board/loc.c b/drivers/board/loc.c
+index af89edf..8f1f486 100644
+--- a/drivers/board/loc.c
++++ b/drivers/board/loc.c
+@@ -16,6 +16,7 @@
+ 
+ #define QMI_LOC                 16
+ #define LOC_REGISTER_EVENTS     0x0021
++#define LOC_GET_ENGINE_LOCK     0x003b
+ #define LOC_START               0x0022
+ #define LOC_STOP                0x0023
+ #define LOC_POSITION_REPORT     0x0024
+@@ -306,6 +307,31 @@ loc_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
+ 		if (reply != NULL)
+ 			client->diagnostic(le16(bytes + 1), le16(bytes + 3), le16(reply), le16(reply + 2));
+ 	}
++	/* LOC v02 GET_ENGINE_LOCK indication. A successful response alone
++	 * does not establish the lock type. Never send SET_ENGINE_LOCK. */
++	if (applied >= 0 && client->probe_lock_sent && bytes[0] == 4 &&
++	    le16(bytes + 3) == LOC_GET_ENGINE_LOCK) {
++		uint32_t status = 0, type = 0;
++		unsigned statuses = 0, types = 0;
++		for (size_t at = 7; at < length;) {
++			uint16_t size = le16(bytes + at + 1);
++			if (bytes[at] == 1 || bytes[at] == 0x10) {
++				if (size != 4) { statuses = 2; break; }
++				if (bytes[at] == 1) {
++					status = le32(bytes + at + 3);
++					statuses++;
++				} else {
++					type = le32(bytes + at + 3);
++					types++;
++				}
++			}
++			at += 3 + size;
++		}
++		if (statuses == 1 && types <= 1) {
++			client->probe_lock_sent = false;
++			printf("loc: lock query status=%u type=%u\n", status, status == 0 ? type : 0u);
++		}
++	}
+ 	if (applied == 1 && client->changed != NULL)
+ 		client->changed(client->context, &client->state);
+ }
+@@ -397,6 +423,12 @@ hakios_loc_client_start(struct hakios_loc_client *client)
+ 	int error;
+ 
+ 	if (client == NULL || client->port == NULL || !client->connected) return -1;
++	if (client->probe_lock_read && client->diagnostic != NULL) {
++		client->probe_lock_read = false;
++		client->probe_lock_sent = true;
++		if (loc_send(client, LOC_GET_ENGINE_LOCK, NULL, 0) != 0)
++			client->probe_lock_sent = false;
++	}
+ 	n += put_tlv(tlvs + n, 0x01, LOC_EVENT_POSITION_REPORT | LOC_EVENT_GNSS_SV_INFO | LOC_EVENT_ENGINE_STATE |
+ 	    LOC_EVENT_FIX_SESSION_STATE | LOC_EVENT_XTRA_REQUEST, 8);
+ 	/*
+diff --git a/drivers/board/mpss.c b/drivers/board/mpss.c
+index 91fc6f9..a86465e 100644
+--- a/drivers/board/mpss.c
++++ b/drivers/board/mpss.c
+@@ -6905,6 +6905,11 @@ hakios_gnss_open(const struct hakios_qrtr_ops *ops)
+ 		(void)PE_parse_boot_argn("gnss_probe", &probe, sizeof(probe));
+ 		(void)PE_parse_boot_argn("gnss_qmi_diag", &diag, sizeof(diag));
+ 		if (probe == 1 && live == 0 && diag == 1) loc.diagnostic = gnss_qmi_note;
++		if (loc.diagnostic != NULL) {
++			uint32_t query = 0;
++			(void)PE_parse_boot_argn("gnss_lock_read", &query, sizeof(query));
++			loc.probe_lock_read = query == 1;
++		}
+ 		lck_mtx_lock(&gnss_lock);
+ 		gnss_live = live == 1;
+ 		gnss_probe = probe == 1;
+diff --git a/include/board/loc.h b/include/board/loc.h
+index ec4a5fe..ce2e679 100644
+--- a/include/board/loc.h
++++ b/include/board/loc.h
+@@ -141,6 +141,7 @@ struct hakios_loc_client {
+ 	bool connected;            /* the modem's LOC server is there */
+ 	/* Optional probe only. Result -1 denotes local transport completion. */
+ 	void (*diagnostic)(unsigned transaction, unsigned message, int result, int error);
++	bool probe_lock_read, probe_lock_sent;
+ 	bool running;              /* a session was started and not stopped */
+ };
+ 

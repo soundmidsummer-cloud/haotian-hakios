@@ -282,6 +282,9 @@ ends_with(const char *s, const char *suf)
 /* -------- Darwin 26 job policy (matches mkjobs.py & root26-darwin.sh) -------- */
 static int g_native_bb;
 static int g_native_bt;
+/* Opt-in display trials only. Leave permissions, clients and system plists intact. */
+static int g_display_nognss;
+static unsigned g_omitted_gnss;
 static int is_core_job(const char *filename);
 
 #ifndef HOST_TEST
@@ -304,6 +307,14 @@ buf_contains(const uint8_t *buf, size_t len, const char *needle)
 static int
 is_denied(const char *filename)
 {
+	if (g_display_nognss) {
+		unsigned bit = strcmp(filename, "com.apple.gpsd.plist") == 0 ? 1u :
+		    strcmp(filename, "com.apple.locationd.plist") == 0 ? 2u : 0u;
+		if (bit) {
+			g_omitted_gnss |= bit;
+			return 1;
+		}
+	}
 	/* Core jobs (such as com.apple.wifid.plist) are always admitted, matching mkjobs.py. */
 	if (is_core_job(filename)) {
 		return 0;
@@ -1690,6 +1701,9 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[first_job], "--bb") == 0) {
 			g_native_bb = 1;
 			first_job += 1;
+		} else if (strcmp(argv[first_job], "--display-nognss") == 0) {
+			g_display_nognss = 1;
+			first_job += 1;
 		} else {
 			break;
 		}
@@ -2361,6 +2375,10 @@ main(int argc, char **argv, char **envp)
 	int have_ba = read_bootargs(ba, sizeof(ba));
 	g_native_bb = have_ba && bootarg_has(ba, "bb=1");
 	g_native_bt = have_ba && (bootarg_has(ba, "bt=1") || bootarg_has(ba, "bt=2"));
+	g_display_nognss = have_ba && bootarg_has(ba, "display_nognss=1") &&
+	    bootarg_has(ba, "root_apfs=ufs_darwin2") && !g_native_bb &&
+	    !bootarg_has(ba, "gnss_live=1") && !bootarg_has(ba, "gnss_probe=1") &&
+	    !bootarg_has(ba, "mkxpc_native=1");
 
 	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d bt=%d)\n",
 	    getpid(), g_native_bb, g_native_bt);
@@ -2419,7 +2437,8 @@ main(int argc, char **argv, char **envp)
 
 	/* 4. Populate /private/var/xpc/launchd.plist atomically (never clobbering native on error) */
 	struct stat st;
-	int plist_ready = had_native;
+	int plist_ready = had_native && !g_display_nognss;
+	int display_filter_ready = 0;
 	{
 		struct obuf o = { out_mem, 0, out_cap, 0 };
 		int want_native = have_ba && bootarg_has(ba, "mkxpc_native=1");
@@ -2428,7 +2447,7 @@ main(int argc, char **argv, char **envp)
 		if (had_native && want_native) {
 			printf("mkxpc: keeping the volume's own launchd.plist (mkxpc_native=1)\n");
 		} else {
-			if (stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
+			if (!g_display_nognss && stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
 				int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
 				    "/private/var/xpc/launchd.plist.tmp", in_mem, in_cap);
 				if (sz > 0 && rename("/private/var/xpc/launchd.plist.tmp", "/private/var/xpc/launchd.plist") == 0) {
@@ -2564,6 +2583,7 @@ main(int argc, char **argv, char **envp)
 			if (stat("/System/Library/xpc/launchd.plist", &st) == 0) {
 				printf("mkxpc: /System/Library/xpc/launchd.plist READY (%lld bytes)\n",
 				    (long long)st.st_size);
+				display_filter_ready = g_display_nognss && st.st_size > 0 && g_omitted_gnss == 3u;
 			} else {
 				printf("mkxpc: bindfs ok, but stat launchd.plist failed errno=%d\n", errno);
 			}
@@ -2572,6 +2592,14 @@ main(int argc, char **argv, char **envp)
 		}
 	} else {
 		printf("mkxpc: skipping bindfs: no valid /private/var/xpc/launchd.plist\n");
+	}
+	if (g_display_nognss) {
+		printf("mkxpc: display isolation gpsd=%u locationd=%u ready=%d\n",
+		    g_omitted_gnss & 1u, (g_omitted_gnss >> 1) & 1u, display_filter_ready);
+		if (!display_filter_ready) {
+			/* Do not start a different job set on an isolation failure. */
+			for (;;) usleep(1000000);
+		}
 	}
 
 	/* 5b. Mount HakiosMetal.bundle onto /System/Library/Extensions if init.c did not already bind it */

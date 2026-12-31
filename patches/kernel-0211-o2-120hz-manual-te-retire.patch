@@ -1,0 +1,130 @@
+diff --git a/drivers/board/dpu_sm8750.c b/drivers/board/dpu_sm8750.c
+index c9c9e57..aeb76b2 100644
+--- a/drivers/board/dpu_sm8750.c
++++ b/drivers/board/dpu_sm8750.c
+@@ -69,6 +69,7 @@ static void dpu_o2_diag_te(const char *tag);
+ static bool o2_manual_start;
+ static uint32_t o2_saved_vsync, o2_saved_ar;
+ static void dpu_o2_wait_tx_idle(bool may_sleep);
++static uint64_t dpu_te_edge(void);
+ #endif
+ 
+ /* SM8750 MDSS / DPU 12.0 physical layout (mainline dpu_12_0_sm8750.h + haotian/dada FDT) */
+@@ -220,6 +221,8 @@ static struct {
+ 	bool clean;                     /* enforce latch ownership on triple/native transitions */
+ 	bool verify_clock;
+ 	bool quiescing;
++	bool pending_manual;
++	uint32_t pending_frame;
+ 	uint64_t last_kick;
+ 	bool scale_active;
+ 	bool scale_inflight;
+@@ -883,11 +886,41 @@ hakios_dpu_sm8750_scan(uint32_t *frame, uint32_t *line)
+ }
+ #endif /* !DPU_SM8750_HOST_TEST */
+ 
++/* In manual CTL_START command mode, CTL_FLUSH clears immediately on the
++ * CTL_START strobe before the next external TE pulse launches DSI readout.
++ * Wait until hardware actually launches this frame on TE (DSI CMD_MDP_BUSY
++ * asserted after a TE edge >= last_kick) or completes it (INTF_FRAME_COUNT
++ * advanced), ensuring tear-free slot release and exact hardware TE latch
++ * timestamps for IOMFB FrameInfo/SwapWait. */
++static bool
++dpu_flush_done(void)
++{
++	if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) != 0) {
++		return false;
++	}
++#ifndef DPU_SM8750_HOST_TEST
++	if (g_dpu.pending_manual && dpu_scan_live()) {
++		if (dpu_reg(CTL(g_dpu.ctl) + CTL_START) != 0) {
++			return false;
++		}
++		if (dpu_reg(INTF(1) + 0xacu) != g_dpu.pending_frame) {
++			return true;
++		}
++		uint32_t ds = hakios_backlight_dsi_status();
++		uint64_t edge = dpu_te_edge();
++		return ds != 0xffffffffu && (ds & 0x4u) != 0 &&
++		    edge >= g_dpu.last_kick;
++	}
++#endif
++	return true;
++}
++
+ static bool
+ dpu_flush_taken(uint32_t limit_us, bool may_sleep)
+ {
+ 	for (unsigned i = 0; i < 4u; i++) {
+-		if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++		if (dpu_flush_done()) {
++			g_dpu.pending_manual = false;
+ 			return true;
+ 		}
+ 		if (limit_us == 0) {
+@@ -901,11 +934,16 @@ dpu_flush_taken(uint32_t limit_us, bool may_sleep)
+ 		} else {
+ 			delay(50);
+ 		}
+-		if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++		if (dpu_flush_done()) {
++			g_dpu.pending_manual = false;
+ 			return true;
+ 		}
+ 	}
+-	return (dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0;
++	if (dpu_flush_done()) {
++		g_dpu.pending_manual = false;
++		return true;
++	}
++	return false;
+ }
+ 
+ static bool
+@@ -914,9 +952,10 @@ dpu_retire_pending(bool wait, uint32_t limit_us, bool may_sleep)
+ 	if (!g_dpu.pending) {
+ 		return true;
+ 	}
+-	if ((dpu_reg(CTL(g_dpu.ctl) + CTL_FLUSH) & g_dpu.flush) == 0) {
++	if (dpu_flush_done()) {
+ 		g_dpu.shown = g_dpu.pending_idx;
+ 		g_dpu.pending = false;
++		g_dpu.pending_manual = false;
+ 		return true;
+ 	}
+ 	if (!wait) {
+@@ -925,6 +964,7 @@ dpu_retire_pending(bool wait, uint32_t limit_us, bool may_sleep)
+ 	if (dpu_flush_taken(limit_us, may_sleep)) {
+ 		g_dpu.shown = g_dpu.pending_idx;
+ 		g_dpu.pending = false;
++		g_dpu.pending_manual = false;
+ 		return true;
+ 	}
+ 	g_dpu.waits_long++;
+@@ -935,11 +975,16 @@ static void
+ dpu_kick(void)
+ {
+ #ifndef DPU_SM8750_HOST_TEST
+-	if (g_dpu.need_start && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE)) {
++	bool manual = g_dpu.need_start && __atomic_load_n(&o2_manual_start, __ATOMIC_ACQUIRE);
++	if (manual) {
+ 		dpu_o2_wait_tx_idle(!g_dpu.quiescing);
++		g_dpu.pending_frame = dpu_reg(INTF(1) + 0xacu);
++		g_dpu.pending_manual = true;
++	} else {
++		g_dpu.pending_manual = false;
+ 	}
+ 	__builtin_arm_dsb(0xf);
+-	if (g_dpu.verify_clock) g_dpu.last_kick = mach_absolute_time();
++	if (g_dpu.verify_clock || manual) g_dpu.last_kick = mach_absolute_time();
+ #endif
+ 	dpu_reg_wr(CTL(g_dpu.ctl) + CTL_FLUSH, g_dpu.flush);
+ 	if (g_dpu.need_start) {
+@@ -1228,6 +1273,7 @@ dpu_o2_resume_autorefresh(void)
+ 	uint32_t i = INTF(1);
+ 	__atomic_store_n(&o2_manual_start, false, __ATOMIC_RELEASE);
+ 	g_dpu.need_start = false;
++	g_dpu.pending_manual = false;
+ 	dpu_reg_wr(i + INTF_TEAR_SYNC_CONFIG_VSYNC, o2_saved_vsync);
+ 	dpu_reg_wr(i + INTF_TEAR_AUTOREFRESH_CONFIG, o2_saved_ar);
+ 	__builtin_arm_dsb(0xf);
