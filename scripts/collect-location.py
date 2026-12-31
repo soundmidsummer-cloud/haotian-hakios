@@ -43,7 +43,7 @@ def select(data):
         if event:
             yield event[0]
             continue
-        match = re.search(r'#hklocd,(?:patch|steps),(?:image slide=|not this build,|applied,|vm_protect failed,|locationd image not found,)[0-9a-fA-Fx, -]*(?:word0,|words,)?[0-9a-fA-Fx, -]*', line)
+        match = re.search(r'#hklocd,(?:(?:patch|steps),(?:image slide=|not this build,|applied,|vm_protect failed,|locationd image not found,)[0-9a-fA-Fx, -]*(?:word0,|words,)?[0-9a-fA-Fx, -]*|accuracy,(?:23G90|directory|no-bundle),pid,\d+(?:,ready)?,\d+)', line)
         if match:
             yield match[0]
         elif 'locationd' in line:

@@ -20,11 +20,13 @@ def validate(line):
         values = [s for s in line.split() if s.partition("=")[0] == key]
         return values == [f"{key}={expected}"]
 
-    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss"):
+    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "gpsd_compat", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss"):
         if any(s.partition("=")[0] == key for s in line.split()) and not (one(key, 0) or one(key, 1)):
             raise ValueError("duplicate or invalid " + key)
     if (one("gnss_live", 1) or one("gnss_probe", 1)) and not one("modem_sm8750", 1):
         raise ValueError("GNSS needs modem_sm8750=1")
+    if one("gpsd_compat", 1) and any(one(k, 1) for k in ("gnss_live", "mkxpc_native", "display_nognss")):
+        raise ValueError("gpsd_compat conflicts with gnss_live, mkxpc_native or display_nognss")
     if one("fb_step", 1) and not one("fb_match", 1):
         raise ValueError("fb_step needs measured timing")
     sync, latch = one("dpu_sync", 1), one("fb_latch", 1)

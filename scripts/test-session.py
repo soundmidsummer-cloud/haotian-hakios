@@ -9,11 +9,16 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
 validate = runpy.run_path('scripts/validate-session.py')['validate']
-for line in ('', 'bb=1 voice_audio=0', 'bb=0 voice_audio=1 mic_pad_db=18'):
+for line in ('', 'bb=1 voice_audio=0', 'bb=0 voice_audio=1 mic_pad_db=18',
+             'gpsd_compat=0', 'gpsd_compat=1', 'bb=1 modem_sm8750=1 gnss_probe=1 gpsd_compat=1'):
     validate(line)
 for line in ('bb=2', 'bb=01', 'bb=1 bb=0', 'voice_audio=-1', 'bb=1 voice_audio=1',
              'ufs_write=1', 'ufs_write=0x1', 'var_apfs=1', 'scmi_gov=1 xuanyuan_schedd=1',
-             'mic_pad_db=19', 'voice_audio', 'mic_pad_db=-5'):
+             'mic_pad_db=19', 'voice_audio', 'mic_pad_db=-5',
+             'gpsd_compat=2', 'gpsd_compat=1 gpsd_compat=0',
+             'gpsd_compat=1 gnss_live=1 modem_sm8750=1',
+             'gpsd_compat=1 mkxpc_native=1',
+             'gpsd_compat=1 display_nognss=1 root_apfs=ufs_darwin2'):
     try:
         validate(line)
     except ValueError:
@@ -69,6 +74,11 @@ for broken in (dict(sink, MachServices={**sink['MachServices'], 'com.apple.locat
 select = runpy.run_path('scripts/collect-location.py')['select']
 assert list(select('locationd pid=44 PC=0xabc private\nlocationd pos=1.23')) == ['locationd pid=44 PC=0xabc']
 assert list(select('#hklocd,patch,image slide=123,0')) == ['#hklocd,patch,image slide=123,0']
+assert list(select('#hklocd,accuracy,23G90,pid,48,ready,1\n#hklocd,accuracy,directory,pid,48,1\n#hklocd,accuracy,no-bundle,pid,48,0')) == [
+    '#hklocd,accuracy,23G90,pid,48,ready,1',
+    '#hklocd,accuracy,directory,pid,48,1',
+    '#hklocd,accuracy,no-bundle,pid,48,0',
+]
 sys.path.insert(0, str(root / 'scripts/device-test'))
 from variants import generate, variants, xnup_pack, xnup_parse
 from check import BASE

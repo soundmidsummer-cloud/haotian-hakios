@@ -601,6 +601,9 @@ has "$DIR/darwin26-arm64e/libhakios-cellular.dylib" 'getInternetDataStatusBasicS
 has "$DIR/darwin26-arm64e/init" 'cache_seed' 'RAM cache reader'
 has "$DIR/darwin26-arm64e/libhakios-gnss.dylib" 'pvtm-submit-gps' 'gpsd live callback'
 has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" 'hklocd: pid=' 'locationd image attribution'
+has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" '#hklocd,accuracy,23G90' 'locationd 23G90 accuracy bundle probe (kernel-0224)'
+has "$DIR/darwin26-arm64e/mkxpc" 'gpsd_compat=1' 'mkxpc includes opt-in gpsd_compat=1 mode'
+has "$KERN" 'MCA type 50, holding fallback until stable' 'kernel includes MCA type 50 recovery debounce (kernel-0223)'
 for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_latch fb_cadence fb_fence_wait fb_step fb_direct fb_still touch_rate gnss_live gnss_probe vm_usercopy; do
 	has "$DIR/mach.development.bcm2837" "$arg" "kernel includes opt-in $arg"
 done

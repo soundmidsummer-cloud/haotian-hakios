@@ -284,6 +284,8 @@ static int g_native_bb;
 static int g_native_bt;
 /* Opt-in display trials only. Leave permissions, clients and system plists intact. */
 static int g_display_nognss;
+/* Opt-in compatibility mode: omit incompatible gpsd while keeping locationd active. */
+static int g_gpsd_compat;
 static unsigned g_omitted_gnss;
 static int is_core_job(const char *filename);
 
@@ -314,6 +316,10 @@ is_denied(const char *filename)
 			g_omitted_gnss |= bit;
 			return 1;
 		}
+	}
+	if (g_gpsd_compat && strcmp(filename, "com.apple.gpsd.plist") == 0) {
+		g_omitted_gnss |= 1u;
+		return 1;
 	}
 	/* Core jobs (such as com.apple.wifid.plist) are always admitted, matching mkjobs.py. */
 	if (is_core_job(filename)) {
@@ -1704,6 +1710,9 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[first_job], "--display-nognss") == 0) {
 			g_display_nognss = 1;
 			first_job += 1;
+		} else if (strcmp(argv[first_job], "--gpsd-compat") == 0) {
+			g_gpsd_compat = 1;
+			first_job += 1;
 		} else {
 			break;
 		}
@@ -2379,9 +2388,12 @@ main(int argc, char **argv, char **envp)
 	    bootarg_has(ba, "root_apfs=ufs_darwin2") && !g_native_bb &&
 	    !bootarg_has(ba, "gnss_live=1") && !bootarg_has(ba, "gnss_probe=1") &&
 	    !bootarg_has(ba, "mkxpc_native=1");
+	g_gpsd_compat = have_ba && bootarg_has(ba, "gpsd_compat=1") &&
+	    !g_display_nognss && !bootarg_has(ba, "gnss_live=1") &&
+	    !bootarg_has(ba, "mkxpc_native=1");
 
-	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d bt=%d)\n",
-	    getpid(), g_native_bb, g_native_bt);
+	printf("mkxpc: pid=%d preparing dyld synthetic alias and /System/Library/xpc/launchd.plist (bb=%d bt=%d gpsd_compat=%d)\n",
+	    getpid(), g_native_bb, g_native_bt, g_gpsd_compat);
 
 	/* 1. Map /System/Library/Caches/com.apple.dyld -> OS Cryptex */
 	static const char dyld_alias[] =
@@ -2437,7 +2449,7 @@ main(int argc, char **argv, char **envp)
 
 	/* 4. Populate /private/var/xpc/launchd.plist atomically (never clobbering native on error) */
 	struct stat st;
-	int plist_ready = had_native && !g_display_nognss;
+	int plist_ready = had_native && !g_display_nognss && !g_gpsd_compat;
 	int display_filter_ready = 0;
 	{
 		struct obuf o = { out_mem, 0, out_cap, 0 };
@@ -2447,7 +2459,7 @@ main(int argc, char **argv, char **envp)
 		if (had_native && want_native) {
 			printf("mkxpc: keeping the volume's own launchd.plist (mkxpc_native=1)\n");
 		} else {
-			if (!g_display_nognss && stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
+			if (!g_display_nognss && !g_gpsd_compat && stat("/System/Cryptexes/OS/System/Library/xpc/launchd.plist", &st) == 0 && st.st_size > 0) {
 				int sz = copy_file_raw("/System/Cryptexes/OS/System/Library/xpc/launchd.plist",
 				    "/private/var/xpc/launchd.plist.tmp", in_mem, in_cap);
 				if (sz > 0 && rename("/private/var/xpc/launchd.plist.tmp", "/private/var/xpc/launchd.plist") == 0) {
@@ -2600,6 +2612,9 @@ main(int argc, char **argv, char **envp)
 			/* Do not start a different job set on an isolation failure. */
 			for (;;) usleep(1000000);
 		}
+	} else if (g_gpsd_compat) {
+		printf("mkxpc: gpsd_compat=1 active (omitted gpsd=%u, locationd kept)\n",
+		    g_omitted_gnss & 1u);
 	}
 
 	/* 5b. Mount HakiosMetal.bundle onto /System/Library/Extensions if init.c did not already bind it */

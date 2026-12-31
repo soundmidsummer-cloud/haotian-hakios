@@ -1,0 +1,95 @@
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 67ed623..221f3d1 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -1800,6 +1800,10 @@ a8750_temp_zone(int32_t t)
+ 
+ struct a8750_charge_state {
+ 	bool applied, temp_hold, disable_pending;
++	/* Type 50 has only the fallback limits on this board. */
++	bool recovering;
++	uint32_t candidate;
++	unsigned consecutive;
+ 	uint32_t type;
+ 	int zone;
+ };
+@@ -1815,6 +1819,35 @@ a8750_mca_stop_charging(struct a8750_charge_state *state)
+ 	    state->disable_pending ? "FAIL (retry pending)" : "ok", res);
+ }
+ 
++/* Type 50 alternated with DCP for one poll at a time on a single
++ * attachment. Drop to the existing 500/500 profile immediately. Require
++ * about 30 s of uninterrupted, matching evidence before raising limits.
++ * Keep reporting raw types through the telemetry interface. */
++#define A8750_RECOVERY_POLLS 15u
++static uint32_t
++a8750_charge_profile(struct a8750_charge_state *state, uint32_t type)
++{
++	if (type == 50u) {
++		if (!state->recovering)
++			say("battmgr: MCA type 50, holding fallback until stable\n");
++		state->recovering = true;
++	}
++	if (!state->recovering) return type;
++	switch (type) {
++	case 2u: case 3u: case 5u: case 6u: case 7u: case 8u: case 10u: case 11u:
++		if (type != state->candidate) {
++			state->candidate = type;
++			state->consecutive = 0;
++		}
++		if (++state->consecutive >= A8750_RECOVERY_POLLS) return type;
++		break;
++	default:
++		state->consecutive = 0;
++		break;
++	}
++	return 50u;
++}
++
+ /* One step per poll. Only commit the new profile after all seven ACKs. */
+ static void
+ a8750_mca_charge_step(struct a8750_charge_state *state, unsigned round,
+@@ -1823,6 +1856,8 @@ a8750_mca_charge_step(struct a8750_charge_state *state, unsigned round,
+ 	int zone = a8750_temp_zone(tbat_c);
+ 	bool blocked = zone >= 5 || zone <= -5;
+ 
++	if (!valid || blocked || state->disable_pending || state->temp_hold)
++		state->consecutive = 0;
+ 	if (state->disable_pending) {
+ 		if (valid && blocked) state->temp_hold = true;
+ 		a8750_mca_stop_charging(state);
+@@ -1831,7 +1866,8 @@ a8750_mca_charge_step(struct a8750_charge_state *state, unsigned round,
+ 	if (!valid) return;
+ 	if (bus <= 4000000u || bus >= 15000000u) {
+ 		if (state->applied) a8750_mca_stop_charging(state);
+-		state->temp_hold = false;
++		state->consecutive = 0;
++		if (bus <= 4000000u) state->recovering = false;
+ 		return;
+ 	}
+ 	if (blocked) {
+@@ -1843,6 +1879,7 @@ a8750_mca_charge_step(struct a8750_charge_state *state, unsigned round,
+ 		return;
+ 	}
+ 	if (state->temp_hold && tbat_c >= 48) return;
++	type = a8750_charge_profile(state, type);
+ 	if (state->applied) {
+ 		if (zone == state->zone && (type == 0u || type == state->type)) return;
+ 	} else if (!state->temp_hold && type == 0u && round < 4u) {
+@@ -1850,10 +1887,16 @@ a8750_mca_charge_step(struct a8750_charge_state *state, unsigned round,
+ 	}
+ 	state->temp_hold = false;
+ 	if (!a8750_mca_apply_charging(type, tbat_c)) {
++		state->consecutive = 0;
+ 		/* A previous profile may still be active during reconfiguration. */
+ 		a8750_mca_stop_charging(state);
+ 		return;
+ 	}
++	if (state->recovering && type != 50u) {
++		state->recovering = false;
++		state->consecutive = 0;
++		say("battmgr: MCA type %u stable, profile restored\n", type);
++	}
+ 	state->applied = true;
+ 	state->type = type;
+ 	state->zone = zone;

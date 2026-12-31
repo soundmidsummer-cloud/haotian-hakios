@@ -1,0 +1,109 @@
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 5911291..95d9449 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -30,6 +30,7 @@
+ #include <unistd.h>
+ #include <libkern/OSCacheControl.h>
+ #include <mach-o/dyld.h>
++#include <mach-o/loader.h>
+ #include <mach-o/getsect.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -265,6 +266,73 @@ static const struct patch patches[] = {
+ 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
+ };
+ 
++/* 23G90 locationd can handle a missing URL in its default-accuracy
++ * metadata lookup, but asserts if the URL names an unreadable bundle.
++ * Match the loaded executable UUID AND the sole affected call site.
++ * Preserve the original URL, identity, accuracy key and authorization
++ * decisions. Never substitute another client's Info.plist. */
++static uintptr_t accuracy_url_return;
++typedef CFBundleRef (*unique_bundle_fn)(CFAllocatorRef, CFURLRef);
++static unique_bundle_fn accuracy_bundle;
++
++static bool
++is_23g90_locationd(const struct mach_header_64 *h)
++{
++	static const uint8_t expected[16] = {
++	    0x2f, 0x14, 0xe1, 0x60, 0x88, 0x04, 0x3e, 0xa2,
++	    0xae, 0x9b, 0xea, 0x79, 0xa2, 0x2a, 0xcb, 0xfe };
++	if (h->magic != MH_MAGIC_64 || h->filetype != MH_EXECUTE) return false;
++	const uint8_t *p = (const uint8_t *)(h + 1);
++	size_t left = h->sizeofcmds;
++	for (uint32_t i = 0; i < h->ncmds; ++i) {
++		if (left < sizeof(struct load_command)) return false;
++		const struct load_command *cmd = (const struct load_command *)p;
++		size_t n = cmd->cmdsize;
++		if (n < sizeof(*cmd) || n > left || (n & 7u)) return false;
++		if (cmd->cmd == LC_UUID)
++			return n == sizeof(struct uuid_command) &&
++			    memcmp(((const struct uuid_command *)p)->uuid, expected, 16) == 0;
++		p += n;
++		left -= n;
++	}
++	return false;
++}
++
++static CFURLRef
++checked_accuracy_url(uintptr_t caller, CFAllocatorRef alloc, CFStringRef path,
++    CFURLPathStyle style, Boolean directory)
++{
++	CFURLRef url = CFURLCreateWithFileSystemPath(alloc, path, style, directory);
++	if (!url || !accuracy_bundle || caller != accuracy_url_return ||
++	    style != kCFURLPOSIXPathStyle || directory) return url;
++	CFBundleRef bundle = accuracy_bundle(alloc, url);
++	if (bundle) {
++		CFRelease(bundle);
++		return url;
++	}
++	CFRelease(url);
++	/* A synthetically mounted .app may need an explicit directory URL. */
++	url = CFURLCreateWithFileSystemPath(alloc, path, style, true);
++	if (url) {
++		bundle = accuracy_bundle(alloc, url);
++		if (bundle) {
++			CFRelease(bundle);
++			note("#hklocd,accuracy,directory,pid,%d,%d", getpid(), 1);
++			return url;
++		}
++		CFRelease(url);
++	}
++	note("#hklocd,accuracy,no-bundle,pid,%d,%d", getpid(), 0);
++	return NULL;
++}
++
++__attribute__((noinline)) static CFURLRef
++hk_file_url(CFAllocatorRef alloc, CFStringRef path, CFURLPathStyle style, Boolean directory)
++{
++	uintptr_t caller = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
++	return checked_accuracy_url(caller, alloc, path, style, directory);
++}
++
+ static intptr_t locationd_slide;
+ static bool locationd_found;
+ 
+@@ -303,7 +371,13 @@ apply_patches(void)
+ 	/* 23G90: do not try the 24B119 instructions or step offsets.
+ 	 * Report just the executable text range for PID-matched offline frames.
+ 	 * hk_crash_report's "slide" is the shared region, NOT this image. */
+-	if (haotian_live()) {
++	bool matched = is_23g90_locationd((const struct mach_header_64 *)mh);
++	if (matched) {
++		accuracy_url_return = (uintptr_t)mh + 0x10a7e4cu;
++		accuracy_bundle = (unique_bundle_fn)dlsym(RTLD_DEFAULT, "_CFBundleCreateUnique");
++		note("#hklocd,accuracy,23G90,pid,%d,ready,%d", getpid(), accuracy_bundle != NULL);
++	}
++	if (matched || haotian_live()) {
+ 		unsigned long bytes = 0;
+ 		const uint8_t *text = getsectiondata((const struct mach_header_64 *)mh, "__TEXT", "__text", &bytes);
+ 		if (text && bytes)
+@@ -573,6 +647,7 @@ init(void)
+ 
+ __attribute__((used)) static const struct { const void *replacement, *replacee; } interposed[]
+ 	__attribute__((section("__DATA,__interpose"))) = {
++	{ (const void *)hk_file_url, (const void *)CFURLCreateWithFileSystemPath },
+ 	{ (const void *)hk_proc_pidpath_audittoken, (const void *)proc_pidpath_audittoken },
+ 	{ (const void *)hk_coregps_is_available, (const void *)$s7CoreGPS11isAvailableSbyF },
+ 	{ (const void *)hk_bootstrap_look_up, (const void *)bootstrap_look_up },

@@ -447,6 +447,16 @@ def test_mkxpc_feature_flags() -> None:
                 "Program": "/usr/sbin/BTAvrcp",
                 "MachServices": {"com.apple.BTServer.avrcp": True},
             },
+            "com.apple.gpsd.plist": {
+                "Label": "com.apple.gpsd",
+                "Program": "/usr/libexec/gpsd",
+                "MachServices": {"com.apple.gpsd": True},
+            },
+            "com.apple.locationd.plist": {
+                "Label": "com.apple.locationd",
+                "Program": "/usr/libexec/locationd",
+                "MachServices": {"com.apple.locationd.registration": True},
+            },
         }
         job_paths = []
         for name, spec in job_specs.items():
@@ -497,16 +507,43 @@ def test_mkxpc_feature_flags() -> None:
             fail("com.apple.BTServer.le.plist must stay denied without --bt")
         if "/System/Library/LaunchDaemons/com.apple.BTServer.avrcp.plist" in ld:
             fail("com.apple.BTServer.avrcp.plist must stay denied without --bt")
+        if "/System/Library/LaunchDaemons/com.apple.gpsd.plist" not in ld:
+            fail("com.apple.gpsd.plist must stay admitted by default")
+        if "/System/Library/LaunchDaemons/com.apple.locationd.plist" not in ld:
+            fail("com.apple.locationd.plist must stay admitted by default")
+
+        proc_gc = subprocess.run(
+            [str(exe), "--gpsd-compat", "--feature-flags", str(ff_dir), *job_paths],
+            check=True,
+            capture_output=True,
+        )
+        ld_gc = plistlib.loads(proc_gc.stdout)["LaunchDaemons"]
+        if "/System/Library/LaunchDaemons/com.apple.gpsd.plist" in ld_gc:
+            fail("com.apple.gpsd.plist must be omitted under --gpsd-compat")
+        if "/System/Library/LaunchDaemons/com.apple.locationd.plist" not in ld_gc:
+            fail("com.apple.locationd.plist must stay admitted under --gpsd-compat")
+
+        proc_dn = subprocess.run(
+            [str(exe), "--display-nognss", "--feature-flags", str(ff_dir), *job_paths],
+            check=True,
+            capture_output=True,
+        )
+        ld_dn = plistlib.loads(proc_dn.stdout)["LaunchDaemons"]
+        if "/System/Library/LaunchDaemons/com.apple.gpsd.plist" in ld_dn or \
+           "/System/Library/LaunchDaemons/com.apple.locationd.plist" in ld_dn:
+            fail("gpsd and locationd must both be omitted under --display-nognss")
 
         proc_bt = subprocess.run(
-            [str(exe), "--bt", "--feature-flags", str(ff_dir), *job_paths],
+            [str(exe), "--bt", "--gpsd-compat", "--feature-flags", str(ff_dir), *job_paths],
             check=True,
             capture_output=True,
         )
         ld_bt = plistlib.loads(proc_bt.stdout)["LaunchDaemons"]
-        for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.BTServer.avrcp.plist", "com.apple.wifip2pd.plist"):
+        for bt_job in ("com.apple.bluetoothd.plist", "com.apple.BTServer.le.plist", "com.apple.BTServer.avrcp.plist", "com.apple.wifip2pd.plist", "com.apple.locationd.plist"):
             if f"/System/Library/LaunchDaemons/{bt_job}" not in ld_bt:
-                fail(f"{bt_job} must be admitted under --bt")
+                fail(f"{bt_job} must be admitted under --bt --gpsd-compat")
+        if "/System/Library/LaunchDaemons/com.apple.gpsd.plist" in ld_bt:
+            fail("com.apple.gpsd.plist must stay omitted under --bt --gpsd-compat")
         bt_env = ld_bt["/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"].get("EnvironmentVariables", {})
         if bt_env.get("BT_HCI_TRANSPORT") != "H4:POSIX" or bt_env.get("BT_CHIP") != "ACI BT" or "OS_ACTIVITY_DT_MODE" in bt_env:
             fail(f"com.apple.bluetoothd.plist unexpected BT env under --bt: {bt_env!r}")

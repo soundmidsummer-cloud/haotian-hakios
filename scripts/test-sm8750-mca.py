@@ -39,6 +39,7 @@ static const uint32_t order[] = {
 enum failure { OK, SEND_ERROR, REFUSED, TIMEOUT, WRONG_SEQ };
 static enum failure fault;
 static unsigned fail_at, writes, enables, stops, snapshots;
+static uint32_t limits[2];
 static bool refuse_stop;
 
 static void a8750_mca_snapshot(const char *tag) {
@@ -57,6 +58,7 @@ static int a8750_ch_send(int channel, const void *data, uint32_t len) {
         if (refuse_stop) result = REFUSED;
     } else {
         assert(stops == 0 && writes < 7 && q[3] == order[writes]);
+        if (writes < 2) limits[writes] = q[5];
         if (q[3] == A8750_MCA_ENABLE_CHG) {
             assert(q[5] == 1);
             enables++;
@@ -86,7 +88,63 @@ static void poll_ok(struct a8750_charge_state *s, uint32_t type, int32_t temp) {
     assert(s->applied && s->type == type && !s->disable_pending);
 }
 
+static void quiet(struct a8750_charge_state *s, unsigned count, uint32_t type) {
+    reset_peer();
+    for (unsigned i = 0; i < count; ++i) {
+        a8750_mca_charge_step(s, 20+i, true, 5000000, type, 31);
+        assert(!writes && !stops && !snapshots && s->applied && s->type == 50);
+    }
+}
+
+static void unstable_source(void) {
+    struct a8750_charge_state s = {0};
+    poll_ok(&s, 3, 31);
+    assert(limits[0] == 1500 && limits[1] == 2000);
+    poll_ok(&s, 50, 31);
+    assert(limits[0] == 500 && limits[1] == 500);
+    /* Reproduce the burst at t=426..461, including intervening DCP polls. */
+    quiet(&s, 6, 3);
+    quiet(&s, 1, 50);
+    quiet(&s, 8, 3);
+    quiet(&s, 1, 50);
+    quiet(&s, 14, 3);
+    a8750_mca_charge_step(&s, 200, false, 0, 0, 0);
+    assert(!writes && !stops);
+    quiet(&s, 14, 3);
+    quiet(&s, 1, 0);
+    quiet(&s, 14, 2);
+    quiet(&s, 14, 3);
+    poll_ok(&s, 3, 31);
+    assert(limits[0] == 1500 && limits[1] == 2000);
+
+    poll_ok(&s, 50, 31);
+    quiet(&s, 14, 3);
+    fault = REFUSED;
+    fail_at = 3;
+    a8750_mca_charge_step(&s, 300, true, 5000000, 3, 31);
+    assert(writes == 3 && !enables && stops == 1 && !s.applied);
+    reset_peer();
+    a8750_mca_charge_step(&s, 301, true, 5000000, 3, 31);
+    assert(limits[0] == 500 && limits[1] == 500 && enables == 1);
+    quiet(&s, 1, 3);
+    a8750_mca_charge_step(&s, 303, true, 5000000, 3, 49);
+    assert(s.zone == 4 && s.type == 50 && writes == 7 && limits[0] == 500);
+    reset_peer();
+    a8750_mca_charge_step(&s, 304, true, 5000000, 3, 55);
+    assert(stops == 1 && !writes && s.temp_hold);
+    reset_peer();
+    a8750_mca_charge_step(&s, 305, true, 5000000, 3, 48);
+    assert(!writes && !stops);
+    poll_ok(&s, 50, 31);
+    reset_peer();
+    a8750_mca_charge_step(&s, 306, true, 0, 50, 31);
+    assert(stops == 1 && !writes && !s.applied);
+    poll_ok(&s, 3, 31);
+    puts("PASS MCA type 50 burst, recovery, interruptions, failed promotion, thermal and unplug");
+}
+
 int main(void) {
+    unstable_source();
     /* Each prerequisite must stop the sequence. An unacknowledged enable
      * also needs an explicit disable, even if the firmware may have applied it. */
     for (int f = SEND_ERROR; f <= WRONG_SEQ; ++f) {

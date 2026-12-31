@@ -67,8 +67,9 @@ for bad in ("0x2C0000001", "0x500000000", "unknown"):
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     plan("--shader-cache-dir", work / "missing", reject=True)
-    for invalid in ("gnss_live=1", "gnss_probe=1", "fb_step=1", "cache_seed=1", "dpu_sync=1", "fb_cadence=1", "fb_fence_wait=1", "display_nognss=2"):
+    for invalid in ("gnss_live=1", "gnss_probe=1", "fb_step=1", "cache_seed=1", "dpu_sync=1", "fb_cadence=1", "fb_fence_wait=1", "display_nognss=2", "gpsd_compat=2", "gpsd_compat=1 gpsd_compat=0"):
         plan("--extra-args", invalid, reject=True)
+    assert plan("--extra-args", "gpsd_compat=1")[1] == baseline + " gpsd_compat=1"
     plan("--cache-stream", "leaf", reject=True)
     plan("--cache-stream", "invalid", "--shader-cache-dir", work, reject=True)
     for trial_mode in ("leaf", "full"):
