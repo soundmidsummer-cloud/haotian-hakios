@@ -83,7 +83,22 @@ int main(void) {
     check_capacity(2, 0, 0, 115, 5774);
     check_capacity(60, 6001, 6000, 3600, 6000);
     check_capacity(100, 0, -1, 6000, 6000);
-    puts("PASS 10 SOC, 13 poll and 9 capacity checks");
+
+    /* Charge status consistency: SOC=100% must not flap between FULL (4) and CHARGING (1). */
+    bool ext = false;
+    assert(bq_charge_status(100, true,  true, 4818000, 3, &ext) == 4 && ext);
+    assert(bq_charge_status(100, false, true, 4818000, 3, &ext) == 4 && ext);
+    assert(bq_charge_status(100, false, true, 4865000, 4, &ext) == 4 && ext);
+    assert(bq_charge_status(100, false, true, 4865000, 5, &ext) == 4 && ext);
+    assert(bq_charge_status(99,  true,  true, 4818000, 3, &ext) == 1 && ext);
+    assert(bq_charge_status(99,  false, true, 4818000, 3, &ext) == 1 && ext);
+    assert(bq_charge_status(100, false, true, 5000000, 7, &ext) == 3 && ext);
+    assert(bq_charge_status(100, false, true, 5000000, 0, &ext) == 3 && ext);
+    assert(bq_charge_status(100, false, true, 0,       0, &ext) == 2 && !ext);
+    assert(bq_charge_status(100, true,  false, 0,      0, &ext) == 4 && ext);
+    assert(bq_charge_status(80,  true,  false, 0,      0, &ext) == 1 && ext);
+    assert(bq_charge_status(80,  false, false, 0,      0, &ext) == 2 && !ext);
+    puts("PASS 10 SOC, 13 poll, 9 capacity and 12 charge-status checks");
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
