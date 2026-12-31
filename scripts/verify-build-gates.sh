@@ -314,6 +314,8 @@ has "$WF" 'tools/inject_calls.m' 'kernel-macos.yml builds tools/inject_calls.m'
 has "$ROOT/patches/kernel-0096-modem-sms-wms.patch" 'wms_scenario' 'kernel-0096 carries the WMS host test scenario'
 has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'nfc_sm8750.c' 'kernel-0141 carries nfc_sm8750.c'
 has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'hakios_nfc_sm8750_init()' 'kernel-0141 wires hakios_nfc_sm8750_init() in drivers.c'
+has "$ROOT/patches/kernel-0226-nfc-sm8750-quiesce-reset-and-ro-probe.patch" 'hakios_nfc_sm8750_quiesce();' 'kernel-0226 wires hakios_nfc_sm8750_quiesce() in loader_return.c'
+has "$ROOT/patches/kernel-0226-nfc-sm8750-quiesce-reset-and-ro-probe.patch" 'nfc8750: ro_probe ' 'kernel-0226 adds read-only nfc_probe=1 boot diagnostic'
 if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
    LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
 	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
@@ -604,6 +606,7 @@ has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" 'hklocd: pid=' 'locationd i
 has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" '#hklocd,accuracy,23G90' 'locationd 23G90 accuracy bundle probe (kernel-0224)'
 has "$DIR/darwin26-arm64e/mkxpc" 'gpsd_compat=1' 'mkxpc includes opt-in gpsd_compat=1 mode'
 has "$KERN" 'MCA type 50, holding fallback until stable' 'kernel includes MCA type 50 recovery debounce (kernel-0223)'
+has "$KERN" 'nfc8750: ro_probe ' 'kernel includes read-only nfc_probe=1 diagnostic (kernel-0226)'
 for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_latch fb_cadence fb_fence_wait fb_step fb_direct fb_still touch_rate gnss_live gnss_probe vm_usercopy; do
 	has "$DIR/mach.development.bcm2837" "$arg" "kernel includes opt-in $arg"
 done

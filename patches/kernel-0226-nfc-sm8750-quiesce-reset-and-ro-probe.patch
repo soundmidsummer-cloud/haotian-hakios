@@ -1,0 +1,182 @@
+diff --git a/arch/arm64/kernel/loader_return.c b/arch/arm64/kernel/loader_return.c
+index efc9c2e..bc7d66a 100644
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -63,6 +63,7 @@ extern void hakios_goodix_quiesce(void);
+ extern void hakios_fts_quiesce(void);
+ extern void hakios_ft5x06_quiesce(void);
+ extern void hakios_synaptics_quiesce(void);
++extern void hakios_nfc_sm8750_quiesce(void);
+ extern void hakios_torch_quiesce(void);
+ extern void hakios_bt_wcn6750_quiesce(void);
+ extern void hakios_backlight_quiesce(void);
+@@ -633,6 +634,7 @@ loader_return(void)
+ 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+ 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
+ 	hakios_synaptics_quiesce();    /* ... and the Synaptics TouchComm controller on SPI */
++	hakios_nfc_sm8750_quiesce();   /* ST21NFC@0x08 VEN low & QUP1_SE2 GPIO40/41/42/99/75 restored, if claimed */
+ 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+ 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
+ 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
+diff --git a/drivers/board/nfc_sm8750.c b/drivers/board/nfc_sm8750.c
+index 2e637e0..b56051d 100644
+--- a/drivers/board/nfc_sm8750.c
++++ b/drivers/board/nfc_sm8750.c
+@@ -137,18 +137,26 @@ rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip)
+ 		return -EINVAL;
+ 	}
+ 	/*
+-	 * Both NXP SN300 (VEN active-high enable) and ST ST21NFC (RESET active-low pulse)
+-	 * cleanly cold-reset with GPIO42 LOW -> HIGH!
+-	 * SN300 requires >= 10 ms LOW and >= 10 ms HIGH boot settle;
+-	 * ST21NFC requires >= 2 ms LOW and >= 5 ms HIGH boot settle.
++	 * ST21NFC / ST54L uses a double-pulse reset (matching Linux st21nfc_dev_ioctl
++	 * ST21NFC_PULSE_RESET / haotian Android stm_nfc_i2c ~53-55 ms Double Pulse Request)
++	 * to wake cleanly from Quick-Boot hibernation without tearing down I2C pins mid-pulse.
++	 * NXP SN300 uses a single >= 15 ms LOW / >= 15 ms HIGH VEN cycle.
+ 	 */
+-	uint32_t low_ms = (chip == RWNFC_CHIP_ST_ST21) ? 5u : 15u;
+-	uint32_t high_ms = (chip == RWNFC_CHIP_ST_ST21) ? 10u : 15u;
+-
+-	ctx->ops.set_ven(ctx->ops.cookie, false);
+-	nfc_sleep_ms(ctx, low_ms);
+-	ctx->ops.set_ven(ctx->ops.cookie, true);
+-	nfc_sleep_ms(ctx, high_ms);
++	if (chip == RWNFC_CHIP_ST_ST21) {
++		ctx->ops.set_ven(ctx->ops.cookie, false);
++		nfc_sleep_ms(ctx, 10u);
++		ctx->ops.set_ven(ctx->ops.cookie, true);
++		nfc_sleep_ms(ctx, 10u);
++		ctx->ops.set_ven(ctx->ops.cookie, false);
++		nfc_sleep_ms(ctx, 10u);
++		ctx->ops.set_ven(ctx->ops.cookie, true);
++		nfc_sleep_ms(ctx, 20u);
++	} else {
++		ctx->ops.set_ven(ctx->ops.cookie, false);
++		nfc_sleep_ms(ctx, 15u);
++		ctx->ops.set_ven(ctx->ops.cookie, true);
++		nfc_sleep_ms(ctx, 15u);
++	}
+ 	ctx->powered = true;
+ 	ctx->nci_ready = false;
+ 	ctx->polling = false;
+@@ -165,6 +173,9 @@ rwnfc_power_down(struct rwnfc_ctx *ctx)
+ 	if (ctx->ops.set_ven != NULL) {
+ 		ctx->ops.set_ven(ctx->ops.cookie, false);
+ 	}
++	if (ctx->ops.bus_standby != NULL) {
++		ctx->ops.bus_standby(ctx->ops.cookie);
++	}
+ 	ctx->powered = false;
+ 	ctx->nci_ready = false;
+ 	ctx->polling = false;
+@@ -217,13 +228,16 @@ rwnfc_recv_frame(struct rwnfc_ctx *ctx, uint8_t *buf, uint32_t cap,
+ 		}
+ 	}
+ 
+-	uint32_t max_tries = (timeout_ms >= 20u) ? 16u : 4u;
++	uint32_t max_tries = (timeout_ms >= 4u) ? timeout_ms : 4u;
++	if (max_tries > 250u) {
++		max_tries = 250u;
++	}
+ 	for (uint32_t retry = 0u; retry < max_tries; retry++) {
+ 		uint8_t hdr[RWNFC_NCI_HDR_LEN];
+ 		memset(hdr, 0, sizeof(hdr));
+ 		int rc = ctx->ops.i2c_read(ctx->ops.cookie, ctx->i2c_addr, hdr, RWNFC_NCI_HDR_LEN);
+ 		if (rc != 0) {
+-			if (waited + 2u < timeout_ms && retry + 1u < max_tries) {
++			if (waited + 2u <= timeout_ms && retry + 1u < max_tries) {
+ 				nfc_sleep_ms(ctx, 2u);
+ 				waited += 2u;
+ 				continue;
+@@ -236,6 +250,9 @@ rwnfc_recv_frame(struct rwnfc_ctx *ctx, uint8_t *buf, uint32_t cap,
+ 		if (ctx->chip_type == RWNFC_CHIP_ST_ST21 &&
+ 		    hdr[0] == RWNFC_ST21_IDLE_BYTE && hdr[1] == RWNFC_ST21_IDLE_BYTE &&
+ 		    hdr[2] == RWNFC_ST21_IDLE_BYTE) {
++			if (waited >= timeout_ms || retry + 1u >= max_tries) {
++				return -EAGAIN;
++			}
+ 			nfc_sleep_ms(ctx, 1u);
+ 			waited += 1u;
+ 			continue;
+@@ -1285,10 +1302,16 @@ k_nfc_set_ven(void *c, bool high)
+ 		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN),
+ 		    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_VEN],
+ 		        NFC_CFG_PULL_NONE | NFC_CFG_OE));
+-		k_nfc_bus_restore_standby();
+ 	}
+ }
+ 
++static void
++k_nfc_bus_standby(void *c)
++{
++	(void)c;
++	k_nfc_bus_restore_standby();
++}
++
+ static bool
+ k_nfc_get_irq(void *c)
+ {
+@@ -1734,6 +1757,7 @@ hakios_nfc_sm8750_init(void)
+ 		.get_ven       = k_nfc_get_ven,
+ 		.get_bus_lines = k_nfc_get_bus_lines,
+ 		.get_bus_diag  = k_nfc_get_bus_diag,
++		.bus_standby   = k_nfc_bus_standby,
+ 	};
+ 	lck_mtx_lock(&rwnfc_lock);
+ 	rwnfc_ctx_init(&rwnfc_kern, &ops);
+@@ -1744,8 +1768,9 @@ hakios_nfc_sm8750_init(void)
+ 	if (maj >= 0) {
+ 		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-nfc");
+ 	}
+-	/* Strictly passive standby at boot (zero I2C/GPIO writes unless nfc=1 or sysctl) */
++	/* Strictly passive standby at boot (zero I2C/GPIO writes unless nfc_sm8750=1/2, nfc_probe=1, or sysctl) */
+ 	uint32_t auto_nfc = 0u;
++	uint32_t ro_probe = 0u;
+ 	if (PE_parse_boot_argn("nfc_sm8750", &auto_nfc, sizeof(auto_nfc)) && auto_nfc != 0u) {
+ 		lck_mtx_lock(&rwnfc_lock);
+ 		int rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+@@ -1756,6 +1781,22 @@ hakios_nfc_sm8750_init(void)
+ 		printf("nfc8750: boot probe rc=%d chip=%s addr=%#x ver=%#x mfr=%#x\n",
+ 		    rc, chip_name((uint32_t)rwnfc_kern.chip_type), rwnfc_kern.i2c_addr,
+ 		    rwnfc_kern.nci_version, rwnfc_kern.mfr_id);
++	} else if (PE_parse_boot_argn("nfc_probe", &ro_probe, sizeof(ro_probe)) && ro_probe != 0u) {
++		struct rwnfc_probe_ro pr;
++		struct rwnfc_bus_diag_ro diag;
++		char pbuf[256];
++		uint32_t cfg40 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
++		uint32_t cfg41 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
++		uint32_t cfg42 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_VEN));
++		uint32_t cfg99 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
++		uint32_t cfg75 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
++		uint32_t cfg46 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_ESE_NRESET));
++		lck_mtx_lock(&rwnfc_lock);
++		(void)rwnfc_probe_ro_diag(&rwnfc_kern, &pr, &diag);
++		lck_mtx_unlock(&rwnfc_lock);
++		(void)rwnfc_format_probe_ro_diag(&pr, &diag, pbuf, sizeof(pbuf));
++		printf("nfc8750: ro_probe %s cfg40=%#x cfg41=%#x cfg42=%#x cfg99=%#x cfg75=%#x cfg46=%#x\n",
++		    pbuf, cfg40, cfg41, cfg42, cfg99, cfg75, cfg46);
+ 	} else {
+ 		printf("nfc8750: /dev/hakios-nfc ready (standby, ST21NFC@0x08 QUP1_SE2 GPIO40/41/42/99/75/46)\n");
+ 	}
+@@ -1767,6 +1808,7 @@ hakios_nfc_sm8750_quiesce(void)
+ 	rwnfc_leaving = true;
+ 	if (nfc_tlmm != 0 && (rwnfc_kern.powered || rwnfc_bus_claimed)) {
+ 		k_nfc_set_ven(NULL, false);
++		k_nfc_bus_restore_standby();
+ 		rwnfc_kern.powered = false;
+ 		rwnfc_kern.nci_ready = false;
+ 		rwnfc_kern.polling = false;
+diff --git a/drivers/board/nfc_sm8750.h b/drivers/board/nfc_sm8750.h
+index cfe88b9..47ab4b0 100644
+--- a/drivers/board/nfc_sm8750.h
++++ b/drivers/board/nfc_sm8750.h
+@@ -227,6 +227,8 @@ struct rwnfc_ops {
+ 	void (*get_bus_lines)(void *cookie, bool *sda_high, bool *scl_high, uint32_t *egpio_mask);
+ 	/* Optional Wave-24 strictly read-only TLMM CFG diagnostic hook (0 MMIO/I2C/PMIC writes) */
+ 	void (*get_bus_diag)(void *cookie, struct rwnfc_bus_diag_ro *diag_out);
++	/* Optional standby bus-restore hook invoked only on power-down/quiesce (not mid-reset) */
++	void (*bus_standby)(void *cookie);
+ };
+ 
+ struct rwnfc_ctx {
