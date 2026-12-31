@@ -948,7 +948,7 @@ main(int argc, char **argv)
 		}
 		HKNFCServer *server = [HKNFCServer new];
 		id listener = [[clsListener alloc] initWithMachServiceName:@"com.apple.nfcd.service.corenfc"];
-		[listener setDelegate:server];
+		((void (*)(id, SEL, id))objc_msgSend)(listener, @selector(setDelegate:), server);
 		[listener resume];
 		nfcd_log("listening on com.apple.nfcd.service.corenfc (standby 0.00 Hz, Apple Pay/EMV blocked)");
 		dispatch_main();

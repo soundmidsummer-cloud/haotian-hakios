@@ -11,23 +11,27 @@
  *   4. Cleanly invalidates session so ST54L returns to 0 mW VEN=0 standby.
  */
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-@interface NSObject (HKCoreNFCClient)
+@protocol HKCoreNFCTagProxy <NSObject>
+- (NSUInteger)type;
+- (NSData *)identifier;
+- (id<HKCoreNFCTagProxy>)asNFCMiFareTag;
+- (id<HKCoreNFCTagProxy>)asNFCISO7816Tag;
+- (id<HKCoreNFCTagProxy>)asNFCFeliCaTag;
+- (id<HKCoreNFCTagProxy>)asNFCISO15693Tag;
+@end
+
+@protocol HKCoreNFCSessionProxy <NSObject>
 + (BOOL)readingAvailable;
 - (instancetype)initWithPollingOption:(NSInteger)option delegate:(id)delegate queue:(dispatch_queue_t)queue;
 - (void)beginSession;
 - (void)invalidateSession;
-- (NSUInteger)type;
-- (NSData *)identifier;
-- (id)asNFCMiFareTag;
-- (id)asNFCISO7816Tag;
-- (id)asNFCFeliCaTag;
-- (id)asNFCISO15693Tag;
 @end
 
 static void
@@ -71,10 +75,11 @@ ctest_log(const char *fmt, ...)
 - (void)tagReaderSession:(id)session didDetectTags:(NSArray *)tags
 {
 	ctest_log("didDetectTags count=%lu", (unsigned long)tags.count);
-	for (id tag in tags) {
+	for (id rawTag in tags) {
+		id<HKCoreNFCTagProxy> tag = (id<HKCoreNFCTagProxy>)rawTag;
 		NSUInteger ttype = [tag respondsToSelector:@selector(type)] ? [tag type] : 0;
 		NSData *ident = nil;
-		id sub = nil;
+		id<HKCoreNFCTagProxy> sub = nil;
 		if ([tag respondsToSelector:@selector(asNFCMiFareTag)] && (sub = [tag asNFCMiFareTag]) != nil) {
 			ident = [sub respondsToSelector:@selector(identifier)] ? [sub identifier] : nil;
 		} else if ([tag respondsToSelector:@selector(asNFCISO7816Tag)] && (sub = [tag asNFCISO7816Tag]) != nil) {
@@ -94,7 +99,7 @@ ctest_log(const char *fmt, ...)
 		    (unsigned long)ttype, hex.UTF8String, [tag description].UTF8String);
 	}
 	_gotTag = YES;
-	[session invalidateSession];
+	[(id<HKCoreNFCSessionProxy>)session invalidateSession];
 	dispatch_semaphore_signal(_done);
 }
 
@@ -131,8 +136,8 @@ main(int argc, char **argv)
 		}
 		Class clsNDEF = NSClassFromString(@"NFCNDEFReaderSession");
 		Class clsTag  = NSClassFromString(@"NFCTagReaderSession");
-		BOOL ndefAvail = clsNDEF ? [clsNDEF readingAvailable] : NO;
-		BOOL tagAvail  = clsTag  ? [clsTag readingAvailable]  : NO;
+		BOOL ndefAvail = clsNDEF ? ((BOOL (*)(id, SEL))objc_msgSend)(clsNDEF, @selector(readingAvailable)) : NO;
+		BOOL tagAvail  = clsTag  ? ((BOOL (*)(id, SEL))objc_msgSend)(clsTag, @selector(readingAvailable))  : NO;
 		ctest_log("readingAvailable ndef=%d tag=%d", ndefAvail ? 1 : 0, tagAvail ? 1 : 0);
 		if (!tagAvail || clsTag == nil) {
 			return 2;
@@ -141,7 +146,8 @@ main(int argc, char **argv)
 		dispatch_queue_t q = dispatch_queue_create("com.hakios.corenfc.test", DISPATCH_QUEUE_SERIAL);
 		HKCoreNFCTestDelegate *del = [[HKCoreNFCTestDelegate alloc] initWithSemaphore:sem];
 		/* NFCPollingISO14443 (1) | NFCPollingISO15693 (2) | NFCPollingISO18092 (4) = 7 */
-		id session = [[clsTag alloc] initWithPollingOption:7 delegate:del queue:q];
+		id<HKCoreNFCSessionProxy> session = [((id<HKCoreNFCSessionProxy>)[clsTag alloc])
+		    initWithPollingOption:7 delegate:del queue:q];
 		if (session == nil) {
 			ctest_log("NFCTagReaderSession init returned nil");
 			return 3;
