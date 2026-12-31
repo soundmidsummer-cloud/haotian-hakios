@@ -1,0 +1,107 @@
+diff --git a/drivers/board/nfc_sm8750.c b/drivers/board/nfc_sm8750.c
+index b56051d..507c845 100644
+--- a/drivers/board/nfc_sm8750.c
++++ b/drivers/board/nfc_sm8750.c
+@@ -32,6 +32,7 @@
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+ #include <sys/vnode.h>
++#include "log.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #else
+@@ -1737,12 +1738,32 @@ static const struct cdevsw rwnfc_cdevsw = {
+ 	.d_type     = 0,
+ };
+ 
++static void
++k_nfc_log_ro_probe(void)
++{
++	struct rwnfc_probe_ro pr;
++	struct rwnfc_bus_diag_ro diag;
++	char pbuf[256];
++	uint32_t cfg40 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
++	uint32_t cfg41 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
++	uint32_t cfg42 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_VEN));
++	uint32_t cfg99 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
++	uint32_t cfg75 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
++	uint32_t cfg46 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_ESE_NRESET));
++	lck_mtx_lock(&rwnfc_lock);
++	(void)rwnfc_probe_ro_diag(&rwnfc_kern, &pr, &diag);
++	lck_mtx_unlock(&rwnfc_lock);
++	(void)rwnfc_format_probe_ro_diag(&pr, &diag, pbuf, sizeof(pbuf));
++	hakios_say("nfc8750: ro_probe %s cfg40=%#x cfg41=%#x cfg42=%#x cfg99=%#x cfg75=%#x cfg46=%#x\n",
++	    pbuf, cfg40, cfg41, cfg42, cfg99, cfg75, cfg46);
++}
++
+ void
+ hakios_nfc_sm8750_init(void)
+ {
+ 	nfc_tlmm = ml_io_map(RWNFC_TLMM_PHYS, RWNFC_TLMM_SIZE);
+ 	if (nfc_tlmm == 0) {
+-		printf("nfc8750: failed to map SM8750 TLMM\n");
++		hakios_say("nfc8750: failed to map SM8750 TLMM\n");
+ 		return;
+ 	}
+ 	struct rwnfc_ops ops = {
+@@ -1772,33 +1793,32 @@ hakios_nfc_sm8750_init(void)
+ 	uint32_t auto_nfc = 0u;
+ 	uint32_t ro_probe = 0u;
+ 	if (PE_parse_boot_argn("nfc_sm8750", &auto_nfc, sizeof(auto_nfc)) && auto_nfc != 0u) {
++		k_nfc_log_ro_probe();
++		struct rwnfc_info info;
+ 		lck_mtx_lock(&rwnfc_lock);
+ 		int rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+ 		if (rc == 0 && auto_nfc >= 2u) {
+ 			(void)rwnfc_start_discovery(&rwnfc_kern);
+ 		}
++		rwnfc_snapshot_info(&rwnfc_kern, &info);
+ 		lck_mtx_unlock(&rwnfc_lock);
+-		printf("nfc8750: boot probe rc=%d chip=%s addr=%#x ver=%#x mfr=%#x\n",
+-		    rc, chip_name((uint32_t)rwnfc_kern.chip_type), rwnfc_kern.i2c_addr,
+-		    rwnfc_kern.nci_version, rwnfc_kern.mfr_id);
++		hakios_say("nfc8750: boot probe rc=%d chip=%s addr=%#x ver=%#x mfr=%#x max_ctrl=%u "
++		    "feat=%#x irq=%u clkreq=%u tx=%u rx=%u i2c_err=%u err=%d\n",
++		    rc, chip_name(info.chip_type), info.i2c_addr, info.nci_version, info.mfr_id,
++		    info.max_ctrl_payload, info.nfcc_features, info.irq_level, info.clkreq_level,
++		    info.tx_frames, info.rx_frames, info.i2c_errors, info.last_err);
++		if (info.mfr_info_len > 0u) {
++			char hex[40];
++			uint32_t pos = 0u;
++			for (uint32_t i = 0u; i < info.mfr_info_len && pos + 2u < sizeof(hex); i++) {
++				pos += (uint32_t)snprintf(hex + pos, sizeof(hex) - pos, "%02x", info.mfr_info[i]);
++			}
++			hakios_say("nfc8750: mfr_info[%u]=%s\n", info.mfr_info_len, hex);
++		}
+ 	} else if (PE_parse_boot_argn("nfc_probe", &ro_probe, sizeof(ro_probe)) && ro_probe != 0u) {
+-		struct rwnfc_probe_ro pr;
+-		struct rwnfc_bus_diag_ro diag;
+-		char pbuf[256];
+-		uint32_t cfg40 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+-		uint32_t cfg41 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+-		uint32_t cfg42 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_VEN));
+-		uint32_t cfg99 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
+-		uint32_t cfg75 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
+-		uint32_t cfg46 = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_ESE_NRESET));
+-		lck_mtx_lock(&rwnfc_lock);
+-		(void)rwnfc_probe_ro_diag(&rwnfc_kern, &pr, &diag);
+-		lck_mtx_unlock(&rwnfc_lock);
+-		(void)rwnfc_format_probe_ro_diag(&pr, &diag, pbuf, sizeof(pbuf));
+-		printf("nfc8750: ro_probe %s cfg40=%#x cfg41=%#x cfg42=%#x cfg99=%#x cfg75=%#x cfg46=%#x\n",
+-		    pbuf, cfg40, cfg41, cfg42, cfg99, cfg75, cfg46);
++		k_nfc_log_ro_probe();
+ 	} else {
+-		printf("nfc8750: /dev/hakios-nfc ready (standby, ST21NFC@0x08 QUP1_SE2 GPIO40/41/42/99/75/46)\n");
++		hakios_say("nfc8750: /dev/hakios-nfc ready (standby, ST21NFC@0x08 QUP1_SE2 GPIO40/41/42/99/75/46)\n");
+ 	}
+ }
+ 
+@@ -1807,6 +1827,8 @@ hakios_nfc_sm8750_quiesce(void)
+ {
+ 	rwnfc_leaving = true;
+ 	if (nfc_tlmm != 0 && (rwnfc_kern.powered || rwnfc_bus_claimed)) {
++		hakios_say("nfc8750: quiesce powered=%u claimed=%u\n",
++		    rwnfc_kern.powered ? 1u : 0u, rwnfc_bus_claimed ? 1u : 0u);
+ 		k_nfc_set_ven(NULL, false);
+ 		k_nfc_bus_restore_standby();
+ 		rwnfc_kern.powered = false;

@@ -609,8 +609,11 @@ def check_static_contracts() -> None:
     assert "hakios_nfc_sm8750_quiesce();" in lr, "loader_return.c does not call hakios_nfc_sm8750_quiesce()"
 
     nfc = (ROOT / "upstream/kernel/drivers/board/nfc_sm8750.c").read_text(encoding="utf-8")
+    assert '#include "log.h"' in nfc, "nfc_sm8750.c must include log.h for hakios_say()"
+    assert 'printf("nfc8750:' not in nfc, "nfc_sm8750.c must use hakios_say() instead of printf()"
     assert 'PE_parse_boot_argn("nfc_probe"' in nfc, "nfc_sm8750.c missing read-only nfc_probe boot-arg"
-    assert "nfc8750: ro_probe " in nfc, "nfc_sm8750.c missing ro_probe telemetry print"
+    assert 'hakios_say("nfc8750: ro_probe ' in nfc, "nfc_sm8750.c missing hakios_say ro_probe telemetry"
+    assert 'hakios_say("nfc8750: boot probe ' in nfc, "nfc_sm8750.c missing hakios_say boot probe telemetry"
     set_ven = nfc.split("k_nfc_set_ven(void *c, bool high)", 1)[1].split("static void\nk_nfc_bus_standby", 1)[0]
     assert "k_nfc_bus_restore_standby()" not in set_ven, "k_nfc_set_ven(false) must not tear down I2C bus mid-reset"
     quiesce = nfc.split("hakios_nfc_sm8750_quiesce(void)", 1)[1]

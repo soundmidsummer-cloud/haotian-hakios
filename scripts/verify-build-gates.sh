@@ -316,6 +316,7 @@ has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'nfc_sm8750.c' 'kernel-
 has "$ROOT/patches/kernel-0141-nfc-sm8750-st21nfc.patch" 'hakios_nfc_sm8750_init()' 'kernel-0141 wires hakios_nfc_sm8750_init() in drivers.c'
 has "$ROOT/patches/kernel-0226-nfc-sm8750-quiesce-reset-and-ro-probe.patch" 'hakios_nfc_sm8750_quiesce();' 'kernel-0226 wires hakios_nfc_sm8750_quiesce() in loader_return.c'
 has "$ROOT/patches/kernel-0226-nfc-sm8750-quiesce-reset-and-ro-probe.patch" 'nfc8750: ro_probe ' 'kernel-0226 adds read-only nfc_probe=1 boot diagnostic'
+has "$ROOT/patches/kernel-0227-nfc-sm8750-hakios-say-telemetry.patch" 'hakios_say("nfc8750: ro_probe ' 'kernel-0227 routes NFC telemetry through hakios_say()'
 if LC_ALL=C grep -q -F '0002-adrenometal-binary-archive-opens-empty.patch' "$ROOT/scripts/build-gpu2-metal.sh" && \
    LC_ALL=C grep -E '^[[:space:]]*git[[:space:]].*0002-adrenometal-binary-archive-opens-empty\.patch' "$ROOT/scripts/build-gpu2-metal.sh" >/dev/null; then
 	fail "build-gpu2-metal.sh still applies retired gpu2/0002 patch"
