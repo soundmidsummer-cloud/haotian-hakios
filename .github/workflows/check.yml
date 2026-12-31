@@ -85,11 +85,12 @@ jobs:
         working-directory: phone
         run: python3 scripts/test-m1-iris-vt.py
 
-      - name: Gauge, guarded voice, NAS, microphone and Route B host regressions
+      - name: Gauge, MCA charging, guarded voice, NAS, microphone and Route B host regressions
         working-directory: phone
         run: |
           for compiler in gcc clang; do
             CC=$compiler python3 scripts/test-sm8750-gauge.py
+            CC=$compiler python3 scripts/test-sm8750-mca.py
             CC=$compiler python3 scripts/test-voice-pair.py
             CC=$compiler python3 scripts/test-session.py
             CC=$compiler python3 scripts/test-dsds-routing.py
