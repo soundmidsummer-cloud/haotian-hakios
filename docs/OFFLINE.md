@@ -39,7 +39,7 @@
 |蓝牙耳机音量联动与 iPhone 经典配对|**蓝牙 6.0、开关、小米电视 SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**|音量键/滑块暂未改变蓝牙耳机响度；与另一台 iPhone 经典蓝牙直连配对仍超时无弹窗；HFP/SCO 通话待验|
 |设置顶层「蜂窝网络」`Off`|子页与控制中心按钮正常，首页仍 `Off / 关闭`|`fefed35` 采样证实 ObjC 代理 0 命中；需核查私有 C `_CTServerConnectionGetCellularDataSettings`|
 |后台 `gpsd` 偶发 `SIGABRT`|**Apple 地图与 Safari 浏览器定位已正常显示（`c4de3f2`）**|后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前定位显示）；待后续专项清理|
-|NFC|`kernel-0141` `ST21NFC@0x08` 默认待机（`nfc_sm8750=0`）|`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截；无 Apple SE/`passd` 硬件|
+|NFC|`1178a54`（`kernel-0141` + `kernel-0226..0227`）`ST21NFC@0x08` / ST54L 默认待机（`nfc_sm8750=0`）；已实机通过 `nfc_probe=1` 只读探测、`nfc_sm8750=1` NCI 2.0 握手（`rc=0 i2c_err=0`）与 `/hakios/bin/nfc_bridge --read` 实体 `NFC-A` 贴卡读取|iOS 用户态 CoreNFC / `nfcd` 桥接未接入（`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截）；无 Apple SE/`passd` 硬件（Apple Pay/EMV 永久阻断）|
 |电池充电|`kernel-0104` 读取 BQ 电量计，`kernel-0222` 支持 MCA 充电控制。PR #4 提供了 5 V DCP 真机记录，写入失败处理已通过宿主回归|合并后实机、充电 UI、插拔与温控老化待验，PD/QC 快充未实现。见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
 |相机（M3）|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
 |指纹 / 生物识别|未启动|`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽；无 Apple SEP 与屏下超声波指纹适配|
