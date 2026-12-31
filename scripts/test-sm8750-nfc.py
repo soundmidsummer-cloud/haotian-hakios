@@ -595,13 +595,23 @@ static void test_ndef_t3t_and_ipc_standby(void) {
 }
 
 static void test_corenfc_daemon_policy(void) {
-	/* Feature bitmask policy: allow reader bits 0x1/0x3 only when /dev/hakios-nfc exists */
-	assert(hknfc_features_supported(0x1ULL, true));
-	assert(hknfc_features_supported(0x3ULL, true));
-	assert(!hknfc_features_supported(0x1ULL, false));
-	assert(!hknfc_features_supported(0x0ULL, true));
-	assert(!hknfc_features_supported(0x4ULL, true));
+	/* Feature bitmask policy (verified against 23G90 CoreNFC-366.9.1):
+	 *   0x01 NFCReaderSession, 0x06 NFCNDEFReaderSession,
+	 *   0x08 NFCISO15693ReaderSession, 0x10 NFCTagReaderSession -> ALLOWED
+	 *   0x20 NFCVASReaderSession, 0x40 CardSession/HCE, 0x80 NFCPaymentTagReaderSession -> BLOCKED */
+	assert(hknfc_features_supported(0x01ULL, true));
+	assert(hknfc_features_supported(0x06ULL, true));
+	assert(hknfc_features_supported(0x08ULL, true));
+	assert(hknfc_features_supported(0x10ULL, true));
+	assert(hknfc_features_supported(0x1fULL, true));
+	assert(!hknfc_features_supported(0x01ULL, false));
+	assert(!hknfc_features_supported(0x10ULL, false));
+	assert(!hknfc_features_supported(0x00ULL, true));
+	assert(!hknfc_features_supported(0x20ULL, true)); /* NFCVASReaderSession */
 	assert(!hknfc_features_supported(0x21ULL, true));
+	assert(!hknfc_features_supported(0x40ULL, true)); /* CardSession / HCE */
+	assert(!hknfc_features_supported(0x80ULL, true)); /* NFCPaymentTagReaderSession */
+	assert(!hknfc_features_supported(0x90ULL, true));
 
 	/* Session type allow/block list (verified against 23G90 libnfshared) */
 	assert(hknfc_session_type_allowed("NDEFReader"));

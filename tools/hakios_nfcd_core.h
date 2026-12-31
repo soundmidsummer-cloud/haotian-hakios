@@ -16,8 +16,18 @@
 #include <stdint.h>
 #include <string.h>
 
-/* CoreNFC feature bitmask policy: allow Tag/NDEF/ISO15693 reader bits (0x1..0x3) only. */
-#define HKNFC_FEAT_READER_ALLOWED_MASK  0x03ULL
+/*
+ * CoreNFC feature bitmask policy (verified by disassembling 23G90 CoreNFC-366.9.1):
+ *   0x01: NFCReaderSession.readingAvailable
+ *   0x06: NFCNDEFReaderSession.readingAvailable (0x02 | 0x04)
+ *   0x08: NFCISO15693ReaderSession.readingAvailable
+ *   0x10: NFCTagReaderSession.readingAvailable
+ * Permanently blocked (~0x1FULL):
+ *   0x20: NFCVASReaderSession (Apple VAS)
+ *   0x40: CardSession / HCE
+ *   0x80: NFCPaymentTagReaderSession (Apple Pay / Payment)
+ */
+#define HKNFC_FEAT_READER_ALLOWED_MASK  0x1FULL
 
 /* NearField NFTagTechnology bit values (verified against 23G90 NFTagInternal.m) */
 #define HKNFC_NFTECH_A                  1u

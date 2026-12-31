@@ -134,13 +134,38 @@ main(int argc, char **argv)
 			ctest_log("dlopen CoreNFC failed: %s", dlerror());
 			return 1;
 		}
+		Class clsBase = NSClassFromString(@"NFCReaderSession");
 		Class clsNDEF = NSClassFromString(@"NFCNDEFReaderSession");
+		Class cls15693 = NSClassFromString(@"NFCISO15693ReaderSession");
 		Class clsTag  = NSClassFromString(@"NFCTagReaderSession");
-		BOOL ndefAvail = clsNDEF ? ((BOOL (*)(id, SEL))objc_msgSend)(clsNDEF, @selector(readingAvailable)) : NO;
-		BOOL tagAvail  = clsTag  ? ((BOOL (*)(id, SEL))objc_msgSend)(clsTag, @selector(readingAvailable))  : NO;
-		ctest_log("readingAvailable ndef=%d tag=%d", ndefAvail ? 1 : 0, tagAvail ? 1 : 0);
+		Class clsVAS  = NSClassFromString(@"NFCVASReaderSession");
+		Class clsPay  = NSClassFromString(@"NFCPaymentTagReaderSession");
+		BOOL baseAvail   = clsBase  ? ((BOOL (*)(id, SEL))objc_msgSend)(clsBase,  @selector(readingAvailable)) : NO;
+		BOOL ndefAvail   = clsNDEF  ? ((BOOL (*)(id, SEL))objc_msgSend)(clsNDEF,  @selector(readingAvailable)) : NO;
+		BOOL i15693Avail = cls15693 ? ((BOOL (*)(id, SEL))objc_msgSend)(cls15693, @selector(readingAvailable)) : NO;
+		BOOL tagAvail    = clsTag   ? ((BOOL (*)(id, SEL))objc_msgSend)(clsTag,   @selector(readingAvailable)) : NO;
+		BOOL vasAvail    = clsVAS   ? ((BOOL (*)(id, SEL))objc_msgSend)(clsVAS,   @selector(readingAvailable)) : NO;
+		BOOL payAvail    = clsPay   ? ((BOOL (*)(id, SEL))objc_msgSend)(clsPay,   @selector(readingAvailable)) : NO;
+		ctest_log("readingAvailable base=%d ndef=%d iso15693=%d tag=%d vas=%d payment=%d",
+		    baseAvail ? 1 : 0, ndefAvail ? 1 : 0, i15693Avail ? 1 : 0,
+		    tagAvail ? 1 : 0, vasAvail ? 1 : 0, payAvail ? 1 : 0);
 		if (!tagAvail || clsTag == nil) {
+			Class clsHW = NSClassFromString(@"NFCHardwareManager");
+			if (clsHW != nil) {
+				id mgr = ((id (*)(id, SEL))objc_msgSend)(clsHW, @selector(sharedHardwareManager));
+				NSError *err = nil;
+				BOOL ok = mgr ? ((BOOL (*)(id, SEL, unsigned long long, NSError **))objc_msgSend)(
+				    mgr, @selector(areFeaturesSupported:outError:), 0x10ULL, &err) : NO;
+				ctest_log("hwManager diag ok=%d err=%ld:%s:%s",
+				    ok ? 1 : 0, (long)err.code,
+				    err.domain ? err.domain.UTF8String : "nil",
+				    err.localizedDescription ? err.localizedDescription.UTF8String : "nil");
+			}
 			return 2;
+		}
+		if (vasAvail || payAvail) {
+			ctest_log("FAIL security guard: VAS/Payment unexpectedly available");
+			return 6;
 		}
 		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 		dispatch_queue_t q = dispatch_queue_create("com.hakios.corenfc.test", DISPATCH_QUEUE_SERIAL);

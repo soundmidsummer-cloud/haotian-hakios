@@ -157,6 +157,18 @@ static Class g_clsNFNdefMessage;
 static Class g_clsNFReaderSessionConfig;
 
 static void
+nfcd_attach_proto(Class cls, const char *name)
+{
+	if (cls == nil || name == NULL) {
+		return;
+	}
+	Protocol *p = objc_getProtocol(name);
+	if (p != NULL) {
+		(void)class_addProtocol(cls, p);
+	}
+}
+
+static void
 nfcd_load_frameworks(void)
 {
 	(void)dlopen("/usr/lib/libnfshared.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -167,13 +179,22 @@ nfcd_load_frameworks(void)
 	g_clsNFCHWManagerCallbacks    = NSClassFromString(@"NFCHardwareManagerCallbacks");
 	g_clsNFReaderSessionIface     = NSClassFromString(@"NFReaderSessionInterface");
 	g_clsNFReaderSessionCallbacks = NSClassFromString(@"NFReaderSessionCallbacks");
-	g_clsNFTag                    = NSClassFromString(@"NFTag");
-	g_clsNFNdefMessage            = NSClassFromString(@"NFNdefMessage");
+	/* CoreNFC NFReaderSessionCallbacks NSSecureCoding whitelists NFTagInternal & NFNdefMessageInternal */
+	g_clsNFTag                    = NSClassFromString(@"NFTagInternal");
+	if (g_clsNFTag == nil) {
+		g_clsNFTag            = NSClassFromString(@"NFTag");
+	}
+	g_clsNFNdefMessage            = NSClassFromString(@"NFNdefMessageInternal");
+	if (g_clsNFNdefMessage == nil) {
+		g_clsNFNdefMessage    = NSClassFromString(@"NFNdefMessage");
+	}
 	g_clsNFReaderSessionConfig    = NSClassFromString(@"NFReaderSessionConfig");
 
-	nfcd_log("frameworks loaded: hwIface=%d rdrIface=%d NFTag=%d NFNdef=%d cfg=%d",
+	nfcd_log("frameworks loaded: hwIface=%d rdrIface=%d tagCls=%s ndefCls=%s cfg=%d",
 	    g_clsNFCHWManagerIface != nil, g_clsNFReaderSessionIface != nil,
-	    g_clsNFTag != nil, g_clsNFNdefMessage != nil, g_clsNFReaderSessionConfig != nil);
+	    g_clsNFTag ? class_getName(g_clsNFTag) : "nil",
+	    g_clsNFNdefMessage ? class_getName(g_clsNFNdefMessage) : "nil",
+	    g_clsNFReaderSessionConfig != nil);
 }
 
 /* Methods invoked dynamically on iOS Foundation NSXPC* and NearField/CoreNFC classes */
@@ -941,6 +962,19 @@ main(int argc, char **argv)
 	(void)argc; (void)argv;
 	@autoreleasepool {
 		nfcd_load_frameworks();
+		/*
+		 * Attach runtime protocols from libnfshared & CoreNFC so:
+		 *   - -[NFTagInternal initWithNFTag:] copies NFTagA/B/F properties (checks conformsToProtocol:)
+		 *   - NSXPCConnection validates HKNFCServer & HKNFCReaderSessionProxy proxies cleanly
+		 */
+		nfcd_attach_proto([HKNFTagSource class], "NFTag");
+		nfcd_attach_proto([HKNFTagSource class], "NFTagA");
+		nfcd_attach_proto([HKNFTagSource class], "NFTagB");
+		nfcd_attach_proto([HKNFTagSource class], "NFTagF");
+		nfcd_attach_proto([HKNFCServer class], "NFCHardwareManagerInterface");
+		nfcd_attach_proto([HKNFCReaderSessionProxy class], "NFReaderSessionInterface");
+		nfcd_attach_proto([HKNFCReaderSessionProxy class], "NFSessionInterface");
+
 		Class clsListener = NSClassFromString(@"NSXPCListener");
 		if (clsListener == nil) {
 			nfcd_log("FATAL: NSXPCListener class unavailable");

@@ -187,6 +187,7 @@ ENABLE_HAPTICS=1
 ENABLE_SPEAKER=1
 SPEAKER_TEST_TONE=0
 ENABLE_BT=auto
+CORENFC_TEST_SECS=0
 # WCN7861 (FastConnect 7900 / Peach v2) Bluetooth firmware staged into /fw: bt_uart.c loads all five at bt=2 bt_peri=1
 BT_FW_FILES=(brhperifw20.tlv brhperinv20.bin tmel_peach_20.elf brhbtfw20.tlv brhbtnv20.bin)
 
@@ -247,6 +248,7 @@ while [ $# -gt 0 ]; do
 		--shader-cache-dir) need_val "$1" $#; SHADER_CACHE_DIR="$2"; shift 2 ;;
 		--cache-stream) need_val "$1" $#; CACHE_STREAM="$2"; shift 2 ;;
 		--cache-export) need_val "$1" $#; CACHE_EXPORT_SECS="$2"; shift 2 ;;
+		--corenfc-test-secs) need_val "$1" $#; CORENFC_TEST_SECS="$2"; shift 2 ;;
 		--outbox-mb) need_val "$1" $#; OUTBOX_MB="$2"; shift 2 ;;
 		--emit-run-files) need_val "$1" $#; EMIT_RUN_FILES="$2"; shift 2 ;;
 		--run-secs) need_val "$1" $#; RUN_SECS="$2"; shift 2 ;;
@@ -1084,6 +1086,42 @@ BT_UNSINK
 </plist>
 CORENFC
 		echo "   corenfc   /hakios/bin/hakios_nfcd + com.hakios.corenfc.plist (on-demand com.apple.nfcd.service.corenfc)"
+		if [ "$CORENFC_TEST_SECS" -gt 0 ] && [ -f "$D26_DIR/nfc_corenfc_test" ]; then
+			cat > "$TREE/etc/launchd/com.hakios.corenfctest.plist" <<CORENFCTEST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.hakios.corenfctest</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.hakios.corenfctest</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/nfc_corenfc_test</string>
+		<string>--delay</string>
+		<string>25</string>
+		<string>--timeout</string>
+		<string>${CORENFC_TEST_SECS}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>
+CORENFCTEST
+			echo "   corenfc   staged opt-in launchd test job com.hakios.corenfctest.plist (timeout=${CORENFC_TEST_SECS}s)"
+		fi
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios
