@@ -1,6 +1,48 @@
 # BATTERY_CHARGING_BRINGUP — 电池状态与充电 Phase B
 
-> **状态更新（2026-12-27，`16dde6e` / `main`）**：**只读电量计已通过真机验收**——`kernel-0104`（`battery_sm8750=1`）经 QUP1 SE5 读取 TI `BQ27Z561@0x55`（SOC/电压/电流/温度准确，1% 虚报已由复读去抖修复，状态栏与控制中心百分比正常）。**尚未解决**：USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动、快充/PD 充电控制。以下 A-06 审计正文保留为历史依据，后续充电开发仍须先完成 Android 只读取证，严禁未经核验写 PMIC/充电寄存器。
+## 主线合并与写入失败处理（2026-12-31）
+
+`kernel-0222` 默认使用 `mca_charge=1`。设置 `mca_charge=0` 可关闭 MCA 充电控制写入，`mca_charge=2` 仅采集快照。这两个模式都不会主动写入充电开关。
+
+- 首次配置、更换充电器类型和切换温区时，驱动按顺序等待每项写入的匹配应答。前六项中任一项发送失败、超时或返回错误，就中止本轮配置，不发送 `en=1`。
+- 任何一步失败（包括 `en=1` 未确认）都会请求 `en=0`。在关闭得到确认前，每轮只重试关闭，即使遥测暂时缺失也不会重新启用。关闭确认后，最早在下一轮有效采样时重新检查温区和供电条件，并从头配置。链路中断时无法保证硬件已关闭。
+- 合并时在宿主机用 GCC 和 Clang 运行 `scripts/test-sm8750-mca.py`，对七个写入位置分别模拟发送失败、固件拒绝、超时和序号不匹配，并覆盖重配、关闭重试和恢复。以下真机数据来自 PR #4 提供的历史记录，未在本次合并后复测。
+
+## 5 V DCP 真机记录（2026-12-28）
+
+> **MCA GLINK 写通道与充电使能已通过真机轻载 + iOS 桌面态实测**：`adsp_sm8750.c` 新增 `opcode=2` 写属性，按 charger type / 温区/JEITA 写入 `0x2008 icl`、`0x2005 ichg`、`0x2006 iterm`、`0x2007 vterm`、`0x201c cp`、`0x2019 suspend=0`、`0x2003 en=1`，全部返回 `res=0`。实测 Mac USB（`type=3` DCP，5V）：
+> - **p11 轻载**（`init_hold_early=1`）：BQ27Z561 净电流 `-618mA → +1286 → +1245 → +1191mA`，电压 `3442 → 3733mV`，SOC `1% → 4%`，`ext=1 st=1`。
+> - **p12 iOS 桌面**（`ANNIBALE_PREWARM_OFF=1`，SpringBoard 启动运行中）：BQ 连续 `+477 → +366 → +323mA` 净充电，`V=3653mV`、`ext=1 st=1`，电池包温约 `32–36°C`（SoC 启动瞬时 70–76°C，未触发 85°C 限频）。
+> - **p13 新温区/JEITA 逻辑回归**（最新内核）：`type=1 → type=3` 自动重配，BQ 净充电 **`+1219mA`**，`SOC=5% V=3735mV rem=212mAh`，`ext=1 st=1`。
+> - **生产镜像**：`work/debug/full-redwood-boot.img`（AVB，sha256 `cff5d00438e292960c910e76c248724a876fc90b11c5c4238b3cdba29f260f6b`，内核 `68d19cb030dc88ca7ebe76e8a87ad02af81e6d2858140ac5aa5474feab82f45b`），含 `ANNIBALE_PREWARM_OFF=1` + 默认 `mca_charge=1`；校验 PASS 后已 `fastboot flash boot_b` 返回 `OKAY` 并 `fastboot reboot`（整机状态栏/充电图标与长时间老化观察待用户确认）。
+> **仍待验证/未做**：PD/QC 高压快充协商（当前仅 5V DCP 1.5A/2A 等固定保守档位，无 9V 快充协议栈）、拔插/过热自动重配长时间老化测试，以及生产镜像刷入后 iOS 桌面实际观察。
+
+> **历史状态（2026-12-27，`16dde6e` / `main`）**：**只读电量计已通过真机验收**——`kernel-0104`（`battery_sm8750=1`）经 QUP1 SE5 读取 TI `BQ27Z561@0x55`（SOC/电压/电流/温度准确，1% 虚报已由复读去抖修复，状态栏与控制中心百分比正常）。
+
+## MCA GLINK 协议与充电控制（2026-12-28 实测）
+
+- **来源**：`work/mca-research/`（由本机 Android DTBO 与 stock `mca_adsp_glink.ko` / `mca_qcom_subpmic_proxy.ko` / `mca_strategy_buckchg.ko` / `mca_buckchg_jeita.ko` 反汇编核对，参考仓库见 `work/mca-research/*.json`；不提交）。核心实现位于 `adsp_sm8750.c`、`battery_sm8750.c`、`haotian_mca.h`（补丁 [`kernel-0222-basic-charging-mca.patch`](../patches/kernel-0222-basic-charging-mca.patch)；两棵源码树同步：`upstream/kernel/drivers/board/` 与 `upstream/xnu-12377-hakios/bsd/dev/board/`）。
+- **PMIC_RTR_ADSP_APPS MCA 帧格式（276/280B）**：
+  - 请求：`owner=0x800a, type=1, opcode(1=读/2=写), property@0xc, seq@0x10, data@0x14[256]`（总长 276）。
+  - 应答：`owner@0, type@4, opcode@8, property@0xc, result@0x10, seq@0x14, data@0x18[256]`（总长 280）；`result=0` 成功。
+  - 重要：`mca_adsp_glink` 仅识别 `opcode=2` 的写应答；我方 `a8750_battmgr_input()` 同时解析 `opcode=1/2`，`a8750_mca_write_raw()` 发送 276B 写帧并等待 opcode/property/seq 匹配且 `len>=0x18`。
+- **已用属性（stock proxy 映射核对）**：
+  - `0x2001 chg_status`（0 inhibit, 1 trickle, 2 precharge, 3 fullon, 4 taper, 5 termination, 6 pause, 7 charging_disabled, 8 invalid）
+  - `0x2002 chg_type`、`0x2003 enable_chg`(u8)、`0x2005 ichg`(u32 mA)、`0x2006 iterm`(u32 mA)、`0x2007 vterm`(u32 mV)、`0x2008 input_curr_lmt`(u32 mA)、`0x2009 input_volt_lmt`(u32 mV)、`0x2012 aicl_enable`(u8)、`0x2019 input_suspend`(u8)、`0x201c cp_state`(u8)、`0x2026 pack_vbat`(mV)、`0x2027 pack_ibat`(mA，负=充电)、`0x2029 aicl_status`、`0x202a pack_tbat`(°C)、`0x20002 bus_volt`(µV)。
+  - 注意：实测 `0x2005/0x2006` 回读为 `0`、`0x2007` 回读与写入值不一致（MCA 固件语义/只写特性）；充电是否生效应以 BQ27Z561 净电流、电压与 SOC 为准。
+- **写入策略（`a8750_mca_apply_charging()`，对齐 DT `mca_strategy_buckchg_class` 保守档）**：
+  - `type=1 SDP`: icl 500 / fcc 500；`type=2 CDP`: 900/900；`type=3 DCP`: 1500/2000；`type=5..8 HVDCP`: 1200/1600；`type=10/11 PD/PPS`: 1600/2000；未知：500/500。
+  - JEITA/温区：`a8750_temp_zone()` 将 `< -5°C`、`-5–0°C`、`0–5°C`、`5–10°C`、`10–48°C`、`48–55°C`、`>=55°C` 分档；`>=55°C` 或 `<-5°C` 写 `en=0` 禁止充电，降回 `<48°C` 且 `>=-5°C` 自动重配；`48–55°C` 限流（fcc≤2940 / vterm=4060）；`<0°C` 882/4530；`0–5°C` 1176/4530；`5–10°C` 1764/4530；`10–48°C` vterm=4510 / iterm=294。
+  - 顺序：`icl` → `ichg` → `iterm` → `vterm` → `cp=0` → `suspend=0` → `en=1`，并打印 `pre/post` 快照及每条 `res`。仅当七项写入都收到匹配的成功应答（`res=0`）时才标记配置成功。驱动在轮询时检查充电器类型和温区变化。
+  - 支持 `mca_charge=1`（默认，快照+使能）、`=0`（关闭写入）、`=2`（仅快照）；充电控制依赖 `adsp_sm8750=1` 与 `battmgr`（默认开启）。`battery_sm8750=1` 负责读取 BQ 电量计并上报状态，不能用来关闭 MCA 写入。
+- **真机实测（p11-charge，`mca_charge=1 init_hold_early=1 backlight=0`，Mac USB 5V DCP）**：
+  - 首次遥测：`en=1, ichg=0, iterm=0, vterm=5200, icl=100, ivl=0, vsysmin=3319, aicl_en=0, suspend=0, cp=0`。
+  - `type=1` 首配（icl=500/fcc=500）后仍净放电；类型变为 `type=3` 重配（icl=1500/fcc=2000）后，BQ27Z561 连续读数：`SOC=1% V=3583mV I=+1286mA` → `SOC=2% V=3647mV I=+1256mA` → `SOC=3% V=3706mV I=+1245mA`，MCA `vbat 3558→3733mV, ibat≈-1215~-1294mA`，最高 SoC 温 `41.1°C`（gauge 31.1°C），`MCA link` 映射 `ext=1, mapped_status=1`。
+  - 对照历史 p9-07（未写 MCA，墙充 DCP）：BQ `I=-1260~-1682mA`，SOC `6%→4%`，证明写 MCA 是充电生效的关键。
+- **真机实测（p12 iOS 桌面态，最新全量内核 + `ANNIBALE_PREWARM_OFF=1`）**：SpringBoard/backboardd/annibalemetal 正常启动，`type=3 tbat=33C icl=1500 fcc=2000` 全部 `res=0`，BQ 连续净充电 `+477 → +366 → +323mA`（`V=3653mV`、`ext=1 st=1`），MCA `ibat=-414/-736mA`（负=充电）；SoC 启动阶段 70–76°C，电池包温 32–36°C。
+- **真机实测（p13 新温区逻辑回归）**：首次 `type=1` 500/500，自动切 `type=3` 1500/2000 重配（全部 `res=0`），BQ `-780 → +326 → +1219mA`，`SOC=5% V=3735mV rem=212mAh`，`ext=1 st=1`，`init_hold_early` 正常。
+- **历史刷机记录（2026-12-28）**：`work/debug/full-redwood-boot.img`（AVB 100,663,296B，sha256 `cff5d004...`，内嵌 `work/debug/full-redwood.img` sha256 `377bd637...`）经 `fastboot flash boot_b` 刷入 `boot_b`（`OKAY`），`current-slot: b`，刷前 `battery-voltage: 3690mV`，随后 `fastboot reboot`。
+- **轻载测试法**：`init_hold_early=1` 使 PID1 完成挂载自检后进入 `usleep` 循环，不执行 `/etc/rc`（不启动 launchd/SpringBoard），但内核线程（ADSP/battmgr/battery）继续运行，配合 `backlight=0` 大幅降低功耗；p9 ADB loader 下仍可用 `adb -s UEFI000001 shell log` 取内核日志，结束用 `shell stop` + `shell fastboot` 回 fastboot。
 
 > 证据：**A-06（审计）**、A-01（视频）。以下历史审计记录于 `kernel-0104` 之前，把「电池状态读取」与「充电控制」严格分开。
 

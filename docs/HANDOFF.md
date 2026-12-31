@@ -1,6 +1,6 @@
 # HakiOS · 小米 15 Pro (`haotian`) 工程交接文档
 
-**最新主线（`main`）真机交接（2026-12-31 · 整合 `64ed7b2` + `aa42044` · `220 kernel + 8 OpenCore = 228` 补丁 · `annibale/0001..0007` · `docs/PATCHES.sha256` 245 项）**　请优先阅读 [O2 120 Hz / LTPO / 零拷贝验收](O2_120HZ_TRIALS.md)、[M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
+**最新主线（`main`）真机交接（2026-12-31 · 整合 `64ed7b2` + `aa42044` · `221 kernel + 8 OpenCore = 229` 补丁 · `annibale/0001..0007` · `docs/PATCHES.sha256` 246 项）**　请优先阅读 [O2 120 Hz / LTPO / 零拷贝验收](O2_120HZ_TRIALS.md)、[M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
 - **✅ 已实机验收通过并同步至 `main`（纯 RAM 零刷写，`13,280 MB` RAM 窗口）**：
   0. **O2 原生 120 Hz + 硬件 LTPO `120↔60 Hz` + `fb_direct=1` 零拷贝直扫 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存（`4ce8e70` + `aa42044` 两轮独立复验 → `kernel-0201..0221` + `annibale/0005..0007`，显式开关 opt-in）**：`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`（次轮 `5,518` 帧 `TE=5516/5518`、`dropped=0`）、`verified 60Hz idle TE dt_us=16564–16600`（两轮合计 15 降 15 醒含 7 次触控瞬时唤醒、0 失败、肉眼零闪烁）、零拷贝 `3,684～5,176+` 帧 `99.97%–99.98%` 命中/`0` fault、1-beat 最高 `99.8%`、S3910P 240 Hz 报点 `p50=5.23–5.36 ms`（HID `0.127–0.143 ms`）、5,526 缓存 `ir3` 命中 `99.6%–100%`（`backboardd` GPU fence `p95 -54.9%` `31.74→14.31 ms`）、TSENS 峰值 `61.9–64.2°C`。
   1. **M1 媒体 100% 闭环**：控制中心**屏幕录制**（`485fb62`，SM8750 Iris VPU35 `882×1920` 硬编存相册并硬解回放，0 崩溃）与 **AirPlay 屏幕镜像**（`c4eb961`，`1206×2622` 最高 `21.08 Mbps` / `52.9–60.9 fps` / `en0` `40,845` 帧 0 丢包，清晰流畅）。
@@ -11,11 +11,11 @@
 - **🟡 部分通过 / 遗留待收口项**：
   1. **AirDrop 接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端未找到本机，2.4 GHz 对端 4 次完成 TCP `49970` 握手但本机未拉起 `SharingViewService` 弹窗（早期 `07908b9` 曾实测通过 2.4 GHz 接收）；已备妥本机诊断包 `m2-64ed7b2-sdiag.xnup` 供下轮抓取 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志。
   2. **蓝牙耳机音量联动**：A2DP 耳机播放正常，机身音量键 / 控制中心滑块暂未联动改变耳机音量。
-  3. **既有未闭环项**：设置首页「Cellular / 蜂窝网络」仍 `Off / 关闭`（`_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；NFC、电池充电、相机（M3）、指纹、App Store 与 M4 持久化（注：5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已在 `aa42044` 实机打通）。
+  3. **既有未闭环项**：设置首页「Cellular / 蜂窝网络」仍 `Off / 关闭`（`_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；NFC、PD/QC 快充与长时充电验证、相机（M3）、指纹、App Store 与 M4 持久化（注：5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已在 `aa42044` 实机打通）。
 
 **历史阶段交接**　[Full 双网桌面回归](FULL_RETEST.md)（`fefed35` / `kernel-0178..0179` 4 轮复测、控制中心残影修复与 5,139 文件缓存导出）；[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md)（`kernel-0180..0183`）。
 
-**更新日期**：2026-12-31（`main` 整合 `64ed7b2` + `aa42044` 全部实机验收基线，`220 kernel + 8 OpenCore = 228` 补丁 + `annibale/0001..0007`）
+**更新日期**：2026-12-31（`main` 整合 `64ed7b2` + `aa42044` 全部实机验收基线，`221 kernel + 8 OpenCore = 229` 补丁 + `annibale/0001..0007`）
 **目标机型**：Xiaomi 15 Pro（`haotian` / `2410DPN6CC`）· Snapdragon 8 Elite (`SM8750`) · Adreno 830  
 **系统组合**：Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 (`arm64e`)  
 **唯一主线**：`https://github.com/soundmidsummer-cloud/haotian-hakios`（主线 `main` 与 `feat/k90-dualboot-media-camera` 同步）
@@ -93,7 +93,7 @@
 | **原生 120 Hz + O2 硬件 LTPO + 零拷贝（已打通 ✅）** | **`4ce8e70` + `aa42044` 已实机验收通过并并入 `main`（`kernel-0203..0221` + `annibale/0005..0007`）**：原生 120 Hz（`299/299 ok=1`、`estimated=0`）、硬件 LTPO `120↔60 Hz`（`verified 60Hz idle TE dt_us=16564`、8 降 8 醒）、`fb_direct=1` 零拷贝（`3,684` 帧 `99.97%` 命中、`0` fault、1-beat `99.8%`）、S3910P 240 Hz / 1000 Hz 触控（`p50=5.36 ms`） | 默认保持 60 Hz 拷贝安全基线，所有新能力均需显式 boot-args 开启；独立高速摄影核验待做 | 推荐参数见 [`docs/O2_120HZ_TRIALS.md`](O2_120HZ_TRIALS.md) |
 | **控制中心拖影（已修复 ✅）** | **`fefed35` 4 轮实机验收通过** | `tools/line_ui.m` 已移除布局延迟重绘和无锚点回退 | 已固化，后续回归保持观察慢拉与快速撤回 |
 | **P0 设置顶层「蜂窝网络」仍 `Off / 关闭`** | 进入子页后开关与双卡均正常，仅首页右侧显示 `Off / 关闭` | **`fefed35` 运行时采样证实**：`SettingsApp.CellularTelephonyStateProvider`（`coreTelephonyServerConnection`、`CT C syms getSettings=1`、`SwiftUI.ListCollectionViewCell acc="" els=[]`）对已扩充的 ObjC 代理选择器（`getInternetDataStatus*` / `getDataStatusBasic*` / `PSCellularDataSettingsDetail` 等）**运行时 0 次命中** | 核查私有 C ABI `_CTServerConnectionGetCellularDataSettings` 签名与 `coreTelephonyServerConnection` 实际返回路径 |
-| **P1 电池充电状态与充电管理** | `kernel-0104`（`battery_sm8750=1`）已验证 TI `BQ27Z561@0x55` 只读电量计（SOC/电压/电流/温度准确，1% 虚报已修） | 无 USB 充电器插拔识别（ADSP `PMIC_RTR_ADSP_APPS` `battmgr`）、充电状态/闪电图标联动或快充/PD 充电控制 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：先在 Android 只读取证 `/sys/class/power_supply/*` 与 `qcom,pmic-glink` / `battery-charger`，优先打通 `battmgr` 只读插拔与充电状态（**严禁**未经核验写 PMIC/充电寄存器） |
+| **P1 电池充电状态与充电管理** | **`kernel-0222-basic-charging-mca.patch`（MCA GLINK `opcode=2` 写通道 + JEITA/温区保守限流，默认 `mca_charge=1`）PR #4 提供的 2026-12-28 真机 p11/p12/p13（5V DCP）实测通过**：`ext=1 st=1`，BQ27Z561 净充电 `+323~+1286mA`；`kernel-0104` 只读电量计保持正常 | 写入失败中止与关闭重试的上机复测（宿主回归已过）、PD/QC 高压快充协商（当前仅 5V 保守档位）、拔插/过热长时老化与生产镜像桌面长时间观察 | [`docs/BATTERY_CHARGING_BRINGUP.md`](BATTERY_CHARGING_BRINGUP.md)：保留 BQ27Z561 净电流为充电生效判据，后续再接入快充协议与老化验证 |
 | **P2 NFC（`ST21NFC@0x08` + `nfcd`）** | 内核 `kernel-0141`（`drivers/board/nfc_sm8750.c`）默认待机（`nfc_sm8750=0`，确认与触控无引脚冲突） | `tools/mkxpc.c` `deny[]` 屏蔽 `nfcd`，`xpc-sink` 拦截 `com.apple.nfcd.hwmanager`；无 Apple SE / `passd` 硬件 | `drivers/board/nfc_sm8750.c`、[`tools/mkxpc.c`](../tools/mkxpc.c)：先独立实测 `nfc_sm8750=1` 只读识别/IRQ/读卡，再评估 `nfcd` 与 Wallet 适配范围 |
 | **P2 App Store / Apple ID** | 当前 RAM 镜像未打包上游 `components/apple-id/`（`libhakios-store.dylib`、`libhakios-mescal.dylib`、`inject_fairplay.c`、`inject_mad.c`）与 `sapd`；`mobileactivationd` `signal 5` 未激活，`fairplayd` 不可用 | `sapd` 及其 SAP 缓存约 **45 MB**，超出 64 MiB RAM ramdisk 预算，需落盘 `/usr/local/sapd` | `upstream/kernel/components/apple-id/`、`scripts/pack-darwin26-boot.sh`：落盘持久化 `sapd` + 启用 `STOREFRONT=1` 构建链并验证 `23G90` 上 `appstored`/`amsaccountsd`/`accountsd`（**禁止**把 `libhakios-mescal.dylib` 注入 `locationd` 以防死锁） |
 | **P3 相机（Camera / M3）** | 完全未启动：`tools/mkxpc.c` `deny[]` 屏蔽 `camerad` / `cameraispd` | haotian 无 SM8750 CCI/CSIPHY/IFE/传感器上电采集驱动，也未接入上游 `components/camera/` | 详见 [`docs/K90_ECOSYSTEM_ROADMAP.md`](K90_ECOSYSTEM_ROADMAP.md) M3；本地私有 `camera-fw` 已就绪，待 M2 收口后启动 |

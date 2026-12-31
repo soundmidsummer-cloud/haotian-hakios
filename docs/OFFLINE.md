@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**状态口径（2026-12-31）**：**`main` 已整合 `64ed7b2`（M1/M2）与 `aa42044`（原生 120 Hz + O2 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存），累计 `220 kernel + 8 OpenCore = 228` 补丁 + `annibale/0001..0007`（`docs/PATCHES.sha256` 245 项）**——所有新增显示/触控/缓存开关均默认关闭，保留 60 Hz 纯 RAM 零刷写安全基线。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-31）**：**`main` 已整合 `64ed7b2`（M1/M2）与 `aa42044`（原生 120 Hz + O2 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存），累计 `221 kernel + 8 OpenCore = 229` 补丁 + `annibale/0001..0007`（`docs/PATCHES.sha256` 246 项）**——所有新增显示/触控/缓存开关均默认关闭，保留 60 Hz 纯 RAM 零刷写安全基线。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 
@@ -40,7 +40,7 @@
 |设置顶层「蜂窝网络」`Off`|子页与控制中心按钮正常，首页仍 `Off / 关闭`|`fefed35` 采样证实 ObjC 代理 0 命中；需核查私有 C `_CTServerConnectionGetCellularDataSettings`|
 |后台 `gpsd` 偶发 `SIGABRT`|**Apple 地图与 Safari 浏览器定位已正常显示（`c4de3f2`）**|后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前定位显示）；待后续专项清理|
 |NFC|`kernel-0141` `ST21NFC@0x08` 默认待机（`nfc_sm8750=0`）|`nfcd` 被屏蔽、`com.apple.nfcd.hwmanager` 被拦截；无 Apple SE/`passd` 硬件|
-|电池充电|`kernel-0104` `BQ27Z561@0x55` 只读电量计已验|缺 USB 插拔（`pmic_glink`/`battmgr`）、充电 UI 与充电控制；先 Android 只读取证，详见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
+|电池充电|`kernel-0104` 读取 BQ 电量计，`kernel-0222` 支持 MCA 充电控制。PR #4 提供了 5 V DCP 真机记录，写入失败处理已通过宿主回归|合并后实机、充电 UI、插拔与温控老化待验，PD/QC 快充未实现。见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
 |相机（M3）|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
 |指纹 / 生物识别|未启动|`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽；无 Apple SEP 与屏下超声波指纹适配|
 |App Store / Apple ID|未打包|上游 `components/apple-id/` 与 ~45 MB `sapd` 超出 RAM 盘预算需落盘 `/usr/local/sapd`；`mobileactivationd` 未激活（禁将 `libhakios-mescal.dylib` 注入 `locationd`）|
