@@ -2,8 +2,8 @@
 
 > **`main` 最新综合真机验收基线（2026-12-31，双线合拢：整合 `64ed7b2` M1/M2 + `aa42044` 120 Hz/LTPO/零拷贝/Memoryless/240 Hz 触控/5,526 缓存；纯 RAM 零刷写）**
 > - 补丁计数：`patches/kernel-*.patch` **220** + `patches/opencore-*.patch` **8** = **228**（`kernel-0001..0004, 0006..0221` + `patches/annibale/0001..0007`，`docs/PATCHES.sha256` **245** 项）。
-> - **O2 原生 120 Hz + 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz + 5,526 缓存已实机验收并合入 `main`（`kernel-0201..0221` + `annibale/0005..0007`，全部显式开关 opt-in，默认保持 60 Hz 安全基线；详见 [`docs/O2_120HZ_TRIALS.md`](docs/O2_120HZ_TRIALS.md)）**：
->   - `o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`、`frameinfo sent=3585 unsent=0`；**O2 硬件 LTPO（`fb_still=1`）** 8 降 8 醒（含 4 次触控唤醒、0 失败，**`verified 60Hz idle TE dt_us=16564`** = `60.37 Hz`）；**`fb_direct=1` 零拷贝（`CB 6`）** `3,684` 帧 `99.97%` 命中、`0` fault、1-beat `99.8%`；**S3910P `240 Hz ok (rc=1)` + `1 ms/1000 Hz` 活跃轮询**（`p50=5.36 ms / 186.5 Hz`，`touch→120 Hz 锁存 p50=14.07 ms`）；**5,526 文件预热缓存**（`backboardd 188 ms` / `SpringBoard 165 ms`，`ir3` 命中 `99.6%–100%`），跨 343 样本 TSENS 峰值 **`64.2°C`**。
+> - **O2 原生 120 Hz + 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz + 5,526 缓存已两轮独立实机验收并合入 `main`（`kernel-0201..0221` + `annibale/0005..0007`，全部显式开关 opt-in，默认保持 60 Hz 安全基线；详见 [`docs/O2_120HZ_TRIALS.md`](docs/O2_120HZ_TRIALS.md)）**：
+>   - 两轮独立 170 s 实测均通过：`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`（次轮 `5,518` 帧 `TE=5516/5518`、`dropped=0`）；**O2 硬件 LTPO（`fb_still=1`）** 两轮合计 15 降 15 醒（含 7 次触控瞬时唤醒、0 失败、肉眼零闪烁，**`verified 60Hz idle TE dt_us=16564–16600`** = `60.24–60.37 Hz`）；**`fb_direct=1` 零拷贝（`CB 6`）** `3,684～5,176+` 帧 `99.97%–99.98%` 命中、`0` fault、1-beat 最高 `99.8%`；**S3910P `240 Hz ok (rc=1)` + `1 ms/1000 Hz` 活跃轮询**（`p50=5.23–5.36 ms / 186–191 Hz`，HID `0.127–0.143 ms`，`touch→120 Hz 锁存 p50=13.31–14.07 ms`）；**5,526 文件预热缓存**（`backboardd 188 ms` / `SpringBoard 165 ms`，`ir3` 命中 `99.6%–100%`，`backboardd` GPU fence `p95` 降 `54.9%` `31.74→14.31 ms`，活跃 `>=110 fps` `18.2%`），TSENS 峰值 **`61.9–64.2°C`**。
 > - **M1（屏幕录制 + AirPlay 屏幕镜像）已 100% 实机验收通过并固化**（详见 [`docs/M1_DIAG_RCA_2026-12-28.md`](docs/M1_DIAG_RCA_2026-12-28.md) §9–§10 与 [`docs/K90_ECOSYSTEM_ROADMAP.md`](docs/K90_ECOSYSTEM_ROADMAP.md)）：
 >   - **控制中心屏幕录制（`485fb62`）**：SM8750 Iris VPU35 `882×1920 avc1` 硬编保存至相册并通过相册硬解正常回放；修复 `MiniM2Scaler` `sendAsyncResult64` 二次回调 UAF 后全程 0 次 `backboardd` / `SpringBoard` / `Photos` 崩溃。
 >   - **控制中心 AirPlay 屏幕镜像（`c4eb961`）**：Wi-Fi TX 上行解限（`kernel-0186` + `ath12k` 突发/队列扩容）+ Iris VPU35 High@5.1 VBR_CFR + QP 上下限修复（`kernel-0184`）+ `MiniM2Scaler` 1:1 双平面 YUV `bcopy` 快路径（`kernel-0185`）；`1206×2622` 实测 `DataRateLimits` 上探 `21.08 Mbps`、`en0` `tx=40845 drop=0`、首帧 IDR `22.9 KB`、实际码率 `4.7–13.16 Mbps`（瞬时峰值 `21.58 Mbps`）、滑动帧率 `52.9–60.9 fps`、编帧 `3.18–6.06 ms`、0 崩溃，机主实测确认文字图标清晰度与滑动流畅度明显提升。
@@ -17,7 +17,7 @@
 >   - **🟡 部分通过 / 遗留待修复**：
 >     1. **隔空投送接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端提示未找到用户，2.4 GHz 对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `SharingViewService` 弹窗而一直等待（注：早期 `07908b9` 曾实测通过 2.4 GHz 弹窗+验证码快速收图）；待通过 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志收口。
 >     2. **蓝牙耳机音量联动**：机身音量键 / 控制中心滑块暂未联动改变蓝牙耳机响度（待后续 AVRCP Absolute Volume / 软件增益适配）。
->     3. **其它已知遗留**：设置顶层「Cellular / 蜂窝网络」仍 `Off / 关闭`（指向私有 C `_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；全量 5,139 文件着色器缓存超 `var.skel` 256 KiB / 32 MiB 暂存上限；面板 `o2_42_02_0a` 物理 TE 仍锁 `~60.3 Hz`；NFC（仅内核待机）、电池充电（仅只读电量计）、相机（M3）、指纹、App Store 与 M4 持久化待后续阶段攻关。
+>     3. **其它已知遗留**：设置顶层「Cellular / 蜂窝网络」仍 `Off / 关闭`（指向私有 C `_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；NFC（仅内核待机）、电池充电（仅只读电量计）、相机（M3）、指纹、App Store 与 M4 持久化待后续阶段攻关（注：5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已在 `aa42044` 实机打通）。
 
 > **历史基线记录（2026-12-27，`16dde6e` / `kernel-0170..0171`，170 + 8 = 178 补丁，早先 `main` 快照）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。

@@ -1,6 +1,6 @@
 # Xiaomi 15 Pro 原生 120 Hz 显示移植评审
 
-**验收范围**　[实机验收记录](O2_120HZ_TRIALS.md)已涵盖 O2 原生 120 Hz 短窗、Present 同步、Memoryless 第二颜色附件、`fb_direct=1` DPU 零拷贝直扫（`4ce8e70`），以及 **`aa42044` 三轨联合实机闭环**：O2 硬件 LTPO `120↔60 Hz` 空闲降频（`fb_still=1`、`verified 60Hz idle TE dt_us=16564`、8 降 8 醒含 4 次触控瞬时唤醒、0 失败）、S3910P 240 Hz 硬件报点 + 1 ms/1000 Hz 活跃轮询（`p50=5.36 ms / 186.5 Hz`）与 5,526 文件预热着色器缓存（`ir3` 命中 99.6%–100%，1-beat 命中率 `99.8%`）。独立光学高速摄影仍待后续核对。[逐项复核与复测步骤](O2_ACCEPTANCE.md)给出 0195、0196 的修复及边界。
+**验收范围**　[实机验收记录](O2_120HZ_TRIALS.md)已涵盖 O2 原生 120 Hz 短窗、Present 同步、Memoryless 第二颜色附件、`fb_direct=1` DPU 零拷贝直扫（`4ce8e70`），以及 **`aa42044` 两轮独立三轨联合实机闭环**：O2 硬件 LTPO `120↔60 Hz` 空闲降频（`fb_still=1`、`verified 60Hz idle TE dt_us=16564–16600`，两轮合计 15 降 15 醒含 7 次触控瞬时唤醒、0 失败、肉眼零闪烁）、S3910P 240 Hz 硬件报点 + 1 ms/1000 Hz 活跃轮询（`p50=5.23–5.36 ms`，HID `0.127–0.143 ms`）与 5,526 文件预热着色器缓存（`ir3` 命中 99.6%–100%，`backboardd` GPU fence `p95` 降 `54.9%` `31.74→14.31 ms`，TSENS 峰值 `61.9–64.2°C`）。独立光学高速摄影仍待后续核对。[逐项复核与复测步骤](O2_ACCEPTANCE.md)给出历史修复及边界。
 
 下文保留移植前的原始取证、代码对照与方案评审记录，作为架构设计与差异溯源档案。
 
@@ -8,8 +8,8 @@
 1. **为何继承态锁定在 60.37 Hz**：实机寄存器与 3-TE 相位抓取证实，XBL 已使 O2 DDIC 运行在 **120.74 Hz 外部 TE（8,282 µs）**，但 `INTF_TEAR_AUTOREFRESH_CONFIG=0x80000001` 在每次发送后存在 1-TE 气泡导致每 2 拍仅刷 1 帧（60.37 Hz）。参照原厂 `sde_encoder_phys_cmd.c`（SM8750 SEQ2）暂停自动刷新并按需触发 `CTL_FLUSH + CTL_START=1`，无需修改任何 PLL、DSC、PPS、DisplayDxe 或 Metal 即可 1:1 锁定 120 Hz TE，并降低静屏内存带宽与发热。
 2. **手动模式的锁存判断**：在 `CTL_START` 后，`CTL_FLUSH` 可能提前清零。0194 联合检查 DSI 忙态、TE 与帧计数，实现 `estimated=0`；实测 `haotian` 须保持 `fb_lead_us=0` 与 `58/50/95°C` 温控门限。
 3. **Memoryless 第二颜色附件（`annibale/0005..0007`）**：不重写 Metal，仅在固定 `c8102945` / `3b33f375` / Mesa 26.2.5 上外科手术补丁移植 `supportsMemorylessRenderTargets=YES`、未用附件免占 GMEM（4→2 tiles）与 A830 32-wave IFPC 修复。真机 A/B 实测零花屏、零报错、GPU `fence` 周期降 **18.0%**、TSENS 峰值降温 **4.6°C**。
-4. **`fb_direct=1` DPU 零拷贝直扫（`kernel-0202`，`4ce8e70` / `aa42044`）**：经本机原厂设备树与实机 `apps-smmu@15000000` 核实（`smr0=2 val=0x80020800 s2cr=0x2`、`ACTLR=1`、`qcom,use-3-lvl-tables`、`dma-coherent`、`splash_region 0xfc800000+0x2b00000`），以独立只读 Stage-1 `CB 6` 恒等映射 splash 并直扫离散 IOSurface（清理路径仅写 `SCTLR=0`，规避高通 EL2 禁止写 `CBAR=0` 陷阱）。真机连续 **3,684 帧零拷贝直扫（99.97% 命中，`faults=0`）**，显示提交压缩至 `~37–214 µs`，`ready→taken` `p50=6.03 ms / p95=8.20 ms`，1-beat 命中率达 **99.8%**。
-5. **O2 硬件 LTPO + S3910P 240 Hz 报点 + 5,526 预热缓存（`kernel-0203..0204`，`aa42044`）**：`fb_still=1` 在 1000 ms 空闲后下发原厂 DT 60 Hz 切档序列并实测验证 **`60Hz idle TE dt_us=16564`（`60.37 Hz`）**，累计 8 降 8 醒（含 4 次手指按下瞬时唤醒、0 失败，`o2_track_windows=299/299 ok=1`）；`touch_rate=240 touch_fast=1` 经 TCM2 `0xC7/0x07` 切 240 Hz 硬件报点并收紧至 `1 ms / 1000 Hz` 活跃轮询，实测活跃报点间隔 `p50=5.36 ms (186.5 Hz)`；5,526 文件 `cache_seed=1` 将 `backboardd`/`SpringBoard` 预热压至 `188 / 165 ms`、`ir3` 命中 `99.6%–100%`，跨 343 样本 TSENS 峰值 **`64.2°C`**。
+4. **`fb_direct=1` DPU 零拷贝直扫（`main` `kernel-0219` / 原 `0202`，`4ce8e70` / `aa42044`）**：经本机原厂设备树与实机 `apps-smmu@15000000` 核实（`smr0=2 val=0x80020800 s2cr=0x2`、`ACTLR=1`、`qcom,use-3-lvl-tables`、`dma-coherent`、`splash_region 0xfc800000+0x2b00000`），以独立只读 Stage-1 `CB 6` 恒等映射 splash 并直扫离散 IOSurface（清理路径仅写 `SCTLR=0`，规避高通 EL2 禁止写 `CBAR=0` 陷阱）。真机连续 **3,684～5,176+ 帧零拷贝直扫（99.97%–99.98% 命中，`faults=0`）**，显示提交压缩至 `~37–214 µs`，`ready→taken` `p50=6.03 ms / p95=8.20 ms`，1-beat 命中率最高达 **99.8%**。
+5. **O2 硬件 LTPO + S3910P 240 Hz 报点 + 5,526 预热缓存（`main` `kernel-0220..0221` / 原 `0203..0204`，`aa42044` 两轮独立复验）**：`fb_still=1` 在 1000 ms 空闲后下发原厂 DT 60 Hz 切档序列并实测验证 **`60Hz idle TE dt_us=16564–16600`（`60.24–60.37 Hz`）**，两轮合计 15 降 15 醒（含 7 次手指按下瞬时唤醒、0 失败、肉眼零闪烁）；`touch_rate=240 touch_fast=1` 经 TCM2 `0xC7/0x07` 切 240 Hz 硬件报点并收紧至 `1 ms / 1000 Hz` 活跃轮询，实测活跃报点间隔 `p50=5.23–5.36 ms`（HID `p50=0.127–0.143 ms`）；5,526 文件 `cache_seed=1` 将 `backboardd`/`SpringBoard` 预热压至 `188 / 165 ms`、`ir3` 命中 `99.6%–100%`、`backboardd` GPU fence `p95` 由 `31.74` 压至 `14.31 ms`（`-54.9%`），TSENS 峰值 **`61.9–64.2°C`**。
 
 ## 证据与版本
 
@@ -130,7 +130,7 @@ A 基线 L101–104、112、2680 记录了原生 stride 0x1680、槽位 0xfc8000
 
 ## 4. 最小修改文件清单
 
-**取证与实现分开复核。** [只读提取工具](../scripts/audit-o2-panel.py) 核对原厂数据。[主机回归](../scripts/test-trials.py) 抽取 0186、0187 的生产函数，用模拟寄存器和客户端验证。实际寄存器写入、回退和上机限制见[实验说明](O2_120HZ_TRIALS.md)。本次没有设备或分区写入。
+**取证与实现分开复核。** [只读提取工具](../scripts/audit-o2-panel.py) 核对原厂数据。[主机回归](../scripts/test-trials.py) 与 [LTPO/触控回归](../scripts/test-o2-ltpo-touch.py) 抽取 `kernel-0203`、`0204`、`0220`、`0221` 的生产函数，用模拟寄存器和客户端验证。实际寄存器写入、回退和上机结果见[实验说明](O2_120HZ_TRIALS.md)。
 
 | 后续最小范围 | 职责和边界 |
 |---|---|
@@ -144,7 +144,7 @@ A 基线 L101–104、112、2680 记录了原生 stride 0x1680、槽位 0xfc8000
 
 ## 5–6. 实施顺序与各步真机验收
 
-以下时长与门限为建议的工程验收条件，不是已测成绩。**当前停在第 0 步**。[d6a0660 基线](BASELINE_D6A0660.md) 两次达到项目 95°C 停测线，峰值 101.5°C，重载和 120 实验暂停。保持保护，先在低负载隔离问题。所有真机变更只走既有 RAM 试验流程，保留已验证的冷启入口。
+以下为移植前制定的分步工程验收门限存档（当时在 [d6a0660 基线](BASELINE_D6A0660.md) 阶段曾因 95°C 停测线暂停；后续已在 `4ce8e70` / `aa42044` 完成阶段 0～7 纯 RAM 真机实测闭环，最新实测成绩见页首与 [O2_120HZ_TRIALS.md](O2_120HZ_TRIALS.md)）。所有真机变更只走既有 RAM 试验流程，保留已验证的冷启入口。
 
 | 步骤及依赖 | 实施 | 真机通过条件与失败处理 |
 |---|---|---|

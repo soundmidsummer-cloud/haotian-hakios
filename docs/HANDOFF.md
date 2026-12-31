@@ -2,7 +2,7 @@
 
 **最新主线（`main`）真机交接（2026-12-31 · 整合 `64ed7b2` + `aa42044` · `220 kernel + 8 OpenCore = 228` 补丁 · `annibale/0001..0007` · `docs/PATCHES.sha256` 245 项）**　请优先阅读 [O2 120 Hz / LTPO / 零拷贝验收](O2_120HZ_TRIALS.md)、[M1 录屏与投屏验收](M1_DIAG_RCA_2026-12-28.md)、[M2 蓝牙与 AirDrop 排障](M2_AIRDROP_BT_AWDL_2026-12-29.md) 与 [生态对齐路线图](K90_ECOSYSTEM_ROADMAP.md)。
 - **✅ 已实机验收通过并同步至 `main`（纯 RAM 零刷写，`13,280 MB` RAM 窗口）**：
-  0. **O2 原生 120 Hz + 硬件 LTPO `120↔60 Hz` + `fb_direct=1` 零拷贝直扫 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存（`4ce8e70` + `aa42044` → `kernel-0201..0221` + `annibale/0005..0007`，显式开关 opt-in）**：`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`、`verified 60Hz idle TE dt_us=16564`（8 降 8 醒含 4 次触控唤醒、0 失败）、零拷贝 `3,684` 帧 `99.97%` 命中/`0` fault、1-beat `99.8%`、S3910P 240 Hz 报点 `p50=5.36 ms (186.5 Hz)`、5,526 缓存 `ir3` 命中 `99.6%–100%`、TSENS 峰值 `64.2°C`。
+  0. **O2 原生 120 Hz + 硬件 LTPO `120↔60 Hz` + `fb_direct=1` 零拷贝直扫 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存（`4ce8e70` + `aa42044` 两轮独立复验 → `kernel-0201..0221` + `annibale/0005..0007`，显式开关 opt-in）**：`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`（次轮 `5,518` 帧 `TE=5516/5518`、`dropped=0`）、`verified 60Hz idle TE dt_us=16564–16600`（两轮合计 15 降 15 醒含 7 次触控瞬时唤醒、0 失败、肉眼零闪烁）、零拷贝 `3,684～5,176+` 帧 `99.97%–99.98%` 命中/`0` fault、1-beat 最高 `99.8%`、S3910P 240 Hz 报点 `p50=5.23–5.36 ms`（HID `0.127–0.143 ms`）、5,526 缓存 `ir3` 命中 `99.6%–100%`（`backboardd` GPU fence `p95 -54.9%` `31.74→14.31 ms`）、TSENS 峰值 `61.9–64.2°C`。
   1. **M1 媒体 100% 闭环**：控制中心**屏幕录制**（`485fb62`，SM8750 Iris VPU35 `882×1920` 硬编存相册并硬解回放，0 崩溃）与 **AirPlay 屏幕镜像**（`c4eb961`，`1206×2622` 最高 `21.08 Mbps` / `52.9–60.9 fps` / `en0` `40,845` 帧 0 丢包，清晰流畅）。
   2. **Wi-Fi 长时稳定与切换修复（`c4de3f2`）**：修复 AWDL 静默后 `rxdma_err_dst_ring[0]` 耗尽 RXDMA 512 缓冲导致的运行久掉线 / 「无法加入」，20+ 分钟 `link_lost=0`、`refill free 283..296`，机主实测确认不再掉线且重连正常。
   3. **Apple 地图与 Safari 浏览器定位（`c4de3f2`）**：实机验证地图与浏览器位置均正常显示（后台 `gpsd` 偶发 `SIGABRT` 待后续清理）。
@@ -11,7 +11,7 @@
 - **🟡 部分通过 / 遗留待收口项**：
   1. **AirDrop 接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端未找到本机，2.4 GHz 对端 4 次完成 TCP `49970` 握手但本机未拉起 `SharingViewService` 弹窗（早期 `07908b9` 曾实测通过 2.4 GHz 接收）；已备妥本机诊断包 `m2-64ed7b2-sdiag.xnup` 供下轮抓取 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志。
   2. **蓝牙耳机音量联动**：A2DP 耳机播放正常，机身音量键 / 控制中心滑块暂未联动改变耳机音量。
-  3. **既有未闭环项**：设置首页「Cellular / 蜂窝网络」仍 `Off / 关闭`（`_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；全量 5,139 文件缓存超 `var.skel` 256 KiB / 32 MiB 暂存上限；面板物理 TE 仍锁 `~60.3 Hz`；NFC、电池充电、相机（M3）、指纹、App Store 与 M4 持久化。
+  3. **既有未闭环项**：设置首页「Cellular / 蜂窝网络」仍 `Off / 关闭`（`_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；NFC、电池充电、相机（M3）、指纹、App Store 与 M4 持久化（注：5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已在 `aa42044` 实机打通）。
 
 **历史阶段交接**　[Full 双网桌面回归](FULL_RETEST.md)（`fefed35` / `kernel-0178..0179` 4 轮复测、控制中心残影修复与 5,139 文件缓存导出）；[O2 切档、RAM 缓存与 GPS](O2_GNSS_TRIALS.md)（`kernel-0180..0183`）。
 

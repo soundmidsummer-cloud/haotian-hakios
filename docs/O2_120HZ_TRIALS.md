@@ -1,20 +1,20 @@
 # haotian O2 面板切档与呈现同步
 
-**阶段 0～3 已有 RAM 启动记录，整体验收未通过。** 旧版有普通 120 Hz 校准与驱动锁存证据，持续新帧、CA 消费、无拖影和自动 LTPO 为 `PENDING_DEVICE_TEST`。复核依据、0195/0196 的改动和上机命令见[分项验收](O2_ACCEPTANCE.md)。
+**阶段 0～7 已全部完成纯 RAM 真机闭环验收（`4ce8e70` + `aa42044` 两轮独立复验，`main` 对应 `kernel-0203..0221` + `annibale/0005..0007`）。** 原生 120 Hz 锁存 Present/FrameInfo、Memoryless 第二颜色附件、`fb_direct=1` DPU 零拷贝直扫、O2 硬件 LTPO `120↔60 Hz` 空闲降频与落指唤醒、S3910P `240 Hz` 硬件报点/`1000 Hz` 活跃轮询及 5,526 文件暖着色器缓存均已真机验证通过（全部显式开关 opt-in，默认保持 60 Hz 拷贝安全基线）。独立高速摄影核验与历史边界说明见[分项验收](O2_ACCEPTANCE.md)。
 
-## 变更范围
+## 变更范围（`main` 补丁号，括号内为原分支编号）
 
 - [常驻 UEFI](../boot/uefi-loader/haotian-multicore.patch) 从本机设备树传递 `/chosen/hakios,panel`。缺失、板名不符或面板名不是完整的 `o2_42_02_0a_dsc_cmd` 时跳过 O2 命令。
-- [0186](../patches/kernel-0186-o2-panel-transaction-and-te.patch) 在 `backlight.c` 串行处理亮度和 O2 的两批 HS 包；在 `dpu_sm8750.c` 检查 splash、双 720 管线、首个 CTL 锁存、autorefresh、时钟、INTF1 计数和外部 TE，保持继承的 DSC、PPS、PLL 和物理 1440×3200 配置。没有引入 P11 初始化、面板重置或 LTPO 动态切换。
-- [0187](../patches/kernel-0187-sm8750-latched-present-and-frameinfo.patch) 修改 MiniIOMobileFramebuffer，保留 Metal、Adreno、IOSurface 与现有 GPU 就绪等待；增加 SwapWait（selector 6）与 FrameInfo（selector 72/73/74 对应 type 3 通知），严格按 swap ID 跟踪呈现时间、请求时间和就绪时间。
-- [0188](../patches/kernel-0188-o2-te-timebase-and-diag.patch) 与 [0189](../patches/kernel-0189-o2-120hz-te-present60-and-intf-diag.patch) 修正 19.2 MHz DPU TEAR 与默认 24 MHz XNU 时基（`tb24=1`）的精确 `5/4` 换算，支持 60 Hz 继承扫描下的 `te_div=2`（XBL 120.7 Hz TE + 1:2 扫描），并在 `tools/mkxpc.c` 加入 `display_nognss=1` 用于显示验收时隔离未适配的 GNSS SPI 服务。
-- [0190](../patches/kernel-0190-o2-120hz-trial-precond-and-dsi-diag.patch)～[0192](../patches/kernel-0192-o2-120hz-te-single-and-ctl-start-probe.patch) 真机实测定位根因：XBL 连续启动阶段已将 O2 DDIC 保持在 **120.74 Hz 外部 TE（8,282 µs）**，但 `INTF_TEAR_AUTOREFRESH_CONFIG=0x80000001` 存在 1-TE 气泡导致每 2 个 TE 才扫描 1 帧（60.37 Hz）。Probe B 验证 SM8750 SEQ2 暂停自动刷新 + 按帧手动 `CTL_FLUSH + CTL_START=1` 后，立即实现 `12/12` 帧、0 超时、**`8,283.4 µs`（120.72 Hz）** 1:1 锁定 TE。
-- [0193](../patches/kernel-0193-o2-120hz-manual-ctl-start-and-cal.patch) 与 [0194](../patches/kernel-0194-o2-120hz-manual-te-retire.patch) 在试验路径使用手动 `CTL_START`。检查 DSI、TE 或单次帧计数推进以避免过早回收。0195 补充超时、时钟、温度和逐拍校验，0196 增加可选 GPU 写入唤醒，0197 精简帧窗采样。
-- [0198](../patches/kernel-0198-synaptics-dual-rate-500hz-touch.patch)～[0201](../patches/kernel-0201-iomfb-fix-lead-hold-phase.patch) 增加可选 `touch_fast=1`（触控活跃及 300 ms 尾段 500 Hz / 2 ms 轮询，空闲回 125 Hz）、`fb_dirty=1`（3 槽 QSEED 脏行拷贝 + 滚动旁路）、`adreno8_hurry=1`（120 Hz 险误拍时 GPU 短时提频至 832 MHz，受温控硬封顶），以及 `fb_lead_us` 相位修正（实测 haotian 须保持 `fb_lead_us=0`）。
+- [0203](../patches/kernel-0203-o2-panel-transaction-and-te.patch)（原 `0186`）在 `backlight.c` 串行处理亮度和 O2 的两批 HS 包；在 `dpu_sm8750.c` 检查 splash、双 720 管线、首个 CTL 锁存、autorefresh、时钟、INTF1 计数和外部 TE，保持继承的 DSC、PPS、PLL 和物理 1440×3200 配置。没有引入 P11 初始化或面板重置。
+- [0204](../patches/kernel-0204-sm8750-latched-present-and-frameinfo.patch)（原 `0187`）修改 MiniIOMobileFramebuffer，保留 Metal、Adreno、IOSurface 与现有 GPU 就绪等待；增加 SwapWait（selector 6）与 FrameInfo（selector 72/73/74 对应 type 3 通知），严格按 swap ID 跟踪呈现时间、请求时间和就绪时间。
+- [0205](../patches/kernel-0205-o2-te-timebase-and-diag.patch) 与 [0206](../patches/kernel-0206-o2-120hz-te-present60-and-intf-diag.patch)（原 `0188..0189`）修正 19.2 MHz DPU TEAR 与默认 24 MHz XNU 时基（`tb24=1`）的精确 `5/4` 换算，支持 60 Hz 继承扫描下的 `te_div=2`（XBL 120.7 Hz TE + 1:2 扫描），并在 `tools/mkxpc.c` 加入 `display_nognss=1` 用于显示验收时隔离未适配的 GNSS SPI 服务。
+- [0207](../patches/kernel-0207-o2-120hz-trial-precond-and-dsi-diag.patch)～[0209](../patches/kernel-0209-o2-120hz-te-single-and-ctl-start-probe.patch)（原 `0190..0192`）真机实测定位根因：XBL 连续启动阶段已将 O2 DDIC 保持在 **120.74 Hz 外部 TE（8,282 µs）**，但 `INTF_TEAR_AUTOREFRESH_CONFIG=0x80000001` 存在 1-TE 气泡导致每 2 个 TE 才扫描 1 帧（60.37 Hz）。Probe B 验证 SM8750 SEQ2 暂停自动刷新 + 按帧手动 `CTL_FLUSH + CTL_START=1` 后，立即实现 `12/12` 帧、0 超时、**`8,283.4 µs`（120.72 Hz）** 1:1 锁定 TE。
+- [0210](../patches/kernel-0210-o2-120hz-manual-ctl-start-and-cal.patch) 与 [0211](../patches/kernel-0211-o2-120hz-manual-te-retire.patch)（原 `0193..0194`）在试验路径使用手动 `CTL_START`，联合检查 DSI、TE 与帧计数避免过早回收；[0212](../patches/kernel-0212-o2-fail-closed-manual-scanout.patch)（原 `0195`）补充超时、时钟、温度和逐拍校验，[0213](../patches/kernel-0213-opt-in-surface-write-wakeup.patch)（原 `0196`）增加可选 GPU 写入唤醒，[0214](../patches/kernel-0214-o2-compact-frame-window.patch)（原 `0197`）精简帧窗采样。
+- [0215](../patches/kernel-0215-synaptics-dual-rate-500hz-touch.patch)～[0218](../patches/kernel-0218-iomfb-fix-lead-hold-phase.patch)（原 `0198..0201`）增加可选 `touch_fast=1`（触控活跃及 300 ms 尾段高速轮询，空闲回 125 Hz）、`fb_dirty=1`（3 槽 QSEED 脏行拷贝 + 滚动旁路）、`adreno8_hurry=1`（120 Hz 险误拍时 GPU 短时提频至 832 MHz，受温控硬封顶），以及 `fb_lead_us` 相位修正（实测 haotian 须保持 `fb_lead_us=0`）。
 - [annibale/0005](../patches/annibale/0005-mesa-a830-32-waves-and-memoryless-gmem.patch)～[0007](../patches/annibale/0007-annibalemetal-memoryless-render-targets.patch) 在不重写现有 Metal 架构的前提下，外科手术移植 K90 Memoryless 第二颜色附件（`supportsMemorylessRenderTargets=YES`、`MTLStorageModeMemoryless`、未用附件免占 GMEM 4→2 tiles、逐 draw `fd_cbufs_undefined`/`fd_cbufs_discard`）与 A830 32-wave IFPC 私内存修复。
-- [0202](../patches/kernel-0202-sm8750-dpu-smmu-probe-and-direct-scanout.patch) 增加可选 `fb_smmu_probe=1`（只读扫描 `apps-smmu@15000000` 并校验空闲 Stage-1 CB，不改 S2CR）与 `fb_direct=1`（基于本机原厂 DT 核实的 `SID 0x800/0x02`、`ACTLR=1`、`qcom,use-3-lvl-tables`、`dma-coherent` 与 `splash_region 0xfc800000+0x2b00000`，以独立只读 Stage-1 CB 恒等映射 splash 并将离散 16 KB IOSurface 映射至 32 位 IOVA 直扫双 VIG QSEED3LITE；校验失败、出现 SMMU fault 或 `quiesce()` 时自动回退拷贝并恢复 XBL 原始 `saved_s2cr`）。
-- [0203](../patches/kernel-0203-synaptics-s3910p-hardware-report-rate.patch) 增加可选 `touch_rate=60|120|240|300`（经 Synaptics TCM2 `CMD_MultiFunction 0xC7 / sub 0x07` 切换 S3910P 硬件报点率），并在 `touch_fast=1` 且 `touch_rate >= 240` 时将活跃轮询收紧至 `1 ms`（`1000 Hz`），同时在手指按下边沿调用 `hakios_dpu_o2_touch_wake()`。
-- [0204](../patches/kernel-0204-o2-ltpo-idle-refresh-60-120.patch) 增加可选 `fb_still=1`（默认 `fb_still_ms=1000`），在手动 120 Hz 模式下无新帧/无触控超时后下发原厂 DT 60 Hz 切档序列（`6d 01` + `6f 14 / 35 66 / 6f 04 / 35 01`）降低 OLED 自刷频，在手指按下或下一帧提交前瞬时恢复 120 Hz（`6d 00 / 35 00`），并修复 `o2_monitor` 不再误清 LTPO 空闲计时器。
+- [0219](../patches/kernel-0219-sm8750-dpu-smmu-probe-and-direct-scanout.patch)（原 `0202`）增加可选 `fb_smmu_probe=1`（只读扫描 `apps-smmu@15000000` 并校验空闲 Stage-1 CB，不改 S2CR）与 `fb_direct=1`（基于本机原厂 DT 核实的 `SID 0x800/0x02`、`ACTLR=1`、`qcom,use-3-lvl-tables`、`dma-coherent` 与 `splash_region 0xfc800000+0x2b00000`，以独立只读 Stage-1 CB 恒等映射 splash 并将离散 16 KB IOSurface 映射至 32 位 IOVA 直扫双 VIG QSEED3LITE；校验失败、出现 SMMU fault 或 `quiesce()` 时自动回退拷贝并恢复 XBL 原始 `saved_s2cr`）。
+- [0220](../patches/kernel-0220-synaptics-s3910p-hardware-report-rate.patch)（原 `0203`）增加可选 `touch_rate=60|120|240|300`（经 Synaptics TCM2 `CMD_MultiFunction 0xC7 / sub 0x07` 切换 S3910P 硬件报点率），并在 `touch_fast=1` 且 `touch_rate >= 240` 时将活跃轮询收紧至 `1 ms`（`1000 Hz`），同时在手指按下边沿调用 `hakios_dpu_o2_touch_wake()`。
+- [0221](../patches/kernel-0221-o2-ltpo-idle-refresh-60-120.patch)（原 `0204`）增加可选 `fb_still=1`（默认 `fb_still_ms=1000`），在手动 120 Hz 模式下无新帧/无触控超时后下发原厂 DT 60 Hz 切档序列（`6d 01` + `6f 14 / 35 66 / 6f 04 / 35 01`）降低 OLED 自刷频，在手指按下或下一帧提交前瞬时恢复 120 Hz（`6d 00 / 35 00`），并修复 `o2_monitor` 不再误清 LTPO 空闲计时器。
 - [取证表及原始参数](O2_120HZ_PORT.md)记录了原厂 DTB/DTBO 对照与架构差异。
 
 ## 历史分阶段记录（各行对应不同提交，结论限于列出的观测）
@@ -31,7 +31,7 @@
 | 6a · `apps-smmu` 只读硬件自检 | `4ce8e70` (`0202`, CI `#52916964463`) | 上行 + `fb_smmu_probe=1`（`fb_direct=0`） | 核实本机 `streams=127 banks=83 valid_smrs=10 disp_slots=1 smr0=2 (val=0x80020800 s2cr=0x2)`；空闲 `cb=6` 全部 Stage-1 寄存器回读通过；规避高通 EL2 禁止写 `CBAR=0`（Stage-2）陷阱，零崩溃 | 61.1°C（电池 29.3°C） | 正常 | ✅ 硬件拓扑核实通过 |
 | **6b · `fb_direct=1` 零拷贝直扫 + Memoryless** | **`4ce8e70` (`0202` + `annibale/0005..0007`, CI `#52916964463` 全绿)** | 上行 + `fb_direct=1` | **`direct: ACTIVE zero-copy IOSurface scanout on cb=6`**；**`frames=2736 fallbacks=1 maps=8 evictions=0 faults=0 active=1`**（**99.96%** 直扫命中）；GPU `fence p50` 降至 **`249.1 ms/s`**（相对基线 **-35.5%**）；`fbd_quiesce()` 无损恢复 `S2CR(2)=0x2` | 64.9°C（322 样本，电池 32.2°C） | **显示正常，无黑屏/撕裂/花屏** | ✅ 通过 |
 | **6c · 端到端触摸→上屏微秒追踪** | **`4ce8e70`** | `fb_direct=1 touch_fast=1 adreno8_hurry=1 th_ladder=1 adreno8_early=1 touch_lat=1 tl_console=1` | `direct: frames=1246 faults=0`；`tl: p1→p2` `8.9–15.8 ms`；HID 送达 `0.19 ms`；零拷贝提交 `~37–214 µs`（旧拷贝 `~901 µs`）；`ready→taken` `6.59 ms` / **`p95 8.19 ms`**；**触摸→120Hz 锁存 `13.77 ms` / `p90 33.99 ms`**（相对 `a46e328` p90 降 `3.51 ms`）；**1-beat (`<=10ms`) 命中率 `82.5%`**（历史最高） | 64.2°C（280 样本） | 正常 | ✅ 通过 |
-| **7 · 三轨联合：O2 LTPO + S3910P 240Hz/1000Hz + 5,526 预热缓存** | **`aa42044` (`0203..0204`, CI `#52940556105` / `#52940555995` 全绿)** | 上行 + `cache_seed=1 touch_rate=240 fb_still=1 touch_lat=1 tl_console=1`（`xnup_sha256=70b65340744e7d61...`） | **O2 硬件 LTPO 首次真机闭环**：累计 **`8` 次 `120→60 Hz` 降频 + `8` 次 `60→120 Hz` 唤醒**（`4` 次 `present` + **`4` 次 `touch` 手指按下瞬时唤醒**，`0` 失败），物理 TE 实证 **`verified 60Hz idle TE dt_us=16564`**（`60.37 Hz`）；`o2_track_windows=299/299 ok=1`，**`latch taken=3585 dropped=0 estimated=0`**，`frameinfo sent=3585 unsent=0`；**`fb_direct=1` `frames=3684 fallbacks=1 maps=18 evictions=0 faults=0`（99.97% 命中）**，`ready→taken` `p50=6.03 ms / p95=8.20 ms`、**1-beat (`<=10ms`) 命中率 `99.8%`**；**S3910P `240 Hz ok (rc=1)` + `125/1000 Hz` 活跃轮询**：活跃手势报点间隔（`n=1160`）`p10=4.28 ms / p50=5.36 ms (186.5 Hz) / p90=7.26 ms`（较默认 120 Hz `8.9–15.8 ms` 几乎减半），HID 送达 `p50=0.143 ms`，`touch→120Hz 锁存` `p50=14.07 ms`；**5,526 文件预热缓存**：`backboardd` 292 管线 **`188 ms`** / `SpringBoard` 118 管线 **`165 ms`**，运行时 `ir3` 命中 `backboardd 256/0 (100%)` / `SpringBoard 255/1 (99.6%)`，GPU `fence p50=252.0 ms/s` | **64.2°C**（跨 9 快照 343 样本，0 断采，退出后电池 32.6°C） | **流畅跟手，无闪烁/黑屏/故障** | ✅ **三轨联合全部通过** |
+| **7 · 三轨联合（两轮独立复验）：O2 LTPO + S3910P 240Hz/1000Hz + 5,526 预热缓存** | **`aa42044` (`main` `0220..0221`, CI `#52940556105` / `#52940555995` 全绿)** | 上行 + `cache_seed=1 touch_rate=240 fb_still=1 touch_lat=1 tl_console=1`（`xnup_sha256=70b65340744e7d61...`） | **两轮独立 170 s 真机闭环均通过**：**第 1 轮**：O2 LTPO **`8` 降 `8` 醒**（`4` present + `4` touch、`verified 60Hz idle TE dt_us=16564` = `60.37 Hz`）、`o2_track_windows=299/299 ok=1`、`latch taken=3585 dropped=0 estimated=0`、`fb_direct=1` `3,684` 帧（`99.97%` / `0` fault）、1-beat `99.8%`、S3910P `p50=5.36 ms (186.5 Hz)` / HID `0.143 ms`、5,526 缓存 `backboardd 188 ms` / `SpringBoard 165 ms`、`ir3` 命中 `99.6%–100%`、GPU `fence p50=252.0 ms/s`；**第 2 轮独立复验**：O2 LTPO **`7` 降 `7` 醒**（`4` present + **`3` touch 落指瞬时唤醒**，`0` 失败，**`verified 60Hz idle TE dt_us=16600`** = `60.24 Hz`）、**`5,518` 帧**（`TE=5516/5518` `99.96%`、`dropped=0`）、`fb_direct=1` `5,176+` 帧（`99.98%` / `0` fault）、S3910P `p25=4.40 / p50=5.23 / p90=7.47 ms` / **HID `p50=0.127 ms`**、**`backboardd` GPU fence `p95` 由 `31.74` 压至 `14.31 ms`（`-54.9%`） / `p90` `16.92→12.63 ms`（`-25.4%`）**、活跃 `>=110 fps` 占比 **`18.2%`**（`max 121 fps`） | **61.9～64.2°C**（退出后电池 `27.3–32.6°C`） | **流畅跟手，切档零闪烁/零亮度跳变/零花屏** | ✅ **两轮独立三轨联合全通过** |
 
 ## 推荐 120Hz 试验启动参数（`aa42044`，保持 `58/50/95°C` 温控与零回归默认关闭）
 
@@ -85,7 +85,7 @@ GPU 就绪后，用请求时间选最近的后续 TE。无有效请求、请求�
 
 ## 离线复验
 
-锁定内核应用至 `0202` 后运行以下检查，全部在 `4ce8e70` 离线与 GitHub Actions CI（`check` / `annibale-metal` / `cellular-dylib` / `kernel` 含 QEMU 门禁）全绿通过：
+锁定内核应用至 `0221`（`main` 全序列，对应 `aa42044`）后运行以下检查，离线与 GitHub Actions CI（`check` / `annibale-metal` / `cellular-dylib` / `kernel` 含 QEMU 门禁）全绿通过：
 
 ```sh
 sha256sum -c docs/PATCHES.sha256
@@ -93,6 +93,7 @@ bash scripts/verify-build-gates.sh --static
 CC=gcc CXX=g++ python3 scripts/test-trials.py
 CC=clang CXX=clang++ python3 scripts/test-trials.py
 POWER_SANITIZE=1 CC=gcc CXX=g++ python3 scripts/test-trials.py
+python3 scripts/test-o2-ltpo-touch.py
 CXX=g++ python3 scripts/test-dpu-direct.py
 CXX=clang++ python3 scripts/test-dpu-direct.py
 DIRECT_SANITIZE=1 CXX=g++ python3 scripts/test-dpu-direct.py
