@@ -1,6 +1,6 @@
 # haotian 离线整合与 RAM 验收
 
-**状态口径（2026-12-31）**：**`main` 已整合 `64ed7b2`（M1/M2）与 `aa42044`（原生 120 Hz + O2 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存），累计 `220 kernel + 8 OpenCore = 228` 补丁 + `annibale/0001..0007`（`docs/PATCHES.sha256` 245 项）**——所有新增显示/触控/缓存开关均默认关闭，保留 60 Hz 纯 RAM 零刷写安全基线。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
+**状态口径（2026-12-31）**：**`main` 已整合 `64ed7b2`（M1/M2）与 `aa42044`（原生 120 Hz + O2 硬件 LTPO + `fb_direct=1` 零拷贝 + Memoryless + S3910P 240 Hz/1000 Hz 触控 + 5,526 预热缓存），累计 `221 kernel + 8 OpenCore = 229` 补丁 + `annibale/0001..0007`（`docs/PATCHES.sha256` 246 项）**——所有新增显示/触控/缓存开关均默认关闭，保留 60 Hz 纯 RAM 零刷写安全基线。其余未单独上机验证的可选变体（`bb=1` Route B、`gpu_reclaim=1`、`gpu_ib256=1`、`iPhone 17 Pro Max` IDNT）仍为 **`PENDING_DEVICE_TEST`**。active 仍为 iPhone 16 Pro，17 Pro Max 目标依赖对应 IDNT 和系统卷，不能混装。全程保留原有启动镜像和备份，不写分区。
 
 ## 冲突与证据
 

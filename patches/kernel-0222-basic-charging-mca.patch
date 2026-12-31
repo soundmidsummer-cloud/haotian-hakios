@@ -1,0 +1,761 @@
+diff --git a/drivers/board/adsp_sm8750.c b/drivers/board/adsp_sm8750.c
+index 732fd0e..7015674 100644
+--- a/drivers/board/adsp_sm8750.c
++++ b/drivers/board/adsp_sm8750.c
+@@ -40,6 +40,7 @@
+ #include "qrtr_frame.h"
+ #include "time.h"
+ #include "rpmh.h"
++#include "haotian_mca.h"
+ 
+ extern void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
+ extern void hakios_ssc_dsp_down(void);
+@@ -160,8 +161,31 @@ bool hakios_rpmh_bcm_write(const char *name, uint32_t value);
+ #define A8750_QRTR_FIRST_PORT     0x4000u
+ #define A8750_BATTMGR_OWNER       32778u
+ #define A8750_BATTMGR_REQ         1u
++#define A8750_BATTMGR_NOTICE      2u
++#define A8750_BATTMGR_NOTIFY_OP   0x4u
+ #define A8750_BATTMGR_BATT_GET    0x30u
+ #define A8750_BATTMGR_USB_GET     0x32u
++/* Xiaomi MCA (charge manager) on the same PMIC_RTR_ADSP_APPS channel/owner:
++ * request {owner,type=1,opcode=1/2,property,seq,data[256]} (276 B), answer
++ * {owner,type=1,opcode=1/2,property,result,seq,value,...} (280 B). */
++#define A8750_MCA_READ            1u
++#define A8750_MCA_WRITE           2u
++#define A8750_MCA_CHG_STATUS      0x2001u
++#define A8750_MCA_CHG_TYPE        0x2002u
++#define A8750_MCA_ENABLE_CHG      0x2003u
++#define A8750_MCA_CHG_CURR        0x2005u
++#define A8750_MCA_TERM_CURR       0x2006u
++#define A8750_MCA_TERM_VOLT       0x2007u
++#define A8750_MCA_INPUT_CURR_LMT  0x2008u
++#define A8750_MCA_INPUT_VOLT_LMT  0x2009u
++#define A8750_MCA_AICL_ENABLE     0x2012u
++#define A8750_MCA_INPUT_SUSPEND   0x2019u
++#define A8750_MCA_CP_STATE        0x201cu
++#define A8750_MCA_PACK_VBAT       0x2026u
++#define A8750_MCA_PACK_IBAT       0x2027u
++#define A8750_MCA_PACK_TBAT       0x202au
++#define A8750_MCA_AICL_STATUS     0x2029u
++#define A8750_MCA_BUS_VOLT        0x20002u
+ 
+ #define APM_CMD_GET_SPF_STATE     0x01001021u
+ #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
+@@ -276,16 +300,22 @@ static struct { bool there; uint32_t service, instance, node, port; } a8750_qrtr
+ static uint32_t a8750_qrtr_peer, a8750_qrtr_hello_ack, a8750_qrtr_next_port = A8750_QRTR_FIRST_PORT;
+ static bool a8750_ssc_started, a8750_frpc_started, a8750_battmgr_started;
+ 
+-/* Minimal PMIC GLINK battmgr state on PMIC_RTR_ADSP_APPS */
++/* Minimal PMIC GLINK battmgr / Xiaomi MCA state on PMIC_RTR_ADSP_APPS */
+ struct a8750_battmgr_msg {
+ 	uint32_t owner, type, opcode;
+ 	uint32_t words[3];
++	uint32_t mca_value;
+ };
++static LCK_MTX_DECLARE(a8750_bm_mtx, &a8750_grp);
++static LCK_MTX_DECLARE(a8750_mca_mtx, &a8750_grp);
++static uint32_t a8750_mca_seq;
+ static struct {
+-	volatile uint32_t answers;
+-	uint32_t opcode, prop, val, res, len;
++	volatile uint32_t answers, notices;
++	uint32_t opcode, prop, val, res, seq, len, mca_value;
++	uint32_t notice_op, notice_w0, notice_w1;
+ 	bool runs;
+ } a8750_bm;
++static struct hakios_mca_telemetry a8750_mca;
+ static uint32_t g_our_r, g_our_w, g_their_r, g_their_w;
+ static uint32_t g_our_q, g_their_q, g_our_qsz, g_their_qsz, g_tx_pos;
+ static uint32_t smp2p_our_val;
+@@ -1426,42 +1456,363 @@ static int a8750_alt_frpc_send(const void *msg, uint32_t len) { return a8750_ch_
+ static void
+ a8750_battmgr_input(const uint8_t *data, uint32_t len)
+ {
+-	struct a8750_battmgr_msg m = { 0 };
++	static unsigned raw_logs;
++	struct a8750_battmgr_msg m;
++
+ 	if (len < 12u) return;
++	bzero(&m, sizeof(m));
+ 	memcpy(&m, data, MIN(len, (uint32_t)sizeof(m)));
+-	if (m.owner != A8750_BATTMGR_OWNER || m.type != A8750_BATTMGR_REQ) return;
++	if (m.owner != A8750_BATTMGR_OWNER) {
++		if (raw_logs++ < 8u) {
++			say("battmgr: <- foreign owner=%u type=%u op=%#x len=%u\n",
++			    m.owner, m.type, m.opcode, len);
++		}
++		return;
++	}
++	if (raw_logs++ < 16u) {
++		say("battmgr: <- type=%u op=%#x len=%u w=%#x/%#x/%#x data=%#x\n",
++		    m.type, m.opcode, len, m.words[0], m.words[1], m.words[2], m.mca_value);
++	}
++	lck_mtx_lock(&a8750_bm_mtx);
++	if (m.type == A8750_BATTMGR_NOTICE) {
++		uint32_t n = a8750_bm.notices++;
++		a8750_bm.notice_op = m.opcode;
++		a8750_bm.notice_w0 = m.words[0];
++		a8750_bm.notice_w1 = m.words[1];
++		lck_mtx_unlock(&a8750_bm_mtx);
++		if (n < 4u) {
++			say("battmgr: notice op=%#x w=%#x/%#x len=%u\n",
++			    m.opcode, m.words[0], m.words[1], len);
++		}
++		return;
++	}
++	if (m.type != A8750_BATTMGR_REQ) {
++		lck_mtx_unlock(&a8750_bm_mtx);
++		return;
++	}
+ 	a8750_bm.opcode = m.opcode;
+ 	a8750_bm.prop = m.words[0];
+ 	a8750_bm.val = m.words[1];
+ 	a8750_bm.res = m.words[2];
++	a8750_bm.seq = 0;
++	a8750_bm.mca_value = 0;
++	if ((m.opcode == A8750_MCA_READ || m.opcode == A8750_MCA_WRITE) && len >= 0x18u) {
++		/* MCA answer: words[0]=property, words[1]=result, words[2]=seq, value at 0x18 */
++		a8750_bm.res = m.words[1];
++		a8750_bm.seq = m.words[2];
++		if (len >= 0x18u + 4u) {
++			a8750_bm.mca_value = m.mca_value;
++		}
++	}
+ 	a8750_bm.len = len;
+ 	__atomic_add_fetch(&a8750_bm.answers, 1u, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&a8750_bm_mtx);
+ }
+ 
+ static bool
+ a8750_battmgr_get(uint32_t op, uint32_t prop, uint32_t *val)
+ {
+-	struct a8750_battmgr_msg q = { A8750_BATTMGR_OWNER, A8750_BATTMGR_REQ, op, { 0, prop, 0 } };
++	struct a8750_battmgr_msg q = { A8750_BATTMGR_OWNER, A8750_BATTMGR_REQ, op, { 0, prop, 0 }, 0 };
+ 	uint32_t before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
+-	if (a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q)) != 0) return false;
+-	for (unsigned ms = 0; ms < 800u; ms += 2u) {
++	int err = a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q));
++
++	if (err != 0) {
++		static unsigned err_logs;
++		if (err_logs++ < 4u) {
++			say("battmgr: standard send op=%#x prop=%u failed err=%d\n", op, prop, err);
++		}
++		return false;
++	}
++	for (unsigned ms = 0; ms < 400u; ms += 2u) {
+ 		if (__atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE) != before) {
+-			if (a8750_bm.opcode != op || a8750_bm.prop != prop || a8750_bm.len < sizeof(q)) {
+-				before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
+-				continue;
++			bool match;
++			uint32_t res, value;
++			lck_mtx_lock(&a8750_bm_mtx);
++			before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++			match = (a8750_bm.opcode == op && a8750_bm.prop == prop && a8750_bm.len >= sizeof(q));
++			res = a8750_bm.res;
++			value = a8750_bm.val;
++			lck_mtx_unlock(&a8750_bm_mtx);
++			if (!match) continue;
++			if (res != 0u) return false;
++			if (val != NULL) *val = value;
++			return true;
++		}
++		sleep_ms(2);
++	}
++	return false;
++}
++
++static bool
++a8750_battmgr_notify_enable(void)
++{
++	struct {
++		uint32_t owner, type, opcode;
++		uint32_t words[4];
++	} q = { A8750_BATTMGR_OWNER, A8750_BATTMGR_NOTICE, A8750_BATTMGR_NOTIFY_OP, { 0, 0, 0, 0 } };
++	int err = a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q));
++
++	say("battmgr: request notifications (type=%u op=%#x len=%u): %s (%d)\n",
++	    q.type, q.opcode, (unsigned)sizeof(q), err == 0 ? "sent" : "FAILED", err);
++	return err == 0;
++}
++
++/* Xiaomi MCA property read (opcode 1): answers carry result in words[1], seq in
++ * words[2] and the property's value at offset 0x18. */
++static bool
++a8750_mca_get(uint32_t prop, uint32_t *out)
++{
++	struct {
++		uint32_t owner, type, opcode, property, seq;
++		uint8_t data[256];
++	} q;
++	uint32_t before, seq;
++	int err;
++
++	lck_mtx_lock(&a8750_mca_mtx);
++	bzero(&q, sizeof(q));
++	q.owner = A8750_BATTMGR_OWNER;
++	q.type = A8750_BATTMGR_REQ;
++	q.opcode = A8750_MCA_READ;
++	q.property = prop;
++	q.seq = seq = ++a8750_mca_seq;
++	before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++	err = a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q));
++	if (err != 0) {
++		static unsigned err_logs;
++		if (err_logs++ < 6u) {
++			say("battmgr: MCA send prop=%#x failed err=%d (open=%u)\n",
++			    prop, err, a8750_ch[A8750_CH_PMIC].open ? 1u : 0u);
++		}
++		lck_mtx_unlock(&a8750_mca_mtx);
++		return false;
++	}
++	for (unsigned ms = 0; ms < 1000u; ms += 2u) {
++		if (__atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE) != before) {
++			bool match;
++			uint32_t res, value;
++			lck_mtx_lock(&a8750_bm_mtx);
++			before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++			match = (a8750_bm.opcode == A8750_MCA_READ && a8750_bm.prop == prop &&
++			         a8750_bm.seq == seq && a8750_bm.len >= 0x18u + 4u);
++			res = a8750_bm.res;
++			value = a8750_bm.mca_value;
++			lck_mtx_unlock(&a8750_bm_mtx);
++			if (!match) continue;
++			if (res != 0u) {
++				static unsigned res_logs;
++				if (res_logs++ < 6u) {
++					say("battmgr: MCA prop=%#x result=%u\n", prop, res);
++				}
++				lck_mtx_unlock(&a8750_mca_mtx);
++				return false;
+ 			}
+-			if (a8750_bm.res != 0) return false;
+-			*val = a8750_bm.val;
++			if (out != NULL) *out = value;
++			lck_mtx_unlock(&a8750_mca_mtx);
+ 			return true;
+ 		}
+ 		sleep_ms(2);
+ 	}
++	lck_mtx_unlock(&a8750_mca_mtx);
+ 	return false;
+ }
+ 
++/* Xiaomi MCA property write (opcode 2). Mirrors mca_adsp_glink_write_prop():
++ * data length is passed in the request header's implicit size (the 276-byte
++ * frame carries a fixed 256-byte buffer); the answer's result is at 0x10. */
++static bool
++a8750_mca_write_raw(uint32_t prop, const void *data, uint32_t len, uint32_t *res_out)
++{
++	struct {
++		uint32_t owner, type, opcode, property, seq;
++		uint8_t data[256];
++	} q;
++	uint32_t before, seq, res = 0xffffffffu;
++	bool got = false;
++	int err;
++
++	if (res_out != NULL) *res_out = 0xffffffffu;
++	if (data == NULL || len == 0u || len > 255u) {
++		return false;
++	}
++	lck_mtx_lock(&a8750_mca_mtx);
++	bzero(&q, sizeof(q));
++	q.owner = A8750_BATTMGR_OWNER;
++	q.type = A8750_BATTMGR_REQ;
++	q.opcode = A8750_MCA_WRITE;
++	q.property = prop;
++	q.seq = seq = ++a8750_mca_seq;
++	memcpy(q.data, data, len);
++	before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++	err = a8750_ch_send(A8750_CH_PMIC, &q, sizeof(q));
++	if (err != 0) {
++		lck_mtx_unlock(&a8750_mca_mtx);
++		say("battmgr: MCA write prop=%#x len=%u send failed err=%d\n", prop, len, err);
++		return false;
++	}
++	for (unsigned ms = 0; ms < 1000u; ms += 2u) {
++		if (__atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE) != before) {
++			bool match;
++			lck_mtx_lock(&a8750_bm_mtx);
++			before = __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE);
++			match = (a8750_bm.opcode == A8750_MCA_WRITE && a8750_bm.prop == prop &&
++			         a8750_bm.seq == seq && a8750_bm.len >= 0x18u);
++			res = a8750_bm.res;
++			lck_mtx_unlock(&a8750_bm_mtx);
++			if (!match) continue;
++			got = true;
++			break;
++		}
++		sleep_ms(2);
++	}
++	lck_mtx_unlock(&a8750_mca_mtx);
++	if (res_out != NULL) *res_out = res;
++	return got && res == 0u;
++}
++
++static bool
++a8750_mca_write_u32(uint32_t prop, uint32_t val, uint32_t *res_out)
++{
++	return a8750_mca_write_raw(prop, &val, sizeof(val), res_out);
++}
++
++static bool
++a8750_mca_write_u8(uint32_t prop, uint8_t val, uint32_t *res_out)
++{
++	return a8750_mca_write_raw(prop, &val, sizeof(val), res_out);
++}
++
++static void
++a8750_mca_snapshot(const char *tag)
++{
++	static const struct {
++		uint32_t id;
++		bool u8;
++		const char *name;
++	} props[] = {
++		{ A8750_MCA_ENABLE_CHG, true, "en" },
++		{ 0x2004u, false, "fsw" },
++		{ A8750_MCA_CHG_CURR, false, "ichg" },
++		{ A8750_MCA_TERM_CURR, false, "iterm" },
++		{ A8750_MCA_TERM_VOLT, false, "vterm" },
++		{ A8750_MCA_INPUT_CURR_LMT, false, "icl" },
++		{ A8750_MCA_INPUT_VOLT_LMT, false, "ivl" },
++		{ 0x200au, false, "ipre" },
++		{ 0x200bu, false, "vpre" },
++		{ 0x200cu, false, "vsysmin" },
++		{ A8750_MCA_AICL_ENABLE, true, "aicl_en" },
++		{ A8750_MCA_INPUT_SUSPEND, true, "suspend" },
++		{ A8750_MCA_CP_STATE, true, "cp" },
++		{ 0x201du, false, "qc_cmd" },
++		{ 0x2028u, true, "eu" },
++		{ A8750_MCA_AICL_STATUS, false, "aicl_sts" },
++	};
++	for (unsigned i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
++		uint32_t v = 0;
++		bool ok = a8750_mca_get(props[i].id, &v);
++		if (props[i].u8) v &= 0xffu;
++		say("battmgr: MCA %s %s%s%u\n", tag, props[i].name, ok ? "=" : "=NOANSWER:", v);
++	}
++}
++
++static void
++a8750_mca_apply_charging(uint32_t chg_type, int32_t tbat_c)
++{
++	uint32_t icl, fcc, vterm = 4510u, iterm = 294u, res;
++	bool ok;
++
++	/* Conservative profile matching the stock haotian DT limits (in_sdp=500,
++	 * in_cdp=900, in_dcp=1500, in_hvdcp=1200, in_pd=1600; JEITA normal
++	 * vterm=4510 mV, iterm=294 mA) while keeping FCC well below capability. */
++	switch (chg_type) {
++	case 2u:
++		icl = 900u; fcc = 900u; break;
++	case 3u:
++		icl = 1500u; fcc = 2000u; break;
++	case 5u: case 6u: case 7u: case 8u:
++		icl = 1200u; fcc = 1600u; break;
++	case 10u: case 11u:
++		icl = 1600u; fcc = 2000u; break;
++	case 1u:
++	default:
++		icl = 500u; fcc = 500u; break;
++	}
++	if (tbat_c >= 55) {
++		uint32_t dres = 0;
++		say("battmgr: MCA charge skip: tbat=%dC >= 55C\n", tbat_c);
++		(void)a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 0, &dres);
++		say("battmgr: MCA write en=0 (hot) res=%#x\n", dres);
++		return;
++	}
++	if (tbat_c < -5) {
++		uint32_t dres = 0;
++		say("battmgr: MCA charge skip: tbat=%dC < -5C\n", tbat_c);
++		(void)a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 0, &dres);
++		say("battmgr: MCA write en=0 (cold) res=%#x\n", dres);
++		return;
++	}
++	if (tbat_c >= 48) {
++		if (fcc > 2940u) fcc = 2940u;
++		vterm = 4060u;
++	} else if (tbat_c < 0) {
++		if (fcc > 882u) fcc = 882u;
++		vterm = 4530u;
++	} else if (tbat_c < 5) {
++		if (fcc > 1176u) fcc = 1176u;
++		vterm = 4530u;
++	} else if (tbat_c < 10) {
++		if (fcc > 1764u) fcc = 1764u;
++		vterm = 4530u;
++	}
++	say("battmgr: MCA charge apply type=%u tbat=%dC icl=%u fcc=%u vterm=%u iterm=%u\n",
++	    chg_type, tbat_c, icl, fcc, vterm, iterm);
++	ok = a8750_mca_write_u32(A8750_MCA_INPUT_CURR_LMT, icl, &res);
++	say("battmgr: MCA write icl=%u -> %s res=%#x\n", icl, ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u32(A8750_MCA_CHG_CURR, fcc, &res);
++	say("battmgr: MCA write ichg=%u -> %s res=%#x\n", fcc, ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u32(A8750_MCA_TERM_CURR, iterm, &res);
++	say("battmgr: MCA write iterm=%u -> %s res=%#x\n", iterm, ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u32(A8750_MCA_TERM_VOLT, vterm, &res);
++	say("battmgr: MCA write vterm=%u -> %s res=%#x\n", vterm, ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u8(A8750_MCA_CP_STATE, 0, &res);
++	say("battmgr: MCA write cp=0 -> %s res=%#x\n", ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u8(A8750_MCA_INPUT_SUSPEND, 0, &res);
++	say("battmgr: MCA write suspend=0 -> %s res=%#x\n", ok ? "ok" : "FAIL", res);
++	ok = a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 1, &res);
++	say("battmgr: MCA write en=1 -> %s res=%#x\n", ok ? "ok" : "FAIL", res);
++}
++
++bool
++hakios_adsp_sm8750_mca_telemetry(struct hakios_mca_telemetry *out)
++{
++	if (out == NULL) return false;
++	lck_mtx_lock(&a8750_bm_mtx);
++	*out = a8750_mca;
++	lck_mtx_unlock(&a8750_bm_mtx);
++	return out->valid;
++}
++
++static int
++a8750_temp_zone(int32_t t)
++{
++	if (t >= 55) return 5;
++	if (t < -5) return -5;
++	if (t >= 48) return 4;
++	if (t < 0) return -3;
++	if (t < 5) return -2;
++	if (t < 10) return -1;
++	return 0;
++}
++
+ static void
+ a8750_battmgr_thread(__unused void *arg, __unused wait_result_t wr)
+ {
++	uint32_t mode = 1, charge_mode = 1;
++	bool snap_done = false, ap_done = false, hot_off = false;
++	uint32_t ap_type = 0xffffffffu;
++	int last_zone = 99;
++	unsigned last_apply_round = 0;
++
+ 	a8750_bm.runs = true;
+ 	for (unsigned ms = 0; ms < 15000u && !adsp_leaving && !a8750_ch[A8750_CH_PMIC].open; ms += 50u) {
+ 		sleep_ms(50);
+@@ -1472,41 +1823,156 @@ a8750_battmgr_thread(__unused void *arg, __unused wait_result_t wr)
+ 		thread_terminate(current_thread());
+ 		return;
+ 	}
+-	say("battmgr: PMIC_RTR_ADSP_APPS open; probing SM8750 battery telemetry\n");
++	say("battmgr: PMIC_RTR_ADSP_APPS open; probing Xiaomi MCA\n");
++	(void)a8750_battmgr_notify_enable();
++	sleep_ms(250);
++	(void)PE_parse_boot_argn("battmgr", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("mca_charge", &charge_mode, sizeof(charge_mode));
++	say("battmgr: mca_charge=%u (%s)\n", charge_mode,
++	    charge_mode == 1u ? "snapshot + enable" : charge_mode == 2u ? "snapshot only" : "disabled");
++	if (mode == 2u) {
++		static const uint32_t ids[] = {
++			A8750_MCA_CHG_STATUS, A8750_MCA_CHG_TYPE, A8750_MCA_PACK_VBAT,
++			A8750_MCA_PACK_IBAT, A8750_MCA_PACK_TBAT, A8750_MCA_BUS_VOLT,
++			0x2029u, 0x200cu, 0x2008u, 0x1u, 0x3u, 0x4u, 0xcu,
++		};
++		for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
++			uint32_t v = 0;
++			bool ok = a8750_mca_get(ids[i], &v);
++			say("battmgr: MCA probe %#x: %s %u (%d)\n", ids[i], ok ? "ok" : "NO ANSWER", v, (int)v);
++		}
++		uint32_t v = 0;
++		bool ok = a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 5u, &v);
++		say("battmgr: standard battery prop 5: %s %u (%d)\n", ok ? "ok" : "NO ANSWER", v, (int)v);
++		ok = a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 0u, &v);
++		say("battmgr: standard battery prop 0: %s %u (%d)\n", ok ? "ok" : "NO ANSWER", v, (int)v);
++		ok = a8750_battmgr_get(A8750_BATTMGR_USB_GET, 0u, &v);
++		say("battmgr: standard USB prop 0: %s %u (%d)\n", ok ? "ok" : "NO ANSWER", v, (int)v);
++	}
+ 	for (unsigned round = 0; !adsp_leaving && adsp_hw_up && a8750_ch[A8750_CH_PMIC].open; round++) {
+-		uint32_t cap = 0, st = 0, pres = 0, volt = 0, curr = 0, temp = 0, usb = 0;
+-		/* Standard qcom_battmgr property IDs (SM8350-SM8750) */
+-		bool ok = a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 5u, &cap) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 0u, &st) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 3u, &pres) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 8u, &volt) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 10u, &curr) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_BATT_GET, 15u, &temp) &&
+-		    a8750_battmgr_get(A8750_BATTMGR_USB_GET, 0u, &usb);
+-		if (ok && cap <= 10000u) {
+-			struct hakios_battery_state b = { .size = sizeof(b) };
+-			b.percent_hundredths = (int32_t)cap;
+-			b.voltage_uv = (int32_t)volt;
+-			b.current_ua = (int32_t)curr;
+-			b.temperature_hundredths = (int32_t)temp;
+-			b.present = pres != 0;
+-			b.external = usb != 0;
+-			b.status = (int32_t)st;
+-			b.design_uah = 6100000; /* haotian Xiaomi 15 Pro 6100 mAh pack */
+-			hakios_battery_report(&b);
+-			if (round < 2u || round % 12u == 0) {
+-				int32_t t = (int32_t)temp;
+-				int32_t tabs = t < 0 ? -t : t;
+-				say("battmgr: SOC=%u.%02u%% V=%dmV I=%dmA T=%d.%02dC usb=%u st=%u\n",
+-				    cap / 100u, cap % 100u, (int)(volt / 1000u), (int)((int32_t)curr / 1000),
+-				    (int)(t / 100), (int)(tabs % 100), usb, st);
++		uint32_t mv = 0, ma = 0, deg = 0, st = 0, ty = 0, bus = 0;
++		bool ok_mv = a8750_mca_get(A8750_MCA_PACK_VBAT, &mv);
++		bool ok_ma = a8750_mca_get(A8750_MCA_PACK_IBAT, &ma);
++		bool ok_deg = a8750_mca_get(A8750_MCA_PACK_TBAT, &deg);
++		bool ok_st = a8750_mca_get(A8750_MCA_CHG_STATUS, &st);
++		bool ok_ty = a8750_mca_get(A8750_MCA_CHG_TYPE, &ty);
++		bool ok_bus = a8750_mca_get(A8750_MCA_BUS_VOLT, &bus);
++		bool good = ok_mv && ok_ma && ok_deg && ok_st;
++		uint64_t now = now_us();
++
++		lck_mtx_lock(&a8750_bm_mtx);
++		if (good) {
++			a8750_mca.valid = true;
++			a8750_mca.vbat_mv = (int32_t)mv;
++			a8750_mca.ibat_ma = (int32_t)ma;
++			a8750_mca.tbat_c = (int32_t)deg;
++			a8750_mca.chg_status = st;
++			if (ok_ty) a8750_mca.chg_type = ty;
++			if (ok_bus) a8750_mca.bus_uv = bus;
++			a8750_mca.updated_us = now;
++			a8750_mca.answers = a8750_bm.answers;
++			a8750_mca.timeouts = 0u;
++			a8750_mca.notices = a8750_bm.notices;
++		} else {
++			a8750_mca.timeouts++;
++		}
++		lck_mtx_unlock(&a8750_bm_mtx);
++		if (round < 4u || round % 6u == 0u || !good) {
++			say("battmgr: MCA %s vbat=%dmV ibat=%dmA tbat=%dC status=%u type=%u bus=%uuV (ok=%u%u%u%u%u%u notices=%u ans=%u)\n",
++			    good ? "ok" : "NO ANSWER", (int)(int32_t)mv, (int)(int32_t)ma, (int)(int32_t)deg,
++			    st, ty, bus, ok_mv ? 1u : 0u, ok_ma ? 1u : 0u, ok_deg ? 1u : 0u, ok_st ? 1u : 0u,
++			    ok_ty ? 1u : 0u, ok_bus ? 1u : 0u, a8750_bm.notices,
++			    __atomic_load_n(&a8750_bm.answers, __ATOMIC_ACQUIRE));
++		}
++		if (charge_mode != 0u && good && !snap_done) {
++			snap_done = true;
++			a8750_mca_snapshot("pre");
++			if (charge_mode == 2u) {
++				say("battmgr: mca_charge=2 snapshot only; no writes\n");
++			}
++		}
++		if (charge_mode == 1u && good && ok_bus) {
++			bool vbus_on = bus > 4000000u && bus < 15000000u;
++			int zone = a8750_temp_zone((int32_t)deg);
++			bool temp_block = (zone >= 5 || zone <= -5);
++			if (ap_done && temp_block) {
++				uint32_t dres = 0;
++				(void)a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 0, &dres);
++				ap_done = false;
++				hot_off = true;
++				last_zone = zone;
++				say("battmgr: MCA temp %dC out of range -> en=0 res=%#x\n", (int)(int32_t)deg, dres);
++			}
++			if (!vbus_on) {
++				if (ap_done) {
++					uint32_t dres = 0;
++					(void)a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 0, &dres);
++					ap_done = false;
++					ap_type = 0xffffffffu;
++					say("battmgr: MCA vbus off -> en=0 res=%#x\n", dres);
++				}
++				hot_off = false;
++				last_zone = 99;
++			} else if (!ap_done) {
++				if (temp_block) {
++					if (!hot_off) {
++						uint32_t dres = 0;
++						(void)a8750_mca_write_u8(A8750_MCA_ENABLE_CHG, 0, &dres);
++						hot_off = true;
++						say("battmgr: MCA temp %dC skip charging -> en=0 res=%#x\n",
++						    (int)(int32_t)deg, dres);
++					}
++				} else {
++					bool ready = false;
++					if (hot_off) {
++						if ((int32_t)deg < 48 && (int32_t)deg >= -5) {
++							hot_off = false;
++							ready = true;
++						}
++					} else if (ok_ty && ty != 0u) {
++						ready = true;
++					} else if (round >= 4u) {
++						ready = true;
++					}
++					if (ready) {
++						a8750_mca_apply_charging(ty, (int32_t)deg);
++						ap_done = true;
++						ap_type = ty;
++						last_zone = zone;
++						last_apply_round = round;
++						a8750_mca_snapshot("post");
++					}
++				}
++			} else if (ok_ty && ty != 0u && ty != ap_type && (round - last_apply_round) >= 1u) {
++				say("battmgr: MCA charger type changed %u -> %u; reapplying\n", ap_type, ty);
++				a8750_mca_apply_charging(ty, (int32_t)deg);
++				ap_type = ty;
++				last_zone = zone;
++				last_apply_round = round;
++				a8750_mca_snapshot("post");
++			} else if (!temp_block && zone != last_zone && (round - last_apply_round) >= 1u) {
++				say("battmgr: MCA temp zone %d -> %d (tbat=%dC); reapplying\n",
++				    last_zone, zone, (int)(int32_t)deg);
++				a8750_mca_apply_charging(ty, (int32_t)deg);
++				ap_type = ty;
++				last_zone = zone;
++				last_apply_round = round;
++				a8750_mca_snapshot("post");
++			}
++			if (ap_done && round > 0u && round % 15u == 0u) {
++				uint32_t en = 0, icl = 0, ichg = 0, sus = 0, st2 = 0;
++				bool e1 = a8750_mca_get(A8750_MCA_ENABLE_CHG, &en);
++				bool e2 = a8750_mca_get(A8750_MCA_INPUT_CURR_LMT, &icl);
++				bool e3 = a8750_mca_get(A8750_MCA_CHG_CURR, &ichg);
++				bool e4 = a8750_mca_get(A8750_MCA_INPUT_SUSPEND, &sus);
++				bool e5 = a8750_mca_get(A8750_MCA_CHG_STATUS, &st2);
++				say("battmgr: MCA run en=%s%u icl=%s%u ichg=%s%u suspend=%s%u status=%s%u\n",
++				    e1 ? "" : "?", en & 0xffu, e2 ? "" : "?", icl, e3 ? "" : "?", ichg,
++				    e4 ? "" : "?", sus & 0xffu, e5 ? "" : "?", st2);
+ 			}
+-		} else if (round == 0) {
+-			say("battmgr: PMIC_RTR_ADSP_APPS standard query unsupported (ok=%u cap=%u); use battery_sm8750=1 BQ27Z561\n",
+-			    ok ? 1u : 0u, cap);
+-			break;
+ 		}
+-		for (unsigned ms = 0; ms < 10000u && !adsp_leaving; ms += 100u) {
++		uint32_t period = good ? 2000u : 8000u;
++		for (unsigned ms = 0; ms < period && !adsp_leaving; ms += 100u) {
+ 			sleep_ms(100);
+ 		}
+ 	}
+diff --git a/drivers/board/battery_sm8750.c b/drivers/board/battery_sm8750.c
+index 9f9b0fe..0aa5ad7 100644
+--- a/drivers/board/battery_sm8750.c
++++ b/drivers/board/battery_sm8750.c
+@@ -32,6 +32,7 @@
+ #include "log.h"
+ #include "mmio.h"
+ #include "time.h"
++#include "haotian_mca.h"
+ 
+ #define say(...) hakios_say("batt8750: " __VA_ARGS__)
+ 
+@@ -265,9 +266,52 @@ battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 				last_curr_ma = curr_ma;
+ 			}
+ 			int32_t temp_c100 = ((int32_t)temp_dk - 2731) * 10;
+-			bool charging = curr_ma > 20;
++			bool gauge_charging = curr_ma > 20;
++			struct hakios_mca_telemetry mca;
++			bool mca_ok;
++			bool external = gauge_charging;
++			int status = gauge_charging ? (soc >= 100u ? 4 : 1) : 2;
++			static int last_mca_status = -1, last_mca_ext = -1;
++			static uint32_t last_mca_type = 0xffffffffu;
+ 			struct hakios_battery_state b = { .size = sizeof(b) };
+ 
++			bzero(&mca, sizeof(mca));
++			mca_ok = hakios_adsp_sm8750_mca_telemetry(&mca) && mca.valid &&
++			    mca.updated_us != 0 && (now_us() - mca.updated_us) < 15000000ULL;
++			if (mca_ok) {
++				if (mca.bus_uv > 4000000u || (mca.chg_status >= 1u && mca.chg_status <= 5u) ||
++				    gauge_charging) {
++					external = true;
++				}
++				/* MCA 0x2001 is the charge state machine, not Linux POWER_SUPPLY_STATUS:
++				 * 0 inhibit, 1 trickle, 2 precharge, 3 fullon, 4 taper, 5 termination,
++				 * 6 pause, 7 charging_disabled, 8 invalid. BQ27Z561 current sign is
++				 * the ground truth for net charging; MCA 1..4 means charging active. */
++				if (gauge_charging) {
++					status = (soc >= 100u) ? 4 : 1;
++				} else if (mca.chg_status == 5u) {
++					status = 4;
++				} else if (mca.chg_status >= 1u && mca.chg_status <= 4u) {
++					status = 1;
++				} else {
++					status = external ? 3 : 2;
++				}
++				if ((int)mca.chg_status != last_mca_status || (int)external != last_mca_ext ||
++				    mca.chg_type != last_mca_type) {
++					last_mca_status = (int)mca.chg_status;
++					last_mca_ext = (int)external;
++					last_mca_type = mca.chg_type;
++					say("MCA link: ext=%d raw_status=%u mapped_status=%d type=%u vbus=%umV ibat=%dmA (gauge I=%dmA)\n",
++					    external ? 1 : 0, mca.chg_status, status, mca.chg_type,
++					    (unsigned)(mca.bus_uv / 1000u), (int)mca.ibat_ma, (int)curr_ma);
++				}
++			} else if (last_mca_status != -2) {
++				last_mca_status = -2;
++				last_mca_ext = -1;
++				last_mca_type = 0xffffffffu;
++				say("MCA link unavailable; using BQ27Z561 current sign for charger state\n");
++			}
++
+ 			bool rem_ok = bq_read_u16_retry(BQ_REG_REM_CAP, &rem);
+ 			bool full_ok = bq_read_u16_retry(BQ_REG_FULL_CAP, &full);
+ 			if (full_ok && full >= 2000u && full <= 10000u) last_full = full;
+@@ -292,8 +336,11 @@ battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 			b.current_ua = (int32_t)curr_ma * 1000;
+ 			b.temperature_hundredths = temp_c100;
+ 			b.present = 1;
+-			b.external = charging ? 1 : 0;
+-			b.status = charging ? (soc >= 100u ? 4 : 1) : 2;
++			b.external = external ? 1 : 0;
++			b.status = status;
++			if (mca_ok) {
++				b.usb_voltage_uv = (int32_t)mca.bus_uv;
++			}
+ 			b.charge_uah = (int32_t)rem * 1000;
+ 			b.full_uah = (int32_t)full * 1000;
+ 			b.design_uah = (int32_t)last_design * 1000;
+@@ -301,9 +348,11 @@ battery_sm8750_thread(__unused void *arg, __unused wait_result_t wr)
+ 			hakios_battery_report(&b);
+ 			fails = 0;
+ 			if (round < 2u || round % 12u == 0) {
+-				say("BQ27Z561@0x55: SOC=%u%% V=%umV I=%dmA T=%d.%02dC rem=%u full=%u cyc=%u\n",
++				say("BQ27Z561@0x55: SOC=%u%% V=%umV I=%dmA T=%d.%02dC rem=%u full=%u cyc=%u ext=%d st=%d%s\n",
+ 				    soc, mv, (int)curr_ma, temp_c100 / 100,
+-				    (temp_c100 < 0 ? -temp_c100 : temp_c100) % 100, rem, full, last_cycles);
++				    (temp_c100 < 0 ? -temp_c100 : temp_c100) % 100, rem, full, last_cycles,
++				    external ? 1 : 0, status,
++				    mca_ok ? " (MCA)" : " (gauge)");
+ 			}
+ 		} else {
+ 			pending_soc = -1;
+diff --git a/drivers/board/haotian_mca.h b/drivers/board/haotian_mca.h
+new file mode 100644
+index 0000000..1afbae2
+--- /dev/null
++++ b/drivers/board/haotian_mca.h
+@@ -0,0 +1,28 @@
++/*
++ * Xiaomi charge manager (MCA) telemetry for SM8750 (haotian / Xiaomi 15 Pro),
++ * read over ADSP PMIC_RTR_ADSP_APPS by drivers/board/adsp_sm8750.c and handed
++ * to the BQ27Z561 battery reporter in drivers/board/battery_sm8750.c.
++ */
++#ifndef HAKIOS_HAOTIAN_MCA_H
++#define HAKIOS_HAOTIAN_MCA_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct hakios_mca_telemetry {
++	bool valid;
++	uint32_t chg_status;    /* 0x2001: MCA charge state (0 inhibit, 1 trickle, 2 precharge, 3 fullon, 4 taper, 5 termination, 6 pause, 7 charging_disabled, 8 invalid) */
++	uint32_t chg_type;      /* 0x2002: charger type */
++	int32_t vbat_mv;        /* 0x2026: pack voltage, mV */
++	int32_t ibat_ma;        /* 0x2027: pack current, mA (positive while charging) */
++	int32_t tbat_c;         /* 0x202a: pack temperature, degrees C */
++	uint32_t bus_uv;        /* 0x20002: VBUS voltage, uV */
++	uint64_t updated_us;    /* now_us() when the sample was taken */
++	uint32_t answers;       /* MCA/property answers seen */
++	uint32_t timeouts;      /* consecutive unanswered polls */
++	uint32_t notices;       /* ADSP notices seen on PMIC_RTR_ADSP_APPS */
++};
++
++bool hakios_adsp_sm8750_mca_telemetry(struct hakios_mca_telemetry *out);
++
++#endif /* HAKIOS_HAOTIAN_MCA_H */
