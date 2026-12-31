@@ -103,7 +103,7 @@ for pat in "'board.dts'" "'soc.dtsi'" "'upstream.lock'" "'patches/*.patch'" "'to
            "'uefi/patches/**'" "'README.md'" "'patches/gpu2/*.patch'"; do
 	if LC_ALL=C grep -q -F -- "$pat" "$WF"; then ok "kernel-macos.yml path trigger $pat"; else fail "kernel-macos.yml path trigger missing $pat"; fi
 done
-for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-bb26.dylib' 'tools/inject_bb26.c' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-vt.dylib' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'mkxpc' \
+for lit in 'HakiosAudio' 'HakiosAudio.plist' 'libhakios26.dylib' 'libhakios-brightness.dylib' 'libhakios-cellular.dylib' 'tools/inject_cellular.m' 'libhakios-bb26.dylib' 'tools/inject_bb26.c' 'libhakios-sms.dylib' 'libhakios-calls.dylib' 'tools/inject_sms.m' 'tools/inject_calls.m' 'libhakios-audiomxd.dylib' 'tools/inject_audiomxd.c' 'libhakios-vt.dylib' 'libhakios-gnss.dylib' 'libhakios-locationd.dylib' 'xtra_fetch' 'nfc_bridge' 'tools/nfc_bridge.c' 'hakios_nfcd' 'tools/hakios_nfcd.m' 'nfc_corenfc_test' 'tools/nfc_corenfc_test.m' 'mkxpc' \
            'verify-build-gates.sh --static' 'verify-build-gates.sh --built' 'build-manifest.json' \
            'tools/haptic_check.c' 'haptic_check' 'pack_boot_payload.py' 'qemu_boot_test.py' \
            'test-boot-interface.py' 'OpenDuet.fd' 'boot/xnuloader/build.sh' 'uefi/build.sh'; do
@@ -534,6 +534,7 @@ for a in darwin26-arm64e/HakiosAudio darwin26-arm64e/HakiosAudio.plist darwin26-
          darwin26-arm64e/libhakios-vt.dylib \
          darwin26-arm64e/libhakios-gnss.dylib darwin26-arm64e/libhakios-locationd.dylib \
          darwin26-arm64e/xtra_fetch darwin26-arm64e/nfc_bridge \
+         darwin26-arm64e/hakios_nfcd darwin26-arm64e/nfc_corenfc_test \
          darwin26-arm64e/libhakios-console.dylib darwin26-arm64e/libhakios-mad.dylib \
          darwin26-arm64e/libhakios-sb.dylib darwin26-arm64e/liblocationd-silo.dylib \
          darwin26-arm64e/mkxpc darwin26-arm64e/rwtouch darwin26-arm64e/init \
@@ -606,6 +607,8 @@ has "$DIR/darwin26-arm64e/libhakios-gnss.dylib" 'pvtm-submit-gps' 'gpsd live cal
 has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" 'hklocd: pid=' 'locationd image attribution'
 has "$DIR/darwin26-arm64e/libhakios-locationd.dylib" '#hklocd,accuracy,23G90' 'locationd 23G90 accuracy bundle probe (kernel-0224)'
 has "$DIR/darwin26-arm64e/mkxpc" 'gpsd_compat=1' 'mkxpc includes opt-in gpsd_compat=1 mode'
+has "$DIR/darwin26-arm64e/hakios_nfcd" 'com.apple.nfcd.service.corenfc' 'hakios_nfcd serves com.apple.nfcd.service.corenfc'
+has "$DIR/darwin26-arm64e/nfc_corenfc_test" 'NFCTagReaderSession' 'nfc_corenfc_test exercises CoreNFC NFCTagReaderSession'
 has "$KERN" 'MCA type 50, holding fallback until stable' 'kernel includes MCA type 50 recovery debounce (kernel-0223)'
 has "$KERN" 'nfc8750: ro_probe ' 'kernel includes read-only nfc_probe=1 diagnostic (kernel-0226)'
 for arg in dpu_clean fb_match th_guard scmi_pace dpu_sync fb_latch fb_cadence fb_fence_wait fb_step fb_direct fb_still touch_rate gnss_live gnss_probe vm_usercopy; do

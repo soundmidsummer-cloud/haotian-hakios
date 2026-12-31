@@ -526,7 +526,7 @@ REQ_D26=(
 	libhakios-bb26.dylib
 	libhakios-sms.dylib libhakios-calls.dylib libhakios-audiomg.dylib libhakios-audiomxd.dylib libhakios-chrono.dylib
 	liblocationd-silo.dylib libhakios-gnss.dylib libhakios-locationd.dylib
-	xtra_fetch nfc_bridge
+	xtra_fetch nfc_bridge hakios_nfcd nfc_corenfc_test
 )
 for item in "${REQ_D26[@]}"; do
 	if [ ! -f "$D26_DIR/$item" ] || [ ! -s "$D26_DIR/$item" ]; then
@@ -651,6 +651,14 @@ cp "$D26_DIR/xtra_fetch" "$TREE/bin/xtra_fetch"
 chmod 755 "$TREE/bin/xtra_fetch"
 cp "$D26_DIR/nfc_bridge" "$TREE/bin/nfc_bridge"
 chmod 755 "$TREE/bin/nfc_bridge"
+if [ -f "$D26_DIR/hakios_nfcd" ]; then
+	cp "$D26_DIR/hakios_nfcd" "$TREE/bin/hakios_nfcd"
+	chmod 755 "$TREE/bin/hakios_nfcd"
+fi
+if [ -f "$D26_DIR/nfc_corenfc_test" ]; then
+	cp "$D26_DIR/nfc_corenfc_test" "$TREE/bin/nfc_corenfc_test"
+	chmod 755 "$TREE/bin/nfc_corenfc_test"
+fi
 
 for dylib in "$D26_DIR"/*.dylib; do
 	cp "$dylib" "$TREE/lib/"
@@ -1039,6 +1047,43 @@ BT_UNSINK
 		else
 			echo "   xpc-sink  /hakios/bin/pandora_sink + com.hakios.xpc-sink.plist (wifip2pd live; BT sunk)"
 		fi
+	fi
+	if [ -f "$D26_DIR/hakios_nfcd" ]; then
+		mkdir -p "$TREE/etc/launchd"
+		cat > "$TREE/etc/launchd/com.hakios.corenfc.plist" <<'CORENFC'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.hakios.corenfc</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.nfcd.service.corenfc</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/hakios_nfcd</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>
+CORENFC
+		echo "   corenfc   /hakios/bin/hakios_nfcd + com.hakios.corenfc.plist (on-demand com.apple.nfcd.service.corenfc)"
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then
 		# mkxpc runs as PID 1: bindfs-mounts a generated /System/Library/xpc/launchd.plist, then execs launchd.ios

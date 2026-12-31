@@ -832,12 +832,30 @@ jobs:
           chmod 755 "$D26/xtra_fetch"
           codesign --force --sign - "$D26/xtra_fetch"
           file "$D26/xtra_fetch" | grep -q 'arm64e'
-          # NFC NCI 2.0 / NDEF userspace bridge for ST21NFC@0x08 (/dev/hakios-nfc, zero Apple Pay/eSE)
+          # NFC NCI 2.0 / NDEF userspace bridge + CoreNFC XPC daemon (com.apple.nfcd.service.corenfc, zero Apple Pay/eSE)
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -O2 \
             -o "$D26/nfc_bridge" "$PWD/tools/nfc_bridge.c"
           chmod 755 "$D26/nfc_bridge"
           codesign --force --sign - "$D26/nfc_bridge"
           file "$D26/nfc_bridge" | grep -q 'arm64e'
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -O2 -DNFCD_BRIDGE_HOST_TEST=1 -c \
+            "$PWD/tools/nfc_bridge.c" -o "$RUNNER_TEMP/nfc_bridge_core.o"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -O2 -fobjc-arc -framework Foundation \
+            -I"$PWD/tools" "$PWD/tools/hakios_nfcd.m" "$RUNNER_TEMP/nfc_bridge_core.o" \
+            -o "$D26/hakios_nfcd"
+          chmod 755 "$D26/hakios_nfcd"
+          codesign --force --sign - "$D26/hakios_nfcd"
+          file "$D26/hakios_nfcd" | grep -q 'arm64e'
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0"><dict><key>com.apple.developer.nfc.readersession.formats</key><array><string>NDEF</string><string>TAG</string></array></dict></plist>' \
+            > "$RUNNER_TEMP/corenfc_ent.plist"
+          xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -O2 -fobjc-arc -framework Foundation \
+            -o "$D26/nfc_corenfc_test" "$PWD/tools/nfc_corenfc_test.m"
+          chmod 755 "$D26/nfc_corenfc_test"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/corenfc_ent.plist" "$D26/nfc_corenfc_test"
+          file "$D26/nfc_corenfc_test" | grep -q 'arm64e'
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -dynamiclib -install_name /hakios/lib/libhakios-console.dylib \
             -o "$D26/libhakios-console.dylib" "$KROOT/darwin/userland/console_log.c"
           xcrun --sdk iphoneos clang "${DYN_FLAGS[@]}" -DHAKIOS_IOS27 -bundle -framework CoreFoundation \

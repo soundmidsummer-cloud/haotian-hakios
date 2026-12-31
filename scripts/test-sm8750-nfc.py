@@ -397,6 +397,7 @@ BRIDGE_TEST_C = r'''
 
 #define NFCD_BRIDGE_HOST_TEST 1
 #include "nfc_bridge.c"
+#include "hakios_nfcd_core.h"
 
 struct mock_bridge {
 	uint8_t tx_log[32][RWNFC_NCI_MAX_FRAME];
@@ -593,11 +594,60 @@ static void test_ndef_t3t_and_ipc_standby(void) {
 	assert(rwnfc_standby_poll_timeout_ms(&sv, 7000ULL, 0ULL) == -1);
 }
 
+static void test_corenfc_daemon_policy(void) {
+	/* Feature bitmask policy: allow reader bits 0x1/0x3 only when /dev/hakios-nfc exists */
+	assert(hknfc_features_supported(0x1ULL, true));
+	assert(hknfc_features_supported(0x3ULL, true));
+	assert(!hknfc_features_supported(0x1ULL, false));
+	assert(!hknfc_features_supported(0x0ULL, true));
+	assert(!hknfc_features_supported(0x4ULL, true));
+	assert(!hknfc_features_supported(0x21ULL, true));
+
+	/* Session type allow/block list (verified against 23G90 libnfshared) */
+	assert(hknfc_session_type_allowed("NDEFReader"));
+	assert(hknfc_session_type_allowed("TagReader"));
+	assert(hknfc_session_type_allowed("ISO15693Reader"));
+	assert(!hknfc_session_type_allowed("VASReader"));
+	assert(!hknfc_session_type_allowed("PaymentTagReader"));
+	assert(!hknfc_session_type_allowed("CardSession"));
+	assert(!hknfc_session_type_allowed(NULL));
+
+	/* NCI -> NearField NFTag mapping (including live-observed ST54L MIFARE Classic proto=0x90 sak=0x08) */
+	struct hknfc_tag_meta m;
+	hknfc_map_nci_tag(0x00u, 0x90u, 0x08u, &m);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE_CLASSIC && !m.ndef_capable);
+	hknfc_map_nci_tag(0x00u, 0x04u, 0x20u, &m);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_GENERIC_4A && m.ndef_capable);
+	hknfc_map_nci_tag(0x00u, 0x02u, 0x00u, &m);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE_UL && m.ndef_capable);
+	hknfc_map_nci_tag(0x01u, 0x04u, 0x00u, &m);
+	assert(m.technology == HKNFC_NFTECH_B && m.type == HKNFC_NFTYPE_GENERIC_4B && m.ndef_capable);
+	hknfc_map_nci_tag(0x02u, 0x03u, 0x00u, &m);
+	assert(m.technology == HKNFC_NFTECH_F && m.type == HKNFC_NFTYPE_FELICA && m.ndef_capable);
+	hknfc_map_nci_tag(0x06u, 0x06u, 0x00u, &m);
+	assert(m.technology == HKNFC_NFTECH_ISO15693 && m.type == HKNFC_NFTYPE_ISO15693 && m.ndef_capable);
+
+	/* RF_DEACTIVATE_CMD (Discovery) builder */
+	uint8_t deact[4];
+	hknfc_build_rf_deactivate_discovery(deact);
+	assert(deact[0] == 0x21u && deact[1] == 0x06u && deact[2] == 0x01u && deact[3] == 0x03u);
+
+	/* Transceive payment/Apple Pay/EMV/HomeKey/VAS AID guard (short & extended Lc) */
+	uint8_t visa_short[] = { 0x00, 0xa4, 0x04, 0x00, 0x07, 0xa0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10 };
+	uint8_t ppse_ext[] = { 0x00, 0xa4, 0x04, 0x00, 0x00, 0x00, 0x0e,
+	                       '2','P','A','Y','.','S','Y','S','.','D','D','F','0','1' };
+	uint8_t ndef_sel[] = { 0x00, 0xa4, 0x04, 0x00, 0x07, 0xd2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01 };
+	assert(hknfc_transceive_is_blocked(visa_short, sizeof(visa_short), rwnfc_aid_is_blocked));
+	assert(hknfc_transceive_is_blocked(ppse_ext, sizeof(ppse_ext), rwnfc_aid_is_blocked));
+	assert(!hknfc_transceive_is_blocked(ndef_sel, sizeof(ndef_sel), rwnfc_aid_is_blocked));
+}
+
 int main(void) {
 	test_apple_pay_and_emv_hard_block();
 	test_pbf_and_apdu_chaining();
 	test_ndef_t3t_and_ipc_standby();
-	printf("nfc_bridge host tests: ALL PASS\n");
+	test_corenfc_daemon_policy();
+	printf("nfc_bridge + hakios_nfcd_core host tests: ALL PASS\n");
 	return 0;
 }
 '''
