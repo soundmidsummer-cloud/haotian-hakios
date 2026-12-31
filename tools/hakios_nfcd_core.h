@@ -35,7 +35,18 @@
 #define HKNFC_NFTECH_F                  4u
 #define HKNFC_NFTECH_ISO15693           8u
 
-/* NearField NFTagType values (verified against 23G90 libnfshared.dylib NFTagInternal.m) */
+/*
+ * NearField NFTagType values (verified by disassembling 23G90 CoreNFC-366.9.1
+ * -[NFCTagReaderSession didDetectTags:connectedTagIndex:] & -[NFCMiFareTag initWithSession:tag:startupConfig:]):
+ *   0x03 Generic 4A -> NFCISO7816Tag
+ *   0x06 Generic 4B -> NFCISO7816Tag
+ *   0x07 FeliCa     -> NFCFeliCaTag
+ *   0x08 ISO15693   -> NFCISO15693Tag
+ *   0x09 MiFare     -> NFCMiFareTag (NFCMiFareUnknown, incl. MIFARE Classic)
+ *   0x0e MiFare UL  -> NFCMiFareTag (NFCMiFareUltralight)
+ *   0x0f MiFare+    -> NFCMiFareTag (NFCMiFarePlus)
+ *   0x10 DESFire    -> NFCMiFareTag (NFCMiFareDESFire)
+ */
 #define HKNFC_NFTYPE_GENERIC_A          1u
 #define HKNFC_NFTYPE_GENERIC_3A         2u
 #define HKNFC_NFTYPE_GENERIC_4A         3u
@@ -46,10 +57,9 @@
 #define HKNFC_NFTYPE_ISO15693           8u
 #define HKNFC_NFTYPE_MIFARE             9u
 #define HKNFC_NFTYPE_NFCIP              10u
-#define HKNFC_NFTYPE_MIFARE_CLASSIC     11u
-#define HKNFC_NFTYPE_MIFARE_UL          12u
-#define HKNFC_NFTYPE_MIFARE_PLUS        13u
-#define HKNFC_NFTYPE_MIFARE_DESFIRE     14u
+#define HKNFC_NFTYPE_MIFARE_UL          14u
+#define HKNFC_NFTYPE_MIFARE_PLUS        15u
+#define HKNFC_NFTYPE_MIFARE_DESFIRE     16u
 
 /* ST ST21NFC / ST54L proprietary MIFARE protocol code (from /odm/etc/libnfc-hal-st.conf) */
 #define HKNFC_PROTO_ST_MIFARE           0x90u
@@ -104,10 +114,11 @@ hknfc_map_nci_tag(uint8_t rf_tech_mode, uint8_t rf_protocol, uint8_t sak,
 			out->ndef_capable = true;
 		} else if (rf_protocol == HKNFC_PROTO_ST_MIFARE ||
 		           sak == 0x08u || sak == 0x18u || sak == 0x09u) {
-			out->type = HKNFC_NFTYPE_MIFARE_CLASSIC;
+			/* 23G90 NFCTagReaderSession wraps 0x09/0x0e/0x0f/0x10 as NFCMiFareTag */
+			out->type = HKNFC_NFTYPE_MIFARE;
 			out->ndef_capable = false;
 		} else {
-			out->type = HKNFC_NFTYPE_GENERIC_A;
+			out->type = HKNFC_NFTYPE_MIFARE;
 			out->ndef_capable = false;
 		}
 	} else if (rf_tech_mode == 0x01u) { /* NFC-B */

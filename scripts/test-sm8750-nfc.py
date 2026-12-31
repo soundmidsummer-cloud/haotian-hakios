@@ -622,20 +622,20 @@ static void test_corenfc_daemon_policy(void) {
 	assert(!hknfc_session_type_allowed("CardSession"));
 	assert(!hknfc_session_type_allowed(NULL));
 
-	/* NCI -> NearField NFTag mapping (including live-observed ST54L MIFARE Classic proto=0x90 sak=0x08) */
+	/* NCI -> NearField NFTag mapping (verified against 23G90 NFCTagReaderSession didDetectTags:) */
 	struct hknfc_tag_meta m;
 	hknfc_map_nci_tag(0x00u, 0x90u, 0x08u, &m);
-	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE_CLASSIC && !m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE && m.type == 9u && !m.ndef_capable);
 	hknfc_map_nci_tag(0x00u, 0x04u, 0x20u, &m);
-	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_GENERIC_4A && m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_GENERIC_4A && m.type == 3u && m.ndef_capable);
 	hknfc_map_nci_tag(0x00u, 0x02u, 0x00u, &m);
-	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE_UL && m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_A && m.type == HKNFC_NFTYPE_MIFARE_UL && m.type == 14u && m.ndef_capable);
 	hknfc_map_nci_tag(0x01u, 0x04u, 0x00u, &m);
-	assert(m.technology == HKNFC_NFTECH_B && m.type == HKNFC_NFTYPE_GENERIC_4B && m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_B && m.type == HKNFC_NFTYPE_GENERIC_4B && m.type == 6u && m.ndef_capable);
 	hknfc_map_nci_tag(0x02u, 0x03u, 0x00u, &m);
-	assert(m.technology == HKNFC_NFTECH_F && m.type == HKNFC_NFTYPE_FELICA && m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_F && m.type == HKNFC_NFTYPE_FELICA && m.type == 7u && m.ndef_capable);
 	hknfc_map_nci_tag(0x06u, 0x06u, 0x00u, &m);
-	assert(m.technology == HKNFC_NFTECH_ISO15693 && m.type == HKNFC_NFTYPE_ISO15693 && m.ndef_capable);
+	assert(m.technology == HKNFC_NFTECH_ISO15693 && m.type == HKNFC_NFTYPE_ISO15693 && m.type == 8u && m.ndef_capable);
 
 	/* RF_DEACTIVATE_CMD (Discovery) builder */
 	uint8_t deact[4];
