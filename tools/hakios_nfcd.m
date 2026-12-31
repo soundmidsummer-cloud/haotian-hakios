@@ -142,7 +142,9 @@ nfcd_log(const char *fmt, ...)
 static NSError *
 nfcd_error(NSInteger code, NSString *desc)
 {
-	return [NSError errorWithDomain:@"NFCError"
+	/* 23G90 CoreNFC checks [error.domain isEqualToString:@"nfcd"] to treat
+	 * daemon rejections as terminal (avoiding 5x XPC retry loops). */
+	return [NSError errorWithDomain:@"nfcd"
 	                           code:code
 	                       userInfo:@{ NSLocalizedDescriptionKey: desc ?: @"NFC error" }];
 }

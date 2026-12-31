@@ -134,6 +134,10 @@ main(int argc, char **argv)
 			ctest_log("dlopen CoreNFC failed: %s", dlerror());
 			return 1;
 		}
+		Protocol *pTagDel = objc_getProtocol("NFCTagReaderSessionDelegate");
+		if (pTagDel != NULL) {
+			(void)class_addProtocol([HKCoreNFCTestDelegate class], pTagDel);
+		}
 		Class clsBase = NSClassFromString(@"NFCReaderSession");
 		Class clsNDEF = NSClassFromString(@"NFCNDEFReaderSession");
 		Class cls15693 = NSClassFromString(@"NFCISO15693ReaderSession");
