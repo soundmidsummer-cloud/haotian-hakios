@@ -1,0 +1,580 @@
+diff --git a/drivers/board/bt_hci.h b/drivers/board/bt_hci.h
+index a1626b7..036ab69 100644
+--- a/drivers/board/bt_hci.h
++++ b/drivers/board/bt_hci.h
+@@ -41,8 +41,9 @@
+ #define BT_Q_ADV_ADDRESS        0x80u   /* an advertising set's random address asked for before the set is made kept, and given it once it
+                                          * is (bt_adv_*) */
+ #define BT_Q_ACI_VSC            0x100u  /* 23G90 BT_CHIP=ACI BT vendor replies: >= 9 bytes after status with sub-opcode echo (K90) */
++#define BT_Q_NO_SCO             0x200u  /* reject unclocked SCO/eSCO setup (0x0408/0x0428) with Command Status 0x11 (Unsupported) */
+ #define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
+-                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_ACI_VSC)
++                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_ACI_VSC | BT_Q_NO_SCO)
+ 
+ /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
+ static inline unsigned
+@@ -92,6 +93,23 @@ bt_opcode(const uint8_t *c, unsigned n)
+ 	return n >= 4 && c[0] == BT_H4_COMMAND ? (uint16_t)(c[1] | (c[2] << 8)) : 0;
+ }
+ 
++/* Command Status for OPCODE with STATUS (e.g. 0x11 Unsupported Feature): 7-byte H4 event into EVENT */
++static inline unsigned
++bt_command_status(uint8_t *event, unsigned room, uint16_t opcode, uint8_t status)
++{
++	if (room < 7) {
++		return 0;
++	}
++	event[0] = BT_H4_EVENT;
++	event[1] = 0x0f;
++	event[2] = 0x04;
++	event[3] = status;
++	event[4] = 1;
++	event[5] = (uint8_t)opcode;
++	event[6] = (uint8_t)(opcode >> 8);
++	return 7;
++}
++
+ /* Command Complete for OPCODE with status 0 and DATA zero bytes after it, the first FIRST: into EVENT, its length */
+ static inline unsigned
+ bt_command_complete(uint8_t *event, unsigned room, uint16_t opcode, unsigned data, int first)
+@@ -235,6 +253,10 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
+ 	if (op == 0x204a && (quirks & BT_Q_LEGACY_LE)) {
+ 		return bt_command_complete(event, room, op, 1, 0x10);   /* (sixteen, what one such controller said itself) */
+ 	}
++	if ((op == 0x0408u || op == 0x0428u) && (quirks & BT_Q_NO_SCO)) {
++		/* SCO/eSCO PCM is not wired to WCN7861; refuse cleanly so the controller never wedges on unclocked SCO. */
++		return bt_command_status(event, room, op, 0x11u);
++	}
+ 	if ((op >> 10) != 0x3f || !(quirks & BT_Q_VENDOR)) {
+ 		return 0;
+ 	}
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index 22a26e9..dd26edd 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -770,6 +770,35 @@ static uint32_t translations;
+ static struct bt_adv adv;
+ static uint8_t adv_command[16], adv_held[64];
+ static unsigned adv_held_length;
++static bool controller_faulted;
++
++static bool
++carry_attempt_recovery(uint16_t failed_op, int err)
++{
++	static const uint8_t hw_err[] = { BT_H4_EVENT, 0x10u, 0x01u, 0x01u };
++	controller_faulted = true;
++	if (controller == NULL || controller->recover == NULL) {
++		return false;
++	}
++	say("bt: TX failed (err=%d, op=0x%04x); attempting controller recovery\n", err, failed_op);
++	if (!controller->recover()) {
++		return false;
++	}
++	controller_faulted = false;
++	lck_mtx_lock(&bt_host_lock);
++	tx_line.count = 0;
++	if (tx_waiting && tx_ring != NULL) {
++		tx_waiting = false;
++		(void)kern_channel_notify(tx_ring, 0);
++	}
++	lck_mtx_unlock(&bt_host_lock);
++	memset(pending, 0, sizeof(pending));
++	memset(&adv, 0, sizeof(adv));
++	adv_held_length = 0;
++	deliver(hw_err, sizeof(hw_err));
++	say("bt: controller recovered; delivered HCI_Hardware_Error to bluetoothd\n");
++	return true;
++}
+ 
+ static void
+ carry(__unused void *parameter, __unused wait_result_t result)
+@@ -814,6 +843,9 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 				memset(pending, 0, sizeof(pending));
+ 				memset(&adv, 0, sizeof(adv));
+ 				adv_held_length = 0;
++				if (controller_faulted && carry_attempt_recovery(0u, EIO)) {
++					break;
++				}
+ 			}
+ 			if (n < 0) {
+ 				say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
+@@ -915,10 +947,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
+ 					}
+ 					trace_packet('~', translated, t);
+-					if (controller->send(translated, t) == 0) {
++					int tx_err = controller->send(translated, t);
++					if (tx_err == 0) {
+ 						sent++;
+ 					} else {
+ 						pending[slot].sent = 0;
++						if (carry_attempt_recovery(asked, tx_err)) {
++							break;
++						}
+ 					}
+ 					continue;
+ 				}
+@@ -927,15 +963,21 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 				answered_here++;
+ 				trace_packet('=', answer, (unsigned)length);
+ 				deliver(answer, (unsigned)length);
+-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
+-				sent++;
+-				if (quirks & BT_Q_ADV_ADDRESS) {
+-					bt_adv_sent(&adv, to_controller, (unsigned)n);
+-				}
+ 			} else {
+-				lck_mtx_lock(&bt_host_lock);
+-				tx_dropped += (unsigned)n;
+-				lck_mtx_unlock(&bt_host_lock);
++				int tx_err = controller->send(to_controller, (unsigned)n);
++				if (tx_err == 0) {
++					sent++;
++					if (quirks & BT_Q_ADV_ADDRESS) {
++						bt_adv_sent(&adv, to_controller, (unsigned)n);
++					}
++				} else {
++					lck_mtx_lock(&bt_host_lock);
++					tx_dropped += (unsigned)n;
++					lck_mtx_unlock(&bt_host_lock);
++					if (carry_attempt_recovery(bt_opcode(to_controller, (unsigned)n), tx_err)) {
++						break;
++					}
++				}
+ 			}
+ 		}
+ 		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
+diff --git a/drivers/board/bt_uart.c b/drivers/board/bt_uart.c
+index ff57148..77df525 100644
+--- a/drivers/board/bt_uart.c
++++ b/drivers/board/bt_uart.c
+@@ -29,8 +29,13 @@
+ 
+ static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write, sleep_clk_write;
+ static bool returning, enable_changed, vin_changed, pull_changed, sleep_clk_changed, gpio19_changed, uart_changed, pins_changed, rcg_changed;
+-static bool ibs_enabled, ibs_sleeping;
++static bool ibs_enabled, ibs_sleeping, bt_peri_mode;
+ static unsigned peri_notified;
++#define BT_RECOVER_MAX          8u
++#define BT_RECOVER_COOLDOWN_US  5000000ull
++static unsigned bt_recover_attempts;
++static uint64_t bt_recover_last_us;
++static bool wcn_peri_bringup(bool full);
+ static uint32_t rail[8], rf_clock, saved_rcg[5], saved_pins[5], saved_gpio19;
+ static uint8_t saved_vin, saved_pull, saved_sleep_clk[5];
+ static struct hakios_cc gcc_cc = { .name = "gcc" };
+@@ -508,6 +513,26 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
+ 	return false;
+ }
+ 
++static bool
++uart_set_rcg_115200(void)
++{
++	if (!wait_clear(RCG(0), 1, 500)) {
++		hakios_say("bt-uart: RCG busy before 115200 reset\n");
++		return false;
++	}
++	/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
++	wr(RCG(8), 384);
++	wr(RCG(12), (~(15625u - 384)) & 0xffff);
++	wr(RCG(16), (~15625u) & 0xffff);
++	wr(RCG(4), 1 | (6 << 8) | (2 << 12));
++	wr(RCG(0), rd(RCG(0)) | 3u);
++	if (!wait_clear(RCG(0), 1, 500)) {
++		hakios_say("bt-uart: RCG 115200 update timed out\n");
++		return false;
++	}
++	return true;
++}
++
+ static bool
+ clocks_on(bool peri)
+ {
+@@ -1093,8 +1118,8 @@ controller_send(const uint8_t *h4, unsigned length)
+ 	}
+ 	if (!transmit(h4, length)) {
+ 		tx_lost = true;
+-		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all: the controller is out of step with "
+-		    "what would follow, and is sent nothing more\n", length);
++		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all: controller out of step%s\n",
++		    length, bt_peri_mode ? " (requesting WCN7861 recovery)" : "");
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -1214,8 +1239,79 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
+ 	return 0;
+ }
+ 
++/*
++ * Recover WCN7861 after a UART TX timeout by pulsing ONLY BT_EN (PMIC GPIO 0x44),
++ * switching SE RCG back to 115200 without overwriting saved_rcg[], and re-running
++ * wcn_peri_bringup(true). Shared WLAN RPMh rails and WLAN_EN are never touched.
++ */
++static bool
++controller_recover(void)
++{
++	if (!bt_peri_mode || returning || !se || !wrapper || !gcc || !tlmm) {
++		return false;
++	}
++	if (bt_recover_attempts >= BT_RECOVER_MAX) {
++		static bool exhausted_logged;
++		if (!exhausted_logged) {
++			exhausted_logged = true;
++			hakios_say("bt-uart: WCN7861 recovery budget exhausted (%u/%u)\n",
++			    bt_recover_attempts, BT_RECOVER_MAX);
++		}
++		return false;
++	}
++	uint64_t now = now_us();
++	if (bt_recover_last_us != 0 && (now - bt_recover_last_us) < BT_RECOVER_COOLDOWN_US) {
++		return false;
++	}
++	bt_recover_attempts++;
++	bt_recover_last_us = now;
++	hakios_say("bt-uart: WCN7861 recovery #%u/%u starting (tx_lost=%u, WLAN rails untouched)\n",
++	    bt_recover_attempts, BT_RECOVER_MAX, tx_lost ? 1u : 0u);
++	uart_stop_rx();
++	wr(SE(0x2ac), 0u);
++	rx_word = 0;
++	rx_left = 0;
++	ibs_stash_head = 0;
++	ibs_stash_count = 0;
++	ibs_sleeping = false;
++	peri_notified = 0;
++	{
++		unsigned wlan_en = gpio_get(16);
++		unsigned low_ms = wlan_en ? 55u : 150u;
++		hakios_say("bt-uart: recovery BT_EN pulse low %u ms (WLAN_EN=%u)\n", low_ms, wlan_en);
++		if (!pmic_write(0x44, 0)) {
++			hakios_say("bt-uart: recovery #%u failed: BT_EN low\n", bt_recover_attempts);
++			return false;
++		}
++		sleep_ms(low_ms);
++		if (!pmic_write(0x44, 0x80)) {
++			hakios_say("bt-uart: recovery #%u failed: BT_EN high\n", bt_recover_attempts);
++			return false;
++		}
++		for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
++			sleep_ms(1);
++		}
++		hakios_say("bt-uart: recovery sw-ctrl %s\n", gpio_get(W->sw_ctrl) ? "high" : "low");
++		sleep_ms(150);
++	}
++	if (!uart_set_rcg_115200()) {
++		hakios_say("bt-uart: recovery #%u failed: RCG 115200\n", bt_recover_attempts);
++		return false;
++	}
++	if (!wcn_peri_bringup(true)) {
++		tx_lost = true;
++		hakios_say("bt-uart: WCN7861 recovery #%u FAILED\n", bt_recover_attempts);
++		return false;
++	}
++	tx_lost = false;
++	hakios_bt_set_state(2);
++	hakios_say("bt-uart: WCN7861 recovery #%u SUCCEEDED (tx_lost cleared)\n", bt_recover_attempts);
++	return true;
++}
++
+ static const struct board_bt_controller qualcomm_uart = {
+ 	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
++	.recover = controller_recover,
+ };
+ 
+ void
+@@ -1993,6 +2089,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
+ 	if (!power_on(peri != 0) || !clocks_on(peri != 0) || (!engine_looked_at && !engine_ready())) {
+ 		goto failed;
+ 	}
++	bt_peri_mode = (peri != 0);
+ 	if (peri != 0) {
+ 		bool full = (mode == 2 || peri >= 2);
+ 		if (!wcn_peri_bringup(full)) {
+diff --git a/drivers/board/modem_sm8750.c b/drivers/board/modem_sm8750.c
+index 8967ab8..d634dc0 100644
+--- a/drivers/board/modem_sm8750.c
++++ b/drivers/board/modem_sm8750.c
+@@ -5721,14 +5721,21 @@ static uint16_t imsdcm_ind_txn;
+ static int voice_major = -1;
+ static uint32_t voice_calls, voice_dials, voice_answers, voice_ends, voice_events;
+ static uint32_t voice_audio_vsid;
++static bool voice_route_user_set;
+ 
+ static void
+ voice_sync_audio(void)
+ {
++	uint32_t prev = voice_audio_vsid;
+ 	uint32_t next = voice_sub_audio[0] ? 0x11c05000u :
+ 	    (voice_sub_audio[1] ? 0x11dc5000u : 0u);
+-	if (next != voice_audio_vsid) {
++	if (next != prev) {
+ 		voice_audio_vsid = next;
++		if (prev == 0u && next != 0u && !voice_route_user_set &&
++		    hakios_audio_sm8750_set_route != NULL) {
++			say("voice: call active -> default audio route EARPIECE\n");
++			hakios_audio_sm8750_set_route(true);
++		}
+ 		if (hakios_voice_audio_sm8750_set_call != NULL) {
+ 			hakios_voice_audio_sm8750_set_call(next != 0, next);
+ 		}
+@@ -5892,8 +5899,11 @@ voice_parse_calls_sub(int sub, const uint8_t *m, size_t length, uint8_t info_tlv
+ 		voice_sub_audio[sidx] = sub_audio;
+ 		total_active = voice_sub_active[0] + voice_sub_active[1];
+ 		voice_sync_audio();
+-		if (total_active == 0 && voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
+-			hakios_audio_sm8750_set_route(false);
++		if (total_active == 0 && voice_calls > 0) {
++			voice_route_user_set = false;
++			if (hakios_audio_sm8750_set_route != NULL) {
++				hakios_audio_sm8750_set_route(false);
++			}
+ 		}
+ 		voice_calls = total_active;
+ 	}
+@@ -6144,6 +6154,7 @@ voice_handle_cmd(const char *cmd)
+ 		if (!voice_parse_uint(cmd + 2, &spk, NULL)) {
+ 			return EINVAL;
+ 		}
++		voice_route_user_set = true;
+ 		say("voice: audio route -> %s\n", spk ? "SPEAKER" : "EARPIECE");
+ 		if (hakios_audio_sm8750_set_route != NULL) {
+ 			hakios_audio_sm8750_set_route(spk == 0);
+@@ -6395,6 +6406,10 @@ voice_close(void)
+ 	voice_sub_active[0] = voice_sub_active[1] = 0;
+ 	voice_sub_audio[0] = voice_sub_audio[1] = false;
+ 	voice_sync_audio();
++	if (voice_calls > 0 && hakios_audio_sm8750_set_route != NULL) {
++		hakios_audio_sm8750_set_route(false);
++	}
++	voice_route_user_set = false;
+ 	voice_calls = 0;
+ 	lck_mtx_lock(&voice_lock);
+ 	voice_head = voice_tail = 0;
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 1f467d9..b554829 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -1212,10 +1212,12 @@ say_state(const char *when)
+ 	lck_mtx_lock(&ssc_lock);
+ 	m = ssc.motion;
+ 	lck_mtx_unlock(&ssc_lock);
+-	tell("ssc: %s: streaming %#x of %#x (wanted %#x); accelerometer %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d m/s2), gyroscope %u, "
++	tell("ssc: %s: streaming %#x of %#x (wanted %#x); accelerometer %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d m/s2), "
++	    "gyroscope %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d rad/s), "
+ 	    "magnetometer %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d uT), light %u (%s%lld.%03d lux), proximity %u (%s, %u), steps %u "
+ 	    "(%s%lld.%03d), pick-ups %u; %u reports, %u answers, %u refused, %u odd\n", when, m.streaming, m.found, wanted,
+-	    m.sample[0].count, MILLI(m.sample[0].v[0]), MILLI(m.sample[0].v[1]), MILLI(m.sample[0].v[2]), m.sample[1].count,
++	    m.sample[0].count, MILLI(m.sample[0].v[0]), MILLI(m.sample[0].v[1]), MILLI(m.sample[0].v[2]),
++	    m.sample[1].count, MILLI(m.sample[1].v[0]), MILLI(m.sample[1].v[1]), MILLI(m.sample[1].v[2]),
+ 	    m.sample[2].count, MILLI(m.sample[2].v[0]), MILLI(m.sample[2].v[1]), MILLI(m.sample[2].v[2]), m.sample[3].count,
+ 	    MILLI(m.sample[3].v[0]), m.sample[4].count, m.sample[4].v[0] ? "near" : "far", m.sample[4].v[1], m.sample[5].count,
+ 	    MILLI(m.sample[5].v[0]), m.sample[6].count, ssc.reports, ssc.answers, ssc.refusals, ssc.bad);
+diff --git a/include/board/bt.h b/include/board/bt.h
+index fc77b92..3fb5d42 100644
+--- a/include/board/bt.h
++++ b/include/board/bt.h
+@@ -7,6 +7,7 @@
+ #ifndef _SYS_BOARD_BT_H
+ #define _SYS_BOARD_BT_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ struct board_bt_controller {
+@@ -20,6 +21,8 @@ struct board_bt_controller {
+ 	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
+ 	/* a receive that waits is to come back at once: bluetoothd has written something (NULL: receive is a poll) */
+ 	void (*kick)(void);
++	/* recover controller after UART TX failure without disturbing shared WLAN rails; true when live again (NULL: unsupported) */
++	bool (*recover)(void);
+ };
+ 
+ /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index a05d439..5a85dc6 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -165,6 +165,7 @@ number(int value)
+ 
+ /* A service of ours (the callbacks' refcon): what it says of itself, and whether the event server has taken it. */
+ struct service {
++	pthread_mutex_t prop_lock;
+ 	CFMutableDictionaryRef properties;
+ 	volatile bool opened;
+ 	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
+@@ -182,9 +183,19 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
+ 	 * Must answer within backboardd's ~33 ms Mach RPC timeout (10004003 MACH_RCV_TIMED_OUT):
+ 	 * never open/write /dev/console synchronously on the HID callback queue.
+ 	 */
+-	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
++	struct service *s = (struct service *)refcon;
++	CFTypeRef value = NULL;
+ 
+-	return value ? CFRetain(value) : NULL;
++	if (s == NULL || key == NULL) {
++		return NULL;
++	}
++	pthread_mutex_lock(&s->prop_lock);
++	value = CFDictionaryGetValue(s->properties, key);
++	if (value != NULL) {
++		CFRetain(value);
++	}
++	pthread_mutex_unlock(&s->prop_lock);
++	return value;
+ }
+ 
+ /*
+@@ -225,18 +236,34 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
+ 	}
+ 	/* how often a client (locationd) wants a sensor's samples: hid_motion.h */
+ 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
++		struct service *s = (struct service *)refcon;
+ 		long long interval = -1;
+ 
+ 		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
+-		__atomic_store_n(&((struct service *)refcon)->report_interval, interval, __ATOMIC_RELEASE);
++		__atomic_store_n(&s->report_interval, interval, __ATOMIC_RELEASE);
++		pthread_mutex_lock(&s->prop_lock);
++		CFDictionarySetValue(s->properties, key, value);
++		pthread_mutex_unlock(&s->prop_lock);
++	}
++	/* persist BatchInterval so CoreMotion/IOHID queries read back the configured value */
++	if (key != NULL && value != NULL && CFEqual(key, CFSTR("BatchInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
++		struct service *s = (struct service *)refcon;
++
++		pthread_mutex_lock(&s->prop_lock);
++		CFDictionarySetValue(s->properties, key, value);
++		pthread_mutex_unlock(&s->prop_lock);
+ 	}
+ 	/* proximity sensor detection mode (0 off; 1..5 on): keep non-blocking */
+ 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
++		struct service *s = (struct service *)refcon;
+ 		int dm = 0;
+ 
+ 		CFNumberGetValue(value, kCFNumberIntType, &dm);
+-		__atomic_store_n(&((struct service *)refcon)->detection_mode, dm, __ATOMIC_RELEASE);
+-		__atomic_fetch_add(&((struct service *)refcon)->modes, 1, __ATOMIC_RELEASE);
++		__atomic_store_n(&s->detection_mode, dm, __ATOMIC_RELEASE);
++		__atomic_fetch_add(&s->modes, 1, __ATOMIC_RELEASE);
++		pthread_mutex_lock(&s->prop_lock);
++		CFDictionarySetValue(s->properties, key, value);
++		pthread_mutex_unlock(&s->prop_lock);
+ 	}
+ 	return true;
+ }
+@@ -252,8 +279,13 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
+ 		return NULL;
+ 	}
+ 	__atomic_fetch_add(&s->asked, 1, __ATOMIC_RELEASE);
+-	ev = __atomic_load_n(&s->last, __ATOMIC_ACQUIRE);
+-	return ev != NULL ? (IOHIDEventRef)CFRetain(ev) : NULL;
++	pthread_mutex_lock(&s->prop_lock);
++	ev = s->last;
++	if (ev != NULL) {
++		CFRetain(ev);
++	}
++	pthread_mutex_unlock(&s->prop_lock);
++	return ev;
+ }
+ 
+ static void
+@@ -328,6 +360,7 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
+ 	CFRelease(pairs);
+ 	CFRelease(pair);
+ 	/* the dictionary stays: it is what service_copy_property() answers from */
++	pthread_mutex_init(&made->prop_lock, NULL);
+ 	made->properties = properties;
+ 	made->report_interval = -1;
+ 	made->detection_mode = -1;
+@@ -638,7 +671,18 @@ ssc_orientation_of(double x, double y, double z, int was)
+ static void
+ ssc_keep_last(struct service *ours, IOHIDEventRef event)
+ {
+-	IOHIDEventRef prev = __atomic_exchange_n(&ours->last, event, __ATOMIC_ACQ_REL);
++	IOHIDEventRef prev;
++
++	if (ours == NULL) {
++		if (event != NULL) {
++			CFRelease(event);
++		}
++		return;
++	}
++	pthread_mutex_lock(&ours->prop_lock);
++	prev = ours->last;
++	ours->last = event;
++	pthread_mutex_unlock(&ours->prop_lock);
+ 	if (prev != NULL) {
+ 		CFRelease(prev);
+ 	}
+@@ -855,11 +899,16 @@ ssc_motion_tick(void)
+ 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) :
+ 			    IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
+ 			if (event != NULL) {
++				if (s == 1) {
++					/* 23G90 CLGyro::onGyroData reads subType (0x140004) >> 16 as sampleNum and 0x140005 as sequence. */
++					IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)((c & 0xffffu) << 16));
++					IOHIDEventSetIntegerValue(event, 0x140005u, (CFIndex)c);
++				}
+ 				IOHIDVirtualServiceClientDispatchEvent(ssc_motion.sensor[s], event);
+-				CFRelease(event);
++				ssc_keep_last(ssc_motion.sensor_ours[s], event);
+ 				if (ssc_motion.sent[s]++ == 0) {
+-					say("hakios: motion: the first %s event to a client (every %lld us)\n",
+-					    s == 0 ? "accelerometer" : s == 1 ? "gyroscope" : "compass", ri);
++					say("hakios: motion: the first %s event to a client (every %lld us; %.3f %.3f %.3f)\n",
++					    s == 0 ? "accelerometer" : s == 1 ? "gyroscope" : "compass", ri, x, y, z);
+ 				}
+ 			}
+ 		}
+@@ -906,8 +955,19 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
+ 		ssc_motion.forced = atoi(strstr(arguments, "motion_force=") + strlen("motion_force="));
+ 		ssc_motion.forced = ssc_motion.forced >= 1 && ssc_motion.forced <= 6 ? ssc_motion.forced : 0;
+ 	}
+-	for (int s = 0; s < 3; s++) {
+-		ssc_motion.sensor[s] = make_service_ours(client, products[s], HID_PAGE_APPLE_MOTION, usages[s], false, NULL, &ssc_motion.sensor_ours[s]);
++	{
++		/* 23G90 CLGyro::onGyroData queries GyroTemperature (hundredths of degC) for bias/thermal fit. */
++		CFNumberRef gyro_temp = number(2500);
++		const void *gyro_keys[] = { CFSTR("GyroTemperature") };
++		const void *gyro_vals[] = { gyro_temp };
++		CFDictionaryRef gyro_extra = CFDictionaryCreate(NULL, gyro_keys, gyro_vals, 1,
++		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++		for (int s = 0; s < 3; s++) {
++			ssc_motion.sensor[s] = make_service_ours(client, products[s], HID_PAGE_APPLE_MOTION, usages[s],
++			    false, s == 1 ? gyro_extra : NULL, &ssc_motion.sensor_ours[s]);
++		}
++		if (gyro_extra != NULL) CFRelease(gyro_extra);
++		if (gyro_temp != NULL) CFRelease(gyro_temp);
+ 	}
+ 	ssc_motion.orientation = make_service_ours(client, "HakiOS device orientation", HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION, false,
+ 	    NULL, &ssc_motion.orientation_ours);
+@@ -1011,6 +1071,7 @@ input_thread(__unused void *arg)
+ 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
+ 	struct hakios_touch t;
+ 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
++	bool use_ssc = false;
+ 	int device;
+ 
+ 	pthread_setname_np("hakios input");
+@@ -1022,6 +1083,7 @@ input_thread(__unused void *arg)
+ 
+ 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+ 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
++			use_ssc = strstr(arguments, "sensors=1") != NULL;
+ 		}
+ 		mach_timebase_info(&timebase);
+ 	}
+@@ -1053,9 +1115,11 @@ input_thread(__unused void *arg)
+ 		active_screen = screen;
+ 		pthread_mutex_unlock(&touch_lock);
+ 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+-		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
+-		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
+-		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
++		if (!use_ssc) {
++			orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
++			motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
++			gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
++		}
+ 		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), client, ssc_motion_start_f);
+ 	}
+ 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);

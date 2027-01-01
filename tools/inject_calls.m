@@ -2697,10 +2697,109 @@ vm_avcap_auth(id self, SEL _cmd, id mediaType)
 	return 3; /* AVAuthorizationStatusAuthorized */
 }
 
-static IMP vm_setcat_was, vm_setcat2_was, vm_setcat_pol_was, vm_setmode_was;
+static IMP vm_setcat_was, vm_setcat2_was, vm_setcat3_was, vm_setcat_pol_was, vm_setmode_was;
 static IMP vm_setact_was, vm_setact2_was, vm_rec_was, vm_rec_init_was, vm_eng_was;
 static IMP vm_cap_start_was, vm_aw_start_was, vm_aw_cancel_was, vm_aw_finish_was;
 static IMP vm_pref_ch_was, vm_pref_sr_was, vm_pref_ds_was, vm_pref_in_was, vm_ov_port_was;
+
+#define HK_AV_OPT_ALLOW_BT          ((NSUInteger)0x4)
+#define HK_AV_OPT_ALLOW_BT_A2DP     ((NSUInteger)0x20)
+#define HK_AV_OPT_ALLOW_BT_HQ_REC   ((NSUInteger)0x80000)
+
+static bool
+vm_is_record_category(id cat)
+{
+	if (cat == nil) {
+		return false;
+	}
+	const char *s = [cat description].UTF8String;
+	return s != NULL && (strstr(s, "PlayAndRecord") != NULL || strstr(s, "CategoryRecord") != NULL);
+}
+
+static NSUInteger
+vm_sanitize_options(id cat, NSUInteger opts)
+{
+	if (!vm_is_record_category(cat)) {
+		return opts;
+	}
+	const char *s = [cat description].UTF8String;
+	bool play_and_record = (s != NULL && strstr(s, "PlayAndRecord") != NULL);
+	NSUInteger out = opts & ~(HK_AV_OPT_ALLOW_BT | HK_AV_OPT_ALLOW_BT_HQ_REC);
+	if (play_and_record) {
+		out |= HK_AV_OPT_ALLOW_BT_A2DP;
+	}
+	if (out != opts) {
+		say("VoiceMemos: rewriting options %#lx -> %#lx (built-in mic fallback, keep A2DP)",
+		    (unsigned long)opts, (unsigned long)out);
+	}
+	return out;
+}
+
+static bool
+vm_is_bluetooth_port(id port)
+{
+	if (port == nil) {
+		return false;
+	}
+	@try {
+		if ([port respondsToSelector:sel_registerName("portType")]) {
+			id pt = ((id (*)(id, SEL))objc_msgSend)(port, sel_registerName("portType"));
+			const char *s = pt ? [pt description].UTF8String : NULL;
+			if (s != NULL && strstr(s, "Bluetooth") != NULL) {
+				return true;
+			}
+		}
+		const char *desc = [port description].UTF8String;
+		return desc != NULL && strstr(desc, "Bluetooth") != NULL;
+	} @catch (NSException *e) {
+		(void)e;
+		return false;
+	}
+}
+
+static id
+vm_find_builtin_mic(id session)
+{
+	if (session == nil) {
+		return nil;
+	}
+	@try {
+		if (![session respondsToSelector:sel_registerName("availableInputs")]) {
+			return nil;
+		}
+		NSArray *inputs = ((id (*)(id, SEL))objc_msgSend)(session, sel_registerName("availableInputs"));
+		if (![inputs isKindOfClass:[NSArray class]]) {
+			return nil;
+		}
+		for (id port in inputs) {
+			if (![port respondsToSelector:sel_registerName("portType")]) {
+				continue;
+			}
+			id pt = ((id (*)(id, SEL))objc_msgSend)(port, sel_registerName("portType"));
+			const char *s = pt ? [pt description].UTF8String : NULL;
+			if (s != NULL && strcmp(s, "MicrophoneBuiltIn") == 0) {
+				return port;
+			}
+		}
+	} @catch (NSException *e) {
+		say("VoiceMemos: availableInputs scan exception: %s", e.reason.UTF8String ?: "?");
+	}
+	return nil;
+}
+
+static void
+vm_pin_builtin_mic(id session, const char *why)
+{
+	id builtin = vm_find_builtin_mic(session);
+	if (builtin == nil || vm_pref_in_was == NULL) {
+		return;
+	}
+	NSError *local = nil;
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_in_was)(
+	    session, sel_registerName("setPreferredInput:error:"), builtin, &local);
+	say("VoiceMemos: pinned built-in mic (%s) -> %d err=%s",
+	    why ? why : "?", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+}
 
 static id
 vm_sanitize_mode(id mode)
@@ -2750,13 +2849,18 @@ vm_setcat_pol_fn(id self, SEL _cmd, id cat, id mode, NSUInteger policy, NSUInteg
 {
 	NSError *local = nil;
 	id use_mode = vm_sanitize_mode(mode);
+	NSUInteger use_opts = vm_sanitize_options(cat, opts);
 	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSUInteger, NSError **))vm_setcat_pol_was)(
-	    self, _cmd, cat, use_mode, policy, opts, &local);
-	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) policy=%lu opts=%#lx -> %d err=%s",
+	    self, _cmd, cat, use_mode, policy, use_opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) policy=%lu opts=%#lx (req=%#lx) -> %d err=%s",
 	    cat ? [cat description].UTF8String : "nil",
 	    use_mode ? [use_mode description].UTF8String : "nil",
 	    mode ? [mode description].UTF8String : "nil",
-	    (unsigned long)policy, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	    (unsigned long)policy, (unsigned long)use_opts, (unsigned long)opts,
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (ok && vm_is_record_category(cat)) {
+		vm_pin_builtin_mic(self, "setCategoryPol");
+	}
 	if (err) *err = local;
 	return ok;
 }
@@ -2787,9 +2891,19 @@ static BOOL
 vm_pref_in_fn(id self, SEL _cmd, id inp, NSError **err)
 {
 	NSError *local = nil;
-	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_in_was)(self, _cmd, inp, &local);
-	say("VoiceMemos setPreferredInput=%s -> %d err=%s",
-	    inp ? [inp description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	id use_in = inp;
+	if (vm_is_bluetooth_port(inp)) {
+		id builtin = vm_find_builtin_mic(self);
+		if (builtin != nil) {
+			say("VoiceMemos: overriding Bluetooth preferredInput -> MicrophoneBuiltIn");
+			use_in = builtin;
+		}
+	}
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_pref_in_was)(self, _cmd, use_in, &local);
+	say("VoiceMemos setPreferredInput=%s (req=%s) -> %d err=%s",
+	    use_in ? [use_in description].UTF8String : "nil",
+	    inp ? [inp description].UTF8String : "nil",
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
 	if (err) *err = local;
 	return ok;
 }
@@ -2957,6 +3071,26 @@ vm_setcat2_fn(id self, SEL _cmd, id cat, NSError **err)
 	BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))vm_setcat2_was)(self, _cmd, cat, &local);
 	say("VoiceMemos AVAudioSession setCategory2=%s -> %d err=%s",
 	    cat ? [cat description].UTF8String : "nil", ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (ok && vm_is_record_category(cat)) {
+		vm_pin_builtin_mic(self, "setCategory2");
+	}
+	if (err) *err = local;
+	return ok;
+}
+
+static BOOL
+vm_setcat3_fn(id self, SEL _cmd, id cat, NSUInteger opts, NSError **err)
+{
+	NSError *local = nil;
+	NSUInteger use_opts = vm_sanitize_options(cat, opts);
+	BOOL ok = ((BOOL (*)(id, SEL, id, NSUInteger, NSError **))vm_setcat3_was)(self, _cmd, cat, use_opts, &local);
+	say("VoiceMemos AVAudioSession setCategory3=%s opts=%#lx (req=%#lx) -> %d err=%s",
+	    cat ? [cat description].UTF8String : "nil",
+	    (unsigned long)use_opts, (unsigned long)opts,
+	    ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (ok && vm_is_record_category(cat)) {
+		vm_pin_builtin_mic(self, "setCategory3");
+	}
 	if (err) *err = local;
 	return ok;
 }
@@ -2988,12 +3122,17 @@ vm_setcat_fn(id self, SEL _cmd, id cat, id mode, NSUInteger opts, NSError **err)
 {
 	NSError *local = nil;
 	id use_mode = vm_sanitize_mode(mode);
-	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(self, _cmd, cat, use_mode, opts, &local);
-	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) opts=%#lx -> %d err=%s",
+	NSUInteger use_opts = vm_sanitize_options(cat, opts);
+	BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))vm_setcat_was)(
+	    self, _cmd, cat, use_mode, use_opts, &local);
+	say("VoiceMemos AVAudioSession setCategory=%s mode=%s (req=%s) opts=%#lx (req=%#lx) -> %d err=%s",
 	    cat ? [cat description].UTF8String : "nil",
 	    use_mode ? [use_mode description].UTF8String : "nil",
 	    mode ? [mode description].UTF8String : "nil",
-	    (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	    (unsigned long)use_opts, (unsigned long)opts, ok ? 1 : 0, local ? local.description.UTF8String : "nil");
+	if (ok && vm_is_record_category(cat)) {
+		vm_pin_builtin_mic(self, "setCategory");
+	}
 	if (err) *err = local;
 	return ok;
 }
@@ -3063,6 +3202,11 @@ voicememos_install_hooks(void)
 		if (vm_setcat2_was == NULL &&
 		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:error:"))) != NULL) {
 			vm_setcat2_was = method_setImplementation(m, (IMP)vm_setcat2_fn);
+			hooked++;
+		}
+		if (vm_setcat3_was == NULL &&
+		    (m = class_getInstanceMethod(s, sel_registerName("setCategory:withOptions:error:"))) != NULL) {
+			vm_setcat3_was = method_setImplementation(m, (IMP)vm_setcat3_fn);
 			hooked++;
 		}
 		if (vm_setact_was == NULL &&

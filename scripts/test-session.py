@@ -138,10 +138,14 @@ program = r'''
 #include <stdio.h>
 #include "board/nas.h"
 #define hakios_say(...) ((void)0)
+#define say(...) ((void)0)
 #define thread_wakeup(x) ((void)0)
 #define vsay(...) ((void)0)
 static uint64_t g_voice_request;
 static bool voice_sub_audio[2];
+static bool g_route_earpiece;
+static unsigned g_route_calls;
+void hakios_audio_sm8750_set_route(bool earpiece) { g_route_earpiece = earpiece; g_route_calls++; }
 void hakios_voice_audio_sm8750_set_call(bool, uint32_t) __attribute__((weak));
 '''
 program += extract(audio, 'void\nhakios_voice_audio_sm8750_set_call', 'static void\nvoice_audio_thread')
@@ -155,13 +159,19 @@ int main(void) {
     voice_sub_audio[1]=true; voice_sync_audio();
     uint64_t first=g_voice_request;
     assert((uint32_t)first==0x11dc5000);
-    voice_sync_audio(); assert(first==g_voice_request);
+    assert(g_route_earpiece && g_route_calls==1);
+    voice_sync_audio(); assert(first==g_voice_request && g_route_calls==1);
     voice_sub_audio[0]=true; voice_sync_audio();
-    assert((uint32_t)g_voice_request==0x11c05000);
+    assert((uint32_t)g_voice_request==0x11c05000 && g_route_calls==1);
     voice_sub_audio[0]=false; voice_sync_audio();
     assert((uint32_t)g_voice_request==0x11dc5000 && first!=g_voice_request);
     voice_sub_audio[1]=false; voice_sync_audio();
     assert(!(uint32_t)g_voice_request);
+    /* Respect explicit user speaker choice before call connect */
+    g_route_earpiece=false; voice_route_user_set=true;
+    voice_sub_audio[0]=true; voice_sync_audio();
+    assert(!g_route_earpiece && g_route_calls==1);
+    voice_sub_audio[0]=false; voice_sync_audio(); voice_route_user_set=false;
     assert(mic_attenuation(false,false)==0 && mic_attenuation(true,true)==12);
     g_mic_pad_db=18; assert(mic_attenuation(true,true)==30);
     g_mic_pad_db=19; assert(mic_attenuation(true,false)==6);

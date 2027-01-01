@@ -237,6 +237,7 @@ c9bbad5e68dc6f2a597742bc9c37dd022931f87f4968cdaeb6f0d0327da4e120  patches/kernel
 2dafde30138e6d9ac3f82fd4fbec921b0873cb699252acce0325ce89b6923203  patches/kernel-0225-battery-full-status-consistency.patch
 71cbd7b8479e8e9a4f0453f1410da2370c154b67be07f0c87a9f7dad7fb67459  patches/kernel-0226-nfc-sm8750-quiesce-reset-and-ro-probe.patch
 6062c08576cd1280cd4a155e544fa35da97693a07f06981ddfab7d80d2660a97  patches/kernel-0227-nfc-sm8750-hakios-say-telemetry.patch
+9fac33d75af43163e9119953dd64ad74f0eadd6589cd261b1c2391e49aafae58  patches/kernel-0228-batch1-call-earpiece-bt-recover-gyro-hid.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch
