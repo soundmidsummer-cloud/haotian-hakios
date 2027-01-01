@@ -1,0 +1,213 @@
+diff --git a/components/location/inject_locationd_gnss.c b/components/location/inject_locationd_gnss.c
+index 95d9449..5aeeaa7 100644
+--- a/components/location/inject_locationd_gnss.c
++++ b/components/location/inject_locationd_gnss.c
+@@ -345,6 +345,93 @@ read_words(uintptr_t at, uint32_t *out, size_t size)
+ 	    (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
+ }
+ 
++/*
++ * 23G90 motion hardware-capability mask patch (locationd +0x74f738, CoreMotion +0x1d84c):
++ * Both binaries look up a 64-bit hardware capability bitmask by ProductType (iPhone18,2 -> 0x...35fe),
++ * then apply an immediate mask `mov x9, #0xfdff; movk ...; and x9, x20, x9`.
++ * Bits 3, 4, 5, 6 and 8 (0x0178) advertise Apple SPU/AOP hardware sensor fusion (CLDeviceMotionLiteService)
++ * and SPU-backed CLCompass7, neither of which exist on haotian (SM8750). Clearing those 5 bits
++ * (0xfdff -> 0xfc87, keeping bits 0/1/2/7 for raw accel/gyro/mag HID) switches locationd and CoreMotion
++ * cleanly onto Apple's built-in AP CPU MEKF fusion (CLSensorFusionService6AxisAP / Legacy) and CLCompass6.
++ */
++static bool
++is_23g90_coremotion(const struct mach_header_64 *h)
++{
++	static const uint8_t expected[16] = {
++	    0x33, 0x53, 0x3c, 0xa9, 0xf9, 0xfb, 0x35, 0x16,
++	    0xaf, 0x0a, 0x03, 0xc1, 0xb9, 0x46, 0x9f, 0x97 };
++	if (h->magic != MH_MAGIC_64 || h->filetype != MH_DYLIB) return false;
++	const uint8_t *p = (const uint8_t *)(h + 1);
++	size_t left = h->sizeofcmds;
++	for (uint32_t i = 0; i < h->ncmds; ++i) {
++		if (left < sizeof(struct load_command)) return false;
++		const struct load_command *cmd = (const struct load_command *)p;
++		size_t n = cmd->cmdsize;
++		if (n < sizeof(*cmd) || n > left || (n & 7u)) return false;
++		if (cmd->cmd == LC_UUID)
++			return n == sizeof(struct uuid_command) &&
++			    memcmp(((const struct uuid_command *)p)->uuid, expected, 16) == 0;
++		p += n;
++		left -= n;
++	}
++	return false;
++}
++
++static bool
++patch_motion_cap_mask(uintptr_t at, const char *label)
++{
++	static const uint32_t sig[5] = {
++	    0xd29fbfe9u, /* mov  x9, #0xfdff */
++	    0xf2bffde9u, /* movk x9, #0xffef, lsl #16 */
++	    0xf2dfefe9u, /* movk x9, #0xff7f, lsl #32 */
++	    0xf2e5cfe9u, /* movk x9, #0x2e7f, lsl #48 */
++	    0x8a090289u, /* and  x9, x20, x9 */
++	};
++	static const uint32_t patched_word0 = 0xd29f90e9u; /* mov x9, #0xfc87 (clears SPU fusion bits 0x0178) */
++	uint32_t observed[5] = { 0 };
++
++	if (!read_words(at, observed, sizeof(observed))) {
++		loc_console("hklocd: motion-caps %s read failed at %#lx\n", label, (unsigned long)at);
++		return false;
++	}
++	if (observed[0] == patched_word0 && memcmp(observed + 1, sig + 1, 4 * sizeof(uint32_t)) == 0) {
++		return true;
++	}
++	if (memcmp(observed, sig, sizeof(sig)) != 0) {
++		loc_console("hklocd: motion-caps %s signature mismatch (%#x %#x)\n", label, observed[0], observed[1]);
++		return false;
++	}
++	vm_address_t page = (vm_address_t)(at & ~(uint64_t)(vm_page_size - 1));
++	vm_size_t len = (vm_size_t)(((at + sizeof(uint32_t) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
++	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
++		loc_console("hklocd: motion-caps %s vm_protect RW failed\n", label);
++		return false;
++	}
++	memcpy((void *)at, &patched_word0, sizeof(patched_word0));
++	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
++	sys_icache_invalidate((void *)at, sizeof(patched_word0));
++	loc_console("hklocd: motion-caps %s SPU fusion cleared (0xfdff -> 0xfc87)\n", label);
++	return true;
++}
++
++static void
++apply_23g90_motion_caps(const struct mach_header *loc_mh)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "cm_spu_fusion=1") != NULL) {
++		return;
++	}
++	(void)patch_motion_cap_mask((uintptr_t)loc_mh + 0x74f738u, "locationd");
++	for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
++		const struct mach_header *cm = _dyld_get_image_header(i);
++		if (cm && is_23g90_coremotion((const struct mach_header_64 *)cm)) {
++			(void)patch_motion_cap_mask((uintptr_t)cm + 0x1d84cu, "CoreMotion");
++			break;
++		}
++	}
++}
++
+ static void
+ apply_patches(void)
+ {
+@@ -376,6 +463,7 @@ apply_patches(void)
+ 		accuracy_url_return = (uintptr_t)mh + 0x10a7e4cu;
+ 		accuracy_bundle = (unique_bundle_fn)dlsym(RTLD_DEFAULT, "_CFBundleCreateUnique");
+ 		note("#hklocd,accuracy,23G90,pid,%d,ready,%d", getpid(), accuracy_bundle != NULL);
++		apply_23g90_motion_caps(mh);
+ 	}
+ 	if (matched || haotian_live()) {
+ 		unsigned long bytes = 0;
+diff --git a/darwin/userland/cb_barrier.c b/darwin/userland/cb_barrier.c
+index 03c21db..687e0c0 100644
+--- a/darwin/userland/cb_barrier.c
++++ b/darwin/userland/cb_barrier.c
+@@ -13,6 +13,10 @@
+  * Boot-arg cb_barrier=1: left as it is.
+  */
+ #include <CoreFoundation/CoreFoundation.h>
++#include <libkern/OSCacheControl.h>
++#include <mach/mach.h>
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
+ #include <dispatch/dispatch.h>
+ #include <fcntl.h>
+ #include <objc/runtime.h>
+@@ -103,3 +107,91 @@ cb_barrier_init(void)
+ 		objc_addLoadImageFunc(cb_image_added);
+ 	}
+ }
++
++/*
++ * 23G90 CoreMotion AP software-fusion enabler for @apps (Compass, Safari, Games):
++ * Clears Apple SPU/AOP hardware fusion bits (3, 4, 5, 6, 8 -> 0x0178) in CoreMotion's
++ * ProductType capability mask (0xfdff -> 0xfc87 at +0x1d84c, verified by exact 23G90 LC_UUID
++ * and 5-instruction signature) so CMMotionManager / CLDeviceMotion runs AP CPU MEKF fusion
++ * over our virtual accel/gyro/compass HID services instead of waiting on a non-existent SPU.
++ * Opt-out via boot-arg cm_spu_fusion=1.
++ */
++static atomic_bool cm_ap_fusion_done;
++
++static bool
++cm_is_23g90_coremotion(const struct mach_header_64 *h)
++{
++	static const uint8_t expected[16] = {
++	    0x33, 0x53, 0x3c, 0xa9, 0xf9, 0xfb, 0x35, 0x16,
++	    0xaf, 0x0a, 0x03, 0xc1, 0xb9, 0x46, 0x9f, 0x97 };
++	if (h == NULL || h->magic != MH_MAGIC_64 || h->filetype != MH_DYLIB) {
++		return false;
++	}
++	const uint8_t *p = (const uint8_t *)(h + 1);
++	size_t left = h->sizeofcmds;
++	for (uint32_t i = 0; i < h->ncmds; ++i) {
++		if (left < sizeof(struct load_command)) return false;
++		const struct load_command *cmd = (const struct load_command *)p;
++		size_t n = cmd->cmdsize;
++		if (n < sizeof(*cmd) || n > left || (n & 7u)) return false;
++		if (cmd->cmd == LC_UUID) {
++			return n == sizeof(struct uuid_command) &&
++			    memcmp(((const struct uuid_command *)p)->uuid, expected, 16) == 0;
++		}
++		p += n;
++		left -= n;
++	}
++	return false;
++}
++
++static void
++cm_ap_fusion_on_image(const struct mach_header *mh, __unused intptr_t slide)
++{
++	static const uint32_t sig[5] = {
++	    0xd29fbfe9u, 0xf2bffde9u, 0xf2dfefe9u, 0xf2e5cfe9u, 0x8a090289u };
++	static const uint32_t patched_word0 = 0xd29f90e9u; /* mov x9, #0xfc87 */
++	uint32_t observed[5] = { 0 };
++	vm_size_t got = 0;
++
++	if (atomic_load(&cm_ap_fusion_done) || !cm_is_23g90_coremotion((const struct mach_header_64 *)mh)) {
++		return;
++	}
++	uintptr_t at = (uintptr_t)mh + 0x1d84cu;
++	if (vm_read_overwrite(mach_task_self(), (vm_address_t)at, sizeof(observed),
++	    (vm_address_t)observed, &got) != KERN_SUCCESS || got != sizeof(observed)) {
++		return;
++	}
++	if (observed[0] == patched_word0 && memcmp(observed + 1, sig + 1, 4 * sizeof(uint32_t)) == 0) {
++		atomic_store(&cm_ap_fusion_done, true);
++		return;
++	}
++	if (memcmp(observed, sig, sizeof(sig)) != 0 || atomic_exchange(&cm_ap_fusion_done, true)) {
++		return;
++	}
++	vm_address_t page = (vm_address_t)(at & ~(uintptr_t)(vm_page_size - 1));
++	vm_size_t len = (vm_size_t)(((at + sizeof(uint32_t) + vm_page_size - 1) & ~(uintptr_t)(vm_page_size - 1)) - page);
++	if (vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
++		return;
++	}
++	memcpy((void *)at, &patched_word0, sizeof(patched_word0));
++	vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
++	sys_icache_invalidate((void *)at, sizeof(patched_word0));
++	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++	if (fd >= 0) {
++		dprintf(fd, "hakios: CoreMotion %s[%d]: SPU fusion cleared (0xfdff -> 0xfc87)\n", getprogname(), getpid());
++		close(fd);
++	}
++}
++
++__attribute__((constructor))
++static void
++cm_ap_fusion_init(void)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "cm_spu_fusion=1") != NULL) {
++		return;
++	}
++	_dyld_register_func_for_add_image(cm_ap_fusion_on_image);
++}

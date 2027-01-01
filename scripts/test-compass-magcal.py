@@ -66,6 +66,25 @@ def check_static_contracts() -> None:
         "pack-darwin26-boot.sh must set CompassIgnoreCalibration=True in both mobile and root locationd plists"
     )
 
+    # kernel-0230: 23G90 motion hardware-capability mask patch (locationd + CoreMotion)
+    must_contain(KERNEL / "components" / "location" / "inject_locationd_gnss.c", [
+        "is_23g90_coremotion(",
+        "patch_motion_cap_mask(",
+        "apply_23g90_motion_caps(mh);",
+        "0xd29fbfe9u",
+        "0xd29f90e9u",
+        "0x74f738u",
+        "0x1d84cu",
+    ])
+    must_contain(KERNEL / "darwin" / "userland" / "cb_barrier.c", [
+        "cm_is_23g90_coremotion(",
+        "cm_ap_fusion_on_image(",
+        "_dyld_register_func_for_add_image(cm_ap_fusion_on_image);",
+        "0xd29fbfe9u",
+        "0xd29f90e9u",
+        "0x1d84cu",
+    ])
+
 
 C_TEST = r"""
 #include <assert.h>
@@ -286,11 +305,32 @@ static void test_sample_fallback_and_guards(void)
     assert(x == 15.0 && y == -20.0 && z == 40.0);
 }
 
+static void test_motion_cap_ap_fusion_mask(void)
+{
+    /* Verify exact ARM64 movz x9, #imm16 encodings */
+    const uint32_t orig_imm = 0xfdffu;
+    const uint32_t spu_fusion_bits = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8);
+    const uint32_t new_imm = orig_imm & ~spu_fusion_bits;
+    assert(spu_fusion_bits == 0x0178u);
+    assert(new_imm == 0xfc87u);
+    assert((0xd2800009u | (orig_imm << 5)) == 0xd29fbfe9u);
+    assert((0xd2800009u | (new_imm << 5)) == 0xd29f90e9u);
+
+    /* iPhone18,2 low 16 bits = 0x35fe: after masking with 0xfc87, raw accel/gyro/mag bits stay 1, SPU bits = 0 */
+    const uint32_t iphone18_2 = 0x35feu;
+    const uint32_t masked = iphone18_2 & new_imm;
+    assert((masked & (1u << 1)) != 0); /* gyro HID kept */
+    assert((masked & (1u << 2)) != 0); /* compass/mag HID kept */
+    assert((masked & (1u << 7)) != 0); /* base motion bit kept */
+    assert((masked & spu_fusion_bits) == 0); /* SPU 6-axis, 9-axis, Compass7, AODM, extra cleared */
+}
+
 int main(void)
 {
     test_packed_cal_event();
     test_unpacked_cal_event();
     test_sample_fallback_and_guards();
+    test_motion_cap_ap_fusion_mask();
     printf("compass-magcal C tests OK\n");
     return 0;
 }
