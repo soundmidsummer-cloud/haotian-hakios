@@ -1074,6 +1074,15 @@ NFC_UNSINK
 	<false/>
 	<key>ExitTimeOut</key>
 	<integer>3</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>32</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>32</integer>
+		<key>JetsamPriority</key>
+		<integer>90</integer>
+	</dict>
 	<key>KeepAlive</key>
 	<false/>
 	<key>Label</key>

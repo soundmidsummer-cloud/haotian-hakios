@@ -39,7 +39,7 @@
 |蓝牙耳机音量联动与 iPhone 经典配对|**蓝牙 6.0、开关、小米电视 SSP 配对与 A2DP 耳机播放已通过（`c4de3f2`）**|音量键/滑块暂未改变蓝牙耳机响度；与另一台 iPhone 经典蓝牙直连配对仍超时无弹窗；HFP/SCO 通话待验|
 |设置顶层「蜂窝网络」`Off`|子页与控制中心按钮正常，首页仍 `Off / 关闭`|`fefed35` 采样证实 ObjC 代理 0 命中；需核查私有 C `_CTServerConnectionGetCellularDataSettings`|
 |后台 `gpsd` 偶发 `SIGABRT`|**Apple 地图与 Safari 浏览器定位已正常显示（`c4de3f2`）**|后台 `gpsd` 仍偶发 `SIGABRT`（不影响当前定位显示）；待后续专项清理|
-|NFC|`1178a54` + `e7423af`（`kernel-0141` + `kernel-0226..0227` + `hakios_nfcd`）`ST21NFC@0x08` / ST54L 默认待机（`nfc_sm8750=0`，按需 `com.hakios.corenfc.plist`）；已实机通过 Phase 1–3 硬件/RF 读卡与 **Phase 4A 原生 Apple `CoreNFC.framework` 端到端读卡**（`base=1 ndef=1 iso15693=1 tag=1 vas=0 payment=0`，`<NFCMiFareTag>` 交付 `PASS gotTag=1`，自动回退 `VEN=0 / 0.00 Hz`）|Phase 4B 后台读卡（`com.apple.nfcd.hwmanager`，控制中心/快捷指令）与 NDEF T2T/T4T 实卡写入待验；无 Apple SE/`passd` 硬件（Apple Pay/EMV/VAS/HCE 永久阻断）|
+|NFC|`1178a54` + `e7423af` + `96893e8`（`kernel-0141` + `kernel-0226..0227` + `hakios_nfcd`）`ST21NFC@0x08` / ST54L 默认待机（`nfc_sm8750=0`，按需双服务 `com.hakios.corenfc.plist`）；已实机通过 Phase 1–3 硬件/RF 读卡、**Phase 4A 原生 Apple `CoreNFC.framework`**（`base=1 ndef=1 iso15693=1 tag=1 vas=0 payment=0`，`<NFCMiFareTag>` `PASS`）与 **Phase 4B 只读版 `com.apple.nfcd.hwmanager` / `NearField.framework`**（`hwSupport=2 radio=1 payBlocked=1 hceBlocked=1`，`startReaderSession:` 实机交付 `NFTag` `PASS`，自动回退 `VEN=0 / 0.00 Hz`）|NDEF T2T/T4T 实卡写入待验；无 Apple SE/`passd` 硬件（Apple Pay/EMV/VAS/HCE 永久阻断）|
 |电池充电|`kernel-0104` 读取 BQ 电量计，`kernel-0222` 支持 MCA 充电控制。PR #4 提供了 5 V DCP 真机记录，写入失败处理已通过宿主回归|合并后实机、充电 UI、插拔与温控老化待验，PD/QC 快充未实现。见 [BATTERY_CHARGING_BRINGUP.md](BATTERY_CHARGING_BRINGUP.md)|
 |相机（M3）|未启动|`camerad`/`cameraispd` 被屏蔽；无 SM8750 CCI/CSIPHY/IFE/传感器驱动，未接 `components/camera/`|
 |指纹 / 生物识别|未启动|`biometrickitd`/`pearld`/`sepd`/`seputil` 被屏蔽；无 Apple SEP 与屏下超声波指纹适配|
