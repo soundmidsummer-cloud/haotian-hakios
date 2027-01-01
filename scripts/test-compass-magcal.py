@@ -58,13 +58,34 @@ def check_static_contracts() -> None:
         "x -= mbx;",
         "y -= mby;",
         "z -= mbz;",
+        "#define RAD_TO_DEG",
+        "x *= RAD_TO_DEG;",
+        "y *= RAD_TO_DEG;",
+        "z *= RAD_TO_DEG;",
+        "IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);",
+        "IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)(((c & 0xffffu) << 16) | 0x300u));",
         "IOHIDEventSetIntegerValue(event, 0x150005u, (CFIndex)c);",
+        'CFEqual(key, CFSTR("GyroTemperature"))',
+        'CFEqual(key, CFSTR("AppleVoltageDictionary"))',
     ])
 
     pack = (ROOT / "scripts" / "pack-darwin26-boot.sh").read_text(encoding="utf-8")
-    assert pack.count("'CompassIgnoreCalibration': True") >= 2, (
-        "pack-darwin26-boot.sh must set CompassIgnoreCalibration=True in both mobile and root locationd plists"
+    for key in (
+        "'CompassIgnoreCalibration': True",
+        "'CompassManualCalibration': True",
+        "'CompassOffsetManualX': 0.0",
+        "'CompassOffsetManualY': 0.0",
+        "'CompassOffsetManualZ': 0.0",
+    ):
+        assert pack.count(key) >= 2, (
+            f"pack-darwin26-boot.sh must set {key} in both mobile and root locationd plists"
+        )
+    assert "libhakios-statusbar.dylib Compass Measure Maps Weather Preferences " in pack, (
+        "pack-darwin26-boot.sh must explicitly inject libhakios-statusbar.dylib into Compass/Measure/Maps/Weather"
     )
+    mkxpc = (ROOT / "tools" / "mkxpc.c").read_text(encoding="utf-8")
+    for token in ('"Compass"', '"Measure"', '"Maps"', '"Weather"', 'word_in_space_list(line_start, line_len,'):
+        assert token in mkxpc, f"tools/mkxpc.c missing expected @apps priority/dedup token: {token}"
 
     # kernel-0230: 23G90 motion hardware-capability mask patch (locationd + CoreMotion)
     must_contain(KERNEL / "components" / "location" / "inject_locationd_gnss.c", [
@@ -325,12 +346,42 @@ static void test_motion_cap_ap_fusion_mask(void)
     assert((masked & spu_fusion_bits) == 0); /* SPU 6-axis, 9-axis, Compass7, AODM, extra cleared */
 }
 
+static void test_gyro_dps_and_subtype_sync(void)
+{
+    /*
+     * 23G90 locationd (CLSensorFusionService6AxisAP 0x1009b6300, Legacy 0x100a95c20)
+     * and CoreMotion multiply IOHIDEvent gyro samples by 0x3c8efa35 (pi/180).
+     */
+    const double rad_to_deg = 180.0 / 3.14159265358979323846;
+    const float apple_deg_to_rad = ofbits(0x3c8efa35u);
+    assert(fabs((double)apple_deg_to_rad - (3.14159265358979323846 / 180.0)) < 1e-7);
+
+    const double ssc_rad_s[3] = { 0.487, -1.57079632679, 3.14159265359 };
+    for (int i = 0; i < 3; i++) {
+        float hid_dps = (float)(ssc_rad_s[i] * rad_to_deg);
+        float fused_rad_s = hid_dps * apple_deg_to_rad;
+        assert(fabs((double)fused_rad_s - ssc_rad_s[i]) < 1e-5);
+    }
+
+    /* 23G90 CLGyro::onGyroData (0x10028fbf4..0x10028fc08): sampleNum = subType >> 16, syncValid = (subType & 0x300) == 0x300 */
+    const uint32_t seqs[] = { 1u, 42u, 0xffffu, 0x10001u, 0x12345u };
+    for (size_t i = 0; i < sizeof(seqs) / sizeof(seqs[0]); i++) {
+        uint32_t c = seqs[i];
+        uint32_t subtype = ((c & 0xffffu) << 16) | 0x300u;
+        uint16_t sample_num = (uint16_t)(subtype >> 16);
+        bool sync_valid = ((0x300u & ~subtype) == 0u);
+        assert(sample_num == (uint16_t)(c & 0xffffu));
+        assert(sync_valid);
+    }
+}
+
 int main(void)
 {
     test_packed_cal_event();
     test_unpacked_cal_event();
     test_sample_fallback_and_guards();
     test_motion_cap_ap_fusion_mask();
+    test_gyro_dps_and_subtype_sync();
     printf("compass-magcal C tests OK\n");
     return 0;
 }

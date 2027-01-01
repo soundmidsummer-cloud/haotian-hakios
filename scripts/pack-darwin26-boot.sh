@@ -1177,7 +1177,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
-/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari Photos SharingUIService SharingViewService AirDrop @apps
+/hakios/lib/libhakios-statusbar.dylib Compass Measure Maps Weather Preferences MobilePhone MobileSafari Photos SharingUIService SharingViewService AirDrop @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
@@ -1196,7 +1196,7 @@ else
 	cat > "$TREE/etc/inject.conf" <<CONF
 /hakios/lib/libhakios.dylib $LIBHAKIOS_TARGETS
 /hakios/lib/libhakios-sb.dylib SpringBoard
-/hakios/lib/libhakios-statusbar.dylib Preferences MobilePhone MobileSafari Photos SharingUIService SharingViewService AirDrop @apps
+/hakios/lib/libhakios-statusbar.dylib Compass Measure Maps Weather Preferences MobilePhone MobileSafari Photos SharingUIService SharingViewService AirDrop @apps
 /hakios/lib/libhakios-poster.dylib PosterBoard
 /hakios/lib/libhakios-wallpaper.dylib CollectionsPoster
 /hakios/lib/libhakios-backlight.dylib SpringBoard
@@ -1285,10 +1285,18 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
 	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True,
-	               'CompassIgnoreCalibration': True}, f, fmt=plistlib.FMT_BINARY)
+	               'CompassIgnoreCalibration': True,
+	               'CompassManualCalibration': True,
+	               'CompassOffsetManualX': 0.0,
+	               'CompassOffsetManualY': 0.0,
+	               'CompassOffsetManualZ': 0.0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.locationd.plist'), 'wb') as f:
 	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True,
-	               'CompassIgnoreCalibration': True}, f, fmt=plistlib.FMT_BINARY)
+	               'CompassIgnoreCalibration': True,
+	               'CompassManualCalibration': True,
+	               'CompassOffsetManualX': 0.0,
+	               'CompassOffsetManualY': 0.0,
+	               'CompassOffsetManualZ': 0.0}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.coregps.plist'), 'wb') as f:
 	plistlib.dump({'ForceCoreGPSAvailable': True, 'UseLegacyLibXpc': False}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.coregps.plist'), 'wb') as f:

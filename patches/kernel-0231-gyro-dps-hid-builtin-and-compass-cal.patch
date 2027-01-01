@@ -1,0 +1,114 @@
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 9bb3153..b039b18 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -173,6 +173,8 @@ struct service {
+ 	volatile int detection_mode;            /* proximity "DetectionMode" (0 off; 1..5 on), -1 before any */
+ 	volatile int modes;                     /* incremented on each DetectionMode update */
+ 	volatile int asked;                     /* incremented on each copyEvent call */
++	volatile uint32_t prop_gyro_temp;       /* incremented when a client copies GyroTemperature */
++	volatile uint32_t prop_mag_volt;        /* incremented when a client copies AppleVoltageDictionary */
+ };
+ 
+ /* The properties of a service of ours; the event server asks for them one at a time. */
+@@ -189,6 +191,11 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
+ 	if (s == NULL || key == NULL) {
+ 		return NULL;
+ 	}
++	if (CFEqual(key, CFSTR("GyroTemperature"))) {
++		__atomic_fetch_add(&s->prop_gyro_temp, 1, __ATOMIC_RELEASE);
++	} else if (CFEqual(key, CFSTR("AppleVoltageDictionary"))) {
++		__atomic_fetch_add(&s->prop_mag_volt, 1, __ATOMIC_RELEASE);
++	}
+ 	pthread_mutex_lock(&s->prop_lock);
+ 	value = CFDictionaryGetValue(s->properties, key);
+ 	if (value != NULL) {
+@@ -627,6 +634,7 @@ extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uin
+ #define PROXIMITY_NEAR                  0x440
+ #define ORIENTATION_USAGE_BASE          0x64
+ #define STANDARD_GRAVITY                9.80665
++#define RAD_TO_DEG                      (180.0 / 3.14159265358979323846)
+ 
+ static struct {
+ 	IOHIDServiceClientRef orientation, sensor[3], light, proximity, wake;
+@@ -644,8 +652,10 @@ static struct {
+ 	int forced;
+ 	long long intervals[4];
+ 	uint32_t changes, sent[3], ticks, mag_bias_seen;
++	int mag_acc_seen;
++	bool gyro_temp_queried, mag_volt_queried;
+ 	int wanted;
+-} ssc_motion = { .wanted = -1, .near = -1 };
++} ssc_motion = { .wanted = -1, .near = -1, .mag_acc_seen = -1 };
+ 
+ static float
+ ssc_float_of(uint32_t bits)
+@@ -892,11 +902,14 @@ ssc_motion_tick(void)
+ 				if (isfinite(mbx) && isfinite(mby) && isfinite(mbz)) {
+ 					have_mag_bias = true;
+ 					if (mb.count != ssc_motion.mag_bias_seen) {
+-						if (ssc_motion.mag_bias_seen == 0 || mb.count <= 8) {
++						if (ssc_motion.mag_bias_seen == 0 || mb.count <= 8 || mb.accuracy > ssc_motion.mag_acc_seen) {
+ 							say("hakios: motion: compass applying mag_cal #%u bias (%.3f %.3f %.3f uT, acc %d)\n",
+ 							    mb.count, mbx, mby, mbz, mb.accuracy);
+ 						}
+ 						ssc_motion.mag_bias_seen = mb.count;
++						if (mb.accuracy > ssc_motion.mag_acc_seen) {
++							ssc_motion.mag_acc_seen = mb.accuracy;
++						}
+ 					}
+ 				}
+ 			}
+@@ -918,6 +931,15 @@ ssc_motion_tick(void)
+ 				a[1] = y;
+ 				a[2] = z;
+ 				have_accel = true;
++			} else if (s == 1) {
++				/*
++				 * 23G90 CLSensorFusionService6AxisAP / Legacy and CoreMotion multiply
++				 * IOHIDEvent gyro (x, y, z) by pi/180 (0x3c8efa35), expecting deg/s;
++				 * Qualcomm SSC delivers rad/s.
++				 */
++				x *= RAD_TO_DEG;
++				y *= RAD_TO_DEG;
++				z *= RAD_TO_DEG;
+ 			} else if (s == 2 && have_mag_bias) {
+ 				x -= mbx;
+ 				y -= mby;
+@@ -930,9 +952,13 @@ ssc_motion_tick(void)
+ 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) :
+ 			    IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
+ 			if (event != NULL) {
++				IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+ 				if (s == 1) {
+-					/* 23G90 CLGyro::onGyroData reads subType (0x140004) >> 16 as sampleNum and 0x140005 as sequence. */
+-					IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)((c & 0xffffu) << 16));
++					/*
++					 * 23G90 CLGyro::onGyroData reads subType (0x140004) >> 16 as sampleNum,
++					 * tests (subType & 0x300) == 0x300 for syncValid, and reads 0x140005 as sequence.
++					 */
++					IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)(((c & 0xffffu) << 16) | 0x300u));
+ 					IOHIDEventSetIntegerValue(event, 0x140005u, (CFIndex)c);
+ 				} else if (s == 2) {
+ 					/* 23G90 CLMagnetometer::onCompassData reads 0x150005 as sequence. */
+@@ -948,6 +974,20 @@ ssc_motion_tick(void)
+ 		}
+ 		ssc_motion.seen[s] = count;
+ 	}
++	if (!ssc_motion.gyro_temp_queried && ssc_motion.sensor_ours[1] != NULL) {
++		uint32_t q = __atomic_load_n(&ssc_motion.sensor_ours[1]->prop_gyro_temp, __ATOMIC_ACQUIRE);
++		if (q > 0) {
++			ssc_motion.gyro_temp_queried = true;
++			say("hakios: motion: client queried GyroTemperature (%u) -- CLGyro received HID events\n", q);
++		}
++	}
++	if (!ssc_motion.mag_volt_queried && ssc_motion.sensor_ours[2] != NULL) {
++		uint32_t q = __atomic_load_n(&ssc_motion.sensor_ours[2]->prop_mag_volt, __ATOMIC_ACQUIRE);
++		if (q > 0) {
++			ssc_motion.mag_volt_queried = true;
++			say("hakios: motion: client queried AppleVoltageDictionary (%u) -- CLMagnetometer received HID events\n", q);
++		}
++	}
+ 	ssc_motion_light(&r);
+ 	ssc_motion_proximity(&r);
+ 	ssc_motion_wake(&r);

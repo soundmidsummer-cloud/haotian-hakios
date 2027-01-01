@@ -2981,8 +2981,32 @@ main(int argc, char **argv, char **envp)
 			if (has_substr(cur_inj, "@apps")) {
 				size_t alen = 0;
 				int exec_cnt = 0;
-				static const char *const seed_apps[] = { "Preferences", "MobilePhone", "MobileSafari", "Photos", "SharingUIService", "SharingViewService", "AirDrop" };
+				static const char *const seed_apps[] = {
+					"Compass", "Measure", "Maps", "Weather", "Camera",
+					"MobileTimer", "MobileCal", "VoiceMemos", "MobileNotes",
+					"Preferences", "MobilePhone", "MobileSafari", "Photos",
+					"SharingUIService", "SharingViewService", "AirDrop"
+				};
+				/* Locate the @apps line slice in cur_inj so already-listed names are not duplicated */
+				const char *tok_at = strstr(cur_inj, "@apps");
+				const char *line_start = tok_at;
+				const char *line_end = tok_at;
+				if (tok_at != NULL) {
+					while (line_start > cur_inj && line_start[-1] != ';') {
+						line_start--;
+					}
+					while (*line_end != '\0' && *line_end != ';') {
+						line_end++;
+					}
+				}
+				size_t line_len = tok_at != NULL ? (size_t)(line_end - line_start) : 0;
 				for (size_t si = 0; si < sizeof(seed_apps) / sizeof(seed_apps[0]); si++) {
+					if (tok_at != NULL && word_in_space_list(line_start, line_len, seed_apps[si])) {
+						continue;
+					}
+					if (word_in_space_list(apps_list, alen, seed_apps[si])) {
+						continue;
+					}
 					size_t wl = strlen(seed_apps[si]);
 					if (alen + 1 + wl < sizeof(apps_list)) {
 						if (alen > 0) {
@@ -3019,7 +3043,8 @@ main(int argc, char **argv, char **envp)
 							    !find_app_exec_name(app_sl, stem, exec_name, sizeof(exec_name))) {
 								continue;
 							}
-							if (word_in_space_list(apps_list, alen, exec_name)) {
+							if ((tok_at != NULL && word_in_space_list(line_start, line_len, exec_name)) ||
+							    word_in_space_list(apps_list, alen, exec_name)) {
 								continue;
 							}
 							size_t wl = strlen(exec_name);
