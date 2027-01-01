@@ -43,6 +43,9 @@ def check_static_contracts() -> None:
         "struct hakios_mag_bias",
         "sysctl_mag_bias",
         "SYSCTL_PROC(_kern_hakios, OID_AUTO, mag_bias,",
+        "mag_cal_should_accept(",
+        "mag_cal_bits_sane(",
+        "mag_cal_max_diff_milli(",
     ])
     # Ensure no floating-point variable declarations or casts were introduced in ssc.c (kernel FP_ARITH=0)
     code_only = re.sub(r"/\*.*?\*/", "", ssc, flags=re.S)
@@ -54,7 +57,9 @@ def check_static_contracts() -> None:
     must_contain(KERNEL / "userland" / "userland" / "src" / "inject26.c", [
         "struct hakios_mag_bias",
         'sysctlbyname("kern.hakios.mag_bias", &mb, &mb_size, NULL, 0)',
-        "isfinite(mbx) && isfinite(mby) && isfinite(mbz)",
+        "isfinite(nx) && isfinite(ny) && isfinite(nz)",
+        "mag_bias_latched[0]",
+        "mag_wait_ticks < 50u",
         "x -= mbx;",
         "y -= mby;",
         "z -= mbz;",
@@ -70,16 +75,12 @@ def check_static_contracts() -> None:
     ])
 
     pack = (ROOT / "scripts" / "pack-darwin26-boot.sh").read_text(encoding="utf-8")
-    for key in (
-        "'CompassIgnoreCalibration': True",
-        "'CompassManualCalibration': True",
-        "'CompassOffsetManualX': 0.0",
-        "'CompassOffsetManualY': 0.0",
-        "'CompassOffsetManualZ': 0.0",
-    ):
-        assert pack.count(key) >= 2, (
-            f"pack-darwin26-boot.sh must set {key} in both mobile and root locationd plists"
-        )
+    assert pack.count("'CompassIgnoreCalibration': True") >= 2, (
+        "pack-darwin26-boot.sh must set CompassIgnoreCalibration=True in both mobile and root locationd plists"
+    )
+    assert "CompassManualCalibration" not in pack, (
+        "pack-darwin26-boot.sh must leave CompassManualCalibration unset so CLCompassCalibratorAKM refines residual bias"
+    )
     assert "libhakios-statusbar.dylib Compass Measure Maps Weather Preferences " in pack, (
         "pack-darwin26-boot.sh must explicitly inject libhakios-statusbar.dylib into Compass/Measure/Maps/Weather"
     )
@@ -375,6 +376,97 @@ static void test_gyro_dps_and_subtype_sync(void)
     }
 }
 
+static long long
+milli_of(uint32_t bits)
+{
+    double v = (double)ofbits(bits);
+    return (long long)(v * 1000.0);
+}
+
+static uint64_t
+mag_u64(long long v)
+{
+    return v < 0 ? (uint64_t)(-v) : (uint64_t)v;
+}
+
+static bool
+mag_cal_bits_sane(uint32_t bits)
+{
+    if ((bits & 0x7f800000u) == 0x7f800000u) return false;
+    return mag_u64(milli_of(bits)) <= 4900000ULL;
+}
+
+static long long
+mag_cal_max_diff_milli(const uint32_t a[3], const uint32_t b[3])
+{
+    long long best = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        long long ad = (long long)mag_u64(milli_of(a[i]) - milli_of(b[i]));
+        if (ad > best) best = ad;
+    }
+    return best;
+}
+
+static bool
+mag_cal_should_accept(uint32_t cur_count, int32_t cur_acc, const uint32_t cur_bias[3],
+                      int32_t new_acc, const uint32_t new_bias[3])
+{
+    if (!mag_cal_bits_sane(new_bias[0]) || !mag_cal_bits_sane(new_bias[1]) || !mag_cal_bits_sane(new_bias[2])) {
+        return false;
+    }
+    if (cur_count == 0) return new_acc >= 1;
+    if (new_acc <= 0 && cur_acc >= 1) return false;
+    if (cur_acc >= 2 && new_acc < cur_acc) return false;
+    if (new_acc > cur_acc) return true;
+    if (cur_acc == 3) return mag_cal_max_diff_milli(new_bias, cur_bias) >= 25000LL;
+    if (cur_acc == 1 && cur_count >= 2 && mag_cal_max_diff_milli(new_bias, cur_bias) > 80000LL) return false;
+    return true;
+}
+
+static void test_f02aac2_magcal_latch_replay(void)
+{
+    /* Replay the exact f02aac2 live Xiaomi 15 Pro mag_cal sequence including MagSafe/restart spikes */
+    struct step { float x, y, z; int32_t acc; bool want_accept; };
+    const struct step trace[] = {
+        { 109.379f, -199.919f, 160.739f, 0, false }, /* initial acc=0 rejected */
+        { 109.379f, -199.919f, 160.739f, 1, true  }, /* #1 initial acc=1 */
+        {  76.739f, -168.179f, 206.099f, 1, true  }, /* #2 settle */
+        {  75.479f, -166.739f, 207.599f, 1, true  }, /* #3 */
+        { -59.399f, -284.639f, 171.899f, 1, false }, /* >80 uT jump even during acc=1 rejected */
+        {  77.099f, -172.379f, 201.599f, 2, true  }, /* #21 upgrade acc=2 */
+        {  76.139f, -169.619f, 204.360f, 3, true  }, /* #57 upgrade acc=3 (LOCKED) */
+        {  76.139f, -169.619f, 204.360f, 0, false }, /* #58 MagSafe disturbance acc=0 ignored */
+        { -59.399f, -284.639f, 171.899f, 1, false }, /* #60 135 uT spike acc=1 ignored */
+        {  75.540f, -168.839f, 200.159f, 2, false }, /* #80 lower acc=2 ignored */
+        {  87.720f, -191.099f, 187.860f, 1, false }, /* #85 64-deg heading error spike ignored */
+        {  71.099f, -172.979f, 203.879f, 2, false }, /* #107 10.6-deg drift acc=2 ignored */
+        { -124.500f,-208.619f, 202.559f, 1, false }, /* #180 post-restart acc=1 ignored */
+        {  87.000f, -165.419f, 170.940f, 1, false }, /* #210 post-restart acc=1 ignored */
+        {  77.500f, -170.100f, 205.000f, 3, false }, /* small <25 uT acc=3 micro-jitter held steady */
+        { 115.000f, -169.619f, 204.360f, 3, true  }, /* >=25 uT genuine acc=3 shift (e.g. magnetic case) accepted */
+    };
+    uint32_t cur_count = 0;
+    int32_t cur_acc = 0;
+    uint32_t cur_bias[3] = { 0, 0, 0 };
+    for (size_t i = 0; i < sizeof(trace) / sizeof(trace[0]); i++) {
+        uint32_t nb[3] = { fbits(trace[i].x), fbits(trace[i].y), fbits(trace[i].z) };
+        bool ok = mag_cal_should_accept(cur_count, cur_acc, cur_bias, trace[i].acc, nb);
+        assert(ok == trace[i].want_accept);
+        if (ok) {
+            memcpy(cur_bias, nb, sizeof(cur_bias));
+            cur_acc = trace[i].acc;
+            cur_count++;
+        }
+    }
+    assert(cur_acc == 3 && fabs(ofbits(cur_bias[0]) - 115.0f) < 0.01f);
+
+    /* NaN and out-of-range (>4900 uT) rejection */
+    uint32_t bad_nan[3] = { 0x7fc00000u, fbits(0.0f), fbits(0.0f) };
+    uint32_t bad_big[3] = { fbits(5500.0f), fbits(0.0f), fbits(0.0f) };
+    assert(!mag_cal_should_accept(0, 0, cur_bias, 3, bad_nan));
+    assert(!mag_cal_should_accept(0, 0, cur_bias, 3, bad_big));
+}
+
 int main(void)
 {
     test_packed_cal_event();
@@ -382,6 +474,7 @@ int main(void)
     test_sample_fallback_and_guards();
     test_motion_cap_ap_fusion_mask();
     test_gyro_dps_and_subtype_sync();
+    test_f02aac2_magcal_latch_replay();
     printf("compass-magcal C tests OK\n");
     return 0;
 }

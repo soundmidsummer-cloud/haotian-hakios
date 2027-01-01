@@ -241,6 +241,7 @@ c9bbad5e68dc6f2a597742bc9c37dd022931f87f4968cdaeb6f0d0327da4e120  patches/kernel
 1f7aceac9fba01413ceb432e9d3e092d614eeb89a2e66521be3d39a658409c50  patches/kernel-0229-ssc-mag-cal-and-compass-heading.patch
 05c10a88b097434e942a16941ba5e60c5f00bf9cbca00260947f7611729cdc5c  patches/kernel-0230-motion-ap-fusion-and-compass6.patch
 c7734d4e1dcd6b1a022dcceef80493a137252eb74dc2285519d700ca3b5196f2  patches/kernel-0231-gyro-dps-hid-builtin-and-compass-cal.patch
+f0eb20783bfd30ea8d4e2f2e16dfaa54b8fa43c200f24294ba1e4d72ba5eee95  patches/kernel-0232-compass-magcal-latch-and-akm-cal.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch

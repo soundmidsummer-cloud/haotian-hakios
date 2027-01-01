@@ -1,0 +1,200 @@
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index 071c7c7..b777fa2 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -132,8 +132,8 @@ static struct {
+ 	struct {
+ 		uint64_t low, high;
+ 		bool found, told, active;
+-		uint32_t count, raw_said;
+-		int32_t accuracy;
++		uint32_t count, raw_count, raw_said;
++		int32_t accuracy, last_raw_acc;
+ 		uint32_t bias[3];
+ 		char name[40], vendor[40];
+ 	} mag_cal;
+@@ -241,6 +241,66 @@ sign_of(long long v)
+ 
+ #define MILLI(bits) sign_of(milli(bits)), (magnitude(milli(bits)) / 1000), (int)(magnitude(milli(bits)) % 1000)
+ 
++static bool
++mag_cal_bits_sane(uint32_t bits)
++{
++	if ((bits & 0x7f800000u) == 0x7f800000u) {
++		return false;
++	}
++	/* AK0991x full-scale range is +-4912 uT; reject corrupted/saturated offsets. */
++	return magnitude(milli(bits)) <= 4900000LL;
++}
++
++static long long
++mag_cal_max_diff_milli(const uint32_t a[3], const uint32_t b[3])
++{
++	long long best = 0;
++	for (unsigned i = 0; i < 3; i++) {
++		long long d = milli(a[i]) - milli(b[i]);
++		long long ad = (long long)magnitude(d);
++		if (ad > best) {
++			best = ad;
++		}
++	}
++	return best;
++}
++
++/*
++ * Monotonic accuracy latch & disturbance rejection for SSC mag_cal hard-iron bias:
++ * - Never regress from a converged calibration (acc >= 2) to acc=0/1 disturbance spikes
++ *   (e.g. magnetic interference near MagSafe or a stop/start reset).
++ * - Once acc=3 is latched, hold the sphere center steady unless a new acc=3 shifts by
++ *   >= 25 uT (genuine magnetic case attach/detach) so Apple's CLCompassCalibratorAKM
++ *   sees a stationary sphere center.
++ */
++static bool
++mag_cal_should_accept(uint32_t cur_count, int32_t cur_acc, const uint32_t cur_bias[3],
++    int32_t new_acc, const uint32_t new_bias[3])
++{
++	if (!mag_cal_bits_sane(new_bias[0]) || !mag_cal_bits_sane(new_bias[1]) || !mag_cal_bits_sane(new_bias[2])) {
++		return false;
++	}
++	if (cur_count == 0) {
++		return new_acc >= 1;
++	}
++	if (new_acc <= 0 && cur_acc >= 1) {
++		return false;
++	}
++	if (cur_acc >= 2 && new_acc < cur_acc) {
++		return false;
++	}
++	if (new_acc > cur_acc) {
++		return true;
++	}
++	if (cur_acc == 3) {
++		return mag_cal_max_diff_milli(new_bias, cur_bias) >= 25000LL;
++	}
++	if (cur_acc == 1 && cur_count >= 2 && mag_cal_max_diff_milli(new_bias, cur_bias) > 80000LL) {
++		return false;
++	}
++	return true;
++}
++
+ /* ---- protobuf, as much of it as the hub's messages use ------------------------------------------------- */
+ 
+ struct pb {
+@@ -1129,20 +1189,31 @@ report(const uint8_t *data, size_t length)
+ 						}
+ 					}
+ 					if (ks >= 3) {
+-						uint32_t mc;
+-						int32_t prev_acc;
++						uint32_t rc, mc;
++						int32_t prev_raw_acc, active_acc;
++						bool accepted;
+ 						lck_mtx_lock(&ssc_lock);
+-						prev_acc = ssc.mag_cal.accuracy;
+-						ssc.mag_cal.bias[0] = bv[0];
+-						ssc.mag_cal.bias[1] = bv[1];
+-						ssc.mag_cal.bias[2] = bv[2];
+-						ssc.mag_cal.accuracy = acc;
+-						mc = ++ssc.mag_cal.count;
++						prev_raw_acc = ssc.mag_cal.last_raw_acc;
++						ssc.mag_cal.last_raw_acc = acc;
++						rc = ++ssc.mag_cal.raw_count;
++						accepted = mag_cal_should_accept(ssc.mag_cal.count, ssc.mag_cal.accuracy,
++						    ssc.mag_cal.bias, acc, bv);
++						if (accepted) {
++							ssc.mag_cal.bias[0] = bv[0];
++							ssc.mag_cal.bias[1] = bv[1];
++							ssc.mag_cal.bias[2] = bv[2];
++							ssc.mag_cal.accuracy = acc;
++							mc = ++ssc.mag_cal.count;
++						} else {
++							mc = ssc.mag_cal.count;
++						}
++						active_acc = ssc.mag_cal.accuracy;
+ 						lck_mtx_unlock(&ssc_lock);
+-						if (mc <= 8 || acc != prev_acc) {
+-							tell("ssc: mag_cal #%u (%s) bias=(%s%lld.%03d %s%lld.%03d %s%lld.%03d uT) acc=%d\n",
+-							    mc, ssc.mag_cal.name[0] ? ssc.mag_cal.name : "mag_cal",
+-							    MILLI(bv[0]), MILLI(bv[1]), MILLI(bv[2]), acc);
++						if (rc <= 8 || acc != prev_raw_acc || (accepted && mc <= 8)) {
++							tell("ssc: mag_cal #%u (%s) bias=(%s%lld.%03d %s%lld.%03d %s%lld.%03d uT) acc=%d %s (latched #%u acc=%d)\n",
++							    rc, ssc.mag_cal.name[0] ? ssc.mag_cal.name : "mag_cal",
++							    MILLI(bv[0]), MILLI(bv[1]), MILLI(bv[2]), acc,
++							    accepted ? "ACCEPTED" : "ignored", mc, active_acc);
+ 						}
+ 					}
+ 				} else if (message != EVENT_CONFIG && ssc.mag_cal.raw_said++ < 3) {
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index b039b18..f98b67d 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -651,8 +651,10 @@ static struct {
+ 	int asked_seen;
+ 	int forced;
+ 	long long intervals[4];
+-	uint32_t changes, sent[3], ticks, mag_bias_seen;
++	uint32_t changes, sent[3], ticks, mag_bias_seen, mag_wait_ticks;
+ 	int mag_acc_seen;
++	double mag_bias_latched[3];
++	bool have_mag_latched;
+ 	bool gyro_temp_queried, mag_volt_queried;
+ 	int wanted;
+ } ssc_motion = { .wanted = -1, .near = -1, .mag_acc_seen = -1 };
+@@ -890,22 +892,32 @@ ssc_motion_tick(void)
+ 		    __atomic_load_n(&ssc_motion.sensor_ours[s]->report_interval, __ATOMIC_ACQUIRE) : 0;
+ 
+ 		struct hakios_mag_bias mb = { 0, 0, { 0, 0, 0 } };
+-		double mbx = 0.0, mby = 0.0, mbz = 0.0;
+-		bool have_mag_bias = false;
++		double mbx = ssc_motion.mag_bias_latched[0];
++		double mby = ssc_motion.mag_bias_latched[1];
++		double mbz = ssc_motion.mag_bias_latched[2];
++		bool have_mag_bias = ssc_motion.have_mag_latched;
+ 		if (s == 2 && count != ssc_motion.seen[s] && ssc_motion.sensor[s] != NULL && ri > 0) {
+ 			size_t mb_size = sizeof(mb);
+ 			if (sysctlbyname("kern.hakios.mag_bias", &mb, &mb_size, NULL, 0) == 0 &&
+ 			    mb_size == sizeof(mb) && mb.count > 0) {
+-				mbx = ssc_float_of(mb.bias[0]);
+-				mby = ssc_float_of(mb.bias[1]);
+-				mbz = ssc_float_of(mb.bias[2]);
+-				if (isfinite(mbx) && isfinite(mby) && isfinite(mbz)) {
+-					have_mag_bias = true;
+-					if (mb.count != ssc_motion.mag_bias_seen) {
+-						if (ssc_motion.mag_bias_seen == 0 || mb.count <= 8 || mb.accuracy > ssc_motion.mag_acc_seen) {
+-							say("hakios: motion: compass applying mag_cal #%u bias (%.3f %.3f %.3f uT, acc %d)\n",
+-							    mb.count, mbx, mby, mbz, mb.accuracy);
+-						}
++				double nx = ssc_float_of(mb.bias[0]);
++				double ny = ssc_float_of(mb.bias[1]);
++				double nz = ssc_float_of(mb.bias[2]);
++				if (isfinite(nx) && isfinite(ny) && isfinite(nz) &&
++				    fabs(nx) <= 4900.0 && fabs(ny) <= 4900.0 && fabs(nz) <= 4900.0) {
++					bool take = !ssc_motion.have_mag_latched ||
++					    (mb.accuracy >= ssc_motion.mag_acc_seen && mb.accuracy >= 1);
++					if (take && mb.count != ssc_motion.mag_bias_seen) {
++						ssc_motion.mag_bias_latched[0] = nx;
++						ssc_motion.mag_bias_latched[1] = ny;
++						ssc_motion.mag_bias_latched[2] = nz;
++						ssc_motion.have_mag_latched = true;
++						mbx = nx;
++						mby = ny;
++						mbz = nz;
++						have_mag_bias = true;
++						say("hakios: motion: compass applying mag_cal #%u bias (%.3f %.3f %.3f uT, acc %d)\n",
++						    mb.count, mbx, mby, mbz, mb.accuracy);
+ 						ssc_motion.mag_bias_seen = mb.count;
+ 						if (mb.accuracy > ssc_motion.mag_acc_seen) {
+ 							ssc_motion.mag_acc_seen = mb.accuracy;
+@@ -913,6 +925,12 @@ ssc_motion_tick(void)
+ 					}
+ 				}
+ 			}
++			/* Wait briefly (~500 ms max) for initial mag_cal bias so sample #1 does not inject a raw ~270 uT hard-iron spike. */
++			if (!have_mag_bias && ssc_motion.mag_wait_ticks < 50u) {
++				ssc_motion.mag_wait_ticks++;
++				ssc_motion.seen[s] = count;
++				continue;
++			}
+ 		}
+ 		if (count - ssc_motion.seen[s] > MOTION_RING) {
+ 			ssc_motion.seen[s] = count - MOTION_RING;
