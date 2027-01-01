@@ -1,0 +1,285 @@
+diff --git a/drivers/board/ssc.c b/drivers/board/ssc.c
+index b554829..071c7c7 100644
+--- a/drivers/board/ssc.c
++++ b/drivers/board/ssc.c
+@@ -60,6 +60,7 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
+ #define EVENT_ATTRIBUTES        128u
+ #define EVENT_LOOKUP            768u            /* from the lookup sensor */
+ #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
++#define EVENT_CAL               1022u           /* sns_cal_event: field 1 bias[3] floats, field 4 accuracy */
+ #define EVENT_SAMPLE            1025u
+ #define EVENT_PROXIMITY         769u
+ 
+@@ -127,6 +128,15 @@ static struct {
+ 		uint32_t last_bits;
+ 		char name[40], vendor[40];
+ 	} baro;
++	/* Optional hard-iron magnetometer calibration ("mag_cal", SNS_CAL_EVENT=1022), IEEE-754 bits only (FP_ARITH=0). */
++	struct {
++		uint64_t low, high;
++		bool found, told, active;
++		uint32_t count, raw_said;
++		int32_t accuracy;
++		uint32_t bias[3];
++		char name[40], vendor[40];
++	} mag_cal;
+ 	struct {
+ 		uint64_t low, high;
+ 		bool asked, told;
+@@ -592,6 +602,13 @@ lookup_event(const uint8_t *data, size_t length)
+ 		ssc.baro.found = true;
+ 		tell("ssc: barometer (\"pressure\"): id %#llx %#llx\n", low, high);
+ 	}
++	if (type != NULL && ids != 0 && !ssc.mag_cal.found &&
++	    type_length == 7 && memcmp(type, "mag_cal", 7) == 0) {
++		ssc.mag_cal.low = low;
++		ssc.mag_cal.high = high;
++		ssc.mag_cal.found = true;
++		tell("ssc: magnetometer calibration (\"mag_cal\"): id %#llx %#llx\n", low, high);
++	}
+ }
+ 
+ /* A string attribute's text into TO (NAME and VENDOR are wanted for the log). */
+@@ -1064,6 +1081,73 @@ report(const uint8_t *data, size_t length)
+ 						}
+ 					}
+ 				}
++			} else if (ssc.mag_cal.found && low == ssc.mag_cal.low && high == ssc.mag_cal.high && body != NULL) {
++				if (message == EVENT_ATTRIBUTES && !ssc.mag_cal.told) {
++					struct pr ra = { body, body + body_length };
++					unsigned fa, wa;
++					uint64_t xa;
++					const uint8_t *ba;
++					size_t na;
++
++					while (pr_field(&ra, &fa, &wa, &xa, &ba, &na)) {
++						if (fa != 1 || wa != 2) continue;
++						struct pr aa = { ba, ba + na };
++						unsigned f2, w2;
++						uint64_t x2, aid = ~0ull;
++						const uint8_t *b2, *vals = NULL;
++						size_t m2, vlen = 0;
++
++						while (pr_field(&aa, &f2, &w2, &x2, &b2, &m2)) {
++							if (f2 == 1 && w2 == 0) aid = x2;
++							else if (f2 == 2 && w2 == 2) { vals = b2; vlen = m2; }
++						}
++						if (aid == 0 && vals != NULL) attribute_string(vals, vlen, ssc.mag_cal.name, sizeof(ssc.mag_cal.name));
++						else if (aid == 1 && vals != NULL) attribute_string(vals, vlen, ssc.mag_cal.vendor, sizeof(ssc.mag_cal.vendor));
++					}
++					ssc.mag_cal.told = true;
++					tell("ssc: mag_cal is \"%s\" of \"%s\"\n", ssc.mag_cal.name, ssc.mag_cal.vendor);
++				} else if (message == EVENT_CAL || message == EVENT_SAMPLE) {
++					struct pr rs = { body, body + body_length };
++					unsigned fs, ws, ks = 0;
++					uint64_t xs;
++					const uint8_t *bs;
++					size_t ns;
++					uint32_t bv[3] = { 0, 0, 0 };
++					int32_t acc = 0;
++
++					while (pr_field(&rs, &fs, &ws, &xs, &bs, &ns)) {
++						if (fs == 1 && ws == 5 && ks < 3) {
++							bv[ks++] = (uint32_t)xs;
++						} else if (fs == 1 && ws == 2) {
++							for (size_t i = 0; i + 4 <= ns && ks < 3; i += 4) {
++								bv[ks++] = (uint32_t)bs[i] | (uint32_t)bs[i + 1] << 8 |
++								    (uint32_t)bs[i + 2] << 16 | (uint32_t)bs[i + 3] << 24;
++							}
++						} else if (((message == EVENT_CAL && fs == 4) ||
++						            (message == EVENT_SAMPLE && fs == 2)) && ws == 0) {
++							acc = (int32_t)xs;
++						}
++					}
++					if (ks >= 3) {
++						uint32_t mc;
++						int32_t prev_acc;
++						lck_mtx_lock(&ssc_lock);
++						prev_acc = ssc.mag_cal.accuracy;
++						ssc.mag_cal.bias[0] = bv[0];
++						ssc.mag_cal.bias[1] = bv[1];
++						ssc.mag_cal.bias[2] = bv[2];
++						ssc.mag_cal.accuracy = acc;
++						mc = ++ssc.mag_cal.count;
++						lck_mtx_unlock(&ssc_lock);
++						if (mc <= 8 || acc != prev_acc) {
++							tell("ssc: mag_cal #%u (%s) bias=(%s%lld.%03d %s%lld.%03d %s%lld.%03d uT) acc=%d\n",
++							    mc, ssc.mag_cal.name[0] ? ssc.mag_cal.name : "mag_cal",
++							    MILLI(bv[0]), MILLI(bv[1]), MILLI(bv[2]), acc);
++						}
++					}
++				} else if (message != EVENT_CONFIG && ssc.mag_cal.raw_said++ < 3) {
++					tell("ssc: mag_cal event %u (%zu bytes)\n", message, body_length);
++				}
+ 			} else if (message == EVENT_ATTRIBUTES && body != NULL) {
+ 				for (unsigned pi = 0; pi < ssc.probe_count; pi++) {
+ 					if (ssc.probe[pi].low == low && ssc.probe[pi].high == high && !ssc.probe[pi].told) {
+@@ -1314,6 +1398,25 @@ follow_wanted(uint32_t *now_active)
+ 			tell("ssc: barometer stopped\n");
+ 		}
+ 	}
++	/* Optional hard-iron magnetometer calibration ("mag_cal") when magnetometer is wanted. */
++	if (ssc.peer != 0 && ssc.mag_cal.found) {
++		bool want_mcal = ((want >> HAKIOS_MOTION_MAG) & 1u) != 0;
++		if (want_mcal && !ssc.mag_cal.active) {
++			uint8_t abody[4];
++			struct pb ap = { abody, sizeof(abody), 0, false };
++			pb_tag(&ap, 2, 0);
++			pb_varint(&ap, 0);
++			(void)ssc_request(ssc.mag_cal.low, ssc.mag_cal.high, MSG_ATTRIBUTES, abody, ap.length);
++			sleep_ms(20);
++			(void)ssc_request(ssc.mag_cal.low, ssc.mag_cal.high, MSG_ON_CHANGE, NULL, 0);
++			ssc.mag_cal.active = true;
++			tell("ssc: mag_cal started (on change)\n");
++		} else if (!want_mcal && ssc.mag_cal.active) {
++			(void)ssc_request(ssc.mag_cal.low, ssc.mag_cal.high, MSG_DISABLE, NULL, 0);
++			ssc.mag_cal.active = false;
++			tell("ssc: mag_cal stopped\n");
++		}
++	}
+ }
+ 
+ static void
+@@ -1335,7 +1438,8 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 	 * soon as it is wanted.
+ 	 */
+ 	while (ssc.wanted) {
+-		if (found < HAKIOS_MOTION_SENSORS && round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
++		if ((found < HAKIOS_MOTION_SENSORS || (!ssc.mag_cal.found && round < 6)) &&
++		    round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
+ 			last_lookup = now_ns();
+ 			round++;
+ 			for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
+@@ -1349,6 +1453,9 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 			if (!ssc.baro.found) {
+ 				ask_lookup("pressure", true);
+ 			}
++			if (!ssc.mag_cal.found) {
++				ask_lookup("mag_cal", true);
++			}
+ 		}
+ 		{
+ 			static bool aux_probed;
+@@ -1396,6 +1503,10 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
+ 		(void)ssc_request(ssc.baro.low, ssc.baro.high, MSG_DISABLE, NULL, 0);
+ 		ssc.baro.active = false;
+ 	}
++	if (ssc.peer != 0 && ssc.mag_cal.active) {
++		(void)ssc_request(ssc.mag_cal.low, ssc.mag_cal.high, MSG_DISABLE, NULL, 0);
++		ssc.mag_cal.active = false;
++	}
+ 	say_state("stopped");
+ out:
+ 	ssc.runs = false;
+@@ -1544,6 +1655,28 @@ sysctl_barometer SYSCTL_HANDLER_ARGS
+ 	return SYSCTL_OUT(req, line, strlen(line) + 1);
+ }
+ 
++struct hakios_mag_bias {
++	uint32_t count;
++	int32_t accuracy;
++	uint32_t bias[3];
++};
++
++static int
++sysctl_mag_bias SYSCTL_HANDLER_ARGS
++{
++	struct hakios_mag_bias mb;
++
++#pragma unused(oidp, arg1, arg2)
++	lck_mtx_lock(&ssc_lock);
++	mb.count = ssc.mag_cal.count;
++	mb.accuracy = ssc.mag_cal.accuracy;
++	mb.bias[0] = ssc.mag_cal.bias[0];
++	mb.bias[1] = ssc.mag_cal.bias[1];
++	mb.bias[2] = ssc.mag_cal.bias[2];
++	lck_mtx_unlock(&ssc_lock);
++	return SYSCTL_OUT(req, &mb, sizeof(mb));
++}
++
+ SYSCTL_DECL(_kern_hakios);
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, motion_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_motion_ring, "S,hakios_motion_ring", "every sensor's last samples (struct hakios_motion_ring, sys/board/motion.h)");
+@@ -1555,5 +1688,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, barometer_enable, CTLTYPE_INT | CTLFLAG_RW |
+     sysctl_barometer_enable, "I", "1: stream SSC barometer (pressure / BMP5) at 1 Hz");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, barometer, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_barometer, "A", "SSC barometer state and latest pressure in hPa");
++SYSCTL_PROC(_kern_hakios, OID_AUTO, mag_bias, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    sysctl_mag_bias, "S,hakios_mag_bias", "SSC mag_cal hard-iron bias (count, accuracy, IEEE-754 uT bits)");
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, motion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+     sysctl_motion, "S,hakios_motion", "the motion sensors' latest samples (struct hakios_motion, sys/board/motion.h)");
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index 5a85dc6..9bb3153 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -595,6 +595,11 @@ struct hakios_motion_ring {
+ 		int32_t accuracy;
+ 	} sample[MOTION_SENSORS][MOTION_RING];
+ };
++struct hakios_mag_bias {
++	uint32_t count;
++	int32_t accuracy;
++	uint32_t bias[3];
++};
+ 
+ extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
+     uint32_t options);
+@@ -638,7 +643,7 @@ static struct {
+ 	int asked_seen;
+ 	int forced;
+ 	long long intervals[4];
+-	uint32_t changes, sent[3], ticks;
++	uint32_t changes, sent[3], ticks, mag_bias_seen;
+ 	int wanted;
+ } ssc_motion = { .wanted = -1, .near = -1 };
+ 
+@@ -874,6 +879,28 @@ ssc_motion_tick(void)
+ 		long long ri = ssc_motion.sensor_ours[s] != NULL ?
+ 		    __atomic_load_n(&ssc_motion.sensor_ours[s]->report_interval, __ATOMIC_ACQUIRE) : 0;
+ 
++		struct hakios_mag_bias mb = { 0, 0, { 0, 0, 0 } };
++		double mbx = 0.0, mby = 0.0, mbz = 0.0;
++		bool have_mag_bias = false;
++		if (s == 2 && count != ssc_motion.seen[s] && ssc_motion.sensor[s] != NULL && ri > 0) {
++			size_t mb_size = sizeof(mb);
++			if (sysctlbyname("kern.hakios.mag_bias", &mb, &mb_size, NULL, 0) == 0 &&
++			    mb_size == sizeof(mb) && mb.count > 0) {
++				mbx = ssc_float_of(mb.bias[0]);
++				mby = ssc_float_of(mb.bias[1]);
++				mbz = ssc_float_of(mb.bias[2]);
++				if (isfinite(mbx) && isfinite(mby) && isfinite(mbz)) {
++					have_mag_bias = true;
++					if (mb.count != ssc_motion.mag_bias_seen) {
++						if (ssc_motion.mag_bias_seen == 0 || mb.count <= 8) {
++							say("hakios: motion: compass applying mag_cal #%u bias (%.3f %.3f %.3f uT, acc %d)\n",
++							    mb.count, mbx, mby, mbz, mb.accuracy);
++						}
++						ssc_motion.mag_bias_seen = mb.count;
++					}
++				}
++			}
++		}
+ 		if (count - ssc_motion.seen[s] > MOTION_RING) {
+ 			ssc_motion.seen[s] = count - MOTION_RING;
+ 		}
+@@ -891,6 +918,10 @@ ssc_motion_tick(void)
+ 				a[1] = y;
+ 				a[2] = z;
+ 				have_accel = true;
++			} else if (s == 2 && have_mag_bias) {
++				x -= mbx;
++				y -= mby;
++				z -= mbz;
+ 			}
+ 			if (ssc_motion.sensor[s] == NULL || ri <= 0) {
+ 				continue;
+@@ -903,6 +934,9 @@ ssc_motion_tick(void)
+ 					/* 23G90 CLGyro::onGyroData reads subType (0x140004) >> 16 as sampleNum and 0x140005 as sequence. */
+ 					IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)((c & 0xffffu) << 16));
+ 					IOHIDEventSetIntegerValue(event, 0x140005u, (CFIndex)c);
++				} else if (s == 2) {
++					/* 23G90 CLMagnetometer::onCompassData reads 0x150005 as sequence. */
++					IOHIDEventSetIntegerValue(event, 0x150005u, (CFIndex)c);
+ 				}
+ 				IOHIDVirtualServiceClientDispatchEvent(ssc_motion.sensor[s], event);
+ 				ssc_keep_last(ssc_motion.sensor_ours[s], event);

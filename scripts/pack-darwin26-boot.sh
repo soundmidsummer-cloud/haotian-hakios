@@ -1284,9 +1284,11 @@ with open(os.path.join(tree, 'var/keybags/persona.kb'), 'wb') as f:
 	plistlib.dump({'UsePersonaManifestVersion': 1, 'UsePersonaGenerationID': 1,
 	               'UserPersonaDictionary': {}}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.locationd.plist'), 'wb') as f:
-	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True,
+	               'CompassIgnoreCalibration': True}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.locationd.plist'), 'wb') as f:
-	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True}, f, fmt=plistlib.FMT_BINARY)
+	plistlib.dump({'LocationServicesEnabled': True, 'LocationServicesEnabledIn8.0': True,
+	               'CompassIgnoreCalibration': True}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(prefs, 'com.apple.coregps.plist'), 'wb') as f:
 	plistlib.dump({'ForceCoreGPSAvailable': True, 'UseLegacyLibXpc': False}, f, fmt=plistlib.FMT_BINARY)
 with open(os.path.join(tree, 'var/root/Library/Preferences/com.apple.coregps.plist'), 'wb') as f:
