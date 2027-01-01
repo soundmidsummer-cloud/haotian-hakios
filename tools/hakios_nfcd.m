@@ -158,6 +158,7 @@ static Class g_clsNFTag;
 static Class g_clsNFNdefMessage;
 static Class g_clsNFReaderSessionConfig;
 static Class g_clsNFHardwareControllerInfo;
+static Class g_clsSFNFCUI;
 
 /* Shared serial queue & single active reader session across corenfc + hwmanager listeners */
 static dispatch_queue_t g_nfcQueue;
@@ -181,6 +182,7 @@ nfcd_load_frameworks(void)
 	(void)dlopen("/usr/lib/libnfshared.dylib", RTLD_NOW | RTLD_GLOBAL);
 	(void)dlopen("/System/Library/PrivateFrameworks/NearField.framework/NearField", RTLD_NOW | RTLD_GLOBAL);
 	(void)dlopen("/System/Library/Frameworks/CoreNFC.framework/CoreNFC", RTLD_NOW | RTLD_GLOBAL);
+	(void)dlopen("/System/Library/PrivateFrameworks/Sharing.framework/Sharing", RTLD_NOW | RTLD_GLOBAL);
 
 	g_clsNFCHWManagerIface        = NSClassFromString(@"NFCHardwareManagerInterface");
 	g_clsNFCHWManagerCallbacks    = NSClassFromString(@"NFCHardwareManagerCallbacks");
@@ -197,12 +199,14 @@ nfcd_load_frameworks(void)
 	}
 	g_clsNFReaderSessionConfig    = NSClassFromString(@"NFReaderSessionConfig");
 	g_clsNFHardwareControllerInfo = NSClassFromString(@"NFHardwareControllerInfo");
+	g_clsSFNFCUI                  = NSClassFromString(@"SFNFCTagReaderUIController");
 
-	nfcd_log("frameworks loaded: hwIface=%d rdrIface=%d tagCls=%s ndefCls=%s cfg=%d ctrlInfo=%d",
+	nfcd_log("frameworks loaded: hwIface=%d rdrIface=%d tagCls=%s ndefCls=%s cfg=%d ctrlInfo=%d sfUI=%d",
 	    g_clsNFCHWManagerIface != nil, g_clsNFReaderSessionIface != nil,
 	    g_clsNFTag ? class_getName(g_clsNFTag) : "nil",
 	    g_clsNFNdefMessage ? class_getName(g_clsNFNdefMessage) : "nil",
-	    g_clsNFReaderSessionConfig != nil, g_clsNFHardwareControllerInfo != nil);
+	    g_clsNFReaderSessionConfig != nil, g_clsNFHardwareControllerInfo != nil,
+	    g_clsSFNFCUI != nil);
 }
 
 /* Methods invoked dynamically on iOS Foundation NSXPC* and NearField/CoreNFC classes */
@@ -224,6 +228,8 @@ nfcd_load_frameworks(void)
 - (void)setClasses:(NSSet *)classes forSelector:(SEL)sel argumentIndex:(NSUInteger)arg ofReply:(BOOL)ofReply;
 + (NSString *)sessionTypeString:(NSUInteger)sessionType;
 - (NSUInteger)sessionType;
+- (NSUInteger)uiMode;
+- (NSString *)initialScanText;
 - (instancetype)initWithNFTag:(id)tag;
 - (instancetype)initWithDictionary:(NSDictionary *)dict;
 - (instancetype)initWithData:(NSData *)data;
@@ -233,6 +239,17 @@ nfcd_load_frameworks(void)
 - (void)didDetectNDEFMessages:(NSArray *)msgs fromTags:(NSArray *)tags
             connectedTagIndex:(NSUInteger)idx updateUICallback:(void (^)(void))cb;
 - (void)didTerminate:(NSError *)error;
+- (void)didUIControllerInvalidate:(NSError *)error;
+@end
+
+/* Typed proxy for Apple Sharing.framework SFNFCTagReaderUIController (native iOS bottom NFC sheet) */
+@protocol HKSFNFCTagReaderUIProxy <NSObject>
+- (void)setDispatchQueue:(dispatch_queue_t)queue;
+- (void)setPurpose:(NSString *)purpose;
+- (void)setInvalidationHandler:(void (^)(void))handler;
+- (void)activateWithCompletion:(void (^)(NSError *err))completion;
+- (void)nfcTagScannedCount:(NSInteger)count;
+- (void)invalidate;
 @end
 
 /* Backing object passed to -[NFTag initWithNFTag:] to create genuine NSSecureCoding NFTag instances */
@@ -337,6 +354,10 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 	BOOL _active;
 	BOOL _polling;
 	BOOL _isNdefSession;
+	BOOL _showUI;
+	NSInteger _scannedCount;
+	NSString *_scanText;
+	id<HKSFNFCTagReaderUIProxy> _uiCtrl;
 	uint32_t _lastSeq;
 	struct rwnfc_tag_info_u _curTag;
 	struct rwnfc_bridge_ctx _bctx;
@@ -348,7 +369,9 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 - (instancetype)initWithQueue:(dispatch_queue_t)queue
                     callbacks:(id)callbacks
                 isNdefSession:(BOOL)isNdef
-                     ownerPid:(pid_t)ownerPid;
+                     ownerPid:(pid_t)ownerPid
+                       showUI:(BOOL)showUI
+                     scanText:(NSString *)scanText;
 - (void)shutdownSession;
 @end
 
@@ -359,6 +382,8 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
                     callbacks:(id)callbacks
                 isNdefSession:(BOOL)isNdef
                      ownerPid:(pid_t)ownerPid
+                       showUI:(BOOL)showUI
+                     scanText:(NSString *)scanText
 {
 	self = [super init];
 	if (self) {
@@ -368,11 +393,79 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 		_active = YES;
 		_polling = NO;
 		_isNdefSession = isNdef;
+		_showUI = showUI;
+		_scanText = [scanText copy];
+		_scannedCount = 0;
+		_uiCtrl = nil;
 		_callbacks = callbacks;
 		memset(&_curTag, 0, sizeof(_curTag));
 		memset(&_bctx, 0, sizeof(_bctx));
 	}
 	return self;
+}
+
+- (void)_activateUILocked
+{
+	if (!_showUI || _uiCtrl != nil || g_clsSFNFCUI == nil) {
+		return;
+	}
+	id<HKSFNFCTagReaderUIProxy> ui = (id<HKSFNFCTagReaderUIProxy>)[[g_clsSFNFCUI alloc] init];
+	if (ui == nil) {
+		return;
+	}
+	[ui setDispatchQueue:_q];
+	if (_scanText.length > 0) {
+		[ui setPurpose:_scanText];
+	}
+	__weak HKNFCReaderSessionProxy *weakSelf = self;
+	[ui setInvalidationHandler:^{
+		HKNFCReaderSessionProxy *strongSelf = weakSelf;
+		if (strongSelf == nil) {
+			return;
+		}
+		nfcd_log("SFNFCTagReaderUIController invalidated (active=%d scanned=%ld)",
+		    strongSelf->_active ? 1 : 0, (long)strongSelf->_scannedCount);
+		strongSelf->_uiCtrl = nil;
+		if (strongSelf->_active) {
+			strongSelf->_active = NO;
+			[strongSelf _closeHardwareLocked];
+			id cb = strongSelf->_callbacks;
+			strongSelf->_callbacks = nil;
+			if (cb != nil) {
+				NSError *cancelErr = nfcd_error(200, @"Session invalidated by user");
+				if ([cb respondsToSelector:@selector(didUIControllerInvalidate:)]) {
+					[cb didUIControllerInvalidate:cancelErr];
+				} else if ([cb respondsToSelector:@selector(didTerminate:)]) {
+					[cb didTerminate:cancelErr];
+				}
+			}
+		}
+	}];
+	_uiCtrl = ui;
+	[ui activateWithCompletion:^(NSError *err) {
+		nfcd_log("SFNFCTagReaderUIController activated ok=%d err=%s",
+		    err == nil ? 1 : 0, err ? err.localizedDescription.UTF8String : "none");
+	}];
+}
+
+- (void)_dismissUILocked:(BOOL)delayForCheckmark
+{
+	id<HKSFNFCTagReaderUIProxy> ui = _uiCtrl;
+	if (ui == nil) {
+		return;
+	}
+	_uiCtrl = nil;
+	[ui setInvalidationHandler:nil];
+	if (delayForCheckmark) {
+		/* Keep Apple's blue checkmark animation visible briefly after ST54L drops to VEN=0 */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), _q, ^{
+			[ui invalidate];
+			nfcd_log("SFNFCTagReaderUIController dismissed after checkmark");
+		});
+	} else {
+		[ui invalidate];
+		nfcd_log("SFNFCTagReaderUIController dismissed");
+	}
 }
 
 - (void)dealloc
@@ -410,6 +503,7 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 	dispatch_async(_q, ^{
 		self->_active = NO;
 		[self _closeHardwareLocked];
+		[self _dismissUILocked:(self->_scannedCount > 0)];
 		self->_callbacks = nil;
 	});
 }
@@ -536,6 +630,11 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 
 	id nfTag = [self _buildNFTagFrom:&tag ndefBytes:_curNdefBytes];
 	_curNFTag = nfTag;
+	_scannedCount++;
+	if (_uiCtrl != nil) {
+		[_uiCtrl nfcTagScannedCount:_scannedCount];
+		nfcd_log("SFNFCTagReaderUIController nfcTagScannedCount=%ld", (long)_scannedCount);
+	}
 	nfcd_log("detected tag seq=%u tech=%u proto=%#x sak=%#x uid_len=%u ndef_len=%lu",
 	    tag.seq, tag.rf_tech_mode, tag.rf_protocol, tag.sak, tag.uid_len,
 	    (unsigned long)_curNdefBytes.length);
@@ -578,6 +677,7 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 		nfcd_log("endSession");
 		self->_active = NO;
 		[self _closeHardwareLocked];
+		[self _dismissUILocked:(self->_scannedCount > 0)];
 		self->_callbacks = nil;
 		if (completion) completion();
 	});
@@ -621,7 +721,8 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 		}
 		self->_polling = YES;
 		[self _startPollTimerLocked];
-		nfcd_log("polling started (13.56 MHz RF active)");
+		[self _activateUILocked];
+		nfcd_log("polling started (13.56 MHz RF active, ui=%d)", self->_showUI ? 1 : 0);
 		if (completion) completion(nil);
 	});
 }
@@ -830,8 +931,13 @@ nfcd_fd_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint3
 
 - (oneway void)updateSharingUIScanText:(NSString *)text completion:(void (^)(NSError *))completion
 {
-	(void)text;
-	if (completion) completion(nil);
+	dispatch_async(_q, ^{
+		self->_scanText = [text copy];
+		if (self->_uiCtrl != nil && text != nil) {
+			[self->_uiCtrl setPurpose:text];
+		}
+		if (completion) completion(nil);
+	});
 }
 
 - (oneway void)updateSharingUIStateOnInvalidation:(NSInteger)state completion:(void (^)(NSError *))completion
@@ -914,7 +1020,8 @@ nfcd_current_client_pid(void)
 
 /* Helper: safely replace the shared active reader session on g_nfcQueue */
 static HKNFCReaderSessionProxy *
-nfcd_start_shared_reader_locked(id callbacks, BOOL isNdef, pid_t ownerPid)
+nfcd_start_shared_reader_locked(id callbacks, BOOL isNdef, pid_t ownerPid,
+                                BOOL showUI, NSString *scanText)
 {
 	if (g_activeSession != nil) {
 		[(HKNFCReaderSessionProxy *)g_activeSession shutdownSession];
@@ -923,7 +1030,9 @@ nfcd_start_shared_reader_locked(id callbacks, BOOL isNdef, pid_t ownerPid)
 	HKNFCReaderSessionProxy *proxy = [[HKNFCReaderSessionProxy alloc] initWithQueue:g_nfcQueue
 	                                                                     callbacks:callbacks
 	                                                                 isNdefSession:isNdef
-	                                                                      ownerPid:ownerPid];
+	                                                                      ownerPid:ownerPid
+	                                                                        showUI:showUI
+	                                                                      scanText:scanText];
 	g_activeSession = proxy;
 	return proxy;
 }
@@ -1034,10 +1143,21 @@ nfcd_stop_shared_reader_for_pid_locked(pid_t pid)
 		return;
 	}
 	BOOL isNdef = (strcmp(cstr, "NDEFReader") == 0);
+	NSUInteger uiMode = 1;
+	if (config != nil && [config respondsToSelector:@selector(uiMode)]) {
+		uiMode = [config uiMode];
+	}
+	NSString *scanText = nil;
+	if (config != nil && [config respondsToSelector:@selector(initialScanText)]) {
+		scanText = [config initialScanText];
+	}
+	BOOL showUI = (uiMode != 0);
 	pid_t ownerPid = nfcd_current_client_pid();
 	dispatch_async(g_nfcQueue, ^{
-		HKNFCReaderSessionProxy *proxy = nfcd_start_shared_reader_locked(callbacks, isNdef, ownerPid);
-		nfcd_log("queued CoreNFC reader session type=%s pid=%d", cstr, ownerPid);
+		HKNFCReaderSessionProxy *proxy = nfcd_start_shared_reader_locked(
+		    callbacks, isNdef, ownerPid, showUI, scanText);
+		nfcd_log("queued CoreNFC reader session type=%s pid=%d uiMode=%lu",
+		    cstr, ownerPid, (unsigned long)uiMode);
 		if (completion) {
 			completion(proxy, NO, nil);
 		}
@@ -1386,15 +1506,23 @@ nfcd_reject_hwmanager_session(const char *name, void (^completion)(id, BOOL, NSE
                          sessionAttribute:(NSDictionary *)attr
                                completion:(void (^)(id, BOOL, NSError *))completion
 {
-	(void)attr;
 	if (!hknfc_hwmanager_session_allowed("queueReaderSessionInternal:sessionAttribute:completion:")) {
 		if (completion) completion(nil, NO, nfcd_error(1, @"Reader session blocked"));
 		return;
 	}
+	BOOL showUI = NO;
+	if (attr != nil && [attr isKindOfClass:[NSDictionary class]]) {
+		id v = attr[@"session.show.corenfc.ui"];
+		if ([v respondsToSelector:@selector(boolValue)]) {
+			showUI = [v boolValue];
+		}
+	}
 	pid_t ownerPid = nfcd_current_client_pid();
 	dispatch_async(g_nfcQueue, ^{
-		HKNFCReaderSessionProxy *proxy = nfcd_start_shared_reader_locked(callbacks, NO, ownerPid);
-		nfcd_log("hwmanager queued NearField reader session pid=%d", ownerPid);
+		HKNFCReaderSessionProxy *proxy = nfcd_start_shared_reader_locked(
+		    callbacks, NO, ownerPid, showUI, nil);
+		nfcd_log("hwmanager queued NearField reader session pid=%d showUI=%d",
+		    ownerPid, showUI ? 1 : 0);
 		if (completion) {
 			completion(proxy, YES, nil);
 		}

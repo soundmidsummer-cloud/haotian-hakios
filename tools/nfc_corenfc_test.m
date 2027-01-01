@@ -30,6 +30,7 @@
 @protocol HKCoreNFCSessionProxy <NSObject>
 + (BOOL)readingAvailable;
 - (instancetype)initWithPollingOption:(NSInteger)option delegate:(id)delegate queue:(dispatch_queue_t)queue;
+- (void)setAlertMessage:(NSString *)alertMessage;
 - (void)beginSession;
 - (void)invalidateSession;
 @end
@@ -379,7 +380,10 @@ main(int argc, char **argv)
 			ctest_log("NFCTagReaderSession init returned nil");
 			return 3;
 		}
-		ctest_log("beginSession (timeout=%us)", timeout_sec);
+		if ([session respondsToSelector:@selector(setAlertMessage:)]) {
+			[session setAlertMessage:@"请将 NFC 卡片贴近手机背部上方"];
+		}
+		ctest_log("beginSession (timeout=%us, native iOS bottom sheet enabled)", timeout_sec);
 		[session beginSession];
 		long timedOut = dispatch_semaphore_wait(sem,
 		    dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_sec * NSEC_PER_SEC));
