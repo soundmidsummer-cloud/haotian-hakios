@@ -188,6 +188,7 @@ ENABLE_SPEAKER=1
 SPEAKER_TEST_TONE=0
 ENABLE_BT=auto
 CORENFC_TEST_SECS=0
+CORENFC_TEST_HWMANAGER=0
 # WCN7861 (FastConnect 7900 / Peach v2) Bluetooth firmware staged into /fw: bt_uart.c loads all five at bt=2 bt_peri=1
 BT_FW_FILES=(brhperifw20.tlv brhperinv20.bin tmel_peach_20.elf brhbtfw20.tlv brhbtnv20.bin)
 
@@ -249,6 +250,7 @@ while [ $# -gt 0 ]; do
 		--cache-stream) need_val "$1" $#; CACHE_STREAM="$2"; shift 2 ;;
 		--cache-export) need_val "$1" $#; CACHE_EXPORT_SECS="$2"; shift 2 ;;
 		--corenfc-test-secs) need_val "$1" $#; CORENFC_TEST_SECS="$2"; shift 2 ;;
+		--corenfc-test-hwmanager) CORENFC_TEST_HWMANAGER=1; shift ;;
 		--outbox-mb) need_val "$1" $#; OUTBOX_MB="$2"; shift 2 ;;
 		--emit-run-files) need_val "$1" $#; EMIT_RUN_FILES="$2"; shift 2 ;;
 		--run-secs) need_val "$1" $#; RUN_SECS="$2"; shift 2 ;;
@@ -1051,6 +1053,17 @@ BT_UNSINK
 		fi
 	fi
 	if [ -f "$D26_DIR/hakios_nfcd" ]; then
+		if [ -f "$TREE/etc/launchd/com.hakios.xpc-sink.plist" ]; then
+			"$PY" - "$TREE/etc/launchd/com.hakios.xpc-sink.plist" <<'NFC_UNSINK'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+d = plistlib.loads(p.read_bytes())
+d.get("MachServices", {}).pop("com.apple.nfcd.hwmanager", None)
+if "ImmediateRejectServices" in d:
+    d["ImmediateRejectServices"] = [s for s in d["ImmediateRejectServices"] if s != "com.apple.nfcd.hwmanager"]
+p.write_bytes(plistlib.dumps(d, fmt=plistlib.FMT_XML))
+NFC_UNSINK
+		fi
 		mkdir -p "$TREE/etc/launchd"
 		cat > "$TREE/etc/launchd/com.hakios.corenfc.plist" <<'CORENFC'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1067,6 +1080,8 @@ BT_UNSINK
 	<string>com.hakios.corenfc</string>
 	<key>MachServices</key>
 	<dict>
+		<key>com.apple.nfcd.hwmanager</key>
+		<true/>
 		<key>com.apple.nfcd.service.corenfc</key>
 		<true/>
 	</dict>
@@ -1085,8 +1100,12 @@ BT_UNSINK
 </dict>
 </plist>
 CORENFC
-		echo "   corenfc   /hakios/bin/hakios_nfcd + com.hakios.corenfc.plist (on-demand com.apple.nfcd.service.corenfc)"
+		echo "   corenfc   /hakios/bin/hakios_nfcd + com.hakios.corenfc.plist (on-demand corenfc + reader-only hwmanager)"
 		if [ "$CORENFC_TEST_SECS" -gt 0 ] && [ -f "$D26_DIR/nfc_corenfc_test" ]; then
+			_nfc_extra_arg=""
+			if [ "$CORENFC_TEST_HWMANAGER" -eq 1 ]; then
+				_nfc_extra_arg="		<string>--hwmanager</string>"
+			fi
 			cat > "$TREE/etc/launchd/com.hakios.corenfctest.plist" <<CORENFCTEST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1108,6 +1127,7 @@ CORENFC
 		<string>25</string>
 		<string>--timeout</string>
 		<string>${CORENFC_TEST_SECS}</string>
+${_nfc_extra_arg}
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -1120,7 +1140,7 @@ CORENFC
 </dict>
 </plist>
 CORENFCTEST
-			echo "   corenfc   staged opt-in launchd test job com.hakios.corenfctest.plist (timeout=${CORENFC_TEST_SECS}s)"
+			echo "   corenfc   staged opt-in launchd test job com.hakios.corenfctest.plist (timeout=${CORENFC_TEST_SECS}s hwmanager=${CORENFC_TEST_HWMANAGER})"
 		fi
 	fi
 	if [ -f "$D26_DIR/mkxpc" ]; then

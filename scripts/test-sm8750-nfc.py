@@ -650,6 +650,22 @@ static void test_corenfc_daemon_policy(void) {
 	assert(hknfc_transceive_is_blocked(visa_short, sizeof(visa_short), rwnfc_aid_is_blocked));
 	assert(hknfc_transceive_is_blocked(ppse_ext, sizeof(ppse_ext), rwnfc_aid_is_blocked));
 	assert(!hknfc_transceive_is_blocked(ndef_sel, sizeof(ndef_sel), rwnfc_aid_is_blocked));
+
+	/* Phase 4B com.apple.nfcd.hwmanager reader-only policy */
+	assert(hknfc_hw_support_state(true) == HKNFC_HWSUPPORT_SUPPORTED && HKNFC_HWSUPPORT_SUPPORTED == 2u);
+	assert(hknfc_hw_support_state(false) == HKNFC_HWSUPPORT_UNSUPPORTED && HKNFC_HWSUPPORT_UNSUPPORTED == 4u);
+	assert(hknfc_hw_radio_state(true) == HKNFC_RADIO_STATE_ENABLED && HKNFC_RADIO_STATE_ENABLED == 1);
+	assert(hknfc_hw_radio_state(false) == HKNFC_RADIO_STATE_DISABLED && HKNFC_RADIO_STATE_DISABLED == 2);
+	assert(hknfc_hwmanager_session_allowed("queueReaderSessionInternal:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueContactlessPaymentSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueLoyaltyAndPaymentSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueHostEmulationSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueSecureElementManagerSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueFieldDetectSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueNdefTagSession:sessionAttribute:data:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueUnifiedAccessSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed("queueLPEMConfigSession:sessionAttribute:completion:"));
+	assert(!hknfc_hwmanager_session_allowed(NULL));
 }
 
 int main(void) {

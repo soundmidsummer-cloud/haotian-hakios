@@ -34,6 +34,198 @@
 - (void)invalidateSession;
 @end
 
+@protocol HKNearFieldTagProxy <NSObject>
+- (unsigned int)type;
+- (unsigned int)technology;
+- (NSData *)tagID;
+- (NSData *)UID;
+@end
+
+@protocol HKNearFieldHWManagerProxy <NSObject>
++ (id)sharedHardwareManager;
+- (unsigned int)getHwSupport;
+- (id)getRadioEnabledState:(NSInteger *)state;
+- (BOOL)areSessionsAllowed;
+- (id)controllerInfoWithError:(NSError **)err;
+- (NSArray *)secureElementsWithError:(NSError **)err;
+- (BOOL)isExpressModeSupported;
+- (id)startReaderSession:(void (^)(id session, NSError *err))cb;
+- (id)startContactlessPaymentSession:(void (^)(id session, NSError *err))cb;
+- (id)startHCESession:(void (^)(id session, NSError *err))cb;
+@end
+
+@protocol HKNearFieldControllerInfoProxy <NSObject>
+- (BOOL)hasAntenna;
+- (BOOL)hasReaderModeSupport;
+- (BOOL)hasSEPoweredInOFF;
+- (BOOL)hasCarKeySupport;
+- (BOOL)hasLPEMSupport;
+@end
+
+@protocol HKNearFieldReaderSessionProxy <NSObject>
+- (void)setDelegate:(id)del;
+- (BOOL)startPollingWithError:(NSError **)err;
+- (void)endSession;
+@end
+
+static void
+ctest_log(const char *fmt, ...);
+
+@interface HKNearFieldTestDelegate : NSObject {
+	dispatch_semaphore_t _done;
+	BOOL _gotTag;
+}
+@property (nonatomic, readonly) BOOL gotTag;
+- (instancetype)initWithSemaphore:(dispatch_semaphore_t)sem;
+@end
+
+@implementation HKNearFieldTestDelegate
+@synthesize gotTag = _gotTag;
+
+- (instancetype)initWithSemaphore:(dispatch_semaphore_t)sem
+{
+	self = [super init];
+	if (self) {
+		_done = sem;
+	}
+	return self;
+}
+
+- (void)readerSession:(id)session didDetectTags:(NSArray *)tags
+{
+	ctest_log("hwmanager didDetectTags count=%lu", (unsigned long)tags.count);
+	for (id rawTag in tags) {
+		id<HKNearFieldTagProxy> tag = (id<HKNearFieldTagProxy>)rawTag;
+		unsigned int ttype = [tag respondsToSelector:@selector(type)] ? [tag type] : 0;
+		unsigned int tech = [tag respondsToSelector:@selector(technology)] ? [tag technology] : 0;
+		NSData *uid = [tag respondsToSelector:@selector(tagID)] ? [tag tagID] : nil;
+		if (uid == nil && [tag respondsToSelector:@selector(UID)]) {
+			uid = [tag UID];
+		}
+		NSMutableString *hex = [NSMutableString string];
+		const uint8_t *b = (const uint8_t *)uid.bytes;
+		for (NSUInteger i = 0; i < uid.length; i++) {
+			[hex appendFormat:@"%02X", b[i]];
+		}
+		ctest_log("hwmanager NFTag type=%u tech=%u uid=%s", ttype, tech, hex.UTF8String);
+	}
+	_gotTag = (tags.count > 0);
+	[(id<HKNearFieldReaderSessionProxy>)session endSession];
+	dispatch_semaphore_signal(_done);
+}
+
+- (void)readerSessionDidEndUnexpectedly:(id)session
+{
+	(void)session;
+	ctest_log("hwmanager readerSessionDidEndUnexpectedly");
+	dispatch_semaphore_signal(_done);
+}
+
+@end
+
+static int
+run_hwmanager_test(unsigned int timeout_sec)
+{
+	void *nf = dlopen("/System/Library/PrivateFrameworks/NearField.framework/NearField", RTLD_NOW | RTLD_GLOBAL);
+	if (nf == NULL) {
+		ctest_log("hwmanager dlopen NearField failed: %s", dlerror());
+		return 10;
+	}
+	Protocol *pDel = objc_getProtocol("NFReaderSessionDelegate");
+	if (pDel != NULL) {
+		(void)class_addProtocol([HKNearFieldTestDelegate class], pDel);
+	}
+	Class clsHW = NSClassFromString(@"NFHardwareManager");
+	if (clsHW == nil) {
+		ctest_log("hwmanager NFHardwareManager class missing");
+		return 11;
+	}
+	id<HKNearFieldHWManagerProxy> hw = ((id (*)(id, SEL))objc_msgSend)(clsHW, @selector(sharedHardwareManager));
+	unsigned int hwSup = [hw getHwSupport];
+	NSInteger radioState = -1;
+	(void)[hw getRadioEnabledState:&radioState];
+	BOOL sessionsOK = [hw areSessionsAllowed];
+	NSError *ciErr = nil;
+	id<HKNearFieldControllerInfoProxy> ci = [hw controllerInfoWithError:&ciErr];
+	NSError *seErr = nil;
+	NSArray *ses = [hw secureElementsWithError:&seErr];
+	BOOL express = [hw isExpressModeSupported];
+	ctest_log("hwmanager status hwSupport=%u radio=%ld allowed=%d antenna=%d rdrMode=%d seOff=%d carKey=%d lpem=%d seCount=%lu express=%d",
+	    hwSup, (long)radioState, sessionsOK ? 1 : 0,
+	    ci ? ([ci hasAntenna] ? 1 : 0) : 0,
+	    ci ? ([ci hasReaderModeSupport] ? 1 : 0) : 0,
+	    ci ? ([ci hasSEPoweredInOFF] ? 1 : 0) : 1,
+	    ci ? ([ci hasCarKeySupport] ? 1 : 0) : 1,
+	    ci ? ([ci hasLPEMSupport] ? 1 : 0) : 1,
+	    (unsigned long)ses.count, express ? 1 : 0);
+	if (hwSup != 2u || radioState != 1 || !sessionsOK || ci == nil ||
+	    ![ci hasAntenna] || ![ci hasReaderModeSupport] ||
+	    [ci hasSEPoweredInOFF] || [ci hasCarKeySupport] || [ci hasLPEMSupport] ||
+	    ses.count != 0 || express) {
+		ctest_log("FAIL hwmanager status/security policy mismatch");
+		return 12;
+	}
+
+	/* Negative security check: payment & HCE sessions MUST be blocked */
+	dispatch_semaphore_t paySem = dispatch_semaphore_create(0);
+	__block BOOL payBlocked = NO;
+	(void)[hw startContactlessPaymentSession:^(id s, NSError *err) {
+		payBlocked = (s == nil || err != nil);
+		dispatch_semaphore_signal(paySem);
+	}];
+	(void)dispatch_semaphore_wait(paySem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+
+	dispatch_semaphore_t hceSem = dispatch_semaphore_create(0);
+	__block BOOL hceBlocked = NO;
+	(void)[hw startHCESession:^(id s, NSError *err) {
+		hceBlocked = (s == nil || err != nil);
+		dispatch_semaphore_signal(hceSem);
+	}];
+	(void)dispatch_semaphore_wait(hceSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+	ctest_log("hwmanager security payBlocked=%d hceBlocked=%d", payBlocked ? 1 : 0, hceBlocked ? 1 : 0);
+	if (!payBlocked || !hceBlocked) {
+		ctest_log("FAIL hwmanager security guard failed");
+		return 13;
+	}
+
+	/* Live NearField reader session (same path used by Control Center NFC Tag Reader & Shortcuts) */
+	dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+	dispatch_semaphore_t tagSem = dispatch_semaphore_create(0);
+	HKNearFieldTestDelegate *del = [[HKNearFieldTestDelegate alloc] initWithSemaphore:tagSem];
+	__block id<HKNearFieldReaderSessionProxy> rdr = nil;
+	__block NSError *startErr = nil;
+	(void)[hw startReaderSession:^(id session, NSError *err) {
+		rdr = (id<HKNearFieldReaderSessionProxy>)session;
+		startErr = err;
+		dispatch_semaphore_signal(startSem);
+	}];
+	if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0 ||
+	    rdr == nil || startErr != nil) {
+		ctest_log("hwmanager startReaderSession failed err=%s",
+		    startErr ? startErr.localizedDescription.UTF8String : "timeout");
+		return 14;
+	}
+	[rdr setDelegate:del];
+	NSError *pollErr = nil;
+	BOOL pollOK = [rdr startPollingWithError:&pollErr];
+	ctest_log("hwmanager startPolling ok=%d (timeout=%us)", pollOK ? 1 : 0, timeout_sec);
+	if (!pollOK) {
+		ctest_log("hwmanager startPolling failed err=%s",
+		    pollErr ? pollErr.localizedDescription.UTF8String : "nil");
+		[rdr endSession];
+		return 15;
+	}
+	long timedOut = dispatch_semaphore_wait(tagSem,
+	    dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_sec * NSEC_PER_SEC));
+	if (timedOut != 0) {
+		ctest_log("hwmanager timeout after %us without tag", timeout_sec);
+		[rdr endSession];
+		return 16;
+	}
+	ctest_log("hwmanager PASS gotTag=%d", del.gotTag ? 1 : 0);
+	return del.gotTag ? 0 : 17;
+}
+
 static void
 ctest_log(const char *fmt, ...)
 {
@@ -118,11 +310,14 @@ main(int argc, char **argv)
 {
 	unsigned int timeout_sec = 90u;
 	unsigned int delay_sec = 10u;
+	BOOL test_hwmanager = NO;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
 			timeout_sec = (unsigned int)strtoul(argv[++i], NULL, 10);
 		} else if (strcmp(argv[i], "--delay") == 0 && i + 1 < argc) {
 			delay_sec = (unsigned int)strtoul(argv[++i], NULL, 10);
+		} else if (strcmp(argv[i], "--hwmanager") == 0) {
+			test_hwmanager = YES;
 		}
 	}
 	if (delay_sec > 0u) {
@@ -170,6 +365,9 @@ main(int argc, char **argv)
 		if (vasAvail || payAvail) {
 			ctest_log("FAIL security guard: VAS/Payment unexpectedly available");
 			return 6;
+		}
+		if (test_hwmanager) {
+			return run_hwmanager_test(timeout_sec);
 		}
 		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 		dispatch_queue_t q = dispatch_queue_create("com.hakios.corenfc.test", DISPATCH_QUEUE_SERIAL);

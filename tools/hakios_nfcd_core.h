@@ -64,6 +64,15 @@
 /* ST ST21NFC / ST54L proprietary MIFARE protocol code (from /odm/etc/libnfc-hal-st.conf) */
 #define HKNFC_PROTO_ST_MIFARE           0x90u
 
+/* NearField NFHardwareSupport values (verified against 23G90 NearField.framework) */
+#define HKNFC_HWSUPPORT_UNKNOWN         1u
+#define HKNFC_HWSUPPORT_SUPPORTED       2u
+#define HKNFC_HWSUPPORT_UNSUPPORTED     4u
+
+/* NearField radioEnableState values (verified against 23G90 NearField.framework) */
+#define HKNFC_RADIO_STATE_ENABLED       1
+#define HKNFC_RADIO_STATE_DISABLED      2
+
 /* NearField NFNdefAvailability values */
 #define HKNFC_NDEF_NOT_SUPPORTED        1u
 #define HKNFC_NDEF_READ_WRITE           2u
@@ -74,6 +83,33 @@ struct hknfc_tag_meta {
 	uint32_t type;
 	bool     ndef_capable;
 };
+
+static inline uint32_t
+hknfc_hw_support_state(bool hw_node_present)
+{
+	return hw_node_present ? HKNFC_HWSUPPORT_SUPPORTED : HKNFC_HWSUPPORT_UNSUPPORTED;
+}
+
+static inline int
+hknfc_hw_radio_state(bool hw_node_present)
+{
+	return hw_node_present ? HKNFC_RADIO_STATE_ENABLED : HKNFC_RADIO_STATE_DISABLED;
+}
+
+/*
+ * Phase 4B com.apple.nfcd.hwmanager session allow-list:
+ * ONLY plain tag reader sessions (Control Center NFC Tag Reader / Shortcuts / NearField reader)
+ * are allowed; all SE, Apple Pay, Express Transit, HCE, CarKey, LPEM, and FieldDetect sessions
+ * are permanently blocked.
+ */
+static inline bool
+hknfc_hwmanager_session_allowed(const char *selector_name)
+{
+	if (selector_name == NULL) {
+		return false;
+	}
+	return strcmp(selector_name, "queueReaderSessionInternal:sessionAttribute:completion:") == 0;
+}
 
 static inline bool
 hknfc_features_supported(uint64_t feature_mask, bool hw_node_present)
