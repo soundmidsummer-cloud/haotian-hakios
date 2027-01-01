@@ -48,7 +48,7 @@
 - (BOOL)areSessionsAllowed;
 - (id)controllerInfoWithError:(NSError **)err;
 - (NSArray *)secureElementsWithError:(NSError **)err;
-- (BOOL)isExpressModeSupported;
+- (BOOL)expressModesEnabled;
 - (id)startReaderSession:(void (^)(id session, NSError *err))cb;
 - (id)startContactlessPaymentSession:(void (^)(id session, NSError *err))cb;
 - (id)startHCESession:(void (^)(id session, NSError *err))cb;
@@ -149,8 +149,8 @@ run_hwmanager_test(unsigned int timeout_sec)
 	id<HKNearFieldControllerInfoProxy> ci = [hw controllerInfoWithError:&ciErr];
 	NSError *seErr = nil;
 	NSArray *ses = [hw secureElementsWithError:&seErr];
-	BOOL express = [hw isExpressModeSupported];
-	ctest_log("hwmanager status hwSupport=%u radio=%ld allowed=%d antenna=%d rdrMode=%d seOff=%d carKey=%d lpem=%d seCount=%lu express=%d",
+	BOOL express = [hw expressModesEnabled];
+	ctest_log("hwmanager status hwSupport=%u radio=%ld allowed=%d antenna=%d rdrMode=%d seOff=%d carKey=%d lpem=%d seCount=%lu expressEnabled=%d",
 	    hwSup, (long)radioState, sessionsOK ? 1 : 0,
 	    ci ? ([ci hasAntenna] ? 1 : 0) : 0,
 	    ci ? ([ci hasReaderModeSupport] ? 1 : 0) : 0,
