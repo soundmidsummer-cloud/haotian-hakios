@@ -2988,7 +2988,15 @@ main(int argc, char **argv, char **envp)
 					"SharingUIService", "SharingViewService", "AirDrop"
 				};
 				/* Locate the @apps line slice in cur_inj so already-listed names are not duplicated */
-				const char *tok_at = strstr(cur_inj, "@apps");
+				const char *tok_at = NULL;
+				for (size_t ci = 0; ci + 5 <= cur_len; ci++) {
+					if (memcmp(cur_inj + ci, "@apps", 5) == 0 &&
+					    (ci == 0 || cur_inj[ci - 1] == ' ') &&
+					    (ci + 5 == cur_len || cur_inj[ci + 5] == ' ' || cur_inj[ci + 5] == ';')) {
+						tok_at = cur_inj + ci;
+						break;
+					}
+				}
 				const char *line_start = tok_at;
 				const char *line_end = tok_at;
 				if (tok_at != NULL) {

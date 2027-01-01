@@ -74,7 +74,7 @@ def check_static_contracts() -> None:
         "pthread_mutex_init(&made->prop_lock, NULL);",
         'CFSTR("BatchInterval")',
         'CFSTR("GyroTemperature")',
-        "IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)((c & 0xffffu) << 16));",
+        "IOHIDEventSetIntegerValue(event, 0x140004u, (CFIndex)(((c & 0xffffu) << 16) | 0x300u));",
         "IOHIDEventSetIntegerValue(event, 0x140005u, (CFIndex)c);",
         "ssc_keep_last(ssc_motion.sensor_ours[s], event);",
         'use_ssc = strstr(arguments, "sensors=1") != NULL;',
