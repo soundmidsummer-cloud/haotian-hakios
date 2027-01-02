@@ -1,0 +1,263 @@
+From: soundmidsummer-cloud <267212817+soundmidsummer-cloud@users.noreply.github.com>
+Subject: [PATCH] M4 polish: keep LaunchServices DB via SystemVersion fingerprint, fast PosterBoard boot, non-stalling HWSCHED DCVS
+
+Fix the two residual M4 standalone dual-boot & persistent /private/var UX issues:
+1. init/init.c: fall back to a deterministic FNV-64 + size fingerprint of
+   read-only /System/Library/CoreServices/SystemVersion.plist when
+   HakiosImageID is absent, and stamp /private/var/db/hakios-image-id on first
+   persistent setup. Prevents wiping com.apple.LaunchServices-*.csstore on
+   every persistent boot (which previously forced a cold flash lsd rebuild
+   and invalidated IconServices cache, causing mid-scroll icon reloads).
+2. userland/userland/src/inject26.c: replace the hardcoded 20 s SpringBoard
+   + 30 s PosterBoard idle sleep before calling _dataStoreWithError: with
+   an early 3 s SpringBoard prewarm (idempotent 18 s retry), 12 s wallpaper
+   restore, and serialized 2 s PosterBoard early store init (8 s retry +
+   20 s report), eliminating the ~50-67 s persistent boot black screen.
+3. drivers/board/adreno_gen8.c: align g_a8.dcvs_drain default with its
+   documented HWSCHED policy (!g_a8.hwsched; explicit adreno8_dcvs_drain=0|1
+   still overrides) so standalone boots without adreno8_dcvs_drain=0 do not
+   stall gGPULock up to 20 ms draining all GPU contexts on every DCVS step.
+
+diff --git a/drivers/board/adreno_gen8.c b/drivers/board/adreno_gen8.c
+index c3b7291..8f759dc 100644
+--- a/drivers/board/adreno_gen8.c
++++ b/drivers/board/adreno_gen8.c
+@@ -2262,7 +2262,7 @@ adreno8_dcvs_parse_args(void)
+ 	(void)PE_parse_boot_argn("scmi_scene", &report_retired, sizeof(report_retired));
+ 	(void)PE_parse_boot_argn("adreno8_early", &early, sizeof(early));
+ 	g_a8.dcvs_early = g_a8.hwsched && early == 1u;
+-	g_a8.dcvs_drain = true;
++	g_a8.dcvs_drain = !g_a8.hwsched;
+ 	g_a8.dcvs_longest_ticks = 0;
+ 	if (PE_parse_boot_argn("adreno8_speed", &arg_speed, sizeof(arg_speed))) {
+ 		if (arg_speed < 1u) { arg_speed = 1u; }
+diff --git a/init/init.c b/init/init.c
+index f54c5b1..a38c1e2 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -1272,6 +1272,7 @@ static int host_rtc_offset_known;
+                         "com.apple.MobileGestalt.plist"
+ /* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
+ #define IMAGE_ID        "/System/Library/CoreServices/HakiosImageID"
++#define IMAGE_ID_FALLBACK "/System/Library/CoreServices/SystemVersion.plist"
+ #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
+ #define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
+ static int var_is_apfs;
+@@ -1827,6 +1828,51 @@ is_launchservices_file(const char *name)
+  * new one brought was never registered -- the system placeholders of AppPlaceholders (29.11), which PosterBoard needs
+  * to take the wallpapers' applications for installed.
+  */
++/*
++ * System image identity for LaunchServices cache retention: prefer HakiosImageID
++ * (written by mkimage26), and when the root APFS volume does not carry it, derive
++ * a deterministic content fingerprint from read-only SystemVersion.plist so
++ * persistent /private/var keeps LaunchServices & IconServices caches across boots
++ * of the same iOS build while still regenerating after any OS image change.
++ */
++static int
++system_image_id(char *out, size_t cap)
++{
++	static const char hex[] = "0123456789abcdef";
++	unsigned char buf[1024];
++	uint64_t h = 0xcbf29ce484222325ULL;
++	uint64_t total = 0;
++	ssize_t n;
++	int fd;
++
++	if (first_line(IMAGE_ID, out, cap)) {
++		return 1;
++	}
++	if (cap < 29 || (fd = open(IMAGE_ID_FALLBACK, O_RDONLY, 0)) < 0) {
++		return 0;
++	}
++	while (total < 65536 && (n = read(fd, buf, sizeof(buf))) > 0) {
++		h = fnv64(buf, (size_t)n, h);
++		total += (uint64_t)n;
++	}
++	close(fd);
++	if (n < 0 || total == 0) {
++		return 0;
++	}
++	out[0] = 's';
++	out[1] = 'v';
++	out[2] = '-';
++	for (unsigned i = 0; i < 16; i++) {
++		out[3 + i] = hex[(h >> ((15 - i) * 4)) & 0xfu];
++	}
++	out[19] = '-';
++	for (unsigned i = 0; i < 8; i++) {
++		out[20 + i] = hex[((uint32_t)total >> ((7 - i) * 4)) & 0xfu];
++	}
++	out[28] = 0;
++	return 1;
++}
++
+ static void
+ launchservices_for_this_image(void)
+ {
+@@ -1837,7 +1883,7 @@ launchservices_for_this_image(void)
+ 	off_t position = 0;
+ 	ssize_t n;
+ 	int fd;
+-	const int have_now = first_line(IMAGE_ID, now, sizeof(now));
++	const int have_now = system_image_id(now, sizeof(now));
+ 
+ 	if (have_now && first_line(IMAGE_ID_KEPT, kept, sizeof(kept)) && strcmp(now, kept) == 0) {
+ 		printf("  LaunchServices' database kept: made under this system image\n");
+@@ -1934,11 +1980,20 @@ restore_var(void)
+ moved:
+ 	/* the volume on the flash: what the store had is in it now, for good (it is not unpacked again) */
+ 	if (var_is_apfs) {
++		char now[128];
+ 		int fd = open(VAR_APFS_MOVED, O_WRONLY | O_CREAT, 0644);
+ 
+ 		if (fd >= 0) {
+ 			close(fd);
+ 		}
++		if (stat(IMAGE_ID_KEPT, &st) != 0 && system_image_id(now, sizeof(now))) {
++			int ifd = open(IMAGE_ID_KEPT, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++			if (ifd >= 0) {
++				(void)write(ifd, now, strlen(now));
++				(void)write(ifd, "\n", 1);
++				close(ifd);
++			}
++		}
+ 		(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
+ 		printf("  the data volume on the flash (APFS) from now on: %s\n", fd >= 0 ? "moved in" : strerror(errno));
+ 	}
+diff --git a/userland/userland/src/inject26.c b/userland/userland/src/inject26.c
+index f98b67d..dfd61ff 100644
+--- a/userland/userland/src/inject26.c
++++ b/userland/userland/src/inject26.c
+@@ -2001,10 +2001,13 @@ sb_restore_wallpaper(void *context)
+  * coordinators and their first posters. The reply's arguments are not looked at: what they are is not known, and
+  * describing one took SpringBoard down (run wp4: a trap in snprintf inside the reply block).
+  */
++static volatile int sb_prewarm_answered;
++
+ static void
+ sb_prewarm_done(void *context)
+ {
+ 	(void)context;
++	__atomic_store_n(&sb_prewarm_answered, 1, __ATOMIC_RELEASE);
+ 	say("hakios: SpringBoard: PosterBoard: prewarm answered\n");
+ }
+ 
+@@ -2033,6 +2036,15 @@ sb_wake_posterboard(void *context)
+ 	});
+ }
+ 
++static void
++sb_wake_posterboard_retry(void *context)
++{
++	if (__atomic_load_n(&sb_prewarm_answered, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	sb_wake_posterboard(context);
++}
++
+ static void
+ sb_plain_vibrancy(void *context)
+ {
+@@ -2117,10 +2129,14 @@ static void
+ springboard_fixes(void)
+ {
+ 	if (!boot_arg_is_set("sb_wallpaper=0")) {
+-		/* not on the main queue: the service answers from SpringBoard's main thread, so asking there waits on itself */
+-		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
++		/* not on the main queue: the service answers from SpringBoard's main thread, so asking there waits on itself.
++		 * Wake PosterBoard early (3 s, with an 18 s retry if not answered yet) so persistent /private/var boots do not
++		 * sit on a black screen waiting for the legacy 20 s + 30 s timers. */
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+ 		    sb_wake_posterboard);
+-		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
++		    sb_wake_posterboard_retry);
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+ 		    sb_restore_wallpaper);
+ 	}
+ 	if (!boot_arg_is_set("metal=1") && !boot_arg_is_set("metal=2")) {
+@@ -2404,29 +2420,54 @@ pb_make_initial_posters(id role)
+ 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL, pb_report);
+ }
+ 
++static dispatch_queue_t pb_store_queue;
++
+ static void
+-pb_report(void *context)
++pb_try_ensure_store(const char *tag)
+ {
+ 	char a[160], b[600];
++
++	if (pb_store != nil) {
++		return;
++	}
++	/* nobody has asked PosterBoard anything yet (SpringBoard asks only once there is a poster): its data
++	 * store, and with it the role coordinators and their first posters, made the way a client's request makes it.
++	 * -dataStore only answers the one already made (nil: runs wp3, wp4); -_dataStoreWithError: makes it
++	 * (-_lock_dataStoreWithError:: base URL, migrations, buildDataStoreForURL:...) and says why it could not. */
++	Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
++	id shared = glue != Nil ? ((id (*)(Class, SEL))objc_msgSend)(glue, sel_registerName("sharedInstance")) : nil;
++	id error = nil;
++	id store = shared != nil && pb_answers(shared, "_dataStoreWithError:") ?
++	    ((id (*)(id, SEL, id *))objc_msgSend)(shared, sel_registerName("_dataStoreWithError:"), &error) : nil;
++
++	say("hakios: PosterBoard: %s: made one: %s%s%s\n", tag, pb_desc(store, a, sizeof(a)),
++	    error != nil ? ", error " : "", error != nil ? pb_desc(error, b, sizeof(b)) : "");
++	if (pb_store == nil && store != nil) {
++		pb_store = objc_retain(store);
++	}
++}
++
++static void
++pb_early_store(void *context)
++{
++	const int step = (int)(intptr_t)context;
++
++	pb_try_ensure_store(step == 0 ? "early data store at 2 s" : "no data store after 8 s");
++	if (pb_store == nil && step == 0 && pb_store_queue != NULL) {
++		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), pb_store_queue,
++		    (void *)(intptr_t)1, pb_early_store);
++	}
++}
++
++static void
++pb_report(void *context)
++{
++	char b[600];
+ 	id roles, extensions;
+ 
+ 	(void)context;
+ 	if (pb_store == nil) {
+-		/* nobody has asked PosterBoard anything yet (SpringBoard asks only once there is a poster): its data
+-		 * store, and with it the role coordinators and their first posters, made the way a client's request makes it.
+-		 * -dataStore only answers the one already made (nil: runs wp3, wp4); -_dataStoreWithError: makes it
+-		 * (-_lock_dataStoreWithError:: base URL, migrations, buildDataStoreForURL:...) and says why it could not. */
+-		Class glue = objc_getClass("PBFPosterExtensionDataStoreXPCServiceGlue");
+-		id shared = glue != Nil ? ((id (*)(Class, SEL))objc_msgSend)(glue, sel_registerName("sharedInstance")) : nil;
+-		id error = nil;
+-		id store = shared != nil && pb_answers(shared, "_dataStoreWithError:") ?
+-		    ((id (*)(id, SEL, id *))objc_msgSend)(shared, sel_registerName("_dataStoreWithError:"), &error) : nil;
+-
+-		say("hakios: PosterBoard: no data store after 30 s: made one: %s%s%s\n", pb_desc(store, a, sizeof(a)),
+-		    error != nil ? ", error " : "", error != nil ? pb_desc(error, b, sizeof(b)) : "");
+-		if (pb_store == nil && store != nil) {
+-			pb_store = objc_retain(store);
+-		}
++		pb_try_ensure_store("no data store after 20 s");
+ 		if (pb_store == nil) {
+ 			return;
+ 		}
+@@ -2865,7 +2906,11 @@ posterboard_fixes(void)
+ 		sigaction(SIGSEGV, &sa, NULL);
+ 		sigaction(SIGBUS, &sa, NULL);
+ 	}
+-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL, pb_report);
++	pb_store_queue = dispatch_queue_create("hakios.poster.store", DISPATCH_QUEUE_SERIAL);
++	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
++	    pb_store_queue != NULL ? pb_store_queue : dispatch_get_global_queue(0, 0), (void *)(intptr_t)0, pb_early_store);
++	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
++	    pb_store_queue != NULL ? pb_store_queue : dispatch_get_global_queue(0, 0), NULL, pb_report);
+ }
+ 
+ /*

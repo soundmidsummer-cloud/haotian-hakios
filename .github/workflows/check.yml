@@ -101,6 +101,7 @@ jobs:
             CC=$compiler python3 scripts/test-compass-magcal.py
             CC=$compiler python3 scripts/test-sm8750-ufs-write.py
             CC=$compiler python3 scripts/test-sm8750-dualboot.py
+            CC=$compiler python3 scripts/test-m4-polish.py
           done
 
       - name: Board models (SCMI, TSENS, NAS, touch, UFS, sensors, Wi-Fi, audio, GPU)
