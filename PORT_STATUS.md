@@ -1,7 +1,13 @@
 # PORT_STATUS — Xiaomi 15 Pro (`haotian`) / SM8750 / Adreno 830
 
-> **`main` 最新综合真机验收基线（2027-01-01，整合 `64ed7b2` M1/M2 + `aa42044` 120 Hz/LTPO/零拷贝/Memoryless/240 Hz 触控/5,526 缓存 + `36c8ad5` / `90bc5b1` / `f02aac2` / `0325988`；纯 RAM 零刷写）**
-> - 补丁计数：`patches/kernel-*.patch` **231** + `patches/opencore-*.patch` **8** = **239**（`kernel-0001..0004, 0006..0232` + `patches/annibale/0001..0007`，`docs/PATCHES.sha256` **256** 项）。
+> **`main` 最新综合真机验收基线（2027-01-02，整合 `64ed7b2` M1/M2 + `aa42044` 120 Hz/LTPO/零拷贝/Memoryless/240 Hz 触控/5,526 缓存 + `36c8ad5` / `90bc5b1` / `47fb23e` / `f02aac2` / `0325988` / `d195f9f` / `d73cfeb`；纯 RAM 零刷写）**
+> - 补丁计数：`patches/kernel-*.patch` **232** + `patches/opencore-*.patch` **8** = **240**（`kernel-0001..0004, 0006..0233` + `patches/annibale/0001..0007`，`docs/PATCHES.sha256` **257** 项）。
+> - **日常体验专项 Batch 1 & Batch 2 全部实机验收通过（`47fb23e` + `d195f9f` + `d73cfeb`，`kernel-0228` + `kernel-0233`，CI `check` `53241522732` / `cellular-dylib` `53241522806` / `kernel` `53241522811` 全绿）**：
+>   - **✅ 通话默认听筒 + 蓝牙防锁死 + 蓝牙下语音备忘录回退本机麦（`47fb23e`，`kernel-0228`）**：实机确认通话接通默认走听筒、点免提切外放、关免提回听筒；BT UART 故障自动恢复 + `BT_Q_NO_SCO` 防卡死；连接蓝牙耳机时语音备忘录自动回退本机麦录制且播放正常、耳机保持在线不掉线。
+>   - **✅ 闹钟原生弹窗（`d195f9f`）**：`tools/inject_calls.m` 在 `SpringBoard` 放行 `liveactivitiesd`（`com.apple.sessionservices`）的 `activitykit.alert/output/input` 等端点并注入 `liveactivitiesd`（`apsd` 旁路 + 同步 XPC 守卫），机主实测闹钟响铃正常弹出原生弹窗。
+>   - **✅ 桌面天气小组件（`d195f9f`）**：`tools/inject_chrono26.c` 取消默认屏蔽 `WeatherWidget`（保留 `weather_quiet=1` 可选开关），实测点击小组件正常打开天气应用（注：仅连个人热点且周围无固定 Wi-Fi 路由器时因缺固定 BSSID 与卫星 GNSS 会提示位置不可用）。
+>   - **✅ 蓝牙自动重连（`d195f9f`，`kernel-0233`）**：`BT_Q_PAGESCAN (0x400)` 翻译 ACI/BCM Page Scan VSC（`0xfd08/0xfe49/0xff7d/0xfe58` → `0x0c1a`）、保活 Page Scan 并在 Classic ACL 断开事件后主动恢复，配合 `MobileBluetooth` / `Preferences/Bluetooth` 目录；机主实测开关蓝牙后自动回连设备、耳机开关后自动回连蓝牙。
+>   - **✅ 短信底部回复输入框与回复发送（`d195f9f` + `d73cfeb`）**：`tools/inject_sms.m` 补齐 `IMCTSMSUtilities` 默认短信应用守卫、MCC 动态国家码、以及 `CTMessage._replyEnabled = !m.alphanumeric` / `IMDCTMessageDictionarySendEnabledKey`（解决 `CTMessage` 默认只读导致 `IMChat.joinState=4` 隐藏输入框）；`d73cfeb` 实机日志实证 `alpha=0, reply=1/1`、`shouldShowEntryView=1 (isReadOnly=0 hasReply=1 defaultTextApp=1 joinState=3)`，机主实测回复输入框正常显示、可输入并成功回复短信，两条回复经 QMI WMS 送出并获对方送达回执（`reference 71/72: DELIVERED`）。
 > - **陀螺仪、水平仪与指南针实机里程碑（`f02aac2` + `0325988`，`kernel-0229..0232`）**：
 >   - **✅ 已通过**：清零 `locationd` 与应用进程内 `CoreMotion` 的 SPU 融合位（`0xfdff -> 0xfc87`）、修复 `inject26.c` 陀螺仪 `rad/s → deg/s`（57.3×）单位转换与 `FIELD_IS_BUILT_IN=1` / `CLGyro` `0x300` `syncValid` 位、在 `pack-darwin26-boot.sh` / `tools/mkxpc.c` 解决 `@apps` 截断漏注 `Compass`/`Measure`，并在 `drivers/board/ssc.c` 实现 `mag_cal` 高精度硬铁偏置单调锁定（拦截 `acc=0/1` ~190 μT 尖峰并避免首帧注入原始 ~276 μT 尖峰，放开苹果 `CLCompassCalibratorAKM`）。机主两轮纯 RAM 实机确认：**陀螺仪正常、水平仪（测距仪）正常、指南针表盘/指针已恢复实时同向旋转**（`0325988` 首帧去偏置地磁场 `|B|=38.9 μT`，0 Panic）。
 >   - **🟡 已知局限（暂维持现状）**：与实机 iPhone 对比，**指南针航向仍存在角度偏差**（`ak0991x` 无持久出厂硬铁偏置、`mag_cal` 在 `acc=2` 仍有数 μT 至十余 μT 漂移，且室内无 GPS 定位时缺乏真北磁偏角补偿），已备注留待后续按需细调。
@@ -19,9 +25,9 @@
 >     5. **隔空投送（AirDrop）5 GHz 与 2.4 GHz 双频发送（`886462a` + `64ed7b2`）**：5 秒 AWDL 静默宽限（ROC `dwell wait p50` `1019 ms -> 13 ms`、`peers > 0 = 95.3%–100%`）+ **RFC 8200 IPv6 分片**（`≤ 968 B` 802.11 绕过 WCN7861 `1024 B` 离信道硬上限，实测完成 `1,088+` 次 `1495 B` QUIC 分片）；机主实测确认 **5 GHz 本机 → iPhone（发现极快、对端弹窗/验证码正常、文件完整传完且连发第 2 次仍可找到对方）与 2.4 GHz 本机 → iPhone 均顺利传完**。
 >   - **🟡 部分通过 / 遗留待修复**：
 >     1. **隔空投送接收端（另一台 iPhone → 本机）**：`64ed7b2` 下 5 GHz 对端提示未找到用户，2.4 GHz 对端可找到本机并 4 次完成 `49970` TCP 握手但本机未拉起 `SharingViewService` 弹窗而一直等待（注：早期 `07908b9` 曾实测通过 2.4 GHz 弹窗+验证码快速收图）；待通过 `sharingd`/`rapportd` `OS_ACTIVITY_DT_MODE=1` 日志收口。
->     2. **蓝牙耳机音量联动**：机身音量键 / 控制中心滑块暂未联动改变蓝牙耳机响度（待后续 AVRCP Absolute Volume / 软件增益适配）。
->     3. **其它已知遗留**：设置顶层「Cellular / 蜂窝网络」仍 `Off / 关闭`（指向私有 C `_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`；NFC（仅内核待机）、PD/QC 快充与长时充电验证、相机（M3）、指纹、App Store 与 M4 持久化待后续阶段攻关（注：5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已在 `aa42044` 实机打通）。
-> - **基础充电（`kernel-0222`，部分通过）**　[PR #4 的历史实机记录](docs/BATTERY_CHARGING_BRINGUP.md)显示 5 V DCP 下净充电 `+323～+1286 mA`。配置失败后中止启用并请求关闭，关闭未确认时继续重试。该补修仅经宿主测试，尚待实机复测。
+>     2. **蓝牙遗留项**：A2DP 播放、音量调整、语音备忘录回退本机麦及开关蓝牙/耳机开关自动重连均已通过；仍遗留与另一台 iPhone 经典蓝牙配对超时无弹窗，以及蓝牙耳机 HFP/SCO 麦克风未实现（当前由 `BT_Q_NO_SCO` 保护防卡死）。
+>     3. **其它已知遗留**：设置顶层「Cellular / 蜂窝网络」仍 `Off / 关闭`（指向私有 C `_CTServerConnectionGetCellularDataSettings`）；后台 `gpsd` 偶发 `SIGABRT`（23G90 缺 Apple SPI，完整卫星定位待独立适配）；指南针航向残余偏差；PD/QC 快充与低电量/长时充电复测、相机（M3）、指纹、App Store 与 M4 持久化待后续阶段攻关（注：NFC Phase 1–4C 含原生底部弹窗、5,526 文件暖缓存与 O2 原生 120 Hz / 硬件 LTPO 均已实机打通）。
+> - **基础充电（`kernel-0222..0223` + `kernel-0225`，部分通过）**　[PR #4 的历史实机记录](docs/BATTERY_CHARGING_BRINGUP.md)显示 5 V DCP 下净充电 `+323～+1286 mA`；`kernel-0223` 已于 `36c8ad5` 481 s 实机验证 `type=50` 防抖与 30 s 平稳恢复（`49/49 ok`）；`kernel-0225` 统一满电状态映射（宿主回归已过）；低电量净充入复测与 PD/QC 快充仍待推进。
 
 > **历史基线记录（2026-12-27，`16dde6e` / `kernel-0170..0171`，170 + 8 = 178 补丁，早先 `main` 快照）**
 > - 补丁计数：`patches/kernel-*.patch` **170** + `patches/opencore-*.patch` **8** = **178**（`docs/PATCHES.sha256` 192 项）。
