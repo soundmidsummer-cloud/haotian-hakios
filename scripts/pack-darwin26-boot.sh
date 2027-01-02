@@ -1174,7 +1174,7 @@ if [ -f "$D26_DIR/libhakios26.dylib" ] && [ "$NO_BB_INJECT" -eq 0 ]; then
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd liveactivitiesd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios.dylib containermanagerd containermanagerd_system
 /hakios/lib/libhakios-statusbar.dylib Compass Measure Maps Weather Preferences MobilePhone MobileSafari Photos SharingUIService SharingViewService AirDrop @apps
@@ -1205,7 +1205,7 @@ else
 /hakios/lib/libhakios-cellular.dylib Preferences SpringBoard MobilePhone MobileSMS callservicesd imagent IMDPersistenceAgent ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-line-ui.dylib Preferences MobilePhone MobileSMS SpringBoard ToggleCellularDataModeExtension ControlCenterControlsExtension
 /hakios/lib/libhakios-sms.dylib imagent IMDPersistenceAgent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
-/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd
+/hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard VoiceMemos cameracaptured ScreenshotServicesService assetsd liveactivitiesd
 /hakios/lib/libhakios-chrono.dylib chronod
 /hakios/lib/libhakios-bluetool.dylib BlueTool bluetoothd
 /hakios/lib/libhakios-gnss.dylib gpsd
@@ -1379,6 +1379,7 @@ d	700	0	0	/private/var/root/Library/Caches
 d	700	0	0	/private/var/root/Library/Keychains
 d	700	0	0	/private/var/root/Library/Logs
 d	700	0	0	/private/var/root/Library/Preferences
+d	700	0	0	/private/var/root/Library/Preferences/Bluetooth
 d	700	0	0	/private/var/root/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile
 d	755	501	501	/private/var/mobile/tmp
@@ -1414,6 +1415,7 @@ d	755	501	501	/private/var/mobile/Library/Application Support
 d	755	501	501	/private/var/mobile/Library/Audio
 d	755	501	501	/private/var/mobile/Library/BackBoard
 d	755	501	501	/private/var/mobile/Library/Bluetooth
+d	755	501	501	/private/var/mobile/Library/MobileBluetooth
 d	755	501	501	/private/var/mobile/Library/Keychains
 d	755	501	501	/private/var/mobile/Library/Caches
 d	755	501	501	/private/var/mobile/Library/Caches/com.apple.LaunchServices
@@ -1426,6 +1428,7 @@ d	755	501	501	/private/var/mobile/Library/FrontBoard
 d	755	501	501	/private/var/mobile/Library/Logs
 d	755	501	501	/private/var/mobile/Library/MobileInstallation
 d	755	501	501	/private/var/mobile/Library/Preferences
+d	755	501	501	/private/var/mobile/Library/Preferences/Bluetooth
 d	755	501	501	/private/var/mobile/Library/Preferences/ByHost
 d	755	501	501	/private/var/mobile/Library/SpringBoard
 d	755	501	501	/private/var/mobile/Library/TCC

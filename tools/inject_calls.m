@@ -3805,7 +3805,12 @@ vm_activity_no1(id self, SEL _cmd, id arg)
 		if (bid != NULL &&
 		    (strstr(bid, "AirDrop") != NULL ||
 		     strstr(bid, "Sharing") != NULL ||
-		     strstr(bid, "sharingd") != NULL)) {
+		     strstr(bid, "sharingd") != NULL ||
+		     strstr(bid, "ClockAngel") != NULL ||
+		     strstr(bid, "mobiletimer") != NULL ||
+		     strstr(bid, "MobileTimer") != NULL ||
+		     strstr(bid, "Alarm") != NULL ||
+		     strstr(bid, "alarm") != NULL)) {
 			static int airdrop_act_logs;
 			if (__atomic_fetch_add(&airdrop_act_logs, 1, __ATOMIC_RELAXED) < 16) {
 				say("allowing ActivityKit for bundleId=%s", bid);
@@ -3817,7 +3822,34 @@ vm_activity_no1(id self, SEL _cmd, id arg)
 }
 
 static IMP vm_bs_conn1_was, vm_bs_conn2_was;
-static int vm_bs_block_logs, vm_bs_pass_logs;
+static int vm_bs_block_logs, vm_bs_pass_logs, vm_sb_act_allow_logs;
+
+static bool
+vm_springboard_allows_activity_endpoint(const char *s_svc, const char *s_tgt, const char *s_desc)
+{
+	const char *parts[3] = { s_svc, s_tgt, s_desc };
+	bool is_push_only = false;
+	bool is_activity_ui = false;
+	for (int i = 0; i < 3; i++) {
+		const char *p = parts[i];
+		if (p == NULL) continue;
+		if (strstr(p, "activity-push-token") != NULL ||
+		    strstr(p, "activity-frequent-updates-observation") != NULL ||
+		    strstr(p, "remote-subscription-preferences-observation") != NULL) {
+			is_push_only = true;
+		}
+		if (strstr(p, "com.apple.activitykit.alert") != NULL ||
+		    strstr(p, "com.apple.activitykit.output") != NULL ||
+		    strstr(p, "com.apple.activitykit.input") != NULL ||
+		    strstr(p, "com.apple.activitykit.activity-authorization") != NULL ||
+		    strstr(p, "com.apple.activitykit.activity-presentation-observation") != NULL ||
+		    strstr(p, "com.apple.activitykit.activity-prominence-observation") != NULL ||
+		    strstr(p, "com.apple.activitykit.activity-qos-observation") != NULL) {
+			is_activity_ui = true;
+		}
+	}
+	return is_activity_ui && !is_push_only;
+}
 
 static bool
 vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
@@ -3843,8 +3875,16 @@ vm_endpoint_is_activity(id ep, char *desc_out, size_t cap)
 			    s_svc ?: "", s_tgt ?: "", s_desc ?: "");
 		}
 		const char *parts[3] = { s_svc, s_tgt, s_desc };
-		/* Allow SpringBoard -> chronod for iOS 26 Control Center ControlKit extensions. */
+		/* Allow SpringBoard -> chronod for iOS 26 Control Center ControlKit extensions,
+		 * and allow SpringBoard -> liveactivitiesd (com.apple.sessionservices) alert/output/input
+		 * so iOS 26 AlarmKit/ClockAngel alarm popups and Live Activities present normally. */
 		bool is_springboard = (strcmp(getprogname(), "SpringBoard") == 0);
+		if (is_springboard && vm_springboard_allows_activity_endpoint(s_svc, s_tgt, s_desc)) {
+			if (__atomic_fetch_add(&vm_sb_act_allow_logs, 1, __ATOMIC_RELAXED) < 12) {
+				say("SpringBoard allowing ActivityKit endpoint=%s", desc_out ? desc_out : (s_svc ?: "?"));
+			}
+			return false;
+		}
 		for (int i = 0; i < 3; i++) {
 			const char *p = parts[i];
 			if (p == NULL) continue;
@@ -3908,32 +3948,38 @@ vm_install_activity_hooks(void)
 	static int ac_auth_mask;
 	static bool ac_center_hooked;
 	unsigned hooked = 0;
+	bool is_springboard = (strcmp(getprogname(), "SpringBoard") == 0);
 
-	Class auth_cls = objc_getClass("ACActivityAuthorization");
-	if (auth_cls != Nil) {
-		static const struct { const char *sel; IMP fn; int bit; } auth_hooks[] = {
-			{ "areActivitiesEnabled", (IMP)vm_activity_no, 1 << 0 },
-			{ "areActivitiesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 1 },
-			{ "areFrequentPushesEnabled", (IMP)vm_activity_no, 1 << 2 },
-			{ "areFrequentPushesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 3 },
-		};
-		for (size_t i = 0; i < sizeof(auth_hooks) / sizeof(auth_hooks[0]); i++) {
-			if ((ac_auth_mask & auth_hooks[i].bit) != 0) continue;
-			Method m = class_getInstanceMethod(auth_cls, sel_registerName(auth_hooks[i].sel));
-			if (m != NULL) {
-				method_setImplementation(m, auth_hooks[i].fn);
-				ac_auth_mask |= auth_hooks[i].bit;
-				hooked++;
+	/* SpringBoard must keep ActivityKit authorization enabled so AlarmKit/ClockAngel
+	 * alarm popups and Live Activities present normally; only install selective BSServiceConnection
+	 * push-endpoint filtering in SpringBoard. */
+	if (!is_springboard) {
+		Class auth_cls = objc_getClass("ACActivityAuthorization");
+		if (auth_cls != Nil) {
+			static const struct { const char *sel; IMP fn; int bit; } auth_hooks[] = {
+				{ "areActivitiesEnabled", (IMP)vm_activity_no, 1 << 0 },
+				{ "areActivitiesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 1 },
+				{ "areFrequentPushesEnabled", (IMP)vm_activity_no, 1 << 2 },
+				{ "areFrequentPushesEnabledForBundleId:", (IMP)vm_activity_no1, 1 << 3 },
+			};
+			for (size_t i = 0; i < sizeof(auth_hooks) / sizeof(auth_hooks[0]); i++) {
+				if ((ac_auth_mask & auth_hooks[i].bit) != 0) continue;
+				Method m = class_getInstanceMethod(auth_cls, sel_registerName(auth_hooks[i].sel));
+				if (m != NULL) {
+					method_setImplementation(m, auth_hooks[i].fn);
+					ac_auth_mask |= auth_hooks[i].bit;
+					hooked++;
+				}
 			}
 		}
-	}
-	Class center_cls = objc_getClass("ACActivityCenter");
-	if (center_cls != Nil && !ac_center_hooked) {
-		Method m = class_getInstanceMethod(center_cls, sel_registerName("areActivitiesEnabled"));
-		if (m != NULL) {
-			method_setImplementation(m, (IMP)vm_activity_no);
-			ac_center_hooked = true;
-			hooked++;
+		Class center_cls = objc_getClass("ACActivityCenter");
+		if (center_cls != Nil && !ac_center_hooked) {
+			Method m = class_getInstanceMethod(center_cls, sel_registerName("areActivitiesEnabled"));
+			if (m != NULL) {
+				method_setImplementation(m, (IMP)vm_activity_no);
+				ac_center_hooked = true;
+				hooked++;
+			}
 		}
 	}
 	Class bs_cls = objc_getClass("BSServiceConnection");
@@ -5229,9 +5275,15 @@ calls_init(void)
 		say("assetsd loaded (sync-XPC guard active)");
 		return;
 	}
+	if (strcmp(getprogname(), "liveactivitiesd") == 0) {
+		calls_install_aps_bypass();
+		calls_install_xpc_guard(false, false);
+		say("liveactivitiesd loaded (apsd bypass + apsd-only sync-XPC guard active)");
+		return;
+	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		bool bb_native = calls_bb_native_enabled();
-		calls_install_xpc_guard(true, false);
+		calls_install_xpc_guard(false, false);
 		vm_install_activity_hooks();
 		_dyld_register_func_for_add_image(calls_activity_image_added);
 		if (!bb_native) {

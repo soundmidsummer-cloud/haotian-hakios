@@ -259,6 +259,29 @@ assemble(HKSMS *m)
 
 static unsigned next_id = 900000;
 
+static NSString *
+sms_iso_country_code(void)
+{
+	char mcc[16] = "";
+	size_t n = sizeof(mcc) - 1;
+	if (sysctlbyname("kern.hakios.cellular_mcc", mcc, &n, NULL, 0) == 0 && mcc[0] != '\0') {
+		if (strncmp(mcc, "460", 3) == 0) return @"cn";
+		if (strncmp(mcc, "466", 3) == 0) return @"tw";
+		if (strncmp(mcc, "454", 3) == 0) return @"hk";
+		if (strncmp(mcc, "455", 3) == 0) return @"mo";
+		if (strncmp(mcc, "440", 3) == 0 || strncmp(mcc, "441", 3) == 0) return @"jp";
+		if (strncmp(mcc, "450", 3) == 0) return @"kr";
+		if (strncmp(mcc, "228", 3) == 0) return @"ch";
+		if (strncmp(mcc, "234", 3) == 0 || strncmp(mcc, "235", 3) == 0) return @"gb";
+		if (strncmp(mcc, "262", 3) == 0) return @"de";
+		if (strncmp(mcc, "208", 3) == 0) return @"fr";
+		if (strncmp(mcc, "310", 3) == 0 || strncmp(mcc, "311", 3) == 0 ||
+		    strncmp(mcc, "312", 3) == 0 || strncmp(mcc, "313", 3) == 0 ||
+		    strncmp(mcc, "316", 3) == 0) return @"us";
+	}
+	return @"cn";
+}
+
 static void
 deliver(HKSMS *m)
 {
@@ -277,7 +300,8 @@ deliver(HKSMS *m)
 		return;
 	}
 	@try {
-		id number = ((id (*)(id, SEL, id, id))objc_msgSend)(ctnumber, sel_registerName("phoneNumberWithDigits:countryCode:"), m.sender, @"ch");
+		NSString *cc = sms_iso_country_code();
+		id number = ((id (*)(id, SEL, id, id))objc_msgSend)(ctnumber, sel_registerName("phoneNumberWithDigits:countryCode:"), m.sender, cc);
 		id message = ((id (*)(id, SEL, id))objc_msgSend)([ctmessage alloc], sel_registerName("initWithDate:"), m.date);
 
 		if (m.alphanumeric) {
@@ -1549,12 +1573,80 @@ install_xpc_tracer(void)
 	}
 }
 
+/* iOS 26 ChatKit hides the SMS reply input box when +[IMCTSMSUtilities isMessagesTheDefaultTextApp]
+ * returns NO (RAM-var LaunchServices has no defaultApplicationForCategory:10 record yet -> nil ->
+ * -[IMService(CKAdditions) __ck_isSendingAllowedForChat:] returns NO -> -[CKCoreChatController isReadOnly]
+ * returns YES -> -[CKChatController shouldShowEntryView] returns NO). */
+static BOOL
+sms_ret_yes(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static IMP orig_should_show_entry;
+static int entry_view_diag_logs;
+
+static BOOL
+our_should_show_entry_view(id self, SEL _cmd)
+{
+	BOOL show = orig_should_show_entry != NULL
+	    ? ((BOOL (*)(id, SEL))orig_should_show_entry)(self, _cmd)
+	    : YES;
+	if (__atomic_fetch_add(&entry_view_diag_logs, 1, __ATOMIC_RELAXED) < 8) {
+		BOOL ro = NO, reply = NO, def_app = NO;
+		@try {
+			if ([self respondsToSelector:sel_registerName("isReadOnly")]) {
+				ro = ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isReadOnly"));
+			}
+			id conv = [self respondsToSelector:sel_registerName("conversation")]
+			    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("conversation")) : nil;
+			if (conv != nil && [conv respondsToSelector:sel_registerName("hasReplyEnabled")]) {
+				reply = ((BOOL (*)(id, SEL))objc_msgSend)(conv, sel_registerName("hasReplyEnabled"));
+			}
+			Class u = objc_getClass("IMCTSMSUtilities");
+			if (u != Nil && [u respondsToSelector:sel_registerName("isMessagesTheDefaultTextApp")]) {
+				def_app = ((BOOL (*)(id, SEL))objc_msgSend)(u, sel_registerName("isMessagesTheDefaultTextApp"));
+			}
+		} @catch (NSException *e) {
+			(void)e;
+		}
+		say("Messages shouldShowEntryView=%d (isReadOnly=%d hasReply=%d defaultTextApp=%d)",
+		    show ? 1 : 0, ro ? 1 : 0, reply ? 1 : 0, def_app ? 1 : 0);
+	}
+	return show;
+}
+
+static void
+install_default_text_app_hooks(void)
+{
+	dlopen("/System/Library/PrivateFrameworks/IMSharedUtilities.framework/IMSharedUtilities", RTLD_NOW);
+	Class utils = objc_getClass("IMCTSMSUtilities");
+	Class mgr = objc_getClass("IMCTSMSUtilitiesManager");
+	BOOL c_ok = NO, m_ok = NO;
+	if (utils != Nil) {
+		c_ok = sms_replace_class_sel(utils, "isMessagesTheDefaultTextApp", "B", (IMP)sms_ret_yes);
+	}
+	if (mgr != Nil) {
+		IMP unused = NULL;
+		m_ok = replace(mgr, "isMessagesTheDefaultTextApp", (IMP)sms_ret_yes, &unused);
+	}
+	say("Messages default text app guard installed (IMCTSMSUtilities=%d Manager=%d)", c_ok ? 1 : 0, m_ok ? 1 : 0);
+}
+
 static void
 messages_app(void)
 {
 	pthread_t th;
 
 	install_xpc_tracer();
+	install_default_text_app_hooks();
+	dlopen("/System/Library/PrivateFrameworks/ChatKit.framework/ChatKit", RTLD_NOW);
+	Class chat_vc = objc_getClass("CKChatController");
+	if (chat_vc != Nil) {
+		replace(chat_vc, "shouldShowEntryView", (IMP)our_should_show_entry_view, &orig_should_show_entry);
+	}
 	dlopen("/System/Library/Frameworks/LinkPresentation.framework/LinkPresentation", RTLD_NOW);
 	Class cls = objc_getClass("LPImage");
 
@@ -1602,6 +1694,7 @@ hakios_sms_init(void)
 		if (strcmp(getprogname(), "imagent") == 0) {
 			install_aps_bypass();
 			install_apsd_xpc_guard();
+			install_default_text_app_hooks();
 		}
 		return;
 	}
@@ -1630,6 +1723,7 @@ hakios_sms_init(void)
 	}
 	install_aps_bypass();
 	install_apsd_xpc_guard();
+	install_default_text_app_hooks();
 	install_xpc_tracer();
 	pending = [NSMutableDictionary dictionary];
 	carry = [NSMutableData data];

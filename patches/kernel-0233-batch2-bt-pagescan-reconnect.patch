@@ -1,0 +1,309 @@
+Subject: [PATCH] bt_hci/bt_host: translate ACI/BCM Page Scan VSCs and preserve Page Scan for paired auto-reconnect
+
+On iOS 26 (23G90, BT_CHIP=ACI), bluetoothd offloads Classic BT Page Scan to
+Apple's Scan Core via _ACI_SetBTSCPageScan (0xfd08) / _ACI_HRBWriteScanEnable
+(0xff7d) (and BCM 0xfe49 / 0xfe58) while clearing main-core Page Scan via
+HCI_Write_Scan_Enable (0x0c1a). Because bt_answer_here() previously swallowed
+all OGF 0x3f vendor commands, WCN7861 remained with Page Scan disabled and
+paired Bluetooth headphones could not auto-reconnect after AirDrop or
+VoiceMemos disconnect.
+
+Add BT_Q_PAGESCAN (0x400, enabled in BT_Q_DEFAULT):
+- Translate 0xfd08/0xfe49/0xff7d/0xfe58 to standard HCI 0x0c1a and rewrite
+  Command Complete back to the original VSC opcode via bt_untranslate().
+- Keep Page Scan (bit 1) enabled on 0x0c1a while ScanCore Page Scan is active
+  or a paired Classic device is disconnected.
+- On Classic ACL Disconnection Complete (evt 0x0005), proactively re-enable
+  Page Scan via 0x0c1a if WCN7861 Page Scan was off, swallowing the internal
+  Command Complete cleanly.
+
+diff --git a/drivers/board/bt_hci.h b/drivers/board/bt_hci.h
+index 036ab69..514fcb5 100644
+--- a/drivers/board/bt_hci.h
++++ b/drivers/board/bt_hci.h
+@@ -42,8 +42,10 @@
+                                          * is (bt_adv_*) */
+ #define BT_Q_ACI_VSC            0x100u  /* 23G90 BT_CHIP=ACI BT vendor replies: >= 9 bytes after status with sub-opcode echo (K90) */
+ #define BT_Q_NO_SCO             0x200u  /* reject unclocked SCO/eSCO setup (0x0408/0x0428) with Command Status 0x11 (Unsupported) */
++#define BT_Q_PAGESCAN           0x400u  /* translate ACI/BCM PageScan VSCs (0xfd08/0xff7d/0xfe49/0xfe58) to HCI 0x0c1a and keep
++                                         * Page Scan enabled for paired Classic devices so headphones auto-reconnect after AirDrop */
+ #define BT_Q_DEFAULT            (BT_Q_VENDOR | BT_Q_ERRDATA | BT_Q_LE_COMMANDS | BT_Q_VENDOR_EVENTS | BT_Q_LEGACY_LE | BT_Q_DEBUG_LOG | \
+-                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_ACI_VSC | BT_Q_NO_SCO)
++                                 BT_Q_SCAN | BT_Q_ADV_ADDRESS | BT_Q_ACI_VSC | BT_Q_NO_SCO | BT_Q_PAGESCAN)
+ 
+ /* A whole packet's length from its first bytes: 0 while there are too few of them to say, or for a type there is not */
+ static inline unsigned
+@@ -490,4 +492,157 @@ bt_adv_answer(struct bt_adv *a, uint8_t *p, unsigned n, uint8_t *command, unsign
+ 	return BT_ADV_PASS;
+ }
+ 
++/*
++ * Classic Page Scan & auto-reconnect bridge (BT_Q_PAGESCAN):
++ * On iOS 26 (23G90, BT_CHIP=ACI), bluetoothd offloads Classic Page Scan to Apple's Scan Core via
++ * _ACI_SetBTSCPageScan (0xfd08) / _ACI_HRBWriteScanEnable (0xff7d) (and BCM 0xfe49 / 0xfe58) while
++ * clearing main-core Page Scan via HCI_Write_Scan_Enable (0x0c1a). Without BT_Q_PAGESCAN, bt_answer_here()
++ * swallows those VSCs and WCN7861 stays with Page Scan OFF, preventing paired Bluetooth headphones from
++ * auto-reconnecting (e.g. after AirDrop or VoiceMemos).
++ */
++struct bt_pagescan {
++	uint8_t  host_scan_enable;      /* last scan_enable (bits 0..1) asked by bluetoothd */
++	uint8_t  chip_scan_enable;      /* last scan_enable sent to WCN7861 */
++	bool     scancore_page;         /* Scan Core Page Scan currently requested (0xfd08 / 0xfe49) */
++	bool     classic_paired;        /* at least one Classic ACL device paired/connected this boot */
++	uint16_t classic_handle;        /* active Classic ACL connection handle, or 0 */
++	bool     injecting;             /* an internal post-disconnect 0x0c1a is awaiting Command Complete */
++};
++
++static inline void
++bt_pagescan_reset(struct bt_pagescan *ps, bool keep_paired)
++{
++	bool paired = keep_paired && ps->classic_paired;
++	memset(ps, 0, sizeof(*ps));
++	ps->classic_paired = paired;
++}
++
++static inline uint8_t
++bt_pagescan_effective(const struct bt_pagescan *ps)
++{
++	uint8_t eff = (uint8_t)(ps->host_scan_enable & 0x03u);
++	if (ps->scancore_page || (ps->classic_paired && ps->classic_handle == 0u)) {
++		eff |= 0x02u;           /* keep Page Scan enabled so paired accessories can page us */
++	}
++	return eff;
++}
++
++/*
++ * Translate ACI/BCM Page Scan vendor commands (0xfd08, 0xff7d, 0xfe49, 0xfe58) into standard HCI
++ * Write_Scan_Enable (0x0c1a). Command Complete is rewritten back to *original by bt_untranslate().
++ */
++static inline unsigned
++bt_pagescan_translate(struct bt_pagescan *ps, const uint8_t *c, unsigned n, uint32_t quirks,
++    uint8_t *out, unsigned room, uint16_t *original)
++{
++	uint16_t op = bt_opcode(c, n);
++	uint8_t eff;
++
++	if (!(quirks & BT_Q_PAGESCAN) || n < 5 || n != 4u + c[3] || room < 5) {
++		return 0;
++	}
++	if (op == 0xfd08u || op == 0xfe49u) {
++		/* _ACI_SetBTSCPageScan / _BCM_SetBTSCPageScan: param[0] = enable (bool) */
++		ps->scancore_page = (c[4] != 0u);
++		eff = bt_pagescan_effective(ps);
++	} else if (op == 0xff7du || op == 0xfe58u) {
++		/* _ACI_HRBWriteScanEnable / _BCM_HRBWriteScanEnable: param[0] = scan_enable mask */
++		ps->host_scan_enable = (uint8_t)(c[4] & 0x03u);
++		eff = bt_pagescan_effective(ps);
++	} else {
++		return 0;
++	}
++	out[0] = BT_H4_COMMAND;
++	out[1] = 0x1au;
++	out[2] = 0x0cu;
++	out[3] = 1u;
++	out[4] = eff;
++	ps->chip_scan_enable = eff;
++	*original = op;
++	return 5u;
++}
++
++/*
++ * Track and optionally preserve Page Scan bit on standard HCI_Write_Scan_Enable (0x0c1a) and
++ * Link_Key_Request_Reply (0x040b). Returns true if 0x0c1a's parameter byte was upgraded in place.
++ */
++static inline bool
++bt_pagescan_filter_cmd(struct bt_pagescan *ps, uint8_t *c, unsigned n, uint32_t quirks)
++{
++	uint16_t op = bt_opcode(c, n);
++
++	if (op == 0x040bu) {
++		ps->classic_paired = true;
++		return false;
++	}
++	if (op != 0x0c1au || n < 5 || n != 4u + c[3]) {
++		return false;
++	}
++	ps->host_scan_enable = (uint8_t)(c[4] & 0x03u);
++	uint8_t eff = (quirks & BT_Q_PAGESCAN) ? bt_pagescan_effective(ps) : ps->host_scan_enable;
++	bool upgraded = (eff != (c[4] & 0x03u));
++	c[4] = eff;
++	ps->chip_scan_enable = eff;
++	return upgraded;
++}
++
++/* Swallow the Command Complete of our internal post-disconnect 0x0c1a (returns true to consume). */
++static inline bool
++bt_pagescan_swallow_complete(struct bt_pagescan *ps, const uint8_t *p, unsigned n)
++{
++	if (!ps->injecting || n < 7 || p[0] != BT_H4_EVENT || p[1] != 0x0eu) {
++		return false;
++	}
++	if ((uint16_t)(p[4] | (p[5] << 8)) != 0x0c1au) {
++		return false;
++	}
++	ps->injecting = false;
++	return true;
++}
++
++/*
++ * Track Classic ACL connect / link-key / disconnect events. On Classic ACL disconnect while a paired
++ * device is known and WCN7861 Page Scan is off, emits an internal 0x0c1a command to re-enable Page Scan.
++ */
++static inline unsigned
++bt_pagescan_note_event(struct bt_pagescan *ps, const uint8_t *p, unsigned n, uint32_t quirks,
++    uint8_t *cmd_out, unsigned room)
++{
++	if (n < 3 || p[0] != BT_H4_EVENT) {
++		return 0;
++	}
++	uint8_t ev = p[1];
++	if (ev == 0x18u && n >= 9) {
++		/* Link Key Notification */
++		ps->classic_paired = true;
++		return 0;
++	}
++	if (ev == 0x03u && n >= 14 && p[3] == 0u && p[12] == 1u) {
++		/* Connection Complete: status OK, link_type == 1 (ACL) */
++		ps->classic_paired = true;
++		ps->classic_handle = (uint16_t)((p[4] | (p[5] << 8)) & 0x0fffu);
++		return 0;
++	}
++	if (ev == 0x05u && n >= 7 && p[3] == 0u) {
++		/* Disconnection Complete: status OK */
++		uint16_t h = (uint16_t)((p[4] | (p[5] << 8)) & 0x0fffu);
++		if (ps->classic_handle != 0u && h == ps->classic_handle) {
++			ps->classic_handle = 0u;
++			if ((quirks & BT_Q_PAGESCAN) && ps->classic_paired &&
++			    !(ps->chip_scan_enable & 0x02u) && !ps->injecting && room >= 5) {
++				uint8_t eff = bt_pagescan_effective(ps);
++				cmd_out[0] = BT_H4_COMMAND;
++				cmd_out[1] = 0x1au;
++				cmd_out[2] = 0x0cu;
++				cmd_out[3] = 1u;
++				cmd_out[4] = eff;
++				ps->chip_scan_enable = eff;
++				ps->injecting = true;
++				return 5u;
++			}
++		}
++	}
++	return 0;
++}
++
+ #endif /* BOARD_BT_HCI_H */
+diff --git a/drivers/board/bt_host.c b/drivers/board/bt_host.c
+index dd26edd..f361045 100644
+--- a/drivers/board/bt_host.c
++++ b/drivers/board/bt_host.c
+@@ -768,6 +768,8 @@ static uint32_t translations;
+ 
+ /* advertising sets' addresses given late (bt_adv_*), and the answer kept back meanwhile */
+ static struct bt_adv adv;
++static struct bt_pagescan pagescan;
++static unsigned scan_enable_logs;
+ static uint8_t adv_command[16], adv_held[64];
+ static unsigned adv_held_length;
+ static bool controller_faulted;
+@@ -794,6 +796,7 @@ carry_attempt_recovery(uint16_t failed_op, int err)
+ 	lck_mtx_unlock(&bt_host_lock);
+ 	memset(pending, 0, sizeof(pending));
+ 	memset(&adv, 0, sizeof(adv));
++	bt_pagescan_reset(&pagescan, true);
+ 	adv_held_length = 0;
+ 	deliver(hw_err, sizeof(hw_err));
+ 	say("bt: controller recovered; delivered HCI_Hardware_Error to bluetoothd\n");
+@@ -842,6 +845,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 			if (reset_session) {
+ 				memset(pending, 0, sizeof(pending));
+ 				memset(&adv, 0, sizeof(adv));
++				bt_pagescan_reset(&pagescan, true);
+ 				adv_held_length = 0;
+ 				if (controller_faulted && carry_attempt_recovery(0u, EIO)) {
+ 					break;
+@@ -868,6 +872,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					adv.kept = 0;
+ 					adv.giving = false;
+ 					adv_held_length = 0;
++					bt_pagescan_reset(&pagescan, true);
+ 				}
+ 				if (cmd_logs < 64 &&
+ 				    (op == 0x0c03u || op == 0x0c1au || op == 0x0401u || op == 0x0402u ||
+@@ -931,7 +936,12 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 			{
+ 				uint16_t asked = 0;
+ 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
++				bool ps_vsc = false;
+ 
++				if (t == 0) {
++					t = bt_pagescan_translate(&pagescan, to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
++					ps_vsc = (t > 0);
++				}
+ 				if (t > 0) {
+ 					unsigned slot = 0;
+ 
+@@ -943,7 +953,11 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					}
+ 					pending[slot].sent = (uint16_t)(translated[1] | translated[2] << 8);
+ 					pending[slot].asked = asked;
+-					if (translations++ < 4) {
++					if (ps_vsc && scan_enable_logs < 32u) {
++						scan_enable_logs++;
++						say("bt: pagescan VSC 0x%04x (p0=%#x) -> HCI 0x0c1a (%#x, paired=%d)\n",
++						    asked, n >= 5 ? to_controller[4] : 0u, translated[4], pagescan.classic_paired ? 1 : 0);
++					} else if (translations++ < 4) {
+ 						say("bt: bluetoothd's 0x%04x carried out as HCI's 0x%04x\n", asked, pending[slot].sent);
+ 					}
+ 					trace_packet('~', translated, t);
+@@ -964,6 +978,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 				trace_packet('=', answer, (unsigned)length);
+ 				deliver(answer, (unsigned)length);
+ 			} else {
++				uint8_t raw_scan = (n >= 5) ? to_controller[4] : 0u;
++				bool scan_upgraded = bt_pagescan_filter_cmd(&pagescan, to_controller, (unsigned)n, quirks);
++				if (bt_opcode(to_controller, (unsigned)n) == 0x0c1au && scan_enable_logs < 32u) {
++					scan_enable_logs++;
++					say("bt: pagescan 0x0c1a host=%#x chip=%#x%s (scancore=%d paired=%d h=%#x)\n",
++					    raw_scan, to_controller[4], scan_upgraded ? " (page-scan kept)" : "",
++					    pagescan.scancore_page ? 1 : 0, pagescan.classic_paired ? 1 : 0, pagescan.classic_handle);
++				}
+ 				int tx_err = controller->send(to_controller, (unsigned)n);
+ 				if (tx_err == 0) {
+ 					sent++;
+@@ -1043,6 +1065,9 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					}
+ 				}
+ 			}
++			if (bt_pagescan_swallow_complete(&pagescan, from_controller, (unsigned)length)) {
++				continue;
++			}
+ 			for (unsigned slot = 0; slot < PENDING; slot++) {
+ 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
+ 				    pending[slot].asked)) {
+@@ -1082,8 +1107,25 @@ carry(__unused void *parameter, __unused wait_result_t result)
+ 					continue;
+ 				}
+ 			}
+-			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
+-				deliver(from_controller, (unsigned)length);
++			{
++				uint8_t ps_cmd[8];
++				unsigned ps_len = bt_pagescan_note_event(&pagescan, from_controller, (unsigned)length, quirks,
++				    ps_cmd, sizeof(ps_cmd));
++				if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
++					deliver(from_controller, (unsigned)length);
++				}
++				if (ps_len > 0) {
++					if (scan_enable_logs < 32u) {
++						scan_enable_logs++;
++						say("bt: classic disconnect -> restoring Page Scan via HCI 0x0c1a (%#x)\n", ps_cmd[4]);
++					}
++					trace_packet('~', ps_cmd, ps_len);
++					if (controller->send(ps_cmd, ps_len) == 0) {
++						sent++;
++					} else {
++						pagescan.injecting = false;
++					}
++				}
+ 			}
+ 		}
+ 	}

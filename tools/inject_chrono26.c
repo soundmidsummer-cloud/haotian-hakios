@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-late
 // Copyright (c) 2026 GIT-LINCC & contributors
 // Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
 // Notice: Keep this header and license intact; if porting or re-implementing
@@ -28,14 +28,10 @@
  *   3. Removes stale 0-byte orphaned ".heic-*" temp files left in /var/mobile/Library/chronod/icons/.
  */
 
-#include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -48,6 +44,10 @@
 #include <unistd.h>
 
 #ifndef CHRONO26_HOST_TEST
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <objc/runtime.h>
 #include <sys/sysctl.h>
 #include <ImageIO/ImageIO.h>
 #include <VideoToolbox/VideoToolbox.h>
@@ -154,18 +154,33 @@ rw_chrono_contains_ci(const char *hay, const char *needle)
 }
 
 /* bb8269c: six GeneralMapsWidget signal-5 exits. An isolated experiment,
- * limited to this extension inside chronod. Do not suppress Maps itself. */
+ * limited to this extension inside chronod. Do not suppress Maps itself.
+ * WeatherWidget is enabled by default now that locationd & Wi-Fi work;
+ * opt-in weather_quiet=1 restores suppression if needed for debugging. */
 static bool g_quiet_maps_widget;
+static bool g_quiet_weather_widget;
 
-static bool
-rw_maps_quiet(const char *args)
+static inline __attribute__((unused)) bool
+rw_bootarg_token(const char *args, const char *key)
 {
-    const char *key = "maps_quiet=1";
+    if (!args || !key) return false;
     size_t n = strlen(key);
     for (const char *p = args; (p = strstr(p, key)) != NULL; p += n) {
         if ((p == args || p[-1] == ' ') && (p[n] == 0 || p[n] == ' ')) return true;
     }
     return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_maps_quiet(const char *args)
+{
+    return rw_bootarg_token(args, "maps_quiet=1");
+}
+
+static inline __attribute__((unused)) bool
+rw_weather_quiet(const char *args)
+{
+    return rw_bootarg_token(args, "weather_quiet=1");
 }
 
 static inline __attribute__((unused)) const char *
@@ -182,13 +197,15 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
             (!strcmp(bundle_id, "GeneralMapsWidget") ||
              !strcmp(bundle_id, "GeneralMapsWidget.appex") ||
              !strcmp(bundle_id, "com.apple.Maps.GeneralMapsWidget"))) return "GeneralMapsWidget";
+        if (g_quiet_weather_widget &&
+            (!strcmp(bundle_id, "com.apple.weather.widget") ||
+             rw_chrono_ends_with(bundle_id, ".WeatherWidget"))) return bundle_id;
         static const char *const kWatchdogWidgets[] = {
             RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID,
             RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID,
             RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID,
             RW_CHRONO_BLOCKED_SCREENTIME_WIDGET_BID,
             "com.apple.stocks.widget",
-            "com.apple.weather.widget",
         };
         for (size_t i = 0; i < sizeof(kWatchdogWidgets) / sizeof(kWatchdogWidgets[0]); i++) {
             if (strcmp(bundle_id, kWatchdogWidgets[i]) == 0) {
@@ -196,7 +213,6 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
             }
         }
         static const char *const kWatchdogSuffixes[] = {
-            ".WeatherWidget",
             ".AdaptiveMusicWidget",
             ".GCWidgets",
             ".StocksWidget",
@@ -697,9 +713,10 @@ static const char *rw_chrono_match_blocked_obj(id obj, int depth)
                     const char *file = rw_chrono_nsstring_utf8(((id (*)(id, SEL))objc_msgSend)(path, last));
                     if (g_quiet_maps_widget && file && !strcmp(file, "GeneralMapsWidget.appex"))
                         return "GeneralMapsWidget.appex";
+                    if (g_quiet_weather_widget && file && !strcmp(file, "WeatherWidget.appex"))
+                        return "WeatherWidget.appex";
                     if (file && !strcmp(file, "GCWidgets.appex")) return "GCWidgets.appex";
                     if (file && !strcmp(file, "StocksWidget.appex")) return "StocksWidget.appex";
-                    if (file && !strcmp(file, "WeatherWidget.appex")) return "WeatherWidget.appex";
                 }
             }
         }
@@ -1001,8 +1018,10 @@ static void redwood26_chrono_init(void)
     }
     char boot[2048] = {0};
     size_t length = sizeof(boot) - 1;
-    if (sysctlbyname("kern.bootargs", boot, &length, NULL, 0) == 0)
+    if (sysctlbyname("kern.bootargs", boot, &length, NULL, 0) == 0) {
         g_quiet_maps_widget = rw_maps_quiet(boot);
+        g_quiet_weather_widget = rw_weather_quiet(boot);
+    }
     const char *allow_env = getenv("HAKIOS_CHRONO_ALLOW_HOME_LOCKSCREEN");
     if (!allow_env || allow_env[0] == '\0') {
         allow_env = getenv("REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN");
