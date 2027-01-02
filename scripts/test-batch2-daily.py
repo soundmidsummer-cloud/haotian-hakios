@@ -63,12 +63,15 @@ def check_static_contracts() -> None:
         "g_quiet_weather_widget = rw_weather_quiet(boot);",
     ])
 
-    # 3. SMS reply box (default text app guard + dynamic country code)
+    # 3. SMS reply box (default text app guard + CTMessage._replyEnabled + SendEnabledKey + dynamic country code)
     sms = must_contain(ROOT / "tools" / "inject_sms.m", [
         "install_default_text_app_hooks(void)",
         '"IMCTSMSUtilities"',
         '"IMCTSMSUtilitiesManager"',
         '"isMessagesTheDefaultTextApp"',
+        "sms_set_ctmessage_reply_enabled(",
+        '"_replyEnabled"',
+        '"IMDCTMessageDictionarySendEnabledKey"',
         "our_should_show_entry_view(",
         '"CKChatController"',
         '"shouldShowEntryView"',

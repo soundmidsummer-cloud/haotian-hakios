@@ -282,6 +282,25 @@ sms_iso_country_code(void)
 	return @"cn";
 }
 
+static BOOL
+sms_set_ctmessage_reply_enabled(id message, BOOL enabled)
+{
+	if (message == nil) {
+		return NO;
+	}
+	Ivar iv = class_getInstanceVariable(object_getClass(message), "_replyEnabled");
+	if (iv == NULL) {
+		return NO;
+	}
+	const char *enc = ivar_getTypeEncoding(iv);
+	if (enc == NULL || (enc[0] != 'B' && enc[0] != 'c' && enc[0] != 'C')) {
+		return NO;
+	}
+	ptrdiff_t off = ivar_getOffset(iv);
+	*((uint8_t *)((uint8_t *)(__bridge void *)message + off)) = enabled ? 1u : 0u;
+	return YES;
+}
+
 static void
 deliver(HKSMS *m)
 {
@@ -292,8 +311,8 @@ deliver(HKSMS *m)
 	SEL process16 = sel_registerName("_processReceivedDictionary:storageContext:withCompletionBlock:");
 	BOOL has27 = [session respondsToSelector:process27], has16 = [session respondsToSelector:process16];
 
-	say("received (%lu characters)", (unsigned long)m.text.length);
 	if (session == nil || ctmessage == Nil || ctnumber == Nil || !(has27 || has16) || ![session respondsToSelector:convert]) {
+		say("received (%lu characters)", (unsigned long)m.text.length);
 		say("NOT DELIVERED: session %s (%s), CTMessage %s, CTPhoneNumber %s, receive %s", session ? "there" : "MISSING",
 		    session ? class_getName(object_getClass(session)) : "-", ctmessage ? "there" : "MISSING", ctnumber ? "there" : "MISSING",
 		    has27 ? "27" : has16 ? "16" : "MISSING");
@@ -303,7 +322,13 @@ deliver(HKSMS *m)
 		NSString *cc = sms_iso_country_code();
 		id number = ((id (*)(id, SEL, id, id))objc_msgSend)(ctnumber, sel_registerName("phoneNumberWithDigits:countryCode:"), m.sender, cc);
 		id message = ((id (*)(id, SEL, id))objc_msgSend)([ctmessage alloc], sel_registerName("initWithDate:"), m.date);
+		BOOL can_reply = !m.alphanumeric;
+		BOOL iv_ok = sms_set_ctmessage_reply_enabled(message, can_reply);
+		BOOL ct_reply = [message respondsToSelector:sel_registerName("replyEnabled")] &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(message, sel_registerName("replyEnabled"));
 
+		say("received (%lu characters, alpha=%d, reply=%d/%d)",
+		    (unsigned long)m.text.length, m.alphanumeric ? 1 : 0, iv_ok ? 1 : 0, ct_reply ? 1 : 0);
 		if (m.alphanumeric) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(number, sel_registerName("setIsShortCode:"), YES);
 		}
@@ -315,6 +340,19 @@ deliver(HKSMS *m)
 		if (dictionary == nil) {
 			say("NOT DELIVERED: the session made no dictionary of it");
 			return;
+		}
+		void *send_sym = dlsym(RTLD_DEFAULT, "IMDCTMessageDictionarySendEnabledKey");
+		if (can_reply && send_sym != NULL) {
+			CFStringRef send_key = *(CFStringRef const *)send_sym;
+			if (send_key != NULL) {
+				NSString *key = (__bridge NSString *)send_key;
+				id cur = [dictionary objectForKey:key];
+				if (![cur respondsToSelector:@selector(boolValue)] || ![cur boolValue]) {
+					NSMutableDictionary *md = [dictionary mutableCopy];
+					[md setObject:@YES forKey:key];
+					dictionary = md;
+				}
+			}
 		}
 		unsigned handed = next_id - 1;
 		void (^done)(void) = ^{ say("the SMS service is done with message %u", handed); };
@@ -1596,6 +1634,7 @@ our_should_show_entry_view(id self, SEL _cmd)
 	    : YES;
 	if (__atomic_fetch_add(&entry_view_diag_logs, 1, __ATOMIC_RELAXED) < 8) {
 		BOOL ro = NO, reply = NO, def_app = NO;
+		long long js = -1;
 		@try {
 			if ([self respondsToSelector:sel_registerName("isReadOnly")]) {
 				ro = ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isReadOnly"));
@@ -1605,6 +1644,11 @@ our_should_show_entry_view(id self, SEL _cmd)
 			if (conv != nil && [conv respondsToSelector:sel_registerName("hasReplyEnabled")]) {
 				reply = ((BOOL (*)(id, SEL))objc_msgSend)(conv, sel_registerName("hasReplyEnabled"));
 			}
+			id chat = (conv != nil && [conv respondsToSelector:sel_registerName("chat")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(conv, sel_registerName("chat")) : nil;
+			if (chat != nil && [chat respondsToSelector:sel_registerName("joinState")]) {
+				js = ((long long (*)(id, SEL))objc_msgSend)(chat, sel_registerName("joinState"));
+			}
 			Class u = objc_getClass("IMCTSMSUtilities");
 			if (u != Nil && [u respondsToSelector:sel_registerName("isMessagesTheDefaultTextApp")]) {
 				def_app = ((BOOL (*)(id, SEL))objc_msgSend)(u, sel_registerName("isMessagesTheDefaultTextApp"));
@@ -1612,8 +1656,8 @@ our_should_show_entry_view(id self, SEL _cmd)
 		} @catch (NSException *e) {
 			(void)e;
 		}
-		say("Messages shouldShowEntryView=%d (isReadOnly=%d hasReply=%d defaultTextApp=%d)",
-		    show ? 1 : 0, ro ? 1 : 0, reply ? 1 : 0, def_app ? 1 : 0);
+		say("Messages shouldShowEntryView=%d (isReadOnly=%d hasReply=%d defaultTextApp=%d joinState=%lld)",
+		    show ? 1 : 0, ro ? 1 : 0, reply ? 1 : 0, def_app ? 1 : 0, js);
 	}
 	return show;
 }
