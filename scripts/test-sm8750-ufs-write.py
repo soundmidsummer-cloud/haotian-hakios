@@ -225,7 +225,8 @@ int main(void) {
 def check_init_and_pack(init_src: str):
     assert '#define VAR_APFS_CACHE_SEEDED "/private/var/.hakios-cache-seeded"' in init_src
     assert "if (var_is_apfs && stat(VAR_APFS_CACHE_SEEDED, &st) == 0)" in init_src
-    assert "if (var_is_apfs && errno == EEXIST)" in init_src
+    assert "if (skip_existing && errno == EEXIST)" in init_src
+    assert "seed_read_ex(in, &restored, 1)" in init_src
     pack_src = (ROOT / "scripts/pack-darwin26-boot.sh").read_text(encoding="utf-8")
     assert "--ufs-write) UFS_WRITE=1; shift ;;" in pack_src
     assert 'if [ "$UFS_WRITE" -eq 1 ] && [ "$VAR_APFS" -eq 0 ]; then' in pack_src

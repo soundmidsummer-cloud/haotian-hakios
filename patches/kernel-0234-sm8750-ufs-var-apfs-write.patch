@@ -524,13 +524,22 @@ Safety invariants enforced at both init binding and hardware CDB execution:
  #define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
                          "com.apple.MobileGestalt.plist"
  /* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
+@@ -1453,7 +1454,7 @@
+ }
+ 
+ static int
+-seed_read(int fd, unsigned *files)
++seed_read_ex(int fd, unsigned *files, int skip_existing)
+ {
+ 	static char block[16384];
+ 	char path[sizeof("/private/var/db/") + 512] = "/private/var/db/";
 @@ -1472,7 +1473,18 @@
  		left -= len + size;
  		name[len] = 0;
  		int out = seed_output(path, len);
 -		if (out < 0) return 0;
 +		if (out < 0) {
-+			if (var_is_apfs && errno == EEXIST) {
++			if (skip_existing && errno == EEXIST) {
 +				while (size) {
 +					unsigned n = size < sizeof(block) ? size : sizeof(block);
 +					if (!seed_exact(fd, block, n)) return 0;
@@ -544,7 +553,20 @@ Safety invariants enforced at both init binding and hardware CDB execution:
  		while (size) {
  			unsigned n = size < sizeof(block) ? size : sizeof(block);
  			if (!seed_exact(fd, block, n) || write(out, block, n) != (ssize_t)n) break;
-@@ -1569,12 +1581,24 @@
+@@ -1486,6 +1498,12 @@
+ 	}
+ }
+ 
++static int
++seed_read(int fd, unsigned *files)
++{
++	return seed_read_ex(fd, files, 0);
++}
++
+ static void
+ mount_writable(void)
+ {
+@@ -1569,12 +1587,24 @@
  
  	const char *seed = boot_arg("cache_seed");
  	if (seed && strcmp(seed, "1") == 0) {
@@ -559,7 +581,7 @@ Safety invariants enforced at both init binding and hardware CDB execution:
 +		} else {
 +			unsigned restored = 0;
 +			int in = ok ? open(in_image("/etc/cache.seed"), O_RDONLY | O_NOFOLLOW, 0) : -1;
-+			int good = in >= 0 && seed_read(in, &restored);
++			int good = in >= 0 && (var_is_apfs ? seed_read_ex(in, &restored, 1) : seed_read(in, &restored));
 +			if (in >= 0) close(in);
 +			if (good && var_is_apfs) {
 +				int mfd = open(VAR_APFS_CACHE_SEEDED, O_WRONLY | O_CREAT, 0644);
