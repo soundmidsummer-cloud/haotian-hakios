@@ -28,6 +28,7 @@ IOS_VERSION="${IOS_VERSION:-26.6.2}"
 IOS_BUILD="${IOS_BUILD:-23G90}"
 VAR_APFS=0
 UFS_WRITE=0
+DUALBOOT_MENU=0
 ALLOW_RO_VAR_APFS=0
 RC_CMD=""
 RC_PRE_CMD=""
@@ -101,6 +102,8 @@ Options:
   --var-apfs             Use the phone's own data volume (sda36 / darwin_var) as /private/var
                          instead of a memory filesystem (init.c mount_var_apfs, "var_apfs=1").
                          Requires --ufs-write (or --allow-readonly-var-apfs for custom backends).
+  --dualboot-menu        Enable 5-second SM8750 volume-key Dual-Boot Menu in XNULoader
+                         (dualboot_menu=1; for standalone boot_b images, default off).
   --allow-readonly-var-apfs
                          Explicitly acknowledge read-only UFS when passing --var-apfs without --ufs-write
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
@@ -214,6 +217,7 @@ while [ $# -gt 0 ]; do
 		--ios-build) need_val "$1" $#; IOS_BUILD="$2"; shift 2 ;;
 		--var-apfs) VAR_APFS=1; shift ;;
 		--ufs-write) UFS_WRITE=1; shift ;;
+		--dualboot-menu) DUALBOOT_MENU=1; shift ;;
 		--allow-readonly-var-apfs) ALLOW_RO_VAR_APFS=1; shift ;;
 		--rc-cmd) need_val "$1" $#; RC_CMD="$2"; shift 2 ;;
 		--rc-pre-cmd) need_val "$1" $#; RC_PRE_CMD="$2"; shift 2 ;;
@@ -1684,6 +1688,9 @@ fi
 if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi
+if [ "$DUALBOOT_MENU" = 1 ]; then
+	CMDLINE="$CMDLINE dualboot_menu=1"
+fi
 if [ "$METAL_MODE" -ne 0 ] || [ -n "$FW_DIR" ]; then
 	case " $EXTRA_ARGS " in
 		*" adreno8="*) ;;
@@ -2090,7 +2097,7 @@ if run_dir:
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" "$CACHE_STREAM" "$UFS_WRITE" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" "$CACHE_STREAM" "$UFS_WRITE" "$DUALBOOT_MENU" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -2104,6 +2111,7 @@ print(json.dumps({
     "dpu_scale": a[7],
     "var_apfs": int(a[8]),
     "ufs_write": int(a[17]) if len(a) > 17 else 0,
+    "dualboot_menu": int(a[18]) if len(a) > 18 else 0,
     "run_id": a[9],
     "diag": int(a[10]),
     "shader_cache_dir": a[11],

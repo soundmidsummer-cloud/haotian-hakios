@@ -34,9 +34,12 @@ def validate(line):
     if ufs_w != var_a:
         raise ValueError("ufs_write=1 and var_apfs=1|format must be paired together")
 
-    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "gpsd_compat", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss"):
-        if any(s.partition("=")[0] == key for s in line.split()) and not (one(key, 0) or one(key, 1)):
+    for key in ("vm_usercopy", "gnss_live", "gnss_probe", "gpsd_compat", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss", "dualboot_menu", "dualboot_keep_tries"):
+        if any(s.partition("=")[0] == key for s in tokens) and not (one(key, 0) or one(key, 1)):
             raise ValueError("duplicate or invalid " + key)
+    sw_vals = [s.partition("=")[2] for s in tokens if s.partition("=")[0] == "dualboot_switch_slot"]
+    if sw_vals and (len(sw_vals) != 1 or sw_vals[0] not in ("a", "b", "other")):
+        raise ValueError("duplicate or invalid dualboot_switch_slot")
     if (one("gnss_live", 1) or one("gnss_probe", 1)) and not one("modem_sm8750", 1):
         raise ValueError("GNSS needs modem_sm8750=1")
     if one("gpsd_compat", 1) and any(one(k, 1) for k in ("gnss_live", "mkxpc_native", "display_nognss")):

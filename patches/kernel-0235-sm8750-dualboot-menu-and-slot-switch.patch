@@ -1,0 +1,1283 @@
+Subject: [PATCH] loader + board/ufs: SM8750 dual-boot menu, FDT panel prop, and Qualcomm A/B slot switcher
+
+Add opt-in untethered dual-boot support (dualboot_menu=1, default off) for
+Xiaomi 15 Pro (haotian, SM8750) standalone boot_b deployment:
+
+- arch/arm64/boot/src/dualboot_menu.c + loader.c + run.c:
+  * Read-only SM8750 PMIC SPMI v7 button reader (Power, Vol Down, Vol Up)
+    driving a 5-second on-screen Dual-Boot Menu ([1] Boot iOS 26.6.2,
+    [2] Switch to Android & Reboot, [3] USB Recovery Mode).
+  * Extract msm_drm.dsi_display0 from ABL EFI_DTB_TABLE_GUID /chosen/bootargs
+    and publish /chosen/hakios,panel so standalone boot_b gets full O2 120 Hz
+    + LTPO without the ADB resident loader.
+- drivers/board/ufs.c:
+  * Exact Qualcomm SM8750 LUN 4 (sde) Primary & Backup GPT A/B slot switch
+    (verified byte-for-byte against HyperOS Stable AIDL IBootControl/default)
+    paired with UFS Query Attribute bBootLunEn (idn=0x00, 1 <-> 2) and
+    mandatory read-back CRC32 & attribute verification.
+  * Hardware write gate strictly locked to LUN 4 GPT header/entry LBAs
+    (LBA 1..4 and bak_lba-3..bak_lba) + SYNCHRONIZE CACHE(10) only.
+  * Automatic boot_b tries_remaining refresh (dualboot_keep_tries=1) and
+    root sysctl kern.hakios.dualboot_slot for in-OS slot switching.
+
+diff --git a/arch/arm64/boot/src/dualboot_menu.c b/arch/arm64/boot/src/dualboot_menu.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/src/dualboot_menu.c
+@@ -0,0 +1,399 @@
++/* Part of the loader (included by loader.c, not compiled alone):
++ * SM8750 dual-boot 5-second menu (opt-in via dualboot_menu=1), read-only
++ * PMIC SPMI v7 button polling, and ABL FDT panel detection (/chosen/hakios,panel).
++ */
++
++enum {
++	DUALBOOT_ACT_IOS = 0,
++	DUALBOOT_ACT_SWITCH_OTHER = 1,
++	DUALBOOT_ACT_USB = 2,
++};
++
++static const char *dualboot_extra_cmdline;
++
++static int
++db_starts_with(const char *s, const char *p)
++{
++	while (*p && *s == *p) {
++		s++;
++		p++;
++	}
++	return *p == 0;
++}
++
++static int
++dualboot_cmdline_has(const char *cmd, const char *tok)
++{
++	size_t tlen;
++
++	if (cmd == NULL || tok == NULL) {
++		return 0;
++	}
++	tlen = str_len(tok);
++	for (const char *c = cmd; *c; c++) {
++		if ((c == cmd || c[-1] == ' ') && db_starts_with(c, tok) &&
++		    (c[tlen] == 0 || c[tlen] == ' ')) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* ---- ABL FDT /chosen/bootargs panel extraction -> /chosen/hakios,panel ---- */
++
++static uint32_t
++db_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static int
++dualboot_extract_panel_from_bootargs(const char *ba, uint32_t ba_len, char *out, size_t out_sz)
++{
++	static const char key[] = "msm_drm.dsi_display0=";
++	static const char prefix[] = "qcom,mdss_dsi_";
++	size_t klen = sizeof(key) - 1, plen = sizeof(prefix) - 1;
++
++	if (ba == NULL || out == NULL || out_sz < 2) {
++		return 0;
++	}
++	out[0] = 0;
++	for (uint32_t i = 0; i + klen < ba_len && ba[i] != 0; i++) {
++		if (i > 0 && ba[i - 1] != ' ' && ba[i - 1] != '\t') {
++			continue;
++		}
++		int match = 1;
++		for (size_t j = 0; j < klen; j++) {
++			if (ba[i + j] != key[j]) {
++				match = 0;
++				break;
++			}
++		}
++		if (!match) {
++			continue;
++		}
++		uint32_t p = i + (uint32_t)klen;
++		/* Strip optional "qcom,mdss_dsi_" prefix */
++		if (p + plen < ba_len) {
++			int pmatch = 1;
++			for (size_t j = 0; j < plen; j++) {
++				if (ba[p + j] != prefix[j]) {
++					pmatch = 0;
++					break;
++				}
++			}
++			if (pmatch) {
++				p += (uint32_t)plen;
++			}
++		}
++		size_t n = 0;
++		while (p < ba_len && ba[p] != 0 && ba[p] != ' ' && ba[p] != '\t' && ba[p] != ':') {
++			if (n + 1 >= out_sz) {
++				out[0] = 0;
++				return 0;
++			}
++			out[n++] = ba[p++];
++		}
++		out[n] = 0;
++		return n > 0 ? 1 : 0;
++	}
++	return 0;
++}
++
++static int
++dualboot_detect_panel_from_fdt(const uint8_t *fdt, char *out, size_t out_sz)
++{
++	if (fdt == NULL || db_be32(fdt) != 0xd00dfeedU) {
++		return 0;
++	}
++	uint32_t totalsize = db_be32(fdt + 4);
++	uint32_t off_struct = db_be32(fdt + 8);
++	uint32_t off_strings = db_be32(fdt + 12);
++	uint32_t sz_strings = db_be32(fdt + 32);
++	uint32_t sz_struct = db_be32(fdt + 36);
++	if (totalsize < 40 || off_struct >= totalsize || off_strings >= totalsize ||
++	    sz_struct > totalsize - off_struct || sz_strings > totalsize - off_strings) {
++		return 0;
++	}
++	const uint8_t *cur = fdt + off_struct;
++	const uint8_t *end = cur + sz_struct;
++	const char *strings = (const char *)(fdt + off_strings);
++	int depth = 0, in_chosen = 0;
++
++	while (cur + 4 <= end) {
++		uint32_t tok = db_be32(cur);
++		cur += 4;
++		if (tok == 1U /* FDT_BEGIN_NODE */) {
++			const char *name = (const char *)cur;
++			size_t len = 0;
++			while (cur + len < end && name[len] != 0) {
++				len++;
++			}
++			if (depth == 1 && len == 6 && db_starts_with(name, "chosen")) {
++				in_chosen = 1;
++			}
++			depth++;
++			cur += (len + 4U) & ~3U;
++		} else if (tok == 2U /* FDT_END_NODE */) {
++			if (depth == 2 && in_chosen) {
++				in_chosen = 0;
++			}
++			if (depth > 0) {
++				depth--;
++			}
++		} else if (tok == 3U /* FDT_PROP */) {
++			if (cur + 8 > end) {
++				break;
++			}
++			uint32_t plen = db_be32(cur);
++			uint32_t nameoff = db_be32(cur + 4);
++			cur += 8;
++			if (plen > (uint32_t)(end - cur)) {
++				break;
++			}
++			if (in_chosen && nameoff < sz_strings) {
++				const char *pname = strings + nameoff;
++				if (str_eq(pname, "bootargs")) {
++					if (dualboot_extract_panel_from_bootargs((const char *)cur, plen, out, out_sz)) {
++						return 1;
++					}
++				}
++			}
++			cur += (plen + 3U) & ~3U;
++		} else if (tok == 4U /* FDT_NOP */) {
++			continue;
++		} else if (tok == 9U /* FDT_END */) {
++			break;
++		} else {
++			break;
++		}
++	}
++	return 0;
++}
++
++static int
++dualboot_detect_efi_panel(char *out, size_t out_sz)
++{
++	static const efi_guid dtb_guid = {
++		0xb1b621d5U, 0xf19cU, 0x41a5U, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
++	};
++	if (ST == NULL || ST->tables == NULL || out == NULL || out_sz < 2) {
++		return 0;
++	}
++	out[0] = 0;
++	for (uint64_t i = 0; i < ST->nr_tables && i < 64; i++) {
++		if (ST->tables[i].guid.a == dtb_guid.a &&
++		    ST->tables[i].guid.b == dtb_guid.b &&
++		    ST->tables[i].guid.c == dtb_guid.c &&
++		    memcmp(ST->tables[i].guid.d, dtb_guid.d, 8) == 0) {
++			return dualboot_detect_panel_from_fdt((const uint8_t *)ST->tables[i].table, out, out_sz);
++		}
++	}
++	return 0;
++}
++
++/* ---- SM8750 PMIC SPMI v7 read-only button reader (haotian) ---- */
++
++#define DB_SPMI_CORE    0x0C400000ULL
++#define DB_SPMI_OBSRVR  0x0C440000ULL
++#define DB_SPMI_PON_ID  0x013U  /* PMK8550 PON: bit7=KPDPWR(Power), bit6=RESIN(VolDown) */
++#define DB_SPMI_VUP_ID  0x18DU  /* PM8550 GPIO6: bit0==0 -> VolUp pressed */
++
++struct db_spmi_keys {
++	int ready;
++	uint16_t pon_ch;
++	uint16_t vup_ch;
++	int have_pon;
++	int have_vup;
++};
++
++static inline uint32_t
++db_rd32(uint64_t addr)
++{
++	uint32_t v = *(volatile uint32_t *)(uintptr_t)addr;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return v;
++}
++
++static inline void
++db_wr32(uint64_t addr, uint32_t val)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(uintptr_t)addr = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static int
++db_spmi_read_reg(uint16_t ch, uint8_t reg, uint8_t *out)
++{
++	uint64_t base = DB_SPMI_OBSRVR + (uint64_t)ch * 0x20ULL;
++	uint32_t cmd = (1U << 27) | ((uint32_t)reg << 4); /* EXT_READ_LONG, 1 byte */
++
++	db_wr32(base + 0x00ULL, cmd);
++	for (unsigned i = 0; i < 400U; i++) {
++		uint32_t st = db_rd32(base + 0x08ULL);
++		if ((st & 1U) != 0U) {
++			if ((st & 0x0eU) != 0U) {
++				return 0;
++			}
++			*out = (uint8_t)(db_rd32(base + 0x18ULL) & 0xffU);
++			return 1;
++		}
++		BS->stall(5);
++	}
++	return 0;
++}
++
++static void
++db_spmi_keys_init(struct db_spmi_keys *k)
++{
++	memset(k, 0, sizeof(*k));
++	if (PLAT == NULL || !str_eq(PLAT->name, "haotian")) {
++		return;
++	}
++	uint32_t ver = db_rd32(DB_SPMI_CORE + 0x000ULL);
++	if (ver < 0x70000000U || ver >= 0x80000000U) {
++		return;
++	}
++	uint32_t nch = db_rd32(DB_SPMI_CORE + 0x004ULL) & 0x7ffU;
++	if (nch == 0U || nch > 1024U) {
++		return;
++	}
++	for (uint32_t n = 0; n < nch; n++) {
++		uint32_t map = db_rd32(DB_SPMI_CORE + 0x2000ULL + 4ULL * n);
++		uint32_t id = (map >> 8) & 0xfffU;
++		if (id == DB_SPMI_PON_ID && !k->have_pon) {
++			k->pon_ch = (uint16_t)n;
++			k->have_pon = 1;
++		} else if (id == DB_SPMI_VUP_ID && !k->have_vup) {
++			k->vup_ch = (uint16_t)n;
++			k->have_vup = 1;
++		}
++	}
++	k->ready = k->have_pon;
++}
++
++static uint32_t
++db_spmi_sample_mask(const struct db_spmi_keys *k)
++{
++	uint32_t mask = 0;
++	uint8_t v = 0;
++
++	if (!k->ready) {
++		return 0;
++	}
++	if (k->have_pon && db_spmi_read_reg(k->pon_ch, 0x10U, &v)) {
++		if ((v & 0x80U) != 0U) mask |= 1U; /* Power */
++		if ((v & 0x40U) != 0U) mask |= 2U; /* Vol Down */
++	}
++	if (k->have_vup && db_spmi_read_reg(k->vup_ch, 0x10U, &v)) {
++		if ((v & 0x01U) == 0U) mask |= 4U; /* Vol Up (active low) */
++	}
++	return mask;
++}
++
++static void
++db_menu_draw(int selected, int countdown, int paused)
++{
++	static const char *const items[3] = {
++		"[1] Boot iOS 26.6.2 (persistent /private/var)",
++		"[2] Switch to Android (other A/B slot) & Reboot",
++		"[3] USB Recovery Mode (ADB / Fastboot)"
++	};
++
++	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
++		ST->con_out->clear_screen(ST->con_out);
++	}
++	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
++	print("+--------------------------------------------------------+\n");
++	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_YELLOW, EFI_TEXT_BLACK));
++	print("|  HakiOS Dual-Boot Menu  |  Xiaomi 15 Pro (haotian)     |\n");
++	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
++	print("+--------------------------------------------------------+\n\n");
++
++	for (int i = 0; i < 3; i++) {
++		if (i == selected) {
++			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_YELLOW, EFI_TEXT_BLACK));
++			print("  >>> %s <<<\n", items[i]);
++		} else {
++			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
++			print("      %s\n", items[i]);
++		}
++	}
++	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
++	print("\n  Vol Up / Vol Down : Select    Power : Confirm\n");
++	if (paused) {
++		print("  Auto-boot paused (press Power to confirm).\n");
++	} else {
++		print("  Auto-booting iOS 26.6.2 in %d second(s)...\n", (uint64_t)countdown);
++	}
++}
++
++static int
++dualboot_menu_run(const struct payload_info *pi)
++{
++	struct db_spmi_keys keys;
++	int selected = DUALBOOT_ACT_IOS;
++	int countdown = 5;
++	int paused = 0;
++
++	(void)pi;
++	db_spmi_keys_init(&keys);
++	if (!keys.ready) {
++		print("dualboot: SPMI keys unavailable; auto-booting iOS\n");
++		return DUALBOOT_ACT_IOS;
++	}
++
++	/* Ignore keys already held on entry until seen released */
++	uint32_t armed = 0;
++	uint32_t prev = 0;
++	uint32_t stable = 0;
++	uint32_t ticks = 0;
++
++	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
++	db_menu_draw(selected, countdown, paused);
++
++	for (;;) {
++		wdt_pet();
++		BS->stall(20000); /* 20 ms tick */
++		ticks++;
++
++		uint32_t raw = db_spmi_sample_mask(&keys);
++		/* Mark each key bit armed once observed released */
++		armed |= (~raw) & 7U;
++		raw &= armed;
++
++		/* Simple 2-sample debounce */
++		uint32_t newly = 0;
++		if (raw == prev) {
++			newly = raw & ~stable;
++			stable = raw;
++		}
++		prev = raw;
++
++		if (newly & 4U /* Vol Up */) {
++			selected = (selected + 2) % 3;
++			paused = 1;
++			host_last_cmd = READ_SYSREG(CNTVCT_EL0);
++			db_menu_draw(selected, countdown, paused);
++		} else if (newly & 2U /* Vol Down */) {
++			selected = (selected + 1) % 3;
++			paused = 1;
++			host_last_cmd = READ_SYSREG(CNTVCT_EL0);
++			db_menu_draw(selected, countdown, paused);
++		} else if (newly & 1U /* Power */) {
++			host_last_cmd = READ_SYSREG(CNTVCT_EL0);
++			print("\nSelected option %d.\n", (uint64_t)(selected + 1));
++			return selected;
++		}
++
++		if (!paused && (ticks % 50U) == 0U) {
++			countdown--;
++			if (countdown <= 0) {
++				print("\nAuto-booting iOS 26.6.2...\n");
++				return DUALBOOT_ACT_IOS;
++			}
++			db_menu_draw(selected, countdown, paused);
++		}
++	}
++}
+diff --git a/arch/arm64/boot/loader.c b/arch/arm64/boot/loader.c
+--- a/arch/arm64/boot/loader.c
++++ b/arch/arm64/boot/loader.c
+@@ -52,6 +52,7 @@
+ #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
+ #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
+ #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
++#include "src/dualboot_menu.c"    /* SM8750 5-second dual-boot menu & FDT panel detector */
+ #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
+ #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
+ #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
+@@ -123,6 +124,20 @@
+ 		}
+ 	}
+ 
++	/* Opt-in dual-boot menu (dualboot_menu=1): default off for QEMU & RAM-only boots */
++	dualboot_extra_cmdline = NULL;
++	if (have_payload && !pi.usb_mode && dualboot_cmdline_has(pi.cmdline, "dualboot_menu=1")) {
++		int act = dualboot_menu_run(&pi);
++		if (act == DUALBOOT_ACT_USB && usb_start()) {
++			flush_log();
++			usb_command_loop();
++		} else if (act == DUALBOOT_ACT_SWITCH_OTHER) {
++			dualboot_extra_cmdline = "dualboot_switch_slot=other ";
++		} else {
++			dualboot_extra_cmdline = "dualboot_keep_tries=1 ";
++		}
++	}
++
+ 	/* One-shot mode: run the kernel that came with the image, then reset. */
+ 	if (have_payload) {
+ 		run_kernel(0, 0);
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -473,6 +473,11 @@
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+ 	}
++	if (dualboot_extra_cmdline != NULL) {
++		for (const char *c = dualboot_extra_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
++			ba->commandLine[n++] = *c;
++		}
++	}
+ 	{
+ 		const char *c = pi.cmdline;
+ 
+@@ -568,6 +573,13 @@
+ 	if (g_probe_keys_pa != 0) {
+ 		dt_prop_u64(&w, "hakios,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
+ 	}
++	{
++		char detected_panel[64];
++		if (dualboot_detect_efi_panel(detected_panel, sizeof(detected_panel))) {
++			dt_prop_str(&w, "hakios,panel", detected_panel);
++			print("chosen/hakios,panel: %s\n", detected_panel);
++		}
++	}
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
+ 	uint64_t epoch = firmware_epoch();
+ 	if (epoch != 0) {
+diff --git a/drivers/board/ufs.c b/drivers/board/ufs.c
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -2671,6 +2671,768 @@
+ 	return 0;
+ }
+ 
++/*
++ * SM8750 Qualcomm A/B Dual-Boot LUN 4 (sde) GPT & bBootLunEn Slot Switcher.
++ * Strictly opt-in (dualboot_switch_slot=a|b|other, dualboot_keep_tries=1, or
++ * root sysctl kern.hakios.dualboot_slot). Hardware write gate permits ONLY
++ * LUN 4 Primary GPT (LBA 1..4), Backup GPT (bak_lba-3..bak_lba), SYNCHRONIZE
++ * CACHE(10), and UFS Query Attribute bBootLunEn (idn=0x00, value 1 or 2).
++ */
++#define UFS_SM8750_LUN4_GPT_ENT_BLKS  3u
++#define UFS_SM8750_LUN4_GPT_ENT_BYTES (UFS_SM8750_LUN4_GPT_ENT_BLKS * 4096u)
++#define UFS_SM8750_LUN4_GPT_MAX_PARTS 96u
++
++static uint32_t
++ufs_sm8750_crc32(const uint8_t *buf, size_t len)
++{
++	uint32_t crc = 0xffffffffu;
++
++	for (size_t i = 0; i < len; i++) {
++		crc ^= buf[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
++		}
++	}
++	return ~crc;
++}
++
++static inline uint32_t
++ufs_sm8750_rd_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t
++ufs_sm8750_rd_le64(const uint8_t *p)
++{
++	return (uint64_t)ufs_sm8750_rd_le32(p) | ((uint64_t)ufs_sm8750_rd_le32(p + 4) << 32);
++}
++
++static inline void
++ufs_sm8750_wr_le32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v & 0xffu);
++	p[1] = (uint8_t)((v >> 8) & 0xffu);
++	p[2] = (uint8_t)((v >> 16) & 0xffu);
++	p[3] = (uint8_t)((v >> 24) & 0xffu);
++}
++
++static inline void
++ufs_sm8750_wr_le64(uint8_t *p, uint64_t v)
++{
++	ufs_sm8750_wr_le32(p, (uint32_t)v);
++	ufs_sm8750_wr_le32(p + 4, (uint32_t)(v >> 32));
++}
++
++static bool
++ufs_sm8750_lun4_gpt_write_cdb_valid(uint8_t lun, const uint8_t cdb[16], uint32_t data_len,
++    uint64_t bak_lba, uint64_t bak_ent_lba)
++{
++	if (lun != 4u || cdb == NULL) {
++		return false;
++	}
++	uint8_t op = cdb[0];
++	if (op == 0x35u) {
++		if (data_len != 0u) {
++			return false;
++		}
++		for (unsigned i = 1u; i < 16u; i++) {
++			if (cdb[i] != 0u) {
++				return false;
++			}
++		}
++		return true;
++	}
++	if (op != 0x2au) {
++		return false;
++	}
++	uint64_t abs_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
++	    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
++	uint64_t nblks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
++	if (nblks == 0ULL || nblks > 4ULL || data_len == 0u || (uint64_t)data_len != nblks * 4096ULL) {
++		return false;
++	}
++	/* Allow ONLY Primary GPT (LBA 1..4), Backup GPT entries (bak_ent_lba..+2), or Backup GPT header (bak_lba) */
++	if (abs_lba >= 1ULL && abs_lba + nblks <= 5ULL) {
++		return true;
++	}
++	if (bak_lba >= 100ULL && bak_lba <= 0xffffffffULL) {
++		if (abs_lba == bak_lba && nblks == 1ULL) {
++			return true;
++		}
++		if (bak_ent_lba >= bak_lba - 32ULL &&
++		    bak_ent_lba + UFS_SM8750_LUN4_GPT_ENT_BLKS <= bak_lba &&
++		    abs_lba == bak_ent_lba && nblks == UFS_SM8750_LUN4_GPT_ENT_BLKS) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++ufs_sm8750_gpt_entry_name(const uint8_t *ent, char out[37])
++{
++	bool empty = true;
++	for (unsigned k = 0; k < 16u; k++) {
++		if (ent[k] != 0u) {
++			empty = false;
++			break;
++		}
++	}
++	if (empty) {
++		out[0] = '\0';
++		return false;
++	}
++	unsigned len = 0;
++	for (unsigned k = 0; k < 36u; k++) {
++		uint16_t ch = (uint16_t)ent[56u + k * 2u] | ((uint16_t)ent[57u + k * 2u] << 8);
++		if (ch == 0u) {
++			break;
++		}
++		if (ch > 0x7fu) {
++			out[0] = '\0';
++			return false;
++		}
++		out[len++] = (char)ch;
++	}
++	out[len] = '\0';
++	return len > 0u;
++}
++
++static bool
++ufs_sm8750_qcom_gpt_validate(const uint8_t hdr[4096], const uint8_t ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint64_t expected_my_lba, uint32_t *out_num_entries, uint64_t *out_alt_lba, uint64_t *out_ent_lba)
++{
++	if (hdr == NULL || ent == NULL || memcmp(hdr, "EFI PART", 8) != 0) {
++		return false;
++	}
++	uint32_t hsz = ufs_sm8750_rd_le32(hdr + 12);
++	uint32_t saved_hcrc = ufs_sm8750_rd_le32(hdr + 16);
++	uint64_t my_lba = ufs_sm8750_rd_le64(hdr + 24);
++	uint64_t alt_lba = ufs_sm8750_rd_le64(hdr + 32);
++	uint64_t ent_lba = ufs_sm8750_rd_le64(hdr + 72);
++	uint32_t num_entries = ufs_sm8750_rd_le32(hdr + 80);
++	uint32_t ent_sz = ufs_sm8750_rd_le32(hdr + 84);
++	uint32_t saved_pcrc = ufs_sm8750_rd_le32(hdr + 88);
++
++	if (hsz != 92u || ent_sz != 128u || num_entries < 2u || num_entries > UFS_SM8750_LUN4_GPT_MAX_PARTS) {
++		return false;
++	}
++	if (my_lba != expected_my_lba || (alt_lba < 100ULL && expected_my_lba == 1ULL)) {
++		return false;
++	}
++	uint8_t htmp[92];
++	memcpy(htmp, hdr, sizeof(htmp));
++	ufs_sm8750_wr_le32(htmp + 16, 0u);
++	if (ufs_sm8750_crc32(htmp, sizeof(htmp)) != saved_hcrc) {
++		return false;
++	}
++	if (ufs_sm8750_crc32(ent, (size_t)num_entries * 128u) != saved_pcrc) {
++		return false;
++	}
++	if (out_num_entries != NULL) *out_num_entries = num_entries;
++	if (out_alt_lba != NULL) *out_alt_lba = alt_lba;
++	if (out_ent_lba != NULL) *out_ent_lba = ent_lba;
++	return true;
++}
++
++static char
++ufs_sm8750_qcom_gpt_active_slot(const uint8_t ent[UFS_SM8750_LUN4_GPT_ENT_BYTES], uint32_t num_entries,
++    uint8_t *out_tries, uint8_t *out_succ)
++{
++	int idx_a = -1, idx_b = -1;
++	for (uint32_t i = 0; i < num_entries && i < UFS_SM8750_LUN4_GPT_MAX_PARTS; i++) {
++		char name[37];
++		if (!ufs_sm8750_gpt_entry_name(ent + (size_t)i * 128u, name)) {
++			continue;
++		}
++		if (strcmp(name, "boot_a") == 0) idx_a = (int)i;
++		else if (strcmp(name, "boot_b") == 0) idx_b = (int)i;
++	}
++	if (idx_a < 0 || idx_b < 0) {
++		return 0;
++	}
++	uint16_t hi_a = (uint16_t)(ufs_sm8750_rd_le64(ent + (size_t)idx_a * 128u + 48u) >> 48);
++	uint16_t hi_b = (uint16_t)(ufs_sm8750_rd_le64(ent + (size_t)idx_b * 128u + 48u) >> 48);
++	bool act_a = (hi_a & 0x0004u) != 0u;
++	bool act_b = (hi_b & 0x0004u) != 0u;
++	if (act_a == act_b) {
++		return 0;
++	}
++	uint16_t hi = act_a ? hi_a : hi_b;
++	if (out_tries != NULL) *out_tries = (uint8_t)((hi >> 3) & 0x7u);
++	if (out_succ != NULL) *out_succ = (uint8_t)((hi >> 6) & 0x1u);
++	return act_a ? 'a' : 'b';
++}
++
++static void
++ufs_sm8750_qcom_gpt_rehash(uint8_t hdr[4096], const uint8_t ent[UFS_SM8750_LUN4_GPT_ENT_BYTES], uint32_t num_entries)
++{
++	uint32_t pcrc = ufs_sm8750_crc32(ent, (size_t)num_entries * 128u);
++	ufs_sm8750_wr_le32(hdr + 88, pcrc);
++	ufs_sm8750_wr_le32(hdr + 16, 0u);
++	uint32_t hcrc = ufs_sm8750_crc32(hdr, 92u);
++	ufs_sm8750_wr_le32(hdr + 16, hcrc);
++}
++
++/*
++ * Exact Qualcomm SM8750 A/B slot switch (verified byte-for-byte against
++ * HyperOS Stable AIDL android.hardware.boot.IBootControl/default).
++ * Returns 0 on success, negative on validation failure (leaves buffers clean).
++ */
++static int
++ufs_sm8750_qcom_gpt_switch(uint8_t pri_hdr[4096], uint8_t pri_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint8_t bak_hdr[4096], uint8_t bak_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES], char target_slot)
++{
++	if (target_slot != 'a' && target_slot != 'b') {
++		return -1;
++	}
++	uint32_t n_pri = 0, n_bak = 0;
++	uint64_t bak_lba = 0, pri_lba_chk = 0, pri_ent_lba = 0, bak_ent_lba = 0;
++	if (!ufs_sm8750_qcom_gpt_validate(pri_hdr, pri_ent, 1ULL, &n_pri, &bak_lba, &pri_ent_lba)) {
++		return -2;
++	}
++	if (pri_ent_lba != 2ULL || bak_lba < 100ULL) {
++		return -3;
++	}
++	if (!ufs_sm8750_qcom_gpt_validate(bak_hdr, bak_ent, bak_lba, &n_bak, &pri_lba_chk, &bak_ent_lba)) {
++		return -4;
++	}
++	uint64_t last_usable = ufs_sm8750_rd_le64(pri_hdr + 48);
++	if (n_pri != n_bak || pri_lba_chk != 1ULL ||
++	    bak_ent_lba <= last_usable || bak_ent_lba + UFS_SM8750_LUN4_GPT_ENT_BLKS > bak_lba ||
++	    bak_ent_lba < bak_lba - 32ULL ||
++	    memcmp(pri_ent, bak_ent, (size_t)n_pri * 128u) != 0) {
++		return -5;
++	}
++	char cur = ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_pri, NULL, NULL);
++	if (cur != 'a' && cur != 'b') {
++		return -6;
++	}
++
++	/* Walk every *_a / *_b pair managed by Qualcomm A/B ((hi_a | hi_b) & 0x3 != 0) */
++	for (uint32_t ia = 0; ia < n_pri; ia++) {
++		char na[37];
++		if (!ufs_sm8750_gpt_entry_name(pri_ent + (size_t)ia * 128u, na)) {
++			continue;
++		}
++		size_t alen = strlen(na);
++		if (alen < 3u || na[alen - 2u] != '_' || na[alen - 1u] != 'a') {
++			continue;
++		}
++		char nb_want[37];
++		memcpy(nb_want, na, alen + 1u);
++		nb_want[alen - 1u] = 'b';
++
++		int ib = -1;
++		for (uint32_t j = 0; j < n_pri; j++) {
++			char nb[37];
++			if (ufs_sm8750_gpt_entry_name(pri_ent + (size_t)j * 128u, nb) &&
++			    strcmp(nb, nb_want) == 0) {
++				ib = (int)j;
++				break;
++			}
++		}
++		if (ib < 0) {
++			continue;
++		}
++		uint8_t *ea = pri_ent + (size_t)ia * 128u;
++		uint8_t *eb = pri_ent + (size_t)ib * 128u;
++		uint64_t aa = ufs_sm8750_rd_le64(ea + 48u);
++		uint64_t ab = ufs_sm8750_rd_le64(eb + 48u);
++		uint16_t hi_a = (uint16_t)(aa >> 48);
++		uint16_t hi_b = (uint16_t)(ab >> 48);
++		if (((hi_a | hi_b) & 0x0003u) == 0u) {
++			continue; /* non-A/B pair (e.g. idmanager, modemfirmware) */
++		}
++
++		uint8_t *etgt = (target_slot == 'a') ? ea : eb;
++		uint8_t *eold = (target_slot == 'a') ? eb : ea;
++		uint64_t atgt = ufs_sm8750_rd_le64(etgt + 48u);
++		uint64_t aold = ufs_sm8750_rd_le64(eold + 48u);
++		uint16_t hi_tgt = (uint16_t)(atgt >> 48);
++		uint16_t hi_old = (uint16_t)(aold >> 48);
++
++		if ((hi_tgt & 0x0004u) == 0u) {
++			uint8_t tmp_guid[16];
++			memcpy(tmp_guid, etgt, 16u);
++			memcpy(etgt, eold, 16u);
++			memcpy(eold, tmp_guid, 16u);
++		}
++		hi_old = (uint16_t)(hi_old & ~0x0004u);
++		hi_tgt = (uint16_t)((hi_tgt & 0xff00u) | 0x003fu);
++		aold = (aold & 0x0000ffffffffffffULL) | ((uint64_t)hi_old << 48);
++		atgt = (atgt & 0x0000ffffffffffffULL) | ((uint64_t)hi_tgt << 48);
++		ufs_sm8750_wr_le64(eold + 48u, aold);
++		ufs_sm8750_wr_le64(etgt + 48u, atgt);
++	}
++
++	memcpy(bak_ent, pri_ent, (size_t)n_pri * 128u);
++	ufs_sm8750_qcom_gpt_rehash(pri_hdr, pri_ent, n_pri);
++	ufs_sm8750_qcom_gpt_rehash(bak_hdr, bak_ent, n_pri);
++
++	if (!ufs_sm8750_qcom_gpt_validate(pri_hdr, pri_ent, 1ULL, NULL, NULL, NULL) ||
++	    !ufs_sm8750_qcom_gpt_validate(bak_hdr, bak_ent, bak_lba, NULL, NULL, NULL) ||
++	    ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_pri, NULL, NULL) != target_slot) {
++		return -7;
++	}
++	return 0;
++}
++
++/*
++ * Refresh boot_<slot> tries_remaining back to 7 if currently active with
++ * tries < 6 and successful_boot == 0. Returns 1 if modified, 0 if no-op, <0 on error.
++ */
++static int
++ufs_sm8750_qcom_gpt_refresh_tries(uint8_t pri_hdr[4096], uint8_t pri_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint8_t bak_hdr[4096], uint8_t bak_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES], char slot)
++{
++	if (slot != 'a' && slot != 'b') {
++		return -1;
++	}
++	uint32_t n_pri = 0, n_bak = 0;
++	uint64_t bak_lba = 0, pri_lba_chk = 0, pri_ent_lba = 0, bak_ent_lba = 0;
++	uint64_t last_usable = ufs_sm8750_rd_le64(pri_hdr + 48);
++	if (!ufs_sm8750_qcom_gpt_validate(pri_hdr, pri_ent, 1ULL, &n_pri, &bak_lba, &pri_ent_lba) ||
++	    pri_ent_lba != 2ULL || bak_lba < 100ULL ||
++	    !ufs_sm8750_qcom_gpt_validate(bak_hdr, bak_ent, bak_lba, &n_bak, &pri_lba_chk, &bak_ent_lba) ||
++	    n_pri != n_bak || pri_lba_chk != 1ULL ||
++	    bak_ent_lba <= last_usable || bak_ent_lba + UFS_SM8750_LUN4_GPT_ENT_BLKS > bak_lba ||
++	    bak_ent_lba < bak_lba - 32ULL ||
++	    memcmp(pri_ent, bak_ent, (size_t)n_pri * 128u) != 0) {
++		return -2;
++	}
++	uint8_t tries = 0, succ = 0;
++	char cur = ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_pri, &tries, &succ);
++	if (cur != slot || succ != 0u || tries >= 6u) {
++		return 0;
++	}
++	const char *want = (slot == 'a') ? "boot_a" : "boot_b";
++	for (uint32_t i = 0; i < n_pri; i++) {
++		char name[37];
++		uint8_t *e = pri_ent + (size_t)i * 128u;
++		if (ufs_sm8750_gpt_entry_name(e, name) && strcmp(name, want) == 0) {
++			uint64_t attr = ufs_sm8750_rd_le64(e + 48u);
++			uint16_t hi = (uint16_t)(attr >> 48);
++			hi = (uint16_t)((hi & ~0x0038u) | (7u << 3));
++			attr = (attr & 0x0000ffffffffffffULL) | ((uint64_t)hi << 48);
++			ufs_sm8750_wr_le64(e + 48u, attr);
++			memcpy(bak_ent, pri_ent, (size_t)n_pri * 128u);
++			ufs_sm8750_qcom_gpt_rehash(pri_hdr, pri_ent, n_pri);
++			ufs_sm8750_qcom_gpt_rehash(bak_hdr, bak_ent, n_pri);
++			return 1;
++		}
++	}
++	return -3;
++}
++
++static int
++ufs_sm8750_query_attr_locked(bool is_write, uint8_t idn, uint32_t *val)
++{
++	if (!ufs_sm8750_active || val == NULL) {
++		return -1;
++	}
++	if (is_write && (idn != 0x00u || (*val != 1u && *val != 2u))) {
++		return -2; /* strictly bBootLunEn = 1 (LUN1/_a) or 2 (LUN2/_b) */
++	}
++	uint8_t upiu[32];
++	bzero(upiu, sizeof(upiu));
++	upiu[0] = 0x16u; /* UPIU_QUERY_REQUEST */
++	upiu[5] = is_write ? 0x81u : 0x01u; /* STANDARD_WRITE / STANDARD_READ */
++	upiu[12] = is_write ? 0x04u : 0x03u; /* WRITE_ATTR / READ_ATTR */
++	upiu[13] = idn;
++	if (is_write) {
++		uint32_t v = *val;
++		upiu[20] = (uint8_t)(v >> 24);
++		upiu[21] = (uint8_t)(v >> 16);
++		upiu[22] = (uint8_t)(v >> 8);
++		upiu[23] = (uint8_t)v;
++	}
++
++	ufs_dma_zero32(ufs_sm8750_ucd_va + 0x80u, 64u);
++	ufs_dma_write32(ufs_sm8750_ucd_va, upiu, sizeof(upiu));
++	uint32_t utrd[8] = {
++		(1u << 28), 0u, 0x0fu, 0u,
++		(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++		((0x80u / 4u) << 16) | (0x80u / 4u),
++		((0x100u / 4u) << 16) | 0u,
++	};
++	ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++	hakios_barrier();
++
++	if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		return -4;
++	}
++	uint64_t started = mach_absolute_time();
++	wr(ufs_sm8750_hc + 0x58u, 1u);
++	hakios_barrier();
++
++	uint64_t elapsed_ns = 0;
++	while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++		if (elapsed_ns >= 1000000000ULL) {
++			ufs_probe_clear_slot0(ufs_sm8750_hc);
++			return -5;
++		}
++		delay(10);
++	}
++	hakios_barrier();
++	if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++		wr(ufs_sm8750_hc + 0x64u, 1u);
++		hakios_barrier();
++	}
++
++	uint32_t utrd_out[8];
++	uint8_t resp[32];
++	ufs_dma_read32(utrd_out, ufs_sm8750_utrl_va, sizeof(utrd_out));
++	ufs_dma_read32(resp, ufs_sm8750_ucd_va + 0x80u, sizeof(resp));
++	uint32_t ocs = utrd_out[2] & 0xffu;
++	if (ocs != 0u || (resp[0] & 0x3fu) != 0x36u || resp[6] != 0u) {
++		return -6;
++	}
++	if (!is_write) {
++		*val = ((uint32_t)resp[20] << 24) | ((uint32_t)resp[21] << 16) |
++		    ((uint32_t)resp[22] << 8) | (uint32_t)resp[23];
++	}
++	return 0;
++}
++
++static int
++ufs_sm8750_exec_lun4_gpt_write_locked(const uint8_t cdb[16], const uint8_t *in_data,
++    uint32_t data_len, uint64_t bak_lba, uint64_t bak_ent_lba, uint32_t *out_ocs, uint8_t *out_status)
++{
++	if (!ufs_sm8750_active || !ufs_sm8750_lun4_gpt_write_cdb_valid(4u, cdb, data_len, bak_lba, bak_ent_lba)) {
++		ufs_sm8750_write_refused++;
++		return -1;
++	}
++	if (data_len > 0u && in_data == NULL) {
++		ufs_sm8750_write_refused++;
++		return -2;
++	}
++	uint32_t dd = (data_len > 0u) ? (1u << 25) : 0u;
++	uint8_t flags = (data_len > 0u) ? 0x20u : 0x00u;
++	uint32_t dw0 = (1u << 28) | dd;
++
++	for (int attempt = 0; attempt < 2; attempt++) {
++		uint8_t cmd_upiu[32];
++		bzero(cmd_upiu, sizeof(cmd_upiu));
++		cmd_upiu[0] = 0x01u;
++		cmd_upiu[1] = flags;
++		cmd_upiu[2] = 4u; /* LUN 4 strictly */
++		cmd_upiu[3] = 0x00u;
++		cmd_upiu[12] = (uint8_t)(data_len >> 24);
++		cmd_upiu[13] = (uint8_t)(data_len >> 16);
++		cmd_upiu[14] = (uint8_t)(data_len >> 8);
++		cmd_upiu[15] = (uint8_t)data_len;
++		memcpy(cmd_upiu + 16, cdb, 16);
++
++		ufs_dma_zero32(ufs_sm8750_ucd_va + 0x80u, 64u);
++		if (data_len > 0u) {
++			ufs_dma_write32(ufs_sm8750_data_va, in_data, data_len);
++		}
++		ufs_dma_write32(ufs_sm8750_ucd_va, cmd_upiu, sizeof(cmd_upiu));
++
++		uint32_t prd_cnt = 0u;
++		if (data_len > 0u) {
++			uint32_t prd[4] = {
++				(uint32_t)ufs_sm8750_data_pa, (uint32_t)(ufs_sm8750_data_pa >> 32), 0u, data_len - 1u
++			};
++			ufs_dma_write32(ufs_sm8750_ucd_va + 0x100u, prd, sizeof(prd));
++			prd_cnt = 1u;
++		}
++		uint32_t utrd[8] = {
++			dw0, 0u, 0x0fu, 0u,
++			(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++			((0x80u / 4u) << 16) | (0x80u / 4u),
++			((0x100u / 4u) << 16) | prd_cnt,
++		};
++		ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++		hakios_barrier();
++
++		if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			return -4;
++		}
++		uint64_t started = mach_absolute_time();
++		wr(ufs_sm8750_hc + 0x58u, 1u);
++		hakios_barrier();
++
++		uint64_t elapsed_ns = 0;
++		while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++			if (elapsed_ns >= 2000000000ULL) {
++				ufs_probe_clear_slot0(ufs_sm8750_hc);
++				return -5;
++			}
++			delay(10);
++		}
++		hakios_barrier();
++		if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++			wr(ufs_sm8750_hc + 0x64u, 1u);
++			hakios_barrier();
++		}
++
++		uint32_t utrd_out[8];
++		uint8_t resp[64];
++		ufs_dma_read32(utrd_out, ufs_sm8750_utrl_va, sizeof(utrd_out));
++		ufs_dma_read32(resp, ufs_sm8750_ucd_va + 0x80u, sizeof(resp));
++		uint32_t ocs = utrd_out[2] & 0xffu;
++		uint8_t status = resp[7];
++		if (out_ocs != NULL) *out_ocs = ocs;
++		if (out_status != NULL) *out_status = status;
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u && status == 0u) {
++			return 0;
++		}
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u &&
++		    status == 0x02u && (resp[34u + 2u] & 0x0fu) == 0x06u && attempt == 0) {
++			uint8_t rs_cdb[16], sense[20];
++			bzero(rs_cdb, sizeof(rs_cdb));
++			rs_cdb[0] = 0x03u;
++			rs_cdb[4] = sizeof(sense);
++			(void)ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    4u, rs_cdb, sizeof(sense), sense, NULL, NULL, NULL);
++			continue;
++		}
++		return -6;
++	}
++	return -6;
++}
++
++static int
++ufs_sm8750_lun4_rw_blks_locked(bool is_write, uint64_t lba, uint32_t nblks,
++    uint8_t *buf, uint64_t bak_lba, uint64_t bak_ent_lba)
++{
++	uint8_t cdb[16];
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = is_write ? 0x2au : 0x28u;
++	cdb[2] = (uint8_t)(lba >> 24);
++	cdb[3] = (uint8_t)(lba >> 16);
++	cdb[4] = (uint8_t)(lba >> 8);
++	cdb[5] = (uint8_t)lba;
++	cdb[7] = (uint8_t)(nblks >> 8);
++	cdb[8] = (uint8_t)nblks;
++	uint32_t bytes = nblks * 4096u;
++	uint32_t ocs = 0;
++	uint8_t st = 0;
++
++	if (is_write) {
++		return ufs_sm8750_exec_lun4_gpt_write_locked(cdb, buf, bytes, bak_lba, bak_ent_lba, &ocs, &st);
++	}
++	return ufs_probe_exec_ro_lun(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++	    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++	    4u, cdb, bytes, buf, &ocs, &st, NULL);
++}
++
++static void ufs_sm8750_lun4_clear_ua_locked(void);
++
++static int
++ufs_sm8750_dualboot_read_gpts_locked(uint8_t pri_hdr[4096], uint8_t pri_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint8_t bak_hdr[4096], uint8_t bak_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint64_t *out_bak_lba, uint64_t *out_bak_ent_lba)
++{
++	ufs_sm8750_lun4_clear_ua_locked();
++	if (ufs_sm8750_lun4_rw_blks_locked(false, 1ULL, 1u, pri_hdr, 0ULL, 0ULL) != 0 ||
++	    ufs_sm8750_lun4_rw_blks_locked(false, 2ULL, UFS_SM8750_LUN4_GPT_ENT_BLKS, pri_ent, 0ULL, 0ULL) != 0) {
++		return -1;
++	}
++	uint64_t bak_lba = 0, pri_ent_lba = 0;
++	if (!ufs_sm8750_qcom_gpt_validate(pri_hdr, pri_ent, 1ULL, NULL, &bak_lba, &pri_ent_lba) ||
++	    pri_ent_lba != 2ULL || bak_lba < 100ULL) {
++		return -2;
++	}
++	if (ufs_sm8750_lun4_rw_blks_locked(false, bak_lba, 1u, bak_hdr, bak_lba, 0ULL) != 0 ||
++	    memcmp(bak_hdr, "EFI PART", 8) != 0) {
++		return -3;
++	}
++	uint64_t bak_ent_lba = ufs_sm8750_rd_le64(bak_hdr + 72);
++	uint64_t last_usable = ufs_sm8750_rd_le64(pri_hdr + 48);
++	if (bak_ent_lba <= last_usable || bak_ent_lba + UFS_SM8750_LUN4_GPT_ENT_BLKS > bak_lba ||
++	    bak_ent_lba < bak_lba - 32ULL) {
++		return -4;
++	}
++	if (ufs_sm8750_lun4_rw_blks_locked(false, bak_ent_lba, UFS_SM8750_LUN4_GPT_ENT_BLKS, bak_ent, bak_lba, bak_ent_lba) != 0) {
++		return -5;
++	}
++	if (out_bak_lba != NULL) *out_bak_lba = bak_lba;
++	if (out_bak_ent_lba != NULL) *out_bak_ent_lba = bak_ent_lba;
++	return 0;
++}
++
++static int
++ufs_sm8750_dualboot_write_gpts_locked(uint8_t pri_hdr[4096], uint8_t pri_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES],
++    uint8_t bak_hdr[4096], uint8_t bak_ent[UFS_SM8750_LUN4_GPT_ENT_BYTES], uint64_t bak_lba, uint64_t bak_ent_lba)
++{
++	/* Write entries before headers (atomic CRC transition) on Primary & Backup, then flush */
++	if (ufs_sm8750_lun4_rw_blks_locked(true, 2ULL, UFS_SM8750_LUN4_GPT_ENT_BLKS, pri_ent, bak_lba, bak_ent_lba) != 0 ||
++	    ufs_sm8750_lun4_rw_blks_locked(true, 1ULL, 1u, pri_hdr, bak_lba, bak_ent_lba) != 0 ||
++	    ufs_sm8750_lun4_rw_blks_locked(true, bak_ent_lba, UFS_SM8750_LUN4_GPT_ENT_BLKS, bak_ent, bak_lba, bak_ent_lba) != 0 ||
++	    ufs_sm8750_lun4_rw_blks_locked(true, bak_lba, 1u, bak_hdr, bak_lba, bak_ent_lba) != 0) {
++		return -1;
++	}
++	uint8_t scdb[16];
++	bzero(scdb, sizeof(scdb));
++	scdb[0] = 0x35u;
++	if (ufs_sm8750_exec_lun4_gpt_write_locked(scdb, NULL, 0u, bak_lba, bak_ent_lba, NULL, NULL) != 0) {
++		return -2;
++	}
++	/* Read-back verify primary GPT header + entries */
++	uint8_t *rb_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++	uint8_t *rb_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++	int rc = -3;
++	if (rb_hdr != NULL && rb_ent != NULL) {
++		if (ufs_sm8750_lun4_rw_blks_locked(false, 1ULL, 1u, rb_hdr, bak_lba, bak_ent_lba) == 0 &&
++		    ufs_sm8750_lun4_rw_blks_locked(false, 2ULL, UFS_SM8750_LUN4_GPT_ENT_BLKS, rb_ent, bak_lba, bak_ent_lba) == 0 &&
++		    memcmp(rb_hdr, pri_hdr, 4096u) == 0 &&
++		    memcmp(rb_ent, pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES) == 0) {
++			rc = 0;
++		}
++	}
++	if (rb_hdr != NULL) kfree_data(rb_hdr, 4096u);
++	if (rb_ent != NULL) kfree_data(rb_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++	return rc;
++}
++
++/* wanted: 'a', 'b', or 'o' (other). Returns 0 on success. */
++static int
++ufs_sm8750_dualboot_switch_slot(char wanted)
++{
++	if (!ufs_sm8750_active) {
++		return ENXIO;
++	}
++	uint8_t *pri_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++	uint8_t *pri_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++	uint8_t *bak_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++	uint8_t *bak_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++	if (pri_hdr == NULL || pri_ent == NULL || bak_hdr == NULL || bak_ent == NULL) {
++		if (pri_hdr) kfree_data(pri_hdr, 4096u);
++		if (pri_ent) kfree_data(pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++		if (bak_hdr) kfree_data(bak_hdr, 4096u);
++		if (bak_ent) kfree_data(bak_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++		return ENOMEM;
++	}
++
++	int err = EIO;
++	uint64_t bak_lba = 0, bak_ent_lba = 0;
++	lck_mtx_lock(&ufs_lock);
++	int rrc = ufs_sm8750_dualboot_read_gpts_locked(pri_hdr, pri_ent, bak_hdr, bak_ent, &bak_lba, &bak_ent_lba);
++	if (rrc == 0) {
++		uint32_t n_ent = ufs_sm8750_rd_le32(pri_hdr + 80);
++		char cur = ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_ent, NULL, NULL);
++		char tgt = (wanted == 'o') ? (cur == 'a' ? 'b' : (cur == 'b' ? 'a' : 0)) : wanted;
++		int src = (tgt == 'a' || tgt == 'b') ?
++		    ufs_sm8750_qcom_gpt_switch(pri_hdr, pri_ent, bak_hdr, bak_ent, tgt) : -10;
++		if (src == 0) {
++			int wrc = ufs_sm8750_dualboot_write_gpts_locked(pri_hdr, pri_ent, bak_hdr, bak_ent, bak_lba, bak_ent_lba);
++			if (wrc == 0) {
++				uint32_t blun = (tgt == 'a') ? 1u : 2u;
++				uint32_t blun_rb = 0;
++				int qrc = ufs_sm8750_query_attr_locked(true, 0x00u, &blun);
++				int qrb = (qrc == 0) ? ufs_sm8750_query_attr_locked(false, 0x00u, &blun_rb) : -1;
++				if (qrc == 0 && qrb == 0 && blun_rb == blun) {
++					printf("ufs_sm8750: dualboot slot switched _%c -> _%c (LUN4 GPT + bBootLunEn=%u verified)\n",
++					    cur, tgt, blun_rb);
++					err = 0;
++				} else {
++					printf("ufs_sm8750: dualboot bBootLunEn write/verify failed qrc=%d qrb=%d rb=%u\n",
++					    qrc, qrb, blun_rb);
++				}
++			} else {
++				printf("ufs_sm8750: dualboot LUN4 GPT write/verify failed wrc=%d\n", wrc);
++			}
++		} else {
++			printf("ufs_sm8750: dualboot GPT switch refused src=%d cur=%c tgt=%c\n", src, cur ? cur : '?', tgt ? tgt : '?');
++		}
++	} else {
++		printf("ufs_sm8750: dualboot LUN4 GPT read failed rrc=%d\n", rrc);
++	}
++	lck_mtx_unlock(&ufs_lock);
++
++	kfree_data(pri_hdr, 4096u);
++	kfree_data(pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++	kfree_data(bak_hdr, 4096u);
++	kfree_data(bak_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++	return err;
++}
++
++static void
++ufs_sm8750_dualboot_keep_tries(void)
++{
++	if (!ufs_sm8750_active) {
++		return;
++	}
++	uint8_t *pri_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++	uint8_t *pri_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++	uint8_t *bak_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++	uint8_t *bak_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++	if (pri_hdr == NULL || pri_ent == NULL || bak_hdr == NULL || bak_ent == NULL) {
++		if (pri_hdr) kfree_data(pri_hdr, 4096u);
++		if (pri_ent) kfree_data(pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++		if (bak_hdr) kfree_data(bak_hdr, 4096u);
++		if (bak_ent) kfree_data(bak_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++		return;
++	}
++	uint64_t bak_lba = 0, bak_ent_lba = 0;
++	lck_mtx_lock(&ufs_lock);
++	if (ufs_sm8750_dualboot_read_gpts_locked(pri_hdr, pri_ent, bak_hdr, bak_ent, &bak_lba, &bak_ent_lba) == 0) {
++		uint32_t n_ent = ufs_sm8750_rd_le32(pri_hdr + 80);
++		uint8_t tries = 0, succ = 0;
++		char cur = ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_ent, &tries, &succ);
++		if (cur == 'b') {
++			int mod = ufs_sm8750_qcom_gpt_refresh_tries(pri_hdr, pri_ent, bak_hdr, bak_ent, 'b');
++			if (mod == 1) {
++				int wrc = ufs_sm8750_dualboot_write_gpts_locked(pri_hdr, pri_ent, bak_hdr, bak_ent, bak_lba, bak_ent_lba);
++				printf("ufs_sm8750: dualboot boot_b tries refreshed %u -> 7 (wrc=%d)\n", tries, wrc);
++			} else if (mod == 0) {
++				printf("ufs_sm8750: dualboot boot_b active (tries=%u succ=%u, no write needed)\n", tries, succ);
++			}
++		}
++	}
++	lck_mtx_unlock(&ufs_lock);
++	kfree_data(pri_hdr, 4096u);
++	kfree_data(pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++	kfree_data(bak_hdr, 4096u);
++	kfree_data(bak_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++}
++
++static int
++ufs_sysctl_dualboot_slot(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int value = 0, changed = 0, error;
++
++	if (ufs_sm8750_active) {
++		uint8_t *pri_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++		uint8_t *pri_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++		uint8_t *bak_hdr = (uint8_t *)kalloc_data(4096u, Z_WAITOK);
++		uint8_t *bak_ent = (uint8_t *)kalloc_data(UFS_SM8750_LUN4_GPT_ENT_BYTES, Z_WAITOK);
++		if (pri_hdr && pri_ent && bak_hdr && bak_ent) {
++			uint64_t bak_lba = 0, bak_ent_lba = 0;
++			lck_mtx_lock(&ufs_lock);
++			if (ufs_sm8750_dualboot_read_gpts_locked(pri_hdr, pri_ent, bak_hdr, bak_ent, &bak_lba, &bak_ent_lba) == 0) {
++				uint32_t n_ent = ufs_sm8750_rd_le32(pri_hdr + 80);
++				char cur = ufs_sm8750_qcom_gpt_active_slot(pri_ent, n_ent, NULL, NULL);
++				value = (cur == 'a') ? 1 : (cur == 'b' ? 2 : 0);
++			}
++			lck_mtx_unlock(&ufs_lock);
++		}
++		if (pri_hdr) kfree_data(pri_hdr, 4096u);
++		if (pri_ent) kfree_data(pri_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++		if (bak_hdr) kfree_data(bak_hdr, 4096u);
++		if (bak_ent) kfree_data(bak_ent, UFS_SM8750_LUN4_GPT_ENT_BYTES);
++	}
++	error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++	if (error != 0 || !changed) {
++		return error;
++	}
++	if (value == 1) return ufs_sm8750_dualboot_switch_slot('a');
++	if (value == 2) return ufs_sm8750_dualboot_switch_slot('b');
++	if (value == 3) return ufs_sm8750_dualboot_switch_slot('o');
++	return EINVAL;
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, dualboot_slot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
++    ufs_sysctl_dualboot_slot, "I", "SM8750 A/B active slot (read: 1=a 2=b; write: 1=a 2=b 3=other)");
++
++
+ 
+ /*
+  * Strictly read-only UFS LUN 4 (/dev/block/sdd -> modem_a/modem_b) FAT16/FAT32 firmware reader
+@@ -4787,6 +5549,23 @@
+ 				printf("ufs_sm8750: ufs_write=1 requested, but no valid LUN0 darwin_var partition found: remaining strictly read-only\n");
+ 			}
+ 		}
++		{
++			char sw[16] = "";
++			uint32_t keep_tries = 0;
++			if (PE_parse_boot_arg_str("dualboot_switch_slot", sw, sizeof(sw))) {
++				char wanted = 0;
++				if (strcmp(sw, "a") == 0) wanted = 'a';
++				else if (strcmp(sw, "b") == 0) wanted = 'b';
++				else if (strcmp(sw, "other") == 0) wanted = 'o';
++				if (wanted != 0) {
++					int sw_err = ufs_sm8750_dualboot_switch_slot(wanted);
++					printf("ufs_sm8750: dualboot_switch_slot=%s -> err=%d; returning to loader for reboot\n", sw, sw_err);
++					loader_return();
++				}
++			} else if (PE_parse_boot_argn("dualboot_keep_tries", &keep_tries, sizeof(keep_tries)) && keep_tries == 1) {
++				ufs_sm8750_dualboot_keep_tries();
++			}
++		}
+ 		ufs_workers_start();
+ #endif
+ 		return;
