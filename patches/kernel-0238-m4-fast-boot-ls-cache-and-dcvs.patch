@@ -224,7 +224,7 @@ index f98b67d..dfd61ff 100644
 +static void
 +pb_report(void *context)
 +{
-+	char b[600];
++	char a[160], b[600];
  	id roles, extensions;
  
  	(void)context;

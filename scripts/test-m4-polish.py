@@ -152,6 +152,7 @@ def test_inject26_fast_posterboard() -> None:
     assert "2 * NSEC_PER_SEC)," in inj
     assert "pb_early_store);" in inj
     assert "20 * NSEC_PER_SEC)," in inj
+    assert "pb_report(void *context)\n{\n\tchar a[160], b[600];" in inj
     assert "no data store after 30 s" not in inj
     print("inject26 early PosterBoard wake & serialized store checks PASS")
 
