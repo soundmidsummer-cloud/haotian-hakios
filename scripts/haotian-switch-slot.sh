@@ -44,8 +44,8 @@ done
 
 read_active_slot() {
     out=$(/system/bin/service call "$SVC" 1 2>&1) || return 1
-    # Parcel format: Result: Parcel( 00000000 00000000  '........')
-    hex=$(printf '%s\n' "$out" | awk '/Parcel\(/ { gsub(/[^0-9a-fA-F ]/, "", $0); print $2 }')
+    # Parcel format: Result: Parcel(\t00000000 00000000   '........')
+    hex=$(printf '%s\n' "$out" | awk '/Parcel\(/ { sub(/^.*Parcel\(/, ""); gsub(/[^0-9a-fA-F ]/, " "); print $2 }')
     case "$hex" in
         00000000) echo 0 ;;
         00000001) echo 1 ;;

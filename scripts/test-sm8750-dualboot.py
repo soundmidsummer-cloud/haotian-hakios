@@ -63,15 +63,21 @@ def run_c_tests(ufs_src: str, menu_src: str):
         "static int\ndualboot_extract_panel_from_bootargs(",
         "static int\ndualboot_detect_panel_from_fdt(",
     )
+    fb_c = extract(
+        menu_src,
+        "static const uint8_t db_font5x7[95][7]",
+        "/* ---- SM8750 PMIC SPMI v7 read-only button reader",
+    )
 
     harness = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-""" + gpt_c + "\n" + panel_c + r"""
+""" + gpt_c + "\n" + panel_c + "\n" + fb_c + r"""
 
 static void set_entry(uint8_t *ent_buf, uint32_t idx, const char *name,
                       const uint8_t guid[16], uint64_t attrs) {
@@ -221,7 +227,26 @@ int main(void) {
     const char *ba2 = "console=ttyMSM0 no_panel_here=1";
     assert(dualboot_extract_panel_from_bootargs(ba2, (uint32_t)strlen(ba2), panel, sizeof(panel)) == 0);
 
-    puts("PASS SM8750 dual-boot LUN4 GPT gate, Qualcomm A/B switch, tries refresh, and panel extractor");
+    /* 4. Native GOP framebuffer menu rendering (1440x3200 BGRx) */
+    const uint32_t W = 1440u, H = 3200u, STRIDE = W * 4u;
+    uint8_t *fb0 = (uint8_t *)calloc(H, STRIDE);
+    uint8_t *fb1 = (uint8_t *)calloc(H, STRIDE);
+    assert(fb0 != NULL && fb1 != NULL);
+    struct db_fb mfb0 = { fb0, W, H, STRIDE };
+    struct db_fb mfb1 = { fb1, W, H, STRIDE };
+    db_fb_render_menu(&mfb0, 0, 5, 0, NULL);
+    db_fb_render_menu(&mfb1, 1, 5, 1, NULL);
+    assert(memcmp(fb0, fb1, (size_t)H * STRIDE) != 0);
+    db_fb_render_menu(&mfb1, 2, 0, 1, "Switching to Android & Rebooting...");
+    uint32_t accent_hits = 0;
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        if (((uint32_t *)fb0)[i] == 0x0038BDF8U) accent_hits++;
+    }
+    assert(accent_hits > 10000u);
+    free(fb0);
+    free(fb1);
+
+    puts("PASS SM8750 dual-boot LUN4 GPT gate, Qualcomm A/B switch, tries refresh, panel extractor, and GOP menu");
     return 0;
 }
 """
