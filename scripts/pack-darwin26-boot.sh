@@ -27,6 +27,7 @@ IOS_LISTING=""
 IOS_VERSION="${IOS_VERSION:-26.6.2}"
 IOS_BUILD="${IOS_BUILD:-23G90}"
 VAR_APFS=0
+UFS_WRITE=0
 ALLOW_RO_VAR_APFS=0
 RC_CMD=""
 RC_PRE_CMD=""
@@ -94,12 +95,14 @@ Options:
                          the screen (rwtouch prints nothing until something touches).
   --rc-pre-cmd "CMD"     Put "CMD &" at the top of /etc/rc: a background command that runs before
                          the launchd exec (e.g. "/hakios/bin/rwtouch wait 25 open com.apple.Preferences").
+  --ufs-write            Enable SM8750 partition-locked UFS write access (ufs_write=1) strictly
+                         restricted to LUN 0 darwin_var (sda36). Default off (100% read-only).
+                         Must be paired with --var-apfs.
   --var-apfs             Use the phone's own data volume (sda36 / darwin_var) as /private/var
                          instead of a memory filesystem (init.c mount_var_apfs, "var_apfs=1").
-                         NOTE: ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS), so this
-                         option is blocked unless --allow-readonly-var-apfs is also passed.
+                         Requires --ufs-write (or --allow-readonly-var-apfs for custom backends).
   --allow-readonly-var-apfs
-                         Explicitly acknowledge that ufs_probe=4 is read-only when passing --var-apfs
+                         Explicitly acknowledge read-only UFS when passing --var-apfs without --ufs-write
   --launchdaemons DIR    Optional LaunchDaemons directory to bind over sda35
   --xpc DIR              Optional xpc directory to bind over sda35
   --root-apfs DEV        Flash root block device under /dev/ (default: ufs_darwin2)
@@ -210,6 +213,7 @@ while [ $# -gt 0 ]; do
 		--ios-version) need_val "$1" $#; IOS_VERSION="$2"; shift 2 ;;
 		--ios-build) need_val "$1" $#; IOS_BUILD="$2"; shift 2 ;;
 		--var-apfs) VAR_APFS=1; shift ;;
+		--ufs-write) UFS_WRITE=1; shift ;;
 		--allow-readonly-var-apfs) ALLOW_RO_VAR_APFS=1; shift ;;
 		--rc-cmd) need_val "$1" $#; RC_CMD="$2"; shift 2 ;;
 		--rc-pre-cmd) need_val "$1" $#; RC_PRE_CMD="$2"; shift 2 ;;
@@ -323,8 +327,8 @@ if [ "$DIAG" -eq 1 ] && [ "$FB_CONSOLE_KEEP_SET" -eq 0 ]; then
 	FB_CONSOLE_KEEP=1
 fi
 if [[ -n "$CACHE_STREAM" ]]; then
-	if [[ "$CACHE_STREAM" != leaf && "$CACHE_STREAM" != full ]] || [[ -z "$SHADER_CACHE_DIR" || "$VAR_APFS" != 0 ]]; then
-		echo "cache-stream needs leaf or full, explicit cache directory and RAM /var" >&2
+	if [[ "$CACHE_STREAM" != leaf && "$CACHE_STREAM" != full ]] || [[ -z "$SHADER_CACHE_DIR" ]] || [[ "$VAR_APFS" != 0 && "$UFS_WRITE" != 1 ]]; then
+		echo "cache-stream needs leaf or full, explicit cache directory and RAM /var (or --ufs-write --var-apfs)" >&2
 		exit 2
 	fi
 elif [[ " $EXTRA_ARGS " == *" cache_seed=1 "* ]]; then
@@ -360,9 +364,13 @@ if [ -n "$EMIT_RUN_FILES" ] && [ "$RAMDISK_ONLY" -eq 1 ]; then
 	echo "pack-darwin26-boot.sh: --emit-run-files cannot be combined with --ramdisk-only" >&2; exit 2
 fi
 
-if [ "$VAR_APFS" -eq 1 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
-	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write, but haotian ufs_probe=4 (ufs_sm8750) is strictly read-only (EROFS) and mount_var_apfs will fail at step 1." >&2
-	echo "  Omit --var-apfs to use the RAM /private/var tmpfs, or pass --allow-readonly-var-apfs if testing a custom writable storage backend." >&2
+if [ "$UFS_WRITE" -eq 1 ] && [ "$VAR_APFS" -eq 0 ]; then
+	echo "pack-darwin26-boot.sh: --ufs-write requires --var-apfs (partition-locked darwin_var persistence only)." >&2
+	exit 2
+fi
+if [ "$VAR_APFS" -eq 1 ] && [ "$UFS_WRITE" -eq 0 ] && [ "$ALLOW_RO_VAR_APFS" -eq 0 ]; then
+	echo "pack-darwin26-boot.sh: --var-apfs mounts /private/var read-write and requires --ufs-write (partition-locked darwin_var)." >&2
+	echo "  Omit --var-apfs to use the RAM /private/var tmpfs, pass --ufs-write --var-apfs for persistent /private/var, or pass --allow-readonly-var-apfs for custom backends." >&2
 	exit 2
 fi
 [ -z "$VAR_SKEL" ] || [ -f "$VAR_SKEL" ] || { echo "pack-darwin26-boot.sh: --var-skel file not found: $VAR_SKEL" >&2; exit 2; }
@@ -1670,6 +1678,9 @@ CMDLINE="-v console_screen=1 console_scale=2 crash_console=1 launchd_unsecure_ca
 if [ "$METAL_MODE" -eq 0 ]; then
 	CMDLINE="$CMDLINE siri_orb=0"
 fi
+if [ "$UFS_WRITE" = 1 ]; then
+	CMDLINE="$CMDLINE ufs_write=1"
+fi
 if [ "$VAR_APFS" = 1 ]; then
 	CMDLINE="$CMDLINE var_apfs=1"
 fi
@@ -2079,7 +2090,7 @@ if run_dir:
 PY
 
 echo "== 5. Recording boot.img sha256 + build record (pack_record.py) =="
-PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" "$CACHE_STREAM" <<'PY'
+PACK_ARGS_JSON=$("$PY" - "$METAL_MODE" "$METAL_ARG" "$EXTRA_ARGS" "$FB_CONSOLE_KEEP" "$ENABLE_HAPTICS" "$ENABLE_BT" "$DPU_FLIP" "$DPU_SCALE" "$VAR_APFS" "$RUN_ID" "$DIAG" "$SHADER_CACHE_DIR" "$CACHE_EXPORT_SECS" "$OUTBOX_MB" "$RUN_SECS" "$MEMSIZE_HEX" "$CACHE_STREAM" "$UFS_WRITE" <<'PY'
 import json, sys
 a = sys.argv[1:]
 print(json.dumps({
@@ -2092,6 +2103,7 @@ print(json.dumps({
     "dpu_flip": a[6],
     "dpu_scale": a[7],
     "var_apfs": int(a[8]),
+    "ufs_write": int(a[17]) if len(a) > 17 else 0,
     "run_id": a[9],
     "diag": int(a[10]),
     "shader_cache_dir": a[11],

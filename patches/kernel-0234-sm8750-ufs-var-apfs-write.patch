@@ -1,0 +1,577 @@
+Subject: [PATCH] board/ufs + init: SM8750 partition-locked ufs_write=1 for /private/var APFS
+
+Enable opt-in, partition-locked SM8750 UFS writes (ufs_write=1, default off)
+strictly targeting the dedicated LUN 0 GPT partition named "darwin_var" so
+/dev/ufs_darwin_var and /dev/rufs_darwin_var back persistent read-write APFS
+/private/var (var_apfs=1) via fs/apfs/apfs_rw.c.
+
+Safety invariants enforced at both init binding and hardware CDB execution:
+- Default ufs_write=0 remains 100% read-only (EROFS).
+- Only an exact LUN 0 GPT partition named "darwin_var" (4 KiB blocks,
+  start_lba >= 34, blocks >= 65536, non-unit, 32-bit LBA bounds safe) may be
+  bound. All other partitions (darwin, darwin2, userdata, super, boot_*,
+  modemst*, fsc, fsg, persist, LUN != 0, GPT LBA < 34) remain strictly RO.
+- ufs_probe_exec_ro_lun() stays strictly read-only. Writes use a separate
+  ufs_sm8750_exec_write_locked() gate allowing only WRITE(10) (0x2a) within
+  [start_lba, start_lba + blocks) and SYNCHRONIZE CACHE(10) (0x35), with
+  Unit Attention retry via REQUEST SENSE (0x03).
+- hakios_var_save_on_return() commits APFS (apfs_rw_sync_all) and issues an
+  explicit SYNCHRONIZE CACHE(10) before orderly return/stop.
+- init/init.c supports one-shot /etc/cache.seed population on persistent
+  var_is_apfs guarded by /private/var/.hakios-cache-seeded, with idempotent
+  EEXIST resume if interrupted mid-seed.
+
+--- a/drivers/board/ufs.c
++++ b/drivers/board/ufs.c
+@@ -197,7 +197,14 @@
+ static uint64_t ufs_sm8750_ucd_pa, ufs_sm8750_data_pa;
+ static uint8_t *ufs_sm8750_bounce;
+ static uint64_t ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors;
++static int ufs_sm8750_var_part = -1;
++static bool ufs_sm8750_write_enabled;
++static uint64_t ufs_sm8750_var_start_lba, ufs_sm8750_var_blocks;
++static uint64_t ufs_sm8750_writes, ufs_sm8750_write_bytes, ufs_sm8750_write_errors;
++static uint64_t ufs_sm8750_write_refused, ufs_sm8750_flushes;
+ static int ufs_sm8750_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len);
++static int ufs_sm8750_write_blocks(uint64_t offset, const uint8_t *src, uint64_t len);
++static int ufs_sm8750_flush(void);
+ #endif
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+@@ -535,8 +542,15 @@
+ 	}
+ #if !defined(FAKEKERNEL_H)
+ 	if (ufs_sm8750_active) {
+-		printf("ufs_sm8750: %s: %llu reads, %llu bytes, %llu errors (read-only 128 KiB DMA)\n",
+-		    when, ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors);
++		if (ufs_sm8750_write_enabled) {
++			printf("ufs_sm8750: %s: %llu reads (%llu bytes, %llu err), %llu writes (%llu bytes, %llu flushes, %llu err, %llu refused) [darwin_var RW]\n",
++			    when, ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors,
++			    ufs_sm8750_writes, ufs_sm8750_write_bytes, ufs_sm8750_flushes,
++			    ufs_sm8750_write_errors, ufs_sm8750_write_refused);
++		} else {
++			printf("ufs_sm8750: %s: %llu reads, %llu bytes, %llu errors (read-only 128 KiB DMA)\n",
++			    when, ufs_sm8750_reads, ufs_sm8750_bytes, ufs_sm8750_errors);
++		}
+ 		return;
+ 	}
+ #endif
+@@ -805,16 +819,61 @@
+     "the data volume's flushes of the flash's write cache");
+ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_var_loader_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_loader_writes,
+     "writes of the data volume that went through the loader (this kernel's own driver not in)");
++#if !defined(FAKEKERNEL_H)
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_sm8750_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_sm8750_writes,
++    "SM8750 partition-locked WRITE(10) commands issued to darwin_var");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_sm8750_write_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_sm8750_write_bytes,
++    "SM8750 bytes written to darwin_var");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_sm8750_write_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_sm8750_write_errors,
++    "SM8750 write/flush hardware errors");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_sm8750_write_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_sm8750_write_refused,
++    "SM8750 write commands refused by partition/LBA/opcode safety gate");
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_sm8750_flushes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_sm8750_flushes,
++    "SM8750 SYNCHRONIZE CACHE(10) commands completed");
++#endif
+ 
+ static bool
+ ufs_is_var(dev_t dev)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		return ufs_ready && ufs_sm8750_write_enabled && ufs_sm8750_var_part >= 0 &&
++		    (uint32_t)minor(dev) == (uint32_t)ufs_sm8750_var_part;
++	}
++#endif
+ 	return ufs_ready && ufs_write_part >= 0 && (uint32_t)minor(dev) == UFS_VAR_MINOR;
+ }
+ 
++static uint32_t
++ufs_var_part_index(void)
++{
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		return (uint32_t)ufs_sm8750_var_part;
++	}
++#endif
++	return (uint32_t)ufs_write_part;
++}
++
++static uint64_t
++ufs_var_base_offset(void)
++{
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		return 0ULL;
++	}
++#endif
++	return UFS_VAR_FIRST * 4096ULL;
++}
++
+ static uint64_t
+ ufs_var_bytes(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		return ufs_sm8750_var_part >= 0 ? ufs_part_bytes((uint32_t)ufs_sm8750_var_part) : 0ULL;
++	}
++#endif
+ 	return ufs_part_bytes((uint32_t)ufs_write_part) - UFS_VAR_FIRST * 4096;
+ }
+ 
+@@ -824,6 +883,16 @@
+ {
+ 	int error = ENXIO;
+ 
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		error = ufs_sm8750_write_blocks(offset, p, len);
++		if (error == 0) {
++			os_atomic_inc(&ufs_var_writes, relaxed);
++			os_atomic_add(&ufs_var_write_bytes, len, relaxed);
++		}
++		return error;
++	}
++#endif
+ 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
+ 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
+ 	}
+@@ -844,6 +913,15 @@
+ {
+ 	int error = 0;
+ 
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		error = ufs_sm8750_flush();
++		if (error == 0) {
++			os_atomic_inc(&ufs_var_flushes, relaxed);
++		}
++		return error;
++	}
++#endif
+ 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
+ 		error = ufshc_flush(ufs_var_lun);
+ 	}
+@@ -876,7 +954,7 @@
+ 			error = ufshc_read_spin(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len, 2000);
+ 		}
+ 		if (error == ENXIO) {
+-			error = ufs_read((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
++			error = ufs_read(ufs_var_part_index(), ufs_var_base_offset() + offset, p, len);
+ 		}
+ 		if (error == 0) {
+ 			os_atomic_inc(&ufs_var_reads, relaxed);
+@@ -900,7 +978,7 @@
+ 			span = ufs_buffer_size;
+ 		}
+ 		take = MIN(span - skip, len);
+-		error = ufs_read((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + first, bounce, span);
++		error = ufs_read(ufs_var_part_index(), ufs_var_base_offset() + first, bounce, span);
+ 		if (error == 0) {
+ 			memcpy(bounce + skip, p, (size_t)take);
+ 			error = ufs_var_write_blocks(first, bounce, span);
+@@ -985,6 +1063,11 @@
+ int
+ hakios_ufs_var_flush(void)
+ {
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active) {
++		return ufs_ready && ufs_sm8750_write_enabled && ufs_sm8750_var_part >= 0 ? ufs_var_flush() : ENXIO;
++	}
++#endif
+ 	return ufs_ready && ufs_write_part >= 0 ? ufs_var_flush() : ENXIO;
+ }
+ 
+@@ -1235,8 +1318,8 @@
+ 	bool var = ufs_is_var(dev);
+ 
+ 	if (var) {
+-		part = (uint32_t)ufs_write_part;
+-		base = UFS_VAR_FIRST * 4096;
++		part = ufs_var_part_index();
++		base = ufs_var_base_offset();
+ 	} else if (!ufs_ready || part >= ufs_parts) {
+ 		return ENXIO;
+ 	}
+@@ -1385,6 +1468,14 @@
+ {
+ 	/* the data volume on the flash (apfs_rw.c): its last changes committed, while the system is still whole */
+ 	apfs_rw_sync_all();
++#if !defined(FAKEKERNEL_H)
++	if (ufs_sm8750_active && ufs_sm8750_write_enabled && ufs_sm8750_var_part >= 0) {
++		int ferr = ufs_sm8750_flush();
++		printf("ufs_sm8750: return sync done (flush=%d writes=%llu bytes=%llu flushes=%llu err=%llu refused=%llu)\n",
++		    ferr, ufs_sm8750_writes, ufs_sm8750_write_bytes, ufs_sm8750_flushes,
++		    ufs_sm8750_write_errors, ufs_sm8750_write_refused);
++	}
++#endif
+ 	uint32_t ms = VAR_SAVE_MS;
+ 	uint64_t waited = 0;
+ 
+@@ -2314,6 +2405,274 @@
+ }
+ 
+ /*
++ * SM8750 opt-in partition-locked UFS write path (ufs_write=1):
++ * Strictly restricted to the dedicated LUN 0 GPT partition named "darwin_var".
++ * Every other partition (darwin, darwin2, userdata, super, boot_*, modemst*,
++ * fsc, fsg, persist, LUN != 0, GPT LBA < 34) remains unconditionally read-only.
++ */
++static bool
++ufs_sm8750_var_part_valid(const char *name, uint8_t lun, uint32_t block_size,
++    uint64_t start_lba, uint64_t blocks, uint32_t flags)
++{
++	if (name == NULL || strcmp(name, "darwin_var") != 0) {
++		return false;
++	}
++	if ((flags & BLOCK_PART_UNIT) != 0u || lun != 0u || block_size != 4096u) {
++		return false;
++	}
++	if (start_lba < 34ULL || blocks < 65536ULL) {
++		return false;
++	}
++	if (blocks > 0xffffffffULL || start_lba > 0xffffffffULL - blocks) {
++		return false;
++	}
++	return true;
++}
++
++static bool
++ufs_sm8750_write_cdb_valid(bool enabled, int var_part, uint64_t part_start_lba,
++    uint64_t part_blocks, uint8_t lun, const uint8_t cdb[16], uint32_t data_len)
++{
++	if (!enabled || var_part < 0 || lun != 0u || cdb == NULL) {
++		return false;
++	}
++	if (part_start_lba < 34ULL || part_blocks < 65536ULL ||
++	    part_blocks > 0xffffffffULL || part_start_lba > 0xffffffffULL - part_blocks) {
++		return false;
++	}
++	uint8_t op = cdb[0];
++	if (op == 0x35u) {
++		/* SYNCHRONIZE CACHE(10): zero-data whole-LUN cache flush only */
++		if (data_len != 0u) {
++			return false;
++		}
++		for (unsigned i = 1u; i < 16u; i++) {
++			if (cdb[i] != 0u) {
++				return false;
++			}
++		}
++		return true;
++	}
++	if (op != 0x2au) {
++		return false;
++	}
++	uint64_t abs_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
++	    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
++	uint64_t nblks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
++	if (nblks == 0ULL || data_len == 0u || data_len > UFS_SM8750_DMA_MAX ||
++	    (uint64_t)data_len != nblks * 4096ULL) {
++		return false;
++	}
++	if (abs_lba < 34ULL || abs_lba < part_start_lba) {
++		return false;
++	}
++	uint64_t rel_lba = abs_lba - part_start_lba;
++	if (rel_lba >= part_blocks || nblks > part_blocks - rel_lba) {
++		return false;
++	}
++	return true;
++}
++
++static int
++ufs_sm8750_exec_write_locked(const uint8_t cdb[16], const uint8_t *in_data, uint32_t data_len,
++    uint32_t *out_ocs, uint8_t *out_status)
++{
++	if (!ufs_sm8750_active ||
++	    !ufs_sm8750_write_cdb_valid(ufs_sm8750_write_enabled, ufs_sm8750_var_part,
++	    ufs_sm8750_var_start_lba, ufs_sm8750_var_blocks, 0u, cdb, data_len)) {
++		ufs_sm8750_write_refused++;
++		return -1;
++	}
++	if (data_len > 0u && in_data == NULL) {
++		ufs_sm8750_write_refused++;
++		return -2;
++	}
++
++	uint32_t dd = (data_len > 0u) ? (1u << 25) : 0u; /* DD_OUT for WRITE(10), DD_NONE for SYNC */
++	uint8_t flags = (data_len > 0u) ? 0x20u : 0x00u; /* UPIU_FLAG_WRITE or 0 */
++	uint32_t dw0 = (1u << 28) | dd;                  /* UTRD_CT_UFS | dd */
++
++	for (int attempt = 0; attempt < 2; attempt++) {
++		uint8_t cmd_upiu[32];
++		bzero(cmd_upiu, sizeof(cmd_upiu));
++		cmd_upiu[0] = 0x01u; /* UPIU_COMMAND */
++		cmd_upiu[1] = flags;
++		cmd_upiu[2] = 0u;    /* LUN 0 strictly */
++		cmd_upiu[3] = 0x00u; /* task tag 0 */
++		cmd_upiu[12] = (uint8_t)(data_len >> 24);
++		cmd_upiu[13] = (uint8_t)(data_len >> 16);
++		cmd_upiu[14] = (uint8_t)(data_len >> 8);
++		cmd_upiu[15] = (uint8_t)data_len;
++		memcpy(cmd_upiu + 16, cdb, 16);
++
++		ufs_dma_zero32(ufs_sm8750_ucd_va + 0x80u, 64u);
++		if (data_len > 0u) {
++			ufs_dma_write32(ufs_sm8750_data_va, in_data, data_len);
++		}
++		ufs_dma_write32(ufs_sm8750_ucd_va, cmd_upiu, sizeof(cmd_upiu));
++
++		uint32_t prd_cnt = 0u;
++		if (data_len > 0u) {
++			uint32_t prd[4] = {
++				(uint32_t)ufs_sm8750_data_pa, (uint32_t)(ufs_sm8750_data_pa >> 32), 0u, data_len - 1u
++			};
++			ufs_dma_write32(ufs_sm8750_ucd_va + 0x100u, prd, sizeof(prd));
++			prd_cnt = 1u;
++		}
++
++		uint32_t utrd[8] = {
++			dw0, 0u, 0x0fu, 0u,
++			(uint32_t)ufs_sm8750_ucd_pa, (uint32_t)(ufs_sm8750_ucd_pa >> 32),
++			((0x80u / 4u) << 16) | (0x80u / 4u),
++			((0x100u / 4u) << 16) | prd_cnt,
++		};
++		ufs_dma_write32(ufs_sm8750_utrl_va, utrd, sizeof(utrd));
++		hakios_barrier();
++
++		if ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			return -4;
++		}
++		uint64_t started = mach_absolute_time();
++		wr(ufs_sm8750_hc + 0x58u, 1u);
++		hakios_barrier();
++
++		uint64_t elapsed_ns = 0;
++		while ((rd(ufs_sm8750_hc + 0x58u) & 1u) != 0) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed_ns);
++			if (elapsed_ns >= 2000000000ULL) {
++				ufs_probe_clear_slot0(ufs_sm8750_hc);
++				return -5;
++			}
++			if (elapsed_ns < 500000ULL) {
++				__builtin_arm_yield();
++			} else {
++				delay(10);
++			}
++		}
++
++		hakios_barrier();
++		if ((rd(ufs_sm8750_hc + 0x64u) & 1u) != 0) {
++			wr(ufs_sm8750_hc + 0x64u, 1u);
++			hakios_barrier();
++		}
++
++		uint32_t utrd_out[8];
++		uint8_t resp[64];
++		ufs_dma_read32(utrd_out, ufs_sm8750_utrl_va, sizeof(utrd_out));
++		ufs_dma_read32(resp, ufs_sm8750_ucd_va + 0x80u, sizeof(resp));
++
++		uint32_t ocs = utrd_out[2] & 0xffu;
++		uint8_t status = resp[7];
++		if (out_ocs != NULL) {
++			*out_ocs = ocs;
++		}
++		if (out_status != NULL) {
++			*out_status = status;
++		}
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u && status == 0u) {
++			return 0;
++		}
++		if (ocs == 0u && (resp[0] & 0x3fu) == 0x21u && resp[3] == 0u && resp[6] == 0u &&
++		    status == 0x02u && (resp[34u + 2u] & 0x0fu) == 0x06u && attempt == 0) {
++			uint8_t rs_cdb[16];
++			uint8_t sense[20];
++			bzero(rs_cdb, sizeof(rs_cdb));
++			rs_cdb[0] = 0x03u; /* REQUEST SENSE */
++			rs_cdb[4] = sizeof(sense);
++			(void)ufs_probe_exec_ro(ufs_sm8750_hc, ufs_sm8750_utrl_va, ufs_sm8750_ucd_va,
++			    ufs_sm8750_data_va, ufs_sm8750_ucd_pa, ufs_sm8750_data_pa,
++			    rs_cdb, sizeof(sense), sense, NULL, NULL, NULL);
++			continue;
++		}
++		return -6;
++	}
++	return -6;
++}
++
++static int
++ufs_sm8750_write_blocks(uint64_t offset, const uint8_t *src, uint64_t len)
++{
++	if (!ufs_sm8750_active || !ufs_sm8750_write_enabled || ufs_sm8750_var_part < 0) {
++		ufs_sm8750_write_refused++;
++		return EROFS;
++	}
++	if (src == NULL || (offset % 4096ULL) != 0ULL || (len % 4096ULL) != 0ULL) {
++		return EINVAL;
++	}
++	uint64_t part_sz = ufs_sm8750_var_blocks * 4096ULL;
++	if (offset > part_sz || len > part_sz - offset) {
++		ufs_sm8750_write_refused++;
++		return EINVAL;
++	}
++	if (len == 0ULL) {
++		return 0;
++	}
++
++	int error = 0;
++	lck_mtx_lock(&ufs_lock);
++	while (len > 0ULL && error == 0) {
++		uint64_t take = len > UFS_SM8750_DMA_MAX ? UFS_SM8750_DMA_MAX : len;
++		uint64_t nblks = take / 4096ULL;
++		uint64_t abs_lba = ufs_sm8750_var_start_lba + (offset / 4096ULL);
++		uint8_t cdb[16];
++		bzero(cdb, sizeof(cdb));
++		cdb[0] = 0x2au; /* WRITE(10) strictly within darwin_var */
++		cdb[2] = (uint8_t)(abs_lba >> 24);
++		cdb[3] = (uint8_t)(abs_lba >> 16);
++		cdb[4] = (uint8_t)(abs_lba >> 8);
++		cdb[5] = (uint8_t)abs_lba;
++		cdb[7] = (uint8_t)(nblks >> 8);
++		cdb[8] = (uint8_t)nblks;
++
++		uint32_t ocs = 0;
++		uint8_t st = 0;
++		int rc = ufs_sm8750_exec_write_locked(cdb, src, (uint32_t)take, &ocs, &st);
++		if (rc != 0) {
++			if (ufs_sm8750_write_errors++ < 8ULL) {
++				printf("ufs_sm8750: WRITE(10) darwin_var lba=%llu+%llu failed rc=%d ocs=%#x st=%#x\n",
++				    abs_lba, nblks, rc, ocs, st);
++			}
++			error = (rc == -1 || rc == -2) ? EROFS : EIO;
++			break;
++		}
++		ufs_sm8750_writes++;
++		ufs_sm8750_write_bytes += take;
++		offset += take;
++		src += take;
++		len -= take;
++	}
++	lck_mtx_unlock(&ufs_lock);
++	return error;
++}
++
++static int
++ufs_sm8750_flush(void)
++{
++	if (!ufs_sm8750_active || !ufs_sm8750_write_enabled || ufs_sm8750_var_part < 0) {
++		return EROFS;
++	}
++	uint8_t cdb[16];
++	bzero(cdb, sizeof(cdb));
++	cdb[0] = 0x35u; /* SYNCHRONIZE CACHE(10) */
++
++	uint32_t ocs = 0;
++	uint8_t st = 0;
++	lck_mtx_lock(&ufs_lock);
++	int rc = ufs_sm8750_exec_write_locked(cdb, NULL, 0u, &ocs, &st);
++	if (rc != 0) {
++		if (ufs_sm8750_write_errors++ < 8ULL) {
++			printf("ufs_sm8750: SYNCHRONIZE CACHE(10) failed rc=%d ocs=%#x st=%#x\n", rc, ocs, st);
++		}
++		lck_mtx_unlock(&ufs_lock);
++		return EIO;
++	}
++	ufs_sm8750_flushes++;
++	lck_mtx_unlock(&ufs_lock);
++	return 0;
++}
++
++
++/*
+  * Strictly read-only UFS LUN 4 (/dev/block/sdd -> modem_a/modem_b) FAT16/FAT32 firmware reader
+  * for SM8750 ADSP (adsp.mdt, adsp.b00..b56, adsp_dtb.mdt, adsp_dtb.b00..b02).
+  * Zero bytes added to the 64 MiB XNUP RAM payload; zero flash writes.
+@@ -4403,6 +4762,31 @@
+ 		} else {
+ 			printf("ufs_sm8750: REGISTERED %u LUN0 parts (no partition named darwin)\n", made);
+ 		}
++		check = 0;
++		if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
++			for (uint32_t i = 0; i < ufs_parts; i++) {
++				if (ufs_sm8750_var_part_valid(ufs_sm8750_page.part[i].name,
++				    ufs_sm8750_page.part[i].lun,
++				    ufs_sm8750_page.part[i].block_size,
++				    ufs_sm8750_page.part[i].start_lba,
++				    ufs_sm8750_page.part[i].blocks,
++				    ufs_sm8750_page.part[i].flags)) {
++					ufs_sm8750_var_part = (int)i;
++					ufs_sm8750_var_start_lba = ufs_sm8750_page.part[i].start_lba;
++					ufs_sm8750_var_blocks = ufs_sm8750_page.part[i].blocks;
++					ufs_sm8750_write_enabled = true;
++					break;
++				}
++			}
++			if (ufs_sm8750_write_enabled) {
++				printf("ufs_sm8750: WRITE ENABLED (partition-locked): /dev/ufs_darwin_var & /dev/rufs_darwin_var (part=%d lba=%llu..%llu, %llu MiB); all other partitions remain strictly read-only\n",
++				    ufs_sm8750_var_part, ufs_sm8750_var_start_lba,
++				    ufs_sm8750_var_start_lba + ufs_sm8750_var_blocks - 1ULL,
++				    (ufs_sm8750_var_blocks * 4096ULL) >> 20);
++			} else {
++				printf("ufs_sm8750: ufs_write=1 requested, but no valid LUN0 darwin_var partition found: remaining strictly read-only\n");
++			}
++		}
+ 		ufs_workers_start();
+ #endif
+ 		return;
+--- a/init/init.c
++++ b/init/init.c
+@@ -1267,6 +1267,7 @@
+ #define VAR_APFS_DEV    "/dev/ufs_darwin_var"
+ #define VAR_APFS_RAW    "/dev/rufs_darwin_var"
+ #define VAR_APFS_MOVED  "/private/var/.hakios-var-moved"
++#define VAR_APFS_CACHE_SEEDED "/private/var/.hakios-cache-seeded"
+ #define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
+                         "com.apple.MobileGestalt.plist"
+ /* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
+@@ -1472,7 +1473,18 @@
+ 		left -= len + size;
+ 		name[len] = 0;
+ 		int out = seed_output(path, len);
+-		if (out < 0) return 0;
++		if (out < 0) {
++			if (var_is_apfs && errno == EEXIST) {
++				while (size) {
++					unsigned n = size < sizeof(block) ? size : sizeof(block);
++					if (!seed_exact(fd, block, n)) return 0;
++					size -= n;
++				}
++				(*files)++;
++				continue;
++			}
++			return 0;
++		}
+ 		while (size) {
+ 			unsigned n = size < sizeof(block) ? size : sizeof(block);
+ 			if (!seed_exact(fd, block, n) || write(out, block, n) != (ssize_t)n) break;
+@@ -1569,12 +1581,24 @@
+ 
+ 	const char *seed = boot_arg("cache_seed");
+ 	if (seed && strcmp(seed, "1") == 0) {
+-		unsigned restored = 0;
+-		int in = ok && !var_is_apfs ? open(in_image("/etc/cache.seed"), O_RDONLY | O_NOFOLLOW, 0) : -1;
+-		int good = in >= 0 && seed_read(in, &restored);
+-		if (in >= 0) close(in);
+-		printf("init: cache_seed %s files=%u\n", good ? "OK" : "FAILED", restored);
+-		check(good, "restore RAM shader cache");
++		if (var_is_apfs && stat(VAR_APFS_CACHE_SEEDED, &st) == 0) {
++			printf("init: cache_seed SKIPPED (already seeded on flash APFS)\n");
++		} else {
++			unsigned restored = 0;
++			int in = ok ? open(in_image("/etc/cache.seed"), O_RDONLY | O_NOFOLLOW, 0) : -1;
++			int good = in >= 0 && seed_read(in, &restored);
++			if (in >= 0) close(in);
++			if (good && var_is_apfs) {
++				int mfd = open(VAR_APFS_CACHE_SEEDED, O_WRONLY | O_CREAT, 0644);
++				if (mfd >= 0) {
++					close(mfd);
++				}
++				(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
++			}
++			printf("init: cache_seed %s files=%u (%s)\n", good ? "OK" : "FAILED", restored,
++			    var_is_apfs ? "flash APFS one-shot" : "RAM");
++			check(good, "restore shader cache");
++		}
+ 	}
+ 
+ 	/*

@@ -4,11 +4,12 @@ import sys
 
 def validate(line):
     flags = {}
-    for token in line.split():
+    tokens = line.split()
+    for token in tokens:
         key, _, value = token.partition("=")
-        # A private /var belongs on the RAM disk. Reject non-canonical
-        # encodings too, since the loader and XNU parse numbers separately.
-        if key in ("ufs_write", "var_apfs", "xuanyuan_schedd", "xuanyuan-schedd") and value != "0":
+        # Reject xuanyuan_schedd unconditionally; ufs_write and var_apfs are
+        # strictly opt-in and only valid when paired canonically together.
+        if key in ("xuanyuan_schedd", "xuanyuan-schedd") and value != "0":
             raise ValueError("unsupported on the RAM-only haotian profile: " + key)
         if key not in ("bb", "voice_audio", "voice_echo", "mic_pad_db"):
             continue
@@ -17,8 +18,21 @@ def validate(line):
             raise ValueError("duplicate or invalid " + key)
         flags[key] = int(value)
     def one(key, expected):
-        values = [s for s in line.split() if s.partition("=")[0] == key]
+        values = [s for s in tokens if s.partition("=")[0] == key]
         return values == [f"{key}={expected}"]
+
+    ufs_write_vals = [s.partition("=")[2] for s in tokens if s.partition("=")[0] == "ufs_write"]
+    var_apfs_vals = [s.partition("=")[2] for s in tokens if s.partition("=")[0] == "var_apfs"]
+    if ufs_write_vals:
+        if len(ufs_write_vals) != 1 or ufs_write_vals[0] not in ("0", "1"):
+            raise ValueError("duplicate or invalid ufs_write")
+    if var_apfs_vals:
+        if len(var_apfs_vals) != 1 or var_apfs_vals[0] not in ("0", "1", "format"):
+            raise ValueError("duplicate or invalid var_apfs")
+    ufs_w = ufs_write_vals == ["1"]
+    var_a = bool(var_apfs_vals and var_apfs_vals[0] in ("1", "format"))
+    if ufs_w != var_a:
+        raise ValueError("ufs_write=1 and var_apfs=1|format must be paired together")
 
     for key in ("vm_usercopy", "gnss_live", "gnss_probe", "gpsd_compat", "cache_seed", "fb_step", "dpu_sync", "fb_latch", "fb_cadence", "fb_fence_wait", "display_nognss"):
         if any(s.partition("=")[0] == key for s in line.split()) and not (one(key, 0) or one(key, 1)):
