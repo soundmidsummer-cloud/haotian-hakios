@@ -41,6 +41,7 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 | 判断是否需要重新分区 | [手机端分区准备](docs/PARTITIONS.md) | 核对 LUN 0、GPT 名称、镜像容量及回读摘要 |
 | 从 main 生成临时启动镜像 | [构建与打包](docs/DEPLOY.md#build) | 内核和 Metal 对应同一提交，镜像记录校验通过 |
 | 已有完整 Windows 测试包 | [分项上机](docs/DEPLOY.md#windows) | 先验证桌面，再独立验证两种网络 |
+| 启用 M4 持久化 `/private/var` 或离线 `boot_b` 双系统 | [M4 持久化与双系统部署](docs/DEPLOY.md#m4-dualboot) | 完成 LUN 0/4 与 `boot_a/b` 全备份，验证 `darwin_var` 与 GOP 5 秒菜单往返切槽 |
 | 排查卡 Logo、白屏、掉线或发热 | [按最后一个正常事件定位](docs/TROUBLESHOOTING.md) | 得到能复现问题的最小配置和脱敏记录 |
 | 维护驱动或适配另一块板 | [移植顺序和验收条件](docs/PORTING.md) | 确认硬件来源、运行路径和回退方法 |
 
@@ -90,15 +91,15 @@ Darwin 26 / iOS 26.6.2 (`23G90`) · XNU 12377 · arm64e
 ## 启动链和文件边界
 
 ```text
-主机 fastboot boot
+主机 fastboot boot（默认纯 RAM）  /  独立 boot_b（M4 显式 opt-in，含 5 s GOP 双系统菜单）
   └─ OpenDuet → XNULoader → XNU
        ├─ md0                   引导 ramdisk、init、适配库与固件
-       ├─ /dev/ufs_darwin2      已部署的 Darwin 系统卷
-       └─ /private/var          默认使用内存文件系统
+       ├─ /dev/ufs_darwin2      已部署的 Darwin 系统卷（只读）
+       └─ /private/var          默认内存文件系统；M4 显式传 ufs_write=1 var_apfs=1 时挂载分区锁定的 /dev/ufs_darwin_var
             init → mkxpc → launchd → backboardd / SpringBoard
 ```
 
-默认配置下，重启会丢失内存数据卷中的修改。临时启动不执行刷写命令，运行中的系统、基带和设备固件仍可能改变持久状态。备份后再测试，保留可恢复的 Android 环境。**不要照搬其他设备的分区号、槽位、时钟或电源参数。**
+默认配置下，重启会丢失内存数据卷中的修改；显式开启 M4（`ufs_write=1 var_apfs=1` 与 `dualboot_menu=1`）时，仅写入已锁定的 `darwin_var` 分区或独立 `boot_b` 槽位（原厂 Android `boot_a` 零触碰），详见[M4 持久化与双系统部署](docs/DEPLOY.md#m4-dualboot)与[M4 分区说明](docs/PARTITIONS.md#m4-partitions)。临时启动不执行刷写命令，但运行中的系统、基带和设备固件仍可能改变持久状态。备份后再测试，保留可恢复的 Android 环境。**不要照搬其他设备的分区号、槽位、时钟或电源参数。**
 
 ## 代码地图
 

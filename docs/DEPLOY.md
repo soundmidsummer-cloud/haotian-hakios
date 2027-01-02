@@ -121,3 +121,35 @@ bash scripts/boot-now.sh --in-fastboot --img "$img"
 | 5-Full | `--wifi-stage 4 --cellular data` | Wi-Fi 断开及恢复时分别新建连接 |
 
 表中只对照无线模式。P8 的附加参数见 [assemble.py](../scripts/device-test/assemble.py)。移动数据、通话和短信可能计费。采集默认 180 秒，结束后手机仍会运行。用 `6-Capture.cmd` 续采或 `7-Analyze.cmd` 分析本地日志。
+
+<a id="m4-dualboot"></a>
+## 6. M4 可选：持久化 `/private/var` 与离线 `boot_b` 双系统（显式 opt-in）
+
+> [!WARNING]
+> **默认主线仍为纯 RAM 零刷写。** 以下 M4 功能均需显式参数开启；任何写入 `darwin_var` 或刷入 `boot_b` 之前，必须先把本机 **LUN 0 主/备 GPT + `darwin_var` 头部、LUN 4 主/备 GPT、原厂 96 MiB `boot_a` 与原厂 96 MiB `boot_b`** 完整备份至电脑并核验 SHA-256。**严禁刷写或修改原厂 Android `boot_a`。**
+
+### 6.1 阶段 1：分区锁定持久化 `/private/var` APFS（`kernel-0234`）
+
+复用本机已有的 `darwin_var`（实测 `sda36`，4.90 GiB，零改写 LUN 0 GPT，见 [PARTITIONS.md §7](PARTITIONS.md#m4-partitions)）。内核写门禁在 CDB 层严格锁死只放行 `darwin_var` LBA 范围内的 `WRITE(10)` 与 `SYNCHRONIZE CACHE(10)`，任何越界写均被拒绝。
+
+- 显式附加参数：`ufs_write=1 var_apfs=1`（配合 `cache_seed=1` 时首次启动会将 5,526 预热着色器缓存一次性写入持久卷并落盘 `.hakios-cache-seeded` 标记，后续重启不再重复复制）。
+- 退出时自动执行 `apfs_rw_sync_all()` + UFS `SYNCHRONIZE CACHE(10)` 刷盘；可在切回 Android 后用只读 `apfsck -cw` 校验持久卷完整性（实机两轮连续重启 `xid 1 → 15,583 → 22,146` 校验 `RC=0`、0 损坏）。
+
+### 6.2 阶段 2：离线 `boot_b` 双系统与 GOP 5 秒音量键启动菜单（`kernel-0235..0237`）
+
+1. **打包独立 96 MiB 双系统镜像**：使用同一成功 `main` CI 的内核、Metal、本机匹配固件与 5,526 预热缓存打包独立启动镜像（附加 `ufs_write=1 var_apfs=1 dualboot_menu=1`，总容量精确匹配 `boot_b` 96 MiB 且 XNUP 位于 64 MiB 限额内）。
+2. **先零刷写预演**：始终先用 `fastboot boot <boot-ios-standalone.img>` 纯 RAM 预演，确认 5 秒 GOP 帧缓冲菜单、面板 `/chosen/hakios,panel` 自动识别与 iOS 桌面正常后，再决定是否写入 `boot_b`。
+3. **仅刷写 `boot_b` 并回读核验**：
+   ```bash
+   fastboot flash boot_b boot-ios-standalone.img
+   ```
+   刷入后务必核对 `boot_a` SHA-256 与原厂备份 100% 一致、`boot_b` 与刚刷入的镜像一致，确认 `boot_a` 零触碰。
+4. **完全脱离电脑的双向切换**：
+   - **Android `_a` → iOS `_b`**：在 Android Root Shell 运行 [`scripts/haotian-switch-slot.sh`](../scripts/haotian-switch-slot.sh) `--to b`（调用系统 `IBootControl` 切活动槽并更新 UFS `bBootLunEn=0x02`）后重启；
+   - **GOP 5 秒音量键菜单**：手机直接绘制 5 秒可视化启动菜单（音量上/下选择、电源键确认，超时默认进入 `[1]`）：
+     - `[1] Boot iOS 26.6.2 (8-core)`：启动独立 8 核 iOS 26.6.2（持久化中文、Wi‑Fi 自动重连、120 Hz）；
+     - `[2] Switch to Android & Reboot`：走 1 核极速切槽路径（`dualboot_switch_slot=other`），在硬件写门禁下更新高通 SM8750 LUN 4 主/备 GPT（`bak_lba - 6 = 504825`）与 `bBootLunEn=0x01` 并执行 `reboot_now()`，**约 2～3 秒冷重启直回原厂 Android `_a`**；
+     - `[3] Reboot to Fastboot`：进入 Fastboot 维护。
+   - **应急回退**：任何情况下长按进入 Fastboot 执行 `fastboot --set-active=a` 即可立即回到零改动的原厂 Android `_a`，或用电脑备份还原原厂 96 MiB `boot_b`。
+
+> **已知后续专项优化项（不影响安全回退）**：① 持久化 `/private/var` 上 `PosterBoard` 触发 `no data store after 30 s`（实测阻塞约 67 s），导致进桌面之前黑屏偏久；② 独立 `boot_b` 滑动仍有轻微局部闪烁/撕裂与图标重载，单列为后续专项优化。

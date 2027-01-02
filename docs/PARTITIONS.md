@@ -38,7 +38,7 @@ adb shell cat /proc/partitions
 | Android / Recovery | `/dev/block/by-name/darwin2` | 指向实际分区的链接，编号随设备布局变化 |
 | Darwin | `/dev/ufs_darwin2` | [UFS 驱动](../patches/kernel-0042-ufs-sm8750-native-blockdev.patch)从 LUN 0 分区名生成节点 |
 | 启动参数 | `ufs_probe=4 root_apfs=ufs_darwin2` | [主线打包脚本](../scripts/pack-darwin26-boot.sh)的默认路径。参数值不含 `/dev/` |
-| 引导与数据 | `rd=md0`、`/private/var` | 引导 ramdisk 和默认内存数据卷。此路径无需另建 `darwin_var`、`darwin_data` 或 `darwin_nvram` |
+| 引导与数据 | `rd=md0`、`/private/var` | 引导 ramdisk 和默认内存数据卷。默认纯 RAM 路径无需另建 `darwin_var`、`darwin_data` 或 `darwin_nvram`；M4 显式持久化与双系统分区说明见 [第 7 节](#m4-partitions) |
 
 旧记录中的 `/dev/ufs_darwin READY` 对应名为 `darwin` 的分区。它和 `darwin2` 可以同时存在。也不要将 APFS 内部卷名、GPT 分区名和 Linux 块设备编号混为一谈。
 
@@ -229,3 +229,16 @@ dd if="$TARGET" bs=4096 count="$IMAGE_BLOCKS" | sha256sum
 - 如果本次只在原有空闲区新增了一个分区，优先保留该分区。确需撤销时，在离线环境中比对前后 GPT，仅移除自己新增且已备份的条目，再检查主副 GPT 与 Android。删除条目不会自动扩展 userdata。
 - 如果原有条目发生变化、分区丢失或数据无法解密，停止写入。按本机原厂恢复方案处理，禁止加载其他手机的 GPT。不要通过格式化、切槽或重锁引导程序尝试修复。
 - 排障时提供机型、固件版本、逻辑块大小、脱敏后的分区名称与容量，以及第一条挂载错误。不要公开原始 GPT、设备 GUID、私有镜像或完整启动日志。
+
+<a id="m4-partitions"></a>
+## 7. M4 可选持久化与离线双系统分区说明（显式 opt-in）
+
+当在已核实的 haotian 上显式开启 M4（`ufs_write=1 var_apfs=1` / `dualboot_menu=1`，详见 [部署指南 §6](DEPLOY.md#m4-dualboot)）时，仅涉及以下既有分区，**不改动 LUN 0 GPT 布局，且绝不触碰 Android `boot_a`**：
+
+| 分区名 | 本机实测节点与位置 | 大小 | M4 用途与硬件安全边界 |
+|---|---|---|---|
+| `darwin_var` | LUN 0（本机实测 `sda36`） | 4.90 GiB | M4 阶段 1 持久化 `/private/var` APFS 卷；`kernel-0234` 在 SM8750 UFS CDB 层硬锁白名单，仅允许该分区起止 LBA 范围内的 `WRITE(10)` 与 `SYNCHRONIZE CACHE(10)`，零改写 LUN 0 主/备 GPT；实机两轮重启后 `apfsck -cw` 退出 `RC=0`（0 损坏） |
+| `boot_a` | LUN 4（本机实测 `sde14`） | 96 MiB | 原厂 Android 引导镜像；**全程只读保护、严禁刷写**，保证任意时刻 `fastboot --set-active=a` 均可直接回退原厂 Android |
+| `boot_b` | LUN 4（本机实测 `sde49`） | 96 MiB | M4 阶段 2 独立双系统引导槽位（先零刷写 `fastboot boot` 预演并完整备份原厂 `boot_b` 后按需刷入）；`kernel-0235..0237` 仅在切槽指令（`dualboot_switch_slot=other`）下按高通 SM8750 实机布局更新 LUN 4 主/备 GPT（动态识别 Backup GPT 条目 LBA `bak_lba - 6 = 504825`，C 代码与 HyperOS `IBootControl` 双向抓包 100% 逐字节一致）并翻转 UFS `bBootLunEn`（`1↔2`） |
+
+> **备份硬要求**：执行 M4 操作前，必须将本机 LUN 0 主/备 GPT、`darwin_var` 备份、LUN 4 主/备 GPT 以及原厂 96 MiB `boot_a` / `boot_b` 镜像保存至电脑仓库外目录并校验 SHA-256。不要照搬其他设备的分区编号（如 `sda36` / `sde49`），务必在每台机器上通过 `/dev/block/by-name/` 现场核实。
