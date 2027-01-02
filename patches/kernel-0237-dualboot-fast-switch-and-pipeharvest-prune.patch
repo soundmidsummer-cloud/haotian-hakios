@@ -104,7 +104,7 @@ diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
 diff --git a/init/init.c b/init/init.c
 --- a/init/init.c
 +++ b/init/init.c
-@@ -1585,6 +1585,38 @@
+@@ -1585,6 +1585,43 @@
  	(void)mkdir("/private/var/db/annibale-pipeharvest", 0777);
  	(void)chmod("/private/var/db/annibale-pipeharvest", 0777);
  
@@ -124,9 +124,14 @@ diff --git a/init/init.c b/init/init.c
 +					if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) {
 +						continue;
 +					}
-+					if (hcnt < 32 && path_join(hdoomed[hcnt], sizeof(hdoomed[hcnt]),
-+					    "/private/var/db/annibale-pipeharvest", nm)) {
-+						hcnt++;
++					if (hcnt < 32) {
++						static const char hpfx[] = "/private/var/db/annibale-pipeharvest/";
++						size_t nlen = strlen(nm);
++						if (sizeof(hpfx) + nlen <= sizeof(hdoomed[hcnt])) {
++							memcpy(hdoomed[hcnt], hpfx, sizeof(hpfx) - 1);
++							memcpy(hdoomed[hcnt] + sizeof(hpfx) - 1, nm, nlen + 1);
++							hcnt++;
++						}
 +					}
 +				}
 +			}
