@@ -1,0 +1,145 @@
+Subject: [PATCH] loader + init: fast ~2s Android slot switch reset and persistent APFS pipeharvest prune
+
+Fix two issues observed during Xiaomi 15 Pro (haotian) M4 Stage 2 live dual-boot
+testing:
+
+1. Instant ~2s "[2] Switch to Android & Reboot" (previously ~65s):
+   - OpenDuet.c rt_reset_system() holds the screen for 60 seconds whenever no
+     UART is present unless reset data is (4, "now"). Add reboot_now() in
+     arch/arm64/boot/src/return.c passing (0, 0, 4, "now").
+   - Use a minimal 1-core switch-only cmdline ("-v console_screen=1 ufs_probe=4
+     dualboot_switch_slot=other") for Option [2] so XNU skips 8-core SMP, GPU,
+     DPU 120 Hz, Wi-Fi, Modem, and ADSP initialization before switching LUN 4
+     GPT + bBootLunEn and issuing an immediate cold reset.
+
+2. Eliminate 67-76s black screen and scrolling stutter/tearing on persistent
+   /private/var APFS reboots:
+   - Live diagnostic capture (diag-20270102-184457) showed AnnibaleMetal
+     accumulating 424 pipelines (5.46 MB) in backboardd.harvest and 128
+     pipelines (1.95 MB) in SpringBoard.harvest across persistent reboots,
+     causing a 76.6s backboardd stall and a 67.0s 100%-CPU SpringBoard prewarm
+     storm with 224 ms ir3 wait stalls during scrolling even though all 6,496+
+     compiled .ir3/.nir/.air shader caches remain warm on flash.
+   - Prune /private/var/db/annibale-pipeharvest/* on persistent APFS boot in
+     init/init.c while keeping /private/var/db/annibale-{air,ir3,nir}cache/
+     fully persisted on flash.
+
+diff --git a/arch/arm64/boot/src/return.c b/arch/arm64/boot/src/return.c
+--- a/arch/arm64/boot/src/return.c
++++ b/arch/arm64/boot/src/return.c
+@@ -11,6 +11,16 @@
+ 	}
+ }
+ 
++static void
++reboot_now(void)
++{
++	hc_take_back("before the reset");
++	flush_log();
++	ST->rt->reset_system(0 /* EfiResetCold */, 0, 4, "now");
++	for (;;) {
++	}
++}
++
+ /*
+  * Return-from-kernel support.
+  *
+diff --git a/arch/arm64/boot/src/dualboot_menu.c b/arch/arm64/boot/src/dualboot_menu.c
+--- a/arch/arm64/boot/src/dualboot_menu.c
++++ b/arch/arm64/boot/src/dualboot_menu.c
+@@ -12,6 +12,8 @@
+ };
+ 
+ static const char *dualboot_extra_cmdline;
++static const char *dualboot_replace_cmdline;
++static int dualboot_fast_reset;
+ 
+ static int
+ db_starts_with(const char *s, const char *p)
+diff --git a/arch/arm64/boot/loader.c b/arch/arm64/boot/loader.c
+--- a/arch/arm64/boot/loader.c
++++ b/arch/arm64/boot/loader.c
+@@ -126,13 +126,17 @@
+ 
+ 	/* Opt-in dual-boot menu (dualboot_menu=1): default off for QEMU & RAM-only boots */
+ 	dualboot_extra_cmdline = NULL;
++	dualboot_replace_cmdline = NULL;
++	dualboot_fast_reset = 0;
+ 	if (have_payload && !pi.usb_mode && dualboot_cmdline_has(pi.cmdline, "dualboot_menu=1")) {
+ 		int act = dualboot_menu_run(&pi);
+ 		if (act == DUALBOOT_ACT_USB && usb_start()) {
+ 			flush_log();
+ 			usb_command_loop();
+ 		} else if (act == DUALBOOT_ACT_SWITCH_OTHER) {
+-			dualboot_extra_cmdline = "dualboot_switch_slot=other ";
++			/* Minimal 1-core switch-only boot + immediate cold reset (~2s total) */
++			dualboot_replace_cmdline = "-v console_screen=1 ufs_probe=4 dualboot_switch_slot=other";
++			dualboot_fast_reset = 1;
+ 		} else {
+ 			dualboot_extra_cmdline = "dualboot_keep_tries=1 ";
+ 		}
+@@ -142,6 +146,9 @@
+ 	if (have_payload) {
+ 		run_kernel(0, 0);
+ 	}
++	if (dualboot_fast_reset) {
++		reboot_now();
++	}
+ 	reboot();
+ 	return 0;
+ }
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -116,6 +116,9 @@
+ 		print("no kernel in payload\n");
+ 		return 0;
+ 	}
++	if (dualboot_replace_cmdline != NULL) {
++		pi.cmdline = dualboot_replace_cmdline;
++	}
+ 	if (!have_checkpoint) {
+ 		checkpoint = pi.checkpoint;
+ 	}
+diff --git a/init/init.c b/init/init.c
+--- a/init/init.c
++++ b/init/init.c
+@@ -1585,6 +1585,38 @@
+ 	(void)mkdir("/private/var/db/annibale-pipeharvest", 0777);
+ 	(void)chmod("/private/var/db/annibale-pipeharvest", 0777);
+ 
++	if (var_is_apfs) {
++		/* Keep compiled annibale-{air,ir3,nir}cache/ persisted on flash, but prune
++		 * accumulated pipeharvest replay logs so backboardd/SpringBoard do not launch
++		 * a 60-90s 100%-CPU background recompile storm on every persistent reboot. */
++		int hfd = open("/private/var/db/annibale-pipeharvest", O_RDONLY | O_DIRECTORY, 0);
++		if (hfd >= 0) {
++			char hbuf[2048], hdoomed[32][256];
++			unsigned hcnt = 0;
++			off_t hpos = 0;
++			ssize_t hn;
++			while ((hn = getdirentries(hfd, hbuf, sizeof(hbuf), &hpos)) > 0) {
++				for (ssize_t at = 0; at < hn; at += ((struct dirent *)(hbuf + at))->d_reclen) {
++					const char *nm = ((struct dirent *)(hbuf + at))->d_name;
++					if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) {
++						continue;
++					}
++					if (hcnt < 32 && path_join(hdoomed[hcnt], sizeof(hdoomed[hcnt]),
++					    "/private/var/db/annibale-pipeharvest", nm)) {
++						hcnt++;
++					}
++				}
++			}
++			close(hfd);
++			for (unsigned i = 0; i < hcnt; i++) {
++				(void)unlink(hdoomed[i]);
++			}
++			if (hcnt > 0) {
++				printf("init: pruned %u stale pipeharvest file(s) on flash APFS\n", hcnt);
++			}
++		}
++	}
++
+ 	const char *seed = boot_arg("cache_seed");
+ 	if (seed && strcmp(seed, "1") == 0) {
+ 		if (var_is_apfs && stat(VAR_APFS_CACHE_SEEDED, &st) == 0) {

@@ -246,6 +246,7 @@ f0eb20783bfd30ea8d4e2f2e16dfaa54b8fa43c200f24294ba1e4d72ba5eee95  patches/kernel
 c99e4e702aef549c8345d2c25cf65de485a6dbe64f23d7fe63880cd085a9d83f  patches/kernel-0234-sm8750-ufs-var-apfs-write.patch
 08bef46d9420ed00e29da9164f4fb64bb841a6a54380f4c6269dd7d112795dd2  patches/kernel-0235-sm8750-dualboot-menu-and-slot-switch.patch
 3bc125455940a11af505888255310f769fe441d785bb34316a63b02b8893a891  patches/kernel-0236-loader-dualboot-menu-gop-framebuffer.patch
+34d366e68fba9c730e7618e7acce93ef9ab3063e37ac6316c6f33eb0eef07e7b  patches/kernel-0237-dualboot-fast-switch-and-pipeharvest-prune.patch
 56fcfd5b403350905f95ea19c4d3fb3f7f645060da80abe484bb646aa36e1619  patches/legacy-haotian/kernel-0001-apfs-write-reserve-4mb.patch
 848b3b5a01170cf823a33444c82c6f8116b83d05eb6b36f14e2b74019c92d376  patches/legacy-haotian/kernel-0002-build-inputs-zap-air.patch
 cc8241d2d10d01f33fff68a02bc007773890aba8821afb9bc26c0361cbad61e4  patches/opencore-0001-OcProfileLib-OpenCore-ignore-placeholder-vendor-devi.patch
